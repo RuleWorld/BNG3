@@ -3542,7 +3542,7 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
         }
         std::size_t compFuncCounter = 0;
         for (std::size_t rxnIdx = 0; rxnIdx < network.reactions.size(); ++rxnIdx) {
-            const auto& reaction = network.reactions.get(rxnIdx);
+            const auto& reaction = network.reactions.all()[rxnIdx];
             const bool absoluteFlux = compile::isAbsoluteFluxReaction(model, reaction);
             const bool totalRate =
                 hasTotalRateModifier(model, reaction.getOriginRuleName()) ||
@@ -3624,7 +3624,7 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
                             reaction.getRateLaw() + "' with dynamic compartment unit conversion");
                     }
                     double leadingFactor = 1.0;
-                    baseRateExpr = parseRateLawExpression(cleanRate, leadingFactor);
+                    baseRateExpr = detail::parseRateLawExpression(cleanRate, leadingFactor);
                     combinedFactor *= leadingFactor;
                 }
             }

@@ -1740,13 +1740,13 @@ NetReader::ParseResult SbmlReader::parse(
                         ruleIdSubs[identifier] = groupId;
                     }
                 }
-                const auto variable = attribute(rule, "variable");
+                const auto ruleVar = attribute(rule, "variable");
                 const auto expression = mathExpression(ruleMath, 0, &ruleIdSubs);
-                if (!variable.empty() && !expression.empty()) {
-                    result.parameters.erase(variable);
-                    result.functions.emplace_back(variable, expression);
+                if (!ruleVar.empty() && !expression.empty()) {
+                    result.parameters.erase(ruleVar);
+                    result.functions.emplace_back(ruleVar, expression);
                     std::ostringstream line;
-                    line << functionIndex++ << ' ' << variable << "() "
+                    line << functionIndex++ << ' ' << ruleVar << "() "
                          << expression;
                     result.rawFunctionLines.push_back(line.str());
                 }
