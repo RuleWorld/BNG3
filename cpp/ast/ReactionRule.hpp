@@ -20,6 +20,7 @@
 namespace bng::ast {
 
 class Model;  // forward declaration
+class MoleculeType;  // forward declaration
 
 // BNG's statistical correction for permutations of identical whole reactant
 // patterns. Shared by network reactions and rule-level export.
@@ -209,6 +210,7 @@ public:
         const BNGcore::Node* scopedMolecule);
 
     void initialize();
+    void validateSynthesizedProducts(const std::vector<MoleculeType>& moleculeTypes) const;
     void clearPatternMatchCache() const;
     void clearPatternMatchCache(ExecutionState& state) const;
     std::unique_ptr<ExecutionState> createExecutionState() const;

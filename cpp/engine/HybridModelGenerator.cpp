@@ -785,6 +785,32 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
         }
     }
 
+    if (!model_.getBarrierPatterns().empty()) {
+        for (const auto& bp : model_.getBarrierPatterns()) {
+            const auto& transition = bp.transition();
+            ast::ReactionRule copiedTransition(
+                transition.getRuleName(),
+                transition.getLabel(),
+                transition.getReactants(),
+                transition.getProducts(),
+                transition.getRates(),
+                transition.getModifiers(),
+                transition.isBidirectional(),
+                transition.getReactantPatterns(),
+                transition.getProductPatterns());
+            copiedTransition.setHasScopePrefix(transition.hasScopePrefix());
+            if (transition.getDelayExpression()) {
+                copiedTransition.setDelay(
+                    *transition.getDelayExpression(), transition.isNonConsuming());
+            }
+            if (transition.hasDrivingWork()) {
+                copiedTransition.setDrivingWorkExpression(transition.drivingWorkExpression());
+            }
+            hybridModel.addBarrierPattern(
+                ast::BarrierPattern(bp.getLabel(), std::move(copiedTransition)));
+        }
+    }
+
     for (const auto& action : model_.getSimulationProtocol()) {
         hybridModel.addProtocolAction(action);
     }

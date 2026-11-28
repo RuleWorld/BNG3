@@ -602,8 +602,18 @@ ExpandRuleResult expandRule(
     // child left bidirectional would reverse once per forward child, so a
     // complex matched by two forward children dissociated at twice the rate.
     // Children of the reverse direction are named _reverse_<rule>_v<n>.
-    if (rule.isBidirectional() && rule.getRates().size() == 2 &&
-        !rule.hasDrivingWork()) {
+    // Bidirectional Arrhenius rules carry one rate expression Arrhenius(phi, Ea0)
+    // that encodes both forward (phi, +W) and reverse (1 - phi, -W).
+    const bool singleArrheniusBidir =
+        rule.isBidirectional() && rule.getRates().size() == 1 &&
+        rule.getRates()[0].kind() == ExpressionKind::Function &&
+        rule.getRates()[0].args().size() >= 2 && [&]() {
+            std::string fn = rule.getRates()[0].name();
+            std::transform(fn.begin(), fn.end(), fn.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return fn == "arrhenius";
+        }();
+    if (rule.isBidirectional() && (rule.getRates().size() == 2 || singleArrheniusBidir)) {
         std::vector<std::string> reverseModifiers;
         reverseModifiers.reserve(rule.getModifiers().size());
         for (const auto& mod : rule.getModifiers()) {
@@ -619,11 +629,18 @@ ExpandRuleResult expandRule(
             }
             reverseModifiers.push_back(std::move(transformed));
         }
+        const Expression forwardRate = rule.getRates()[0];
+        const Expression reverseRate = singleArrheniusBidir
+            ? Expression::function(
+                  forwardRate.name(),
+                  {Expression::binary("-", Expression::number(1.0), forwardRate.args()[0]),
+                   forwardRate.args()[1]})
+            : rule.getRates()[1];
         ReactionRule forward(rule.getRuleName(), rule.getLabel(), rule.getReactants(),
-                             rule.getProducts(), {rule.getRates()[0]}, rule.getModifiers(),
+                             rule.getProducts(), {forwardRate}, rule.getModifiers(),
                              false, rule.getReactantPatterns(), rule.getProductPatterns());
         ReactionRule reverse("_reverse_" + rule.getRuleName(), "_reverse_" + rule.getLabel(),
-                             rule.getProducts(), rule.getReactants(), {rule.getRates()[1]},
+                             rule.getProducts(), rule.getReactants(), {reverseRate},
                              std::move(reverseModifiers), false, rule.getProductPatterns(),
                              rule.getReactantPatterns());
         forward.setHasScopePrefix(rule.hasScopePrefix());
@@ -631,6 +648,10 @@ ExpandRuleResult expandRule(
         if (rule.getDelayExpression()) {
             forward.setDelay(*rule.getDelayExpression(), rule.isNonConsuming());
             reverse.setDelay(*rule.getDelayExpression(), rule.isNonConsuming());
+        }
+        if (rule.hasDrivingWork()) {
+            forward.setDrivingWorkExpression(rule.drivingWorkExpression());
+            reverse.setDrivingWorkExpression(Expression::unary("-", rule.drivingWorkExpression()));
         }
         for (auto* direction : {&forward, &reverse}) {
             auto expanded = expandRule(*direction, sgList, model, hybridModel, params);
@@ -930,6 +951,26 @@ ExpandRuleResult expandRule(
                         !origExpr.args().empty()) {
                         std::vector<Expression> scaledArgs = origExpr.args();
                         scaledArgs[0] = hoistScaledParameter(scaledArgs[0]);
+                        newRates.push_back(Expression::function(origExpr.name(), std::move(scaledArgs)));
+                    } else if (origFnLower == "arrhenius" && origExpr.args().size() >= 2 &&
+                               factor > 0.0) {
+                        std::vector<Expression> scaledArgs = origExpr.args();
+                        const Expression shiftedEa = Expression::binary(
+                            "-", scaledArgs[1], Expression::number(std::log(factor)));
+                        if (expressionCanBeParameter(scaledArgs[1], model)) {
+                            const std::string rawParamName = scaledArgs[1].toString();
+                            const std::string baseParamName =
+                                isValidBnglIdentifier(rawParamName) ? rawParamName : "_rateLaw";
+                            std::string newParamName;
+                            for (int suffix = 1;; ++suffix) {
+                                newParamName = baseParamName + "_" + std::to_string(suffix);
+                                if (!hybridModel.getParameters().contains(newParamName)) break;
+                            }
+                            hybridModel.addParameter(Parameter(newParamName, shiftedEa));
+                            scaledArgs[1] = Expression::identifier(newParamName);
+                        } else {
+                            scaledArgs[1] = shiftedEa;
+                        }
                         newRates.push_back(Expression::function(origExpr.name(), std::move(scaledArgs)));
                     } else {
                         newRates.push_back(hoistScaledParameter(origExpr));

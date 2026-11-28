@@ -1,4 +1,5 @@
 ﻿#include "ReactionRule.hpp"
+#include "MoleculeType.hpp"
 #include "core/PatternMatching.hpp"
 
 #include <algorithm>
@@ -2362,6 +2363,81 @@ void ReactionRule::initialize() {
         moleculeMappings_, componentMappings_,
         reactionCenter_, patternCache_->speciesTransportTarget,
         wholeSpeciesDeleted, hasModifier(modifiers_, "matchonce"));
+}
+
+void ReactionRule::validateSynthesizedProducts(
+    const std::vector<MoleculeType>& moleculeTypes) const {
+    if (!patternCache_) return;
+    const auto findType = [&](const std::string& name) -> const MoleculeType* {
+        for (const auto& mt : moleculeTypes) {
+            if (mt.getName() == name) return &mt;
+        }
+        return nullptr;
+    };
+    const auto checkSynthesizedMolecule = [&](const MoleculeInfo& mol,
+                                              std::size_t patternIndex,
+                                              std::size_t moleculeIndex,
+                                              bool checkTagInheritance) {
+        const auto* mt = findType(mol.name);
+        if (mt == nullptr) return;
+        std::vector<std::string> expectedNames;
+        expectedNames.reserve(mt->getComponents().size());
+        for (const auto& compType : mt->getComponents()) {
+            expectedNames.push_back(compType.name);
+        }
+        std::vector<std::string> actualNames;
+        actualNames.reserve(mol.components.size());
+        for (const auto& comp : mol.components) {
+            actualNames.push_back(comp.name);
+        }
+        std::sort(expectedNames.begin(), expectedNames.end());
+        std::sort(actualNames.begin(), actualNames.end());
+        if (expectedNames != actualNames) {
+            throw std::runtime_error(
+                "Synthesized molecule '" + mol.name + "' in rule '" + ruleName_ +
+                "' must specify all declared components");
+        }
+        std::unordered_map<std::string, std::vector<const ComponentType*>> expectedByName;
+        for (const auto& compType : mt->getComponents()) {
+            expectedByName[compType.name].push_back(&compType);
+        }
+        for (std::size_t ci = 0; ci < mol.components.size(); ++ci) {
+            const auto& comp = mol.components[ci];
+            auto& bucket = expectedByName[comp.name];
+            if (bucket.empty()) continue;
+            const ComponentType* compType = bucket.front();
+            bucket.erase(bucket.begin());
+            if (!compType->allowedStates.empty()) {
+                const bool inheritedByTag =
+                    checkTagInheritance &&
+                    tagComponentMap_.find(ComponentRef{patternIndex, moleculeIndex, ci}) !=
+                        tagComponentMap_.end();
+                if (!inheritedByTag && (comp.state.empty() || comp.state == "?")) {
+                    throw std::runtime_error(
+                        "Synthesized molecule '" + mol.name + "' component '" + comp.name +
+                        "' in rule '" + ruleName_ + "' must specify a concrete state");
+                }
+            }
+        }
+    };
+
+    for (const auto& op : operations_) {
+        if (op.type == TransformOp::Type::AddMolecule) {
+            if (op.patternIndex < patternCache_->productInfo.size() &&
+                op.moleculeIndex < patternCache_->productInfo[op.patternIndex].molecules.size()) {
+                checkSynthesizedMolecule(
+                    patternCache_->productInfo[op.patternIndex].molecules[op.moleculeIndex],
+                    op.patternIndex, op.moleculeIndex, true);
+            }
+        } else if (bidirectional_ && op.type == TransformOp::Type::DeleteMolecule) {
+            if (op.patternIndex < patternCache_->reactantInfo.size() &&
+                op.moleculeIndex < patternCache_->reactantInfo[op.patternIndex].molecules.size()) {
+                checkSynthesizedMolecule(
+                    patternCache_->reactantInfo[op.patternIndex].molecules[op.moleculeIndex],
+                    op.patternIndex, op.moleculeIndex, false);
+            }
+        }
+    }
 }
 
 bool ReactionRule::removesWholeSpecies(bool deleteMolecules, std::size_t moleculeCount,

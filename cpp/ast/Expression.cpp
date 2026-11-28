@@ -241,6 +241,10 @@ bool numericValue(const Expression& expression, double& value) {
     return true;
 }
 
+bool isTruthy(double value) noexcept {
+    return value != 0.0 && !std::isnan(value);
+}
+
 constexpr std::size_t kMaxPartialEvalDepth = 512;
 constexpr std::size_t kMaxPartialEvalNodes = 200000;
 constexpr std::size_t kMaxInlineTreeNodes = 4096;
@@ -390,11 +394,11 @@ Expression partialEvaluateImpl(const Expression& expression,
             expression.args()[0], expandFunction, state, depth + 1, folded);
         double left = 0.0;
         const bool leftIsNumber = numericValue(lhs, left);
-        if (leftIsNumber && expression.name() == "&&" && left == 0.0) {
+        if (leftIsNumber && expression.name() == "&&" && !isTruthy(left)) {
             folded = true;
             return Expression::number(0.0);
         }
-        if (leftIsNumber && expression.name() == "||" && left != 0.0) {
+        if (leftIsNumber && expression.name() == "||" && isTruthy(left)) {
             folded = true;
             return Expression::number(1.0);
         }
@@ -453,7 +457,7 @@ Expression partialEvaluateImpl(const Expression& expression,
             double value = 0.0;
             if (numericValue(condition, value)) {
                 folded = true;
-                const auto branch = value != 0.0 ? 1u : 2u;
+                const auto branch = isTruthy(value) ? 1u : 2u;
                 return partialEvaluateImpl(expression.args()[branch],
                                            expandFunction, state, depth + 1, folded);
             }
@@ -754,13 +758,25 @@ double Expression::evaluateWithFunctions(
             return -value;
         }
         if (text_ == "!" || text_ == "~") {
-            return value == 0.0 ? 1.0 : 0.0;
+            return !isTruthy(value) ? 1.0 : 0.0;
         }
         throw std::runtime_error("Unsupported unary operator '" + text_ + "'");
     }
     case ExpressionKind::Binary: {
         const double lhs = children_[0].evaluateWithFunctions(
             resolveIdentifier, t, resolveFunction, isUserFunction, evaluateDelayed);
+        if (text_ == "&&") {
+            if (!isTruthy(lhs)) return 0.0;
+            const double rhs = children_[1].evaluateWithFunctions(
+                resolveIdentifier, t, resolveFunction, isUserFunction, evaluateDelayed);
+            return isTruthy(rhs) ? 1.0 : 0.0;
+        }
+        if (text_ == "||") {
+            if (isTruthy(lhs)) return 1.0;
+            const double rhs = children_[1].evaluateWithFunctions(
+                resolveIdentifier, t, resolveFunction, isUserFunction, evaluateDelayed);
+            return isTruthy(rhs) ? 1.0 : 0.0;
+        }
         const double rhs = children_[1].evaluateWithFunctions(
             resolveIdentifier, t, resolveFunction, isUserFunction, evaluateDelayed);
 
@@ -776,9 +792,7 @@ double Expression::evaluateWithFunctions(
         if (text_ == ">=") return lhs >= rhs ? 1.0 : 0.0;
         if (text_ == "<") return lhs < rhs ? 1.0 : 0.0;
         if (text_ == "<=") return lhs <= rhs ? 1.0 : 0.0;
-        if (text_ == "&&") return (lhs != 0.0 && rhs != 0.0) ? 1.0 : 0.0;
-        if (text_ == "||") return (lhs != 0.0 || rhs != 0.0) ? 1.0 : 0.0;
-        if (text_ == "^^") return (lhs != 0.0) != (rhs != 0.0) ? 1.0 : 0.0;
+        if (text_ == "^^") return (isTruthy(lhs) != isTruthy(rhs)) ? 1.0 : 0.0;
         throw std::runtime_error("Unsupported binary operator '" + text_ + "'");
     }
     case ExpressionKind::Function: {
@@ -901,8 +915,19 @@ double Expression::evaluateWithFunctions(
             return total / static_cast<double>(children_.size());
         }
         if (text_ == "if") {
-            requireArity(text_, children_, 3);
-            return evalArg(0) != 0.0 ? evalArg(1) : evalArg(2);
+            const Expression* current = this;
+            while (current->kind_ == ExpressionKind::Function && current->text_ == "if") {
+                requireArity(current->text_, current->children_, 3);
+                const double cond = current->children_[0].evaluateWithFunctions(
+                    resolveIdentifier, t, resolveFunction, isUserFunction, evaluateDelayed);
+                if (isTruthy(cond)) {
+                    return current->children_[1].evaluateWithFunctions(
+                        resolveIdentifier, t, resolveFunction, isUserFunction, evaluateDelayed);
+                }
+                current = &current->children_[2];
+            }
+            return current->evaluateWithFunctions(
+                resolveIdentifier, t, resolveFunction, isUserFunction, evaluateDelayed);
         }
         if (text_ == "mratio") {
             requireArity(text_, children_, 3);
@@ -915,7 +940,7 @@ double Expression::evaluateWithFunctions(
             const double Vmax = evalArg(0);
             const double Km = evalArg(1);
             const double S = evalArg(2);
-            return Vmax * S / (Km + S);
+            return (Km + S != 0.0) ? (Vmax * S / (Km + S)) : 0.0;
         }
         // MM(kcat, Km, St, Et) -> self-consistent Michaelis-Menten (BNG2 parity)
         // The free substrate is the positive root of
@@ -934,18 +959,24 @@ double Expression::evaluateWithFunctions(
                 const double Km   = evalArg(1);
                 const double St   = evalArg(2);  // total substrate
                 const double Et   = evalArg(3);  // total enzyme
+                if (Km == 0.0) {
+                    return (St > 0.0 && Et > 0.0) ? (kcat * std::min(St, Et)) : 0.0;
+                }
                 const double b = St - Km - Et;
                 const double q = std::sqrt(b * b + 4.0 * St * Km);
                 const double S = (b >= 0.0) ? 0.5 * (b + q)
                                              : 2.0 * St * Km / (q - b);
-                return kcat * Et * S / (Km + S);
+                return (Km + S != 0.0) ? (kcat * Et * S / (Km + S)) : 0.0;
             }
             // Fallback for 3-arg form (legacy): Vmax * S / (Km + S)
             requireArity(text_, children_, 3);
             const double Vmax = evalArg(0);
             const double Km = evalArg(1);
             const double S = evalArg(2);
-            return Vmax * S / (Km + S);
+            if (Km == 0.0) {
+                return (S > 0.0) ? Vmax : 0.0;
+            }
+            return (Km + S != 0.0) ? (Vmax * S / (Km + S)) : 0.0;
         }
         // Hill(Vmax, Kh, n, S) -> Vmax * S^n / (Kh^n + S^n)
         if (text_ == "Hill" || text_ == "hill") {
@@ -954,19 +985,18 @@ double Expression::evaluateWithFunctions(
             const double Kh = evalArg(1);
             const double n = evalArg(2);
             const double S = evalArg(3);
+            if (S <= 0.0) return 0.0;
             const double Sn = std::pow(S, n);
-            return Vmax * Sn / (std::pow(Kh, n) + Sn);
+            const double den = std::pow(Kh, n) + Sn;
+            return (den != 0.0) ? (Vmax * Sn / den) : 0.0;
         }
-        // Arrhenius(A, Ea) -> A * exp(-Ea / (kB * T))
-        // kB = 1.3806488e-23 J/K, T = 298.15 K  =>  kB*T = 4.11577e-21 J
-        // Perl BNG2 uses kB*T ~ 2478.956 J/mol (i.e. R*T with R=8.31446 J/(mol*K))
-        // but at single-molecule level: kB*T = 1.3806488e-23 * 298.15 = 4.11577e-21
+        // Arrhenius(phi, Ea0) -> exp(-Ea0) in dimensionless RT units (dG = 0)
         if (text_ == "Arrhenius" || text_ == "arrhenius") {
             requireArity(text_, children_, 2);
-            const double A = evalArg(0);
+            const double phi = evalArg(0);
             const double Ea = evalArg(1);
-            constexpr double kBT = 1.3806488e-23 * 298.15; // kB * T at 298.15 K
-            return A * std::exp(-Ea / kBT);
+            if (std::isnan(phi)) return phi;
+            return std::exp(-Ea);
         }
         // FunctionProduct(v1, v2) -> v1 * v2
         if (text_ == "FunctionProduct" || text_ == "functionproduct") {
