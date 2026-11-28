@@ -417,8 +417,16 @@ std::string BnglWriter::writeSeedSpecies(const ast::Model& model) {
         // Emit compartment prefix before '$' (canonical BNGL: @EC:$L(r)).
         bngl << "  ";
         const std::string& pattern = seed.getPattern();
-        const bool hasAt = pattern.find('@') != std::string::npos;
-        if (!seed.getCompartment().empty() && !hasAt) {
+        const bool hasSpeciesPrefix = [&]() {
+            std::size_t pos = 0;
+            if (pos < pattern.size() && pattern[pos] == '$') ++pos;
+            if (pos >= pattern.size() || pattern[pos] != '@') return false;
+            const auto colon = pattern.find(':', pos + 1);
+            if (colon == std::string::npos || colon <= pos + 1) return false;
+            const auto delim = pattern.find_first_of(".(", pos + 1);
+            return delim == std::string::npos || colon < delim;
+        }();
+        if (!seed.getCompartment().empty() && !hasSpeciesPrefix) {
             bngl << "@" << seed.getCompartment() << ":";
             if (seed.isConstant()) bngl << "$";
             bngl << pattern;
@@ -494,15 +502,23 @@ std::string BnglWriter::writeBarrierPatterns(const ast::Model& model) {
         // read-back, so this round-trips.
         const auto& transition = barrier.transition();
         const auto& reactants = transition.getReactants();
-        for (std::size_t index = 0; index < reactants.size(); ++index) {
-            if (index != 0) bngl << " + ";
-            bngl << reactants[index];
+        if (reactants.empty()) {
+            bngl << "0";
+        } else {
+            for (std::size_t index = 0; index < reactants.size(); ++index) {
+                if (index != 0) bngl << " + ";
+                bngl << reactants[index];
+            }
         }
         bngl << (transition.isBidirectional() ? " <-> " : " -> ");
         const auto& products = transition.getProducts();
-        for (std::size_t index = 0; index < products.size(); ++index) {
-            if (index != 0) bngl << " + ";
-            bngl << products[index];
+        if (products.empty()) {
+            bngl << "0";
+        } else {
+            for (std::size_t index = 0; index < products.size(); ++index) {
+                if (index != 0) bngl << " + ";
+                bngl << products[index];
+            }
         }
         if (barrier.hasExpression()) {
             bngl << " " << barrier.expression().toBnglString();

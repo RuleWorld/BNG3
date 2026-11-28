@@ -1262,7 +1262,8 @@ std::size_t GenericMatcher::fullAutomorphismCount(const PatternIR& pattern) cons
 }
 
 std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
-    const PatternIR& pattern, const GenericGraphState& state) const {
+    const PatternIR& pattern, const GenericGraphState& state,
+    const std::vector<std::vector<std::uint16_t>>* relevant_sites) const {
     if (!pattern.bonds.empty() || !pattern.aliases.empty() ||
         !pattern.connected_to.empty() || !pattern.species_compartments.empty() ||
         pattern.nodes.empty()) {
@@ -1303,13 +1304,19 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
             }
             return true;
         }
+        const std::vector<std::uint16_t>* relPtr =
+            (relevant_sites != nullptr && nodeIdx < relevant_sites->size())
+                ? &(*relevant_sites)[nodeIdx]
+                : nullptr;
         const NodeSiteSpec spec = buildNodeSiteSpec(pattern, nodeIdx, *type);
         if (spec.mentioned.size() == 1) {
             const std::uint16_t pat_site = spec.mentioned[0];
             out_single_site = pat_site;
+            const bool siteIsRelevant = (relPtr == nullptr) ||
+                std::find(relPtr->begin(), relPtr->end(), pat_site) != relPtr->end();
             const auto& same_sites = spec.same_name_sites[pat_site];
-            out_particles.reserve(slots.size() * same_sites.size());
-            out_concrete_sites.reserve(slots.size() * same_sites.size());
+            out_particles.reserve(slots.size() * (siteIsRelevant ? same_sites.size() : 1));
+            out_concrete_sites.reserve(slots.size() * (siteIsRelevant ? same_sites.size() : 1));
             const bool has_comp = node.compartment.has_value();
             const CompartmentId req_comp = has_comp ? *node.compartment : 0;
             for (const auto slot : slots) {
@@ -1319,20 +1326,50 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
                     if (concreteSiteSatisfies(node, spec, pat_site, conc, p, state)) {
                         out_particles.push_back(p);
                         out_concrete_sites.push_back(conc);
+                        if (!siteIsRelevant) break;
                     }
                 }
             }
             return true;
         }
         out_particles.reserve(slots.size());
+        std::vector<std::vector<std::uint16_t>> seenRelForP;
         for (const auto slot : slots) {
             const auto p = state.particleAtSlot(slot);
-            enumerateNodeSiteMapsWithSpec(
-                node, spec, p, state, std::nullopt,
-                [&](const std::uint16_t* smap, std::size_t smap_len) {
-                    out_particles.push_back(p);
-                    out_maps.emplace_back(smap, smap + smap_len);
-                });
+            if (relPtr != nullptr && relPtr->empty()) {
+                bool foundForP = false;
+                enumerateNodeSiteMapsWithSpec(
+                    node, spec, p, state, std::nullopt,
+                    [&](const std::uint16_t* smap, std::size_t smap_len) {
+                        if (foundForP) return;
+                        foundForP = true;
+                        out_particles.push_back(p);
+                        out_maps.emplace_back(smap, smap + smap_len);
+                    });
+            } else if (relPtr != nullptr) {
+                seenRelForP.clear();
+                enumerateNodeSiteMapsWithSpec(
+                    node, spec, p, state, std::nullopt,
+                    [&](const std::uint16_t* smap, std::size_t smap_len) {
+                        std::vector<std::uint16_t> key;
+                        key.reserve(relPtr->size());
+                        for (const auto rs : *relPtr) {
+                            key.push_back(rs < smap_len ? smap[rs] : rs);
+                        }
+                        if (std::find(seenRelForP.begin(), seenRelForP.end(), key) == seenRelForP.end()) {
+                            seenRelForP.push_back(std::move(key));
+                            out_particles.push_back(p);
+                            out_maps.emplace_back(smap, smap + smap_len);
+                        }
+                    });
+            } else {
+                enumerateNodeSiteMapsWithSpec(
+                    node, spec, p, state, std::nullopt,
+                    [&](const std::uint16_t* smap, std::size_t smap_len) {
+                        out_particles.push_back(p);
+                        out_maps.emplace_back(smap, smap + smap_len);
+                    });
+            }
         }
         return true;
     };

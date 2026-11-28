@@ -73,9 +73,74 @@ bool tfun_parse_csv_numbers(const string &csv, vector<double> &values, string &e
 	return true;
 }
 
+bool parseScopedCounterCall(const string &text,
+                            const vector<string> &argNames,
+                            string &obsName,
+                            int &scopeIdx) {
+	const string::size_type openPar = text.find('(');
+	const string::size_type closePar = text.find(')', openPar == string::npos ? 0 : openPar);
+	if (openPar == string::npos || closePar == string::npos || closePar <= openPar) {
+		return false;
+	}
+	const string trailing = tfun_trim_copy(text.substr(closePar + 1));
+	if (!trailing.empty()) return false;
+	obsName = tfun_trim_copy(text.substr(0, openPar));
+	const string arg = tfun_trim_copy(text.substr(openPar + 1, closePar - openPar - 1));
+	if (obsName.empty() || arg.empty()) return false;
+	for (size_t i = 0; i < argNames.size(); ++i) {
+		if (argNames[i] == arg) {
+			scopeIdx = static_cast<int>(i);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool isIdentifierBoundary(const string &text, string::size_type pos, string::size_type len) {
+	if (pos > 0) {
+		const unsigned char prev = static_cast<unsigned char>(text[pos - 1]);
+		if (std::isalnum(prev) || prev == '_') return false;
+	}
+	if (pos + len < text.size()) {
+		const unsigned char next = static_cast<unsigned char>(text[pos + len]);
+		if (std::isalnum(next) || next == '_') return false;
+	}
+	return true;
+}
+
+bool containsReactantCountCall(const string &text) {
+	for (string::size_type pos = text.find("reactant_");
+	     pos != string::npos;
+	     pos = text.find("reactant_", pos + 1)) {
+		if (pos > 0) {
+			const unsigned char prev = static_cast<unsigned char>(text[pos - 1]);
+			if (std::isalnum(prev) || prev == '_') continue;
+		}
+		if (pos + 9 < text.size() && text[pos + 9] >= '1' && text[pos + 9] <= '9') {
+			if (pos + 10 >= text.size() ||
+			    (!std::isalnum(static_cast<unsigned char>(text[pos + 10])) && text[pos + 10] != '_')) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 }  // namespace
 
 
+
+bool createLocalFunctionWithTfunCounter(string name,
+			string expression,
+			vector <string> &argNames,
+			vector <string> &refNames,
+			vector <string> &refTypes,
+			System *s,
+			map <string,double> &parameter,
+			TiXmlElement * pListOfObservables,
+			map<string,int> &allowedStates,
+			bool verbose,
+			const string &tfunLocalCounter);
 
 bool createLocalFunction(string name,
 			string expression,
@@ -95,12 +160,12 @@ bool createCompositeFunction(string name,
 			vector <string> &refTypes,
 			vector <string> &paramNames,
 			System *s,
+			map <string,double> &parameter,
+			TiXmlElement * pListOfObservables,
+			map<string,int> &allowedStates,
 			bool verbose);
 
-
-
-
-bool createFunction(string name,
+bool createFunctionWithTfunCounter(string name,
 		string expression,
 		vector <string> &argNames,
 		vector <string> &refNames,
@@ -109,7 +174,8 @@ bool createFunction(string name,
 		map <string,double> &parameter,
 		TiXmlElement * pListOfObservables,
 		map<string,int> &allowedStates,
-		bool verbose)
+		bool verbose,
+		const string &tfunLocalCounter)
 {
 
 	if(expression.size()==0) return true;
@@ -132,14 +198,17 @@ bool createFunction(string name,
 			varRefTypes.push_back(refTypes.at(rn));
 		}
 	}
+	if (!argNames.empty() && otherFuncRefCounter == 0 && containsReactantCountCall(expression)) {
+		otherFuncRefCounter = 1;
+	}
 
 
 	if(otherFuncRefCounter!=0) {
 
 		//Must be a composite function, so parse as such
 		//cout<<"creating composite function\n";
-		createCompositeFunction(name, expression, argNames, refNames, refTypes, paramNames, s, verbose);
-		return true;
+		return createCompositeFunction(name, expression, argNames, refNames, refTypes, paramNames,
+			s, parameter, pListOfObservables, allowedStates, verbose);
 		//	exit(1);
 	}
 	else if(argNames.size()==0) //&& otherFuncRefCounter==0)
@@ -164,9 +233,24 @@ bool createFunction(string name,
 	// else if(argNames.size()>0 && otherFuncRefCounter==0)
 	//if we got here, we are creating a local function, so call the create local function function.
 	//cout<<"creating local function"<<endl;
-	return createLocalFunction(name, expression,
+	return createLocalFunctionWithTfunCounter(name, expression,
 			argNames, refNames, refTypes,
-			s, parameter, pListOfObservables, allowedStates, verbose);
+			s, parameter, pListOfObservables, allowedStates, verbose, tfunLocalCounter);
+}
+
+bool createFunction(string name,
+		string expression,
+		vector <string> &argNames,
+		vector <string> &refNames,
+		vector <string> &refTypes,
+		System *s,
+		map <string,double> &parameter,
+		TiXmlElement * pListOfObservables,
+		map<string,int> &allowedStates,
+		bool verbose)
+{
+	return createFunctionWithTfunCounter(name, expression, argNames, refNames, refTypes,
+		s, parameter, pListOfObservables, allowedStates, verbose, "");
 }
 
 
@@ -179,22 +263,120 @@ bool createCompositeFunction(string name,
 			vector <string> &refTypes,
 			vector <string> &paramNames,
 			System *s,
+			map <string,double> &parameter,
+			TiXmlElement * pListOfObservables,
+			map<string,int> &allowedStates,
 			bool verbose)
 {
 //	cout<<"must be a composite function..."<<endl;
-
-	for(unsigned int rn=0; rn<refNames.size(); rn++) {
-		if(refTypes.at(rn)=="Observable" || refTypes.at(rn)=="MoleculeObservable" || refTypes.at(rn)=="SpeciesObservable") {
-			throw std::runtime_error(
-				"Composite function '" + name + "' cannot directly reference observable '" + refNames.at(rn) + "'");
-		}
-	}
 
 	vector <string> functionsCalled;
 	for(unsigned int rn=0; rn<refNames.size(); rn++) {
 		if(refTypes.at(rn)=="Function") {
 			functionsCalled.push_back(refNames.at(rn));
 			s->addFunctionReference(name, refNames.at(rn));
+		}
+	}
+
+	// Lower observable references inside composite functions so mixed
+	// local/composite definitions (e.g. h(x) = g(x) + 0.01*B_tot() or
+	// f(x) = 0.1*reactant_1()*(1 + B_p(x))) work in XML mode as well.
+	std::map<string, string> globalObsAliases;
+	std::map<string, string> localObsWrappers;
+	std::size_t aliasIdx = 1;
+	auto uniqueFuncName = [&](const string &base) {
+		string candidate = base;
+		std::size_t suffix = 1;
+		while (s->getGlobalFunctionByName(candidate) != NULL ||
+		       s->getCompositeFunctionByName(candidate) != NULL ||
+		       s->getLocalFunctionByName(candidate) != NULL) {
+			candidate = base + "_" + NFutil::toString(static_cast<int>(suffix++));
+		}
+		return candidate;
+	};
+
+	for(unsigned int rn=0; rn<refNames.size(); rn++) {
+		if(refTypes.at(rn)!="Observable" && refTypes.at(rn)!="MoleculeObservable" && refTypes.at(rn)!="SpeciesObservable") {
+			continue;
+		}
+		const string &obsName = refNames.at(rn);
+		for (string::size_type sPos = expression.find(obsName);
+		     sPos != string::npos;
+		     sPos = expression.find(obsName, sPos + 1)) {
+			if (!isIdentifierBoundary(expression, sPos, obsName.size())) continue;
+			string::size_type lookahead = sPos + obsName.size();
+			while (lookahead < expression.size() &&
+			       std::isspace(static_cast<unsigned char>(expression[lookahead]))) {
+				++lookahead;
+			}
+			bool isScopedCall = false;
+			string matchedArg;
+			string::size_type closePar = string::npos;
+			if (lookahead < expression.size() && expression[lookahead] == '(') {
+				closePar = expression.find(')', lookahead);
+				if (closePar != string::npos && closePar > lookahead) {
+					const string inside = tfun_trim_copy(
+						expression.substr(lookahead + 1, closePar - lookahead - 1));
+					for (const string &argName : argNames) {
+						if (inside == argName) {
+							isScopedCall = true;
+							matchedArg = argName;
+							break;
+						}
+					}
+				}
+			}
+			if (isScopedCall) {
+				auto it = localObsWrappers.find(obsName);
+				if (it == localObsWrappers.end()) {
+					const string wrapperName = uniqueFuncName(
+						"__bng3_composite_local_obs_" + name + "_" + obsName);
+					vector<string> wArgs{"__arg"};
+					vector<string> wRefs{obsName, "__arg"};
+					vector<string> wTypes{"Observable", "Local"};
+					if (obsName.size() < std::string("__arg").size()) {
+						std::swap(wRefs[0], wRefs[1]);
+						std::swap(wTypes[0], wTypes[1]);
+					}
+					if (!createLocalFunction(wrapperName, obsName + "(__arg)", wArgs,
+					                         wRefs, wTypes, s, parameter,
+					                         pListOfObservables, allowedStates, verbose)) {
+						return false;
+					}
+					it = localObsWrappers.emplace(obsName, wrapperName).first;
+					functionsCalled.push_back(wrapperName);
+					s->addFunctionReference(name, wrapperName);
+				}
+				expression.replace(sPos, obsName.size(), it->second);
+				sPos += it->second.size() - 1;
+			} else {
+				auto it = globalObsAliases.find(obsName);
+				if (it == globalObsAliases.end()) {
+					const string aliasName = uniqueFuncName(
+						"__bng3_composite_obs_" + name + "_" +
+						NFutil::toString(static_cast<int>(aliasIdx++)));
+					vector<string> refs{obsName};
+					vector<string> refTypesVec{"Observable"};
+					vector<string> noParams;
+					GlobalFunction *alias = new GlobalFunction(
+						aliasName, obsName, refs, refTypesVec, noParams, s);
+					if (!s->addGlobalFunction(alias)) {
+						delete alias;
+						return false;
+					}
+					it = globalObsAliases.emplace(obsName, aliasName).first;
+					functionsCalled.push_back(aliasName);
+					s->addFunctionReference(name, aliasName);
+				}
+				const string::size_type replaceLen =
+					(lookahead < expression.size() && expression[lookahead] == '(' &&
+					 closePar != string::npos &&
+					 tfun_trim_copy(expression.substr(lookahead + 1, closePar - lookahead - 1)).empty())
+						? (closePar - sPos + 1)
+						: obsName.size();
+				expression.replace(sPos, replaceLen, it->second);
+				sPos += it->second.size() - 1;
+			}
 		}
 	}
 
@@ -220,6 +402,22 @@ bool createLocalFunction(string name,
 			TiXmlElement * pListOfObservables,
 			map<string,int> &allowedStates,
 			bool verbose)
+{
+	return createLocalFunctionWithTfunCounter(name, expression, argNames, refNames, refTypes,
+		s, parameter, pListOfObservables, allowedStates, verbose, "");
+}
+
+bool createLocalFunctionWithTfunCounter(string name,
+			string expression,
+			vector <string> &argNames,
+			vector <string> &refNames,
+			vector <string> &refTypes,
+			System *s,
+			map <string,double> &parameter,
+			TiXmlElement * pListOfObservables,
+			map<string,int> &allowedStates,
+			bool verbose,
+			const string &tfunLocalCounter)
 {
 
 	//////////////////////////////////////////////////////////////////////
@@ -307,6 +505,27 @@ bool createLocalFunction(string name,
 			}//end for loop over sPos
 		}
 	} //end loop over the possible references
+
+	if (!tfunLocalCounter.empty()) {
+		string tfunObsName;
+		int tfunScope = -1;
+		if (parseScopedCounterCall(tfunLocalCounter, argNames, tfunObsName, tfunScope)) {
+			bool alreadyPresent = false;
+			for (size_t i = 0; i < obsUsedName.size(); ++i) {
+				if (obsUsedName[i] == tfunObsName && obsUsedScope[i] == tfunScope) {
+					alreadyPresent = true;
+					break;
+				}
+			}
+			if (!alreadyPresent) {
+				const string identifier = "_" + NFutil::toString(static_cast<int>(obsUsedExpressionRef.size() + 1));
+				obsUsedName.push_back(tfunObsName);
+				obsUsedExpressionRef.push_back(tfunObsName + identifier);
+				obsUsedScope.push_back(tfunScope);
+				markForRemoval.push_back(false);
+			}
+		}
+	}
 
 
 	//as an optimization, certain observables may be used in more than one position
@@ -625,8 +844,20 @@ bool NFinput::initFunctions(
 
 
 
+			string tfunLocalCounter;
+			if (pFunction->Attribute("type") &&
+			    string(pFunction->Attribute("type")) == "TFUN" &&
+			    pFunction->Attribute("ctrName")) {
+				const string rawCtr = tfun_trim_copy(pFunction->Attribute("ctrName"));
+				string scopedObs;
+				int scopedIdx = -1;
+				if (parseScopedCounterCall(rawCtr, argNames, scopedObs, scopedIdx)) {
+					tfunLocalCounter = rawCtr;
+				}
+			}
+
 			//Here we actually generate the function or the function generator
-			if(!createFunction(funcName,
+			if(!createFunctionWithTfunCounter(funcName,
 					funcExpression,
 					argNames,
 					refNamesSorted,
@@ -635,7 +866,8 @@ bool NFinput::initFunctions(
 					parameter,
 					pListOfObservables,
 					allowedStates,
-					verbose)) {
+					verbose,
+					tfunLocalCounter)) {
 				return false;
 			}
 
@@ -800,7 +1032,11 @@ bool NFinput::initFunctions(
 						}
 					}
 
-					if (tfun_is_time_name(ctrName)) {
+					string scopedObsName;
+					int scopedArgIdx = -1;
+					if (parseScopedCounterCall(ctrName, argNames, scopedObsName, scopedArgIdx)) {
+						ctrType = "LocalObservable";
+					} else if (tfun_is_time_name(ctrName)) {
 						ctrType = "Time";
 					} else {
 						for (unsigned int r = 0; r < refNamesSorted.size(); ++r) {
@@ -852,7 +1088,14 @@ bool NFinput::initFunctions(
 						lf->setCtrName(activePlaceholder);
 					}
 
-					if (ctrType == "Observable") {
+					if (ctrType == "LocalObservable") {
+						Observable *obs = system->getObservableByName(scopedObsName);
+						if (!obs || !lf || !lf->setCounterFromLocalObservable(scopedObsName, scopedArgIdx)) {
+							cerr<<"!!!Error:  TFUN function "<<funcName<<" local observable counter '"<<ctrName
+							    <<"' could not be bound.  Quitting."<<endl;
+							return false;
+						}
+					} else if (ctrType == "Observable") {
 						Observable *obs = system->getObservableByName(ctrName);
 						if (!obs) {
 							cerr<<"!!!Error:  TFUN function "<<funcName<<" observable counter '"<<ctrName

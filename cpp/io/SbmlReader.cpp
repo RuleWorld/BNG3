@@ -515,23 +515,111 @@ std::vector<std::string> splitTopLevel(const std::string& expression, char delim
     return result;
 }
 
+std::string stripOuterParens(std::string text) {
+    text = trim(std::move(text));
+    while (text.size() >= 2 && text.front() == '(' && text.back() == ')') {
+        int depth = 0;
+        bool balanced = true;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '(') ++depth;
+            else if (text[i] == ')') --depth;
+            if (depth == 0 && i + 1 < text.size()) {
+                balanced = false;
+                break;
+            }
+        }
+        if (!balanced || depth != 0) break;
+        text = trim(text.substr(1, text.size() - 2));
+    }
+    return text;
+}
+
+bool trySplitPowerFactor(const std::string& candidate,
+                          std::string& baseOut,
+                          std::size_t& expOut) {
+    // Match `base^exp` at top level or `pow(base, exp)`.
+    std::string baseStr;
+    std::string expStr;
+    const auto trimmed = stripOuterParens(candidate);
+
+    int depth = 0;
+    std::size_t caretPos = std::string::npos;
+    for (std::size_t i = 0; i < trimmed.size(); ++i) {
+        if (trimmed[i] == '(') ++depth;
+        else if (trimmed[i] == ')') --depth;
+        else if (trimmed[i] == '^' && depth == 0) {
+            caretPos = i;
+            break;
+        }
+    }
+    if (caretPos != std::string::npos) {
+        baseStr = stripOuterParens(trimmed.substr(0, caretPos));
+        expStr = stripOuterParens(trimmed.substr(caretPos + 1));
+    } else if (trimmed.size() > 5 &&
+               (trimmed.rfind("pow(", 0) == 0 || trimmed.rfind("POW(", 0) == 0 ||
+                trimmed.rfind("Pow(", 0) == 0) &&
+               trimmed.back() == ')') {
+        const auto args = splitTopLevel(trimmed.substr(4, trimmed.size() - 5), ',');
+        if (args.size() != 2) return false;
+        baseStr = stripOuterParens(args[0]);
+        expStr = stripOuterParens(args[1]);
+    } else {
+        return false;
+    }
+
+    if (baseStr.empty() || expStr.empty()) return false;
+    try {
+        std::size_t consumed = 0;
+        const double expVal = std::stod(expStr, &consumed);
+        if (consumed != expStr.size() || !std::isfinite(expVal) ||
+            expVal < 1.0 || std::floor(expVal) != expVal || expVal > 1000000.0) {
+            return false;
+        }
+        baseOut = std::move(baseStr);
+        expOut = static_cast<std::size_t>(expVal);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 std::string stripReactantFactors(
     const std::string& expression, const std::vector<std::string>& reactants) {
-    auto factors = splitTopLevel(expression, '*');
+    std::string unwrapped = stripOuterParens(expression);
+    auto factors = splitTopLevel(unwrapped, '*');
+    while (factors.size() == 1) {
+        const auto inner = stripOuterParens(factors[0]);
+        if (inner == trim(factors[0])) break;
+        factors = splitTopLevel(inner, '*');
+    }
     std::map<std::string, std::size_t> required;
     for (const auto& reactant : reactants) {
         ++required[reactant];
     }
     for (auto& factor : factors) {
-        auto candidate = factor;
-        if (candidate.size() >= 2 && candidate.front() == '(' &&
-            candidate.back() == ')') {
-            candidate = candidate.substr(1, candidate.size() - 2);
-        }
+        const auto candidate = stripOuterParens(factor);
         const auto found = required.find(candidate);
         if (found != required.end() && found->second > 0) {
             factor.clear();
             --found->second;
+            continue;
+        }
+        std::string base;
+        std::size_t power = 0;
+        if (trySplitPowerFactor(candidate, base, power)) {
+            const auto baseFound = required.find(base);
+            if (baseFound != required.end() && baseFound->second > 0) {
+                const std::size_t take = std::min(baseFound->second, power);
+                baseFound->second -= take;
+                const std::size_t rem = power - take;
+                if (rem == 0) {
+                    factor.clear();
+                } else if (rem == 1) {
+                    factor = base;
+                } else {
+                    factor = "(" + base + "^" + std::to_string(rem) + ")";
+                }
+            }
         }
     }
     for (const auto& [reactant, count] : required) {
@@ -1314,6 +1402,7 @@ NetReader::ParseResult SbmlReader::parse(
             }
         }
 
+        std::vector<std::pair<std::string, int>> referencedSpeciesGroups;
         const auto* reactionList = model->FirstChildElement("listOfReactions");
         if (reactionList != nullptr) {
             int index = 0;
@@ -1404,6 +1493,33 @@ NetReader::ParseResult SbmlReader::parse(
                         idSubs[compId] = cs.str();
                     }
                 }
+                if (absoluteFlux || totalRate) {
+                    // Complete-flux / TotalRate kinetic laws retain SBML
+                    // species references (e.g. S1). Expose each referenced
+                    // species as an observable group and apply concentration
+                    // divisors so ODE evaluation resolves them cleanly.
+                    std::vector<std::string> mathIds;
+                    collectIdentifiers(math, mathIds);
+                    for (const auto& mathId : mathIds) {
+                        if (idSubs.find(mathId) != idSubs.end()) continue;
+                        const auto spIt = speciesIndices.find(mathId);
+                        if (spIt == speciesIndices.end()) continue;
+                        std::string groupId = mathId;
+                        if (result.parameters.find(groupId) != result.parameters.end()) {
+                            groupId = "__sbml_sp_" + mathId;
+                        }
+                        referencedSpeciesGroups.emplace_back(groupId, spIt->second);
+                        if (const auto divIt = speciesConcDivisors.find(mathId);
+                            divIt != speciesConcDivisors.end()) {
+                            std::ostringstream sub;
+                            sub << "(" << groupId << "/" << std::setprecision(17)
+                                << divIt->second << ")";
+                            idSubs[mathId] = sub.str();
+                        } else if (groupId != mathId) {
+                            idSubs[mathId] = groupId;
+                        }
+                    }
+                }
                 auto expression = (absoluteFlux || totalRate)
                     ? mathExpression(math, 0, &idSubs)
                     : stripReactantFactors(mathExpression(math, 0, &idSubs), reactantIds);
@@ -1419,7 +1535,7 @@ NetReader::ParseResult SbmlReader::parse(
                     // scaling V^(1-order) to imported reactions. Pre-divide by
                     // that exact factor so effective fluxes match SBML without
                     // double-applying compartment volumes.
-                    if (result.parameterUnits.empty() && !result.compartmentSizes.empty()) {
+                    if (!result.compartmentSizes.empty()) {
                         double bngUnitFactor = 1.0;
                         if (!reactantIds.empty()) {
                             std::vector<compile::ReactantCompartment> reactantComps;
@@ -1481,6 +1597,8 @@ NetReader::ParseResult SbmlReader::parse(
             }
         }
 
+        int groupIndex = 0;
+        std::set<std::string> emittedGroupNames;
         const auto* rules = model->FirstChildElement("listOfRules");
         if (rules != nullptr) {
             for (auto* anyRule = rules->FirstChildElement();
@@ -1496,9 +1614,7 @@ NetReader::ParseResult SbmlReader::parse(
                         "use bionetgen.from_sbml() for full SBML import");
                 }
             }
-            int groupIndex = 0;
             int functionIndex = 1;
-            std::set<std::string> emittedGroupNames;
             for (auto* rule = rules->FirstChildElement("assignmentRule");
                  rule != nullptr;
                  rule = rule->NextSiblingElement("assignmentRule")) {
@@ -1542,6 +1658,14 @@ NetReader::ParseResult SbmlReader::parse(
                          << expression;
                     result.rawFunctionLines.push_back(line.str());
                 }
+            }
+        }
+        for (const auto& [groupName, spIndex] : referencedSpeciesGroups) {
+            if (emittedGroupNames.insert(groupName).second) {
+                ++groupIndex;
+                std::ostringstream gline;
+                gline << groupIndex << ' ' << groupName << ' ' << spIndex;
+                result.rawGroupLines.push_back(gline.str());
             }
         }
 

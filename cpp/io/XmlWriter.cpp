@@ -1372,6 +1372,10 @@ bool expandDynamicRateExpression(
 std::string tableCounterName(const ast::Expression& table) {
     if (table.args().empty()) return {};
     const auto& counter = table.args().front();
+    if (counter.kind() == ast::ExpressionKind::ObservableRef &&
+        !counter.args().empty()) {
+        return expressionForXml(counter);
+    }
     if (counter.kind() == ast::ExpressionKind::Identifier ||
         counter.kind() == ast::ExpressionKind::Function ||
         counter.kind() == ast::ExpressionKind::ObservableRef) {
@@ -2680,6 +2684,48 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         reservedFunctionNames.insert(function.getName());
     }
 
+    const auto collectGlobalObservables = [&](
+        const ast::Expression& expr,
+        const std::set<std::string>& localNames,
+        std::set<std::string>& out,
+        const auto& self) -> void {
+        using ast::ExpressionKind;
+        switch (expr.kind()) {
+        case ExpressionKind::Number:
+            return;
+        case ExpressionKind::Identifier: {
+            const auto& n = expr.name();
+            if (localNames.count(n) == 0 &&
+                !model.getParameters().contains(n) &&
+                !modelHasFunction(model, n) &&
+                std::any_of(model.getObservables().begin(), model.getObservables().end(),
+                            [&](const auto& obs) { return obs.getName() == n; })) {
+                out.insert(n);
+            }
+            return;
+        }
+        case ExpressionKind::Function:
+        case ExpressionKind::ObservableRef:
+            if (expr.args().empty() &&
+                localNames.count(expr.name()) == 0 &&
+                !model.getParameters().contains(expr.name()) &&
+                !modelHasFunction(model, expr.name()) &&
+                std::any_of(model.getObservables().begin(), model.getObservables().end(),
+                            [&](const auto& obs) { return obs.getName() == expr.name(); })) {
+                out.insert(expr.name());
+            }
+            for (const auto& child : expr.args()) {
+                self(child, localNames, out, self);
+            }
+            return;
+        default:
+            for (const auto& child : expr.args()) {
+                self(child, localNames, out, self);
+            }
+            return;
+        }
+    };
+
     const auto addGeneratedRateFunction = [&](const std::string& name,
                                                const ast::Expression& expression) {
         GeneratedRateFunction generated;
@@ -2698,6 +2744,8 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         }
         std::set<std::string> activeFunctions;
         std::vector<const ast::Expression*> tableFunctions;
+        const std::set<std::string> localNames(
+            generated.arguments.begin(), generated.arguments.end());
         if (generated.arguments.empty()) {
             if (!expandDynamicRateExpression(
                     expression, model, generated.references, tableFunctions,
@@ -2706,8 +2754,6 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
             }
         } else {
             collectTableFunctions(expression, tableFunctions);
-            const std::set<std::string> localNames(
-                generated.arguments.begin(), generated.arguments.end());
             for (const auto& argument : generated.arguments) {
                 addFunctionReference(generated.references, argument, "Local");
             }
@@ -2723,11 +2769,17 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         const bool hasModelFunctionReference = std::any_of(
             generated.references.begin(), generated.references.end(),
             [](const auto& reference) { return reference.second == "Function"; });
-        if (hasModelFunctionReference && generated.arguments.empty()) {
+        if (hasModelFunctionReference) {
+            std::set<std::string> globalObs;
+            if (generated.arguments.empty()) {
+                for (const auto& [referenceName, referenceType] : generated.references) {
+                    if (referenceType == "Observable") globalObs.insert(referenceName);
+                }
+            } else {
+                collectGlobalObservables(expression, localNames, globalObs, collectGlobalObservables);
+            }
             std::size_t aliasIndex = 1;
-            for (const auto& [referenceName, referenceType] : generated.references) {
-                if (referenceType != "Observable") continue;
-
+            for (const auto& obsName : globalObs) {
                 const std::string aliasBase =
                     "__bng3_reaction_observable_" + rateId + "_" +
                     std::to_string(aliasIndex++);
@@ -2737,7 +2789,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
                     aliasName = aliasBase + "_" + std::to_string(aliasSuffix++);
                 }
                 reservedFunctionNames.insert(aliasName);
-                generated.observableAliases.emplace(referenceName, aliasName);
+                generated.observableAliases.emplace(obsName, aliasName);
             }
         }
 
@@ -2766,9 +2818,12 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
 
     xml << "    <ListOfFunctions>\n";
 
+    std::size_t modelFuncIndex = 0;
     for (const auto& func : model.getFunctions()) {
+        ++modelFuncIndex;
         std::vector<const ast::Expression*> tableFunctions;
         std::map<std::string, std::string> references;
+        std::map<std::string, std::string> observableAliases;
         std::string functionExpression;
         if (func.getArgs().empty()) {
             std::set<std::string> activeFunctions;
@@ -2786,6 +2841,42 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
             }
             collectFunctionReferences(func.getExpression(), model, localNames, references);
             functionExpression = expressionForXml(func.getExpression());
+            const bool hasModelFunctionRef = std::any_of(
+                references.begin(), references.end(),
+                [](const auto& ref) { return ref.second == "Function"; });
+            if (hasModelFunctionRef) {
+                std::set<std::string> globalObs;
+                collectGlobalObservables(
+                    func.getExpression(), localNames, globalObs, collectGlobalObservables);
+                std::size_t aliasIndex = 1;
+                for (const auto& obsName : globalObs) {
+                    const std::string aliasBase =
+                        "__bng3_function_observable_" + std::to_string(modelFuncIndex) +
+                        "_" + std::to_string(aliasIndex++);
+                    std::string aliasName = aliasBase;
+                    std::size_t aliasSuffix = 1;
+                    while (reservedFunctionNames.count(aliasName) != 0) {
+                        aliasName = aliasBase + "_" + std::to_string(aliasSuffix++);
+                    }
+                    reservedFunctionNames.insert(aliasName);
+                    observableAliases.emplace(obsName, aliasName);
+                }
+                for (const auto& [obsName, aliasName] : observableAliases) {
+                    references.erase(obsName);
+                    addFunctionReference(references, aliasName, "Function");
+                }
+                functionExpression = replaceNamedReferences(functionExpression, observableAliases);
+            }
+        }
+        for (const auto& [obsName, aliasName] : observableAliases) {
+            xml << "      <Function id=\"" << escapeXml(aliasName) << "\">\n"
+                << "        <ListOfReferences>\n"
+                << "          <Reference name=\"" << escapeXml(obsName)
+                << "\" type=\"Observable\"/>\n"
+                << "        </ListOfReferences>\n"
+                << "        <Expression>" << escapeXml(obsName)
+                << "</Expression>\n"
+                << "      </Function>\n";
         }
         if (tableFunctions.size() > 1) {
             throw std::runtime_error(

@@ -1202,12 +1202,14 @@ void OdeIntegrator::compile() {
     std::unordered_map<std::size_t, std::pair<std::string, double>> perRxnDerivedRates;
     std::unordered_map<std::size_t, ast::Expression> perRxnDerivedRateFunctions;
     std::unordered_map<std::size_t, double> perRxnDerivedRuntimeRateConstants;
+    std::unordered_map<std::size_t, ast::Expression> perRxnSourceRateExprs;
     {
         auto derived = bng::io::NetWriter::buildDerivedRateParams(model_, network_);
         for (const auto& [ruleName, info] : derived) {
             if (info.isPerReactionArrhenius || info.isPerReactionLocalFunction || info.isLocalFunction) {
                 for (const auto& [rxnIdx, functionPair] : info.perReactionRateFunctions) {
                     perRxnDerivedRateFunctions[rxnIdx] = functionPair.second;
+                    perRxnSourceRateExprs[rxnIdx] = functionPair.second;
                 }
                 for (const auto& [rxnIdx, rate] : info.perReactionRuntimeRateConstants) {
                     auto fnIt = info.perReactionRateFunctions.find(rxnIdx);
@@ -1245,7 +1247,12 @@ void OdeIntegrator::compile() {
         // Arrhenius reaction referencing event-dependent parameters out of
         // static folding into a symbolic runtime functional expression so
         // post-event parameter updates take effect in both ODE and SSA.
-        if (!eventDependentParameterNames_.empty()) {
+        // Also preserve symbolic sourceRateExpr for delayed reactions so
+        // setParameter + continue=>1 historical lookups remain exact.
+        const bool anyDelayedRxn = std::any_of(
+            network_.reactions.all().begin(), network_.reactions.all().end(),
+            [](const ast::Rxn& rxn) { return rxn.getDelayExpression().has_value(); });
+        if (!eventDependentParameterNames_.empty() || anyDelayedRxn) {
             std::unordered_map<std::string, const ast::ReactionRule*> rulesByName;
             for (const auto& rule : model_.getReactionRules()) {
                 rulesByName.emplace(rule.getRuleName(), &rule);
@@ -1434,18 +1441,24 @@ void OdeIntegrator::compile() {
                             ? originRule.getRates()[1]
                             : originRule.getRates()[0];
                     for (std::size_t rxnIdx = 0; rxnIdx < network_.reactions.all().size(); ++rxnIdx) {
-                        if (perRxnDerivedRateFunctions.count(rxnIdx) > 0) continue;
-                        if (perRxnDerivedRates.count(rxnIdx) == 0) continue;
                         const auto& rxn = network_.reactions.all()[rxnIdx];
                         if (rxn.getOriginRuleName() != ruleName) continue;
+                        const bool isDelayed = rxn.getDelayExpression().has_value();
+                        if (perRxnDerivedRateFunctions.count(rxnIdx) > 0 && !isDelayed) continue;
+                        if (perRxnDerivedRates.count(rxnIdx) == 0 &&
+                            perRxnDerivedRuntimeRateConstants.count(rxnIdx) == 0) continue;
                         const auto localCounts = parseLocalCounts(rxn.getRateLaw());
                         try {
                             std::unordered_set<std::string> activeFns;
                             auto lowered = lowerScopedSymbolic(rawRuleRate, localCounts, {}, activeFns);
-                            if (hasRuntimeRateDependencies(lowered)) {
-                                perRxnDerivedRateFunctions[rxnIdx] = std::move(lowered);
+                            if (!eventDependentParameterNames_.empty() &&
+                                hasRuntimeRateDependencies(lowered)) {
+                                perRxnDerivedRateFunctions[rxnIdx] = lowered;
                                 perRxnDerivedRates.erase(rxnIdx);
                                 perRxnDerivedRuntimeRateConstants.erase(rxnIdx);
+                            }
+                            if (isDelayed && perRxnSourceRateExprs.count(rxnIdx) == 0) {
+                                perRxnSourceRateExprs[rxnIdx] = std::move(lowered);
                             }
                         } catch (...) {}
                     }
@@ -1536,13 +1549,15 @@ void OdeIntegrator::compile() {
                             }
                         }
 
-                        const bool dynamicArrhenius =
-                            hasRuntimeRateDependencies(phiDirExpr) ||
-                            hasRuntimeRateDependencies(*eaArg) ||
-                            (barrierExpr.has_value() && hasRuntimeRateDependencies(*barrierExpr)) ||
-                            (deltaGExpr.has_value() && hasRuntimeRateDependencies(*deltaGExpr)) ||
-                            (directedWorkExpr.has_value() && hasRuntimeRateDependencies(*directedWorkExpr));
-                        if (!dynamicArrhenius) continue;
+                        const bool isDelayed = rxn.getDelayExpression().has_value();
+                        const bool promoteDynamic =
+                            !eventDependentParameterNames_.empty() &&
+                            (hasRuntimeRateDependencies(phiDirExpr) ||
+                             hasRuntimeRateDependencies(*eaArg) ||
+                             (barrierExpr.has_value() && hasRuntimeRateDependencies(*barrierExpr)) ||
+                             (deltaGExpr.has_value() && hasRuntimeRateDependencies(*deltaGExpr)) ||
+                             (directedWorkExpr.has_value() && hasRuntimeRateDependencies(*directedWorkExpr)));
+                        if (!promoteDynamic && !isDelayed) continue;
 
                         ast::Expression effectiveDg = deltaGExpr.has_value()
                             ? std::move(*deltaGExpr)
@@ -1562,9 +1577,14 @@ void OdeIntegrator::compile() {
                                 "*", std::move(phiDirExpr), std::move(effectiveDg)));
                         ast::Expression rateExpr = ast::Expression::function(
                             "exp", {ast::Expression::unary("-", std::move(exponent))});
-                        perRxnDerivedRateFunctions[rxnIdx] = std::move(rateExpr);
-                        perRxnDerivedRates.erase(rxnIdx);
-                        perRxnDerivedRuntimeRateConstants.erase(rxnIdx);
+                        if (promoteDynamic) {
+                            perRxnDerivedRateFunctions[rxnIdx] = rateExpr;
+                            perRxnDerivedRates.erase(rxnIdx);
+                            perRxnDerivedRuntimeRateConstants.erase(rxnIdx);
+                        }
+                        if (isDelayed && perRxnSourceRateExprs.count(rxnIdx) == 0) {
+                            perRxnSourceRateExprs[rxnIdx] = std::move(rateExpr);
+                        }
                     }
                 }
             }
@@ -1800,6 +1820,11 @@ void OdeIntegrator::compile() {
                 crxn.rateConstant = rate;
                 crxn.isFunctional = false;
                 crxn.isTimeDependent = false;
+                if (const auto srcIt = perRxnSourceRateExprs.find(rxnIndex);
+                    srcIt != perRxnSourceRateExprs.end()) {
+                    crxn.sourceRateExpr = applyUnitAndStatToExpr(
+                        srcIt->second, rxn, crxn.isTotalRate);
+                }
                 compiledRxns_.push_back(crxn);
                 ++rxnIndex;
                 continue;
@@ -1851,6 +1876,11 @@ void OdeIntegrator::compile() {
                 }
                 crxn.rateConstant = rate;
                 crxn.isFunctional = false;
+                if (const auto srcIt = perRxnSourceRateExprs.find(rxnIndex);
+                    srcIt != perRxnSourceRateExprs.end()) {
+                    crxn.sourceRateExpr = applyUnitAndStatToExpr(
+                        srcIt->second, rxn, crxn.isTotalRate);
+                }
                 compiledRxns_.push_back(crxn);
                 ++rxnIndex;
                 continue;
@@ -2253,6 +2283,15 @@ void OdeIntegrator::compile() {
                         "if", {ast::Expression::binary(">", sRef, ast::Expression::number(0.0)),
                                ast::Expression::binary("*", std::move(smoothFactor), std::move(rawHill)),
                                ast::Expression::number(0.0)});
+                    for (std::size_t ri = 1; ri < crxn.reactantIndices.size(); ++ri) {
+                        baseExpr = ast::Expression::binary(
+                            "*", std::move(baseExpr), reactantReference(ri));
+                    }
+                    builtBaseExpr = true;
+                } else if (isMM && argExprs.size() >= 4) {
+                    // Explicit 4-argument MM(kcat, Km, St, Et): preserve Et.
+                    baseExpr = ast::Expression::function(
+                        "MM", {argExprs[0], argExprs[1], argExprs[2], argExprs[3]});
                     for (std::size_t ri = 1; ri < crxn.reactantIndices.size(); ++ri) {
                         baseExpr = ast::Expression::binary(
                             "*", std::move(baseExpr), reactantReference(ri));
@@ -5111,14 +5150,21 @@ double OdeIntegrator::eventSideDerivative(const ast::Expression& expression,
     case ast::ExpressionKind::ObservableRef: {
         if (isClockSymbol(expression.name())) return 1.0;
         const auto observable = observableIndex_.find(expression.name());
-        if (observable == observableIndex_.end()) return 0.0;
-        double total = 0.0;
-        for (const auto& entry : compiledGroups_[observable->second].entries) {
-            if (entry.first < derivatives.size()) {
-                total += entry.second * derivatives[entry.first];
+        if (observable != observableIndex_.end()) {
+            double total = 0.0;
+            for (const auto& entry : compiledGroups_[observable->second].entries) {
+                if (entry.first < derivatives.size()) {
+                    total += entry.second * derivatives[entry.first];
+                }
             }
+            return total;
         }
-        return total;
+        if (functionIndex_.find(expression.name()) != functionIndex_.end()) {
+            return eventSideDerivative(
+                functionEvaluator_.expandFunctions(expression), time, state,
+                derivatives);
+        }
+        return 0.0;
     }
     case ast::ExpressionKind::Unary:
         if (expression.name() == "-") {
@@ -5166,6 +5212,11 @@ double OdeIntegrator::eventSideDerivative(const ast::Expression& expression,
             if (value == 0.0) return 0.0;
             return std::copysign(1.0, value) *
                    eventSideDerivative(argument, time, state, derivatives);
+        }
+        if (functionIndex_.find(expression.name()) != functionIndex_.end()) {
+            return eventSideDerivative(
+                functionEvaluator_.expandFunctions(expression), time, state,
+                derivatives);
         }
         return 0.0;
     case ast::ExpressionKind::TableFunction:
@@ -5243,17 +5294,30 @@ OdeIntegrator::TriggerSurface OdeIntegrator::triggerSurface(
     TriggerSurface surface;
     const auto conjuncts = triggerConjuncts(trigger);
     double smallest = std::numeric_limits<double>::infinity();
-    const ast::Expression* active = nullptr;
+    std::vector<double> values;
+    values.reserve(conjuncts.size());
     for (const auto* conjunct : conjuncts) {
         const double value = eventRootValue(*conjunct, time, state);
+        values.push_back(value);
         if (value < smallest) {
             smallest = value;
-            active = conjunct;
         }
     }
     surface.difference = smallest;
-    if (active != nullptr) {
-        surface.derivative = eventRootDerivative(*active, time, state, derivatives);
+    bool hasActive = false;
+    double minDerivative = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < conjuncts.size(); ++i) {
+        if (values[i] == smallest) {
+            const double d =
+                eventRootDerivative(*conjuncts[i], time, state, derivatives);
+            if (!hasActive || d < minDerivative) {
+                minDerivative = d;
+                hasActive = true;
+            }
+        }
+    }
+    if (hasActive) {
+        surface.derivative = minDerivative;
     }
     return surface;
 }
@@ -5270,6 +5334,36 @@ void OdeIntegrator::queueTriggeredGroup(std::size_t groupIndex, double time,
         }
         triggerRoseAt_[index] = time;
         pendingEvents_.push_back(std::move(pending));
+    }
+}
+
+void OdeIntegrator::evaluatePreInterventionHeldBefore(
+    double time, std::vector<bool>& heldBefore) const {
+    heldBefore.clear();
+    heldBefore.reserve(nativeEvents_.size());
+    std::vector<double> preGroups;
+    if (interventionPreParameters_ != nullptr &&
+        interventionPreState_ != nullptr &&
+        interventionPreState_->size() == nSpecies_) {
+        updateGroups(interventionPreState_->data(), preGroups);
+    }
+    for (std::size_t index = 0; index < nativeEvents_.size(); ++index) {
+        const auto& event = nativeEvents_[index];
+        const bool handledByClock =
+            periodicClockTriggers_.count(&event.trigger) > 0;
+        const bool alreadyRose = triggerRoseAt_[index] >= time;
+        bool held = false;
+        if (handledByClock || alreadyRose) {
+            held = true;
+        } else if (interventionPreParameters_ != nullptr) {
+            held = evaluateExpressionWithHistoryPrepared(
+                       event.trigger, time, interventionPreState_->data(),
+                       *interventionPreParameters_, preGroups, false,
+                       /*preferLiveEventParameters=*/false) != 0.0;
+        } else {
+            held = triggerHolds(event.trigger, time, interventionPreState_->data());
+        }
+        heldBefore.push_back(held);
     }
 }
 
@@ -5553,6 +5647,7 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
     bool hasParameterIntervention = false;
     std::vector<double> stateBeforeIntervention;
     std::vector<double> stateAfterIntervention;
+    std::unordered_map<std::string, double> parametersBeforeIntervention;
     static constexpr const char* kParamBaselinePrefix = "\x1f__bng3_param_baseline__";
     if (options.continueSimulation) {
         if (!working.initialized ||
@@ -5636,6 +5731,12 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
             stateBeforeIntervention = working.state;
             stateAfterIntervention = networkState;
             working.state = networkState;
+        } else if (hasParameterIntervention) {
+            stateBeforeIntervention = working.state;
+        }
+        if ((hasNetworkIntervention || hasParameterIntervention) &&
+            !working.history.empty()) {
+            parametersBeforeIntervention = working.history.back().parameters;
         }
     } else {
         std::vector<double> freshState;
@@ -5667,7 +5768,15 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
         }
     }
     activeSimulationSession_ = &working;
-    interventionPreState_ = hasNetworkIntervention ? &stateBeforeIntervention : nullptr;
+    interventionPreState_ =
+        (hasNetworkIntervention || hasParameterIntervention)
+            ? &stateBeforeIntervention
+            : nullptr;
+    interventionPreParameters_ =
+        (hasNetworkIntervention || hasParameterIntervention) &&
+                !parametersBeforeIntervention.empty()
+            ? &parametersBeforeIntervention
+            : nullptr;
     try {
         if (!working.rngInitialized) {
             const std::mt19937_64::result_type seedValue =
@@ -5728,10 +5837,12 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
         working.initialized = true;
         network_.replaceSimulationSession(std::move(working));
         interventionPreState_ = nullptr;
+        interventionPreParameters_ = nullptr;
         activeSimulationSession_ = nullptr;
         return result;
     } catch (...) {
         interventionPreState_ = nullptr;
+        interventionPreParameters_ = nullptr;
         activeSimulationSession_ = nullptr;
         throw;
     }
@@ -5952,15 +6063,48 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
     } else if (options.method == "rk4") {
         return integrateRK4(options);
     } else if (options.method == "cvode") {
+        constexpr std::size_t kDenseFallbackSpeciesLimit = 2000;
+        const auto runWithSessionRetry = [&](auto&& fn) -> OdeResult {
+            std::optional<SimulationSession> savedSession;
+            if (activeSimulationSession_ != nullptr) {
+                savedSession = *activeSimulationSession_;
+            }
+            try {
+                return fn(false);
+            } catch (const std::runtime_error& error) {
+                const bool canFallbackDense =
+                    (options.sparse || nSpecies_ >= 500) &&
+                    nSpecies_ <= kDenseFallbackSpeciesLimit;
+                if (!canFallbackDense) {
+                    throw;
+                }
+                const std::string msg(error.what());
+                if (msg.find("CVODE") == std::string::npos &&
+                    msg.find("IDA DAE") == std::string::npos) {
+                    throw;
+                }
+                if (activeSimulationSession_ != nullptr && savedSession.has_value()) {
+                    *activeSimulationSession_ = *savedSession;
+                }
+                return fn(true);
+            }
+        };
         if (!algebraicResiduals_.empty()) {
             if (options.enforceNonnegative) {
                 throw std::runtime_error(
                     "DAE integration does not combine with CVODE nonnegative constraints");
             }
-            return integrateIda(options);
+            return runWithSessionRetry([&](bool forceDense) {
+                return integrateIda(options, forceDense);
+            });
         }
+        const auto runCvodeWithDenseFallback = [&](const OdeOptions& runOpts) -> OdeResult {
+            return runWithSessionRetry([&](bool forceDense) {
+                return integrateCvode(runOpts, false, forceDense);
+            });
+        };
         if (options.enforceNonnegative) {
-            return integrateCvode(options);
+            return runCvodeWithDenseFallback(options);
         }
         const auto integrateWithExistingRetries = [&]() -> OdeResult {
             try {
@@ -5968,7 +6112,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                 // Preserve that source semantics on the first attempt; use
                 // constraints only as a solver-stability fallback when CVODE
                 // cannot complete otherwise valid nonnegative populations.
-                return integrateCvode(options);
+                return runCvodeWithDenseFallback(options);
             } catch (const std::runtime_error& error) {
                 if (std::string(error.what()).find("CVODE") == std::string::npos) {
                     throw;
@@ -5976,7 +6120,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                 OdeOptions retry = options;
                 retry.enforceNonnegative = true;
                 try {
-                    return integrateCvode(retry);
+                    return runCvodeWithDenseFallback(retry);
                 } catch (const std::runtime_error& constrainedError) {
                     // A few imported SBML models have an extremely small
                     // characteristic timescale (often from a tiny declared
@@ -5992,7 +6136,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                     OdeOptions stepped = options;
                     const double span = std::abs(options.tEnd - options.tStart);
                     stepped.maxStep = std::max(span / 2000.0, 1e-6);
-                    return integrateCvode(stepped);
+                    return runCvodeWithDenseFallback(stepped);
                 }
             }
         };
@@ -6625,27 +6769,60 @@ void OdeIntegrator::writeSpeciesStatsFile(
     }
 }
 
-void OdeIntegrator::writeBinaryOutputFiles(const std::string& prefix, const OdeResult& result, bool printCDAT) const {
+void OdeIntegrator::writeBinaryOutputFiles(const std::string& prefix, const OdeResult& result, bool printCDAT, bool append) const {
     if (printCDAT) {
-        std::ofstream cdat(prefix + ".cdat", std::ios::binary | std::ios::trunc);
+        const std::string cdatPath = prefix + ".cdat";
+        const bool appendCdat = append && std::filesystem::exists(cdatPath);
+        const std::size_t startStep = appendCdat ? 1 : 0;
+        std::ofstream cdat(cdatPath, std::ios::binary | (appendCdat ? std::ios::app : std::ios::trunc));
         if (!cdat) {
-            throw std::runtime_error("Failed to open " + prefix + ".cdat for binary writing");
+            throw std::runtime_error("Failed to open " + cdatPath + " for binary writing");
         }
         // Accumulated and written once per ~1 MiB; see RowBuffer above.
-        RowBuffer rows(cdat,
-                       sizeof(float) * result.timePoints.size() *
-                           (result.concentrations.empty()
-                                ? 1
-                                : result.concentrations.front().size() + 1));
-        for (std::size_t step = 0; step < result.timePoints.size(); ++step) {
-            const std::vector<double>& conc = result.concentrations[step];
-            char* const row = rows.reserve(sizeof(float) * (conc.size() + 1));
+        if (result.timePoints.size() > startStep) {
+            RowBuffer rows(cdat,
+                           sizeof(float) * (result.timePoints.size() - startStep) *
+                               (result.concentrations.empty()
+                                    ? 1
+                                    : result.concentrations.front().size() + 1));
+            for (std::size_t step = startStep; step < result.timePoints.size(); ++step) {
+                const std::vector<double>& conc = result.concentrations[step];
+                char* const row = rows.reserve(sizeof(float) * (conc.size() + 1));
+                char* cursor = row;
+                float t = static_cast<float>(result.timePoints[step]);
+                std::memcpy(cursor, &t, sizeof(float));
+                cursor += sizeof(float);
+                for (const auto& c : conc) {
+                    float val = static_cast<float>(c);
+                    std::memcpy(cursor, &val, sizeof(float));
+                    cursor += sizeof(float);
+                }
+                rows.commit(cursor);
+            }
+            rows.flush();
+        }
+    }
+
+    const std::string gdatPath = prefix + ".gdat";
+    const bool appendGdat = append && std::filesystem::exists(gdatPath);
+    const std::size_t gdatStartStep = appendGdat ? 1 : 0;
+    std::ofstream gdat(gdatPath, std::ios::binary | (appendGdat ? std::ios::app : std::ios::trunc));
+    if (!gdat) {
+        throw std::runtime_error("Failed to open " + gdatPath + " for binary writing");
+    }
+    if (result.timePoints.size() > gdatStartStep) {
+        RowBuffer rows(gdat,
+                       sizeof(float) * (result.timePoints.size() - gdatStartStep) *
+                           (result.observables.empty() ? 1 : result.observables.front().size() + 1));
+        for (std::size_t step = gdatStartStep; step < result.timePoints.size(); ++step) {
+            const std::vector<double>& obs = result.observables[step];
+            char* const row = rows.reserve(sizeof(float) * (obs.size() + 1));
             char* cursor = row;
             float t = static_cast<float>(result.timePoints[step]);
             std::memcpy(cursor, &t, sizeof(float));
             cursor += sizeof(float);
-            for (const auto& c : conc) {
-                float val = static_cast<float>(c);
+            for (const auto& o : obs) {
+                float val = static_cast<float>(o);
                 std::memcpy(cursor, &val, sizeof(float));
                 cursor += sizeof(float);
             }
@@ -6653,29 +6830,6 @@ void OdeIntegrator::writeBinaryOutputFiles(const std::string& prefix, const OdeR
         }
         rows.flush();
     }
-
-    std::ofstream gdat(prefix + ".gdat", std::ios::binary | std::ios::trunc);
-    if (!gdat) {
-        throw std::runtime_error("Failed to open " + prefix + ".gdat for binary writing");
-    }
-    RowBuffer rows(gdat,
-                   sizeof(float) * result.timePoints.size() *
-                       (result.observables.empty() ? 1 : result.observables.front().size() + 1));
-    for (std::size_t step = 0; step < result.timePoints.size(); ++step) {
-        const std::vector<double>& obs = result.observables[step];
-        char* const row = rows.reserve(sizeof(float) * (obs.size() + 1));
-        char* cursor = row;
-        float t = static_cast<float>(result.timePoints[step]);
-        std::memcpy(cursor, &t, sizeof(float));
-        cursor += sizeof(float);
-        for (const auto& o : obs) {
-            float val = static_cast<float>(o);
-            std::memcpy(cursor, &val, sizeof(float));
-            cursor += sizeof(float);
-        }
-        rows.commit(cursor);
-    }
-    rows.flush();
 }
 
 // ---------------------------------------------------------------------------
@@ -7034,7 +7188,8 @@ struct IdaSession {
 }  // namespace
 
 OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
-                                         bool useAdamsFallback) {
+                                         bool useAdamsFallback,
+                                         bool forceDense) {
     auto times = outputTimes(opts);
     const auto stopIfExpr = parseStopIf(opts);
     pendingEvents_.clear();
@@ -7131,17 +7286,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         if (opts.continueSimulation && interventionPreState_ != nullptr &&
             interventionPreState_->size() == nSpecies_) {
             std::vector<bool> heldBefore;
-            heldBefore.reserve(nativeEvents_.size());
-            for (std::size_t index = 0; index < nativeEvents_.size(); ++index) {
-                const auto& event = nativeEvents_[index];
-                const bool handledByClock =
-                    periodicClockTriggers_.count(&event.trigger) > 0;
-                const bool alreadyRose = triggerRoseAt_[index] >= opts.tStart;
-                heldBefore.push_back(
-                    handledByClock || alreadyRose ||
-                    triggerHolds(event.trigger, opts.tStart,
-                                 interventionPreState_->data()));
-            }
+            evaluatePreInterventionHeldBefore(opts.tStart, heldBefore);
             pruneNonPersistentEvents(opts.tStart, initialState);
             retestTriggers(opts.tStart, initialState, heldBefore);
         }
@@ -7433,7 +7578,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     // Choose solver based on network size and sparse option
     // Dense for small networks, GMRES for large/sparse networks
     if (!useAdamsFallback) {
-        if (!opts.sparse && nSpecies_ < 500) {
+        if (forceDense || (!opts.sparse && nSpecies_ < 500)) {
             // Dense direct solver
             A = SUNDenseMatrix(static_cast<sunindextype>(nSpecies_),
                                static_cast<sunindextype>(nSpecies_), sunctx);
@@ -8092,7 +8237,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     return result;
 }
 
-OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
+OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
     if (hasPositiveExpressionDelay_ || !historyDelays_.empty()) {
         throw std::runtime_error(
             "DAE integration with delayed expressions is not supported");
@@ -8155,22 +8300,20 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
         return hasRisingConjunct;
     };
     lastRootValues_.clear();
-    for (const auto& group : nativeEventGroups_) {
-        lastRootValues_.push_back(
-            eventRootValue(group.trigger, opts.tStart, initialState.data()));
+    zeroRootStrictGroups_.assign(nativeEventGroups_.size(), false);
+    for (std::size_t groupIndex = 0; groupIndex < nativeEventGroups_.size();
+         ++groupIndex) {
+        const auto& group = nativeEventGroups_[groupIndex];
+        const double initialRoot =
+            eventRootValue(group.trigger, opts.tStart, initialState.data());
+        lastRootValues_.push_back(initialRoot);
+        zeroRootStrictGroups_[groupIndex] =
+            (std::abs(initialRoot) <= 1e-14 && isStrictTrigger(group.trigger));
     }
     if (opts.continueSimulation && interventionPreState_ != nullptr &&
         interventionPreState_->size() == nSpecies_ && !nativeEvents_.empty()) {
         std::vector<bool> heldBefore;
-        heldBefore.reserve(nativeEvents_.size());
-        for (std::size_t index = 0; index < nativeEvents_.size(); ++index) {
-            const auto& event = nativeEvents_[index];
-            const bool alreadyRose = triggerRoseAt_[index] >= opts.tStart;
-            heldBefore.push_back(
-                alreadyRose ||
-                triggerHolds(event.trigger, opts.tStart,
-                             interventionPreState_->data()));
-        }
+        evaluatePreInterventionHeldBefore(opts.tStart, heldBefore);
         pruneNonPersistentEvents(opts.tStart, initialState);
         retestTriggers(opts.tStart, initialState, heldBefore);
     }
@@ -8277,7 +8420,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
         IDASetMaxStep(session.ida_mem, opts.maxStep) != IDA_SUCCESS) {
         throw std::runtime_error("IDA DAE solver maximum step setup failed");
     }
-    if (!opts.sparse && nSpecies_ < 500) {
+    if (forceDense || (!opts.sparse && nSpecies_ < 500)) {
         session.A = SUNDenseMatrix(count, count, session.sunctx);
         session.LS = session.A
             ? SUNLinSol_Dense(session.y, session.A, session.sunctx)
@@ -8351,7 +8494,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
                 if (std::abs(rootValue) <= 1e-14) {
                     const auto surface = triggerSurface(
                         event.trigger, opts.tStart, consistentState.data(), consistentYdot);
-                    if (surface.difference == 0.0 && surface.derivative > 0.0) {
+                    if (std::abs(surface.difference) <= 1e-14 &&
+                        surface.derivative > 0.0) {
                         PendingEvent pending;
                         pending.event = index;
                         pending.executionTime = opts.tStart +
@@ -8362,18 +8506,28 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
                         }
                         triggerRoseAt_[index] = opts.tStart;
                         pendingEvents_.push_back(std::move(pending));
-                    } else if (surface.difference == 0.0 &&
-                               surface.derivative == 0.0) {
-                        throw std::runtime_error(
-                            std::string(ast::kUnsupportedEventExecutionMessage) +
-                            ": strict trigger direction is unresolved at the initial time");
-                    } else if (surface.difference != 0.0) {
-                        throw std::runtime_error(
-                            std::string(ast::kUnsupportedEventExecutionMessage) +
-                            ": strict trigger equals its threshold at the initial time");
                     }
                 }
             }
+        }
+        for (std::size_t groupIndex = 0;
+             groupIndex < nativeEventGroups_.size(); ++groupIndex) {
+            const auto& group = nativeEventGroups_[groupIndex];
+            bool alreadyRose = false;
+            for (const auto eventIndex : group.events) {
+                if (triggerRoseAt_[eventIndex] >= opts.tStart) {
+                    alreadyRose = true;
+                    break;
+                }
+            }
+            if (alreadyRose) {
+                zeroRootStrictGroups_[groupIndex] = false;
+                continue;
+            }
+            const double consistentRoot = eventRootValue(
+                group.trigger, opts.tStart, consistentState.data());
+            zeroRootStrictGroups_[groupIndex] =
+                (std::abs(consistentRoot) <= 1e-14 && isStrictTrigger(group.trigger));
         }
         if (!opts.continueSimulation &&
             applyDueEvents(opts.tStart, consistentState, nullptr, nullptr, algebraicTol)) {
@@ -8405,8 +8559,10 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
 
     const std::vector<double> stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
     std::size_t nextStepKnotIdx = 0;
+    bool forcedZeroRootFirstStep = false;
     bool justHitStateTfunRoot = false;
     double lastStateTfunReinitTime = -std::numeric_limits<double>::infinity();
+    constexpr double kZeroRootProbeTime = 1e-30;
 
     OdeResult result;
     result.timePoints.reserve(times.size());
@@ -8458,6 +8614,19 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
                                 "DAE tfun state knot left inconsistent algebraic state");
                         }
                         lastStateTfunReinitTime = time;
+                    }
+                }
+                if (!forcedZeroRootFirstStep && time == opts.tStart && target > time) {
+                    for (bool pending : zeroRootStrictGroups_) {
+                        if (pending) {
+                            const double probeStep = std::max(
+                                kZeroRootProbeTime,
+                                1024.0 * std::numeric_limits<double>::epsilon() *
+                                    std::abs(time));
+                            target = time + std::min(probeStep, target - time);
+                            forcedZeroRootFirstStep = true;
+                            break;
+                        }
                     }
                 }
                 const double closeTol = stepTol;
@@ -8512,6 +8681,33 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
                 time = idaTimeOffset + idaTau;
                 rethrowSolverCallbackException();
                 justHitStateTfunRoot = false;
+                if (flag == IDA_SUCCESS || flag == IDA_ROOT_RETURN ||
+                    flag == IDA_TSTOP_RETURN) {
+                    std::vector<double> pollState(nSpecies_);
+                    for (std::size_t i = 0; i < nSpecies_; ++i) {
+                        pollState[i] = NV_Ith_S(session.y, i) * cvodeStateScale_[i];
+                    }
+                    for (std::size_t groupIndex = 0;
+                         groupIndex < nativeEventGroups_.size(); ++groupIndex) {
+                        if (!zeroRootStrictGroups_[groupIndex]) continue;
+                        if (eventRootValue(nativeEventGroups_[groupIndex].trigger,
+                                           time, pollState.data()) <= 0.0) continue;
+                        bool alreadyRose = false;
+                        for (const auto eventIndex :
+                             nativeEventGroups_[groupIndex].events) {
+                            if (triggerRoseAt_[eventIndex] >= opts.tStart) {
+                                alreadyRose = true;
+                                break;
+                            }
+                        }
+                        if (alreadyRose) {
+                            zeroRootStrictGroups_[groupIndex] = false;
+                            continue;
+                        }
+                        queueTriggeredGroup(groupIndex, time, pollState);
+                        zeroRootStrictGroups_[groupIndex] = false;
+                    }
+                }
                 if (flag == IDA_ROOT_RETURN) {
                     std::vector<int> rootsFound(idaTotalRootCount);
                     if (IDAGetRootInfo(session.ida_mem, rootsFound.data()) != IDA_SUCCESS) {
@@ -8574,6 +8770,9 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
                             if (rootsFound[root] <= 0) continue;
                             const auto [group, risingConjunct] = nativeEventRoots_[root];
                             if (risingGroups.count(group)) continue;
+                            if (group < zeroRootStrictGroups_.size()) {
+                                zeroRootStrictGroups_[group] = false;
+                            }
                             bool conjunctionHolds = true;
                             for (const auto* conjunct : triggerConjuncts(
                                      nativeEventGroups_[group].trigger)) {
@@ -8597,6 +8796,9 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
                                 }
                             }
                             if (conjunctionHolds) {
+                                if (group < zeroRootStrictGroups_.size()) {
+                                    zeroRootStrictGroups_[group] = false;
+                                }
                                 risingGroups.insert(group);
                                 queueTriggeredGroup(group, time, state);
                             }
@@ -8618,7 +8820,12 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts) {
                                     nativeEventGroups_[group].trigger, time, state.data(),
                                     derivatives);
                             }
-                            if (crossed) queueTriggeredGroup(group, time, state);
+                            if (crossed) {
+                                if (group < zeroRootStrictGroups_.size()) {
+                                    zeroRootStrictGroups_[group] = false;
+                                }
+                                queueTriggeredGroup(group, time, state);
+                            }
                         }
                         if (applyDueEvents(time, state, nullptr, nullptr, algebraicTol)) {
                             correctAlgebraicState(state, time, algebraicTol);
@@ -9053,6 +9260,38 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                                      continuousSpeciesPtr);
         }
     };
+    const auto applyEventsWithHistory = [&](double atTime) -> bool {
+        auto* sessionPtr = activeSimulationSession_;
+        std::unordered_map<std::string, double> preEventValues;
+        std::vector<double> preY;
+        const bool trackPreJump =
+            sessionPtr != nullptr && !opts.isolatedTrajectory &&
+            (!pendingEvents_.empty() || !nativeEvents_.empty() ||
+             !periodicEventClocks_.empty());
+        if (trackPreJump) {
+            preEventValues = sessionPtr->eventParameterValues;
+            preY = y;
+        }
+        const bool applied = applyDueEvents(
+            atTime, y, continuousRatesPtr, continuousSpeciesPtr);
+        if (applied) {
+            markCurrentPopulations();
+            if (!opts.isolatedTrajectory && sessionPtr != nullptr) {
+                if (trackPreJump &&
+                    (sessionPtr->history.empty() ||
+                     std::abs(sessionPtr->history.back().time - atTime) > 1e-14)) {
+                    // Record pre-event parameters at atTime before the jump
+                    // so historyParametersAt() keeps step discontinuities exact.
+                    const auto postEventValues = sessionPtr->eventParameterValues;
+                    sessionPtr->eventParameterValues = std::move(preEventValues);
+                    recordHistoryPoint(atTime, preY);
+                    sessionPtr->eventParameterValues = postEventValues;
+                }
+                recordHistoryJump(atTime, y);
+            }
+        }
+        return applied;
+    };
     if (!opts.continueSimulation) {
         for (std::size_t index = 0; index < nativeEvents_.size(); ++index) {
             const auto& event = nativeEvents_[index];
@@ -9077,12 +9316,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         if (interventionPreState_ != nullptr &&
             interventionPreState_->size() == nSpecies_ && !nativeEvents_.empty()) {
             std::vector<bool> heldBefore;
-            heldBefore.reserve(nativeEvents_.size());
-            for (const auto& event : nativeEvents_) {
-                heldBefore.push_back(
-                    triggerHolds(event.trigger, opts.tStart,
-                                 interventionPreState_->data()));
-            }
+            evaluatePreInterventionHeldBefore(opts.tStart, heldBefore);
             pruneNonPersistentEvents(opts.tStart, y, false, continuousRatesPtr,
                                      continuousSpeciesPtr);
             retestTriggers(opts.tStart, y, heldBefore);
@@ -9093,6 +9327,9 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             }
         }
         syncTriggerHeldForAdvance(opts.tStart);
+    }
+    if (!opts.isolatedTrajectory) {
+        recordHistoryPoint(opts.tStart, y);
     }
     const bool stopAtInitial =
         stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, opts.tStart, y);
@@ -9463,9 +9700,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                                          continuousSpeciesPtr);
                 retestTriggers(t, y, heldBefore);
             }
-            const bool eventApplied = applyDueEvents(
-                t, y, continuousRatesPtr, continuousSpeciesPtr);
-            if (eventApplied) markCurrentPopulations();
+            const bool eventApplied = applyEventsWithHistory(t);
             if (reactionCompletionApplied || eventApplied) {
                 recomputeContinuousRates();
                 recomputeAll();
@@ -9473,10 +9708,6 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             syncTriggerHeldForAdvance(t);
             if (opts.outputStepInterval == 0 || explicitTimes) {
                 appendScheduledThrough(t);
-            } else if ((ssaStepCount % opts.outputStepInterval) == 0) {
-                result.timePoints.push_back(t);
-                result.concentrations.push_back(y);
-                result.everPopulatedSpeciesCounts.push_back(everPopulatedCount());
             }
             if (stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, t, y)) {
                 stoppedEarly = true;
@@ -9615,9 +9846,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                                      continuousSpeciesPtr);
             retestTriggers(t, y, heldBefore);
         }
-        const bool eventApplied = applyDueEvents(
-            t, y, continuousRatesPtr, continuousSpeciesPtr);
-        if (eventApplied) markCurrentPopulations();
+        const bool eventApplied = applyEventsWithHistory(t);
         recomputeContinuousRates();
         syncTriggerHeldForAdvance(t);
 
@@ -9671,10 +9900,21 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
     }
 
-    // Compute observables for each time point
+    if (!opts.isolatedTrajectory) {
+        recordHistoryPoint(t, y);
+    }
+
+    // Compute observables (and zero-arg functions) for each time point
     result.observables.resize(result.timePoints.size());
+    if (!opts.isolatedTrajectory) {
+        result.functions.resize(result.timePoints.size());
+    }
     for (std::size_t step = 0; step < result.timePoints.size(); ++step) {
         updateGroups(result.concentrations[step].data(), result.observables[step]);
+        if (!opts.isolatedTrajectory) {
+            updateFunctions(result.observables[step], result.timePoints[step],
+                            result.functions[step], &result.concentrations[step]);
+        }
     }
     result.eventCount = ssaStepCount;
 

@@ -13,6 +13,7 @@ struct ParallelBatchOptions {
     std::filesystem::path outputRoot;
     bool checkOnly = false;
     bool verbose = false;
+    bool allowExternalReads = false;
 };
 
 // Run independent model files in isolated child processes. Each child gets a

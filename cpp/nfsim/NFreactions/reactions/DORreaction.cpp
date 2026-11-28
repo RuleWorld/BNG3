@@ -672,12 +672,7 @@ double DORRxnClass::evaluateLocalFunctions(MappingSet *ms)
 	//cout<<"done setting molecules, so know calling the composite function evaluate method."<<endl;
 	int * reactantCounts = new int[this->n_reactants];
 	for(unsigned int r=0; r<n_reactants; r++) {
-		if(r==this->DORreactantIndex) {
-			reactantCounts[r]= reactantTree->size();
-		}
-		else {
-			reactantCounts[r]=reactantLists[r]->size();
-		}
+		reactantCounts[r] = getCorrectedReactantCount(r);
 	}
 	double value;
 	try{
@@ -709,7 +704,20 @@ double DORRxnClass::evaluateLocalFunctions(MappingSet *ms)
 
 double DORRxnClass::update_a() {
 	refreshTimeDependentLocalFunctions();
-	if (globalObsDirty) {
+	bool reactantCountDirty = false;
+	if (cf != nullptr && cf->getNumOfReactantCounts() > 0) {
+		if (lastEvaluatedReactantCounts.size() != n_reactants) {
+			lastEvaluatedReactantCounts.resize(n_reactants, -1);
+		}
+		for (unsigned int r = 0; r < n_reactants; ++r) {
+			const int currentCount = getCorrectedReactantCount(r);
+			if (lastEvaluatedReactantCounts[r] != currentCount) {
+				lastEvaluatedReactantCounts[r] = currentCount;
+				reactantCountDirty = true;
+			}
+		}
+	}
+	if (globalObsDirty || reactantCountDirty) {
 		globalObsDirty = false;
 		for (int i = 0; i < reactantTree->size(); ++i) {
 			MappingSet *ms = reactantTree->getMappingSetByIndex(static_cast<unsigned int>(i));
@@ -2475,16 +2483,7 @@ double DOR2RxnClass::evaluateLocalFunctions1(MappingSet *ms)
 	// done setting molecules, so now calling the composite function evaluate method
 	int * reactantCounts = new int[n_reactants];
 	for(unsigned int r=0; r<n_reactants; r++) {
-		if(r==(unsigned int)DORreactantIndex1) {
-			reactantCounts[r] = reactantTree1->size();
-		}
-		else if(r==(unsigned int)DORreactantIndex2) {
-			reactantCounts[r] = reactantTree2->size();
-		}
-		else {
-			reactantCounts[r] = reactantLists[r]->size();
-		}
-		//cout << "n_reactants[" << r << "]=" << reactantCounts[r] << endl;
+		reactantCounts[r] = getCorrectedReactantCount(r);
 	}
 
 	double value = cf1->evaluateOn(argMappedMolecule1, argScope1, reactantCounts, n_reactants);
@@ -2511,15 +2510,7 @@ double DOR2RxnClass::evaluateLocalFunctions2(MappingSet *ms)
 	// done setting molecules, so now calling the composite function evaluate method
 	int * reactantCounts = new int[n_reactants];
 	for(unsigned int r=0; r<n_reactants; r++) {
-		if(r==DORreactantIndex1) {
-			reactantCounts[r] = reactantTree1->size();
-		}
-		else if(r==this->DORreactantIndex2) {
-			reactantCounts[r] = reactantTree2->size();
-		}
-		else {
-			reactantCounts[r] = reactantLists[r]->size();
-		}
+		reactantCounts[r] = getCorrectedReactantCount(r);
 	}
 
 	double value = cf2->evaluateOn(argMappedMolecule2, argScope2, reactantCounts, n_reactants);

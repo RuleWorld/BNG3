@@ -72,7 +72,7 @@ struct SimParams {
     float tEnd;
     ulong baseSeed;
     uint hasFunctional;
-    uint pad0;
+    uint maxSimStepsSpecified;
 };
 
 struct BatchVmInstr {
@@ -346,7 +346,8 @@ struct TrajectoryContext {
                 ++nextOutputTime;
             }
 
-            if (params.maxSimSteps > 0 && ssaStepCount >= params.maxSimSteps) {
+            if ((params.maxSimStepsSpecified != 0u || params.maxSimSteps > 0u) &&
+                ssaStepCount >= params.maxSimSteps) {
                 break;
             }
 
@@ -891,7 +892,7 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
     params.tEnd = durationF32;
     params.baseSeed = effectiveSeed;
     params.hasFunctional = impl_->flatNet.hasFunctional ? 1u : 0u;
-    params.pad0 = 0u;
+    params.maxSimStepsSpecified = options.maxSimStepsSpecified ? 1u : 0u;
 
     const std::size_t stateBytes = checkedBufferBytes(batchSize, numSpecies * sizeof(int32_t));
     const std::size_t obsBytes = checkedBufferBytes(

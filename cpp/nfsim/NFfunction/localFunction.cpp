@@ -171,6 +171,7 @@ LocalFunction::LocalFunction(System *s,
 	this->ctrName = "";
 	this->counterParamName = "";
 	this->counterObservable = NULL;
+	this->counterVarRefIndex = -1;
 
 
 	//Identify the type II molecules - those molecules that when changed
@@ -287,7 +288,11 @@ void LocalFunction::prepareForSimulation(System *s) {
 		//Finally, we can set the expression
 		p->SetExpr(expression);
 		if (this->fileFunc) {
-			this->fileUpdate();
+			if (this->counterVarRefIndex >= 0) {
+				this->fileUpdate(0.0);
+			} else {
+				this->fileUpdate();
+			}
 		}
 
 	//Catch anything that goes astray
@@ -335,6 +340,7 @@ double LocalFunction::evaluateWithoutUpdating(Molecule *m, int scope)
 				throw std::runtime_error("Unsupported observable type in LocalFunction::evaluateWithoutUpdating");
 			}
 		}
+		updateTfunForEvaluation();
 		double value = FuncFactory::Eval(p);
 		return value;
 	}
@@ -360,6 +366,7 @@ double LocalFunction::evaluateWithoutUpdating(Molecule *m, int scope)
 				throw std::runtime_error("Unsupported observable type in LocalFunction::evaluateWithoutUpdating");
 			}
 		}
+		updateTfunForEvaluation();
 		double value = FuncFactory::Eval(p);
 		return value;
 	}
@@ -370,9 +377,6 @@ double LocalFunction::evaluateWithoutUpdating(Molecule *m, int scope)
 
 double LocalFunction::getValue(Molecule *m, int scope)
 {
-	if (this->fileFunc) {
-		this->fileUpdate();
-	}
 	if (isTimeDependent) {
 		return this->evaluateWithoutUpdating(m, scope);
 	}
@@ -380,6 +384,9 @@ double LocalFunction::getValue(Molecule *m, int scope)
 	//cout<<"using molecule: "<<m->getUniqueID()<<" with scope: "<<scope<<endl;
 
 	if(scope==LocalFunction::SPECIES) {
+		if (this->fileFunc && this->counterVarRefIndex < 0) {
+			this->fileUpdate();
+		}
 		//cout<<"Species scope"<<endl;
 		for(unsigned int ti=0; ti<typeI_mol.size(); ti++) {
 			//cout << "this molecule has type: " << m->getMoleculeTypeName() << endl;
@@ -419,6 +426,7 @@ double LocalFunction::getValue(Molecule *m, int scope)
 
 
 		//Recalculate the function
+		updateTfunForEvaluation();
 		double newValue = FuncFactory::Eval(p);
 		//cout<<"*"<<this->name<<" "<<newValue<<"\n";
 		return newValue;
@@ -439,9 +447,6 @@ double LocalFunction::getValue(Molecule *m, int scope)
 //if we can have multiple arguments, this must be extended to have an
 //array of molecules (as in a composite function evaluation)
 double LocalFunction::evaluateOn(Molecule *m, int scope) {
-	if (this->fileFunc) {
-		this->fileUpdate();
-	}
 
 	//cout<<"evaluating local function: "<<this->nicename<<endl;
 	//this->printDetails(m->getMoleculeType()->getSystem());
@@ -492,6 +497,7 @@ double LocalFunction::evaluateOn(Molecule *m, int scope) {
 		}
 
 		//evaluate the function
+		updateTfunForEvaluation();
 		double newValue = FuncFactory::Eval(p);
 
 
@@ -535,7 +541,7 @@ double LocalFunction::evaluateOn(Molecule *m, int scope) {
 		}
 
 		//Recalculate the function
-
+		updateTfunForEvaluation();
 		double newValue = FuncFactory::Eval(p);
 		//cout<<this->name<<" "<<newValue<<"\n";
 
@@ -595,6 +601,7 @@ double LocalFunction::evaluateOn(Molecule *m, const list <Molecule *> &members) 
 		}
 	}
 
+	updateTfunForEvaluation();
 	double newValue = FuncFactory::Eval(p);
 	for(list<Molecule *>::const_iterator memberIter=members.begin();
 			memberIter!=members.end(); ++memberIter) {
@@ -612,9 +619,6 @@ double LocalFunction::evaluateOn(Molecule *m, const list <Molecule *> &members) 
 
 //This version accepts a complex and evaluates the LocalFunction with SPECIES scope.
 double LocalFunction::evaluateOn(Complex *c) {
-	if (this->fileFunc) {
-		this->fileUpdate();
-	}
 
 	if (!isEverEvaluatedOnSpeciesScope) {
 		// If this is a molecule-scoped function, we still might want to update
@@ -659,6 +663,7 @@ double LocalFunction::evaluateOn(Complex *c) {
 	}
 
 	//evaluate the function
+	updateTfunForEvaluation();
 	double newValue = FuncFactory::Eval(p);
 
 	//Here we have to notify the type I molecules that this function has changed
@@ -745,6 +750,7 @@ void LocalFunction::setInterpolationMethod(string method)
 
 void LocalFunction::setCounterFromTime(System *s)
 {
+	this->counterVarRefIndex = -1;
 	this->addSystemPointer(s);
 }
 
@@ -754,6 +760,7 @@ void LocalFunction::setCounterFromParameter(System *s, string paramName)
 	this->sysPtr = s;
 	this->counterParamName = paramName;
 	this->counterObservable = NULL;
+	this->counterVarRefIndex = -1;
 }
 
 void LocalFunction::setCounterFromObservable(Observable *observable)
@@ -765,9 +772,36 @@ void LocalFunction::setCounterFromObservable(Observable *observable)
 	}
 	this->ctrType = "Observable";
 	this->counterObservable = observable;
+	this->counterVarRefIndex = -1;
 	this->sysPtr = NULL;
 	this->counterParamName = "";
 	observable->addReferenceToLocalFunction(this);
+}
+
+bool LocalFunction::setCounterFromLocalObservable(const string &observableName, int scope)
+{
+	for (unsigned int i = 0; i < n_varRefs; ++i) {
+		if (varObservableNames[i] == observableName && varRefScope[i] == scope &&
+			varLocalObservables[i] != NULL) {
+			this->ctrType = "LocalObservable";
+			this->counterVarRefIndex = static_cast<int>(i);
+			this->counterObservable = NULL;
+			this->sysPtr = NULL;
+			this->counterParamName = "";
+			return true;
+		}
+	}
+	return false;
+}
+
+void LocalFunction::updateTfunForEvaluation()
+{
+	if (!this->fileFunc) return;
+	if (this->counterVarRefIndex >= 0) {
+		this->fileUpdate(static_cast<double>(this->varLocalObservables[this->counterVarRefIndex]->getCount()));
+	} else {
+		this->fileUpdate();
+	}
 }
 
 void LocalFunction::addSystemPointer(System *s)

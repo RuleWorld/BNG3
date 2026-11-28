@@ -25,6 +25,7 @@
 #include "core/Ullmann.hpp"
 #include "generated/BNGLexer.h"
 #include "generated/BNGParser.h"
+#include "parser/BNGAstVisitor.hpp"
 #include "parser/PatternGraphBuilder.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/TotalRate.hpp"
@@ -1079,11 +1080,13 @@ std::string formatSpecies(const ast::Species& species) {
 }
 
 std::string formatFactor(double factor) {
-    if (std::abs(factor - std::round(factor)) < 1e-9) {
+    if (factor == 0.0 ||
+        (std::abs(factor) >= 0.5 && std::abs(factor) < 1e15 &&
+         std::abs(factor - std::round(factor)) < 1e-9)) {
         return std::to_string(static_cast<long long>(std::llround(factor)));
     }
     std::ostringstream out;
-    out << std::setprecision(12) << factor;
+    out << std::setprecision(17) << factor;
     return out.str();
 }
 
@@ -1344,55 +1347,149 @@ std::string energyDeltaExpression(
 struct ArrheniusInfo {
     std::string phiArg;
     std::string eaArg;
+    std::optional<ast::Expression> prefactorExpr;
+    std::optional<ast::Expression> phiExpr;
+    std::optional<ast::Expression> eaExpr;
 };
+
+bool containsArrheniusCall(const ast::Expression& expr) {
+    if (expr.kind() == ast::ExpressionKind::Function) {
+        std::string lo = expr.name();
+        std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (lo == "arrhenius" && expr.args().size() >= 2) {
+            return true;
+        }
+    }
+    for (const auto& child : expr.args()) {
+        if (containsArrheniusCall(child)) return true;
+    }
+    return false;
+}
+
+std::optional<ArrheniusInfo> extractArrheniusFromAst(const ast::Expression& expr) {
+    using Kind = ast::ExpressionKind;
+    switch (expr.kind()) {
+    case Kind::Function: {
+        std::string lo = expr.name();
+        std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (lo == "arrhenius" && expr.args().size() == 2) {
+            return ArrheniusInfo{
+                compactExpression(expr.args()[0].toBnglString()),
+                compactExpression(expr.args()[1].toBnglString()),
+                std::nullopt,
+                expr.args()[0],
+                expr.args()[1]};
+        }
+        return std::nullopt;
+    }
+    case Kind::Unary: {
+        if (expr.args().size() != 1) return std::nullopt;
+        if (expr.name() != "+" && expr.name() != "-") return std::nullopt;
+        auto inner = extractArrheniusFromAst(expr.args().front());
+        if (!inner.has_value()) return std::nullopt;
+        if (expr.name() == "-") {
+            inner->prefactorExpr = inner->prefactorExpr.has_value()
+                ? ast::Expression::unary("-", *inner->prefactorExpr)
+                : ast::Expression::number(-1.0);
+        }
+        return inner;
+    }
+    case Kind::Binary: {
+        if (expr.args().size() != 2) return std::nullopt;
+        const auto& op = expr.name();
+        const auto& lhs = expr.args()[0];
+        const auto& rhs = expr.args()[1];
+        if (op == "*") {
+            const bool lhsHas = containsArrheniusCall(lhs);
+            const bool rhsHas = containsArrheniusCall(rhs);
+            if (lhsHas && !rhsHas) {
+                auto inner = extractArrheniusFromAst(lhs);
+                if (!inner.has_value()) return std::nullopt;
+                inner->prefactorExpr = inner->prefactorExpr.has_value()
+                    ? ast::Expression::binary("*", *inner->prefactorExpr, rhs)
+                    : rhs;
+                return inner;
+            }
+            if (rhsHas && !lhsHas) {
+                auto inner = extractArrheniusFromAst(rhs);
+                if (!inner.has_value()) return std::nullopt;
+                inner->prefactorExpr = inner->prefactorExpr.has_value()
+                    ? ast::Expression::binary("*", lhs, *inner->prefactorExpr)
+                    : lhs;
+                return inner;
+            }
+            return std::nullopt;
+        }
+        if (op == "/") {
+            if (containsArrheniusCall(lhs) && !containsArrheniusCall(rhs)) {
+                auto inner = extractArrheniusFromAst(lhs);
+                if (!inner.has_value()) return std::nullopt;
+                const ast::Expression num = inner->prefactorExpr.has_value()
+                    ? *inner->prefactorExpr
+                    : ast::Expression::number(1.0);
+                inner->prefactorExpr = ast::Expression::binary("/", num, rhs);
+                return inner;
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+    default:
+        return std::nullopt;
+    }
+}
 
 std::optional<ArrheniusInfo> parseArrhenius(const std::string& rateLaw) {
     // Parse "Arrhenius(phi, Ea)" allowing balanced parentheses inside arguments,
-    // e.g. "Arrhenius(phi, (Ea0_SA / RT))".  A simple regex with [^)]+ fails
-    // on the nested parens, so we manually find the comma and closing paren
-    // while respecting parenthesis depth.
+    // e.g. "Arrhenius(phi, (Ea0_SA / RT))". Also handles multiplicative/divisive
+    // prefactors like "(0.5 * Arrhenius(phi, Ea0))".
     std::string s = rateLaw;
-    // Trim whitespace
     auto startPos = s.find_first_not_of(" \t");
     if (startPos == std::string::npos) return std::nullopt;
     s = s.substr(startPos);
     auto endPos = s.find_last_not_of(" \t");
     if (endPos != std::string::npos) s = s.substr(0, endPos + 1);
 
-    // Check for "arrhenius(" prefix (case-insensitive)
     std::string lower = s;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
-    if (lower.rfind("arrhenius(", 0) != 0 && lower.rfind("arrhenius (", 0) != 0)
-        return std::nullopt;
-
-    // Find opening paren
-    auto openParen = s.find('(');
-    if (openParen == std::string::npos) return std::nullopt;
-
-    // Find closing paren (must be last char)
-    if (s.back() != ')') return std::nullopt;
-
-    // Extract inner content between outer parens
-    std::string inner = s.substr(openParen + 1, s.size() - openParen - 2);
-
-    // Find the comma separating the two arguments at depth 0
-    int depth = 0;
-    std::size_t commaPos = std::string::npos;
-    for (std::size_t i = 0; i < inner.size(); ++i) {
-        if (inner[i] == '(') ++depth;
-        else if (inner[i] == ')') --depth;
-        else if (inner[i] == ',' && depth == 0) {
-            commaPos = i;
-            break;
+    if (lower.rfind("arrhenius(", 0) == 0 || lower.rfind("arrhenius (", 0) == 0) {
+        auto openParen = s.find('(');
+        if (openParen != std::string::npos && s.back() == ')') {
+            std::string inner = s.substr(openParen + 1, s.size() - openParen - 2);
+            int depth = 0;
+            std::size_t commaPos = std::string::npos;
+            for (std::size_t i = 0; i < inner.size(); ++i) {
+                if (inner[i] == '(') ++depth;
+                else if (inner[i] == ')') --depth;
+                else if (inner[i] == ',' && depth == 0) {
+                    commaPos = i;
+                    break;
+                }
+            }
+            if (commaPos != std::string::npos) {
+                std::string arg1 = inner.substr(0, commaPos);
+                std::string arg2 = inner.substr(commaPos + 1);
+                return ArrheniusInfo{compactExpression(arg1), compactExpression(arg2),
+                                     std::nullopt, std::nullopt, std::nullopt};
+            }
         }
     }
-    if (commaPos == std::string::npos) return std::nullopt;
 
-    std::string arg1 = inner.substr(0, commaPos);
-    std::string arg2 = inner.substr(commaPos + 1);
-    return ArrheniusInfo {compactExpression(arg1), compactExpression(arg2)};
+    if (lower.find("arrhenius") == std::string::npos) {
+        return std::nullopt;
+    }
+    try {
+        const auto parsed = bng::parser::parseExpression(s);
+        return extractArrheniusFromAst(parsed);
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 std::optional<std::string> unitConversionExpression(const ast::Rxn& reaction, const ast::Model& model, const engine::GeneratedNetwork& network) {
@@ -2032,10 +2129,12 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
       if (derived.find(ruleName) != derived.end()) continue;
     }
 
-    // Skip built-in BNG rate law functions (Sat, MM, Hill, etc.)
-    // These are written directly in the reaction rate field
-    if (rateExprObj.kind() == ast::ExpressionKind::Function &&
-            builtinRateLawFunctions.count(rateExprObj.name()) > 0) {
+    // Skip built-in BNG rate law functions (Sat, MM, Hill, Arrhenius, etc.)
+    // These are written directly in the reaction rate field or handled by the
+    // Arrhenius energy-pattern pass below.
+    if ((rateExprObj.kind() == ast::ExpressionKind::Function &&
+         builtinRateLawFunctions.count(rateExprObj.name()) > 0) ||
+        extractArrheniusFromAst(sourceRateExprObj).has_value()) {
             continue;
         }
 
@@ -2437,6 +2536,9 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
             const std::string reverseRuleName = "_reverse__" + ruleName;
             if (derived.find(reverseRuleName) != derived.end()) return;
             const auto& rawReverseRate = rule.getRates()[1];
+            if (extractArrheniusFromAst(rawReverseRate).has_value()) {
+                return;
+            }
             const auto reverseRateExprObj = ast::partialEvaluate(
                 expandParameterizedFunctions(rawReverseRate, 0),
                 model.getFunctions());
@@ -2507,15 +2609,43 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
     }
 
     // Handle Arrhenius expressions with per-reaction energy-dependent rates.
-    // Each reaction gets a unique rate parameter based on its specific energy delta
-    // (determined by counting energy pattern matches in reactant vs product species).
+    // Each reaction gets a unique rate parameter (or dynamic function when
+    // depending on time/observables/functions) based on its energy delta.
     {
+        std::unordered_set<std::string> modelObservableNames;
+        for (const auto& obs : model.getObservables()) {
+            modelObservableNames.insert(obs.getName());
+        }
+        std::function<bool(const ast::Expression&)> hasObservableAstRef;
+        hasObservableAstRef = [&](const ast::Expression& expr) -> bool {
+            if ((expr.kind() == ast::ExpressionKind::Identifier ||
+                 expr.kind() == ast::ExpressionKind::Function ||
+                 expr.kind() == ast::ExpressionKind::ObservableRef) &&
+                modelObservableNames.count(expr.name()) > 0 &&
+                !model.getParameters().contains(expr.name())) {
+                return true;
+            }
+            for (const auto& child : expr.args()) {
+                if (hasObservableAstRef(child)) return true;
+            }
+            return false;
+        };
+        auto hasRuntimeDeps = [&](const ast::Expression& expr) -> bool {
+            return referencesSimulationTime(expr) ||
+                   hasObservableAstRef(expr) ||
+                   referencesModelFunction(expr);
+        };
+
         // Group rules that use Arrhenius rate laws
         std::unordered_set<std::string> arrheniusRules;
         for (const auto& reaction : network.reactions.all()) {
             if (reaction.getOriginRuleName().empty()) continue;
             if (derived.find(reaction.getOriginRuleName()) != derived.end()) continue;
-            if (parseArrhenius(reaction.getRateLaw()).has_value()) {
+            const bool hasArrhenius =
+                (reaction.getRateExpression().has_value() &&
+                 extractArrheniusFromAst(*reaction.getRateExpression()).has_value()) ||
+                parseArrhenius(reaction.getRateLaw()).has_value();
+            if (hasArrhenius) {
                 arrheniusRules.insert(reaction.getOriginRuleName());
             }
         }
@@ -2538,9 +2668,13 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 model,
                 [&](const ast::BarrierPattern& barrier, double& value,
                     std::string& diagnostic) {
+                    const auto expandedBarrier = ast::partialEvaluate(
+                        barrier.expression(), model.getFunctions());
+                    if (hasRuntimeDeps(expandedBarrier)) {
+                        value = 0.0;
+                        return true;
+                    }
                     try {
-                        const auto expandedBarrier = ast::partialEvaluate(
-                            barrier.expression(), model.getFunctions());
                         value = expandedBarrier.evaluate(paramResolver, 0.0);
                     } catch (...) {
                         diagnostic = "transition-state energy is not statically evaluable";
@@ -2571,6 +2705,7 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
 
             // Compute per-reaction rates, caching by energy delta fingerprint
             std::unordered_map<std::string, std::pair<std::string, double>> fingerprintToParam;
+            std::unordered_map<std::string, std::pair<std::string, ast::Expression>> fingerprintToDynamicParam;
             std::size_t nextParamIndex = 1;
 
             // Locate the originating AST rule so its driven_by() annotation
@@ -2584,12 +2719,9 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 }
             }
 
-            // Reservoir work is signed per traversal direction. The reverse
-            // reaction's own dG is already negated (its reactants and products
-            // are swapped), so W must be negated here to match; otherwise the
-            // reverse rate would use exp(-(Ea + (1-phi)(-dG - W))) instead of
-            // the correct exp(-(Ea + (1-phi)(W - dG))).
             double drivingWork = 0.0;
+            bool drivingWorkDynamic = false;
+            std::optional<ast::Expression> dynamicWorkExpr;
             if (originRule != nullptr && originRule->hasDrivingWork()) {
                 if (!compile::energy::generalEnergyEnabled()) {
                     throw std::runtime_error(
@@ -2597,37 +2729,76 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                         "' uses driven_by() but " +
                         compile::energy::generalEnergyGateName() + " is not set");
                 }
-                try {
-                    drivingWork = originRule->drivingWorkExpression().evaluate(
-                        paramResolver, 0.0);
-                } catch (...) {
-                    throw std::runtime_error(
-                        std::string("rule '") + ruleBase +
-                        "' has a driven_by() work expression that is not statically evaluable");
+                const auto workExpr = ast::partialEvaluate(
+                    originRule->drivingWorkExpression(), model.getFunctions());
+                if (hasRuntimeDeps(workExpr)) {
+                    drivingWorkDynamic = true;
+                    dynamicWorkExpr = reverseDirection
+                        ? ast::Expression::unary("-", workExpr)
+                        : workExpr;
+                } else {
+                    try {
+                        drivingWork = workExpr.evaluate(paramResolver, 0.0);
+                    } catch (...) {
+                        throw std::runtime_error(
+                            std::string("rule '") + ruleBase +
+                            "' has a driven_by() work expression that is not statically evaluable");
+                    }
+                    if (!std::isfinite(drivingWork)) {
+                        throw std::runtime_error(
+                            std::string("rule '") + ruleBase +
+                            "' has a non-finite driven_by() work expression");
+                    }
                 }
-                if (!std::isfinite(drivingWork)) {
-                    throw std::runtime_error(
-                        std::string("rule '") + ruleBase +
-                        "' has a non-finite driven_by() work expression");
-                }
-                // Deliberately NOT negated here: networkArrheniusRate() owns
-                // the direction handling and expects the rule's forward work.
-                // Negating here as well would double-negate it.
             }
 
             // A barrier is direction-independent: the same transition state is
             // crossed either way, so no sign flip applies to it.
             double barrier = 0.0;
-            if (!barrierTable.empty() && originRule != nullptr) {
+            bool barrierDynamic = false;
+            std::optional<ast::Expression> dynamicBarrierExpr;
+            if (!model.getBarrierPatterns().empty() && originRule != nullptr) {
                 compile::energy::ReactionCenterKey center;
                 std::string centerDiagnostic;
                 if (compile::energy::compileBarrierCenter(
                         *originRule, center, centerDiagnostic)) {
-                    barrier = barrierTable.lookup(center);
+                    for (const auto& bp : model.getBarrierPatterns()) {
+                        if (!bp.hasExpression()) continue;
+                        compile::energy::ReactionCenterKey bpKey;
+                        std::string bpDiag;
+                        if (compile::energy::compileBarrierCenter(
+                                bp.transition(), bpKey, bpDiag) &&
+                            bpKey == center) {
+                            const auto expandedBp = ast::partialEvaluate(
+                                bp.expression(), model.getFunctions());
+                            if (hasRuntimeDeps(expandedBp)) {
+                                barrierDynamic = true;
+                                dynamicBarrierExpr = dynamicBarrierExpr.has_value()
+                                    ? ast::Expression::binary("+", *dynamicBarrierExpr, expandedBp)
+                                    : expandedBp;
+                            }
+                        }
+                    }
+                    if (!barrierDynamic && !barrierTable.empty()) {
+                        barrier = barrierTable.lookup(center);
+                    } else if (barrierDynamic) {
+                        for (const auto& bp : model.getBarrierPatterns()) {
+                            if (!bp.hasExpression()) continue;
+                            compile::energy::ReactionCenterKey bpKey;
+                            std::string bpDiag;
+                            if (compile::energy::compileBarrierCenter(
+                                    bp.transition(), bpKey, bpDiag) &&
+                                bpKey == center) {
+                                const auto expandedBp = ast::partialEvaluate(
+                                    bp.expression(), model.getFunctions());
+                                if (!hasRuntimeDeps(expandedBp)) {
+                                    const double val = expandedBp.evaluate(paramResolver, 0.0);
+                                    barrier += val;
+                                }
+                            }
+                        }
+                    }
                 }
-                // A rule whose center cannot be keyed simply matches no
-                // barrier; that is not an error, because barrier patterns are
-                // optional annotations rather than required rate components.
             }
 
             DerivedRateInfo info;
@@ -2641,12 +2812,19 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 const auto& reaction = network.reactions.all()[rxnIdx];
                 if (reaction.getOriginRuleName() != ruleName) continue;
 
-                const auto arrhenius = parseArrhenius(reaction.getRateLaw());
+                std::optional<ArrheniusInfo> arrhenius;
+                if (reaction.getRateExpression().has_value()) {
+                    arrhenius = extractArrheniusFromAst(*reaction.getRateExpression());
+                }
+                if (!arrhenius.has_value()) {
+                    arrhenius = parseArrhenius(reaction.getRateLaw());
+                }
                 if (!arrhenius.has_value()) continue;
 
                 // Compute energy delta fingerprint for this specific reaction
                 std::string deltaFingerprint;
                 double deltaG = 0.0;
+                std::optional<ast::Expression> dynamicDeltaGExpr;
                 for (const auto& energyPattern : model.getEnergyPatterns()) {
                     long long delta = 0;
                     for (const auto reactantIndex : reaction.getReactants()) {
@@ -2659,55 +2837,192 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                     if (delta != 0) {
                         const auto epExpr = ast::partialEvaluate(
                             energyPattern.getExpression(), model.getFunctions());
-                        double gf = 0.0;
-                        try {
-                            gf = evaluateExpressionString(epExpr.toString(), paramResolver);
-                        } catch (const std::exception& e) {
-                            throw std::runtime_error(
-                                "Cannot statically evaluate energy pattern expression '" +
-                                energyPattern.getExpression().toString() + "': " + e.what());
+                        if (hasRuntimeDeps(epExpr)) {
+                            ast::Expression term = (delta == 1)
+                                ? epExpr
+                                : (delta == -1
+                                    ? ast::Expression::unary("-", epExpr)
+                                    : ast::Expression::binary(
+                                          "*", ast::Expression::number(static_cast<double>(delta)), epExpr));
+                            dynamicDeltaGExpr = dynamicDeltaGExpr.has_value()
+                                ? ast::Expression::binary("+", *dynamicDeltaGExpr, std::move(term))
+                                : std::move(term);
+                        } else {
+                            double gf = 0.0;
+                            try {
+                                gf = evaluateExpressionString(epExpr.toString(), paramResolver);
+                            } catch (const std::exception& e) {
+                                throw std::runtime_error(
+                                    "Cannot statically evaluate energy pattern expression '" +
+                                    energyPattern.getExpression().toString() + "': " + e.what());
+                            }
+                            if (!std::isfinite(gf)) {
+                                throw std::runtime_error(
+                                    "Energy pattern expression '" +
+                                    energyPattern.getExpression().toString() + "' evaluated to non-finite value");
+                            }
+                            deltaG += delta * gf;
                         }
-                        if (!std::isfinite(gf)) {
-                            throw std::runtime_error(
-                                "Energy pattern expression '" +
-                                energyPattern.getExpression().toString() + "' evaluated to non-finite value");
-                        }
-                        deltaG += delta * gf;
                     }
                 }
 
-                // Check if this fingerprint already has a parameter
-                auto fpIt = fingerprintToParam.find(deltaFingerprint);
+                // Extract phi, ea, and optional multiplicative prefactor
+                std::optional<ast::Expression> prefactorExpr = arrhenius->prefactorExpr;
+                ast::Expression rawPhiExpr = arrhenius->phiExpr.has_value()
+                    ? *arrhenius->phiExpr
+                    : bng::parser::parseExpression(arrhenius->phiArg);
+                ast::Expression rawEaExpr = arrhenius->eaExpr.has_value()
+                    ? *arrhenius->eaExpr
+                    : bng::parser::parseExpression(arrhenius->eaArg);
+
+                if (originRule != nullptr && !originRule->getRates().empty()) {
+                    const ast::Expression& origRate =
+                        (reverseDirection && originRule->getRates().size() > 1)
+                            ? originRule->getRates()[1]
+                            : originRule->getRates()[0];
+                    if (const auto origArr = extractArrheniusFromAst(origRate); origArr.has_value()) {
+                        if (origArr->phiExpr.has_value()) rawPhiExpr = *origArr->phiExpr;
+                        if (origArr->eaExpr.has_value()) rawEaExpr = *origArr->eaExpr;
+                        if (!prefactorExpr.has_value() && origArr->prefactorExpr.has_value()) {
+                            prefactorExpr = origArr->prefactorExpr;
+                        }
+                    }
+                }
+
+                const ast::Expression phiBaseExpr =
+                    ast::partialEvaluate(rawPhiExpr, model.getFunctions());
+                const ast::Expression phiDirExpr = reverseDirection
+                    ? ast::Expression::binary("-", ast::Expression::number(1.0), phiBaseExpr)
+                    : phiBaseExpr;
+                const ast::Expression eaExpr =
+                    ast::partialEvaluate(rawEaExpr, model.getFunctions());
+                std::optional<ast::Expression> evalPrefactorExpr;
+                if (prefactorExpr.has_value()) {
+                    evalPrefactorExpr = ast::partialEvaluate(*prefactorExpr, model.getFunctions());
+                }
+
+                const bool phiDynamic = hasRuntimeDeps(phiDirExpr);
+                const bool eaDynamic = hasRuntimeDeps(eaExpr);
+                const bool prefactorDynamic =
+                    evalPrefactorExpr.has_value() && hasRuntimeDeps(*evalPrefactorExpr);
+                const bool anyDynamic =
+                    barrierDynamic || drivingWorkDynamic ||
+                    dynamicDeltaGExpr.has_value() ||
+                    phiDynamic || eaDynamic || prefactorDynamic;
+
+                if (anyDynamic) {
+                    auto resolveStaticOrKeep = [&](const ast::Expression& expr, bool isDyn,
+                                                   const char* label) -> ast::Expression {
+                        if (isDyn) return expr;
+                        double v = 0.0;
+                        try {
+                            v = evaluateExpressionString(expr.toString(), paramResolver);
+                        } catch (const std::exception& e) {
+                            throw std::runtime_error(
+                                std::string("Cannot statically evaluate ") + label + " '" +
+                                reaction.getRateLaw() + "': " + e.what());
+                        }
+                        if (!std::isfinite(v)) {
+                            throw std::runtime_error(
+                                std::string(label) + " in '" + reaction.getRateLaw() +
+                                "' evaluated to non-finite value");
+                        }
+                        return expr;
+                    };
+
+                    const ast::Expression phiNode = resolveStaticOrKeep(
+                        phiDirExpr, phiDynamic, "Arrhenius phi");
+                    const ast::Expression eaNode = resolveStaticOrKeep(
+                        eaExpr, eaDynamic, "Arrhenius Ea");
+
+                    std::optional<ast::Expression> effectiveDg;
+                    if (std::abs(deltaG) > 0.0 || !dynamicDeltaGExpr.has_value()) {
+                        if (dynamicDeltaGExpr.has_value()) {
+                            effectiveDg = (deltaG == 0.0)
+                                ? *dynamicDeltaGExpr
+                                : ast::Expression::binary(
+                                      "+", ast::Expression::number(deltaG), *dynamicDeltaGExpr);
+                        } else if (deltaG != 0.0) {
+                            effectiveDg = ast::Expression::number(deltaG);
+                        }
+                    }
+                    if (drivingWorkDynamic && dynamicWorkExpr.has_value()) {
+                        effectiveDg = effectiveDg.has_value()
+                            ? ast::Expression::binary("-", *effectiveDg, *dynamicWorkExpr)
+                            : ast::Expression::unary("-", *dynamicWorkExpr);
+                    } else if (drivingWork != 0.0) {
+                        const double directedW = reverseDirection ? -drivingWork : drivingWork;
+                        effectiveDg = effectiveDg.has_value()
+                            ? ast::Expression::binary(
+                                  "-", *effectiveDg, ast::Expression::number(directedW))
+                            : ast::Expression::number(-directedW);
+                    }
+
+                    ast::Expression exponent = eaNode;
+                    if (barrierDynamic && dynamicBarrierExpr.has_value()) {
+                        ast::Expression bNode = (barrier == 0.0)
+                            ? *dynamicBarrierExpr
+                            : ast::Expression::binary(
+                                  "+", ast::Expression::number(barrier), *dynamicBarrierExpr);
+                        exponent = ast::Expression::binary("+", std::move(exponent), std::move(bNode));
+                    } else if (barrier != 0.0) {
+                        exponent = ast::Expression::binary(
+                            "+", std::move(exponent), ast::Expression::number(barrier));
+                    }
+                    if (effectiveDg.has_value()) {
+                        exponent = ast::Expression::binary(
+                            "+", std::move(exponent),
+                            ast::Expression::binary("*", phiNode, *effectiveDg));
+                    }
+                    ast::Expression rateExpr = ast::Expression::function(
+                        "exp", {ast::Expression::unary("-", std::move(exponent))});
+                    if (evalPrefactorExpr.has_value()) {
+                        const ast::Expression prefNode = resolveStaticOrKeep(
+                            *evalPrefactorExpr, prefactorDynamic, "Arrhenius prefactor");
+                        rateExpr = ast::Expression::binary("*", prefNode, std::move(rateExpr));
+                    }
+
+                    const std::string dynKey = deltaFingerprint + "|" + rateExpr.toBnglString();
+                    auto dynIt = fingerprintToDynamicParam.find(dynKey);
+                    if (dynIt != fingerprintToDynamicParam.end()) {
+                        info.perReactionRateFunctions.emplace(rxnIdx, dynIt->second);
+                    } else {
+                        const std::string paramName = paramPrefix + std::to_string(nextParamIndex++);
+                        auto fnPair = std::make_pair(paramName, std::move(rateExpr));
+                        fingerprintToDynamicParam.emplace(dynKey, fnPair);
+                        info.perReactionRateFunctions.emplace(rxnIdx, std::move(fnPair));
+                    }
+                    continue;
+                }
+
+                const std::string staticKey = evalPrefactorExpr.has_value()
+                    ? (deltaFingerprint + "|" + evalPrefactorExpr->toBnglString())
+                    : deltaFingerprint;
+                auto fpIt = fingerprintToParam.find(staticKey);
                 if (fpIt != fingerprintToParam.end()) {
-                    // Reuse existing parameter for same energy fingerprint
                     info.perReactionRates[rxnIdx] = fpIt->second;
                 } else {
-                    // Compute the numeric rate value
+                    double prefactorVal = 1.0;
+                    if (evalPrefactorExpr.has_value()) {
+                        try {
+                            prefactorVal = evaluateExpressionString(
+                                evalPrefactorExpr->toString(), paramResolver);
+                        } catch (const std::exception& e) {
+                            throw std::runtime_error(
+                                "Cannot statically evaluate Arrhenius rate law '" +
+                                reaction.getRateLaw() + "': " + e.what());
+                        }
+                        if (!std::isfinite(prefactorVal)) {
+                            throw std::runtime_error(
+                                "Arrhenius rate law '" + reaction.getRateLaw() +
+                                "' evaluated to non-finite prefactor");
+                        }
+                    }
                     double phi = 0.0;
                     double eact0 = 0.0;
                     try {
-                        std::string phiText = arrhenius->phiArg;
-                        std::string eaText = arrhenius->eaArg;
-                        if (originRule != nullptr && !originRule->getRates().empty()) {
-                            const ast::Expression& origRate =
-                                (reverseDirection && originRule->getRates().size() > 1 &&
-                                 originRule->getRates()[1].kind() == ast::ExpressionKind::Function &&
-                                 originRule->getRates()[1].args().size() >= 2)
-                                    ? originRule->getRates()[1]
-                                    : originRule->getRates()[0];
-                            if (origRate.kind() == ast::ExpressionKind::Function &&
-                                origRate.args().size() >= 2) {
-                                phiText = ast::partialEvaluate(
-                                    origRate.args()[0], model.getFunctions()).toString();
-                                eaText = ast::partialEvaluate(
-                                    origRate.args()[1], model.getFunctions()).toString();
-                            }
-                        }
-                        const std::string phiExpr = reverseDirection
-                            ? ("1-(" + phiText + ")")
-                            : phiText;
-                        phi = evaluateExpressionString(phiExpr, paramResolver);
-                        eact0 = evaluateExpressionString(eaText, paramResolver);
+                        phi = evaluateExpressionString(phiDirExpr.toString(), paramResolver);
+                        eact0 = evaluateExpressionString(eaExpr.toString(), paramResolver);
                     } catch (const std::exception& e) {
                         throw std::runtime_error(
                             "Cannot statically evaluate Arrhenius rate law '" +
@@ -2718,18 +3033,12 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                             "Arrhenius rate law '" + reaction.getRateLaw() +
                             "' evaluated to non-finite parameters");
                     }
-                    // `phi` is already (1 - phi) for a reverse direction, and
-                    // `deltaG` is already negated because that reaction's
-                    // reactants and products are swapped. The helper applies
-                    // the matching work negation and the RT-folded convention;
-                    // it is cross-checked against the NFsim formula in
-                    // tests/energy/standalone/check_convention_parity.cpp.
-                    double rate = compile::energy::networkArrheniusRate(
+                    double rate = prefactorVal * compile::energy::networkArrheniusRate(
                         eact0, barrier, deltaG, drivingWork, phi, reverseDirection);
 
                     std::string paramName = paramPrefix + std::to_string(nextParamIndex++);
                     auto paramPair = std::make_pair(paramName, rate);
-                    fingerprintToParam[deltaFingerprint] = paramPair;
+                    fingerprintToParam[staticKey] = paramPair;
                     info.perReactionRates[rxnIdx] = paramPair;
                 }
             }
@@ -3208,9 +3517,12 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
       }
     } else if (derivedFound != derivedRateParams.end() && derivedFound->second.isPerReactionArrhenius) {
             // Per-reaction energy-pattern Arrhenius rate
+            const auto functionIt = derivedFound->second.perReactionRateFunctions.find(rxnIdx);
             const auto rxnIt = derivedFound->second.perReactionRates.find(rxnIdx);
-            std::string rateParamName = rxnIt != derivedFound->second.perReactionRates.end()
-                ? rxnIt->second.first : derivedFound->second.paramName;
+            std::string rateParamName = functionIt != derivedFound->second.perReactionRateFunctions.end()
+                ? functionIt->second.first
+                : (rxnIt != derivedFound->second.perReactionRates.end()
+                    ? rxnIt->second.first : derivedFound->second.paramName);
             // Apply unit conversion for bimolecular+ reactions in compartments
             // Perl convention: combine stat factor with unit conversion into one coefficient
             const auto unitFactor = unitConversionFactor(reaction, model, network);

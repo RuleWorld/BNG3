@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <random>
 #include <string>
@@ -38,7 +39,8 @@ namespace bng::engine {
  */
 class PsaSimulator {
 public:
-    PsaSimulator(const ast::Model& model, const GeneratedNetwork& network);
+    PsaSimulator(const ast::Model& model, const GeneratedNetwork& network,
+                 std::filesystem::path sourceDir = {});
 
     /**
      * Run PSA simulation.
@@ -161,6 +163,7 @@ private:
 
     const ast::Model& model_;
     const GeneratedNetwork& network_;
+    std::filesystem::path sourceDir_;
     ast::ModelFunctionEvaluator functionEvaluator_;
     std::vector<CompiledReaction> compiledRxns_;
     std::vector<CompiledGroup> compiledGroups_;

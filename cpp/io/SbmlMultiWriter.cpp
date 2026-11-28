@@ -20,6 +20,7 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace bng::io {
 
@@ -783,7 +784,7 @@ bng::ast::Expression rewriteMultiExprCalls(
         for (const auto& arg : expr.args()) {
             newArgs.push_back(rewriteMultiExprCalls(arg, extraGlobals, replaceTimeWithParam));
         }
-        if (expr.kind() == Kind::Function && !expr.args().empty()) {
+        if (!expr.args().empty()) {
             if (const auto it = extraGlobals.find(expr.name()); it != extraGlobals.end()) {
                 for (const auto& globalName : it->second) {
                     if (replaceTimeWithParam && globalName == "time") {
@@ -805,6 +806,55 @@ bng::ast::Expression rewriteMultiExprCalls(
     return expr;
 }
 } // namespace
+
+SbmlWriter::SymbolIds SbmlMultiWriter::computeMultiSymbolIds(const bng::ast::Model& model) {
+    auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
+    std::unordered_set<std::string> used;
+    used.insert("default");
+    used.insert("time");
+    for (const auto& compartment : model.getCompartments()) {
+        used.insert(SbmlMultiWriter::makeValidSBMLId(compartment.getName()));
+    }
+    for (const auto& [_, id] : symbols.parameters) {
+        used.insert(id);
+    }
+    for (const auto& [_, id] : symbols.functions) {
+        used.insert(id);
+    }
+    for (const auto& [_, id] : symbols.events) {
+        used.insert(id);
+    }
+    for (const auto& func : model.getFunctions()) {
+        if (func.getArgs().empty()) continue;
+        const std::string base = SbmlMultiWriter::makeValidSBMLId(func.getName());
+        std::string id = base;
+        if (used.count(id) != 0) {
+            id = "func_" + base;
+            std::size_t suffix = 2;
+            while (used.count(id) != 0) {
+                id = "func_" + base + "_" + std::to_string(suffix++);
+            }
+        }
+        used.insert(id);
+        symbols.functions.emplace(func.getName(), id);
+        symbols.functions.emplace(base, id);
+    }
+    for (const auto& obs : model.getObservables()) {
+        const std::string base = SbmlMultiWriter::makeValidSBMLId(obs.getName());
+        std::string id = base;
+        if (used.count(id) != 0) {
+            id = "obs_" + base;
+            std::size_t suffix = 2;
+            while (used.count(id) != 0) {
+                id = "obs_" + base + "_" + std::to_string(suffix++);
+            }
+        }
+        used.insert(id);
+        symbols.observables.emplace(obs.getName(), id);
+        symbols.observables.emplace(base, id);
+    }
+    return symbols;
+}
 
 std::string SbmlMultiWriter::escapeXml(const std::string& text) {
     std::string result;
@@ -887,14 +937,7 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
         }
         if (hasParameterizedFunctions) {
             const auto extraGlobals = computeParameterizedFunctionExtraGlobals(model);
-            auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
-            for (const auto& func : model.getFunctions()) {
-                if (!func.getArgs().empty()) {
-                    const std::string fnId = makeValidSBMLId(func.getName());
-                    symbols.functions.emplace(func.getName(), fnId);
-                    symbols.functions.emplace(fnId, fnId);
-                }
-            }
+            auto symbols = computeMultiSymbolIds(model);
             sbml << "    <listOfFunctionDefinitions>\n";
             for (const auto& func : model.getFunctions()) {
                 if (func.getArgs().empty()) continue;
@@ -906,7 +949,10 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
                 }
                 const auto extraIt = extraGlobals.find(func.getName());
                 const bool hasExtra = extraIt != extraGlobals.end();
-                sbml << "      <functionDefinition id=\"" << makeValidSBMLId(func.getName())
+                const auto fnIdIt = symbols.functions.find(func.getName());
+                const std::string fnId = fnIdIt != symbols.functions.end()
+                    ? fnIdIt->second : makeValidSBMLId(func.getName());
+                sbml << "      <functionDefinition id=\"" << fnId
                      << "\" name=\"" << escapeXml(func.getName()) << "\">\n"
                      << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n"
                      << "          <lambda>\n";
@@ -1318,7 +1364,7 @@ std::string SbmlMultiWriter::writeParameters(
         !hasZeroArgFunctions) {
         return {};
     }
-    const auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
+    const auto symbols = computeMultiSymbolIds(model);
     std::ostringstream sbml;
     sbml << std::setprecision(17) << "    <listOfParameters>\n";
 
@@ -1516,15 +1562,8 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
         }
     }
     if (model.getObservables().empty() && !hasZeroArgFunctions) return {};
-    auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
+    auto symbols = computeMultiSymbolIds(model);
     const auto extraGlobals = computeParameterizedFunctionExtraGlobals(model);
-    for (const auto& func : model.getFunctions()) {
-        if (!func.getArgs().empty()) {
-            const std::string fnId = makeValidSBMLId(func.getName());
-            symbols.functions.emplace(func.getName(), fnId);
-            symbols.functions.emplace(fnId, fnId);
-        }
-    }
     std::ostringstream sbml;
     sbml << "    <listOfRules>\n";
     const auto species = multiObservableSpecies(model);
@@ -1577,15 +1616,8 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
 std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
     if (model.getReactionRules().empty()) return {};
     std::ostringstream sbml;
-    auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
+    auto symbols = computeMultiSymbolIds(model);
     const auto extraGlobals = computeParameterizedFunctionExtraGlobals(model);
-    for (const auto& func : model.getFunctions()) {
-        if (!func.getArgs().empty()) {
-            const std::string fnId = makeValidSBMLId(func.getName());
-            symbols.functions.emplace(func.getName(), fnId);
-            symbols.functions.emplace(fnId, fnId);
-        }
-    }
     sbml << "    <listOfReactions>\n";
     for (std::size_t index = 0; index < model.getReactionRules().size(); ++index) {
         const auto& rule = model.getReactionRules()[index];

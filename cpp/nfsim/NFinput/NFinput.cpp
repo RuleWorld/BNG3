@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -23,6 +24,21 @@ using namespace NFcore;
 namespace {
 static bool isReverseArrheniusStateDirection(TiXmlElement *rule);
 static bool isPairedArrheniusUnbindingDirection(TiXmlElement *rule);
+
+static std::function<double()> makeXmlRateExpression(System *s, const char *expression) {
+	if (s == nullptr || expression == nullptr || *expression == '\0') return {};
+	const auto parsed = bng::parser::parseExpression(expression);
+	for (const auto &dep : parsed.getDependencies()) {
+		if (!s->hasParameter(dep)) {
+			throw std::invalid_argument("Unknown parameter in NFsim rate expression: " + dep);
+		}
+	}
+	return [parsed, s]() -> double {
+		return parsed.evaluate([s](const std::string &dep) {
+			return s->getParameter(dep);
+		});
+	};
+}
 }
 
 
@@ -4360,6 +4376,7 @@ static bool initReactionRulesBody(
 							if (!NFutil::tryConvertToDouble(rateValue, rate)) {
 								if(parameter.find(rateValue)==parameter.end()) {
 									cerr<<"Could not find parameter: "<<rateValue<<" when reading rate for rxn "<<rxnName <<". Quitting"<<endl;
+									delete r;
 									return false;
 								}
 								rate = parameter.find(rateValue)->second;
@@ -4372,6 +4389,12 @@ static bool initReactionRulesBody(
 								cout<<endl;
 							}
 
+							if (!std::isfinite(rate) || rate < 0.0) {
+								cerr << "Rate Law Ele constant must be finite and nonnegative for reaction "
+								     << rxnName << "." << endl;
+								delete r;
+								return false;
+							}
 							r->setBaseRate(rate,rateValueParameterName);
                             if (const char *expression = pRateConstant->Attribute("bng3Expression")) {
                                 bindStaticRateExpression(*r, *s, bng::parser::parseExpression(expression));
@@ -4755,23 +4778,28 @@ static bool initReactionRulesBody(
 						Element *pListOfRateConstants = pRateLaw->FirstChildElement("ListOfRateConstants");
 						if(!pListOfRateConstants) {
 							cerr<<"Michaelis-Menten Rate Law definition for "<<rxnName<<" does not have a ListOfRateConstants tag!  Quiting"<<endl;
+							delete ts;
 							return false;
 						} else {
 							double kcat=0;
 							double Km=0;
 							string kcatParameterName = "";
 							string kmParameterName = "";
+							std::function<double()> kcatExpression;
+							std::function<double()> kmExpression;
 
 							//We should always get the catalytic rate (kcat) first!
 							Element *pRateConstant = pListOfRateConstants->FirstChildElement("RateConstant");
 							if(!pRateConstant) {
 								cerr<<"Michaelis-Menten Law definition for "<<rxnName<<" does not have kcat value defined!  Quiting"<<endl;
+								delete ts;
 								return false;
 							} else {
 								//Get the rate constant value
 								string kcatName;
 								if(!pRateConstant->Attribute("value")) {
 									cerr<<"Michaelis-Menten Rate Law definition for "<<rxnName<<" does not have a valid kcat RateConstant 'value'!  Quiting"<<endl;
+									delete ts;
 									return false;
 								} else {
 									kcatName = pRateConstant->Attribute("value");
@@ -4779,11 +4807,21 @@ static bool initReactionRulesBody(
 									if (!NFutil::tryConvertToDouble(kcatName, kcat)) {
 										if(parameter.find(kcatName)==parameter.end()) {
 											cerr<<"Could not find parameter: "<<kcatName<<" when reading kcat rate for rxn "<<rxnName <<". Quitting"<<endl;
+											delete ts;
 											return false;
 										}
 										kcat = parameter.find(kcatName)->second;
 										usedParam = true;
 										kcatParameterName = kcatName;
+									}
+									if (!std::isfinite(kcat) || kcat < 0.0) {
+										cerr << "Michaelis-Menten Rate Law kcat must be finite and nonnegative for reaction "
+										     << rxnName << "." << endl;
+										delete ts;
+										return false;
+									}
+									if (const char *expr = pRateConstant->Attribute("bng3Expression")) {
+										kcatExpression = makeXmlRateExpression(s, expr);
 									}
 									if(verbose) {
 										cout<<"\t\t\t\t...setting kcat rate to be: "<<kcatName;
@@ -4797,12 +4835,14 @@ static bool initReactionRulesBody(
 							pRateConstant = pRateConstant->NextSiblingElement("RateConstant");
 							if(!pRateConstant) {
 								cerr<<"Michaelis-Menten Law definition for "<<rxnName<<" does not have Km value defined!  Quiting"<<endl;
+								delete ts;
 								return false;
 							} else {
 								//Get the rate constant value
 								string KmName;
 								if(!pRateConstant->Attribute("value")) {
 									cerr<<"Michaelis-Menten Rate Law definition for "<<rxnName<<" does not have a valid Km RateConstant 'value'!  Quiting"<<endl;
+									delete ts;
 									return false;
 								} else {
 									KmName = pRateConstant->Attribute("value");
@@ -4810,11 +4850,21 @@ static bool initReactionRulesBody(
 									if (!NFutil::tryConvertToDouble(KmName, Km)) {
 										if(parameter.find(KmName)==parameter.end()) {
 											cerr<<"Could not find parameter: "<<KmName<<" when reading Km rate for rxn "<<rxnName <<". Quitting"<<endl;
+											delete ts;
 											return false;
 										}
 										Km = parameter.find(KmName)->second;
 										usedParam = true;
 										kmParameterName = KmName;
+									}
+									if (!std::isfinite(Km) || Km < 0.0) {
+										cerr << "Michaelis-Menten Rate Law Km must be finite and nonnegative for reaction "
+										     << rxnName << "." << endl;
+										delete ts;
+										return false;
+									}
+									if (const char *expr = pRateConstant->Attribute("bng3Expression")) {
+										kmExpression = makeXmlRateExpression(s, expr);
 									}
 									if(verbose) {
 										cout<<"\t\t\t\t...setting Km rate to be: "<<KmName;
@@ -4829,8 +4879,11 @@ static bool initReactionRulesBody(
 							r = new MMRxnClass(rxnName,kcat,Km,ts,s);
 							// Keep parameter-backed kcat/Km refreshable via
 							// setParameter()+update() (ruleworld/nfsim#105).
-							static_cast<MMRxnClass*>(r)->setRateParameterNames(kcatParameterName, kmParameterName);
-							
+							auto *mm = static_cast<MMRxnClass*>(r);
+							mm->setRateParameterNames(kcatParameterName, kmParameterName);
+							if (kcatExpression || kmExpression) {
+								mm->setRateExpressions(std::move(kcatExpression), std::move(kmExpression));
+							}
 						}
 					}
 					else if(rateLawType=="Sat" || rateLawType=="Hill") {
@@ -4861,6 +4914,7 @@ static bool initReactionRulesBody(
 
 						vector<double> constants;
 						vector<string> constantParameterNames;
+						vector<std::function<double()>> constantExpressions;
 						for (Element *pRateConstant =
 							 pListOfRateConstants->FirstChildElement("RateConstant");
 							 pRateConstant != 0;
@@ -4894,6 +4948,8 @@ static bool initReactionRulesBody(
 							}
 							constants.push_back(value);
 							constantParameterNames.push_back(valueParameterName);
+							constantExpressions.push_back(
+								makeXmlRateExpression(s, pRateConstant->Attribute("bng3Expression")));
 						}
 
 						if ((rateLawType == "Sat" &&
@@ -4908,12 +4964,16 @@ static bool initReactionRulesBody(
 
 						ts->finalize();
 						if (rateLawType == "Sat") {
-							r = new SatRxnClass(rxnName, constants, ts, s);
-							static_cast<SatRxnClass*>(r)->setConstantParameterNames(constantParameterNames);
+							auto *sat = new SatRxnClass(rxnName, constants, ts, s);
+							sat->setConstantParameterNames(constantParameterNames);
+							sat->setConstantExpressions(std::move(constantExpressions));
+							r = sat;
 						} else {
-							r = new HillRxnClass(
+							auto *hill = new HillRxnClass(
 								rxnName, constants[0], constants[1], constants[2], ts, s);
-							static_cast<HillRxnClass*>(r)->setConstantParameterNames(constantParameterNames);
+							hill->setConstantParameterNames(constantParameterNames);
+							hill->setConstantExpressions(std::move(constantExpressions));
+							r = hill;
 						}
 					}
 

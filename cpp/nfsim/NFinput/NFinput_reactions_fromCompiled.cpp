@@ -2648,7 +2648,11 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
         !hasOnlySymmetricPermutationModifiers(rule)) {
         return SymmetricCompiledExpansionResult::NotApplicable;
     }
-    if (direction.rateLaw->kind != bng::compile::RateLawKind::Expression) {
+    const auto rateKind = direction.rateLaw->kind;
+    if (rateKind != bng::compile::RateLawKind::Expression &&
+        rateKind != bng::compile::RateLawKind::Saturation &&
+        rateKind != bng::compile::RateLawKind::MichaelisMenten &&
+        rateKind != bng::compile::RateLawKind::Hill) {
         return SymmetricCompiledExpansionResult::NotApplicable;
     }
 

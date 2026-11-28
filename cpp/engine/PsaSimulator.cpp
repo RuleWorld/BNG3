@@ -161,24 +161,34 @@ bool expressionUsesObservableImpl(const ast::Expression& expression,
     return false;
 }
 
-ast::Expression materializeTfunExpression(const ast::Expression& expr) {
+std::filesystem::path resolvePsaTfunPath(const std::string& rawPath,
+                                           const std::filesystem::path& sourceDir) {
+    const std::filesystem::path p(rawPath);
+    if (p.is_absolute() || sourceDir.empty()) {
+        return p;
+    }
+    return sourceDir / p;
+}
+
+ast::Expression materializeTfunExpression(const ast::Expression& expr,
+                                          const std::filesystem::path& sourceDir) {
     switch (expr.kind()) {
         case ast::ExpressionKind::Number:
         case ast::ExpressionKind::Identifier:
             return expr;
         case ast::ExpressionKind::Unary:
             return ast::Expression::unary(
-                expr.name(), materializeTfunExpression(expr.args().front()));
+                expr.name(), materializeTfunExpression(expr.args().front(), sourceDir));
         case ast::ExpressionKind::Binary:
             return ast::Expression::binary(
                 expr.name(),
-                materializeTfunExpression(expr.args()[0]),
-                materializeTfunExpression(expr.args()[1]));
+                materializeTfunExpression(expr.args()[0], sourceDir),
+                materializeTfunExpression(expr.args()[1], sourceDir));
         case ast::ExpressionKind::Function: {
             std::vector<ast::Expression> args;
             args.reserve(expr.args().size());
             for (const auto& arg : expr.args()) {
-                args.push_back(materializeTfunExpression(arg));
+                args.push_back(materializeTfunExpression(arg, sourceDir));
             }
             return ast::Expression::function(expr.name(), std::move(args));
         }
@@ -186,7 +196,7 @@ ast::Expression materializeTfunExpression(const ast::Expression& expr) {
             std::vector<ast::Expression> args;
             args.reserve(expr.args().size());
             for (const auto& arg : expr.args()) {
-                args.push_back(materializeTfunExpression(arg));
+                args.push_back(materializeTfunExpression(arg, sourceDir));
             }
             return ast::Expression::observableRef(expr.name(), std::move(args));
         }
@@ -194,9 +204,10 @@ ast::Expression materializeTfunExpression(const ast::Expression& expr) {
             if (expr.args().size() != 1) {
                 throw std::runtime_error("TFUN expression must have one counter expression");
             }
-            auto counter = materializeTfunExpression(expr.args().front());
+            auto counter = materializeTfunExpression(expr.args().front(), sourceDir);
             if (!expr.tableFilePath().empty()) {
-                auto table = bng::io::TfunReader::read(expr.tableFilePath());
+                auto table = bng::io::TfunReader::read(
+                    resolvePsaTfunPath(expr.tableFilePath(), sourceDir).string());
                 return ast::Expression::tableFunction(
                     std::move(table.times),
                     std::move(table.values),
@@ -213,6 +224,55 @@ ast::Expression materializeTfunExpression(const ast::Expression& expr) {
         }
     }
     return expr;
+}
+
+bool stripTypedRateLawPrefactor(const std::string& rawRateLaw,
+                                double& leadingFactor,
+                                std::string& effectiveTail) {
+    leadingFactor = 1.0;
+    effectiveTail = rawRateLaw;
+    std::string work = rawRateLaw;
+    auto ws = work.find_first_not_of(" \t\r\n");
+    if (ws != std::string::npos) {
+        work = work.substr(ws);
+    } else {
+        return false;
+    }
+    double accum = 1.0;
+    bool parsedAny = false;
+    while (true) {
+        char* endPtr = nullptr;
+        const double val = std::strtod(work.c_str(), &endPtr);
+        if (endPtr == work.c_str() || !std::isfinite(val)) break;
+        const char* p = endPtr;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p != '*') break;
+        ++p;
+        while (*p == ' ' || *p == '\t') ++p;
+        accum *= val;
+        if (!std::isfinite(accum)) return false;
+        parsedAny = true;
+        work = std::string(p);
+    }
+    if (!parsedAny) return false;
+    std::string wLower = work;
+    std::transform(wLower.begin(), wLower.end(), wLower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    auto isWordPrefix = [](const std::string& str, const std::string& kw) {
+        if (str.rfind(kw, 0) != 0) return false;
+        if (str.size() == kw.size()) return true;
+        const char nextC = str[kw.size()];
+        return nextC == ' ' || nextC == '\t' || nextC == '\r' || nextC == '\n' || nextC == '(';
+    };
+    if (isWordPrefix(wLower, "sat") ||
+        isWordPrefix(wLower, "mm") ||
+        isWordPrefix(wLower, "hill")) {
+        leadingFactor = accum;
+        effectiveTail = std::move(work);
+        return true;
+    }
+    return false;
 }
 
 std::vector<ast::Expression> extractTypedRateLawArgs(
@@ -341,8 +401,12 @@ std::vector<double> psaOutputTimes(const OdeOptions& opts) {
 } // anonymous namespace
 
 
-PsaSimulator::PsaSimulator(const ast::Model& model, const GeneratedNetwork& network)
-    : model_(model), network_(network), functionEvaluator_(model) {
+PsaSimulator::PsaSimulator(const ast::Model& model, const GeneratedNetwork& network,
+                           std::filesystem::path sourceDir)
+    : model_(model),
+      network_(network),
+      sourceDir_(std::move(sourceDir)),
+      functionEvaluator_(model) {
     requireNoDelayedSemantics(model_, network_, "PSA");
     if (model_.getEventFormatVersion().has_value()) {
         throw std::runtime_error(ast::kUnsupportedEventExecutionMessage);
@@ -595,7 +659,7 @@ void PsaSimulator::compile() {
                     "PSA does not support explicitly time-dependent rate laws");
             }
             const auto expanded = materializeTfunExpression(
-                functionEvaluator_.expandFunctions(fnIt->second));
+                functionEvaluator_.expandFunctions(fnIt->second), sourceDir_);
             if (expressionUsesObservableImpl(expanded, obsNames)) {
                 crxn.usesObservables = true;
                 crxn.functionalExpr = expanded;
@@ -625,6 +689,8 @@ void PsaSimulator::compile() {
         }
 
         const std::string rawRateLaw = stripLocalRateTag(rxn.getRateLaw());
+        std::string effectiveRawRateLaw = rawRateLaw;
+        double leadingTypedFactor = 1.0;
 
         // Detect Sat / MM / Hill built-in rate laws (matching OdeIntegrator).
         std::optional<bng::compile::RateLawKind> typedKind;
@@ -657,7 +723,13 @@ void PsaSimulator::compile() {
                     break;
             }
         } else {
-            std::string rlLower = rawRateLaw;
+            std::string tail;
+            double strippedFactor = 1.0;
+            if (stripTypedRateLawPrefactor(rawRateLaw, strippedFactor, tail)) {
+                leadingTypedFactor = strippedFactor;
+                effectiveRawRateLaw = std::move(tail);
+            }
+            std::string rlLower = effectiveRawRateLaw;
             const auto first = rlLower.find_first_not_of(" \t\r\n");
             if (first != std::string::npos) rlLower = rlLower.substr(first);
             std::transform(rlLower.begin(), rlLower.end(), rlLower.begin(), [](unsigned char c) {
@@ -685,14 +757,18 @@ void PsaSimulator::compile() {
         }
 
         if (detectedKind != PsaRateLawKind::Elementary) {
-            auto argExprs = extractTypedRateLawArgs(rxn, rawRateLaw, kwLower, kwLen);
+            if (leadingTypedFactor != 1.0) {
+                crxn.statFactor *= leadingTypedFactor;
+            }
+            auto argExprs = extractTypedRateLawArgs(rxn, effectiveRawRateLaw, kwLower, kwLen);
             const bool isMM = (detectedKind == PsaRateLawKind::MichaelisMenten);
             const bool isHill = (detectedKind == PsaRateLawKind::Hill);
             if (argExprs.empty()) {
                 throw std::runtime_error(
                     "PSA encountered a " + kwLower + " rate law with no arguments");
             }
-            if ((isMM || isHill) && crxn.reactantIndices.empty()) {
+            if (((isMM && argExprs.size() < 3) || (isHill && argExprs.size() < 4)) &&
+                crxn.reactantIndices.empty()) {
                 throw std::runtime_error(
                     "PSA encountered a " + kwLower + " rate law without reactants");
             }
@@ -718,7 +794,7 @@ void PsaSimulator::compile() {
                         "PSA does not support explicitly time-dependent rate laws");
                 }
                 auto expanded = materializeTfunExpression(
-                    functionEvaluator_.expandFunctions(argExpr));
+                    functionEvaluator_.expandFunctions(argExpr), sourceDir_);
                 if (expressionUsesObservableImpl(expanded, obsNames)) {
                     anyUsesObs = true;
                 }
@@ -781,7 +857,7 @@ void PsaSimulator::compile() {
                         "PSA does not support explicitly time-dependent rate laws");
                 }
                 const auto expanded = materializeTfunExpression(
-                    functionEvaluator_.expandFunctions(*parsedRate));
+                    functionEvaluator_.expandFunctions(*parsedRate), sourceDir_);
                 if (expressionUsesObservableImpl(expanded, obsNames)) {
                     crxn.usesObservables = true;
                     crxn.functionalExpr = expanded;
@@ -796,11 +872,11 @@ void PsaSimulator::compile() {
                 }
             }
         } else {
-            try {
-                crxn.rateConstant = prefactor * evaluateRateString(rawRateLaw, paramResolver);
-            } catch (const std::exception&) {
-                crxn.rateConstant = 0.0;
+            const double baseValue = evaluateRateString(rawRateLaw, paramResolver);
+            if (!std::isfinite(baseValue)) {
+                throw std::runtime_error("PSA encountered a non-finite reaction rate constant");
             }
+            crxn.rateConstant = prefactor * baseValue;
         }
 
         compiledRxns_.push_back(std::move(crxn));
@@ -1132,17 +1208,29 @@ double computeScaledTypedPropensity(
             unscaled = statFactor * kcat * st / denom;
         }
     } else if (rateLawKindInt == 3) {
-        // Hill: Hill(Vmax, Kh, n)
-        if (nReactants == 0) return 0.0;
+        // Hill: Hill(Vmax, Kh, n) or Hill(Vmax, Kh, n, S)
+        if (args.size() < 2) return 0.0;
+        const bool hasExplicitSubstrate = (args.size() >= 4);
+        if (!hasExplicitSubstrate && nReactants == 0) return 0.0;
+        if (hasExplicitSubstrate) {
+            // Gate on availability of every non-constant reactant so mass is conserved.
+            for (std::size_t i = 0; i < nReactants; ++i) {
+                if (reactants[i] < fixedSpecies.size() && fixedSpecies[reactants[i]] != 0u) continue;
+                const double required = reactantOffsets[i] + 1.0;
+                if (state[reactants[i]] < required) return 0.0;
+            }
+        }
         const double vmax = args[0];
         const double kh = args[1];
         const double nExp = (args.size() >= 3) ? args[2] : 1.0;
-        const double sVal = state[reactants[0]];
-        if (sVal <= 0.0) return 0.0;
+        const double sVal = hasExplicitSubstrate ? args[3] : state[reactants[0]];
+        if (!std::isfinite(sVal) || sVal <= 0.0) return 0.0;
         const double sn = std::pow(sVal, nExp);
         const double kn = std::pow(kh, nExp);
         const double denom = kn + sn;
-        if (!std::isfinite(denom) || denom <= 0.0) return 0.0;
+        if (!std::isfinite(sn) || !std::isfinite(kn) || !std::isfinite(denom) || denom <= 0.0) {
+            return 0.0;
+        }
         double rate = statFactor * vmax * sn / denom;
         for (std::size_t i = 1; i < nReactants; ++i) {
             const double n = reactantOffsets[i];
@@ -1307,7 +1395,8 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
     if (!opts.stopIf.empty()) {
         try {
             stopIfExpr = materializeTfunExpression(
-                functionEvaluator_.expandFunctions(parser::parseExpression(opts.stopIf)));
+                functionEvaluator_.expandFunctions(parser::parseExpression(opts.stopIf)),
+                sourceDir_);
         } catch (const std::exception& error) {
             throw std::runtime_error(
                 "Failed to parse stop_if expression: " + std::string(error.what()));

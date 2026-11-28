@@ -467,9 +467,9 @@ int MoleculesObservable::isObservableMembers(const list<Molecule *> &members) co
 
 		if (hasStoichiometricConstraints) {
 			if (relation[t] != NO_RELATION) {
-				if (!relationSatisfied(relation[t], rawMatches, quantity[t])) return 0;
+				if (!relationSatisfied(relation[t], rawMatches, quantity[t])) { t = end; continue; }
 			} else {
-				if (rawMatches == 0) return 0;
+				if (rawMatches == 0) { t = end; continue; }
 			}
 		}
 
@@ -637,20 +637,21 @@ int SpeciesObservable::isObservableMembers(const list<Molecule *> &members) cons
 					}
 				}
 			}
+			bool termMatched = false;
 			if (relation[t] == EQUALS) {
-				if (localMatches == quantity[t]) matches += pop;
+				if (localMatches == quantity[t]) { matches += pop; termMatched = true; }
 			} else if (relation[t] == NOT_EQUALS) {
-				if (localMatches != quantity[t]) matches += pop;
+				if (localMatches != quantity[t]) { matches += pop; termMatched = true; }
 			} else if (relation[t] == GREATER_THAN) {
-				if (localMatches > quantity[t]) matches += pop;
+				if (localMatches > quantity[t]) { matches += pop; termMatched = true; }
 			} else if (relation[t] == LESS_THAN) {
-				if (localMatches < quantity[t]) matches += pop;
+				if (localMatches < quantity[t]) { matches += pop; termMatched = true; }
 			} else if (relation[t] == GREATOR_OR_EQUAL_TO) {
-				if (localMatches >= quantity[t]) matches += pop;
+				if (localMatches >= quantity[t]) { matches += pop; termMatched = true; }
 			} else if (relation[t] == LESS_THAN_OR_EQUAL_TO) {
-				if (localMatches <= quantity[t]) matches += pop;
+				if (localMatches <= quantity[t]) { matches += pop; termMatched = true; }
 			}
-			if (countUnique) break;
+			if (countUnique && termMatched) break;
 		}
 		t = end;
 	}

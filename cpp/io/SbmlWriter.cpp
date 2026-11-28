@@ -373,6 +373,17 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     if (!std::isfinite(options.startTime)) {
         throw std::runtime_error("SBML start time must be finite");
     }
+    if (options.level < 2 || options.level > 3) {
+        throw std::invalid_argument(
+            "SBML export requires level 2 or 3 (got level=" +
+            std::to_string(options.level) + ")");
+    }
+    if ((options.level == 2 && (options.version < 1 || options.version > 5)) ||
+        (options.level == 3 && (options.version < 1 || options.version > 2))) {
+        throw std::invalid_argument(
+            "Unsupported SBML Level " + std::to_string(options.level) +
+            " Version " + std::to_string(options.version));
+    }
     const compile::CompiledModel compiled(model);
     const bool usesDistrib = modelUsesDistrib(model);
     if (usesDistrib && options.level < 3) {
