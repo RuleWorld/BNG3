@@ -441,6 +441,7 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
     struct CompiledBngsimPattern {
         BNGcore::PatternGraph pattern;
         std::string compartment;
+        std::string surfaceCompartment;
         bool hasMoleculeCompartment = false;
         bool isCompartmentPrefix = false;
         std::string quantifier;
@@ -527,10 +528,23 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
                     "count cannot be established for CountUnique");
             }
         }
+        std::string surfaceCompartment;
+        for (auto it = pattern.begin(); it != pattern.end(); ++it) {
+            const auto& mc = (*it)->get_compartment();
+            if (!mc.empty()) {
+                for (const auto& c : model.getCompartments()) {
+                    if (c.getName() == mc && c.getDimension() == 2) {
+                        surfaceCompartment = mc;
+                        break;
+                    }
+                }
+                if (!surfaceCompartment.empty()) break;
+            }
+        }
         compiledPatterns.push_back(CompiledBngsimPattern{
-            std::move(pattern), patternCompartment, hasMoleculeCompartment,
-            isCompPrefix, std::move(quantifier), quantifierThreshold, hasQuantifier,
-            automorphisms});
+            std::move(pattern), patternCompartment, std::move(surfaceCompartment),
+            hasMoleculeCompartment, isCompPrefix, std::move(quantifier),
+            quantifierThreshold, hasQuantifier, automorphisms});
     }
 
     std::vector<std::pair<int, double>> entries;
@@ -543,7 +557,9 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
             bool compartmentMatches = true;
             if (!cp.compartment.empty() &&
                 (cp.isCompartmentPrefix || !cp.hasMoleculeCompartment) &&
-                targetSpecies.getCompartment() != cp.compartment) {
+                targetSpecies.getCompartment() != cp.compartment &&
+                (cp.surfaceCompartment.empty() ||
+                 targetSpecies.getCompartment() != cp.surfaceCompartment)) {
                 compartmentMatches = false;
             }
 

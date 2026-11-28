@@ -75,6 +75,7 @@ _KNOWN_BUILTINS = frozenset(
         "ceil",
         "cos",
         "cosh",
+        "delay",
         "e",
         "exp",
         "factorial",
@@ -905,8 +906,13 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
     if rules:
         lines += ["begin reaction rules"]
         for item in rules:
-            source_label = str(item.get("label", "")).rstrip(":")
-            name = f"{source_label}: " if source_label else ""
+            raw_label = str(item.get("label", "")).strip()
+            if not raw_label:
+                name = ""
+            elif raw_label.isdigit():
+                name = f"{raw_label} "
+            else:
+                name = f"{raw_label.rstrip(':')}: "
             arrow = "<->" if item.get("bidirectional") else "->"
             rate = ", ".join(item.get("rates", []))
             reactants = " + ".join(item["reactants"]) or "0"
@@ -3575,18 +3581,12 @@ def _pattern_v02(
         # already carries an explicit @compartment.
         if pattern.get("compartment_prefix", True):
             body = f"@{comp}:{body}"
-        elif len(raw_mols) == 1 and raw_mols[0].get("compartment") == comp:
+        elif any(m.get("compartment") == comp for m in raw_mols):
             pass
-        elif (
-            len(raw_mols) > 1
-            and all(m.get("compartment") for m in raw_mols)
-            and any(m.get("compartment") == comp for m in raw_mols)
-        ):
-            pass
-        elif raw_mols and (raw_mols[-1].get("compartment") or len(raw_mols) > 1):
-            body = f"@{comp}:{body}"
-        else:
+        elif raw_mols and not raw_mols[-1].get("compartment"):
             body = f"{body}@{comp}"
+        else:
+            body = f"@{comp}:{body}"
     if species_scopes:
         for scope in reversed(species_scopes):
             body = f"%{scope}::{body}"
@@ -3836,8 +3836,13 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
                 )
                 if not is_single_arrhenius:
                     rates.append(_expression_v02(rev_expr, model))
-            label = str(item.get("label", "")).rstrip(":")
-            prefix = f"{label}: " if label else ""
+            raw_label = str(item.get("label", "")).strip()
+            if not raw_label:
+                prefix = ""
+            elif raw_label.isdigit():
+                prefix = f"{raw_label} "
+            else:
+                prefix = f"{raw_label.rstrip(':')}: "
             line = f"  {prefix}{reactants} {arrow} {products} {', '.join(rates)}"
             modifiers = [
                 value
@@ -4694,7 +4699,12 @@ def _parse_graph_pattern(text: str) -> dict[str, Any] | None:
     """Parse a canonical BNGL species or observable pattern into a typed graph."""
     raw = text.strip()
     if not raw or raw == "0":
-        return {"species_comp": "", "quantifier": None, "molecules": []}
+        return {
+            "species_comp": "",
+            "quantifier": None,
+            "molecules": [],
+            "constant": False,
+        }
 
     quantifier: tuple[str, int] | None = None
     q_match = _QUANTIFIER_RE.match(raw)
@@ -4704,12 +4714,17 @@ def _parse_graph_pattern(text: str) -> dict[str, Any] | None:
             quantifier = (q_match.group(2), int(q_match.group(3)))
             raw = prefix
 
+    constant = False
+    if raw.startswith("$"):
+        constant = True
+        raw = raw[1:].strip()
     species_comp = ""
     if raw.startswith("@") and ":" in raw:
         colon = raw.index(":")
         species_comp = raw[1:colon].strip()
         raw = raw[colon + 1 :].lstrip(":").strip()
     if raw.startswith("$"):
+        constant = True
         raw = raw[1:].strip()
 
     # Split top-level '.' separating molecules (ignoring '.' inside parentheses).
@@ -4799,6 +4814,7 @@ def _parse_graph_pattern(text: str) -> dict[str, Any] | None:
         "species_comp": species_comp,
         "quantifier": quantifier,
         "molecules": molecules,
+        "constant": constant,
     }
 
 
@@ -4844,6 +4860,7 @@ def _rename_parsed_graph(
         "species_comp": cmap.get(sp_comp, sp_comp) if sp_comp else "",
         "quantifier": graph["quantifier"],
         "molecules": new_mols,
+        "constant": bool(graph.get("constant", False)),
     }
 
 
@@ -5546,10 +5563,17 @@ def _compartment_unit_conversion_exact(
         return factor, True
 
     if products:
+        prod_comp: str | None = None
         for sp in products:
             cname = species_comp(sp)
-            if cname in compartments:
-                return compartments[cname][1], True
+            if not cname or cname not in compartments:
+                return Fraction(1), False
+            if prod_comp is None:
+                prod_comp = cname
+            elif prod_comp != cname:
+                return Fraction(1), False
+        if prod_comp is not None:
+            return compartments[prod_comp][1], True
     return Fraction(1), False
 
 

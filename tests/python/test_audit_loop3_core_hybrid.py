@@ -27,7 +27,6 @@ require_extension()
 import bionetgen
 import bionetgen._bionetgen_cpp as cpp
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -48,7 +47,9 @@ def _generate_hybrid(bngl: str, tmp_path: Path, name: str = "model") -> Path:
     return hpp
 
 
-def _run_ode_end(bngl: str, tmp_path: Path, name: str, t_end: float = 2.0) -> dict[str, float]:
+def _run_ode_end(
+    bngl: str, tmp_path: Path, name: str, t_end: float = 2.0
+) -> dict[str, float]:
     model = _load(bngl, tmp_path, name)
     model.generate_network(max_iter=20)
     res = model.simulate(method="ode", t_end=t_end, n_steps=10)
@@ -328,9 +329,7 @@ def test_l3_11_01_deep_function_chain_and_dag_do_not_crash_or_hang():
         "begin molecule types\n  A()\n  B()\nend molecule types\n"
         "begin seed species\n  A() 10\nend seed species\n"
         "begin observables\n  Molecules Aobs A()\nend observables\n"
-        "begin functions\n"
-        + "\n".join(chain_lines)
-        + "\nend functions\n"
+        "begin functions\n" + "\n".join(chain_lines) + "\nend functions\n"
         "begin reaction rules\n  A() -> B() f1999()\nend reaction rules\n"
         "end model\n"
     )
@@ -347,9 +346,7 @@ def test_l3_11_01_deep_function_chain_and_dag_do_not_crash_or_hang():
         "begin molecule types\n  A()\n  B()\nend molecule types\n"
         "begin seed species\n  A() 10\nend seed species\n"
         "begin observables\n  Molecules Aobs A()\nend observables\n"
-        "begin functions\n"
-        + "\n".join(dag_lines)
-        + "\nend functions\n"
+        "begin functions\n" + "\n".join(dag_lines) + "\nend functions\n"
         "begin reaction rules\n  A() -> B() f27()\nend reaction rules\n"
         "end model\n"
     )
@@ -600,7 +597,9 @@ end model
 """
     orig = _run_ode_end(base.format(pop=""), tmp_path, "l09_orig")
     hpp = _generate_hybrid(
-        base.format(pop="begin population maps\n  A(s~u) -> Au_pop() 1000\nend population maps"),
+        base.format(
+            pop="begin population maps\n  A(s~u) -> Au_pop() 1000\nend population maps"
+        ),
         tmp_path,
         "l09_hyb",
     )
@@ -713,12 +712,16 @@ end model
 """
     orig_b = _run_ode_end(base_b.format(pop=""), tmp_path, "l11b_orig")
     hpp_b = _generate_hybrid(
-        base_b.format(pop="begin population maps\n  A(b,c) -> A_pop() 1000\nend population maps"),
+        base_b.format(
+            pop="begin population maps\n  A(b,c) -> A_pop() 1000\nend population maps"
+        ),
         tmp_path,
         "l11b_hyb",
     )
     hpp_b_text = hpp_b.read_text(encoding="utf-8")
-    assert "exclude_products(1, B)" in hpp_b_text or "exclude_products(1,B)" in hpp_b_text
+    assert (
+        "exclude_products(1, B)" in hpp_b_text or "exclude_products(1,B)" in hpp_b_text
+    )
     hyb_b = _run_ode_end(hpp_b_text, tmp_path, "l11b_hyb_sim")
     assert hyb_b["Adim"] == pytest.approx(orig_b["Adim"], rel=2e-2)
     assert hyb_b["Afree"] == pytest.approx(orig_b["Afree"], rel=2e-2)
@@ -753,7 +756,9 @@ end model
 """
     orig = _run_ode_end(base.format(pop=""), tmp_path, "l12_orig")
     hpp = _generate_hybrid(
-        base.format(pop="begin population maps\n  A(s~u) -> Au_pop() 1000\nend population maps"),
+        base.format(
+            pop="begin population maps\n  A(s~u) -> Au_pop() 1000\nend population maps"
+        ),
         tmp_path,
         "l12_hyb",
     )
@@ -819,11 +824,15 @@ end reaction rules
 end model
 """
     hpp_sat = _generate_hybrid(
-        base_sat.format(pop="begin population maps\n  A(b,s~u) -> Au_pop() 1000\nend population maps"),
+        base_sat.format(
+            pop="begin population maps\n  A(b,s~u) -> Au_pop() 1000\nend population maps"
+        ),
         tmp_path,
         "l13b_hyb",
     )
-    hyb_sat = _run_ode_end(hpp_sat.read_text(encoding="utf-8"), tmp_path, "l13b_hyb_sim")
+    hyb_sat = _run_ode_end(
+        hpp_sat.read_text(encoding="utf-8"), tmp_path, "l13b_hyb_sim"
+    )
     assert hyb_sat["Adim"] > 1.0
 
 
@@ -865,7 +874,9 @@ end model
         tmp_path,
         "l14a_hyb",
     )
-    hyb_endo = _run_ode_end(hpp_endo.read_text(encoding="utf-8"), tmp_path, "l14a_hyb_sim")
+    hyb_endo = _run_ode_end(
+        hpp_endo.read_text(encoding="utf-8"), tmp_path, "l14a_hyb_sim"
+    )
     assert hyb_endo["L_en"] == pytest.approx(orig_endo["L_en"], rel=2e-2)
     assert hyb_endo["R_em"] == pytest.approx(orig_endo["R_em"], rel=2e-2)
 
@@ -905,7 +916,9 @@ end model
         tmp_path,
         "l14b_hyb",
     )
-    hyb_span = _run_ode_end(hpp_span.read_text(encoding="utf-8"), tmp_path, "l14b_hyb_sim")
+    hyb_span = _run_ode_end(
+        hpp_span.read_text(encoding="utf-8"), tmp_path, "l14b_hyb_sim"
+    )
     assert hyb_span["L_ec"] == pytest.approx(orig_span["L_ec"], rel=1e-3)
     assert hyb_span["L_free"] == pytest.approx(orig_span["L_free"], rel=1e-3)
 
@@ -937,7 +950,9 @@ end model
 """
     orig = _run_ode_end(base.format(pop=""), tmp_path, "l15_orig")
     hpp = _generate_hybrid(
-        base.format(pop="begin population maps\n  A(b,c!1).C(a!1) -> AC_pop() 1000\nend population maps"),
+        base.format(
+            pop="begin population maps\n  A(b,c!1).C(a!1) -> AC_pop() 1000\nend population maps"
+        ),
         tmp_path,
         "l15_hyb",
     )
@@ -952,7 +967,9 @@ end model
 # ==============================================================================
 
 
-def test_l3_07_14_local_function_species_observable_clamps_to_species_count(tmp_path: Path):
+def test_l3_07_14_local_function_species_observable_clamps_to_species_count(
+    tmp_path: Path,
+):
     bngl = """begin model
 begin molecule types
   A(b,s~0~1)
@@ -975,5 +992,7 @@ end model
 """
     obs = _run_ode_end(bngl, tmp_path, "l07_14", t_end=0.5)
     # Monomer rate = 0.5*(1+0) = 0.5; Dimer rate = 0.5*(1+3*1) = 2.0 (NOT 3.5!)
-    expected = 150.0 * (1.0 - math.exp(-0.5 * 0.5)) + 300.0 * (1.0 - math.exp(-2.0 * 0.5))
+    expected = 150.0 * (1.0 - math.exp(-0.5 * 0.5)) + 300.0 * (
+        1.0 - math.exp(-2.0 * 0.5)
+    )
     assert obs["A1"] == pytest.approx(expected, rel=1e-4)

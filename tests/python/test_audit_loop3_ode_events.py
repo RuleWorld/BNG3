@@ -39,10 +39,14 @@ end reaction rules
 end model
 """
     m, n = _parse_and_generate(bngl)
-    res = cpp.simulate_ode(m, n, method="cvode", t_end=2.0, n_steps=4, rtol=1e-10, atol=1e-12)
+    res = cpp.simulate_ode(
+        m, n, method="cvode", t_end=2.0, n_steps=4, rtol=1e-10, atol=1e-12
+    )
     expected_ap = 10.0 * math.exp(-1.0)
     assert math.isclose(res["observables"]["Ap"][-1], expected_ap, rel_tol=1e-6)
-    assert math.isclose(res["observables"]["Btot"][-1], 10.0 - expected_ap, rel_tol=1e-6)
+    assert math.isclose(
+        res["observables"]["Btot"][-1], 10.0 - expected_ap, rel_tol=1e-6
+    )
 
 
 def test_l3_04_01_ida_algebraic_event_trigger():
@@ -89,7 +93,9 @@ end model
         atol=1e-12,
         algebraic_rules=[("Z_obs", "Z_obs - 2 * X_obs")],
     )
-    assert math.isclose(res_a["observables"]["Flag_obs"][-1], 1.5, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(
+        res_a["observables"]["Flag_obs"][-1], 1.5, rel_tol=1e-6, abs_tol=1e-6
+    )
 
     bngl_b = """
 begin model
@@ -215,11 +221,22 @@ end model
 """
     m, n = _parse_and_generate(bngl)
     res = cpp.simulate_ode(
-        m, n, method="cvode", t_start=100.0, t_end=104.0, n_steps=4, rtol=1e-10, atol=1e-12
+        m,
+        n,
+        method="cvode",
+        t_start=100.0,
+        t_end=104.0,
+        n_steps=4,
+        rtol=1e-10,
+        atol=1e-12,
     )
     assert math.isclose(res["observables"]["X_obs"][1], 0.5, rel_tol=1e-6, abs_tol=1e-6)
-    assert math.isclose(res["observables"]["X_obs"][-1], 8.0, rel_tol=1e-6, abs_tol=1e-6)
-    assert math.isclose(res["observables"]["Y_obs"][1], 100.0, rel_tol=1e-6, abs_tol=1e-4)
+    assert math.isclose(
+        res["observables"]["X_obs"][-1], 8.0, rel_tol=1e-6, abs_tol=1e-6
+    )
+    assert math.isclose(
+        res["observables"]["Y_obs"][1], 100.0, rel_tol=1e-6, abs_tol=1e-4
+    )
 
 
 def test_l3_04_04_user_param_t_not_hijacked_by_event_clock():
@@ -287,7 +304,9 @@ end reaction rules
 end model
 """
     m1, n1 = _parse_and_generate(bngl_neg_delay)
-    with pytest.raises(RuntimeError, match="delay duration must be finite and nonnegative"):
+    with pytest.raises(
+        RuntimeError, match="delay duration must be finite and nonnegative"
+    ):
         cpp.simulate_ode(m1, n1, method="cvode", t_end=2.0, n_steps=4)
 
     bngl_missing_tfun = """
@@ -335,8 +354,12 @@ end reaction rules
 end model
 """
     m3, n3 = _parse_and_generate(bngl_valid_tfun)
-    r3 = cpp.simulate_ode(m3, n3, method="cvode", t_end=2.0, n_steps=4, rtol=1e-9, atol=1e-12)
-    assert math.isclose(r3["observables"]["X_obs"][-1], 10.0, rel_tol=1e-5, abs_tol=1e-5)
+    r3 = cpp.simulate_ode(
+        m3, n3, method="cvode", t_end=2.0, n_steps=4, rtol=1e-9, atol=1e-12
+    )
+    assert math.isclose(
+        r3["observables"]["X_obs"][-1], 10.0, rel_tol=1e-5, abs_tol=1e-5
+    )
 
     obs_tf = tmp_path / "obs_rates.tfun"
     obs_tf.write_text("0 0.05\n150 0.3\n300 0.6\n", encoding="utf-8")
@@ -363,7 +386,9 @@ end reaction rules
 end model
 """
     m4, n4 = _parse_and_generate(bngl_obs_tfun)
-    r4_ode = cpp.simulate_ode(m4, n4, method="cvode", t_end=2.0, n_steps=10, rtol=1e-9, atol=1e-12)
+    r4_ode = cpp.simulate_ode(
+        m4, n4, method="cvode", t_end=2.0, n_steps=10, rtol=1e-9, atol=1e-12
+    )
     r4_ssa = cpp.simulate_ssa(m4, n4, t_end=2.0, n_steps=5, seed=7)
     assert r4_ode["observables"]["B_tot"][-1] > 150.0
     assert r4_ssa["observables"]["B_tot"][-1] > 100.0
@@ -408,7 +433,14 @@ end model
 """
     m, n = _parse_and_generate(bngl)
     r_cv = cpp.simulate_ode(
-        m, n, method="cvode", t_end=2.0, n_steps=10, rtol=1e-10, atol=1e-12, max_step=0.01
+        m,
+        n,
+        method="cvode",
+        t_end=2.0,
+        n_steps=10,
+        rtol=1e-10,
+        atol=1e-12,
+        max_step=0.01,
     )
     r_ida = cpp.simulate_ode(
         m,
@@ -422,9 +454,13 @@ end model
         algebraic_rules=[("Z_obs", "Z_obs - 2 * X_obs")],
     )
     assert math.isclose(r_cv["observables"]["Y_obs"][5], 0.0, abs_tol=1e-6)
-    assert math.isclose(r_cv["observables"]["Y_obs"][9], 5.0 / 3.0, rel_tol=1e-5, abs_tol=1e-5)
+    assert math.isclose(
+        r_cv["observables"]["Y_obs"][9], 5.0 / 3.0, rel_tol=1e-5, abs_tol=1e-5
+    )
     assert math.isclose(r_ida["observables"]["Y_obs"][5], 0.0, abs_tol=1e-6)
-    assert math.isclose(r_ida["observables"]["Y_obs"][9], 5.0 / 3.0, rel_tol=1e-5, abs_tol=1e-5)
+    assert math.isclose(
+        r_ida["observables"]["Y_obs"][9], 5.0 / 3.0, rel_tol=1e-5, abs_tol=1e-5
+    )
 
 
 def test_l3_04_07_zero_species_executes_bng3_events():
@@ -535,8 +571,12 @@ end reaction rules
 end model
 """
     m, n = _parse_and_generate(bngl)
-    res = cpp.simulate_ode(m, n, method="cvode", t_end=10.0, n_steps=5, rtol=1e-8, atol=1e-10)
-    assert math.isclose(res["observables"]["X_obs"][-1], 10.0, rel_tol=1e-4, abs_tol=1e-4)
+    res = cpp.simulate_ode(
+        m, n, method="cvode", t_end=10.0, n_steps=5, rtol=1e-8, atol=1e-10
+    )
+    assert math.isclose(
+        res["observables"]["X_obs"][-1], 10.0, rel_tol=1e-4, abs_tol=1e-4
+    )
 
 
 def test_l3_04_10_steady_state_does_not_stop_early_on_time_dependent_rates():
@@ -562,7 +602,13 @@ end model
 """
     m1, n1 = _parse_and_generate(bngl_ramp)
     r1 = cpp.simulate_ode(
-        m1, n1, method="cvode", t_end=4.0, n_steps=4, steady_state=True, steady_state_tol=1e-6
+        m1,
+        n1,
+        method="cvode",
+        t_end=4.0,
+        n_steps=4,
+        steady_state=True,
+        steady_state_tol=1e-6,
     )
     assert math.isclose(r1["time"][-1], 4.0)
     assert math.isclose(r1["observables"]["X_obs"][-1], 10.0, rel_tol=1e-4)
@@ -591,7 +637,13 @@ end model
 """
     m2, n2 = _parse_and_generate(bngl_sin)
     r2_cv = cpp.simulate_ode(
-        m2, n2, method="cvode", t_end=3.0, n_steps=3, steady_state=True, steady_state_tol=1e-6
+        m2,
+        n2,
+        method="cvode",
+        t_end=3.0,
+        n_steps=3,
+        steady_state=True,
+        steady_state_tol=1e-6,
     )
     r2_ida = cpp.simulate_ode(
         m2,
@@ -721,7 +773,9 @@ end reaction rules
 end model
 """
     m, n = _parse_and_generate(bngl)
-    r_direct = cpp.simulate_ode(m, n, method="cvode", t_end=1.0, n_steps=10, rtol=1e-8, atol=1e-10)
+    r_direct = cpp.simulate_ode(
+        m, n, method="cvode", t_end=1.0, n_steps=10, rtol=1e-8, atol=1e-10
+    )
 
     src_path = tmp_path / "m.bngl"
     src_path.write_text(
@@ -746,12 +800,18 @@ end actions
 
     gdat_lines = [
         line.strip()
-        for line in (tmp_path / "r_reload.gdat").read_text(encoding="utf-8").splitlines()
+        for line in (tmp_path / "r_reload.gdat")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line.strip() and not line.startswith("#")
     ]
     last = [float(x) for x in gdat_lines[-1].split()]
-    assert math.isclose(last[1], r_direct["observables"]["P_obs"][-1], rel_tol=1e-5, abs_tol=1e-5)
-    assert math.isclose(last[2], r_direct["observables"]["Q_obs"][-1], rel_tol=1e-5, abs_tol=1e-5)
+    assert math.isclose(
+        last[1], r_direct["observables"]["P_obs"][-1], rel_tol=1e-5, abs_tol=1e-5
+    )
+    assert math.isclose(
+        last[2], r_direct["observables"]["Q_obs"][-1], rel_tol=1e-5, abs_tol=1e-5
+    )
 
 
 def test_l3_02_13_direct_4arg_hill_uses_named_substrate():
@@ -784,10 +844,16 @@ end reaction rules
 end model
 """
     m, n = _parse_and_generate(bngl)
-    res = cpp.simulate_ode(m, n, method="cvode", t_end=1.0, n_steps=10, rtol=1e-10, atol=1e-12)
+    res = cpp.simulate_ode(
+        m, n, method="cvode", t_end=1.0, n_steps=10, rtol=1e-10, atol=1e-12
+    )
     # X_obs = 10 -> Hill(2, 5, 2, 10) = 2 * 100 / 125 = 1.6 -> A(1) = 20 - 1.6 = 18.4
-    assert math.isclose(res["observables"]["A_obs"][-1], 18.4, rel_tol=1e-6, abs_tol=1e-6)
-    assert math.isclose(res["observables"]["P_obs"][-1], 1.6, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(
+        res["observables"]["A_obs"][-1], 18.4, rel_tol=1e-6, abs_tol=1e-6
+    )
+    assert math.isclose(
+        res["observables"]["P_obs"][-1], 1.6, rel_tol=1e-6, abs_tol=1e-6
+    )
 
 
 def test_l3_03_07_prefix_compartment_observable_with_molecule_compartments():
@@ -871,6 +937,7 @@ end model
 
 def test_l3_11_10_distrib_poisson_zero_and_large_mean():
     """L3-11-10: distrib_poisson(0) returns 0 without UB and lambda > 1e9 uses normal approx."""
+
     def run_poisson(lam: str) -> float:
         bngl = f"""
 begin model

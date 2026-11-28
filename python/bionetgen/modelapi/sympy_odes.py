@@ -6,13 +6,15 @@ from pathlib import Path
 import re
 import tempfile
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 try:
     import sympy as sp
+    from sympy.logic.boolalg import Boolean as _SympyBoolean
     from sympy.parsing.sympy_parser import parse_expr, standard_transformations
 except ImportError:  # pragma: no cover - exercised when optional sympy missing
     sp = None  # type: ignore[assignment]
+    _SympyBoolean = None  # type: ignore[assignment]
     parse_expr = None  # type: ignore[assignment]
     standard_transformations = None  # type: ignore[assignment]
 
@@ -199,33 +201,7 @@ def extract_odes_from_mexfile(mex_c_path: str) -> SympyOdes:
 
     local_dict: Dict[str, object] = {s.name: s for s in species_symbols}
     local_dict.update({p.name: p for p in param_symbols})
-    local_dict.update(
-        {
-            "t": t,
-            "time": t,
-            "Pow": sp.Pow,
-            "Abs": sp.Abs,
-            "Max": sp.Max,
-            "Min": sp.Min,
-            "exp": sp.exp,
-            "log": sp.log,
-            "ln": sp.log,
-            "log10": lambda x: sp.log(x, 10),
-            "sqrt": sp.sqrt,
-            "sin": sp.sin,
-            "cos": sp.cos,
-            "tan": sp.tan,
-            "asin": sp.asin,
-            "acos": sp.acos,
-            "atan": sp.atan,
-            "sinh": sp.sinh,
-            "cosh": sp.cosh,
-            "tanh": sp.tanh,
-            "floor": sp.floor,
-            "ceil": sp.ceiling,
-            "pi": sp.pi,
-        }
-    )
+    local_dict.update(_math_local_dict(t))
 
     odes: List[sp.Expr] = [sp.Integer(0) for _ in range(max_idx + 1)]
     for idx, expr in eq_map.items():
@@ -299,33 +275,7 @@ def _extract_odes_from_cvode_mex(text: str, mex_c_path: str) -> SympyOdes:
     local_dict.update({e.name: e for e in expr_syms})
     local_dict.update({o.name: o for o in obs_syms})
     local_dict.update({r.name: r for r in rate_syms})
-    local_dict.update(
-        {
-            "t": t,
-            "time": t,
-            "Pow": sp.Pow,
-            "Abs": sp.Abs,
-            "Max": sp.Max,
-            "Min": sp.Min,
-            "exp": sp.exp,
-            "log": sp.log,
-            "ln": sp.log,
-            "log10": lambda x: sp.log(x, 10),
-            "sqrt": sp.sqrt,
-            "sin": sp.sin,
-            "cos": sp.cos,
-            "tan": sp.tan,
-            "asin": sp.asin,
-            "acos": sp.acos,
-            "atan": sp.atan,
-            "sinh": sp.sinh,
-            "cosh": sp.cosh,
-            "tanh": sp.tanh,
-            "floor": sp.floor,
-            "ceil": sp.ceiling,
-            "pi": sp.pi,
-        }
-    )
+    local_dict.update(_math_local_dict(t))
 
     def _parse_rhs(rhs: str) -> sp.Expr:
         # BioNetGen's writeMexfile can emit placeholder non-code text for
@@ -435,33 +385,7 @@ def _extract_odes_from_cpp_mex(text: str, mex_c_path: str) -> SympyOdes:
     local_dict.update({e.name: e for e in expr_syms})
     local_dict.update({o.name: o for o in obs_syms})
     local_dict.update({r.name: r for r in rate_syms})
-    local_dict.update(
-        {
-            "t": t,
-            "time": t,
-            "Pow": sp.Pow,
-            "Abs": sp.Abs,
-            "Max": sp.Max,
-            "Min": sp.Min,
-            "exp": sp.exp,
-            "log": sp.log,
-            "ln": sp.log,
-            "log10": lambda x: sp.log(x, 10),
-            "sqrt": sp.sqrt,
-            "sin": sp.sin,
-            "cos": sp.cos,
-            "tan": sp.tan,
-            "asin": sp.asin,
-            "acos": sp.acos,
-            "atan": sp.atan,
-            "sinh": sp.sinh,
-            "cosh": sp.cosh,
-            "tanh": sp.tanh,
-            "floor": sp.floor,
-            "ceil": sp.ceiling,
-            "pi": sp.pi,
-        }
-    )
+    local_dict.update(_math_local_dict(t))
 
     def parse_rhs(rhs: str) -> sp.Expr:
         cleaned = _normalize_expr(rhs)
@@ -681,13 +605,231 @@ def _extract_ode_assignments(text: str) -> Dict[int, str]:
     return eq_map
 
 
+def _bng_is_bool(val: Any) -> bool:
+    return isinstance(val, bool) or (
+        _SympyBoolean is not None and isinstance(val, _SympyBoolean)
+    )
+
+
+def _bng_is_zero(val: Any) -> bool:
+    return val == 0 or (isinstance(val, sp.Basic) and val.is_zero is True)
+
+
+def _bng_cond(cond: Any) -> Any:
+    if isinstance(cond, bool):
+        return sp.true if cond else sp.false
+    if _bng_is_bool(cond):
+        return cond
+    return sp.Ne(cond, 0)
+
+
+def _bng_eq(lhs: Any, rhs: Any) -> Any:
+    lhs_bool = _bng_is_bool(lhs)
+    rhs_bool = _bng_is_bool(rhs)
+    if lhs_bool and _bng_is_zero(rhs):
+        return sp.Not(lhs)
+    if rhs_bool and _bng_is_zero(lhs):
+        return sp.Not(rhs)
+    if lhs_bool and rhs_bool:
+        return sp.Equivalent(lhs, rhs)
+    return sp.Eq(lhs, rhs)
+
+
+def _bng_ne(lhs: Any, rhs: Any) -> Any:
+    lhs_bool = _bng_is_bool(lhs)
+    rhs_bool = _bng_is_bool(rhs)
+    if lhs_bool and _bng_is_zero(rhs):
+        return lhs
+    if rhs_bool and _bng_is_zero(lhs):
+        return rhs
+    if lhs_bool and rhs_bool:
+        return sp.Xor(lhs, rhs)
+    return sp.Ne(lhs, rhs)
+
+
+def _math_local_dict(t: sp.Symbol) -> Dict[str, object]:
+    return {
+        "t": t,
+        "time": t,
+        "Pow": sp.Pow,
+        "Abs": sp.Abs,
+        "Max": sp.Max,
+        "Min": sp.Min,
+        "Piecewise": sp.Piecewise,
+        "And": sp.And,
+        "Or": sp.Or,
+        "Not": sp.Not,
+        "Eq": sp.Eq,
+        "Ne": sp.Ne,
+        "_bng_cond": _bng_cond,
+        "_bng_eq": _bng_eq,
+        "_bng_ne": _bng_ne,
+        "exp": sp.exp,
+        "log": sp.log,
+        "ln": sp.log,
+        "log10": lambda x: sp.log(x, 10),
+        "log2": lambda x: sp.log(x, 2),
+        "sqrt": sp.sqrt,
+        "sin": sp.sin,
+        "cos": sp.cos,
+        "tan": sp.tan,
+        "asin": sp.asin,
+        "acos": sp.acos,
+        "atan": sp.atan,
+        "sinh": sp.sinh,
+        "cosh": sp.cosh,
+        "tanh": sp.tanh,
+        "asinh": sp.asinh,
+        "acosh": sp.acosh,
+        "atanh": sp.atanh,
+        "floor": sp.floor,
+        "ceil": sp.ceiling,
+        "rint": lambda x: sp.floor(x + sp.Rational(1, 2)),
+        "fmod": sp.Mod,
+        "pi": sp.pi,
+        "E": sp.E,
+    }
+
+
+def _strip_outer_parens(expr: str) -> str:
+    text = expr.strip()
+    while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+        depth = 0
+        matched = True
+        for idx, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(text) - 1:
+                    matched = False
+                    break
+        if matched and depth == 0:
+            text = text[1:-1].strip()
+        else:
+            break
+    return text
+
+
+def _split_top_level_ops(
+    expr: str, ops: Tuple[str, ...]
+) -> Optional[Tuple[str, str, str]]:
+    depth = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif depth == 0:
+            for op in ops:
+                if expr.startswith(op, i):
+                    return expr[:i].strip(), op, expr[i + len(op) :].strip()
+        i += 1
+    return None
+
+
+def _rewrite_c_bool_operand(expr: str) -> str:
+    text = _rewrite_c_ternary(expr.strip())
+    inner = _strip_outer_parens(text)
+    if _split_top_level_ops(inner, ("||", "&&", "==", "!=")) is not None:
+        return _rewrite_c_bool(inner)
+    return text
+
+
+def _rewrite_c_bool(expr: str) -> str:
+    text = _rewrite_c_ternary(expr.strip())
+    inner = _strip_outer_parens(text)
+    split = _split_top_level_ops(inner, ("||",))
+    if split is not None:
+        lhs, _, rhs = split
+        return f"Or({_rewrite_c_bool(lhs)}, {_rewrite_c_bool(rhs)})"
+    split = _split_top_level_ops(inner, ("&&",))
+    if split is not None:
+        lhs, _, rhs = split
+        return f"And({_rewrite_c_bool(lhs)}, {_rewrite_c_bool(rhs)})"
+    split = _split_top_level_ops(inner, ("==", "!="))
+    if split is not None:
+        lhs, op, rhs = split
+        fn = "_bng_eq" if op == "==" else "_bng_ne"
+        return f"{fn}({_rewrite_c_bool_operand(lhs)}, {_rewrite_c_bool_operand(rhs)})"
+    return f"_bng_cond({inner})"
+
+
+def _rewrite_c_ternary(expr: str) -> str:
+    if "?" not in expr:
+        return expr
+    n = len(expr)
+    depth = 0
+    q_pos = -1
+    for i, ch in enumerate(expr):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "?" and depth == 0:
+            q_pos = i
+            break
+    if q_pos != -1:
+        depth = 0
+        ternary_depth = 0
+        colon_pos = -1
+        for i in range(q_pos + 1, n):
+            ch = expr[i]
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth -= 1
+            elif depth == 0:
+                if ch == "?":
+                    ternary_depth += 1
+                elif ch == ":":
+                    if ternary_depth == 0:
+                        colon_pos = i
+                        break
+                    ternary_depth -= 1
+        if colon_pos != -1:
+            cond_str = _rewrite_c_bool(expr[:q_pos])
+            true_str = _rewrite_c_ternary(expr[q_pos + 1 : colon_pos].strip())
+            false_str = _rewrite_c_ternary(expr[colon_pos + 1 :].strip())
+            return f"Piecewise(({true_str}, {cond_str}), ({false_str}, True))"
+
+    # No top-level ternary: recursively rewrite any parenthesized subexpressions.
+    out: List[str] = []
+    i = 0
+    while i < n:
+        if expr[i] == "(":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if expr[j] == "(":
+                    depth += 1
+                elif expr[j] == ")":
+                    depth -= 1
+                j += 1
+            inner = expr[i + 1 : j - 1]
+            if "?" in inner:
+                out.append("(" + _rewrite_c_ternary(inner) + ")")
+            else:
+                out.append(expr[i:j])
+            i = j
+        else:
+            out.append(expr[i])
+            i += 1
+    return "".join(out)
+
+
 def _normalize_expr(expr: str) -> str:
     expr = re.sub(r"\(\s*(?:realtype|double|float|int)\s*\)", "", expr)
     expr = re.sub(r"\bpow\s*\(", "Pow(", expr)
     expr = re.sub(r"\bfabs\s*\(", "Abs(", expr)
     expr = re.sub(r"\bfmax\s*\(", "Max(", expr)
     expr = re.sub(r"\bfmin\s*\(", "Min(", expr)
-    expr = expr.replace("M_PI", "pi")
+    expr = re.sub(r"\bM_PI\b", "pi", expr)
+    expr = re.sub(r"\bM_E\b", "E", expr)
+    expr = _rewrite_c_ternary(expr)
     return expr
 
 

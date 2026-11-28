@@ -53,7 +53,11 @@ def _run_nfcore_ensemble(
         )
         for name in obs_names:
             series = np.asarray(res["observables"][name], dtype=float)
-            val = float(np.mean(series[tail_slice])) if tail_slice is not None else float(series[-1])
+            val = (
+                float(np.mean(series[tail_slice]))
+                if tail_slice is not None
+                else float(series[-1])
+            )
             samples[name].append(val)
     out: dict[str, tuple[float, float]] = {}
     for name, vals in samples.items():
@@ -83,7 +87,9 @@ def _assert_close_to_oracle(
 
 
 def _parse_gdat(path: Path) -> dict[str, np.ndarray]:
-    lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    lines = [
+        ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
     header = lines[0].lstrip("#").split()
     rows = np.asarray(
         [[float(x) for x in ln.split()] for ln in lines[1:] if not ln.startswith("#")],
@@ -221,7 +227,9 @@ end reaction rules
 end model
 """
     analytic_dor = 200.0 * (1.0 - math.exp(-2.0))
-    ens_dor = _run_nfcore_ensemble(src_dor_time, ["A1"], t_end=1.0, n_steps=4, n_runs=16)
+    ens_dor = _run_nfcore_ensemble(
+        src_dor_time, ["A1"], t_end=1.0, n_steps=4, n_runs=16
+    )
     _assert_close_to_oracle(*ens_dor["A1"], analytic_dor)
 
     src_nan = """
@@ -244,7 +252,9 @@ end reaction rules
 end model
 """
     with pytest.raises(RuntimeError):
-        cpp.simulate_nf(cpp.parse_string(src_nan), t_end=0.2, n_steps=4, seed=1, require_direct=True)
+        cpp.simulate_nf(
+            cpp.parse_string(src_nan), t_end=0.2, n_steps=4, seed=1, require_direct=True
+        )
 
 
 def test_l3_01_01_user_declared_t_not_shadowed_by_time() -> None:
@@ -271,7 +281,9 @@ end reaction rules
 end model
 """
     exact_a = 200.0 * (1.0 - math.exp(-1.0))
-    ens_a = _run_nfcore_ensemble(src_param_only, ["B_tot"], t_end=2.0, n_steps=4, n_runs=16)
+    ens_a = _run_nfcore_ensemble(
+        src_param_only, ["B_tot"], t_end=2.0, n_steps=4, n_runs=16
+    )
     _assert_close_to_oracle(*ens_a["B_tot"], exact_a)
 
     src_param_and_time = """
@@ -300,7 +312,9 @@ end reaction rules
 end model
 """
     exact_b = 200.0 * (1.0 - math.exp(-0.6))
-    ens_b = _run_nfcore_ensemble(src_param_and_time, ["B_tot"], t_end=2.0, n_steps=4, n_runs=16)
+    ens_b = _run_nfcore_ensemble(
+        src_param_and_time, ["B_tot"], t_end=2.0, n_steps=4, n_runs=16
+    )
     _assert_close_to_oracle(*ens_b["B_tot"], exact_b)
 
     src_obs_t = """
@@ -408,9 +422,13 @@ end model
     ens_sat = _run_nfcore_ensemble(src_sat, ["A1"], t_end=1.0, n_steps=4, n_runs=16)
     _assert_close_to_oracle(*ens_sat["A1"], ode_sat["A1"])
 
-    src_sat_prod = src_sat.replace("exclude_reactants(1, C())", "exclude_products(1, C())")
+    src_sat_prod = src_sat.replace(
+        "exclude_reactants(1, C())", "exclude_products(1, C())"
+    )
     ode_sat_p = _run_ode_final(src_sat_prod, ["A1"], t_end=1.0)
-    ens_sat_p = _run_nfcore_ensemble(src_sat_prod, ["A1"], t_end=1.0, n_steps=4, n_runs=16)
+    ens_sat_p = _run_nfcore_ensemble(
+        src_sat_prod, ["A1"], t_end=1.0, n_steps=4, n_runs=16
+    )
     _assert_close_to_oracle(*ens_sat_p["A1"], ode_sat_p["A1"])
 
     src_hill = """
@@ -460,7 +478,9 @@ begin reaction rules
 end reaction rules
 end model
 """
-    ens_tr = _run_nfcore_ensemble(src_totalrate, ["A1"], t_end=0.5, n_steps=4, n_runs=16)
+    ens_tr = _run_nfcore_ensemble(
+        src_totalrate, ["A1"], t_end=0.5, n_steps=4, n_runs=16
+    )
     _assert_close_to_oracle(*ens_tr["A1"], 50.0)
 
 
@@ -576,7 +596,9 @@ end reaction rules
 end model
 """
     exact_y = 200.0 * (1.0 - math.exp(-0.005 * (100.0 + 150.0) * 1.0))
-    ens = _run_nfcore_ensemble(src, ["Mol_AA", "Sp_AB", "Y_tot"], t_end=1.0, n_steps=4, n_runs=16)
+    ens = _run_nfcore_ensemble(
+        src, ["Mol_AA", "Sp_AB", "Y_tot"], t_end=1.0, n_steps=4, n_runs=16
+    )
     assert ens["Mol_AA"][0] == pytest.approx(100.0, abs=1e-9)
     assert ens["Sp_AB"][0] == pytest.approx(150.0, abs=1e-9)
     _assert_close_to_oracle(*ens["Y_tot"], exact_y)
@@ -662,7 +684,13 @@ end model
 """
     ode = _run_ode_final(src, ["Bonds"], t_end=5.0)
     ens = _run_nfcore_ensemble(
-        src, ["Bonds"], t_end=5.0, n_steps=10, n_runs=24, require_direct=False, tail_slice=slice(5, None)
+        src,
+        ["Bonds"],
+        t_end=5.0,
+        n_steps=10,
+        n_runs=24,
+        require_direct=False,
+        tail_slice=slice(5, None),
     )
     _assert_close_to_oracle(*ens["Bonds"], ode["Bonds"])
 
@@ -828,7 +856,12 @@ end reaction rules
 end model
 """
     ens_u = _run_nfcore_ensemble(
-        src_unbound, ["A0", "A1"], t_end=8.0, n_steps=10, n_runs=12, tail_slice=slice(5, None)
+        src_unbound,
+        ["A0", "A1"],
+        t_end=8.0,
+        n_steps=10,
+        n_runs=12,
+        tail_slice=slice(5, None),
     )
     _assert_close_to_oracle(*ens_u["A0"], 200.0)
     _assert_close_to_oracle(*ens_u["A1"], 200.0)
@@ -886,7 +919,9 @@ end model
     _assert_close_to_oracle(*ens_c["AB1"], ab1_eq, rel_tol=0.06)
 
 
-def test_l3_08_05_species_prefix_compartment_on_cross_compartment_energy_pattern() -> None:
+def test_l3_08_05_species_prefix_compartment_on_cross_compartment_energy_pattern() -> (
+    None
+):
     """L3-08-05: Species-prefix @PM:L(r!1).R(l!1) matches cross-compartment L@EC.R@PM."""
     src = """
 begin model
@@ -922,9 +957,9 @@ end model
 """
     K = math.exp(3.0) / 50.0
     N = 40.0
-    exact_lr = ((2.0 * K * N + 1.0) - math.sqrt((2.0 * K * N + 1.0) ** 2 - 4.0 * K * K * N * N)) / (
-        2.0 * K
-    )
+    exact_lr = (
+        (2.0 * K * N + 1.0) - math.sqrt((2.0 * K * N + 1.0) ** 2 - 4.0 * K * K * N * N)
+    ) / (2.0 * K)
     ens = _run_nfcore_ensemble(
         src, ["LR"], t_end=10.0, n_steps=20, n_runs=16, tail_slice=slice(10, None)
     )

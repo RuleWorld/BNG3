@@ -224,31 +224,29 @@ class BNGParser:
                     if arg_name in self.alist.irregular_args:
                         arg_type = self.alist.irregular_args[arg_name]
                         if arg_type == "dict":
-                            start_curly = action_list.pop(0)
-                            if start_curly != "{":
-                                raise BNGParseError(
-                                    self.bngfile.path,
-                                    f"Action {action} is malformed",
-                                )
-                            value_str = "{"
-                            end_curly = None
-                            while end_curly is None:
-                                dict_key = action_list.pop(0)
-                                if dict_key == "}":
-                                    end_curly = dict_key
-                                else:
-                                    if len(value_str) > 1:
-                                        value_str += ","
-                                    dict_conn = action_list.pop(0)
-                                    dict_val = action_list.pop(0)
-                                    if dict_conn != "=>":
-                                        raise BNGParseError(
-                                            self.bngfile.path,
-                                            f"Action {action} is malformed",
-                                        )
-                                    value_str += dict_key + dict_conn + dict_val
-                            value_str += "}"
-                            arg_value = value_str
+                            if action_list and action_list[0] == "{":
+                                action_list.pop(0)
+                                value_str = "{"
+                                end_curly = None
+                                while end_curly is None:
+                                    dict_key = action_list.pop(0)
+                                    if dict_key == "}":
+                                        end_curly = dict_key
+                                    else:
+                                        if len(value_str) > 1:
+                                            value_str += ","
+                                        dict_conn = action_list.pop(0)
+                                        dict_val = action_list.pop(0)
+                                        if dict_conn != "=>":
+                                            raise BNGParseError(
+                                                self.bngfile.path,
+                                                f"Action {action} is malformed",
+                                            )
+                                        value_str += dict_key + dict_conn + dict_val
+                                value_str += "}"
+                                arg_value = value_str
+                            else:
+                                arg_value = action_list.pop(0)
                         elif arg_type == "list":
                             start_curly = action_list.pop(0)
                             if start_curly != "[":

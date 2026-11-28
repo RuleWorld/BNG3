@@ -504,7 +504,9 @@ end model
 
 
 @pytest.mark.parametrize("bad_dim", ["-1", "1.5"])
-def test_compartment_non_integer_or_negative_spatial_dimension_syntax_rejected(bad_dim: str):
+def test_compartment_non_integer_or_negative_spatial_dimension_syntax_rejected(
+    bad_dim: str,
+):
     bngl = f"""begin model
 begin compartments
   EC {bad_dim} 1.0

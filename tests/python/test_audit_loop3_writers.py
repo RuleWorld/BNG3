@@ -93,12 +93,16 @@ end model
     # Must parse as valid XML and pass libSBML consistency with zero errors
     ET.fromstring(sbml_xml)
     doc = libsbml.readSBMLFromString(sbml_xml)
-    assert doc.getNumErrors() == 0, [doc.getError(i).getMessage() for i in range(doc.getNumErrors())]
+    assert doc.getNumErrors() == 0, [
+        doc.getError(i).getMessage() for i in range(doc.getNumErrors())
+    ]
 
     rr = roadrunner.RoadRunner(sbml_xml)
     rr.timeCourseSelections = ["time", "B_tot"]
     rr_res = rr.simulate(0.0, 5.0, 51)
-    assert float(rr_res[-1, 1]) == pytest.approx(float(ode_res.observables["B_tot"][-1]), rel=1e-3)
+    assert float(rr_res[-1, 1]) == pytest.approx(
+        float(ode_res.observables["B_tot"][-1]), rel=1e-3
+    )
 
 
 def test_sbml_writer_file_backed_tfun_loads_table(tmp_path: Path):
@@ -177,9 +181,15 @@ end model
 
     xml_path = tmp_path / "mol_comp_multi.xml"
     xml_path.write_text(xml_str, encoding="utf-8")
-    rt_res = bionetgen.from_sbml(str(xml_path)).simulate(method="ode", t_end=5.0, n_steps=50)
-    assert float(rt_res.observables["AB"][-1]) == pytest.approx(float(orig_res.observables["AB"][-1]), rel=1e-4)
-    assert float(rt_res.observables["Ap"][-1]) == pytest.approx(float(orig_res.observables["Ap"][-1]), rel=1e-4)
+    rt_res = bionetgen.from_sbml(str(xml_path)).simulate(
+        method="ode", t_end=5.0, n_steps=50
+    )
+    assert float(rt_res.observables["AB"][-1]) == pytest.approx(
+        float(orig_res.observables["AB"][-1]), rel=1e-4
+    )
+    assert float(rt_res.observables["Ap"][-1]) == pytest.approx(
+        float(orig_res.observables["Ap"][-1]), rel=1e-4
+    )
 
 
 def test_sbml_multi_writer_occur_and_molecules_multiplicity(tmp_path: Path):
@@ -216,9 +226,15 @@ end model
     xml1_path = tmp_path / "occur3_multi.xml"
     xml1_path.write_text(xml1, encoding="utf-8")
     orig1 = m1.simulate(method="ode", t_end=5.0, n_steps=50)
-    rt1 = bionetgen.from_sbml(str(xml1_path)).simulate(method="ode", t_end=5.0, n_steps=50)
-    assert float(rt1.observables["X_s1"][-1]) == pytest.approx(float(orig1.observables["X_s1"][-1]), rel=1e-4)
-    assert float(rt1.observables["X_all2"][-1]) == pytest.approx(float(orig1.observables["X_all2"][-1]), rel=1e-4)
+    rt1 = bionetgen.from_sbml(str(xml1_path)).simulate(
+        method="ode", t_end=5.0, n_steps=50
+    )
+    assert float(rt1.observables["X_s1"][-1]) == pytest.approx(
+        float(orig1.observables["X_s1"][-1]), rel=1e-4
+    )
+    assert float(rt1.observables["X_all2"][-1]) == pytest.approx(
+        float(orig1.observables["X_all2"][-1]), rel=1e-4
+    )
 
     bngl_homodimer = """begin model
 begin parameters
@@ -247,9 +263,15 @@ end model
     xml2_path = tmp_path / "homodimer_multi.xml"
     xml2_path.write_text(xml2, encoding="utf-8")
     orig2 = m2.simulate(method="ode", t_end=5.0, n_steps=50)
-    rt2 = bionetgen.from_sbml(str(xml2_path)).simulate(method="ode", t_end=5.0, n_steps=50)
-    assert float(rt2.observables["DimerSp"][-1]) == pytest.approx(float(orig2.observables["DimerSp"][-1]), rel=1e-4)
-    assert float(rt2.observables["DimerMol"][-1]) == pytest.approx(float(orig2.observables["DimerMol"][-1]), rel=1e-4)
+    rt2 = bionetgen.from_sbml(str(xml2_path)).simulate(
+        method="ode", t_end=5.0, n_steps=50
+    )
+    assert float(rt2.observables["DimerSp"][-1]) == pytest.approx(
+        float(orig2.observables["DimerSp"][-1]), rel=1e-4
+    )
+    assert float(rt2.observables["DimerMol"][-1]) == pytest.approx(
+        float(orig2.observables["DimerMol"][-1]), rel=1e-4
+    )
 
 
 @pytest.mark.parametrize(
@@ -393,7 +415,10 @@ def test_sbml_reader_no_double_volume_scaling(
 ):
     """L3-09-08: C++ SbmlReader must match libRoadRunner without double V^(1-order) scaling."""
     doc = libsbml.readSBMLFromString(xml_text)
-    sp_ids = [doc.getModel().getSpecies(i).getId() for i in range(doc.getModel().getNumSpecies())]
+    sp_ids = [
+        doc.getModel().getSpecies(i).getId()
+        for i in range(doc.getModel().getNumSpecies())
+    ]
     col_idx = sp_ids.index(target_species) + 1
 
     xml_path = tmp_path / f"{case_name}.xml"
@@ -544,11 +569,15 @@ end model
     xml_text = bionetgen.load(str(p)).to_xml()
     root = ET.fromstring(xml_text)
     ns = {"bng": "http://www.sbml.org/sbml/level3"}
-    fn = root.find(".//bng:ListOfFunctions/bng:Function[@id='__bng3_reaction_rate_RR1']", ns)
+    fn = root.find(
+        ".//bng:ListOfFunctions/bng:Function[@id='__bng3_reaction_rate_RR1']", ns
+    )
     assert fn is not None
     args = [a.attrib["id"] for a in fn.findall(".//bng:Argument", ns)]
     assert args == ["x"]
-    refs = {(r.attrib["name"], r.attrib["type"]) for r in fn.findall(".//bng:Reference", ns)}
+    refs = {
+        (r.attrib["name"], r.attrib["type"]) for r in fn.findall(".//bng:Reference", ns)
+    }
     assert ("Crosslink", "Observable") in refs
 
 
@@ -626,7 +655,9 @@ end model
     p.write_text(bngl, encoding="utf-8")
     res = bionetgen.load(str(p)).simulate(method="ode", t_end=0.5, n_steps=50)
     # Monomer rate = 0.5, dimer per-site rate = 0.5 * (1 + 3 * 1) = 2.0
-    expected_a1 = 150.0 * (1.0 - math.exp(-0.5 * 0.5)) + 300.0 * (1.0 - math.exp(-2.0 * 0.5))
+    expected_a1 = 150.0 * (1.0 - math.exp(-0.5 * 0.5)) + 300.0 * (
+        1.0 - math.exp(-2.0 * 0.5)
+    )
     assert float(res.observables["A1"][-1]) == pytest.approx(expected_a1, rel=1e-4)
 
 
@@ -733,7 +764,9 @@ end groups
         'readFile({file=>"complex.net"})\nsimulate({method=>"ode", t_end=>0.2, n_steps=>10})\n',
     )
     gdat = _read_gdat(tmp_path / "reload.gdat")
-    assert float(gdat["A_obs"][-1]) == pytest.approx(10.0 * math.exp(-5.0 * 0.2), rel=1e-4)
+    assert float(gdat["A_obs"][-1]) == pytest.approx(
+        10.0 * math.exp(-5.0 * 0.2), rel=1e-4
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -795,8 +828,12 @@ end actions
     _, _, obs_out = mod.simulate(np.linspace(0.0, 2.0, 21))
     p_idx = mod.observable_names.index("P_tot")
     q_idx = mod.observable_names.index("Q_tot")
-    assert float(obs_out[-1, p_idx]) == pytest.approx(float(gdat["P_tot"][-1]), rel=1e-4)
-    assert float(obs_out[-1, q_idx]) == pytest.approx(float(gdat["Q_tot"][-1]), rel=1e-4)
+    assert float(obs_out[-1, p_idx]) == pytest.approx(
+        float(gdat["P_tot"][-1]), rel=1e-4
+    )
+    assert float(obs_out[-1, q_idx]) == pytest.approx(
+        float(gdat["Q_tot"][-1]), rel=1e-4
+    )
 
     # Verify MATLAB / C++ / MEX do not multiply extra reactant species[2] outside MM(...)
     m_text = (tmp_path / "mm_hill.m").read_text(encoding="utf-8")
@@ -920,15 +957,23 @@ simulate({method=>"ode", t_end=>1.0, n_steps=>10, suffix=>"reload"})
 """,
     )
     reloaded = _read_gdat(tmp_path / "sat_mm_reload_reload.gdat")
-    assert float(reloaded["P_obs"][-1]) == pytest.approx(float(direct["P_obs"][-1]), rel=1e-4)
-    assert float(reloaded["Q_obs"][-1]) == pytest.approx(float(direct["Q_obs"][-1]), rel=1e-4)
+    assert float(reloaded["P_obs"][-1]) == pytest.approx(
+        float(direct["P_obs"][-1]), rel=1e-4
+    )
+    assert float(reloaded["Q_obs"][-1]) == pytest.approx(
+        float(direct["Q_obs"][-1]), rel=1e-4
+    )
 
     mod = _load_py_module(tmp_path / "sat_mm_reload_pyode.py", "sat_mm_reload_pyode")
     _, _, obs_out = mod.simulate(np.linspace(0.0, 1.0, 11))
     p_idx = mod.observable_names.index("P_obs")
     q_idx = mod.observable_names.index("Q_obs")
-    assert float(obs_out[-1, p_idx]) == pytest.approx(float(direct["P_obs"][-1]), rel=1e-4)
-    assert float(obs_out[-1, q_idx]) == pytest.approx(float(direct["Q_obs"][-1]), rel=1e-4)
+    assert float(obs_out[-1, p_idx]) == pytest.approx(
+        float(direct["P_obs"][-1]), rel=1e-4
+    )
+    assert float(obs_out[-1, q_idx]) == pytest.approx(
+        float(direct["Q_obs"][-1]), rel=1e-4
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -999,9 +1044,13 @@ begin actions
 end actions
 """
     with pytest.raises(RuntimeError, match="integer range"):
-        _run_bngl(tmp_path, "big_seed_mdl.bngl", base.replace("__ACTION__", "writeMdl()"))
+        _run_bngl(
+            tmp_path, "big_seed_mdl.bngl", base.replace("__ACTION__", "writeMdl()")
+        )
     with pytest.raises(RuntimeError, match="integer range"):
-        _run_bngl(tmp_path, "big_seed_ssc.bngl", base.replace("__ACTION__", "writeSSC()"))
+        _run_bngl(
+            tmp_path, "big_seed_ssc.bngl", base.replace("__ACTION__", "writeSSC()")
+        )
 
 
 def test_tfun_reader_front_duplicate_right_continuity(tmp_path: Path):

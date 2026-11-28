@@ -52,18 +52,28 @@ class _StdlibActionParser:
             return tokens, pos + 1
         while pos < len(text):
             q = self._read_quoted(text, pos)
-            if q is None:
-                raise ValueError(f"expected quoted key at {pos}")
-            key_tok, pos = q
+            if q is not None:
+                key_tok, pos = q
+            else:
+                km = self._IDENT_RE.match(text[pos:])
+                if not km:
+                    raise ValueError(f"expected dict key at {pos}")
+                key_tok = km.group(0)
+                pos += len(key_tok)
             pos = self._skip_ws(text, pos)
             if text[pos : pos + 2] != "=>":
                 raise ValueError(f"expected '=>' at {pos}")
             pos = self._skip_ws(text, pos + 2)
-            m = self._INT_RE.match(text[pos:])
-            if not m:
-                raise ValueError(f"expected integer value at {pos}")
-            val_tok = m.group(0)
-            pos = self._skip_ws(text, pos + len(val_tok))
+            vq = self._read_quoted(text, pos)
+            if vq is not None:
+                val_tok, pos = vq
+            else:
+                vm = self._INT_RE.match(text[pos:]) or self._IDENT_RE.match(text[pos:])
+                if not vm:
+                    raise ValueError(f"expected dict value at {pos}")
+                val_tok = vm.group(0)
+                pos += len(val_tok)
+            pos = self._skip_ws(text, pos)
             tokens.extend([key_tok, "=>", val_tok])
             if pos < len(text) and text[pos] == ",":
                 pos = self._skip_ws(text, pos + 1)
@@ -139,11 +149,16 @@ class _StdlibActionParser:
                 sub, pos = self._parse_nested_list(body, pos, quoted_only=False)
                 tokens.extend(sub)
             else:
-                em = self._EXPR_RE.match(body[pos:])
-                if not em:
-                    raise ValueError(f"unexpected argument value at {pos}")
-                tokens.append(em.group(0))
-                pos += len(em.group(0))
+                im = self._IDENT_RE.match(body[pos:])
+                if im:
+                    tokens.append(im.group(0))
+                    pos += len(im.group(0))
+                else:
+                    em = self._EXPR_RE.match(body[pos:])
+                    if not em:
+                        raise ValueError(f"unexpected argument value at {pos}")
+                    tokens.append(em.group(0))
+                    pos += len(em.group(0))
             pos = self._skip_ws(body, pos)
             if pos < n and body[pos] == ",":
                 pos = self._skip_ws(body, pos + 1)
@@ -351,6 +366,8 @@ class ActionList:
             "seed",
             "atol",
             "rtol",
+            "abstol",
+            "reltol",
             "sparse",
             "steady_state",
         ]
@@ -757,17 +774,19 @@ class ActionList:
         )
         arg_type_string = quote_word
         #
-        curly_arg_token = quote_word + "=>" + arg_type_int
+        curly_arg_token = (
+            (quote_word ^ base_name) + "=>" + (arg_type_int ^ quote_word ^ base_name)
+        )
         arg_type_curly = "{" + pp.Optional(pp.delimitedList(curly_arg_token)) + "}"
         arg_types = (
             arg_type_bool
             ^ arg_type_int
             ^ arg_type_float
             ^ arg_type_list
-            ^ arg_type_list
             ^ arg_type_string
             ^ arg_type_curly
             ^ arg_type_expr
+            ^ base_name
         )
         #
         one_arg = quote_word

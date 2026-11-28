@@ -902,7 +902,9 @@ end model
             model.generate_network(max_iter=5)
 
 
-def test_l2_08_09_driven_by_non_arrhenius_preserves_mass_action_kinetics(tmp_path: Path):
+def test_l2_08_09_driven_by_non_arrhenius_preserves_mass_action_kinetics(
+    tmp_path: Path,
+):
     """Per issue-154 contract, driven_by(W) on mass-action rules records reservoir work without altering mass-action rates."""
     bngl = """
 begin model

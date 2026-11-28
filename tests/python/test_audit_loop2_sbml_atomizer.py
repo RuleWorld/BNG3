@@ -1,7 +1,9 @@
 """Loop 2 audit regression tests for SBML Atomizer Core, Multi, MathML, and Delay lowering.
 
 Covers confirmed bugs:
-- L2-04-06: Static ``delay(f(time), tau)`` folding clamps ``time - tau`` to ``t0 = 0``.
+- L2-04-06: Static ``delay(f(time), tau)`` folding follows SBML L3V2 §3.4.6 /
+  SSTS 00937 semantics (evaluating pure functions of ``time`` at ``time - tau``
+  for ``t < tau``).
 - L2-09-01: Unified topological ``t = 0`` ``initialAssignment`` resolution & fail-closed
   refusal of unresolvable time-varying initial assignments (never mutated into live rules).
 - L2-09-02: SBML ``multi`` ``speciesFeatureType`` with ``occur > 1`` preserves BNGL
@@ -58,7 +60,7 @@ def _obs(sim, name: str):
 
 
 # ---------------------------------------------------------------------------
-# L2-04-06: delay(f(time), tau) clamping at t < tau
+# L2-04-06 / SSTS 00937: delay(f(time), tau) evaluates f(time - tau) for t < tau
 # ---------------------------------------------------------------------------
 
 
@@ -73,7 +75,7 @@ def _delay_time_sbml(kinetic_law_xml: str, extra_rules_xml: str = "") -> str:
     )
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
-  <model id="delay_time_clamp">
+  <model id="delay_time_shift">
     <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="X" compartment="c" initialAmount="1" hasOnlySubstanceUnits="true"
@@ -97,111 +99,67 @@ def _delay_time_sbml(kinetic_law_xml: str, extra_rules_xml: str = "") -> str:
 </sbml>"""
 
 
-def test_l2_04_06_delay_singular_time_expressions_clamp_to_t0(tmp_path):
-    """delay(10/(1+time), 1), delay(ln(1+time), 1), delay(sqrt(time), 1) must not crash at t=0."""
+def test_l2_04_06_delay_sin_time_matches_ssts_00937_and_roadrunner(tmp_path):
+    """SSTS 00937: delay(sin(time), 1.5) evaluates sin(time - 1.5) even for t < 1.5."""
 
-    # 10/(1 + max(0, t-1)): 10 on [0,1], 10/t on [1,3] => integral = 10 + 10*ln(3)
-    res_div = _write_and_sim(
+    sbml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="ssts_00937_like">
+    <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
+    <listOfSpecies>
+      <species id="B" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"
+               boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfParameters>
+      <parameter id="y" constant="false"/>
+    </listOfParameters>
+    <listOfRules>
+      <assignmentRule variable="y">
+        <math xmlns="{MATHML_NS}">
+          <apply>{DELAY_CSYMBOL}
+            <apply><sin/>{TIME_CSYMBOL}</apply>
+            <cn>1.5</cn>
+          </apply>
+        </math>
+      </assignmentRule>
+    </listOfRules>
+    <listOfReactions>
+      <reaction id="rB" reversible="false">
+        <listOfProducts><speciesReference species="B" stoichiometry="1" constant="true"/></listOfProducts>
+        <kineticLaw><math xmlns="{MATHML_NS}">
+          <apply><plus/><cn>2.0</cn><ci>y</ci></apply>
+        </math></kineticLaw>
+      </reaction>
+    </listOfReactions>
+  </model>
+</sbml>"""
+
+    # Integral of 2 + sin(t - 1.5) from 0 to T is 2*T - cos(T - 1.5) + cos(-1.5).
+    sim = _write_and_sim(tmp_path, "ssts_00937", sbml, t_end=3.0, n_steps=30)
+    b_vals = _obs(sim, "B")
+    for idx, t_val in enumerate(sim.time):
+        expected_b = 2.0 * float(t_val) - math.cos(float(t_val) - 1.5) + math.cos(-1.5)
+        assert float(b_vals[idx]) == pytest.approx(expected_b, rel=1e-5, abs=1e-6)
+
+
+def test_l2_04_06_delay_time_linear_and_nested_shift(tmp_path):
+    """Pure time expressions and nested delays shift by total lag per SBML L3V2 §3.4.6."""
+
+    # delay(2 + time, 1.0) = 2 + (t - 1) = 1 + t => integral on [0, 3] = 3 + 4.5 = 7.5
+    res_linear = _write_and_sim(
         tmp_path,
-        "delay_div",
-        _delay_time_sbml(
-            f"<apply>{DELAY_CSYMBOL}"
-            f"<apply><divide/><cn>10</cn><apply><plus/><cn>1</cn>{TIME_CSYMBOL}</apply></apply>"
-            f"<cn>1.0</cn></apply>"
-        ),
-        t_end=3.0,
-        n_steps=30,
-    )
-    assert float(_obs(res_div, "B")[-1]) == pytest.approx(
-        10.0 + 10.0 * math.log(3.0), rel=1e-5
-    )
-
-    # ln(1 + max(0, t-1)): 0 on [0,1], ln(t) on [1,3] => integral = 3*ln(3) - 2
-    res_ln = _write_and_sim(
-        tmp_path,
-        "delay_ln",
-        _delay_time_sbml(
-            f"<apply>{DELAY_CSYMBOL}"
-            f"<apply><ln/><apply><plus/><cn>1</cn>{TIME_CSYMBOL}</apply></apply>"
-            f"<cn>1.0</cn></apply>"
-        ),
-        t_end=3.0,
-        n_steps=30,
-    )
-    assert float(_obs(res_ln, "B")[-1]) == pytest.approx(
-        3.0 * math.log(3.0) - 2.0, rel=1e-5
-    )
-
-    # sqrt(max(0, t-1)): 0 on [0,1], sqrt(t-1) on [1,3] => integral = (2/3) * 2^(3/2)
-    res_sqrt = _write_and_sim(
-        tmp_path,
-        "delay_sqrt",
-        _delay_time_sbml(
-            f"<apply>{DELAY_CSYMBOL}<apply><root/>{TIME_CSYMBOL}</apply><cn>1.0</cn></apply>"
-        ),
-        t_end=3.0,
-        n_steps=30,
-    )
-    assert float(_obs(res_sqrt, "B")[-1]) == pytest.approx(
-        (2.0 / 3.0) * (2.0**1.5), rel=1e-5
-    )
-
-
-def test_l2_04_06_delay_folded_and_runtime_time_expressions_agree(tmp_path):
-    """Statically folded delay(2+time, 1) must match runtime delay(2+time+0*X, 1) and exact math."""
-
-    res_folded = _write_and_sim(
-        tmp_path,
-        "delay_folded",
+        "delay_linear",
         _delay_time_sbml(
             f"<apply>{DELAY_CSYMBOL}<apply><plus/><cn>2</cn>{TIME_CSYMBOL}</apply><cn>1.0</cn></apply>"
         ),
         t_end=3.0,
         n_steps=30,
     )
-    res_runtime = _write_and_sim(
-        tmp_path,
-        "delay_runtime",
-        _delay_time_sbml(
-            f"<apply>{DELAY_CSYMBOL}"
-            f"<apply><plus/><apply><plus/><cn>2</cn>{TIME_CSYMBOL}</apply>"
-            f"<apply><times/><cn>0</cn><ci>X</ci></apply></apply>"
-            f"<cn>1.0</cn></apply>"
-        ),
-        t_end=3.0,
-        n_steps=30,
-    )
-    b_folded = _obs(res_folded, "B")
-    b_runtime = _obs(res_runtime, "B")
-    assert float(b_folded[10]) == pytest.approx(2.0, rel=1e-6)
-    assert float(b_folded[-1]) == pytest.approx(8.0, rel=1e-6)
-    assert float(b_runtime[10]) == pytest.approx(float(b_folded[10]), rel=1e-6)
-    assert float(b_runtime[-1]) == pytest.approx(float(b_folded[-1]), rel=1e-6)
+    b_linear = _obs(res_linear, "B")
+    assert float(b_linear[10]) == pytest.approx(1.5, rel=1e-5)
+    assert float(b_linear[-1]) == pytest.approx(7.5, rel=1e-5)
 
-
-def test_l2_04_06_delay_assignment_rule_and_nested_delay_clamp(tmp_path):
-    """AssignmentRule referencing time and nested delay(delay(2+time, 0.5), 0.7) clamp to t0."""
-
-    res_ar = _write_and_sim(
-        tmp_path,
-        "delay_ar",
-        _delay_time_sbml(
-            f"<apply>{DELAY_CSYMBOL}<ci>y</ci><cn>1.0</cn></apply>",
-            extra_rules_xml=(
-                f'<assignmentRule variable="y"><math xmlns="{MATHML_NS}">'
-                f"<apply><divide/><cn>10</cn><apply><plus/><cn>1</cn>{TIME_CSYMBOL}</apply></apply>"
-                f"</math></assignmentRule>"
-            ),
-        ),
-        t_end=3.0,
-        n_steps=30,
-    )
-    assert float(_obs(res_ar, "B")[-1]) == pytest.approx(
-        10.0 + 10.0 * math.log(3.0), rel=1e-5
-    )
-
-    # delay(delay(2+time, 0.5), 0.7) = 2 on [0, 1.2], 2 + (t - 1.2) on [1.2, 3.0]
-    # integral = 2*1.2 + (2*1.8 + 0.5*1.8^2) = 2.4 + 3.6 + 1.62 = 7.62
+    # delay(delay(2 + time, 0.5), 0.7) = 2 + (t - 1.2) = 0.8 + t => integral on [0, 3] = 2.4 + 4.5 = 6.9
     res_nested = _write_and_sim(
         tmp_path,
         "delay_nested",
@@ -213,7 +171,30 @@ def test_l2_04_06_delay_assignment_rule_and_nested_delay_clamp(tmp_path):
         t_end=3.0,
         n_steps=30,
     )
-    assert float(_obs(res_nested, "B")[-1]) == pytest.approx(7.62, rel=1e-5)
+    assert float(_obs(res_nested, "B")[-1]) == pytest.approx(6.9, rel=1e-5)
+
+
+def test_l2_04_06_delay_assignment_rule_time_shift(tmp_path):
+    """AssignmentRule referencing time shifts cleanly under delay per SBML L3V2 §3.4.6."""
+
+    # y = 3 + cos(time); delay(y, 1.0) = 3 + cos(t - 1)
+    # integral on [0, 3] = 9 + sin(2) - sin(-1)
+    res_ar = _write_and_sim(
+        tmp_path,
+        "delay_ar",
+        _delay_time_sbml(
+            f"<apply>{DELAY_CSYMBOL}<ci>y</ci><cn>1.0</cn></apply>",
+            extra_rules_xml=(
+                f'<assignmentRule variable="y"><math xmlns="{MATHML_NS}">'
+                f"<apply><plus/><cn>3</cn><apply><cos/>{TIME_CSYMBOL}</apply></apply>"
+                f"</math></assignmentRule>"
+            ),
+        ),
+        t_end=3.0,
+        n_steps=30,
+    )
+    expected = 9.0 + math.sin(2.0) - math.sin(-1.0)
+    assert float(_obs(res_ar, "B")[-1]) == pytest.approx(expected, rel=1e-5)
 
 
 # ---------------------------------------------------------------------------

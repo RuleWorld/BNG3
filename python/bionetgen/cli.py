@@ -589,7 +589,7 @@ def graphdiff(input_path, input2_path, output_path, output2_path, mode, colors_p
 @click.option("--naming-conventions", default=None)
 @click.option("--user-structures", default=None)
 @click.option("--molecule-id", "molecule_id", is_flag=True, default=False)
-@click.option("--isomorphism-check", is_flag=True, default=False)
+@click.option("--isomorphism-check", is_flag=True, default=None)
 @click.option("--ignore", "ignore_errors", is_flag=True, default=False)
 @click.option("--memoized-resolver", is_flag=True, default=False)
 @click.option("--keep-local-parameters", is_flag=True, default=False)
@@ -655,12 +655,13 @@ def atomize(
         ("convention_file", convention_file),
         ("naming_conventions", naming_conventions),
         ("user_structures", user_structures),
-        ("isomorphism_check", isomorphism_check),
         ("obs_map_file", obs_map_file),
         ("bionetgen_analysis", bionetgen_analysis),
     ):
         if value is not None:
             options[key] = value
+    if isomorphism_check:
+        options["isomorphism_check"] = True
     if any(
         key in options
         for key in (
@@ -714,11 +715,11 @@ def atomize(
         output_path = output_file
 
     if output_path is None:
-        output = Path(input_path).with_suffix(".bngl")
+        output = Path(source).with_suffix(".bngl")
     else:
         output = Path(output_path)
         if output.exists() and output.is_dir():
-            output = output / (Path(input_path).stem + ".bngl")
+            output = output / (Path(source).stem + ".bngl")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(text, encoding="utf-8")
     click.echo(f"BNGL written to {output}")

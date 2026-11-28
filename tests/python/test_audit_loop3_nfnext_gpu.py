@@ -93,9 +93,9 @@ def _assert_close(
     mean: float, se: float, expected: float, z_max: float = 4.5, min_tol: float = 1.0
 ) -> None:
     tol = max(z_max * se, min_tol)
-    assert abs(mean - expected) <= tol, (
-        f"mean={mean:.4f} (se={se:.4f}) disagrees with expected={expected:.4f} (tol={tol:.4f})"
-    )
+    assert (
+        abs(mean - expected) <= tol
+    ), f"mean={mean:.4f} (se={se:.4f}) disagrees with expected={expected:.4f} (tol={tol:.4f})"
 
 
 def test_l3_06_01_gpu_multibond_star_observable():
@@ -155,7 +155,9 @@ begin reaction rules
 end reaction rules
 end model"""
     ode = _run_ode_final(src, ["A00", "Cfree", "D00"], 1.0)
-    cpu = _run_cpu_ensemble(src, ["A00", "Cfree", "D00"], 1.0, n_runs=40, seed_base=7100)
+    cpu = _run_cpu_ensemble(
+        src, ["A00", "Cfree", "D00"], 1.0, n_runs=40, seed_base=7100
+    )
     for k in ("A00", "Cfree", "D00"):
         _assert_close(cpu[k][0], cpu[k][1], ode[k], min_tol=2.0)
 
@@ -237,8 +239,22 @@ begin reaction rules
 end reaction rules
 end model"""
     # CPU must preserve exact invariance.
-    assert float(cpp.simulate_nfnext(cpp.parse_string(src_state), [0.0, 2.0], seed=1)["observables"]["A0"][-1]) == 10.0
-    assert float(cpp.simulate_nfnext(cpp.parse_string(src_unbind), [0.0, 2.0], seed=2)["observables"]["FreeX"][-1]) == 10.0
+    assert (
+        float(
+            cpp.simulate_nfnext(cpp.parse_string(src_state), [0.0, 2.0], seed=1)[
+                "observables"
+            ]["A0"][-1]
+        )
+        == 10.0
+    )
+    assert (
+        float(
+            cpp.simulate_nfnext(cpp.parse_string(src_unbind), [0.0, 2.0], seed=2)[
+                "observables"
+            ]["FreeX"][-1]
+        )
+        == 10.0
+    )
 
     backend = _usable_gpu_backend()
     if backend is not None:
@@ -293,7 +309,12 @@ end model"""
     backend = _usable_gpu_backend()
     if backend is not None:
         gpu = _run_gpu_ensemble(
-            src_stateless, ["M1", "M2", "Y_tot"], 1.0, backend, batch_size=200, seed=7301
+            src_stateless,
+            ["M1", "M2", "Y_tot"],
+            1.0,
+            backend,
+            batch_size=200,
+            seed=7301,
         )
         assert gpu["M1"][0] == 300.0
         assert gpu["M2"][0] == 600.0
@@ -315,11 +336,15 @@ begin reaction rules
   S(p~0,p~1) -> S(p~0,p~1) 0
 end reaction rules
 end model"""
-    res_sf = cpp.simulate_nfnext(cpp.parse_string(src_stateful), [0.0, 1.0], seed=5)["observables"]
+    res_sf = cpp.simulate_nfnext(cpp.parse_string(src_stateful), [0.0, 1.0], seed=5)[
+        "observables"
+    ]
     assert float(res_sf["S1"][-1]) == 30.0
     assert float(res_sf["S2"][-1]) == 30.0
     if backend is not None:
-        gpu_sf = _run_gpu_ensemble(src_stateful, ["S1", "S2"], 1.0, backend, batch_size=8, seed=6)
+        gpu_sf = _run_gpu_ensemble(
+            src_stateful, ["S1", "S2"], 1.0, backend, batch_size=8, seed=6
+        )
         assert gpu_sf["S1"][0] == 30.0
         assert gpu_sf["S2"][0] == 30.0
 
@@ -349,7 +374,9 @@ begin reaction rules
 end reaction rules
 end model"""
     ode = _run_ode_final(src, ["AB_EC", "A_CP", "B_EC"], 2.0)
-    cpu = _run_cpu_ensemble(src, ["AB_EC", "A_CP", "B_EC"], 2.0, n_runs=40, seed_base=7400)
+    cpu = _run_cpu_ensemble(
+        src, ["AB_EC", "A_CP", "B_EC"], 2.0, n_runs=40, seed_base=7400
+    )
     for k in ("AB_EC", "A_CP", "B_EC"):
         _assert_close(cpu[k][0], cpu[k][1], ode[k], min_tol=2.0)
 
@@ -448,7 +475,9 @@ begin reaction rules
 end reaction rules
 end model"""
     ode = _run_ode_final(src, ["B_CP", "Pop_CP", "Illegal"], 2.0)
-    cpu = _run_cpu_ensemble(src, ["B_CP", "Pop_CP", "Illegal"], 2.0, n_runs=30, seed_base=7600)
+    cpu = _run_cpu_ensemble(
+        src, ["B_CP", "Pop_CP", "Illegal"], 2.0, n_runs=30, seed_base=7600
+    )
     _assert_close(cpu["B_CP"][0], cpu["B_CP"][1], ode["B_CP"], min_tol=2.0)
     _assert_close(cpu["Pop_CP"][0], cpu["Pop_CP"][1], ode["Pop_CP"], min_tol=2.0)
     assert cpu["Illegal"][0] == 0.0
@@ -481,7 +510,9 @@ end model"""
     cpu_excl = _run_cpu_ensemble(src_excl, ["A1"], 2.0, n_runs=16, seed_base=7700)
     assert cpu_excl["A1"][0] == 0.0
 
-    src_incl = src_excl.replace("exclude_reactants(1, Pop())", "include_reactants(1, Pop())")
+    src_incl = src_excl.replace(
+        "exclude_reactants(1, Pop())", "include_reactants(1, Pop())"
+    )
     ode_incl = _run_ode_final(src_incl, ["A1"], 2.0)
     cpu_incl = _run_cpu_ensemble(src_incl, ["A1"], 2.0, n_runs=30, seed_base=7720)
     _assert_close(cpu_incl["A1"][0], cpu_incl["A1"][1], ode_incl["A1"], min_tol=2.0)
@@ -515,7 +546,11 @@ end reaction rules
 end model"""
     ode = _run_ode_final(src, ["SpPrefixEC", "MolPrefixEC", "FreeL1", "BoundL1"], 2.0)
     cpu = _run_cpu_ensemble(
-        src, ["SpPrefixEC", "MolPrefixEC", "FreeL1", "BoundL1"], 2.0, n_runs=30, seed_base=7800
+        src,
+        ["SpPrefixEC", "MolPrefixEC", "FreeL1", "BoundL1"],
+        2.0,
+        n_runs=30,
+        seed_base=7800,
     )
     assert cpu["SpPrefixEC"][0] == 12.0
     assert cpu["MolPrefixEC"][0] == 12.0
@@ -694,7 +729,9 @@ begin reaction rules
 end reaction rules
 end model"""
     exact_y = 200.0 * (1.0 - math.exp(-0.005 * (100.0 + 150.0) * 1.0))
-    cpu = _run_cpu_ensemble(src, ["Mol_AA", "Sp_AB", "Y_tot"], 1.0, n_runs=32, seed_base=8100)
+    cpu = _run_cpu_ensemble(
+        src, ["Mol_AA", "Sp_AB", "Y_tot"], 1.0, n_runs=32, seed_base=8100
+    )
     assert cpu["Mol_AA"][0] == 100.0
     assert cpu["Sp_AB"][0] == 150.0
     _assert_close(cpu["Y_tot"][0], cpu["Y_tot"][1], exact_y, min_tol=2.5)
@@ -791,10 +828,17 @@ end model"""
             acc[k].append(float(np.mean(r[k][10:])))
     for k, exp_v in (("A0", a0_eq), ("A1", a0_eq), ("AB0", ab0_eq), ("AB1", ab1_eq)):
         arr = np.asarray(acc[k], dtype=float)
-        _assert_close(float(arr.mean()), float(arr.std(ddof=1) / math.sqrt(len(arr))), exp_v, min_tol=2.0)
+        _assert_close(
+            float(arr.mean()),
+            float(arr.std(ddof=1) / math.sqrt(len(arr))),
+            exp_v,
+            min_tol=2.0,
+        )
 
 
-def test_l3_08_03_and_l3_08_06_driven_by_and_general_energy_gate(monkeypatch: pytest.MonkeyPatch):
+def test_l3_08_03_and_l3_08_06_driven_by_and_general_energy_gate(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """L3-08-03 & L3-08-06: Arrhenius driven_by(W) works without energy blocks under gate; ungated fails closed."""
     src_driven = """begin model
 begin parameters

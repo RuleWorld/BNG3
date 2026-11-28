@@ -2645,6 +2645,7 @@ void OdeIntegrator::compileGroups() {
     struct CachedObservablePattern {
         BNGcore::PatternGraph graph;
         std::string compartment;
+        std::string surfaceCompartment;
         bool hasMoleculeCompartment = false;
         bool isCompartmentPrefix = false;
         std::size_t automorphisms = 0;  // 0 = not computed yet
@@ -2763,15 +2764,24 @@ void OdeIntegrator::compileGroups() {
                     auto compartment = bng::parser::extractSpeciesCompartment(species);
                     const bool isCompPrefix = bng::parser::isSpeciesCompartmentPrefix(species);
                     bool hasMolComp = false;
+                    std::string surfaceComp;
                     for (auto it = graph.begin(); it != graph.end(); ++it) {
-                        if (!(*it)->get_compartment().empty()) {
+                        const auto& mc = (*it)->get_compartment();
+                        if (!mc.empty()) {
                             hasMolComp = true;
-                            break;
+                            if (surfaceComp.empty()) {
+                                for (const auto& c : model_.getCompartments()) {
+                                    if (c.getName() == mc && c.getDimension() == 2) {
+                                        surfaceComp = mc;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     cacheIt = parsedObservableCache.emplace(
                         cleanPattern,
-                        CachedObservablePattern {std::move(graph), std::move(compartment), hasMolComp, isCompPrefix, 0})
+                        CachedObservablePattern {std::move(graph), std::move(compartment), std::move(surfaceComp), hasMolComp, isCompPrefix, 0})
                                   .first;
                 }
 
@@ -2817,7 +2827,9 @@ void OdeIntegrator::compileGroups() {
                     (cached.isCompartmentPrefix || !cached.hasMoleculeCompartment)) {
                     const auto& speciesCompartment =
                         network_.species.get(speciesIndex).getCompartment();
-                    if (speciesCompartment != cached.compartment) {
+                    if (speciesCompartment != cached.compartment &&
+                        (cached.surfaceCompartment.empty() ||
+                         speciesCompartment != cached.surfaceCompartment)) {
                         compartmentMatches = false;
                     }
                 }

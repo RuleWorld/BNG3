@@ -96,7 +96,9 @@ writeModel({prefix=>"dangling", overwrite=>1})
     assert not (outside / "dangling_target.bngl").exists()
 
 
-def test_l3_11_02_generate_hybrid_model_suffix_traversal_blocked(tmp_path: Path) -> None:
+def test_l3_11_02_generate_hybrid_model_suffix_traversal_blocked(
+    tmp_path: Path,
+) -> None:
     bng_cpp = _find_bng_cpp()
     outdir = tmp_path / "a" / "b" / "outdir"
     outdir.mkdir(parents=True)
@@ -146,7 +148,7 @@ generate_hybrid_model({prefix=>"d1/d2/c", suffix=>"x/../../../escaped", overwrit
         'simulate({method=>"nfnext",t_end=>1,n_steps=>1e12})\n',
         'generate_network({overwrite=>1})\nparameter_scan({parameter=>"k",par_min=>1,par_max=>2,n_scan_pts=>1e15,method=>"ode",t_end=>1,n_steps=>2})\n',
         'generate_network({overwrite=>1})\nbifurcate({parameter=>"k",par_min=>1,par_max=>2,n_scan_pts=>1e15,method=>"ode",t_end=>1,n_steps=>2})\n',
-        'generate_network({overwrite=>1})\nLinearParameterSensitivity({t_end=>1,n_steps=>1e15,init_equil=>0,re_equil=>0})\n',
+        "generate_network({overwrite=>1})\nLinearParameterSensitivity({t_end=>1,n_steps=>1e15,init_equil=>0,re_equil=>0})\n",
     ],
 )
 def test_l3_11_08_unbounded_nsteps_and_nscanpts_fail_cleanly(
@@ -174,8 +176,7 @@ begin reaction rules
   A() -> 0 k
 end reaction rules
 end model
-"""
-        + action_block,
+""" + action_block,
         encoding="utf-8",
     )
     res = subprocess.run(
@@ -185,14 +186,11 @@ end model
         timeout=15,
     )
     assert res.returncode == 1
-    assert (
-        "exceeds maximum supported" in res.stderr or "must be in range" in res.stderr
-    )
+    assert "exceeds maximum supported" in res.stderr or "must be in range" in res.stderr
 
 
 def test_l3_11_08_python_bindings_reject_excessive_nsteps() -> None:
-    m = cpp.parse_string(
-        """begin model
+    m = cpp.parse_string("""begin model
 begin molecule types
   A()
 end molecule types
@@ -206,8 +204,7 @@ begin reaction rules
   A() -> 0 1
 end reaction rules
 end model
-"""
-    )
+""")
     net = cpp.generate_network(m)
     with pytest.raises(ValueError, match="exceeds maximum supported"):
         cpp.simulate_ode(m, net, t_end=1.0, n_steps=50_000_000)
@@ -370,10 +367,18 @@ end actions
     )
     p_ref.write_text(template.format(k1="10.0", extra=""), encoding="utf-8")
     subprocess.run(
-        [str(bng_cpp), str(p_set)], cwd=tmp_path, check=True, capture_output=True, text=True
+        [str(bng_cpp), str(p_set)],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
     )
     subprocess.run(
-        [str(bng_cpp), str(p_ref)], cwd=tmp_path, check=True, capture_output=True, text=True
+        [str(bng_cpp), str(p_ref)],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
     )
     _, r_set = _read_table(tmp_path / "setp_s.gdat")
     _, r_ref = _read_table(tmp_path / "ref_s.gdat")
@@ -459,7 +464,9 @@ end actions
 """,
         encoding="utf-8",
     )
-    subprocess.run([str(bng_cpp), str(base)], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        [str(bng_cpp), str(base)], cwd=tmp_path, check=True, capture_output=True
+    )
 
     scan = tmp_path / "scan.bngl"
     scan.write_text(
@@ -470,7 +477,9 @@ end actions
 """,
         encoding="utf-8",
     )
-    subprocess.run([str(bng_cpp), str(scan)], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        [str(bng_cpp), str(scan)], cwd=tmp_path, check=True, capture_output=True
+    )
     _, rows = _read_table(tmp_path / "scan_k1.scan")
     assert rows[0][1] == pytest.approx(100.0 * math.exp(-0.2), rel=1e-4)
     assert rows[1][1] == pytest.approx(100.0 * math.exp(-1.0), rel=1e-4)
@@ -508,7 +517,9 @@ end actions
 """,
         encoding="utf-8",
     )
-    subprocess.run([str(bng_cpp), str(bngl)], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        [str(bng_cpp), str(bngl)], cwd=tmp_path, check=True, capture_output=True
+    )
     _, base_rows = _read_table(tmp_path / "lps_basecase_s.gdat")
     _, bump_rows = _read_table(tmp_path / "lps_k_prod_s.gdat")
     assert base_rows[0][1] == pytest.approx(10.0, rel=1e-4)
@@ -550,10 +561,10 @@ end actions
     )
     outer = tmp_path / "outer.bngl"
     outer.write_text(
-        'begin actions\n'
+        "begin actions\n"
         '  readFile({file=>"sub/mid.bngl", skip_actions=>0})\n'
         '  simulate({method=>"ode", t_end=>0.1, n_steps=>5, suffix=>"s"})\n'
-        'end actions\n',
+        "end actions\n",
         encoding="utf-8",
     )
     res = subprocess.run(
@@ -605,13 +616,17 @@ end actions
 """,
         encoding="utf-8",
     )
-    subprocess.run([str(bng_cpp), str(src)], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        [str(bng_cpp), str(src)], cwd=tmp_path, check=True, capture_output=True
+    )
     rw = tmp_path / "rw.bngl"
     rw.write_text(
         'begin actions\n  readFile({file=>"c.net"})\n  writeNetwork({prefix=>"rewritten", overwrite=>1})\nend actions\n',
         encoding="utf-8",
     )
-    subprocess.run([str(bng_cpp), str(rw)], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        [str(bng_cpp), str(rw)], cwd=tmp_path, check=True, capture_output=True
+    )
     rewritten_text = (tmp_path / "rewritten.net").read_text(encoding="utf-8")
     assert "begin compartments" in rewritten_text
     assert "EC 3 2.5" in rewritten_text
@@ -764,9 +779,9 @@ end model
     m_file = cpp.parse_file(str(p_bngl))
     n_file = cpp.generate_network(m_file)
     ode_val = float(
-        cpp.simulate_ode(
-            m_file, n_file, t_end=2.0, n_steps=20, rtol=1e-9, atol=1e-12
-        )["observables"]["B_tot"][-1]
+        cpp.simulate_ode(m_file, n_file, t_end=2.0, n_steps=20, rtol=1e-9, atol=1e-12)[
+            "observables"
+        ]["B_tot"][-1]
     )
     assert ode_val == pytest.approx(oracle, rel=1e-6)
 

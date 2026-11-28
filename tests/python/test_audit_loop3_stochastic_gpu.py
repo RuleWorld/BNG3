@@ -76,7 +76,9 @@ end model
         var = float(np.var(vals, ddof=1))
         z = (mean - 200.0) / math.sqrt(100.0 / n_traj)
         assert abs(z) < 4.0, f"{cfg}: mean={mean:.2f} (exact 200.0, z={z:+.2f})"
-        assert 72.0 < var < 132.0, f"{cfg}: variance collapsed/inflated var={var:.2f} (exact 100.0)"
+        assert (
+            72.0 < var < 132.0
+        ), f"{cfg}: variance collapsed/inflated var={var:.2f} (exact 100.0)"
 
     # 2) Pure decay A -> B (k=1.0, A0=100, t=1.0): exact Binomial(100, e^-1).
     decay_bngl = """begin model
@@ -117,7 +119,9 @@ end model
         mean = float(np.mean(a_vals))
         var = float(np.var(a_vals, ddof=1))
         z = (mean - exact_mean) / math.sqrt(exact_var / n_traj)
-        assert abs(z) < 4.0, f"{cfg}: decay mean={mean:.3f} (exact {exact_mean:.3f}, z={z:+.2f})"
+        assert (
+            abs(z) < 4.0
+        ), f"{cfg}: decay mean={mean:.3f} (exact {exact_mean:.3f}, z={z:+.2f})"
         assert 15.0 < var < 33.0, f"{cfg}: decay var={var:.3f} (exact {exact_var:.3f})"
 
     # 3) Pure Langevin birth 0 -> A (k=10000, A0=10000, t=1.0): exact mean=20000, var=10000.
@@ -151,7 +155,9 @@ end model
         mean = float(np.mean(vals))
         var = float(np.var(vals, ddof=1))
         z = (mean - 20000.0) / math.sqrt(10000.0 / n_traj)
-        assert abs(z) < 4.0, f"Langevin {cfg}: mean={mean:.2f} (exact 20000, z={z:+.2f})"
+        assert (
+            abs(z) < 4.0
+        ), f"Langevin {cfg}: mean={mean:.2f} (exact 20000, z={z:+.2f})"
         assert 7200.0 < var < 13200.0, f"Langevin {cfg}: var={var:.1f} (exact 10000)"
 
 
@@ -207,7 +213,9 @@ end model
             c_vals.append(c_end)
         mean = float(np.mean(c_vals))
         z = (mean - exact_mean) / math.sqrt(exact_var / n_traj)
-        assert abs(z) < 4.0, f"{cfg}: C_mean={mean:.4f} vs exact {exact_mean:.4f} (z={z:+.2f})"
+        assert (
+            abs(z) < 4.0
+        ), f"{cfg}: C_mean={mean:.4f} vs exact {exact_mean:.4f} (z={z:+.2f})"
 
 
 def test_l3_05_08_pla_deterministic_regime_continuous_no_rounding_or_poisson() -> None:
@@ -325,14 +333,23 @@ end model
             np.mean(
                 [
                     cpp.simulate_psa(
-                        model, net, t_end=1.0, n_steps=10, poplevel=poplevel, seed=100 + i
+                        model,
+                        net,
+                        t_end=1.0,
+                        n_steps=10,
+                        poplevel=poplevel,
+                        seed=100 + i,
                     )["observables"]["C_tot"][-1]
                     for i in range(150)
                 ]
             )
         )
-        assert abs(psa_c - ode_c) < 1.5, f"poplevel={poplevel}: PSA={psa_c:.3f} vs ODE={ode_c:.3f}"
-        assert abs(psa_c - ssa_c) < 1.5, f"poplevel={poplevel}: PSA={psa_c:.3f} vs SSA={ssa_c:.3f}"
+        assert (
+            abs(psa_c - ode_c) < 1.5
+        ), f"poplevel={poplevel}: PSA={psa_c:.3f} vs ODE={ode_c:.3f}"
+        assert (
+            abs(psa_c - ssa_c) < 1.5
+        ), f"poplevel={poplevel}: PSA={psa_c:.3f} vs SSA={ssa_c:.3f}"
 
     sat_bngl = elem_bngl.replace("k 0.01", "k 20.0\n  K 10.0").replace(
         "k TotalRate", "Sat(k, K) TotalRate"
@@ -344,14 +361,16 @@ end model
     psa_s = float(
         np.mean(
             [
-                cpp.simulate_psa(ms, ns, t_end=1.0, n_steps=10, poplevel=0.0, seed=200 + i)[
-                    "observables"
-                ]["C_tot"][-1]
+                cpp.simulate_psa(
+                    ms, ns, t_end=1.0, n_steps=10, poplevel=0.0, seed=200 + i
+                )["observables"]["C_tot"][-1]
                 for i in range(150)
             ]
         )
     )
-    assert abs(psa_s - ode_s) < 1.5, f"Sat TotalRate: PSA={psa_s:.3f} vs ODE={ode_s:.3f}"
+    assert (
+        abs(psa_s - ode_s) < 1.5
+    ), f"Sat TotalRate: PSA={psa_s:.3f} vs ODE={ode_s:.3f}"
 
 
 def test_l3_05_10_psa_3reactant_mm_sums_enzymes_matching_ode_and_ssa() -> None:
@@ -400,14 +419,23 @@ end model
             np.mean(
                 [
                     cpp.simulate_psa(
-                        model, net, t_end=2.0, n_steps=10, poplevel=poplevel, seed=300 + i
+                        model,
+                        net,
+                        t_end=2.0,
+                        n_steps=10,
+                        poplevel=poplevel,
+                        seed=300 + i,
                     )["observables"]["P_tot"][-1]
                     for i in range(150)
                 ]
             )
         )
-        assert abs(psa_p - ode_p) < 1.5, f"poplevel={poplevel}: PSA={psa_p:.3f} vs ODE={ode_p:.3f}"
-        assert abs(psa_p - ssa_p) < 1.5, f"poplevel={poplevel}: PSA={psa_p:.3f} vs SSA={ssa_p:.3f}"
+        assert (
+            abs(psa_p - ode_p) < 1.5
+        ), f"poplevel={poplevel}: PSA={psa_p:.3f} vs ODE={ode_p:.3f}"
+        assert (
+            abs(psa_p - ssa_p) < 1.5
+        ), f"poplevel={poplevel}: PSA={psa_p:.3f} vs SSA={ssa_p:.3f}"
 
 
 def test_l3_01_01_pla_and_psa_do_not_shadow_user_symbol_t() -> None:
@@ -437,9 +465,9 @@ end model
     psa_b = float(
         np.mean(
             [
-                cpp.simulate_psa(m_p, n_p, t_end=2.0, n_steps=5, poplevel=0.0, seed=10 + i)[
-                    "observables"
-                ]["B_tot"][-1]
+                cpp.simulate_psa(
+                    m_p, n_p, t_end=2.0, n_steps=5, poplevel=0.0, seed=10 + i
+                )["observables"]["B_tot"][-1]
                 for i in range(80)
             ]
         )
@@ -485,9 +513,9 @@ end model
     psa_ob = float(
         np.mean(
             [
-                cpp.simulate_psa(m_o, n_o, t_end=2.0, n_steps=5, poplevel=0.0, seed=50 + i)[
-                    "observables"
-                ]["B_tot"][-1]
+                cpp.simulate_psa(
+                    m_o, n_o, t_end=2.0, n_steps=5, poplevel=0.0, seed=50 + i
+                )["observables"]["B_tot"][-1]
                 for i in range(80)
             ]
         )
@@ -530,7 +558,13 @@ end model
 
     for threads in (1, 2):
         cpu_res = cpp.simulate_batch_ssa_cpu(
-            model, net, batch_size=200, t_end=1.0, n_steps=2, base_seed=42, threads=threads
+            model,
+            net,
+            batch_size=200,
+            t_end=1.0,
+            n_steps=2,
+            base_seed=42,
+            threads=threads,
         )
         assert cpu_res["observable_means"]["obsA"].dtype == np.float64
         assert cpu_res["observable_stds"]["obsA"].dtype == np.float64
@@ -594,7 +628,13 @@ end model
         m_neg, n_neg, batch_size=200, t_end=1.0, n_steps=5, base_seed=42, threads=2
     )
     assert float(cpu_neg["observable_means"]["B_tot"][-1]) == 0.0
-    assert abs(float(cpu_neg["observable_means"]["C_tot"][-1]) - 10.0 * (1.0 - math.exp(-1.0))) < 0.6
+    assert (
+        abs(
+            float(cpu_neg["observable_means"]["C_tot"][-1])
+            - 10.0 * (1.0 - math.exp(-1.0))
+        )
+        < 0.6
+    )
 
     # CPU rejects n_steps=0 cleanly
     with pytest.raises(RuntimeError, match="n_steps must be positive"):
@@ -612,15 +652,33 @@ end model
 
     # L3-05-09a: GPU clamps negative functional rate to 0.0 matching CPU
     gpu_neg = cpp.simulate_batch_ssa_gpu(
-        m_neg, n_neg, batch_size=200, t_end=1.0, n_steps=5, base_seed=42, backend=backend
+        m_neg,
+        n_neg,
+        batch_size=200,
+        t_end=1.0,
+        n_steps=5,
+        base_seed=42,
+        backend=backend,
     )
     assert float(gpu_neg["observable_means"]["B_tot"][-1]) == 0.0
-    assert abs(float(gpu_neg["observable_means"]["C_tot"][-1]) - 10.0 * (1.0 - math.exp(-1.0))) < 0.6
+    assert (
+        abs(
+            float(gpu_neg["observable_means"]["C_tot"][-1])
+            - 10.0 * (1.0 - math.exp(-1.0))
+        )
+        < 0.6
+    )
 
     # L3-05-09b: GPU rejects n_steps=0 consistently with CPU
     with pytest.raises(RuntimeError, match="n_steps must be positive"):
         cpp.simulate_batch_ssa_gpu(
-            m_neg, n_neg, batch_size=8, t_end=1.0, n_steps=0, base_seed=42, backend=backend
+            m_neg,
+            n_neg,
+            batch_size=8,
+            t_end=1.0,
+            n_steps=0,
+            base_seed=42,
+            backend=backend,
         )
 
     # L3-05-03: GPU detects int32 overflow near INT32_MAX instead of wrapping negative
@@ -642,7 +700,13 @@ end model
     m_ovf, n_ovf = _parse_and_gen(ovf_bngl)
     with pytest.raises(RuntimeError, match="int32|overflow"):
         cpp.simulate_batch_ssa_gpu(
-            m_ovf, n_ovf, batch_size=32, t_end=1.0, n_steps=5, base_seed=42, backend=backend
+            m_ovf,
+            n_ovf,
+            batch_size=32,
+            t_end=1.0,
+            n_steps=5,
+            base_seed=42,
+            backend=backend,
         )
 
     # L3-05-05a: Compile-time non-exact integer constant > 2^24 in functional VM fails closed
@@ -671,7 +735,13 @@ end model
     m_c24, n_c24 = _parse_and_gen(const_2p24_bngl)
     with pytest.raises(RuntimeError, match="2\\^24|CPU"):
         cpp.simulate_batch_ssa_gpu(
-            m_c24, n_c24, batch_size=32, t_end=2.0, n_steps=5, base_seed=42, backend=backend
+            m_c24,
+            n_c24,
+            batch_size=32,
+            t_end=2.0,
+            n_steps=5,
+            base_seed=42,
+            backend=backend,
         )
 
     # L3-05-05b: Runtime crossing of 2^24 (all constants & initial counts exact in float32)
@@ -700,5 +770,11 @@ end model
     m_r24, n_r24 = _parse_and_gen(runtime_2p24_bngl)
     with pytest.raises(RuntimeError, match="2\\^24|CPU"):
         cpp.simulate_batch_ssa_gpu(
-            m_r24, n_r24, batch_size=32, t_end=2.0, n_steps=5, base_seed=42, backend=backend
+            m_r24,
+            n_r24,
+            batch_size=32,
+            t_end=2.0,
+            n_steps=5,
+            base_seed=42,
+            backend=backend,
         )

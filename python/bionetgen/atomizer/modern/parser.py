@@ -3505,10 +3505,10 @@ def _lower_delays_of_static_expressions(model: SBMLModel) -> None:
                 if expanded_first is not None and re.search(
                     r"\btime\b", expanded_first, re.IGNORECASE
                 ):
-                    clamped_time = f"if(time < ({second}), 0, time - ({second}))"
+                    shifted_time = f"(time - ({second}))"
                     shifted = re.sub(
                         r"\btime\b",
-                        lambda _match, replacement=clamped_time: replacement,
+                        lambda _match, replacement=shifted_time: replacement,
                         expanded_first,
                         flags=re.IGNORECASE,
                     )
@@ -4747,6 +4747,10 @@ class SBMLParser:
         result.multi_species_explicit_binding_positions = dict(
             multi.species_explicit_binding_positions
         )
+        result.multi_species_allowed_feature_states = {
+            key: {pos: set(vals) for pos, vals in value.items()}
+            for key, value in multi.species_allowed_feature_states.items()
+        }
         result.multi_abstract_species_ids = set(multi.abstract_species_ids)
         result.multi_type_patterns = dict(multi.type_patterns)
         result.multi_component_aliases = dict(multi.component_aliases)

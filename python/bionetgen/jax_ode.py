@@ -338,7 +338,10 @@ def _eval_expr(
             elif len(args) == 2 and rxn_reactant_vals:
                 kcat, Km = args[0], args[1]
                 if len(rxn_reactant_vals) >= 2:
-                    St, Et = rxn_reactant_vals[0], rxn_reactant_vals[1]
+                    St = rxn_reactant_vals[0]
+                    Et = rxn_reactant_vals[1]
+                    for extra_enzyme in rxn_reactant_vals[2:]:
+                        Et = Et + extra_enzyme
                     b = St - Km - Et
                     q = jnp.sqrt(b * b + 4.0 * St * Km)
                     S = jnp.where(b >= 0.0, 0.5 * (b + q), 2.0 * St * Km / (q - b))
@@ -669,16 +672,20 @@ def _resolve_params_jax(
     if not isinstance(custom_parameters, dict):
         return jnp.asarray(custom_parameters, dtype=dtype)
 
-    overridden_ids: Dict[int, Any] = {}
-    for k, v in custom_parameters.items():
-        if isinstance(k, int):
-            overridden_ids[k] = v
-        elif k in param_name_to_idx:
-            overridden_ids[param_name_to_idx[k]] = v
     n_params = (
         max((int(p.get("id", i)) for i, p in enumerate(param_defs)), default=-1) + 1
     )
     param_by_id = {int(p.get("id", i)): p for i, p in enumerate(param_defs)}
+    overridden_ids: Dict[int, Any] = {}
+    for k, v in custom_parameters.items():
+        if isinstance(k, int) and not isinstance(k, bool):
+            if k not in param_by_id:
+                raise ValueError(f"Unknown parameter index: {k}")
+            overridden_ids[k] = v
+        elif isinstance(k, str) and k in param_name_to_idx:
+            overridden_ids[param_name_to_idx[k]] = v
+        else:
+            raise ValueError(f"Unknown parameter name: {k!r}")
     direct_deps: Dict[int, set[int]] = {}
     for pid, pdef in param_by_id.items():
         if pid in overridden_ids:
@@ -1061,10 +1068,15 @@ def _compile_dynamic_rhs(
     )
 
     rules_by_name = {r["name"]: r for r in snapshot.get("rules", []) if "name" in r}
+    label_counts: Dict[str, int] = {}
     for r in snapshot.get("rules", []):
-        lbl = r.get("label", "")
+        lbl = str(r.get("label", "")).rstrip(":")
         if lbl:
-            rules_by_name[lbl.rstrip(":")] = r
+            label_counts[lbl] = label_counts.get(lbl, 0) + 1
+    for r in snapshot.get("rules", []):
+        lbl = str(r.get("label", "")).rstrip(":")
+        if lbl and label_counts.get(lbl) == 1 and lbl not in rules_by_name:
+            rules_by_name[lbl] = r
 
     reaction_rules = data.get("reaction_rules", [])
     reaction_factors = data.get("reaction_factors", [1.0] * n_reactions)

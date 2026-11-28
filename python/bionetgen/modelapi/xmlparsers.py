@@ -508,26 +508,36 @@ class FunctionBlockXML(XMLObj):
     def __init__(self, xml):
         super().__init__(xml)
 
+    @staticmethod
+    def _resolve_tfun_expr(f_xml, expr: str) -> str:
+        if (
+            not isinstance(expr, str)
+            or "__TFUN_VAL__" not in expr
+            or f_xml.get("@type") != "TFUN"
+        ):
+            return expr
+        counter = f_xml.get("@ctrName") or "time"
+        if f_xml.get("@mode") == "file" and f_xml.get("@file"):
+            pieces = [f'"{f_xml["@file"]}"', counter]
+        else:
+            xs = f_xml.get("@xData", "")
+            ys = f_xml.get("@yData", "")
+            pieces = [f"[{xs}]", f"[{ys}]", counter]
+        method = f_xml.get("@method")
+        if method and method != "linear":
+            pieces.append(f'method=>"{method}"')
+        return expr.replace("__TFUN_VAL__", f"tfun({','.join(pieces)})")
+
     def parse_xml(self, xml):
         block = FunctionBlock()
         #
-        if isinstance(xml, list):
-            for f in xml:
-                # add content to line
-                fname = f["@id"]
-                expr = f["Expression"]
-                args = []
-                if "ListOfArguments" in f:
-                    args = self.get_arguments(f["ListOfArguments"]["Argument"])
-                #
-                block.add_function(fname, expr, args=args)
-        else:
-            fname = xml["@id"]
-            expr = xml["Expression"]
+        entries = xml if isinstance(xml, list) else [xml]
+        for f in entries:
+            fname = f["@id"]
+            expr = self._resolve_tfun_expr(f, f["Expression"])
             args = []
-            if "ListOfArguments" in xml:
-                args = self.get_arguments(xml["ListOfArguments"]["Argument"])
-            #
+            if "ListOfArguments" in f and f["ListOfArguments"] is not None:
+                args = self.get_arguments(f["ListOfArguments"]["Argument"])
             block.add_function(fname, expr, args=args)
 
         return block
@@ -630,6 +640,17 @@ class RuleBlockXML(XMLObj):
             rate_cts = rate_cts_xml["RateConstant"]["@value"]
         elif rate_type == "Function":
             rate_cts = xml["@name"]
+            list_args = xml.get("ListOfArguments")
+            if isinstance(list_args, dict) and list_args.get("Argument") is not None:
+                raw_args = list_args["Argument"]
+                if isinstance(raw_args, list):
+                    arg_ids = [arg["@id"] for arg in raw_args if "@id" in arg]
+                elif isinstance(raw_args, dict) and "@id" in raw_args:
+                    arg_ids = [raw_args["@id"]]
+                else:
+                    arg_ids = []
+                if arg_ids:
+                    rate_cts = f"{rate_cts}({','.join(arg_ids)})"
         elif (
             rate_type == "MM"
             or rate_type == "Sat"
@@ -738,18 +759,18 @@ class RuleBlockXML(XMLObj):
                 rule_mod.add_modifier(rule_mod.type)
                 # JRF: I don't believe the id of the specific op rule_mod is currently used
                 # rule_mod.id = op["@id"]
-        elif "ChangeCompartment" in list_ops:
+        if "ChangeCompartment" in list_ops:
             move_op = list_ops["ChangeCompartment"]
             if not isinstance(move_op, list):
                 # get mod information & add to string
-                mod_call = move_op["@moveConnected"]
+                mod_call = move_op.get("@moveConnected", "0")
                 # check if modifier was called or automatic
                 if mod_call == "1":
                     rule_mod.type = "MoveConnected"
-                    rule_mod.id = move_op["@id"]
-                    rule_mod.source = move_op["@source"]
-                    rule_mod.destination = move_op["@destination"]
-                    rule_mod.flip = move_op["@flipOrientation"]
+                    rule_mod.id = move_op.get("@id")
+                    rule_mod.source = move_op.get("@source")
+                    rule_mod.destination = move_op.get("@destination")
+                    rule_mod.flip = move_op.get("@flipOrientation")
                     rule_mod.call = mod_call
                     rule_mod.add_modifier("MoveConnected")
             else:
@@ -758,15 +779,17 @@ class RuleBlockXML(XMLObj):
                 rule_mod.destination = []
                 rule_mod.flip = []
                 rule_mod.call = []
+                has_move_connected = False
                 for mo in move_op:
-                    if mo["@moveConnected"] == "1":
+                    if mo.get("@moveConnected", "0") == "1":
+                        has_move_connected = True
                         rule_mod.type = "MoveConnected"
-                        rule_mod.id.append(mo["@id"])
-                        rule_mod.source.append(mo["@source"])
-                        rule_mod.destination.append(mo["@destination"])
-                        rule_mod.flip.append(mo["@flipOrientation"])
-                        rule_mod.call.append(mo["@moveConnected"])
-                if rule_mod.type == "MoveConnected":
+                        rule_mod.id.append(mo.get("@id"))
+                        rule_mod.source.append(mo.get("@source"))
+                        rule_mod.destination.append(mo.get("@destination"))
+                        rule_mod.flip.append(mo.get("@flipOrientation"))
+                        rule_mod.call.append(mo.get("@moveConnected"))
+                if has_move_connected:
                     rule_mod.add_modifier("MoveConnected")
 
         if "RateLaw" in xml and isinstance(xml["RateLaw"], dict):
@@ -956,6 +979,17 @@ class PopulationMapBlockXML(XMLObj):
             rate_cts = rate_cts_xml["RateConstant"]["@value"]
         elif rate_type == "Function":
             rate_cts = xml["@name"]
+            list_args = xml.get("ListOfArguments")
+            if isinstance(list_args, dict) and list_args.get("Argument") is not None:
+                raw_args = list_args["Argument"]
+                if isinstance(raw_args, list):
+                    arg_ids = [arg["@id"] for arg in raw_args if "@id" in arg]
+                elif isinstance(raw_args, dict) and "@id" in raw_args:
+                    arg_ids = [raw_args["@id"]]
+                else:
+                    arg_ids = []
+                if arg_ids:
+                    rate_cts = f"{rate_cts}({','.join(arg_ids)})"
         elif (
             rate_type == "MM"
             or rate_type == "Sat"
