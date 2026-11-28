@@ -37,6 +37,7 @@ from .events import (
     expand_cosh_assignment_rule_events,
     expand_sinusoidal_assignment_rule_events,
     expand_static_parameter_event_system,
+    parse_disjunctive_trigger_ast,
     parse_time_threshold,
     synthesize_event_actions,
     lower_native_events,
@@ -5796,7 +5797,42 @@ def _conversion_factor_for_species(species_id: str, model: SBMLModel) -> Optiona
     )
     if factor_id is None:
         return None
+    factor_std = standardize_name(factor_id)
     parameter = model.parameters.get(factor_id)
+    is_constant = True
+    if parameter is not None:
+        raw_constant = (
+            parameter.get("constant", True)
+            if isinstance(parameter, Mapping)
+            else getattr(parameter, "constant", True)
+        )
+        is_constant = bool(raw_constant)
+    rule_types = {
+        rule.type
+        for rule in model.rules
+        if getattr(rule, "variable", None)
+        and standardize_name(str(rule.variable)) == factor_std
+    }
+    if "rate" in rule_types:
+        return f"{factor_std}_amt"
+    if "assignment" in rule_types:
+        return f"{factor_std}()"
+    modified_by_event = any(
+        standardize_name(str(getattr(assign, "variable", "") or "")) == factor_std
+        for event in model.events
+        for assign in event.assignments
+    )
+    referenced_by_algebraic = any(
+        rule.type == "algebraic"
+        and factor_std
+        in {
+            standardize_name(tok)
+            for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", rule.math or "")
+        }
+        for rule in model.rules
+    )
+    if not is_constant or modified_by_event or referenced_by_algebraic:
+        return factor_std
     value = getattr(parameter, "value", None) if parameter is not None else None
     if isinstance(parameter, Mapping):
         value = parameter.get("value")
@@ -5806,7 +5842,7 @@ def _conversion_factor_for_species(species_id: str, model: SBMLModel) -> Optiona
         numeric_value = None
     if numeric_value is not None and numeric_value == numeric_value:
         return _number(numeric_value)
-    return standardize_name(factor_id)
+    return factor_std
 
 
 def _mixed_conversion_factor_expressions(
@@ -9653,7 +9689,7 @@ def write_reaction_rules(
             continue
         mixed_conversion_factors = _mixed_conversion_factor_expressions(reaction, model)
         mixed_source_rate: Optional[str] = None
-        if mixed_conversion_factors is not None and not atomize:
+        if mixed_conversion_factors is not None and not model.multi_executable:
             prepared_math = _prepared_kinetic_math(
                 reaction,
                 model,
@@ -10042,6 +10078,180 @@ def _extract_piecewise_time_breakpoints(
     return sorted(breakpoints)
 
 
+def _extract_piecewise_state_breakpoints(
+    model: SBMLModel, model_text: str
+) -> List[Tuple[str, str]]:
+    """Extract CVODE-valid state inequality surfaces from <piecewise>-derived conditions."""
+
+    has_piecewise = any(
+        "piecewise(" in str(getattr(item, "math", "") or "")
+        or "if(" in str(getattr(item, "math", "") or "")
+        for item in [
+            *model.rules,
+            *[getattr(rxn, "kinetic_law", None) for rxn in model.reactions.values()],
+            *model.function_definitions.values(),
+        ]
+        if item is not None
+    )
+    if not has_piecewise:
+        return []
+
+    def _section_lines(name: str) -> List[str]:
+        m = re.search(
+            rf"(?ims)^begin\s+{re.escape(name)}\s*$(.*?)^end\s+{re.escape(name)}\s*$",
+            model_text,
+        )
+        if m is None:
+            return []
+        return [
+            line.split("#", 1)[0].strip()
+            for line in m.group(1).splitlines()
+            if line.split("#", 1)[0].strip()
+        ]
+
+    obs_names: Set[str] = set()
+    for line in _section_lines("observables"):
+        parts = line.split()
+        if len(parts) >= 2:
+            obs_names.add(parts[1])
+
+    param_names: Set[str] = set()
+    for line in _section_lines("parameters"):
+        parts = line.split()
+        if parts:
+            param_names.add(parts[0])
+
+    zero_arg_fns: Dict[str, str] = {}
+    for line in _section_lines("functions"):
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*=\s*(.+)$", line)
+        if m:
+            zero_arg_fns[m.group(1)] = m.group(2).strip()
+
+    if not obs_names:
+        return []
+
+    def _expand_helpers(expr: str) -> str:
+        cur = expr
+        for _ in range(4):
+            nxt = re.sub(
+                r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)",
+                lambda m: (
+                    "time"
+                    if m.group(1) == "time"
+                    else (
+                        f"({zero_arg_fns[m.group(1)]})"
+                        if m.group(1) in zero_arg_fns
+                        else m.group(0)
+                    )
+                ),
+                cur,
+            )
+            if nxt == cur:
+                break
+            cur = nxt
+        return cur
+
+    def _classify_affine(node: ast.AST) -> Tuple[int, bool]:
+        # Returns (degree in (time, observables): 0=param/const, 1=affine, -1=invalid, has_obs)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return (0, False)
+        if isinstance(node, ast.Name):
+            if node.id == "time":
+                return (1, False)
+            if node.id in obs_names:
+                return (1, True)
+            if node.id in param_names:
+                return (0, False)
+            return (-1, False)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            return _classify_affine(node.operand)
+        if isinstance(node, ast.BinOp):
+            ldeg, lobs = _classify_affine(node.left)
+            rdeg, robs = _classify_affine(node.right)
+            if ldeg < 0 or rdeg < 0:
+                return (-1, False)
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                return (max(ldeg, rdeg), lobs or robs)
+            if isinstance(node.op, ast.Mult):
+                if ldeg == 1 and rdeg == 1:
+                    return (-1, False)
+                return (max(ldeg, rdeg), lobs or robs)
+            if isinstance(node.op, ast.Div):
+                if rdeg == 0:
+                    return (ldeg, lobs)
+                return (-1, False)
+        return (-1, False)
+
+    seen_pairs: Set[Tuple[str, str]] = set()
+    surfaces: List[Tuple[str, str]] = []
+
+    def _try_add_compare(lhs_raw: str, rhs_raw: str) -> None:
+        lhs = _expand_helpers(lhs_raw)
+        rhs = _expand_helpers(rhs_raw)
+        try:
+            ltree = ast.parse(lhs.replace("^", "**"), mode="eval").body
+            rtree = ast.parse(rhs.replace("^", "**"), mode="eval").body
+        except SyntaxError:
+            return
+        ldeg, lobs = _classify_affine(ltree)
+        rdeg, robs = _classify_affine(rtree)
+        if ldeg < 0 or rdeg < 0 or not (lobs or robs):
+            return
+        lhs_norm = ast.unparse(ltree)
+        rhs_norm = ast.unparse(rtree)
+        canonical = tuple(sorted((lhs_norm, rhs_norm)))
+        if canonical in seen_pairs:
+            return
+        seen_pairs.add(canonical)
+        surfaces.append((lhs_norm, rhs_norm))
+
+    def _collect_compares(node: ast.AST) -> None:
+        if isinstance(node, ast.BoolOp):
+            for val in node.values:
+                _collect_compares(val)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            _collect_compares(node.operand)
+        elif isinstance(node, ast.Compare) and len(node.comparators) == 1:
+            _try_add_compare(ast.unparse(node.left), ast.unparse(node.comparators[0]))
+
+    for line in [*_section_lines("functions"), *_section_lines("reaction rules")]:
+        idx = 0
+        while True:
+            match = re.search(r"\bif\s*\(", line[idx:])
+            if match is None:
+                break
+            start = idx + match.end()
+            depth = 1
+            pos = start
+            comma_at = -1
+            while pos < len(line) and depth > 0:
+                ch = line[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                elif ch == "," and depth == 1 and comma_at < 0:
+                    comma_at = pos
+                    break
+                pos += 1
+            if comma_at > start:
+                cond_raw = line[start:comma_at].strip()
+                py_cond = (
+                    cond_raw.replace("&&", " and ")
+                    .replace("||", " or ")
+                )
+                py_cond = re.sub(r"(?<![=!<>])!(?!=)", " not ", py_cond)
+                try:
+                    cond_ast = ast.parse(py_cond.replace("^", "**"), mode="eval").body
+                    _collect_compares(cond_ast)
+                except SyntaxError:
+                    pass
+            idx = start
+            if len(surfaces) >= 200:
+                return surfaces
+    return surfaces
+
+
 def _reaction_rules_section(
     model: SBMLModel,
     sct: SpeciesCompositionTable,
@@ -10310,6 +10520,9 @@ def generate_bngl(
     _delayed_volume_snapshots: Optional[
         Mapping[Tuple[str, str, str], Tuple[str, Tuple[str, ...]]]
     ] = None,
+    _or_trigger_vars: Optional[
+        Mapping[Tuple[str, str], Tuple[str, Tuple[str, ...]]]
+    ] = None,
 ) -> BNGLGenerationResult:
     if _promoted_event_parameters is None:
         global _missing_kinetic_log_count, _transport_log_count
@@ -10339,6 +10552,42 @@ def generate_bngl(
             if not added:
                 break
         if distrib_ia_symbols:
+            ia_by_sym = {
+                str(getattr(ia, "symbol", "") or ""): ia
+                for ia in model.initial_assignments
+                if str(getattr(ia, "symbol", "") or "") in distrib_ia_symbols
+            }
+            dep_cache: Dict[str, int] = {}
+
+            def _ia_rank(sym: str, visiting: Set[str]) -> int:
+                if sym in dep_cache:
+                    return dep_cache[sym]
+                if sym in visiting:
+                    return 0
+                ia = ia_by_sym.get(sym)
+                if ia is None:
+                    return 0
+                expr = str(getattr(ia, "math", "") or "")
+                deps = [
+                    other
+                    for other in distrib_ia_symbols
+                    if other != sym and re.search(rf"\b{re.escape(other)}\b", expr)
+                ]
+                sp_obj = model.species.get(sym)
+                if (
+                    sp_obj is not None
+                    and not sp_obj.has_only_substance_units
+                    and sp_obj.compartment in distrib_ia_symbols
+                    and sp_obj.compartment not in deps
+                ):
+                    deps.append(sp_obj.compartment)
+                rank = 0
+                if deps:
+                    next_visiting = visiting | {sym}
+                    rank = 1 + max(_ia_rank(dep, next_visiting) for dep in deps)
+                dep_cache[sym] = rank
+                return rank
+
             model = copy.deepcopy(model)
             remaining_ia = []
             for idx, ia in enumerate(model.initial_assignments):
@@ -10350,6 +10599,7 @@ def generate_bngl(
                     comp_obj = model.compartments.get(sym)
                     if comp_obj is not None:
                         comp_obj.constant = False
+                    rank = _ia_rank(sym, set())
                     model.events.append(
                         SBMLEvent(
                             id=f"__distrib_ia_{idx}_{standardize_name(sym)}",
@@ -10357,7 +10607,7 @@ def generate_bngl(
                             trigger_initial_value=False,
                             trigger_persistent=True,
                             use_values_from_trigger_time=False,
-                            priority="1e9",
+                            priority=str(1_000_000_000 - rank),
                             assignments=[
                                 (sym, str(getattr(ia, "math", "") or ""))
                             ],
@@ -10366,6 +10616,29 @@ def generate_bngl(
                 else:
                     remaining_ia.append(ia)
             model.initial_assignments = remaining_ia
+            distrib_seed_names = {
+                standardize_name(sym)
+                for sym in distrib_ia_symbols
+                if sym in model.species
+            }
+            if distrib_seed_names and seed_species:
+                seed_species = [
+                    SeedSpeciesEntry(
+                        species=entry.species,
+                        concentration="0"
+                        if (
+                            standardize_name(str(entry.sbml_id or ""))
+                            in distrib_seed_names
+                            or str(entry.sbml_id or "") in distrib_ia_symbols
+                        )
+                        else entry.concentration,
+                        compartment=entry.compartment,
+                        sbml_id=entry.sbml_id,
+                    )
+                    if isinstance(entry, SeedSpeciesEntry)
+                    else entry
+                    for entry in seed_species
+                ]
     import_warnings_before_generation = copy.deepcopy(model.import_warnings)
     unsupported_import = next(
         (
@@ -15084,6 +15357,37 @@ def generate_bngl(
             resolve_species_concentration_volume=(resolve_species_concentration_volume),
             resolve_compartment_volume_rescales=resolve_compartment_volume_rescales,
             delayed_volume_snapshots=dict(_delayed_volume_snapshots or {}),
+            or_trigger_vars=dict(_or_trigger_vars or {}),
+            resolve_assignment_rule_expression=(
+                lambda identifier: next(
+                    (
+                        extend_function(rule.math or "", {}, model.function_definitions)
+                        for rule in [
+                            *model.rules,
+                            *_assignment_rules_for_writer(model),
+                            *_lowerable_species_assignment_rules(model).values(),
+                        ]
+                        if getattr(rule, "type", "") == "assignment"
+                        and getattr(rule, "variable", None)
+                        and standardize_name(str(rule.variable))
+                        == standardize_name(identifier)
+                    ),
+                    None,
+                )
+            ),
+            is_algebraic_state=(
+                lambda identifier: any(
+                    rule.type == "algebraic"
+                    and standardize_name(identifier)
+                    in {
+                        standardize_name(tok)
+                        for tok in re.findall(
+                            r"[A-Za-z_][A-Za-z0-9_]*", rule.math or ""
+                        )
+                    }
+                    for rule in model.rules
+                )
+            ),
             is_compile_time_constant=is_compile_time_constant,
             unapplied_algebraic_rule=(
                 any(rule.type == "algebraic" for rule in model.rules)
@@ -15184,16 +15488,23 @@ def generate_bngl(
                     )
                     else f"{standardize_name(identifier)}()"
                 )
-                if any(
-                    rule.type == "assignment"
-                    and rule.variable
-                    and standardize_name(str(rule.variable))
-                    == standardize_name(identifier)
-                    and standardize_name(str(rule.variable))
-                    not in synthetic_rate_rule_variables
-                    and standardize_name(str(rule.variable))
-                    not in {standardize_name(str(sp_id)) for sp_id in model.species}
-                    for rule in model.rules
+                if (
+                    standardize_name(identifier)
+                    in {
+                        standardize_name(str(var))
+                        for var in _lowerable_species_assignment_rules(model)
+                    }
+                    or any(
+                        rule.type == "assignment"
+                        and rule.variable
+                        and standardize_name(str(rule.variable))
+                        == standardize_name(identifier)
+                        and standardize_name(str(rule.variable))
+                        not in synthetic_rate_rule_variables
+                        and standardize_name(str(rule.variable))
+                        not in {standardize_name(str(sp_id)) for sp_id in model.species}
+                        for rule in model.rules
+                    )
                 )
                 else None
             ),
@@ -15537,7 +15848,27 @@ def generate_bngl(
                     delayed_snapshot_vars.append(arm_var)
                     delayed_snapshot_vars.extend(snap_vars)
 
-                if assigned_parameters or delayed_snapshot_vars:
+                or_trigger_map: Dict[Tuple[str, str], Tuple[str, Tuple[str, ...]]] = {}
+                or_trigger_vars: List[str] = []
+                for ev_idx, event in enumerate(event_translation_events):
+                    disj_parsed = parse_disjunctive_trigger_ast(
+                        getattr(event, "trigger", None), event_context
+                    )
+                    if disj_parsed is None:
+                        continue
+                    leaves, _ = disj_parsed
+                    ev_key = (str(event.id or ""), str(event.trigger or ""))
+                    if ev_key in or_trigger_map:
+                        continue
+                    gate_var = f"__or_gate_{ev_idx}"
+                    leaf_vars = tuple(
+                        f"__or_p_{ev_idx}_{m}" for m in range(len(leaves))
+                    )
+                    or_trigger_map[ev_key] = (gate_var, leaf_vars)
+                    or_trigger_vars.append(gate_var)
+                    or_trigger_vars.extend(leaf_vars)
+
+                if assigned_parameters or delayed_snapshot_vars or or_trigger_vars:
                     promoted_model = copy.deepcopy(model)
                     promoted_model.import_warnings = import_warnings_before_generation
                     for variable in sorted(assigned_parameters):
@@ -15571,7 +15902,7 @@ def generate_bngl(
                         promoted_model.rules.append(
                             SBMLRule(type="rate", variable=canonical_var, math="0")
                         )
-                    for snap_var in delayed_snapshot_vars:
+                    for snap_var in [*delayed_snapshot_vars, *or_trigger_vars]:
                         if snap_var not in promoted_model.parameters:
                             promoted_model.parameters[snap_var] = SBMLParameter(
                                 id=snap_var,
@@ -15610,7 +15941,9 @@ def generate_bngl(
                         n_steps=n_steps,
                         replace_loc_params=replace_loc_params,
                         _promoted_event_parameters=(
-                            set(assigned_parameters) | set(delayed_snapshot_vars)
+                            set(assigned_parameters)
+                            | set(delayed_snapshot_vars)
+                            | set(or_trigger_vars)
                         ),
                         _allow_event_parameter_promotion=False,
                         native_dae_runtime=native_dae_runtime,
@@ -15625,6 +15958,7 @@ def generate_bngl(
                             )
                         ),
                         _delayed_volume_snapshots=delayed_snapshot_map or None,
+                        _or_trigger_vars=or_trigger_map or None,
                     )
                     if "begin bng3_events version 1" in promoted.bngl:
                         model.import_warnings = promoted_model.import_warnings
@@ -15663,7 +15997,8 @@ def generate_bngl(
 
     if not (native_dae_runtime and getattr(model, "algebraic_rules", None)):
         pw_breakpoints = _extract_piecewise_time_breakpoints(model, model_text)
-        if pw_breakpoints:
+        pw_state_breakpoints = _extract_piecewise_state_breakpoints(model, model_text)
+        if pw_breakpoints or pw_state_breakpoints:
             discont_param = "__pw_discont"
             existing_names = {
                 standardize_name(p) for p in model.parameters
@@ -15689,6 +16024,7 @@ def generate_bngl(
                     count=1,
                 )
             bp_blocks = []
+            bp_val = 1
             for bp_idx, t_bp in enumerate(pw_breakpoints, 1):
                 bp_blocks.append(
                     f'  event "__pw_bp_{bp_idx}"\n'
@@ -15696,15 +16032,28 @@ def generate_bngl(
                     f"    initial_value: true\n"
                     f"    persistent: true\n"
                     f"    use_values_from_trigger_time: true\n"
-                    f"    assignment: {discont_param} = {bp_idx}\n"
+                    f"    assignment: {discont_param} = {bp_val}\n"
                     f"  end event"
                 )
+                bp_val += 1
+            for s_idx, (lhs_surf, rhs_surf) in enumerate(pw_state_breakpoints, 1):
+                for suffix, cmp_op in (("hi", ">"), ("lo", "<")):
+                    bp_blocks.append(
+                        f'  event "__pw_bp_s_{s_idx}_{suffix}"\n'
+                        f"    trigger: ({lhs_surf}) {cmp_op} ({rhs_surf})\n"
+                        f"    initial_value: true\n"
+                        f"    persistent: true\n"
+                        f"    use_values_from_trigger_time: true\n"
+                        f"    assignment: {discont_param} = {bp_val}\n"
+                        f"  end event"
+                    )
+                    bp_val += 1
             bp_text = "\n".join(bp_blocks)
             if native_event_block and "end bng3_events" in str(native_event_block):
                 native_event_block = str(native_event_block).replace(
                     "end bng3_events", f"{bp_text}\nend bng3_events", 1
                 )
-            elif not (event_result is not None and event_result.actions_block):
+            else:
                 native_event_block = (
                     f"begin bng3_events version 1\n{bp_text}\nend bng3_events"
                 )

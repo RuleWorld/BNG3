@@ -185,6 +185,74 @@ class BioNetGenModel:
         factors = getattr(network, "reaction_factors", None)
         rule_names = getattr(network, "reaction_rules", None)
 
+        volume_scales: Optional[list[float]] = None
+        if self.compartments:
+            try:
+                flat = _cpp.jax_ode_flatten(
+                    self._model, network, list(self._algebraic_rules or [])
+                )
+                raw_scales = flat.get("volume_scales")
+                if raw_scales is not None and len(raw_scales) == len(
+                    network.reaction_strings
+                ):
+                    volume_scales = [float(v) for v in raw_scales]
+            except Exception:
+                volume_scales = None
+            if volume_scales is None:
+                comp_dim = {c.name: int(c.dimension) for c in self.compartments}
+                comp_vol = {c.name: float(c.volume) for c in self.compartments}
+                npq_opt = getattr(self._model, "options", {}).get(
+                    "NumberPerQuantityUnit"
+                )
+                if npq_opt is not None:
+                    npq = float(npq_opt)
+                    comp_vol = {k: v * npq for k, v in comp_vol.items()}
+                species_comp: list[Optional[str]] = []
+                for sname in network.species_names:
+                    m_pre = re.match(
+                        r"^\$?@([A-Za-z_][A-Za-z0-9_]*)::?", sname.strip()
+                    )
+                    if m_pre:
+                        species_comp.append(m_pre.group(1))
+                        continue
+                    m_suf = re.search(r"@([A-Za-z_][A-Za-z0-9_]*)$", sname.strip())
+                    species_comp.append(m_suf.group(1) if m_suf else None)
+                computed_scales: list[float] = []
+                for reactants, products in network.reaction_participants:
+                    scale = 1.0
+                    if reactants:
+                        r_geoms = []
+                        for idx in reactants:
+                            cname = species_comp[idx] if idx < len(species_comp) else None
+                            if cname and cname in comp_dim:
+                                r_geoms.append((comp_dim[cname], comp_vol[cname]))
+                        if len(r_geoms) > 1:
+                            anchor = next(
+                                (i for i, (d, _) in enumerate(r_geoms) if d == 2),
+                                None,
+                            )
+                            if anchor is None:
+                                anchor = next(
+                                    (i for i, (d, _) in enumerate(r_geoms) if d == 3),
+                                    0,
+                                )
+                            for i, (_, vol) in enumerate(r_geoms):
+                                if i != anchor and vol > 0.0:
+                                    scale /= vol
+                    elif products:
+                        p_comps = [
+                            species_comp[idx] if idx < len(species_comp) else None
+                            for idx in products
+                        ]
+                        if (
+                            p_comps
+                            and all(c and c == p_comps[0] for c in p_comps)
+                            and p_comps[0] in comp_vol
+                        ):
+                            scale = comp_vol[p_comps[0]]
+                    computed_scales.append(scale)
+                volume_scales = computed_scales
+
         model_params = {p.name: p for p in self.parameters}
         model_functions = {f.name: f for f in self.functions}
         model_observables = {o.name for o in self.observables}
@@ -301,9 +369,15 @@ class BioNetGenModel:
                 if rate_laws is not None and index < len(rate_laws)
                 else ""
             )
-            factor = (
+            raw_factor = (
                 factors[index] if factors is not None and index < len(factors) else 1.0
             )
+            vol_scale = (
+                volume_scales[index]
+                if volume_scales is not None and index < len(volume_scales)
+                else 1.0
+            )
+            factor = float(raw_factor) * float(vol_scale)
             raw_rname = (
                 rule_names[index]
                 if rule_names is not None and index < len(rule_names)
@@ -380,6 +454,16 @@ class BioNetGenModel:
                 "defaults": dict(self._model.unit_defaults),
                 "definitions": list(self._model.unit_definitions),
             },
+            "compartments": [
+                {
+                    "name": c.name,
+                    "dimension": c.dimension,
+                    "volume": c.volume,
+                    "parent": c.parent or None,
+                    "unit": c.unit or None,
+                }
+                for c in self.compartments
+            ],
             "parameters": [
                 {
                     "name": p.name,
@@ -627,11 +711,26 @@ class BioNetGenModel:
             compartment, token = match.group(1), match.group(2)
         return constant, compartment, token, rest
 
+    @staticmethod
+    def _split_pattern_compartment(
+        pattern: str, compartment: Optional[str]
+    ) -> tuple[str, Optional[str]]:
+        text = re.sub(r"\s+", "", str(pattern))
+        match = re.match(r"^@([A-Za-z_][A-Za-z0-9_]*)::?(.*)$", text)
+        if match:
+            pat_comp, pat_body = match.group(1), match.group(2)
+            if compartment is not None and compartment != pat_comp:
+                raise ValueError(
+                    f"pattern compartment {pat_comp!r} conflicts with compartment {compartment!r}"
+                )
+            return pat_body, pat_comp
+        return text, compartment
+
     def _seed_line_indices(self, text: str, pattern: str, compartment):
         span = self._block_body(text, "seed species")
         if span is None:
             return span, []
-        wanted = re.sub(r"\s+", "", pattern)
+        wanted, compartment = self._split_pattern_compartment(pattern, compartment)
         lines = text[span[0] : span[1]].split("\n")
         matches = []
         for index, line in enumerate(lines):
@@ -1054,7 +1153,7 @@ class BioNetGenModel:
         constant: bool = False,
     ) -> None:
         """Add a seed species with an initial amount (a number or expression)."""
-        text = re.sub(r"\s+", "", str(pattern))
+        text, compartment = self._split_pattern_compartment(pattern, compartment)
         if not text:
             raise ValueError("pattern must be nonempty")
         if compartment is not None and not self._IDENTIFIER.match(str(compartment)):
@@ -1422,17 +1521,42 @@ class BioNetGenModel:
                 threads=threads,
                 max_sim_steps=max_sim_steps,
             )
-        return _cpp.simulate_batch_ssa_gpu(
-            self._model,
-            self._network,
-            batch_size=batch_size,
-            t_end=float(t_end),
-            n_steps=n_steps,
-            t_start=float(t_start),
-            base_seed=base_seed,
-            max_sim_steps=max_sim_steps,
-            backend=backend,
-        )
+        try:
+            return _cpp.simulate_batch_ssa_gpu(
+                self._model,
+                self._network,
+                batch_size=batch_size,
+                t_end=float(t_end),
+                n_steps=n_steps,
+                t_start=float(t_start),
+                base_seed=base_seed,
+                max_sim_steps=max_sim_steps,
+                backend=backend,
+            )
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if key in ("", "auto") and any(
+                tok in msg
+                for tok in (
+                    "falling back to cpu",
+                    "unavailable",
+                    "not supported",
+                    "unsupported",
+                    "gpu",
+                )
+            ):
+                return _cpp.simulate_batch_ssa_cpu(
+                    self._model,
+                    self._network,
+                    batch_size=batch_size,
+                    t_end=float(t_end),
+                    n_steps=n_steps,
+                    t_start=float(t_start),
+                    base_seed=base_seed,
+                    threads=threads,
+                    max_sim_steps=max_sim_steps,
+                )
+            raise
 
     def simulate(
         self,

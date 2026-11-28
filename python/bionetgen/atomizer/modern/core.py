@@ -2454,10 +2454,36 @@ def structural_report(sct: SpeciesCompositionTable) -> Dict[str, Any]:
     }
 
 
+def _distrib_initial_assignment_symbols(model: SBMLModel) -> Set[str]:
+    """Return symbols initialized by distrib calls or transitively dependent on them."""
+    distrib_ia_symbols: Set[str] = set()
+    for ia in model.initial_assignments:
+        if getattr(ia, "symbol", None) and re.search(
+            r"\bdistrib_[A-Za-z0-9_]+\s*\(", str(getattr(ia, "math", "") or "")
+        ):
+            distrib_ia_symbols.add(str(ia.symbol))
+    while distrib_ia_symbols:
+        added = False
+        for ia in model.initial_assignments:
+            sym = str(getattr(ia, "symbol", "") or "")
+            if sym and sym not in distrib_ia_symbols:
+                expr = str(getattr(ia, "math", "") or "")
+                if any(
+                    re.search(rf"\b{re.escape(s)}\b", expr)
+                    for s in distrib_ia_symbols
+                ):
+                    distrib_ia_symbols.add(sym)
+                    added = True
+        if not added:
+            break
+    return distrib_ia_symbols
+
+
 def get_seed_species(
     sct: SpeciesCompositionTable, model: SBMLModel
 ) -> List[SeedSpeciesEntry]:
     initial_assignments = {item.symbol: item.math for item in model.initial_assignments}
+    distrib_ia_symbols = _distrib_initial_assignment_symbols(model)
     result: List[SeedSpeciesEntry] = []
     for species_id, entry in sct.entries.items():
         item = model.species[species_id]
@@ -2486,7 +2512,9 @@ def get_seed_species(
             if item.initial_concentration_set is not None
             else item.initial_concentration != 0
         )
-        if species_id in initial_assignments:
+        if species_id in distrib_ia_symbols:
+            expression = "0"
+        elif species_id in initial_assignments:
             expression = initial_assignments[species_id]
             if not item.has_only_substance_units:
                 # The assignment value is a concentration; the whole value has

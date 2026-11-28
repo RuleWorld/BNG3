@@ -4783,6 +4783,17 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
                 and len(products) == 2
                 and all(reference_stoichiometry(item) == 1 for item in products)
             )
+            one_to_one_shape = (
+                len(reactants) == 1
+                and reactant_count == 1
+                and len(products) == 1
+                and product_count == 1
+                and bool(
+                    species_type_by_species.get(_attribute(reactants[0], "species"))
+                )
+                and species_type_by_species.get(_attribute(reactants[0], "species"))
+                == species_type_by_species.get(_attribute(products[0], "species"))
+            )
             if association_shape:
                 if not all(
                     has_explicit_unbound_site(_attribute(item, "species"))
@@ -4809,6 +4820,8 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
                             "dropped",
                         )
                     )
+            elif one_to_one_shape:
+                pass
             else:
                 warnings.append(
                     _warning(
