@@ -1063,6 +1063,10 @@ class _NumericParser:
                         if all(value is not None for value in arguments):
                             return 0.0
                         return None
+                    if function_name == "xor" and arguments:
+                        if all(value is not None for value in arguments):
+                            return float(sum(1 for value in arguments if value != 0) % 2)
+                        return None
                     if (
                         function_name == "not"
                         and len(arguments) == 1
@@ -3115,6 +3119,8 @@ def _native_continuous_expression(
     context: EventTranslationContext,
     *,
     allow_delay: bool = False,
+    allow_nonroot_calls: bool = True,
+    _visited: Optional[Set[str]] = None,
 ) -> Optional[Tuple[str, bool, bool]]:
     """Render a continuous SBML expression over native state and constants."""
     expanded = context.expand_functions(str(expression or "").strip())
@@ -3158,12 +3164,55 @@ def _native_continuous_expression(
                 return ast.copy_location(ast.Constant(value=constant_value), node)
             assignment_fn = context.resolve_native_assignment_function(node.id)
             if assignment_fn is not None:
+                if assignment_fn.endswith("()"):
+                    assign_expr = context.resolve_assignment_rule_expression(node.id)
+                    if assign_expr is not None:
+                        visited = _visited or set()
+                        if node.id in visited:
+                            raise ValueError(f"cyclic assignment rule {node.id}")
+                        inlined = _native_continuous_expression(
+                            assign_expr,
+                            context,
+                            allow_delay=allow_delay,
+                            allow_nonroot_calls=allow_nonroot_calls,
+                            _visited=visited | {node.id},
+                        )
+                        if inlined is None:
+                            raise ValueError(
+                                f"unsupported assignment rule {node.id}"
+                            )
+                        if inlined[1]:
+                            has_state = True
+                        if inlined[2]:
+                            has_time = True
+                        return ast.copy_location(
+                            ast.parse(assignment_fn, mode="eval").body,
+                            node,
+                        )
                 has_state = True
                 return ast.copy_location(
                     ast.parse(assignment_fn, mode="eval").body,
                     node,
                 )
             raise ValueError(f"non-static identifier {node.id}")
+
+        def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+            node.left = self.visit(node.left)
+            node.right = self.visit(node.right)
+            if not allow_nonroot_calls and isinstance(node.op, ast.Pow):
+                # Trigger root surfaces only support reciprocal power (^-1) or
+                # purely static powers (handled outside dynamic comparisons).
+                is_neg_one = (
+                    isinstance(node.right, ast.UnaryOp)
+                    and isinstance(node.right.op, ast.USub)
+                    and isinstance(node.right.operand, ast.Constant)
+                    and node.right.operand.value == 1
+                ) or (
+                    isinstance(node.right, ast.Constant) and node.right.value == -1
+                )
+                if not is_neg_one:
+                    raise ValueError("unsupported power in continuous trigger")
+            return node
 
         def visit_Call(self, node: ast.Call) -> ast.AST:
             nonlocal has_state
@@ -3176,7 +3225,8 @@ def _native_continuous_expression(
                 has_state = True
                 node.args = [self.visit(argument) for argument in node.args]
                 return node
-            if func_id not in {"abs", "floor"}:
+            allowed = {"abs", "floor"} if allow_nonroot_calls else set()
+            if func_id not in allowed:
                 raise ValueError("unsupported continuous trigger function")
             node.args = [self.visit(argument) for argument in node.args]
             return node
@@ -3187,7 +3237,7 @@ def _native_continuous_expression(
         rendered = ast.unparse(tree.body)
     except (TypeError, ValueError, SyntaxError):
         return None
-    if not has_state and not has_time:
+    if _visited is None and not has_state and not has_time:
         return None
     return rendered, has_state, has_time
 
@@ -4105,8 +4155,12 @@ def _native_comparison_expression(
         )
     if time_rewrite is not None:
         return time_rewrite
-    left_dynamic = _native_continuous_expression(left_text, context)
-    right_dynamic = _native_continuous_expression(right_text, context)
+    left_dynamic = _native_continuous_expression(
+        left_text, context, allow_nonroot_calls=False
+    )
+    right_dynamic = _native_continuous_expression(
+        right_text, context, allow_nonroot_calls=False
+    )
     if left_dynamic is None:
         static = _native_static_text(left_text, context)
         if static is not None:
@@ -4862,6 +4916,190 @@ def _render_disjunctive_formula(node: Any, leaf_observables: Sequence[str]) -> s
     raise ValueError(f"unsupported disjunctive AST node: {kind}")
 
 
+def _shift_fall_comparison(
+    fall_cond: str, rhs_text: str, context: EventTranslationContext
+) -> str:
+    """Shift a leaf's falling comparison slightly past the shared boundary.
+
+    CVODE root localization stops within numerical tolerance of ``lhs == rhs``;
+    without a hysteresis margin past the boundary, ``fall`` fires immediately in
+    the same event-resolution pass (or at ``t = 0`` for ``geq`` with
+    ``initialValue="false"``) and resets ``p_m = 0``.
+    """
+    depth = 0
+    i = 0
+    n = len(fall_cond)
+    match_span: Optional[Tuple[int, int, str]] = None
+    while i < n:
+        ch = fall_cond[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            two = fall_cond[i : i + 2]
+            if two in {"<=", ">="}:
+                match_span = (i, i + 2, two)
+                break
+            if ch in {"<", ">"}:
+                match_span = (i, i + 1, ch)
+                break
+        i += 1
+    if match_span is None:
+        return fall_cond
+    start, end, op_sym = match_span
+    left_part = fall_cond[:start].strip()
+    right_part = fall_cond[end:].strip()
+    rhs_val = _native_fold_term_text(rhs_text, context)
+    eps = (
+        max(1e-8, 1e-11 * abs(rhs_val))
+        if rhs_val is not None and math.isfinite(rhs_val)
+        else 1e-8
+    )
+    eps_str = _format_number(eps)
+    if op_sym in {"<", "<="}:
+        return f"({left_part}) < ({right_part}) - {eps_str}"
+    return f"({left_part}) > ({right_part}) + {eps_str}"
+
+
+def _pure_time_trigger_crossings(
+    event: SBMLEvent,
+    context: EventTranslationContext,
+    delay_seconds: float,
+) -> Optional[List[Tuple[str, bool]]]:
+    """Resolve pure-time triggers (including assignmentRule calls) to rising edges.
+
+    Returns a list of ``(bng_trigger_str, initial_value)`` pairs when the
+    expanded trigger depends solely on ``time`` and compile-time constants, or
+    ``None`` when the trigger is state-dependent or cannot be evaluated.
+    """
+    raw_trigger = str(event.trigger or "").strip()
+    if not raw_trigger:
+        return None
+
+    expanded = context.expand_functions(raw_trigger)
+    for _ in range(32):
+        replaced = False
+        tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expanded))
+        fn_tokens = {
+            m.group(1)
+            for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", expanded)
+        }
+        for tok in sorted(tokens - fn_tokens, key=len, reverse=True):
+            if tok.lower() in {"time", "t"}:
+                continue
+            if (
+                context.resolve_native_state(tok) is not None
+                or context.resolve_explicit_rate_rule_expression(tok) is not None
+            ):
+                return None
+            assign_expr = context.resolve_assignment_rule_expression(tok)
+            if assign_expr is not None:
+                expanded = re.sub(
+                    rf"\b{re.escape(tok)}\b",
+                    f"({context.expand_functions(assign_expr)})",
+                    expanded,
+                )
+                replaced = True
+        if not replaced:
+            break
+    else:
+        return None
+
+    # Verify every non-function identifier in the expanded trigger is time or static.
+    check_text = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\(", "(", expanded)
+    for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", check_text):
+        if tok.lower() in {"time", "t", "pi", "exponentiale", "true", "false"}:
+            continue
+        if (
+            context.resolve_native_state(tok) is not None
+            or context.resolve_explicit_rate_rule_expression(tok) is not None
+            or context.resolve_assignment_rule_expression(tok) is not None
+        ):
+            return None
+        if not context.is_compile_time_constant(tok):
+            cval = context.resolve_constant(tok)
+            if cval is None or not math.isfinite(cval):
+                return None
+
+    def eval_at(t_val: float) -> Optional[bool]:
+        def resolve(identifier: str) -> Optional[float]:
+            if identifier.lower() in {"time", "t"}:
+                return float(t_val)
+            if identifier == "pi":
+                return math.pi
+            if identifier == "exponentiale":
+                return math.e
+            if context.is_compile_time_constant(identifier):
+                return context.resolve_param(identifier)
+            return context.resolve_constant(identifier)
+
+        val = fold_numeric(expanded, resolve)
+        if val is None or not math.isfinite(val):
+            return None
+        return bool(val != 0.0)
+
+    v0 = eval_at(0.0)
+    if v0 is None:
+        return None
+
+    horizon = max(float(getattr(context, "base_t_end", 10.0) or 10.0), 10.0)
+    n_grid = max(2000, int(math.ceil(horizon * 200)))
+    crossings: List[Tuple[str, bool, float]] = []
+    if event.trigger_initial_value is False and v0:
+        crossings.append(("time >= 0", False, 0.0))
+
+    prev_t = 0.0
+    prev_v = v0
+    for k in range(1, n_grid + 1):
+        cur_t = horizon * (k / n_grid)
+        cur_v = eval_at(cur_t)
+        if cur_v is None:
+            return None
+        if (not prev_v) and cur_v:
+            lo, hi = prev_t, cur_t
+            for _ in range(60):
+                mid = 0.5 * (lo + hi)
+                mv = eval_at(mid)
+                if mv is None:
+                    return None
+                if mv:
+                    hi = mid
+                else:
+                    lo = mid
+            t_cross = 0.5 * (lo + hi)
+            v_cross = eval_at(t_cross)
+            if v_cross is None:
+                return None
+            if not crossings or abs(t_cross - crossings[-1][2]) > 1e-12:
+                if t_cross <= 1e-15 and not v0:
+                    crossings.append(("time > 0", True, 0.0))
+                else:
+                    op_str = ">=" if v_cross else ">"
+                    crossings.append(
+                        (f"time {op_str} {_format_number(t_cross)}", True, t_cross)
+                    )
+        prev_t, prev_v = cur_t, cur_v
+
+    if event.trigger_persistent is False and delay_seconds > 0:
+        filtered: List[Tuple[str, bool, float]] = []
+        for trig_str, init_val, t_rise in crossings:
+            stayed_true = True
+            for step in range(1, 33):
+                probe = t_rise + delay_seconds * (step / 32.0)
+                pv = eval_at(probe)
+                if pv is not True:
+                    stayed_true = False
+                    break
+            if stayed_true:
+                filtered.append((trig_str, init_val, t_rise))
+        crossings = filtered
+
+    if not crossings:
+        return None
+    return [(trig_str, init_val) for trig_str, init_val, _ in crossings]
+
+
 def _lower_native_event(
     event: SBMLEvent, context: EventTranslationContext
 ) -> Optional[List[NativeEventEntry]]:
@@ -4932,99 +5170,107 @@ def _lower_native_event(
     trigger = _native_trigger_expression(
         event, trigger_context, instantaneous=delay is None
     )
+    pure_time_triggers: Optional[List[Tuple[str, bool]]] = None
     aux_entries: List[NativeEventEntry] = []
     or_all_triggers: List[str] = []
     if trigger is None:
         disj_parsed = parse_disjunctive_trigger_ast(event.trigger, trigger_context)
         if disj_parsed is None:
-            return None
-        leaves, bool_ast = disj_parsed
-        event_key = (str(event.id or ""), str(event.trigger or ""))
-        or_spec = context.or_trigger_vars.get(event_key)
-        if or_spec is None:
-            return None
-        gate_var, leaf_vars = or_spec
-        if len(leaf_vars) != len(leaves):
-            return None
-        gate_target = context.resolve_native_state(gate_var)
-        if gate_target is None:
-            return None
-        leaf_targets: List[NativeStateTarget] = []
-        leaf_conditions: List[Tuple[str, str]] = []
-        for (op, lhs, rhs), p_var in zip(leaves, leaf_vars):
-            p_target = context.resolve_native_state(p_var)
-            if p_target is None:
+            pure_time_triggers = _pure_time_trigger_crossings(
+                event, trigger_context, delay_seconds
+            )
+            if not pure_time_triggers:
                 return None
-            rise_cond = _native_comparison_expression(
-                lhs, rhs, op, event, trigger_context
-            )
-            fall_cond = _native_comparison_expression(
-                lhs, rhs, _COMPARISON_COMPLEMENTS[op], event, trigger_context
-            )
-            if rise_cond is None or fall_cond is None:
-                return None
-            leaf_targets.append(p_target)
-            leaf_conditions.append((rise_cond, fall_cond))
-        idx_match = re.search(r"(\d+)$", gate_var)
-        base_idx = (int(idx_match.group(1)) if idx_match else 0) * 64
-        base_id = event.id or "event"
-        for m, (p_target, (rise_cond, fall_cond)) in enumerate(
-            zip(leaf_targets, leaf_conditions)
-        ):
-            p_obs = p_target.observable
-            rise_trig = f"({rise_cond}) && ({p_obs} < 0.5)"
-            fall_trig = f"({fall_cond}) && ({p_obs} > 0.5)"
-            or_all_triggers.extend((rise_trig, fall_trig))
-            aux_entries.append(
-                NativeEventEntry(
-                    identifier=f"{base_id}__or_rise_{m}",
-                    trigger=rise_trig,
-                    initial_value=False,
-                    persistent=True,
-                    use_values_from_trigger_time=True,
-                    delay=None,
-                    priority=_format_number(1e13 + base_idx + 2 * m),
-                    assignments=((p_obs, "1"),),
-                )
-            )
-            aux_entries.append(
-                NativeEventEntry(
-                    identifier=f"{base_id}__or_fall_{m}",
-                    trigger=fall_trig,
-                    initial_value=False,
-                    persistent=True,
-                    use_values_from_trigger_time=True,
-                    delay=None,
-                    priority=_format_number(1e13 + base_idx + 2 * m + 1),
-                    assignments=((p_obs, "0"),),
-                )
-            )
-        d_expr = _render_disjunctive_formula(
-            bool_ast, [target_item.observable for target_item in leaf_targets]
-        )
-        gate_obs = gate_target.observable
-        if event.trigger_initial_value is False:
-            gate_trig = f"(time >= 0) && ({gate_obs} < 0.5)"
-            gate_pers = True
-            gate_id = f"{base_id}__or_gate"
+            trigger = pure_time_triggers[0][0]
         else:
-            gate_trig = f"(({d_expr}) < 0.5) && ({gate_obs} < 0.5)"
-            gate_pers = False
-            gate_id = f"{base_id}__or_arm"
-        aux_entries.append(
-            NativeEventEntry(
-                identifier=gate_id,
-                trigger=gate_trig,
-                initial_value=False,
-                persistent=gate_pers,
-                use_values_from_trigger_time=True,
-                delay=None,
-                priority=_format_number(1e12 + base_idx),
-                assignments=((gate_obs, "1"),),
+            leaves, bool_ast = disj_parsed
+            event_key = (str(event.id or ""), str(event.trigger or ""))
+            or_spec = context.or_trigger_vars.get(event_key)
+            if or_spec is None:
+                return None
+            gate_var, leaf_vars = or_spec
+            if len(leaf_vars) != len(leaves):
+                return None
+            gate_target = context.resolve_native_state(gate_var)
+            if gate_target is None:
+                return None
+            leaf_targets: List[NativeStateTarget] = []
+            leaf_conditions: List[Tuple[str, str]] = []
+            for (op, lhs, rhs), p_var in zip(leaves, leaf_vars):
+                p_target = context.resolve_native_state(p_var)
+                if p_target is None:
+                    return None
+                rise_cond = _native_comparison_expression(
+                    lhs, rhs, op, event, trigger_context
+                )
+                fall_cond = _native_comparison_expression(
+                    lhs, rhs, _COMPARISON_COMPLEMENTS[op], event, trigger_context
+                )
+                if rise_cond is None or fall_cond is None:
+                    return None
+                fall_cond = _shift_fall_comparison(fall_cond, rhs, trigger_context)
+                leaf_targets.append(p_target)
+                leaf_conditions.append((rise_cond, fall_cond))
+            idx_match = re.search(r"(\d+)$", gate_var)
+            base_idx = (int(idx_match.group(1)) if idx_match else 0) * 64
+            base_id = event.id or "event"
+            for m, (p_target, (rise_cond, fall_cond)) in enumerate(
+                zip(leaf_targets, leaf_conditions)
+            ):
+                p_obs = p_target.observable
+                rise_trig = f"({rise_cond}) && ({p_obs} < 0.5)"
+                fall_trig = f"({fall_cond}) && ({p_obs} > 0.5)"
+                or_all_triggers.extend((rise_trig, fall_trig))
+                aux_entries.append(
+                    NativeEventEntry(
+                        identifier=f"{base_id}__or_rise_{m}",
+                        trigger=rise_trig,
+                        initial_value=False,
+                        persistent=True,
+                        use_values_from_trigger_time=True,
+                        delay=None,
+                        priority=_format_number(1e13 + base_idx + 2 * m),
+                        assignments=((p_obs, "1"),),
+                    )
+                )
+                aux_entries.append(
+                    NativeEventEntry(
+                        identifier=f"{base_id}__or_fall_{m}",
+                        trigger=fall_trig,
+                        initial_value=False,
+                        persistent=True,
+                        use_values_from_trigger_time=True,
+                        delay=None,
+                        priority=_format_number(1e13 + base_idx + 2 * m + 1),
+                        assignments=((p_obs, "0"),),
+                    )
+                )
+            d_expr = _render_disjunctive_formula(
+                bool_ast, [target_item.observable for target_item in leaf_targets]
             )
-        )
-        trigger = f"({gate_obs} >= 0.5) && (({d_expr}) >= 0.5)"
-        or_all_triggers.extend((gate_trig, trigger))
+            gate_obs = gate_target.observable
+            if event.trigger_initial_value is False:
+                gate_trig = f"(time >= 0) && ({gate_obs} < 0.5)"
+                gate_pers = True
+                gate_id = f"{base_id}__or_gate"
+            else:
+                gate_trig = f"(({d_expr}) < 0.5) && ({gate_obs} < 0.5)"
+                gate_pers = False
+                gate_id = f"{base_id}__or_arm"
+            aux_entries.append(
+                NativeEventEntry(
+                    identifier=gate_id,
+                    trigger=gate_trig,
+                    initial_value=False,
+                    persistent=gate_pers,
+                    use_values_from_trigger_time=True,
+                    delay=None,
+                    priority=_format_number(1e12 + base_idx),
+                    assignments=((gate_obs, "1"),),
+                )
+            )
+            trigger = f"({gate_obs} >= 0.5) && (({d_expr}) >= 0.5)"
+            or_all_triggers.extend((gate_trig, trigger))
     if trigger is None:
         return None
     if (
@@ -5176,6 +5422,24 @@ def _lower_native_event(
             if value is None:
                 return None
             assignments.append((target.observable, value))
+    if pure_time_triggers is not None:
+        return [
+            NativeEventEntry(
+                identifier=(
+                    event.id or "event"
+                    if idx == 0
+                    else f"{event.id or 'event'}__t_{idx}"
+                ),
+                trigger=trig_str,
+                initial_value=init_val,
+                persistent=event.trigger_persistent is not False,
+                use_values_from_trigger_time=use_trigger_values,
+                delay=delay,
+                priority=priority,
+                assignments=tuple(assignments),
+            )
+            for idx, (trig_str, init_val) in enumerate(pure_time_triggers)
+        ]
     return [
         *aux_entries,
         NativeEventEntry(
