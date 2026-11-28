@@ -1749,12 +1749,22 @@ def _source_metadata_block(model: SBMLModel) -> List[str]:
     ]
 
 
-def _species_automorphism_count(species: Species) -> int:
+def _species_automorphism_count(species: Species, default_compartment: str = "") -> int:
     """Compute exact BNGL graph automorphism count |Aut(species)| for a species."""
 
     molecules = list(getattr(species, "molecules", ()) or ())
     if not molecules:
         return 1
+
+    fallback_comp = str(
+        default_compartment or getattr(species, "compartment", "") or ""
+    )
+    if not fallback_comp:
+        non_empty_comps = {
+            str(m.compartment) for m in molecules if getattr(m, "compartment", "")
+        }
+        if len(non_empty_comps) == 1:
+            fallback_comp = next(iter(non_empty_comps))
 
     # Single-molecule fast path (handles repeated unbound sites and self-bonds).
     if len(molecules) == 1:
@@ -1821,7 +1831,11 @@ def _species_automorphism_count(species: Species) -> int:
             if count > 1:
                 per_mol_unbound_aut *= math.factorial(count)
         mol_sigs.append(
-            (str(mol.name), str(mol.compartment or ""), tuple(sorted(comp_sigs)))
+            (
+                str(mol.name),
+                str(mol.compartment or fallback_comp),
+                tuple(sorted(comp_sigs)),
+            )
         )
 
     # Build directed edge signature multisets between molecule index pairs.
@@ -6715,7 +6729,14 @@ def write_observables(
             pattern_counts[pattern] = pattern_counts.get(pattern, 0) + coefficient
             if pattern not in pattern_automorphisms:
                 pattern_automorphisms[pattern] = (
-                    _species_automorphism_count(entry.structure)
+                    _species_automorphism_count(
+                        entry.structure,
+                        default_compartment=(
+                            str(species.compartment or "")
+                            if species is not None
+                            else ""
+                        ),
+                    )
                     if entry is not None
                     else 1
                 )

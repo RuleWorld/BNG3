@@ -60,6 +60,9 @@ public:
         std::vector<std::string> rawMoleculeTypeLines;
         std::vector<std::string> rawGroupLines;
         bool hasRateRules = false;
+        bool hasEvents = false;
+        bool hasInitialAssignments = false;
+        bool hasFunctionDefinitions = false;
     };
 
     /**

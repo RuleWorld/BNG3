@@ -548,7 +548,9 @@ end model
         cpp.generate_network(model)
 
 
-def test_l3_03_08_duplicate_isomorphic_seed_species_rejected():
+def test_l3_03_08_duplicate_isomorphic_seed_species_preserve_total_mass(
+    tmp_path: Path,
+):
     bngl = """begin model
 begin molecule types
   A(b)
@@ -558,14 +560,23 @@ begin seed species
   A(b!1).B(a!1) 10
   B(a!1).A(b!1) 5
 end seed species
+begin observables
+  Molecules AB A(b!1).B(a!1)
+  Molecules Atot A()
+end observables
 begin reaction rules
   A(b!1).B(a!1) -> A(b) + B(a) 1.0
 end reaction rules
 end model
 """
     model = cpp.parse_string(bngl)
-    with pytest.raises(RuntimeError, match="isomorphic to previously defined species"):
-        cpp.generate_network(model)
+    net = cpp.generate_network(model)
+    # Isomorphic seed spellings collapse into one network species (Issue #142/#167)
+    # while summing their initial amounts (10 + 5 = 15) so no mass is dropped.
+    assert net.num_species == 3
+    obs_t0 = _run_ode_end(bngl, tmp_path, "l3_03_08", t_end=0.0)
+    assert obs_t0["AB"] == pytest.approx(15.0, rel=1e-12)
+    assert obs_t0["Atot"] == pytest.approx(15.0, rel=1e-12)
 
 
 # ==============================================================================

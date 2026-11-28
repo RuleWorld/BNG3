@@ -655,12 +655,13 @@ end model
         cpp.simulate_nf(cpp.parse_string(ring_source), t_end=1.0, n_steps=2, seed=1)
 
 
-def test_l2_08_12_pure_kinetic_barrier_pattern_in_nfcore(
+def test_l2_08_12_barrier_pattern_requires_energy_patterns_and_works_with_zero_energy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """L2-08-12: Pure kinetic barrier patterns (without energy patterns) work in NFcore."""
+    """Issue #177 / L2-08-12: Barrier patterns fail closed without energy patterns,
+    and work accurately in NFcore when declared alongside an energy pattern."""
     monkeypatch.setenv("BNG_NFSIM_GENERAL_ENERGY", "1")
-    source = """
+    no_energy = """
 begin model
 begin parameters
   Gbar 3.0
@@ -684,10 +685,41 @@ begin reaction rules
 end reaction rules
 end model
 """
-    # Exact analytical: k_f = k_r = exp(-3.0), AP(2) = 500 * (1 - exp(-2 * 2 * exp(-3.0)))
+    with pytest.raises(RuntimeError, match="energy patterns"):
+        cpp.simulate_nf(cpp.parse_string(no_energy), t_end=1.0, n_steps=1, seed=1)
+
+    with_zero_energy = """
+begin model
+begin parameters
+  G0 0.0
+  Gbar 3.0
+  phi 0.5
+  Ea 0.0
+end parameters
+begin molecule types
+  A(s~U~P)
+end molecule types
+begin seed species
+  A(s~U) 1000
+end seed species
+begin observables
+  Molecules AP A(s~P)
+end observables
+begin energy patterns
+  A(s~P) G0
+end energy patterns
+begin barrier patterns
+  B1: A(s~U) -> A(s~P) Gbar
+end barrier patterns
+begin reaction rules
+  R1: A(s~U) <-> A(s~P) Arrhenius(phi, Ea)
+end reaction rules
+end model
+"""
+    # Exact analytical: dG = 0, k_f = k_r = exp(-3.0), AP(2) = 500 * (1 - exp(-2 * 2 * exp(-3.0)))
     k = math.exp(-3.0)
     expected_ap = 500.0 * (1.0 - math.exp(-2.0 * k * 2.0))
-    ens = _run_nfcore_ensemble(source, ["AP"], t_end=2.0, n_runs=20)
+    ens = _run_nfcore_ensemble(with_zero_energy, ["AP"], t_end=2.0, n_runs=20)
     _assert_close_to_oracle(*ens["AP"], expected_ap)
 
 

@@ -75,6 +75,7 @@ System::System(string name)
 	max_cpu_time = -1;
 	savedSnapshot = 0;
 	hasTimeDependentFunctions = false;
+	hasContinuousTimeFunctions = false;
 	energyFunction = 0;
 }
 
@@ -120,6 +121,7 @@ System::System(string name, bool useComplex)
 	max_cpu_time = -1;
 	savedSnapshot = 0;
 	hasTimeDependentFunctions = false;
+	hasContinuousTimeFunctions = false;
 	energyFunction = 0;
 }
 
@@ -163,6 +165,7 @@ System::System(string name, bool useComplex, int globalMoleculeLimit)
 	max_cpu_time = -1;
 	savedSnapshot = 0;
 	hasTimeDependentFunctions = false;
+	hasContinuousTimeFunctions = false;
 	energyFunction = 0;
 }
 
@@ -1357,7 +1360,7 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 	string logstr;
 	bool logged = false;
 
-	const bool readsTimeTables = !timeBreakpoints.empty() || hasTimeDependentFunctions;
+	const bool readsTimeTables = !timeBreakpoints.empty() || hasContinuousTimeFunctions;
 	while(current_time<end_time)
 	{
 		//this->printAllObservableCounts(current_time);
@@ -1564,7 +1567,7 @@ nextReaction->fire(randElement);
 		// Replenish fixed species after reaction fires
 		replenishFixedSpecies();
 		refreshFilteredNonlinearReactions();
-		if (readsTimeTables) {
+		if (hasContinuousTimeFunctions) {
 			recompute_A_tot();
 		}
 
@@ -1825,7 +1828,7 @@ bool System::advanceTimeTables(double tStop)
 	while (current_time < tStop) {
 		const double nextBreak = nextTimeBreakpoint(current_time);
 		double panelCap = timeTablePanelCap(current_time, nextBreak);
-		if (hasTimeDependentFunctions && !(panelCap < inf)) {
+		if (hasContinuousTimeFunctions && !(panelCap < inf)) {
 			const double hmin = 64.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::fabs(current_time));
 			const double refSpan = std::isfinite(totalSpan) && totalSpan > 0.0
 				? totalSpan
@@ -1896,7 +1899,7 @@ bool System::advanceTimeTables(double tStop)
 double System::stepTo(double stoppingTime)
 {
 	refreshDirtyGlobalLocalFunctions();
-	if(!timeBreakpoints.empty() || hasTimeDependentFunctions) {
+	if(!timeBreakpoints.empty() || hasContinuousTimeFunctions) {
 		// A rate law depends on time: evaluate at the clock and integrate the
 		// inhomogeneous hazard across breakpoints and panels.
 		recompute_A_tot();
@@ -1975,7 +1978,7 @@ void System::singleStep()
 	}
 	cout<<"  -total propensity (a_total) calculated as: "<<a_tot<<endl;
 	double eventTime = current_time;
-	if(!timeBreakpoints.empty() || hasTimeDependentFunctions) {
+	if(!timeBreakpoints.empty() || hasContinuousTimeFunctions) {
 		const double startTime = current_time;
 		if(!advanceTimeTables(std::numeric_limits<double>::infinity())) {
 			cout<<"  -Total propensity is zero, no further rxns can fire."<<endl;

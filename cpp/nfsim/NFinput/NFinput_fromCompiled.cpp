@@ -506,7 +506,7 @@ bool configureTableFunction(
         if (global) global->setCounterFromTime(system);
         else if (composite) composite->setCounterFromTime(system);
         else local->setCounterFromTime(system);
-        system->setHasTimeDependentFunctions(true);
+        system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/true);
         const auto& tfunXs = global != nullptr
                                  ? global->getTfunXs()
                                  : (composite != nullptr ? composite->getTfunXs()
@@ -1534,10 +1534,16 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
                                    NFcore::System* system, bool verbose) {
     if (system == nullptr) return false;
 
-    // Allow pure kinetic barrier patterns (empty energyFactors, non-empty
-    // barrierFactors) by installing an EnergyFunction with 0 energy patterns
-    // and the compiled BarrierTable (L2-08-12).
-    if (model.energyFactors().empty() && model.barrierPatternCount() == 0) return true;
+    // Barrier patterns only have meaning through an Arrhenius expansion, which
+    // requires energy patterns (Issue #177 contract). Reject the combination
+    // explicitly rather than building a system in which barriers bypass the
+    // required energy-pattern declaration.
+    if (model.barrierPatternCount() != 0 && model.energyFactors().empty()) {
+        std::cerr << "[nfsim/compiled] barrier patterns require energy patterns "
+                     "and an Arrhenius rate law\n";
+        return false;
+    }
+    if (model.energyFactors().empty()) return true;
 
     // Canonical BNG3 path: energies arrive evaluated in RT units, matching
     // BNG2 RateLaw::evaluate_local which builds exp(-(Ea0+phi*dG)) with no RT

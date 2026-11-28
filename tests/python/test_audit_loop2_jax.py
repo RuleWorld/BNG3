@@ -233,6 +233,47 @@ end model
 def test_l2_12_08_jax_ssa_and_batch_ssa_fail_closed_on_algebraic_rules(
     tmp_path: Path,
 ) -> None:
+    # Always verify algebraic-rule fail-closed behavior directly (no optional
+    # python-libsbml required, so Optional JAX CPU CI executes the full check).
+    bngl_alg = """
+begin model
+begin parameters
+  k 1.0
+end parameters
+begin molecule types
+  X()
+  Y()
+end molecule types
+begin seed species
+  X() 10
+  Y() 2
+end seed species
+begin observables
+  Species X_amt X()
+  Species Y_amt Y()
+end observables
+begin reaction rules
+  X() -> 0 k
+end reaction rules
+end model
+"""
+    m_direct = bionetgen.BioNetGenModel(
+        bionetgen._bionetgen_cpp.parse_string(bngl_alg),
+        algebraic_rules=[("Y_amt", "(Y_amt^3 + Y_amt) - X_amt")],
+    )
+    for model in (m_direct,):
+        with pytest.raises(NotImplementedError, match="algebraic rules"):
+            jax_ssa.simulate(model, batch_size=8, t_end=1.0, n_steps=5, base_seed=42)
+        with pytest.raises(ValueError, match="algebraic rules"):
+            model.simulate_batch_ssa(
+                batch_size=8, t_end=1.0, n_steps=5, base_seed=42, backend="cpu"
+            )
+
+    try:
+        __import__("libsbml")
+    except ImportError:
+        return
+
     m_alg = _load_sbml_algebraic(tmp_path)
 
     with pytest.raises(NotImplementedError, match="algebraic rules"):

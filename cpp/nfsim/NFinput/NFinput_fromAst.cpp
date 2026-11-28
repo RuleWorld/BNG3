@@ -944,7 +944,7 @@ bool configureDirectTableFunction(
         if (global != nullptr) global->setCounterFromTime(system);
         else if (composite != nullptr) composite->setCounterFromTime(system);
         else local->setCounterFromTime(system);
-        system->setHasTimeDependentFunctions(true);
+        system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/true);
         const auto& tfunXs = global != nullptr
                                  ? global->getTfunXs()
                                  : (composite != nullptr ? composite->getTfunXs()

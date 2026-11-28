@@ -391,14 +391,15 @@ GeneratedNetwork NetworkGenerator::generateNative(std::size_t maxIter) {
                 }
             }
         }
+        const double normalizedAmount = NetworkGenerator::normalizeSeedAmount(compiled, seed);
         const auto [existingIndex, inserted] = network.species.add(ast::Species(
-            std::move(seedGraph), NetworkGenerator::normalizeSeedAmount(compiled, seed),
-            seed.constant, seedComp));
-        if (!inserted && network.species.get(existingIndex).isConstant() == seed.constant) {
-            throw std::runtime_error(
-                "Species " + seed.sourcePattern +
-                " isomorphic to previously defined species index " +
-                std::to_string(existingIndex + 1));
+            std::move(seedGraph), normalizedAmount, seed.constant, seedComp));
+        if (!inserted) {
+            // Merge isomorphic seed species by accumulating their initial amounts
+            // so mass is never silently dropped (L3-03-08) while preserving
+            // Issue #142 / #167 species-identity deduplication semantics.
+            auto& existing = network.species.get(existingIndex);
+            existing.setAmount(existing.getAmount() + normalizedAmount);
         }
     }
 

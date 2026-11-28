@@ -624,8 +624,16 @@ namespace NFcore
 			void setCurrentTime(double time);
 			int getGlobalMoleculeLimit() const { return globalMoleculeLimit; };
 
-			void setHasTimeDependentFunctions(bool val) { hasTimeDependentFunctions = val; }
+			void setHasTimeDependentFunctions(bool val, bool timeTableOnly = false) {
+				hasTimeDependentFunctions = val;
+				if (val && !timeTableOnly) {
+					hasContinuousTimeFunctions = true;
+				} else if (!val) {
+					hasContinuousTimeFunctions = false;
+				}
+			}
 			bool getHasTimeDependentFunctions() const { return hasTimeDependentFunctions; }
+			bool getHasContinuousTimeFunctions() const { return hasContinuousTimeFunctions; }
 			void addFunctionReference(const string& caller, const string& callee) {
 				functionReferences[caller].push_back(callee);
 			}
@@ -1141,6 +1149,7 @@ namespace NFcore
 		    bool outputEventCounter; /*< set to true to output the cumulative number of events at each output step */
 
 			bool hasTimeDependentFunctions;
+			bool hasContinuousTimeFunctions;
 			map<string, vector<string> > functionReferences; /* function -> functions it references */
 			set<string> functionsReachedFrom(const string& name) const;
 			struct TimeTable { vector<double> xs; bool linear; bool read; };

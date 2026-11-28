@@ -1010,8 +1010,11 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     metrics.finalSpecies.resize(options.batchSize * numSpecies, 0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
-    std::vector<std::vector<RunningMoments>> moments(
-        numPoints, std::vector<RunningMoments>(numObs));
+    constexpr std::size_t kMomentTileSize = 64;
+    const std::size_t batchSize = options.batchSize;
+    const std::size_t numTiles = (batchSize + kMomentTileSize - 1) / kMomentTileSize;
+    const std::size_t flatObsCount = numPoints * numObs;
+    std::vector<std::vector<RunningMoments>> tileMoments(numTiles);
 
     auto tStartSim = std::chrono::high_resolution_clock::now();
 
@@ -1027,44 +1030,59 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     const bool hasNativeEvents = model_.getEventFormatVersion().has_value();
     uint64_t totalEvents = 0;
 
-    for (std::size_t b = 0; b < options.batchSize; ++b) {
-        // Decorrelated per-trajectory seed, shared with integrateBatchSSA's CPU
-        // pool and the GPU backends. `baseSeed + b` aliased: batch runs whose
-        // base seeds differ by delta shared batchSize - delta trajectories.
-        odeOpts.seed = batchTrajectoryEngineSeed(effectiveBaseSeed, b);
-        OdeResult res = integrator.integrate(odeOpts);
+    for (std::size_t tile = 0; tile < numTiles; ++tile) {
+        const std::size_t startIdx = tile * kMomentTileSize;
+        const std::size_t endIdx = std::min(startIdx + kMomentTileSize, batchSize);
+        auto& localMoments = tileMoments[tile];
+        localMoments.resize(flatObsCount);
+        for (std::size_t b = startIdx; b < endIdx; ++b) {
+            // Decorrelated per-trajectory seed, shared with integrateBatchSSA's CPU
+            // pool and the GPU backends. `baseSeed + b` aliased: batch runs whose
+            // base seeds differ by delta shared batchSize - delta trajectories.
+            odeOpts.seed = batchTrajectoryEngineSeed(effectiveBaseSeed, b);
+            OdeResult res = integrator.integrate(odeOpts);
 
-        totalEvents += res.eventCount;
-        metrics.trajectoryEventCounts[b] = static_cast<uint32_t>(res.eventCount);
+            totalEvents += res.eventCount;
+            metrics.trajectoryEventCounts[b] = static_cast<uint32_t>(res.eventCount);
 
-        // Record final species
-        if (!res.concentrations.empty()) {
-            const auto& finalConc = res.concentrations.back();
-            for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
-                metrics.finalSpecies[b * numSpecies + s] =
-                    recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
-            }
-        }
-
-        // Sample observables onto the uniform batch grid, holding the frozen
-        // final state through tEnd when max_sim_steps terminates a trajectory early.
-        if (!res.observables.empty()) {
-            std::size_t srcStep = 0;
-            for (std::size_t step = 0; step < numPoints; ++step) {
-                const double gridTime = metrics.timePointsDouble[step];
-                while (srcStep + 1 < res.observables.size() &&
-                       srcStep + 1 < res.timePoints.size() &&
-                       res.timePoints[srcStep + 1] <= gridTime + timeTol) {
-                    ++srcStep;
+            // Record final species
+            if (!res.concentrations.empty()) {
+                const auto& finalConc = res.concentrations.back();
+                for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
+                    metrics.finalSpecies[b * numSpecies + s] =
+                        recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
                 }
-                for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {
-                    const double val = res.observables[srcStep][g];
-                    moments[step][g].add(val);
-                    if (step == numPoints - 1) {
-                        metrics.finalObservables[b * numObs + g] = static_cast<float>(val);
+            }
+
+            // Sample observables onto the uniform batch grid, holding the frozen
+            // final state through tEnd when max_sim_steps terminates a trajectory early.
+            if (!res.observables.empty()) {
+                std::size_t srcStep = 0;
+                for (std::size_t step = 0; step < numPoints; ++step) {
+                    const double gridTime = metrics.timePointsDouble[step];
+                    while (srcStep + 1 < res.observables.size() &&
+                           srcStep + 1 < res.timePoints.size() &&
+                           res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                        ++srcStep;
+                    }
+                    const std::size_t rowOffset = step * numObs;
+                    for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {
+                        const double val = res.observables[srcStep][g];
+                        localMoments[rowOffset + g].add(val);
+                        if (step == numPoints - 1) {
+                            metrics.finalObservables[b * numObs + g] = static_cast<float>(val);
+                        }
                     }
                 }
             }
+        }
+    }
+
+    std::vector<RunningMoments> moments(flatObsCount);
+    for (std::size_t tile = 0; tile < numTiles; ++tile) {
+        const auto& localMoments = tileMoments[tile];
+        for (std::size_t idx = 0; idx < flatObsCount; ++idx) {
+            moments[idx].merge(localMoments[idx]);
         }
     }
 
@@ -1089,9 +1107,10 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     metrics.meanObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
     metrics.stdObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
     for (std::size_t step = 0; step < numPoints; ++step) {
+        const std::size_t rowOffset = step * numObs;
         for (std::size_t g = 0; g < numObs; ++g) {
-            const double mean = moments[step][g].average();
-            const double stdDev = moments[step][g].standardDeviation();
+            const double mean = moments[rowOffset + g].average();
+            const double stdDev = moments[rowOffset + g].standardDeviation();
             metrics.meanObservables[step][g] = mean;
             metrics.stdObservables[step][g] = stdDev;
             metrics.observableMeans[step][g] = static_cast<float>(mean);
@@ -1137,29 +1156,29 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     metrics.finalSpecies.resize(options.batchSize * numSpecies, 0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
-    struct WorkerResult {
-        uint64_t workerEvents = 0;
-        std::vector<std::vector<RunningMoments>> moments;
-    };
-
     auto tStartSim = std::chrono::high_resolution_clock::now();
 
-    std::size_t batchSize = options.batchSize;
-    std::size_t chunkSize = (batchSize + numThreads - 1) / numThreads;
+    // Fixed trajectory tile size independent of worker count so Chan's merge
+    // runs in identical order for threads=1 and threads=N (0-ULP invariance).
+    constexpr std::size_t kMomentTileSize = 64;
+    const std::size_t batchSize = options.batchSize;
+    const std::size_t numTiles = (batchSize + kMomentTileSize - 1) / kMomentTileSize;
+    const std::size_t flatObsCount = numPoints * numObs;
+    const std::size_t tilesPerWorker = (numTiles + numThreads - 1) / numThreads;
     const double timeTol = 1e-12 * std::max(0.0, options.tEnd - options.tStart);
     const bool hasNativeEvents = model_.getEventFormatVersion().has_value();
 
-    std::vector<std::future<WorkerResult>> futures;
+    std::vector<std::vector<RunningMoments>> tileMoments(numTiles);
+    std::vector<std::future<uint64_t>> futures;
     futures.reserve(numThreads);
 
     for (unsigned int t = 0; t < numThreads; ++t) {
-        std::size_t startIdx = t * chunkSize;
-        std::size_t endIdx = std::min(startIdx + chunkSize, batchSize);
-        if (startIdx >= endIdx) continue;
+        const std::size_t tileStart = t * tilesPerWorker;
+        const std::size_t tileEnd = std::min(tileStart + tilesPerWorker, numTiles);
+        if (tileStart >= tileEnd) continue;
 
-        futures.push_back(std::async(std::launch::async, [this, &options, effectiveBaseSeed, timeTol, hasNativeEvents, startIdx, endIdx, numPoints, numObs, numSpecies, &metrics]() {
-            WorkerResult wRes;
-            wRes.moments.resize(numPoints, std::vector<RunningMoments>(numObs));
+        futures.push_back(std::async(std::launch::async, [this, &options, effectiveBaseSeed, timeTol, hasNativeEvents, tileStart, tileEnd, batchSize, numPoints, numObs, numSpecies, flatObsCount, &metrics, &tileMoments]() -> uint64_t {
+            uint64_t workerEvents = 0;
             OdeIntegrator workerIntegrator(model_, network_);
 
             OdeOptions odeOpts;
@@ -1170,56 +1189,62 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
             odeOpts.maxSimSteps = options.maxSimSteps;
             odeOpts.isolatedTrajectory = true;
 
-            for (std::size_t b = startIdx; b < endIdx; ++b) {
-                // Same derivation as the single-worker loop above.
-                odeOpts.seed = batchTrajectoryEngineSeed(effectiveBaseSeed, b);
-                OdeResult res = workerIntegrator.integrate(odeOpts);
+            for (std::size_t tile = tileStart; tile < tileEnd; ++tile) {
+                const std::size_t startIdx = tile * kMomentTileSize;
+                const std::size_t endIdx = std::min(startIdx + kMomentTileSize, batchSize);
+                auto& localMoments = tileMoments[tile];
+                localMoments.resize(flatObsCount);
+                for (std::size_t b = startIdx; b < endIdx; ++b) {
+                    // Same derivation as the single-worker loop above.
+                    odeOpts.seed = batchTrajectoryEngineSeed(effectiveBaseSeed, b);
+                    OdeResult res = workerIntegrator.integrate(odeOpts);
 
-                wRes.workerEvents += res.eventCount;
-                metrics.trajectoryEventCounts[b] = static_cast<uint32_t>(res.eventCount);
+                    workerEvents += res.eventCount;
+                    metrics.trajectoryEventCounts[b] = static_cast<uint32_t>(res.eventCount);
 
-                if (!res.concentrations.empty()) {
-                    const auto& finalConc = res.concentrations.back();
-                    for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
-                        metrics.finalSpecies[b * numSpecies + s] =
-                            recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
-                    }
-                }
-
-                if (!res.observables.empty()) {
-                    std::size_t srcStep = 0;
-                    for (std::size_t step = 0; step < numPoints; ++step) {
-                        const double gridTime = metrics.timePointsDouble[step];
-                        while (srcStep + 1 < res.observables.size() &&
-                               srcStep + 1 < res.timePoints.size() &&
-                               res.timePoints[srcStep + 1] <= gridTime + timeTol) {
-                            ++srcStep;
+                    if (!res.concentrations.empty()) {
+                        const auto& finalConc = res.concentrations.back();
+                        for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
+                            metrics.finalSpecies[b * numSpecies + s] =
+                                recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
                         }
-                        for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {
-                            const double val = res.observables[srcStep][g];
-                            wRes.moments[step][g].add(val);
-                            if (step == numPoints - 1) {
-                                metrics.finalObservables[b * numObs + g] = static_cast<float>(val);
+                    }
+
+                    if (!res.observables.empty()) {
+                        std::size_t srcStep = 0;
+                        for (std::size_t step = 0; step < numPoints; ++step) {
+                            const double gridTime = metrics.timePointsDouble[step];
+                            while (srcStep + 1 < res.observables.size() &&
+                                   srcStep + 1 < res.timePoints.size() &&
+                                   res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                                ++srcStep;
+                            }
+                            const std::size_t rowOffset = step * numObs;
+                            for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {
+                                const double val = res.observables[srcStep][g];
+                                localMoments[rowOffset + g].add(val);
+                                if (step == numPoints - 1) {
+                                    metrics.finalObservables[b * numObs + g] = static_cast<float>(val);
+                                }
                             }
                         }
                     }
                 }
             }
-            return wRes;
+            return workerEvents;
         }));
     }
 
     uint64_t totalEvents = 0;
-    std::vector<std::vector<RunningMoments>> moments(
-        numPoints, std::vector<RunningMoments>(numObs));
-
     for (auto& f : futures) {
-        WorkerResult wRes = f.get();
-        totalEvents += wRes.workerEvents;
-        for (std::size_t step = 0; step < numPoints; ++step) {
-            for (std::size_t g = 0; g < numObs; ++g) {
-                moments[step][g].merge(wRes.moments[step][g]);
-            }
+        totalEvents += f.get();
+    }
+
+    std::vector<RunningMoments> moments(flatObsCount);
+    for (std::size_t tile = 0; tile < numTiles; ++tile) {
+        const auto& localMoments = tileMoments[tile];
+        for (std::size_t idx = 0; idx < flatObsCount; ++idx) {
+            moments[idx].merge(localMoments[idx]);
         }
     }
 
@@ -1245,9 +1270,10 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     metrics.meanObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
     metrics.stdObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
     for (std::size_t step = 0; step < numPoints; ++step) {
+        const std::size_t rowOffset = step * numObs;
         for (std::size_t g = 0; g < numObs; ++g) {
-            const double mean = moments[step][g].average();
-            const double stdDev = moments[step][g].standardDeviation();
+            const double mean = moments[rowOffset + g].average();
+            const double stdDev = moments[rowOffset + g].standardDeviation();
             metrics.meanObservables[step][g] = mean;
             metrics.stdObservables[step][g] = stdDev;
             metrics.observableMeans[step][g] = static_cast<float>(mean);

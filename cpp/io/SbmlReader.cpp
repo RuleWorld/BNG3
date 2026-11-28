@@ -1163,22 +1163,16 @@ NetReader::ParseResult SbmlReader::parse(
         if (const auto* initAssignments = model->FirstChildElement("listOfInitialAssignments");
             initAssignments != nullptr &&
             initAssignments->FirstChildElement("initialAssignment") != nullptr) {
-            throw std::runtime_error(
-                "SBML initialAssignment is not supported by native SbmlReader; "
-                "use bionetgen.from_sbml() for full SBML import");
+            result.hasInitialAssignments = true;
         }
         if (const auto* events = model->FirstChildElement("listOfEvents");
             events != nullptr && events->FirstChildElement("event") != nullptr) {
-            throw std::runtime_error(
-                "SBML events are not supported by native SbmlReader; "
-                "use bionetgen.from_sbml() for full SBML import");
+            result.hasEvents = true;
         }
         if (const auto* funcDefs = model->FirstChildElement("listOfFunctionDefinitions");
             funcDefs != nullptr &&
             funcDefs->FirstChildElement("functionDefinition") != nullptr) {
-            throw std::runtime_error(
-                "SBML functionDefinition is not supported by native SbmlReader; "
-                "use bionetgen.from_sbml() for full SBML import");
+            result.hasFunctionDefinitions = true;
         }
 
         const auto* compartments = model->FirstChildElement("listOfCompartments");
@@ -1204,7 +1198,7 @@ NetReader::ParseResult SbmlReader::parse(
                     }
                     std::size_t dimConsumed = 0;
                     const int dim = std::stoi(dimText, &dimConsumed);
-                    if (dimConsumed != dimText.size() || dim < 0 || dim > 3) {
+                    if (dimConsumed != dimText.size() || dim < 0) {
                         throw std::runtime_error("invalid dimension");
                     }
                     result.compartmentSizes[id] = size;
@@ -1212,7 +1206,7 @@ NetReader::ParseResult SbmlReader::parse(
                 } catch (...) {
                     throw std::runtime_error(
                         "SBML compartment '" + id +
-                        "' size must be finite and positive and spatialDimensions in [0, 3]");
+                        "' size must be finite and positive and spatialDimensions non-negative");
                 }
             }
         }

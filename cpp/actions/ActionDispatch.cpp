@@ -5232,6 +5232,21 @@ void executeActionsWithState(ast::Model& model,
                         "SBML rateRule is not supported by native SbmlReader; "
                         "use bionetgen.from_sbml() for full SBML import");
                 }
+                if (parseResult.hasInitialAssignments) {
+                    throw std::runtime_error(
+                        "SBML initialAssignment is not supported by native SbmlReader; "
+                        "use bionetgen.from_sbml() for full SBML import");
+                }
+                if (parseResult.hasEvents) {
+                    throw std::runtime_error(
+                        "SBML events are not supported by native SbmlReader; "
+                        "use bionetgen.from_sbml() for full SBML import");
+                }
+                if (parseResult.hasFunctionDefinitions) {
+                    throw std::runtime_error(
+                        "SBML functionDefinition is not supported by native SbmlReader; "
+                        "use bionetgen.from_sbml() for full SBML import");
+                }
                 for (const auto& [name, value] : parseResult.parameters) {
                     replaceParameter(
                         ast::Parameter(name, ast::Expression::number(value)));
