@@ -2015,54 +2015,72 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 
 	// 4b. Validate compartment hierarchy/adjacency for transport reactions.
 	if (hasMoveTransformFlag) {
-		std::unordered_set<Molecule *> checkedComplexMembers;
+		bool has2DCompartment = false;
 		for (const auto &moved : movedShadows) {
 			Molecule *ms = moved.first;
-			Compartment *srcComp = moved.second;
-			if (ms == nullptr || !ms->isAlive()) continue;
-			Compartment *dstComp = ms->getCompartment();
-			if (srcComp != nullptr && dstComp != nullptr && srcComp != dstComp) {
-				const int srcDim = srcComp->getSpatialDimensions();
-				const int dstDim = dstComp->getSpatialDimensions();
-				if (srcDim == 2 && dstDim == 2) {
-					Compartment *srcParent = srcComp->getParent();
-					Compartment *dstParent = dstComp->getParent();
-					const bool separatedByVolume =
-						(srcParent != nullptr && srcParent == dstParent) ||
-						(srcParent != nullptr && srcParent->getParent() == dstComp) ||
-						(dstParent != nullptr && dstParent->getParent() == srcComp);
-					if (!separatedByVolume) return false;
-				} else if (srcDim != dstDim) {
-					if (!srcComp->adjacent(dstComp)) return false;
-				}
-			}
-			if (!checkedComplexMembers.insert(ms).second) continue;
-			list<Molecule *> productComplex;
-			ms->traverseBondedNeighborhood(productComplex, ReactionClass::NO_LIMIT);
-			std::vector<Compartment *> surfaces;
-			std::vector<Compartment *> volumes;
-			for (Molecule *cm : productComplex) {
-				if (cm == nullptr || !cm->isAlive()) continue;
-				checkedComplexMembers.insert(cm);
-				Compartment *cc = cm->getCompartment();
-				if (cc == nullptr) continue;
-				if (cc->getSpatialDimensions() == 2) {
-					if (std::find(surfaces.begin(), surfaces.end(), cc) == surfaces.end()) {
-						surfaces.push_back(cc);
-					}
-				} else if (cc->getSpatialDimensions() == 3) {
-					if (std::find(volumes.begin(), volumes.end(), cc) == volumes.end()) {
-						volumes.push_back(cc);
+			if (ms != nullptr && ms->getMoleculeType() != nullptr) {
+				System *sys = ms->getMoleculeType()->getSystem();
+				if (sys != nullptr) {
+					for (const auto &entry : sys->getCompartments()) {
+						if (entry.second != nullptr && entry.second->getSpatialDimensions() == 2) {
+							has2DCompartment = true;
+							break;
+						}
 					}
 				}
+				break;
 			}
-			if (surfaces.size() > 1) return false;
-			if (surfaces.size() == 1) {
-				for (Compartment *vol : volumes) {
-					if (!surfaces[0]->adjacent(vol)) return false;
+		}
+		if (has2DCompartment) {
+			std::unordered_set<Molecule *> checkedComplexMembers;
+			for (const auto &moved : movedShadows) {
+				Molecule *ms = moved.first;
+				Compartment *srcComp = moved.second;
+				if (ms == nullptr || !ms->isAlive()) continue;
+				Compartment *dstComp = ms->getCompartment();
+				if (srcComp != nullptr && dstComp != nullptr && srcComp != dstComp) {
+					const int srcDim = srcComp->getSpatialDimensions();
+					const int dstDim = dstComp->getSpatialDimensions();
+					if (srcDim == 2 && dstDim == 2) {
+						Compartment *srcParent = srcComp->getParent();
+						Compartment *dstParent = dstComp->getParent();
+						const bool separatedByVolume =
+							(srcParent != nullptr && srcParent == dstParent) ||
+							(srcParent != nullptr && srcParent->getParent() == dstComp) ||
+							(dstParent != nullptr && dstParent->getParent() == srcComp);
+						if (!separatedByVolume) return false;
+					} else if (srcDim != dstDim) {
+						if (!srcComp->adjacent(dstComp)) return false;
+					}
 				}
-			} else if (volumes.size() > 1) {
-				return false;
+				if (!checkedComplexMembers.insert(ms).second) continue;
+				list<Molecule *> productComplex;
+				ms->traverseBondedNeighborhood(productComplex, ReactionClass::NO_LIMIT);
+				std::vector<Compartment *> surfaces;
+				std::vector<Compartment *> volumes;
+				for (Molecule *cm : productComplex) {
+					if (cm == nullptr || !cm->isAlive()) continue;
+					checkedComplexMembers.insert(cm);
+					Compartment *cc = cm->getCompartment();
+					if (cc == nullptr) continue;
+					if (cc->getSpatialDimensions() == 2) {
+						if (std::find(surfaces.begin(), surfaces.end(), cc) == surfaces.end()) {
+							surfaces.push_back(cc);
+						}
+					} else if (cc->getSpatialDimensions() == 3) {
+						if (std::find(volumes.begin(), volumes.end(), cc) == volumes.end()) {
+							volumes.push_back(cc);
+						}
+					}
+				}
+				if (surfaces.size() > 1) return false;
+				if (surfaces.size() == 1) {
+					for (Compartment *vol : volumes) {
+						if (!surfaces[0]->adjacent(vol)) return false;
+					}
+				} else if (volumes.size() > 1) {
+					return false;
+				}
 			}
 		}
 		if (productFilters.empty()) return true;
