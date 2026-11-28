@@ -90,8 +90,12 @@ def _libsbml_errors(xml_text: str) -> list[tuple[int, str]]:
     ]
 
 
-def _simulate_roadrunner(xml_text: str, t_end: float, n_steps: int) -> dict[str, np.ndarray]:
+def _simulate_roadrunner(
+    xml_text: str, t_end: float, n_steps: int, selections: list[str] | None = None
+) -> dict[str, np.ndarray]:
     rr = roadrunner.RoadRunner(xml_text)
+    if selections:
+        rr.timeCourseSelections = ["time", *selections]
     res = rr.simulate(0.0, t_end, n_steps + 1)
     colnames = list(res.colnames)
     return {name: np.asarray(res[:, idx], dtype=float) for idx, name in enumerate(colnames)}
@@ -144,7 +148,7 @@ simulate({method=>"ode", t_end=>2.0, n_steps=>10, prefix=>"sat_ode"})
 
     sbml_xml = (tmp_path / "sat_sbml.xml").read_text(encoding="utf-8")
     assert _libsbml_errors(sbml_xml) == []
-    rr_res = _simulate_roadrunner(sbml_xml, 2.0, 10)
+    rr_res = _simulate_roadrunner(sbml_xml, 2.0, 10, ["Xo", "Po"])
     np.testing.assert_allclose(rr_res["Xo"], ode_gdat["Xo"], rtol=1e-5, atol=1e-7)
     np.testing.assert_allclose(rr_res["Po"], ode_gdat["Po"], rtol=1e-5, atol=1e-7)
 
@@ -209,7 +213,7 @@ simulate({method=>"ode", t_end=>2.0, n_steps=>10, prefix=>"mm_hill_ode"})
 
     sbml2 = (tmp_path / "mm_hill_sbml.xml").read_text(encoding="utf-8")
     assert _libsbml_errors(sbml2) == []
-    rr2 = _simulate_roadrunner(sbml2, 2.0, 10)
+    rr2 = _simulate_roadrunner(sbml2, 2.0, 10, ["So", "Ho"])
     np.testing.assert_allclose(rr2["So"], ode2["So"], rtol=1e-5, atol=1e-7)
     np.testing.assert_allclose(rr2["Ho"], ode2["Ho"], rtol=1e-5, atol=1e-7)
 
@@ -451,10 +455,9 @@ writeModel({evaluate_expressions=>1, prefix=>"eval_out"})
     assert proc.returncode == 0, proc.stderr
     out_text = (tmp_path / "eval_out.bngl").read_text(encoding="utf-8")
     reparsed = cpp.parse_string(out_text)
-    params = reparsed.get_parameters()
-    assert math.isclose(params["k"], 1.234567890123456, rel_tol=1e-15, abs_tol=0.0)
-    assert math.isclose(params["k2"], 2.0 * 1.234567890123456, rel_tol=1e-15, abs_tol=0.0)
-    assert math.isclose(params["tiny"], 1.234567890123456e-12, rel_tol=1e-15, abs_tol=0.0)
+    assert math.isclose(reparsed.get_parameter("k").value, 1.234567890123456, rel_tol=1e-15, abs_tol=0.0)
+    assert math.isclose(reparsed.get_parameter("k2").value, 2.0 * 1.234567890123456, rel_tol=1e-15, abs_tol=0.0)
+    assert math.isclose(reparsed.get_parameter("tiny").value, 1.234567890123456e-12, rel_tol=1e-15, abs_tol=0.0)
 
 
 def test_r2_io_07_sbml_standalone_4arg_hill_and_3arg_mm(tmp_path: Path):
@@ -493,7 +496,7 @@ end model
     cpp.io.write_sbml(model, net, sbml_path.as_posix())
     sbml_xml = sbml_path.read_text(encoding="utf-8")
     assert _libsbml_errors(sbml_xml) == []
-    rr_res = _simulate_roadrunner(sbml_xml, 2.0, 10)
+    rr_res = _simulate_roadrunner(sbml_xml, 2.0, 10, ["At", "Bt"])
     np.testing.assert_allclose(rr_res["At"], orig["observables"]["At"], rtol=1e-5, atol=1e-7)
     np.testing.assert_allclose(rr_res["Bt"], orig["observables"]["Bt"], rtol=1e-5, atol=1e-7)
 
@@ -560,7 +563,7 @@ begin seed species
 end seed species
 begin observables
   Molecules AB A(x!1).B(y!1)
-  Molecules Afree A(x),pop_A()
+  Molecules Afree A(x)
 end observables
 begin energy patterns
   A(x!1).B(y!1) e_val
