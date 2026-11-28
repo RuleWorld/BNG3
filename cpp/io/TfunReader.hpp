@@ -83,7 +83,7 @@ public:
             }
             if (iss >> extraTok) {
                 throw std::runtime_error(
-                    "TFUN file has unexpected trailing token '" + extraTok + "' at line " +
+                    "TFUN file has unexpected trailing token at line " +
                     std::to_string(lineNumber) + ": " + filePath);
             }
 
@@ -94,17 +94,17 @@ public:
                     val = std::stod(tok, &consumed);
                 } catch (const std::exception&) {
                     throw std::runtime_error(
-                        "TFUN file contains invalid numeric token '" + tok + "' at line " +
+                        "TFUN file contains invalid numeric token at line " +
                         std::to_string(lineNumber) + ": " + filePath);
                 }
                 if (consumed != tok.size()) {
                     throw std::runtime_error(
-                        "TFUN file contains invalid numeric token '" + tok + "' at line " +
+                        "TFUN file contains invalid numeric token at line " +
                         std::to_string(lineNumber) + ": " + filePath);
                 }
                 if (!std::isfinite(val)) {
                     throw std::runtime_error(
-                        "TFUN file contains non-finite value '" + tok + "' at line " +
+                        "TFUN file contains non-finite value at line " +
                         std::to_string(lineNumber) + ": " + filePath);
                 }
                 return val;

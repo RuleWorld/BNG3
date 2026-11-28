@@ -226,6 +226,89 @@ const ast::Expression* rateExpressionForOrigin(
     return nullptr;
 }
 
+bool expressionContainsImplicitSaturatingMacro(
+    const ast::Expression& expr,
+    const ast::Model& model,
+    int depth = 0) {
+    if (depth > 32) return false;
+    if (expr.kind() == ast::ExpressionKind::Function ||
+        expr.kind() == ast::ExpressionKind::ObservableRef) {
+        const std::string lower = detail::toLowerAscii(expr.name());
+        const std::size_t nargs = expr.args().size();
+        if ((lower == "sat" && (nargs == 1 || nargs == 2)) ||
+            (lower == "mm" && nargs == 2) ||
+            (lower == "hill" && (nargs == 2 || nargs == 3))) {
+            return true;
+        }
+        if (expr.args().empty()) {
+            for (const auto& fn : model.getFunctions()) {
+                if (fn.getName() == expr.name() && fn.getArgs().empty()) {
+                    if (expressionContainsImplicitSaturatingMacro(
+                            fn.getExpression(), model, depth + 1)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    } else if (expr.kind() == ast::ExpressionKind::Identifier) {
+        if (!model.getParameters().contains(expr.name())) {
+            for (const auto& fn : model.getFunctions()) {
+                if (fn.getName() == expr.name() && fn.getArgs().empty()) {
+                    if (expressionContainsImplicitSaturatingMacro(
+                            fn.getExpression(), model, depth + 1)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& child : expr.args()) {
+        if (expressionContainsImplicitSaturatingMacro(child, model, depth)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool expressionContainsAnySaturatingMacro(
+    const ast::Expression& expr,
+    const ast::Model& model,
+    int depth = 0) {
+    if (depth > 32) return false;
+    if (expr.kind() == ast::ExpressionKind::Function ||
+        expr.kind() == ast::ExpressionKind::ObservableRef) {
+        const std::string lower = detail::toLowerAscii(expr.name());
+        if (lower == "sat" || lower == "mm" || lower == "hill") {
+            return true;
+        }
+        for (const auto& fn : model.getFunctions()) {
+            if (fn.getName() == expr.name() && fn.getArgs().size() == expr.args().size()) {
+                if (expressionContainsAnySaturatingMacro(
+                        fn.getExpression(), model, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+    } else if (expr.kind() == ast::ExpressionKind::Identifier) {
+        if (!model.getParameters().contains(expr.name())) {
+            for (const auto& fn : model.getFunctions()) {
+                if (fn.getName() == expr.name() && fn.getArgs().empty()) {
+                    if (expressionContainsAnySaturatingMacro(
+                            fn.getExpression(), model, depth + 1)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& child : expr.args()) {
+        if (expressionContainsAnySaturatingMacro(child, model, depth)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 std::string SbmlWriter::escapeXml(const std::string& text) {
@@ -312,7 +395,8 @@ SbmlWriter::SymbolIds SbmlWriter::computeSymbolIds(
             result.parameterizedFunctions.emplace(
                 function.getName(), function.getArgs().size());
         }
-        if (function.getArgs().empty() && !isInternalFunction(function.getName())) {
+        if (function.getArgs().empty() && !isInternalFunction(function.getName()) &&
+            !expressionContainsImplicitSaturatingMacro(function.getExpression(), model)) {
             const auto id = allocate(function.getName(), "func_");
             result.functions.emplace(function.getName(), id);
             result.functions.emplace(makeValidSBMLId(function.getName()), id);
@@ -538,7 +622,8 @@ std::string SbmlWriter::writeParameters(
     bool hasParameters = !model.getParameters().all().empty() || !groups.empty();
     if (!hasParameters) {
         for (const auto& func : model.getFunctions()) {
-            if (func.getArgs().empty() && !isInternalFunction(func.getName())) {
+            if (func.getArgs().empty() && !isInternalFunction(func.getName()) &&
+                !expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
                 hasParameters = true;
                 break;
             }
@@ -595,7 +680,8 @@ std::string SbmlWriter::writeParameters(
 
     // Global functions (no args) as non-constant parameters
     for (const auto& func : model.getFunctions()) {
-        if (func.getArgs().empty() && !isInternalFunction(func.getName())) {
+        if (func.getArgs().empty() && !isInternalFunction(func.getName()) &&
+            !expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
             const auto idIt = symbolIds.functions.find(func.getName());
             const auto id = idIt == symbolIds.functions.end()
                 ? makeValidSBMLId(func.getName()) : idIt->second;
@@ -696,7 +782,11 @@ std::string SbmlWriter::writeAssignmentRules(
 
     bool hasRules = !groups.empty();
     for (const auto& func : model.getFunctions()) {
-        if (func.getArgs().empty()) { hasRules = true; break; }
+        if (func.getArgs().empty() && !isInternalFunction(func.getName()) &&
+            !expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
+            hasRules = true;
+            break;
+        }
     }
     if (!hasRules) return {};
 
@@ -746,7 +836,10 @@ std::string SbmlWriter::writeAssignmentRules(
 
     // Global function assignment rules (functions with no arguments)
     for (const auto& func : model.getFunctions()) {
-        if (!func.getArgs().empty() || isInternalFunction(func.getName())) continue;
+        if (!func.getArgs().empty() || isInternalFunction(func.getName()) ||
+            expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
+            continue;
+        }
 
         const auto idIt = symbolIds.functions.find(func.getName());
         const auto id = idIt == symbolIds.functions.end()
@@ -1160,7 +1253,10 @@ std::string SbmlWriter::exprToMathML(
             break;
 
         case ast::ExpressionKind::Identifier:
-            if (node.name() == "time") {
+            if (node.name().rfind("__bng_sp_", 0) == 0) {
+                const auto spIdx = std::stoull(node.name().substr(9));
+                out << ind << "<ci> S" << (spIdx + 1) << " </ci>\n";
+            } else if (node.name() == "time") {
                 out << ind
                     << "<csymbol encoding=\"text\" "
                     << "definitionURL=\"http://www.sbml.org/sbml/symbols/time\">"
@@ -1721,167 +1817,75 @@ std::string SbmlWriter::rateLawToMathML(
 
     // Handle the rate expression
     const auto& rateExpr = rxn.getRateExpression();
-    // Preserve the complete parsed rate expression for compound laws.  Treating
-    // a binary expression as an SBML identifier silently produced an undefined
-    // symbol such as ``_2_5____c_A...`` and made SBML -> BNGL -> SBML lossy.
-    // A bare identifier still uses the elementary branch below so model
-    // parameters and zero-argument user functions retain their existing
-    // representation.
-    const ast::Expression* macroRate = nullptr;
-    if (rateExpr.has_value() &&
-        rateExpr->kind() == ast::ExpressionKind::Function) {
-        macroRate = &*rateExpr;
-    }
-    if (macroRate == nullptr) {
-        macroRate = rateExpressionForOrigin(model, rxn.getOriginRuleName());
-    }
-
-    if (macroRate != nullptr &&
-        macroRate->kind() == ast::ExpressionKind::Function) {
-        std::string macroName = macroRate->name();
-        std::transform(macroName.begin(), macroName.end(), macroName.begin(),
-                       [](unsigned char c) {
-                           return static_cast<char>(std::tolower(c));
-                       });
-        const auto& args = macroRate->args();
-        const auto& reactants = rxn.getReactants();
-
-        if (macroName == "sat" || macroName == "mm" || macroName == "hill") {
-            const auto emitApply = [](const std::string& op,
-                                      const std::vector<std::string>& children,
-                                      const std::string& levelIndent) {
-                std::ostringstream math;
-                math << levelIndent << "<apply>\n"
-                     << levelIndent << "  <" << op << "/>\n";
-                for (const auto& child : children) math << child;
-                math << levelIndent << "</apply>\n";
-                return math.str();
-            };
-            const auto expression = [&](const ast::Expression& value,
-                                        const std::string& levelIndent) {
-                return exprToMathML(value, levelIndent, symbolIds);
-            };
-            const auto species = [](std::size_t index,
-                                    const std::string& levelIndent) {
-                return levelIndent + "<ci> S" + std::to_string(index + 1) +
-                    " </ci>\n";
-            };
-            const auto number = [](double value,
-                                   const std::string& levelIndent) {
-                std::ostringstream math;
-                math << levelIndent << "<cn> " << std::setprecision(17)
-                     << value << " </cn>\n";
-                return math.str();
-            };
-            const std::string childIndent = indent + "  ";
-            const auto scaled = [&](std::vector<std::string> factors) {
-                if (std::abs(combinedFactor - 1.0) > 1e-12) {
-                    factors.insert(factors.begin(),
-                                   number(combinedFactor, childIndent + "  "));
-                }
-                if (factors.size() == 1) return factors.front();
-                return emitApply("times", factors, childIndent);
-            };
-
-            if (macroName == "sat") {
-                if (args.empty()) {
-                    throw std::invalid_argument(
-                        "SBML writer cannot lower Sat without a rate constant");
-                }
-                if (args.size() == 1) {
-                    out << scaled({expression(args.front(), childIndent + "  ")});
-                    return out.str();
-                }
-                if (args.size() - 1 > reactants.size()) {
-                    throw std::invalid_argument(
-                        "SBML writer cannot lower Sat with more saturation constants than reactants");
-                }
-
-                std::vector<std::string> numeratorFactors;
-                numeratorFactors.push_back(expression(args.front(), childIndent + "  "));
-                for (const auto index : reactants) {
-                    numeratorFactors.push_back(species(index, childIndent + "  "));
-                }
-                std::vector<std::string> denominatorFactors;
-                for (std::size_t i = 1; i < args.size(); ++i) {
-                    denominatorFactors.push_back(emitApply(
-                        "plus",
-                        {expression(args[i], childIndent + "    "),
-                         species(reactants[i - 1], childIndent + "    ")},
-                        childIndent + "  "));
-                }
-                const auto denominator = denominatorFactors.size() == 1
-                    ? denominatorFactors.front()
-                    : emitApply("times", denominatorFactors, childIndent);
-                out << emitApply("divide", {scaled(std::move(numeratorFactors)),
-                                             denominator}, indent);
-                return out.str();
-            }
-
-            if (macroName == "mm") {
-                if (args.size() != 2 || reactants.size() != 2) {
-                    throw std::invalid_argument(
-                        "SBML writer requires MM to have two constants and two reactants");
-                }
-                const auto enzyme = species(reactants[1], childIndent + "      ");
-                const auto km = expression(args[1], childIndent + "      ");
-                const auto b = emitApply(
-                    "minus",
-                    {emitApply("minus", {species(reactants[0], childIndent + "        "),
-                                          species(reactants[1], childIndent + "        ")},
-                               childIndent + "      "),
-                     expression(args[1], childIndent + "      ")},
-                    childIndent + "    ");
-                const auto discriminant = emitApply(
-                    "plus",
-                    {emitApply("power", {b, number(2.0, childIndent + "        ")},
-                               childIndent + "      "),
-                     emitApply("times",
-                               {number(4.0, childIndent + "        "),
-                                species(reactants[0], childIndent + "        "),
-                                km},
-                               childIndent + "      ")},
-                    childIndent + "    ");
-                const auto freeSubstrate = emitApply(
-                    "times",
-                    {number(0.5, childIndent + "      "),
-                     emitApply("plus",
-                               {b, emitApply("root", {discriminant},
-                                             childIndent + "        ")},
-                               childIndent + "      ")},
-                    childIndent + "    ");
-                const auto numerator = scaled(
-                    {expression(args[0], childIndent + "  "), enzyme, freeSubstrate});
-                const auto denominator = emitApply(
-                    "plus", {km, freeSubstrate}, childIndent);
-                out << emitApply("divide", {numerator, denominator}, indent);
-                return out.str();
-            }
-
-            if (args.size() != 3 || reactants.empty()) {
-                throw std::invalid_argument(
-                    "SBML writer requires Hill to have three constants and at least one reactant");
-            }
-            const auto substrate = species(reactants[0], childIndent + "  ");
-            const auto exponent = expression(args[2], childIndent + "  ");
-            const auto substratePower = emitApply(
-                "power", {substrate, exponent}, childIndent);
-            std::vector<std::string> numeratorFactors{
-                expression(args[0], childIndent + "  "), substratePower};
-            for (std::size_t i = 1; i < reactants.size(); ++i) {
-                numeratorFactors.push_back(species(reactants[i], childIndent + "  "));
-            }
-            const auto denominator = emitApply(
-                "plus",
-                {emitApply("power", {expression(args[1], childIndent + "    "),
-                                     expression(args[2], childIndent + "    ")},
-                           childIndent + "  "),
-                 substratePower},
-                childIndent);
-            out << emitApply("divide", {scaled(std::move(numeratorFactors)),
-                                         denominator}, indent);
-            return out.str();
+    std::optional<ast::Expression> effectiveRateExpr = rateExpr;
+    if (!effectiveRateExpr.has_value()) {
+        std::string cleanRate = rxn.getRateLaw();
+        const auto localPos = cleanRate.find("|local:");
+        if (localPos != std::string::npos) {
+            cleanRate = cleanRate.substr(0, localPos);
         }
+        bool isBareNumeric = false;
+        try {
+            std::size_t pos = 0;
+            (void)std::stod(cleanRate, &pos);
+            if (pos == cleanRate.size()) isBareNumeric = true;
+        } catch (...) {}
+        const bool isKnownBareSymbol =
+            symbolIds.parameters.count(cleanRate) != 0 ||
+            symbolIds.functions.count(cleanRate) != 0 ||
+            model.getParameters().contains(cleanRate);
+        if (!isBareNumeric && !isKnownBareSymbol) {
+            double leadingFactor = 1.0;
+            if (auto parsed = detail::parseRateLawExpression(cleanRate, leadingFactor);
+                parsed.has_value()) {
+                effectiveRateExpr = std::move(*parsed);
+                combinedFactor *= leadingFactor;
+            }
+        }
+    }
+    if (!effectiveRateExpr.has_value()) {
+        if (const auto* originExpr = rateExpressionForOrigin(model, rxn.getOriginRuleName())) {
+            if (expressionContainsAnySaturatingMacro(*originExpr, model)) {
+                effectiveRateExpr = *originExpr;
+            }
+        }
+    }
+
+    if (effectiveRateExpr.has_value() &&
+        expressionContainsAnySaturatingMacro(*effectiveRateExpr, model)) {
+        std::unordered_map<std::string, std::size_t> paramIndex;
+        for (std::size_t i = 0; i < model.getParameters().all().size(); ++i) {
+            paramIndex.emplace(model.getParameters().all()[i].getName(), i);
+        }
+        std::unordered_map<std::string, std::size_t> obsIndex;
+        for (std::size_t i = 0; i < model.getObservables().size(); ++i) {
+            obsIndex.emplace(model.getObservables()[i].getName(), i);
+        }
+        bool consumedReactants = false;
+        const auto lowered = ast::partialEvaluate(
+            detail::expandTopLevelRateExpression(
+                *effectiveRateExpr, rxn, model.getFunctions(),
+                paramIndex, obsIndex, consumedReactants),
+            model.getFunctions());
+        const bool multiplyReactants = !absoluteFlux && !consumedReactants && !rxn.getReactants().empty();
+        const bool hasCombinedFactor = std::abs(combinedFactor - 1.0) > 1e-12;
+        if (!hasCombinedFactor && !multiplyReactants) {
+            out << exprToMathML(lowered, indent, symbolIds);
+        } else {
+            out << indent << "<apply>\n";
+            out << indent << "  <times/>\n";
+            if (hasCombinedFactor) {
+                out << indent << "  <cn> " << combinedFactor << " </cn>\n";
+            }
+            out << exprToMathML(lowered, indent + "  ", symbolIds);
+            if (multiplyReactants) {
+                for (const auto idx : rxn.getReactants()) {
+                    out << indent << "  <ci> S" << (idx + 1) << " </ci>\n";
+                }
+            }
+            out << indent << "</apply>\n";
+        }
+        return out.str();
     }
 
     bool hasExpressionRate = rateExpr.has_value() &&

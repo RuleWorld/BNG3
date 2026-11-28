@@ -137,24 +137,11 @@ std::string writeObservablesWithNetwork(const ast::Model& model,
 
 std::string BnglWriter::formatNumber(double value) {
     if (!std::isfinite(value)) return "0";
+    if (value == 0.0) return "0";
 
-    // Use scientific notation for very large or very small numbers
-    if (std::abs(value) > 1e6 || (std::abs(value) < 1e-3 && value != 0.0)) {
-        std::ostringstream oss;
-        oss << std::scientific << std::setprecision(6) << value;
-        return oss.str();
-    }
-
-    // For normal numbers, use fixed notation
     std::ostringstream oss;
-    oss << std::fixed << std::setprecision(6) << value;
-    std::string str = oss.str();
-
-    // Remove trailing zeros
-    str.erase(str.find_last_not_of('0') + 1, std::string::npos);
-    if (str.back() == '.') str.pop_back();
-
-    return str;
+    oss << std::setprecision(17) << value;
+    return oss.str();
 }
 
 std::string BnglWriter::write(const ast::Model& model, const engine::GeneratedNetwork* network) {
