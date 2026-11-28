@@ -32,12 +32,21 @@ def _find_bng_cpp() -> Path:
     return Path(found)
 
 
-def _run_bng_cpp(bngl: Path, outdir: Path, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_bng_cpp(
+    bngl: Path,
+    outdir: Path,
+    cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     bng_cpp = _find_bng_cpp()
     outdir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [str(bng_cpp), bngl.as_posix(), "--outdir", outdir.as_posix()],
         cwd=cwd.as_posix() if cwd is not None else None,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -93,7 +102,7 @@ generate_network({overwrite=>1})
     assert proc.returncode == 0, proc.stderr + proc.stdout
     net_text = (tmp_path / "end_comp.net").read_text(encoding="utf-8")
     assert "End\t3\t5\tEnd_M" in net_text or "End 3 5 End_M" in net_text
-    assert "@End:A(s~0)" in net_text
+    assert "@End::A(s~0)" in net_text
 
 
 def test_r2_core_09_unmangle_keywords_and_tfun_trailing_commas(tmp_path: Path) -> None:
@@ -200,13 +209,13 @@ end model
         "begin model\n"
         + model_body.format(
             pop="  pop_A population",
-            afree="A(x),pop_A()",
+            afree="A(x)",
             pop_maps="begin population maps\n  A(x) -> pop_A() k\nend population maps",
         )
         + 'generate_hybrid_model({overwrite=>1,suffix=>"hpp"})\n',
         encoding="utf-8",
     )
-    proc_hyb = _run_bng_cpp(hybrid_bngl, tmp_path)
+    proc_hyb = _run_bng_cpp(hybrid_bngl, tmp_path, extra_env={"BNG_NFSIM_GENERAL_ENERGY": "1"})
     assert proc_hyb.returncode == 0, proc_hyb.stderr + proc_hyb.stdout
 
     hpp_bngl = tmp_path / "hyb_barrier_hpp.bngl"
@@ -222,7 +231,7 @@ end model
         + 'simulate({method=>"ode",t_end=>0.2,n_steps=>4,prefix=>"hyb_out"})\n',
         encoding="utf-8",
     )
-    proc_hpp_ode = _run_bng_cpp(hpp_run, tmp_path)
+    proc_hpp_ode = _run_bng_cpp(hpp_run, tmp_path, extra_env={"BNG_NFSIM_GENERAL_ENERGY": "1"})
     assert proc_hpp_ode.returncode == 0, proc_hpp_ode.stderr + proc_hpp_ode.stdout
 
     atom_bngl = tmp_path / "atom_barrier.bngl"
@@ -233,7 +242,7 @@ end model
         + 'simulate({method=>"ode",t_end=>0.2,n_steps=>4,prefix=>"atom_out"})\n',
         encoding="utf-8",
     )
-    proc_atom = _run_bng_cpp(atom_bngl, tmp_path)
+    proc_atom = _run_bng_cpp(atom_bngl, tmp_path, extra_env={"BNG_NFSIM_GENERAL_ENERGY": "1"})
     assert proc_atom.returncode == 0, proc_atom.stderr + proc_atom.stdout
 
     h_hyb, r_hyb = _read_table(tmp_path / "hyb_out.gdat")
@@ -274,7 +283,7 @@ end model
     plain_hyb.write_text(
         plain_template.format(
             pop="pop_A population",
-            mono="A(b),pop_A()",
+            mono="A(b)",
             pop_maps="begin population maps\n  A(b) -> pop_A() k\nend population maps",
         )
         + 'generate_hybrid_model({overwrite=>1,suffix=>"hpp"})\n',
@@ -338,7 +347,7 @@ end model
     arr_hyb.write_text(
         arr_template.format(
             pop="pop_A population",
-            mono="A(b),pop_A()",
+            mono="A(b)",
             pop_maps="begin population maps\n  A(b) -> pop_A() k\nend population maps",
         )
         + 'generate_hybrid_model({overwrite=>1,suffix=>"hpp"})\n',
@@ -450,7 +459,7 @@ begin observables
   Species AB2 A(b!1!2).B(a!1!2)
 end observables
 begin reaction rules
-  R1: A(b!1!2).B(a!1!2) -> A(b).B(a) 1.0
+  R1: A(b!1!2).B(a!1!2) -> A(b) + B(a) 1.0
 end reaction rules
 end model
 generate_network({overwrite=>1})
@@ -546,7 +555,7 @@ begin observables
   Species Bridge_EC_EM R(l!1)@EC.L(r!1,k!2)@EM.K(l!2)@EM
 end observables
 begin reaction rules
-  T1: R(l)@CP -> R(l)@EC 1.0 MoveConnected
+  T1: R(l!+)@CP -> R(l!+)@EC 1.0 MoveConnected
 end reaction rules
 end model
 generate_network({overwrite=>1})
