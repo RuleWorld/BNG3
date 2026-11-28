@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <cmath>
+
 #include "compile/CompiledRateLaw.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/SymbolTable.hpp"
@@ -273,11 +275,17 @@ TEST_CASE("CompiledRateLaw evaluates special rate law families") {
     REQUIRE(fpRate.fullyResolved());
     CHECK(fpRate.evaluate(bng::compile::RateEvaluationContext{}) == Catch::Approx(12.0));
 
-    // Arrhenius: Arrhenius(A, Ea) with Ea=0 -> A
-    const auto arrRate = bng::compile::CompiledRateLaw::compile(
-        bng::parser::parseExpression("Arrhenius(100.0, 0.0)"), emptySymbols);
-    REQUIRE(arrRate.fullyResolved());
-    CHECK(arrRate.evaluate(bng::compile::RateEvaluationContext{}) == Catch::Approx(100.0));
+    // Arrhenius: Arrhenius(phi, Ea0) -> exp(-Ea0) when dG=0
+    const auto arrRateZero = bng::compile::CompiledRateLaw::compile(
+        bng::parser::parseExpression("Arrhenius(0.5, 0.0)"), emptySymbols);
+    REQUIRE(arrRateZero.fullyResolved());
+    CHECK(arrRateZero.evaluate(bng::compile::RateEvaluationContext{}) == Catch::Approx(1.0));
+
+    const auto arrRateUnit = bng::compile::CompiledRateLaw::compile(
+        bng::parser::parseExpression("Arrhenius(0.5, 1.0)"), emptySymbols);
+    REQUIRE(arrRateUnit.fullyResolved());
+    CHECK(arrRateUnit.evaluate(bng::compile::RateEvaluationContext{}) ==
+          Catch::Approx(std::exp(-1.0)));
 }
 
 TEST_CASE("CompiledRateLaw evaluates table functions with interpolation") {
