@@ -409,12 +409,15 @@ simulate({{method=>"ssa",t_end=>2.0,n_steps=>2,batch_size=>1000,batch_gpu=>1,max
         [str(bng_cpp), str(bngl)], cwd=tmp_path, capture_output=True, text=True, timeout=60
     )
     assert res.returncode == 0, res.stderr
+    assert "backend skipped" not in res.stderr
     for tag in ("cpu", "gpu"):
         _, rows = _read_gdat(tmp_path / f"{tag}.gdat")
         assert rows[-1][1] == pytest.approx(0.0, abs=1e-9), f"{tag}: P0_obs={rows[-1][1]}"
         assert rows[-1][2] == pytest.approx(100.0, abs=1e-9), f"{tag}: S0_obs={rows[-1][2]}"
 
-    # Direct GPU binding check if a GPU backend is available
+    # Direct GPU binding check for finite max_sim_steps=1 (in Python bindings,
+    # max_sim_steps=0 is the default sentinel meaning unlimited, whereas BNGL
+    # max_sim_steps=>0 sets maxSimStepsSpecified=true).
     backend = _usable_batch_gpu_backend()
     if backend is not None:
         m = cpp.parse_string(
@@ -435,10 +438,10 @@ end model
         )
         net = cpp.generate_network(m)
         gpu_res = cpp.simulate_batch_ssa_gpu(
-            m, net, batch_size=64, t_end=2.0, n_steps=2, max_sim_steps=0, base_seed=7, backend=backend
+            m, net, batch_size=64, t_end=2.0, n_steps=2, max_sim_steps=1, base_seed=7, backend=backend
         )
-        assert float(gpu_res["observable_means"]["Aobs"][-1]) == pytest.approx(100.0)
-        assert float(gpu_res["observable_means"]["Bobs"][-1]) == pytest.approx(0.0)
+        assert float(gpu_res["observable_means"]["Aobs"][-1]) == pytest.approx(99.0)
+        assert float(gpu_res["observable_means"]["Bobs"][-1]) == pytest.approx(1.0)
 
 
 def test_r1_stoch_05_pla_and_psa_resolve_relative_tfun_from_parent_cwd(tmp_path: Path) -> None:
@@ -478,7 +481,7 @@ simulate({{method=>"{method}",t_end=>1.0,n_steps=>2,seed=>1,prefix=>"out_{method
             timeout=30,
         )
         assert res.returncode == 0, f"{method}: {res.stderr}"
-        _, rows = _read_gdat(outer_dir / f"out_{method}.gdat")
+        _, rows = _read_gdat(sub_dir / f"out_{method}.gdat")
         assert rows[-1][1] + rows[-1][2] == pytest.approx(40.0, abs=1e-7)
         assert rows[-1][2] > 5.0
 
@@ -791,6 +794,44 @@ end model"""
             mode="graph",
         )
         _assert_ensemble_close(np.asarray(g_eq["observables"]["Ctot"], dtype=float)[:, -1], ode_eq)
+
+    # Disjoint fully-constrained unmodified duplicate sites (S(p~0,p~1) -> S(p~0,p~1) + C()) work on BOTH CPU & GPU
+    full_diff_src = """begin model
+begin parameters
+  k 0.5
+end parameters
+begin molecule types
+  S(p~0~1,p~0~1)
+  C()
+end molecule types
+begin seed species
+  S(p~0,p~1) 20
+end seed species
+begin observables
+  Molecules Ctot C()
+end observables
+begin reaction rules
+  S(p~0,p~1) -> S(p~0,p~1) + C() k
+end reaction rules
+end model"""
+    m_fd = cpp.parse_string(full_diff_src)
+    net_fd = cpp.generate_network(m_fd)
+    ode_fd = float(cpp.simulate_ode(m_fd, net_fd, t_end=1.0, n_steps=5)["observables"]["Ctot"][-1])
+    cpu_fd = [
+        float(cpp.simulate_nfnext(m_fd, [0.0, 1.0], seed=950 + i)["observables"]["Ctot"][-1])
+        for i in range(160)
+    ]
+    _assert_ensemble_close(cpu_fd, ode_fd)
+    if gpu_backend is not None:
+        g_fd = cpp.simulate_nfnext_gpu(
+            m_fd,
+            sample_times=[0.0, 1.0],
+            seed=951,
+            batch_size=400,
+            backend=gpu_backend,
+            mode="graph",
+        )
+        _assert_ensemble_close(np.asarray(g_fd["observables"]["Ctot"], dtype=float)[:, -1], ode_fd)
 
 
 def test_r1_corpus_03_nfnext_float_seed_rounding_and_guards(tmp_path: Path) -> None:
