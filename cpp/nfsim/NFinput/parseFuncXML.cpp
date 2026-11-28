@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <sstream>
+#include <stdexcept>
 
 
 
@@ -184,9 +185,8 @@ bool createCompositeFunction(string name,
 
 	for(unsigned int rn=0; rn<refNames.size(); rn++) {
 		if(refTypes.at(rn)=="Observable" || refTypes.at(rn)=="MoleculeObservable" || refTypes.at(rn)=="SpeciesObservable") {
-			cerr<<"Composite Functions (functions that call other functions) cannot have"<<endl;
-			cerr<<"references to observables.  You must put those in base level functions."<<endl;
-			exit(1);
+			throw std::runtime_error(
+				"Composite function '" + name + "' cannot directly reference observable '" + refNames.at(rn) + "'");
 		}
 	}
 
@@ -647,6 +647,8 @@ bool NFinput::initFunctions(
 					break;
 				}
 			}
+			const bool isTfunFunction =
+				pFunction->Attribute("type") && string(pFunction->Attribute("type")) == "TFUN";
 			if (hasTimeRef) {
 				GlobalFunction *gf = system->getGlobalFunctionByName(funcName);
 				if (gf) {
@@ -660,7 +662,10 @@ bool NFinput::initFunctions(
 						if (lf) lf->setTimeDependent(true);
 					}
 				}
-				system->setHasTimeDependentFunctions(true);
+				// A pure TFUN indexed by time registers its exact breakpoints
+				// and step/linear smoothness via addTimeTable() below; do not
+				// force piecewise-constant step tables into continuous quadrature.
+				system->setHasTimeDependentFunctions(true, isTfunFunction);
 			}
 
 			// AS-2021
@@ -863,7 +868,7 @@ bool NFinput::initFunctions(
 						if (gf) gf->setCounterFromTime(system);
 						if (cf) cf->setCounterFromTime(system);
 						if (lf) lf->setCounterFromTime(system);
-						system->setHasTimeDependentFunctions(true);
+						system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/true);
 						// Its breakpoints are where a rate law that reads it changes (#142).
 						const vector<double> &tfunXs = gf ? gf->getTfunXs() : (cf ? cf->getTfunXs() : lf->getTfunXs());
 						system->addTimeTable(funcName, tfunXs, method == "linear");

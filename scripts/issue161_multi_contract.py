@@ -932,11 +932,22 @@ def _source_contract_mutation_controls(source: Path, xml_path: Path) -> dict:
                 operator = next(
                     (
                         node
-                        for node in root.iter()
+                        for kinetic_law in root.iter()
+                        if kinetic_law.tag.rsplit("}", 1)[-1] == "kineticLaw"
+                        for node in kinetic_law.iter()
                         if node.tag.rsplit("}", 1)[-1] == "times"
                     ),
                     None,
                 )
+                if operator is None:
+                    operator = next(
+                        (
+                            node
+                            for node in root.iter()
+                            if node.tag.rsplit("}", 1)[-1] == "times"
+                        ),
+                        None,
+                    )
                 if operator is not None:
                     operator.tag = operator.tag.replace("times", "plus")
             mutated = directory / f"{name}.xml"

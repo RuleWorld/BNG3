@@ -4,7 +4,12 @@ from bionetgen.core.exc import BNGParseError, BNGModelError
 from .bngfile import BNGFile, _compact_action
 from .xmlparsers import ParameterBlockXML, CompartmentBlockXML, ObservableBlockXML
 from .xmlparsers import SpeciesBlockXML, MoleculeTypeBlockXML, FunctionBlockXML
-from .xmlparsers import RuleBlockXML, EnergyPatternBlockXML, PopulationMapBlockXML
+from .xmlparsers import (
+    RuleBlockXML,
+    EnergyPatternBlockXML,
+    BarrierPatternBlockXML,
+    PopulationMapBlockXML,
+)
 from .blocks import ActionBlock, ProtocolBlock
 from bionetgen.core.utils.utils import ActionList
 
@@ -219,31 +224,29 @@ class BNGParser:
                     if arg_name in self.alist.irregular_args:
                         arg_type = self.alist.irregular_args[arg_name]
                         if arg_type == "dict":
-                            start_curly = action_list.pop(0)
-                            if start_curly != "{":
-                                raise BNGParseError(
-                                    self.bngfile.path,
-                                    f"Action {action} is malformed",
-                                )
-                            value_str = "{"
-                            end_curly = None
-                            while end_curly is None:
-                                dict_key = action_list.pop(0)
-                                if dict_key == "}":
-                                    end_curly = dict_key
-                                else:
-                                    if len(value_str) > 1:
-                                        value_str += ","
-                                    dict_conn = action_list.pop(0)
-                                    dict_val = action_list.pop(0)
-                                    if dict_conn != "=>":
-                                        raise BNGParseError(
-                                            self.bngfile.path,
-                                            f"Action {action} is malformed",
-                                        )
-                                    value_str += dict_key + dict_conn + dict_val
-                            value_str += "}"
-                            arg_value = value_str
+                            if action_list and action_list[0] == "{":
+                                action_list.pop(0)
+                                value_str = "{"
+                                end_curly = None
+                                while end_curly is None:
+                                    dict_key = action_list.pop(0)
+                                    if dict_key == "}":
+                                        end_curly = dict_key
+                                    else:
+                                        if len(value_str) > 1:
+                                            value_str += ","
+                                        dict_conn = action_list.pop(0)
+                                        dict_val = action_list.pop(0)
+                                        if dict_conn != "=>":
+                                            raise BNGParseError(
+                                                self.bngfile.path,
+                                                f"Action {action} is malformed",
+                                            )
+                                        value_str += dict_key + dict_conn + dict_val
+                                value_str += "}"
+                                arg_value = value_str
+                            else:
+                                arg_value = action_list.pop(0)
                         elif arg_type == "list":
                             start_curly = action_list.pop(0)
                             if start_curly != "[":
@@ -375,6 +378,12 @@ class BNGParser:
                 if ep_list is not None:
                     eps = ep_list["EnergyPattern"]
                     xml_parser = EnergyPatternBlockXML(eps)
+                    model_obj.add_block(xml_parser.parsed_obj)
+            elif listkey == "ListOfBarrierPatterns":
+                bp_list = xml_model[listkey]
+                if bp_list is not None and "BarrierPattern" in bp_list:
+                    bps = bp_list["BarrierPattern"]
+                    xml_parser = BarrierPatternBlockXML(bps)
                     model_obj.add_block(xml_parser.parsed_obj)
             elif listkey == "ListOfPopulationMaps":
                 pm_list = xml_model[listkey]

@@ -60,4 +60,9 @@ def test_cpu_batch_standard_deviation_matches_raw_samples(threads, population):
         atol=0.0,
     )
     assert result["observable_stds"]["CountA"][0] == 0.0
-    assert result["observable_means"]["CountA"][-1] == np.float32(samples.mean())
+    np.testing.assert_allclose(
+        result["observable_means"]["CountA"][-1],
+        samples.mean(),
+        rtol=1e-12,
+        atol=0.0,
+    )

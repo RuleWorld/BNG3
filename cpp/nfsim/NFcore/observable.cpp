@@ -1,4 +1,5 @@
 #include <iostream>
+#include <stdexcept>
 #include "observable.hh"
 #include "../NFfunction/NFfunction.hh"
 
@@ -88,7 +89,7 @@ void Observable::subtract()
 	if(count==0){
 		cerr << "Error in observable count!! Removing from an empty observable!"
 		     << "Observable named: " << obsName << endl;
-		exit(1);
+		throw std::runtime_error("Observable count underflow for observable '" + obsName + "'");
 	}
 
 	count--;
@@ -108,7 +109,7 @@ void Observable::subtract( int n_matches )
 	{
 		cerr << "Error in observable count!! Removing " << n_matches << " matches will result in a negative match count!"
 		     << "Observable named: " << obsName << endl;
-		exit(1);
+		throw std::runtime_error("Observable count underflow for observable '" + obsName + "'");
 	}
 
 	// First, we subtract from our observable count
@@ -136,6 +137,7 @@ void Observable::updateDependentReactions()
 			? templateMolecules[0]->getMoleculeType()->getSystem() : 0;
 	for (int r=0; r<n_dependentRxns; r++)
 	{
+		dependentRxns[r]->markGlobalObservableDirty();
 		/* During a firing this count is of no state the system is in: the
 		 * rate is computed when the firing's products are counted again
 		 * (issue #115). */
@@ -180,8 +182,13 @@ void Observable::addReferenceToMyself(string referenceName, mu::Parser *p)
 }
 void Observable::addDependentRxn(ReactionClass *r)
 {
-	//cout<<"Observable: "<<this->obsName<<" adding dependent rxn: "<<r->getName()<<endl;
-	//cout<<"n dependent rxns: "<<n_dependentRxns<<endl;
+	if (r == nullptr) return;
+	for (int i = 0; i < n_dependentRxns; i++) {
+		if (dependentRxns[i] == r) {
+			r->markReadsObservable();
+			return;
+		}
+	}
 	ReactionClass ** newDepRxns = new ReactionClass * [n_dependentRxns+1];
 	for(int i=0; i<n_dependentRxns; i++) {
 		newDepRxns[i] = dependentRxns[i];
@@ -339,91 +346,157 @@ Observable * MoleculesObservable::clone() {
 			}
 			stochQuantity.push_back(quantity[t]);
 		}
-		return new MoleculesObservable(obsName+"_clone", tmList, stochRelation, stochQuantity);
+		auto *cloned = new MoleculesObservable(obsName+"_clone", tmList, stochRelation, stochQuantity);
+		cloned->setTermGroupIds(termGroupIds);
+		cloned->setCountUnique(countUnique);
+		cloned->setTemplateAutomorphisms(templateAutomorphisms);
+		return cloned;
 	}
 
-	return new MoleculesObservable(obsName+"_clone",tmList);
+	auto *cloned = new MoleculesObservable(obsName+"_clone",tmList);
+	cloned->setTermGroupIds(termGroupIds);
+	cloned->setCountUnique(countUnique);
+	cloned->setTemplateAutomorphisms(templateAutomorphisms);
+	return cloned;
+}
+
+bool MoleculesObservable::usesComplexTracking() const
+{
+	if (!countUnique) return false;
+	for (int aut : templateAutomorphisms) {
+		if (aut > 1) return true;
+	}
+	return false;
 }
 
 int MoleculesObservable::isObservable(Molecule *m) const
 {
-	// DEBUG code
-	//cout << "MoleculesObservable::isObservable( " << m->getUniqueID() << " )" << endl;
-	//m->printDetails();
-	//cout << "observable name: " << obsName << endl;
-	//cout << "number of templates: " << n_templates << endl;
-
-	int matches = 0;
-	for(int t=0; t<n_templates; t++) {
-		//cout << "moleculeType: " << (templateMolecules[t]->getMoleculeTypeName()) << endl;
-		//cout << "connected to: " << (templateMolecules[t]->getN_connectedTo()) << endl;
-		//templateMolecules[t]->printDetails();
-		// try to get match counts, rather than just a boolean
-		//cout<<endl<<endl<<endl;
-		//cout<<"starting!"<<endl;
-
-		bool usedCompiledSimple = false;
-		bool matched = templateMolecules[t]->matchesCompiledSimple(
-				m, usedCompiledSimple);
-		if (!usedCompiledSimple) matched = templateMolecules[t]->compare(m);
-		if (matched) {
-			//cout<<"  adding one"<< "\n";
-			matches += m->getPopulation();
-			//return 1;
+	const bool hasAuts = countUnique && (static_cast<int>(templateAutomorphisms.size()) == n_templates);
+	if (!hasAuts) {
+		int matches = 0;
+		for(int t=0; t<n_templates; t++) {
+			bool usedCompiledSimple = false;
+			bool matched = templateMolecules[t]->matchesCompiledSimple(
+					m, usedCompiledSimple);
+			if (!usedCompiledSimple) matched = templateMolecules[t]->compare(m);
+			if (matched) {
+				matches += m->getPopulation();
+			}
 		}
-		//else { cout<<"  nothing."<<endl; }
+		return matches;
 	}
-	//cout << "total_matches: " << matches << endl;
-	return matches;
+
+	const bool hasGroups = (static_cast<int>(termGroupIds.size()) == n_templates);
+	auto groupOf = [&](int t) -> int { return hasGroups ? termGroupIds[t] : t; };
+	int total = 0;
+	for (int t = 0; t < n_templates; ) {
+		const int g = groupOf(t);
+		int end = t + 1;
+		while (end < n_templates && groupOf(end) == g) ++end;
+
+		int groupMatches = 0;
+		for (int k = t; k < end; ++k) {
+			bool usedCompiledSimple = false;
+			bool matched = templateMolecules[k]->matchesCompiledSimple(m, usedCompiledSimple);
+			if (!usedCompiledSimple) matched = templateMolecules[k]->compare(m);
+			if (matched) {
+				groupMatches += m->getPopulation();
+			}
+		}
+		const int aut = (templateAutomorphisms[t] > 0) ? templateAutomorphisms[t] : 1;
+		if (aut > 1) {
+			if (groupMatches % aut != 0) {
+				throw std::runtime_error(
+					"observable '" + obsName + "': match count " +
+					std::to_string(groupMatches) + " is not divisible by pattern automorphism count " +
+					std::to_string(aut) + " for CountUnique");
+			}
+			total += groupMatches / aut;
+		} else {
+			total += groupMatches;
+		}
+		t = end;
+	}
+	return total;
 }
 
-int MoleculesObservable::isObservable(Complex *c) const
+int MoleculesObservable::isObservableMembers(const list<Molecule *> &members) const
 {
-	if (!hasStoichiometricConstraints) {
+	const bool hasAuts = countUnique && (static_cast<int>(templateAutomorphisms.size()) == n_templates);
+	if (!hasStoichiometricConstraints && !hasAuts) {
 		int total = 0;
-		for(auto molIter=c->complexMembers.begin(); molIter!=c->complexMembers.end(); molIter++) {
+		for (auto molIter = members.begin(); molIter != members.end(); ++molIter) {
 			total += isObservable(*molIter);
 		}
 		return total;
 	}
 
-	// Handle stoichiometric observables
-	// Check if the complex satisfies the constraints first
-	for(int t=0; t<n_templates; t++) {
-		int localMatches = 0;
-		for(auto molIter=c->complexMembers.begin(); molIter!=c->complexMembers.end(); molIter++) {
-			if(templateMolecules[t]->compare(*molIter)) {
-				localMatches++;
-			}
+	const bool hasGroups = (static_cast<int>(termGroupIds.size()) == n_templates);
+	auto groupOf = [&](int t) -> int { return hasGroups ? termGroupIds[t] : t; };
+	auto relationSatisfied = [](int rel, int localMatches, int qty) -> bool {
+		switch (rel) {
+			case EQUALS: return localMatches == qty;
+			case NOT_EQUALS: return localMatches != qty;
+			case GREATER_THAN: return localMatches > qty;
+			case LESS_THAN: return localMatches < qty;
+			case GREATOR_OR_EQUAL_TO: return localMatches >= qty;
+			case LESS_THAN_OR_EQUAL_TO: return localMatches <= qty;
+			default: return localMatches > 0;
 		}
+	};
 
-		if(relation[t] != NO_RELATION) {
-			bool satisfies = false;
-			switch(relation[t]) {
-				case EQUALS: satisfies = (localMatches == quantity[t]); break;
-				case NOT_EQUALS: satisfies = (localMatches != quantity[t]); break;
-				case GREATER_THAN: satisfies = (localMatches > quantity[t]); break;
-				case LESS_THAN: satisfies = (localMatches < quantity[t]); break;
-				case GREATOR_OR_EQUAL_TO: satisfies = (localMatches >= quantity[t]); break;
-				case LESS_THAN_OR_EQUAL_TO: satisfies = (localMatches <= quantity[t]); break;
-			}
-			if(!satisfies) return 0; // Complex doesn't meet constraint
-		} else {
-			if(localMatches == 0) return 0; // If no constraint, need at least 1 match
-		}
-	}
-
-	// Complex satisfies all constraints, now sum up the matches
 	int total = 0;
-	for(auto molIter=c->complexMembers.begin(); molIter!=c->complexMembers.end(); molIter++) {
-		for(int t=0; t<n_templates; t++) {
-			if (templateMolecules[t]->compare(*molIter)) {
-				total += isObservable(*molIter);
-				break; // Don't double count if multiple templates match
+	for (int t = 0; t < n_templates; ) {
+		const int g = groupOf(t);
+		int end = t + 1;
+		while (end < n_templates && groupOf(end) == g) ++end;
+
+		int rawMatches = 0;
+		int popMatches = 0;
+		for (int k = t; k < end; ++k) {
+			for (auto molIter = members.begin(); molIter != members.end(); ++molIter) {
+				bool usedCompiledSimple = false;
+				bool matched = templateMolecules[k]->matchesCompiledSimple(*molIter, usedCompiledSimple);
+				if (!usedCompiledSimple) matched = templateMolecules[k]->compare(*molIter);
+				if (matched) {
+					rawMatches++;
+					popMatches += (*molIter)->getPopulation();
+				}
 			}
 		}
+
+		if (hasStoichiometricConstraints) {
+			if (relation[t] != NO_RELATION) {
+				if (!relationSatisfied(relation[t], rawMatches, quantity[t])) return 0;
+			} else {
+				if (rawMatches == 0) return 0;
+			}
+		}
+
+		if (hasAuts) {
+			const int aut = (templateAutomorphisms[t] > 0) ? templateAutomorphisms[t] : 1;
+			if (aut > 1) {
+				if (popMatches % aut != 0) {
+					throw std::runtime_error(
+						"observable '" + obsName + "': match count " +
+						std::to_string(popMatches) + " is not divisible by pattern automorphism count " +
+						std::to_string(aut) + " for CountUnique");
+				}
+				total += popMatches / aut;
+			} else {
+				total += popMatches;
+			}
+		} else {
+			total += popMatches;
+		}
+		t = end;
 	}
 	return total;
+}
+
+int MoleculesObservable::isObservable(Complex *c) const
+{
+	return isObservableMembers(c->complexMembers);
 }
 
 
@@ -494,72 +567,100 @@ SpeciesObservable::~SpeciesObservable()
 //observables are generally only cloned in this way for local functions
 Observable * SpeciesObservable::clone() {
 	vector <TemplateMolecule *> tmList;
-	cout<<"in clone species observable, this is not yet updated to handle stoch observables.  fix me."<<endl;
-	exit(1);
-	for(int t=0; t<n_templates; t++)
+	vector <string> stochRelation;
+	vector <int> stochQuantity;
+	for (int t = 0; t < n_templates; t++) {
 		tmList.push_back(templateMolecules[t]);
-	return 0; //new SpeciesObservable(obsName+"_clone",tmList);
+		if (relation[t] == NO_RELATION) {
+			stochRelation.push_back("");
+		} else if (relation[t] == EQUALS) {
+			stochRelation.push_back("==");
+		} else if (relation[t] == NOT_EQUALS) {
+			stochRelation.push_back("!=");
+		} else if (relation[t] == GREATER_THAN) {
+			stochRelation.push_back(">");
+		} else if (relation[t] == LESS_THAN) {
+			stochRelation.push_back("<");
+		} else if (relation[t] == GREATOR_OR_EQUAL_TO) {
+			stochRelation.push_back(">=");
+		} else if (relation[t] == LESS_THAN_OR_EQUAL_TO) {
+			stochRelation.push_back("<=");
+		} else {
+			stochRelation.push_back("");
+		}
+		stochQuantity.push_back(quantity[t]);
+	}
+	auto *cloned = new SpeciesObservable(obsName + "_clone", tmList, stochRelation, stochQuantity);
+	cloned->setTermGroupIds(termGroupIds);
+	cloned->setCountUnique(countUnique);
+	return cloned;
 }
 
 int SpeciesObservable::isObservable(Molecule *m) const
 {
 	cerr<<"Comparing a Species observable '"<<obsName<<"' to a molecule!"<<endl;
-	cerr<<"You can only compare Species observable to a complexes!  Quitting."<<endl;
-	exit(1);
+	cerr<<"You can only compare Species observable to a complex!"<<endl;
+	throw std::runtime_error("Cannot compare Species observable '" + obsName + "' to a single molecule");
+}
 
+int SpeciesObservable::isObservableMembers(const list<Molecule *> &members) const
+{
+	if (members.empty()) return 0;
+	const int pop = members.front()->getPopulation();
+	const bool hasGroups = (static_cast<int>(termGroupIds.size()) == n_templates);
+	auto groupOf = [&](int t) -> int { return hasGroups ? termGroupIds[t] : t; };
+
+	int matches = 0;
+	for (int t = 0; t < n_templates; ) {
+		const int g = groupOf(t);
+		int end = t + 1;
+		while (end < n_templates && groupOf(end) == g) ++end;
+
+		if (relation[t] == NO_RELATION) {
+			bool matched = false;
+			for (int k = t; k < end && !matched; ++k) {
+				for (auto molIter = members.begin(); molIter != members.end(); ++molIter) {
+					if (templateMolecules[k]->compare(*molIter)) {
+						matches += (*molIter)->getPopulation();
+						matched = true;
+						break;
+					}
+				}
+			}
+			if (countUnique && matched) break;
+		} else {
+			int localMatches = 0;
+			for (int k = t; k < end; ++k) {
+				for (auto molIter = members.begin(); molIter != members.end(); ++molIter) {
+					if (templateMolecules[k]->compare(*molIter)) {
+						localMatches++;
+					}
+				}
+			}
+			if (relation[t] == EQUALS) {
+				if (localMatches == quantity[t]) matches += pop;
+			} else if (relation[t] == NOT_EQUALS) {
+				if (localMatches != quantity[t]) matches += pop;
+			} else if (relation[t] == GREATER_THAN) {
+				if (localMatches > quantity[t]) matches += pop;
+			} else if (relation[t] == LESS_THAN) {
+				if (localMatches < quantity[t]) matches += pop;
+			} else if (relation[t] == GREATOR_OR_EQUAL_TO) {
+				if (localMatches >= quantity[t]) matches += pop;
+			} else if (relation[t] == LESS_THAN_OR_EQUAL_TO) {
+				if (localMatches <= quantity[t]) matches += pop;
+			}
+			if (countUnique) break;
+		}
+		t = end;
+	}
+	return matches;
 }
 
 int SpeciesObservable::isObservable(Complex *c) const
 {
-	int matches = 0;
-	for(int t=0; t<n_templates; t++) {
-		if(relation[t]==NO_RELATION) {
-			for(c->molIter=c->complexMembers.begin(); c->molIter!=c->complexMembers.end();c->molIter++) {
-				//For each template, we only have to find one match, then we match for sure.
-				if ( templateMolecules[t]->compare(*(c->molIter)) ) {
-					matches += (*(c->molIter))->getPopulation();
-					break;
-				}
-			}
-		}
-
-		//Handle stoichiometric observables
-		else {
-			int localMatches = 0;
-			for(c->molIter=c->complexMembers.begin(); c->molIter!=c->complexMembers.end();c->molIter++) {
-				if(templateMolecules[t]->compare(*(c->molIter)) ) {
-					localMatches++;
-				}
-			}
-
-			// reset iterator to beginning
-			c->molIter = c->complexMembers.begin();
-			
-			// safeguard against empty complexMembers list
-			if (c->molIter != c->complexMembers.end()) {
-				if(relation[t]==EQUALS) {
-					if(localMatches==quantity[t]) matches += (*(c->molIter))->getPopulation();
-
-				} else if(relation[t]==NOT_EQUALS) {
-					if(localMatches!=quantity[t]) matches += (*(c->molIter))->getPopulation();
-
-				} else if(relation[t]==GREATER_THAN) {
-					if(localMatches>quantity[t])  matches += (*(c->molIter))->getPopulation();
-
-				} else if(relation[t]==LESS_THAN) {
-					if(localMatches<quantity[t])  matches += (*(c->molIter))->getPopulation();
-
-				} else if(relation[t]==GREATOR_OR_EQUAL_TO) {
-					if(localMatches>=quantity[t]) matches += (*(c->molIter))->getPopulation();
-
-				} else if(relation[t]==LESS_THAN_OR_EQUAL_TO) {
-					if(localMatches<=quantity[t]) matches += (*(c->molIter))->getPopulation();
-
-				}
-			}
-		}
-	}
-	return matches;
+	if (c == nullptr) return 0;
+	return isObservableMembers(c->complexMembers);
 }
 
 

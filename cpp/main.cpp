@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <exception>
 #include <filesystem>
@@ -53,6 +55,12 @@ void printUsage() {
 }
 
 bool parsePositiveSize(const std::string& value, std::size_t& result) {
+    if (value.empty() ||
+        !std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+            return std::isdigit(ch) != 0;
+        })) {
+        return false;
+    }
     try {
         std::size_t consumed = 0;
         const auto parsed = std::stoull(value, &consumed);

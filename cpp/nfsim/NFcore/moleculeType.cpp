@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include "NFcore.hh"
 
 #if defined(_MSC_VER)
@@ -148,11 +149,11 @@ MoleculeType::MoleculeType(
 
 
 const string& MoleculeType::getComponentName(int cIndex) const {
-	if(cIndex>=this->numOfComponents) {
+	if(cIndex < 0 || cIndex>=this->numOfComponents) {
 		cerr<<"in MoleculeType:getComponentName, can't get that component!"<<endl;
 		cerr<<"looking for cIndex: "<<cIndex<<endl;
 		cerr<<"I only have: "<<numOfComponents<<" components."<<endl;
-		exit(2);
+		throw std::runtime_error("MoleculeType::getComponentName component index out of range for '" + name + "'");
 	}
 	return this->compName[cIndex];
 }
@@ -174,7 +175,7 @@ void MoleculeType::init(
 			(int)isIntegerComponent.size()!=numOfComponents) {
 		cout<<"Error creating MoleculeType: '"<<name<<"': The length of the input vectors\n";
 		cout<<"do not match, so I can't initialize this object.\n";
-		cout<<"quitting now."<<endl; exit(1);
+		throw std::runtime_error("MoleculeType::init vector length mismatch for '" + name + "'");
 	}
 
 	//Now we can get on with initializing the MoleculeType information
@@ -336,7 +337,7 @@ bool MoleculeType::isIntegerComponent(const string& cName) const {
 	cerr<<"!!! error !!! cannot find site name "<< cName << " in MoleculeType: "<<name;
 	cerr<<"in function isIntegerComponent(string cName).  "<<endl;
 	this->printDetails();
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:340");
 }
 bool MoleculeType::isIntegerComponent(int cIndex) const {
 	if(cIndex>=0 && cIndex<numOfComponents) {
@@ -345,7 +346,7 @@ bool MoleculeType::isIntegerComponent(int cIndex) const {
 		cerr<<"!!! error !!! "<< cIndex << " is not a valid component index in MoleculeType: "<<name;
 		cerr<<"in function isIntegerComponent(int cIndex).  "<<endl;
 		this->printDetails();
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:349");
 	}
 }
 
@@ -380,7 +381,7 @@ string MoleculeType::getEquivalenceClassComponentNameFromComponentIndex(int cInd
 		}
 	}
 	cerr<<"Could not find equivalency class component string for component number: "<<cIndex<<"!!!"<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:384");
 }
 
 void MoleculeType::getEquivalencyClass(int *&components, int &n_components, const string& cName) const {
@@ -399,7 +400,7 @@ int MoleculeType::getEquivalencyClassNumber(const string& cName) const {
 		}
 	}
 	cerr<<"Could not find equivalency class number for component named: "<<cName<<"!!!"<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:403");
 }
 
 
@@ -409,11 +410,11 @@ string MoleculeType::getComponentStateName(int cIndex, int cValue) {
 	if(cValue==Molecule::NOSTATE) return "NO_STATE";
 	if( cIndex>=(int)possibleCompStates.size() || cIndex<0 ){
 		cerr<<"Component index out of range (moltype="<<getName()<<" cIndex="<<cIndex<<")!!!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:413");
 	}
 	if( cValue>=(int)possibleCompStates.at(cIndex).size() || cValue<0 ){
 		cerr<<"State index out of range (moltype="<<getName()<<" cIndex="<<cIndex<<" cValue="<<cValue<<")!!!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:417");
 	}
 	return possibleCompStates.at(cIndex).at(cValue);
 }
@@ -504,6 +505,44 @@ void MoleculeType::removeAllMolecules()
 		Molecule *mol = mList->at(m);
 		removeMoleculeFromRunningSystem(mol);
 	}
+	mList->resetAllComplexIDs();
+}
+
+void MoleculeType::setFixed(bool fixed, int count, Compartment *comp)
+{
+	isFixed_ = fixed;
+	fixedCount_ = count;
+	fixedCompartment_ = comp;
+	if (!fixed) {
+		fixedSpecs_.clear();
+		return;
+	}
+	vector<int> defaultStates(static_cast<size_t>(numOfComponents));
+	for (int c = 0; c < numOfComponents; ++c) {
+		defaultStates[static_cast<size_t>(c)] = defaultCompState[c];
+	}
+	addFixedSpec(count, comp, defaultStates);
+}
+
+void MoleculeType::addFixedSpec(int count, Compartment *comp, const vector<int> &componentStates)
+{
+	for (auto &spec : fixedSpecs_) {
+		if (spec.compartment == comp && spec.componentStates == componentStates) {
+			spec.targetCount += count;
+			isFixed_ = true;
+			fixedCount_ = spec.targetCount;
+			fixedCompartment_ = comp;
+			return;
+		}
+	}
+	FixedSpeciesSpec spec;
+	spec.targetCount = count;
+	spec.compartment = comp;
+	spec.componentStates = componentStates;
+	fixedSpecs_.push_back(spec);
+	isFixed_ = true;
+	fixedCount_ = count;
+	fixedCompartment_ = comp;
 }
 
 void MoleculeType::removeMoleculeFromRunningSystemButDontUpdate(Molecule *&m)
@@ -582,7 +621,7 @@ int MoleculeType::getStateValueFromName(int cIndex, const string& stateName) con
 	cerr<<"Error!  '"<<stateName<<" is not a recognized possible state for '"<<compName[cIndex]<<"' in MoleculeType: '"<<name<<"'"<<endl;
 	cerr<<"For that, I'm quitting!";
 	printDetails();
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:624");
 }
 
 
@@ -3217,7 +3256,7 @@ int MoleculeType::getRxnIndex(ReactionClass * rxn, int rxnPosition)
 				return r;
 	}
 	cerr<<"Could not find this rxn: " << rxn->getName() << " in molecule Type: "<<name<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:3259");
 }
 
 

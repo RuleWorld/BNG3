@@ -1,4 +1,6 @@
 #include "NFinput.hh"
+#include <cmath>
+#include <stdexcept>
 
 
 
@@ -74,7 +76,8 @@ bool NFinput::readRNFfile(map<string,string> &argMap, vector<string> &commands, 
 						cout<<"\nSyntax error in rnf file: '"<<filename<<"' on line ["<<lineCounter<<"]\n";
 						cout<<"   >> "+line+"\n";
 						cout<<"   This line gives no argument and is not commented out."<<endl;
-						break;
+						rnfFile.close();
+						return false;
 					}
 
 					string::size_type firstWhiteSpace = line.find_first_of(" \t");
@@ -117,7 +120,8 @@ bool NFinput::readRNFfile(map<string,string> &argMap, vector<string> &commands, 
 						cout<<"   >> "+line+"\n";
 						cout<<"   This argument was previously defined either in the actual command line\n";
 						cout<<"   or directly in this RNF file."<<endl;
-						break;
+						rnfFile.close();
+						return false;
 					}
 
 					argMap[argName] = argValue;
@@ -201,9 +205,15 @@ void print(const string& com,System *s)
 
 void simulate(const string& command,System *s, bool verbose)
 {
-	int id1=command.find("sim");
+	const string::size_type id1 = command.find("sim");
+	if (id1 == string::npos || id1 + 3 >= command.size()) {
+		throw std::invalid_argument("RNF sim command missing simulation time argument: " + command);
+	}
 	string times = command.substr(id1+3);
 	NFutil::trim(times);
+	if (times.empty()) {
+		throw std::invalid_argument("RNF sim command missing simulation time argument: " + command);
+	}
 
 	string::size_type firstWhiteSpace = times.find_first_of(" \t");
 
@@ -222,23 +232,36 @@ void simulate(const string& command,System *s, bool verbose)
 	try {
 		simTime=NFutil::convertToDouble(simTime_str);
 		oSteps=NFutil::convertToInt(oSteps_str);
-		cout<<">> ";
-		s->sim(simTime,oSteps,verbose);
-	} catch (std::runtime_error e) {
+	} catch (const std::runtime_error &e) {
 		cout<<"\nError in RNF execution command. \n";
 		cout<<"   >> "+command+"\n";
 		cout<<"   Could not convert simulation times or output steps to numbers.\n"<<endl;
 		cerr<<e.what()<<endl;
+		throw;
 	}
+	if (!std::isfinite(simTime) || simTime < 0.0) {
+		throw std::invalid_argument("RNF sim duration must be finite and non-negative");
+	}
+	if (oSteps < 0) {
+		throw std::invalid_argument("RNF sim output steps must be non-negative");
+	}
+	cout<<">> ";
+	s->sim(simTime,oSteps,verbose);
 
 	cout<<"\n"<<endl;
 }
 
 void equilibrate(const string& command,System *s)
 {
-	int id1=command.find("eq");
-	string times = command.substr(id1+3);
+	const string::size_type id1 = command.find("eq");
+	if (id1 == string::npos || id1 + 2 >= command.size()) {
+		throw std::invalid_argument("RNF eq command missing equilibration time argument: " + command);
+	}
+	string times = command.substr(id1+2);
 	NFutil::trim(times);
+	if (times.empty()) {
+		throw std::invalid_argument("RNF eq command missing equilibration time argument: " + command);
+	}
 
 	string::size_type firstWhiteSpace = times.find_first_of(" \t");
 
@@ -257,15 +280,21 @@ void equilibrate(const string& command,System *s)
 	try {
 		simTime=NFutil::convertToDouble(simTime_str);
 		oSteps=NFutil::convertToInt(oSteps_str);
-		cout<<">> equilibrating the system for "<<simTime<<" seconds"<<endl;
-		s->equilibrate(simTime,oSteps);
-
-	} catch (std::runtime_error e) {
+	} catch (const std::runtime_error &e) {
 		cout<<"\nError in RNF execution command. \n";
 		cout<<"   >> "+command+"\n";
 		cout<<"   Could not convert eq times or output steps to numbers.\n"<<endl;
 		cerr<<e.what()<<endl;
+		throw;
 	}
+	if (!std::isfinite(simTime) || simTime < 0.0) {
+		throw std::invalid_argument("RNF eq duration must be finite and non-negative");
+	}
+	if (oSteps < 0) {
+		throw std::invalid_argument("RNF eq output steps must be non-negative");
+	}
+	cout<<">> equilibrating the system for "<<simTime<<" seconds"<<endl;
+	s->equilibrate(simTime,oSteps);
 
 	cout<<"\n"<<endl;
 }
@@ -273,7 +302,10 @@ void equilibrate(const string& command,System *s)
 
 void setParameter(const string& command, System *s) {
 
-	int id1=command.find("set");
+	const string::size_type id1 = command.find("set");
+	if (id1 == string::npos || id1 + 3 >= command.size()) {
+		throw std::invalid_argument("RNF set command missing parameter name and value: " + command);
+	}
 	string paramString = command.substr(id1+3);
 	NFutil::trim(paramString);
 
@@ -282,27 +314,31 @@ void setParameter(const string& command, System *s) {
 	string paramName = "";
 	string paramValue_str = "0";  double paramValue = 0;
 	if(firstWhiteSpace==string::npos) {
-		cout<<"Could not update parameter: '"<<paramName<<"'! No value given!"<<endl;
-		return;
+		throw std::invalid_argument("RNF set command missing value for parameter '" + paramString + "'");
 	} else {
 		paramName = paramString.substr(0,firstWhiteSpace);
-		paramValue_str = paramString.substr(firstWhiteSpace,paramString.size()-1);
+		paramValue_str = paramString.substr(firstWhiteSpace);
 	}
 
 	NFutil::trim(paramName);
 	NFutil::trim(paramValue_str);
-	try {
-		paramValue=NFutil::convertToDouble(paramValue_str);
-		cout<<"Trying to set paramater: '"<<paramName<<"' to value: "<<paramValue<<endl;
-		s->setParameter(paramName,paramValue);
-
-	} catch (std::runtime_error e) {
-		cout<<"\nError in RNF execution command. \n";
-		cout<<"   >> "+command+"\n";
-		cout<<"   Could not convert parameter value to a valid number.\n"<<endl;
-		cerr<<e.what()<<endl;
-		return;
+	if (paramName.empty() || paramValue_str.empty()) {
+		throw std::invalid_argument("RNF set command requires parameter name and value: " + command);
 	}
+	if (!s->hasParameter(paramName)) {
+		throw std::invalid_argument("RNF set command references unknown parameter '" + paramName + "'");
+	}
+	try {
+		paramValue = NFutil::convertToDouble(paramValue_str);
+	} catch (const std::runtime_error &e) {
+		cerr << "\nError in RNF execution command: " << command << "\n" << e.what() << endl;
+		throw;
+	}
+	if (!std::isfinite(paramValue)) {
+		throw std::invalid_argument("RNF set parameter '" + paramName + "' value must be finite: " + paramValue_str);
+	}
+	cout << "Trying to set paramater: '" << paramName << "' to value: " << paramValue << endl;
+	s->setParameter(paramName, paramValue);
 }
 
 
@@ -360,14 +396,16 @@ bool NFinput::runRNFcommands(System *s, map<string,string> &argMap, vector<strin
 			continue;
 		} else if(keyword=="addConcentration") {
 			// e.g. addConcentration L(r) 500
-			int id1=com.find("addConcentration");
+			const string::size_type id1 = com.find("addConcentration");
+			if (id1 == string::npos || id1 + 16 >= com.size()) {
+				throw std::invalid_argument("RNF addConcentration missing pattern and count: " + com);
+			}
 			string args = com.substr(id1+16);
 			NFutil::trim(args);
 
 			string::size_type firstWhiteSpace = args.find_first_of(" \t");
 			if(firstWhiteSpace==string::npos) {
-				cout<<"Could not execute addConcentration: '"<<com<<"'! No count given!"<<endl;
-				continue;
+				throw std::invalid_argument("RNF addConcentration missing count: " + com);
 			}
 
 			string pattern = args.substr(0,firstWhiteSpace);
@@ -375,19 +413,25 @@ bool NFinput::runRNFcommands(System *s, map<string,string> &argMap, vector<strin
 			NFutil::trim(pattern);
 			NFutil::trim(countStr);
 
+			int count = 0;
 			try {
-				int count = NFutil::convertToInt(countStr);
-				s->addConcentration(pattern, count);
-			} catch (std::runtime_error e) {
-				cout<<"\nError in RNF execution command. \n";
-				cout<<"   >> "+com+"\n";
-				cout<<"   Could not convert concentration count to a valid number.\n"<<endl;
-				cerr<<e.what()<<endl;
+				count = NFutil::convertToInt(countStr);
+			} catch (const std::runtime_error &e) {
+				cerr << "\nError in RNF execution command: " << com << "\n" << e.what() << endl;
+				throw;
 			}
+			if (count < 0) {
+				throw std::invalid_argument("RNF addConcentration count must be non-negative: " + countStr);
+			}
+			s->addConcentration(pattern, count);
 			continue;
 		} else {
-			cout<<"could not figure out what you wanted to do for command:\n";
-			cout<<com<<endl;
+			string trimmed = com;
+			NFutil::trim(trimmed);
+			if (trimmed.empty() || trimmed[0] == '#') {
+				continue;
+			}
+			throw std::invalid_argument("Unknown RNF command: " + com);
 		}
 
 	}

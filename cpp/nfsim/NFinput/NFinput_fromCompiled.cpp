@@ -14,9 +14,14 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <functional>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 #include <stdexcept>
 #include <unordered_set>
@@ -196,6 +201,7 @@ const char* binaryText(bng::compile::BinaryOp op) {
     case Op::Subtract: return "-";
     case Op::Multiply: return "*";
     case Op::Divide: return "/";
+    case Op::Modulo: return "%";
     case Op::Power: return "^";
     case Op::Less: return "<";
     case Op::LessEqual: return "<=";
@@ -205,6 +211,7 @@ const char* binaryText(bng::compile::BinaryOp op) {
     case Op::NotEqual: return "!=";
     case Op::LogicalAnd: return "&&";
     case Op::LogicalOr: return "||";
+    case Op::LogicalXor: return "^^";
     case Op::Unknown: return "";
     }
     return "";
@@ -266,10 +273,13 @@ std::string expressionText(const bng::compile::CompiledModel& model,
         return result;
     };
     switch (expression.kind) {
-    case Kind::Number:
+    case Kind::Number: {
         if (!std::isfinite(expression.numberValue)) { ok = false; return {}; }
         if (expression.operation == "_Na") return "_Na";
-        return std::to_string(expression.numberValue);
+        std::ostringstream oss;
+        oss << std::setprecision(17) << expression.numberValue;
+        return oss.str();
+    }
     case Kind::ParameterRef: {
         if (!expression.symbol.has_value()) { ok = false; return {}; }
         const auto* p = model.parameter(bng::compile::ParameterId::fromDenseIndex(
@@ -297,12 +307,19 @@ std::string expressionText(const bng::compile::CompiledModel& model,
         return "reactant_" + std::to_string(expression.reactantIndex + 1);
     case Kind::TimeRef:
         return "time";
-    case Kind::Unary:
+    case Kind::Unary: {
         if (!expression.unaryOp.has_value() || expression.arguments.size() != 1) {
             ok = false; return {};
         }
-        return std::string(unaryText(*expression.unaryOp)) +
-               expressionText(model, expression.arguments.front(), ok);
+        const std::string inner = expressionText(model, expression.arguments.front(), ok);
+        if (*expression.unaryOp == bng::compile::UnaryOp::LogicalNot) {
+            return "((" + inner + ") == 0)";
+        }
+        if (*expression.unaryOp == bng::compile::UnaryOp::Plus) {
+            return "(" + inner + ")";
+        }
+        return "(" + std::string(unaryText(*expression.unaryOp)) + "(" + inner + "))";
+    }
     case Kind::Binary:
         if (!expression.binaryOp.has_value() || expression.arguments.size() != 2) {
             ok = false; return {};
@@ -489,7 +506,7 @@ bool configureTableFunction(
         if (global) global->setCounterFromTime(system);
         else if (composite) composite->setCounterFromTime(system);
         else local->setCounterFromTime(system);
-        system->setHasTimeDependentFunctions(true);
+        system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/true);
         const auto& tfunXs = global != nullptr
                                  ? global->getTfunXs()
                                  : (composite != nullptr ? composite->getTfunXs()
@@ -543,7 +560,204 @@ bool configureTableFunction(
     return false;
 }
 
+struct LiveCompiledExprNode {
+    bng::compile::ResolvedExpressionKind kind = bng::compile::ResolvedExpressionKind::Unresolved;
+    double numberValue = 0.0;
+    std::string paramName;
+    bng::compile::UnaryOp unaryOp = bng::compile::UnaryOp::Unknown;
+    bng::compile::BinaryOp binaryOp = bng::compile::BinaryOp::Unknown;
+    bng::compile::BuiltinFunction builtin = bng::compile::BuiltinFunction::Unknown;
+    std::vector<std::shared_ptr<LiveCompiledExprNode>> children;
+
+    double eval(const std::map<std::string, double>& params) const {
+        using Kind = bng::compile::ResolvedExpressionKind;
+        using UOp = bng::compile::UnaryOp;
+        using BOp = bng::compile::BinaryOp;
+        using Fn = bng::compile::BuiltinFunction;
+        switch (kind) {
+        case Kind::Number:
+            return numberValue;
+        case Kind::ParameterRef: {
+            const auto it = params.find(paramName);
+            return it == params.end() ? std::numeric_limits<double>::quiet_NaN() : it->second;
+        }
+        case Kind::Unary: {
+            if (children.size() != 1) return std::numeric_limits<double>::quiet_NaN();
+            const double v = children[0]->eval(params);
+            switch (unaryOp) {
+            case UOp::Plus: return v;
+            case UOp::Negate: return -v;
+            case UOp::LogicalNot: return (v == 0.0) ? 1.0 : 0.0;
+            default: return std::numeric_limits<double>::quiet_NaN();
+            }
+        }
+        case Kind::Binary: {
+            if (children.size() != 2) return std::numeric_limits<double>::quiet_NaN();
+            const double a = children[0]->eval(params);
+            const double b = children[1]->eval(params);
+            switch (binaryOp) {
+            case BOp::Add: return a + b;
+            case BOp::Subtract: return a - b;
+            case BOp::Multiply: return a * b;
+            case BOp::Divide: return a / b;
+            case BOp::Modulo: return b == 0.0 ? std::numeric_limits<double>::quiet_NaN() : std::fmod(a, b);
+            case BOp::Power: return std::pow(a, b);
+            case BOp::Less: return a < b ? 1.0 : 0.0;
+            case BOp::LessEqual: return a <= b ? 1.0 : 0.0;
+            case BOp::Greater: return a > b ? 1.0 : 0.0;
+            case BOp::GreaterEqual: return a >= b ? 1.0 : 0.0;
+            case BOp::Equal: return a == b ? 1.0 : 0.0;
+            case BOp::NotEqual: return a != b ? 1.0 : 0.0;
+            case BOp::LogicalAnd: return (a != 0.0 && b != 0.0) ? 1.0 : 0.0;
+            case BOp::LogicalOr: return (a != 0.0 || b != 0.0) ? 1.0 : 0.0;
+            case BOp::LogicalXor: return ((a != 0.0) != (b != 0.0)) ? 1.0 : 0.0;
+            default: return std::numeric_limits<double>::quiet_NaN();
+            }
+        }
+        case Kind::BuiltinCall: {
+            std::vector<double> args;
+            args.reserve(children.size());
+            for (const auto& c : children) args.push_back(c->eval(params));
+            switch (builtin) {
+            case Fn::Abs: return args.size() == 1 ? std::fabs(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Acos: return args.size() == 1 ? std::acos(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Acosh: return args.size() == 1 ? std::acosh(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Asin: return args.size() == 1 ? std::asin(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Asinh: return args.size() == 1 ? std::asinh(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Atan: return args.size() == 1 ? std::atan(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Atanh: return args.size() == 1 ? std::atanh(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Ceil: return args.size() == 1 ? std::ceil(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Cos: return args.size() == 1 ? std::cos(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Cosh: return args.size() == 1 ? std::cosh(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Exp: return args.size() == 1 ? std::exp(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Floor: return args.size() == 1 ? std::floor(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Ln: return args.size() == 1 ? std::log(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Log10: return args.size() == 1 ? std::log10(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Log2: return args.size() == 1 ? std::log2(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Rint: return args.size() == 1 ? std::rint(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Sin: return args.size() == 1 ? std::sin(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Sinh: return args.size() == 1 ? std::sinh(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Sqrt: return args.size() == 1 ? std::sqrt(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Tan: return args.size() == 1 ? std::tan(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Tanh: return args.size() == 1 ? std::tanh(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Min: return args.empty() ? std::numeric_limits<double>::quiet_NaN()
+                                              : *std::min_element(args.begin(), args.end());
+            case Fn::Max: return args.empty() ? std::numeric_limits<double>::quiet_NaN()
+                                              : *std::max_element(args.begin(), args.end());
+            case Fn::Sum: {
+                double s = 0.0;
+                for (double v : args) s += v;
+                return s;
+            }
+            case Fn::Avg: {
+                if (args.empty()) return std::numeric_limits<double>::quiet_NaN();
+                double s = 0.0;
+                for (double v : args) s += v;
+                return s / static_cast<double>(args.size());
+            }
+            case Fn::If:
+                return args.size() == 3 ? (args[0] != 0.0 ? args[1] : args[2])
+                                        : std::numeric_limits<double>::quiet_NaN();
+            case Fn::E: return 2.71828182845904523536;
+            case Fn::Pi: return 3.14159265358979323846;
+            default: return std::numeric_limits<double>::quiet_NaN();
+            }
+        }
+        default:
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+    }
+};
+
+std::shared_ptr<LiveCompiledExprNode> buildLiveCompiledNode(
+    const bng::compile::CompiledModel& model,
+    const bng::compile::ResolvedExpression& expr,
+    std::unordered_set<std::size_t>& activeFunctions,
+    bool& hasParamRef) {
+    using Kind = bng::compile::ResolvedExpressionKind;
+    auto node = std::make_shared<LiveCompiledExprNode>();
+    node->kind = expr.kind;
+    switch (expr.kind) {
+    case Kind::Number:
+        if (!std::isfinite(expr.numberValue)) return nullptr;
+        node->numberValue = expr.numberValue;
+        return node;
+    case Kind::ParameterRef: {
+        if (!expr.symbol.has_value()) return nullptr;
+        const auto* p = model.parameter(
+            bng::compile::ParameterId::fromDenseIndex(expr.symbol->index));
+        if (p == nullptr) return nullptr;
+        node->paramName = p->name;
+        hasParamRef = true;
+        return node;
+    }
+    case Kind::FunctionRef: {
+        if (!expr.symbol.has_value() || !expr.arguments.empty()) return nullptr;
+        const auto* f = model.function(
+            bng::compile::FunctionId::fromDenseIndex(expr.symbol->index));
+        if (f == nullptr || !activeFunctions.insert(expr.symbol->index).second) return nullptr;
+        auto inner = buildLiveCompiledNode(model, f->expression, activeFunctions, hasParamRef);
+        activeFunctions.erase(expr.symbol->index);
+        return inner;
+    }
+    case Kind::Unary:
+        if (!expr.unaryOp.has_value() || expr.arguments.size() != 1) return nullptr;
+        node->unaryOp = *expr.unaryOp;
+        if (auto c = buildLiveCompiledNode(model, expr.arguments[0], activeFunctions, hasParamRef)) {
+            node->children.push_back(std::move(c));
+            return node;
+        }
+        return nullptr;
+    case Kind::Binary:
+        if (!expr.binaryOp.has_value() || expr.arguments.size() != 2) return nullptr;
+        node->binaryOp = *expr.binaryOp;
+        for (const auto& arg : expr.arguments) {
+            auto c = buildLiveCompiledNode(model, arg, activeFunctions, hasParamRef);
+            if (!c) return nullptr;
+            node->children.push_back(std::move(c));
+        }
+        return node;
+    case Kind::BuiltinCall:
+        if (!expr.builtin.has_value()) return nullptr;
+        node->builtin = *expr.builtin;
+        for (const auto& arg : expr.arguments) {
+            auto c = buildLiveCompiledNode(model, arg, activeFunctions, hasParamRef);
+            if (!c) return nullptr;
+            node->children.push_back(std::move(c));
+        }
+        return node;
+    default:
+        return nullptr;
+    }
+}
+
 } // namespace
+
+std::function<double(const std::map<std::string, double>&)>
+makeLiveCompiledParamEvaluator(
+    const bng::compile::CompiledModel& model,
+    const bng::compile::ResolvedExpression& expression) {
+    std::unordered_set<std::size_t> activeFunctions;
+    bool hasParamRef = false;
+    auto root = buildLiveCompiledNode(model, expression, activeFunctions, hasParamRef);
+    if (!root || !hasParamRef) return {};
+    return [root](const std::map<std::string, double>& params) -> double {
+        return root->eval(params);
+    };
+}
+
+std::function<double()>
+makeLiveCompiledSystemEvaluator(
+    const bng::compile::CompiledModel& model,
+    const bng::compile::ResolvedExpression& expression,
+    NFcore::System* system) {
+    if (system == nullptr) return {};
+    auto paramEval = makeLiveCompiledParamEvaluator(model, expression);
+    if (!paramEval) return {};
+    return [system, paramEval = std::move(paramEval)]() -> double {
+        return paramEval(system->getParameterMap());
+    };
+}
 
 bool configureTableFunctionFromCompiled(
     const bng::compile::CompiledModel& model,
@@ -590,6 +804,9 @@ bool addParametersFromCompiled(const bng::compile::CompiledModel& model,
         }
         parameters[parameter.name] = *parameter.constantValue;
         system->addParameter(parameter.name, *parameter.constantValue);
+        if (auto derivedEval = makeLiveCompiledParamEvaluator(model, parameter.expression)) {
+            system->addDerivedParameter(parameter.name, std::move(derivedEval));
+        }
         if (verbose) std::cerr << "[nfsim/compiled] parameter " << parameter.name
                                << " = " << *parameter.constantValue << "\n";
     }
@@ -634,6 +851,18 @@ bool addCompartmentsFromCompiled(const bng::compile::CompiledModel& model,
         auto* parent = parentDecl == nullptr ? nullptr : system->getCompartment(parentDecl->name);
         if (child == nullptr || parent == nullptr) return false;
         child->setParent(parent);
+    }
+    for (const auto& compartment : model.compartments()) {
+        auto* current = system->getCompartment(compartment.name);
+        std::unordered_set<NFcore::Compartment*> visited;
+        while (current != nullptr) {
+            if (!visited.insert(current).second) {
+                std::cerr << "[nfsim/compiled] cyclic compartment parent hierarchy involving '"
+                          << current->getId() << "'\n";
+                return false;
+            }
+            current = current->getParent();
+        }
     }
     return true;
 }
@@ -739,10 +968,164 @@ bool addMoleculeTypesFromCompiled(const bng::compile::CompiledModel& model,
 
 
 
+namespace {
+
+std::size_t countPatternDescriptorAutomorphisms(
+    const bng::compile::PatternDescriptor& pattern) {
+    const auto& mols = pattern.molecules();
+    const std::size_t nMols = mols.size();
+    if (nMols == 0) return 0;
+
+    // Build per-(mol, site) bond partner lists from exact bond groups.
+    struct SitePos {
+        std::size_t mol = 0;
+        std::size_t site = 0;
+    };
+    std::map<std::uint64_t, std::vector<SitePos>> bondGroups;
+    for (std::size_t m = 0; m < nMols; ++m) {
+        for (std::size_t s = 0; s < mols[m].sites.size(); ++s) {
+            const auto& site = mols[m].sites[s];
+            if (!site.bondConstraints.empty()) {
+                for (const auto& bc : site.bondConstraints) {
+                    if (bc.kind == bng::compile::BondConstraintKind::Exact &&
+                        bc.group.value != 0) {
+                        bondGroups[bc.group.value].push_back({m, s});
+                    }
+                }
+            } else if (site.bondKind == bng::compile::BondConstraintKind::Exact &&
+                       site.bondGroup.value != 0) {
+                bondGroups[site.bondGroup.value].push_back({m, s});
+            }
+        }
+    }
+
+    std::vector<std::vector<std::vector<SitePos>>> adj(nMols);
+    for (std::size_t m = 0; m < nMols; ++m) {
+        adj[m].resize(mols[m].sites.size());
+    }
+    for (const auto& [group, endpoints] : bondGroups) {
+        (void)group;
+        if (endpoints.size() == 2) {
+            adj[endpoints[0].mol][endpoints[0].site].push_back(endpoints[1]);
+            adj[endpoints[1].mol][endpoints[1].site].push_back(endpoints[0]);
+        }
+    }
+
+    auto molCompatible = [&](std::size_t a, std::size_t b) {
+        const auto& ma = mols[a];
+        const auto& mb = mols[b];
+        return ma.moleculeTypeId == mb.moleculeTypeId &&
+               ma.moleculeType == mb.moleculeType &&
+               ma.compartment == mb.compartment &&
+               ma.compartmentId == mb.compartmentId &&
+               ma.sites.size() == mb.sites.size();
+    };
+
+    auto siteCompatible = [&](std::size_t ma, std::size_t sa,
+                              std::size_t mb, std::size_t sb) {
+        const auto& a = mols[ma].sites[sa];
+        const auto& b = mols[mb].sites[sb];
+        if (a.componentName != b.componentName ||
+            a.stateConstraint != b.stateConstraint ||
+            a.bondKind != b.bondKind ||
+            adj[ma][sa].size() != adj[mb][sb].size()) {
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<std::size_t> molPerm(nMols, nMols);
+    std::vector<bool> molUsed(nMols, false);
+    std::vector<std::vector<std::size_t>> sitePerm(nMols);
+    std::vector<std::vector<bool>> siteUsed(nMols);
+    for (std::size_t m = 0; m < nMols; ++m) {
+        sitePerm[m].assign(mols[m].sites.size(), mols[m].sites.size());
+        siteUsed[m].assign(mols[m].sites.size(), false);
+    }
+
+    std::size_t count = 0;
+
+    std::function<void(std::size_t, std::size_t)> searchSites =
+        [&](std::size_t m, std::size_t s) {
+            while (m < nMols && s >= mols[m].sites.size()) {
+                ++m;
+                s = 0;
+            }
+            if (m == nMols) {
+                ++count;
+                return;
+            }
+            const std::size_t tm = molPerm[m];
+            const std::size_t nSites = mols[m].sites.size();
+            for (std::size_t ts = 0; ts < nSites; ++ts) {
+                if (siteUsed[tm][ts]) continue;
+                if (!siteCompatible(m, s, tm, ts)) continue;
+
+                // Check bonds to already-assigned sites.
+                bool bondsOk = true;
+                for (const auto& nb : adj[m][s]) {
+                    if (nb.mol < m || (nb.mol == m && nb.site < s)) {
+                        const std::size_t mappedNbMol = molPerm[nb.mol];
+                        const std::size_t mappedNbSite = sitePerm[nb.mol][nb.site];
+                        const auto& targetAdj = adj[tm][ts];
+                        const bool found = std::any_of(
+                            targetAdj.begin(), targetAdj.end(),
+                            [&](const SitePos& p) {
+                                return p.mol == mappedNbMol && p.site == mappedNbSite;
+                            });
+                        if (!found) {
+                            bondsOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (!bondsOk) continue;
+
+                siteUsed[tm][ts] = true;
+                sitePerm[m][s] = ts;
+                searchSites(m, s + 1);
+                sitePerm[m][s] = nSites;
+                siteUsed[tm][ts] = false;
+            }
+        };
+
+    std::function<void(std::size_t)> searchMols = [&](std::size_t m) {
+        if (m == nMols) {
+            searchSites(0, 0);
+            return;
+        }
+        for (std::size_t tm = 0; tm < nMols; ++tm) {
+            if (molUsed[tm] || !molCompatible(m, tm)) continue;
+            molUsed[tm] = true;
+            molPerm[m] = tm;
+            searchMols(m + 1);
+            molPerm[m] = nMols;
+            molUsed[tm] = false;
+        }
+    };
+
+    searchMols(0);
+    return count;
+}
+
+} // namespace
+
 bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                                 NFcore::System* system, bool verbose,
                                 int& suggestedTraversalLimit) {
     if (system == nullptr) return false;
+    const auto readCountUnique = [&model](const std::string& key) -> bool {
+        const auto found = model.metadata().options.find(key);
+        if (found == model.metadata().options.end()) return false;
+        if (found->second == "CountUnique") return true;
+        if (found->second == "CountAll") return false;
+        throw std::invalid_argument(
+            "Unsupported " + key + " option '" + found->second +
+            "' (expected 'CountUnique' or 'CountAll')");
+    };
+    const bool moleculesCountUnique = readCountUnique("MoleculesObservables");
+    const bool speciesCountUnique = readCountUnique("SpeciesObservables");
+
     std::unordered_set<std::string> names;
     for (const auto& observable : model.observables()) {
         if (observable.name.empty() || !names.insert(observable.name).second ||
@@ -756,15 +1139,25 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
         std::vector<NFcore::TemplateMolecule*> roots;
         std::vector<std::string> relations;
         std::vector<int> quantities;
-        for (const auto& term : observable.terms) {
+        std::vector<int> termGroupIds;
+        std::vector<int> templateAutomorphisms;
+        for (std::size_t termIdx = 0; termIdx < observable.terms.size(); ++termIdx) {
+            const auto& term = observable.terms[termIdx];
             bool hasDisjointSets = false;
             std::string diagnostic;
-            if (moleculesObservable) {
-                // Legacy NFsim counts every valid symmetric embedding for a
-                // Molecules observable.  Expand the full equivalent-site
-                // orbit here so compiled lowering has the same observable
-                // contract as the XML bridge and the native NFsim oracle.
-                std::set<std::pair<std::size_t, std::size_t>> symmetricSites;
+            int termAut = 1;
+            if (moleculesObservable && moleculesCountUnique) {
+                const std::size_t aut = countPatternDescriptorAutomorphisms(term.pattern);
+                if (aut == 0) {
+                    throw std::runtime_error(
+                        "observable '" + observable.name +
+                        "': pattern automorphism count cannot be established for CountUnique");
+                }
+                termAut = static_cast<int>(aut);
+            }
+
+            std::set<std::pair<std::size_t, std::size_t>> symmetricSites;
+            if (moleculesObservable || !term.relation.empty()) {
                 for (std::size_t moleculeIndex = 0;
                      moleculeIndex < term.pattern.molecules().size(); ++moleculeIndex) {
                     const auto& molecule = term.pattern.molecules()[moleculeIndex];
@@ -794,7 +1187,12 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                               << observable.name << "': " << diagnostic << "\n";
                     return false;
                 }
+            }
 
+            if (moleculesObservable || (!term.relation.empty() && !symmetricSites.empty())) {
+                // Expand the full equivalent-site orbit so Molecules observables
+                // and quantified Species observables count every distinct
+                // symmetric embedding (L2-07-08).
                 std::vector<std::vector<NFcore::TemplateMolecule*>> builds;
                 std::vector<NFcore2::RuntimeComponentNames> assignments;
                 if (!NFcore2::lowerPatternToNFsimPermutations(
@@ -813,6 +1211,10 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                         return false;
                     }
                     roots.push_back(build.front());
+                    relations.push_back(term.relation);
+                    quantities.push_back(term.quantity);
+                    termGroupIds.push_back(static_cast<int>(termIdx));
+                    templateAutomorphisms.push_back(termAut);
                 }
             } else {
                 std::vector<NFcore::TemplateMolecule*> lowered;
@@ -824,10 +1226,12 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                     return false;
                 }
                 roots.push_back(lowered.front());
+                relations.push_back(term.relation);
+                quantities.push_back(term.quantity);
+                termGroupIds.push_back(static_cast<int>(termIdx));
+                templateAutomorphisms.push_back(termAut);
             }
             if (hasDisjointSets || !term.relation.empty()) system->setUsingComplex(true);
-            relations.push_back(term.relation);
-            quantities.push_back(term.quantity);
         }
 
         const bool stoichiometric = std::any_of(
@@ -840,15 +1244,28 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
             } else {
                 created = new NFcore::MoleculesObservable(observable.name, roots);
             }
-            std::unordered_set<NFcore::MoleculeType*> registered;
-            for (auto* root : roots) {
-                if (registered.insert(root->getMoleculeType()).second)
-                    root->getMoleculeType()->addMolObs(
-                        static_cast<NFcore::MoleculesObservable*>(created));
+            created->setTermGroupIds(termGroupIds);
+            if (moleculesCountUnique) {
+                created->setCountUnique(true);
+                created->setTemplateAutomorphisms(templateAutomorphisms);
+            }
+            if (created->usesComplexTracking()) {
+                system->setUsingComplex(true);
+            } else {
+                std::unordered_set<NFcore::MoleculeType*> registered;
+                for (auto* root : roots) {
+                    if (registered.insert(root->getMoleculeType()).second)
+                        root->getMoleculeType()->addMolObs(
+                            static_cast<NFcore::MoleculesObservable*>(created));
+                }
             }
         } else {
             created = new NFcore::SpeciesObservable(
                 observable.name, roots, relations, quantities);
+            created->setTermGroupIds(termGroupIds);
+            if (speciesCountUnique) {
+                created->setCountUnique(true);
+            }
         }
         system->addObservableForOutput(created);
         if (verbose)
@@ -1074,7 +1491,30 @@ bool addSpeciesFromCompiledWithOverrides(
         if (population && !generated.front().front()->setPopulation(count)) return false;
         if (seed.constant) {
             if (molecules.size() != 1 || population) return false;
-            types.front()->setFixed(true, count, compartments.front());
+            NFcore::MoleculeType* fixedType = types.front();
+            std::vector<int> fixedStates(static_cast<std::size_t>(fixedType->getNumOfComponents()));
+            for (int c = 0; c < fixedType->getNumOfComponents(); ++c) {
+                fixedStates[static_cast<std::size_t>(c)] = fixedType->getDefaultComponentState(c);
+            }
+            if (!generated.front().empty()) {
+                for (int c = 0; c < fixedType->getNumOfComponents(); ++c) {
+                    fixedStates[static_cast<std::size_t>(c)] =
+                        generated.front().front()->getComponentState(c);
+                }
+            } else {
+                for (const auto& site : molecules.front().sites) {
+                    if (!site.componentType.has_value()) continue;
+                    if (site.stateConstraintResolved.kind != bng::compile::StateConstraintKind::Exact ||
+                        !site.stateConstraintResolved.exact.has_value()) continue;
+                    const auto* stateName = model.stateName(*site.stateConstraintResolved.exact);
+                    if (stateName == nullptr) return false;
+                    const auto runtimeName = runtimeComponentName(model, *site.componentType);
+                    const int compIdx = fixedType->getCompIndexFromName(runtimeName);
+                    fixedStates[static_cast<std::size_t>(compIdx)] =
+                        fixedType->getStateValueFromName(compIdx, *stateName);
+                }
+            }
+            fixedType->addFixedSpec(count, compartments.front(), fixedStates);
         }
         if (verbose)
             std::cerr << "[nfsim/compiled] seed " << seed.sourcePattern
@@ -1095,8 +1535,9 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
     if (system == nullptr) return false;
 
     // Barrier patterns only have meaning through an Arrhenius expansion, which
-    // requires energy patterns. Reject the combination explicitly rather than
-    // building a system in which the barriers silently do nothing.
+    // requires energy patterns (Issue #177 contract). Reject the combination
+    // explicitly rather than building a system in which barriers bypass the
+    // required energy-pattern declaration.
     if (model.barrierPatternCount() != 0 && model.energyFactors().empty()) {
         std::cerr << "[nfsim/compiled] barrier patterns require energy patterns "
                      "and an Arrhenius rate law\n";
@@ -1136,9 +1577,21 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
             return false;
         }
         info.energyValue = *factor.evaluatedValue;
+        info.energyEvaluator = makeLiveCompiledParamEvaluator(model, factor.expression);
         if (!factor.pattern.isResolved() || factor.pattern.molecules().empty()) {
             delete energyFunction;
             return false;
+        }
+        if (!factor.pattern.compartment().empty()) {
+            auto* spComp = system->getCompartment(factor.pattern.compartment());
+            if (spComp == nullptr) {
+                std::cerr << "[nfsim/compiled] energy pattern '" << info.id
+                          << "' refers to unknown compartment '"
+                          << factor.pattern.compartment() << "'\n";
+                delete energyFunction;
+                return false;
+            }
+            info.speciesCompartment = spComp->getId();
         }
 
         struct SitePosition { int molecule = -1; int component = -1; };
@@ -1155,6 +1608,16 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
             NFcore::EpMolecule epMolecule;
             epMolecule.typeName = typeDecl->name;
             epMolecule.xmlId = "m" + std::to_string(moleculeIndex + 1);
+            if (!molecule.compartment.empty()) {
+                auto* molComp = system->getCompartment(molecule.compartment);
+                if (molComp == nullptr) {
+                    std::cerr << "[nfsim/compiled] energy pattern '" << info.id
+                              << "' refers to unknown compartment '" << molecule.compartment << "'\n";
+                    delete energyFunction;
+                    return false;
+                }
+                epMolecule.compartment = molComp->getId();
+            }
             for (std::size_t siteIndex = 0; siteIndex < molecule.sites.size(); ++siteIndex) {
                 const auto& site = molecule.sites[siteIndex];
                 if (!site.componentType.has_value()) { delete energyFunction; return false; }
@@ -1181,12 +1644,18 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
                     return false;
                 }
                 epMolecule.components.push_back(std::move(component));
+                auto& storedComponent = epMolecule.components.back();
 
                 const auto collect = [&](const bng::compile::PatternBondDescriptor& bond) {
                     if (bond.kind == bng::compile::BondConstraintKind::Exact &&
                         bond.group.value != 0) {
                         bondEndpoints[bond.group.value].push_back(
                             {static_cast<int>(moleculeIndex), static_cast<int>(siteIndex)});
+                    } else if (bond.kind == bng::compile::BondConstraintKind::Bound) {
+                        storedComponent.isBound = true;
+                        storedComponent.isWildcardBound = true;
+                    } else if (bond.kind == bng::compile::BondConstraintKind::Unbound) {
+                        storedComponent.isUnbound = true;
                     }
                 };
                 if (site.bondConstraints.empty())
@@ -1210,6 +1679,10 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
             auto& second = info.molecules[bond.mol2].components[bond.comp2];
             first.isBound = true;
             second.isBound = true;
+            first.isWildcardBound = false;
+            second.isWildcardBound = false;
+            first.isUnbound = false;
+            second.isUnbound = false;
             first.bondPartnerId = info.molecules[bond.mol2].xmlId;
             second.bondPartnerId = info.molecules[bond.mol1].xmlId;
         }
@@ -1539,6 +2012,5 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
     system->finalizeCompositeFunctions();
     return true;
 }
-
 
 } // namespace NFinput

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include "../NFscheduler/NFstream.h"
 #include "../NFscheduler/Scheduler.h"
@@ -74,6 +75,7 @@ System::System(string name)
 	max_cpu_time = -1;
 	savedSnapshot = 0;
 	hasTimeDependentFunctions = false;
+	hasContinuousTimeFunctions = false;
 	energyFunction = 0;
 }
 
@@ -119,6 +121,7 @@ System::System(string name, bool useComplex)
 	max_cpu_time = -1;
 	savedSnapshot = 0;
 	hasTimeDependentFunctions = false;
+	hasContinuousTimeFunctions = false;
 	energyFunction = 0;
 }
 
@@ -162,6 +165,7 @@ System::System(string name, bool useComplex, int globalMoleculeLimit)
 	max_cpu_time = -1;
 	savedSnapshot = 0;
 	hasTimeDependentFunctions = false;
+	hasContinuousTimeFunctions = false;
 	energyFunction = 0;
 }
 
@@ -325,7 +329,7 @@ void System::setOutputToBinary()
 		cerr<<"This problem is caused when you call 'setOutputToBinary()' after you call\n";
 		cerr<<"registerOutputFileLocation().\n";
 		cerr<<"So I'm just going to stop now."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim System error at line 328");
 	}
 }
 
@@ -353,7 +357,7 @@ void System::registerOutputFileLocation(string filename)
 		if(!outputFileStream.is_open()) {
 			cerr<<"Error in System!  cannot open output stream to file "<<filename<<". "<<endl;
 			cerr<<"quitting."<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim System error at line 356");
 		}
 
 		//ios_base::out -- Set for output only
@@ -388,7 +392,7 @@ void System::registerOutputFileLocation(string filename)
 		if(!outputFileStream.is_open()) {
 			cerr<<"Error in System!  cannot open output stream to file "<<filename<<". "<<endl;
 			cerr<<"quitting."<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim System error at line 391");
 		}
 
 		outputFileStream.setf(ios::scientific);
@@ -410,7 +414,7 @@ void System::registerReactionFileLocation(string filename)
 	if(!reactionOutputFileStream.is_open()) {
 		cerr<<"Error in System!  cannot open output stream to file "<<filename<<". "<<endl;
 		cerr<<"quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim System error at line 413");
 	}
 
 	reactionOutputFileStream.setf(ios::fixed);
@@ -426,7 +430,7 @@ void System::registerMoleculeTypeFileLocation(string filename) {
 	if(!moleculeTypeFileStream.is_open()) {
 		cerr<<"Error in System!  cannot open output stream to file "<<filename<<". "<<endl;
 		cerr<<"quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim System error at line 429");
 	}
 
 	moleculeTypeFileStream.setf(ios::dec);
@@ -442,7 +446,7 @@ void System::registerRxnListFileLocation(string filename) {
 	if(!rxnListFileStream.is_open()) {
 		cerr<<"Error in System!  cannot open output stream to file "<<filename<<". "<<endl;
 		cerr<<"quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim System error at line 445");
 	}
 
 	rxnListFileStream.setf(ios::dec);
@@ -462,7 +466,7 @@ void System::registerConnectedRxnFileLocation(string filename)
 	if(!connectedRxnFileStream.is_open()) {
 		cerr<<"Error in System!  cannot open output stream to file "<<filename<<". "<<endl;
 		cerr<<"quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim System error at line 465");
 	}
 
 	connectedRxnFileStream.setf(ios::scientific);
@@ -487,7 +491,7 @@ void System::registerListOfConnectedRxnFileLocation(string filename)
 	if(!connectedRxnListFileStream.is_open()) {
 		cerr<<"Error in System!  cannot open output stream to file "<<filename<<". "<<endl;
 		cerr<<"quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim System error at line 490");
 	}
 
 	connectedRxnListFileStream.setf(ios::scientific);
@@ -508,7 +512,7 @@ void System::tagReaction(unsigned int rID) {
 		cerr<<"!!! Error when trying to tag reaction with reaction ID "<<rID<<endl;
 		cerr<<"!!! Reaction with that ID does not exist."<<endl;
 		cerr<<"!!! quitting now."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim System error at line 511");
 	}
 	allReactions.at(rID)->tag();
 
@@ -518,7 +522,7 @@ void System::tagReaction(unsigned int rID) {
 
 void System::addObservableForOutput(Observable *o) {
 	o->setSystem(this);
-	if(o->getType()==Observable::SPECIES)
+	if(o->usesComplexTracking())
 		this->speciesObservables.push_back(o);
 	this->obsToOutput.push_back(o);
 }
@@ -602,8 +606,8 @@ void System::tryToDump() {
 
 bool System::addGlobalFunction(GlobalFunction *gf)
 {
-	for( functionIter = globalFunctions.begin(); functionIter != globalFunctions.end(); functionIter++ )
-	  	if(gf->getName()==(*functionIter)->getName()) return false;
+	for( GlobalFunction *existing : globalFunctions )
+		if(gf->getName()==existing->getName()) return false;
 	this->globalFunctions.push_back(gf);
 	return true;
 }
@@ -621,7 +625,7 @@ ReactionClass * System::getReactionByName(string rName)
 	}
 	return 0;
 	cerr<<"!!! warning !!! cannot find reaction type name '"<< rName << "' in System: '"<<this->name<<"'"<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim System error at line 624");
 }
 
 
@@ -841,9 +845,9 @@ void System::prepareForSimulation()
 	//	(*molTypeIter)->addAllToObservables();
 	//}
 
-  	//First, we have to prep all the functions...
-  	for( functionIter = globalFunctions.begin(); functionIter != globalFunctions.end(); functionIter++ )
-  		(*functionIter)->prepareForSimulation(this);
+	//First, we have to prep all the functions...
+	for( GlobalFunction *gf : globalFunctions )
+		gf->prepareForSimulation(this);
 
   	//cout<<"here 1..."<<endl;
 
@@ -1019,6 +1023,13 @@ void System::prepareForSimulation()
 	//finally, create the next reaction selector
 
 	//this->selector = new LogClassSelector(allReactions);
+
+	filteredNonlinearReactions.clear();
+	for (ReactionClass *rxn : allReactions) {
+		if (rxn != nullptr && rxn->requiresFilteredReactantCounts()) {
+			filteredNonlinearReactions.push_back(rxn);
+		}
+	}
 
 	this->evaluateAllLocalFunctions();
 
@@ -1248,9 +1259,9 @@ double System::getNextRxn()
 	clock_t profileStart = 0;
 	if (isProfilingEnabled()) profileStart = clock();
 	double x = selector->getNextReactionClass(nextReaction);
-	if((int)x==-1) {
+	if (!std::isfinite(x) || x < 0.0) {
 		this->printAllReactions();
-		exit(1);
+		throw std::runtime_error("NFsim failed to select next reaction (invalid propensity residual)");
 	}
 	// The selector may have summed its total afresh while picking.
 	a_tot = selector->getAtot();
@@ -1295,6 +1306,12 @@ double System::sim(double duration, long int sampleTimes)
 /* main simulation loop */
 double System::sim(double duration, long int sampleTimes, bool verbose)
 {
+	if (sampleTimes < 0) {
+		throw std::invalid_argument("NFsim sampleTimes (n_steps) must be non-negative");
+	}
+	if (!std::isfinite(duration) || duration < 0.0) {
+		throw std::invalid_argument("NFsim simulation duration must be finite and non-negative");
+	}
 	if (isProfilingEnabled()) resetProfiling();
 	System::NULL_EVENT_COUNTER=0;
 	cout.setf(ios::scientific);
@@ -1343,7 +1360,7 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 	string logstr;
 	bool logged = false;
 
-	const bool readsTimeTables = !timeBreakpoints.empty();
+	const bool readsTimeTables = !timeBreakpoints.empty() || hasContinuousTimeFunctions;
 	while(current_time<end_time)
 	{
 		//this->printAllObservableCounts(current_time);
@@ -1359,9 +1376,10 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 		bool hasPendingEvent = false;
 		double nextEventTime = end_time;
 		if (readsTimeTables) {
-			// A rate law reads a table indexed by time (#142): step across
-			// the tables' breakpoints to the next firing, which leaves the
-			// clock there, or at end_time if nothing fires first.
+			// A rate law depends on time (either via a time table or an
+			// explicit time() expression): integrate the inhomogeneous hazard
+			// across breakpoints/panels to the next firing, leaving the clock
+			// there or at end_time if nothing fires first.
 			const double startTime = current_time;
 			hasPendingEvent = advanceTimeTables(end_time);
 			nextEventTime = current_time;
@@ -1371,6 +1389,9 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 				// Any positive total can fire; a fixed threshold would be a rate in
 				// the model's time unit (issue #123).
 				a_tot = selector->getCheckedAtot();
+				if (!std::isfinite(a_tot)) {
+					throw std::runtime_error("NFsim encountered non-finite total propensity");
+				}
 				if (a_tot > 0) {
 					pendingEventTime =
 						current_time + (-log(rng_.random_open()) / a_tot);
@@ -1545,6 +1566,10 @@ nextReaction->fire(randElement);
 
 		// Replenish fixed species after reaction fires
 		replenishFixedSpecies();
+		refreshFilteredNonlinearReactions();
+		if (hasContinuousTimeFunctions) {
+			recompute_A_tot();
+		}
 
 		tryToDump();
 
@@ -1696,6 +1721,9 @@ double System::nextTimeTableFiring(double &hazardLeft, double tLim, double readE
 	double av[panelNodes];
 	double c[panelNodes];
 	av[0] = a_tot;
+	if (!std::isfinite(av[0])) {
+		throw std::runtime_error("NFsim encountered non-finite time-dependent propensity");
+	}
 	while (t < tLim) {
 		const double hmin = 64.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::fabs(t));
 		h = std::max(h, hmin);
@@ -1704,12 +1732,16 @@ double System::nextTimeTableFiring(double &hazardLeft, double tLim, double readE
 			const bool toLim = h >= tLim - t;
 			s1 = toLim ? tLim : t + h;
 			hh = s1 - t;
-			for (int q = 1; q < panelNodes - 1; q++)
+			bool allFinite = std::isfinite(av[0]);
+			for (int q = 1; q < panelNodes - 1; q++) {
 				av[q] = timeTablePropensityAt(std::min(t + panelNode(q) * hh, readEnd));
+				allFinite = allFinite && std::isfinite(av[q]);
+			}
 			av[panelNodes-1] = timeTablePropensityAt(std::min(s1, readEnd));
+			allFinite = allFinite && std::isfinite(av[panelNodes-1]);
 			const double lob = hh * lobatto(av);
 			double err = std::fabs(lob - hh * simpson(av)) / 16.0 / (atol + rtol * std::fabs(lob));
-			const bool finite = err <= 1e10;
+			const bool finite = allFinite && std::isfinite(lob) && std::isfinite(err) && err <= 1e10;
 			if (!finite) err = 1e10;
 			const double fac = err > 0.0 ? std::min(5.0, std::max(0.2, 0.9 * std::pow(err, -0.2))) : 5.0;
 			const bool atFloor = hh <= hmin && finite;
@@ -1719,21 +1751,23 @@ double System::nextTimeTableFiring(double &hazardLeft, double tLim, double readE
 				break;
 			}
 			if (hh <= hmin) {
-				cerr << std::setprecision(17) << "Error!! A rate law that reads a table function of time cannot be integrated past t="
-				     << t << ": ";
-				if (finite) cerr << maxFloorPanels << " panels in a row of length " << hmin << " failed the error test";
-				else cerr << "its propensity is not finite within " << hmin << " of there";
-				cerr << ", so the rate is singular there." << endl;
-				exit(1);
+				std::ostringstream msg;
+				msg << std::setprecision(17) << "Time-dependent rate law cannot be integrated past t="
+				    << t << ": ";
+				if (finite) msg << maxFloorPanels << " panels in a row of length " << hmin << " failed the error test";
+				else msg << "its propensity is not finite within " << hmin << " of there";
+				msg << ", so the rate is singular there.";
+				throw std::runtime_error(msg.str());
 			}
 			h = std::max(hh * fac, hmin);
 		}
 		if (hh <= 2.0 * hmin && hh < tLim - t) {
 			if (++tinyPanels > maxTinyPanels) {
-				cerr << std::setprecision(17) << "Error!! A rate law that reads a table function of time makes no headway at t="
-				     << t << ": " << maxTinyPanels << " panels in a row shorter than " << 2.0 * hmin
-				     << ", so the rate is singular there." << endl;
-				exit(1);
+				std::ostringstream msg;
+				msg << std::setprecision(17) << "Time-dependent rate law makes no headway at t="
+				    << t << ": " << maxTinyPanels << " panels in a row shorter than " << 2.0 * hmin
+				    << ", so the rate is singular there.";
+				throw std::runtime_error(msg.str());
 			}
 		} else {
 			tinyPanels = 0;
@@ -1777,14 +1811,35 @@ double System::nextTimeTableFiring(double &hazardLeft, double tLim, double readE
 	return std::numeric_limits<double>::infinity();
 }
 
+void System::refreshFilteredNonlinearReactions()
+{
+	if (filteredNonlinearReactions.empty()) return;
+	for (ReactionClass *rxn : filteredNonlinearReactions) {
+		double old_a = rxn->get_a();
+		double new_a = rxn->update_a();
+		update_A_tot(rxn, old_a, new_a);
+	}
+}
+
 bool System::advanceTimeTables(double tStop)
 {
 	const double inf = std::numeric_limits<double>::infinity();
+	const double totalSpan = std::isfinite(tStop) ? (tStop - current_time) : inf;
 	while (current_time < tStop) {
 		const double nextBreak = nextTimeBreakpoint(current_time);
-		const double panelCap = timeTablePanelCap(current_time, nextBreak);
+		double panelCap = timeTablePanelCap(current_time, nextBreak);
+		if (hasContinuousTimeFunctions && !(panelCap < inf)) {
+			const double hmin = 64.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::fabs(current_time));
+			const double refSpan = std::isfinite(totalSpan) && totalSpan > 0.0
+				? totalSpan
+				: (nextBreak < inf ? (nextBreak - current_time) : 1.0);
+			panelCap = std::max(refSpan / 200.0, hmin);
+		}
 		if (panelCap < inf) {
 			a_tot = selector->getCheckedAtot();
+			if (!std::isfinite(a_tot)) {
+				throw std::runtime_error("NFsim encountered non-finite total propensity");
+			}
 			if (!pendingEventValid) {
 				pendingEventHazard = -log(rng_.random_open());
 				pendingEventValid = true;
@@ -1800,12 +1855,18 @@ bool System::advanceTimeTables(double tStop)
 				continue;
 			}
 			invalidatePendingEvent();
+			if (!std::isfinite(a_tot)) {
+				throw std::runtime_error("NFsim encountered non-finite total propensity");
+			}
 			if (!(a_tot > 0.0)) continue;
 			return true;
 		}
 
 		if (!pendingEventValid) {
 			a_tot = selector->getCheckedAtot();
+			if (!std::isfinite(a_tot)) {
+				throw std::runtime_error("NFsim encountered non-finite total propensity");
+			}
 			if (a_tot > 0) {
 				pendingEventTime = current_time + (-log(rng_.random_open()) / a_tot);
 				pendingEventValid = true;
@@ -1838,10 +1899,9 @@ bool System::advanceTimeTables(double tStop)
 double System::stepTo(double stoppingTime)
 {
 	refreshDirtyGlobalLocalFunctions();
-	if(!timeBreakpoints.empty()) {
-		// A rate law reads a table indexed by time (#142).  Read the tables
-		// at the clock, which equilibrate() or setCurrentTime() may have moved,
-		// and step across their breakpoints.
+	if(!timeBreakpoints.empty() || hasContinuousTimeFunctions) {
+		// A rate law depends on time: evaluate at the clock and integrate the
+		// inhomogeneous hazard across breakpoints and panels.
 		recompute_A_tot();
 		while(advanceTimeTables(stoppingTime)) {
 			double randElement = getNextRxn();
@@ -1850,6 +1910,7 @@ double System::stepTo(double stoppingTime)
 			if (NFcore::shadowOn()) { NFcore::shadowEvent++; cout << "@EVT " << NFcore::shadowEvent << " " << nextReaction->getRxnId() << " " << nextReaction->getName() << endl; }
 			nextReaction->fire(randElement);
 			replenishFixedSpecies();
+			refreshFilteredNonlinearReactions();
 			recompute_A_tot();
 		}
 		current_time = stoppingTime;
@@ -1858,9 +1919,12 @@ double System::stepTo(double stoppingTime)
 	while(current_time < stoppingTime)
 	{
 		if(!pendingEventValid) {
-			// Preserve the pending waiting-time draw across output boundaries so
+			// Preserve the pending waiting-time draw across output intervals so
 			// repeated stepTo() calls consume the same RNG stream as sim().
 			a_tot = selector->getCheckedAtot();
+			if (!std::isfinite(a_tot)) {
+				throw std::runtime_error("NFsim encountered non-finite total propensity");
+			}
 			if(a_tot > 0) {
 				pendingEventTime =
 					current_time + (-log(rng_.random_open()) / a_tot);
@@ -1893,14 +1957,7 @@ nextReaction->fire(randElement);
 
 		// Replenish fixed species after reaction fires
 		replenishFixedSpecies();
-
-		// Recompute all propensities at each step to ensure time-dependent functions are updated correctly
-		if (hasTimeDependentFunctions) {
-			for(unsigned int r=0; r<allReactions.size(); r++) {
-				allReactions.at(r)->update_a();
-			}
-			recompute_A_tot();
-		}
+		refreshFilteredNonlinearReactions();
 	}
 
 	current_time = stoppingTime;
@@ -1916,9 +1973,12 @@ void System::singleStep()
 
 	refreshDirtyGlobalLocalFunctions();
 	recompute_A_tot();
+	if (!std::isfinite(a_tot)) {
+		throw std::runtime_error("NFsim encountered non-finite total propensity");
+	}
 	cout<<"  -total propensity (a_total) calculated as: "<<a_tot<<endl;
 	double eventTime = current_time;
-	if(!timeBreakpoints.empty()) {
+	if(!timeBreakpoints.empty() || hasContinuousTimeFunctions) {
 		const double startTime = current_time;
 		if(!advanceTimeTables(std::numeric_limits<double>::infinity())) {
 			cout<<"  -Total propensity is zero, no further rxns can fire."<<endl;
@@ -1959,12 +2019,17 @@ nextReaction->fire(randElement);
 
 	// Replenish fixed species after reaction fires
 	replenishFixedSpecies();
+	refreshFilteredNonlinearReactions();
 
 	globalEventCounter++;
 }
 
 void System::equilibrate(double duration)
 {
+	if (!std::isfinite(duration) || duration < 0.0) {
+		throw std::invalid_argument("NFsim equilibration duration must be finite and non-negative");
+	}
+	if (duration == 0.0) return;
 	invalidatePendingEvent();
 	double startTime = current_time;
 	stepTo(startTime + duration);
@@ -1974,6 +2039,12 @@ void System::equilibrate(double duration)
 
 void System::equilibrate(double duration, int statusReports)
 {
+	if (!std::isfinite(duration) || duration < 0.0) {
+		throw std::invalid_argument("NFsim equilibration duration must be finite and non-negative");
+	}
+	if (statusReports < 0) {
+		throw std::invalid_argument("NFsim equilibration statusReports must be non-negative");
+	}
 	if(duration<=0) return;
 
 	if(statusReports<=0) {
@@ -1996,46 +2067,57 @@ void System::replenishFixedSpecies() {
 		MoleculeType *mt = allMoleculeTypes[i];
 		if (!mt->isFixed()) continue;
 
-		int current = 0;
-		// Count only free molecules in the assigned compartment
-		for (int j = 0; j < mt->getMoleculeCount(); j++) {
-			Molecule *m = mt->getMolecule(j);
-			if (m->isAlive() && m->getDegree() == 0 &&
-				(mt->getFixedCompartment() == nullptr || m->getCompartment() == mt->getFixedCompartment())) {
-				current++;
-			}
-		}
+		const auto &specs = mt->getFixedSpecs();
+		const int nComps = mt->getNumOfComponents();
+		for (const auto &spec : specs) {
+			auto matchesSpec = [&](Molecule *m) -> bool {
+				if (!m->isAlive() || m->getDegree() != 0) return false;
+				if (spec.compartment != nullptr && m->getCompartment() != spec.compartment) return false;
+				for (int c = 0; c < nComps && c < static_cast<int>(spec.componentStates.size()); ++c) {
+					if (m->getComponentState(c) != spec.componentStates[static_cast<size_t>(c)]) {
+						return false;
+					}
+				}
+				return true;
+			};
 
-		int target = mt->getFixedCount();
-
-		// Replenish: create new default-state molecules
-		while (current < target) {
-			Molecule *fresh = (mt->getFixedCompartment() != nullptr)
-				? mt->genDefaultMolecule(mt->getFixedCompartment())
-				: mt->genDefaultMolecule();
-
-			mt->addMoleculeToRunningSystem(fresh);
-			updated = true;
-			current++;
-		}
-
-		// Suppress: remove excess molecules if a reaction created more
-		while (current > target) {
-			bool removed = false;
-			// Find a free molecule to remove
-			for (int j = mt->getMoleculeCount() - 1; j >= 0; j--) {
-				Molecule *excess = mt->getMolecule(j);
-				if (excess->isAlive() && excess->getDegree() == 0 &&
-					(mt->getFixedCompartment() == nullptr || excess->getCompartment() == mt->getFixedCompartment())) {
-					mt->removeMoleculeFromRunningSystem(excess);
-					removed = true;
-					updated = true;
-					current--;
-					break;
+			int current = 0;
+			for (int j = 0; j < mt->getMoleculeCount(); j++) {
+				if (matchesSpec(mt->getMolecule(j))) {
+					current++;
 				}
 			}
-			// If we couldn't find a free one to remove, break the loop
-			if (!removed) break;
+
+			const int target = spec.targetCount;
+
+			// Replenish: create new molecules with exact fixed component states & compartment
+			while (current < target) {
+				Molecule *fresh = (spec.compartment != nullptr)
+					? mt->genDefaultMolecule(spec.compartment)
+					: mt->genDefaultMolecule();
+				for (int c = 0; c < nComps && c < static_cast<int>(spec.componentStates.size()); ++c) {
+					fresh->setComponentState(c, spec.componentStates[static_cast<size_t>(c)]);
+				}
+				mt->addMoleculeToRunningSystem(fresh);
+				updated = true;
+				current++;
+			}
+
+			// Suppress: remove only excess free molecules matching this exact fixed spec
+			while (current > target) {
+				bool removed = false;
+				for (int j = mt->getMoleculeCount() - 1; j >= 0; j--) {
+					Molecule *excess = mt->getMolecule(j);
+					if (matchesSpec(excess)) {
+						mt->removeMoleculeFromRunningSystem(excess);
+						removed = true;
+						updated = true;
+						current--;
+						break;
+					}
+				}
+				if (!removed) break;
+			}
 		}
 	}
 
@@ -2068,24 +2150,247 @@ void System::resetConcentrations() {
 }
 
 void System::addConcentration(const string& speciesPattern, int count) {
+	if (count < 0) {
+		throw std::invalid_argument("addConcentration count must be non-negative");
+	}
 	invalidatePendingEvent();
-	// Try to find the molecule type name (substring before parenthesis or entire string)
-	string molTypeName = speciesPattern;
-	size_t parenPos = speciesPattern.find('(');
-	if (parenPos != string::npos) {
-		molTypeName = speciesPattern.substr(0, parenPos);
+
+	string spec = speciesPattern;
+	NFutil::trim(spec);
+	if (spec.empty()) {
+		throw std::invalid_argument("addConcentration requires a non-empty species pattern");
 	}
 
-	MoleculeType *mt = getMoleculeTypeByName(molTypeName);
-	if (mt == nullptr) {
-		cerr << "Error: MoleculeType " << molTypeName << " not found for addConcentration" << endl;
-		return;
+	Compartment *prefixComp = nullptr;
+	if (spec[0] == '@') {
+		size_t colonPos = spec.find(':');
+		if (colonPos == string::npos) {
+			throw std::invalid_argument("Invalid compartment prefix in addConcentration pattern: " + speciesPattern);
+		}
+		string compName = spec.substr(1, colonPos - 1);
+		NFutil::trim(compName);
+		prefixComp = getCompartment(compName);
+		if (prefixComp == nullptr) {
+			throw std::runtime_error("Unknown compartment '" + compName + "' in addConcentration");
+		}
+		size_t bodyStart = colonPos + 1;
+		if (bodyStart < spec.size() && spec[bodyStart] == ':') ++bodyStart;
+		spec = spec.substr(bodyStart);
+		NFutil::trim(spec);
 	}
 
-	for (int i = 0; i < count; i++) {
-		Molecule *mol = mt->genDefaultMolecule(getDefaultCompartment());
-		mt->addMoleculeToRunningSystem(mol);
+	// Split complex into molecule tokens by top-level '.' (outside parentheses).
+	vector<string> molTokens;
+	int depth = 0;
+	size_t tokStart = 0;
+	for (size_t i = 0; i <= spec.size(); ++i) {
+		if (i < spec.size()) {
+			if (spec[i] == '(') ++depth;
+			else if (spec[i] == ')') --depth;
+		}
+		if (i == spec.size() || (spec[i] == '.' && depth == 0)) {
+			string tok = spec.substr(tokStart, i - tokStart);
+			NFutil::trim(tok);
+			if (!tok.empty()) molTokens.push_back(tok);
+			tokStart = i + 1;
+		}
 	}
+	if (depth != 0 || molTokens.empty()) {
+		throw std::invalid_argument("Malformed species pattern in addConcentration: " + speciesPattern);
+	}
+
+	struct ParsedSite {
+		string compName;
+		string stateName;
+		string bondLabel;
+	};
+	struct ParsedMol {
+		MoleculeType *mt = nullptr;
+		Compartment *comp = nullptr;
+		vector<ParsedSite> sites;
+	};
+
+	vector<ParsedMol> parsedMols;
+	parsedMols.reserve(molTokens.size());
+	map<string, vector<pair<size_t, int>>> bondMap;
+
+	for (size_t mi = 0; mi < molTokens.size(); ++mi) {
+		string tok = molTokens[mi];
+		Compartment *molComp = nullptr;
+		size_t parenOpen = tok.find('(');
+		size_t parenClose = string::npos;
+		string molName;
+		string siteBody;
+
+		if (parenOpen != string::npos) {
+			parenClose = tok.find(')', parenOpen);
+			if (parenClose == string::npos) {
+				throw std::invalid_argument("Unclosed '(' in addConcentration pattern: " + speciesPattern);
+			}
+			molName = tok.substr(0, parenOpen);
+			siteBody = tok.substr(parenOpen + 1, parenClose - parenOpen - 1);
+			string suffix = tok.substr(parenClose + 1);
+			NFutil::trim(suffix);
+			if (!suffix.empty()) {
+				if (suffix[0] != '@') {
+					throw std::invalid_argument("Unexpected suffix '" + suffix + "' in addConcentration pattern: " + speciesPattern);
+				}
+				string compName = suffix.substr(1);
+				NFutil::trim(compName);
+				molComp = getCompartment(compName);
+				if (molComp == nullptr) {
+					throw std::runtime_error("Unknown compartment '" + compName + "' in addConcentration");
+				}
+			}
+		} else {
+			size_t atPos = tok.find('@');
+			if (atPos != string::npos) {
+				molName = tok.substr(0, atPos);
+				string compName = tok.substr(atPos + 1);
+				NFutil::trim(compName);
+				molComp = getCompartment(compName);
+				if (molComp == nullptr) {
+					throw std::runtime_error("Unknown compartment '" + compName + "' in addConcentration");
+				}
+			} else {
+				molName = tok;
+			}
+		}
+		NFutil::trim(molName);
+		MoleculeType *mt = getMoleculeTypeByName(molName);
+		if (mt == nullptr) {
+			throw std::runtime_error("Unknown MoleculeType '" + molName + "' in addConcentration");
+		}
+
+		ParsedMol pm;
+		pm.mt = mt;
+		pm.comp = molComp != nullptr ? molComp : (prefixComp != nullptr ? prefixComp : getDefaultCompartment());
+
+		if (!siteBody.empty()) {
+			size_t sStart = 0;
+			for (size_t j = 0; j <= siteBody.size(); ++j) {
+				if (j == siteBody.size() || siteBody[j] == ',') {
+					string sTok = siteBody.substr(sStart, j - sStart);
+					NFutil::trim(sTok);
+					sStart = j + 1;
+					if (sTok.empty()) continue;
+
+					ParsedSite ps;
+					size_t tildePos = sTok.find('~');
+					size_t bangPos = sTok.find('!');
+					size_t nameEnd = std::min(tildePos, bangPos);
+					ps.compName = (nameEnd == string::npos) ? sTok : sTok.substr(0, nameEnd);
+					NFutil::trim(ps.compName);
+					if (tildePos != string::npos) {
+						size_t stEnd = (bangPos != string::npos && bangPos > tildePos) ? bangPos : sTok.size();
+						ps.stateName = sTok.substr(tildePos + 1, stEnd - tildePos - 1);
+						NFutil::trim(ps.stateName);
+					}
+					if (bangPos != string::npos) {
+						size_t bEnd = (tildePos != string::npos && tildePos > bangPos) ? tildePos : sTok.size();
+						ps.bondLabel = sTok.substr(bangPos + 1, bEnd - bangPos - 1);
+						NFutil::trim(ps.bondLabel);
+						if (ps.bondLabel.empty() || ps.bondLabel == "+" || ps.bondLabel == "?") {
+							throw std::invalid_argument("Wildcard or empty bond in addConcentration pattern: " + speciesPattern);
+						}
+					}
+					pm.sites.push_back(std::move(ps));
+				}
+			}
+		}
+		parsedMols.push_back(std::move(pm));
+	}
+
+	// Resolve component indices, validate states, and pair bond endpoints once.
+	struct ResolvedSite {
+		int compIdx = -1;
+		int stateVal = -1;
+		string bondLabel;
+	};
+	vector<vector<ResolvedSite>> resolvedSites(parsedMols.size());
+	for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
+		MoleculeType *mt = parsedMols[mi].mt;
+		vector<bool> usedComp(static_cast<size_t>(mt->getNumOfComponents()), false);
+		for (const auto &ps : parsedMols[mi].sites) {
+			int chosenIdx = -1;
+			for (int ci = 0; ci < mt->getNumOfComponents(); ++ci) {
+				if (usedComp[static_cast<size_t>(ci)]) continue;
+				if (mt->getComponentName(ci) == ps.compName ||
+				    (mt->isEquivalentComponent(ci) &&
+				     mt->getEquivalenceClassComponentNameFromComponentIndex(ci) == ps.compName)) {
+					chosenIdx = ci;
+					break;
+				}
+			}
+			if (chosenIdx < 0) {
+				throw std::runtime_error("Unknown or duplicate component '" + ps.compName +
+				                         "' on MoleculeType '" + mt->getName() + "' in addConcentration");
+			}
+			usedComp[static_cast<size_t>(chosenIdx)] = true;
+			ResolvedSite rs;
+			rs.compIdx = chosenIdx;
+			if (!ps.stateName.empty()) {
+				rs.stateVal = mt->getStateValueFromName(chosenIdx, ps.stateName);
+				if (rs.stateVal < 0) {
+					throw std::runtime_error("Unknown state '" + ps.stateName + "' for component '" +
+					                         ps.compName + "' on '" + mt->getName() + "' in addConcentration");
+				}
+			}
+			rs.bondLabel = ps.bondLabel;
+			if (!rs.bondLabel.empty()) {
+				bondMap[rs.bondLabel].emplace_back(mi, chosenIdx);
+			}
+			resolvedSites[mi].push_back(std::move(rs));
+		}
+	}
+
+	vector<pair<pair<size_t, int>, pair<size_t, int>>> bondPairs;
+	for (const auto &kv : bondMap) {
+		if (kv.second.size() != 2) {
+			throw std::invalid_argument("Bond label '!" + kv.first +
+			                            "' must connect exactly 2 sites in addConcentration: " + speciesPattern);
+		}
+		bondPairs.emplace_back(kv.second[0], kv.second[1]);
+	}
+
+	for (int i = 0; i < count; ++i) {
+		vector<Molecule *> created(parsedMols.size(), nullptr);
+		for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
+			Molecule *mol = parsedMols[mi].mt->genDefaultMolecule(parsedMols[mi].comp);
+			for (const auto &rs : resolvedSites[mi]) {
+				if (rs.stateVal >= 0) {
+					mol->setComponentState(rs.compIdx, rs.stateVal);
+				}
+			}
+			created[mi] = mol;
+		}
+		for (const auto &bp : bondPairs) {
+			Molecule::bind(created[bp.first.first], bp.first.second,
+			               created[bp.second.first], bp.second.second);
+		}
+		for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
+			parsedMols[mi].mt->addMoleculeToRunningSystemButDontUpdate(created[mi]);
+		}
+		for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
+			created[mi]->addToObservables();
+			parsedMols[mi].mt->updateRxnMembership(created[mi]);
+		}
+		if (isUsingComplex() && !speciesObservables.empty()) {
+			unordered_set<Complex *> seenComplexes;
+			for (Molecule *mol : created) {
+				Complex *c = mol->getComplex();
+				if (c != nullptr && c->isAlive() && seenComplexes.insert(c).second) {
+					for (Observable *obs : speciesObservables) {
+						int m = obs->isObservable(c);
+						if (m > 0) obs->add(m);
+					}
+				}
+			}
+		}
+	}
+	invalidatePendingEvent();
+	refreshDirtyGlobalLocalFunctions();
+	recompute_A_tot();
 	cout << "Added " << count << " copies of " << speciesPattern << endl;
 }
 
@@ -2421,7 +2726,7 @@ bool System::saveSpecies(string filename)
 	if(!speciesFile.is_open()) {
 		cerr<<"Error in System when calling System::saveSpecies(string)!  Cannot open output stream to file "<<filename<<". "<<endl;
 		cerr<<"quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim System error at line 2722");
 	}
 
 	cout<<"\n\nsaving list of final molecular species..."<<endl;
@@ -2758,9 +3063,9 @@ void System::evaluateAllLocalFunctions() {
 GlobalFunction * System::getGlobalFunctionByName(string fName) {
 
 	//First, look for the function directly in the list of global functions
-	for( functionIter = globalFunctions.begin(); functionIter != globalFunctions.end(); functionIter++ )
-		if((*functionIter)->getName()==fName) {
-			return (*functionIter);
+	for( GlobalFunction *gf : globalFunctions )
+		if(gf->getName()==fName) {
+			return gf;
 		}
 
 	//If it's not there, look up the global function reference that matches, then look up
@@ -2842,6 +3147,16 @@ Observable * System::getObservableByName(const string& obsName)
 void System::addParameter(const string& name,double value) {
 	this->paramMap[name]=value;
 }
+void System::addDerivedParameter(const string& name, ParameterExpression expr) {
+	if (!expr) return;
+	for (auto &entry : derivedParameters) {
+		if (entry.first == name) {
+			entry.second = std::move(expr);
+			return;
+		}
+	}
+	derivedParameters.emplace_back(name, std::move(expr));
+}
 double System::getParameter(const string& name) {
 	return this->paramMap.find(name)->second;
 }
@@ -2859,6 +3174,7 @@ void System::setParameter(const string& name, double value) {
 		return;
 	}
 	this->paramMap[name]=value;
+	this->explicitlySetParameters.insert(name);
 }
 bool System::setCompartmentSizeParameter(const string& compartmentId, const string& parameterName) {
 	Compartment *comp = getCompartment(compartmentId);
@@ -2967,6 +3283,30 @@ void System::updateCompartmentSizesFromParameters() {
 void System::updateSystemWithNewParameters() {
 	invalidatePendingEvent();
 
+	// Recompute derived parameters (e.g. k = 2*p1) that were not explicitly
+	// overridden via setParameter(), iterating until fixed point so declaration
+	// order does not matter.
+	for (size_t pass = 0; pass < derivedParameters.size(); ++pass) {
+		bool changed = false;
+		for (const auto &entry : derivedParameters) {
+			if (explicitlySetParameters.count(entry.first) != 0) continue;
+			const double updatedValue = entry.second(paramMap);
+			if (std::isfinite(updatedValue)) {
+				auto it = paramMap.find(entry.first);
+				if (it == paramMap.end() || it->second != updatedValue) {
+					paramMap[entry.first] = updatedValue;
+					changed = true;
+				}
+			}
+		}
+		if (!changed) break;
+	}
+
+	// Refresh energy-pattern values from updated parameters before reactions rebuild rates.
+	if (energyFunction != nullptr) {
+		energyFunction->updateEnergiesFromSystem(this);
+	}
+
 	//Update all global functions
 	for(unsigned int i=0; i<this->globalFunctions.size(); i++) {
 		globalFunctions.at(i)->updateParameters(this);
@@ -2997,6 +3337,7 @@ void System::updateSystemWithNewParameters() {
 
 	//Update all reactions
 	for(unsigned int r=0; r<allReactions.size(); r++) {
+		allReactions.at(r)->markGlobalObservableDirty();
 		allReactions.at(r)->resetBaseRateFromSystemParamter();
 		// Functional (observable-dependent) zero-order reactions carry no
 		// baseRateParameterName, so resetBaseRateFromSystemParamter() is a
@@ -3048,7 +3389,7 @@ void System::outputAllPropensities(double time, int rxnFired)
 		if(!outputFileStream.is_open()) {
 				cerr<<"Error in System!  cannot open output stream to file "<<filename<<". "<<endl;
 				cerr<<"quitting."<<endl;
-				exit(1);
+				throw std::runtime_error("NFsim System error at line 3385");
 		}
 
 		propensityDumpStream<<"time rxn";

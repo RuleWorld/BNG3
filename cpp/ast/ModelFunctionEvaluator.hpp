@@ -19,6 +19,9 @@ namespace bng::ast {
 // and leaves actual observable references to the caller's identifier resolver.
 class ModelFunctionEvaluator {
 public:
+    static constexpr std::size_t kMaxCallDepth = 512;
+    static constexpr std::size_t kMaxExpandedNodes = 200000;
+
     explicit ModelFunctionEvaluator(const ast::Model& model) : model_(model) {
         const auto& functions = model_.getFunctions();
         functionIndex_.reserve(functions.size());
@@ -71,6 +74,7 @@ public:
         }
         const auto expandedExpression = expandFunctions(expression);
         std::vector<std::size_t> callStack;
+        std::size_t evalCalls = 0;
         ast::Expression::FunctionResolver resolveFunction;
         const ast::Expression::FunctionPredicate isUserFunction =
             [this](const std::string& name) {
@@ -80,6 +84,16 @@ public:
         std::function<double(const std::string&)> resolveSymbol;
         resolveFunction = [&](const std::string& name,
                               const std::vector<double>& arguments) -> double {
+            if (callStack.size() >= kMaxCallDepth) {
+                throw std::runtime_error(
+                    "Maximum function call depth (" +
+                    std::to_string(kMaxCallDepth) + ") exceeded at '" + name + "'");
+            }
+            if (++evalCalls > kMaxExpandedNodes) {
+                throw std::runtime_error(
+                    "Maximum function evaluation budget (" +
+                    std::to_string(kMaxExpandedNodes) + ") exceeded");
+            }
             const auto index = functionIndex_.find(name);
             if (index == functionIndex_.end()) {
                 if (arguments.empty()) return resolveIdentifier(name);
@@ -209,8 +223,19 @@ private:
     ast::Expression expandFunctionCalls(const ast::Expression& expression) const {
         std::vector<std::size_t> callStack;
         std::unordered_map<std::string, ast::Expression> locals;
-        std::function<ast::Expression(const ast::Expression&)> expand;
-        expand = [&](const ast::Expression& current) -> ast::Expression {
+        std::size_t expandedNodes = 0;
+        std::function<ast::Expression(const ast::Expression&, std::size_t)> expand;
+        expand = [&](const ast::Expression& current, std::size_t depth) -> ast::Expression {
+            if (depth > kMaxCallDepth || callStack.size() > kMaxCallDepth) {
+                throw std::runtime_error(
+                    "Maximum function expansion depth (" +
+                    std::to_string(kMaxCallDepth) + ") exceeded");
+            }
+            if (++expandedNodes > kMaxExpandedNodes) {
+                throw std::runtime_error(
+                    "Maximum function expansion size (" +
+                    std::to_string(kMaxExpandedNodes) + ") exceeded");
+            }
             const auto function = functionIndex_.find(current.name());
             if ((current.kind() == ast::ExpressionKind::Function ||
                  current.kind() == ast::ExpressionKind::ObservableRef) &&
@@ -228,15 +253,28 @@ private:
                         std::to_string(declaration.getArgs().size()) +
                         " arguments, got " + std::to_string(current.args().size()));
                 }
-                auto savedLocals = locals;
+                // Expand all call arguments in the caller's environment FIRST
+                // into a fresh callee scope so arguments never capture earlier
+                // formal parameters and caller locals never leak into the callee.
+                std::unordered_map<std::string, ast::Expression> calleeLocals;
+                calleeLocals.reserve(current.args().size());
                 for (std::size_t i = 0; i < current.args().size(); ++i) {
-                    locals[declaration.getArgs()[i]] = expand(current.args()[i]);
+                    calleeLocals.insert_or_assign(declaration.getArgs()[i],
+                                                  expand(current.args()[i], depth + 1));
                 }
+                auto savedLocals = std::move(locals);
+                locals = std::move(calleeLocals);
                 callStack.push_back(index);
-                auto expandedBody = expand(declaration.getExpression());
-                callStack.pop_back();
-                locals = std::move(savedLocals);
-                return expandedBody;
+                try {
+                    auto expandedBody = expand(declaration.getExpression(), depth + 1);
+                    callStack.pop_back();
+                    locals = std::move(savedLocals);
+                    return expandedBody;
+                } catch (...) {
+                    callStack.pop_back();
+                    locals = std::move(savedLocals);
+                    throw;
+                }
             }
             if (current.kind() == ast::ExpressionKind::Identifier) {
                 const auto local = locals.find(current.name());
@@ -250,10 +288,19 @@ private:
                         throw std::runtime_error(
                             "Recursive function dependency at '" + current.name() + "'");
                     }
+                    auto savedLocals = std::move(locals);
+                    locals.clear();
                     callStack.push_back(index);
-                    auto body = expand(model_.getFunctions()[index].getExpression());
-                    callStack.pop_back();
-                    return body;
+                    try {
+                        auto body = expand(model_.getFunctions()[index].getExpression(), depth + 1);
+                        callStack.pop_back();
+                        locals = std::move(savedLocals);
+                        return body;
+                    } catch (...) {
+                        callStack.pop_back();
+                        locals = std::move(savedLocals);
+                        throw;
+                    }
                 }
                 return current;
             }
@@ -263,31 +310,31 @@ private:
             case ast::ExpressionKind::Identifier:
                 return current;
             case ast::ExpressionKind::Unary:
-                return ast::Expression::unary(current.name(), expand(args.front()));
+                return ast::Expression::unary(current.name(), expand(args.front(), depth + 1));
             case ast::ExpressionKind::Binary:
                 return ast::Expression::binary(
-                    current.name(), expand(args[0]), expand(args[1]));
+                    current.name(), expand(args[0], depth + 1), expand(args[1], depth + 1));
             case ast::ExpressionKind::Function: {
                 std::vector<ast::Expression> expanded;
                 expanded.reserve(args.size());
-                for (const auto& arg : args) expanded.push_back(expand(arg));
+                for (const auto& arg : args) expanded.push_back(expand(arg, depth + 1));
                 return ast::Expression::function(current.name(), std::move(expanded));
             }
             case ast::ExpressionKind::ObservableRef: {
                 std::vector<ast::Expression> expanded;
                 expanded.reserve(args.size());
-                for (const auto& arg : args) expanded.push_back(expand(arg));
+                for (const auto& arg : args) expanded.push_back(expand(arg, depth + 1));
                 return ast::Expression::observableRef(current.name(), std::move(expanded));
             }
             case ast::ExpressionKind::TableFunction:
                 return ast::Expression::tableFunction(
                     current.tableXValues(), current.tableYValues(),
-                    current.tableFilePath(), expand(args.front()),
+                    current.tableFilePath(), expand(args.front(), depth + 1),
                     current.tableMethod());
             }
             throw std::runtime_error("Unsupported expression kind while expanding functions");
         };
-        return expand(expression);
+        return expand(expression, 0);
     }
 
     const ast::Model& model_;

@@ -1,5 +1,6 @@
 
 #include "NFinput.hh"
+#include <stdexcept>
 
 
 
@@ -557,7 +558,7 @@ void assembleOffRxnCenterSymClasses(
 				break;
 			}
 		}
-		if(mIndex==-1) { cout<<"ERROR in parseSymRxns.cpp - in assebmly of off rxn center sym classes"<<endl; exit(1); }
+		if(mIndex==-1) { cout<<"ERROR in parseSymRxns.cpp - in assebmly of off rxn center sym classes"<<endl; throw std::runtime_error("NFsim runtime error in NFinput/parseSymRxns.cpp:560"); }
 
 
 

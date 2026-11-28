@@ -5,17 +5,17 @@
 #include <stdexcept>
 
 namespace bng::engine {
-namespace {
-bool isTime(const ast::Expression& expression) {
-    return expression.kind() == ast::ExpressionKind::Identifier &&
-           (expression.name() == "time" || expression.name() == "t");
-}
-}  // namespace
 
 void OdeIntegrator::initializePeriodicEventClocks(const std::vector<double>& state,
                                                   bool continuing, double startTime) {
     periodicEventClocks_.clear();
     periodicClockTriggers_.clear();
+    const auto isTime = [&](const ast::Expression& expression) {
+        return (expression.kind() == ast::ExpressionKind::Identifier ||
+                (expression.kind() == ast::ExpressionKind::Function &&
+                 expression.args().empty())) &&
+               isClockSymbol(expression.name());
+    };
     // In an event-only system the state is exactly constant between events.
     // Keep reaction-coupled systems on the standard CVODE root path.
     if (std::any_of(continuousSpecies_.begin(), continuousSpecies_.end(),

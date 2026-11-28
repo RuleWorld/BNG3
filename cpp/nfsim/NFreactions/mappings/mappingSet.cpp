@@ -2,6 +2,7 @@
 
 
 #include "mappingSet.hh"
+#include <stdexcept>
 #include <new>
 
 
@@ -66,7 +67,7 @@ void MappingSet::clone(MappingSet *original, MappingSet *newClone)
 {
 	if(original->clonedMappingSet!=MappingSet::NO_CLONE) {
 		cerr<<"Error in MappingSet!  Trying to clone a MappingSet that already has a clone!"<<endl;
-		exit(10);
+		throw std::runtime_error("NFsim runtime error in NFreactions/mappings/mappingSet.cpp:69");
 	}
 
 	for(unsigned int i=0; i<original->n_mappings; i++) {

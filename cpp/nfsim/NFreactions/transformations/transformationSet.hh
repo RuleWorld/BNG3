@@ -50,7 +50,22 @@ namespace NFcore
 			int reactantIndex;
 			TemplateMolecule *pattern;
 			bool isExclude;
+			int clauseId = -1;
 			map<string, TemplateMolecule*> parsedTemplates;
+		};
+
+		struct ProductFilter {
+			int productPatternIndex;
+			TemplateMolecule *pattern;
+			bool isExclude;
+			int clauseId = -1;
+			map<string, TemplateMolecule*> parsedTemplates;
+			bool anchorIsAdded = false;
+			int anchorAddIndex = -1;
+			TemplateMolecule *anchorTemplate = nullptr;
+			int anchorReactantIndex = -1;
+			int anchorMappingIndex = -1;
+			vector<int> anchorBondPath;
 		};
 
 		public:
@@ -395,8 +410,14 @@ namespace NFcore
 			bool checkConnection(ReactionClass * rxn);
 
 			void addExcludeReactant(int reactantIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates);
-			void addIncludeReactant(int reactantIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates);
+			void addIncludeReactant(int reactantIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, int clauseId = -1);
+			bool hasReactantFilters() const { return !reactantFilters.empty(); }
 			bool checkReactantFilters(int reactantIndex, Molecule *mol) const;
+
+			void addExcludeProduct(int productPatternIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, TemplateMolecule *anchorTemplate, int anchorAddIndex = -1);
+			void addIncludeProduct(int productPatternIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, TemplateMolecule *anchorTemplate, int anchorAddIndex = -1, int clauseId = -1);
+			bool hasProductFilters() const { return !productFilters.empty(); }
+			bool checkProductFilters(MappingSet **mappingSets) const;
 
 		protected:
 			bool addBindingTransformImpl(TemplateMolecule *t1, string bSiteName1, TemplateMolecule *t2, string bSiteName2, bool isNewMolecule);
@@ -548,6 +569,7 @@ namespace NFcore
 			vector < pair<int,int> >  collision_pairs;
 
 			vector <ReactantFilter> reactantFilters;
+			vector <ProductFilter> productFilters;
 
 		private:
 			void initCommon();

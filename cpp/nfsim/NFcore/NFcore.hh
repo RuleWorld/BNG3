@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 
 //Include stl containers
@@ -623,8 +624,16 @@ namespace NFcore
 			void setCurrentTime(double time);
 			int getGlobalMoleculeLimit() const { return globalMoleculeLimit; };
 
-			void setHasTimeDependentFunctions(bool val) { hasTimeDependentFunctions = val; }
+			void setHasTimeDependentFunctions(bool val, bool timeTableOnly = false) {
+				hasTimeDependentFunctions = val;
+				if (val && !timeTableOnly) {
+					hasContinuousTimeFunctions = true;
+				} else if (!val) {
+					hasContinuousTimeFunctions = false;
+				}
+			}
 			bool getHasTimeDependentFunctions() const { return hasTimeDependentFunctions; }
+			bool getHasContinuousTimeFunctions() const { return hasContinuousTimeFunctions; }
 			void addFunctionReference(const string& caller, const string& callee) {
 				functionReferences[caller].push_back(callee);
 			}
@@ -778,7 +787,7 @@ namespace NFcore
 
 
 			void addLocalFunction(LocalFunction *lf);
-			void getLocalFunction(string funcName) const { cout<<"getLocalFunction not yet implemented."<<endl;exit(1);};
+			void getLocalFunction(string funcName) const { throw std::runtime_error("getLocalFunction not yet implemented."); };
 
 
 			/* functions to output simulation properties to the registered file*/
@@ -918,9 +927,12 @@ namespace NFcore
 			void turnOnOutputEventCounter() { outputEventCounter=true; };
 			int getGlobalEventCounter() { return globalEventCounter; };
 
+			using ParameterExpression = std::function<double(const std::map<std::string, double>&)>;
 			void addParameter(const string& name,double value);
+			void addDerivedParameter(const string& name, ParameterExpression expr);
 			double getParameter(const string& name);
 			double* getParameterPtr(const string& name);
+			const std::map<std::string, double>& getParameterMap() const { return paramMap; }
 			void setParameter(const string& name, double value);
 			void updateSystemWithNewParameters();
 			void printAllParameters();
@@ -1137,6 +1149,7 @@ namespace NFcore
 		    bool outputEventCounter; /*< set to true to output the cumulative number of events at each output step */
 
 			bool hasTimeDependentFunctions;
+			bool hasContinuousTimeFunctions;
 			map<string, vector<string> > functionReferences; /* function -> functions it references */
 			set<string> functionsReachedFrom(const string& name) const;
 			struct TimeTable { vector<double> xs; bool linear; bool read; };
@@ -1148,6 +1161,8 @@ namespace NFcore
 			double timeTablePropensityAt(double t);
 			double nextTimeTableFiring(double &hazardLeft, double tLim, double readEnd, double hmax);
 			bool advanceTimeTables(double tStop);
+			vector<ReactionClass *> filteredNonlinearReactions;
+			void refreshFilteredNonlinearReactions();
 		    bool anyRxnTagged; /*< sets whether any reaction is tagged for output when it fires */
 		    bool connectivityFlag; /* Whether to infer and use reaction connectivity  for updating molecule rxn membership*/
 		    bool trackConnected = false; /* Whether to track connected reactions after each reaction firing. Useful for debugging */
@@ -1254,6 +1269,8 @@ namespace NFcore
 
 
 			map <string,double> paramMap;
+			vector <pair<string, ParameterExpression> > derivedParameters;
+			std::unordered_set<string> explicitlySetParameters;
 
 
 
@@ -1564,14 +1581,17 @@ namespace NFcore
 			void setUpLocalFunctionListForMolecules();
 
 			//Fixed Species methods
-			void setFixed(bool fixed, int count, Compartment *comp = nullptr) {
-				isFixed_ = fixed;
-				fixedCount_ = count;
-				fixedCompartment_ = comp;
-			}
+			struct FixedSpeciesSpec {
+				int targetCount = 0;
+				Compartment *compartment = nullptr;
+				vector<int> componentStates;
+			};
+			void setFixed(bool fixed, int count, Compartment *comp = nullptr);
+			void addFixedSpec(int count, Compartment *comp, const vector<int> &componentStates);
 			bool isFixed() const { return isFixed_; }
 			int getFixedCount() const { return fixedCount_; }
 			Compartment *getFixedCompartment() const { return fixedCompartment_; }
+			const vector<FixedSpeciesSpec>& getFixedSpecs() const { return fixedSpecs_; }
 
 		protected:
 
@@ -1874,6 +1894,7 @@ namespace NFcore
 			bool isFixed_;
 			int fixedCount_;
 			Compartment *fixedCompartment_;
+			vector<FixedSpeciesSpec> fixedSpecs_;
 
 			//set of variables to keep track of equivalent (aka symmetric) components
 			int n_eqComp;
@@ -2073,8 +2094,17 @@ namespace NFcore
 		public:
 
 			/* constructors / deconstuctors */
+			struct ShadowTag {};
 			Molecule(MoleculeType * parentMoleculeType, int listId, Compartment * compartment);
+			Molecule(ShadowTag, MoleculeType * parentMoleculeType, Compartment * compartment);
 			~Molecule();
+
+			static void bindShadow(Molecule *m1, int cIndex1, Molecule *m2, int cIndex2);
+			static void unbindShadow(Molecule *m1, int cIndex);
+			void setShadowComponentState(int cIndex, int stateValue) {
+				if (cIndex >= 0 && cIndex < numOfComponents) component[cIndex] = stateValue;
+			}
+			void setShadowCompartment(Compartment *comp) { compartment = comp; }
 
 			/* basic get functions for name, type, complex, and IDs*/
 			int getMolListId() const { return listId; };
@@ -2619,10 +2649,12 @@ namespace NFcore
 
 			//For DOR reactions
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex) = 0;
-			virtual int getDORreactantPosition() const { cerr<<"Trying to get DOR reactant Position from a reaction that is not of type DOR!"<<endl;
-															cerr<<"this is an internal error, and so I will quit."<<endl; exit(1); return -1; };
-			virtual int getDORreactantPosition2() const { cerr<<"Trying to get DOR reactant Position2 from a reaction that is not of type DOR2!"<<endl;
-															cerr<<"this is an internal error, and so I will quit."<<endl; exit(1); return -1; };
+			virtual int getDORreactantPosition() const { throw std::runtime_error("Trying to get DOR reactant Position from a reaction that is not of type DOR!"); };
+			virtual int getDORreactantPosition2() const { throw std::runtime_error("Trying to get DOR reactant Position2 from a reaction that is not of type DOR2!"); };
+
+			virtual bool isNonlinearRateLaw() const { return false; }
+			virtual bool requiresFilteredReactantCounts() const;
+			void applySymmetryFactor(double factor);
 
 			//RuleMonkey mode
 			void setUseRuleMonkey(bool flag) { useRuleMonkey = flag; };
@@ -2811,7 +2843,7 @@ namespace NFcore
 			void turnOff_OnTheFlyObs() { onTheFlyObservables=false; };
 
 
-			void setTotalRateFlag(bool totalRate) { totalRateFlag = totalRate; };
+			void setTotalRateFlag(bool totalRate);
 			/* Whether to use reaction connecitivity for updating molecule
 			 * membership
 			 * Arvind Rasi Subramaniam
@@ -2867,6 +2899,7 @@ namespace NFcore
 				if (system != 0) system->noteObservableDependentReaction();
 			}
 			bool getReadsObservable() const { return readsObservable; }
+			virtual void markGlobalObservableDirty() {}
 			/* Mark this reaction once per firing whose updates are held (issue #115). */
 			bool markDeferredFiringUpdate(unsigned long long generation) {
 				if (deferredFiringUpdateGeneration == generation)

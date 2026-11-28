@@ -183,6 +183,8 @@ struct RuntimeFilter {
 struct RuntimeObservable {
     std::string name;
     std::size_t observableIndex = 0;
+    bool isSpeciesObservable = false;
+    bool speciesCountUnique = false;
     std::string localScopeName;
   compile::PatternSide side = compile::PatternSide::Reactant;
   std::size_t patternIndex = 0;
@@ -193,6 +195,27 @@ struct RuntimeObservable {
   std::vector<ast::SpeciesGraph> patterns;
   std::optional<ast::SpeciesGraph> scopePattern;
 };
+
+std::size_t evaluateRuntimeObservableCount(
+    const RuntimeObservable& observable,
+    const BNGcore::PatternGraph& graph,
+    const BNGcore::Node* scopedMolecule) {
+    std::size_t count = 0;
+    for (const auto& pattern : observable.patterns) {
+        const std::size_t raw = (observable.scopeKind == compile::LocalScopeKind::Species)
+            ? core::countPatternMatches(pattern.getGraph(), graph)
+            : core::countPatternMatchesForScopedMolecule(pattern, graph, scopedMolecule);
+        if (observable.isSpeciesObservable) {
+            if (raw > 0) {
+                ++count;
+                if (observable.speciesCountUnique) break;
+            }
+        } else {
+            count += raw;
+        }
+    }
+    return count;
+}
 
 std::vector<RuntimeFilter> lowerFilters(
     const compile::CompiledRuleDirection& direction,
@@ -236,6 +259,10 @@ std::vector<RuntimeObservable> lowerLocalObservableDependencies(
         RuntimeObservable runtime;
         runtime.name = observable->name;
         runtime.observableIndex = key.observableIndex;
+        runtime.isSpeciesObservable = (observable->kind == compile::ObservableKind::Species);
+        const auto spOpt = model.metadata().options.find("SpeciesObservables");
+        runtime.speciesCountUnique =
+            (spOpt != model.metadata().options.end() && spOpt->second == "CountUnique");
         runtime.localScopeName = key.localScopeName;
     runtime.side = key.side;
     runtime.patternIndex = key.patternIndex;
@@ -376,15 +403,8 @@ std::optional<double> evaluateLocalObservable(
                 [*scope->moleculeOccurrence];
             if (scopedMolecule == nullptr) return std::nullopt;
         }
-        for (const auto& pattern : observable->patterns) {
-            if (scope->kind == compile::LocalScopeKind::Species) {
-                count += core::countPatternMatches(
-                    pattern.getGraph(), *candidate.speciesGraphs[scope->patternIndex]);
-            } else {
-                count += core::countPatternMatchesForScopedMolecule(
-                    pattern, *candidate.speciesGraphs[scope->patternIndex], scopedMolecule);
-            }
-        }
+        count = evaluateRuntimeObservableCount(
+            *observable, *candidate.speciesGraphs[scope->patternIndex], scopedMolecule);
         return static_cast<double>(count);
     }
 
@@ -433,11 +453,8 @@ std::optional<double> evaluateLocalObservable(
                 const auto* scopedMolecule = map->mapf(
                     const_cast<BNGcore::Node*>(scopePatternMolecule));
                 if (scopedMolecule == nullptr) return std::nullopt;
-                std::size_t mappedCount = 0;
-                for (const auto& pattern : observable->patterns) {
-                    mappedCount += core::countPatternMatchesForScopedMolecule(
-                        pattern, *productGraph, scopedMolecule);
-                }
+                const std::size_t mappedCount = evaluateRuntimeObservableCount(
+                    *observable, *productGraph, scopedMolecule);
                 if (commonMappedCount.has_value() &&
                     *commonMappedCount != mappedCount) {
                     return std::nullopt;
@@ -448,9 +465,7 @@ std::optional<double> evaluateLocalObservable(
             count += *commonMappedCount;
             continue;
         }
-        for (const auto& pattern : observable->patterns) {
-            count += core::countPatternMatches(pattern.getGraph(), *productGraph);
-        }
+        count += evaluateRuntimeObservableCount(*observable, *productGraph, nullptr);
     }
     if (!foundProduct) return std::nullopt;
     return static_cast<double>(count);
@@ -542,6 +557,8 @@ std::optional<double> evaluateStructuralExpression(
         case BinaryOp::Multiply: return finiteValue(*lhs * *rhs);
         case BinaryOp::Divide:
             return *rhs == 0.0 ? std::nullopt : finiteValue(*lhs / *rhs);
+        case BinaryOp::Modulo:
+            return *rhs == 0.0 ? std::nullopt : finiteValue(std::fmod(*lhs, *rhs));
         case BinaryOp::Power: return finiteValue(std::pow(*lhs, *rhs));
         case BinaryOp::Less: return *lhs < *rhs ? 1.0 : 0.0;
         case BinaryOp::LessEqual: return *lhs <= *rhs ? 1.0 : 0.0;
@@ -551,6 +568,7 @@ std::optional<double> evaluateStructuralExpression(
         case BinaryOp::NotEqual: return *lhs != *rhs ? 1.0 : 0.0;
         case BinaryOp::LogicalAnd:
         case BinaryOp::LogicalOr:
+        case BinaryOp::LogicalXor:
         case BinaryOp::Unknown: return std::nullopt;
         }
         return std::nullopt;
@@ -640,6 +658,50 @@ bool unboundOnly(const compile::PatternSiteDescriptor& site) {
                            [&](const auto& bond) { return unbound(bond.kind); });
     }
     return unbound(site.bondKind);
+}
+
+bool singleExactBondOnly(const compile::PatternSiteDescriptor& site) {
+    if (!site.bondConstraints.empty()) {
+        return site.bondConstraints.size() == 1 &&
+               site.bondConstraints.front().kind == compile::BondConstraintKind::Exact;
+    }
+    return site.bondKind == compile::BondConstraintKind::Exact;
+}
+
+bool sameMoleculeCanonicalUnorderedSites(
+    const compile::PatternMoleculeDescriptor& lhs,
+    const compile::PatternMoleculeDescriptor& rhs) {
+    if (lhs.moleculeTypeId != rhs.moleculeTypeId ||
+        lhs.compartment != rhs.compartment ||
+        lhs.sites.size() != rhs.sites.size()) {
+        return false;
+    }
+    for (const auto& siteL : lhs.sites) {
+        if (!siteL.componentType.has_value()) return false;
+        const auto found = std::find_if(
+            rhs.sites.begin(), rhs.sites.end(),
+            [&](const compile::PatternSiteDescriptor& siteR) {
+                return siteR.componentType == siteL.componentType;
+            });
+        if (found == rhs.sites.end()) return false;
+        if (siteL.stateConstraintResolved.kind != found->stateConstraintResolved.kind ||
+            siteL.stateConstraintResolved.exact != found->stateConstraintResolved.exact ||
+            siteL.stateConstraintResolved.states != found->stateConstraintResolved.states) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool sameSingleMoleculePatternCanonical(const compile::Pattern& lhs,
+                                        const compile::Pattern& rhs) {
+    if (lhs.molecules().size() != 1 || rhs.molecules().size() != 1 ||
+        lhs.compartment() != rhs.compartment() ||
+        lhs.compartmentIsPrefix() != rhs.compartmentIsPrefix()) {
+        return false;
+    }
+    return sameMoleculeCanonicalUnorderedSites(
+        lhs.molecules().front(), rhs.molecules().front());
 }
 
 std::optional<double> staticCompiledParameterRate(
@@ -1024,7 +1086,11 @@ bool qualifiesDirectBinaryUnbinding(
         if (!site.componentType.has_value()) return false;
         const auto* comp = typeA->component(*site.componentType);
         if (comp == nullptr) return false;
-        if (i != siteIdxA && !unboundOnly(site)) return false;
+        if (i == siteIdxA) {
+            if (!singleExactBondOnly(site)) return false;
+        } else if (!unboundOnly(site)) {
+            return false;
+        }
         if (comp->stateNames.size() > 1 &&
             site.stateConstraintResolved.kind != compile::StateConstraintKind::Exact) {
             return false;
@@ -1035,7 +1101,11 @@ bool qualifiesDirectBinaryUnbinding(
         if (!site.componentType.has_value()) return false;
         const auto* comp = typeB->component(*site.componentType);
         if (comp == nullptr) return false;
-        if (i != siteIdxB && !unboundOnly(site)) return false;
+        if (i == siteIdxB) {
+            if (!singleExactBondOnly(site)) return false;
+        } else if (!unboundOnly(site)) {
+            return false;
+        }
         if (comp->stateNames.size() > 1 &&
             site.stateConstraintResolved.kind != compile::StateConstraintKind::Exact) {
             return false;
@@ -1186,6 +1256,7 @@ struct NetworkRulePlan::Impl {
           pruneZeroRates(pruneZeroRates),
           directSynthesis(direction.reactantPatterns.empty() &&
                           direction.localScopes.empty() &&
+                          model.compartments().empty() &&
                           !compiledRule.delayExpression().has_value() &&
                           !compiledRule.resolvedDelayExpression().has_value() &&
                           !compiledRule.hasDrivingWork()),
@@ -1265,7 +1336,10 @@ struct NetworkRulePlan::Impl {
             bindingComponentNameA = model.component(*molA.sites[siteA].componentType)->name;
             bindingComponentNameB = model.component(*molB.sites[siteB].componentType)->name;
             bindingStaticRate = staticCompiledParameterRate(direction, model);
-            bindingIsHomodimer = (direction.reactantPatterns[0] == direction.reactantPatterns[1]);
+            bindingIsHomodimer =
+                sameSingleMoleculePatternCanonical(direction.reactantPatterns[0],
+                                                   direction.reactantPatterns[1]) &&
+                bindingComponentNameA == bindingComponentNameB;
             if (direction.rateLaw.has_value()) {
                 auto resolved = model.expandFunctions(
                     direction.rateLaw->resolvedExpression());
@@ -1286,7 +1360,9 @@ struct NetworkRulePlan::Impl {
             unbindingComponentNameA = model.component(*molA.sites[siteA].componentType)->name;
             unbindingComponentNameB = model.component(*molB.sites[siteB].componentType)->name;
             unbindingStaticRate = staticCompiledParameterRate(direction, model);
-            unbindingIsHomodimer = (direction.productPatterns[0] == direction.productPatterns[1]);
+            unbindingIsHomodimer =
+                sameMoleculeCanonicalUnorderedSites(molA, molB) &&
+                unbindingComponentNameA == unbindingComponentNameB;
             if (direction.rateLaw.has_value()) {
                 auto resolved = model.expandFunctions(
                     direction.rateLaw->resolvedExpression());
@@ -1337,15 +1413,8 @@ struct NetworkRulePlan::Impl {
                     if (observable.scopeKind == compile::LocalScopeKind::Molecule &&
                         observable.moleculeOccurrence.has_value() &&
                         *observable.moleculeOccurrence != moleculeIndex) continue;
-                    std::size_t count = 0;
-                    for (const auto& pattern : observable.patterns) {
-                        if (observable.scopeKind == compile::LocalScopeKind::Species) {
-                            count += core::countPatternMatches(pattern, speciesGraph);
-                        } else {
-                            count += core::countPatternMatchesForScopedMolecule(
-                                pattern, speciesGraph, scopedMolecule);
-                        }
-                    }
+                    const std::size_t count = evaluateRuntimeObservableCount(
+                        observable, speciesGraph, scopedMolecule);
               if (qualifyLocalScope) {
                 out << observable.localScopeName << "::" << observable.name
                     << '=' << count << ';';
@@ -1434,9 +1503,8 @@ struct NetworkRulePlan::Impl {
                   const auto &productGraph = products[productIndex].getGraph();
                   if (observable.scopeKind ==
                       compile::LocalScopeKind::Species) {
-                    for (const auto &pattern : observable.patterns) {
-                      count += core::countPatternMatches(pattern, productGraph);
-                    }
+                    count += evaluateRuntimeObservableCount(
+                        observable, productGraph, nullptr);
                     continue;
                   }
 
@@ -1450,10 +1518,8 @@ struct NetworkRulePlan::Impl {
                       const_cast<BNGcore::Node *>(scopePatternMolecule));
                   if (scopedMolecule == nullptr)
                     continue;
-                  for (const auto &pattern : observable.patterns) {
-                    count += core::countPatternMatchesForScopedMolecule(
-                        pattern, productGraph, scopedMolecule);
-                  }
+                  count += evaluateRuntimeObservableCount(
+                      observable, productGraph, scopedMolecule);
                 }
                 if (!foundScopeProduct) {
                   throw std::runtime_error(
@@ -1614,8 +1680,10 @@ struct NetworkRulePlan::Impl {
             }
 
             const auto label = name + "|" + std::to_string(speciesIndex) + "->";
+            // Whole-species deletion consumes the entire species once regardless
+            // of duplicate-component automorphisms (matchCount == k!).
             reactions.add(ast::Rxn(label, {speciesIndex}, {},
-                                   directRateLaw, static_cast<double>(matchCount), name,
+                                   directRateLaw, 1.0, name,
                                    directRateExpression));
             ++created;
         }
@@ -1745,7 +1813,7 @@ struct NetworkRulePlan::Impl {
                     : species.addWithExactKey(std::move(product), std::move(exact)).first;
 
                 const auto label = name + "|bind|" + spALabel + "+" + spBLabel + "->" + productLabel;
-                const double factor = (i == j) ? 0.5 : 1.0;
+                const double factor = (bindingIsHomodimer && i == j) ? 0.5 : 1.0;
                 const double rxnFactor = factor * static_cast<double>(matchCountA * matchCountB);
                 reactions.add(ast::Rxn(label, {i, j}, {productIndex},
                                        directRateLaw, rxnFactor, name,

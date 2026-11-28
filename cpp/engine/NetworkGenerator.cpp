@@ -391,9 +391,17 @@ GeneratedNetwork NetworkGenerator::generateNative(std::size_t maxIter) {
                 }
             }
         }
-        network.species.add(ast::Species(
-            std::move(seedGraph), NetworkGenerator::normalizeSeedAmount(compiled, seed),
-            seed.constant, seedComp));
+        const double normalizedAmount = NetworkGenerator::normalizeSeedAmount(compiled, seed);
+        const auto [existingIndex, inserted] = network.species.add(ast::Species(
+            std::move(seedGraph), normalizedAmount, seed.constant, seedComp));
+        if (!inserted && network.species.get(existingIndex).isConstant() == seed.constant) {
+            // Merge isomorphic seed species with matching constancy by
+            // accumulating their initial amounts so mass is never silently
+            // dropped (L3-03-08) while preserving Issue #142 / #167
+            // species-identity deduplication and #272 constant-seed semantics.
+            auto& existing = network.species.get(existingIndex);
+            existing.setAmount(existing.getAmount() + normalizedAmount);
+        }
     }
 
     // TEMP timing: end of phase 3 (seed lowering)

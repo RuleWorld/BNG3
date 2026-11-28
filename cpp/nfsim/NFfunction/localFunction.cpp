@@ -23,7 +23,7 @@ using namespace NFcore;
 
 namespace {
 
-std::string normalizeTimeCalls(const std::string& expression) {
+std::string normalizeTimeCalls(const std::string& expression, bool allowBareT = true) {
 	std::string normalized;
 	normalized.reserve(expression.size());
 	std::size_t index = 0;
@@ -42,7 +42,7 @@ std::string normalizeTimeCalls(const std::string& expression) {
 				   std::isspace(static_cast<unsigned char>(expression[lookahead]))) {
 				++lookahead;
 			}
-			if ((token == "time" || token == "t") && lookahead < expression.size() &&
+			if ((token == "time" || (allowBareT && token == "t")) && lookahead < expression.size() &&
 				expression[lookahead] == '(') {
 				std::size_t close = lookahead + 1;
 				while (close < expression.size() &&
@@ -102,13 +102,11 @@ LocalFunction::LocalFunction(System *s,
 	//Some checks to make sure we are doing things ok
 	if(args.size()>1) {
 		cerr<<"For efficiency, local functions currently support a maximum of 1 argument."<<endl;
-		cerr<<"Quitting now."<<endl;
-		exit(1);
+		throw std::runtime_error("LocalFunction '" + name + "' supports at most 1 argument");
 	}
 	if(args.size()<1) {
 		cerr<<"When creating a local Function, ERROR!! there were no args, so it is a global function."<<endl;
-		cerr<<"Quitting now."<<endl;
-		exit(1);
+		throw std::runtime_error("LocalFunction '" + name + "' requires 1 argument");
 	}
 
 	//Do the basics first...
@@ -271,8 +269,16 @@ void LocalFunction::prepareForSimulation(System *s) {
 		if (this->isTimeDependent) {
 			double *currentTime = s->getCurrentTimePtr();
 			p->DefineVar("time", currentTime);
-			p->DefineVar("t", currentTime);
-			expression = normalizeTimeCalls(expression);
+			const bool tIsUserSymbol =
+				s->hasParameter("t") ||
+				s->getObservableByName("t") != nullptr ||
+				s->getGlobalFunctionByName("t") != nullptr ||
+				s->getCompositeFunctionByName("t") != nullptr ||
+				s->getLocalFunctionByName("t") != nullptr;
+			if (!tIsUserSymbol) {
+				p->DefineVar("t", currentTime);
+			}
+			expression = normalizeTimeCalls(expression, !tIsUserSymbol);
 		}
 		if (this->fileFunc && !this->ctrName.empty()) {
 			p->DefineConst(this->ctrName, 0.0);
@@ -288,8 +294,7 @@ void LocalFunction::prepareForSimulation(System *s) {
 	} catch (mu::Parser::exception_type &e) {
 		cout<<"Error creating local function "<<name<<" in class LocalFunction!!  This is what happened:"<<endl;
 		cout<< "  "<<e.GetMsg() << endl;
-		cout<<"Quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("Error creating LocalFunction '" + name + "': " + e.GetMsg());
 	}
 }
 
@@ -309,16 +314,25 @@ double LocalFunction::evaluateWithoutUpdating(Molecule *m, int scope)
 		for (unsigned int i = 0; i < n_varRefs; ++i) {
 			if (varLocalObservables[i] != 0) varLocalObservables[i]->clear();
 		}
-		for (Molecule *speciesMolecule : speciesMolecules) {
-			for (unsigned int i = 0; i < n_varRefs; ++i) {
-				if (varLocalObservables[i] == 0) continue;
-				if (varLocalObservables[i]->getType() != Observable::MOLECULES) {
-					cerr << "Error in LocalFunction::evaluateOn()! cannot handle Species observable when" << endl;
-					cerr << "evaluating on a single molecule." << endl;
-					exit(1);
+		for (unsigned int i = 0; i < n_varRefs; ++i) {
+			if (varLocalObservables[i] == 0) continue;
+			if (varLocalObservables[i]->getType() == Observable::MOLECULES) {
+				if (varLocalObservables[i]->usesComplexTracking()) {
+					auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+					varLocalObservables[i]->straightAdd(
+						molObs->isObservableMembers(speciesMolecules));
+				} else {
+					for (Molecule *speciesMolecule : speciesMolecules) {
+						varLocalObservables[i]->straightAdd(
+							varLocalObservables[i]->isObservable(speciesMolecule));
+					}
 				}
+			} else if (varLocalObservables[i]->getType() == Observable::SPECIES) {
+				auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
 				varLocalObservables[i]->straightAdd(
-					varLocalObservables[i]->isObservable(speciesMolecule));
+					specObs->isObservableMembers(speciesMolecules));
+			} else {
+				throw std::runtime_error("Unsupported observable type in LocalFunction::evaluateWithoutUpdating");
 			}
 		}
 		double value = FuncFactory::Eval(p);
@@ -326,23 +340,31 @@ double LocalFunction::evaluateWithoutUpdating(Molecule *m, int scope)
 	}
 
 	if (scope == LocalFunction::MOLECULE) {
+		std::list<Molecule *> speciesMolecules;
+		bool traversed = false;
 		for (unsigned int i = 0; i < n_varRefs; ++i) {
 			if (varLocalObservables[i] == 0) continue;
-			if (varLocalObservables[i]->getType() != Observable::MOLECULES) {
-				cerr << "Error in LocalFunction::evaluateOn()! cannot handle Species observable when" << endl;
-				cerr << "evaluating on a single molecule." << endl;
-				exit(1);
-			}
 			varLocalObservables[i]->clear();
-			const int matches = varLocalObservables[i]->isObservable(m);
-			for (int k = 0; k < matches; ++k) varLocalObservables[i]->straightAdd();
+			if (varLocalObservables[i]->getType() == Observable::MOLECULES) {
+				const int matches = varLocalObservables[i]->isObservable(m);
+				varLocalObservables[i]->straightAdd(matches);
+			} else if (varLocalObservables[i]->getType() == Observable::SPECIES) {
+				if (!traversed) {
+					m->traverseBondedNeighborhood(speciesMolecules, ReactionClass::NO_LIMIT);
+					traversed = true;
+				}
+				auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
+				varLocalObservables[i]->straightAdd(
+					specObs->isObservableMembers(speciesMolecules));
+			} else {
+				throw std::runtime_error("Unsupported observable type in LocalFunction::evaluateWithoutUpdating");
+			}
 		}
 		double value = FuncFactory::Eval(p);
 		return value;
 	}
 
-	cerr << "Internal error in LocalFunction::evaluateWithoutUpdating()! unknown scope." << endl;
-	exit(1);
+	throw std::runtime_error("Internal error in LocalFunction::evaluateWithoutUpdating(): unknown scope");
 }
 
 
@@ -374,19 +396,23 @@ double LocalFunction::getValue(Molecule *m, int scope)
 		//cout<<"Molecule scope."<<endl;
 
 		//For each of our variables
-		int matches = 0;
+		std::list<Molecule *> speciesMolecules;
+		bool traversed = false;
 		for(unsigned int i=0; i<n_varRefs; i++) {
 			if(varLocalObservables[i]!=0) {   //If it is local
+				varLocalObservables[i]->clear();  //clear it first
 				if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-					varLocalObservables[i]->clear();  //clear it first
-					matches = varLocalObservables[i]->isObservable(m);
-					for(int k=0; k<matches; k++) {
-						varLocalObservables[i]->straightAdd();
+					const int matches = varLocalObservables[i]->isObservable(m);
+					varLocalObservables[i]->straightAdd(matches);
+				} else if(varLocalObservables[i]->getType()==Observable::SPECIES) {
+					if (!traversed) {
+						m->traverseBondedNeighborhood(speciesMolecules, ReactionClass::NO_LIMIT);
+						traversed = true;
 					}
+					auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
+					varLocalObservables[i]->straightAdd(specObs->isObservableMembers(speciesMolecules));
 				} else {
-					cerr<<"Error in LocalFunction::evaluateOn()! cannot handle Species observable when"<<endl;
-					cerr<<"evaluating on a single molecule."<<endl;
-					exit(1);
+					throw std::runtime_error("Unsupported observable type in LocalFunction::getValue");
 				}
 			}
 		}
@@ -399,9 +425,7 @@ double LocalFunction::getValue(Molecule *m, int scope)
 
 
 	} else {
-		cout<<"Internal error in LocalFunction::evaluateOn()! trying to evaluate a function with unknown scope."<<endl;
-		exit(1);
-
+		throw std::runtime_error("Internal error in LocalFunction::getValue(): unknown scope");
 	}
 
 	cout<<"Internal error in LocalFunction::evaluateOn()! Trying to evaluate a function with unknown scope."<<endl;
@@ -447,27 +471,24 @@ double LocalFunction::evaluateOn(Molecule *m, int scope) {
 		}
 
 		//recompute the observables
-		int matches = 0;
-		for(molIter=molList.begin(); molIter!=molList.end(); molIter++) {
-
-			//Loop over each observable
-			for(unsigned int i=0; i<n_varRefs; i++) {
-				if(varLocalObservables[i]!=0) {   //If it is local
-
-					//If the observable is of type MOLECULES
-					if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-						matches = varLocalObservables[i]->isObservable((*molIter));
+		for(unsigned int i=0; i<n_varRefs; i++) {
+			if(varLocalObservables[i]==0) continue;
+			if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
+				if (varLocalObservables[i]->usesComplexTracking()) {
+					auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+					varLocalObservables[i]->straightAdd(molObs->isObservableMembers(molList));
+				} else {
+					for(molIter=molList.begin(); molIter!=molList.end(); molIter++) {
+						const int matches = varLocalObservables[i]->isObservable((*molIter));
 						varLocalObservables[i]->straightAdd(matches);
 					}
-					//If the observables is of a different type
-					else {
-						cerr<<"Error in LocalFunction::evaluateOn()! cannot handle Species observable when"<<endl;
-						cerr<<"evaluating on a single molecule."<<endl;
-						exit(1);
-					}
 				}
+			} else if(varLocalObservables[i]->getType()==Observable::SPECIES) {
+				auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
+				varLocalObservables[i]->straightAdd(specObs->isObservableMembers(molList));
+			} else {
+				throw std::runtime_error("Unsupported observable type in LocalFunction::evaluateOn");
 			}
-
 		}
 
 		//evaluate the function
@@ -492,19 +513,23 @@ double LocalFunction::evaluateOn(Molecule *m, int scope) {
 		//cout<<"evaluating on Molecule scope."<<endl;
 
 
-		int matches = 0;
+		std::list<Molecule *> speciesMolecules;
+		bool traversed = false;
 		for(unsigned int i=0; i<n_varRefs; i++) {
 			if(varLocalObservables[i]!=0) {   //If it is local
+				varLocalObservables[i]->clear();  //clear it first
 				if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-					varLocalObservables[i]->clear();  //clear it first
-					matches = varLocalObservables[i]->isObservable(m);
-					for(int k=0; k<matches; k++) {
-						varLocalObservables[i]->straightAdd();
+					const int matches = varLocalObservables[i]->isObservable(m);
+					varLocalObservables[i]->straightAdd(matches);
+				} else if(varLocalObservables[i]->getType()==Observable::SPECIES) {
+					if (!traversed) {
+						m->traverseBondedNeighborhood(speciesMolecules, ReactionClass::NO_LIMIT);
+						traversed = true;
 					}
+					auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
+					varLocalObservables[i]->straightAdd(specObs->isObservableMembers(speciesMolecules));
 				} else {
-					cerr<<"Error in LocalFunction::evaluateOn()! cannot handle Species observable when"<<endl;
-					cerr<<"evaluating on a single molecule."<<endl;
-					exit(1);
+					throw std::runtime_error("Unsupported observable type in LocalFunction::evaluateOn");
 				}
 			}
 		}
@@ -528,9 +553,7 @@ double LocalFunction::evaluateOn(Molecule *m, int scope) {
 
 
 	} else {
-		cout<<"Internal error in LocalFunction::evaluateOn()! trying to evaluate a function with unknown scope."<<endl;
-		exit(1);
-
+		throw std::runtime_error("Internal error in LocalFunction::evaluateOn(): unknown scope");
 	}
 
 	return -1;
@@ -551,19 +574,24 @@ double LocalFunction::evaluateOn(Molecule *m, const list <Molecule *> &members) 
 		}
 	}
 
-	int matches = 0;
-	for(list<Molecule *>::const_iterator memberIter=members.begin();
-			memberIter!=members.end(); ++memberIter) {
-		for(unsigned int i=0; i<n_varRefs; i++) {
-			if(varLocalObservables[i]==0) continue;
-			if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-				matches = varLocalObservables[i]->isObservable(*memberIter);
-				varLocalObservables[i]->straightAdd(matches);
+	for(unsigned int i=0; i<n_varRefs; i++) {
+		if(varLocalObservables[i]==0) continue;
+		if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
+			if (varLocalObservables[i]->usesComplexTracking()) {
+				auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+				varLocalObservables[i]->straightAdd(molObs->isObservableMembers(members));
 			} else {
-				cerr<<"Error in LocalFunction::evaluateOn()! cannot handle this observable type when"<<endl;
-				cerr<<"evaluating on a connected component."<<endl;
-				exit(1);
+				for(list<Molecule *>::const_iterator memberIter=members.begin();
+						memberIter!=members.end(); ++memberIter) {
+					const int matches = varLocalObservables[i]->isObservable(*memberIter);
+					varLocalObservables[i]->straightAdd(matches);
+				}
 			}
+		} else if(varLocalObservables[i]->getType()==Observable::SPECIES) {
+			auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
+			varLocalObservables[i]->straightAdd(specObs->isObservableMembers(members));
+		} else {
+			throw std::runtime_error("Unsupported observable type in LocalFunction::evaluateOn");
 		}
 	}
 
@@ -610,25 +638,24 @@ double LocalFunction::evaluateOn(Complex *c) {
 	}
 
 	//recompute the observables
-	int matches = 0;
-	for ( molIter = (c->complexMembers).begin(); molIter!=(c->complexMembers).end(); ++molIter) {
-		//Loop over each observable
-		for(unsigned int i=0; i<n_varRefs; i++) {
-			if(varLocalObservables[i]!=0) {
-				//If the observable is of type MOLECULES
-				if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-					matches = varLocalObservables[i]->isObservable((*molIter));
+	for(unsigned int i=0; i<n_varRefs; i++) {
+		if(varLocalObservables[i]==0) continue;
+		if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
+			if (varLocalObservables[i]->usesComplexTracking()) {
+				auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+				varLocalObservables[i]->straightAdd(molObs->isObservableMembers(c->complexMembers));
+			} else {
+				for ( molIter = (c->complexMembers).begin(); molIter!=(c->complexMembers).end(); ++molIter) {
+					const int matches = varLocalObservables[i]->isObservable((*molIter));
 					varLocalObservables[i]->straightAdd(matches);
 				}
-				//If the observables is of a different type
-				else {
-					cerr<<"Error in LocalFunction::evaluateOn()! cannot handle Species observable when"<<endl;
-					cerr<<"evaluating on a single molecule."<<endl;
-					exit(1);
-				}
 			}
+		} else if(varLocalObservables[i]->getType()==Observable::SPECIES) {
+			auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
+			varLocalObservables[i]->straightAdd(specObs->isObservableMembers(c->complexMembers));
+		} else {
+			throw std::runtime_error("Unsupported observable type in LocalFunction::evaluateOn(Complex*)");
 		}
-
 	}
 
 	//evaluate the function
@@ -711,8 +738,7 @@ void LocalFunction::setInterpolationMethod(string method)
 	if (normalized != "linear" && normalized != "step") {
 		cerr << "Error preparing function " << name << " in class LocalFunction!!" << endl;
 		cerr << "Unsupported TFUN interpolation method '" << method << "'." << endl;
-		cerr << "Quitting." << endl;
-		exit(1);
+		throw std::runtime_error("Unsupported TFUN interpolation method '" + method + "' in LocalFunction '" + name + "'");
 	}
 	this->interpolationMethod = normalized;
 }
@@ -735,8 +761,7 @@ void LocalFunction::setCounterFromObservable(Observable *observable)
 	if (observable == NULL) {
 		cerr << "Error preparing function " << name << " in class LocalFunction!!" << endl;
 		cerr << "Observable TFUN counter is null." << endl;
-		cerr << "Quitting." << endl;
-		exit(1);
+		throw std::runtime_error("Observable TFUN counter is null in LocalFunction '" + name + "'");
 	}
 	this->ctrType = "Observable";
 	this->counterObservable = observable;
@@ -787,33 +812,21 @@ double LocalFunction::getCounterValue()
 	double ctrVal = 0.0;
 	if (ctrType == "System") {
 		if (this->sysPtr == NULL) {
-			cerr << "Error preparing function " << name << " in class LocalFunction!!" << endl;
-			cerr << "System TFUN counter pointer is null." << endl;
-			cerr << "Quitting." << endl;
-			exit(1);
+			throw std::runtime_error("System TFUN counter pointer is null in LocalFunction '" + name + "'");
 		}
 		ctrVal = this->sysPtr->getCurrentTime();
 	} else if (ctrType == "Observable") {
 		if (this->counterObservable == NULL) {
-			cerr << "Error preparing function " << name << " in class LocalFunction!!" << endl;
-			cerr << "Observable TFUN counter is null." << endl;
-			cerr << "Quitting." << endl;
-			exit(1);
+			throw std::runtime_error("Observable TFUN counter is null in LocalFunction '" + name + "'");
 		}
 		ctrVal = this->counterObservable->getCount();
 	} else if (ctrType == "Parameter") {
 		if (this->sysPtr == NULL || this->counterParamName.empty()) {
-			cerr << "Error preparing function " << name << " in class LocalFunction!!" << endl;
-			cerr << "Parameter TFUN counter is not configured." << endl;
-			cerr << "Quitting." << endl;
-			exit(1);
+			throw std::runtime_error("Parameter TFUN counter is not configured in LocalFunction '" + name + "'");
 		}
 		ctrVal = this->sysPtr->getParameter(counterParamName);
 	} else {
-		cerr << "Error preparing function " << name << " in class LocalFunction!!" << endl;
-		cerr << "TFUN counter type '" << ctrType << "' is not supported." << endl;
-		cerr << "Quitting." << endl;
-		exit(1);
+		throw std::runtime_error("TFUN counter type '" + ctrType + "' is not supported in LocalFunction '" + name + "'");
 	}
 	return ctrVal;
 }
@@ -848,10 +861,7 @@ void LocalFunction::fileUpdate()
 void LocalFunction::fileUpdate(double ctrVal)
 {
 	if (data.size() < 2 || data[0].empty()) {
-		cerr << "Error in function " << this->name << " in class LocalFunction!!" << endl;
-		cerr << "Data for file update is empty or malformed." << endl;
-		cerr << "Quitting." << endl;
-		exit(1);
+		throw std::runtime_error("Data for TFUN file update is empty or malformed in LocalFunction '" + this->name + "'");
 	}
 	double y = tfun_interpolate_value(data[0], data[1], interpolationMethod, ctrVal);
 	p->DefineConst(ctrName, y);
@@ -865,7 +875,7 @@ void LocalFunction::fileUpdate(double ctrVal)
 	if(eLevel<0 || eLevel>1) {
 		cout<<"Error when setting evaluation level of function: "<<getNiceName();
 		cout<<"\nEvaluation level given was:"<<eLevel<<" but currently only supports levels of 0 or 1."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim function runtime error at line 878");
 	}
 
 	this->evaluationLevel = eLevel;
@@ -896,7 +906,7 @@ int LocalFunction::getIndexOfTypeIFunctionValue(Molecule *m) {
 	}
 	cout<<"Error when getting the index of a Type I function value in LocalFunction:"<<endl;
 	cout<<"Could not find the molecule type: '"<<m->getMoleculeType()->getName()<<"' as a type I molecule of this function: "<<this->getNiceName()<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim function runtime error at line 909");
 }
 */
 

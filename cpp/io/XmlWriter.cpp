@@ -17,6 +17,7 @@
 #include <regex>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace bng::io {
@@ -728,15 +729,23 @@ std::string patternToXml(const ParsedPattern& pattern, const std::string& idPref
                 if (!comp.label.empty()) {
                     xml << " label=\"" << comp.label << "\"";
                 }
-                // numberOfBonds
+                // numberOfBonds (preserving explicit bond counts alongside wildcards, e.g. b!1!? -> "1?")
                 int nBonds = 0;
-                std::string bondStr;
+                bool hasAny = false;
+                bool hasPlus = false;
                 for (int b : comp.bonds) {
-                    if (b == -1) { bondStr = "?"; break; }
-                    else if (b == -2) { bondStr = "+"; break; }
-                    else nBonds++;
+                    if (b == -1) hasAny = true;
+                    else if (b == -2) hasPlus = true;
+                    else ++nBonds;
                 }
-                if (bondStr.empty()) bondStr = std::to_string(nBonds);
+                std::string bondStr;
+                if (hasAny) {
+                    bondStr = (nBonds > 0 ? std::to_string(nBonds) : "") + "?";
+                } else if (hasPlus) {
+                    bondStr = (nBonds > 0 ? std::to_string(nBonds) : "") + "+";
+                } else {
+                    bondStr = std::to_string(nBonds);
+                }
                 xml << " numberOfBonds=\"" << bondStr << "\"";
                 xml << "/>\n";
             }
@@ -835,6 +844,17 @@ bool collectDynamicRateArguments(const ast::Expression& expression,
                     arguments.push_back(argument.name());
                 }
             }
+        } else if (function == nullptr && expression.args().size() == 1 &&
+                   std::any_of(model.getObservables().begin(), model.getObservables().end(),
+                               [&](const auto& obs) { return obs.getName() == expression.name(); })) {
+            const auto& argument = expression.args().front();
+            if (argument.kind() != ExpressionKind::Identifier) {
+                diagnostic = "dynamic reaction rate observable scope argument must be an identifier";
+                return false;
+            }
+            if (seen.insert(argument.name()).second) {
+                arguments.push_back(argument.name());
+            }
         }
     }
 
@@ -917,6 +937,60 @@ void addFunctionReference(std::map<std::string, std::string>& references,
     }
 }
 
+bool isTimeSymbolReference(const std::string& name, const ast::Model& model) {
+    if (name == "time") {
+        return true;
+    }
+    if (name == "t") {
+        if (model.getParameters().contains(name)) return false;
+        if (modelHasFunction(model, name)) return false;
+        const bool isObs = std::any_of(
+            model.getObservables().begin(), model.getObservables().end(),
+            [&](const auto& obs) { return obs.getName() == name; });
+        return !isObs;
+    }
+    return false;
+}
+
+std::string formatXmlUnary(const std::string& op, const ast::Expression& child,
+                           const std::string& operand) {
+    if (op == "!" || op == "~") {
+        return "((" + operand + ")==0)";
+    }
+    if ((op == "-" || op == "+") &&
+        (child.kind() == ast::ExpressionKind::Unary ||
+         (child.kind() == ast::ExpressionKind::Number && child.numberValue() < 0.0))) {
+        return op + "(" + operand + ")";
+    }
+    return op + operand;
+}
+
+std::string formatXmlBinary(const std::string& op, const ast::Expression& lhsExpr,
+                            std::string lhs, const std::string& rhs) {
+    if (op == "&&" || op == "||") {
+        const char* xmlOp = (op == "&&") ? " and " : " or ";
+        return "((" + lhs + "!=0)" + xmlOp + "(" + rhs + "!=0))";
+    }
+    if (op == "^^") {
+        return "(((" + lhs + "!=0) and (" + rhs + "==0)) or ((" + lhs +
+               "==0) and (" + rhs + "!=0)))";
+    }
+    if (op == "%") {
+        const std::string q = "((" + lhs + ") / (" + rhs + "))";
+        return "((" + lhs + ") - (" + rhs + ") * if(" + q + " >= 0, floor(" + q +
+               "), ceil(" + q + ")))";
+    }
+    const std::string xmlOp =
+        (op == "**") ? "^" : ((op == "~=") ? "!=" : op);
+    if ((xmlOp == "^") &&
+        (lhsExpr.kind() == ast::ExpressionKind::Unary ||
+         (lhsExpr.kind() == ast::ExpressionKind::Number &&
+          lhsExpr.numberValue() < 0.0))) {
+        lhs = "(" + lhs + ")";
+    }
+    return "(" + lhs + " " + xmlOp + " " + rhs + ")";
+}
+
 void collectFunctionReferences(const ast::Expression& expression,
                                const ast::Model& model,
                                const std::set<std::string>& localNames,
@@ -932,8 +1006,6 @@ void collectFunctionReferences(const ast::Expression& expression,
             addFunctionReference(references, name, "Local");
         } else if (isReactantCountReference(name)) {
             addFunctionReference(references, name, "Function");
-        } else if (name == "time" || name == "t") {
-            addFunctionReference(references, name, "Time");
         } else if (model.getParameters().contains(name)) {
             addFunctionReference(references, name, "Constant");
         } else if (modelHasFunction(model, name)) {
@@ -942,25 +1014,29 @@ void collectFunctionReferences(const ast::Expression& expression,
             const auto isObservable = std::any_of(
                 model.getObservables().begin(), model.getObservables().end(),
                 [&](const auto& observable) { return observable.getName() == name; });
-            if (isObservable) addFunctionReference(references, name, "Observable");
+            if (isObservable) {
+                addFunctionReference(references, name, "Observable");
+            } else if (isTimeSymbolReference(name, model)) {
+                addFunctionReference(references, name, "Time");
+            }
         }
         return;
     }
     case ExpressionKind::Function:
-        if ((expression.name() == "time" || expression.name() == "t") &&
+        if (isReactantCountReference(expression.name()) &&
             expression.args().empty()) {
-            addFunctionReference(references, expression.name(), "Time");
-        } else if (isReactantCountReference(expression.name()) &&
-                   expression.args().empty()) {
             addFunctionReference(references, expression.name(), "Function");
         } else if (modelHasFunction(model, expression.name())) {
             addFunctionReference(references, expression.name(), "Function");
-        } else if (expression.args().empty() &&
+        } else if (expression.args().size() <= 1 &&
                    std::any_of(model.getObservables().begin(), model.getObservables().end(),
                                [&](const auto& observable) {
                                    return observable.getName() == expression.name();
                                })) {
             addFunctionReference(references, expression.name(), "Observable");
+        } else if (expression.args().empty() &&
+                   isTimeSymbolReference(expression.name(), model)) {
+            addFunctionReference(references, expression.name(), "Time");
         }
         for (const auto& child : expression.args()) {
             collectFunctionReferences(child, model, localNames, references);
@@ -1010,23 +1086,14 @@ std::string expressionForXml(const ast::Expression& expression) {
     case ExpressionKind::Identifier:
         return expression.toString();
     case ExpressionKind::Unary:
-        return expression.name() + expressionForXml(expression.args().front());
-    case ExpressionKind::Binary: {
-        std::string lhs = expressionForXml(expression.args()[0]);
-        std::string rhs = expressionForXml(expression.args()[1]);
-        const auto& op = expression.name();
-        if (op == "&&" || op == "||") {
-            const char* xmlOp = (op == "&&") ? " and " : " or ";
-            return "((" + lhs + "!=0)" + xmlOp + "(" + rhs + "!=0))";
-        }
-        if ((op == "^" || op == "**") &&
-            (expression.args()[0].kind() == ExpressionKind::Unary ||
-             (expression.args()[0].kind() == ExpressionKind::Number &&
-              expression.args()[0].numberValue() < 0.0))) {
-            lhs = "(" + lhs + ")";
-        }
-        return "(" + lhs + " " + op + " " + rhs + ")";
-    }
+        return formatXmlUnary(
+            expression.name(), expression.args().front(),
+            expressionForXml(expression.args().front()));
+    case ExpressionKind::Binary:
+        return formatXmlBinary(
+            expression.name(), expression.args()[0],
+            expressionForXml(expression.args()[0]),
+            expressionForXml(expression.args()[1]));
     case ExpressionKind::Function:
     case ExpressionKind::ObservableRef: {
         std::ostringstream output;
@@ -1100,17 +1167,11 @@ bool expandDynamicRateExpression(
     switch (expression.kind()) {
     case ExpressionKind::Number:
     case ExpressionKind::Identifier: {
-        const auto& name = expression.name();
-        if (expression.kind() == ExpressionKind::Identifier &&
-            (lowercaseName(name) == "time" || lowercaseName(name) == "t")) {
-            addFunctionReference(references, name, "Time");
-            expanded = name;
-            return true;
-        }
         if (expression.kind() == ExpressionKind::Number) {
             expanded = expression.toString();
             return true;
         }
+        const auto& name = expression.name();
         if (model.getParameters().contains(name)) {
             addFunctionReference(references, name, "Constant");
             expanded = name;
@@ -1134,6 +1195,11 @@ bool expandDynamicRateExpression(
             expanded = name;
             return true;
         }
+        if (isTimeSymbolReference(name, model)) {
+            addFunctionReference(references, name, "Time");
+            expanded = name;
+            return true;
+        }
         diagnostic = "unknown identifier '" + name + "' in dynamic reaction rate";
         return false;
     }
@@ -1148,7 +1214,7 @@ bool expandDynamicRateExpression(
                 activeFunctions, operand, diagnostic)) {
             return false;
         }
-        expanded = expression.name() + operand;
+        expanded = formatXmlUnary(expression.name(), expression.args().front(), operand);
         return true;
     }
     case ExpressionKind::Binary: {
@@ -1166,33 +1232,11 @@ bool expandDynamicRateExpression(
                 activeFunctions, rhs, diagnostic)) {
             return false;
         }
-        const auto& op = expression.name();
-        if (op == "&&" || op == "||") {
-            const char* xmlOp = (op == "&&") ? " and " : " or ";
-            expanded = "((" + lhs + "!=0)" + xmlOp + "(" + rhs + "!=0))";
-            return true;
-        }
-        if ((op == "^" || op == "**") &&
-            (expression.args()[0].kind() == ExpressionKind::Unary ||
-             (expression.args()[0].kind() == ExpressionKind::Number &&
-              expression.args()[0].numberValue() < 0.0))) {
-            lhs = "(" + lhs + ")";
-        }
-        expanded = "(" + lhs + " " + op + " " + rhs + ")";
+        expanded = formatXmlBinary(expression.name(), expression.args()[0], std::move(lhs), rhs);
         return true;
     }
     case ExpressionKind::Function: {
         const auto& name = expression.name();
-        const auto lowerName = lowercaseName(name);
-        if (lowerName == "time" || lowerName == "t") {
-            if (!expression.args().empty()) {
-                diagnostic = name + "() takes no arguments";
-                return false;
-            }
-            addFunctionReference(references, lowerName, "Time");
-            expanded = lowerName;
-            return true;
-        }
         if (isReactantCountReference(name)) {
             if (!expression.args().empty()) {
                 diagnostic = name + "() takes no arguments";
@@ -1215,6 +1259,15 @@ bool expandDynamicRateExpression(
                 return true;
             }
             return expandModelFunction(*function, expanded);
+        }
+        if (isTimeSymbolReference(name, model)) {
+            if (!expression.args().empty()) {
+                diagnostic = name + "() takes no arguments";
+                return false;
+            }
+            addFunctionReference(references, name, "Time");
+            expanded = name;
+            return true;
         }
         if (expression.args().empty() && hasObservable(name)) {
             addFunctionReference(references, name, "Observable");
@@ -1289,20 +1342,19 @@ bool expandDynamicRateExpression(
             return false;
         }
         const auto counterName = counter.name();
-        const auto lowerCounterName = lowercaseName(counterName);
-        if (lowerCounterName == "time" || lowerCounterName == "t") {
-            if (!counter.args().empty()) {
-                diagnostic = "TFUN time counter cannot take arguments";
-                return false;
-            }
-            addFunctionReference(references, lowerCounterName, "Time");
-        } else if (counter.kind() == ExpressionKind::Identifier &&
-                   model.getParameters().contains(counterName)) {
+        if (counter.kind() == ExpressionKind::Identifier &&
+            model.getParameters().contains(counterName)) {
             addFunctionReference(references, counterName, "Constant");
         } else if (counter.args().empty() && hasObservable(counterName)) {
             addFunctionReference(references, counterName, "Observable");
         } else if (counter.args().empty() && findFunction(counterName) != nullptr) {
             addFunctionReference(references, counterName, "Function");
+        } else if (isTimeSymbolReference(counterName, model)) {
+            if (!counter.args().empty()) {
+                diagnostic = "TFUN time counter cannot take arguments";
+                return false;
+            }
+            addFunctionReference(references, counterName, "Time");
         } else {
             diagnostic = "unsupported TFUN counter '" + counterName + "'";
             return false;
@@ -1345,25 +1397,24 @@ std::string lowercaseName(std::string value) {
     return value;
 }
 
-bool expressionUsesTimeReference(const ast::Expression& expression) {
-    if (expression.kind() == ast::ExpressionKind::Identifier &&
-        (lowercaseName(expression.name()) == "time" ||
-         lowercaseName(expression.name()) == "t")) {
-        return true;
-    }
-    if (expression.kind() == ast::ExpressionKind::Function &&
-        (lowercaseName(expression.name()) == "time" ||
-         lowercaseName(expression.name()) == "t")) {
+bool expressionUsesTimeReference(const ast::Expression& expression,
+                                 const ast::Model& model) {
+    if ((expression.kind() == ast::ExpressionKind::Identifier ||
+         (expression.kind() == ast::ExpressionKind::Function &&
+          expression.args().empty())) &&
+        isTimeSymbolReference(expression.name(), model)) {
         return true;
     }
     return std::any_of(expression.args().begin(), expression.args().end(),
-                       [](const auto& child) { return expressionUsesTimeReference(child); });
+                       [&](const auto& child) {
+                           return expressionUsesTimeReference(child, model);
+                       });
 }
 
 bool expressionCanEvaluateStatically(const ast::Expression& expression,
                                       const ast::Model& model,
                                       double& value) {
-    if (expressionUsesTimeReference(expression)) return false;
+    if (expressionUsesTimeReference(expression, model)) return false;
     for (const auto& dependency : expression.getDependencies()) {
         if (!model.getParameters().contains(dependency)) return false;
     }
@@ -1420,7 +1471,7 @@ bool needsGeneratedDynamicRateFunction(const ast::Model& model,
         if ((name == "functionproduct" && rate.args().size() == 2) ||
             (name == "mm" && rate.args().size() == 2) ||
             (name == "arrhenius" && rate.args().size() >= 2) ||
-            (name == "sat" && rate.args().size() == 2) ||
+            (name == "sat" && rate.args().size() >= 2) ||
             (name == "hill" && rate.args().size() == 3)) {
             return false;
         }
@@ -1452,7 +1503,7 @@ std::string xmlRateLawType(const ast::Model& model, const ast::Expression& rate)
         rate.args().size() >= 2) {
         return "Arrhenius";
     }
-    if (isCall && lowercaseName(rate.name()) == "sat" && rate.args().size() == 2) {
+    if (isCall && lowercaseName(rate.name()) == "sat" && rate.args().size() >= 2) {
         return "Sat";
     }
     if (isCall && lowercaseName(rate.name()) == "hill" && rate.args().size() == 3) {
@@ -1559,6 +1610,7 @@ std::string XmlWriter::writeStructural(const ast::Model& model, const engine::Ge
 
 std::string XmlWriter::writeParameters(const ast::Model& model) {
     std::ostringstream xml;
+    xml << std::setprecision(17);
     xml << "    <ListOfParameters>\n";
 
     for (const auto& param : model.getParameters().all()) {
@@ -1631,6 +1683,7 @@ std::string XmlWriter::writeCompartments(const ast::Model& model) {
     std::ostringstream xml;
     if (model.getCompartments().empty()) return {};
 
+    xml << std::setprecision(17);
     xml << "    <ListOfCompartments>\n";
 
     for (const auto& comp : model.getCompartments()) {
@@ -1665,6 +1718,7 @@ std::string XmlWriter::writeCompartments(const ast::Model& model) {
 
 std::string XmlWriter::writeSpecies(const ast::Model& model, const engine::GeneratedNetwork* network) {
     std::ostringstream xml;
+    xml << std::setprecision(17);
     xml << "    <ListOfSpecies>\n";
 
     const auto markPopulationName = [&](std::string name, const ParsedPattern& pattern) {
@@ -1689,6 +1743,12 @@ std::string XmlWriter::writeSpecies(const ast::Model& model, const engine::Gener
             std::string spId = "S" + std::to_string(i + 1);
             std::string patternStr = species.getSpeciesGraph().toString();
             auto parsed = parsePattern(patternStr);
+            if (!species.getCompartment().empty()) {
+                parsed.compartment = species.getCompartment();
+            }
+            if (!parsed.compartment.empty()) {
+                patternStr = patternToBngl(parsed, species.isConstant());
+            }
             patternStr = markPopulationName(std::move(patternStr), parsed);
 
             xml << "      <Species id=\"" << spId
@@ -1696,6 +1756,9 @@ std::string XmlWriter::writeSpecies(const ast::Model& model, const engine::Gener
                 << "\" name=\"" << escapeXml(patternStr) << "\"";
             if (species.isConstant()) {
                 xml << " Fixed=\"1\"";
+            }
+            if (!parsed.compartment.empty()) {
+                xml << " compartment=\"" << escapeXml(parsed.compartment) << "\"";
             }
             xml << ">\n";
 
@@ -1937,8 +2000,29 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
         xml << "          <ListOfRateConstants>\n";
         if (type == "MM" || type == "Arrhenius" || type == "Sat" || type == "Hill") {
             for (const auto& argument : rate.args()) {
-                xml << "            <RateConstant value=\""
-                    << escapeXml(argument.toString()) << "\"/>\n";
+                if (type != "Arrhenius") {
+                    double staticValue = 0.0;
+                    const bool staticallyEvaluable =
+                        expressionCanEvaluateStatically(argument, model, staticValue);
+                    const bool numericConstant =
+                        argument.kind() != ast::ExpressionKind::Identifier &&
+                        staticallyEvaluable;
+                    std::string value = argument.toString();
+                    if (numericConstant) {
+                        std::ostringstream numeric;
+                        numeric << std::setprecision(17) << staticValue;
+                        value = numeric.str();
+                    }
+                    xml << "            <RateConstant value=\"" << escapeXml(value) << "\"";
+                    if (retainRateExpressions && numericConstant &&
+                        !argument.getDependencies().empty()) {
+                        xml << " bng3Expression=\"" << escapeXml(argument.toString()) << "\"";
+                    }
+                    xml << "/>\n";
+                } else {
+                    xml << "            <RateConstant value=\""
+                        << escapeXml(argument.toString()) << "\"/>\n";
+                }
             }
         } else {
             double staticValue = 0.0;
@@ -1980,11 +2064,228 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
         if (!xmlRuleName.empty() && xmlRuleName.back() == ':') xmlRuleName.pop_back();
         xml << "      <ReactionRule id=\"" << rrId
             << "\" name=\"" << escapeXml(xmlRuleName) << "\"";
-        const double permutationFactor = rule.getModifiers().empty()
+        const auto intraSelfBondSymmetryFactor =
+            [&](const compile::CompiledRuleDirection& dir) -> double {
+                double factor = 1.0;
+                for (const auto& mutation : dir.mutations) {
+                    if (mutation.kind != compile::MutationKind::AddBond &&
+                        mutation.kind != compile::MutationKind::DeleteBond) {
+                        continue;
+                    }
+                    if (mutation.source.side != compile::PatternSide::Reactant ||
+                        mutation.partner.side != compile::PatternSide::Reactant ||
+                        mutation.source.patternIndex != mutation.partner.patternIndex ||
+                        mutation.source.moleculeIndex != mutation.partner.moleculeIndex ||
+                        mutation.source.siteIndex == mutation.partner.siteIndex) {
+                        continue;
+                    }
+                    const std::size_t pi = mutation.source.patternIndex;
+                    const std::size_t mi = mutation.source.moleculeIndex;
+                    if (pi >= dir.reactantPatterns.size() ||
+                        mi >= dir.reactantPatterns[pi].molecules().size()) {
+                        continue;
+                    }
+                    const auto& mol = dir.reactantPatterns[pi].molecules()[mi];
+                    const std::size_t s1 = mutation.source.siteIndex;
+                    const std::size_t s2 = mutation.partner.siteIndex;
+                    if (s1 >= mol.sites.size() || s2 >= mol.sites.size()) {
+                        continue;
+                    }
+                    const auto& siteA = mol.sites[s1];
+                    const auto& siteB = mol.sites[s2];
+                    if (siteA.componentName != siteB.componentName ||
+                        siteA.stateConstraint != siteB.stateConstraint ||
+                        siteA.bondKind != siteB.bondKind) {
+                        continue;
+                    }
+                    std::string stateChangeA;
+                    std::string stateChangeB;
+                    for (const auto& other : dir.mutations) {
+                        if (other.kind != compile::MutationKind::ChangeState) continue;
+                        if (other.source.side != compile::PatternSide::Reactant ||
+                            other.source.patternIndex != pi ||
+                            other.source.moleculeIndex != mi) {
+                            continue;
+                        }
+                        if (other.source.siteIndex == s1) stateChangeA = other.newState;
+                        if (other.source.siteIndex == s2) stateChangeB = other.newState;
+                    }
+                    if (stateChangeA == stateChangeB) {
+                        factor *= 0.5;
+                    }
+                }
+                return factor;
+            };
+        const bool isTotalRate = compile::isTotalRateRule(rule);
+        bool hasAsymmetricReactantFilter = false;
+        if (!isTotalRate && direction.reactantPatterns.size() > 1) {
+            std::map<std::size_t, std::set<std::pair<bool, std::string>>> reactantFilterSets;
+            for (const auto& modifier : rule.getModifiers()) {
+                if (!isReactionFilterModifier(modifier)) continue;
+                ParsedReactionFilter filter;
+                std::string diag;
+                if (parseReactionFilterModifier(modifier, filter, diag) && !filter.products) {
+                    for (const auto& pat : filter.patterns) {
+                        reactantFilterSets[filter.patternIndex].emplace(filter.include, pat);
+                    }
+                }
+            }
+            if (!reactantFilterSets.empty()) {
+                for (std::size_t i = 0; i < direction.reactantPatterns.size(); ++i) {
+                    for (std::size_t j = i + 1; j < direction.reactantPatterns.size(); ++j) {
+                        if (direction.reactantPatterns[i] == direction.reactantPatterns[j]) {
+                            const auto itI = reactantFilterSets.find(i);
+                            const auto itJ = reactantFilterSets.find(j);
+                            const bool emptyI = itI == reactantFilterSets.end();
+                            const bool emptyJ = itJ == reactantFilterSets.end();
+                            if (emptyI != emptyJ || (!emptyI && itI->second != itJ->second)) {
+                                hasAsymmetricReactantFilter = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const auto interMoleculeUnbindingSymmetryFactor =
+            [&](const compile::CompiledRuleDirection& dir) -> double {
+                if (dir.reactantPatterns.size() != 1) return 1.0;
+                const auto& pattern = dir.reactantPatterns.front();
+                const std::size_t n = pattern.molecules().size();
+                if (n < 2 || n > 8) return 1.0;
+
+                const compile::MutationSignature* deleteBond = nullptr;
+                for (const auto& mutation : dir.mutations) {
+                    if (mutation.kind == compile::MutationKind::DeleteBond) {
+                        if (deleteBond != nullptr) return 1.0;
+                        deleteBond = &mutation;
+                    } else if (mutation.kind != compile::MutationKind::ChangeState) {
+                        return 1.0;
+                    }
+                }
+                if (deleteBond == nullptr) return 1.0;
+                if (deleteBond->source.side != compile::PatternSide::Reactant ||
+                    deleteBond->partner.side != compile::PatternSide::Reactant ||
+                    deleteBond->source.patternIndex != 0 ||
+                    deleteBond->partner.patternIndex != 0 ||
+                    deleteBond->source.moleculeIndex == deleteBond->partner.moleculeIndex) {
+                    return 1.0;
+                }
+                const std::size_t m1 = deleteBond->source.moleculeIndex;
+                const std::size_t m2 = deleteBond->partner.moleculeIndex;
+                const std::size_t s1 = deleteBond->source.siteIndex;
+                const std::size_t s2 = deleteBond->partner.siteIndex;
+                if (m1 >= n || m2 >= n ||
+                    s1 >= pattern.molecules()[m1].sites.size() ||
+                    s2 >= pattern.molecules()[m2].sites.size()) {
+                    return 1.0;
+                }
+                const auto& site1 = pattern.molecules()[m1].sites[s1];
+                const auto& site2 = pattern.molecules()[m2].sites[s2];
+                if (site1.componentName != site2.componentName ||
+                    site1.stateConstraint != site2.stateConstraint) {
+                    return 1.0;
+                }
+
+                using SiteSig = std::tuple<std::string, std::string, int>;
+                using EdgeEndpoint = std::tuple<std::size_t, std::string, std::string>;
+                using Edge = std::pair<EdgeEndpoint, EdgeEndpoint>;
+                using StateMut = std::tuple<std::size_t, std::string, std::string>;
+
+                std::vector<std::vector<SiteSig>> nonExactSites(n);
+                std::map<std::size_t, std::vector<EdgeEndpoint>> bondGroups;
+                for (std::size_t m = 0; m < n; ++m) {
+                    const auto& mol = pattern.molecules()[m];
+                    for (const auto& site : mol.sites) {
+                        if (site.bondKind == compile::BondConstraintKind::Exact) {
+                            bondGroups[site.bondGroup.value].emplace_back(
+                                m, site.componentName, site.stateConstraint);
+                        } else {
+                            nonExactSites[m].emplace_back(
+                                site.componentName, site.stateConstraint,
+                                static_cast<int>(site.bondKind));
+                        }
+                    }
+                    std::sort(nonExactSites[m].begin(), nonExactSites[m].end());
+                }
+                std::vector<Edge> baseEdges;
+                for (const auto& [group, endpoints] : bondGroups) {
+                    (void)group;
+                    if (endpoints.size() != 2) continue;
+                    baseEdges.push_back(endpoints[0] <= endpoints[1]
+                        ? Edge{endpoints[0], endpoints[1]}
+                        : Edge{endpoints[1], endpoints[0]});
+                }
+                std::sort(baseEdges.begin(), baseEdges.end());
+
+                std::vector<StateMut> baseStateMuts;
+                for (const auto& mut : dir.mutations) {
+                    if (mut.kind != compile::MutationKind::ChangeState) continue;
+                    if (mut.source.side != compile::PatternSide::Reactant ||
+                        mut.source.patternIndex != 0 ||
+                        mut.source.moleculeIndex >= n ||
+                        mut.source.siteIndex >= pattern.molecules()[mut.source.moleculeIndex].sites.size()) {
+                        return 1.0;
+                    }
+                    baseStateMuts.emplace_back(
+                        mut.source.moleculeIndex,
+                        pattern.molecules()[mut.source.moleculeIndex].sites[mut.source.siteIndex].componentName,
+                        mut.newState);
+                }
+                std::sort(baseStateMuts.begin(), baseStateMuts.end());
+
+                std::vector<std::size_t> perm(n);
+                std::iota(perm.begin(), perm.end(), 0);
+                do {
+                    if (perm[m1] != m2 || perm[m2] != m1) continue;
+                    bool ok = true;
+                    for (std::size_t m = 0; m < n; ++m) {
+                        const auto& a = pattern.molecules()[m];
+                        const auto& b = pattern.molecules()[perm[m]];
+                        if (a.moleculeType != b.moleculeType ||
+                            a.compartment != b.compartment ||
+                            nonExactSites[m] != nonExactSites[perm[m]]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) continue;
+                    std::vector<Edge> mappedEdges;
+                    mappedEdges.reserve(baseEdges.size());
+                    for (const auto& e : baseEdges) {
+                        EdgeEndpoint p0{perm[std::get<0>(e.first)], std::get<1>(e.first), std::get<2>(e.first)};
+                        EdgeEndpoint p1{perm[std::get<0>(e.second)], std::get<1>(e.second), std::get<2>(e.second)};
+                        mappedEdges.push_back(p0 <= p1 ? Edge{p0, p1} : Edge{p1, p0});
+                    }
+                    std::sort(mappedEdges.begin(), mappedEdges.end());
+                    if (mappedEdges != baseEdges) continue;
+                    if (!baseStateMuts.empty()) {
+                        std::vector<StateMut> mappedMuts;
+                        mappedMuts.reserve(baseStateMuts.size());
+                        for (const auto& sm : baseStateMuts) {
+                            mappedMuts.emplace_back(
+                                perm[std::get<0>(sm)], std::get<1>(sm), std::get<2>(sm));
+                        }
+                        std::sort(mappedMuts.begin(), mappedMuts.end());
+                        if (mappedMuts != baseStateMuts) continue;
+                    }
+                    return 0.5;
+                } while (std::next_permutation(perm.begin(), perm.end()));
+                return 1.0;
+            };
+        const double wholeFactor = (!isTotalRate && !hasAsymmetricReactantFilter)
             ? direction.wholeReactantPermutationFactor() : 1.0;
+        const double intraFactor = isTotalRate
+            ? 1.0 : intraSelfBondSymmetryFactor(direction);
+        const double unbindingFactor = isTotalRate
+            ? 1.0 : interMoleculeUnbindingSymmetryFactor(direction);
+        const double permutationFactor = wholeFactor * intraFactor * unbindingFactor;
         if (permutationFactor != 1.0) {
             xml << " symmetry_factor=\"" << std::setprecision(17)
                 << permutationFactor << "\"";
+        }
+        const bool matchOnceRule = hasModifier(rule.getModifiers(), "MatchOnce");
+        if (matchOnceRule) {
+            xml << " matchOnce=\"1\"";
         }
         if (isArrheniusRate) {
             // BNG2 represents a bidirectional Arrhenius rule with one rate
@@ -2005,6 +2306,9 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
             }
             if (!parsed.compartment.empty()) {
                 xml << " compartment=\"" << escapeXml(parsed.compartment) << "\"";
+            }
+            if (matchOnceRule) {
+                xml << " matchOnce=\"1\"";
             }
             xml << ">\n" << patternToXml(parsed, patternId, "            ")
                 << "          </ReactantPattern>\n";
@@ -2027,29 +2331,9 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
         }
         xml << "        </ListOfProductPatterns>\n";
 
-        const auto writeFilters = [&](const ParsedReactionFilter& filter,
-                                      const std::string& listId) {
-            const char* listName = filter.include
-                                       ? (filter.products ? "ListOfIncludeProducts"
-                                                           : "ListOfIncludeReactants")
-                                       : (filter.products ? "ListOfExcludeProducts"
-                                                           : "ListOfExcludeReactants");
-            xml << "        <" << listName << " id=\"" << escapeXml(listId) << "\">\n";
-            for (std::size_t index = 0; index < filter.patterns.size(); ++index) {
-                const auto parsed = parsePattern(filter.patterns[index]);
-                if (parsed.molecules.empty()) {
-                    throw std::runtime_error(
-                        "reaction filter pattern contains no molecule: '" +
-                        filter.patterns[index] + "'");
-                }
-                const auto patternId = listId + "_P" + std::to_string(index + 1);
-                xml << "          <Pattern id=\"" << escapeXml(patternId) << "\">\n"
-                    << patternToXml(parsed, patternId, "            ")
-                    << "          </Pattern>\n";
-            }
-            xml << "        </" << listName << ">\n";
-        };
-
+        using FilterKey = std::tuple<bool, bool, std::size_t>;
+        std::vector<FilterKey> filterOrder;
+        std::map<FilterKey, std::vector<std::string>> groupedFilters;
         for (const auto& modifier : rule.getModifiers()) {
             if (!isReactionFilterModifier(modifier)) continue;
             ParsedReactionFilter filter;
@@ -2064,9 +2348,43 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
                 throw std::runtime_error(
                     "reaction filter refers to an unknown pattern index: '" + modifier + "'");
             }
-            const auto prefix = filter.products ? "_PP" : "_RP";
-            const auto listId = rrId + prefix + std::to_string(filter.patternIndex + 1);
-            writeFilters(filter, listId);
+            const FilterKey key{filter.include, filter.products, filter.patternIndex};
+            if (groupedFilters.find(key) == groupedFilters.end()) {
+                filterOrder.push_back(key);
+            }
+            auto& bucket = groupedFilters[key];
+            bucket.insert(bucket.end(), filter.patterns.begin(), filter.patterns.end());
+        }
+
+        for (const auto& key : filterOrder) {
+            const auto [include, products, patternIndex] = key;
+            const char* listName = include
+                                       ? (products ? "ListOfIncludeProducts"
+                                                   : "ListOfIncludeReactants")
+                                       : (products ? "ListOfExcludeProducts"
+                                                   : "ListOfExcludeReactants");
+            const auto prefix = products ? "_PP" : "_RP";
+            const auto listId = rrId + prefix + std::to_string(patternIndex + 1);
+            const char* idKind = include ? "_IncP" : "_P";
+            const auto& patterns = groupedFilters[key];
+            xml << "        <" << listName << " id=\"" << escapeXml(listId) << "\">\n";
+            for (std::size_t index = 0; index < patterns.size(); ++index) {
+                const auto parsed = parsePattern(patterns[index]);
+                if (parsed.molecules.empty()) {
+                    throw std::runtime_error(
+                        "reaction filter pattern contains no molecule: '" +
+                        patterns[index] + "'");
+                }
+                const auto patternId = listId + idKind + std::to_string(index + 1);
+                xml << "          <Pattern id=\"" << escapeXml(patternId) << "\"";
+                if (!parsed.compartment.empty()) {
+                    xml << " compartment=\"" << escapeXml(parsed.compartment) << "\"";
+                }
+                xml << ">\n"
+                    << patternToXml(parsed, patternId, "            ")
+                    << "          </Pattern>\n";
+            }
+            xml << "        </" << listName << ">\n";
         }
 
         if (rate != nullptr) {
@@ -2279,7 +2597,7 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
             }
             ast::ReactionRule reverse(
                 "_reverse__" + rule.getRuleName(),
-                rule.getLabel().empty() ? "_reverse" : "_reverse__" + rule.getLabel(),
+                rule.getLabel().empty() ? "" : "_reverse__" + rule.getLabel(),
                 rule.getProducts(), rule.getReactants(),
                 std::vector<ast::Expression>{rule.getRates()[1]},
                 std::move(reverseModifiers), false,
@@ -2405,7 +2723,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         const bool hasModelFunctionReference = std::any_of(
             generated.references.begin(), generated.references.end(),
             [](const auto& reference) { return reference.second == "Function"; });
-        if (hasModelFunctionReference) {
+        if (hasModelFunctionReference && generated.arguments.empty()) {
             std::size_t aliasIndex = 1;
             for (const auto& [referenceName, referenceType] : generated.references) {
                 if (referenceType != "Observable") continue;
@@ -2602,6 +2920,33 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
 std::string XmlWriter::writeBarrierPatterns(const ast::Model& model) {
     if (model.getBarrierPatterns().empty()) return {};
 
+    // Validate all barrier patterns with the same unconditional-transition
+    // rules enforced by native execution backends before serializing XML.
+    {
+        compile::energy::BarrierTable validatedTable;
+        std::vector<std::string> diagnostics;
+        const auto resolveEnergy = [&](const ast::BarrierPattern& bp,
+                                       double& outVal,
+                                       std::string& outDiag) -> bool {
+            if (!bp.hasExpression()) {
+                outVal = 0.0;
+                return true;
+            }
+            if (!expressionCanEvaluateStatically(bp.expression(), model, outVal)) {
+                outDiag = "barrier pattern expression is not statically evaluable";
+                return false;
+            }
+            return true;
+        };
+        if (!compile::energy::buildBarrierTable(
+                model, resolveEnergy, validatedTable, diagnostics)) {
+            throw std::runtime_error(
+                "cannot serialize barrier patterns: " +
+                (diagnostics.empty() ? std::string("invalid barrier transition")
+                                     : diagnostics.front()));
+        }
+    }
+
     std::ostringstream xml;
     xml << "    <ListOfBarrierPatterns>\n";
 
@@ -2624,7 +2969,9 @@ std::string XmlWriter::writeBarrierPatterns(const ast::Model& model) {
         compile::energy::ReactionCenterKey center;
         std::string centerDiagnostic;
         if (!compile::energy::compileBarrierCenter(
-                transition, center, centerDiagnostic)) {
+                transition, center, centerDiagnostic) ||
+            !compile::energy::validateUnconditionalBarrierTransition(
+                transition, centerDiagnostic)) {
             throw std::runtime_error("cannot serialize barrier pattern '" + id +
                                      "': " + centerDiagnostic);
         }
@@ -2679,7 +3026,11 @@ std::string XmlWriter::writeEnergyPatterns(const ast::Model& model) {
             << "\" pattern=\"" << escapeXml(patternText)
             << "\" expression=\"" << escapeXml(energyPattern.getExpression().toString())
             << "\">\n";
-        xml << "        <Pattern id=\"" << patternId << "\">\n";
+        xml << "        <Pattern id=\"" << patternId << "\"";
+        if (!parsed.compartment.empty()) {
+            xml << " compartment=\"" << escapeXml(parsed.compartment) << "\"";
+        }
+        xml << ">\n";
         xml << patternToXml(parsed, patternId, "          ");
         xml << "        </Pattern>\n";
         xml << "      </EnergyPattern>\n";

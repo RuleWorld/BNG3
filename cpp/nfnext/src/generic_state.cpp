@@ -11,6 +11,7 @@ GenericGraphState::GenericGraphState(const ModelIR& model) : model_(&model) {
     TypeId max_id = 0;
     for (const auto& mt : model.molecule_types) max_id = std::max(max_id, mt.id);
     type_site_counts_.assign(static_cast<std::size_t>(max_id) + 1, 0);
+    slots_by_type_.resize(static_cast<std::size_t>(max_id) + 1);
     for (const auto& mt : model.molecule_types) {
         if (mt.sites.size() > 65535) throw std::invalid_argument("too many sites for compact graph backend");
         type_site_counts_[mt.id] = static_cast<std::uint16_t>(mt.sites.size());
@@ -65,10 +66,14 @@ ParticleId GenericGraphState::create(TypeId type, CompartmentId comp) {
         slot = static_cast<std::uint32_t>(types_.size());
         types_.push_back(type); generations_.push_back(1); alive_.push_back(1);
         compartments_.push_back(comp);
+        type_slot_pos_.push_back(0);
         site_states_.resize((static_cast<std::size_t>(slot) + 1) * stride_, 0);
         bond_particles_.resize((static_cast<std::size_t>(slot) + 1) * stride_);
         bond_sites_.resize((static_cast<std::size_t>(slot) + 1) * stride_, 0);
     }
+    auto& typeSlots = slots_by_type_[type];
+    type_slot_pos_[slot] = static_cast<std::uint32_t>(typeSlots.size());
+    typeSlots.push_back(slot);
     const ParticleId id{slot, generations_[slot]};
     for (std::uint16_t s = 0; s < stride_; ++s) {
         const auto o = static_cast<std::size_t>(slot) * stride_ + s;
@@ -99,8 +104,15 @@ std::size_t GenericGraphState::offset(ParticleId id, std::uint16_t site) const {
 
 void GenericGraphState::destroy(ParticleId id) {
     require(id);
-    const auto count = typeSiteCount(types_[id.index]);
+    const TypeId oldType = types_[id.index];
+    const auto count = typeSiteCount(oldType);
     for (std::uint16_t s = 0; s < count; ++s) if (bound(id, s)) unbind(id, s);
+    auto& typeSlots = slots_by_type_[oldType];
+    const std::uint32_t pos = type_slot_pos_[id.index];
+    const std::uint32_t backSlot = typeSlots.back();
+    typeSlots[pos] = backSlot;
+    type_slot_pos_[backSlot] = pos;
+    typeSlots.pop_back();
     if (id.index < compartments_.size()) compartments_[id.index] = 0;
     alive_[id.index] = 0; ++generations_[id.index]; free_.push_back(id.index); --live_count_;
 }
@@ -129,6 +141,7 @@ void GenericGraphState::bind(ParticleId a, std::uint16_t sa, ParticleId b, std::
     if (bond_particles_[oa].valid() || bond_particles_[ob].valid()) throw std::invalid_argument("site already bound");
     bond_particles_[oa] = b; bond_sites_[oa] = sb;
     bond_particles_[ob] = a; bond_sites_[ob] = sa;
+    ++topology_version_;
 }
 
 void GenericGraphState::unbind(ParticleId a, std::uint16_t sa) {
@@ -140,6 +153,7 @@ void GenericGraphState::unbind(ParticleId a, std::uint16_t sa) {
         const auto ob = static_cast<std::size_t>(b.index) * stride_ + sb;
         if (bond_particles_[ob] == a) { bond_particles_[ob] = {}; bond_sites_[ob] = 0; }
     }
+    ++topology_version_;
 }
 
 std::vector<ParticleId> GenericGraphState::liveParticles() const {
@@ -150,49 +164,185 @@ std::vector<ParticleId> GenericGraphState::liveParticles() const {
     return particles;
 }
 
+const std::vector<std::uint32_t>& GenericGraphState::liveSlotsOfType(TypeId type) const {
+    static const std::vector<std::uint32_t> empty;
+    if (type >= slots_by_type_.size()) return empty;
+    return slots_by_type_[type];
+}
+
+bool GenericGraphState::anySiteBound(ParticleId id) const noexcept {
+    if (!alive(id)) return false;
+    const auto count = type_site_counts_[types_[id.index]];
+    const auto base = static_cast<std::size_t>(id.index) * stride_;
+    for (std::uint16_t site = 0; site < count; ++site) {
+        if (bond_particles_[base + site].valid()) return true;
+    }
+    return false;
+}
+
+std::uint16_t GenericGraphState::boundSiteCount(ParticleId id) const noexcept {
+    if (!alive(id)) return 0;
+    const auto count = type_site_counts_[types_[id.index]];
+    const auto base = static_cast<std::size_t>(id.index) * stride_;
+    std::uint16_t bound_count = 0;
+    for (std::uint16_t site = 0; site < count; ++site) {
+        if (bond_particles_[base + site].valid()) ++bound_count;
+    }
+    return bound_count;
+}
+
+std::uint32_t GenericGraphState::nextBfsEpoch() const {
+    if (bfs_stamp_.size() < types_.size()) bfs_stamp_.resize(types_.size(), 0);
+    if (++bfs_epoch_ == 0) {
+        std::fill(bfs_stamp_.begin(), bfs_stamp_.end(), 0);
+        bfs_epoch_ = 1;
+    }
+    return bfs_epoch_;
+}
+
 bool GenericGraphState::sameComplex(ParticleId a, ParticleId b) const {
     require(a);
     require(b);
     if (a == b) return true;
-    std::vector<std::uint8_t> visited(types_.size(), 0);
-    std::queue<ParticleId> pending;
-    pending.push(a);
-    visited[a.index] = 1;
-    while (!pending.empty()) {
-        const auto current = pending.front();
-        pending.pop();
-        const auto count = typeSiteCount(types_[current.index]);
+    if (!anySiteBound(a) || !anySiteBound(b)) return false;
+    if (a.index < complex_id_version_.size() &&
+        b.index < complex_id_version_.size() &&
+        complex_id_version_[a.index] == topology_version_ &&
+        complex_id_version_[b.index] == topology_version_) {
+        return complex_id_cache_[a.index] == complex_id_cache_[b.index];
+    }
+    const auto epoch = nextBfsEpoch();
+    bfs_queue_.clear();
+    bfs_queue_.push_back(a);
+    bfs_stamp_[a.index] = epoch;
+    for (std::size_t head = 0; head < bfs_queue_.size(); ++head) {
+        const auto current = bfs_queue_[head];
+        const auto count = type_site_counts_[types_[current.index]];
+        const auto base = static_cast<std::size_t>(current.index) * stride_;
         for (std::uint16_t site = 0; site < count; ++site) {
-            const auto partner = bond(current, site).particle;
-            if (!alive(partner) || visited[partner.index] != 0) continue;
+            const auto partner = bond_particles_[base + site];
+            if (!alive(partner) || bfs_stamp_[partner.index] == epoch) continue;
             if (partner == b) return true;
-            visited[partner.index] = 1;
-            pending.push(partner);
+            bfs_stamp_[partner.index] = epoch;
+            bfs_queue_.push_back(partner);
         }
+    }
+    return false;
+}
+
+bool GenericGraphState::stillConnectedWithoutBond(ParticleId a, std::uint16_t sa,
+                                                  ParticleId b, std::uint16_t sb) const {
+    require(a);
+    require(b);
+    if (a == b) return true;
+    if (boundSiteCount(a) <= 1 || boundSiteCount(b) <= 1) return false;
+    const auto epoch = nextBfsEpoch();
+    bfs_queue_.clear();
+    bfs_queue_.push_back(a);
+    bfs_stamp_[a.index] = epoch;
+    for (std::size_t head = 0; head < bfs_queue_.size(); ++head) {
+        const auto current = bfs_queue_[head];
+        const auto count = type_site_counts_[types_[current.index]];
+        const auto base = static_cast<std::size_t>(current.index) * stride_;
+        for (std::uint16_t site = 0; site < count; ++site) {
+            if ((current == a && site == sa) || (current == b && site == sb)) continue;
+            const auto partner = bond_particles_[base + site];
+            if (!alive(partner) || bfs_stamp_[partner.index] == epoch) continue;
+            if (partner == b) return true;
+            bfs_stamp_[partner.index] = epoch;
+            bfs_queue_.push_back(partner);
+        }
+    }
+    return false;
+}
+
+bool GenericGraphState::hasCycleInCurrentState() const {
+    const auto epoch = nextBfsEpoch();
+    for (std::uint32_t slot = 0; slot < static_cast<std::uint32_t>(alive_.size()); ++slot) {
+        if (alive_[slot] == 0 || bfs_stamp_[slot] == epoch) continue;
+        const ParticleId root{slot, generations_[slot]};
+        if (!anySiteBound(root)) {
+            bfs_stamp_[slot] = epoch;
+            continue;
+        }
+        bfs_queue_.clear();
+        bfs_queue_.push_back(root);
+        bfs_stamp_[slot] = epoch;
+        std::size_t half_edges = 0;
+        for (std::size_t head = 0; head < bfs_queue_.size(); ++head) {
+            const auto current = bfs_queue_[head];
+            const auto count = type_site_counts_[types_[current.index]];
+            const auto base = static_cast<std::size_t>(current.index) * stride_;
+            for (std::uint16_t site = 0; site < count; ++site) {
+                const auto partner = bond_particles_[base + site];
+                if (!alive(partner)) continue;
+                ++half_edges;
+                if (partner == current) return true; // self-bond cycle
+                if (bfs_stamp_[partner.index] != epoch) {
+                    bfs_stamp_[partner.index] = epoch;
+                    bfs_queue_.push_back(partner);
+                }
+            }
+        }
+        const std::size_t edges = half_edges / 2;
+        if (edges >= bfs_queue_.size()) return true;
     }
     return false;
 }
 
 std::uint32_t GenericGraphState::complexId(ParticleId id) const {
     require(id);
-    std::vector<std::uint8_t> visited(types_.size(), 0);
-    std::queue<ParticleId> pending;
-    pending.push(id);
-    visited[id.index] = 1;
+    if (!anySiteBound(id)) return id.index;
+    if (id.index < complex_id_version_.size() &&
+        complex_id_version_[id.index] == topology_version_) {
+        return complex_id_cache_[id.index];
+    }
+    const auto epoch = nextBfsEpoch();
+    bfs_queue_.clear();
+    bfs_queue_.push_back(id);
+    bfs_stamp_[id.index] = epoch;
     std::uint32_t minimum = id.index;
-    while (!pending.empty()) {
-        const auto current = pending.front();
-        pending.pop();
+    for (std::size_t head = 0; head < bfs_queue_.size(); ++head) {
+        const auto current = bfs_queue_[head];
         minimum = std::min(minimum, current.index);
-        const auto count = typeSiteCount(types_[current.index]);
+        const auto count = type_site_counts_[types_[current.index]];
+        const auto base = static_cast<std::size_t>(current.index) * stride_;
         for (std::uint16_t site = 0; site < count; ++site) {
-            const auto partner = bond(current, site).particle;
-            if (!alive(partner) || visited[partner.index] != 0) continue;
-            visited[partner.index] = 1;
-            pending.push(partner);
+            const auto partner = bond_particles_[base + site];
+            if (!alive(partner) || bfs_stamp_[partner.index] == epoch) continue;
+            bfs_stamp_[partner.index] = epoch;
+            bfs_queue_.push_back(partner);
         }
     }
+    if (complex_id_cache_.size() < types_.size()) {
+        complex_id_cache_.resize(types_.size(), 0);
+        complex_id_version_.resize(types_.size(), 0);
+    }
+    for (const auto p : bfs_queue_) {
+        complex_id_cache_[p.index] = minimum;
+        complex_id_version_[p.index] = topology_version_;
+    }
     return minimum;
+}
+
+void GenericGraphState::complexMembers(ParticleId root, std::vector<ParticleId>& out) const {
+    require(root);
+    out.clear();
+    out.push_back(root);
+    if (!anySiteBound(root)) return;
+    const auto epoch = nextBfsEpoch();
+    bfs_stamp_[root.index] = epoch;
+    for (std::size_t head = 0; head < out.size(); ++head) {
+        const auto current = out[head];
+        const auto count = type_site_counts_[types_[current.index]];
+        const auto base = static_cast<std::size_t>(current.index) * stride_;
+        for (std::uint16_t site = 0; site < count; ++site) {
+            const auto partner = bond_particles_[base + site];
+            if (!alive(partner) || bfs_stamp_[partner.index] == epoch) continue;
+            bfs_stamp_[partner.index] = epoch;
+            out.push_back(partner);
+        }
+    }
 }
 
 std::string GenericGraphState::snapshot() const {

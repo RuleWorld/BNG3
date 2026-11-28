@@ -99,6 +99,7 @@ class _SpeciesType:
     )
     feature_occurs: Dict[str, int] = field(default_factory=dict)
     feature_numeric_values: Dict[str, str] = field(default_factory=dict)
+    indexed_feature_ids: Set[str] = field(default_factory=set)
     instances: List[_Instance] = field(default_factory=list)
     component_indexes: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     bonds: List[Tuple[str, str]] = field(default_factory=list)
@@ -131,6 +132,9 @@ class MultiParseResult:
         default_factory=dict
     )
     species_explicit_binding_positions: Dict[str, List[Tuple[int, int]]] = field(
+        default_factory=dict
+    )
+    species_allowed_feature_states: Dict[str, Dict[Tuple[int, str], Set[str]]] = field(
         default_factory=dict
     )
     abstract_species_ids: Set[str] = field(default_factory=set)
@@ -910,9 +914,10 @@ def _feature_defs(
     result: List[Tuple[str, str, List[str], int]] = []
     for feature_id, (feature_name, labels) in species_type.feature_definitions.items():
         occur = species_type.feature_occurs.get(feature_id, 1)
+        use_indexed = occur > 1 and feature_id in species_type.indexed_feature_ids
         for occurrence in range(1, occur + 1):
             label = _clean(feature_name)
-            if occur > 1:
+            if use_indexed:
                 label = f"{label}_{occurrence}"
             result.append((feature_id, label, list(labels.values()), occurrence))
     return result
@@ -1282,7 +1287,10 @@ def _attach_species_type_bonds(
                 )
             )
             continue
-        if endpoint1[1].binding_site_type_id == endpoint2[1].binding_site_type_id:
+        if (
+            endpoint1[0] is endpoint2[0]
+            and endpoint1[1].binding_site_type_id == endpoint2[1].binding_site_type_id
+        ):
             warnings.append(
                 _warning(
                     f'Multi bond in speciesType "{type_id}" uses endpoints '
@@ -1924,6 +1932,9 @@ def _species_pattern_from_multi(
     anchor_links_by_leaf: Optional[Dict[str, List[str]]] = None,
     force_expand_feature_ids: Optional[Set[str]] = None,
     out_branch_assignments: Optional[List[Dict[Tuple[int, int], str]]] = None,
+    species_allowed_feature_states: Optional[
+        Dict[str, Dict[Tuple[int, str], Set[str]]]
+    ] = None,
 ) -> Optional[str]:
     flat = _flatten_type(
         type_id,
@@ -2188,6 +2199,22 @@ def _species_pattern_from_multi(
 
     # Build branch assignments: either fast-path single assignment or exact
     # pairwise-disjoint orthogonal DNF.
+    if species_allowed_feature_states is not None and resolved_clauses:
+        allowed_map: Dict[Tuple[int, str], Set[str]] = {}
+        for relation, atoms in resolved_clauses:
+            for atom in atoms:
+                atom_vals = set(atom.get("unique_values") or ())
+                for pos in atom.get("targets") or ():
+                    comp = flat.molecules[pos[0]].components[pos[1]]
+                    key = (pos[0], comp.label)
+                    if relation == "not":
+                        vals = set(comp.states) - atom_vals
+                    else:
+                        vals = atom_vals
+                    if vals:
+                        allowed_map.setdefault(key, set()).update(vals)
+        if allowed_map:
+            species_allowed_feature_states[species_id] = allowed_map
     if force_expand_feature_ids:
         needs_dnf = True
     branch_assignments: List[Dict[Tuple[int, int], str]] = []
@@ -2262,16 +2289,41 @@ def _species_pattern_from_multi(
                 )
             )
             return None
+        # For repeated identical-label component groups (occur > 1) under DNF
+        # expansion, expand any remaining don't-care slots in those groups and
+        # deduplicate symmetric permutations so emitted DNF variants remain
+        # pairwise disjoint under BNGL multiset matching.
+        repeated_label_groups: Dict[Tuple[int, str], List[Tuple[int, int]]] = {}
+        for mol_idx, molecule in enumerate(flat.molecules):
+            for comp_idx, comp in enumerate(molecule.components):
+                if comp.feature_ids and not comp.is_binding_site:
+                    repeated_label_groups.setdefault((mol_idx, comp.label), []).append(
+                        (mol_idx, comp_idx)
+                    )
+        symmetric_groups = [
+            group
+            for group in repeated_label_groups.values()
+            if len(group) > 1 and any(pos in domains for pos in group)
+        ]
+        expand_slots: List[Tuple[int, int]] = []
         if force_expand_feature_ids:
-            forced_slots = [
+            expand_slots.extend(
                 (mol_idx, comp_idx)
                 for mol_idx, molecule in enumerate(flat.molecules)
                 for comp_idx, comp in enumerate(molecule.components)
                 if comp.feature_ids & force_expand_feature_ids
-            ]
+            )
+        for group in symmetric_groups:
+            for pos in group:
+                if pos not in domains:
+                    comp = flat.molecules[pos[0]].components[pos[1]]
+                    domains[pos] = tuple(comp.states)
+                if pos not in expand_slots:
+                    expand_slots.append(pos)
+        if expand_slots:
             expanded: List[Dict[Tuple[int, int], str]] = []
             for branch in branch_assignments:
-                missing = [pos for pos in forced_slots if pos not in branch]
+                missing = [pos for pos in expand_slots if pos not in branch]
                 if not missing:
                     expanded.append(branch)
                     continue
@@ -2295,6 +2347,27 @@ def _species_pattern_from_multi(
                     queue = next_queue
                 expanded.extend(queue)
             branch_assignments = expanded
+        if symmetric_groups:
+            symmetric_slot_set = {pos for group in symmetric_groups for pos in group}
+            seen_signatures: Set[Tuple[Any, ...]] = set()
+            deduped: List[Dict[Tuple[int, int], str]] = []
+            for branch in branch_assignments:
+                non_sym = tuple(
+                    sorted(
+                        (pos, val)
+                        for pos, val in branch.items()
+                        if pos not in symmetric_slot_set
+                    )
+                )
+                sym_sig = tuple(
+                    tuple(sorted(branch.get(pos, "") for pos in group))
+                    for group in symmetric_groups
+                )
+                sig = (non_sym, sym_sig)
+                if sig not in seen_signatures:
+                    seen_signatures.add(sig)
+                    deduped.append(branch)
+            branch_assignments = deduped
     if out_branch_assignments is not None:
         out_branch_assignments.clear()
         out_branch_assignments.extend(branch_assignments)
@@ -3760,6 +3833,121 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
                     )
                 )
 
+    # Determine which repeated-occurrence features (occur > 1) are only ever
+    # instantiated as fully concrete single-value tuples across every species
+    # in the model. Strictly concrete features keep indexed slot names
+    # (x_1, x_2, ...), while any feature used in a partial, wildcard, or
+    # disjunctive pattern uses identical labels so BNGL preserves multiset
+    # symmetry and statistical factors.
+    def _mark_strictly_concrete_repeated_features() -> None:
+        species_list_el = _first_child(model, "listOfSpecies")
+        direct_species_by_type: Dict[str, List[Any]] = {}
+        indirect_types: Set[str] = set()
+
+        def _collect_descendants(tid: str, seen: Set[str]) -> None:
+            st_obj = types.get(tid)
+            if st_obj is None:
+                return
+            for inst in st_obj.instances:
+                child_tid = inst.type_id
+                if child_tid in seen:
+                    continue
+                seen.add(child_tid)
+                indirect_types.add(child_tid)
+                _collect_descendants(child_tid, seen)
+
+        for sp_el in _children(species_list_el, "species"):
+            sp_tid = _namespaced_attribute(
+                sp_el, namespace, "speciesType"
+            ) or _attribute(sp_el, "speciesType")
+            if sp_tid and sp_tid in types:
+                direct_species_by_type.setdefault(sp_tid, []).append(sp_el)
+                _collect_descendants(sp_tid, {sp_tid})
+
+        def _inspect_feature_container(
+            container: Any, target_fid: str, in_non_and: bool
+        ) -> Tuple[bool, int]:
+            ok = True
+            total_occur = 0
+            for child in list(container):
+                local = _local_name(child.tag)
+                if local == "speciesFeature":
+                    fid = _namespaced_attribute(
+                        child, namespace, "speciesFeatureType"
+                    ) or _attribute(child, "speciesFeatureType")
+                    if fid != target_fid:
+                        continue
+                    if in_non_and:
+                        return False, 0
+                    val_parent = _first_child(
+                        child, "listOfSpeciesFeatureValues", namespace
+                    )
+                    vals = _children(val_parent, "speciesFeatureValue", namespace)
+                    if len(vals) != 1:
+                        return False, 0
+                    raw_occ = _namespaced_attribute(
+                        child, namespace, "occur"
+                    ) or _attribute(child, "occur")
+                    try:
+                        sf_occ = int(raw_occ) if raw_occ else 1
+                    except ValueError:
+                        return False, 0
+                    if sf_occ < 1:
+                        return False, 0
+                    total_occur += sf_occ
+                elif local == "subListOfSpeciesFeatures":
+                    rel = (
+                        _namespaced_attribute(child, namespace, "relation")
+                        or _attribute(child, "relation")
+                        or "and"
+                    ).lower()
+                    sub_ok, sub_occ = _inspect_feature_container(
+                        child, target_fid, in_non_and or (rel != "and")
+                    )
+                    if not sub_ok:
+                        return False, 0
+                    total_occur += sub_occ
+            return ok, total_occur
+
+        reaction_species_ids: Set[str] = set()
+        reactions_el = _first_child(model, "listOfReactions")
+        for rxn_el in (list(reactions_el) if reactions_el is not None else ()):
+            for container_name in ("listOfReactants", "listOfProducts"):
+                ref_list = _first_child(rxn_el, container_name)
+                for ref_el in _children(ref_list, "speciesReference"):
+                    ref_sp = _attribute(ref_el, "species")
+                    if ref_sp:
+                        reaction_species_ids.add(ref_sp)
+
+        for tid, st_obj in types.items():
+            if st_obj.is_binding_site or tid in indirect_types:
+                continue
+            direct_species = direct_species_by_type.get(tid, [])
+            if not direct_species:
+                continue
+            if not any(
+                _attribute(sp_el, "id") in reaction_species_ids
+                for sp_el in direct_species
+            ):
+                continue
+            for fid, max_occur in st_obj.feature_occurs.items():
+                if max_occur <= 1:
+                    continue
+                all_concrete = True
+                for sp_el in direct_species:
+                    flist = _first_child(sp_el, "listOfSpeciesFeatures", namespace)
+                    if flist is None:
+                        all_concrete = False
+                        break
+                    ok, total_occ = _inspect_feature_container(flist, fid, False)
+                    if not ok or total_occ != max_occur:
+                        all_concrete = False
+                        break
+                if all_concrete:
+                    st_obj.indexed_feature_ids.add(fid)
+
+    _mark_strictly_concrete_repeated_features()
+
     anchor_links_by_leaf = _compute_anchor_links_by_leaf(types)
     type_patterns: Dict[str, str] = {}
     component_aliases: Dict[str, Dict[str, List[Tuple[Any, ...]]]] = {}
@@ -3827,6 +4015,7 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
     species_component_positions: Dict[str, List[Tuple[int, int]]] = {}
     species_variant_component_positions: Dict[str, List[List[Tuple[int, int]]]] = {}
     species_explicit_binding_positions: Dict[str, List[Tuple[int, int]]] = {}
+    species_allowed_feature_states: Dict[str, Dict[Tuple[int, str], Set[str]]] = {}
     abstract_species_ids: Set[str] = set()
     seed_patterns: List[Tuple[str, str]] = []
     species_type_by_species: Dict[str, str] = {}
@@ -4219,6 +4408,7 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
             species_pattern_variants=species_pattern_variants,
             species_variant_component_positions=species_variant_component_positions,
             anchor_links_by_leaf=anchor_links_by_leaf,
+            species_allowed_feature_states=species_allowed_feature_states,
         )
         if pattern:
             species_patterns[species_id] = pattern
@@ -4867,6 +5057,7 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
             anchor_links_by_leaf=anchor_links_by_leaf,
             force_expand_feature_ids=forced_fids,
             out_branch_assignments=branch_assigns,
+            species_allowed_feature_states=species_allowed_feature_states,
         )
         if pattern:
             species_patterns[sp_id] = pattern
@@ -4941,6 +5132,7 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
         species_component_positions=species_component_positions,
         species_variant_component_positions=species_variant_component_positions,
         species_explicit_binding_positions=species_explicit_binding_positions,
+        species_allowed_feature_states=species_allowed_feature_states,
         abstract_species_ids=abstract_species_ids,
         type_patterns=type_patterns,
         component_aliases=component_aliases,

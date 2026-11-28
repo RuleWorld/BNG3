@@ -11,8 +11,8 @@ import math
 import ast
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from typing import Callable, List, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .types import SBMLEvent, SBMLRule, standardize_name
 
@@ -54,7 +54,7 @@ def _no_compartment_state_pattern(_compartment_id: str) -> Optional[str]:
 def _no_species_concentration_volume(
     _species_id: str, _event: SBMLEvent, _time: float
 ) -> Optional[float]:
-    return None
+    return 1.0
 
 
 def _no_event_reaction_rate(_identifier: str, _event: SBMLEvent) -> Optional[float]:
@@ -662,6 +662,13 @@ class EventTranslationContext:
     resolve_compartment_volume_rescales: Callable[
         [str, SBMLEvent, float, float, set[str]], Sequence[Tuple[str, str, float]]
     ] = lambda _compartment, _event, _time, _new_volume, _assigned: ()
+    # Mapping from (event.id, event.trigger, event.delay) to synthetic
+    # (arm_var, (snap_var_0, ...)) rate-0 state variables used to separate
+    # trigger-time concentration evaluation from execution-time compartment
+    # volume scaling on delayed useValuesFromTriggerTime="true" events.
+    delayed_volume_snapshots: Mapping[
+        Tuple[str, str, str], Tuple[str, Tuple[str, ...]]
+    ] = field(default_factory=dict)
 
     @property
     def resolveSpeciesPattern(self):
@@ -3000,7 +3007,7 @@ def _assignment_action(
     time: float,
     value: float,
     pattern: Optional[str],
-) -> Tuple[str, str, float]:
+) -> Optional[Tuple[str, str, float]]:
     """Return the scheduled action that applies one SBML assignment value.
 
     An SBML assignment sets the assigned symbol's *value*.  For a species
@@ -3010,7 +3017,10 @@ def _assignment_action(
     Sec. 4.6.5 and Sec. 4.6.8).  BNGL keeps the amount as the species' state
     and ``setConcentration`` assigns that state (BNG2 writes the species'
     ``Concentrations`` entry, which is the amount), so the conversion belongs
-    to the lowering rather than to the action.
+    to the lowering rather than to the action.  When the compartment volume at
+    ``time`` cannot be resolved statically, returns ``None`` so the caller
+    routes the event to the native event runtime rather than silently dropping
+    volume scaling.
 
     A parameter that carries a rate rule is a *derived* quantity: the rule
     determines its rate of change for the whole simulation (Sec. 4.9.4
@@ -3029,7 +3039,9 @@ def _assignment_action(
             return ("conc", state_pattern, value)
         return ("param", standardize_name(variable), value)
     volume = context.resolve_species_concentration_volume(variable, event, time)
-    amount = value * volume if volume is not None else value
+    if volume is None:
+        return None
+    amount = value * volume
     return ("conc", pattern, amount)
 
 
@@ -3482,7 +3494,10 @@ def _native_state_is_monotone(
             and math.isfinite(float(initial))
             and math.isfinite(float(exponent))
         ):
-            return float(initial) * float(exponent) >= 0.0
+            # y(t) = y0 * exp(r * t) has derivative y0 * r * exp(r * t), which
+            # never changes sign for any finite (y0, r) — both growth and decay
+            # are monotone and cross any threshold transversally.
+            return True
     square_linear = context.resolve_square_linear_rate_for_event(identifier, event)
     if square_linear is not None:
         try:
@@ -4290,7 +4305,7 @@ def _is_ssa_affine_trigger_expression(
 
 def _lower_native_event(
     event: SBMLEvent, context: EventTranslationContext
-) -> Optional[NativeEventEntry]:
+) -> Optional[List[NativeEventEntry]]:
     """Lower one SBML event to the native event runtime, or return ``None``."""
 
     is_ssa = str(context.method or "ode").lower() in {"ssa", "stochastic"}
@@ -4367,7 +4382,9 @@ def _lower_native_event(
         and not _is_ssa_affine_trigger_expression(trigger, ssa_continuous_observables)
     ):
         return None
-    assignments: List[Tuple[str, str]] = []
+    resolved_assignments: List[
+        Tuple[str, str, Optional[NativeStateTarget], Optional[str]]
+    ] = []
     for assignment in event.assignments:
         variable, expression = _event_assignment(assignment)
         target = context.resolve_native_state(variable)
@@ -4375,6 +4392,116 @@ def _lower_native_event(
             parameter = context.resolve_native_parameter(variable)
             if parameter is None:
                 return None
+            resolved_assignments.append((variable, expression, None, parameter))
+        else:
+            resolved_assignments.append((variable, expression, target, None))
+    if not resolved_assignments:
+        return None
+
+    use_trigger_values = event.use_values_from_trigger_time is not False
+    needs_exec_volume_scale = (
+        delay is not None
+        and use_trigger_values
+        and any(
+            target is not None and target.volume_observable is not None
+            for _, _, target, _ in resolved_assignments
+        )
+    )
+    if needs_exec_volume_scale:
+        # Per SBML L3V2 Core Sec. 4.12.5, useValuesFromTriggerTime="true"
+        # evaluates the concentration RHS at trigger time, while converting
+        # concentration to amount uses the compartment size at execution time.
+        # Lower into a trigger-time snapshot event paired with an immediate
+        # high-priority execution-time applier.
+        event_key = (
+            str(event.id or ""),
+            str(event.trigger or ""),
+            str(event.delay or ""),
+        )
+        snapshot_spec = context.delayed_volume_snapshots.get(event_key)
+        if snapshot_spec is None:
+            return None
+        arm_var, snap_vars = snapshot_spec
+        arm_target = context.resolve_native_state(arm_var)
+        if arm_target is None or len(snap_vars) != len(resolved_assignments):
+            return None
+        trigger_assignments: List[Tuple[str, str]] = []
+        apply_assignments: List[Tuple[str, str]] = []
+        assigned_comp_snap: Dict[str, str] = {}
+        snap_targets: List[Optional[NativeStateTarget]] = []
+        for (variable, expression, target, parameter), snap_var in zip(
+            resolved_assignments, snap_vars
+        ):
+            if target is None:
+                snap_targets.append(None)
+                continue
+            snap_target = context.resolve_native_state(snap_var)
+            if snap_target is None:
+                return None
+            snap_targets.append(snap_target)
+            assigned_comp_snap[target.observable] = snap_target.observable
+        for (variable, expression, target, parameter), snap_target in zip(
+            resolved_assignments, snap_targets
+        ):
+            if target is None:
+                assert parameter is not None
+                folded_param = _native_fold_term_text(expression, context)
+                if folded_param is None or not math.isfinite(folded_param):
+                    return None
+                apply_assignments.append((parameter, _format_number(folded_param)))
+                continue
+            assert snap_target is not None
+            if target.volume_observable:
+                unscaled_target = replace(
+                    target, volume_observable=None, amount_factor=1.0
+                )
+                snap_expr = _native_value_expression(
+                    expression, unscaled_target, context
+                )
+                if snap_expr is None:
+                    return None
+                trigger_assignments.append((snap_target.observable, snap_expr))
+                exec_vol = assigned_comp_snap.get(
+                    target.volume_observable, target.volume_observable
+                )
+                apply_assignments.append(
+                    (target.observable, f"({snap_target.observable}) * {exec_vol}")
+                )
+            else:
+                snap_expr = _native_value_expression(expression, target, context)
+                if snap_expr is None:
+                    return None
+                trigger_assignments.append((snap_target.observable, snap_expr))
+                apply_assignments.append((target.observable, snap_target.observable))
+        trigger_assignments.append((arm_target.observable, "1"))
+        apply_assignments.append((arm_target.observable, "0"))
+        return [
+            NativeEventEntry(
+                identifier=event.id or "event",
+                trigger=trigger,
+                initial_value=event.trigger_initial_value is not False,
+                persistent=event.trigger_persistent is not False,
+                use_values_from_trigger_time=True,
+                delay=delay,
+                priority=priority,
+                assignments=tuple(trigger_assignments),
+            ),
+            NativeEventEntry(
+                identifier=f"{event.id or 'event'}__exec_scale",
+                trigger=f"{arm_target.observable} >= 0.5",
+                initial_value=True,
+                persistent=True,
+                use_values_from_trigger_time=False,
+                delay=None,
+                priority="1e100",
+                assignments=tuple(apply_assignments),
+            ),
+        ]
+
+    assignments: List[Tuple[str, str]] = []
+    for variable, expression, target, parameter in resolved_assignments:
+        if target is None:
+            assert parameter is not None
             value = _native_fold_term_text(expression, context)
             if value is None or not math.isfinite(value):
                 return None
@@ -4384,18 +4511,18 @@ def _lower_native_event(
             if value is None:
                 return None
             assignments.append((target.observable, value))
-    if not assignments:
-        return None
-    return NativeEventEntry(
-        identifier=event.id or "event",
-        trigger=trigger,
-        initial_value=event.trigger_initial_value is not False,
-        persistent=event.trigger_persistent is not False,
-        use_values_from_trigger_time=event.use_values_from_trigger_time is not False,
-        delay=delay,
-        priority=priority,
-        assignments=tuple(assignments),
-    )
+    return [
+        NativeEventEntry(
+            identifier=event.id or "event",
+            trigger=trigger,
+            initial_value=event.trigger_initial_value is not False,
+            persistent=event.trigger_persistent is not False,
+            use_values_from_trigger_time=use_trigger_values,
+            delay=delay,
+            priority=priority,
+            assignments=tuple(assignments),
+        )
+    ]
 
 
 def _native_simultaneous_order_refusal(
@@ -4442,10 +4569,10 @@ def lower_native_events(
         return NativeEventLowering(None)
     entries: List[NativeEventEntry] = []
     for event in events:
-        entry = _lower_native_event(event, context)
-        if entry is None:
+        event_entries = _lower_native_event(event, context)
+        if not event_entries:
             return NativeEventLowering(None)
-        entries.append(entry)
+        entries.extend(event_entries)
     refusal = _native_simultaneous_order_refusal(entries)
     if refusal is not None:
         return NativeEventLowering(None, refusal)
@@ -5608,23 +5735,24 @@ def synthesize_event_actions(
             if not math.isfinite(execution_time):
                 recurrence = []
                 break
-            recurrence.append(
-                (
+            step_actions: List[Tuple[str, str, float]] = []
+            for variable, value in assignment_values.items():
+                action = _assignment_action(
+                    context,
+                    variable,
+                    event,
                     execution_time,
-                    [
-                        _assignment_action(
-                            context,
-                            variable,
-                            event,
-                            execution_time,
-                            float(value),
-                            context.resolve_species_pattern(variable),
-                        )
-                        for variable, value in assignment_values.items()
-                    ],
-                    0.0,
+                    float(value),
+                    context.resolve_species_pattern(variable),
                 )
-            )
+                if action is None:
+                    step_actions = []
+                    break
+                step_actions.append(action)
+            if not step_actions:
+                recurrence = []
+                break
+            recurrence.append((execution_time, step_actions, 0.0))
             count += 1
             if count > 10_000:
                 recurrence = []
@@ -5737,7 +5865,7 @@ def synthesize_event_actions(
 
         def assignment_actions(
             self_value: float, execution_time: float
-        ) -> List[Tuple[str, str, float]]:
+        ) -> Optional[List[Tuple[str, str, float]]]:
             values = {identifier: self_value, **companion_values}
             actions: List[Tuple[str, str, float]] = []
             for variable in assignment_map:
@@ -5746,16 +5874,17 @@ def synthesize_event_actions(
                     if context.is_param(variable)
                     else context.resolve_species_pattern(variable)
                 )
-                actions.append(
-                    _assignment_action(
-                        context,
-                        variable,
-                        event,
-                        execution_time,
-                        float(values[variable]),
-                        target_species,
-                    )
+                action = _assignment_action(
+                    context,
+                    variable,
+                    event,
+                    execution_time,
+                    float(values[variable]),
+                    target_species,
                 )
+                if action is None:
+                    return None
+                actions.append(action)
             return actions
 
         reset_is_false = (
@@ -5772,12 +5901,15 @@ def synthesize_event_actions(
             )
         )
         if not reset_is_false:
+            single_actions = assignment_actions(
+                float(reset_value), first_trigger + float(delay)
+            )
+            if single_actions is None:
+                continue
             scheduled.append(
                 (
                     first_trigger + float(delay),
-                    assignment_actions(
-                        float(reset_value), first_trigger + float(delay)
-                    ),
+                    single_actions,
                     0.0,
                     None,
                     False,
@@ -5824,9 +5956,11 @@ def synthesize_event_actions(
             if value is None or not math.isfinite(value):
                 recurrence = []
                 break
-            recurrence.append(
-                (execution_time, assignment_actions(float(value), execution_time), 0.0)
-            )
+            step_actions = assignment_actions(float(value), execution_time)
+            if step_actions is None:
+                recurrence = []
+                break
+            recurrence.append((execution_time, step_actions, 0.0))
             count += 1
             if count > 10_000:
                 recurrence = []
@@ -6675,16 +6809,18 @@ def synthesize_event_actions(
                                 ):
                                     cycle_event_is_supported = False
                                     break
-                                scheduled_sets.append(
-                                    _assignment_action(
-                                        context,
-                                        variable,
-                                        event,
-                                        crossing_time,
-                                        float(value),
-                                        pattern,
-                                    )
+                                action = _assignment_action(
+                                    context,
+                                    variable,
+                                    event,
+                                    crossing_time,
+                                    float(value),
+                                    pattern,
                                 )
+                                if action is None:
+                                    cycle_event_is_supported = False
+                                    break
+                                scheduled_sets.append(action)
                                 normalized_variable = standardize_name(variable)
                                 event_values.append((normalized_variable, float(value)))
                                 target_id = next(
@@ -7122,8 +7258,9 @@ def synthesize_event_actions(
                                     source_id if target_key == source_key else sink_id
                                 )
                                 transfer_state[actual_target] = value
-                            event_sets = [
-                                _assignment_action(
+                            event_sets = []
+                            for variable, pattern, value in due_updates.values():
+                                action = _assignment_action(
                                     context,
                                     variable,
                                     event,
@@ -7131,8 +7268,12 @@ def synthesize_event_actions(
                                     value,
                                     pattern,
                                 )
-                                for variable, pattern, value in due_updates.values()
-                            ]
+                                if action is None:
+                                    transfer_supported = False
+                                    break
+                                event_sets.append(action)
+                            if not transfer_supported:
+                                break
                             event_values = [
                                 (variable, value)
                                 for variable, _pattern, value in due_updates.values()
@@ -7263,12 +7404,17 @@ def synthesize_event_actions(
                     if not transfer_supported:
                         break
 
-                    event_sets = [
-                        _assignment_action(
+                    event_sets = []
+                    for variable, pattern, value in updates.values():
+                        action = _assignment_action(
                             context, variable, event, current_time, value, pattern
                         )
-                        for variable, pattern, value in updates.values()
-                    ]
+                        if action is None:
+                            transfer_supported = False
+                            break
+                        event_sets.append(action)
+                    if not transfer_supported:
+                        break
                     event_values = [
                         (variable, value)
                         for variable, _pattern, value in updates.values()
@@ -7463,19 +7609,21 @@ def synthesize_event_actions(
                         if pattern is None:
                             chain_valid = False
                             break
+                        action = _assignment_action(
+                            context,
+                            variable,
+                            event,
+                            current_time,
+                            assignment_number,
+                            pattern,
+                        )
+                        if action is None:
+                            chain_valid = False
+                            break
                         chain_schedule.append(
                             (
                                 current_time,
-                                [
-                                    _assignment_action(
-                                        context,
-                                        variable,
-                                        event,
-                                        current_time,
-                                        assignment_number,
-                                        pattern,
-                                    )
-                                ],
+                                [action],
                                 0.0,
                                 event,
                                 False,
@@ -7545,19 +7693,21 @@ def synthesize_event_actions(
                     if pattern is None or not chain_supported:
                         chain_valid = False
                         break
+                    action = _assignment_action(
+                        context,
+                        variable,
+                        event,
+                        current_time,
+                        assignment_number,
+                        pattern,
+                    )
+                    if action is None:
+                        chain_valid = False
+                        break
                     chain_schedule.append(
                         (
                             current_time,
-                            [
-                                _assignment_action(
-                                    context,
-                                    variable,
-                                    event,
-                                    current_time,
-                                    assignment_number,
-                                    pattern,
-                                )
-                            ],
+                            [action],
                             0.0,
                             event,
                             False,
@@ -8239,16 +8389,18 @@ def synthesize_event_actions(
                         quadratic_group_supported = False
                         break
                     numeric_value = float(value)
-                    scheduled_sets.append(
-                        _assignment_action(
-                            context,
-                            variable,
-                            event,
-                            event_time,
-                            numeric_value,
-                            pattern,
-                        )
+                    action = _assignment_action(
+                        context,
+                        variable,
+                        event,
+                        float(event_value_state["time"]),
+                        numeric_value,
+                        pattern,
                     )
+                    if action is None:
+                        quadratic_group_supported = False
+                        break
+                    scheduled_sets.append(action)
                     event_values.append((standardize_name(variable), numeric_value))
                     next_state[variable] = numeric_value
                 if not quadratic_group_supported:
@@ -8572,16 +8724,18 @@ def synthesize_event_actions(
                         if value is None or not math.isfinite(value):
                             recurrence_is_proven = False
                             break
-                        scheduled_sets.append(
-                            _assignment_action(
-                                context,
-                                variable,
-                                event,
-                                crossing_time,
-                                float(value),
-                                pattern,
-                            )
+                        action = _assignment_action(
+                            context,
+                            variable,
+                            event,
+                            crossing_time,
+                            float(value),
+                            pattern,
                         )
+                        if action is None:
+                            recurrence_is_proven = False
+                            break
+                        scheduled_sets.append(action)
                         event_values.append((standardize_name(variable), float(value)))
                         next_state[variable] = value
                     if not recurrence_is_proven:
@@ -9522,11 +9676,16 @@ def synthesize_event_actions(
                 # assignments (SBML Test Suite 01779).  BNGL keeps the
                 # amount as the species' state, so the scale factor has to be
                 # applied here.
-                sets.append(
-                    _assignment_action(
-                        context, variable, event, execution_time, value, pattern
-                    )
+                action = _assignment_action(
+                    context, variable, event, execution_time, value, pattern
                 )
+                if action is None:
+                    failure = (
+                        f'compartment volume for concentration species "{variable}" '
+                        "cannot be resolved statically"
+                    )
+                    break
+                sets.append(action)
                 assigned_species_ids.add(standardize_name(variable))
             elif context.is_compartment(variable):
                 state_pattern = context.resolve_compartment_state_pattern(variable)

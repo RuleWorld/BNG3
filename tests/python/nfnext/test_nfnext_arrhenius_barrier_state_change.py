@@ -1,4 +1,5 @@
 import math
+import os
 import importlib.util
 from pathlib import Path
 
@@ -17,8 +18,9 @@ else:
     import bionetgen._bionetgen_cpp as cpp
 
 
-def test_nfnext_barrier_energy_state_change_matches_analytic_ctmc():
+def test_nfnext_barrier_energy_state_change_matches_analytic_ctmc(monkeypatch):
     """Barrier+energy Arrhenius state change expands to elementary rates in NFnext."""
+    monkeypatch.setenv("BNG_NFSIM_GENERAL_ENERGY", "1")
     bngl = """begin model
 begin parameters
   Gbar 2.4

@@ -1,7 +1,9 @@
 #include "compile/CompiledModel.hpp"
+#include "compile/TotalRate.hpp"
 #include "LatexWriter.hpp"
 
 #include "EnergyExportGuard.hpp"
+#include "NetWriter.hpp"
 
 #include <sstream>
 #include <iomanip>
@@ -25,6 +27,7 @@ std::string LatexWriter::escapeLatex(const std::string& text) {
     result.reserve(text.size() * 2);
     for (char c : text) {
         switch (c) {
+            case '\\': result += "\\textbackslash{}"; break;
             case '_': result += "\\_"; break;
             case '&': result += "\\&"; break;
             case '%': result += "\\%"; break;
@@ -34,6 +37,8 @@ std::string LatexWriter::escapeLatex(const std::string& text) {
             case '}': result += "\\}"; break;
             case '~': result += "\\textasciitilde{}"; break;
             case '^': result += "\\textasciicircum{}"; break;
+            case '\r':
+            case '\n': result += ' '; break;
             default: result += c; break;
         }
     }
@@ -100,6 +105,15 @@ std::string LatexWriter::write(const ast::Model& model, const engine::GeneratedN
     }
     out << "\n";
 
+    auto formatSpecies = [](const ast::Species& sp) -> std::string {
+        const std::string base = sp.getSpeciesGraph().toString();
+        if (!sp.getCompartment().empty() &&
+            base.rfind("@" + sp.getCompartment() + ":", 0) != 0) {
+            return "@" + sp.getCompartment() + "::" + base;
+        }
+        return base;
+    };
+
     // === Species section ===
     out << "\\section{Species}\n";
     out << "\n";
@@ -111,7 +125,7 @@ std::string LatexWriter::write(const ast::Model& model, const engine::GeneratedN
         out << "\\endhead\n";
         for (std::size_t i = 0; i < nSpecies; ++i) {
             const auto& sp = network.species.get(i);
-            std::string speciesStr = sp.getSpeciesGraph().toString();
+            std::string speciesStr = formatSpecies(sp);
             out << "\\texttt{" << escapeLatex(speciesStr) << "} & $"
                 << sp.getAmount() << "$ \\\\\n";
         }
@@ -138,7 +152,7 @@ std::string LatexWriter::write(const ast::Model& model, const engine::GeneratedN
             } else {
                 for (std::size_t i = 0; i < reactants.size(); ++i) {
                     if (i > 0) out << " + ";
-                    std::string name = network.species.get(reactants[i]).getSpeciesGraph().toString();
+                    std::string name = formatSpecies(network.species.get(reactants[i]));
                     out << "\\text{" << escapeLatex(name) << "}";
                 }
             }
@@ -153,7 +167,17 @@ std::string LatexWriter::write(const ast::Model& model, const engine::GeneratedN
                 cleanRate = cleanRate.substr(0, localPos);
             }
 
-            double statFactor = rxn.getFactor();
+            const bool absoluteFlux = compile::isAbsoluteFluxReaction(model, rxn);
+            const bool totalRate =
+                compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
+                absoluteFlux;
+            double statFactor = totalRate ? 1.0 : rxn.getFactor();
+            if (!totalRate && !absoluteFlux) {
+                if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
+                    unitFactor.has_value()) {
+                    statFactor *= *unitFactor;
+                }
+            }
             bool isNumeric = false;
             double rateVal = 0.0;
             try {
@@ -164,10 +188,10 @@ std::string LatexWriter::write(const ast::Model& model, const engine::GeneratedN
 
             if (isNumeric) {
                 double combined = statFactor * rateVal;
-                out << combined;
+                out << std::setprecision(15) << combined;
             } else {
                 if (std::abs(statFactor - 1.0) > 1e-12) {
-                    out << statFactor << " \\cdot ";
+                    out << std::setprecision(15) << statFactor << " \\cdot ";
                 }
                 out << "\\text{" << escapeLatex(cleanRate) << "}";
             }
@@ -181,7 +205,7 @@ std::string LatexWriter::write(const ast::Model& model, const engine::GeneratedN
             } else {
                 for (std::size_t i = 0; i < products.size(); ++i) {
                     if (i > 0) out << " + ";
-                    std::string name = network.species.get(products[i]).getSpeciesGraph().toString();
+                    std::string name = formatSpecies(network.species.get(products[i]));
                     out << "\\text{" << escapeLatex(name) << "}";
                 }
             }

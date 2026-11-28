@@ -1,4 +1,5 @@
 #include "NFutil.hh"
+#include <stdexcept>
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -180,7 +181,7 @@ string NFutil::toString(double x)
 	std::ostringstream o;
 	if (!(o << x)) {
 		cout<<endl; cerr<<"Error converting double to string."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFutil/conversion.cpp:183");
 	}
 	return o.str();
 }
@@ -189,7 +190,7 @@ string NFutil::toString(int x)
 	std::ostringstream o;
 	if (!(o << x)) {
 		cout<<endl; cerr<<"Error converting double to string."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFutil/conversion.cpp:192");
 	}
 	return o.str();
 }

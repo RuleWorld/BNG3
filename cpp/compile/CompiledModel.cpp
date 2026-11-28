@@ -858,7 +858,8 @@ CompiledModel::CompiledModel(const ast::Model& model)
 
         energy::ReactionCenterKey key;
         std::string diagnostic;
-        if (energy::compileBarrierCenter(barrier.transition(), key, diagnostic)) {
+        if (energy::compileBarrierCenter(barrier.transition(), key, diagnostic) &&
+            energy::validateUnconditionalBarrierTransition(barrier.transition(), diagnostic)) {
             compiled.reactionCenter = key;
             compiled.reactionCenterKey = key.toString();
             compiled.centerResolved = true;

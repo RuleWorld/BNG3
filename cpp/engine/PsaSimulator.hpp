@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "ast/Expression.hpp"
 #include "ast/Model.hpp"
 #include "ast/ModelFunctionEvaluator.hpp"
 #include "NetworkGenerator.hpp"
@@ -61,15 +64,30 @@ private:
     private:
         std::vector<double> tree_;
         double total_ = 0.0;
+        std::size_t highestBit_ = 0;
+    };
+
+    enum class PsaRateLawKind {
+        Elementary,
+        Saturation,
+        MichaelisMenten,
+        Hill,
     };
 
     struct CompiledReaction {
         std::vector<std::size_t> reactantIndices;  // 0-based species indices
         std::vector<std::size_t> productIndices;
-        double rateConstant;    // evaluated base rate (k)
-        double statFactor;      // statistical factor
+        std::vector<double> reactantOffsets;         // prior identical-reactant count per slot
+        std::vector<double> reactantMultiplicities;  // total multiplicity of reactantIndices[i]
+        double rateConstant = 0.0;    // evaluated base rate (prefactor * k)
+        double statFactor = 1.0;      // unit_conversion * stat_factor
         bool isTotalRate = false;
         bool isAbsoluteFlux = false;
+        bool usesObservables = false;
+        PsaRateLawKind rateLawKind = PsaRateLawKind::Elementary;
+        std::optional<ast::Expression> functionalExpr;
+        std::vector<ast::Expression> rateLawArgExprs;
+        std::vector<double> staticRateLawArgs;
     };
 
     struct CompiledGroup {
@@ -146,9 +164,10 @@ private:
     ast::ModelFunctionEvaluator functionEvaluator_;
     std::vector<CompiledReaction> compiledRxns_;
     std::vector<CompiledGroup> compiledGroups_;
-    std::vector<bool> fixedSpecies_;
+    std::vector<std::uint8_t> fixedSpecies_;
     std::size_t nSpecies_ = 0;
     std::size_t nReactions_ = 0;
+    bool tIsUserSymbol_ = false;
 
     // Dependency lists: rxnUpdateRxn_[i] = list of reaction indices whose
     // propensities must be recomputed when reaction i fires.

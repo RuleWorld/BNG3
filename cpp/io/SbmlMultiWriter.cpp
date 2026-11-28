@@ -7,6 +7,7 @@
 #include <sstream>
 #include <cctype>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include "compile/CompiledModel.hpp"
@@ -18,6 +19,7 @@
 #include "compile/Pattern.hpp"
 #include <map>
 #include <set>
+#include <unordered_map>
 
 namespace bng::io {
 
@@ -109,11 +111,174 @@ bool multiObservablePatternSupported(const std::string& text) {
     }
 }
 
+// Resolve a pattern's compartment from either pattern-level @C: or molecule-level @C.
+std::string multiPatternCompartment(const bng::ast::Model& model,
+                                    const MultiPattern& pattern) {
+    if (!pattern.compartment().empty()) {
+        return pattern.compartment();
+    }
+    std::vector<std::string> distinct;
+    for (const auto& molecule : pattern.molecules()) {
+        if (molecule.compartment.empty()) continue;
+        if (std::find(distinct.begin(), distinct.end(), molecule.compartment) == distinct.end()) {
+            distinct.push_back(molecule.compartment);
+        }
+    }
+    if (distinct.empty()) return {};
+    if (distinct.size() == 1) return distinct.front();
+    std::string surface;
+    std::size_t surfaceCount = 0;
+    for (const auto& name : distinct) {
+        for (const auto& comp : model.getCompartments()) {
+            if (comp.getName() == name && comp.getDimension() == 2) {
+                surface = name;
+                ++surfaceCount;
+                break;
+            }
+        }
+    }
+    if (surfaceCount == 1) return surface;
+    return distinct.front();
+}
+
+struct MultiStateFeatureGroup {
+    std::size_t firstIndex = 0;
+    std::string name;
+    std::vector<std::string> allowedStates;
+    std::vector<std::size_t> componentIndexes;
+};
+
+std::vector<MultiStateFeatureGroup> collectMultiStateFeatureGroups(
+    const bng::ast::MoleculeType& molType,
+    const std::vector<std::string>& molBindingSiteIds) {
+    std::vector<MultiStateFeatureGroup> groups;
+    for (std::size_t c = 0; c < molType.getComponents().size(); ++c) {
+        if (c < molBindingSiteIds.size() && !molBindingSiteIds[c].empty()) {
+            continue;
+        }
+        const auto& component = molType.getComponents()[c];
+        bool merged = false;
+        for (auto& group : groups) {
+            if (group.name == component.name &&
+                group.allowedStates == component.allowedStates) {
+                group.componentIndexes.push_back(c);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            MultiStateFeatureGroup group;
+            group.firstIndex = c;
+            group.name = component.name;
+            group.allowedStates = component.allowedStates;
+            group.componentIndexes.push_back(c);
+            groups.push_back(std::move(group));
+        }
+    }
+    return groups;
+}
+
+std::size_t multiFactorial(std::size_t n) {
+    std::size_t result = 1;
+    for (std::size_t i = 2; i <= n; ++i) result *= i;
+    return result;
+}
+
+std::size_t multiPatternAutomorphismCount(const MultiPattern& pattern) {
+    const std::size_t n = pattern.moleculeCount();
+    if (n == 0 || n > 8) return 1;
+
+    using SiteSig = std::tuple<std::string, std::string, int>;
+    using EdgeEndpoint = std::tuple<std::size_t, std::string, std::string>;
+    using Edge = std::pair<EdgeEndpoint, EdgeEndpoint>;
+
+    std::vector<std::vector<SiteSig>> nonExactSites(n);
+    std::map<std::size_t, std::vector<EdgeEndpoint>> bondGroups;
+    std::size_t withinMolSym = 1;
+    for (std::size_t m = 0; m < n; ++m) {
+        const auto& mol = pattern.molecules()[m];
+        std::map<SiteSig, std::size_t> nonExactCounts;
+        for (const auto& site : mol.sites) {
+            if (site.bondKind == BondKind::Exact) {
+                bondGroups[site.bondGroup.value].emplace_back(
+                    m, site.componentName, site.stateConstraint);
+            } else {
+                SiteSig sig{site.componentName, site.stateConstraint,
+                            static_cast<int>(site.bondKind)};
+                nonExactSites[m].push_back(sig);
+                ++nonExactCounts[sig];
+            }
+        }
+        std::sort(nonExactSites[m].begin(), nonExactSites[m].end());
+        for (const auto& [sig, count] : nonExactCounts) {
+            (void)sig;
+            withinMolSym *= multiFactorial(count);
+        }
+    }
+
+    std::vector<Edge> baseEdges;
+    std::map<Edge, std::size_t> edgeCounts;
+    for (const auto& [group, endpoints] : bondGroups) {
+        (void)group;
+        if (endpoints.size() != 2) continue;
+        Edge e = endpoints[0] <= endpoints[1]
+            ? Edge{endpoints[0], endpoints[1]}
+            : Edge{endpoints[1], endpoints[0]};
+        baseEdges.push_back(e);
+        ++edgeCounts[e];
+    }
+    std::sort(baseEdges.begin(), baseEdges.end());
+    std::size_t bondSym = 1;
+    for (const auto& [edge, count] : edgeCounts) {
+        bondSym *= multiFactorial(count);
+        if (edge.first == edge.second) {
+            for (std::size_t k = 0; k < count; ++k) bondSym *= 2;
+        }
+    }
+
+    std::vector<std::size_t> perm(n);
+    for (std::size_t i = 0; i < n; ++i) perm[i] = i;
+    std::size_t validPerms = 0;
+    do {
+        bool ok = true;
+        for (std::size_t m = 0; m < n; ++m) {
+            const auto& a = pattern.molecules()[m];
+            const auto& b = pattern.molecules()[perm[m]];
+            if (a.moleculeType != b.moleculeType ||
+                a.compartment != b.compartment ||
+                nonExactSites[m] != nonExactSites[perm[m]]) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        std::vector<Edge> mappedEdges;
+        mappedEdges.reserve(baseEdges.size());
+        for (const auto& e : baseEdges) {
+            EdgeEndpoint p0{perm[std::get<0>(e.first)], std::get<1>(e.first), std::get<2>(e.first)};
+            EdgeEndpoint p1{perm[std::get<0>(e.second)], std::get<1>(e.second), std::get<2>(e.second)};
+            mappedEdges.push_back(p0 <= p1 ? Edge{p0, p1} : Edge{p1, p0});
+        }
+        std::sort(mappedEdges.begin(), mappedEdges.end());
+        if (mappedEdges == baseEdges) {
+            ++validPerms;
+        }
+    } while (std::next_permutation(perm.begin(), perm.end()));
+
+    const std::size_t total = std::max<std::size_t>(1, validPerms) * withinMolSym * bondSym;
+    return std::max<std::size_t>(1, total);
+}
+
 // The species each observable sums.  A pattern written exactly like a seed
 // species or a rule pattern refers to that species, as BNG2's species set
 // (keyed by the exact pattern string) does; any other pattern adds a species.
+struct MultiObservableTerm {
+    std::string speciesId;
+    std::size_t weight = 1;
+};
+
 struct MultiObservableSpecies {
-    std::vector<std::vector<std::string>> terms;              // per observable
+    std::vector<std::vector<MultiObservableTerm>> terms;      // per observable
     std::vector<std::pair<std::string, std::string>> added;   // (text, id)
 };
 
@@ -194,20 +359,164 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
                           prefix + "_P" + std::to_string(p + 1));
         }
     }
+    // Collect binding components directly from seeds and rules (avoiding
+    // recursion into multiObservableSpecies).
+    std::map<std::string, std::set<std::string>> seedRuleBinding;
+    auto collectBindingsFromPattern = [&](const std::string& text) {
+        try {
+            const auto pat = MultiPattern::parse(text);
+            for (const auto& mol : pat.molecules()) {
+                for (const auto& site : mol.sites) {
+                    if (site.bondKind == BondKind::Exact ||
+                        site.bondKind == BondKind::Bound ||
+                        site.bondKind == BondKind::Any) {
+                        seedRuleBinding[mol.moleculeType].insert(site.componentName);
+                    }
+                }
+            }
+        } catch (const std::exception&) {
+        }
+    };
+    for (const auto& seed : model.getSeedSpecies()) {
+        collectBindingsFromPattern(seed.getPattern());
+    }
+    for (const auto& rule : model.getReactionRules()) {
+        for (const auto& r : rule.getReactants()) collectBindingsFromPattern(r);
+        for (const auto& p : rule.getProducts()) collectBindingsFromPattern(p);
+    }
+
+    auto formatSingleMolPattern = [](const MultiPattern& pat,
+                                     const std::string& repeatedComp,
+                                     const std::string& repeatedState,
+                                     std::size_t targetCount) -> std::string {
+        const auto& mol = pat.molecules().front();
+        std::ostringstream oss;
+        if (!pat.compartment().empty()) {
+            oss << "@" << pat.compartment() << ":";
+        }
+        oss << mol.moleculeType << "(";
+        bool first = true;
+        bool emittedRepeated = false;
+        for (const auto& site : mol.sites) {
+            if (site.componentName == repeatedComp && site.stateConstraint == repeatedState &&
+                (site.bondKind == BondKind::Unspecified || site.bondKind == BondKind::Unbound)) {
+                if (!emittedRepeated) {
+                    for (std::size_t k = 0; k < targetCount; ++k) {
+                        if (!first) oss << ",";
+                        first = false;
+                        oss << repeatedComp << "~" << repeatedState;
+                    }
+                    emittedRepeated = true;
+                }
+                continue;
+            }
+            if (!first) oss << ",";
+            first = false;
+            oss << site.componentName;
+            if (!site.stateConstraint.empty()) oss << "~" << site.stateConstraint;
+            if (site.bondKind == BondKind::Bound) oss << "!+";
+            else if (site.bondKind == BondKind::Any) oss << "!?";
+        }
+        oss << ")";
+        if (!mol.compartment.empty()) {
+            oss << "@" << mol.compartment;
+        }
+        return oss.str();
+    };
+
     MultiObservableSpecies result;
+    auto registerTerm = [&](const std::string& patText, const std::string& newId) -> std::string {
+        const auto identity = multiPatternIdentityKey(model, patText);
+        auto found = known.find(identity);
+        if (found == known.end()) {
+            found = known.emplace(identity, newId).first;
+            result.added.emplace_back(patText, newId);
+        }
+        return found->second;
+    };
+
     for (std::size_t index = 0; index < model.getObservables().size(); ++index) {
-        const auto& patterns = model.getObservables()[index].getPatterns();
-        std::vector<std::string> terms;
+        const auto& observable = model.getObservables()[index];
+        const bool isMolecules = (observable.getType() != "Species");
+        const auto& patterns = observable.getPatterns();
+        std::vector<MultiObservableTerm> terms;
         for (std::size_t p = 0; p < patterns.size(); ++p) {
             if (!multiObservablePatternSupported(patterns[p])) continue;
-            const auto identity = multiPatternIdentityKey(model, patterns[p]);
-            auto found = known.find(identity);
-            if (found == known.end()) {
-                const auto id = multiObservableSpeciesId(index, p);
-                found = known.emplace(identity, id).first;
-                result.added.emplace_back(patterns[p], id);
+            const auto pat = MultiPattern::parse(patterns[p]);
+            bool expandedRepeatedSite = false;
+            if (isMolecules && pat.moleculeCount() == 1) {
+                const auto& mol = pat.molecules().front();
+                const auto* molDecl = [&]() -> const bng::ast::MoleculeType* {
+                    for (const auto& mt : model.getMoleculeTypes()) {
+                        if (mt.getName() == mol.moleculeType) return &mt;
+                    }
+                    return nullptr;
+                }();
+                if (molDecl != nullptr) {
+                    std::vector<std::string> bindingFlags(molDecl->getComponents().size());
+                    for (std::size_t c = 0; c < molDecl->getComponents().size(); ++c) {
+                        const auto& comp = molDecl->getComponents()[c];
+                        const bool isBind = comp.allowedStates.empty() ||
+                            (seedRuleBinding.count(mol.moleculeType) != 0 &&
+                             seedRuleBinding.at(mol.moleculeType).count(comp.name) != 0);
+                        if (isBind) bindingFlags[c] = "1";
+                    }
+                    const auto groups = collectMultiStateFeatureGroups(*molDecl, bindingFlags);
+                    std::string targetComp;
+                    std::string targetState;
+                    std::size_t totalOccur = 0;
+                    std::size_t specifiedCount = 0;
+                    std::size_t repeatedPartialGroups = 0;
+                    for (const auto& group : groups) {
+                        if (group.componentIndexes.size() <= 1) continue;
+                        std::map<std::string, std::size_t> stateCounts;
+                        for (const auto& site : mol.sites) {
+                            if (site.componentName == group.name &&
+                                !site.stateConstraint.empty() &&
+                                site.stateConstraint != "?" &&
+                                site.stateConstraint != "*") {
+                                ++stateCounts[site.stateConstraint];
+                            }
+                        }
+                        if (stateCounts.size() == 1) {
+                            const auto& [st, cnt] = *stateCounts.begin();
+                            if (cnt >= 1 && cnt < group.componentIndexes.size()) {
+                                ++repeatedPartialGroups;
+                                targetComp = group.name;
+                                targetState = st;
+                                totalOccur = group.componentIndexes.size();
+                                specifiedCount = cnt;
+                            }
+                        }
+                    }
+                    if (repeatedPartialGroups == 1) {
+                        expandedRepeatedSite = true;
+                        // Identity: k! * C(m, k) = sum_{j=k}^{N} (k! * C(j - 1, k - 1)) * I(m >= j)
+                        const std::size_t k = specifiedCount;
+                        const std::size_t kFact = multiFactorial(k);
+                        for (std::size_t j = k; j <= totalOccur; ++j) {
+                            const std::string patJ = (j == k)
+                                ? patterns[p]
+                                : formatSingleMolPattern(pat, targetComp, targetState, j);
+                            const std::string idJ = (j == k)
+                                ? multiObservableSpeciesId(index, p)
+                                : multiObservableSpeciesId(index, p) + "_occ" + std::to_string(j);
+                            const std::string spId = registerTerm(patJ, idJ);
+                            // C(j - 1, k - 1) * k!
+                            std::size_t binom = 1;
+                            for (std::size_t t = 1; t < k; ++t) {
+                                binom = (binom * (j - t)) / t;
+                            }
+                            terms.push_back({spId, kFact * binom});
+                        }
+                    }
+                }
             }
-            terms.push_back(found->second);
+            if (!expandedRepeatedSite) {
+                const std::string spId = registerTerm(patterns[p], multiObservableSpeciesId(index, p));
+                const std::size_t weight = isMolecules ? multiPatternAutomorphismCount(pat) : 1;
+                terms.push_back({spId, weight});
+            }
         }
         result.terms.push_back(std::move(terms));
     }
@@ -332,6 +641,169 @@ std::string multiRoleSpeciesTypeId(const std::string& moleculeType,
 std::string multiRoleId(const std::string& base, const std::string& roleType) {
     return base + "_role_" + roleType.substr(3);
 }
+
+using ExtraGlobalMap = std::unordered_map<std::string, std::vector<std::string>>;
+
+void collectExprGlobals(
+    const bng::ast::Expression& expr,
+    const std::set<std::string>& boundArgs,
+    const std::set<std::string>& paramFuncNames,
+    const std::set<std::string>& knownGlobals,
+    std::set<std::string>& out) {
+    using Kind = bng::ast::ExpressionKind;
+    switch (expr.kind()) {
+    case Kind::Number:
+        return;
+    case Kind::Identifier: {
+        const auto& name = expr.name();
+        if (boundArgs.count(name) == 0 &&
+            (name == "time" || knownGlobals.count(name) != 0)) {
+            out.insert(name);
+        }
+        return;
+    }
+    case Kind::Unary:
+    case Kind::Binary:
+    case Kind::TableFunction:
+        for (const auto& child : expr.args()) {
+            collectExprGlobals(child, boundArgs, paramFuncNames, knownGlobals, out);
+        }
+        return;
+    case Kind::Function:
+    case Kind::ObservableRef: {
+        const auto& name = expr.name();
+        if (expr.args().empty()) {
+            if (boundArgs.count(name) == 0 && paramFuncNames.count(name) == 0 &&
+                (name == "time" || knownGlobals.count(name) != 0)) {
+                out.insert(name);
+            }
+            return;
+        }
+        for (const auto& child : expr.args()) {
+            collectExprGlobals(child, boundArgs, paramFuncNames, knownGlobals, out);
+        }
+        return;
+    }
+    }
+}
+
+void collectCalledParamFuncs(
+    const bng::ast::Expression& expr,
+    const std::set<std::string>& paramFuncNames,
+    std::set<std::string>& out) {
+    if ((expr.kind() == bng::ast::ExpressionKind::Function ||
+         expr.kind() == bng::ast::ExpressionKind::ObservableRef) &&
+        !expr.args().empty() &&
+        paramFuncNames.count(expr.name()) != 0) {
+        out.insert(expr.name());
+    }
+    for (const auto& child : expr.args()) {
+        collectCalledParamFuncs(child, paramFuncNames, out);
+    }
+}
+
+ExtraGlobalMap computeParameterizedFunctionExtraGlobals(const bng::ast::Model& model) {
+    std::set<std::string> paramFuncNames;
+    std::set<std::string> knownGlobals;
+    for (const auto& param : model.getParameters().all()) {
+        knownGlobals.insert(param.getName());
+    }
+    for (const auto& obs : model.getObservables()) {
+        knownGlobals.insert(obs.getName());
+    }
+    for (const auto& func : model.getFunctions()) {
+        if (func.getArgs().empty()) {
+            knownGlobals.insert(func.getName());
+        } else {
+            paramFuncNames.insert(func.getName());
+        }
+    }
+    std::unordered_map<std::string, std::set<std::string>> globalSets;
+    std::unordered_map<std::string, std::set<std::string>> callees;
+    std::unordered_map<std::string, std::set<std::string>> boundMap;
+    for (const auto& func : model.getFunctions()) {
+        if (func.getArgs().empty()) continue;
+        std::set<std::string> bound(func.getArgs().begin(), func.getArgs().end());
+        boundMap[func.getName()] = bound;
+        collectExprGlobals(func.getExpression(), bound, paramFuncNames, knownGlobals,
+                           globalSets[func.getName()]);
+        collectCalledParamFuncs(func.getExpression(), paramFuncNames, callees[func.getName()]);
+    }
+    // Transitive closure for nested parameterized function calls
+    bool changed = true;
+    for (std::size_t iter = 0; changed && iter <= paramFuncNames.size(); ++iter) {
+        changed = false;
+        for (const auto& [fn, calls] : callees) {
+            const auto& bound = boundMap[fn];
+            auto& target = globalSets[fn];
+            for (const auto& callee : calls) {
+                for (const auto& g : globalSets[callee]) {
+                    if (bound.count(g) == 0 && target.insert(g).second) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    ExtraGlobalMap result;
+    for (const auto& [fn, set] : globalSets) {
+        if (!set.empty()) {
+            result[fn].assign(set.begin(), set.end());
+        }
+    }
+    return result;
+}
+
+bng::ast::Expression rewriteMultiExprCalls(
+    const bng::ast::Expression& expr,
+    const ExtraGlobalMap& extraGlobals,
+    bool replaceTimeWithParam) {
+    using Kind = bng::ast::ExpressionKind;
+    switch (expr.kind()) {
+    case Kind::Number:
+        return expr;
+    case Kind::Identifier:
+        if (replaceTimeWithParam && expr.name() == "time") {
+            return bng::ast::Expression::identifier("__bng_time");
+        }
+        return expr;
+    case Kind::Unary:
+        return bng::ast::Expression::unary(
+            expr.name(),
+            rewriteMultiExprCalls(expr.args().front(), extraGlobals, replaceTimeWithParam));
+    case Kind::Binary:
+        return bng::ast::Expression::binary(
+            expr.name(),
+            rewriteMultiExprCalls(expr.args()[0], extraGlobals, replaceTimeWithParam),
+            rewriteMultiExprCalls(expr.args()[1], extraGlobals, replaceTimeWithParam));
+    case Kind::Function:
+    case Kind::ObservableRef: {
+        std::vector<bng::ast::Expression> newArgs;
+        newArgs.reserve(expr.args().size());
+        for (const auto& arg : expr.args()) {
+            newArgs.push_back(rewriteMultiExprCalls(arg, extraGlobals, replaceTimeWithParam));
+        }
+        if (expr.kind() == Kind::Function && !expr.args().empty()) {
+            if (const auto it = extraGlobals.find(expr.name()); it != extraGlobals.end()) {
+                for (const auto& globalName : it->second) {
+                    if (replaceTimeWithParam && globalName == "time") {
+                        newArgs.push_back(bng::ast::Expression::identifier("__bng_time"));
+                    } else {
+                        newArgs.push_back(bng::ast::Expression::identifier(globalName));
+                    }
+                }
+            }
+        }
+        if (expr.kind() == Kind::ObservableRef) {
+            return bng::ast::Expression::observableRef(expr.name(), std::move(newArgs));
+        }
+        return bng::ast::Expression::function(expr.name(), std::move(newArgs));
+    }
+    case Kind::TableFunction:
+        return expr;
+    }
+    return expr;
+}
 } // namespace
 
 std::string SbmlMultiWriter::escapeXml(const std::string& text) {
@@ -404,6 +876,71 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
          << escapeXml(model.getModelName()) << "\""
          << sbml_units::modelAttributes(compiled) << ">\n";
 
+    // Parameterized BNGL functions as SBML Core functionDefinitions
+    {
+        bool hasParameterizedFunctions = false;
+        for (const auto& func : model.getFunctions()) {
+            if (!func.getArgs().empty()) {
+                hasParameterizedFunctions = true;
+                break;
+            }
+        }
+        if (hasParameterizedFunctions) {
+            const auto extraGlobals = computeParameterizedFunctionExtraGlobals(model);
+            auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
+            for (const auto& func : model.getFunctions()) {
+                if (!func.getArgs().empty()) {
+                    const std::string fnId = makeValidSBMLId(func.getName());
+                    symbols.functions.emplace(func.getName(), fnId);
+                    symbols.functions.emplace(fnId, fnId);
+                }
+            }
+            sbml << "    <listOfFunctionDefinitions>\n";
+            for (const auto& func : model.getFunctions()) {
+                if (func.getArgs().empty()) continue;
+                auto localSymbols = symbols;
+                for (const auto& arg : func.getArgs()) {
+                    localSymbols.parameters.erase(arg);
+                    localSymbols.observables.erase(arg);
+                    localSymbols.functions.erase(arg);
+                }
+                const auto extraIt = extraGlobals.find(func.getName());
+                const bool hasExtra = extraIt != extraGlobals.end();
+                sbml << "      <functionDefinition id=\"" << makeValidSBMLId(func.getName())
+                     << "\" name=\"" << escapeXml(func.getName()) << "\">\n"
+                     << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n"
+                     << "          <lambda>\n";
+                for (const auto& arg : func.getArgs()) {
+                    sbml << "            <bvar><ci> " << escapeXml(arg) << " </ci></bvar>\n";
+                }
+                if (hasExtra) {
+                    for (const auto& globalName : extraIt->second) {
+                        std::string bvarId = globalName == "time" ? "__bng_time" : globalName;
+                        if (globalName != "time") {
+                            if (const auto it = localSymbols.parameters.find(globalName);
+                                it != localSymbols.parameters.end()) {
+                                bvarId = it->second;
+                            } else if (const auto it = localSymbols.observables.find(globalName);
+                                       it != localSymbols.observables.end()) {
+                                bvarId = it->second;
+                            } else if (const auto it = localSymbols.functions.find(globalName);
+                                       it != localSymbols.functions.end()) {
+                                bvarId = it->second;
+                            }
+                        }
+                        sbml << "            <bvar><ci> " << escapeXml(bvarId) << " </ci></bvar>\n";
+                    }
+                }
+                const auto bodyExpr = rewriteMultiExprCalls(func.getExpression(), extraGlobals, true);
+                sbml << SbmlWriter::exprToMathML(bodyExpr, "            ", localSymbols)
+                     << "          </lambda>\n"
+                     << "        </math>\n"
+                     << "      </functionDefinition>\n";
+            }
+            sbml << "    </listOfFunctionDefinitions>\n";
+        }
+    }
+
     // SBML Multi reuses SBML Core's unit system.  Emit the exact same Core
     // unit definitions as the flattened writer; no Multi-specific aliases
     // or conversion rules are introduced here.
@@ -437,28 +974,53 @@ std::string SbmlMultiWriter::writeCompartments(
     const ast::Model& model, const compile::CompiledModel& compiled) {
     std::ostringstream sbml;
 
-    if (model.getCompartments().empty()) {
-        sbml << "    <listOfCompartments>\n";
-        sbml << "      <compartment id=\"default\" spatialDimensions=\"3\" "
-                "size=\"1\" constant=\"true\" multi:isType=\"false\"/>\n";
-        sbml << "    </listOfCompartments>\n";
-        return sbml.str();
+    bool needsDefault = model.getCompartments().empty();
+    if (!needsDefault) {
+        visitMultiPatterns(model, [&](const std::string& text, const std::string&) {
+            if (needsDefault) return;
+            const auto pattern = MultiPattern::parse(text);
+            if (pattern.moleculeCount() == 0) return;
+            std::string compartment = multiPatternCompartment(model, pattern);
+            if (compartment.empty()) {
+                needsDefault = true;
+            }
+        });
+    }
+
+    bool defaultDeclared = false;
+    for (const auto& comp : model.getCompartments()) {
+        if (makeValidSBMLId(comp.getName()) == "default") {
+            defaultDeclared = true;
+            break;
+        }
     }
 
     sbml << "    <listOfCompartments>\n";
+    if (needsDefault && !defaultDeclared) {
+        sbml << "      <compartment id=\"default\" spatialDimensions=\"3\" "
+                "size=\"1\" constant=\"true\" multi:isType=\"false\"/>\n";
+    }
     for (const auto& comp : model.getCompartments()) {
         sbml << "      <compartment id=\"" << makeValidSBMLId(comp.getName())
              << "\" name=\"" << escapeXml(comp.getName())
              << "\" spatialDimensions=\"" << comp.getDimension()
              << "\" size=\"" << comp.getVolume()
              << "\" constant=\"true\""
-             << sbml_units::attribute(compiled, comp.getUnitName());
+             << sbml_units::attribute(compiled, comp.getUnitName())
+             << " multi:isType=\"false\"";
 
         if (!comp.getParent().empty()) {
-            sbml << " outside=\"" << makeValidSBMLId(comp.getParent()) << "\"";
+            // SBML Level 3 Core removed the Level 2 `outside` attribute on
+            // <compartment>. Preserve parent hierarchy via writer annotation.
+            sbml << ">\n"
+                 << "        <annotation><bng:outside "
+                    "xmlns:bng=\"https://bionetgen.org/sbml\">"
+                 << escapeXml(makeValidSBMLId(comp.getParent()))
+                 << "</bng:outside></annotation>\n"
+                 << "      </compartment>\n";
+        } else {
+            sbml << "/>\n";
         }
-
-        sbml << " multi:isType=\"false\"/>\n";
     }
     sbml << "    </listOfCompartments>\n";
     return sbml.str();
@@ -536,31 +1098,21 @@ std::string SbmlMultiWriter::writeSpeciesTypes(const ast::Model& model) {
         sbml << "      <multi:speciesType multi:id=\"" << stId
              << "\" multi:name=\"" << escapeXml(molType.getName()) << "\">\n";
 
-        // State-bearing components are represented by speciesFeatureTypes.
-        bool hasStateComponents = false;
-        for (std::size_t componentIndex = 0;
-             componentIndex < molType.getComponents().size(); ++componentIndex) {
-            hasStateComponents = hasStateComponents ||
-                bindingSiteIds[molIndex][componentIndex].empty();
-        }
-        if (hasStateComponents) {
+        // State-bearing components are represented by speciesFeatureTypes;
+        // repeated identical non-binding stateful sites share one feature type
+        // with multi:occur="N" to preserve SBML-Multi site symmetry.
+        const auto featureGroups = collectMultiStateFeatureGroups(molType, bindingSiteIds[molIndex]);
+        if (!featureGroups.empty()) {
             sbml << "        <multi:listOfSpeciesFeatureTypes>\n";
 
-            for (std::size_t componentIndex = 0;
-                 componentIndex < molType.getComponents().size();
-                 ++componentIndex) {
-                const auto& component = molType.getComponents()[componentIndex];
-                // Binding sites, with or without states, are instances below.
-                if (!bindingSiteIds[molIndex][componentIndex].empty()) {
-                    continue;
-                }
-                std::string compId = stId + "_" + makeValidSBMLId(component.name) +
-                    "_" + std::to_string(componentIndex + 1);
+            for (const auto& group : featureGroups) {
+                std::string compId = stId + "_" + makeValidSBMLId(group.name) +
+                    "_" + std::to_string(group.firstIndex + 1);
                 sbml << "          <multi:speciesFeatureType multi:id=\"" << compId
-                     << "\" multi:name=\"" << escapeXml(component.name)
-                     << "\" multi:occur=\"1\">\n";
+                     << "\" multi:name=\"" << escapeXml(group.name)
+                     << "\" multi:occur=\"" << group.componentIndexes.size() << "\">\n";
                 sbml << "            <multi:listOfPossibleSpeciesFeatureValues>\n";
-                for (const auto& state : component.allowedStates) {
+                for (const auto& state : group.allowedStates) {
                     std::string stateId = compId + "_" + makeValidSBMLId(state);
                     sbml << "              <multi:possibleSpeciesFeatureValue multi:id=\""
                          << stateId << "\" multi:name=\"" << escapeXml(state) << "\"/>\n";
@@ -647,23 +1199,18 @@ std::string SbmlMultiWriter::writeSpeciesTypes(const ast::Model& model) {
             }
             sbml << "      <multi:speciesType multi:id=\"" << roleType << "\" multi:name=\""
                  << escapeXml(molecule.moleculeType) << "\">\n";
-            bool hasFeatures = false;
-            for (std::size_t c = 0; c < molType.getComponents().size(); ++c) {
-                hasFeatures = hasFeatures || (roleBindingIds[c].empty() &&
-                    !molType.getComponents()[c].allowedStates.empty());
-            }
-            if (hasFeatures) {
+            const auto roleFeatureGroups = collectMultiStateFeatureGroups(molType, roleBindingIds);
+            if (!roleFeatureGroups.empty()) {
                 sbml << "        <multi:listOfSpeciesFeatureTypes>\n";
-                for (std::size_t c = 0; c < molType.getComponents().size(); ++c) {
-                    const auto& component = molType.getComponents()[c];
-                    if (!roleBindingIds[c].empty() || component.allowedStates.empty()) continue;
-                    const auto feature = roleType + "_" + makeValidSBMLId(component.name) + "_" +
-                        std::to_string(c + 1);
+                for (const auto& group : roleFeatureGroups) {
+                    if (group.allowedStates.empty()) continue;
+                    const auto feature = roleType + "_" + makeValidSBMLId(group.name) + "_" +
+                        std::to_string(group.firstIndex + 1);
                     sbml << "          <multi:speciesFeatureType multi:id=\"" << feature
-                         << "\" multi:name=\"" << escapeXml(component.name)
-                         << "\" multi:occur=\"1\">\n"
+                         << "\" multi:name=\"" << escapeXml(group.name)
+                         << "\" multi:occur=\"" << group.componentIndexes.size() << "\">\n"
                          << "            <multi:listOfPossibleSpeciesFeatureValues>\n";
-                    for (const auto& state : component.allowedStates) {
+                    for (const auto& state : group.allowedStates) {
                         sbml << "              <multi:possibleSpeciesFeatureValue multi:id=\""
                              << feature << "_" << makeValidSBMLId(state) << "\" multi:name=\""
                              << escapeXml(state) << "\"/>\n";
@@ -760,12 +1307,26 @@ std::string SbmlMultiWriter::writeSpeciesTypes(const ast::Model& model) {
 
 std::string SbmlMultiWriter::writeParameters(
     const ast::Model& model, const compile::CompiledModel& compiled) {
-    if (model.getParameters().all().empty() && model.getObservables().empty()) return {};
+    bool hasZeroArgFunctions = false;
+    for (const auto& func : model.getFunctions()) {
+        if (func.getArgs().empty()) {
+            hasZeroArgFunctions = true;
+            break;
+        }
+    }
+    if (model.getParameters().all().empty() && model.getObservables().empty() &&
+        !hasZeroArgFunctions) {
+        return {};
+    }
+    const auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
     std::ostringstream sbml;
-    sbml << "    <listOfParameters>\n";
+    sbml << std::setprecision(17) << "    <listOfParameters>\n";
 
     for (const auto& param : model.getParameters().all()) {
-        sbml << "      <parameter id=\"" << makeValidSBMLId(param.getName())
+        const auto idIt = symbols.parameters.find(param.getName());
+        const auto id = idIt == symbols.parameters.end()
+            ? makeValidSBMLId(param.getName()) : idIt->second;
+        sbml << "      <parameter id=\"" << id
              << "\" name=\"" << escapeXml(param.getName())
              << "\" value=\"" << param.getValue()
              << "\" constant=\"true\""
@@ -774,8 +1335,22 @@ std::string SbmlMultiWriter::writeParameters(
     // Observables are Core parameters that assignment rules keep equal to
     // the sum of their pattern species (BNG2 writeSBMLParameters).
     for (const auto& observable : model.getObservables()) {
-        sbml << "      <parameter id=\"" << makeValidSBMLId(observable.getName())
+        const auto idIt = symbols.observables.find(observable.getName());
+        const auto id = idIt == symbols.observables.end()
+            ? makeValidSBMLId(observable.getName()) : idIt->second;
+        sbml << "      <parameter id=\"" << id
              << "\" name=\"" << escapeXml(observable.getName())
+             << "\" value=\"0\" constant=\"false\"/>\n";
+    }
+    // Zero-argument BNGL functions are Core non-constant parameters backed by
+    // assignmentRules (matching SbmlWriter).
+    for (const auto& func : model.getFunctions()) {
+        if (!func.getArgs().empty()) continue;
+        const auto idIt = symbols.functions.find(func.getName());
+        const auto id = idIt == symbols.functions.end()
+            ? makeValidSBMLId(func.getName()) : idIt->second;
+        sbml << "      <parameter id=\"" << id
+             << "\" name=\"" << escapeXml(func.getName())
              << "\" value=\"0\" constant=\"false\"/>\n";
     }
 
@@ -798,7 +1373,8 @@ std::string SbmlMultiWriter::writeSeedSpecies(
             : std::vector<bool>(pattern.moleculeCount(), false);
         double amount = 0;
         bool constant = false;
-        std::string compartment = pattern.compartment().empty() ? "default" : pattern.compartment();
+        std::string compartment = multiPatternCompartment(model, pattern);
+        if (compartment.empty()) compartment = "default";
         const auto identity = multiPatternIdentityKey(model, text);
         for (std::size_t index = 0; index < model.getSeedSpecies().size(); ++index) {
             const auto& seed = model.getSeedSpecies()[index];
@@ -827,6 +1403,7 @@ std::string SbmlMultiWriter::writeSeedSpecies(
             const auto& molecule = pattern.molecules()[m];
             const auto& declaration = multiMoleculeType(model, molecule.moleculeType);
             const auto indexes = multiComponentIndexes(model, molecule);
+            std::vector<std::string> molBindingFlags(declaration.getComponents().size());
             for (std::size_t c = 0; c < declaration.getComponents().size(); ++c) {
                 const auto& component = declaration.getComponents()[c];
                 const compile::PatternSiteDescriptor* site = nullptr;
@@ -834,6 +1411,7 @@ std::string SbmlMultiWriter::writeSeedSpecies(
                     if (indexes[p] == c) site = &molecule.sites[p];
                 }
                 const bool bindingSite = isMultiBindingSite(binding, molecule.moleculeType, component);
+                if (bindingSite) molBindingFlags[c] = "1";
                 if (!component.allowedStates.empty() && bindingSite) {
                     // The state is a feature of the binding-site instance; the
                     // bond status is an outward binding site, as for any site.
@@ -860,24 +1438,6 @@ std::string SbmlMultiWriter::writeSeedSpecies(
                     }
                 }
                 if (!component.allowedStates.empty() && !bindingSite) {
-                    if (site != nullptr && !site->stateConstraint.empty() && site->stateConstraint != "?" && site->stateConstraint != "*") {
-                        if (std::find(component.allowedStates.begin(), component.allowedStates.end(),
-                                      site->stateConstraint) == component.allowedStates.end()) {
-                            throw std::invalid_argument("SBML-Multi requires a single declared state in a species feature");
-                        }
-                        const auto baseFeature = "st_" + makeValidSBMLId(molecule.moleculeType) + "_" +
-                            makeValidSBMLId(component.name) + "_" + std::to_string(c + 1);
-                        const auto feature = cloned[m]
-                            ? multiRoleSpeciesTypeId(molecule.moleculeType, type, m) + "_" +
-                                  makeValidSBMLId(component.name) + "_" + std::to_string(c + 1)
-                            : baseFeature;
-                        const auto parent = pattern.moleculeCount() > 1
-                            ? " multi:component=\"" + type + "_M" + std::to_string(m + 1) + "\"" : "";
-                        features.push_back("          <multi:speciesFeature multi:speciesFeatureType=\"" + feature +
-                            "\" multi:occur=\"1\"" + parent + "><multi:listOfSpeciesFeatureValues>"
-                            "<multi:speciesFeatureValue multi:value=\"" + feature + "_" + makeValidSBMLId(site->stateConstraint) +
-                            "\"/></multi:listOfSpeciesFeatureValues></multi:speciesFeature>\n");
-                    }
                     // A state component that never binds in this model is only
                     // a feature; an explicitly unbound site says nothing more.
                     if (site != nullptr && site->bondKind != BondKind::Unspecified &&
@@ -892,6 +1452,44 @@ std::string SbmlMultiWriter::writeSeedSpecies(
                 outward << "          <multi:outwardBindingSite multi:component=\""
                      << multiComponentId(type, m, c, pattern.moleculeCount() > 1)
                      << "\" multi:bindingStatus=\"" << status << "\"/>\n";
+            }
+            const auto featureGroups = collectMultiStateFeatureGroups(declaration, molBindingFlags);
+            for (const auto& group : featureGroups) {
+                if (group.allowedStates.empty()) continue;
+                std::map<std::string, std::size_t> stateCounts;
+                for (const std::size_t c : group.componentIndexes) {
+                    const compile::PatternSiteDescriptor* site = nullptr;
+                    for (std::size_t p = 0; p < indexes.size(); ++p) {
+                        if (indexes[p] == c) site = &molecule.sites[p];
+                    }
+                    if (site == nullptr || site->stateConstraint.empty() ||
+                        site->stateConstraint == "?" || site->stateConstraint == "*") {
+                        continue;
+                    }
+                    if (std::find(group.allowedStates.begin(), group.allowedStates.end(),
+                                  site->stateConstraint) == group.allowedStates.end()) {
+                        throw std::invalid_argument("SBML-Multi requires a single declared state in a species feature");
+                    }
+                    ++stateCounts[site->stateConstraint];
+                }
+                if (stateCounts.empty()) continue;
+                const auto baseFeature = "st_" + makeValidSBMLId(molecule.moleculeType) + "_" +
+                    makeValidSBMLId(group.name) + "_" + std::to_string(group.firstIndex + 1);
+                const auto feature = cloned[m]
+                    ? multiRoleSpeciesTypeId(molecule.moleculeType, type, m) + "_" +
+                          makeValidSBMLId(group.name) + "_" + std::to_string(group.firstIndex + 1)
+                    : baseFeature;
+                const auto parent = pattern.moleculeCount() > 1
+                    ? " multi:component=\"" + type + "_M" + std::to_string(m + 1) + "\"" : "";
+                for (const auto& state : group.allowedStates) {
+                    const auto found = stateCounts.find(state);
+                    if (found == stateCounts.end() || found->second == 0) continue;
+                    features.push_back("          <multi:speciesFeature multi:speciesFeatureType=\"" + feature +
+                        "\" multi:occur=\"" + std::to_string(found->second) + "\"" + parent +
+                        "><multi:listOfSpeciesFeatureValues>"
+                        "<multi:speciesFeatureValue multi:value=\"" + feature + "_" + makeValidSBMLId(state) +
+                        "\"/></multi:listOfSpeciesFeatureValues></multi:speciesFeature>\n");
+                }
             }
         }
         if (!outward.str().empty()) {
@@ -910,25 +1508,67 @@ std::string SbmlMultiWriter::writeSeedSpecies(
 }
 
 std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
-    if (model.getObservables().empty()) return {};
+    bool hasZeroArgFunctions = false;
+    for (const auto& func : model.getFunctions()) {
+        if (func.getArgs().empty()) {
+            hasZeroArgFunctions = true;
+            break;
+        }
+    }
+    if (model.getObservables().empty() && !hasZeroArgFunctions) return {};
+    auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
+    const auto extraGlobals = computeParameterizedFunctionExtraGlobals(model);
+    for (const auto& func : model.getFunctions()) {
+        if (!func.getArgs().empty()) {
+            const std::string fnId = makeValidSBMLId(func.getName());
+            symbols.functions.emplace(func.getName(), fnId);
+            symbols.functions.emplace(fnId, fnId);
+        }
+    }
     std::ostringstream sbml;
     sbml << "    <listOfRules>\n";
     const auto species = multiObservableSpecies(model);
     for (std::size_t index = 0; index < model.getObservables().size(); ++index) {
         const auto& observable = model.getObservables()[index];
         const auto& terms = species.terms[index];
-        sbml << "      <assignmentRule variable=\"" << makeValidSBMLId(observable.getName())
+        const auto idIt = symbols.observables.find(observable.getName());
+        const auto id = idIt == symbols.observables.end()
+            ? makeValidSBMLId(observable.getName()) : idIt->second;
+        sbml << "      <assignmentRule variable=\"" << id
              << "\">\n        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
+        auto emitTerm = [&](const MultiObservableTerm& term, const std::string& indent) {
+            if (term.weight <= 1) {
+                sbml << indent << "<ci> " << term.speciesId << " </ci>\n";
+            } else {
+                sbml << indent << "<apply>\n"
+                     << indent << "  <times/>\n"
+                     << indent << "  <cn> " << term.weight << " </cn>\n"
+                     << indent << "  <ci> " << term.speciesId << " </ci>\n"
+                     << indent << "</apply>\n";
+            }
+        };
         if (terms.empty()) {
             sbml << "          <cn> 0 </cn>\n";
         } else if (terms.size() == 1) {
-            sbml << "          <ci> " << terms.front() << " </ci>\n";
+            emitTerm(terms.front(), "          ");
         } else {
             sbml << "          <apply>\n            <plus/>\n";
-            for (const auto& term : terms) sbml << "            <ci> " << term << " </ci>\n";
+            for (const auto& term : terms) emitTerm(term, "            ");
             sbml << "          </apply>\n";
         }
         sbml << "        </math>\n      </assignmentRule>\n";
+    }
+    for (const auto& func : model.getFunctions()) {
+        if (!func.getArgs().empty()) continue;
+        const auto idIt = symbols.functions.find(func.getName());
+        const auto id = idIt == symbols.functions.end()
+            ? makeValidSBMLId(func.getName()) : idIt->second;
+        const auto expr = rewriteMultiExprCalls(func.getExpression(), extraGlobals, false);
+        sbml << "      <assignmentRule variable=\"" << id << "\">\n"
+             << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n"
+             << SbmlWriter::exprToMathML(expr, "          ", symbols)
+             << "        </math>\n"
+             << "      </assignmentRule>\n";
     }
     sbml << "    </listOfRules>\n";
     return sbml.str();
@@ -937,7 +1577,15 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
 std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
     if (model.getReactionRules().empty()) return {};
     std::ostringstream sbml;
-    const auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
+    auto symbols = SbmlWriter::computeSymbolIds(model, nullptr, {});
+    const auto extraGlobals = computeParameterizedFunctionExtraGlobals(model);
+    for (const auto& func : model.getFunctions()) {
+        if (!func.getArgs().empty()) {
+            const std::string fnId = makeValidSBMLId(func.getName());
+            symbols.functions.emplace(func.getName(), fnId);
+            symbols.functions.emplace(fnId, fnId);
+        }
+    }
     sbml << "    <listOfReactions>\n";
     for (std::size_t index = 0; index < model.getReactionRules().size(); ++index) {
         const auto& rule = model.getReactionRules()[index];
@@ -1024,32 +1672,137 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
             // The semantic flag belongs to this exact rule, including
             // unnamed rules.  A name-based lookup loses absolute-flux
             // semantics when no rule name was authored.
+            const auto rateExpr = rewriteMultiExprCalls(rule.getRates()[rateIndex], extraGlobals, false);
             const auto volume = absolute ? std::string{} : multiMassActionVolume(model, reactants);
-            if (!volume.empty()) sbml << "            <apply><divide/>\n";
-            if (!absolute && (!reactantIds.empty() || permutationFactor != 1.0)) {
-                sbml << "            <apply><times/>\n";
+            std::string lowerRateName;
+            if (rateExpr.kind() == ast::ExpressionKind::Function) {
+                lowerRateName = rateExpr.name();
+                std::transform(lowerRateName.begin(), lowerRateName.end(), lowerRateName.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             }
-            if (permutationFactor != 1.0) {
-                sbml << "              <cn> " << std::setprecision(17)
-                     << permutationFactor << " </cn>\n";
-            }
-            sbml << SbmlWriter::exprToMathML(rule.getRates()[rateIndex], "              ", symbols);
-            if (!absolute) {
-                for (const auto& species : reactantIds) {
-                    sbml << "              <ci>" << species << "</ci>\n";
-                }
-            }
-            if (!absolute && (!reactantIds.empty() || permutationFactor != 1.0)) {
-                sbml << "            </apply>\n";
-            }
-            if (!volume.empty()) {
-                if (reactantIds.size() == 2) {
-                    sbml << "              <ci>" << makeValidSBMLId(volume) << "</ci>\n";
+            const bool isSaturatingMacro = !absolute &&
+                rateExpr.kind() == ast::ExpressionKind::Function &&
+                (lowerRateName == "sat" || lowerRateName == "mm" || lowerRateName == "hill");
+            if (isSaturatingMacro) {
+                const auto& args = rateExpr.args();
+                auto wrapVolume = [&](const std::string& innerMath) {
+                    if (volume.empty()) return innerMath;
+                    std::ostringstream wrapped;
+                    wrapped << "            <apply><divide/>\n" << innerMath;
+                    if (reactantIds.size() == 2) {
+                        wrapped << "              <ci>" << makeValidSBMLId(volume) << "</ci>\n";
+                    } else {
+                        wrapped << "              <apply><power/><ci>" << makeValidSBMLId(volume)
+                                << "</ci><cn>" << (reactantIds.size() - 1) << "</cn></apply>\n";
+                    }
+                    wrapped << "            </apply>\n";
+                    return wrapped.str();
+                };
+                if (lowerRateName == "sat") {
+                    if (args.empty()) {
+                        throw std::invalid_argument("SBML-Multi writer cannot lower Sat without a rate constant");
+                    }
+                    if (args.size() == 1) {
+                        std::ostringstream inner;
+                        if (permutationFactor != 1.0) {
+                            inner << "            <apply><times/>\n"
+                                  << "              <cn> " << std::setprecision(17) << permutationFactor << " </cn>\n"
+                                  << SbmlWriter::exprToMathML(args[0], "              ", symbols)
+                                  << "            </apply>\n";
+                        } else {
+                            inner << SbmlWriter::exprToMathML(args[0], "            ", symbols);
+                        }
+                        sbml << wrapVolume(inner.str());
+                    } else {
+                        if (args.size() - 1 > reactantIds.size()) {
+                            throw std::invalid_argument(
+                                "SBML-Multi writer cannot lower Sat with more saturation constants than reactants");
+                        }
+                        std::ostringstream inner;
+                        inner << "            <apply><divide/>\n"
+                              << "              <apply><times/>\n";
+                        if (permutationFactor != 1.0) {
+                            inner << "                <cn> " << std::setprecision(17) << permutationFactor << " </cn>\n";
+                        }
+                        inner << SbmlWriter::exprToMathML(args[0], "                ", symbols);
+                        for (const auto& sp : reactantIds) {
+                            inner << "                <ci> " << sp << " </ci>\n";
+                        }
+                        inner << "              </apply>\n";
+                        if (args.size() == 2) {
+                            inner << "              <apply><plus/>\n"
+                                  << SbmlWriter::exprToMathML(args[1], "                ", symbols)
+                                  << "                <ci> " << reactantIds[0] << " </ci>\n"
+                                  << "              </apply>\n";
+                        } else {
+                            inner << "              <apply><times/>\n";
+                            for (std::size_t a = 1; a < args.size(); ++a) {
+                                inner << "                <apply><plus/>\n"
+                                      << SbmlWriter::exprToMathML(args[a], "                  ", symbols)
+                                      << "                  <ci> " << reactantIds[a - 1] << " </ci>\n"
+                                      << "                </apply>\n";
+                            }
+                            inner << "              </apply>\n";
+                        }
+                        inner << "            </apply>\n";
+                        sbml << wrapVolume(inner.str());
+                    }
+                } else if (lowerRateName == "mm") {
+                    if (args.size() != 2 || reactantIds.size() != 2) {
+                        throw std::invalid_argument(
+                            "SBML-Multi writer requires MM to have two constants and two reactants");
+                    }
+                    const auto St = ast::Expression::identifier(reactantIds[0]);
+                    const auto Et = ast::Expression::identifier(reactantIds[1]);
+                    const auto mmExpr = ast::Expression::function("MM", {args[0], args[1], St, Et});
+                    const auto scaled = (permutationFactor != 1.0)
+                        ? ast::Expression::binary("*", ast::Expression::number(permutationFactor), mmExpr)
+                        : mmExpr;
+                    sbml << wrapVolume(SbmlWriter::exprToMathML(scaled, "            ", symbols));
                 } else {
-                    sbml << "              <apply><power/><ci>" << makeValidSBMLId(volume)
-                         << "</ci><cn>" << (reactantIds.size() - 1) << "</cn></apply>\n";
+                    if (args.size() != 3 || reactantIds.empty()) {
+                        throw std::invalid_argument(
+                            "SBML-Multi writer requires Hill to have three constants and at least one reactant");
+                    }
+                    const auto S = ast::Expression::identifier(reactantIds[0]);
+                    ast::Expression hillExpr = ast::Expression::function("Hill", {args[0], args[1], args[2], S});
+                    for (std::size_t rIdx = 1; rIdx < reactantIds.size(); ++rIdx) {
+                        hillExpr = ast::Expression::binary(
+                            "*", hillExpr, ast::Expression::identifier(reactantIds[rIdx]));
+                    }
+                    if (permutationFactor != 1.0) {
+                        hillExpr = ast::Expression::binary(
+                            "*", ast::Expression::number(permutationFactor), hillExpr);
+                    }
+                    sbml << wrapVolume(SbmlWriter::exprToMathML(hillExpr, "            ", symbols));
                 }
-                sbml << "            </apply>\n";
+            } else {
+                if (!volume.empty()) sbml << "            <apply><divide/>\n";
+                if (!absolute && (!reactantIds.empty() || permutationFactor != 1.0)) {
+                    sbml << "            <apply><times/>\n";
+                }
+                if (permutationFactor != 1.0) {
+                    sbml << "              <cn> " << std::setprecision(17)
+                         << permutationFactor << " </cn>\n";
+                }
+                sbml << SbmlWriter::exprToMathML(rateExpr, "              ", symbols);
+                if (!absolute) {
+                    for (const auto& species : reactantIds) {
+                        sbml << "              <ci>" << species << "</ci>\n";
+                    }
+                }
+                if (!absolute && (!reactantIds.empty() || permutationFactor != 1.0)) {
+                    sbml << "            </apply>\n";
+                }
+                if (!volume.empty()) {
+                    if (reactantIds.size() == 2) {
+                        sbml << "              <ci>" << makeValidSBMLId(volume) << "</ci>\n";
+                    } else {
+                        sbml << "              <apply><power/><ci>" << makeValidSBMLId(volume)
+                             << "</ci><cn>" << (reactantIds.size() - 1) << "</cn></apply>\n";
+                    }
+                    sbml << "            </apply>\n";
+                }
             }
             sbml << "          </math>\n        </kineticLaw>\n      </reaction>\n";
         };

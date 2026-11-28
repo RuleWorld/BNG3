@@ -16,6 +16,10 @@ namespace NFcore
 	double perComplexRateFactorSum(ReactantTree *tree);
 	void collectReactantRepresentatives(ReactantList *rl, bool perComplex,
 			std::vector<MappingSet*> &out, std::vector<int> *flatIndices = 0);
+	void collectReactantRepresentatives(ReactantTree *tree, bool perComplex,
+			std::vector<MappingSet*> &out, std::vector<int> *flatIndices = 0);
+	void pickPerComplexFromTree(ReactantTree *tree, MappingSet *&ms, double targetValue);
+	void pickRandomPerComplex(ReactantList *rl, MappingSet *&ms, NfsimRNG &rng);
 
 	class BasicRxnClass : public ReactionClass {
 		public:
@@ -38,7 +42,7 @@ namespace NFcore
 			 * the order-preserving scan without changing reaction order or RNG use. */
 			virtual bool supportsSparseSelection() const { return true; }
 			virtual bool supportsLazySparseSelection() const { return !supportsCompactPartnerPoolScale(); }
-			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant(); }
+			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts(); }
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
@@ -79,7 +83,7 @@ namespace NFcore
 			// reactant compartment conversion is stored there.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
 			virtual bool propensityDependsOnlyOnMembership() const {
-				if (hasPopulationReactant()) return false;
+				if (hasPopulationReactant() || requiresFilteredReactantCounts()) return false;
 				return (gf != 0 && gf->isRuntimeInvariant()) ||
 					(cf != 0 && cf->isMembershipOnlyRate());
 			}
@@ -104,17 +108,19 @@ namespace NFcore
 			virtual ~MMRxnClass();
 
 			void setRateParameterNames(const std::string& kcatName, const std::string& kmName);
+			void setRateExpressions(std::function<double()> kcatExpr, std::function<double()> kmExpr);
 			virtual void resetBaseRateFromSystemParamter();
 
 			virtual double update_a();
 			// MM builds its propensity from kcat/Km and applies the reactant
 			// compartment conversion through volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
-			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant(); }
+			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts(); }
 				virtual double exactRuleMonkey_a();
 				virtual void pickRuleMonkeyMappingSets(double randNumber) const { BasicRxnClass::pickRuleMonkeyMappingSets(randNumber); }
 			virtual void printDetails() const;
 
+			virtual bool isNonlinearRateLaw() const { return true; }
 			// The substrate count enters the law through sFree, so a substrate
 			// counted once per match cannot be thinned to once per complex.
 			virtual bool canThinToOncePerComplex() const { return false; }
@@ -125,6 +131,8 @@ namespace NFcore
 			double sFree;
 			std::string kcatParameterName;
 			std::string kmParameterName;
+			std::function<double()> kcatExpression;
+			std::function<double()> kmExpression;
 		};
 
 	class SatRxnClass : public BasicRxnClass {
@@ -134,8 +142,10 @@ namespace NFcore
 			virtual ~SatRxnClass();
 
 			void setConstantParameterNames(const std::vector<std::string>& names);
+			void setConstantExpressions(std::vector<std::function<double()>> exprs);
 			virtual void resetBaseRateFromSystemParamter();
 
+			virtual bool isNonlinearRateLaw() const { return true; }
 			virtual double update_a();
 			// Sat's update_a() already multiplies volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
@@ -146,6 +156,7 @@ namespace NFcore
 		protected:
 			vector<double> saturationConstants;
 			std::vector<std::string> constantParameterNames;
+			std::vector<std::function<double()>> constantExpressions;
 	};
 
 	class HillRxnClass : public BasicRxnClass {
@@ -155,8 +166,10 @@ namespace NFcore
 			virtual ~HillRxnClass();
 
 			void setConstantParameterNames(const std::vector<std::string>& names);
+			void setConstantExpressions(std::vector<std::function<double()>> exprs);
 			virtual void resetBaseRateFromSystemParamter();
 
+			virtual bool isNonlinearRateLaw() const { return true; }
 			virtual double update_a();
 			// Hill's update_a() already multiplies volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
@@ -169,6 +182,7 @@ namespace NFcore
 			double kh;
 			double exponent;
 			std::vector<std::string> constantParameterNames;
+			std::vector<std::function<double()>> constantExpressions;
 	};
 
 
@@ -216,6 +230,7 @@ namespace NFcore
 			virtual int checkForCollision(Molecule *m, MappingSet* ms,int rxnIndex);
 
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
+			virtual void markGlobalObservableDirty() override { globalObsDirty = true; }
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
 			virtual ReactantContainer *getReactantContainer(unsigned int r) const {
@@ -256,6 +271,7 @@ namespace NFcore
 			CompositeFunction *cf;
 			bool hasRefreshedTimeDependentLocalFunctions;
 			double lastTimeDependentLocalFunctionRefresh;
+			bool globalObsDirty = false;
 
 			//Parameters to keep track of local functions
 			int DORreactantIndex;
@@ -360,6 +376,11 @@ namespace NFcore
 					Molecule *m, int reactantIndex, int rxnListIndex);
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
+			void setLiveEnergyExpressions(
+					std::function<double()> phiExprFn,
+					std::function<double()> ea0ExprFn,
+					double barrierVal);
+			virtual void resetBaseRateFromSystemParamter();
 
 		protected:
 			virtual void pickMappingSets(double randNumber) const;
@@ -371,7 +392,11 @@ namespace NFcore
 
 		private:
 			vector<EnergyPatternTerm> conditionalTerms;
+			vector<int> basePatternIndices;
 			vector<int> conditionComponentIndices;
+			vector<MoleculeType *> conditionPartnerTypes;
+			vector<int> conditionPartnerCompIndices;
+			bool requiresPartnerCheck;
 			vector<std::uint64_t> conditionalComponentMasks;
 			bool componentMaskFastPath;
 			bool simpleMembership;
@@ -389,6 +414,9 @@ namespace NFcore
 			double phi;
 			double RT;
 			bool isForward;
+			std::function<double()> phiExpression;
+			std::function<double()> ea0Expression;
+			double barrierEnergy;
 			std::uint64_t weightedDependencyMask;
 			bool dependencyMaskValid;
 			bool singleConditionalTermFastPath;
@@ -398,6 +426,8 @@ namespace NFcore
 			vector<double> conditionalRateFactors;
 			unsigned int minimumConditionalBits;
 
+			void rebuildFactorCache();
+			bool conditionMatchesMolecule(Molecule *weightedMolecule, unsigned int ci) const;
 			void refreshCompactRateFactor();
 
 			bool dependsOnEndpoint(
@@ -435,6 +465,7 @@ namespace NFcore
 			CompositeFunction *getCompositeFunction2() const { return cf2; };
 
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
+			virtual void markGlobalObservableDirty() override { globalObsDirty = true; }
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
 			virtual ReactantContainer *getReactantContainer(unsigned int r) const {
@@ -475,6 +506,7 @@ namespace NFcore
 			CompositeFunction *cf2;
 			bool hasRefreshedTimeDependentLocalFunctions;
 			double lastTimeDependentLocalFunctionRefresh;
+			bool globalObsDirty = false;
 
 			//Parameters to keep track of local functions
 			int DORreactantIndex1;

@@ -8,6 +8,7 @@
 #include <future>
 #include <limits>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -22,11 +23,13 @@ namespace {
 // nearly equal raw moments when the ensemble has a small spread.
 struct RunningMoments {
     std::size_t count = 0;
+    double sum = 0.0;
     double mean = 0.0;
     double centeredSumSquares = 0.0;
 
     void add(double value) {
         ++count;
+        sum += value;
         const double delta = value - mean;
         mean += delta / static_cast<double>(count);
         centeredSumSquares += delta * (value - mean);
@@ -43,12 +46,15 @@ struct RunningMoments {
         const double otherWeight = static_cast<double>(other.count) / combinedCount;
         centeredSumSquares += other.centeredSumSquares
             + delta * delta * static_cast<double>(count) * otherWeight;
+        sum += other.sum;
         mean += delta * otherWeight;
         count = combinedCount;
     }
 
     double average() const {
-        return count > 0 ? mean : std::numeric_limits<double>::quiet_NaN();
+        return count > 0
+            ? (sum / static_cast<double>(count))
+            : std::numeric_limits<double>::quiet_NaN();
     }
 
     double standardDeviation() const {
@@ -80,6 +86,25 @@ int32_t recordFinalSpeciesPopulation(double value, bool allowContinuousEventRang
     return static_cast<int32_t>(std::clamp(rounded, kMin, kMax));
 }
 
+uint64_t resolveBatchBaseSeed(uint64_t baseSeed) {
+    if (baseSeed != 0) return baseSeed;
+    std::random_device rd;
+    uint64_t s = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    return s == 0 ? 1ULL : s;
+}
+
+std::vector<double> batchOutputTimesDouble(const BatchSsaOptions& options) {
+    const std::size_t numPoints = static_cast<std::size_t>(options.nSteps) + 1;
+    std::vector<double> times(numPoints);
+    const double step = (options.nSteps > 0)
+        ? (options.tEnd - options.tStart) / static_cast<double>(options.nSteps)
+        : 0.0;
+    for (std::size_t i = 0; i < numPoints; ++i) {
+        times[i] = options.tStart + static_cast<double>(i) * step;
+    }
+    return times;
+}
+
 } // namespace
 
 namespace detail {
@@ -98,22 +123,36 @@ std::vector<float> batchOutputTimes(const BatchSsaOptions& options) {
 
 // Populate the double-precision mean/std fields in BatchSsaMetrics from the
 // float observableMeans/StdDevs already computed, so OdeIntegrator can consume
-// them directly without a redundant conversion loop at the call site.
+// them directly without a redundant conversion loop at the call site. Shared by
+// every backend, hence declared here rather than kept in a translation unit.
 void fillDoubleFields(BatchSsaMetrics& m) {
     const std::size_t T = m.timePoints.size();
     const std::size_t G = m.observableMeans.empty() ? 0 : m.observableMeans[0].size();
 
-    m.timePointsDouble.resize(T);
-    for (std::size_t t = 0; t < T; ++t)
-        m.timePointsDouble[t] = static_cast<double>(m.timePoints[t]);
+    if (m.timePointsDouble.size() != T) {
+        m.timePointsDouble.resize(T);
+        for (std::size_t t = 0; t < T; ++t)
+            m.timePointsDouble[t] = static_cast<double>(m.timePoints[t]);
+    }
 
-    m.meanObservables.resize(T, std::vector<double>(G));
-    m.stdObservables.resize(T, std::vector<double>(G));
-    for (std::size_t t = 0; t < T; ++t)
-        for (std::size_t g = 0; g < G; ++g) {
-            m.meanObservables[t][g] = static_cast<double>(m.observableMeans[t][g]);
-            m.stdObservables[t][g]  = static_cast<double>(m.observableStdDevs[t][g]);
-        }
+    const bool hasExactMeans =
+        m.meanObservables.size() == T &&
+        (T == 0 || m.meanObservables[0].size() == G);
+    if (!hasExactMeans) {
+        m.meanObservables.assign(T, std::vector<double>(G));
+        for (std::size_t t = 0; t < T; ++t)
+            for (std::size_t g = 0; g < G; ++g)
+                m.meanObservables[t][g] = static_cast<double>(m.observableMeans[t][g]);
+    }
+    const bool hasExactStds =
+        m.stdObservables.size() == T &&
+        (T == 0 || m.stdObservables[0].size() == G);
+    if (!hasExactStds) {
+        m.stdObservables.assign(T, std::vector<double>(G));
+        for (std::size_t t = 0; t < T; ++t)
+            for (std::size_t g = 0; g < G; ++g)
+                m.stdObservables[t][g] = static_cast<double>(m.observableStdDevs[t][g]);
+    }
 
     // meanSpecies/stdSpecies: backends that record a full species time grid
     // (including the GPU batch kernels) already populated these fields; never
@@ -235,6 +274,13 @@ struct BatchVmCompiler {
     void emitConst(double value) {
         const float f = checkedFloat32Constant(
             value, "functional rate of reaction " + std::to_string(reactionIndex));
+        if (std::trunc(value) == value && std::abs(value) > 16777216.0 &&
+            static_cast<double>(f) != value) {
+            throw std::runtime_error(
+                "Batch SSA: integer constant in functional rate of reaction " +
+                std::to_string(reactionIndex) +
+                " exceeds float32 exact integer range (2^24); failing closed to CPU.");
+        }
         emitOp(kBatchVmConst, +1, 0u, f);
     }
 
@@ -392,6 +438,8 @@ struct BatchVmCompiler {
             case compile::BinaryOp::NotEqual:     emitOp(kBatchVmNotEqual, -1); return;
             case compile::BinaryOp::LogicalAnd:
             case compile::BinaryOp::LogicalOr:
+            case compile::BinaryOp::Modulo:
+            case compile::BinaryOp::LogicalXor:
             case compile::BinaryOp::Unknown:
                 break;
             }
@@ -933,14 +981,18 @@ CpuBatchSsaSimulator::CpuBatchSsaSimulator(const ast::Model& model, const Genera
 }
 
 BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions& options) {
+    if (options.nSteps <= 0) {
+        throw std::runtime_error("n_steps must be positive");
+    }
     auto tStartTotal = std::chrono::high_resolution_clock::now();
 
     auto tStartPrep = std::chrono::high_resolution_clock::now();
     OdeIntegrator integrator(model_, network_);
     const auto& compiledGroups = integrator.getCompiledGroups();
     std::size_t numObs = compiledGroups.size();
-    std::size_t numPoints = options.nSteps + 1;
+    std::size_t numPoints = static_cast<std::size_t>(options.nSteps) + 1;
     std::size_t numSpecies = network_.species.size();
+    const uint64_t effectiveBaseSeed = resolveBatchBaseSeed(options.baseSeed);
 
     auto tEndPrep = std::chrono::high_resolution_clock::now();
     double prepMs = std::chrono::duration<double, std::milli>(tEndPrep - tStartPrep).count();
@@ -948,6 +1000,8 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     BatchSsaMetrics metrics;
     metrics.batchSize = options.batchSize;
     metrics.modelPrepTimeMs = prepMs;
+    metrics.timePoints = detail::batchOutputTimes(options);
+    metrics.timePointsDouble = batchOutputTimesDouble(options);
     metrics.observableNames.reserve(numObs);
     for (const auto& g : compiledGroups) {
         metrics.observableNames.push_back(g.name);
@@ -956,8 +1010,11 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     metrics.finalSpecies.resize(options.batchSize * numSpecies, 0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
-    std::vector<std::vector<RunningMoments>> moments(
-        numPoints, std::vector<RunningMoments>(numObs));
+    constexpr std::size_t kMomentTileSize = 64;
+    const std::size_t batchSize = options.batchSize;
+    const std::size_t numTiles = (batchSize + kMomentTileSize - 1) / kMomentTileSize;
+    const std::size_t flatObsCount = numPoints * numObs;
+    std::vector<std::vector<RunningMoments>> tileMoments(numTiles);
 
     auto tStartSim = std::chrono::high_resolution_clock::now();
 
@@ -969,44 +1026,63 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     odeOpts.maxSimSteps = options.maxSimSteps;
     odeOpts.isolatedTrajectory = true;
 
+    const double timeTol = 1e-12 * std::max(0.0, options.tEnd - options.tStart);
+    const bool hasNativeEvents = model_.getEventFormatVersion().has_value();
     uint64_t totalEvents = 0;
 
-    for (std::size_t b = 0; b < options.batchSize; ++b) {
-        // Decorrelated per-trajectory seed, shared with integrateBatchSSA's CPU
-        // pool and the GPU backends. `baseSeed + b` aliased: batch runs whose
-        // base seeds differ by delta shared batchSize - delta trajectories.
-        odeOpts.seed = batchTrajectoryEngineSeed(options.baseSeed, b);
-        OdeResult res = integrator.integrate(odeOpts);
+    for (std::size_t tile = 0; tile < numTiles; ++tile) {
+        const std::size_t startIdx = tile * kMomentTileSize;
+        const std::size_t endIdx = std::min(startIdx + kMomentTileSize, batchSize);
+        auto& localMoments = tileMoments[tile];
+        localMoments.resize(flatObsCount);
+        for (std::size_t b = startIdx; b < endIdx; ++b) {
+            // Decorrelated per-trajectory seed, shared with integrateBatchSSA's CPU
+            // pool and the GPU backends. `baseSeed + b` aliased: batch runs whose
+            // base seeds differ by delta shared batchSize - delta trajectories.
+            odeOpts.seed = batchTrajectoryEngineSeed(effectiveBaseSeed, b);
+            OdeResult res = integrator.integrate(odeOpts);
 
-        if (b == 0) {
-            metrics.timePoints.resize(res.timePoints.size());
-            for (std::size_t i = 0; i < res.timePoints.size(); ++i) {
-                metrics.timePoints[i] = static_cast<float>(res.timePoints[i]);
-            }
-        }
+            totalEvents += res.eventCount;
+            metrics.trajectoryEventCounts[b] = static_cast<uint32_t>(res.eventCount);
 
-        totalEvents += res.eventCount;
-        metrics.trajectoryEventCounts[b] = static_cast<uint32_t>(res.eventCount);
-
-        // Record final species
-        const bool hasNativeEvents = model_.getEventFormatVersion().has_value();
-        if (!res.concentrations.empty()) {
-            const auto& finalConc = res.concentrations.back();
-            for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
-                metrics.finalSpecies[b * numSpecies + s] =
-                    recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
-            }
-        }
-
-        // Record observables
-        for (std::size_t step = 0; step < numPoints && step < res.observables.size(); ++step) {
-            for (std::size_t g = 0; g < numObs && g < res.observables[step].size(); ++g) {
-                double val = res.observables[step][g];
-                moments[step][g].add(val);
-                if (step == numPoints - 1) {
-                    metrics.finalObservables[b * numObs + g] = static_cast<float>(val);
+            // Record final species
+            if (!res.concentrations.empty()) {
+                const auto& finalConc = res.concentrations.back();
+                for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
+                    metrics.finalSpecies[b * numSpecies + s] =
+                        recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
                 }
             }
+
+            // Sample observables onto the uniform batch grid, holding the frozen
+            // final state through tEnd when max_sim_steps terminates a trajectory early.
+            if (!res.observables.empty()) {
+                std::size_t srcStep = 0;
+                for (std::size_t step = 0; step < numPoints; ++step) {
+                    const double gridTime = metrics.timePointsDouble[step];
+                    while (srcStep + 1 < res.observables.size() &&
+                           srcStep + 1 < res.timePoints.size() &&
+                           res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                        ++srcStep;
+                    }
+                    const std::size_t rowOffset = step * numObs;
+                    for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {
+                        const double val = res.observables[srcStep][g];
+                        localMoments[rowOffset + g].add(val);
+                        if (step == numPoints - 1) {
+                            metrics.finalObservables[b * numObs + g] = static_cast<float>(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<RunningMoments> moments(flatObsCount);
+    for (std::size_t tile = 0; tile < numTiles; ++tile) {
+        const auto& localMoments = tileMoments[tile];
+        for (std::size_t idx = 0; idx < flatObsCount; ++idx) {
+            moments[idx].merge(localMoments[idx]);
         }
     }
 
@@ -1025,13 +1101,20 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     metrics.eventsPerSecTotal = (totalEvents / (totalMs / 1000.0));
     metrics.memoryUsageBytes = sizeof(OdeIntegrator) + options.batchSize * (numSpecies * sizeof(int32_t) + numObs * sizeof(float));
 
-    // Compute means and standard deviations
+    // Compute means and standard deviations in full double precision
     metrics.observableMeans.resize(numPoints, std::vector<float>(numObs, 0.0f));
     metrics.observableStdDevs.resize(numPoints, std::vector<float>(numObs, 0.0f));
+    metrics.meanObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
+    metrics.stdObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
     for (std::size_t step = 0; step < numPoints; ++step) {
+        const std::size_t rowOffset = step * numObs;
         for (std::size_t g = 0; g < numObs; ++g) {
-            metrics.observableMeans[step][g] = static_cast<float>(moments[step][g].average());
-            metrics.observableStdDevs[step][g] = static_cast<float>(moments[step][g].standardDeviation());
+            const double mean = moments[rowOffset + g].average();
+            const double stdDev = moments[rowOffset + g].standardDeviation();
+            metrics.meanObservables[step][g] = mean;
+            metrics.stdObservables[step][g] = stdDev;
+            metrics.observableMeans[step][g] = static_cast<float>(mean);
+            metrics.observableStdDevs[step][g] = static_cast<float>(stdDev);
         }
     }
     detail::fillDoubleFields(metrics);
@@ -1039,6 +1122,9 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
 }
 
 BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& options, unsigned int numThreads) {
+    if (options.nSteps <= 0) {
+        throw std::runtime_error("n_steps must be positive");
+    }
     auto tStartTotal = std::chrono::high_resolution_clock::now();
 
     auto tStartPrep = std::chrono::high_resolution_clock::now();
@@ -1047,34 +1133,12 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     }
     if (numThreads == 0) numThreads = 1;
 
-    // One compiled model for the whole pool. Constructing an OdeIntegrator
-    // recompiles every reaction and observable from the AST, so the previous
-    // one-per-worker layout paid numThreads+1 model compiles per batch (15+1
-    // here) and held numThreads copies of the compiled network alive at once.
-    //
-    // Sharing is safe because the SSA path is re-entrant on this class:
-    // integrate() dispatches to integrateSSA(), which reads only the compiled
-    // reaction/group tables and writes exclusively to its own locals and the
-    // OdeResult it returns. Every helper it reaches (outputTimes, parseStopIf,
-    // updateGroups, stopConditionMet, computePropensity) is const and takes
-    // its output through an out-parameter.
-    //
-    // The mutable members of OdeIntegrator are NOT safe to share, and the SSA
-    // path reaches none of them: groupValues_ and functionalRateCoefficients_
-    // are scratch for derivs(), which only the single-threaded ODE/CVODE path
-    // calls, and cvodePhysicalState_/cvodePhysicalDerivatives_ belong to
-    // cvodeDerivs(). A state-dependent rate law used to break this rule:
-    // evaluateFunctionalRateCoefficients() filled groupValues_ from the
-    // current state, so two workers sharing the integrator could resolve a
-    // rate expression against another trajectory's observable values. The
-    // observable scratch is now an explicit argument, and the SSA path passes
-    // its own per-thread buffer (SsaScratch::groupValues), so a fixed seed
-    // reproduces the same ensemble on every worker count.
     OdeIntegrator integrator(model_, network_);
     const auto& compiledGroups = integrator.getCompiledGroups();
     std::size_t numObs = compiledGroups.size();
-    std::size_t numPoints = options.nSteps + 1;
+    std::size_t numPoints = static_cast<std::size_t>(options.nSteps) + 1;
     std::size_t numSpecies = network_.species.size();
+    const uint64_t effectiveBaseSeed = resolveBatchBaseSeed(options.baseSeed);
 
     auto tEndPrep = std::chrono::high_resolution_clock::now();
     double prepMs = std::chrono::duration<double, std::milli>(tEndPrep - tStartPrep).count();
@@ -1082,6 +1146,8 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     BatchSsaMetrics metrics;
     metrics.batchSize = options.batchSize;
     metrics.modelPrepTimeMs = prepMs;
+    metrics.timePoints = detail::batchOutputTimes(options);
+    metrics.timePointsDouble = batchOutputTimesDouble(options);
     metrics.observableNames.reserve(numObs);
     for (const auto& g : compiledGroups) {
         metrics.observableNames.push_back(g.name);
@@ -1090,29 +1156,30 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     metrics.finalSpecies.resize(options.batchSize * numSpecies, 0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
-    struct WorkerResult {
-        uint64_t workerEvents = 0;
-        std::vector<std::vector<RunningMoments>> moments;
-        std::vector<float> timePoints;
-    };
-
     auto tStartSim = std::chrono::high_resolution_clock::now();
 
-    std::size_t batchSize = options.batchSize;
-    std::size_t chunkSize = (batchSize + numThreads - 1) / numThreads;
+    // Fixed trajectory tile size independent of worker count so Chan's merge
+    // runs in identical order for threads=1 and threads=N (0-ULP invariance).
+    constexpr std::size_t kMomentTileSize = 64;
+    const std::size_t batchSize = options.batchSize;
+    const std::size_t numTiles = (batchSize + kMomentTileSize - 1) / kMomentTileSize;
+    const std::size_t flatObsCount = numPoints * numObs;
+    const std::size_t tilesPerWorker = (numTiles + numThreads - 1) / numThreads;
+    const double timeTol = 1e-12 * std::max(0.0, options.tEnd - options.tStart);
+    const bool hasNativeEvents = model_.getEventFormatVersion().has_value();
 
-    std::vector<std::future<WorkerResult>> futures;
+    std::vector<std::vector<RunningMoments>> tileMoments(numTiles);
+    std::vector<std::future<uint64_t>> futures;
     futures.reserve(numThreads);
 
     for (unsigned int t = 0; t < numThreads; ++t) {
-        std::size_t startIdx = t * chunkSize;
-        std::size_t endIdx = std::min(startIdx + chunkSize, batchSize);
-        if (startIdx >= endIdx) continue;
+        const std::size_t tileStart = t * tilesPerWorker;
+        const std::size_t tileEnd = std::min(tileStart + tilesPerWorker, numTiles);
+        if (tileStart >= tileEnd) continue;
 
-        futures.push_back(std::async(std::launch::async, [this, &options, startIdx, endIdx, numPoints, numObs, numSpecies, &metrics]() {
-            WorkerResult wRes;
-            wRes.moments.resize(numPoints, std::vector<RunningMoments>(numObs));
-            OdeIntegrator integrator(model_, network_);
+        futures.push_back(std::async(std::launch::async, [this, &options, effectiveBaseSeed, timeTol, hasNativeEvents, tileStart, tileEnd, batchSize, numPoints, numObs, numSpecies, flatObsCount, kMomentTileSize, &metrics, &tileMoments]() -> uint64_t {
+            uint64_t workerEvents = 0;
+            OdeIntegrator workerIntegrator(model_, network_);
 
             OdeOptions odeOpts;
             odeOpts.tStart = options.tStart;
@@ -1122,58 +1189,62 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
             odeOpts.maxSimSteps = options.maxSimSteps;
             odeOpts.isolatedTrajectory = true;
 
-            for (std::size_t b = startIdx; b < endIdx; ++b) {
-                // Same derivation as the single-worker loop above.
-                odeOpts.seed = batchTrajectoryEngineSeed(options.baseSeed, b);
-                OdeResult res = integrator.integrate(odeOpts);
+            for (std::size_t tile = tileStart; tile < tileEnd; ++tile) {
+                const std::size_t startIdx = tile * kMomentTileSize;
+                const std::size_t endIdx = std::min(startIdx + kMomentTileSize, batchSize);
+                auto& localMoments = tileMoments[tile];
+                localMoments.resize(flatObsCount);
+                for (std::size_t b = startIdx; b < endIdx; ++b) {
+                    // Same derivation as the single-worker loop above.
+                    odeOpts.seed = batchTrajectoryEngineSeed(effectiveBaseSeed, b);
+                    OdeResult res = workerIntegrator.integrate(odeOpts);
 
-                if (wRes.timePoints.empty() && !res.timePoints.empty()) {
-                    wRes.timePoints.resize(res.timePoints.size());
-                    for (std::size_t i = 0; i < res.timePoints.size(); ++i) {
-                        wRes.timePoints[i] = static_cast<float>(res.timePoints[i]);
+                    workerEvents += res.eventCount;
+                    metrics.trajectoryEventCounts[b] = static_cast<uint32_t>(res.eventCount);
+
+                    if (!res.concentrations.empty()) {
+                        const auto& finalConc = res.concentrations.back();
+                        for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
+                            metrics.finalSpecies[b * numSpecies + s] =
+                                recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
+                        }
                     }
-                }
 
-                wRes.workerEvents += res.eventCount;
-                metrics.trajectoryEventCounts[b] = static_cast<uint32_t>(res.eventCount);
-
-                const bool hasNativeEvents = model_.getEventFormatVersion().has_value();
-                if (!res.concentrations.empty()) {
-                    const auto& finalConc = res.concentrations.back();
-                    for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
-                        metrics.finalSpecies[b * numSpecies + s] =
-                            recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
-                    }
-                }
-
-                for (std::size_t step = 0; step < numPoints && step < res.observables.size(); ++step) {
-                    for (std::size_t g = 0; g < numObs && g < res.observables[step].size(); ++g) {
-                        double val = res.observables[step][g];
-                        wRes.moments[step][g].add(val);
-                        if (step == numPoints - 1) {
-                            metrics.finalObservables[b * numObs + g] = static_cast<float>(val);
+                    if (!res.observables.empty()) {
+                        std::size_t srcStep = 0;
+                        for (std::size_t step = 0; step < numPoints; ++step) {
+                            const double gridTime = metrics.timePointsDouble[step];
+                            while (srcStep + 1 < res.observables.size() &&
+                                   srcStep + 1 < res.timePoints.size() &&
+                                   res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                                ++srcStep;
+                            }
+                            const std::size_t rowOffset = step * numObs;
+                            for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {
+                                const double val = res.observables[srcStep][g];
+                                localMoments[rowOffset + g].add(val);
+                                if (step == numPoints - 1) {
+                                    metrics.finalObservables[b * numObs + g] = static_cast<float>(val);
+                                }
+                            }
                         }
                     }
                 }
             }
-            return wRes;
+            return workerEvents;
         }));
     }
 
     uint64_t totalEvents = 0;
-    std::vector<std::vector<RunningMoments>> moments(
-        numPoints, std::vector<RunningMoments>(numObs));
-
     for (auto& f : futures) {
-        WorkerResult wRes = f.get();
-        totalEvents += wRes.workerEvents;
-        if (metrics.timePoints.empty() && !wRes.timePoints.empty()) {
-            metrics.timePoints = std::move(wRes.timePoints);
-        }
-        for (std::size_t step = 0; step < numPoints; ++step) {
-            for (std::size_t g = 0; g < numObs; ++g) {
-                moments[step][g].merge(wRes.moments[step][g]);
-            }
+        totalEvents += f.get();
+    }
+
+    std::vector<RunningMoments> moments(flatObsCount);
+    for (std::size_t tile = 0; tile < numTiles; ++tile) {
+        const auto& localMoments = tileMoments[tile];
+        for (std::size_t idx = 0; idx < flatObsCount; ++idx) {
+            moments[idx].merge(localMoments[idx]);
         }
     }
 
@@ -1196,10 +1267,17 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
 
     metrics.observableMeans.resize(numPoints, std::vector<float>(numObs, 0.0f));
     metrics.observableStdDevs.resize(numPoints, std::vector<float>(numObs, 0.0f));
+    metrics.meanObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
+    metrics.stdObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
     for (std::size_t step = 0; step < numPoints; ++step) {
+        const std::size_t rowOffset = step * numObs;
         for (std::size_t g = 0; g < numObs; ++g) {
-            metrics.observableMeans[step][g] = static_cast<float>(moments[step][g].average());
-            metrics.observableStdDevs[step][g] = static_cast<float>(moments[step][g].standardDeviation());
+            const double mean = moments[rowOffset + g].average();
+            const double stdDev = moments[rowOffset + g].standardDeviation();
+            metrics.meanObservables[step][g] = mean;
+            metrics.stdObservables[step][g] = stdDev;
+            metrics.observableMeans[step][g] = static_cast<float>(mean);
+            metrics.observableStdDevs[step][g] = static_cast<float>(stdDev);
         }
     }
     detail::fillDoubleFields(metrics);

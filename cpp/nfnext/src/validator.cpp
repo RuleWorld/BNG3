@@ -151,6 +151,10 @@ void validatePattern(const PatternIR& pattern,
                 fail(std::string(context) + " pattern has an unknown site-constraint kind");
             }
         }
+        for (const auto site : node.mentioned_sites) {
+            if (site >= type.sites.size())
+                fail(std::string(context) + " pattern mentioned site references an unknown site");
+        }
     }
     auto requireNode = [&pattern, context](std::size_t node) {
         if (node >= pattern.nodes.size()) fail(std::string(context) + " pattern references an unknown node");

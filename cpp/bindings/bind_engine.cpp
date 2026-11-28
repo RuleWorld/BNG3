@@ -1,4 +1,5 @@
 #include "compile/CompiledModel.hpp"
+#include "compile/TotalRate.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/numpy.h>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <stdexcept>
@@ -16,6 +18,7 @@
 #include <vector>
 
 #include "ast/Model.hpp"
+#include "engine/DelayedSemanticsGuard.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "engine/PlaSimulator.hpp"
@@ -25,6 +28,7 @@
 #include "actions/ActionDispatch.hpp"
 #include "engine/BatchSsa.hpp"
 #include "engine/gpu/GpuSsaBackend.hpp"
+#include "io/NetWriter.hpp"
 
 namespace py = pybind11;
 using namespace bng::engine;
@@ -52,6 +56,68 @@ py::array_t<T> vector_to_array(const std::vector<T>& values) {
         std::memcpy(array.mutable_data(), values.data(), values.size() * sizeof(T));
     }
     return array;
+}
+
+constexpr std::size_t kMaxSimSteps = 10000000;
+
+std::size_t requireNonNegativeSteps(int n_steps) {
+    if (n_steps < 0) {
+        throw std::invalid_argument("n_steps must be non-negative");
+    }
+    if (static_cast<std::size_t>(n_steps) > kMaxSimSteps) {
+        throw std::invalid_argument(
+            "n_steps exceeds maximum supported step count (" +
+            std::to_string(kMaxSimSteps) + ")");
+    }
+    return static_cast<std::size_t>(n_steps);
+}
+
+void collectModelTfunFiles(const Expression& expr,
+                           std::set<std::string>& loaded,
+                           OdeIntegrator& integrator) {
+    if (expr.kind() == ExpressionKind::TableFunction &&
+        !expr.tableFilePath().empty()) {
+        const std::string key = expr.tableFileKey();
+        if (loaded.insert(key).second) {
+            integrator.loadTfun(key, expr.tableFilePath(), expr.tableMethod());
+        }
+    }
+    for (const auto& child : expr.args()) {
+        collectModelTfunFiles(child, loaded, integrator);
+    }
+}
+
+void loadModelTfunFiles(OdeIntegrator& integrator, const Model& model) {
+    std::set<std::string> loaded;
+    for (const auto& fn : model.getFunctions()) {
+        collectModelTfunFiles(fn.getExpression(), loaded, integrator);
+    }
+    for (const auto& param : model.getParameters().all()) {
+        collectModelTfunFiles(param.getExpression(), loaded, integrator);
+    }
+    for (const auto& rule : model.getReactionRules()) {
+        for (const auto& rate : rule.getRates()) {
+            collectModelTfunFiles(rate, loaded, integrator);
+        }
+        if (rule.getDelayExpression().has_value()) {
+            collectModelTfunFiles(*rule.getDelayExpression(), loaded, integrator);
+        }
+    }
+    for (const auto& ep : model.getEnergyPatterns()) {
+        collectModelTfunFiles(ep.getExpression(), loaded, integrator);
+    }
+    for (const auto& ev : model.getEvents()) {
+        collectModelTfunFiles(ev.trigger, loaded, integrator);
+        if (ev.delay.has_value()) {
+            collectModelTfunFiles(*ev.delay, loaded, integrator);
+        }
+        if (ev.priority.has_value()) {
+            collectModelTfunFiles(*ev.priority, loaded, integrator);
+        }
+        for (const auto& assign : ev.assignments) {
+            collectModelTfunFiles(assign.value, loaded, integrator);
+        }
+    }
 }
 } // namespace
 
@@ -116,9 +182,10 @@ public:
                     end = parseActionOverrideNumber(value, key);
                 } else if (key == "n_steps") {
                     const double count = parseActionOverrideNumber(value, key);
-                    if (count < 1.0 || std::floor(count) != count) {
+                    if (count < 1.0 || std::floor(count) != count ||
+                        count > static_cast<double>(kMaxSimSteps)) {
                         throw std::invalid_argument(
-                            "action override 'n_steps' must be a positive integer");
+                            "action override 'n_steps' must be a positive integer within supported range");
                     }
                 }
                 const auto original = actions[index].arguments.find(key);
@@ -297,21 +364,37 @@ py::dict metrics_to_dict(const BatchSsaMetrics& m) {
     d["events_per_sec_total"] = m.eventsPerSecTotal;
     d["memory_usage_bytes"] = m.memoryUsageBytes;
 
-    py::array_t<float> times(m.timePoints.size());
+    const size_t numTimeSteps = !m.timePointsDouble.empty()
+        ? m.timePointsDouble.size()
+        : m.timePoints.size();
+    py::array_t<double> times(numTimeSteps);
     auto tb = times.mutable_unchecked<1>();
-    for (size_t i = 0; i < m.timePoints.size(); ++i) tb(i) = m.timePoints[i];
+    if (!m.timePointsDouble.empty()) {
+        for (size_t i = 0; i < numTimeSteps; ++i) tb(i) = m.timePointsDouble[i];
+    } else {
+        for (size_t i = 0; i < numTimeSteps; ++i) tb(i) = static_cast<double>(m.timePoints[i]);
+    }
     d["time"] = times;
 
     py::dict obs_means;
     py::dict obs_stds;
+    const bool useDoubleMeans = !m.meanObservables.empty();
+    const bool useDoubleStds = !m.stdObservables.empty();
+    const size_t obsSteps = useDoubleMeans ? m.meanObservables.size() : m.observableMeans.size();
     for (size_t g = 0; g < m.observableNames.size(); ++g) {
-        py::array_t<float> m_arr(m.timePoints.size());
-        py::array_t<float> s_arr(m.timePoints.size());
+        py::array_t<double> m_arr(obsSteps);
+        py::array_t<double> s_arr(obsSteps);
         auto mb = m_arr.mutable_unchecked<1>();
         auto sb = s_arr.mutable_unchecked<1>();
-        for (size_t step = 0; step < m.timePoints.size(); ++step) {
-            mb(step) = m.observableMeans[step][g];
-            sb(step) = m.observableStdDevs[step][g];
+        for (size_t step = 0; step < obsSteps; ++step) {
+            mb(step) = useDoubleMeans
+                ? m.meanObservables[step][g]
+                : static_cast<double>(m.observableMeans[step][g]);
+            sb(step) = (useDoubleStds && step < m.stdObservables.size())
+                ? m.stdObservables[step][g]
+                : (step < m.observableStdDevs.size()
+                       ? static_cast<double>(m.observableStdDevs[step][g])
+                       : 0.0);
         }
         obs_means[py::cast(m.observableNames[g])] = m_arr;
         obs_stds[py::cast(m.observableNames[g])] = s_arr;
@@ -513,11 +596,25 @@ void bind_engine(py::module_& m) {
     }, py::arg("previous"), py::arg("regenerated"),
        "Carry a successful native trajectory into a regenerated network");
 
-    m.def("jax_ode_flatten", [](Model& model, GeneratedNetwork& network) {
+    m.def("jax_ode_flatten", [](Model& model, GeneratedNetwork& network,
+                                const std::vector<std::pair<std::string, std::string>>& algebraic_rules) {
         bng::compile::requireNoNativeEvents(model, "JAX ODE flattening");
+        bng::engine::requireNoDelayedSemantics(model, network, "JAX ODE flattening");
+        if (!algebraic_rules.empty()) {
+            throw std::runtime_error(
+                "SBML algebraic rules are not supported by JAX ODE flattening");
+        }
+        for (const auto& func : model.getFunctions()) {
+            if (func.getName().rfind("__algebraic_residual_", 0) == 0) {
+                throw std::runtime_error(
+                    "SBML algebraic rules are not supported by JAX ODE flattening");
+            }
+        }
         std::vector<double> initialState;
         std::vector<uint8_t> fixedSpecies;
         std::vector<double> rateConstants;
+        std::vector<double> volumeScales;
+        std::vector<double> effectiveStatFactors;
         std::vector<uint8_t> totalRates;
         std::vector<uint8_t> absoluteFluxes;
         std::vector<uint8_t> functionalRates;
@@ -534,9 +631,11 @@ void bind_engine(py::module_& m) {
         {
             py::gil_scoped_release release;
             OdeIntegrator integrator(model, network);
+            loadModelTfunFiles(integrator, model);
             const auto& compiledReactions = integrator.getCompiledReactions();
             const auto& fixed = integrator.getFixedSpecies();
             const auto& groups = integrator.getCompiledGroups();
+            const auto& rawReactions = network.reactions.all();
             initialState.reserve(network.species.size());
             fixedSpecies.reserve(network.species.size());
             for (std::size_t i = 0; i < network.species.size(); ++i) {
@@ -545,12 +644,34 @@ void bind_engine(py::module_& m) {
             }
 
             rateConstants.reserve(compiledReactions.size());
+            volumeScales.reserve(compiledReactions.size());
+            effectiveStatFactors.reserve(compiledReactions.size());
             totalRates.reserve(compiledReactions.size());
             absoluteFluxes.reserve(compiledReactions.size());
             functionalRates.reserve(compiledReactions.size());
             timeDependentRates.reserve(compiledReactions.size());
-            for (const auto& reaction : compiledReactions) {
+            for (std::size_t i = 0; i < compiledReactions.size(); ++i) {
+                const auto& reaction = compiledReactions[i];
+                const bool authoredTotalRate = (i < rawReactions.size()) &&
+                    bng::compile::isTotalRateReaction(model, rawReactions[i].getOriginRuleName());
+                const bool authoredAbsoluteFlux = (i < rawReactions.size()) &&
+                    bng::compile::isAbsoluteFluxReaction(model, rawReactions[i]);
+                double volScale = 1.0;
+                if (!authoredTotalRate && !authoredAbsoluteFlux &&
+                    i < rawReactions.size()) {
+                    const auto unitFactor =
+                        bng::io::NetWriter::computeUnitConversionFactor(
+                            rawReactions[i], model, network);
+                    if (unitFactor.has_value()) {
+                        volScale = *unitFactor;
+                    }
+                }
+                const double effStat = (reaction.isTotalRate || reaction.isAbsoluteFlux)
+                    ? 1.0
+                    : (reaction.statFactor * volScale);
                 rateConstants.push_back(reaction.rateConstant);
+                volumeScales.push_back(volScale);
+                effectiveStatFactors.push_back(effStat);
                 totalRates.push_back(reaction.isTotalRate ? 1 : 0);
                 absoluteFluxes.push_back(reaction.isAbsoluteFlux ? 1 : 0);
                 functionalRates.push_back(reaction.isFunctional ? 1 : 0);
@@ -581,6 +702,8 @@ void bind_engine(py::module_& m) {
         result["initial_state"] = vector_to_array(initialState);
         result["fixed_species"] = vector_to_array(fixedSpecies);
         result["rate_constants"] = vector_to_array(rateConstants);
+        result["volume_scales"] = vector_to_array(volumeScales);
+        result["effective_stat_factors"] = vector_to_array(effectiveStatFactors);
         result["total_rate"] = vector_to_array(totalRates);
         result["absolute_flux"] = vector_to_array(absoluteFluxes);
         result["functional_rates"] = vector_to_array(functionalRates);
@@ -595,6 +718,7 @@ void bind_engine(py::module_& m) {
         result["group_weights"] = vector_to_array(groupWeights);
         return result;
     }, py::arg("model"), py::arg("network"),
+       py::arg("algebraic_rules") = std::vector<std::pair<std::string, std::string>>{},
        "Export the native compiled ODE reaction data used by the optional JAX ODE backend");
 
     // Private validation hook: parity tests need the engine's instantaneous
@@ -611,6 +735,7 @@ void bind_engine(py::module_& m) {
         std::vector<double> derivative(state.size(), 0.0);
         py::gil_scoped_release release;
         OdeIntegrator integrator(model, network);
+        loadModelTfunFiles(integrator, model);
         integrator.derivs(time, state.data(), derivative.data());
         return derivative;
     }, py::arg("model"), py::arg("network"), py::arg("time"), py::arg("state"),
@@ -628,6 +753,7 @@ void bind_engine(py::module_& m) {
         }
         py::gil_scoped_release release;
         OdeIntegrator integrator(model, network);
+        loadModelTfunFiles(integrator, model);
         return integrator.evaluateRateCoefficients(time, state.data());
     }, py::arg("model"), py::arg("network"), py::arg("time"), py::arg("state"),
        "Internal parity-validation hook for compiled per-reaction rate coefficients");
@@ -645,6 +771,13 @@ void bind_engine(py::module_& m) {
                              bool fresh_from_initial_state,
                              const std::vector<std::pair<std::string, std::string>>& algebraic_rules,
                              int seed) {
+        const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (!std::isfinite(max_step) || max_step < 0.0) {
+            throw std::invalid_argument("max_step must be finite and non-negative");
+        }
+        if (seed < 0) {
+            throw std::invalid_argument("seed must be non-negative");
+        }
         if (max_sim_steps > 0 || output_step_interval > 0) {
             throw std::runtime_error(
                 "max_sim_steps and output_step_interval are supported only "
@@ -657,11 +790,11 @@ void bind_engine(py::module_& m) {
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
-        opts.nSteps = n_steps;
+        opts.nSteps = validatedSteps;
         opts.rtol = rtol;
         opts.atol = atol;
         opts.method = method;
-        opts.seed = seed;
+        opts.seed = static_cast<unsigned int>(seed);
         opts.maxStep = max_step;
         opts.steadyState = steady_state;
         opts.steadyStateTol = steady_state_tol;
@@ -676,6 +809,7 @@ void bind_engine(py::module_& m) {
         auto t_opts = std::chrono::steady_clock::now();
 
         OdeIntegrator integrator(model, network);
+        loadModelTfunFiles(integrator, model);
         integrator.setAlgebraicRules(algebraic_rules);
         auto t_ctor = std::chrono::steady_clock::now();
         const bool probe = probeOn();
@@ -744,14 +878,28 @@ void bind_engine(py::module_& m) {
                              const std::string& batch_gpu_backend,
                              bool continue_simulation,
                              bool fresh_from_initial_state) {
+        const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (seed < 0) {
+            throw std::invalid_argument("seed must be non-negative");
+        }
+        if (batch_size > 0 && output_step_interval > 0) {
+            throw std::invalid_argument(
+                "output_step_interval is not supported in batch SSA mode (batch_size > 0)");
+        }
+        unsigned int effectiveSeed = static_cast<unsigned int>(seed);
+        if (batch_size > 0 && effectiveSeed == 0u) {
+            std::random_device rd;
+            effectiveSeed = rd();
+            if (effectiveSeed == 0u) effectiveSeed = 1u;
+        }
         py::gil_scoped_release release;
 
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
-        opts.nSteps = n_steps;
+        opts.nSteps = validatedSteps;
         opts.method = "ssa";
-        opts.seed = seed;
+        opts.seed = effectiveSeed;
         opts.stopIf = stop_if;
         opts.sampleTimes = sample_times;
         opts.maxSimSteps = max_sim_steps;
@@ -763,6 +911,7 @@ void bind_engine(py::module_& m) {
         opts.freshFromInitialState = fresh_from_initial_state;
 
         OdeIntegrator integrator(model, network);
+        loadModelTfunFiles(integrator, model);
         OdeResult result = integrator.integrate(opts);
         if (continue_simulation && !result.concentrations.empty()) {
             const auto& finalState = result.concentrations.back();
@@ -808,13 +957,20 @@ void bind_engine(py::module_& m) {
 
     m.def("simulate_pla", [](Model& model, GeneratedNetwork& network,
                              double t_end, int n_steps, const std::string& config_str,
-                             double t_start) {
+                             double t_start, int seed,
+                             const std::vector<double>& sample_times) {
+        const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (seed < 0) {
+            throw std::invalid_argument("seed must be non-negative");
+        }
         py::gil_scoped_release release;
 
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
-        opts.nSteps = n_steps;
+        opts.nSteps = validatedSteps;
+        opts.seed = static_cast<unsigned int>(seed);
+        opts.sampleTimes = sample_times;
 
         PlaConfig config;
         if (!config_str.empty()) {
@@ -833,20 +989,46 @@ void bind_engine(py::module_& m) {
         py::arg("n_steps") = 100,
         py::arg("config_str") = "",
         py::arg("t_start") = 0.0,
+        py::arg("seed") = 0,
+        py::arg("sample_times") = std::vector<double>{},
         "Run PLA simulation on a generated network");
 
     m.def("simulate_psa", [](Model& model, GeneratedNetwork& network,
                              double t_end, int n_steps, double poplevel,
-                             double t_start) {
+                             double t_start, int seed,
+                             const std::vector<double>& sample_times,
+                             py::object check_product_scale) {
+        const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (seed < 0) {
+            throw std::invalid_argument("seed must be non-negative");
+        }
+        if (!std::isfinite(poplevel) || poplevel < 0.0) {
+            throw std::invalid_argument("poplevel must be finite and non-negative");
+        }
+        bool pScaleChecker = true;
+        if (!check_product_scale.is_none()) {
+            if (py::isinstance<py::bool_>(check_product_scale)) {
+                pScaleChecker = check_product_scale.cast<bool>();
+            } else {
+                const double scaleVal = check_product_scale.cast<double>();
+                if (!std::isfinite(scaleVal) || scaleVal < 0.0) {
+                    throw std::invalid_argument(
+                        "check_product_scale must be finite and non-negative");
+                }
+                pScaleChecker = (scaleVal != 0.0);
+            }
+        }
         py::gil_scoped_release release;
 
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
-        opts.nSteps = n_steps;
+        opts.nSteps = validatedSteps;
+        opts.seed = static_cast<unsigned int>(seed);
+        opts.sampleTimes = sample_times;
 
         PsaSimulator simulator(model, network);
-        OdeResult result = simulator.simulate(opts, poplevel);
+        OdeResult result = simulator.simulate(opts, poplevel, pScaleChecker);
 
         py::gil_scoped_acquire acquire;
         return result_to_dict(result, model);
@@ -857,6 +1039,9 @@ void bind_engine(py::module_& m) {
         py::arg("n_steps") = 100,
         py::arg("poplevel") = 100,
         py::arg("t_start") = 0.0,
+        py::arg("seed") = 0,
+        py::arg("sample_times") = std::vector<double>{},
+        py::arg("check_product_scale") = py::none(),
         "Run PSA simulation on a generated network");
 
     // --- Finite backend dispatch (BNGsim canonical backend) ---
@@ -892,10 +1077,14 @@ void bind_engine(py::module_& m) {
                                      std::size_t max_sim_steps,
                                      std::size_t output_step_interval, bool sparse,
                                      double check_product_scale) {
+        const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (!std::isfinite(max_step) || max_step < 0.0) {
+            throw std::invalid_argument("max_step must be finite and non-negative");
+        }
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
-        opts.nSteps = n_steps;
+        opts.nSteps = validatedSteps;
         opts.rtol = rtol;
         opts.atol = atol;
         opts.method = method;
@@ -929,12 +1118,16 @@ void bind_engine(py::module_& m) {
                                      const std::vector<double>& sample_times,
                                      std::size_t max_sim_steps,
                                      std::size_t output_step_interval) {
+        const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (seed < 0) {
+            throw std::invalid_argument("seed must be non-negative");
+        }
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
-        opts.nSteps = n_steps;
+        opts.nSteps = validatedSteps;
         opts.method = "ssa";
-        opts.seed = seed;
+        opts.seed = static_cast<unsigned int>(seed);
         opts.stopIf = stop_if;
         opts.sampleTimes = sample_times;
         opts.maxSimSteps = max_sim_steps;
@@ -958,12 +1151,19 @@ void bind_engine(py::module_& m) {
                                      const std::vector<double>& sample_times,
                                      std::size_t max_sim_steps,
                                      std::size_t output_step_interval) {
+        const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (seed < 0) {
+            throw std::invalid_argument("seed must be non-negative");
+        }
+        if (!std::isfinite(poplevel) || poplevel < 0.0) {
+            throw std::invalid_argument("poplevel must be finite and non-negative");
+        }
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
-        opts.nSteps = n_steps;
+        opts.nSteps = validatedSteps;
         opts.method = "psa";
-        opts.seed = seed;
+        opts.seed = static_cast<unsigned int>(seed);
         opts.stopIf = stop_if;
         opts.sampleTimes = sample_times;
         opts.maxSimSteps = max_sim_steps;
@@ -1025,6 +1225,7 @@ void bind_engine(py::module_& m) {
                                        std::size_t batch_size, double t_end, int n_steps,
                                        double t_start, uint64_t base_seed, unsigned int threads,
                                        std::size_t max_sim_steps) {
+        (void)requireNonNegativeSteps(n_steps);
         py::gil_scoped_release release;
 
         BatchSsaOptions opts;
@@ -1068,6 +1269,7 @@ void bind_engine(py::module_& m) {
                                        double t_start, uint64_t base_seed,
                                        std::size_t max_sim_steps,
                                        const std::string& backend) {
+        (void)requireNonNegativeSteps(n_steps);
         py::gil_scoped_release release;
 
         // Flatten and validate (fails closed on unsupported rate laws)
