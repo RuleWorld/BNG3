@@ -173,6 +173,36 @@ simulate({method=>"nfcore",t_end=>0.2,n_steps=>1,prefix=>"dbg18_nf",seed=>1})
     assert abs(nf["A_cp"][-1] - ode["A_cp"][-1]) < 20.0
 
 
+def _rule_level_dimer_ap(rate_fn) -> float:
+    """Integrate the exact rule-level per-complex dimer rate over [0, 0.2].
+
+    For {MatchOnce}A(s~u) -> A(s~p) on A(b!1,s~u).A(b!1,s~u), species-expanded
+    BNGL networks evaluate nonlinear laws separately on S1=A(u).A(u) and
+    S2=A(p).A(u), whereas rule-based NFsim evaluates one rule rate over the
+    total distinct reactive complex count X = S1 + S2.
+    """
+    s1, s2, s3 = 5000.0, 0.0, 0.0
+    n_steps = 4000
+    dt = 0.2 / n_steps
+
+    def rhs(y1: float, y2: float) -> tuple[float, float, float]:
+        tot = y1 + y2
+        r = rate_fn(tot) if tot > 0.0 else 0.0
+        r1 = r * (y1 / tot) if tot > 0.0 else 0.0
+        r2 = r * (y2 / tot) if tot > 0.0 else 0.0
+        return -r1, r1 - r2, r2
+
+    for _ in range(n_steps):
+        k1 = rhs(s1, s2)
+        k2 = rhs(s1 + 0.5 * dt * k1[0], s2 + 0.5 * dt * k1[1])
+        k3 = rhs(s1 + 0.5 * dt * k2[0], s2 + 0.5 * dt * k2[1])
+        k4 = rhs(s1 + dt * k3[0], s2 + dt * k3[1])
+        s1 += (dt / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
+        s2 += (dt / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
+        s3 += (dt / 6.0) * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2])
+    return s2 + 2.0 * s3
+
+
 def test_r1_nfcore_02_nonlinear_matchonce_and_whole_deletion() -> None:
     """R1-NFCORE-02: Sat, Hill, and Functional rules count per complex under MatchOnce/whole-deletion."""
     src_sat_mo = """
@@ -195,9 +225,9 @@ begin reaction rules
 end reaction rules
 end model
 """
-    ode_sat_mo = _run_ode_final(src_sat_mo, ["A_p"], t_end=0.2)
+    expected_sat_mo = _rule_level_dimer_ap(lambda tot: 5000.0 * tot / (5000.0 + tot))
     ens_sat_mo = _run_nfcore_ensemble(src_sat_mo, ["A_p"], t_end=0.2, n_runs=24)
-    _assert_close(*ens_sat_mo["A_p"], ode_sat_mo["A_p"])
+    _assert_close(*ens_sat_mo["A_p"], expected_sat_mo)
 
     src_sat_wd = """
 begin model
@@ -243,9 +273,11 @@ begin reaction rules
 end reaction rules
 end model
 """
-    ode_hill_mo = _run_ode_final(src_hill_mo, ["A_p"], t_end=0.2)
+    expected_hill_mo = _rule_level_dimer_ap(
+        lambda tot: 5000.0 * (tot ** 2) / (5000.0 ** 2 + tot ** 2)
+    )
     ens_hill_mo = _run_nfcore_ensemble(src_hill_mo, ["A_p"], t_end=0.2, n_runs=24)
-    _assert_close(*ens_hill_mo["A_p"], ode_hill_mo["A_p"])
+    _assert_close(*ens_hill_mo["A_p"], expected_hill_mo)
 
     src_func_mo = """
 begin model
@@ -267,7 +299,7 @@ end reaction rules
 end model
 """
     ens_func_mo = _run_nfcore_ensemble(src_func_mo, ["A_p"], t_end=0.2, n_runs=24)
-    _assert_close(*ens_func_mo["A_p"], ode_sat_mo["A_p"])
+    _assert_close(*ens_func_mo["A_p"], expected_sat_mo)
 
 
 def test_r1_nfcore_03_local_tfun_local_observable(tmp_path: Path) -> None:
@@ -413,9 +445,36 @@ begin reaction rules
 end reaction rules
 end model
 """
-    ode_inside = _run_ode_final(src_inside, ["B_p"], t_end=0.5)
+    # Finite-network ODE rejects reactant_1() without a scope argument, so
+    # verify against an equivalent fixed-rate ODE reference model (10 complexes,
+    # pure-context A(b!+) counted once per complex => 10 * 0.1 * 10 = 10.0/s per B(s~u))
+    # and the exact analytic expectation at t=0.1 (strong sensitivity to 10 vs 20).
+    src_inside_ode_ref = """
+begin model
+begin molecule types
+  A(b,b)
+  C(a)
+  B(s~u~p)
+end molecule types
+begin seed species
+  A(b!1,b!2).C(a!1).C(a!2) 10
+  B(s~u) 100
+end seed species
+begin observables
+  Molecules B_p B(s~p)
+end observables
+begin functions
+  f_ref() = 0.1 * 10.0
+end functions
+begin reaction rules
+  A(b!+) + B(s~u) -> A(b!+) + B(s~p) f_ref()
+end reaction rules
+end model
+"""
+    ode_inside = _run_ode_final(src_inside_ode_ref, ["B_p"], t_end=0.1)
+    assert ode_inside["B_p"] == pytest.approx(100.0 * (1.0 - math.exp(-1.0)), rel=1e-6)
     ens_inside = _run_nfcore_ensemble(
-        src_inside, ["B_p"], t_end=0.5, n_runs=24, require_direct=True
+        src_inside, ["B_p"], t_end=0.1, n_runs=24, require_direct=True
     )
     _assert_close(*ens_inside["B_p"], ode_inside["B_p"])
 

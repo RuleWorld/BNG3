@@ -6323,6 +6323,24 @@ System* buildSystemFromAstWithSeedOverrides(
         return fail("BNG_NFSIM_FORCE_XML is set; the XML path was requested explicitly");
     }
 
+    if (!useComplex) {
+        for (const auto& rule : compiledModel.rules()) {
+            const bool hasComplexModifier = std::any_of(
+                rule.modifiers().begin(), rule.modifiers().end(),
+                [](const bng::compile::RuleModifier& modifier) {
+                    return modifier.kind == bng::compile::ModifierKind::MatchOnce ||
+                           modifier.kind == bng::compile::ModifierKind::MoveConnected;
+                });
+            if (hasComplexModifier ||
+                !rule.forward().wholeSpeciesDeletions.empty() ||
+                (rule.reverse().has_value() &&
+                 !rule.reverse()->wholeSpeciesDeletions.empty())) {
+                useComplex = true;
+                break;
+            }
+        }
+    }
+
     System* s = new System(name.empty() ? "model" : name,
                            useComplex, globalMoleculeLimit);
     // The CLI enables complex-scoped local functions by default.  The direct
