@@ -17,6 +17,28 @@ using namespace mu;
 
 namespace {
 
+bool matchFunctionCallAt(const std::string& expr,
+                         std::string::size_type sPos,
+                         std::string::size_type nameLen,
+                         std::string::size_type& openPar,
+                         std::string::size_type& closePar) {
+	if (sPos > 0 && (std::isalnum(static_cast<unsigned char>(expr[sPos - 1])) ||
+					 expr[sPos - 1] == '_')) {
+		return false;
+	}
+	std::string::size_type afterName = sPos + nameLen;
+	while (afterName < expr.size() &&
+		   std::isspace(static_cast<unsigned char>(expr[afterName]))) {
+		++afterName;
+	}
+	if (afterName >= expr.size() || expr[afterName] != '(') {
+		return false;
+	}
+	openPar = afterName;
+	closePar = expr.find_first_of(')', openPar);
+	return closePar != std::string::npos && closePar > openPar;
+}
+
 std::string normalizeTimeCalls(const std::string& expression, bool allowBareT = true) {
 	std::string normalized;
 	normalized.reserve(expression.size());
@@ -289,17 +311,13 @@ void CompositeFunction::finalizeInitialization(System *s)
 	for(int f=0; f<n_gfs; f++) {
 		string::size_type sPos=parsedExpression.find(gfNames[f]);
 		for( ; sPos!=string::npos; sPos=parsedExpression.find(gfNames[f],sPos+1)) {
-
-			string::size_type openPar = parsedExpression.find_first_of('(',sPos);
-			string::size_type closePar = parsedExpression.find_first_of(')',sPos);
-			if(openPar!=string::npos && closePar!=string::npos) {
-				if(closePar>openPar) { //if we got here, we found a valid parenthesis to look at
-					string inBetween = parsedExpression.substr(openPar+1,closePar-openPar-1);
-					NFutil::trim(inBetween);
-
-					if(inBetween.size()==0) {
-						parsedExpression.replace(openPar,closePar-openPar+1,"");
-					}
+			string::size_type openPar = string::npos;
+			string::size_type closePar = string::npos;
+			if(matchFunctionCallAt(parsedExpression, sPos, gfNames[f].size(), openPar, closePar)) {
+				string inBetween = parsedExpression.substr(openPar+1,closePar-openPar-1);
+				NFutil::trim(inBetween);
+				if(inBetween.size()==0) {
+					parsedExpression.replace(openPar,closePar-openPar+1,"");
 				}
 			}
 		}
@@ -312,9 +330,9 @@ void CompositeFunction::finalizeInitialization(System *s)
 	for(int f=0; f<n_cfs; f++) {
 		string::size_type sPos=parsedExpression.find(cfNames[f]);
 		for( ; sPos!=string::npos; sPos=parsedExpression.find(cfNames[f],sPos+1)) {
-			string::size_type openPar = parsedExpression.find_first_of('(',sPos);
-			string::size_type closePar = parsedExpression.find_first_of(')',sPos);
-			if(openPar!=string::npos && closePar!=string::npos && closePar>openPar) {
+			string::size_type openPar = string::npos;
+			string::size_type closePar = string::npos;
+			if(matchFunctionCallAt(parsedExpression, sPos, cfNames[f].size(), openPar, closePar)) {
 				string inBetween = parsedExpression.substr(openPar+1,closePar-openPar-1);
 				NFutil::trim(inBetween);
 				if(inBetween.size()==0) parsedExpression.replace(openPar,closePar-openPar+1,"");
@@ -331,37 +349,34 @@ void CompositeFunction::finalizeInitialization(System *s)
 
 
 	for(int f=0; f<n_lfs; f++) {
-		string::size_type sPos=parsedExpression.find(lfs[f]->getName());
+		string::size_type sPos=parsedExpression.find(lfNames[f]);
 		for( ; sPos!=string::npos; sPos=parsedExpression.find(lfNames[f],sPos+1)) {
+			string::size_type openPar = string::npos;
+			string::size_type closePar = string::npos;
+			if(matchFunctionCallAt(parsedExpression, sPos, lfNames[f].size(), openPar, closePar)) {
+				string possibleArg = parsedExpression.substr(openPar+1,closePar-openPar-1);
+				NFutil::trim(possibleArg);
 
-			string::size_type openPar = parsedExpression.find_first_of('(',sPos);
-			string::size_type closePar = parsedExpression.find_first_of(')',sPos);
-			if(openPar!=string::npos && closePar!=string::npos) {
-				if(closePar>openPar) { //if we got here, we found a valid parenthesis to look at
-					string possibleArg = parsedExpression.substr(openPar+1,closePar-openPar-1);
-					NFutil::trim(possibleArg);
+				for(unsigned int a=0; a<n_args; a++) {
 
-					for(unsigned int a=0; a<n_args; a++) {
+					if(possibleArg==argNames[a]) {
 
-						if(possibleArg==argNames[a]) {
+						string identifier = "_"+argNames[a];
+						parsedExpression.replace(openPar,closePar-openPar+1,identifier);
 
-							string identifier = "_"+argNames[a];
-							parsedExpression.replace(openPar,closePar-openPar+1,identifier);
-
-							bool found = false;
-							for(unsigned int x=0; x<lfIndexValues.size(); x++) {
-								if(lfReferenceName.at(x)==(lfNames[f]+identifier)){
-									found=true;
-								}
+						bool found = false;
+						for(unsigned int x=0; x<lfIndexValues.size(); x++) {
+							if(lfReferenceName.at(x)==(lfNames[f]+identifier)){
+								found=true;
 							}
-							if(!found) {
-								lfIndexValues.push_back(f);
-								lfReferenceName.push_back(lfNames[f]+identifier);
-								lfScope.push_back(a);
-							}
-
-							break; //break cause we're done with this scope...
 						}
+						if(!found) {
+							lfIndexValues.push_back(f);
+							lfReferenceName.push_back(lfNames[f]+identifier);
+							lfScope.push_back(a);
+						}
+
+						break; //break cause we're done with this scope...
 					}
 				}
 			}

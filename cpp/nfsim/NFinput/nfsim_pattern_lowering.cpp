@@ -165,7 +165,8 @@ bool lowerPatternToNFsim(
     std::vector<NFcore::TemplateMolecule*>& templates,
     bool& hasDisjointSets,
     int& suggestedTraversalLimit,
-    std::string& diagnostic) {
+    std::string& diagnostic,
+    bool applyPrefixCompartmentToMolecules) {
     templates.clear();
     hasDisjointSets = false;
     diagnostic.clear();
@@ -181,9 +182,12 @@ bool lowerPatternToNFsim(
         auto* moleculeType = resolveMoleculeType(system, molecule.moleculeType, diagnostic);
         if (moleculeType == nullptr) return false;
         NFcore::Compartment* compartment = nullptr;
-        const auto& compartmentName = molecule.compartment.empty()
-                                          ? pattern.compartment()
-                                          : molecule.compartment;
+        const std::string compartmentName =
+            !molecule.compartment.empty()
+                ? molecule.compartment
+                : ((!pattern.compartmentIsPrefix() || applyPrefixCompartmentToMolecules)
+                       ? pattern.compartment()
+                       : std::string{});
         if (!resolveCompartment(system, compartmentName, compartment, diagnostic)) {
             return false;
         }
@@ -258,9 +262,12 @@ bool lowerPatternToNFsim(
         if (moleculeType == nullptr) return false;
         auto* templateMolecule = new NFcore::TemplateMolecule(moleculeType);
         NFcore::Compartment* compartment = nullptr;
-        const auto& compartmentName = molecule.compartment.empty()
-                                          ? pattern.compartment()
-                                          : molecule.compartment;
+        const std::string compartmentName =
+            !molecule.compartment.empty()
+                ? molecule.compartment
+                : ((!pattern.compartmentIsPrefix() || applyPrefixCompartmentToMolecules)
+                       ? pattern.compartment()
+                       : std::string{});
         if (!resolveCompartment(system, compartmentName, compartment, diagnostic)) {
             return false;
         }
@@ -331,7 +338,8 @@ bool lowerPatternToNFsimPermutations(
     std::vector<RuntimeComponentNames>& assignments,
     bool& hasDisjointSets,
     int& suggestedTraversalLimit,
-    std::string& diagnostic) {
+    std::string& diagnostic,
+    bool applyPrefixCompartmentToMolecules) {
     builds.clear();
     assignments.clear();
     hasDisjointSets = false;
@@ -493,9 +501,12 @@ bool lowerPatternToNFsimPermutations(
             if (moleculeType == nullptr) return false;
             auto* templateMolecule = new NFcore::TemplateMolecule(moleculeType);
             NFcore::Compartment* compartment = nullptr;
-            const auto& compartmentName = molecule.compartment.empty()
-                                              ? pattern.compartment()
-                                              : molecule.compartment;
+            const std::string compartmentName =
+                !molecule.compartment.empty()
+                    ? molecule.compartment
+                    : ((!pattern.compartmentIsPrefix() || applyPrefixCompartmentToMolecules)
+                           ? pattern.compartment()
+                           : std::string{});
             if (!resolveCompartment(system, compartmentName, compartment, diagnostic))
                 return false;
             templateMolecule->setCompartment(compartment);

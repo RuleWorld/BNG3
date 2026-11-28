@@ -1107,7 +1107,7 @@ void BasicRxnClass::collectReactantComplexKeys(unsigned int reactantIndex, vecto
 	ReactantList *rl = reactantLists[reactantIndex];
 	const int sz = rl->size();
 	if (requiresFilteredReactantCounts()) {
-		const bool checkSingleProduct = (n_reactants == 1 && transformationSet->hasProductFilters());
+		const bool checkSingleProduct = (n_reactants == 1 && (transformationSet->hasProductFilters() || transformationSet->hasMoveTransform()));
 		for (int i = 0; i < sz; ++i) {
 			MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
 			if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
@@ -1150,7 +1150,7 @@ int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 		}
 		ReactantList *rl = reactantLists[reactantIndex];
 		const int sz = rl->size();
-		const bool checkSingleProduct = (n_reactants == 1 && transformationSet->hasProductFilters());
+		const bool checkSingleProduct = (n_reactants == 1 && (transformationSet->hasProductFilters() || transformationSet->hasMoveTransform()));
 		int validCount = 0;
 		for (int i = 0; i < sz; ++i) {
 			MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
@@ -1261,7 +1261,7 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 
     NfsimRNG& rng = system->getMappingRNG();
 	if (requiresFilteredReactantCounts()) {
-		const bool checkSingleProduct = (n_reactants == 1 && transformationSet->hasProductFilters());
+		const bool checkSingleProduct = (n_reactants == 1 && (transformationSet->hasProductFilters() || transformationSet->hasMoveTransform()));
 		for (unsigned int i = 0; i < n_reactants; ++i) {
 			ReactantList *rl = reactantLists[i];
 			const int sz = rl->size();

@@ -417,6 +417,7 @@ namespace NFcore
 			void addExcludeProduct(int productPatternIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, TemplateMolecule *anchorTemplate, int anchorAddIndex = -1);
 			void addIncludeProduct(int productPatternIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, TemplateMolecule *anchorTemplate, int anchorAddIndex = -1, int clauseId = -1);
 			bool hasProductFilters() const { return !productFilters.empty(); }
+			bool hasMoveTransform() const { return hasMoveTransformFlag; }
 			bool checkProductFilters(MappingSet **mappingSets) const;
 
 		protected:
@@ -534,6 +535,9 @@ namespace NFcore
 
 			/*! Whether the rule's product patterns can never form; see setProductsCannotForm(). */
 			bool productsCannotForm;
+
+			/*! Whether any transformation moves a molecule between compartments. */
+			bool hasMoveTransformFlag;
 
 			/*! One molecule left behind by a molecule this rule deletes; see
 			    addSurvivorOfDeletedMolecule(). */

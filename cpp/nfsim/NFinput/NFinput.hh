@@ -160,7 +160,8 @@ namespace NFinput {
 			bool verbose,
 			int &suggestedTraversalLimit,
 			vector <int> *termGroupIds = nullptr,
-			vector <int> *templateAutomorphisms = nullptr);
+			vector <int> *templateAutomorphisms = nullptr,
+			vector <Compartment *> *termSpeciesCompartments = nullptr);
 
 
 

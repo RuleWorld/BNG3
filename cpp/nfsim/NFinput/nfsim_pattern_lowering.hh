@@ -23,7 +23,8 @@ bool lowerPatternToNFsim(
     std::vector<NFcore::TemplateMolecule*>& templates,
     bool& hasDisjointSets,
     int& suggestedTraversalLimit,
-    std::string& diagnostic);
+    std::string& diagnostic,
+    bool applyPrefixCompartmentToMolecules = true);
 
 using RuntimeComponentNames = std::vector<std::vector<std::string>>;
 
@@ -39,6 +40,7 @@ bool lowerPatternToNFsimPermutations(
     std::vector<RuntimeComponentNames>& assignments,
     bool& hasDisjointSets,
     int& suggestedTraversalLimit,
-    std::string& diagnostic);
+    std::string& diagnostic,
+    bool applyPrefixCompartmentToMolecules = true);
 
 } // namespace NFcore2

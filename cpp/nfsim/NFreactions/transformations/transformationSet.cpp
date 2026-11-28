@@ -70,6 +70,7 @@ void TransformationSet::initCommon()
 	this->changesComplexMembership = false;
 	this->hasProductSideCheck = false;
 	this->productsCannotForm = false;
+	this->hasMoveTransformFlag = false;
 
 	// complex bookkeeping is off by default
 	this->complex_bookkeeping = false;
@@ -581,6 +582,7 @@ bool TransformationSet::addMoveTransform(TemplateMolecule *t, Compartment *c, bo
 	Transformation *transformation = new MoveTransformation(
 			c, t, moveConnected, reactantIndex, excludedMappingIndices);
 	transformations[reactantIndex].push_back(transformation);
+	hasMoveTransformFlag = true;
 
 	MapGenerator *mg = new MapGenerator(transformations[reactantIndex].size()-1);
 	t->addMapGenerator(mg);
@@ -1825,7 +1827,7 @@ void TransformationSet::addIncludeProduct(
 
 bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 {
-	if (productFilters.empty()) return true;
+	if (productFilters.empty() && !hasMoveTransformFlag) return true;
 
 	// 1. Gather all live molecules in the bonded neighborhoods of all reactants.
 	std::vector<Molecule *> origMols;
@@ -1912,6 +1914,7 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 
 	// 4. Apply the rule's transformations onto the shadow graph.
 	std::vector<Molecule *> shadowDeletes;
+	std::vector<std::pair<Molecule *, Compartment *>> movedShadows;
 	for (unsigned int r = 0; r < getNmappingSets(); ++r) {
 		for (unsigned int t = 0; t < transformations[r].size(); ++t) {
 			Transformation *tr = transformations[r][t];
@@ -1951,8 +1954,9 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 				Molecule::unbindShadow(s1, tr->getComponentIndex());
 			} else if (type == (int)TransformationFactory::MOVE) {
 				auto *mv = static_cast<MoveTransformation *>(tr);
+				Compartment *srcComp = s1->getCompartment();
+				movedShadows.emplace_back(s1, srcComp);
 				if (mv->isMoveConnected()) {
-					Compartment *srcComp = s1->getCompartment();
 					std::unordered_set<Molecule *> excludedShadows;
 					int rIdx = mv->getReactantIndex();
 					if (rIdx < 0 && r < n_reactants) {
@@ -1980,6 +1984,7 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 						if (cm == nullptr || cm == s1) continue;
 						if (excludedShadows.count(cm) != 0) continue;
 						if (cm->getCompartment() == srcComp && cm->getCompartment() != mv->getNewCompartment()) {
+							movedShadows.emplace_back(cm, cm->getCompartment());
 							cm->setShadowCompartment(mv->getNewCompartment());
 						}
 					}
@@ -2006,6 +2011,61 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 			}
 		}
 		dm->setAlive(false);
+	}
+
+	// 4b. Validate compartment hierarchy/adjacency for transport reactions.
+	if (hasMoveTransformFlag) {
+		std::unordered_set<Molecule *> checkedComplexMembers;
+		for (const auto &moved : movedShadows) {
+			Molecule *ms = moved.first;
+			Compartment *srcComp = moved.second;
+			if (ms == nullptr || !ms->isAlive()) continue;
+			Compartment *dstComp = ms->getCompartment();
+			if (srcComp != nullptr && dstComp != nullptr && srcComp != dstComp) {
+				const int srcDim = srcComp->getSpatialDimensions();
+				const int dstDim = dstComp->getSpatialDimensions();
+				if (srcDim == 2 && dstDim == 2) {
+					Compartment *srcParent = srcComp->getParent();
+					Compartment *dstParent = dstComp->getParent();
+					const bool separatedByVolume =
+						(srcParent != nullptr && srcParent == dstParent) ||
+						(srcParent != nullptr && srcParent->getParent() == dstComp) ||
+						(dstParent != nullptr && dstParent->getParent() == srcComp);
+					if (!separatedByVolume) return false;
+				} else if (srcDim != dstDim) {
+					if (!srcComp->adjacent(dstComp)) return false;
+				}
+			}
+			if (!checkedComplexMembers.insert(ms).second) continue;
+			list<Molecule *> productComplex;
+			ms->traverseBondedNeighborhood(productComplex, ReactionClass::NO_LIMIT);
+			std::vector<Compartment *> surfaces;
+			std::vector<Compartment *> volumes;
+			for (Molecule *cm : productComplex) {
+				if (cm == nullptr || !cm->isAlive()) continue;
+				checkedComplexMembers.insert(cm);
+				Compartment *cc = cm->getCompartment();
+				if (cc == nullptr) continue;
+				if (cc->getSpatialDimensions() == 2) {
+					if (std::find(surfaces.begin(), surfaces.end(), cc) == surfaces.end()) {
+						surfaces.push_back(cc);
+					}
+				} else if (cc->getSpatialDimensions() == 3) {
+					if (std::find(volumes.begin(), volumes.end(), cc) == volumes.end()) {
+						volumes.push_back(cc);
+					}
+				}
+			}
+			if (surfaces.size() > 1) return false;
+			if (surfaces.size() == 1) {
+				for (Compartment *vol : volumes) {
+					if (!surfaces[0]->adjacent(vol)) return false;
+				}
+			} else if (volumes.size() > 1) {
+				return false;
+			}
+		}
+		if (productFilters.empty()) return true;
 	}
 
 	// 5. Evaluate every product filter against its anchored shadow product complex.
