@@ -1190,6 +1190,39 @@ bool localRateOperand(const CompiledModel& model,
     return true;
 }
 
+struct MultiArgLocalRateCall {
+    const bng::compile::CompiledFunction* function = nullptr;
+    std::vector<std::string> arguments;
+    std::vector<const bng::compile::CompiledLocalScope*> scopes;
+};
+
+bool localRateCall(const CompiledModel& model,
+                   const CompiledRuleDirection& direction,
+                   const ResolvedExpression& expression,
+                   MultiArgLocalRateCall& call) {
+    if (expression.kind != ResolvedExpressionKind::FunctionRef ||
+        !expression.symbol.has_value() || expression.arguments.empty()) {
+        return false;
+    }
+    const auto* function = model.function(
+        bng::compile::FunctionId::fromDenseIndex(expression.symbol->index));
+    if (function == nullptr ||
+        function->arguments.size() != expression.arguments.size()) {
+        return false;
+    }
+    call.function = function;
+    call.arguments.clear();
+    call.scopes.clear();
+    for (const auto& arg : expression.arguments) {
+        if (arg.kind != ResolvedExpressionKind::LocalRef) return false;
+        const auto* scope = direction.findLocalScope(arg.localName);
+        if (scope == nullptr) return false;
+        call.arguments.push_back(arg.localName);
+        call.scopes.push_back(scope);
+    }
+    return true;
+}
+
 bool addLocalRateReference(const LocalRateOperand& operand,
                            const std::vector<NFcore::TemplateMolecule*>& roots,
                            const std::vector<std::vector<NFcore::TemplateMolecule*>>& templates,
@@ -1465,6 +1498,7 @@ bool collectScopedRateOperands(
     const ResolvedExpression& expression,
     std::map<std::string, LocalRateOperand>& locals,
     std::set<std::string>& globals,
+    std::set<std::string>& scopedFunctions,
     std::string& diagnostic) {
     if (expression.kind == ResolvedExpressionKind::FunctionRef) {
         if (!expression.symbol.has_value()) {
@@ -1485,18 +1519,22 @@ bool collectScopedRateOperands(
             globals.insert(function->name);
             return true;
         }
-        LocalRateOperand operand;
-        if (!localRateOperand(model, direction, expression, operand)) {
-            diagnostic = "mapping-local rate functions must be one-argument calls on a declared local scope";
+        MultiArgLocalRateCall call;
+        if (!localRateCall(model, direction, expression, call)) {
+            diagnostic = "mapping-local rate functions must pass declared local scopes as arguments";
             return false;
         }
-        const auto found = locals.find(operand.argument);
-        if (found != locals.end() &&
-            found->second.scope->patternIndex != operand.scope->patternIndex) {
-            diagnostic = "local pointer name resolves to more than one reactant";
-            return false;
+        scopedFunctions.insert(call.function->name);
+        for (std::size_t i = 0; i < call.arguments.size(); ++i) {
+            LocalRateOperand operand{call.function, call.arguments[i], call.scopes[i]};
+            const auto found = locals.find(operand.argument);
+            if (found != locals.end() &&
+                found->second.scope->patternIndex != operand.scope->patternIndex) {
+                diagnostic = "local pointer name resolves to more than one reactant";
+                return false;
+            }
+            locals.emplace(operand.argument, operand);
         }
-        locals.emplace(operand.argument, operand);
         return true;
     }
     if (expression.kind == ResolvedExpressionKind::LocalRef) {
@@ -1509,7 +1547,7 @@ bool collectScopedRateOperands(
         return false;
     }
     for (const auto& child : expression.arguments) {
-        if (!collectScopedRateOperands(model, direction, child, locals, globals, diagnostic))
+        if (!collectScopedRateOperands(model, direction, child, locals, globals, scopedFunctions, diagnostic))
             return false;
     }
     return true;
@@ -1534,7 +1572,8 @@ bool prepareScopedCompositeRate(const CompiledModel& model,
 
     std::map<std::string, LocalRateOperand> locals;
     std::set<std::string> globals;
-    if (!collectScopedRateOperands(model, direction, expression, locals, globals, diagnostic))
+    std::set<std::string> scopedFunctions;
+    if (!collectScopedRateOperands(model, direction, expression, locals, globals, scopedFunctions, diagnostic))
         return false;
     if (locals.empty()) return false;
 
@@ -1547,13 +1586,17 @@ bool prepareScopedCompositeRate(const CompiledModel& model,
             diagnostic = "NFsim generic DOR rates can reference local functions on only one reactant";
             return false;
         }
-        if (system.getLocalFunctionByName(operand.function->name) == nullptr) {
-            diagnostic = "compiled scoped rate refers to an unregistered local function '" +
-                         operand.function->name + "'";
-            return false;
-        }
         rate.localOperands.push_back(operand);
         rate.argumentNames.push_back(operand.argument);
+    }
+    for (const auto& fnName : scopedFunctions) {
+        if (system.getLocalFunctionByName(fnName) == nullptr &&
+            system.getCompositeFunctionByName(fnName) == nullptr) {
+            diagnostic = "compiled scoped rate refers to an unregistered local function '" +
+                         fnName + "'";
+            return false;
+        }
+        rate.functionNames.push_back(fnName);
     }
     for (const auto& name : globals) {
         if (system.getGlobalFunctionByName(name) == nullptr) {
@@ -1562,8 +1605,6 @@ bool prepareScopedCompositeRate(const CompiledModel& model,
         }
         rate.functionNames.push_back(name);
     }
-    for (const auto& operand : rate.localOperands)
-        rate.functionNames.push_back(operand.function->name);
     std::sort(rate.functionNames.begin(), rate.functionNames.end());
     rate.functionNames.erase(std::unique(rate.functionNames.begin(), rate.functionNames.end()),
                              rate.functionNames.end());
@@ -1675,7 +1716,8 @@ bool collectArrheniusMoleculeContext(
     int reactantIdx,
     NFcore::System& system,
     ArrheniusRuleContext& ruleContext,
-    std::string& diagnostic) {
+    std::string& diagnostic,
+    bool allowCenterBondConstraints = false) {
     const auto compNameStr = compartmentName(model, pattern, molecule);
     if (!compNameStr.empty()) {
         auto* comp = system.getCompartment(compNameStr);
@@ -1686,27 +1728,30 @@ bool collectArrheniusMoleculeContext(
         ruleContext.reactantCompartments[reactantIdx] = comp;
     }
     for (std::size_t siteIdx = 0; siteIdx < molecule.sites.size(); ++siteIdx) {
-        if (siteIdx == centerSiteIndex) continue;
+        const bool isCenter = (siteIdx == centerSiteIndex);
+        if (isCenter && !allowCenterBondConstraints) continue;
         const auto& site = molecule.sites[siteIdx];
         if (!site.componentType.has_value()) {
             diagnostic = "Arrhenius rule context site is unresolved";
             return false;
         }
-        if (isSymmetricComponent(model, *site.componentType)) {
+        if (!isCenter && isSymmetricComponent(model, *site.componentType)) {
             diagnostic = "Arrhenius rule context on symmetric component is unsupported";
             return false;
         }
         ArrheniusRuleSiteConstraint sc;
         sc.reactantIdx = reactantIdx;
         sc.compName = runtimeComponentName(model, *site.componentType);
-        if (site.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Exact) {
-            if (!site.stateConstraintResolved.exact.has_value()) return false;
-            const auto* stName = model.stateName(*site.stateConstraintResolved.exact);
-            if (stName == nullptr) return false;
-            sc.stateName = *stName;
-        } else if (site.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Set) {
-            diagnostic = "Arrhenius rule state-set context is unsupported";
-            return false;
+        if (!isCenter) {
+            if (site.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Exact) {
+                if (!site.stateConstraintResolved.exact.has_value()) return false;
+                const auto* stName = model.stateName(*site.stateConstraintResolved.exact);
+                if (stName == nullptr) return false;
+                sc.stateName = *stName;
+            } else if (site.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Set) {
+                diagnostic = "Arrhenius rule state-set context is unsupported";
+                return false;
+            }
         }
 
         const auto handleBond = [&](const bng::compile::PatternBondDescriptor& bond) -> bool {
@@ -1715,7 +1760,9 @@ bool collectArrheniusMoleculeContext(
             } else if (bond.kind == BondConstraintKind::Bound) {
                 sc.requireBound = true;
             } else if (bond.kind == BondConstraintKind::Exact && bond.group.value != 0) {
-                diagnostic = "Arrhenius rule explicit non-center bond context is unsupported";
+                diagnostic = isCenter
+                    ? "Arrhenius rule explicit center bond context is unsupported"
+                    : "Arrhenius rule explicit non-center bond context is unsupported";
                 return false;
             }
             return true;
@@ -1726,6 +1773,10 @@ bool collectArrheniusMoleculeContext(
             for (const auto& bond : site.bondConstraints) {
                 if (!handleBond(bond)) return false;
             }
+        }
+        if (sc.requireEmpty && sc.requireBound) {
+            diagnostic = "Arrhenius rule site constraint cannot require both empty and bound";
+            return false;
         }
         if (!sc.stateName.empty() || sc.requireEmpty || sc.requireBound) {
             ruleContext.siteConstraints.push_back(std::move(sc));
@@ -2042,7 +2093,7 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
         }
         if (!collectArrheniusMoleculeContext(
                 model, direction.reactantPatterns.front(), *molecule,
-                mutation.source.siteIndex, 0, system, ruleContext, diagnostic)) {
+                mutation.source.siteIndex, 0, system, ruleContext, diagnostic, true)) {
             return false;
         }
         const auto componentName = runtimeComponentName(model, *site->componentType);
@@ -2096,10 +2147,512 @@ std::string compiledParameterName(const CompiledModel& model,
     return {};
 }
 
+bool patternInvolvesPopulationMolecule(const CompiledModel& model,
+                                       const bng::compile::Pattern& pattern) {
+    for (const auto& mol : pattern.molecules()) {
+        if (!mol.moleculeTypeId.has_value()) continue;
+        const auto* mt = model.moleculeType(*mol.moleculeTypeId);
+        if (mt != nullptr && mt->population) return true;
+    }
+    return false;
+}
+
+bool directionInvolvesPopulationMolecule(const CompiledModel& model,
+                                         const CompiledRuleDirection& direction) {
+    for (const auto& pat : direction.reactantPatterns) {
+        if (patternInvolvesPopulationMolecule(model, pat)) return true;
+    }
+    for (const auto& pat : direction.productPatterns) {
+        if (patternInvolvesPopulationMolecule(model, pat)) return true;
+    }
+    return false;
+}
+
+bool ruleInvolvesPopulationMolecule(const CompiledModel& model,
+                                    const CompiledRule& rule) {
+    if (directionInvolvesPopulationMolecule(model, rule.forward())) return true;
+    if (rule.reverse().has_value() &&
+        directionInvolvesPopulationMolecule(model, *rule.reverse())) {
+        return true;
+    }
+    return false;
+}
+
+struct ExpandedEnergyPatSite {
+    std::string componentName;
+    std::optional<std::string> exactState;
+    bool stateWildcard = false;
+    bool bondAmbiguous = false;
+    bool isUnbound = false;
+    bool isWildcardBound = false;
+    std::size_t bondGroup = 0;
+};
+
+struct ExpandedEnergyPatMol {
+    bng::compile::MoleculeTypeId moleculeTypeId;
+    std::string compartment;
+    bool completeSpecies = false;
+    std::vector<ExpandedEnergyPatSite> sites;
+};
+
+bool buildExpandedEnergyPattern(
+    const CompiledModel& model,
+    const bng::compile::Pattern& pattern,
+    const std::unordered_map<std::string, const bng::compile::CompiledPopulationMap*>& popMapByName,
+    std::vector<ExpandedEnergyPatMol>& outMols,
+    std::string& diagnostic) {
+    outMols.clear();
+    std::size_t nextBondGroup = 1;
+    auto appendMol = [&](const bng::compile::PatternMoleculeDescriptor& mol,
+                         const std::string& patComp,
+                         bool isCompleteSpecies,
+                         std::unordered_map<std::size_t, std::size_t>& groupRemap) -> bool {
+        if (!mol.moleculeTypeId.has_value()) {
+            diagnostic = "population-mapped Arrhenius pattern molecule has unresolved type";
+            return false;
+        }
+        ExpandedEnergyPatMol out;
+        out.moleculeTypeId = *mol.moleculeTypeId;
+        out.compartment = !mol.compartment.empty() ? mol.compartment : patComp;
+        out.completeSpecies = isCompleteSpecies;
+        for (const auto& site : mol.sites) {
+            ExpandedEnergyPatSite os;
+            os.componentName = site.componentName;
+            if (site.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Exact &&
+                site.stateConstraintResolved.exact.has_value()) {
+                const auto* st = model.stateName(*site.stateConstraintResolved.exact);
+                if (st != nullptr) os.exactState = *st;
+                else os.stateWildcard = true;
+            } else if (site.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Set) {
+                os.stateWildcard = true;
+                out.completeSpecies = false;
+            } else {
+                const auto* mt = model.moleculeType(*mol.moleculeTypeId);
+                if (site.componentType.has_value()) {
+                    const auto* ct = model.component(*site.componentType);
+                    if (ct != nullptr && !ct->states.empty()) {
+                        os.stateWildcard = true;
+                        if (isCompleteSpecies) out.completeSpecies = false;
+                    }
+                } else if (mt != nullptr) {
+                    for (const auto& comp : mt->components) {
+                        if (comp.name == site.componentName && !comp.states.empty()) {
+                            os.stateWildcard = true;
+                            if (isCompleteSpecies) out.completeSpecies = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            const auto applyBond = [&](const bng::compile::PatternBondDescriptor& bond) {
+                if (bond.kind == BondConstraintKind::Unbound) {
+                    os.isUnbound = true;
+                } else if (bond.kind == BondConstraintKind::Bound) {
+                    os.isWildcardBound = true;
+                    os.bondAmbiguous = true;
+                    out.completeSpecies = false;
+                } else if (bond.kind == BondConstraintKind::Any) {
+                    os.bondAmbiguous = true;
+                    out.completeSpecies = false;
+                } else if (bond.kind == BondConstraintKind::Exact && bond.group.value != 0) {
+                    auto it = groupRemap.find(bond.group.value);
+                    if (it == groupRemap.end()) {
+                        it = groupRemap.emplace(bond.group.value, nextBondGroup++).first;
+                    }
+                    os.bondGroup = it->second;
+                }
+            };
+            if (site.bondConstraints.empty()) {
+                applyBond({site.bondConstraint, site.bondKind, site.bondGroup});
+            } else if (site.bondConstraints.size() > 1) {
+                os.bondAmbiguous = true;
+                out.completeSpecies = false;
+            } else {
+                applyBond(site.bondConstraints.front());
+            }
+            out.sites.push_back(std::move(os));
+        }
+        outMols.push_back(std::move(out));
+        return true;
+    };
+
+    std::unordered_map<std::size_t, std::size_t> ruleGroupRemap;
+    for (const auto& mol : pattern.molecules()) {
+        if (!mol.moleculeTypeId.has_value()) {
+            diagnostic = "population-mapped Arrhenius pattern molecule has unresolved type";
+            return false;
+        }
+        const auto* mt = model.moleculeType(*mol.moleculeTypeId);
+        if (mt != nullptr && mt->population) {
+            auto it = popMapByName.find(mt->name);
+            if (it == popMapByName.end() || it->second == nullptr) {
+                diagnostic = "population molecule '" + mt->name + "' has no compiled population map for Arrhenius deltaG";
+                return false;
+            }
+            std::unordered_map<std::size_t, std::size_t> popGroupRemap;
+            for (const auto& popMol : it->second->pattern.molecules()) {
+                if (!appendMol(popMol, it->second->pattern.compartment(), true, popGroupRemap)) {
+                    return false;
+                }
+            }
+        } else {
+            if (!appendMol(mol, pattern.compartment(), false, ruleGroupRemap)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::optional<int> countEnergyFactorMatchesOnExpanded(
+    const CompiledModel& model,
+    const bng::compile::CompiledEnergyFactor& factor,
+    const bng::compile::Pattern& rulePattern,
+    const std::vector<ExpandedEnergyPatMol>& targetMols,
+    std::string& diagnostic) {
+    const auto& epPat = factor.pattern;
+    if (!epPat.compartment().empty()) {
+        if (!rulePattern.compartment().empty() &&
+            rulePattern.compartment() != epPat.compartment()) {
+            return 0;
+        }
+        bool anyMatchedComp = false;
+        bool anyAmbiguousComp = false;
+        for (const auto& tm : targetMols) {
+            if (tm.compartment.empty()) anyAmbiguousComp = true;
+            else if (tm.compartment == epPat.compartment()) anyMatchedComp = true;
+        }
+        if (anyAmbiguousComp) {
+            diagnostic = "population-mapped Arrhenius rule has compartment-dependent energy pattern";
+            return std::nullopt;
+        }
+        if (!anyMatchedComp && rulePattern.compartment().empty()) {
+            return 0;
+        }
+    }
+
+    const std::size_t nU = epPat.molecules().size();
+    const std::size_t nV = targetMols.size();
+    if (nU > nV) return 0;
+
+    std::vector<int> molMap(nU, -1);
+    std::vector<bool> molUsed(nV, false);
+    std::vector<std::vector<int>> siteMap(nU);
+    std::vector<std::vector<bool>> siteUsed(nV);
+    for (std::size_t u = 0; u < nU; ++u) siteMap[u].assign(epPat.molecules()[u].sites.size(), -1);
+    for (std::size_t v = 0; v < nV; ++v) siteUsed[v].assign(targetMols[v].sites.size(), false);
+
+    // Precompute bond partner lookup on factor pattern: (mol, siteIdx) -> (partnerMol, partnerSiteIdx)
+    struct EpEndpoint { std::size_t mol; std::size_t site; };
+    std::unordered_map<std::size_t, std::vector<EpEndpoint>> epBondGroups;
+    std::vector<std::vector<std::vector<EpEndpoint>>> epAdj(nU);
+    for (std::size_t u = 0; u < nU; ++u) {
+        const auto& uSites = epPat.molecules()[u].sites;
+        epAdj[u].resize(uSites.size());
+        for (std::size_t s = 0; s < uSites.size(); ++s) {
+            const auto& site = uSites[s];
+            auto rec = [&](const bng::compile::PatternBondDescriptor& bond) {
+                if (bond.kind == BondConstraintKind::Exact && bond.group.value != 0) {
+                    epBondGroups[bond.group.value].push_back({u, s});
+                }
+            };
+            if (site.bondConstraints.empty()) rec({site.bondConstraint, site.bondKind, site.bondGroup});
+            else for (const auto& b : site.bondConstraints) rec(b);
+        }
+    }
+    for (const auto& [grp, eps] : epBondGroups) {
+        (void)grp;
+        if (eps.size() != 2) {
+            diagnostic = "energy pattern bond topology unsupported on population-mapped Arrhenius rule";
+            return std::nullopt;
+        }
+        epAdj[eps[0].mol][eps[0].site].push_back(eps[1]);
+        epAdj[eps[1].mol][eps[1].site].push_back(eps[0]);
+    }
+
+    std::set<std::vector<std::pair<int, std::vector<int>>>> uniqueMatches;
+    bool ambiguous = false;
+
+    std::function<void(std::size_t, std::size_t)> dfsSite;
+    std::function<void(std::size_t)> dfsMol;
+
+    dfsSite = [&](std::size_t u, std::size_t sIdx) {
+        if (ambiguous) return;
+        const auto& uMol = epPat.molecules()[u];
+        if (sIdx == uMol.sites.size()) {
+            dfsMol(u + 1);
+            return;
+        }
+        const int v = molMap[u];
+        const auto& vMol = targetMols[static_cast<std::size_t>(v)];
+        const auto& su = uMol.sites[sIdx];
+
+        const bool suNeedsExactState =
+            (su.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Exact &&
+             su.stateConstraintResolved.exact.has_value());
+        const bool suNeedsSetState =
+            (su.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Set);
+        std::string suState;
+        if (suNeedsExactState) {
+            const auto* st = model.stateName(*su.stateConstraintResolved.exact);
+            if (st != nullptr) suState = *st;
+        }
+
+        bool suReqUnbound = false;
+        bool suReqWildBound = false;
+        std::size_t suReqBondGroup = 0;
+        auto parseSuBond = [&](const bng::compile::PatternBondDescriptor& bond) {
+            if (bond.kind == BondConstraintKind::Unbound) suReqUnbound = true;
+            else if (bond.kind == BondConstraintKind::Bound) suReqWildBound = true;
+            else if (bond.kind == BondConstraintKind::Exact && bond.group.value != 0) suReqBondGroup = bond.group.value;
+        };
+        if (su.bondConstraints.empty()) parseSuBond({su.bondConstraint, su.bondKind, su.bondGroup});
+        else for (const auto& b : su.bondConstraints) parseSuBond(b);
+
+        bool matchedAnySite = false;
+        for (std::size_t svIdx = 0; svIdx < vMol.sites.size(); ++svIdx) {
+            if (siteUsed[static_cast<std::size_t>(v)][svIdx]) continue;
+            const auto& sv = vMol.sites[svIdx];
+            if (sv.componentName != su.componentName) continue;
+
+            if (suNeedsSetState) {
+                ambiguous = true;
+                return;
+            }
+            if (suNeedsExactState) {
+                if (sv.stateWildcard || !sv.exactState.has_value()) {
+                    if (!vMol.completeSpecies) { ambiguous = true; return; }
+                    continue;
+                }
+                if (*sv.exactState != suState) continue;
+            }
+            if (suReqUnbound) {
+                if (sv.bondAmbiguous || sv.isWildcardBound || sv.bondGroup != 0) {
+                    if (sv.bondAmbiguous && !vMol.completeSpecies) { ambiguous = true; return; }
+                    continue;
+                }
+            } else if (suReqWildBound) {
+                if (sv.bondAmbiguous && !vMol.completeSpecies) { ambiguous = true; return; }
+                if (sv.isUnbound || (!sv.isWildcardBound && sv.bondGroup == 0)) continue;
+            } else if (suReqBondGroup != 0) {
+                if (sv.bondAmbiguous && !vMol.completeSpecies) { ambiguous = true; return; }
+                if (sv.bondGroup == 0) continue;
+                bool bondOk = true;
+                for (const auto& nb : epAdj[u][sIdx]) {
+                    if (nb.mol < u || (nb.mol == u && nb.site < sIdx)) {
+                        const int nv = molMap[nb.mol];
+                        const int nsv = siteMap[nb.mol][nb.site];
+                        if (nv < 0 || nsv < 0) { bondOk = false; break; }
+                        const auto& nsvObj = targetMols[static_cast<std::size_t>(nv)].sites[static_cast<std::size_t>(nsv)];
+                        if (nsvObj.bondGroup != sv.bondGroup) { bondOk = false; break; }
+                    }
+                }
+                if (!bondOk) continue;
+            }
+
+            matchedAnySite = true;
+            siteMap[u][sIdx] = static_cast<int>(svIdx);
+            siteUsed[static_cast<std::size_t>(v)][svIdx] = true;
+            dfsSite(u, sIdx + 1);
+            siteUsed[static_cast<std::size_t>(v)][svIdx] = false;
+            siteMap[u][sIdx] = -1;
+            if (ambiguous) return;
+        }
+        // If completeSpecies (from a population map), an unmentioned component is unbound/absent;
+        // if !completeSpecies (particle reactant), missing component with bond/state constraint is ambiguous.
+        if (!matchedAnySite && !vMol.completeSpecies &&
+            (suNeedsExactState || suNeedsSetState || suReqUnbound || suReqWildBound || suReqBondGroup != 0)) {
+            ambiguous = true;
+        }
+    };
+
+    dfsMol = [&](std::size_t u) {
+        if (ambiguous) return;
+        if (u == nU) {
+            std::vector<std::pair<int, std::vector<int>>> key;
+            key.reserve(nU);
+            for (std::size_t i = 0; i < nU; ++i) {
+                std::vector<int> sites = siteMap[i];
+                std::sort(sites.begin(), sites.end());
+                key.emplace_back(molMap[i], std::move(sites));
+            }
+            std::sort(key.begin(), key.end());
+            uniqueMatches.insert(std::move(key));
+            return;
+        }
+        const auto& uMol = epPat.molecules()[u];
+        if (!uMol.moleculeTypeId.has_value()) { ambiguous = true; return; }
+        for (std::size_t v = 0; v < nV; ++v) {
+            if (molUsed[v]) continue;
+            const auto& vMol = targetMols[v];
+            if (vMol.moleculeTypeId != *uMol.moleculeTypeId) continue;
+            if (!uMol.compartment.empty()) {
+                if (vMol.compartment.empty()) {
+                    if (!model.compartments().empty() && !vMol.completeSpecies) {
+                        ambiguous = true;
+                        return;
+                    }
+                    continue;
+                }
+                if (vMol.compartment != uMol.compartment) continue;
+            }
+            molMap[u] = static_cast<int>(v);
+            molUsed[v] = true;
+            dfsSite(u, 0);
+            molUsed[v] = false;
+            molMap[u] = -1;
+            if (ambiguous) return;
+        }
+    };
+
+    dfsMol(0);
+    if (ambiguous) {
+        diagnostic = "population-mapped Arrhenius rule has context-dependent energy pattern on particle reactant";
+        return std::nullopt;
+    }
+    return static_cast<int>(uniqueMatches.size());
+}
+
+NFcore::ReactionClass* makePopulationArrheniusReaction(
+    const CompiledModel& model,
+    const CompiledRule& rule,
+    const CompiledRuleDirection& direction,
+    bool reverse,
+    const std::string& reactionName,
+    NFcore::TransformationSet* transformations,
+    NFcore::System& system,
+    std::string& diagnostic,
+    bool& semanticRejection) {
+    if (!directionInvolvesPopulationMolecule(model, direction)) {
+        diagnostic = "specialized compiled rate requires dedicated NFsim lowering";
+        return nullptr;
+    }
+    if (rejectIncompatibleTotalRate(rule, "Arrhenius type RateLaw", diagnostic, semanticRejection)) {
+        return nullptr;
+    }
+    if (system.getEnergyFunction() == nullptr) {
+        diagnostic = "Arrhenius reaction requires compiled energy patterns";
+        return nullptr;
+    }
+    const auto& expression = direction.rateLaw->resolvedExpression();
+    if (expression.arguments.size() != 2) {
+        diagnostic = "Arrhenius requires phi and activation-energy arguments";
+        return nullptr;
+    }
+    const auto phi = evaluateStatic(model, expression.arguments[0], diagnostic);
+    const auto activationEnergy = evaluateStatic(model, expression.arguments[1], diagnostic);
+    if (!phi.has_value() || !activationEnergy.has_value() ||
+        !std::isfinite(*phi) || !std::isfinite(*activationEnergy)) {
+        if (diagnostic.empty()) diagnostic = "Arrhenius arguments are not statically resolvable";
+        return nullptr;
+    }
+
+    double drivingWork = 0.0;
+    std::function<double()> workFn;
+    if (rule.hasDrivingWork()) {
+        if (!bng::compile::energy::generalEnergyEnabled()) {
+            diagnostic = std::string("driven_by() requires ") +
+                         bng::compile::energy::generalEnergyGateName() + " to be set";
+            return nullptr;
+        }
+        if (!rule.drivingWorkValue().has_value() || !std::isfinite(*rule.drivingWorkValue())) {
+            diagnostic = "driven_by() work expression is not statically resolvable";
+            return nullptr;
+        }
+        drivingWork = *rule.drivingWorkValue();
+        if (!rule.drivingWorkExpression().empty()) {
+            const std::string workExprStr = rule.drivingWorkExpression();
+            workFn = [&system, workExprStr]() -> double {
+                std::map<std::string, double> params = system.getParameterMap();
+                return NFinput::evaluateEnergyExpression(workExprStr, params);
+            };
+        }
+    }
+
+    std::unordered_map<std::string, const bng::compile::CompiledPopulationMap*> popMapByName;
+    for (const auto& pm : model.populationMaps()) {
+        popMapByName.emplace(pm.populationName, &pm);
+    }
+
+    std::vector<std::vector<ExpandedEnergyPatMol>> lhsExpanded(direction.reactantPatterns.size());
+    for (std::size_t i = 0; i < direction.reactantPatterns.size(); ++i) {
+        if (!buildExpandedEnergyPattern(model, direction.reactantPatterns[i], popMapByName, lhsExpanded[i], diagnostic)) {
+            return nullptr;
+        }
+    }
+    std::vector<std::vector<ExpandedEnergyPatMol>> rhsExpanded(direction.productPatterns.size());
+    for (std::size_t i = 0; i < direction.productPatterns.size(); ++i) {
+        if (!buildExpandedEnergyPattern(model, direction.productPatterns[i], popMapByName, rhsExpanded[i], diagnostic)) {
+            return nullptr;
+        }
+    }
+
+    std::vector<std::pair<int, double>> contribs;
+    for (std::size_t fi = 0; fi < model.energyFactors().size(); ++fi) {
+        const auto& factor = model.energyFactors()[fi];
+        int lhsCount = 0;
+        for (std::size_t i = 0; i < direction.reactantPatterns.size(); ++i) {
+            const auto cnt = countEnergyFactorMatchesOnExpanded(
+                model, factor, direction.reactantPatterns[i], lhsExpanded[i], diagnostic);
+            if (!cnt.has_value()) return nullptr;
+            lhsCount += *cnt;
+        }
+        int rhsCount = 0;
+        for (std::size_t i = 0; i < direction.productPatterns.size(); ++i) {
+            const auto cnt = countEnergyFactorMatchesOnExpanded(
+                model, factor, direction.productPatterns[i], rhsExpanded[i], diagnostic);
+            if (!cnt.has_value()) return nullptr;
+            rhsCount += *cnt;
+        }
+        const double coeff = static_cast<double>(rhsCount - lhsCount);
+        if (coeff != 0.0) {
+            contribs.emplace_back(static_cast<int>(fi), coeff);
+        }
+    }
+
+    auto phiFn = makeLiveCompiledSystemEvaluator(model, expression.arguments[0], &system);
+    auto ea0Fn = makeLiveCompiledSystemEvaluator(model, expression.arguments[1], &system);
+    const double staticPhi = *phi;
+    const double staticEa0 = *activationEnergy;
+    const bool dirIsForward = !reverse;
+
+    auto computeRate = [&system, phiFn, ea0Fn, workFn, staticPhi, staticEa0,
+                        drivingWork, contribs, dirIsForward]() -> double {
+        const double curPhi = phiFn ? phiFn() : staticPhi;
+        const double curEa0 = ea0Fn ? ea0Fn() : staticEa0;
+        const double curWork = workFn ? workFn() : drivingWork;
+        double dirDeltaG = 0.0;
+        NFcore::EnergyFunction* curEf = system.getEnergyFunction();
+        if (curEf != nullptr) {
+            for (const auto& entry : contribs) {
+                if (entry.first >= 0 && entry.first < curEf->getNumPatterns()) {
+                    dirDeltaG += entry.second * curEf->getPattern(entry.first).energyValue;
+                }
+            }
+        }
+        const double fwdDeltaG = dirIsForward ? dirDeltaG : -dirDeltaG;
+        return bng::compile::energy::drivenArrheniusRate(
+            curEa0, 0.0, fwdDeltaG, curWork, curPhi, 1.0, dirIsForward);
+    };
+
+    const double initialRate = computeRate();
+    if (!std::isfinite(initialRate) || initialRate < 0.0) {
+        diagnostic = "population-mapped Arrhenius reaction rate is not finite and non-negative";
+        return nullptr;
+    }
+    transformations->finalize();
+    auto* reaction = new NFcore::BasicRxnClass(reactionName, initialRate, "", transformations, &system);
+    if (phiFn || ea0Fn || workFn || !contribs.empty()) {
+        reaction->setBaseRateExpression(computeRate);
+    }
+    return reaction;
+}
+
 NFcore::ReactionClass* makeReactionForRate(
     const CompiledModel& model,
     const CompiledRule& rule,
     const CompiledRuleDirection& direction,
+    bool reverse,
     const std::string& reactionName,
     NFcore::TransformationSet* transformations,
     const std::vector<NFcore::TemplateMolecule*>& roots,
@@ -2166,7 +2719,12 @@ NFcore::ReactionClass* makeReactionForRate(
         hillReaction->setConstantExpressions(std::move(constantExpressions));
         return hillReaction;
     }
-    if (rate.kind == RateKind::ArrheniusEnergy || rate.kind == RateKind::Hybrid) {
+    if (rate.kind == RateKind::ArrheniusEnergy) {
+        return makePopulationArrheniusReaction(
+            model, rule, direction, reverse, reactionName, transformations,
+            system, diagnostic, semanticRejection);
+    }
+    if (rate.kind == RateKind::Hybrid) {
         diagnostic = "specialized compiled rate requires dedicated NFsim lowering";
         return nullptr;
     }
@@ -2203,21 +2761,24 @@ NFcore::ReactionClass* makeReactionForRate(
             firstArguments, secondArguments, &system);
     }
 
-    LocalRateOperand localOperand;
-    if (localRateOperand(model, direction, expression, localOperand)) {
+    MultiArgLocalRateCall localCall;
+    if (localRateCall(model, direction, expression, localCall)) {
         if (rejectIncompatibleTotalRate(rule, "local functions", diagnostic, semanticRejection)) {
             return nullptr;
         }
-        auto* composite = system.getCompositeFunctionByName(localOperand.function->name);
+        auto* composite = system.getCompositeFunctionByName(localCall.function->name);
         if (composite == nullptr) {
             diagnostic = "local-function rate refers to an unregistered compiled function";
             return nullptr;
         }
-        if (!addLocalRateReference(localOperand, roots, templates,
-                                   *transformations, diagnostic))
+        std::set<std::string> uniqueLocalNames(localCall.arguments.begin(), localCall.arguments.end());
+        std::vector<std::string> resolvedArgs;
+        if (!addLocalScopeReferences(direction, uniqueLocalNames, roots, templates,
+                                     *transformations, resolvedArgs, diagnostic)) {
             return nullptr;
-        std::vector<std::string> arguments{localOperand.argument};
-        system.useTimeTablesReadBy(localOperand.function->name);
+        }
+        std::vector<std::string> arguments = localCall.arguments;
+        system.useTimeTablesReadBy(localCall.function->name);
         transformations->finalize();
         return new NFcore::DORRxnClass(
             reactionName, 1.0, "", transformations, composite, arguments, &system);
@@ -2938,7 +3499,7 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             (reverse ? "_reverse_sym" : "_sym") +
             std::to_string(reactionOrdinal + 1);
         auto* reaction = makeReactionForRate(
-            model, rule, direction, reactionName, transformations, roots, templates,
+            model, rule, direction, reverse, reactionName, transformations, roots, templates,
             system, sourcePath, rateOrdinal, diagnostic, semanticRejection);
         if (reaction == nullptr) {
             delete transformations;
@@ -3288,7 +3849,7 @@ bool lowerDirection(const CompiledModel& model,
         return false;
     }
 
-    auto* reaction = makeReactionForRate(model, rule, direction,
+    auto* reaction = makeReactionForRate(model, rule, direction, reverse,
         reverse ? rule.name() + "_reverse" : rule.name(), transformations, roots, templates,
         system, sourcePath, ordinal, diagnostic, semanticRejection);
     if (reaction == nullptr) { delete transformations; return false; }
@@ -3493,7 +4054,8 @@ bool addReactionRulesFromCompiled(const CompiledModel& model,
         std::string diagnostic;
         bool semanticRejection = false;
         if (rule.forward().rateLaw.has_value() &&
-            rule.forward().rateLaw->kind == bng::compile::RateLawKind::ArrheniusEnergy) {
+            rule.forward().rateLaw->kind == bng::compile::RateLawKind::ArrheniusEnergy &&
+            !ruleInvolvesPopulationMolecule(model, rule)) {
             if (!addCompiledArrheniusDirection(
                     model, rule, rule.forward(), *system, blockSameComplexBinding,
                     verbose, suggestedTraversalLimit, diagnostic, semanticRejection)) {

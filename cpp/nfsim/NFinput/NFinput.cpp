@@ -4089,6 +4089,11 @@ static bool initReactionRulesBody(
 								double uSize = 0.0; int uDim = 0;
 								if (s->hasPlacementIndependentCompartmentSizes(uSize, uDim)) {
 									xmlRuleCtx.volumeCompartments.push_back(s->getCompartments().begin()->second);
+								} else {
+									cerr << "Arrhenius rule " << rxnName
+									     << " has wildcard reactant compartment on non-uniform compartment sizes, which is unsupported." << endl;
+									delete ts;
+									return false;
 								}
 							} else {
 								if (reactantCompartments[0]->getSpatialDimensions() == 2 &&
@@ -4153,13 +4158,34 @@ static bool initReactionRulesBody(
 											pComp != 0; pComp = pComp->NextSiblingElement("Component")) {
 										const string compId = pComp->Attribute("id") ? pComp->Attribute("id") : "";
 										const string compName = pComp->Attribute("name") ? pComp->Attribute("name") : "";
-										if (centerCompIds.count(compId) != 0) continue;
-
 										const string numBonds = pComp->Attribute("numberOfBonds") ? pComp->Attribute("numberOfBonds") : "?";
-										const string stateVal = pComp->Attribute("state") ? pComp->Attribute("state") : "";
-										const bool hasState = !stateVal.empty() && stateVal != "?" && stateVal != "*";
 										const bool requireEmpty = (numBonds == "0");
 										const bool requireBound = (numBonds == "+");
+										if (centerCompIds.count(compId) != 0) {
+											if (arrheniusStateChangeCount == 1) {
+												if (numBonds != "0" && numBonds != "+" && numBonds != "?" && numBonds != "*") {
+													cerr << "Arrhenius rule " << rxnName
+													     << " has explicit center bond context unsupported by XML energy expansion." << endl;
+													return false;
+												}
+												if (requireEmpty || requireBound) {
+													auto crtIt = centerRuntimeByReactant.find(slotIdx);
+													const string runtimeName = (crtIt != centerRuntimeByReactant.end() && !crtIt->second.second.empty())
+													    ? crtIt->second.second
+													    : compName;
+													ArrheniusRuleSiteConstraint sc;
+													sc.reactantIdx = slotIdx;
+													sc.compName = runtimeName;
+													sc.requireEmpty = requireEmpty;
+													sc.requireBound = requireBound;
+													xmlRuleCtx.siteConstraints.push_back(std::move(sc));
+												}
+											}
+											continue;
+										}
+
+										const string stateVal = pComp->Attribute("state") ? pComp->Attribute("state") : "";
+										const bool hasState = !stateVal.empty() && stateVal != "?" && stateVal != "*";
 										if (numBonds != "0" && numBonds != "+" && numBonds != "?" && numBonds != "*") {
 											cerr << "Arrhenius rule " << rxnName
 											     << " has explicit non-center bond context unsupported by XML energy expansion." << endl;
@@ -5369,6 +5395,137 @@ bool NFinput::initReactionRules(
 			buildProductTemplates);
 }
 
+namespace {
+int computeXmlPatternAutomorphisms(TiXmlElement *pListOfMols, TiXmlElement *pListOfBonds) {
+	if (!pListOfMols) return 1;
+	struct XmlCompNode {
+		string id;
+		string name;
+		string state;
+		string numBonds;
+	};
+	struct XmlMolNode {
+		string name;
+		string compartment;
+		string label;
+		vector<XmlCompNode> comps;
+	};
+	vector<XmlMolNode> mols;
+	map<string, pair<int, int>> compById;
+	for (TiXmlElement *pMol = pListOfMols->FirstChildElement("Molecule");
+			pMol != 0; pMol = pMol->NextSiblingElement("Molecule")) {
+		XmlMolNode node;
+		node.name = pMol->Attribute("name") ? pMol->Attribute("name") : "";
+		node.compartment = pMol->Attribute("compartment") ? pMol->Attribute("compartment") : "";
+		node.label = pMol->Attribute("Label") ? pMol->Attribute("Label") : "";
+		int mIdx = static_cast<int>(mols.size());
+		TiXmlElement *pComps = pMol->FirstChildElement("ListOfComponents");
+		if (pComps) {
+			for (TiXmlElement *pComp = pComps->FirstChildElement("Component");
+					pComp != 0; pComp = pComp->NextSiblingElement("Component")) {
+				XmlCompNode c;
+				c.id = pComp->Attribute("id") ? pComp->Attribute("id") : "";
+				c.name = pComp->Attribute("name") ? pComp->Attribute("name") : "";
+				c.state = pComp->Attribute("state") ? pComp->Attribute("state") : "";
+				c.numBonds = pComp->Attribute("numberOfBonds") ? pComp->Attribute("numberOfBonds") : "?";
+				int cIdx = static_cast<int>(node.comps.size());
+				if (!c.id.empty()) compById[c.id] = std::make_pair(mIdx, cIdx);
+				node.comps.push_back(std::move(c));
+			}
+		}
+		mols.push_back(std::move(node));
+	}
+	const int nMols = static_cast<int>(mols.size());
+	if (nMols == 0) return 1;
+
+	vector<vector<vector<pair<int, int>>>> adj(nMols);
+	for (int i = 0; i < nMols; ++i) adj[i].resize(mols[i].comps.size());
+	if (pListOfBonds) {
+		for (TiXmlElement *pBond = pListOfBonds->FirstChildElement("Bond");
+				pBond != 0; pBond = pBond->NextSiblingElement("Bond")) {
+			const char *s1 = pBond->Attribute("site1");
+			const char *s2 = pBond->Attribute("site2");
+			if (!s1 || !s2) continue;
+			auto it1 = compById.find(s1);
+			auto it2 = compById.find(s2);
+			if (it1 == compById.end() || it2 == compById.end()) continue;
+			adj[it1->second.first][it1->second.second].push_back(it2->second);
+			adj[it2->second.first][it2->second.second].push_back(it1->second);
+		}
+	}
+
+	vector<int> molMap(nMols, -1);
+	vector<bool> molUsed(nMols, false);
+	vector<vector<int>> compMap(nMols);
+	vector<vector<bool>> compUsed(nMols);
+	for (int i = 0; i < nMols; ++i) {
+		compMap[i].assign(mols[i].comps.size(), -1);
+		compUsed[i].assign(mols[i].comps.size(), false);
+	}
+
+	int count = 0;
+	std::function<void(int, int)> dfsComp;
+	std::function<void(int)> dfsMol;
+
+	dfsComp = [&](int mIdx, int cIdx) {
+		if (cIdx == static_cast<int>(mols[mIdx].comps.size())) {
+			dfsMol(mIdx + 1);
+			return;
+		}
+		const int targetMol = molMap[mIdx];
+		const auto &srcC = mols[mIdx].comps[cIdx];
+		const auto &srcAdj = adj[mIdx][cIdx];
+		for (int tc = 0; tc < static_cast<int>(mols[targetMol].comps.size()); ++tc) {
+			if (compUsed[targetMol][tc]) continue;
+			const auto &dstC = mols[targetMol].comps[tc];
+			if (srcC.name != dstC.name || srcC.state != dstC.state || srcC.numBonds != dstC.numBonds) continue;
+			const auto &dstAdj = adj[targetMol][tc];
+			if (srcAdj.size() != dstAdj.size()) continue;
+			bool bondsOk = true;
+			for (const auto &nb : srcAdj) {
+				if (nb.first < mIdx || (nb.first == mIdx && nb.second < cIdx)) {
+					pair<int, int> mappedNb(molMap[nb.first], compMap[nb.first][nb.second]);
+					if (std::find(dstAdj.begin(), dstAdj.end(), mappedNb) == dstAdj.end()) {
+						bondsOk = false;
+						break;
+					}
+				}
+			}
+			if (!bondsOk) continue;
+			compMap[mIdx][cIdx] = tc;
+			compUsed[targetMol][tc] = true;
+			dfsComp(mIdx, cIdx + 1);
+			compUsed[targetMol][tc] = false;
+			compMap[mIdx][cIdx] = -1;
+		}
+	};
+
+	dfsMol = [&](int mIdx) {
+		if (mIdx == nMols) {
+			++count;
+			return;
+		}
+		const auto &srcM = mols[mIdx];
+		for (int tm = 0; tm < nMols; ++tm) {
+			if (molUsed[tm]) continue;
+			const auto &dstM = mols[tm];
+			if (srcM.name != dstM.name || srcM.compartment != dstM.compartment ||
+			    srcM.label != dstM.label || srcM.comps.size() != dstM.comps.size()) {
+				continue;
+			}
+			molMap[mIdx] = tm;
+			molUsed[tm] = true;
+			dfsComp(mIdx, 0);
+			molUsed[tm] = false;
+			molMap[mIdx] = -1;
+		}
+	};
+
+	dfsMol(0);
+	return count > 0 ? count : 1;
+}
+} // namespace
+
 bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		string observableName,
 		vector <TemplateMolecule *> &tmList,
@@ -5380,7 +5537,8 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		int obsType,
 		bool verbose,
 		int &suggestedTraversalLimit,
-		vector <int> *termGroupIds) {
+		vector <int> *termGroupIds,
+		vector <int> *templateAutomorphisms) {
 
 
 	TiXmlElement *pListOfPatterns = pObs->FirstChildElement("ListOfPatterns");
@@ -5430,6 +5588,22 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		if (!NFinput::resolvePatternDefaultCompartment(pPattern, s, string(patternName), "Pattern", observablePatternCompartment)) return false;
 		TiXmlElement *pListOfMols = pPattern->FirstChildElement("ListOfMolecules");
 		if(pListOfMols) {
+			int patternAut = 1;
+			if (const char *autAttr = pPattern->Attribute("automorphisms")) {
+				try {
+					patternAut = NFutil::convertToInt(autAttr);
+				} catch (const std::runtime_error &e) {
+					cerr << "I couldn't parse the 'automorphisms' value when creating pattern: " << patternName << endl;
+					cerr << e.what() << endl;
+					return false;
+				}
+				if (patternAut <= 0) {
+					cerr << "Invalid 'automorphisms' value (" << patternAut << ") for observable pattern: " << patternName << endl;
+					return false;
+				}
+			} else if (obsType == Observable::MOLECULES) {
+				patternAut = computeXmlPatternAutomorphisms(pListOfMols, pPattern->FirstChildElement("ListOfBonds"));
+			}
 
 			// Expand equivalent-site permutations for Molecules observables and
 			// for quantified Species observables so all symmetric embeddings are counted.
@@ -5459,6 +5633,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 					stochRelation.push_back(relation);
 					stochQuantity.push_back(quantity);
 					if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
+					if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
 					if(verbose && !relation.empty()) {
 						cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 					}
@@ -5478,6 +5653,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 				stochRelation.push_back(relation);
 				stochQuantity.push_back(quantity);
 				if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
+				if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
 				if(verbose && !relation.empty()) {
 					cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 				}
@@ -5528,6 +5704,13 @@ bool NFinput::initObservables(
 			}
 			if(verbose) cout<<"\t\tCreating Observable: '"<<observableName<<"' of type: '"<<observableType<<"'"<<endl;
 
+			bool countUnique = false;
+			if (const char *cuAttr = pObs->Attribute("countUnique")) {
+				string cuStr(cuAttr);
+				NFutil::trim(cuStr);
+				countUnique = (cuStr == "1" || cuStr == "true" || cuStr == "True");
+			}
+
 			//Depending on the type of observable, we have to create it in a particular way
 			NFutil::trim(observableType);
 			if(observableType.compare("Molecules")==0)
@@ -5544,7 +5727,8 @@ bool NFinput::initObservables(
 				vector <string> stochRelation;
 				vector <int> stochQuantity;
 				vector <int> termGroupIds;
-				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds)) {return false;}
+				vector <int> templateAutomorphisms;
+				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds,&templateAutomorphisms)) {return false;}
 
 				//Check if there are stoichiometric constraints
 				bool hasStoichiometricConstraints = false;
@@ -5568,22 +5752,32 @@ bool NFinput::initObservables(
 					mo = new MoleculesObservable(observableName, tmList);
 				}
 				mo->setTermGroupIds(termGroupIds);
+				if (countUnique) {
+					mo->setCountUnique(true);
+					mo->setTemplateAutomorphisms(templateAutomorphisms);
+				}
 
 				//Add the observable to each molecule type that will have to check in with this observable
 				//Generally, there is just one - but if there are multiple patterns, then we have to match
 				//each one separately...
-				vector <MoleculeType *> addedMolTypes;
-				for(unsigned int k=0; k<tmList.size(); k++) {
-					bool alreadyAdded = false;
-					for(unsigned int mtc=0; mtc<addedMolTypes.size(); mtc++) {
-						if(addedMolTypes.at(mtc)==tmList.at(k)->getMoleculeType()) {
-							alreadyAdded = true;
-							break;
-						}
+				if (mo->usesComplexTracking()) {
+					if(!s->isUsingComplex()) {
+						s->setUsingComplex(true);
 					}
-					if(alreadyAdded) continue;
-					tmList.at(k)->getMoleculeType()->addMolObs(mo);
-					addedMolTypes.push_back(tmList.at(k)->getMoleculeType());
+				} else {
+					vector <MoleculeType *> addedMolTypes;
+					for(unsigned int k=0; k<tmList.size(); k++) {
+						bool alreadyAdded = false;
+						for(unsigned int mtc=0; mtc<addedMolTypes.size(); mtc++) {
+							if(addedMolTypes.at(mtc)==tmList.at(k)->getMoleculeType()) {
+								alreadyAdded = true;
+								break;
+							}
+						}
+						if(alreadyAdded) continue;
+						tmList.at(k)->getMoleculeType()->addMolObs(mo);
+						addedMolTypes.push_back(tmList.at(k)->getMoleculeType());
+					}
 				}
 
 				//Finally, add the observable to the system so that we can keep track of it for output
@@ -5611,6 +5805,9 @@ bool NFinput::initObservables(
 
 				SpeciesObservable *so = new SpeciesObservable(observableName,tmList,stochRelation,stochQuantity);
 				so->setTermGroupIds(termGroupIds);
+				if (countUnique) {
+					so->setCountUnique(true);
+				}
 				s->addObservableForOutput(so);
 
 			}

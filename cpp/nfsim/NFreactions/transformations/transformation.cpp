@@ -619,7 +619,7 @@ void MoveTransformation::apply(Mapping *m, MappingSet **ms)
 
     if (!moveConnected) {
         if (primaryMol->getMoleculeType()->getSystem()->isUsingComplex() &&
-            primaryMol->getComplex()) {
+            primaryMol->getComplexID() >= 0 && primaryMol->getComplex()) {
             primaryMol->getComplex()->unsetCanonical();
         }
         return;
@@ -639,7 +639,7 @@ void MoveTransformation::apply(Mapping *m, MappingSet **ms)
 
     // All moved molecules share the same complex, so one call suffices
     if (primaryMol->getMoleculeType()->getSystem()->isUsingComplex() &&
-        primaryMol->getComplex()) {
+        primaryMol->getComplexID() >= 0 && primaryMol->getComplex()) {
         primaryMol->getComplex()->unsetCanonical();
     }
 }
@@ -652,7 +652,7 @@ void MoveTransformation::apply(Mapping *m, MappingSet **ms, string &logstr)
 
     if (!moveConnected) {
         if (primaryMol->getMoleculeType()->getSystem()->isUsingComplex() &&
-            primaryMol->getComplex()) {
+            primaryMol->getComplexID() >= 0 && primaryMol->getComplex()) {
             primaryMol->getComplex()->unsetCanonical();
         }
     } else {
@@ -669,7 +669,7 @@ void MoveTransformation::apply(Mapping *m, MappingSet **ms, string &logstr)
         }
 
         if (primaryMol->getMoleculeType()->getSystem()->isUsingComplex() &&
-            primaryMol->getComplex()) {
+            primaryMol->getComplexID() >= 0 && primaryMol->getComplex()) {
             primaryMol->getComplex()->unsetCanonical();
         }
     }

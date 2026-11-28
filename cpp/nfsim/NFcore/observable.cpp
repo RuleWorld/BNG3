@@ -651,7 +651,7 @@ int SpeciesObservable::isObservableMembers(const list<Molecule *> &members) cons
 			} else if (relation[t] == LESS_THAN_OR_EQUAL_TO) {
 				if (localMatches <= quantity[t]) { matches += pop; termMatched = true; }
 			}
-			if (countUnique && termMatched) break;
+			if (countUnique) break;
 		}
 		t = end;
 	}

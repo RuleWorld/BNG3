@@ -2828,6 +2828,25 @@ namespace NFcore
 			void setPermutationSiblings(const vector < vector <ReactionClass *> > &siblings) {
 				permutationSiblings = siblings;
 			}
+			const vector < vector <ReactionClass *> > &getPermutationSiblings() const {
+				return permutationSiblings;
+			}
+			bool hasSiblingComplexCounts() const {
+				for (unsigned int r = 0; r < n_reactants; ++r) {
+					if (countsOncePerComplex(r) && r < permutationSiblings.size() &&
+							!permutationSiblings[r].empty()) {
+						return true;
+					}
+				}
+				return false;
+			}
+			virtual void collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const {
+				(void)reactantIndex;
+				(void)out;
+			}
+			static int complexIdentityKey(Molecule *m) {
+				return (m->getComplexID() >= 0) ? m->getComplexID() : -(m->getUniqueID() + 1);
+			}
 
 			/* Whether fire() may thin a reactant counted once per match back to
 			 * once per complex (see deletesWholeComplex).  Thinning gives each
@@ -2862,6 +2881,7 @@ namespace NFcore
 			void appendConnectedRxn(ReactionClass * rxn);
 			void appendPreConnectedRxn(ReactionClass * rxn);
 			bool isReactionConnected(ReactionClass * rxn);
+			bool isReactionConnectedDirect(ReactionClass * rxn);
 			int getNumConnectedRxns() {return connectedReactions.size();};
 			ReactionClass * getconnectedRxn(int rxn2_id) {return connectedReactions.at(rxn2_id);};
 
@@ -3018,15 +3038,16 @@ namespace NFcore
 
 			/* Whether reactant r is counted once per distinct complex without
 			 * thinning in fire(): pure context reactants, or MatchOnce /
-			 * whole-species-deletion reactants of a nonlinear rate law without
-			 * permutation siblings. */
+			 * whole-species-deletion reactants of a nonlinear rate law. */
 			bool countsOncePerComplex(unsigned int r) const {
 				if (isPopulationType == 0 || r >= n_reactants || isPopulationType[r]) return false;
 				if (contextCountsPerComplex[r]) return true;
 				return isNonlinearRateLaw() && !totalRateFlag &&
-						(matchOncePerReactant[r] || deletesWholeComplex[r]) &&
-						(r >= permutationSiblings.size() || permutationSiblings[r].empty());
+						(matchOncePerReactant[r] || deletesWholeComplex[r]);
 			}
+			int countSelfDistinctComplexes(unsigned int reactantIndex) const;
+			int countUnionDistinctComplexes(unsigned int reactantIndex) const;
+			double siblingComplexScaleFactor(int skipReactant1 = -1, int skipReactant2 = -1) const;
 
 			/* Whether fire() thins a pick of reactant r to once per complex: it
 			 * is deleted whole or carries MatchOnce, and is not already counted
