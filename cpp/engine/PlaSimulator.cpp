@@ -242,6 +242,9 @@ std::vector<double> plaOutputTimes(const OdeOptions& opts) {
     if (opts.nSteps == 0) {
         throw std::runtime_error("n_steps must be positive");
     }
+    if (opts.tEnd == opts.tStart) {
+        return {opts.tStart};
+    }
     const double dt = (opts.tEnd - opts.tStart) / static_cast<double>(opts.nSteps);
     std::vector<double> times;
     times.reserve(opts.nSteps + 1);

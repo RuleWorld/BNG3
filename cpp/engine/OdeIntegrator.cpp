@@ -7280,12 +7280,10 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         if (std::isfinite(initialDerivatives[i]) &&
             std::abs(initialDerivatives[i]) > 0.0) {
             const double derivScale = std::abs(initialDerivatives[i]) * timeScale;
-            if (scale < 1e-30) {
-                scale = (maxInitialState >= 1e-30)
-                    ? std::min(derivScale, maxInitialState)
-                    : std::min(derivScale, 1e6);
-            } else if (derivScale <= maxDerivCap) {
+            if (derivScale <= maxDerivCap) {
                 scale = std::max(scale, derivScale);
+            } else if (scale < 1e-30) {
+                scale = (maxInitialState >= 1e-30) ? maxInitialState : 1e6;
             }
         } else if (scale < 1e-30 && maxInitialState >= 1e-30) {
             scale = maxInitialState;

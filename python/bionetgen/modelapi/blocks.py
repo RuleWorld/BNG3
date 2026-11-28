@@ -614,9 +614,8 @@ class RuleBlock(ModelBlock):
                     r1 = self.items[reverse_of].rate_constants[0]
                     r2 = rxn_obj.rate_constants[0]
                     if r1.startswith("Arrhenius"):
-                        self.items[reverse_of].set_rate_constants(
-                            [r1], bidirectional=True
-                        )
+                        self.items[reverse_of].set_rate_constants([r1])
+                        self.items[reverse_of].bidirectional = True
                     else:
                         self.items[reverse_of].set_rate_constants((r1, r2))
                     # mark reverse for deletion

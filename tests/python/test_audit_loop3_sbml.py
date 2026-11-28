@@ -412,14 +412,24 @@ def test_l3_09_03_three_level_nested_comp_with_nonunit_volume(tmp_path: Path):
     xp = tmp_path / "nested_comp.xml"
     xp.write_text(xml, encoding="utf-8")
 
-    rr = roadrunner.RoadRunner(str(xp))
+    doc = libsbml.readSBMLFromString(xml)
+    props = libsbml.ConversionProperties()
+    props.addOption("flatten comp", True)
+    props.addOption("leavePorts", False)
+    assert doc.convert(props) == libsbml.LIBSBML_OPERATION_SUCCESS
+    flat_xml = libsbml.writeSBMLToString(doc)
+
+    rr = roadrunner.RoadRunner(flat_xml)
     rr.timeCourseSelections = ["time", "[sub_mid__sub_leaf__A]"]
     rr_res = rr.simulate(0.0, 3.0, 31)
 
     m = bionetgen.from_sbml(str(xp))
     res = m.simulate(method="ode", t_end=3.0, n_steps=30, rtol=1e-9, atol=1e-12)
     bng_a = np.asarray(res.observables["sub_mid__sub_leaf__A"], dtype=float) / 4.0
+    t_grid = np.asarray(res.time, dtype=float)
+    exact_a = 2.0 / (1.0 + 0.4 * t_grid)
     np.testing.assert_allclose(bng_a, rr_res[:, 1], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(bng_a, exact_a, rtol=1e-5, atol=1e-6)
 
 
 # ---------------------------------------------------------------------------

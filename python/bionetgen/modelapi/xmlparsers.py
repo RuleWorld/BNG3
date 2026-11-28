@@ -602,8 +602,9 @@ class RuleBlockXML(XMLObj):
                     rate_constants=rate_constants,
                     rule_mod=rule_modifier,
                     operations=operations,
-                    bidirectional=bidirectional,
                 )
+                if bidirectional:
+                    block.items[name].bidirectional = True
         else:
             name = xml["@name"]
             reactants = self.resolve_rxn_side(xml["ListOfReactantPatterns"])
@@ -628,8 +629,9 @@ class RuleBlockXML(XMLObj):
                 rate_constants=rate_constants,
                 rule_mod=rule_modifier,
                 operations=operations,
-                bidirectional=bidirectional,
             )
+            if bidirectional:
+                block.items[name].bidirectional = True
         block.consolidate_rules()
         return block
 

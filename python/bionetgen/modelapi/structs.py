@@ -393,7 +393,6 @@ class Rule(ModelObj):
         rate_constants=(),
         rule_mod=RuleMod(),
         operations=[],
-        bidirectional=None,
     ) -> None:
         super().__init__()
         self.name = name
@@ -404,17 +403,15 @@ class Rule(ModelObj):
         else:
             self.rule_mod = rule_mod
         self.operations = operations
-        self.set_rate_constants(rate_constants, bidirectional=bidirectional)
+        self.set_rate_constants(rate_constants)
 
-    def set_rate_constants(self, rate_cts, bidirectional=None):
+    def set_rate_constants(self, rate_cts):
         if len(rate_cts) == 1:
             self.rate_constants = [rate_cts[0]]
-            self.bidirectional = (
-                bool(bidirectional) if bidirectional is not None else False
-            )
+            self.bidirectional = False
         elif len(rate_cts) == 2:
             self.rate_constants = [rate_cts[0], rate_cts[1]]
-            self.bidirectional = True if bidirectional is None else bool(bidirectional)
+            self.bidirectional = True
         else:
             print("1 or 2 rate constants allowed")
 
