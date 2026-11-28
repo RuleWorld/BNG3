@@ -256,7 +256,8 @@ int main(int argc, char** argv) {
                         std::filesystem::create_directories(outputDirectory);
                     }
                     bng::actions::ActionDispatch::execute(
-                        *result.model, input, verbose, outputDirectory, allowExternalReads);
+                        *result.model, input, verbose, outputDirectory,
+                        allowExternalReads, /*confineExternalAbsoluteReads=*/true);
                 } catch (const std::exception& ex) {
                     std::cerr << input << ": action execution failed: " << ex.what() << '\n';
                     ++failures;

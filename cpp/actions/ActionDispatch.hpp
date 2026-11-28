@@ -12,7 +12,8 @@ public:
                         const std::filesystem::path& sourcePath,
                         bool verbose = false,
                         const std::filesystem::path& outputDirectory = {},
-                        bool allowExternalReads = false);
+                        bool allowExternalReads = false,
+                        bool confineExternalAbsoluteReads = false);
 };
 
 } // namespace bng::actions
