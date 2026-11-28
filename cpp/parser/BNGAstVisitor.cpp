@@ -2305,29 +2305,7 @@ ast::Expression buildUnary(BNGParser::Unary_exprContext* ctx) {
     return expr;
 }
 
-template <typename UnaryCtx>
-std::string leadingUnaryOperator(UnaryCtx* ctx) {
-    if (ctx == nullptr) return {};
-    if (ctx->MINUS() != nullptr) return "-";
-    if (ctx->PLUS() != nullptr) return "+";
-    if (ctx->EMARK() != nullptr) return "!";
-    if (ctx->TILDE() != nullptr) return "~";
-    return {};
-}
-
 ast::Expression buildPower(BNGParser::Power_exprContext* ctx) {
-    auto children = ctx->unary_expr();
-    if (children.size() > 1) {
-        const std::string leadingOp = leadingUnaryOperator(children.front());
-        if (!leadingOp.empty()) {
-            auto* first = children.front();
-            auto expr = buildLeftAssociativeExpression<BNGParser::Power_exprContext, BNGParser::Unary_exprContext>(
-                ctx, [first](auto* child) {
-                    return child == first ? buildPrimary(child->primary_expr()) : buildUnary(child);
-                });
-            return ast::Expression::unary(leadingOp, std::move(expr));
-        }
-    }
     return buildLeftAssociativeExpression<BNGParser::Power_exprContext, BNGParser::Unary_exprContext>(
         ctx, [](auto* child) { return buildUnary(child); });
 }
@@ -2399,18 +2377,6 @@ ast::Expression buildRateLawUnary(BNGParser::Rate_law_unary_exprContext* ctx) {
 }
 
 ast::Expression buildRateLawPower(BNGParser::Rate_law_pow_exprContext* ctx) {
-    auto children = ctx->rate_law_unary_expr();
-    if (children.size() > 1) {
-        const std::string leadingOp = leadingUnaryOperator(children.front());
-        if (!leadingOp.empty()) {
-            auto* first = children.front();
-            auto expr = buildLeftAssociativeExpression<BNGParser::Rate_law_pow_exprContext, BNGParser::Rate_law_unary_exprContext>(
-                ctx, [first](auto* child) {
-                    return child == first ? buildRateLawPrimary(child->rate_law_primary_expr()) : buildRateLawUnary(child);
-                });
-            return ast::Expression::unary(leadingOp, std::move(expr));
-        }
-    }
     return buildLeftAssociativeExpression<BNGParser::Rate_law_pow_exprContext, BNGParser::Rate_law_unary_exprContext>(
         ctx, [](auto* child) { return buildRateLawUnary(child); });
 }

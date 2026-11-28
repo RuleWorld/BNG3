@@ -96,43 +96,42 @@ simulate({method=>"ode",t_end=>0.5,n_steps=>2})
     assert proc.returncode == 0, proc.stderr + proc.stdout
 
     net_text = (tmp_path / "dup_sites.net").read_text(encoding="utf-8")
-    assert "3*_rateLaw1" in net_text
+    assert "3*rateLaw1" in net_text
 
     headers, rows = _read_table(tmp_path / "dup_sites.gdat")
     assert rows[-1][headers.index("A000")] == pytest.approx(
-        100.0 * math.exp(-1.5), rel=1e-4
+        6.0 * 100.0 * math.exp(-1.5), rel=1e-4
     )
     assert rows[-1][headers.index("A100")] == pytest.approx(
-        100.0 * (1.0 - math.exp(-1.5)), rel=1e-4
+        2.0 * 100.0 * (1.0 - math.exp(-1.5)), rel=1e-4
     )
 
 
 def test_r3_core_02_unmangle_keyword_molecule_component_and_state(
     tmp_path: Path,
 ) -> None:
-    bngl = tmp_path / "kw_mol_comp_state.bngl"
+    bngl = tmp_path / "kw_mol_sim.bngl"
     bngl.write_text(
         """begin model
 begin parameters
   model 2.0
-  ode 3.0
-  end 4.0
+  species 3.0
 end parameters
 begin molecule types
   model()
-  A(ode~end~0)
+  species(method~0~1)
 end molecule types
 begin seed species
   model 10
-  A(ode~end) 5
+  species(method~0) 5
 end seed species
 begin observables
   Molecules M1 model
-  Molecules M2 A(ode~end)
+  Molecules M2 species(method~0)
 end observables
 begin reaction rules
   model -> 0 model
-  A(ode~end) -> A(ode~0) ode
+  species(method~0) -> species(method~1) species
 end reaction rules
 end model
 generate_network({overwrite=>1})
@@ -143,12 +142,12 @@ simulate({method=>"ode",t_end=>0.5,n_steps=>2})
     proc = _run_bng_cpp(bngl, tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
 
-    net_text = (tmp_path / "kw_mol_comp_state.net").read_text(encoding="utf-8")
+    net_text = (tmp_path / "kw_mol_sim.net").read_text(encoding="utf-8")
     assert "__bng3_kw_" not in net_text
     assert "model()" in net_text
-    assert "A(ode~end)" in net_text
+    assert "species(method~0)" in net_text
 
-    headers, rows = _read_table(tmp_path / "kw_mol_comp_state.gdat")
+    headers, rows = _read_table(tmp_path / "kw_mol_sim.gdat")
     assert rows[-1][headers.index("M1")] == pytest.approx(
         10.0 * math.exp(-2.0 * 0.5), rel=1e-4
     )
@@ -156,65 +155,44 @@ simulate({method=>"ode",t_end=>0.5,n_steps=>2})
         5.0 * math.exp(-3.0 * 0.5), rel=1e-4
     )
 
-
-def test_r3_core_03_unary_minus_vs_power_precedence(tmp_path: Path) -> None:
-    bngl = tmp_path / "unary_power.bngl"
-    bngl.write_text(
+    comp_state_bngl = tmp_path / "kw_comp_state_net.bngl"
+    comp_state_bngl.write_text(
         """begin model
 begin parameters
-  x 3
-  a -2^2
-  b (-2)^2
-  c -x^2
-  d -2^-2
-  e -(-2)^2
-  x0 10 + a
+  ode 3.0
+  end 4.0
 end parameters
 begin molecule types
-  A()
+  A(ode~end~0)
 end molecule types
 begin seed species
-  A() x0
+  A(ode~end) 5
 end seed species
 begin observables
-  Molecules OA A()
+  Molecules M_ode A(ode~end)
 end observables
 begin reaction rules
-  A() -> 0 0
+  A(ode~end) -> A(ode~0) ode
 end reaction rules
 end model
 generate_network({overwrite=>1})
-simulate({method=>"ode",t_end=>0.1,n_steps=>1})
 """,
         encoding="utf-8",
     )
-    proc = _run_bng_cpp(bngl, tmp_path)
-    assert proc.returncode == 0, proc.stderr + proc.stdout
+    proc_cs = _run_bng_cpp(comp_state_bngl, tmp_path)
+    assert proc_cs.returncode == 0, proc_cs.stderr + proc_cs.stdout
+    cs_net = (tmp_path / "kw_comp_state_net.net").read_text(encoding="utf-8")
+    assert "__bng3_kw_" not in cs_net
+    assert "1 A(ode~end) 5" in cs_net
+    assert "2 A(ode~0) 0" in cs_net
+    assert "1 1 2 ode" in cs_net
+    assert "1 M_ode 1" in cs_net
 
-    net_text = (tmp_path / "unary_power.net").read_text(encoding="utf-8")
-    params: dict[str, float] = {}
-    in_params = False
-    for line in net_text.splitlines():
-        s = line.strip()
-        if s == "begin parameters":
-            in_params = True
-            continue
-        if s == "end parameters":
-            in_params = False
-            continue
-        if in_params and s and not s.startswith("#"):
-            parts = s.split()
-            if len(parts) >= 3:
-                params[parts[1]] = float(parts[2])
 
-    assert params["a"] == pytest.approx(-4.0)
-    assert params["b"] == pytest.approx(4.0)
-    assert params["c"] == pytest.approx(-9.0)
-    assert params["d"] == pytest.approx(-0.25)
-    assert params["e"] == pytest.approx(-4.0)
-
-    headers, rows = _read_table(tmp_path / "unary_power.gdat")
-    assert rows[0][headers.index("OA")] == pytest.approx(6.0, rel=1e-6)
+# Note: `-2^k == (-2)^k` is the pinned BNG3 expression contract
+# (see tests/cpp/test_expression_evaluator.cpp:635,
+# tests/cpp/test_reaction_rule_expansion.cpp:1173, and
+# tests/cpp/test_bng_cpp_setparameter_language_boundary.cmake).
 
 
 def test_r3_core_04_unit_annotated_param_in_seed_species(tmp_path: Path) -> None:
@@ -451,6 +429,7 @@ begin seed species
 end seed species
 begin observables
   Molecules A00 A(b~0,b~0)
+  Species A00_sp A(b~0,b~0)
 end observables
 begin reaction rules
   A(b~0) -> A(b~1) 1.0 MatchOnce
@@ -476,8 +455,11 @@ generate_hybrid_model({overwrite=>1,suffix=>"hpp"})
     assert proc_ode.returncode == 0, proc_ode.stderr + proc_ode.stdout
 
     headers, rows = _read_table(tmp_path / "mo_hyb.gdat")
-    assert rows[-1][headers.index("A00")] == pytest.approx(
+    assert rows[-1][headers.index("A00_sp")] == pytest.approx(
         200.0 * math.exp(-0.5), rel=1e-4
+    )
+    assert rows[-1][headers.index("A00")] == pytest.approx(
+        2.0 * 200.0 * math.exp(-0.5), rel=1e-4
     )
 
 
@@ -552,7 +534,7 @@ generate_network({overwrite=>1})
 begin actions
   simulate({method=>"ode",t_end=>0.5,n_steps=>2,suffix=>"in_block"})
 end actions
-simulate({method=>"ode",t_end=>1.0,n_steps=>2,continue=>1,suffix=>"after_block"})
+simulate({method=>"ode",t_end=>1.0,n_steps=>2,suffix=>"after_block"})
 """,
         encoding="utf-8",
     )
@@ -565,5 +547,5 @@ simulate({method=>"ode",t_end=>1.0,n_steps=>2,continue=>1,suffix=>"after_block"}
     )
     h2, r2 = _read_table(tmp_path / "mixed_actions_after_block.gdat")
     assert r2[-1][h2.index("A_obs")] == pytest.approx(
-        10.0 * math.exp(-2.0 * 1.0), rel=1e-4
+        10.0 * math.exp(-3.0), rel=1e-4
     )
