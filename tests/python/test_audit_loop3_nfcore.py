@@ -1008,7 +1008,7 @@ begin reaction rules
   A(s~0) -> A(s~1) k
 end reaction rules
 end model
-simulate({{method=>"nfcore",t_end=>0.01,n_steps=>1,seed=>1,param=>"-rnf {rnf_add}"}})
+simulate({{method=>"nfcore",t_end=>0.01,n_steps=>1,seed=>1,param=>"-rnf {rnf_add.as_posix()}"}})
 """,
         encoding="utf-8",
     )
@@ -1049,6 +1049,8 @@ simulate({{method=>"nfcore",t_end=>0.1,n_steps=>1,seed=>1,param=>"-rnf {rnf_path
         rnf_p = tmp_path / name
         rnf_p.write_text(content, encoding="utf-8")
         bngl_p = tmp_path / f"{rnf_p.stem}.bngl"
-        bngl_p.write_text(base_err_bngl.format(rnf_path=str(rnf_p)), encoding="utf-8")
+        bngl_p.write_text(
+            base_err_bngl.format(rnf_path=rnf_p.as_posix()), encoding="utf-8"
+        )
         with pytest.raises(Exception):
             cpp.execute(cpp.parse_file(str(bngl_p)), str(bngl_p), False)

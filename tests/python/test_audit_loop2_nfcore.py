@@ -539,7 +539,9 @@ simulate_nf({{param=>"-rnf {rnf_path}"}})
         rnf_file = tmp_path / rnf_name
         rnf_file.write_text(rnf_content, encoding="utf-8")
         bngl_file = tmp_path / f"{rnf_file.stem}.bngl"
-        bngl_file.write_text(base_bngl.format(rnf_path=str(rnf_file)), encoding="utf-8")
+        bngl_file.write_text(
+            base_bngl.format(rnf_path=rnf_file.as_posix()), encoding="utf-8"
+        )
         model = cpp.parse_file(str(bngl_file))
         with pytest.raises(Exception):
             cpp.execute(model, str(bngl_file), False)
