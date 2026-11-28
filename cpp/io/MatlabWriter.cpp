@@ -131,7 +131,7 @@ std::string renderExprToMatlab(
             return "((" + lhs + ") ^ (" + rhs + "))";
         }
         if (op == "%") {
-            return "mod(" + lhs + ", " + rhs + ")";
+            return "rem(" + lhs + ", " + rhs + ")";
         }
         if (op == "!=" || op == "~=") {
             return "double((" + lhs + ") ~= (" + rhs + "))";
@@ -195,7 +195,7 @@ std::string renderExprToMatlab(
         if (name == "ln" && rendered.size() == 1) return "log(" + rendered[0] + ")";
         if (name == "ceiling" && rendered.size() == 1) return "ceil(" + rendered[0] + ")";
         if (name == "fabs" && rendered.size() == 1) return "abs(" + rendered[0] + ")";
-        if (name == "rint" && rendered.size() == 1) return "round(" + rendered[0] + ")";
+        if (name == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
         if (name == "sum") {
             if (rendered.empty()) return "0";
             std::string acc = "(" + rendered[0];

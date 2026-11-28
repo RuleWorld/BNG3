@@ -18,6 +18,7 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace bng::io {
@@ -819,6 +820,111 @@ struct GeneratedRateFunction {
     std::map<std::string, std::string> observableAliases;
 };
 
+ast::Expression substituteXmlFunctionParams(
+    const ast::Expression& expr,
+    const std::unordered_map<std::string, ast::Expression>& subs,
+    int depth = 0) {
+    if (depth > 64) return expr;
+    using ast::ExpressionKind;
+    switch (expr.kind()) {
+    case ExpressionKind::Number:
+        return expr;
+    case ExpressionKind::Identifier: {
+        const auto it = subs.find(expr.name());
+        return it != subs.end() ? it->second : expr;
+    }
+    case ExpressionKind::Unary:
+        return ast::Expression::unary(
+            expr.name(),
+            substituteXmlFunctionParams(expr.args().front(), subs, depth + 1));
+    case ExpressionKind::Binary:
+        return ast::Expression::binary(
+            expr.name(),
+            substituteXmlFunctionParams(expr.args()[0], subs, depth + 1),
+            substituteXmlFunctionParams(expr.args()[1], subs, depth + 1));
+    case ExpressionKind::Function:
+    case ExpressionKind::ObservableRef: {
+        std::vector<ast::Expression> newArgs;
+        newArgs.reserve(expr.args().size());
+        for (const auto& arg : expr.args()) {
+            newArgs.push_back(substituteXmlFunctionParams(arg, subs, depth + 1));
+        }
+        return expr.kind() == ExpressionKind::Function
+            ? ast::Expression::function(expr.name(), std::move(newArgs))
+            : ast::Expression::observableRef(expr.name(), std::move(newArgs));
+    }
+    case ExpressionKind::TableFunction: {
+        if (expr.args().empty()) return expr;
+        return ast::Expression::tableFunction(
+            expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+            substituteXmlFunctionParams(expr.args().front(), subs, depth + 1),
+            expr.tableMethod());
+    }
+    }
+    return expr;
+}
+
+ast::Expression inlineNonLocalFunctionCalls(
+    const ast::Expression& expr,
+    const ast::Model& model,
+    const compile::CompiledRuleDirection* direction,
+    int depth = 0) {
+    if (depth > 32) return expr;
+    using ast::ExpressionKind;
+    switch (expr.kind()) {
+    case ExpressionKind::Number:
+    case ExpressionKind::Identifier:
+        return expr;
+    case ExpressionKind::Unary:
+        return ast::Expression::unary(
+            expr.name(),
+            inlineNonLocalFunctionCalls(expr.args().front(), model, direction, depth + 1));
+    case ExpressionKind::Binary:
+        return ast::Expression::binary(
+            expr.name(),
+            inlineNonLocalFunctionCalls(expr.args()[0], model, direction, depth + 1),
+            inlineNonLocalFunctionCalls(expr.args()[1], model, direction, depth + 1));
+    case ExpressionKind::TableFunction: {
+        if (expr.args().empty()) return expr;
+        return ast::Expression::tableFunction(
+            expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+            inlineNonLocalFunctionCalls(expr.args().front(), model, direction, depth + 1),
+            expr.tableMethod());
+    }
+    case ExpressionKind::Function:
+    case ExpressionKind::ObservableRef: {
+        std::vector<ast::Expression> newArgs;
+        newArgs.reserve(expr.args().size());
+        for (const auto& arg : expr.args()) {
+            newArgs.push_back(inlineNonLocalFunctionCalls(arg, model, direction, depth + 1));
+        }
+        const auto* function = findModelFunction(model, expr.name());
+        if (function != nullptr && !function->getArgs().empty() &&
+            function->getArgs().size() == newArgs.size()) {
+            const bool allLocalScopes = direction != nullptr && std::all_of(
+                newArgs.begin(), newArgs.end(), [&](const auto& arg) {
+                    if (arg.kind() != ExpressionKind::Identifier) return false;
+                    const auto* scope = direction->findLocalScope(arg.name());
+                    return scope != nullptr && scope->side == compile::PatternSide::Reactant;
+                });
+            if (!allLocalScopes) {
+                std::unordered_map<std::string, ast::Expression> subs;
+                for (std::size_t i = 0; i < newArgs.size(); ++i) {
+                    subs.emplace(function->getArgs()[i], newArgs[i]);
+                }
+                return inlineNonLocalFunctionCalls(
+                    substituteXmlFunctionParams(function->getExpression(), subs),
+                    model, direction, depth + 1);
+            }
+        }
+        return expr.kind() == ExpressionKind::Function
+            ? ast::Expression::function(expr.name(), std::move(newArgs))
+            : ast::Expression::observableRef(expr.name(), std::move(newArgs));
+    }
+    }
+    return expr;
+}
+
 bool collectDynamicRateArguments(const ast::Expression& expression,
                                  const ast::Model& model,
                                  std::vector<std::string>& arguments,
@@ -1133,10 +1239,11 @@ bool expandDynamicRateExpression(
             [&](const auto& observable) { return observable.getName() == name; });
     };
     const auto expandModelFunction = [&](const ast::Function& function,
+                                         const std::vector<ast::Expression>& callArgs,
                                          std::string& result) {
-        if (!function.getArgs().empty()) {
-            diagnostic = "dynamic rates cannot call argument-bearing model function '" +
-                         function.getName() + "' without a local scope";
+        if (function.getArgs().size() != callArgs.size()) {
+            diagnostic = "dynamic rates called model function '" + function.getName() +
+                         "' with the wrong number of arguments";
             return false;
         }
         if (!activeFunctions.insert(function.getName()).second) {
@@ -1144,9 +1251,17 @@ bool expandDynamicRateExpression(
                          function.getName() + "'";
             return false;
         }
+        ast::Expression targetExpr = function.getExpression();
+        if (!callArgs.empty()) {
+            std::unordered_map<std::string, ast::Expression> subs;
+            for (std::size_t i = 0; i < callArgs.size(); ++i) {
+                subs.emplace(function.getArgs()[i], callArgs[i]);
+            }
+            targetExpr = substituteXmlFunctionParams(targetExpr, subs);
+        }
         std::string body;
         const bool ok = expandDynamicRateExpression(
-            function.getExpression(), model, references, tableFunctions,
+            targetExpr, model, references, tableFunctions,
             activeFunctions, body, diagnostic);
         activeFunctions.erase(function.getName());
         if (ok) result = "(" + body + ")";
@@ -1188,7 +1303,7 @@ bool expandDynamicRateExpression(
                 expanded = name;
                 return true;
             }
-            return expandModelFunction(*function, expanded);
+            return expandModelFunction(*function, {}, expanded);
         }
         if (hasObservable(name)) {
             addFunctionReference(references, name, "Observable");
@@ -1247,18 +1362,16 @@ bool expandDynamicRateExpression(
             return true;
         }
         if (const auto* function = findFunction(name)) {
-            if (!expression.args().empty()) {
-                diagnostic = "dynamic rates cannot call zero-argument model function '" +
-                             name + "' with arguments";
-                return false;
+            if (expression.args().empty()) {
+                if (!expressionHasModelFunctionReference(
+                        function->getExpression(), expressionHasModelFunctionReference)) {
+                    addFunctionReference(references, name, "Function");
+                    expanded = name + "()";
+                    return true;
+                }
+                return expandModelFunction(*function, {}, expanded);
             }
-            if (!expressionHasModelFunctionReference(
-                    function->getExpression(), expressionHasModelFunctionReference)) {
-                addFunctionReference(references, name, "Function");
-                expanded = name + "()";
-                return true;
-            }
-            return expandModelFunction(*function, expanded);
+            return expandModelFunction(*function, expression.args(), expanded);
         }
         if (isTimeSymbolReference(name, model)) {
             if (!expression.args().empty()) {
@@ -1302,18 +1415,16 @@ bool expandDynamicRateExpression(
             return true;
         }
         if (const auto* function = findFunction(name)) {
-            if (!expression.args().empty()) {
-                diagnostic = "dynamic rates cannot call zero-argument model function '" +
-                             name + "' with arguments";
-                return false;
+            if (expression.args().empty()) {
+                if (!expressionHasModelFunctionReference(
+                        function->getExpression(), expressionHasModelFunctionReference)) {
+                    addFunctionReference(references, name, "Function");
+                    expanded = name + "()";
+                    return true;
+                }
+                return expandModelFunction(*function, {}, expanded);
             }
-            if (!expressionHasModelFunctionReference(
-                    function->getExpression(), expressionHasModelFunctionReference)) {
-                addFunctionReference(references, name, "Function");
-                expanded = name + "()";
-                return true;
-            }
-            return expandModelFunction(*function, expanded);
+            return expandModelFunction(*function, expression.args(), expanded);
         }
         if (!expression.args().empty() || !hasObservable(name)) {
             diagnostic = "observable reference '" + name +
@@ -1897,9 +2008,11 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
     const auto writeRateLaw = [&](const ast::ReactionRule& rule,
                                   const std::string& diagnosticRuleName,
                                   const std::string& rrId,
-                                  const ast::Expression& rate,
+                                  const ast::Expression& rawRate,
                                   const compile::CompiledRuleDirection& direction,
                                   const std::vector<compile::Diagnostic>& diagnostics) {
+        const ast::Expression rate =
+            inlineNonLocalFunctionCalls(rawRate, model, &direction);
         const bool totalRateFunctionWrapper =
             needsTotalRateFunctionWrapper(model, rule, rate);
         const bool generatedRateFunction =
@@ -2809,21 +2922,32 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         generatedRateFunctions.push_back(std::move(generated));
     };
 
+    const auto symbolTable = compile::SymbolTable::fromModel(model);
     for (std::size_t index = 0; index < model.getReactionRules().size(); ++index) {
         const auto& rule = model.getReactionRules()[index];
         const auto& rates = rule.getRates();
         const auto forwardId = "RR" + std::to_string(index + 1);
-        if (!rates.empty() &&
-            (needsGeneratedDynamicRateFunction(model, rates.front()) ||
-             needsTotalRateFunctionWrapper(model, rule, rates.front()))) {
-            addGeneratedRateFunction(
-                generatedDynamicRateFunctionName(forwardId), rates.front());
+        std::vector<compile::Diagnostic> scopeDiagnostics;
+        const auto compiledRule = compile::CompiledRule::compile(
+            rule, model, symbolTable, &scopeDiagnostics);
+        if (!rates.empty()) {
+            const ast::Expression effectiveForward = inlineNonLocalFunctionCalls(
+                rates.front(), model, &compiledRule.forward());
+            if (needsGeneratedDynamicRateFunction(model, effectiveForward) ||
+                needsTotalRateFunctionWrapper(model, rule, effectiveForward)) {
+                addGeneratedRateFunction(
+                    generatedDynamicRateFunctionName(forwardId), effectiveForward);
+            }
         }
         if (rule.isBidirectional() && rates.size() >= 2 &&
-            (needsGeneratedDynamicRateFunction(model, rates[1]) ||
-             needsTotalRateFunctionWrapper(model, rule, rates[1]))) {
-            addGeneratedRateFunction(
-                generatedDynamicRateFunctionName(forwardId + "r"), rates[1]);
+            compiledRule.reverse().has_value()) {
+            const ast::Expression effectiveReverse = inlineNonLocalFunctionCalls(
+                rates[1], model, &(*compiledRule.reverse()));
+            if (needsGeneratedDynamicRateFunction(model, effectiveReverse) ||
+                needsTotalRateFunctionWrapper(model, rule, effectiveReverse)) {
+                addGeneratedRateFunction(
+                    generatedDynamicRateFunctionName(forwardId + "r"), effectiveReverse);
+            }
         }
     }
     if (model.getFunctions().empty() && generatedRateFunctions.empty()) return {};

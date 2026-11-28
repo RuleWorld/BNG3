@@ -521,9 +521,13 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     // is accepted by both SBML L2 and L3 and keeps generated documents stable.
     sbml << writeParameters(model, groups, symbolIds, compiled);
 
-    // Assignment rules (observables + global functions)
-    if (network && options.networksExport) {
-        sbml << writeAssignmentRules(model, groups, symbolIds, network);
+    // Assignment rules (observables + global functions + dynamic compartments)
+    const bool hasDynamicCompartment = std::any_of(
+        model.getCompartments().begin(), model.getCompartments().end(),
+        [&](const auto& comp) { return NetWriter::isDynamicCompartment(comp, model); });
+    if ((network && options.networksExport) || hasDynamicCompartment) {
+        sbml << writeAssignmentRules(
+            model, groups, symbolIds, options.networksExport ? network : nullptr);
     }
 
     // Reactions
@@ -534,7 +538,7 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     // Events
     if (model.getEventFormatVersion().has_value()) {
         ScopedSbmlVersion scopedVersion(options.version);
-        sbml << writeEvents(model, groups, symbolIds, network, options.level);
+        sbml << writeEvents(model, groups, symbolIds, network, options.level, options.startTime);
     }
 
     sbml << "  </model>\n";
@@ -582,11 +586,12 @@ std::string SbmlWriter::writeCompartments(
         sbml << "      <compartment id=\"default\" spatialDimensions=\"3\" size=\"1\" constant=\"true\"/>\n";
     }
     for (const auto& comp : model.getCompartments()) {
+        const bool dynamicComp = NetWriter::isDynamicCompartment(comp, model);
         sbml << "      <compartment id=\"" << makeValidSBMLId(comp.getName())
              << "\" name=\"" << escapeXml(comp.getName())
              << "\" spatialDimensions=\"" << comp.getDimension()
              << "\" size=\"" << comp.getVolume()
-             << "\" constant=\"true\""
+             << "\" constant=\"" << (dynamicComp ? "false" : "true") << "\""
              << sbml_units::attribute(compiled, comp.getUnitName());
 
         if (!comp.getParent().empty() && level < 3) {
@@ -781,6 +786,15 @@ std::string SbmlWriter::writeAssignmentRules(
     sbml << std::setprecision(17);
 
     bool hasRules = !groups.empty();
+    if (!hasRules) {
+        for (const auto& comp : model.getCompartments()) {
+            if (NetWriter::isDynamicCompartment(comp, model) &&
+                comp.getVolumeExpression().has_value()) {
+                hasRules = true;
+                break;
+            }
+        }
+    }
     for (const auto& func : model.getFunctions()) {
         if (func.getArgs().empty() && !isInternalFunction(func.getName()) &&
             !expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
@@ -791,6 +805,19 @@ std::string SbmlWriter::writeAssignmentRules(
     if (!hasRules) return {};
 
     sbml << "    <listOfRules>\n";
+
+    // Time-/state-varying compartment volume assignment rules
+    for (const auto& comp : model.getCompartments()) {
+        if (!NetWriter::isDynamicCompartment(comp, model) ||
+            !comp.getVolumeExpression().has_value()) {
+            continue;
+        }
+        sbml << "      <assignmentRule variable=\"" << makeValidSBMLId(comp.getName()) << "\">\n";
+        sbml << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
+        sbml << exprToMathML(*comp.getVolumeExpression(), "          ", symbolIds);
+        sbml << "        </math>\n";
+        sbml << "      </assignmentRule>\n";
+    }
 
     // Observable assignment rules: each observable = weighted sum of species
     for (const auto& group : groups) {
@@ -879,7 +906,8 @@ std::string SbmlWriter::writeEvents(
     const std::vector<ObservableGroup>& groups,
     const SymbolIds& symbolIds,
     const engine::GeneratedNetwork* network,
-    int level) {
+    int level,
+    double startTime) {
     const auto& events = model.getEvents();
     if (events.empty()) return {};
 
@@ -904,6 +932,75 @@ std::string SbmlWriter::writeEvents(
             "observable '" + target + "'");
     };
 
+    std::unordered_map<std::string, double> observableStartAmounts;
+    if (network) {
+        for (const auto& group : groups) {
+            double total = 0.0;
+            for (const auto& [speciesIdx, weight] : group.entries) {
+                if (speciesIdx < network->species.size()) {
+                    total += static_cast<double>(weight) * network->species.get(speciesIdx).getAmount();
+                }
+            }
+            observableStartAmounts[group.name] = total;
+            observableStartAmounts[makeValidSBMLId(group.name)] = total;
+        }
+    }
+    const ast::ModelFunctionEvaluator functionEvaluator(model);
+    const auto isTriggerKnownFalseAtStart = [&](const ast::Expression& triggerExpr) -> bool {
+        try {
+            const ast::Expression expanded = functionEvaluator.expandFunctions(triggerExpr);
+            std::function<bool(const ast::Expression&)> hasUnsupportedTriggerNode =
+                [&](const ast::Expression& node) -> bool {
+                    using Kind = ast::ExpressionKind;
+                    if (node.kind() == Kind::TableFunction) return true;
+                    if (node.kind() == Kind::ObservableRef && !node.args().empty()) return true;
+                    if (node.kind() == Kind::Function) {
+                        const std::string lower = detail::toLowerAscii(node.name());
+                        if (lower == "delay" || lower == "uniform" || lower == "normal" ||
+                            lower == "exponential" || lower == "gamma" || lower == "lognormal" ||
+                            lower == "poisson" || lower == "binomial" || lower == "bernoulli" ||
+                            lower == "cauchy" || lower == "chisquare" || lower == "laplace" ||
+                            lower == "rayleigh" || lower == "uniformrandom") {
+                            return true;
+                        }
+                    }
+                    for (const auto& child : node.args()) {
+                        if (hasUnsupportedTriggerNode(child)) return true;
+                    }
+                    return false;
+                };
+            if (hasUnsupportedTriggerNode(expanded)) return false;
+
+            const double val = expanded.evaluate(
+                [&](const std::string& name) -> double {
+                    if (model.getParameters().contains(name)) {
+                        return model.getParameters().evaluate(name);
+                    }
+                    if (const auto it = observableStartAmounts.find(name);
+                        it != observableStartAmounts.end()) {
+                        return it->second;
+                    }
+                    for (const auto& comp : model.getCompartments()) {
+                        if (comp.getName() == name) {
+                            return comp.getVolume();
+                        }
+                    }
+                    if (network && name.size() > 1 && name[0] == 'S') {
+                        std::size_t pos = 0;
+                        const auto idx = std::stoull(name.substr(1), &pos);
+                        if (pos == name.size() - 1 && idx >= 1 && idx <= network->species.size()) {
+                            return network->species.get(idx - 1).getAmount();
+                        }
+                    }
+                    throw std::runtime_error("unresolved symbol in L2 initial_value trigger check: " + name);
+                },
+                startTime);
+            return std::isfinite(val) && std::abs(val) <= 1e-12;
+        } catch (...) {
+            return false;
+        }
+    };
+
     std::ostringstream sbml;
     sbml << std::setprecision(17);
     sbml << "    <listOfEvents>\n";
@@ -915,8 +1012,20 @@ std::string SbmlWriter::writeEvents(
             throw std::runtime_error(
                 "SBML export cannot preserve an event priority below Level 3");
         }
+        if (!event.persistent && level < 3) {
+            throw std::runtime_error(
+                "SBML export cannot preserve a non-persistent event trigger below Level 3");
+        }
+        if (!event.initialValue && level < 3 && !isTriggerKnownFalseAtStart(event.trigger)) {
+            throw std::runtime_error(
+                "SBML export cannot preserve event trigger initialValue=\"false\" below Level 3");
+        }
         const bool emitUseValuesFromTriggerTime =
             level >= 3 || (level == 2 && gCurrentSbmlVersion >= 4);
+        if (!event.useValuesFromTriggerTime && !emitUseValuesFromTriggerTime) {
+            throw std::runtime_error(
+                "SBML export requires Level 2 Version 4 or Level 3 to preserve useValuesFromTriggerTime=\"false\"");
+        }
         sbml << "      <event id=\"" << escapeXml(id)
              << "\" name=\"" << escapeXml(event.id) << "\"";
         if (emitUseValuesFromTriggerTime) {
@@ -1698,7 +1807,10 @@ std::string SbmlWriter::exprToMathML(
             }
             for (std::size_t index = 0; index < xValues.size(); ++index) {
                 if (!std::isfinite(xValues[index]) || !std::isfinite(yValues[index]) ||
-                    (index > 0 && xValues[index] <= xValues[index - 1])) {
+                    (index > 0 &&
+                     (node.tableMethod() == "step"
+                          ? xValues[index] < xValues[index - 1]
+                          : xValues[index] <= xValues[index - 1]))) {
                     throw std::invalid_argument(
                         "SBML writer cannot lower a non-finite or non-monotone BNGL table function");
                 }
@@ -1740,6 +1852,9 @@ std::string SbmlWriter::exprToMathML(
                     << pieceIndent << "</piece>\n";
             }
             for (std::size_t index = 0; index + 1 < xValues.size(); ++index) {
+                if (xValues[index + 1] == xValues[index]) {
+                    continue;
+                }
                 const std::string pieceIndent = ind + "  ";
                 out << pieceIndent << "<piece>\n";
                 const std::string valueIndent = pieceIndent + "  ";
@@ -1801,10 +1916,16 @@ std::string SbmlWriter::rateLawToMathML(
     // If the rate law has a functional expression, use that; otherwise parse the rate string
 
     std::vector<std::string> terms;
-    const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
     const bool totalRate = hasTotalRateModifier(model, rxn.getOriginRuleName());
     const bool absoluteFlux =
         bng::compile::isAbsoluteFluxReaction(model, rxn);
+    const std::optional<ast::Expression> dynUnitExpr =
+        (!totalRate && !absoluteFlux)
+            ? NetWriter::dynamicUnitConversionExpression(rxn, model, network)
+            : std::nullopt;
+    const std::optional<double> unitFactor = dynUnitExpr.has_value()
+        ? std::nullopt
+        : NetWriter::computeUnitConversionFactor(rxn, model, network);
     // A TotalRate rule already carries the complete SBML flux.  Its reaction
     // center symmetry factor is not part of that flux: multiplying it here
     // would make a BNGL -> SBML round-trip disagree with the BNGL TotalRate
@@ -1869,13 +1990,16 @@ std::string SbmlWriter::rateLawToMathML(
             model.getFunctions());
         const bool multiplyReactants = !absoluteFlux && !consumedReactants && !rxn.getReactants().empty();
         const bool hasCombinedFactor = std::abs(combinedFactor - 1.0) > 1e-12;
-        if (!hasCombinedFactor && !multiplyReactants) {
+        if (!hasCombinedFactor && !multiplyReactants && !dynUnitExpr.has_value()) {
             out << exprToMathML(lowered, indent, symbolIds);
         } else {
             out << indent << "<apply>\n";
             out << indent << "  <times/>\n";
             if (hasCombinedFactor) {
                 out << indent << "  <cn> " << combinedFactor << " </cn>\n";
+            }
+            if (dynUnitExpr.has_value()) {
+                out << exprToMathML(*dynUnitExpr, indent + "  ", symbolIds);
             }
             out << exprToMathML(lowered, indent + "  ", symbolIds);
             if (multiplyReactants) {
@@ -1900,6 +2024,9 @@ std::string SbmlWriter::rateLawToMathML(
 
         if (std::abs(combinedFactor - 1.0) > 1e-12) {
             out << indent << "  <cn> " << combinedFactor << " </cn>\n";
+        }
+        if (dynUnitExpr.has_value()) {
+            out << exprToMathML(*dynUnitExpr, indent + "  ", symbolIds);
         }
 
         // Function call in MathML - just reference the function name
@@ -1938,6 +2065,7 @@ std::string SbmlWriter::rateLawToMathML(
         // Count total multiplication terms
         int termCount = 0;
         if (std::abs(combinedFactor - 1.0) > 1e-12) termCount++;
+        if (dynUnitExpr.has_value()) termCount++;
         termCount++; // rate constant
         if (!absoluteFlux) {
             termCount += static_cast<int>(rxn.getReactants().size());
@@ -1963,6 +2091,9 @@ std::string SbmlWriter::rateLawToMathML(
             out << indent << "<apply>\n";
             out << indent << "  <times/>\n";
 
+            if (dynUnitExpr.has_value()) {
+                out << exprToMathML(*dynUnitExpr, indent + "  ", symbolIds);
+            }
             if (isNumeric) {
                 double combined = combinedFactor * rateVal;
                 out << indent << "  <cn> " << combined << " </cn>\n";
