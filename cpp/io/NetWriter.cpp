@@ -1556,7 +1556,8 @@ std::optional<units::Unit> annotatedRateUnit(const ast::Rxn& reaction,
 
 units::ConversionContext unitConversionContext(const ast::Rxn& reaction,
                                                 const ast::Model& model,
-                                                const engine::GeneratedNetwork& network) {
+                                                const engine::GeneratedNetwork& network,
+                                                const units::Unit* rateUnit = nullptr) {
     units::ConversionContext context;
     const auto numberPerQuantity = model.getOptions().find("NumberPerQuantityUnit");
     if (numberPerQuantity != model.getOptions().end()) {
@@ -1595,6 +1596,21 @@ units::ConversionContext unitConversionContext(const ast::Rxn& reaction,
     if (selected == nullptr) {
         throw std::runtime_error(
             "unit-aware concentration rate requires a declared compartment");
+    }
+    if (rateUnit != nullptr && rateUnit->dimension.length != 0) {
+        const std::size_t mol = reaction.getReactants().size();
+        const int expectedDim = (mol == 0)
+            ? -rateUnit->dimension.length
+            : (mol > 1 ? rateUnit->dimension.length / static_cast<int>(mol - 1) : 0);
+        if (expectedDim == 3 && selected->getDimension() != 3) {
+            throw std::runtime_error(
+                "unit-aware concentration rates require a three-dimensional compartment");
+        }
+        if (expectedDim > 0 && selected->getDimension() != expectedDim) {
+            throw std::runtime_error(
+                "unit-aware rate spatial dimension does not match compartment '" +
+                selected->getName() + "' dimension");
+        }
     }
 
     std::optional<units::Unit> volumeUnit;
@@ -1638,6 +1654,25 @@ std::optional<double> unitConversionFactor(const ast::Rxn& reaction, const ast::
     if (compile::unitMode(model) != compile::UnitMode::Off) {
         if (const auto rateUnit = annotatedRateUnit(reaction, model)) {
             if (rateUnit->dimension.length == 0) {
+                // Reject physically inconsistent compartments (e.g. a 1D/2D compartment
+                // given a 3D volumetric unit like [fL]) even on 1st-order [s^-1] rates.
+                for (const auto index : reaction.getReactants()) {
+                    const auto& compName = network.species.get(index).getCompartment();
+                    if (compName.empty()) continue;
+                    for (const auto& compartment : model.getCompartments()) {
+                        if (compartment.getName() == compName && compartment.getDimension() != 3) {
+                            const bool has3DUnit = compartment.hasUnit()
+                                ? (compartment.getUnit()->dimension.length == 3)
+                                : (model.getUnitDefaults().count("volumeUnits") != 0 &&
+                                   !(compartment.getDimension() == 2 && model.getUnitDefaults().count("areaUnits") != 0) &&
+                                   !(compartment.getDimension() == 1 && model.getUnitDefaults().count("lengthUnits") != 0));
+                            if (has3DUnit) {
+                                throw std::runtime_error(
+                                    "unit-aware concentration rates require a three-dimensional compartment");
+                            }
+                        }
+                    }
+                }
                 units::ConversionContext context;
                 const auto numberPerQuantity = model.getOptions().find("NumberPerQuantityUnit");
                 if (numberPerQuantity != model.getOptions().end()) {
@@ -1658,7 +1693,7 @@ std::optional<double> unitConversionFactor(const ast::Rxn& reaction, const ast::
                 }
                 return converted.factor;
             }
-            const auto context = unitConversionContext(reaction, model, network);
+            const auto context = unitConversionContext(reaction, model, network, &(*rateUnit));
             const auto converted = units::stochasticRateFactor(
                 *rateUnit, reaction.getReactants().size(), context);
             if (!converted) {

@@ -9440,27 +9440,33 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                     }
                     break;
                 }
-                if (IDAClearStopTime(session.ida_mem) != IDA_SUCCESS) {
-                    throw std::runtime_error("IDAClearStopTime failed");
-                }
-                if (target < outputTime - stepTol ||
-                    nextStepKnotIdx < stepKnots.size() ||
-                    (!nativeEvents_.empty() && target >= opts.tEnd - stepTol)) {
-                    double stopAt = target;
-                    if (!(target < outputTime - stepTol) &&
-                        nextStepKnotIdx < stepKnots.size()) {
-                        stopAt = stepKnots[nextStepKnotIdx];
-                    }
-                    if (!nativeEvents_.empty() && stopAt > opts.tEnd) {
-                        stopAt = opts.tEnd;
-                    }
-                    sunrealtype internalTime = 0.0;
-                    if (IDAGetCurrentTime(session.ida_mem, &internalTime) != IDA_SUCCESS) {
-                        throw std::runtime_error("IDAGetCurrentTime failed");
-                    }
-                    if (stopAt - idaTimeOffset > internalTime &&
-                        IDASetStopTime(session.ida_mem, stopAt - idaTimeOffset) != IDA_SUCCESS) {
+                if (idaTotalRootCount == 0) {
+                    if (IDASetStopTime(session.ida_mem, target - idaTimeOffset) != IDA_SUCCESS) {
                         throw std::runtime_error("IDA DAE stop time setup failed");
+                    }
+                } else {
+                    if (IDAClearStopTime(session.ida_mem) != IDA_SUCCESS) {
+                        throw std::runtime_error("IDAClearStopTime failed");
+                    }
+                    if (target < outputTime - stepTol ||
+                        nextStepKnotIdx < stepKnots.size() ||
+                        (!nativeEvents_.empty() && target >= opts.tEnd - stepTol)) {
+                        double stopAt = target;
+                        if (!(target < outputTime - stepTol) &&
+                            nextStepKnotIdx < stepKnots.size()) {
+                            stopAt = stepKnots[nextStepKnotIdx];
+                        }
+                        if (!nativeEvents_.empty() && stopAt > opts.tEnd) {
+                            stopAt = opts.tEnd;
+                        }
+                        sunrealtype internalTime = 0.0;
+                        if (IDAGetCurrentTime(session.ida_mem, &internalTime) != IDA_SUCCESS) {
+                            throw std::runtime_error("IDAGetCurrentTime failed");
+                        }
+                        if (stopAt - idaTimeOffset > internalTime &&
+                            IDASetStopTime(session.ida_mem, stopAt - idaTimeOffset) != IDA_SUCCESS) {
+                            throw std::runtime_error("IDA DAE stop time setup failed");
+                        }
                     }
                 }
                 clearSolverCallbackException();
@@ -9774,6 +9780,9 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         } else {
             for (std::size_t i = 0; i < nSpecies_; ++i) {
                 state[i] = NV_Ith_S(session.y, i) * cvodeStateScale_[i];
+            }
+            if (idaTotalRootCount > 0) {
+                correctAlgebraicState(state, outputTime, algebraicTol);
             }
         }
         result.concentrations.push_back(state);

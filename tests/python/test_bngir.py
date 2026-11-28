@@ -1013,7 +1013,7 @@ begin seed species
     A() 1
 end seed species
 begin reaction rules
-    A() -> B() k
+    A() -> B(b) k
 end reaction rules
 end model
 """
