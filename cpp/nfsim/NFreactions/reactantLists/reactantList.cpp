@@ -1,4 +1,5 @@
 #include "reactantList.hh"
+#include <stdexcept>
 
 
 using namespace NFcore;
@@ -86,7 +87,7 @@ void ReactantList::pickRandomFromPopulation(MappingSet *&ms, NfsimRNG& rng)
 	if ( ii == n_mappingSets )
 	{
 		cerr<<"!! Some problem picking population-weighted mappingSets from ReactionList!" << endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactantLists/reactantList.cpp:89");
 	}
 	ms = mappingSets[ii];
 }
@@ -159,7 +160,7 @@ void ReactantList::popLastMappingSet()
 		printDetails();
 		cout.flush();
 		cerr<<"Trying to pop from an empty ReactantList!!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactantLists/reactantList.cpp:162");
 	}
 	if (system != 0 && system->isProfileReactionActive())
 		system->recordProfileMappingPop();
@@ -214,7 +215,7 @@ void ReactantList::removeMappingSet(unsigned int mappingSetId)
 		printDetails();
 		cout.flush();
 		cerr<<"Trying to remove from an empty ReactantList!!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactantLists/reactantList.cpp:217");
 	}
 	if (system != 0 && system->isProfileReactionActive())
 		system->recordProfileMappingRemove();

@@ -603,6 +603,7 @@ __device__ bool matchObsTermFromRootCuda(
                                     constraints, siteState, siteBondMol)) {
         return false;
     }
+    if (term.nodeCount == 0u || term.nodeCount > 4u) return false;
     std::int32_t assigned[4] = {-1, -1, -1, -1};
     assigned[0] = rootMol;
 
@@ -610,6 +611,7 @@ __device__ bool matchObsTermFromRootCuda(
         bool progressed = false;
         for (std::uint32_t bi = 0; bi < term.bondCount; ++bi) {
             const GpuObsPatternBond b = obsBonds[term.bondOffset + bi];
+            if (b.firstNode >= term.nodeCount || b.secondNode >= term.nodeCount) return false;
             const std::int32_t a = assigned[b.firstNode];
             const std::int32_t c = assigned[b.secondNode];
             if (a >= 0 && c < 0) {
@@ -1220,6 +1222,79 @@ __global__ void nfnextGraphBatchKernel(
                     }
                 }
                 if (!filterPassed) continue;
+            }
+
+            if ((rule.pad0 & 0x08u) != 0u) {
+                bool dedupRejected = false;
+                for (std::uint32_t ai = 0u; ai < rule.actionCount && !dedupRejected; ++ai) {
+                    const GpuRuleAction act = actions[rule.actionOffset + ai];
+                    if (act.kind != 5u) continue;
+                    const std::int32_t root = nodes[act.targetNode];
+                    if (root < 0) { dedupRejected = true; break; }
+                    std::int32_t comp[64];
+                    std::uint32_t compHead = 0u, compTail = 0u;
+                    comp[compTail++] = root;
+                    while (compHead < compTail) {
+                        const std::int32_t cur = comp[compHead++];
+                        const std::uint32_t sc =
+                            typeSiteCounts[static_cast<std::uint32_t>(molType[pBase + static_cast<std::uint32_t>(cur)])];
+                        for (std::uint32_t s = 0u; s < sc; ++s) {
+                            const std::int32_t p =
+                                siteBondMol[(pBase + static_cast<std::uint32_t>(cur)) * params.maxSites + s];
+                            if (p < 0 || alive[pBase + static_cast<std::uint32_t>(p)] == 0) continue;
+                            bool seen = false;
+                            for (std::uint32_t k = 0u; k < compTail; ++k) {
+                                if (comp[k] == p) { seen = true; break; }
+                            }
+                            if (!seen) {
+                                if (compTail >= 64u) {
+                                    errorFlags[trajectory] = 4u;
+                                    eventCounts[trajectory] = events;
+                                    return;
+                                }
+                                comp[compTail++] = p;
+                            }
+                        }
+                    }
+                    if (rule.isTwoComponent == 0u) {
+                        const std::uint32_t rFirst = static_cast<std::uint32_t>(act.site);
+                        const std::uint32_t rEnd = rFirst + static_cast<std::uint32_t>(act.partnerSite);
+                        for (std::uint32_t rp = rFirst; rp < rEnd && !dedupRejected; ++rp) {
+                            if (rp > selectedRule) break;
+                            const GpuMatchListDef mlP = matchLists[rules[rp].matchList0];
+                            for (std::uint32_t ci = 0u; ci < compTail; ++ci) {
+                                const std::int32_t p = comp[ci];
+                                if (rp == selectedRule && p >= m0) continue;
+                                if (molType[pBase + static_cast<std::uint32_t>(p)] != mlP.anchorType) continue;
+                                const std::uint32_t localIdx =
+                                    static_cast<std::uint32_t>(p) -
+                                    typeOffsets[static_cast<std::uint32_t>(mlP.anchorType)];
+                                if (mlPos[mlBaseAll + mlP.listOffset + localIdx] >= 0) {
+                                    dedupRejected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        const std::uint32_t mlIdx =
+                            (act.targetNode == 0u) ? rule.matchList0 : rule.matchList1;
+                        const std::int32_t selfMol = nodes[act.targetNode];
+                        const GpuMatchListDef mlP = matchLists[mlIdx];
+                        for (std::uint32_t ci = 0u; ci < compTail; ++ci) {
+                            const std::int32_t p = comp[ci];
+                            if (p >= selfMol) continue;
+                            if (molType[pBase + static_cast<std::uint32_t>(p)] != mlP.anchorType) continue;
+                            const std::uint32_t localIdx =
+                                static_cast<std::uint32_t>(p) -
+                                typeOffsets[static_cast<std::uint32_t>(mlP.anchorType)];
+                            if (mlPos[mlBaseAll + mlP.listOffset + localIdx] >= 0) {
+                                dedupRejected = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (dedupRejected) continue;
             }
 
             std::int32_t touched[64];

@@ -14,9 +14,11 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -966,10 +968,164 @@ bool addMoleculeTypesFromCompiled(const bng::compile::CompiledModel& model,
 
 
 
+namespace {
+
+std::size_t countPatternDescriptorAutomorphisms(
+    const bng::compile::PatternDescriptor& pattern) {
+    const auto& mols = pattern.molecules();
+    const std::size_t nMols = mols.size();
+    if (nMols == 0) return 0;
+
+    // Build per-(mol, site) bond partner lists from exact bond groups.
+    struct SitePos {
+        std::size_t mol = 0;
+        std::size_t site = 0;
+    };
+    std::map<std::uint64_t, std::vector<SitePos>> bondGroups;
+    for (std::size_t m = 0; m < nMols; ++m) {
+        for (std::size_t s = 0; s < mols[m].sites.size(); ++s) {
+            const auto& site = mols[m].sites[s];
+            if (!site.bondConstraints.empty()) {
+                for (const auto& bc : site.bondConstraints) {
+                    if (bc.kind == bng::compile::BondConstraintKind::Exact &&
+                        bc.group.value != 0) {
+                        bondGroups[bc.group.value].push_back({m, s});
+                    }
+                }
+            } else if (site.bondKind == bng::compile::BondConstraintKind::Exact &&
+                       site.bondGroup.value != 0) {
+                bondGroups[site.bondGroup.value].push_back({m, s});
+            }
+        }
+    }
+
+    std::vector<std::vector<std::vector<SitePos>>> adj(nMols);
+    for (std::size_t m = 0; m < nMols; ++m) {
+        adj[m].resize(mols[m].sites.size());
+    }
+    for (const auto& [group, endpoints] : bondGroups) {
+        (void)group;
+        if (endpoints.size() == 2) {
+            adj[endpoints[0].mol][endpoints[0].site].push_back(endpoints[1]);
+            adj[endpoints[1].mol][endpoints[1].site].push_back(endpoints[0]);
+        }
+    }
+
+    auto molCompatible = [&](std::size_t a, std::size_t b) {
+        const auto& ma = mols[a];
+        const auto& mb = mols[b];
+        return ma.moleculeTypeId == mb.moleculeTypeId &&
+               ma.moleculeType == mb.moleculeType &&
+               ma.compartment == mb.compartment &&
+               ma.compartmentId == mb.compartmentId &&
+               ma.sites.size() == mb.sites.size();
+    };
+
+    auto siteCompatible = [&](std::size_t ma, std::size_t sa,
+                              std::size_t mb, std::size_t sb) {
+        const auto& a = mols[ma].sites[sa];
+        const auto& b = mols[mb].sites[sb];
+        if (a.componentName != b.componentName ||
+            a.stateConstraint != b.stateConstraint ||
+            a.bondKind != b.bondKind ||
+            adj[ma][sa].size() != adj[mb][sb].size()) {
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<std::size_t> molPerm(nMols, nMols);
+    std::vector<bool> molUsed(nMols, false);
+    std::vector<std::vector<std::size_t>> sitePerm(nMols);
+    std::vector<std::vector<bool>> siteUsed(nMols);
+    for (std::size_t m = 0; m < nMols; ++m) {
+        sitePerm[m].assign(mols[m].sites.size(), mols[m].sites.size());
+        siteUsed[m].assign(mols[m].sites.size(), false);
+    }
+
+    std::size_t count = 0;
+
+    std::function<void(std::size_t, std::size_t)> searchSites =
+        [&](std::size_t m, std::size_t s) {
+            while (m < nMols && s >= mols[m].sites.size()) {
+                ++m;
+                s = 0;
+            }
+            if (m == nMols) {
+                ++count;
+                return;
+            }
+            const std::size_t tm = molPerm[m];
+            const std::size_t nSites = mols[m].sites.size();
+            for (std::size_t ts = 0; ts < nSites; ++ts) {
+                if (siteUsed[tm][ts]) continue;
+                if (!siteCompatible(m, s, tm, ts)) continue;
+
+                // Check bonds to already-assigned sites.
+                bool bondsOk = true;
+                for (const auto& nb : adj[m][s]) {
+                    if (nb.mol < m || (nb.mol == m && nb.site < s)) {
+                        const std::size_t mappedNbMol = molPerm[nb.mol];
+                        const std::size_t mappedNbSite = sitePerm[nb.mol][nb.site];
+                        const auto& targetAdj = adj[tm][ts];
+                        const bool found = std::any_of(
+                            targetAdj.begin(), targetAdj.end(),
+                            [&](const SitePos& p) {
+                                return p.mol == mappedNbMol && p.site == mappedNbSite;
+                            });
+                        if (!found) {
+                            bondsOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (!bondsOk) continue;
+
+                siteUsed[tm][ts] = true;
+                sitePerm[m][s] = ts;
+                searchSites(m, s + 1);
+                sitePerm[m][s] = nSites;
+                siteUsed[tm][ts] = false;
+            }
+        };
+
+    std::function<void(std::size_t)> searchMols = [&](std::size_t m) {
+        if (m == nMols) {
+            searchSites(0, 0);
+            return;
+        }
+        for (std::size_t tm = 0; tm < nMols; ++tm) {
+            if (molUsed[tm] || !molCompatible(m, tm)) continue;
+            molUsed[tm] = true;
+            molPerm[m] = tm;
+            searchMols(m + 1);
+            molPerm[m] = nMols;
+            molUsed[tm] = false;
+        }
+    };
+
+    searchMols(0);
+    return count;
+}
+
+} // namespace
+
 bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                                 NFcore::System* system, bool verbose,
                                 int& suggestedTraversalLimit) {
     if (system == nullptr) return false;
+    const auto readCountUnique = [&model](const std::string& key) -> bool {
+        const auto found = model.metadata().options.find(key);
+        if (found == model.metadata().options.end()) return false;
+        if (found->second == "CountUnique") return true;
+        if (found->second == "CountAll") return false;
+        throw std::invalid_argument(
+            "Unsupported " + key + " option '" + found->second +
+            "' (expected 'CountUnique' or 'CountAll')");
+    };
+    const bool moleculesCountUnique = readCountUnique("MoleculesObservables");
+    const bool speciesCountUnique = readCountUnique("SpeciesObservables");
+
     std::unordered_set<std::string> names;
     for (const auto& observable : model.observables()) {
         if (observable.name.empty() || !names.insert(observable.name).second ||
@@ -984,10 +1140,21 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
         std::vector<std::string> relations;
         std::vector<int> quantities;
         std::vector<int> termGroupIds;
+        std::vector<int> templateAutomorphisms;
         for (std::size_t termIdx = 0; termIdx < observable.terms.size(); ++termIdx) {
             const auto& term = observable.terms[termIdx];
             bool hasDisjointSets = false;
             std::string diagnostic;
+            int termAut = 1;
+            if (moleculesObservable && moleculesCountUnique) {
+                const std::size_t aut = countPatternDescriptorAutomorphisms(term.pattern);
+                if (aut == 0) {
+                    throw std::runtime_error(
+                        "observable '" + observable.name +
+                        "': pattern automorphism count cannot be established for CountUnique");
+                }
+                termAut = static_cast<int>(aut);
+            }
 
             std::set<std::pair<std::size_t, std::size_t>> symmetricSites;
             if (moleculesObservable || !term.relation.empty()) {
@@ -1047,6 +1214,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                     relations.push_back(term.relation);
                     quantities.push_back(term.quantity);
                     termGroupIds.push_back(static_cast<int>(termIdx));
+                    templateAutomorphisms.push_back(termAut);
                 }
             } else {
                 std::vector<NFcore::TemplateMolecule*> lowered;
@@ -1061,6 +1229,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 relations.push_back(term.relation);
                 quantities.push_back(term.quantity);
                 termGroupIds.push_back(static_cast<int>(termIdx));
+                templateAutomorphisms.push_back(termAut);
             }
             if (hasDisjointSets || !term.relation.empty()) system->setUsingComplex(true);
         }
@@ -1076,16 +1245,27 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 created = new NFcore::MoleculesObservable(observable.name, roots);
             }
             created->setTermGroupIds(termGroupIds);
-            std::unordered_set<NFcore::MoleculeType*> registered;
-            for (auto* root : roots) {
-                if (registered.insert(root->getMoleculeType()).second)
-                    root->getMoleculeType()->addMolObs(
-                        static_cast<NFcore::MoleculesObservable*>(created));
+            if (moleculesCountUnique) {
+                created->setCountUnique(true);
+                created->setTemplateAutomorphisms(templateAutomorphisms);
+            }
+            if (created->usesComplexTracking()) {
+                system->setUsingComplex(true);
+            } else {
+                std::unordered_set<NFcore::MoleculeType*> registered;
+                for (auto* root : roots) {
+                    if (registered.insert(root->getMoleculeType()).second)
+                        root->getMoleculeType()->addMolObs(
+                            static_cast<NFcore::MoleculesObservable*>(created));
+                }
             }
         } else {
             created = new NFcore::SpeciesObservable(
                 observable.name, roots, relations, quantities);
             created->setTermGroupIds(termGroupIds);
+            if (speciesCountUnique) {
+                created->setCountUnique(true);
+            }
         }
         system->addObservableForOutput(created);
         if (verbose)
@@ -1396,6 +1576,17 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
             delete energyFunction;
             return false;
         }
+        if (!factor.pattern.compartment().empty()) {
+            auto* spComp = system->getCompartment(factor.pattern.compartment());
+            if (spComp == nullptr) {
+                std::cerr << "[nfsim/compiled] energy pattern '" << info.id
+                          << "' refers to unknown compartment '"
+                          << factor.pattern.compartment() << "'\n";
+                delete energyFunction;
+                return false;
+            }
+            info.speciesCompartment = spComp->getId();
+        }
 
         struct SitePosition { int molecule = -1; int component = -1; };
         std::unordered_map<std::size_t, std::vector<SitePosition>> bondEndpoints;
@@ -1411,17 +1602,15 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
             NFcore::EpMolecule epMolecule;
             epMolecule.typeName = typeDecl->name;
             epMolecule.xmlId = "m" + std::to_string(moleculeIndex + 1);
-            if (auto* epComp = compiledCompartment(model, factor.pattern, molecule, *system)) {
-                epMolecule.compartment = epComp->getId();
-            } else {
-                const std::string rawComp = molecule.compartment.empty()
-                    ? factor.pattern.compartment() : molecule.compartment;
-                if (!rawComp.empty()) {
+            if (!molecule.compartment.empty()) {
+                auto* molComp = system->getCompartment(molecule.compartment);
+                if (molComp == nullptr) {
                     std::cerr << "[nfsim/compiled] energy pattern '" << info.id
-                              << "' refers to unknown compartment '" << rawComp << "'\n";
+                              << "' refers to unknown compartment '" << molecule.compartment << "'\n";
                     delete energyFunction;
                     return false;
                 }
+                epMolecule.compartment = molComp->getId();
             }
             for (std::size_t siteIndex = 0; siteIndex < molecule.sites.size(); ++siteIndex) {
                 const auto& site = molecule.sites[siteIndex];

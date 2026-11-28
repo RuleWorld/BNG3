@@ -427,6 +427,25 @@ bool isReactantCountReference(const std::string& name) {
            name.back() >= '1' && name.back() <= '9';
 }
 
+bool isUserDeclaredSymbol(const bng::ast::Model* model,
+                          const std::map<std::string, double>* parameters,
+                          const std::string& name) {
+    if (parameters != nullptr && parameters->count(name) != 0) return true;
+    if (model != nullptr && (hasModelObservable(*model, name) || hasModelFunction(*model, name))) {
+        return true;
+    }
+    return false;
+}
+
+bool isSimulationTimeName(const bng::ast::Model* model,
+                          const std::map<std::string, double>* parameters,
+                          const std::string& name) {
+    const auto lower = lowerCase(name);
+    if (lower == "time") return true;
+    if (lower == "t") return !isUserDeclaredSymbol(model, parameters, name);
+    return false;
+}
+
 bool expandDynamicRateExpression(
     const bng::ast::Expression& expression,
     const bng::ast::Model& model,
@@ -440,7 +459,8 @@ bool expandDynamicRateExpression(
     bool& usesTime,
     std::set<std::string>& activeFunctions,
     std::string& expanded,
-    std::string& diagnostic) {
+    std::string& diagnostic,
+    std::map<std::string, std::string>* scopedObservableAliases = nullptr) {
     using bng::ast::ExpressionKind;
 
     const auto preserveScopedModelFunctionCall =
@@ -479,7 +499,7 @@ bool expandDynamicRateExpression(
             function.getExpression(), model, parameters, observableReferences,
             functionCounterReferences, parameterReferences, tableFunctions,
             localFunctionReferences, localFunctionArgumentNames, usesTime,
-            activeFunctions, body, diagnostic);
+            activeFunctions, body, diagnostic, scopedObservableAliases);
         activeFunctions.erase(function.getName());
         if (ok) result = "(" + body + ")";
         return ok;
@@ -502,11 +522,6 @@ bool expandDynamicRateExpression(
         return true;
     case ExpressionKind::Identifier: {
         const auto& name = expression.name();
-        if (name == "time" || name == "t") {
-            usesTime = true;
-            expanded = name;
-            return true;
-        }
         if (parameters.count(name) != 0) {
             parameterReferences.insert(name);
             expanded = name;
@@ -535,6 +550,11 @@ bool expandDynamicRateExpression(
             expanded = name;
             return true;
         }
+        if (name == "time" || name == "t") {
+            usesTime = true;
+            expanded = name;
+            return true;
+        }
         diagnostic = "unknown identifier '" + name + "' in dynamic reaction rate";
         return false;
     }
@@ -548,7 +568,7 @@ bool expandDynamicRateExpression(
                 expression.args().front(), model, parameters, observableReferences,
                 functionCounterReferences, parameterReferences, tableFunctions,
                 localFunctionReferences, localFunctionArgumentNames, usesTime,
-                activeFunctions, operand, diagnostic)) {
+                activeFunctions, operand, diagnostic, scopedObservableAliases)) {
             return false;
         }
         expanded = expression.name() + operand;
@@ -565,12 +585,12 @@ bool expandDynamicRateExpression(
                 expression.args()[0], model, parameters, observableReferences,
                 functionCounterReferences, parameterReferences, tableFunctions,
                 localFunctionReferences, localFunctionArgumentNames, usesTime,
-                activeFunctions, lhs, diagnostic) ||
+                activeFunctions, lhs, diagnostic, scopedObservableAliases) ||
             !expandDynamicRateExpression(
                 expression.args()[1], model, parameters, observableReferences,
                 functionCounterReferences, parameterReferences, tableFunctions,
                 localFunctionReferences, localFunctionArgumentNames, usesTime,
-                activeFunctions, rhs, diagnostic)) {
+                activeFunctions, rhs, diagnostic, scopedObservableAliases)) {
             return false;
         }
         expanded = "(" + lhs + " " + expression.name() + " " + rhs + ")";
@@ -579,7 +599,7 @@ bool expandDynamicRateExpression(
     case ExpressionKind::Function: {
         const auto name = expression.name();
         const auto lowerName = lowerCase(name);
-        if (lowerName == "time" || lowerName == "t") {
+        if (isSimulationTimeName(&model, &parameters, name)) {
             if (!expression.args().empty()) {
                 diagnostic = name + "() takes no arguments";
                 return false;
@@ -609,10 +629,25 @@ bool expandDynamicRateExpression(
             }
             return expandModelFunction(*function, expanded);
         }
-        if (expression.args().empty() && hasModelObservable(model, name)) {
-            observableReferences.insert(name);
-            expanded = name + "()";
-            return true;
+        if (hasModelObservable(model, name)) {
+            if (expression.args().empty()) {
+                observableReferences.insert(name);
+                expanded = name + "()";
+                return true;
+            }
+            if (expression.args().size() == 1 &&
+                expression.args().front().kind() == ExpressionKind::Identifier &&
+                localFunctionReferences != nullptr &&
+                localFunctionArgumentNames != nullptr &&
+                scopedObservableAliases != nullptr) {
+                const auto& argument = expression.args().front().name();
+                const std::string wrapperName = "__bng3_local_obs_" + name;
+                scopedObservableAliases->emplace(name, wrapperName);
+                localFunctionReferences->insert(wrapperName);
+                localFunctionArgumentNames->insert(argument);
+                expanded = wrapperName + "(" + argument + ")";
+                return true;
+            }
         }
         if (!isSupportedGlobalBuiltin(name)) {
             diagnostic = unsupportedBuiltinDiagnostic(name);
@@ -627,7 +662,7 @@ bool expandDynamicRateExpression(
                     expression.args()[index], model, parameters, observableReferences,
                     functionCounterReferences, parameterReferences, tableFunctions,
                     localFunctionReferences, localFunctionArgumentNames, usesTime,
-                    activeFunctions, argument, diagnostic)) {
+                    activeFunctions, argument, diagnostic, scopedObservableAliases)) {
                 return false;
             }
             output << argument;
@@ -659,14 +694,29 @@ bool expandDynamicRateExpression(
             }
             return expandModelFunction(*function, expanded);
         }
-        if (!expression.args().empty() || !hasModelObservable(model, name)) {
-            diagnostic = "observable reference '" + name +
-                         "' is missing or has unsupported arguments";
-            return false;
+        if (hasModelObservable(model, name)) {
+            if (expression.args().empty()) {
+                observableReferences.insert(name);
+                expanded = name + "()";
+                return true;
+            }
+            if (expression.args().size() == 1 &&
+                expression.args().front().kind() == ExpressionKind::Identifier &&
+                localFunctionReferences != nullptr &&
+                localFunctionArgumentNames != nullptr &&
+                scopedObservableAliases != nullptr) {
+                const auto& argument = expression.args().front().name();
+                const std::string wrapperName = "__bng3_local_obs_" + name;
+                scopedObservableAliases->emplace(name, wrapperName);
+                localFunctionReferences->insert(wrapperName);
+                localFunctionArgumentNames->insert(argument);
+                expanded = wrapperName + "(" + argument + ")";
+                return true;
+            }
         }
-        observableReferences.insert(name);
-        expanded = name + "()";
-        return true;
+        diagnostic = "observable reference '" + name +
+                     "' is missing or has unsupported arguments";
+        return false;
     }
     case ExpressionKind::TableFunction: {
         if (expression.args().size() != 1 ||
@@ -687,8 +737,7 @@ bool expandDynamicRateExpression(
             diagnostic = "TFUN counter must be time, a parameter, observable, or function name";
             return false;
         }
-        const auto lowerCounterName = lowerCase(counterName);
-        if (lowerCounterName == "time" || lowerCounterName == "t") {
+        if (isSimulationTimeName(&model, &parameters, counterName)) {
             if (!counter.args().empty()) {
                 diagnostic = "TFUN time counter cannot take arguments";
                 return false;
@@ -884,7 +933,7 @@ bool configureDirectTableFunction(
         return false;
     }
 
-    if (lowerCase(counterName) == "time" || lowerCase(counterName) == "t") {
+    if (isSimulationTimeName(&model, &parameters, counterName)) {
         if ((counter.kind() == bng::ast::ExpressionKind::ObservableRef ||
              counter.kind() == bng::ast::ExpressionKind::Function) &&
             !counter.args().empty()) {
@@ -954,9 +1003,6 @@ bool collectGlobalFunctionReferences(
         return true;
     case ExpressionKind::Identifier: {
         const auto& name = expression.name();
-        if (name == "time" || name == "t") {
-            return true;
-        }
         if (parameters.count(name) != 0 || name == "_PI" || name == "_e" ||
             name == "_Na") {
             return true;
@@ -973,6 +1019,9 @@ bool collectGlobalFunctionReferences(
                 return false;
             }
             functionReferences.insert(name);
+            return true;
+        }
+        if (name == "time" || name == "t") {
             return true;
         }
         diagnostic = "unknown identifier '" + name + "'";
@@ -1002,8 +1051,7 @@ bool collectGlobalFunctionReferences(
             expression.args().front(), model, parameters, observableReferences,
             functionReferences, diagnostic);
     case ExpressionKind::Function:
-        if (lowerCase(expression.name()) == "time" ||
-            lowerCase(expression.name()) == "t") {
+        if (isSimulationTimeName(&model, &parameters, expression.name())) {
             if (!expression.args().empty()) {
                 diagnostic = expression.name() + "() takes no arguments";
                 return false;
@@ -1058,18 +1106,21 @@ bool collectGlobalFunctionReferences(
     return false;
 }
 
-bool expressionUsesTime(const bng::ast::Expression& expression) {
+bool expressionUsesTime(const bng::ast::Expression& expression,
+                        const bng::ast::Model* model = nullptr,
+                        const std::map<std::string, double>* parameters = nullptr) {
     if (expression.kind() == bng::ast::ExpressionKind::Identifier &&
-        (expression.name() == "time" || expression.name() == "t")) {
+        isSimulationTimeName(model, parameters, expression.name())) {
         return true;
     }
     if (expression.kind() == bng::ast::ExpressionKind::Function &&
-        (lowerCase(expression.name()) == "time" ||
-         lowerCase(expression.name()) == "t")) {
+        isSimulationTimeName(model, parameters, expression.name())) {
         return true;
     }
     return std::any_of(expression.args().begin(), expression.args().end(),
-                       [](const auto& child) { return expressionUsesTime(child); });
+                       [&](const auto& child) {
+                           return expressionUsesTime(child, model, parameters);
+                       });
 }
 
 bool collectLocalFunctionReferences(
@@ -1095,9 +1146,6 @@ bool collectLocalFunctionReferences(
                          "' must scope an observable reference";
             return false;
         }
-        if (expression.name() == "time" || expression.name() == "t") {
-            return true;
-        }
         if (parameters.count(expression.name()) != 0 || expression.name() == "_PI" ||
             expression.name() == "_e" || expression.name() == "_Na") {
             if (parameters.count(expression.name()) != 0) {
@@ -1111,6 +1159,9 @@ bool collectLocalFunctionReferences(
             // NFsim's legacy local-function constructor treats this as a
             // global-scope observable reference.
             addReference(expression.name(), "Observable");
+            return true;
+        }
+        if (expression.name() == "time" || expression.name() == "t") {
             return true;
         }
         diagnostic = "unknown local-function identifier '" + expression.name() + "'";
@@ -1144,8 +1195,7 @@ bool collectLocalFunctionReferences(
             expression.args().front(), model, parameters, argumentName, references,
             diagnostic);
     case ExpressionKind::Function:
-        if (lowerCase(expression.name()) == "time" ||
-            lowerCase(expression.name()) == "t") {
+        if (isSimulationTimeName(&model, &parameters, expression.name())) {
             if (!expression.args().empty()) {
                 diagnostic = "local function time/t references must have no arguments";
                 return false;
@@ -1690,7 +1740,7 @@ bool addFunctionsFromAst(const bng::ast::Model& model, System* s,
             }
         }
 
-        if (expressionUsesTime(function.getExpression())) {
+        if (expressionUsesTime(function.getExpression(), &model, &parameters)) {
             local->setTimeDependent(true);
             s->setHasTimeDependentFunctions(true);
         }
@@ -1855,7 +1905,7 @@ bool addFunctionsFromAst(const bng::ast::Model& model, System* s,
         for (const auto& callee : functionsCalled) {
             s->addFunctionReference(function->getName(), callee);
         }
-        if (expressionUsesTime(function->getExpression())) {
+        if (expressionUsesTime(function->getExpression(), &model, &parameters)) {
             composite->setCounterFromTime(s);
             s->setHasTimeDependentFunctions(true);
         }
@@ -1897,8 +1947,8 @@ bool addFunctionsFromAst(const bng::ast::Model& model, System* s,
                       << "' requires a base global counter '" << counterName << "'\n";
             return false;
         }
-        if (expressionUsesTime(function->getExpression()) &&
-            lowerCase(counterName) != "time" && lowerCase(counterName) != "t") {
+        if (expressionUsesTime(function->getExpression(), &model, &parameters) &&
+            !isSimulationTimeName(&model, &parameters, counterName)) {
             std::cerr << "[nfsim/ast] function-counter TFUN '" << function->getName()
                       << "' cannot combine a function counter with a time-dependent body\n";
             return false;
@@ -1931,7 +1981,7 @@ bool addFunctionsFromAst(const bng::ast::Model& model, System* s,
         for (const auto& callee : functionsCalled) {
             s->addFunctionReference(function->getName(), callee);
         }
-        if (expressionUsesTime(function->getExpression())) {
+        if (expressionUsesTime(function->getExpression(), &model, &parameters)) {
             composite->setCounterFromTime(s);
             s->setHasTimeDependentFunctions(true);
         }
@@ -3022,7 +3072,7 @@ bool evaluateStaticExpression(const bng::ast::Expression& expression,
                               const std::map<std::string, double>& parameters,
                               double& value,
                               std::string& diagnostic) {
-    if (expressionUsesTime(expression)) {
+    if (expressionUsesTime(expression, nullptr, &parameters)) {
         diagnostic = "expression depends on simulation time";
         return false;
     }
@@ -3637,6 +3687,7 @@ bool addDynamicReactionRateFunction(
     std::set<std::string> localFunctionReferences;
     std::set<std::string> localFunctionArgumentNames;
     std::set<std::string> parameterReferences;
+    std::map<std::string, std::string> scopedObservableAliases;
     std::vector<const bng::ast::Expression*> tableFunctions;
     bool usesTime = false;
     std::set<std::string> activeFunctions;
@@ -3645,7 +3696,8 @@ bool addDynamicReactionRateFunction(
             expression, model, parameters, observableReferences,
             functionReferences, parameterReferences, tableFunctions,
             &localFunctionReferences, &localFunctionArgumentNames, usesTime,
-            activeFunctions, expandedExpression, diagnostic)) {
+            activeFunctions, expandedExpression, diagnostic,
+            &scopedObservableAliases)) {
         return false;
     }
     if (tableFunctions.size() > 1) {
@@ -3662,7 +3714,7 @@ bool addDynamicReactionRateFunction(
     if (usesTime && !tableFunctions.empty()) {
         const auto& counter = tableFunctions.front()->args().front();
         const auto counterName = counter.name();
-        if (lowerCase(counterName) != "time" && lowerCase(counterName) != "t") {
+        if (!isSimulationTimeName(&model, &parameters, counterName)) {
             diagnostic = "dynamic reaction rates cannot combine a non-time TFUN counter "
                          "with a time-dependent expression";
             return false;
@@ -3727,6 +3779,32 @@ bool addDynamicReactionRateFunction(
             if (system->getGlobalFunctionByName(dependency) == nullptr) {
                 diagnostic = "dynamic reaction rates only support references to base global "
                              "functions; '" + dependency + "' is composite or unavailable";
+                return false;
+            }
+        }
+        for (const auto& [obsName, wrapperName] : scopedObservableAliases) {
+            if (system->getLocalFunctionByName(wrapperName) != nullptr) continue;
+            std::vector<std::pair<std::string, std::string>> refs{
+                {obsName, "Observable"},
+                {"__arg", "Local"},
+            };
+            std::stable_sort(refs.begin(), refs.end(),
+                             [](const auto& lhs, const auto& rhs) {
+                                 return lhs.first.size() > rhs.first.size();
+                             });
+            std::vector<std::string> argNames{"__arg"};
+            std::vector<std::string> refNames, refTypes;
+            for (const auto& [rName, rType] : refs) {
+                refNames.push_back(rName);
+                refTypes.push_back(rType);
+            }
+            std::map<std::string, double> emptyParams;
+            std::map<std::string, int> emptyStates;
+            if (!::createLocalFunction(wrapperName, obsName + "(__arg)", argNames,
+                                       refNames, refTypes, system, emptyParams,
+                                       nullptr, emptyStates, false) ||
+                system->getLocalFunctionByName(wrapperName) == nullptr) {
+                diagnostic = "failed to register scoped observable wrapper '" + wrapperName + "'";
                 return false;
             }
         }

@@ -681,6 +681,7 @@ bool matchObsTermFromRoot(
                                 constraints, siteState, siteBondMol)) {
         return false;
     }
+    if (term.nodeCount == 0u || term.nodeCount > 4u) return false;
     int assigned[4];
     for (uint i = 0; i < 4; ++i) assigned[i] = -1;
     assigned[0] = rootMol;
@@ -690,6 +691,7 @@ bool matchObsTermFromRoot(
         bool progressed = false;
         for (uint bi = 0; bi < term.bondCount; ++bi) {
             const GpuObsPatternBond b = obsBonds[term.bondOffset + bi];
+            if (b.firstNode >= term.nodeCount || b.secondNode >= term.nodeCount) return false;
             int a = assigned[b.firstNode];
             int c = assigned[b.secondNode];
             if (a >= 0 && c < 0) {
@@ -1285,6 +1287,72 @@ kernel void nfnext_graph_batch(
                     }
                 }
                 if (!filterPassed) continue;
+            }
+
+            if ((rule.pad0 & 0x08u) != 0u) {
+                bool dedupRejected = false;
+                for (uint ai = 0u; ai < rule.actionCount && !dedupRejected; ++ai) {
+                    const GpuRuleAction act = actions[rule.actionOffset + ai];
+                    if (act.kind != 5u) continue;
+                    const int root = nodes[act.targetNode];
+                    if (root < 0) { dedupRejected = true; break; }
+                    int comp[64];
+                    uint compHead = 0u, compTail = 0u;
+                    comp[compTail++] = root;
+                    while (compHead < compTail) {
+                        const int cur = comp[compHead++];
+                        const uint sc = typeSiteCounts[(uint)molType[pBase + (uint)cur]];
+                        for (uint s = 0u; s < sc; ++s) {
+                            const int p = siteBondMol[(pBase + (uint)cur) * params.maxSites + s];
+                            if (p < 0 || alive[pBase + (uint)p] == 0) continue;
+                            bool seen = false;
+                            for (uint k = 0u; k < compTail; ++k) {
+                                if (comp[k] == p) { seen = true; break; }
+                            }
+                            if (!seen) {
+                                if (compTail >= 64u) {
+                                    errorFlags[trajectory] = 4u;
+                                    eventCounts[trajectory] = events;
+                                    return;
+                                }
+                                comp[compTail++] = p;
+                            }
+                        }
+                    }
+                    if (rule.isTwoComponent == 0u) {
+                        const uint rFirst = (uint)act.site;
+                        const uint rEnd = rFirst + (uint)act.partnerSite;
+                        for (uint rp = rFirst; rp < rEnd && !dedupRejected; ++rp) {
+                            if (rp > selectedRule) break;
+                            const GpuMatchListDef mlP = matchLists[rules[rp].matchList0];
+                            for (uint ci = 0u; ci < compTail; ++ci) {
+                                const int p = comp[ci];
+                                if (rp == selectedRule && p >= m0) continue;
+                                if (molType[pBase + (uint)p] != mlP.anchorType) continue;
+                                const uint localIdx = (uint)p - typeOffsets[(uint)mlP.anchorType];
+                                if (mlPos[mlBaseAll + mlP.listOffset + localIdx] >= 0) {
+                                    dedupRejected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        const uint mlIdx = (act.targetNode == 0u) ? rule.matchList0 : rule.matchList1;
+                        const int selfMol = nodes[act.targetNode];
+                        const GpuMatchListDef mlP = matchLists[mlIdx];
+                        for (uint ci = 0u; ci < compTail; ++ci) {
+                            const int p = comp[ci];
+                            if (p >= selfMol) continue;
+                            if (molType[pBase + (uint)p] != mlP.anchorType) continue;
+                            const uint localIdx = (uint)p - typeOffsets[(uint)mlP.anchorType];
+                            if (mlPos[mlBaseAll + mlP.listOffset + localIdx] >= 0) {
+                                dedupRejected = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (dedupRejected) continue;
             }
 
             int touched[64];

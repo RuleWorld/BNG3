@@ -42,7 +42,7 @@ namespace NFcore
 			 * the order-preserving scan without changing reaction order or RNG use. */
 			virtual bool supportsSparseSelection() const { return true; }
 			virtual bool supportsLazySparseSelection() const { return !supportsCompactPartnerPoolScale(); }
-			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant(); }
+			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts(); }
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
@@ -83,7 +83,7 @@ namespace NFcore
 			// reactant compartment conversion is stored there.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
 			virtual bool propensityDependsOnlyOnMembership() const {
-				if (hasPopulationReactant()) return false;
+				if (hasPopulationReactant() || requiresFilteredReactantCounts()) return false;
 				return (gf != 0 && gf->isRuntimeInvariant()) ||
 					(cf != 0 && cf->isMembershipOnlyRate());
 			}
@@ -115,11 +115,12 @@ namespace NFcore
 			// MM builds its propensity from kcat/Km and applies the reactant
 			// compartment conversion through volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
-			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant(); }
+			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts(); }
 				virtual double exactRuleMonkey_a();
 				virtual void pickRuleMonkeyMappingSets(double randNumber) const { BasicRxnClass::pickRuleMonkeyMappingSets(randNumber); }
 			virtual void printDetails() const;
 
+			virtual bool isNonlinearRateLaw() const { return true; }
 			// The substrate count enters the law through sFree, so a substrate
 			// counted once per match cannot be thinned to once per complex.
 			virtual bool canThinToOncePerComplex() const { return false; }
@@ -144,6 +145,7 @@ namespace NFcore
 			void setConstantExpressions(std::vector<std::function<double()>> exprs);
 			virtual void resetBaseRateFromSystemParamter();
 
+			virtual bool isNonlinearRateLaw() const { return true; }
 			virtual double update_a();
 			// Sat's update_a() already multiplies volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
@@ -167,6 +169,7 @@ namespace NFcore
 			void setConstantExpressions(std::vector<std::function<double()>> exprs);
 			virtual void resetBaseRateFromSystemParamter();
 
+			virtual bool isNonlinearRateLaw() const { return true; }
 			virtual double update_a();
 			// Hill's update_a() already multiplies volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }

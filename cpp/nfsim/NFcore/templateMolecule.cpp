@@ -2607,11 +2607,11 @@ bool TemplateMolecule::checkSymmetryAroundBond(TemplateMolecule *tm1, TemplateMo
 					tm1->bondPartner[i]=tm2;
 				} else {
 					cerr<<"Internal error when checking symmetry around a bond for unbinding."<<endl;
-					exit(1);
+					throw std::runtime_error("NFsim runtime error in NFcore/templateMolecule.cpp:2610");
 				}
 			} else {
 				cerr<<"Internal error when checking symmetry around a bond for unbinding."<<endl;
-				exit(1);
+				throw std::runtime_error("NFsim runtime error in NFcore/templateMolecule.cpp:2614");
 			}
 		}
 	}
@@ -2620,7 +2620,7 @@ bool TemplateMolecule::checkSymmetryAroundBond(TemplateMolecule *tm1, TemplateMo
 
 	// If we got here, somehow, then we couldn't find the bond!  this means we have problems.
 	cerr<<"Internal error when checking symmetry around a bond for unbinding."<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/templateMolecule.cpp:2623");
 
 
 

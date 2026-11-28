@@ -182,7 +182,7 @@ FunctionalRxnClass::FunctionalRxnClass(string name, GlobalFunction *gf, Transfor
 			cerr<<"When creating a FunctionalRxnClass of name: "+name+" you provided a function that\n";
 			cerr<<"depends on an observable type that I can't yet handle! (which is "+gf->getVarRefType(vr)+"\n";
 			cerr<<"try using type: 'MoleculeObservable' for now.\n";
-			cerr<<"quiting..."<<endl; exit(1);
+			cerr<<"quiting..."<<endl; throw std::runtime_error("NFsim Reaction error at line 185");
 		}
 	}
 }
@@ -205,7 +205,7 @@ double FunctionalRxnClass::update_a() {
 		cerr<<"Warning!!  You have on the fly observables turned off, but you are using functional\n";
 		cerr<<"reactions which depend on observables.  Therefore, you cannot turn off onTheFlyObservables!\n";
 		cerr<<"exiting now."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim Reaction error at line 208");
 	}
 
 
@@ -231,7 +231,7 @@ double FunctionalRxnClass::update_a() {
 	//	cout<<"and here"<<endl;
 	} else {
 		cout<<"Error!  Functional rxn is not properly initialized, but is being used!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim Reaction error at line 234");
 	}
 
 	// FunctionalRxnClass is constructed with baseRate=1, so the constructor's
@@ -337,7 +337,7 @@ MMRxnClass::MMRxnClass(string name, double kcat, double Km, TransformationSet *t
 		cerr<<"but you don't have the correct number of reactants!  Michaelis-Menten reactions require\n";
 		cerr<<"exactly 2 reactants.  A substrate (always given first) and an enzyme (always given second)\n";
 		cerr<<"Read your tutorial next time... now I will quit."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim Reaction error at line 340");
 	}
 }
 MMRxnClass::MMRxnClass(string name, double kcat, double Km, TransformationSet *transformationSet,System *s,
@@ -354,7 +354,7 @@ MMRxnClass::MMRxnClass(string name, double kcat, double Km, TransformationSet *t
 		cerr<<"but you don't have the correct number of reactants!  Michaelis-Menten reactions require\n";
 		cerr<<"exactly 2 reactants.  A substrate (always given first) and an enzyme (always given second)\n";
 		cerr<<"Read your tutorial next time... now I will quit."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim Reaction error at line 357");
 	}
 }
 
@@ -482,12 +482,12 @@ SatRxnClass::SatRxnClass(string name, vector<double> saturationConstants,
         n_reactants == 0) {
         cerr << "Saturation reactions require at least two constants and no more "
              << "constants than reactants plus one!" << endl;
-        exit(1);
+        throw std::runtime_error("NFsim Reaction error at line 485");
     }
     for (const double constant : this->saturationConstants) {
         if (!std::isfinite(constant) || constant < 0.0) {
             cerr << "Saturation reaction constants must be finite and nonnegative!" << endl;
-            exit(1);
+            throw std::runtime_error("NFsim Reaction error at line 490");
         }
     }
 }
@@ -585,7 +585,7 @@ HillRxnClass::HillRxnClass(string name, double vmax, double kh, double exponent,
         this->vmax < 0.0 || this->kh < 0.0 || this->exponent < 0.0) {
         cerr << "Hill reactions require finite, nonnegative constants and at least one "
              << "reactant!" << endl;
-        exit(1);
+        throw std::runtime_error("NFsim Reaction error at line 588");
     }
 }
 
@@ -955,7 +955,7 @@ void BasicRxnClass::remove(Molecule *m, unsigned int reactantPos)
 	if(reactantPos<0 || reactantPos>=n_reactants || m==NULL)
 	{
 		cout<<"Error removing molecule from a reaction!!  Invalid molecule or reactant position given.  Quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim Reaction error at line 958");
 	}
 
 
@@ -981,7 +981,7 @@ void BasicRxnClass::notifyRateFactorChange(Molecule * m, int reactantIndex, int 
 {
 	cerr<<"You are trying to notify a Basic Reaction of a rate Factor Change!!! You should only use this"<<endl;
 	cerr<<"function for DORrxnClass rules!  For this offense, I must abort now."<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim Reaction error at line 984");
 }
 
 double BasicRxnClass::exactRuleMonkey_a()
@@ -1065,19 +1065,53 @@ int BasicRxnClass::getReactantCount(unsigned int reactantIndex) const
 
 int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 {
-	/*cerr << "  getCorrectedReactantCount rindex: " << reactantIndex << "  isPop? " << isPopulationType[reactantIndex] << endl;
-	if ( isPopulationType[reactantIndex] )
-	{
-		cerr << "  corr:  " << identicalPopCountCorrection[reactantIndex];
-		cerr << "  pop:   " << reactantLists[reactantIndex]->getPopulation() << endl;
-		cerr << "  final: " << std::max( reactantLists[reactantIndex]->getPopulation()
-	             - identicalPopCountCorrection[reactantIndex], 0 ) << endl;
+	if (requiresFilteredReactantCounts()) {
+		if (n_reactants > 1 && transformationSet->hasProductFilters()) {
+			throw std::runtime_error(
+				"NFsim cannot combine multi-reactant nonlinear or TotalRate rule '" +
+				name + "' with product filters");
+		}
+		ReactantList *rl = reactantLists[reactantIndex];
+		const int sz = rl->size();
+		const bool checkSingleProduct = (n_reactants == 1 && transformationSet->hasProductFilters());
+		if (contextCountsPerComplex[reactantIndex] && !isPopulationType[reactantIndex]) {
+			complexScratch.clear();
+			for (int i = 0; i < sz; ++i) {
+				MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+				if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+				Mapping *m0 = ms->get(0);
+				if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
+				Molecule *mol = m0->getMolecule();
+				if (!transformationSet->checkReactantFilters(static_cast<int>(reactantIndex), mol)) continue;
+				if (checkSingleProduct) {
+					MappingSet *single[1] = { ms };
+					if (!transformationSet->checkProductFilters(single)) continue;
+				}
+				complexScratch.push_back(mol->getComplexID());
+			}
+			if (complexScratch.empty()) return 0;
+			std::sort(complexScratch.begin(), complexScratch.end());
+			return static_cast<int>(std::unique(complexScratch.begin(), complexScratch.end()) - complexScratch.begin());
+		}
+		int validCount = 0;
+		for (int i = 0; i < sz; ++i) {
+			MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+			if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+			Mapping *m0 = ms->get(0);
+			if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
+			Molecule *mol = m0->getMolecule();
+			if (!transformationSet->checkReactantFilters(static_cast<int>(reactantIndex), mol)) continue;
+			if (checkSingleProduct) {
+				MappingSet *single[1] = { ms };
+				if (!transformationSet->checkProductFilters(single)) continue;
+			}
+			validCount += isPopulationType[reactantIndex] ? mol->getPopulation() : 1;
+		}
+		if (isPopulationType[reactantIndex]) {
+			return std::max(validCount - identicalPopCountCorrection[reactantIndex], 0);
+		}
+		return validCount;
 	}
-	else
-	{
-		cerr << "  count: " << reactantLists[reactantIndex]->size() << endl;
-	}
-	*/
 
 	// contextCountsPerComplex counts a reactant the rule never transforms once
 	// per complex, which is how BNG counts one.  A MatchOnce reactant is counted
@@ -1161,6 +1195,47 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 	}
 
     NfsimRNG& rng = system->getMappingRNG();
+	if (requiresFilteredReactantCounts()) {
+		const bool checkSingleProduct = (n_reactants == 1 && transformationSet->hasProductFilters());
+		for (unsigned int i = 0; i < n_reactants; ++i) {
+			ReactantList *rl = reactantLists[i];
+			const int sz = rl->size();
+			vector<MappingSet *> valid;
+			int totalPop = 0;
+			for (int k = 0; k < sz; ++k) {
+				MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(k));
+				if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+				Mapping *m0 = ms->get(0);
+				if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
+				Molecule *mol = m0->getMolecule();
+				if (!transformationSet->checkReactantFilters(static_cast<int>(i), mol)) continue;
+				if (checkSingleProduct) {
+					MappingSet *single[1] = { ms };
+					if (!transformationSet->checkProductFilters(single)) continue;
+				}
+				valid.push_back(ms);
+				if (isPopulationType[i]) totalPop += mol->getPopulation();
+			}
+			if (valid.empty()) {
+				mappingSet[i] = nullptr;
+			} else if (isPopulationType[i] && totalPop > 0) {
+				int target = rng.random_int(0, totalPop);
+				int acc = 0;
+				mappingSet[i] = valid.back();
+				for (MappingSet *cand : valid) {
+					acc += cand->get(0)->getMolecule()->getPopulation();
+					if (target < acc) {
+						mappingSet[i] = cand;
+						break;
+					}
+				}
+			} else {
+				mappingSet[i] = valid[static_cast<size_t>(rng.random_int(0, static_cast<int>(valid.size())))];
+			}
+		}
+		return;
+	}
+
 	for(unsigned int i=0; i<n_reactants; i++)
 	{
 		if ( isPopulationType[i] ) {

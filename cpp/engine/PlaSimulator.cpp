@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -58,7 +59,8 @@ bool isUnsupportedPlaTypedRateLaw(const std::string& rawRateLaw) {
 }
 
 bool plaExprDependsOnTimeImpl(const ast::Expression& expression,
-                              const ast::Model& model) {
+                              const ast::Model& model,
+                              bool tIsUserSymbol) {
     switch (expression.kind()) {
         case ast::ExpressionKind::Number:
             return false;
@@ -67,11 +69,15 @@ bool plaExprDependsOnTimeImpl(const ast::Expression& expression,
             if (model.getParameters().contains(name)) {
                 return model.getParameters().isTimeDependent(name);
             }
+            if (name == "t" && tIsUserSymbol) {
+                return false;
+            }
             return name == "time" || name == "t";
         }
         case ast::ExpressionKind::Function: {
             const auto& name = expression.name();
-            if ((name == "time" || name == "t") && expression.args().empty()) {
+            if ((name == "time" || (name == "t" && !tIsUserSymbol)) &&
+                expression.args().empty()) {
                 return true;
             }
             if ((name == "TFUN" || name == "tfun") && expression.args().size() == 1) {
@@ -86,7 +92,7 @@ bool plaExprDependsOnTimeImpl(const ast::Expression& expression,
             return std::any_of(
                 expression.args().begin(), expression.args().end(),
                 [&](const auto& child) {
-                    return plaExprDependsOnTimeImpl(child, model);
+                    return plaExprDependsOnTimeImpl(child, model, tIsUserSymbol);
                 });
     }
     return false;
@@ -94,11 +100,12 @@ bool plaExprDependsOnTimeImpl(const ast::Expression& expression,
 
 bool plaExprDependsOnTime(const ast::Expression& expression,
                           const ast::Model& model,
-                          const ast::ModelFunctionEvaluator& fnEval) {
+                          const ast::ModelFunctionEvaluator& fnEval,
+                          bool tIsUserSymbol) {
     try {
-        return plaExprDependsOnTimeImpl(fnEval.expandFunctions(expression), model);
+        return plaExprDependsOnTimeImpl(fnEval.expandFunctions(expression), model, tIsUserSymbol);
     } catch (const std::exception&) {
-        return plaExprDependsOnTimeImpl(expression, model);
+        return plaExprDependsOnTimeImpl(expression, model, tIsUserSymbol);
     }
 }
 
@@ -328,6 +335,24 @@ void PlaSimulator::compile() {
     fixedSpecies_.resize(nSpecies_, false);
     speciesG_.assign(nSpecies_, 1.0);
 
+    tIsUserSymbol_ = model_.getParameters().contains("t");
+    if (!tIsUserSymbol_) {
+        for (const auto& obs : model_.getObservables()) {
+            if (obs.getName() == "t") {
+                tIsUserSymbol_ = true;
+                break;
+            }
+        }
+    }
+    if (!tIsUserSymbol_) {
+        for (const auto& fn : model_.getFunctions()) {
+            if (fn.getName() == "t") {
+                tIsUserSymbol_ = true;
+                break;
+            }
+        }
+    }
+
     for (std::size_t i = 0; i < nSpecies_; ++i) {
         fixedSpecies_[i] = network_.species.get(i).isConstant();
     }
@@ -415,7 +440,7 @@ void PlaSimulator::compile() {
             resolvedDerived = true;
         } else if (const auto fnIt = perRxnDerivedRateFunctions.find(rxnIndex);
                    fnIt != perRxnDerivedRateFunctions.end()) {
-            if (plaExprDependsOnTime(fnIt->second, model_, fnEval)) {
+            if (plaExprDependsOnTime(fnIt->second, model_, fnEval, tIsUserSymbol_)) {
                 throw std::runtime_error(
                     "PLA does not support explicitly time-dependent rate laws");
             }
@@ -458,7 +483,7 @@ void PlaSimulator::compile() {
             }
 
             if (parsedRate.has_value()) {
-                if (plaExprDependsOnTime(*parsedRate, model_, fnEval)) {
+                if (plaExprDependsOnTime(*parsedRate, model_, fnEval, tIsUserSymbol_)) {
                     throw std::runtime_error(
                         "PLA does not support explicitly time-dependent rate laws");
                 }
@@ -711,17 +736,12 @@ void PlaSimulator::fireReactionsEuler(std::vector<double>& state, const std::vec
                 break;
             }
             case RxnClass::Langevin: {
-                const double draw = std::round(mean + std::sqrt(mean) * normal01(rng));
+                const double draw = mean + std::sqrt(mean) * normal01(rng);
                 firings = (std::isfinite(draw) && draw > 0.0) ? draw : 0.0;
                 break;
             }
             case RxnClass::Deterministic: {
-                if (mean < 1.0) {
-                    std::poisson_distribution<std::int64_t> poisson(mean);
-                    firings = static_cast<double>(poisson(rng));
-                } else {
-                    firings = std::round(mean);
-                }
+                firings = mean;
                 break;
             }
         }
@@ -855,7 +875,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
 
     double evalTime = tStart;
     const auto dynResolver = [&](const std::string& name) -> double {
-        if (name == "time" || name == "t") {
+        if (name == "time" || (name == "t" && !tIsUserSymbol_)) {
             return evalTime;
         }
         const auto obsIt = obsNameToIndex.find(name);
@@ -943,16 +963,6 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         }
     };
 
-    auto canApplySingleReaction = [&](const std::vector<double>& st, std::size_t rxnIdx) -> bool {
-        if (rxnIdx >= compiledRxns_.size()) return false;
-        for (const auto& [idx, coeff] : compiledRxns_[rxnIdx].stoich) {
-            if (!fixedSpecies_[idx] && st[idx] + static_cast<double>(coeff) < -1e-9) {
-                return false;
-            }
-        }
-        return true;
-    };
-
     auto applyFirings = [&](const std::vector<double>& baseState,
                             const std::vector<double>& firings,
                             std::vector<double>& outState) {
@@ -966,6 +976,256 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 }
             }
         }
+    };
+
+    // Anderson (2008) per-reaction internal-time bridge queue so rejected leaps
+    // and ES waiting times preserve all realized future increments without bias.
+    struct BridgeSegment {
+        double dT = 0.0;
+        double dK = 0.0;
+        bool isContinuous = false;
+    };
+    std::vector<std::deque<BridgeSegment>> bridgeQueue(compiledRxns_.size());
+    std::vector<std::size_t> consumedSegments(compiledRxns_.size(), 0);
+    std::size_t nonEmptyQueueCount = 0;
+
+    auto pushBackSegment = [&](std::size_t r, const BridgeSegment& seg) {
+        auto& q = bridgeQueue[r];
+        if (q.empty()) {
+            ++nonEmptyQueueCount;
+        }
+        q.push_back(seg);
+    };
+
+    auto popFrontSegment = [&](std::size_t r) {
+        auto& q = bridgeQueue[r];
+        if (q.empty()) return;
+        q.pop_front();
+        if (q.empty()) {
+            --nonEmptyQueueCount;
+        }
+    };
+
+    auto drawPoisson = [&](double mean) -> double {
+        if (mean <= 0.0) return 0.0;
+        if (mean < 1e9) {
+            std::poisson_distribution<std::int64_t> poisson(mean);
+            return static_cast<double>(poisson(rng));
+        }
+        const double draw = std::round(mean + std::sqrt(mean) * normal01(rng));
+        return (std::isfinite(draw) && draw > 0.0) ? draw : 0.0;
+    };
+
+    auto drawBinomial = [&](double nTotal, double pFrac) -> double {
+        if (nTotal <= 0.0 || pFrac <= 0.0) return 0.0;
+        if (pFrac >= 1.0) return nTotal;
+        if (nTotal < 1e9) {
+            const auto nInt = static_cast<std::int64_t>(std::llround(nTotal));
+            if (nInt <= 0) return 0.0;
+            std::binomial_distribution<std::int64_t> binom(nInt, pFrac);
+            return static_cast<double>(binom(rng));
+        }
+        const double stdBridge = std::sqrt(std::max(0.0, nTotal * pFrac * (1.0 - pFrac)));
+        const double draw = std::round(pFrac * nTotal + stdBridge * normal01(rng));
+        return std::clamp(std::isfinite(draw) ? draw : 0.0, 0.0, nTotal);
+    };
+
+    auto sampleToInternalTime = [&](std::size_t r,
+                                    double targetDT,
+                                    RxnClass cls,
+                                    std::size_t& outConsumed) -> double {
+        outConsumed = 0;
+        if (targetDT <= 0.0) return 0.0;
+        auto& q = bridgeQueue[r];
+        if (cls == RxnClass::Deterministic && q.empty()) {
+            return targetDT;
+        }
+
+        double accT = 0.0;
+        double accK = 0.0;
+        for (std::size_t j = 0; j < q.size(); ++j) {
+            const BridgeSegment seg = q[j];
+            if (seg.dT <= 0.0) {
+                accK += seg.dK;
+                continue;
+            }
+            const double nextT = accT + seg.dT;
+            const double tol = 1e-14 * std::max(1.0, nextT);
+            if (targetDT >= nextT - tol) {
+                accT = nextT;
+                accK += seg.dK;
+                if (targetDT <= nextT + tol) {
+                    while (j + 1 < q.size() && q[j + 1].dT <= 0.0) {
+                        ++j;
+                        accK += q[j].dK;
+                    }
+                    outConsumed = j + 1;
+                    return accK;
+                }
+                continue;
+            }
+
+            const double leftDT = std::max(0.0, targetDT - accT);
+            const double rightDT = std::max(0.0, nextT - targetDT);
+            const double pFrac = std::clamp(leftDT / seg.dT, 0.0, 1.0);
+            double kLeft = 0.0;
+            if (seg.dK > 0.0) {
+                if (!seg.isContinuous) {
+                    kLeft = drawBinomial(seg.dK, pFrac);
+                } else if (cls == RxnClass::Deterministic) {
+                    kLeft = pFrac * seg.dK;
+                } else {
+                    const double stdBridge =
+                        std::sqrt(std::max(0.0, seg.dT * pFrac * (1.0 - pFrac)));
+                    const double raw = pFrac * seg.dK + stdBridge * normal01(rng);
+                    kLeft = std::clamp(std::isfinite(raw) ? raw : 0.0, 0.0, seg.dK);
+                }
+            }
+            const double kRight = std::max(0.0, seg.dK - kLeft);
+            q[j] = BridgeSegment{leftDT, kLeft, seg.isContinuous};
+            q.insert(q.begin() + static_cast<std::ptrdiff_t>(j + 1),
+                     BridgeSegment{rightDT, kRight, seg.isContinuous});
+            outConsumed = j + 1;
+            return accK + kLeft;
+        }
+
+        const double freshDT = targetDT - accT;
+        if (freshDT > 0.0) {
+            if (cls == RxnClass::Deterministic) {
+                pushBackSegment(r, BridgeSegment{freshDT, freshDT, true});
+                outConsumed = q.size();
+                return accK + freshDT;
+            }
+            if (cls == RxnClass::Langevin) {
+                const double raw = freshDT + std::sqrt(freshDT) * normal01(rng);
+                const double kFresh = (std::isfinite(raw) && raw > 0.0) ? raw : 0.0;
+                pushBackSegment(r, BridgeSegment{freshDT, kFresh, true});
+                outConsumed = q.size();
+                return accK + kFresh;
+            }
+            const double kFresh = drawPoisson(freshDT);
+            pushBackSegment(r, BridgeSegment{freshDT, kFresh, false});
+            outConsumed = q.size();
+            return accK + kFresh;
+        }
+        outConsumed = q.size();
+        return accK;
+    };
+
+    auto getNextFiringInternalTime = [&](std::size_t r) -> double {
+        auto& q = bridgeQueue[r];
+        double accT = 0.0;
+        for (std::size_t j = 0; j < q.size(); ++j) {
+            const BridgeSegment seg = q[j];
+            if (seg.dK <= 0.0) {
+                accT += seg.dT;
+                continue;
+            }
+            if (seg.dT <= 0.0) {
+                return accT;
+            }
+            if (seg.dK < 1.0) {
+                if (u01(rng) < seg.dK) {
+                    const double u1 = seg.dT * drawOpenUnit();
+                    const double remDT = std::max(0.0, seg.dT - u1);
+                    q[j] = BridgeSegment{u1, 0.0, false};
+                    q.insert(q.begin() + static_cast<std::ptrdiff_t>(j + 1),
+                             BridgeSegment{0.0, 1.0, false});
+                    if (remDT > 0.0) {
+                        q.insert(q.begin() + static_cast<std::ptrdiff_t>(j + 2),
+                                 BridgeSegment{remDT, 0.0, false});
+                    }
+                    return accT + u1;
+                }
+                q[j].dK = 0.0;
+                q[j].isContinuous = false;
+                accT += seg.dT;
+                continue;
+            }
+            const double u1 = seg.dT * (1.0 - std::pow(drawOpenUnit(), 1.0 / seg.dK));
+            const double remDT = std::max(0.0, seg.dT - u1);
+            const double remDK = std::max(0.0, seg.dK - 1.0);
+            q[j] = BridgeSegment{u1, 0.0, false};
+            q.insert(q.begin() + static_cast<std::ptrdiff_t>(j + 1),
+                     BridgeSegment{0.0, 1.0, false});
+            if (remDT > 0.0 || remDK > 0.0) {
+                q.insert(q.begin() + static_cast<std::ptrdiff_t>(j + 2),
+                         BridgeSegment{remDT, remDK, seg.isContinuous});
+            }
+            return accT + u1;
+        }
+        const double waitDT = -std::log(drawOpenUnit());
+        pushBackSegment(r, BridgeSegment{waitDT, 0.0, false});
+        pushBackSegment(r, BridgeSegment{0.0, 1.0, false});
+        return accT + waitDT;
+    };
+
+    auto consumeNoFiringInterval = [&](std::size_t r, double dt) {
+        if (dt <= 0.0) return;
+        auto& q = bridgeQueue[r];
+        double rem = dt;
+        while (!q.empty() && rem > 0.0) {
+            if (q.front().dK > 0.0) {
+                break;
+            }
+            if (rem >= q.front().dT) {
+                rem -= q.front().dT;
+                popFrontSegment(r);
+            } else {
+                q.front().dT -= rem;
+                rem = 0.0;
+            }
+        }
+    };
+
+    auto consumeWinningEsFiring = [&](std::size_t r) {
+        auto& q = bridgeQueue[r];
+        while (!q.empty() && q.front().dK <= 0.0) {
+            popFrontSegment(r);
+        }
+        if (!q.empty() && q.front().dT <= 0.0 && q.front().dK >= 1.0) {
+            q.front().dK -= 1.0;
+            if (q.front().dK <= 0.0) {
+                popFrontSegment(r);
+            }
+        }
+    };
+
+    auto stepExactMnrm = [&](std::vector<double>& st,
+                             const std::vector<double>& propensities,
+                             double maxDt,
+                             double& dtOut) -> bool {
+        double minTau = std::numeric_limits<double>::infinity();
+        std::size_t chosen = compiledRxns_.size();
+        for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
+            if (propensities[r] <= 0.0) continue;
+            const double tauR = getNextFiringInternalTime(r) / propensities[r];
+            if (tauR < minTau) {
+                minTau = tauR;
+                chosen = r;
+            }
+        }
+        if (chosen >= compiledRxns_.size() || minTau > maxDt) {
+            for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
+                if (propensities[r] > 0.0 && !bridgeQueue[r].empty()) {
+                    consumeNoFiringInterval(r, propensities[r] * maxDt);
+                }
+            }
+            dtOut = maxDt;
+            return false;
+        }
+        for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
+            if (propensities[r] <= 0.0) continue;
+            if (r == chosen) {
+                consumeWinningEsFiring(r);
+            } else {
+                consumeNoFiringInterval(r, propensities[r] * minTau);
+            }
+        }
+        applySingleReaction(st, chosen);
+        clampNegatives(st);
+        dtOut = minTau;
+        return true;
     };
 
     auto stepExactSsa = [&](std::vector<double>& st,
@@ -1071,7 +1331,9 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
 
             if (allES) {
                 double dtTaken = 0.0;
-                const bool fired = stepExactSsa(state, a, a0, maxTau, dtTaken);
+                const bool fired = (nonEmptyQueueCount == 0)
+                    ? stepExactSsa(state, a, a0, maxTau, dtTaken)
+                    : stepExactMnrm(state, a, maxTau, dtTaken);
                 if (!fired) {
                     t = nextOutputTime;
                     break;
@@ -1085,7 +1347,9 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 continue;
             }
 
-            // Harris & Clancy (2006) iterative ES waiting-time competition
+            // Harris & Clancy (2006) iterative ES waiting-time competition using
+            // the Anderson (2008) internal-time bridge queue so ES waiting times
+            // are preserved across rollbacks and regime transitions.
             std::fill(alreadyES.begin(), alreadyES.end(), false);
             std::size_t esRxn = compiledRxns_.size();
             double tauES = std::numeric_limits<double>::infinity();
@@ -1099,7 +1363,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     if (classes[r] == RxnClass::ExactStochastic) {
                         if (!alreadyES[r]) {
                             alreadyES[r] = true;
-                            const double tauESr = -std::log(drawOpenUnit()) / a[r];
+                            const double tauESr = getNextFiringInternalTime(r) / a[r];
                             if (tauESr < tauES) {
                                 tauES = tauESr;
                                 esRxn = r;
@@ -1124,6 +1388,14 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
 
             if (allES) {
                 if (tau <= maxTau && esRxn < compiledRxns_.size()) {
+                    for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
+                        if (a[r] <= 0.0) continue;
+                        if (r == esRxn) {
+                            consumeWinningEsFiring(r);
+                        } else {
+                            consumeNoFiringInterval(r, a[r] * tau);
+                        }
+                    }
                     applySingleReaction(state, esRxn);
                     clampNegatives(state);
                     t += tau;
@@ -1134,13 +1406,22 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     }
                     continue;
                 }
+                for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
+                    if (a[r] > 0.0 && !bridgeQueue[r].empty()) {
+                        consumeNoFiringInterval(r, a[r] * maxTau);
+                    }
+                }
                 t = nextOutputTime;
                 break;
             }
 
-            // Fire all non-ES reactions over tau and record per-reaction counts
+            // Sample all non-ES reactions over tau using the Anderson bridge
+            // queue and include the winning ES firing (if any) BEFORE postleap
+            // checking so competing-reactant depletion triggers rollback instead
+            // of silently dropping esRxn.
             savedState = state;
             std::fill(firings.begin(), firings.end(), 0.0);
+            std::fill(consumedSegments.begin(), consumedSegments.end(), 0);
             for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
                 if (a[r] <= 0.0 || classes[r] == RxnClass::ExactStochastic) continue;
                 const double mean = a[r] * tau;
@@ -1148,34 +1429,10 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     throw std::runtime_error("PLA produced non-finite expected reaction firings");
                 }
                 if (mean <= 0.0) continue;
-                switch (classes[r]) {
-                    case RxnClass::ExactStochastic:
-                        break;
-                    case RxnClass::Poisson: {
-                        if (mean < 1e9) {
-                            std::poisson_distribution<std::int64_t> poisson(mean);
-                            firings[r] = static_cast<double>(poisson(rng));
-                        } else {
-                            const double draw = std::round(mean + std::sqrt(mean) * normal01(rng));
-                            firings[r] = (std::isfinite(draw) && draw > 0.0) ? draw : 0.0;
-                        }
-                        break;
-                    }
-                    case RxnClass::Langevin: {
-                        const double draw = std::round(mean + std::sqrt(mean) * normal01(rng));
-                        firings[r] = (std::isfinite(draw) && draw > 0.0) ? draw : 0.0;
-                        break;
-                    }
-                    case RxnClass::Deterministic: {
-                        if (mean < 1.0) {
-                            std::poisson_distribution<std::int64_t> poisson(mean);
-                            firings[r] = static_cast<double>(poisson(rng));
-                        } else {
-                            firings[r] = std::round(mean);
-                        }
-                        break;
-                    }
-                }
+                firings[r] = sampleToInternalTime(r, mean, classes[r], consumedSegments[r]);
+            }
+            if (fireES && esRxn < compiledRxns_.size()) {
+                firings[esRxn] = 1.0;
             }
 
             applyFirings(savedState, firings, state);
@@ -1194,35 +1451,18 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 constexpr int kMaxRollbackAttempts = 64;
                 const double pShrink = config.p;
                 for (int attempt = 0; attempt < kMaxRollbackAttempts; ++attempt) {
-                    const double oldTau = tau;
                     tau *= pShrink;
                     if (tau <= minTauFloor) {
                         break;
                     }
+                    std::fill(firings.begin(), firings.end(), 0.0);
+                    std::fill(consumedSegments.begin(), consumedSegments.end(), 0);
                     for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
                         if (a[r] <= 0.0 || classes[r] == RxnClass::ExactStochastic) continue;
-                        const double kOld = firings[r];
-                        if (classes[r] == RxnClass::Poisson) {
-                            if (kOld <= 0.0) {
-                                firings[r] = 0.0;
-                            } else if (kOld < 1e9) {
-                                std::binomial_distribution<std::int64_t> binom(
-                                    static_cast<std::int64_t>(kOld), pShrink);
-                                firings[r] = static_cast<double>(binom(rng));
-                            } else {
-                                const double stdBridge = std::sqrt(kOld * pShrink * (1.0 - pShrink));
-                                const double draw = std::round(pShrink * kOld + stdBridge * normal01(rng));
-                                firings[r] = (std::isfinite(draw) && draw > 0.0) ? draw : 0.0;
-                            }
-                        } else if (classes[r] == RxnClass::Langevin) {
-                            const double stdBridge = std::sqrt(
-                                std::max(0.0, a[r] * oldTau * pShrink * (1.0 - pShrink)));
-                            const double draw = std::round(pShrink * kOld + stdBridge * normal01(rng));
-                            firings[r] = (std::isfinite(draw) && draw > 0.0) ? draw : 0.0;
-                        } else if (classes[r] == RxnClass::Deterministic) {
-                            const double newMean = a[r] * tau;
-                            firings[r] = (newMean >= 1.0) ? std::round(newMean) : 0.0;
-                        }
+                        const double newMean = a[r] * tau;
+                        if (newMean <= 0.0) continue;
+                        firings[r] = sampleToInternalTime(
+                            r, newMean, classes[r], consumedSegments[r]);
                     }
                     applyFirings(savedState, firings, state);
                     if (postleapPasses(state)) {
@@ -1233,10 +1473,13 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             }
 
             if (!accepted) {
-                // Exact single-step Gillespie SSA fallback
+                // Exact single-step MNRM/SSA fallback preserving all queued
+                // bridge remainders and ES waiting times.
                 state = savedState;
                 double dtTaken = 0.0;
-                const bool fired = stepExactSsa(state, a, a0, maxTau, dtTaken);
+                const bool fired = (nonEmptyQueueCount == 0)
+                    ? stepExactSsa(state, a, a0, maxTau, dtTaken)
+                    : stepExactMnrm(state, a, maxTau, dtTaken);
                 if (!fired) {
                     t = nextOutputTime;
                     break;
@@ -1250,8 +1493,21 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 continue;
             }
 
-            if (fireES && esRxn < compiledRxns_.size() && canApplySingleReaction(state, esRxn)) {
-                applySingleReaction(state, esRxn);
+            // Commit consumed internal-time segments on accept; all unused
+            // outer bridge remainders stay queued for subsequent steps.
+            for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
+                if (a[r] <= 0.0) continue;
+                if (classes[r] == RxnClass::ExactStochastic) {
+                    if (fireES && r == esRxn) {
+                        consumeWinningEsFiring(r);
+                    } else {
+                        consumeNoFiringInterval(r, a[r] * tau);
+                    }
+                } else {
+                    for (std::size_t c = 0; c < consumedSegments[r]; ++c) {
+                        popFrontSegment(r);
+                    }
+                }
             }
 
             if (usePostAdaptiveTau && ((!wasCappedByOutput && !fireES) || wasRejected)) {

@@ -77,7 +77,8 @@ std::string stripLocalRateTag(std::string rateLaw) {
 }
 
 bool expressionDependsOnTimeImpl(const ast::Expression& expression,
-                                 const ast::Model& model) {
+                                 const ast::Model& model,
+                                 bool tIsUserSymbol) {
     switch (expression.kind()) {
         case ast::ExpressionKind::Number:
             return false;
@@ -86,11 +87,15 @@ bool expressionDependsOnTimeImpl(const ast::Expression& expression,
             if (model.getParameters().contains(name)) {
                 return model.getParameters().isTimeDependent(name);
             }
+            if (name == "t" && tIsUserSymbol) {
+                return false;
+            }
             return name == "time" || name == "t";
         }
         case ast::ExpressionKind::Function: {
             const auto& name = expression.name();
-            if ((name == "time" || name == "t") && expression.args().empty()) {
+            if ((name == "time" || (name == "t" && !tIsUserSymbol)) &&
+                expression.args().empty()) {
                 return true;
             }
             if ((name == "TFUN" || name == "tfun") && expression.args().size() == 1) {
@@ -105,7 +110,7 @@ bool expressionDependsOnTimeImpl(const ast::Expression& expression,
             return std::any_of(
                 expression.args().begin(), expression.args().end(),
                 [&](const auto& child) {
-                    return expressionDependsOnTimeImpl(child, model);
+                    return expressionDependsOnTimeImpl(child, model, tIsUserSymbol);
                 });
     }
     return false;
@@ -113,12 +118,13 @@ bool expressionDependsOnTimeImpl(const ast::Expression& expression,
 
 bool expressionDependsOnTime(const ast::Expression& expression,
                              const ast::Model& model,
-                             const ast::ModelFunctionEvaluator& fnEval) {
+                             const ast::ModelFunctionEvaluator& fnEval,
+                             bool tIsUserSymbol) {
     try {
         const auto expanded = fnEval.expandFunctions(expression);
-        return expressionDependsOnTimeImpl(expanded, model);
+        return expressionDependsOnTimeImpl(expanded, model, tIsUserSymbol);
     } catch (const std::exception&) {
-        return expressionDependsOnTimeImpl(expression, model);
+        return expressionDependsOnTimeImpl(expression, model, tIsUserSymbol);
     }
 }
 
@@ -345,32 +351,40 @@ PsaSimulator::PsaSimulator(const ast::Model& model, const GeneratedNetwork& netw
 }
 
 void PsaSimulator::PropensityTree::assign(const std::vector<double>& values) {
-    tree_.assign(values.size() + 1, 0.0);
+    const std::size_t treeSize = values.size() + 1;
+    if (tree_.size() == treeSize) {
+        std::fill(tree_.begin(), tree_.end(), 0.0);
+    } else {
+        tree_.assign(treeSize, 0.0);
+    }
     total_ = 0.0;
-    for (std::size_t i = 1; i < tree_.size(); ++i) {
+    for (std::size_t i = 1; i < treeSize; ++i) {
         total_ += values[i - 1];
         tree_[i] += values[i - 1];
         const auto parent = i + (i & (~i + 1));
-        if (parent < tree_.size()) {
+        if (parent < treeSize) {
             tree_[parent] += tree_[i];
         }
     }
+    const std::size_t count = values.size();
+    std::size_t bit = 1;
+    while (bit <= count / 2) {
+        bit <<= 1;
+    }
+    highestBit_ = (count > 0) ? bit : 0;
 }
 
 void PsaSimulator::PropensityTree::add(std::size_t index, double delta) {
     total_ += delta;
-    for (std::size_t i = index + 1; i < tree_.size(); i += i & (~i + 1)) {
+    const std::size_t treeSize = tree_.size();
+    for (std::size_t i = index + 1; i < treeSize; i += i & (~i + 1)) {
         tree_[i] += delta;
     }
 }
 
 std::size_t PsaSimulator::PropensityTree::select(double target) const {
     const std::size_t count = tree_.empty() ? 0 : tree_.size() - 1;
-    std::size_t bit = 1;
-    while (bit <= count / 2) {
-        bit <<= 1;
-    }
-
+    std::size_t bit = highestBit_;
     std::size_t prefixLength = 0;
     double prefixSum = 0.0;
     while (bit != 0) {
@@ -386,10 +400,28 @@ std::size_t PsaSimulator::PropensityTree::select(double target) const {
 
 void PsaSimulator::compile() {
     nSpecies_ = network_.species.size();
-    fixedSpecies_.resize(nSpecies_, false);
+    fixedSpecies_.assign(nSpecies_, 0u);
+
+    tIsUserSymbol_ = model_.getParameters().contains("t");
+    if (!tIsUserSymbol_) {
+        for (const auto& obs : model_.getObservables()) {
+            if (obs.getName() == "t") {
+                tIsUserSymbol_ = true;
+                break;
+            }
+        }
+    }
+    if (!tIsUserSymbol_) {
+        for (const auto& fn : model_.getFunctions()) {
+            if (fn.getName() == "t") {
+                tIsUserSymbol_ = true;
+                break;
+            }
+        }
+    }
 
     for (std::size_t i = 0; i < nSpecies_; ++i) {
-        fixedSpecies_[i] = network_.species.get(i).isConstant();
+        fixedSpecies_[i] = network_.species.get(i).isConstant() ? 1u : 0u;
     }
 
     auto paramResolver = [&](const std::string& name) -> double {
@@ -480,12 +512,30 @@ void PsaSimulator::compile() {
         return isReverse ? it->second.reverse : std::optional<bng::compile::RateLawKind>(it->second.forward);
     };
 
+    const bool hasCompartments = !model_.getCompartments().empty();
     compiledRxns_.clear();
+    compiledRxns_.reserve(network_.reactions.size());
     std::size_t rxnIndex = 0;
     for (const auto& rxn : network_.reactions.all()) {
         CompiledReaction crxn;
         crxn.reactantIndices = rxn.getReactants();
         crxn.productIndices = rxn.getProducts();
+        const std::size_t nReacts = crxn.reactantIndices.size();
+        crxn.reactantOffsets.resize(nReacts, 0.0);
+        crxn.reactantMultiplicities.resize(nReacts, 1.0);
+        for (std::size_t i = 0; i < nReacts; ++i) {
+            const std::size_t spec = crxn.reactantIndices[i];
+            std::size_t prior = 0;
+            std::size_t total = 0;
+            for (std::size_t j = 0; j < nReacts; ++j) {
+                if (crxn.reactantIndices[j] == spec) {
+                    if (j < i) ++prior;
+                    ++total;
+                }
+            }
+            crxn.reactantOffsets[i] = static_cast<double>(prior);
+            crxn.reactantMultiplicities[i] = static_cast<double>(total);
+        }
 
         const auto& originRuleName = rxn.getOriginRuleName();
         const bool ruleIsTotalRate = bng::compile::isTotalRateReaction(model_, originRuleName);
@@ -512,19 +562,18 @@ void PsaSimulator::compile() {
             }
         }
 
-        // Canonical BNG2 semantics: TotalRate omits statFactor only, while
-        // compartment unit conversion (1/V) still applies for authored BNGL
-        // rules and is omitted only for SBML absolute-flux reactions.
+        // Match OdeIntegrator, NetWriter, and BNG3 TotalRate convention:
+        // TotalRate omits both symmetry factor and compartment 1/V conversion.
         double prefactor = 1.0;
-        if (!crxn.isAbsoluteFlux) {
-            const auto unitFactor =
-                bng::io::NetWriter::computeUnitConversionFactor(
-                    rxn, model_, network_);
-            if (unitFactor.has_value()) {
-                prefactor *= *unitFactor;
-            }
-        }
         if (!crxn.isTotalRate) {
+            if (hasCompartments) {
+                const auto unitFactor =
+                    bng::io::NetWriter::computeUnitConversionFactor(
+                        rxn, model_, network_);
+                if (unitFactor.has_value()) {
+                    prefactor *= *unitFactor;
+                }
+            }
             prefactor *= rxn.getFactor();
         }
         crxn.statFactor = prefactor;
@@ -541,7 +590,7 @@ void PsaSimulator::compile() {
             resolvedDerived = true;
         } else if (const auto fnIt = perRxnDerivedRateFunctions.find(rxnIndex);
                    fnIt != perRxnDerivedRateFunctions.end()) {
-            if (expressionDependsOnTime(fnIt->second, model_, functionEvaluator_)) {
+            if (expressionDependsOnTime(fnIt->second, model_, functionEvaluator_, tIsUserSymbol_)) {
                 throw std::runtime_error(
                     "PSA does not support explicitly time-dependent rate laws");
             }
@@ -664,7 +713,7 @@ void PsaSimulator::compile() {
             std::vector<ast::Expression> expandedArgs;
             expandedArgs.reserve(argExprs.size());
             for (const auto& argExpr : argExprs) {
-                if (expressionDependsOnTime(argExpr, model_, functionEvaluator_)) {
+                if (expressionDependsOnTime(argExpr, model_, functionEvaluator_, tIsUserSymbol_)) {
                     throw std::runtime_error(
                         "PSA does not support explicitly time-dependent rate laws");
                 }
@@ -697,31 +746,54 @@ void PsaSimulator::compile() {
             continue;
         }
 
-        std::optional<ast::Expression> parsedRate;
-        try {
-            parsedRate = parser::parseExpression(rawRateLaw);
-        } catch (const std::exception&) {
-            // Keep the narrow legacy parser for old rate spellings that the
-            // shared BNGL expression parser does not accept.
+        std::optional<ast::Expression> parsedRate = rxn.getRateExpression();
+        if (!parsedRate.has_value()) {
+            char* endPtr = nullptr;
+            const double numericVal = std::strtod(rawRateLaw.c_str(), &endPtr);
+            if (endPtr != rawRateLaw.c_str() && endPtr != nullptr) {
+                while (*endPtr != '\0' &&
+                       std::isspace(static_cast<unsigned char>(*endPtr))) {
+                    ++endPtr;
+                }
+                if (*endPtr == '\0' && std::isfinite(numericVal)) {
+                    parsedRate = ast::Expression::number(numericVal);
+                }
+            }
+        }
+        if (!parsedRate.has_value()) {
+            try {
+                parsedRate = parser::parseExpression(rawRateLaw);
+            } catch (const std::exception&) {
+                // Keep the narrow legacy parser for old rate spellings that the
+                // shared BNGL expression parser does not accept.
+            }
         }
         if (parsedRate.has_value()) {
-            if (expressionDependsOnTime(*parsedRate, model_, functionEvaluator_)) {
-                throw std::runtime_error(
-                    "PSA does not support explicitly time-dependent rate laws");
-            }
-            const auto expanded = materializeTfunExpression(
-                functionEvaluator_.expandFunctions(*parsedRate));
-            if (expressionUsesObservableImpl(expanded, obsNames)) {
-                crxn.usesObservables = true;
-                crxn.functionalExpr = expanded;
-                crxn.rateConstant = std::numeric_limits<double>::quiet_NaN();
-            } else {
-                const double baseValue =
-                    functionEvaluator_.evaluate(expanded, paramResolver);
+            if (parsedRate->kind() == ast::ExpressionKind::Number) {
+                const double baseValue = parsedRate->numberValue();
                 if (!std::isfinite(baseValue)) {
                     throw std::runtime_error("PSA encountered a non-finite reaction rate constant");
                 }
                 crxn.rateConstant = prefactor * baseValue;
+            } else {
+                if (expressionDependsOnTime(*parsedRate, model_, functionEvaluator_, tIsUserSymbol_)) {
+                    throw std::runtime_error(
+                        "PSA does not support explicitly time-dependent rate laws");
+                }
+                const auto expanded = materializeTfunExpression(
+                    functionEvaluator_.expandFunctions(*parsedRate));
+                if (expressionUsesObservableImpl(expanded, obsNames)) {
+                    crxn.usesObservables = true;
+                    crxn.functionalExpr = expanded;
+                    crxn.rateConstant = std::numeric_limits<double>::quiet_NaN();
+                } else {
+                    const double baseValue =
+                        functionEvaluator_.evaluate(expanded, paramResolver);
+                    if (!std::isfinite(baseValue)) {
+                        throw std::runtime_error("PSA encountered a non-finite reaction rate constant");
+                    }
+                    crxn.rateConstant = prefactor * baseValue;
+                }
             }
         } else {
             try {
@@ -815,54 +887,47 @@ void PsaSimulator::createUpdateLists() {
     // need propensity updates when it fires.
     // This mirrors create_update_lists() from network.cpp.
 
-    // Step 1: Build species-to-reaction maps.
-    // asReactant[species] = reactions that have this species as a reactant.
-    // asProduct[species]  = reactions that have this species as a product
-    //   (needed for PSA scaling of zeroth-order reactions and pScaleChecker).
-    std::vector<std::set<std::size_t>> asReactant(nSpecies_);
-    std::vector<std::set<std::size_t>> asProduct(nSpecies_);
+    // Step 1: Build species-to-reaction adjacency lists using flat vectors.
+    std::vector<std::vector<std::size_t>> asReactant(nSpecies_);
+    std::vector<std::vector<std::size_t>> asProduct(nSpecies_);
     std::vector<std::size_t> functionalRxns;
     for (std::size_t r = 0; r < nReactions_; ++r) {
         for (const auto idx : compiledRxns_[r].reactantIndices) {
-            asReactant[idx].insert(r);
+            asReactant[idx].push_back(r);
         }
         for (const auto idx : compiledRxns_[r].productIndices) {
-            asProduct[idx].insert(r);
+            asProduct[idx].push_back(r);
         }
         if (compiledRxns_[r].usesObservables) {
             functionalRxns.push_back(r);
         }
     }
+    for (std::size_t s = 0; s < nSpecies_; ++s) {
+        auto& ar = asReactant[s];
+        ar.erase(std::unique(ar.begin(), ar.end()), ar.end());
+        auto& ap = asProduct[s];
+        ap.erase(std::unique(ap.begin(), ap.end()), ap.end());
+    }
 
-    // Step 2: For each reaction, find all species it touches (reactants + products),
-    // then collect all reactions that depend on those species (plus any
-    // observable-dependent functional reactions).
-    rxnUpdateRxn_.resize(nReactions_);
+    // Step 2: For each reaction, collect all dependent reactions via sort+unique.
+    rxnUpdateRxn_.assign(nReactions_, {});
+    std::vector<std::size_t> depRxns;
     for (std::size_t r = 0; r < nReactions_; ++r) {
-        std::set<std::size_t> depRxns;
-
-        // All species affected by firing reaction r
+        depRxns.clear();
         for (const auto idx : compiledRxns_[r].reactantIndices) {
-            for (const auto depR : asReactant[idx]) {
-                depRxns.insert(depR);
-            }
-            for (const auto depR : asProduct[idx]) {
-                depRxns.insert(depR);
-            }
+            depRxns.insert(depRxns.end(), asReactant[idx].begin(), asReactant[idx].end());
+            depRxns.insert(depRxns.end(), asProduct[idx].begin(), asProduct[idx].end());
         }
         for (const auto idx : compiledRxns_[r].productIndices) {
-            for (const auto depR : asReactant[idx]) {
-                depRxns.insert(depR);
-            }
-            for (const auto depR : asProduct[idx]) {
-                depRxns.insert(depR);
-            }
+            depRxns.insert(depRxns.end(), asReactant[idx].begin(), asReactant[idx].end());
+            depRxns.insert(depRxns.end(), asProduct[idx].begin(), asProduct[idx].end());
         }
-        for (const auto funcR : functionalRxns) {
-            depRxns.insert(funcR);
+        if (!functionalRxns.empty()) {
+            depRxns.insert(depRxns.end(), functionalRxns.begin(), functionalRxns.end());
         }
-
-        rxnUpdateRxn_[r].assign(depRxns.begin(), depRxns.end());
+        std::sort(depRxns.begin(), depRxns.end());
+        depRxns.erase(std::unique(depRxns.begin(), depRxns.end()), depRxns.end());
+        rxnUpdateRxn_[r] = depRxns;
     }
 }
 
@@ -883,6 +948,7 @@ namespace {
  * combinatorial factor (state[r] / s - (m_r - 1)) stays strictly positive
  * whenever state[r] >= m_r (never freezing homotypic reactions). */
 double psaScaling(const std::vector<std::size_t>& reactants,
+                  const std::vector<double>& reactantMultiplicities,
                   const std::vector<std::size_t>& products,
                   const std::vector<double>& state,
                   double poplevel,
@@ -891,19 +957,19 @@ double psaScaling(const std::vector<std::size_t>& reactants,
     double tempPop = -1.0;
     double maxAllowedScaling = std::numeric_limits<double>::infinity();
 
-    for (const auto ri : reactants) {
-        const double x = state[ri];
+    const std::size_t nReactants = reactants.size();
+    for (std::size_t i = 0; i < nReactants; ++i) {
+        const double x = state[reactants[i]];
         if (x < upperBound) return 1.0;
         if (tempPop < 0.0 || x < tempPop) tempPop = x;
-        const auto mult = static_cast<double>(
-            std::count(reactants.begin(), reactants.end(), ri));
+        const double mult = reactantMultiplicities[i];
         if (mult >= 1.0) {
-            const double cap = std::floor(x / mult);
+            const double cap = (mult == 1.0) ? std::floor(x) : std::floor(x / mult);
             if (cap < 1.0) return 1.0;
             if (cap < maxAllowedScaling) maxAllowedScaling = cap;
         }
     }
-    if (pScaleChecker || reactants.empty()) {
+    if (pScaleChecker || nReactants == 0) {
         for (const auto pi : products) {
             const double x = state[pi];
             if (x < upperBound) return 1.0;
@@ -920,46 +986,59 @@ double psaScaling(const std::vector<std::size_t>& reactants,
 
 double computeScaledElementaryPropensity(double baseRate,
                                          const std::vector<std::size_t>& reactants,
+                                         const std::vector<double>& reactantOffsets,
+                                         const std::vector<double>& reactantMultiplicities,
                                          const std::vector<std::size_t>& products,
                                          const std::vector<double>& state,
                                          double poplevel,
                                          bool pScaleChecker,
                                          double& scaling) {
     const std::size_t nReactants = reactants.size();
-    double rate = baseRate;
-
     if (poplevel <= 0.0) {
         scaling = 1.0;
+        if (nReactants == 1) {
+            const double x = state[reactants[0]];
+            const double rate = (x > 0.0) ? (baseRate * x) : 0.0;
+            return rate < 0.0 ? 0.0 : rate;
+        }
+        double rate = baseRate;
         for (std::size_t i = 0; i < nReactants; ++i) {
-            const double n = static_cast<double>(
-                std::count(reactants.begin(),
-                           reactants.begin() + static_cast<std::ptrdiff_t>(i),
-                           reactants[i]));
-            rate *= std::max(0.0, state[reactants[i]] - n);
+            const double eff = state[reactants[i]] - reactantOffsets[i];
+            if (eff <= 0.0) return 0.0;
+            rate *= eff;
         }
         return rate < 0.0 ? 0.0 : rate;
     }
 
-    scaling = psaScaling(reactants, products, state, poplevel, pScaleChecker);
+    scaling = psaScaling(
+        reactants, reactantMultiplicities, products, state, poplevel, pScaleChecker);
 
-    double scalingExp = 0.0;
+    double rate = baseRate;
+    const double invScaling = 1.0 / scaling;
     for (std::size_t i = 0; i < nReactants; ++i) {
-        scalingExp += 1.0;
-        const double n = static_cast<double>(
-            std::count(reactants.begin(),
-                       reactants.begin() + static_cast<std::ptrdiff_t>(i),
-                       reactants[i]));
-        rate *= std::max(0.0, state[reactants[i]] / scaling - n);
+        const double eff = state[reactants[i]] * invScaling - reactantOffsets[i];
+        if (eff <= 0.0) return 0.0;
+        rate *= eff;
     }
-    rate *= std::pow(scaling, scalingExp - 1.0);
+    if (nReactants == 0) {
+        rate *= invScaling;
+    } else if (nReactants == 2) {
+        rate *= scaling;
+    } else if (nReactants == 3) {
+        rate *= scaling * scaling;
+    } else if (nReactants > 3) {
+        rate *= std::pow(scaling, static_cast<double>(nReactants - 1));
+    }
     return rate < 0.0 ? 0.0 : rate;
 }
 
 double computeScaledTypedPropensity(
     double statFactor,
     const std::vector<std::size_t>& reactants,
+    const std::vector<double>& reactantOffsets,
+    const std::vector<double>& reactantMultiplicities,
     const std::vector<std::size_t>& products,
-    const std::vector<bool>& fixedSpecies,
+    const std::vector<std::uint8_t>& fixedSpecies,
     const std::vector<double>& state,
     const std::vector<double>& args,
     int rateLawKindInt,
@@ -968,23 +1047,17 @@ double computeScaledTypedPropensity(
     double& scaling) {
     scaling = (poplevel <= 0.0)
         ? 1.0
-        : psaScaling(reactants, products, state, poplevel, pScaleChecker);
+        : psaScaling(reactants, reactantMultiplicities, products, state, poplevel, pScaleChecker);
 
     const std::size_t nReactants = reactants.size();
-    auto repeatedOffset = [&](std::size_t idxPos) -> double {
-        return static_cast<double>(
-            std::count(reactants.begin(),
-                       reactants.begin() + static_cast<std::ptrdiff_t>(idxPos),
-                       reactants[idxPos]));
-    };
 
     double unscaled = 0.0;
     if (rateLawKindInt == 1) {
         // Saturation: Sat(k) or Sat(k, K1, ..., KN)
         if (args.size() == 1) {
             for (std::size_t i = 0; i < nReactants; ++i) {
-                if (reactants[i] < fixedSpecies.size() && fixedSpecies[reactants[i]]) continue;
-                const double required = repeatedOffset(i) + 1.0;
+                if (reactants[i] < fixedSpecies.size() && fixedSpecies[reactants[i]] != 0u) continue;
+                const double required = reactantOffsets[i] + 1.0;
                 if (state[reactants[i]] < required) return 0.0;
             }
             unscaled = statFactor * args[0];
@@ -993,7 +1066,7 @@ double computeScaledTypedPropensity(
             double rate = statFactor * args[0];
             for (std::size_t i = 0; i < nDenom; ++i) {
                 const double x = state[reactants[i]];
-                const double n = repeatedOffset(i);
+                const double n = reactantOffsets[i];
                 const double eff = std::max(0.0, x - scaling * n);
                 const double denom = args[i + 1] + x;
                 if (denom == 0.0 || eff <= 0.0) return 0.0;
@@ -1001,7 +1074,7 @@ double computeScaledTypedPropensity(
             }
             for (std::size_t i = nDenom; i < nReactants; ++i) {
                 const double x = state[reactants[i]];
-                const double n = repeatedOffset(i);
+                const double n = reactantOffsets[i];
                 rate *= std::max(0.0, x - scaling * n);
             }
             unscaled = rate;
@@ -1009,6 +1082,12 @@ double computeScaledTypedPropensity(
     } else if (rateLawKindInt == 2) {
         // Michaelis-Menten: MM(kcat, Km) or MM(Vmax, Km, S)
         if (args.size() >= 3) {
+            // Gate on availability of every non-constant reactant so mass is conserved.
+            for (std::size_t i = 0; i < nReactants; ++i) {
+                if (reactants[i] < fixedSpecies.size() && fixedSpecies[reactants[i]] != 0u) continue;
+                const double required = reactantOffsets[i] + 1.0;
+                if (state[reactants[i]] < required) return 0.0;
+            }
             const double vmax = args[0];
             const double km = args[1];
             const double sVal = args[2];
@@ -1016,7 +1095,7 @@ double computeScaledTypedPropensity(
             if (denom == 0.0 || sVal <= 0.0) return 0.0;
             double rate = statFactor * vmax * sVal / denom;
             for (std::size_t i = 1; i < nReactants; ++i) {
-                const double n = repeatedOffset(i);
+                const double n = reactantOffsets[i];
                 rate *= std::max(0.0, state[reactants[i]] - scaling * n);
             }
             unscaled = rate;
@@ -1024,8 +1103,16 @@ double computeScaledTypedPropensity(
             const double kcat = args[0];
             const double km = args[1];
             const double st = state[reactants[0]];
-            const double et = state[reactants[1]];
+            double et = 0.0;
+            for (std::size_t i = 1; i < nReactants; ++i) {
+                et += state[reactants[i]];
+            }
             if (st <= 0.0 || et <= 0.0) return 0.0;
+            for (std::size_t i = 0; i < nReactants; ++i) {
+                if (reactants[i] < fixedSpecies.size() && fixedSpecies[reactants[i]] != 0u) continue;
+                const double required = reactantOffsets[i] + 1.0;
+                if (state[reactants[i]] < required) return 0.0;
+            }
             const double b = st - km - et;
             const double disc = b * b + 4.0 * st * km;
             if (disc < 0.0) return 0.0;
@@ -1035,12 +1122,7 @@ double computeScaledTypedPropensity(
                 : ((q - b) > 0.0 ? (2.0 * st * km / (q - b)) : 0.0);
             const double denom = km + sFree;
             if (denom <= 0.0) return 0.0;
-            double rate = statFactor * kcat * et * sFree / denom;
-            for (std::size_t i = 2; i < nReactants; ++i) {
-                const double n = repeatedOffset(i);
-                rate *= std::max(0.0, state[reactants[i]] - scaling * n);
-            }
-            unscaled = rate;
+            unscaled = statFactor * kcat * et * sFree / denom;
         } else if (nReactants == 1) {
             const double kcat = args[0];
             const double km = args[1];
@@ -1063,7 +1145,7 @@ double computeScaledTypedPropensity(
         if (!std::isfinite(denom) || denom <= 0.0) return 0.0;
         double rate = statFactor * vmax * sn / denom;
         for (std::size_t i = 1; i < nReactants; ++i) {
-            const double n = repeatedOffset(i);
+            const double n = reactantOffsets[i];
             rate *= std::max(0.0, state[reactants[i]] - scaling * n);
         }
         unscaled = rate;
@@ -1086,7 +1168,8 @@ double PsaSimulator::rxnRateScaled(std::size_t rxnIdx,
 
     if (rxn.rateLawKind != PsaRateLawKind::Elementary) {
         return computeScaledTypedPropensity(
-            rxn.statFactor, reactants, products, fixedSpecies_, state,
+            rxn.statFactor, reactants, rxn.reactantOffsets,
+            rxn.reactantMultiplicities, products, fixedSpecies_, state,
             rxn.staticRateLawArgs, static_cast<int>(rxn.rateLawKind),
             poplevel, pScaleChecker, scaling);
     }
@@ -1097,18 +1180,17 @@ double PsaSimulator::rxnRateScaled(std::size_t rxnIdx,
     if (rxn.isAbsoluteFlux) {
         scaling = 1.0;
         for (std::size_t i = 0; i < nReactants; ++i) {
-            if (reactants[i] < fixedSpecies_.size() && fixedSpecies_[reactants[i]]) continue;
-            const auto required = static_cast<double>(
-                std::count(reactants.begin(),
-                           reactants.begin() + static_cast<std::ptrdiff_t>(i),
-                           reactants[i]) + 1);
+            if (reactants[i] < fixedSpecies_.size() && fixedSpecies_[reactants[i]] != 0u) continue;
+            const double required = rxn.reactantOffsets[i] + 1.0;
             if (state[reactants[i]] < required) return 0.0;
         }
         return rxn.rateConstant < 0.0 ? 0.0 : rxn.rateConstant;
     }
 
     return computeScaledElementaryPropensity(
-        rxn.rateConstant, reactants, products, state, poplevel, pScaleChecker, scaling);
+        rxn.rateConstant, reactants, rxn.reactantOffsets,
+        rxn.reactantMultiplicities, products, state, poplevel, pScaleChecker,
+        scaling);
 }
 
 bool PsaSimulator::updateConcentrationsPsa(std::size_t irxn,
@@ -1123,7 +1205,7 @@ bool PsaSimulator::updateConcentrationsPsa(std::size_t irxn,
 
     // Loop over reactants: decrease by s
     for (const auto ri : rxn.reactantIndices) {
-        if (!fixedSpecies_[ri]) {
+        if (fixedSpecies_[ri] == 0u) {
             state[ri] -= s;
             if (state[ri] < 0.0) {
                 state[ri] = 0.0;  // Guard against floating-point rounding only
@@ -1136,7 +1218,7 @@ bool PsaSimulator::updateConcentrationsPsa(std::size_t irxn,
 
     // Loop over products: increase by s
     for (const auto pi : rxn.productIndices) {
-        if (!fixedSpecies_[pi]) {
+        if (fixedSpecies_[pi] == 0u) {
             state[pi] += s;
             if (state[pi] <= threshOcc) {
                 forceUpdate = true;
@@ -1159,10 +1241,13 @@ void PsaSimulator::updateRxnRatesPsa(std::size_t irxn,
     // Recompute propensities only for reactions in the dependency list of irxn.
 
     for (const auto jrxn : rxnUpdateRxn_[irxn]) {
-        double anew = rxnRateScaled(jrxn, state, poplevel, pScaleChecker, scaling[jrxn]);
-        aTot += anew - propensities[jrxn];
-        propensityTree.add(jrxn, anew - propensities[jrxn]);
-        propensities[jrxn] = anew;
+        const double anew = rxnRateScaled(jrxn, state, poplevel, pScaleChecker, scaling[jrxn]);
+        const double delta = anew - propensities[jrxn];
+        if (delta != 0.0) {
+            aTot += delta;
+            propensityTree.add(jrxn, delta);
+            propensities[jrxn] = anew;
+        }
     }
 
     // Error check: recalculate if a_tot goes non-positive (floating point drift)
@@ -1258,7 +1343,7 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
 
     double evalTime = opts.tStart;
     const auto dynResolver = [&](const std::string& name) -> double {
-        if (name == "time" || name == "t") {
+        if (name == "time" || (name == "t" && !tIsUserSymbol_)) {
             return evalTime;
         }
         const auto obsIt = obsNameToIndex.find(name);
@@ -1310,7 +1395,8 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
                 evalArgs.push_back(v);
             }
             return computeScaledTypedPropensity(
-                rxn.statFactor, rxn.reactantIndices, rxn.productIndices,
+                rxn.statFactor, rxn.reactantIndices, rxn.reactantOffsets,
+                rxn.reactantMultiplicities, rxn.productIndices,
                 fixedSpecies_, c, evalArgs, static_cast<int>(rxn.rateLawKind),
                 poplevel, pScaleChecker, rxnScaling);
         }
@@ -1322,7 +1408,8 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         }
         const double effRate = rxn.statFactor * baseVal;
         return computeScaledElementaryPropensity(
-            effRate, rxn.reactantIndices, rxn.productIndices,
+            effRate, rxn.reactantIndices, rxn.reactantOffsets,
+            rxn.reactantMultiplicities, rxn.productIndices,
             c, poplevel, pScaleChecker, rxnScaling);
     };
 
@@ -1339,7 +1426,7 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
 
     double peakATot = aTot;
     std::size_t stepsSinceRebuild = 0;
-    constexpr std::size_t kRebuildInterval = 1024;
+    constexpr std::size_t kRebuildInterval = 4096;
     auto rebuildPropensityTotals = [&]() {
         double exactTotal = 0.0;
         for (std::size_t i = 0; i < nReactions_; ++i) {

@@ -31,6 +31,14 @@
 #include <utility>
 #include <vector>
 
+class TiXmlElement;
+bool createLocalFunction(
+    std::string name, std::string expression,
+    std::vector<std::string>& argNames, std::vector<std::string>& refNames,
+    std::vector<std::string>& refTypes, NFcore::System* system,
+    std::map<std::string, double>& parameter, TiXmlElement* observables,
+    std::map<std::string, int>& allowedStates, bool verbose);
+
 namespace NFinput {
 namespace {
 
@@ -550,7 +558,9 @@ bool addFilters(const CompiledRuleDirection& direction,
                 int& suggestedTraversalLimit,
                 std::string& diagnostic) {
     std::size_t ordinal = 0;
+    int clauseOrdinal = 0;
     for (const auto& filter : direction.filters) {
+        const int clauseId = clauseOrdinal++;
         if (filter.products) {
             if (filter.patternIndex >= direction.productPatterns.size()) {
                 diagnostic = "product filter pattern index is out of range";
@@ -585,28 +595,43 @@ bool addFilters(const CompiledRuleDirection& direction,
                 }
             }
 
+            // For an OR include_products clause, if any bare-molecule pattern
+            // is statically guaranteed present in the RHS product pattern, the
+            // entire include clause is satisfied.
+            if (filter.include) {
+                bool clauseStaticallySatisfied = false;
+                for (const auto& wanted : filter.patterns) {
+                    const bool isBareMolecule =
+                        wanted.molecules().size() == 1 &&
+                        wanted.molecules().front().sites.empty() &&
+                        wanted.compartment().empty() &&
+                        wanted.molecules().front().compartment.empty();
+                    if (!isBareMolecule) continue;
+                    const auto& type = wanted.molecules().front().moleculeType;
+                    if (std::any_of(product.molecules().begin(), product.molecules().end(),
+                                    [&](const auto& molecule) { return molecule.moleculeType == type; })) {
+                        clauseStaticallySatisfied = true;
+                        break;
+                    }
+                }
+                if (clauseStaticallySatisfied) continue;
+            }
+
             for (const auto& wanted : filter.patterns) {
-                // Exact static optimization ONLY when `wanted` is a single bare
-                // unconstrained molecule guaranteed to be present in the static
-                // RHS product pattern (preserves static elimination for e.g.
-                // `A() -> B() exclude_products(1, B())` while never mis-evaluating
-                // runtime context-attached complexes or stateful patterns).
+                // Exact static elimination for bare-molecule exclude_products.
                 const bool isBareMolecule =
                     wanted.molecules().size() == 1 &&
                     wanted.molecules().front().sites.empty() &&
                     wanted.compartment().empty() &&
                     wanted.molecules().front().compartment.empty();
-                if (isBareMolecule) {
+                if (!filter.include && isBareMolecule) {
                     const auto& type = wanted.molecules().front().moleculeType;
                     const bool staticallyGuaranteedPresent = std::any_of(
                         product.molecules().begin(), product.molecules().end(),
                         [&](const auto& molecule) { return molecule.moleculeType == type; });
                     if (staticallyGuaranteedPresent) {
-                        if (!filter.include) {
-                            diagnostic = "__BNG_STATIC_PRODUCT_FILTER_REJECT__";
-                            return false;
-                        }
-                        continue; // include_products statically satisfied
+                        diagnostic = "__BNG_STATIC_PRODUCT_FILTER_REJECT__";
+                        return false;
                     }
                 }
 
@@ -629,7 +654,7 @@ bool addFilters(const CompiledRuleDirection& direction,
                 if (filter.include)
                     transformations.addIncludeProduct(
                         static_cast<int>(filter.patternIndex), filterTemplates.front(),
-                        named, anchorTemplate, anchorAddIndex);
+                        named, anchorTemplate, anchorAddIndex, clauseId);
                 else
                     transformations.addExcludeProduct(
                         static_cast<int>(filter.patternIndex), filterTemplates.front(),
@@ -657,7 +682,7 @@ bool addFilters(const CompiledRuleDirection& direction,
                                   std::to_string(index + 1), filterTemplates[index]);
             if (filter.include)
                 transformations.addIncludeReactant(
-                    static_cast<int>(filter.patternIndex), filterTemplates.front(), named);
+                    static_cast<int>(filter.patternIndex), filterTemplates.front(), named, clauseId);
             else
                 transformations.addExcludeReactant(
                     static_cast<int>(filter.patternIndex), filterTemplates.front(), named);
@@ -870,10 +895,12 @@ bool renderExpression(const CompiledModel& model,
                       std::set<std::string>& functions,
                       std::set<std::string>& localNames,
                       bool& usesTime,
-                      std::string& diagnostic) {
+                      std::string& diagnostic,
+                      std::map<std::string, std::string>* scopedObservableAliases = nullptr) {
     const auto child = [&](const ResolvedExpression& value, std::string& text) {
         return renderExpression(model, value, text, parameters, observables,
-                                functions, localNames, usesTime, diagnostic);
+                                functions, localNames, usesTime, diagnostic,
+                                scopedObservableAliases);
     };
     switch (expression.kind) {
     case ResolvedExpressionKind::Number: {
@@ -891,7 +918,21 @@ bool renderExpression(const CompiledModel& model,
         if (!expression.symbol.has_value()) return false;
         const auto* observable = model.observable(
             bng::compile::ObservableId::fromDenseIndex(expression.symbol->index));
-        if (observable == nullptr || !expression.arguments.empty()) return false;
+        if (observable == nullptr) return false;
+        if (!expression.arguments.empty()) {
+            if (scopedObservableAliases != nullptr &&
+                expression.arguments.size() == 1 &&
+                expression.arguments.front().kind == ResolvedExpressionKind::LocalRef) {
+                const auto& argName = expression.arguments.front().localName;
+                const std::string wrapperName = "__bng3_local_obs_" + observable->name;
+                scopedObservableAliases->emplace(observable->name, wrapperName);
+                functions.insert(wrapperName);
+                localNames.insert(argName);
+                result = wrapperName + "(" + argName + ")";
+                return true;
+            }
+            return false;
+        }
         observables.insert(observable->name); result = observable->name; return true;
     }
     case ResolvedExpressionKind::FunctionRef: {
@@ -1242,9 +1283,11 @@ bool addDynamicCompiledRateFunction(
 
     std::string text;
     std::set<std::string> parameters, observables, functions, localNames;
+    std::map<std::string, std::string> scopedObservableAliases;
     bool usesTime = false;
     if (!renderExpression(model, expression, text, parameters, observables,
-                          functions, localNames, usesTime, diagnostic)) {
+                          functions, localNames, usesTime, diagnostic,
+                          &scopedObservableAliases)) {
         return false;
     }
 
@@ -1300,6 +1343,33 @@ bool addDynamicCompiledRateFunction(
             system.setHasTimeDependentFunctions(true);
         }
         return true;
+    }
+
+    for (const auto& [obsName, wrapperName] : scopedObservableAliases) {
+        if (system.getLocalFunctionByName(wrapperName) != nullptr) continue;
+        std::vector<std::pair<std::string, std::string>> refs{
+            {obsName, "Observable"},
+            {"__arg", "Local"},
+        };
+        std::stable_sort(refs.begin(), refs.end(),
+                         [](const auto& lhs, const auto& rhs) {
+                             return lhs.first.size() > rhs.first.size();
+                         });
+        std::vector<std::string> argNames{"__arg"};
+        std::vector<std::string> refNames, refTypes;
+        for (const auto& [rName, rType] : refs) {
+            refNames.push_back(rName);
+            refTypes.push_back(rType);
+        }
+        std::map<std::string, double> emptyParams;
+        std::map<std::string, int> emptyStates;
+        if (!::createLocalFunction(wrapperName, obsName + "(__arg)", argNames,
+                                   refNames, refTypes, &system, emptyParams,
+                                   nullptr, emptyStates, false) ||
+            system.getLocalFunctionByName(wrapperName) == nullptr) {
+            diagnostic = "failed to register scoped observable wrapper '" + wrapperName + "'";
+            return false;
+        }
     }
 
     for (const auto& dependency : functions) {
@@ -2287,13 +2357,6 @@ struct ExpandedCompiledReactantPattern {
     std::vector<NFcore2::RuntimeComponentNames> assignments;
 };
 
-bool expressionUsesLocalScope(const ResolvedExpression& expression) {
-    if (expression.kind == ResolvedExpressionKind::LocalRef) return true;
-    return std::any_of(
-        expression.arguments.begin(), expression.arguments.end(),
-        [](const auto& argument) { return expressionUsesLocalScope(argument); });
-}
-
 bool hasOnlySymmetricPermutationModifiers(const CompiledRule& rule) {
     return std::all_of(
         rule.modifiers().begin(), rule.modifiers().end(), [](const auto& modifier) {
@@ -2321,38 +2384,160 @@ bool isSymmetricTwoMoleculeUnbinding(const CompiledRuleDirection& direction,
     if (mutation.kind != MutationKind::DeleteBond) return false;
     if (direction.reactantPatterns.size() != 1) return false;
     const auto& pattern = direction.reactantPatterns.front();
-    if (pattern.molecules().size() != 2) return false;
+    const auto& mols = pattern.molecules();
+    const std::size_t nMols = mols.size();
+    if (nMols < 2) return false;
     if (mutation.source.side != PatternSide::Reactant ||
         mutation.partner.side != PatternSide::Reactant ||
         mutation.source.patternIndex != 0 || mutation.partner.patternIndex != 0 ||
-        mutation.source.moleculeIndex == mutation.partner.moleculeIndex) {
+        mutation.source.moleculeIndex == mutation.partner.moleculeIndex ||
+        mutation.source.moleculeIndex >= nMols ||
+        mutation.partner.moleculeIndex >= nMols) {
         return false;
     }
-    const auto& mol0 = pattern.molecules()[0];
-    const auto& mol1 = pattern.molecules()[1];
-    if (mol0.moleculeTypeId != mol1.moleculeTypeId ||
-        mol0.moleculeType != mol1.moleculeType ||
-        mol0.compartment != mol1.compartment ||
-        mol0.compartmentId != mol1.compartmentId) {
-        return false;
-    }
-    using SiteSig = std::tuple<std::string, std::string, int, bool>;
-    auto collectSigs = [&](std::size_t molIdx, const auto& mol) {
-        std::vector<SiteSig> sigs;
-        sigs.reserve(mol.sites.size());
-        for (std::size_t si = 0; si < mol.sites.size(); ++si) {
-            const auto& site = mol.sites[si];
-            const bool isCenter =
-                (molIdx == mutation.source.moleculeIndex && si == mutation.source.siteIndex) ||
-                (molIdx == mutation.partner.moleculeIndex && si == mutation.partner.siteIndex);
-            sigs.emplace_back(
-                site.componentName, site.stateConstraint,
-                static_cast<int>(site.bondKind), isCenter);
+
+    const std::size_t mA = mutation.source.moleculeIndex;
+    const std::size_t sA = mutation.source.siteIndex;
+    const std::size_t mB = mutation.partner.moleculeIndex;
+    const std::size_t sB = mutation.partner.siteIndex;
+    if (sA >= mols[mA].sites.size() || sB >= mols[mB].sites.size()) return false;
+
+    // Collect any ChangeState mutations per (mol, site) so the swap automorphism
+    // must preserve reaction-center state edits too.
+    std::map<std::pair<std::size_t, std::size_t>, std::string> stateEdits;
+    for (const auto& mut : direction.mutations) {
+        if (mut.kind == MutationKind::ChangeState &&
+            mut.source.side == PatternSide::Reactant &&
+            mut.source.patternIndex == 0) {
+            stateEdits[{mut.source.moleculeIndex, mut.source.siteIndex}] = mut.newState;
         }
-        std::sort(sigs.begin(), sigs.end());
-        return sigs;
+    }
+
+    // Build exact bond adjacency across the reactant pattern graph.
+    struct SitePos { std::size_t mol = 0; std::size_t site = 0; };
+    std::map<std::uint64_t, std::vector<SitePos>> bondGroups;
+    for (std::size_t m = 0; m < nMols; ++m) {
+        for (std::size_t s = 0; s < mols[m].sites.size(); ++s) {
+            const auto& site = mols[m].sites[s];
+            if (!site.bondConstraints.empty()) {
+                for (const auto& bc : site.bondConstraints) {
+                    if (bc.kind == BondConstraintKind::Exact && bc.group.value != 0) {
+                        bondGroups[bc.group.value].push_back({m, s});
+                    }
+                }
+            } else if (site.bondKind == BondConstraintKind::Exact && site.bondGroup.value != 0) {
+                bondGroups[site.bondGroup.value].push_back({m, s});
+            }
+        }
+    }
+    std::vector<std::vector<std::vector<SitePos>>> adj(nMols);
+    for (std::size_t m = 0; m < nMols; ++m) adj[m].resize(mols[m].sites.size());
+    for (const auto& [group, endpoints] : bondGroups) {
+        (void)group;
+        if (endpoints.size() == 2) {
+            adj[endpoints[0].mol][endpoints[0].site].push_back(endpoints[1]);
+            adj[endpoints[1].mol][endpoints[1].site].push_back(endpoints[0]);
+        }
+    }
+
+    auto molCompatible = [&](std::size_t u, std::size_t v) {
+        const auto& mu = mols[u];
+        const auto& mv = mols[v];
+        return mu.moleculeTypeId == mv.moleculeTypeId &&
+               mu.moleculeType == mv.moleculeType &&
+               mu.compartment == mv.compartment &&
+               mu.compartmentId == mv.compartmentId &&
+               mu.sites.size() == mv.sites.size();
     };
-    return collectSigs(0, mol0) == collectSigs(1, mol1);
+    auto siteEdit = [&](std::size_t m, std::size_t s) -> std::string {
+        auto it = stateEdits.find({m, s});
+        return it == stateEdits.end() ? std::string() : it->second;
+    };
+    auto siteCompatible = [&](std::size_t mu, std::size_t su, std::size_t mv, std::size_t sv) {
+        const auto& a = mols[mu].sites[su];
+        const auto& b = mols[mv].sites[sv];
+        return a.componentName == b.componentName &&
+               a.stateConstraint == b.stateConstraint &&
+               a.bondKind == b.bondKind &&
+               adj[mu][su].size() == adj[mv][sv].size() &&
+               siteEdit(mu, su) == siteEdit(mv, sv);
+    };
+
+    if (!molCompatible(mA, mB) || !siteCompatible(mA, sA, mB, sB)) return false;
+
+    std::vector<std::size_t> molPerm(nMols, nMols);
+    std::vector<bool> molUsed(nMols, false);
+    std::vector<std::vector<std::size_t>> sitePerm(nMols);
+    std::vector<std::vector<bool>> siteUsed(nMols);
+    for (std::size_t m = 0; m < nMols; ++m) {
+        sitePerm[m].assign(mols[m].sites.size(), mols[m].sites.size());
+        siteUsed[m].assign(mols[m].sites.size(), false);
+    }
+
+    // Fix the swap of the deleted bond endpoints: (mA, sA) <-> (mB, sB).
+    molPerm[mA] = mB;
+    molPerm[mB] = mA;
+    molUsed[mA] = true;
+    molUsed[mB] = true;
+
+    std::function<bool(std::size_t, std::size_t)> searchSites =
+        [&](std::size_t m, std::size_t s) -> bool {
+            while (m < nMols && s >= mols[m].sites.size()) {
+                ++m;
+                s = 0;
+            }
+            if (m == nMols) return true;
+            const std::size_t tm = molPerm[m];
+            const std::size_t nSites = mols[m].sites.size();
+            for (std::size_t ts = 0; ts < nSites; ++ts) {
+                if (m == mA && s == sA && ts != sB) continue;
+                if (m == mB && s == sB && ts != sA) continue;
+                if (siteUsed[tm][ts]) continue;
+                if (!siteCompatible(m, s, tm, ts)) continue;
+
+                bool bondsOk = true;
+                for (const auto& nb : adj[m][s]) {
+                    if (nb.mol < m || (nb.mol == m && nb.site < s)) {
+                        const std::size_t mappedNbMol = molPerm[nb.mol];
+                        const std::size_t mappedNbSite = sitePerm[nb.mol][nb.site];
+                        const auto& targetAdj = adj[tm][ts];
+                        const bool found = std::any_of(
+                            targetAdj.begin(), targetAdj.end(),
+                            [&](const SitePos& p) {
+                                return p.mol == mappedNbMol && p.site == mappedNbSite;
+                            });
+                        if (!found) {
+                            bondsOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (!bondsOk) continue;
+
+                siteUsed[tm][ts] = true;
+                sitePerm[m][s] = ts;
+                if (searchSites(m, s + 1)) return true;
+                sitePerm[m][s] = nSites;
+                siteUsed[tm][ts] = false;
+            }
+            return false;
+        };
+
+    std::function<bool(std::size_t)> searchMols = [&](std::size_t m) -> bool {
+        while (m < nMols && molPerm[m] != nMols) ++m;
+        if (m == nMols) return searchSites(0, 0);
+        for (std::size_t tm = 0; tm < nMols; ++tm) {
+            if (molUsed[tm] || !molCompatible(m, tm)) continue;
+            molUsed[tm] = true;
+            molPerm[m] = tm;
+            if (searchMols(m + 1)) return true;
+            molPerm[m] = nMols;
+            molUsed[tm] = false;
+        }
+        return false;
+    };
+
+    return searchMols(0);
 }
 
 bool buildExpandedCompiledReactants(
@@ -2463,11 +2648,7 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
         !hasOnlySymmetricPermutationModifiers(rule)) {
         return SymmetricCompiledExpansionResult::NotApplicable;
     }
-    // The legacy permutation path covers ordinary expression rates.  Keep
-    // specialized kinetics on their dedicated/compatibility paths until their
-    // symmetric parity fixtures exist.
-    if (direction.rateLaw->kind != bng::compile::RateLawKind::Expression ||
-        expressionUsesLocalScope(direction.rateLaw->resolvedExpression())) {
+    if (direction.rateLaw->kind != bng::compile::RateLawKind::Expression) {
         return SymmetricCompiledExpansionResult::NotApplicable;
     }
 
@@ -2482,50 +2663,46 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
                direction.wholeSpeciesDeletions.end();
     };
 
-    std::vector<const bng::compile::MutationSignature*> nonDeleteMutations;
+    std::vector<const bng::compile::MutationSignature*> stateMutations;
+    std::vector<const bng::compile::MutationSignature*> bondMutations;
     std::vector<const bng::compile::MutationSignature*> deleteMutations;
     for (const auto& mutation : direction.mutations) {
         if (mutation.kind == MutationKind::DeleteMolecule) {
             deleteMutations.push_back(&mutation);
         } else if (mutation.kind == MutationKind::AddMolecule) {
             return SymmetricCompiledExpansionResult::NotApplicable;
+        } else if (mutation.kind == MutationKind::ChangeState) {
+            stateMutations.push_back(&mutation);
+        } else if (mutation.kind == MutationKind::AddBond ||
+                   mutation.kind == MutationKind::DeleteBond) {
+            bondMutations.push_back(&mutation);
         } else {
-            nonDeleteMutations.push_back(&mutation);
+            return SymmetricCompiledExpansionResult::NotApplicable;
         }
     }
 
-    enum class CenterKind { State, Bond };
-    CenterKind centerKind = CenterKind::State;
     std::set<PatternSiteRef> reactionCenter;
     std::optional<std::pair<PatternSiteRef, PatternSiteRef>> symmetricIntraBond;
-    const bng::compile::MutationSignature* bondMutation = nullptr;
-    if (!nonDeleteMutations.empty() &&
-        std::all_of(nonDeleteMutations.begin(), nonDeleteMutations.end(),
-                    [](const bng::compile::MutationSignature* mutation) {
-                        return mutation->kind == MutationKind::ChangeState;
-                    })) {
-        for (const bng::compile::MutationSignature* mutation : nonDeleteMutations) {
-            if (mutation->source.side != PatternSide::Reactant ||
-                !reactionCenter.insert(mutation->source).second) {
-                return SymmetricCompiledExpansionResult::NotApplicable;
-            }
-        }
-    } else if (nonDeleteMutations.size() == 1 &&
-               (nonDeleteMutations.front()->kind == MutationKind::AddBond ||
-                nonDeleteMutations.front()->kind == MutationKind::DeleteBond)) {
-        centerKind = CenterKind::Bond;
-        bondMutation = nonDeleteMutations.front();
-        if (bondMutation->source.side != PatternSide::Reactant ||
-            bondMutation->partner.side != PatternSide::Reactant) {
+    const bng::compile::MutationSignature* singleBondMutation = nullptr;
+    for (const bng::compile::MutationSignature* mutation : stateMutations) {
+        if (mutation->source.side != PatternSide::Reactant) {
             return SymmetricCompiledExpansionResult::NotApplicable;
         }
-        reactionCenter.insert(bondMutation->source);
-        reactionCenter.insert(bondMutation->partner);
-        if (sitesSymmetricForIntraBond(direction, bondMutation->source, bondMutation->partner)) {
-            symmetricIntraBond = std::make_pair(bondMutation->source, bondMutation->partner);
+        reactionCenter.insert(mutation->source);
+    }
+    for (const bng::compile::MutationSignature* mutation : bondMutations) {
+        if (mutation->source.side != PatternSide::Reactant ||
+            mutation->partner.side != PatternSide::Reactant) {
+            return SymmetricCompiledExpansionResult::NotApplicable;
         }
-    } else {
-        return SymmetricCompiledExpansionResult::NotApplicable;
+        reactionCenter.insert(mutation->source);
+        reactionCenter.insert(mutation->partner);
+    }
+    if (bondMutations.size() == 1) {
+        singleBondMutation = bondMutations.front();
+        if (sitesSymmetricForIntraBond(direction, singleBondMutation->source, singleBondMutation->partner)) {
+            symmetricIntraBond = std::make_pair(singleBondMutation->source, singleBondMutation->partner);
+        }
     }
     if (reactionCenter.empty()) return SymmetricCompiledExpansionResult::NotApplicable;
 
@@ -2555,13 +2732,15 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
     double orbitSymmetryFactor = 1.0;
     if (!hasModifier(rule, ModifierKind::TotalRate)) {
         orbitSymmetryFactor *= direction.wholeReactantPermutationFactor();
-        if (bondMutation != nullptr && isSymmetricTwoMoleculeUnbinding(direction, *bondMutation)) {
+        if (singleBondMutation != nullptr &&
+            isSymmetricTwoMoleculeUnbinding(direction, *singleBondMutation)) {
             orbitSymmetryFactor *= 0.5;
         }
     }
 
     const std::map<PatternMoleculeRef, std::size_t, MoleculeRefLess> emptyAdded;
     std::vector<std::size_t> selected(expandedPatterns.size(), 0);
+    std::vector<std::pair<NFcore::ReactionClass*, std::vector<std::size_t>>> createdReactions;
     std::size_t reactionOrdinal = 0;
     std::function<bool(std::size_t)> addCombination = [&](std::size_t patternIndex) {
         if (patternIndex < expandedPatterns.size()) {
@@ -2668,55 +2847,56 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
         };
 
         bool applied = true;
-        if (centerKind == CenterKind::State) {
-            for (const bng::compile::MutationSignature* mutation : nonDeleteMutations) {
-                NFcore::TemplateMolecule* target = nullptr;
-                std::string component;
-                if (!runtimeComponent(mutation->source, target, component)) {
-                    applied = false;
-                    break;
-                }
-                try {
-                    if (mutation->newState == "PLUS") {
-                        applied = transformations->addIncrementStateTransform(
-                            target, component);
-                    } else if (mutation->newState == "MINUS") {
-                        applied = transformations->addDecrementStateTransform(
-                            target, component);
-                    } else {
-                        applied = transformations->addStateChangeTransform(
-                            target, component, mutation->newState);
-                    }
-                } catch (const std::exception& error) {
-                    diagnostic = error.what();
-                    applied = false;
-                }
-                if (!applied) break;
+        for (const bng::compile::MutationSignature* mutation : stateMutations) {
+            NFcore::TemplateMolecule* target = nullptr;
+            std::string component;
+            if (!runtimeComponent(mutation->source, target, component)) {
+                applied = false;
+                break;
             }
-        } else {
+            try {
+                if (mutation->newState == "PLUS") {
+                    applied = transformations->addIncrementStateTransform(
+                        target, component);
+                } else if (mutation->newState == "MINUS") {
+                    applied = transformations->addDecrementStateTransform(
+                        target, component);
+                } else {
+                    applied = transformations->addStateChangeTransform(
+                        target, component, mutation->newState);
+                }
+            } catch (const std::exception& error) {
+                diagnostic = error.what();
+                applied = false;
+            }
+            if (!applied) break;
+        }
+        for (const bng::compile::MutationSignature* bondMutation : bondMutations) {
+            if (!applied) break;
             NFcore::TemplateMolecule* lhs = nullptr;
             NFcore::TemplateMolecule* rhs = nullptr;
             std::string lhsName, rhsName;
             if (bondMutation->kind == MutationKind::DeleteBond &&
                 (wholeSpeciesDeletion(bondMutation->source.patternIndex) ||
                  wholeSpeciesDeletion(bondMutation->partner.patternIndex))) {
-                applied = true;
-            } else if (!runtimeComponent(bondMutation->source, lhs, lhsName) ||
-                       !runtimeComponent(bondMutation->partner, rhs, rhsName)) {
+                continue;
+            }
+            if (!runtimeComponent(bondMutation->source, lhs, lhsName) ||
+                !runtimeComponent(bondMutation->partner, rhs, rhsName)) {
                 applied = false;
-            } else {
-                try {
-                    const auto [separates, staysConnected] =
-                        unbindingProductRelation(moleculeMappings, bondMutation->source, bondMutation->partner);
-                    applied = bondMutation->kind == MutationKind::AddBond
-                        ? transformations->addBindingTransform(
-                              lhs, lhsName, rhs, rhsName)
-                        : transformations->addUnbindingTransform(
-                              lhs, lhsName, rhs, rhsName, separates, staysConnected);
-                } catch (const std::exception& error) {
-                    diagnostic = error.what();
-                    applied = false;
-                }
+                break;
+            }
+            try {
+                const auto [separates, staysConnected] =
+                    unbindingProductRelation(moleculeMappings, bondMutation->source, bondMutation->partner);
+                applied = bondMutation->kind == MutationKind::AddBond
+                    ? transformations->addBindingTransform(
+                          lhs, lhsName, rhs, rhsName)
+                    : transformations->addUnbindingTransform(
+                          lhs, lhsName, rhs, rhsName, separates, staysConnected);
+            } catch (const std::exception& error) {
+                diagnostic = error.what();
+                applied = false;
             }
         }
         if (applied && !deleteMutations.empty()) {
@@ -2745,10 +2925,7 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             }
         }
         if (!applied) {
-            if (diagnostic.empty()) diagnostic =
-                centerKind == CenterKind::State
-                    ? "could not add symmetric state-change transformation"
-                    : "could not add symmetric bond transformation";
+            if (diagnostic.empty()) diagnostic = "could not add symmetric reaction-center transformation";
             delete transformations;
             return false;
         }
@@ -2789,6 +2966,7 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             return true;
         }
         system.addReaction(reaction);
+        createdReactions.emplace_back(reaction, selected);
         if (verbose) {
             std::cerr << "[nfsim/compiled] reaction " << reaction->getName()
                       << " (compiled symmetric permutation)\n";
@@ -2797,6 +2975,30 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
     };
 
     if (!addCombination(0)) return SymmetricCompiledExpansionResult::Error;
+
+    // Wire permutation siblings across expanded reactions so MatchOnce / whole-species
+    // deletion counts matches across all symmetric site permutations of each reactant slot.
+    if (createdReactions.size() > 1) {
+        const std::size_t nSlots = expandedPatterns.size();
+        for (std::size_t p = 0; p < createdReactions.size(); ++p) {
+            std::vector<std::vector<NFcore::ReactionClass*>> siblings(nSlots);
+            for (std::size_t r = 0; r < nSlots; ++r) {
+                for (std::size_t q = 0; q < createdReactions.size(); ++q) {
+                    if (q == p || createdReactions[q].second[r] == createdReactions[p].second[r]) continue;
+                    bool othersAlike = true;
+                    for (std::size_t r2 = 0; r2 < nSlots; ++r2) {
+                        if (r2 != r && createdReactions[q].second[r2] != createdReactions[p].second[r2]) {
+                            othersAlike = false;
+                            break;
+                        }
+                    }
+                    if (othersAlike) siblings[r].push_back(createdReactions[q].first);
+                }
+            }
+            createdReactions[p].first->setPermutationSiblings(siblings);
+        }
+    }
+
     return SymmetricCompiledExpansionResult::Added;
 }
 

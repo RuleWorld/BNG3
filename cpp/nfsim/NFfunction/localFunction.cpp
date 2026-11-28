@@ -23,7 +23,7 @@ using namespace NFcore;
 
 namespace {
 
-std::string normalizeTimeCalls(const std::string& expression) {
+std::string normalizeTimeCalls(const std::string& expression, bool allowBareT = true) {
 	std::string normalized;
 	normalized.reserve(expression.size());
 	std::size_t index = 0;
@@ -42,7 +42,7 @@ std::string normalizeTimeCalls(const std::string& expression) {
 				   std::isspace(static_cast<unsigned char>(expression[lookahead]))) {
 				++lookahead;
 			}
-			if ((token == "time" || token == "t") && lookahead < expression.size() &&
+			if ((token == "time" || (allowBareT && token == "t")) && lookahead < expression.size() &&
 				expression[lookahead] == '(') {
 				std::size_t close = lookahead + 1;
 				while (close < expression.size() &&
@@ -269,8 +269,16 @@ void LocalFunction::prepareForSimulation(System *s) {
 		if (this->isTimeDependent) {
 			double *currentTime = s->getCurrentTimePtr();
 			p->DefineVar("time", currentTime);
-			p->DefineVar("t", currentTime);
-			expression = normalizeTimeCalls(expression);
+			const bool tIsUserSymbol =
+				s->hasParameter("t") ||
+				s->getObservableByName("t") != nullptr ||
+				s->getGlobalFunctionByName("t") != nullptr ||
+				s->getCompositeFunctionByName("t") != nullptr ||
+				s->getLocalFunctionByName("t") != nullptr;
+			if (!tIsUserSymbol) {
+				p->DefineVar("t", currentTime);
+			}
+			expression = normalizeTimeCalls(expression, !tIsUserSymbol);
 		}
 		if (this->fileFunc && !this->ctrName.empty()) {
 			p->DefineConst(this->ctrName, 0.0);
@@ -309,9 +317,15 @@ double LocalFunction::evaluateWithoutUpdating(Molecule *m, int scope)
 		for (unsigned int i = 0; i < n_varRefs; ++i) {
 			if (varLocalObservables[i] == 0) continue;
 			if (varLocalObservables[i]->getType() == Observable::MOLECULES) {
-				for (Molecule *speciesMolecule : speciesMolecules) {
+				if (varLocalObservables[i]->usesComplexTracking()) {
+					auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
 					varLocalObservables[i]->straightAdd(
-						varLocalObservables[i]->isObservable(speciesMolecule));
+						molObs->isObservableMembers(speciesMolecules));
+				} else {
+					for (Molecule *speciesMolecule : speciesMolecules) {
+						varLocalObservables[i]->straightAdd(
+							varLocalObservables[i]->isObservable(speciesMolecule));
+					}
 				}
 			} else if (varLocalObservables[i]->getType() == Observable::SPECIES) {
 				auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
@@ -460,9 +474,14 @@ double LocalFunction::evaluateOn(Molecule *m, int scope) {
 		for(unsigned int i=0; i<n_varRefs; i++) {
 			if(varLocalObservables[i]==0) continue;
 			if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-				for(molIter=molList.begin(); molIter!=molList.end(); molIter++) {
-					const int matches = varLocalObservables[i]->isObservable((*molIter));
-					varLocalObservables[i]->straightAdd(matches);
+				if (varLocalObservables[i]->usesComplexTracking()) {
+					auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+					varLocalObservables[i]->straightAdd(molObs->isObservableMembers(molList));
+				} else {
+					for(molIter=molList.begin(); molIter!=molList.end(); molIter++) {
+						const int matches = varLocalObservables[i]->isObservable((*molIter));
+						varLocalObservables[i]->straightAdd(matches);
+					}
 				}
 			} else if(varLocalObservables[i]->getType()==Observable::SPECIES) {
 				auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
@@ -558,10 +577,15 @@ double LocalFunction::evaluateOn(Molecule *m, const list <Molecule *> &members) 
 	for(unsigned int i=0; i<n_varRefs; i++) {
 		if(varLocalObservables[i]==0) continue;
 		if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-			for(list<Molecule *>::const_iterator memberIter=members.begin();
-					memberIter!=members.end(); ++memberIter) {
-				const int matches = varLocalObservables[i]->isObservable(*memberIter);
-				varLocalObservables[i]->straightAdd(matches);
+			if (varLocalObservables[i]->usesComplexTracking()) {
+				auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+				varLocalObservables[i]->straightAdd(molObs->isObservableMembers(members));
+			} else {
+				for(list<Molecule *>::const_iterator memberIter=members.begin();
+						memberIter!=members.end(); ++memberIter) {
+					const int matches = varLocalObservables[i]->isObservable(*memberIter);
+					varLocalObservables[i]->straightAdd(matches);
+				}
 			}
 		} else if(varLocalObservables[i]->getType()==Observable::SPECIES) {
 			auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
@@ -617,9 +641,14 @@ double LocalFunction::evaluateOn(Complex *c) {
 	for(unsigned int i=0; i<n_varRefs; i++) {
 		if(varLocalObservables[i]==0) continue;
 		if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-			for ( molIter = (c->complexMembers).begin(); molIter!=(c->complexMembers).end(); ++molIter) {
-				const int matches = varLocalObservables[i]->isObservable((*molIter));
-				varLocalObservables[i]->straightAdd(matches);
+			if (varLocalObservables[i]->usesComplexTracking()) {
+				auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+				varLocalObservables[i]->straightAdd(molObs->isObservableMembers(c->complexMembers));
+			} else {
+				for ( molIter = (c->complexMembers).begin(); molIter!=(c->complexMembers).end(); ++molIter) {
+					const int matches = varLocalObservables[i]->isObservable((*molIter));
+					varLocalObservables[i]->straightAdd(matches);
+				}
 			}
 		} else if(varLocalObservables[i]->getType()==Observable::SPECIES) {
 			auto *specObs = static_cast<SpeciesObservable *>(varLocalObservables[i]);
@@ -846,7 +875,7 @@ void LocalFunction::fileUpdate(double ctrVal)
 	if(eLevel<0 || eLevel>1) {
 		cout<<"Error when setting evaluation level of function: "<<getNiceName();
 		cout<<"\nEvaluation level given was:"<<eLevel<<" but currently only supports levels of 0 or 1."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim function runtime error at line 878");
 	}
 
 	this->evaluationLevel = eLevel;
@@ -877,7 +906,7 @@ int LocalFunction::getIndexOfTypeIFunctionValue(Molecule *m) {
 	}
 	cout<<"Error when getting the index of a Type I function value in LocalFunction:"<<endl;
 	cout<<"Could not find the molecule type: '"<<m->getMoleculeType()->getName()<<"' as a type I molecule of this function: "<<this->getNiceName()<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim function runtime error at line 909");
 }
 */
 

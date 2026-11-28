@@ -130,13 +130,24 @@ void fillDoubleFields(BatchSsaMetrics& m) {
             m.timePointsDouble[t] = static_cast<double>(m.timePoints[t]);
     }
 
-    m.meanObservables.resize(T, std::vector<double>(G));
-    m.stdObservables.resize(T, std::vector<double>(G));
-    for (std::size_t t = 0; t < T; ++t)
-        for (std::size_t g = 0; g < G; ++g) {
-            m.meanObservables[t][g] = static_cast<double>(m.observableMeans[t][g]);
-            m.stdObservables[t][g]  = static_cast<double>(m.observableStdDevs[t][g]);
-        }
+    const bool hasExactMeans =
+        m.meanObservables.size() == T &&
+        (T == 0 || m.meanObservables[0].size() == G);
+    if (!hasExactMeans) {
+        m.meanObservables.assign(T, std::vector<double>(G));
+        for (std::size_t t = 0; t < T; ++t)
+            for (std::size_t g = 0; g < G; ++g)
+                m.meanObservables[t][g] = static_cast<double>(m.observableMeans[t][g]);
+    }
+    const bool hasExactStds =
+        m.stdObservables.size() == T &&
+        (T == 0 || m.stdObservables[0].size() == G);
+    if (!hasExactStds) {
+        m.stdObservables.assign(T, std::vector<double>(G));
+        for (std::size_t t = 0; t < T; ++t)
+            for (std::size_t g = 0; g < G; ++g)
+                m.stdObservables[t][g] = static_cast<double>(m.observableStdDevs[t][g]);
+    }
 
     // meanSpecies/stdSpecies: backends that record a full species time grid
     // (including the GPU batch kernels) already populated these fields; never
@@ -258,6 +269,13 @@ struct BatchVmCompiler {
     void emitConst(double value) {
         const float f = checkedFloat32Constant(
             value, "functional rate of reaction " + std::to_string(reactionIndex));
+        if (std::trunc(value) == value && std::abs(value) > 16777216.0 &&
+            static_cast<double>(f) != value) {
+            throw std::runtime_error(
+                "Batch SSA: integer constant in functional rate of reaction " +
+                std::to_string(reactionIndex) +
+                " exceeds float32 exact integer range (2^24); failing closed to CPU.");
+        }
         emitOp(kBatchVmConst, +1, 0u, f);
     }
 
@@ -958,6 +976,9 @@ CpuBatchSsaSimulator::CpuBatchSsaSimulator(const ast::Model& model, const Genera
 }
 
 BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions& options) {
+    if (options.nSteps <= 0) {
+        throw std::runtime_error("n_steps must be positive");
+    }
     auto tStartTotal = std::chrono::high_resolution_clock::now();
 
     auto tStartPrep = std::chrono::high_resolution_clock::now();
@@ -1057,13 +1078,19 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     metrics.eventsPerSecTotal = (totalEvents / (totalMs / 1000.0));
     metrics.memoryUsageBytes = sizeof(OdeIntegrator) + options.batchSize * (numSpecies * sizeof(int32_t) + numObs * sizeof(float));
 
-    // Compute means and standard deviations
+    // Compute means and standard deviations in full double precision
     metrics.observableMeans.resize(numPoints, std::vector<float>(numObs, 0.0f));
     metrics.observableStdDevs.resize(numPoints, std::vector<float>(numObs, 0.0f));
+    metrics.meanObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
+    metrics.stdObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
     for (std::size_t step = 0; step < numPoints; ++step) {
         for (std::size_t g = 0; g < numObs; ++g) {
-            metrics.observableMeans[step][g] = static_cast<float>(moments[step][g].average());
-            metrics.observableStdDevs[step][g] = static_cast<float>(moments[step][g].standardDeviation());
+            const double mean = moments[step][g].average();
+            const double stdDev = moments[step][g].standardDeviation();
+            metrics.meanObservables[step][g] = mean;
+            metrics.stdObservables[step][g] = stdDev;
+            metrics.observableMeans[step][g] = static_cast<float>(mean);
+            metrics.observableStdDevs[step][g] = static_cast<float>(stdDev);
         }
     }
     detail::fillDoubleFields(metrics);
@@ -1071,6 +1098,9 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
 }
 
 BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& options, unsigned int numThreads) {
+    if (options.nSteps <= 0) {
+        throw std::runtime_error("n_steps must be positive");
+    }
     auto tStartTotal = std::chrono::high_resolution_clock::now();
 
     auto tStartPrep = std::chrono::high_resolution_clock::now();
@@ -1207,10 +1237,16 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
 
     metrics.observableMeans.resize(numPoints, std::vector<float>(numObs, 0.0f));
     metrics.observableStdDevs.resize(numPoints, std::vector<float>(numObs, 0.0f));
+    metrics.meanObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
+    metrics.stdObservables.resize(numPoints, std::vector<double>(numObs, 0.0));
     for (std::size_t step = 0; step < numPoints; ++step) {
         for (std::size_t g = 0; g < numObs; ++g) {
-            metrics.observableMeans[step][g] = static_cast<float>(moments[step][g].average());
-            metrics.observableStdDevs[step][g] = static_cast<float>(moments[step][g].standardDeviation());
+            const double mean = moments[step][g].average();
+            const double stdDev = moments[step][g].standardDeviation();
+            metrics.meanObservables[step][g] = mean;
+            metrics.stdObservables[step][g] = stdDev;
+            metrics.observableMeans[step][g] = static_cast<float>(mean);
+            metrics.observableStdDevs[step][g] = static_cast<float>(stdDev);
         }
     }
     detail::fillDoubleFields(metrics);

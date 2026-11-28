@@ -16,7 +16,7 @@ using namespace mu;
 
 namespace {
 
-std::string normalizeTimeCalls(const std::string& expression) {
+std::string normalizeTimeCalls(const std::string& expression, bool allowBareT = true) {
 	std::string normalized;
 	normalized.reserve(expression.size());
 	std::size_t index = 0;
@@ -35,7 +35,7 @@ std::string normalizeTimeCalls(const std::string& expression) {
 				   std::isspace(static_cast<unsigned char>(expression[lookahead]))) {
 				++lookahead;
 			}
-			if ((token == "time" || token == "t") && lookahead < expression.size() &&
+			if ((token == "time" || (allowBareT && token == "t")) && lookahead < expression.size() &&
 				expression[lookahead] == '(') {
 				std::size_t close = lookahead + 1;
 				while (close < expression.size() &&
@@ -406,7 +406,7 @@ void CompositeFunction::finalizeInitialization(System *s)
 		} catch (std::runtime_error e) {
 			cerr<<"When referencing a reactant, you must include the reactant number"<<endl;
 			cerr<<e.what()<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim function runtime error at line 409");
 		}
 
 		bool isTwoDigitNumber = true;
@@ -423,7 +423,7 @@ void CompositeFunction::finalizeInitialization(System *s)
 
 		if(isTwoDigitNumber) {
 			cerr<<"When referencing a reactant, you can only reference reactant numbers up to 9."<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim function runtime error at line 426");
 		}
 
 		if(iOneDigit>maxReactantIndex) maxReactantIndex = iOneDigit;
@@ -490,8 +490,16 @@ void CompositeFunction::prepareForSimulation(System *s)
 		if (this->ctrType == "System") {
 			double *currentTime = s->getCurrentTimePtr();
 			p->DefineVar("time", currentTime);
-			p->DefineVar("t", currentTime);
-			expression = normalizeTimeCalls(expression);
+			const bool tIsUserSymbol =
+				s->hasParameter("t") ||
+				s->getObservableByName("t") != nullptr ||
+				s->getGlobalFunctionByName("t") != nullptr ||
+				s->getCompositeFunctionByName("t") != nullptr ||
+				s->getLocalFunctionByName("t") != nullptr;
+			if (!tIsUserSymbol) {
+				p->DefineVar("t", currentTime);
+			}
+			expression = normalizeTimeCalls(expression, !tIsUserSymbol);
 		}
 
 		if (this->fileFunc && !this->ctrName.empty()) {
@@ -505,7 +513,7 @@ void CompositeFunction::prepareForSimulation(System *s)
 		cout<<"Error preparing function "<<name<<" in class CompositeFunction!!  This is what happened:"<<endl;
 		cout<< "  "<<e.GetMsg() << endl;
 		cout<<"Quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim function runtime error at line 516");
 	}
 
 
@@ -592,6 +600,17 @@ void CompositeFunction::addTypeIMoleculeDependency(MoleculeType *mt) {
 }
 
 bool CompositeFunction::hasTimeDependentLocalFunction() const {
+	if (this->ctrType == "System") return true;
+	for (int i = 0; i < n_gfs; ++i) {
+		if (gfs[i] != nullptr && gfs[i]->getCtrType() == "System") {
+			return true;
+		}
+	}
+	for (int i = 0; i < n_cfs; ++i) {
+		if (cfs[i] != nullptr && cfs[i]->hasTimeDependentLocalFunction()) {
+			return true;
+		}
+	}
 	for (int i = 0; i < n_lfs; ++i) {
 		if (lfs[i] != nullptr && lfs[i]->getTimeDependent() && lfs[i]->p != nullptr) {
 			return true;
@@ -654,7 +673,7 @@ double CompositeFunction::evaluateOn(Molecule **molList, int *scope, int *curRea
 			cout<<"Error evaluating composite function: "<<name<<endl;
 			cout<<"This function depends on local functions, but you gave no molecules"<<endl;
 			cout<<"or scope when calling this function.  Time to quit."<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim function runtime error at line 676");
 		}
 
 	}
@@ -714,7 +733,7 @@ void CompositeFunction::setInterpolationMethod(string method) {
 		cerr<<"Error preparing function "<<name<<" in class CompositeFunction!!"<<endl;
 		cerr<<"Unsupported TFUN interpolation method '"<<method<<"'."<<endl;
 		cerr<<"Quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim function runtime error at line 736");
 	}
 	this->interpolationMethod = normalized;
 }
@@ -777,7 +796,7 @@ double CompositeFunction::getCounterValue() {
 			cerr<<"Error preparing function "<<name<<" in class CompositeFunction!!"<<endl;
 			cerr<<"Function TFUN counter pointer is null."<<endl;
 			cerr<<"Quitting."<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim function runtime error at line 799");
 		}
 		ctrVal = FuncFactory::Eval(this->funcPtr->p);
 	} else if (ctrType == "Observable") {
@@ -785,7 +804,7 @@ double CompositeFunction::getCounterValue() {
 			cerr<<"Error preparing function "<<name<<" in class CompositeFunction!!"<<endl;
 			cerr<<"Observable TFUN counter pointer is null."<<endl;
 			cerr<<"Quitting."<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim function runtime error at line 807");
 		}
 		ctrVal = (*counter);
 	} else if (ctrType == "System") {
@@ -793,7 +812,7 @@ double CompositeFunction::getCounterValue() {
 			cerr<<"Error preparing function "<<name<<" in class CompositeFunction!!"<<endl;
 			cerr<<"System TFUN counter pointer is null."<<endl;
 			cerr<<"Quitting."<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim function runtime error at line 815");
 		}
 		ctrVal = this->sysPtr->getCurrentTime();
 	} else if (ctrType == "Parameter") {
@@ -801,14 +820,14 @@ double CompositeFunction::getCounterValue() {
 			cerr<<"Error preparing function "<<name<<" in class CompositeFunction!!"<<endl;
 			cerr<<"Parameter TFUN counter is not configured."<<endl;
 			cerr<<"Quitting."<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim function runtime error at line 823");
 		}
 		ctrVal = this->sysPtr->getParameter(counterParamName);
 	} else {
 		cerr<<"Error preparing function "<<name<<" in class CompositeFunction!!"<<endl;
 		cerr<<"TFUN counter type '"<<ctrType<<"' is not supported."<<endl;
 		cerr<<"Quitting."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim function runtime error at line 830");
 	}
 	return ctrVal;
 }
@@ -817,7 +836,7 @@ void CompositeFunction::fileUpdate() {
 		cerr << "Error in function " << this->name << " in class CompositeFunction!!" << endl;
 		cerr << "Data for file update is empty or malformed." << endl;
 		cerr << "Quitting." << endl;
-		exit(1);
+		throw std::runtime_error("NFsim function runtime error at line 839");
 	}
 
 	double ctrVal = this->getCounterValue();

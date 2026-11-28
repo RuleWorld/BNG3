@@ -6,6 +6,7 @@
  */
 
 #include "moleculeCreator.hh"
+#include <stdexcept>
 
 using namespace NFcore;
 
@@ -204,7 +205,7 @@ MoleculeCreator::map_molecule()
 				{
 					cerr << "!! While initializing MoleculeCreator: found multiple populations that match template!\n"
 					     << "Not sure what to do... Quitting." << endl;
-					exit(1);
+					throw std::runtime_error("NFsim runtime error in NFreactions/transformations/moleculeCreator.cpp:207");
 
 				}
 				// save this molecule pointer
@@ -218,7 +219,7 @@ MoleculeCreator::map_molecule()
 		cerr << "!! While initializing MoleculeCreator: could not find molecule matching template!\n"
 			 << "(HINT: Try adding the molecule to seed species block in model file.)\n"
 		     << "Not sure what to do... Quitting." << endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/transformations/moleculeCreator.cpp:221");
 	}
 
 	return found_mol;

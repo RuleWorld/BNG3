@@ -3,6 +3,7 @@
 #include "../../NFcore/compartment.hh"
 #include <memory>
 #include <queue>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -197,7 +198,7 @@ TemplateMolecule * TransformationSet::getTemplateMolecule( unsigned int reactant
 
 bool TransformationSet::addStateChangeTransform(TemplateMolecule *t, string cName, int finalStateValue)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 201"); }
 	// 1) Check that the template molecule is contained in one of the reactant templates we have
 	int reactantIndex = find(t);
 	if(reactantIndex==-1) {
@@ -224,7 +225,7 @@ bool TransformationSet::addStateChangeTransform(TemplateMolecule *t, string cNam
 
 bool TransformationSet::addLocalFunctionReference(TemplateMolecule *t, string PointerName, int scope)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 228"); }
 	int reactantIndex = find(t);
 	if(reactantIndex==-1) {
 		cerr<<"Couldn't find the template you gave me!  In transformation set - addStateChangeTransform!\n";
@@ -244,7 +245,7 @@ bool TransformationSet::addLocalFunctionReference(TemplateMolecule *t, string Po
 
 bool TransformationSet::addIncrementStateTransform(TemplateMolecule *t, string cName)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 248"); }
 	// 1) Check that the template molecule is contained in one of the reactant templates we have
 	int reactantIndex = find(t);
 	if(reactantIndex==-1) {
@@ -269,7 +270,7 @@ bool TransformationSet::addIncrementStateTransform(TemplateMolecule *t, string c
 }
 bool TransformationSet::addDecrementStateTransform(TemplateMolecule *t, string cName)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 273"); }
 	// 1) Check that the template molecule is contained in one of the reactant templates we have
 	int reactantIndex = find(t);
 	if(reactantIndex==-1) {
@@ -305,7 +306,7 @@ bool TransformationSet::addStateChangeTransform(TemplateMolecule *t, string cNam
 
 bool TransformationSet::addBindingTransformImpl(TemplateMolecule *t1, string bSiteName1, TemplateMolecule *t2, string bSiteName2, bool isNewMolecule)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 309"); }
 	//Again, first find the reactants that the binding pertains to
 	int reactantIndex1 = find(t1);
 	int reactantIndex2 = find(t2);
@@ -373,7 +374,7 @@ bool TransformationSet::addNewMoleculeBindingTransform(TemplateMolecule *t1, str
 
 bool TransformationSet::addUnbindingTransform(TemplateMolecule *t, string bSiteName, TemplateMolecule *t2, string bSiteName2, bool separatesProducts, bool keepsProductsConnected)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 377"); }
 
 	TemplateMolecule *tToTransform = 0;
 	if(t==0 && t2==0) {
@@ -455,7 +456,7 @@ bool TransformationSet::addUnbindingTransform(TemplateMolecule *t, string bSiteN
 	@author Michael Sneddon
 */
 bool TransformationSet::addDeleteMolecule(TemplateMolecule *t, int deletionType) {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 459"); }
 	int reactantIndex = find(t);
 	if(reactantIndex==-1) {
 		cerr<<"Couldn't find the template you gave me!  In transformation set - addDeleteMolecule!"<<endl;
@@ -480,7 +481,7 @@ bool TransformationSet::addDeleteMolecule(TemplateMolecule *t, int deletionType)
 
 bool TransformationSet::addSurvivorOfDeletedMolecule(TemplateMolecule *survivor, int cluster, int productPattern)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 484"); }
 	int reactantIndex = find(survivor);
 	if(reactantIndex==-1) {
 		cerr<<"Couldn't find the template you gave me!  In transformation set - addSurvivorOfDeletedMolecule!"<<endl;
@@ -515,7 +516,7 @@ bool TransformationSet::addSurvivorOfDeletedMolecule(TemplateMolecule *survivor,
 
 bool TransformationSet::addProductPlacement(TemplateMolecule *t, int productPattern, int group)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 519"); }
 	int reactantIndex = find(t);
 	if(reactantIndex<0 || reactantIndex>=(int)n_reactants) {
 		cerr<<"Couldn't find the template you gave me!  In transformation set - addProductPlacement!"<<endl;
@@ -557,7 +558,7 @@ bool TransformationSet::deletesWholeSpecies(unsigned int reactantIndex) const
 
 bool TransformationSet::addMoveTransform(TemplateMolecule *t, Compartment *c, bool moveConnected)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 561"); }
 	int reactantIndex = find(t);
 	if(reactantIndex==-1) {
 		cerr<<"Couldn't find the template you gave me!  In transformation set - addMoveTransform!\n";
@@ -593,7 +594,7 @@ bool TransformationSet::addMoveTransform(TemplateMolecule *t, Compartment *c, bo
 */
 bool TransformationSet::addDecrementPopulation(TemplateMolecule *t)
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 597"); }
 	int reactantIndex = find(t);
 	if(reactantIndex==-1) {
 		cerr<<"Couldn't find the template you gave me!  In transformation set - addDecrementPopulation!"<<endl;
@@ -615,7 +616,7 @@ bool TransformationSet::addDecrementPopulation(TemplateMolecule *t)
 
 bool TransformationSet::addAddSpecies( SpeciesCreator *sc )
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 619"); }
 
 	// We don't need a polymorphic transform because AddTransforms are handled separately!
 	//  But we do need to call some methods specific to AddMoleculeTransform.
@@ -634,7 +635,7 @@ bool TransformationSet::addAddSpecies( SpeciesCreator *sc )
 
 bool TransformationSet::addAddMolecule( MoleculeCreator *mc )
 {
-	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 638"); }
 
 	// We don't need a polymorphic transform because AddTransforms are handled separately!
 	//  But we do need to call some methods specific to AddMoleculeTransform.
@@ -748,7 +749,7 @@ bool TransformationSet::canReachExcludingBonds(Molecule *mol1, Molecule *mol2,
 
 int TransformationSet::find(TemplateMolecule *t)
 {
-	if(finalized) { cerr<<"TransformationSet cannot search for a templateMolecule once it has been finalized!"<<endl; exit(1); }
+	if(finalized) { cerr<<"TransformationSet cannot search for a templateMolecule once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 752"); }
 	int findIndex = -1;
 	for(unsigned int r=0; r<n_reactants; r++)  {
 		if(this->reactants[r]->contains(t)) {
@@ -757,7 +758,7 @@ int TransformationSet::find(TemplateMolecule *t)
 			}
 			else {
 				cerr<<"Found duplicate template molecule in two reaction lists!!  (in transformationSet)."<<endl;
-				exit(1);
+				throw std::runtime_error("NFsim TransformationSet error at line 761");
 			}
 		}
 	}
@@ -769,7 +770,7 @@ int TransformationSet::find(TemplateMolecule *t)
 			}
 			else {
 				cerr<<"Found duplicate template molecule in two reaction lists!!  (in transformationSet)."<<endl;
-				exit(1);
+				throw std::runtime_error("NFsim TransformationSet error at line 773");
 			}
 		}
 	}
@@ -783,7 +784,7 @@ string TransformationSet::transform(MappingSet **mappingSets)
 // AS2023 - alternative call sig to store a log of the transform
 string TransformationSet::transform(MappingSet **mappingSets, bool tracking)
 {
-	if(!finalized) { cerr<<"TransformationSet cannot apply a transform if it is not finalized!"<<endl; exit(1); }
+	if(!finalized) { cerr<<"TransformationSet cannot apply a transform if it is not finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 787"); }
 	System *profileSystem = 0;
 	if (n_reactants > 0 && reactants[0] != 0 &&
 			reactants[0]->getMoleculeType() != 0)
@@ -1445,10 +1446,10 @@ bool TransformationSet::getListOfAddedMolecules(MappingSet **mappingSets,
 
 MappingSet *TransformationSet::generateBlankMappingSet(unsigned int reactantIndex, unsigned int mappingSetId)
 {
-	if(!finalized) { cerr<<"TransformationSet cannot generate blank mapping if it is not finalized!"<<endl; exit(1); }
+	if(!finalized) { cerr<<"TransformationSet cannot generate blank mapping if it is not finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 1449"); }
 	if( reactantIndex>=getNmappingSets() ) {
 		cerr<<"Gave me (a transformation Set) a reactant index that was too high!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim TransformationSet error at line 1452");
 	}
 	return new MappingSet(mappingSetId, transformations[reactantIndex]);
 }
@@ -1725,11 +1726,12 @@ void TransformationSet::addExcludeReactant(int reactantIndex, TemplateMolecule *
 	reactantFilters.push_back(rf);
 }
 
-void TransformationSet::addIncludeReactant(int reactantIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates) {
+void TransformationSet::addIncludeReactant(int reactantIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, int clauseId) {
 	ReactantFilter rf;
 	rf.reactantIndex = reactantIndex;
 	rf.pattern = pattern;
 	rf.isExclude = false;
+	rf.clauseId = (clauseId >= 0) ? clauseId : -static_cast<int>(reactantFilters.size() + 1);
 	rf.parsedTemplates = parsedTemplates;
 	reactantFilters.push_back(rf);
 }
@@ -1737,12 +1739,27 @@ void TransformationSet::addIncludeReactant(int reactantIndex, TemplateMolecule *
 bool TransformationSet::checkReactantFilters(int reactantIndex, Molecule *mol) const {
 	if (reactantFilters.empty()) return true;
 
+	bool anyForReactant = false;
+	for (const auto &rf : reactantFilters) {
+		if (rf.reactantIndex == reactantIndex) {
+			anyForReactant = true;
+			break;
+		}
+	}
+	if (!anyForReactant) return true;
+
+	list<Molecule *> complexMembers;
+	mol->traverseBondedNeighborhood(complexMembers, ReactionClass::NO_LIMIT);
+
+	// Patterns within the same include clause are OR'd; separate clauses are AND'd.
+	std::unordered_map<int, bool> includeClauseMatched;
 	for (const auto &rf : reactantFilters) {
 		if (rf.reactantIndex != reactantIndex) continue;
 
-		// Check if any molecule in the complex matches the filter pattern
-		list<Molecule *> complexMembers;
-		mol->traverseBondedNeighborhood(complexMembers, ReactionClass::NO_LIMIT);
+		if (!rf.isExclude) {
+			auto it = includeClauseMatched.find(rf.clauseId);
+			if (it != includeClauseMatched.end() && it->second) continue;
+		}
 
 		bool patternMatches = false;
 		for (Molecule *cm : complexMembers) {
@@ -1752,12 +1769,14 @@ bool TransformationSet::checkReactantFilters(int reactantIndex, Molecule *mol) c
 			}
 		}
 
-		if (rf.isExclude && patternMatches) {
-			return false;
+		if (rf.isExclude) {
+			if (patternMatches) return false;
+		} else {
+			includeClauseMatched[rf.clauseId] = includeClauseMatched[rf.clauseId] || patternMatches;
 		}
-		if (!rf.isExclude && !patternMatches) {
-			return false;
-		}
+	}
+	for (const auto &entry : includeClauseMatched) {
+		if (!entry.second) return false;
 	}
 	return true;
 }
@@ -1787,12 +1806,14 @@ void TransformationSet::addIncludeProduct(
 	TemplateMolecule *pattern,
 	const map<string, TemplateMolecule*>& parsedTemplates,
 	TemplateMolecule *anchorTemplate,
-	int anchorAddIndex)
+	int anchorAddIndex,
+	int clauseId)
 {
 	ProductFilter pf;
 	pf.productPatternIndex = productPatternIndex;
 	pf.pattern = pattern;
 	pf.isExclude = false;
+	pf.clauseId = (clauseId >= 0) ? clauseId : -static_cast<int>(productFilters.size() + 1);
 	pf.parsedTemplates = parsedTemplates;
 	pf.anchorTemplate = anchorTemplate;
 	if (anchorAddIndex >= 0) {
@@ -1962,7 +1983,14 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 	}
 
 	// 5. Evaluate every product filter against its anchored shadow product complex.
+	// Patterns within the same include clause are OR'd; separate clauses are AND'd.
+	std::unordered_map<int, bool> includeClauseMatched;
 	for (const auto &pf : productFilters) {
+		if (!pf.isExclude) {
+			auto it = includeClauseMatched.find(pf.clauseId);
+			if (it != includeClauseMatched.end() && it->second) continue;
+		}
+
 		Molecule *anchorShadow = nullptr;
 		if (pf.anchorIsAdded) {
 			if (pf.anchorAddIndex >= 0 &&
@@ -2006,8 +2034,14 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 			}
 		}
 
-		if (pf.isExclude && patternMatches) return false;
-		if (!pf.isExclude && !patternMatches) return false;
+		if (pf.isExclude) {
+			if (patternMatches) return false;
+		} else {
+			includeClauseMatched[pf.clauseId] = includeClauseMatched[pf.clauseId] || patternMatches;
+		}
+	}
+	for (const auto &entry : includeClauseMatched) {
+		if (!entry.second) return false;
 	}
 
 	return true;

@@ -2,6 +2,7 @@
 
 
 #include "reaction.hh"
+#include <stdexcept>
 
 #include <cmath>
 
@@ -43,7 +44,7 @@ DORRxnClass::DORRxnClass(
 					{   // DOR reactant is a population!
 						cout<<"Error when creating DORRxnClass: "<<name<<endl;
 						cout<<"DOR reactant cannot be a population type."<<endl;
-						exit(1);
+						throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:46");
 					}
 
 					DORreactantIndex=r;
@@ -52,7 +53,7 @@ DORRxnClass::DORRxnClass(
 					cout<<"Error when creating DORRxnClass: "<<name<<endl;
 					cout<<"DOR reactions currently only support one DOR reactant.  This means that you can"<<endl;
 					cout<<"only have a pointer to one or the other of the two reactants, but not both."<<endl;
-					exit(1);
+					throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:55");
 				}
 			}
 		}
@@ -61,7 +62,7 @@ DORRxnClass::DORRxnClass(
 		cout<<"Error when creating DORRxnClass: "<<name<<endl;
 		cout<<"You don't have any pointers onto the Molecules or Species, so you can't have a local function!"<<endl;
 		cout<<"That means that this is not a DOR reaction at all!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:64");
 	}
 
 	if(DEBUG_MESSAGE)cout<<"I determined that the DOR reactant is in fact: "<<DORreactantIndex<<endl;
@@ -82,7 +83,7 @@ DORRxnClass::DORRxnClass(
 	if((unsigned)function->getNumOfArgs()!=lfArgumentPointerNameList.size()) {
 		cout<<"Error when creating DORRxnClass: "<<name<<endl;
 		cout<<"Number of arguments and LocalFunctionArgumentPointerNameList size do not match!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:85");
 	}
 
 
@@ -127,7 +128,7 @@ DORRxnClass::DORRxnClass(
 			cout<<"Error when creating DOR reaction: "<<name<<endl;
 			cout<<"Could not find a match in the templateMolecules for the pointer reference to species/molecule: ";
 			cout<<lfArgumentPointerNameList.at(i)<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:130");
 		}
 	}
 
@@ -204,13 +205,13 @@ DORRxnClass::DORRxnClass(
 	if (dorReactantIndex < 0 || dorReactantIndex >= (int)n_reactants) {
 		cerr << "Invalid weighted reactant index when creating DOR reaction: "
 		     << name << endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:207");
 	}
 	if (transformationSet->getTemplateMolecule((unsigned)dorReactantIndex)
 			->getMoleculeType()->isPopulationType()) {
 		cerr << "A weighted DOR reactant cannot be a population type: "
 		     << name << endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:213");
 	}
 
 	reactionType = ReactionClass::DOR_RXN;
@@ -246,13 +247,13 @@ DORRxnClass::DORRxnClass(
 	if (dorReactantIndex < 0 || dorReactantIndex >= (int)n_reactants) {
 		cerr << "Invalid weighted reactant index when creating DOR reaction: "
 		     << name << endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:249");
 	}
 	if (transformationSet->getTemplateMolecule((unsigned)dorReactantIndex)
 			->getMoleculeType()->isPopulationType()) {
 		cerr << "A weighted DOR reactant cannot be a population type: "
 		     << name << endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:255");
 	}
 
 	reactionType = ReactionClass::DOR_RXN;
@@ -644,7 +645,7 @@ double DORRxnClass::pickLocalFunctionParameter(MappingSet* ms, int index, vector
 		}
 		// there is truly no possible mapping. User mistake prob, the error message could use somem improvement
 		cout<<"Internal error in LocalFunction::evaluateOn()! Trying to evaluate a function with unknown scope."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:647");
 
 }
 //This function takes a given mappingset and looks up the value of its local
@@ -956,7 +957,7 @@ void DORRxnClass::notifyRateFactorChange(Molecule * m, int reactantIndex, int rx
 	} else {
 		cout<<"Internal Error in DORRxnClass::notifyRateFactorChange!!  : trying to change a rate\n";
 		cout<<"factor of a non-DOR reactant.  That means this function was called in error!\n";
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:959");
 	}
 }
 
@@ -1044,26 +1045,26 @@ EnergyRxnClass::EnergyRxnClass(
 	 * forward two-reactant rule and the reverse connected rule. */
 	if (dorReactantIndex != 0 || context.conditions.empty()) {
 		cerr << "Invalid compact energy reaction context for " << name << endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:1047");
 	}
 
 	MoleculeType *weightedType = reactantTemplates[dorReactantIndex]->getMoleculeType();
 	if (weightedType->getName() != context.conditions.front().molType) {
 		cerr << "Compact energy reaction weighted template does not match its "
 		     << "context molecule type for " << name << endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:1054");
 	}
 	for (const auto &condition : context.conditions) {
 		if (condition.reactantIdx != 0) {
 			cerr << "Compact energy reaction context is not on reactant 0 for "
 			     << name << endl;
-			exit(1);
+			throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:1060");
 		}
 		int componentIndex = weightedType->getCompIndexFromName(condition.compName);
 		if (componentIndex < 0) {
 			cerr << "Compact energy reaction context component is not present in "
 			     << weightedType->getName() << ": " << condition.compName << endl;
-			exit(1);
+			throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:1066");
 		}
 		conditionComponentIndices.push_back(componentIndex);
 		MoleculeType *expectedPartnerMT = 0;
@@ -2010,7 +2011,7 @@ DOR2RxnClass::DOR2RxnClass(
 					{   // DOR reactant is a population!
 						cout<<"Error when creating DOR2RxnClass: "<<name<<endl;
 						cout<<"DOR reactant1 cannot be a population type."<<endl;
-						exit(1);
+						throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:2013");
 					}
 
 					DORreactantIndex1 = r;
@@ -2023,7 +2024,7 @@ DOR2RxnClass::DOR2RxnClass(
 						// DOR reactant is a population!
 						cout<<"Error when creating DOR2RxnClass: "<<name<<endl;
 						cout<<"DOR reactant2 cannot be a population type."<<endl;
-						exit(1);
+						throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:2026");
 					}
 
 					DORreactantIndex2 = r;
@@ -2034,7 +2035,7 @@ DOR2RxnClass::DOR2RxnClass(
 				else {
 					cout<<"Error when creating DOR2RxnClass: "<<name<<endl;
 					cout<<"DOR2 reactions only support two DOR reactants."<<endl;
-					exit(1);
+					throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:2037");
 				}
 			}
 		}
@@ -2043,7 +2044,7 @@ DOR2RxnClass::DOR2RxnClass(
 	if (DORreactantIndex1==-1 || DORreactantIndex2==-1) {
 		cout<<"Error when creating DOR2RxnClass: "<<name<<endl;
 		cout<<"DOR2RxnClass requires pointers into two different reactant patterns, but fewer than 2 were found!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:2046");
 	}
 
 	if(DEBUG_MESSAGE)cout<<"I determined that the DOR reactant1 is in fact: "<<DORreactantIndex1<<endl;
@@ -2067,7 +2068,7 @@ DOR2RxnClass::DOR2RxnClass(
 	if((unsigned)function1->getNumOfArgs()!=lfArgumentPointerNameList1.size()) {
 		cout<<"Error when creating DOR2RxnClass: "<<name<<endl;
 		cout<<"Number of arguments in function1 and LocalFunctionArgumentPointerList1 size do not match!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:2070");
 	}
 
 	n_argMolecules1=lfArgumentPointerNameList1.size();
@@ -2100,7 +2101,7 @@ DOR2RxnClass::DOR2RxnClass(
 			cout<<"Error when creating DOR2 reaction: "<<name<<endl;
 			cout<<"Could not find a match in the templateMolecules for a pointer reference to species/molecule: ";
 			cout<<lfArgumentPointerNameList1.at(i)<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:2103");
 		}
 	}
 
@@ -2128,7 +2129,7 @@ DOR2RxnClass::DOR2RxnClass(
 	if((unsigned)function2->getNumOfArgs()!=lfArgumentPointerNameList2.size()) {
 		cout<<"Error when creating DOR2RxnClass: "<<name<<endl;
 		cout<<"Number of arguments in function2 and LocalFunctionArgumentPointerList2 size do not match!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:2131");
 	}
 
 	n_argMolecules2=lfArgumentPointerNameList2.size();
@@ -2161,7 +2162,7 @@ DOR2RxnClass::DOR2RxnClass(
 			cout<<"Error when creating DOR2 reaction: "<<name<<endl;
 			cout<<"Could not find a match in the templateMolecules for a pointer reference to species/molecule: ";
 			cout<<lfArgumentPointerNameList2.at(i)<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:2164");
 		}
 	}
 
@@ -2838,7 +2839,7 @@ void DOR2RxnClass::notifyRateFactorChange(Molecule * m, int reactantIndex, int r
 	else {
 		cout<<"Internal Error in DORRxnClass::notifyRateFactorChange!!  : trying to change a rate\n";
 		cout<<"factor of a non-DOR reactant.  That means this function was called in error!\n";
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:2841");
 	}
 }
 

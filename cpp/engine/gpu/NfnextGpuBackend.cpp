@@ -317,6 +317,8 @@ std::vector<CanonicalConstraintKey> canonicalizeNodeConstraints(
             k = detail::kGpuConstraintFree;
         } else if (c.kind == nfnext::PatternIR::SiteConstraintKind::Bound) {
             k = detail::kGpuConstraintBound;
+        } else if (c.kind == nfnext::PatternIR::SiteConstraintKind::AnyBond) {
+            continue;
         } else {
             refuse("state-set site constraints are outside the GPU graph kernel slice");
         }
@@ -513,7 +515,7 @@ nfnext::PatternIR lowerObservablePatternToIr(
                 } else if (kind == BK::Bound) {
                     ir.node(nodeId).siteBound(siteIdx);
                 } else if (kind == BK::Any) {
-                    // Any bond status (free or bound) => no bond constraint.
+                    ir.node(nodeId).siteAnyBond(siteIdx);
                 } else if (kind == BK::Exact) {
                     bondLabels[label].emplace_back(nodeId, siteIdx);
                 } else {
@@ -564,6 +566,12 @@ detail::NfnextGraphPlan compileGraphPlan(
     for (const auto& parameter : source.parameters()) {
         if (parameter.timeDependent)
             refuse("time-dependent parameters are outside the GPU graph kernel slice");
+    }
+    for (const char* optKey : {"MoleculesObservables", "SpeciesObservables"}) {
+        const auto optIt = source.metadata().options.find(optKey);
+        if (optIt != source.metadata().options.end() && optIt->second == "CountUnique") {
+            refuse("CountUnique observable option is outside the GPU graph kernel slice");
+        }
     }
     if (model.molecule_types.empty()) {
         refuse("model defines no molecule types");
@@ -674,31 +682,55 @@ detail::NfnextGraphPlan compileGraphPlan(
     };
 
     // Constant ($) seed species may only act as pure sinks or unmodified catalysts
-    // on GPU; refuse any rule that mutates, binds, or destroys a constant seed.
+    // on GPU; refuse any rule that mutates, binds, destroys, or produces a constant seed.
     if (!fixedSeeds.empty()) {
+        bool anyFixedSeedHasSites = false;
+        for (const auto& fs : fixedSeeds) {
+            if (!model.molecule_types.at(fs.molType).sites.empty()) {
+                anyFixedSeedHasSites = true;
+                break;
+            }
+        }
         for (const auto& rule : model.expanded_rules) {
+            for (const auto& act : rule.actions) {
+                if (act.kind == nfnext::ActionKind::Destroy && anyFixedSeedHasSites) {
+                    refuse("rules that delete single molecules and may liberate constant ($) seed species are outside the GPU graph kernel slice");
+                }
+            }
             for (std::size_t ni = 0; ni < rule.pattern.nodes.size(); ++ni) {
                 bool mutated = false;
+                bool destroyed = false;
+                bool stateOrUnbindModified = false;
                 for (const auto& act : rule.actions) {
-                    if (act.kind == nfnext::ActionKind::SetSiteState ||
-                        act.kind == nfnext::ActionKind::Destroy ||
-                        act.kind == nfnext::ActionKind::DestroyComplex) {
-                        if (act.target_node == ni) { mutated = true; break; }
-                    } else if (act.kind == nfnext::ActionKind::Bind ||
-                               act.kind == nfnext::ActionKind::Unbind) {
+                    if (act.kind == nfnext::ActionKind::SetSiteState) {
+                        if (act.target_node == ni) {
+                            mutated = true;
+                            stateOrUnbindModified = true;
+                        }
+                    } else if (act.kind == nfnext::ActionKind::Destroy ||
+                               act.kind == nfnext::ActionKind::DestroyComplex) {
+                        if (act.target_node == ni) {
+                            mutated = true;
+                            destroyed = true;
+                        }
+                    } else if (act.kind == nfnext::ActionKind::Bind) {
                         if (act.target_node == ni || act.partner_node == ni) {
                             mutated = true;
-                            break;
+                        }
+                    } else if (act.kind == nfnext::ActionKind::Unbind) {
+                        if (act.target_node == ni || act.partner_node == ni) {
+                            mutated = true;
+                            stateOrUnbindModified = true;
                         }
                     }
                 }
                 if (!mutated) continue;
                 const auto& rn = rule.pattern.nodes[ni];
+                const auto& mt = model.molecule_types.at(rn.molecule_type);
                 bool hasPatternBond = false;
                 for (const auto& b : rule.pattern.bonds) {
                     if (b.first == ni || b.second == ni) { hasPatternBond = true; break; }
                 }
-                if (hasPatternBond) continue;
                 bool requiresBound = false;
                 for (const auto& c : rn.constraints) {
                     if (c.kind == nfnext::PatternIR::SiteConstraintKind::Bound) {
@@ -706,26 +738,89 @@ detail::NfnextGraphPlan compileGraphPlan(
                         break;
                     }
                 }
-                if (requiresBound) continue;
-                const auto& mt = model.molecule_types.at(rn.molecule_type);
-                for (const auto& fs : fixedSeeds) {
-                    if (fs.molType != rn.molecule_type) continue;
-                    bool couldMatch = true;
-                    for (const auto& c : rn.constraints) {
-                        if (c.kind == nfnext::PatternIR::SiteConstraintKind::State) {
-                            const std::string& sName = mt.sites.at(c.site).name;
-                            bool anySameNameMatches = false;
-                            for (std::size_t si = 0; si < mt.sites.size(); ++si) {
-                                if (mt.sites[si].name == sName && fs.siteStates[si] == c.state) {
-                                    anySameNameMatches = true;
+                // Check whether the pre-action reactant can match a constant ($) seed.
+                if (!hasPatternBond && !requiresBound) {
+                    for (const auto& fs : fixedSeeds) {
+                        if (fs.molType != rn.molecule_type) continue;
+                        bool couldMatch = true;
+                        for (const auto& c : rn.constraints) {
+                            if (c.kind == nfnext::PatternIR::SiteConstraintKind::State) {
+                                const std::string& sName = mt.sites.at(c.site).name;
+                                bool anySameNameMatches = false;
+                                for (std::size_t si = 0; si < mt.sites.size(); ++si) {
+                                    if (mt.sites[si].name == sName && fs.siteStates[si] == c.state) {
+                                        anySameNameMatches = true;
+                                        break;
+                                    }
+                                }
+                                if (!anySameNameMatches) { couldMatch = false; break; }
+                            }
+                        }
+                        if (couldMatch) {
+                            refuse("rules that consume, bind, or modify constant ($) seed species are outside the GPU graph kernel slice");
+                        }
+                    }
+                }
+                // Check whether a post-action product of SetSiteState or Unbind can match a constant ($) seed.
+                if (!destroyed && stateOrUnbindModified) {
+                    bool guaranteedBoundAfter = requiresBound;
+                    for (const auto& act : rule.actions) {
+                        if (act.kind == nfnext::ActionKind::Bind &&
+                            (act.target_node == ni || act.partner_node == ni)) {
+                            guaranteedBoundAfter = true;
+                            break;
+                        }
+                    }
+                    if (!guaranteedBoundAfter) {
+                        for (const auto& b : rule.pattern.bonds) {
+                            if (b.first != ni && b.second != ni) continue;
+                            bool bondRemoved = false;
+                            for (const auto& act : rule.actions) {
+                                if (act.kind == nfnext::ActionKind::Unbind &&
+                                    ((act.target_node == b.first && act.site == b.first_site &&
+                                      act.partner_node == b.second && act.partner_site == b.second_site) ||
+                                     (act.target_node == b.second && act.site == b.second_site &&
+                                      act.partner_node == b.first && act.partner_site == b.first_site))) {
+                                    bondRemoved = true;
                                     break;
                                 }
                             }
-                            if (!anySameNameMatches) { couldMatch = false; break; }
+                            if (!bondRemoved) {
+                                guaranteedBoundAfter = true;
+                                break;
+                            }
                         }
                     }
-                    if (couldMatch) {
-                        refuse("rules that consume, bind, or modify constant ($) seed species are outside the GPU graph kernel slice");
+                    if (!guaranteedBoundAfter) {
+                        std::map<std::uint32_t, std::int32_t> postStates;
+                        for (const auto& c : rn.constraints) {
+                            if (c.kind == nfnext::PatternIR::SiteConstraintKind::State) {
+                                postStates[c.site] = c.state;
+                            }
+                        }
+                        for (const auto& act : rule.actions) {
+                            if (act.kind == nfnext::ActionKind::SetSiteState && act.target_node == ni) {
+                                postStates[act.site] = act.value;
+                            }
+                        }
+                        for (const auto& fs : fixedSeeds) {
+                            if (fs.molType != rn.molecule_type) continue;
+                            bool couldProduceFixed = true;
+                            for (const auto& [siteIdx, reqState] : postStates) {
+                                const std::string& sName = mt.sites.at(siteIdx).name;
+                                bool anySameNameMatches = false;
+                                for (std::size_t si = 0; si < mt.sites.size(); ++si) {
+                                    if (mt.sites[si].name == sName && fs.siteStates[si] == reqState) {
+                                        anySameNameMatches = true;
+                                        break;
+                                    }
+                                }
+                                if (!anySameNameMatches) { couldProduceFixed = false; break; }
+                            }
+                            if (couldProduceFixed) {
+                                refuse("rules that produce constant ($) seed species are outside the GPU graph kernel slice");
+                            }
+                        }
                     }
                 }
             }
@@ -1006,9 +1101,11 @@ detail::NfnextGraphPlan compileGraphPlan(
                     }
                 }
                 if (tailIdentical) {
-                    bool allStarTo0 = true;
+                    bool allStarTo0 = (canonBonds.size() == basePat.nodes.size() - 1);
+                    std::set<std::uint16_t> seenLeaves;
                     for (const auto& [n0, s0, n1, s1] : canonBonds) {
-                        if (n0 != 0 || n1 == 0) {
+                        if (n0 != 0 || n1 == 0 || n1 >= basePat.nodes.size() ||
+                            !seenLeaves.insert(n1).second) {
                             allStarTo0 = false;
                             break;
                         }
@@ -1039,6 +1136,9 @@ detail::NfnextGraphPlan compileGraphPlan(
                 tdef.bondOffset = static_cast<std::uint32_t>(plan.obsBonds.size());
                 tdef.bondCount = static_cast<std::uint32_t>(canonBonds.size());
                 for (const auto& [n0, s0, n1, s1] : canonBonds) {
+                    if (n0 >= nodeKeys.size() || n1 >= nodeKeys.size()) {
+                        refuse("observable bond node index out of range in GPU graph kernel");
+                    }
                     plan.obsBonds.push_back({n0, s0, n1, s1});
                 }
                 tdef.weight = 1u;
@@ -1142,6 +1242,7 @@ detail::NfnextGraphPlan compileGraphPlan(
     constexpr std::uint8_t kGpuRuleFlagReactantDiffComplex = 0x01u;
     constexpr std::uint8_t kGpuRuleFlagProductDiffComplex = 0x02u;
     constexpr std::uint8_t kGpuRuleFlagHalfSymmetry = 0x04u;
+    constexpr std::uint8_t kGpuRuleFlagDestroyComplexDedup = 0x08u;
     constexpr std::uint32_t kGpuMaxDynamicObservables = 64u;
     constexpr int kGpuMaxVmStack = 32;
 
@@ -1427,7 +1528,42 @@ detail::NfnextGraphPlan compileGraphPlan(
         }
 
         // Expand same-name site permutations on reactant nodes, deduplicating
-        // canonically by (node constraints, bond endpoints, action endpoints).
+        // canonically by (node constraints, bond endpoints, action endpoints) and
+        // computing the exact per-variant symmetry multiplier so deduplicated
+        // variants are never divided twice.
+        std::size_t unmentionedFactor = 1;
+        for (std::size_t ni = 0; ni < nNodes; ++ni) {
+            const auto& mt = model.molecule_types.at(rule.pattern.nodes[ni].molecule_type);
+            std::set<std::uint32_t> mentioned;
+            for (const auto& c : rule.pattern.nodes[ni].constraints) mentioned.insert(c.site);
+            for (const auto& b : rule.pattern.bonds) {
+                if (b.first == ni) mentioned.insert(b.first_site);
+                if (b.second == ni) mentioned.insert(b.second_site);
+            }
+            for (const auto& act : rule.actions) {
+                if (act.kind == nfnext::ActionKind::SetSiteState && act.target_node == ni) {
+                    mentioned.insert(act.site);
+                } else if (act.kind == nfnext::ActionKind::Bind ||
+                           act.kind == nfnext::ActionKind::Unbind) {
+                    if (act.target_node == ni) mentioned.insert(act.site);
+                    if (act.partner_node == ni) mentioned.insert(act.partner_site);
+                }
+            }
+            std::map<std::string, std::size_t> totalByName;
+            std::map<std::string, std::size_t> mentionedByName;
+            for (std::size_t si = 0; si < mt.sites.size(); ++si) {
+                ++totalByName[mt.sites[si].name];
+                if (mentioned.count(static_cast<std::uint32_t>(si)) != 0) {
+                    ++mentionedByName[mt.sites[si].name];
+                }
+            }
+            for (const auto& [sName, totalCnt] : totalByName) {
+                const std::size_t mCnt = mentionedByName[sName];
+                const std::size_t rem = totalCnt > mCnt ? (totalCnt - mCnt) : 0;
+                for (std::size_t f = 2; f <= rem; ++f) unmentionedFactor *= f;
+            }
+        }
+
         std::vector<std::vector<std::vector<std::uint16_t>>> rPerms(nNodes);
         for (std::size_t ni = 0; ni < nNodes; ++ni) {
             rPerms[ni] = sitePermutationsForType(
@@ -1440,7 +1576,6 @@ detail::NfnextGraphPlan compileGraphPlan(
             std::vector<std::vector<CanonicalConstraintKey>>,
             std::vector<std::tuple<std::uint16_t, std::uint16_t, std::uint16_t, std::uint16_t>>,
             std::vector<ActionKey>>;
-        std::set<RuleVariantKey> seenVariants;
 
         const bool isInterchangeable =
             (nNodes == 2 && nBonds == 0 && !rule.pattern.interchangeable.empty());
@@ -1450,14 +1585,6 @@ detail::NfnextGraphPlan compileGraphPlan(
         if (rule.total_rate && nNodes == 2 && nBonds == 0 && !isInterchangeable &&
             rule.pattern.nodes[0].molecule_type == rule.pattern.nodes[1].molecule_type) {
             refuse("TotalRate on non-interchangeable same-type unbound reactants is outside GPU graph kernel slice");
-        }
-        bool extraHalfSymmetry = false;
-        if (!(nNodes == 2 && nBonds == 1) && rule.symmetry_divisor != 1.0) {
-            if (std::abs(rule.symmetry_divisor - 2.0) < 1e-9) {
-                extraHalfSymmetry = true;
-            } else {
-                refuse("rule symmetry divisor outside GPU graph kernel slice");
-            }
         }
 
         auto makeCanonicalActionKey = [&](detail::GpuRuleAction ga, bool twoNodeBonded) -> ActionKey {
@@ -1478,6 +1605,23 @@ detail::NfnextGraphPlan compileGraphPlan(
             if (n == 1u) return 0u;
             return n;
         };
+
+        const bool twoNodeBonded = (nNodes == 2 && nBonds == 1);
+        const bool sameTypeTwoNode =
+            (nNodes == 2 &&
+             rule.pattern.nodes[0].molecule_type == rule.pattern.nodes[1].molecule_type);
+        const bool mirrorDeduplicated = sameTypeTwoNode && (twoNodeBonded || isInterchangeable);
+
+        struct VariantEntry {
+            std::vector<std::vector<CanonicalConstraintKey>> nodeC;
+            std::uint16_t bondSite0{0};
+            std::uint16_t bondSite1{0};
+            std::vector<detail::GpuRuleAction> gpuActs;
+            bool swappedEqual{false};
+            std::size_t hitCount{0};
+        };
+        std::map<RuleVariantKey, std::size_t> variantIndex;
+        std::vector<VariantEntry> variants;
 
         const std::size_t rulesBeforeExpand = plan.rules.size();
         std::vector<std::size_t> idx(nNodes, 0);
@@ -1505,7 +1649,6 @@ detail::NfnextGraphPlan compileGraphPlan(
 
             std::vector<detail::GpuRuleAction> gpuActs;
             std::vector<ActionKey> actKeys;
-            const bool twoNodeBonded = (nNodes == 2 && nBonds == 1);
             for (const auto& action : rule.actions) {
                 if (skippedFixedCreatedNodes.count(action.target_node) != 0) continue;
                 auto mapNode = [&](std::uint32_t logical) -> std::uint16_t {
@@ -1551,9 +1694,6 @@ detail::NfnextGraphPlan compileGraphPlan(
             std::sort(actKeys.begin(), actKeys.end());
             RuleVariantKey vKey{nodeC, bKeys, actKeys};
 
-            const bool sameTypeTwoNode =
-                (nNodes == 2 &&
-                 rule.pattern.nodes[0].molecule_type == rule.pattern.nodes[1].molecule_type);
             RuleVariantKey swappedKey = vKey;
             if (sameTypeTwoNode) {
                 std::vector<std::vector<CanonicalConstraintKey>> swNodeC{nodeC[1], nodeC[0]};
@@ -1574,70 +1714,15 @@ detail::NfnextGraphPlan compileGraphPlan(
                 swappedKey = RuleVariantKey{std::move(swNodeC), std::move(swBKeys), std::move(swActKeys)};
             }
 
-            if (seenVariants.insert(vKey).second) {
-                detail::GpuGraphRule gr{};
-                gr.actionOffset = static_cast<std::uint32_t>(plan.actions.size());
-                gr.actionCount = static_cast<std::uint32_t>(gpuActs.size());
-                for (const auto& ga : gpuActs) plan.actions.push_back(ga);
-                gr.vmOffset = vmOffset;
-                gr.vmLen = vmLen;
-                gr.rate = staticRate;
-                gr.isDynamicRate = isDynamic ? 1 : 0;
-                gr.createdCount = createdCount;
-                gr.filterOffset = ruleFilterOffset;
-                gr.filterCount = ruleFilterCount;
-                gr.isTotalRate = rule.total_rate ? 1u : 0u;
-                gr.pad0 = 0u;
-                if (requireReactantDiffComplex) gr.pad0 |= kGpuRuleFlagReactantDiffComplex;
-                if (requireProductDiffComplex) gr.pad0 |= kGpuRuleFlagProductDiffComplex;
-                if (extraHalfSymmetry) gr.pad0 |= kGpuRuleFlagHalfSymmetry;
-
-                if (nNodes == 1) {
-                    gr.isTwoComponent = 0;
-                    gr.matchList0 = internMatchList(
-                        static_cast<std::int32_t>(rule.pattern.nodes[0].molecule_type),
-                        -1, 0, 0, nodeC[0], {});
-                    gr.matchList1 = 0xFFFFFFFFu;
-                } else if (nBonds == 1) {
-                    gr.isTwoComponent = 0;
-                    gr.matchList0 = internMatchList(
-                        static_cast<std::int32_t>(rule.pattern.nodes[0].molecule_type),
-                        static_cast<std::int32_t>(rule.pattern.nodes[1].molecule_type),
-                        bondSite0, bondSite1, nodeC[0], nodeC[1]);
-                    gr.matchList1 = 0xFFFFFFFFu;
-                    if (sameTypeTwoNode) {
-                        if (swappedKey == vKey) {
-                            // Symmetric 2-node bonded dimer: both endpoints enter
-                            // matchList0, so divide propensity count by 2.
-                            gr.pad0 |= kGpuRuleFlagHalfSymmetry;
-                        } else {
-                            // Deduplicate symmetric mirror site-pair variant (b1, b0).
-                            seenVariants.insert(swappedKey);
-                        }
-                    }
-                } else {
-                    gr.isTwoComponent = 1;
-                    gr.matchList0 = internMatchList(
-                        static_cast<std::int32_t>(rule.pattern.nodes[0].molecule_type),
-                        -1, 0, 0, nodeC[0], {});
-                    gr.matchList1 = internMatchList(
-                        static_cast<std::int32_t>(rule.pattern.nodes[1].molecule_type),
-                        -1, 0, 0, nodeC[1], {});
-                    if (isInterchangeable) {
-                        if (swappedKey == vKey && gr.matchList0 == gr.matchList1) {
-                            gr.isInterchangeable = 1u;
-                        } else {
-                            // Distinct cross-site match lists: deduplicate the
-                            // symmetric mirror (b1, b0) and use exact c0*c1 with
-                            // self-particle thinning in the kernel.
-                            seenVariants.insert(swappedKey);
-                            gr.isInterchangeable = 0u;
-                        }
-                    } else {
-                        gr.isInterchangeable = 0u;
-                    }
-                }
-                plan.rules.push_back(gr);
+            const bool swappedEqual = sameTypeTwoNode && (swappedKey == vKey);
+            const RuleVariantKey canonicalKey =
+                mirrorDeduplicated ? std::min(vKey, swappedKey) : vKey;
+            const auto [it, inserted] = variantIndex.emplace(canonicalKey, variants.size());
+            if (inserted) {
+                variants.push_back(VariantEntry{
+                    std::move(nodeC), bondSite0, bondSite1, std::move(gpuActs), swappedEqual, 1u});
+            } else {
+                ++variants[it->second].hitCount;
             }
 
             std::size_t pos = nNodes;
@@ -1649,6 +1734,102 @@ detail::NfnextGraphPlan compileGraphPlan(
             }
         }
     done_rule_perms:
+        bool hasDestroyComplex = false;
+        for (const auto& action : rule.actions) {
+            if (action.kind == nfnext::ActionKind::DestroyComplex) {
+                hasDestroyComplex = true;
+                break;
+            }
+        }
+        if (hasDestroyComplex && rule.total_rate) {
+            refuse("TotalRate combined with whole-complex destruction is outside GPU graph kernel slice");
+        }
+        if (hasDestroyComplex && nNodes == 2 && nBonds == 0 && variants.size() > 1) {
+            refuse("multivalent two-component whole-complex destruction is outside GPU graph kernel slice");
+        }
+
+        const std::size_t rFirst = rulesBeforeExpand;
+        const std::size_t rCount = variants.size();
+        for (auto& var : variants) {
+            detail::GpuGraphRule gr{};
+            gr.actionOffset = static_cast<std::uint32_t>(plan.actions.size());
+            gr.actionCount = static_cast<std::uint32_t>(var.gpuActs.size());
+            for (auto ga : var.gpuActs) {
+                if (ga.kind == detail::kGpuActionDestroyComplex) {
+                    ga.site = static_cast<std::uint16_t>(rFirst);
+                    ga.partnerSite = static_cast<std::uint16_t>(rCount);
+                }
+                plan.actions.push_back(ga);
+            }
+            gr.vmOffset = vmOffset;
+            gr.vmLen = vmLen;
+            gr.rate = staticRate;
+            gr.isDynamicRate = isDynamic ? 1 : 0;
+            gr.createdCount = createdCount;
+            gr.filterOffset = ruleFilterOffset;
+            gr.filterCount = ruleFilterCount;
+            gr.isTotalRate = rule.total_rate ? 1u : 0u;
+            gr.pad0 = 0u;
+            if (requireReactantDiffComplex) gr.pad0 |= kGpuRuleFlagReactantDiffComplex;
+            if (requireProductDiffComplex) gr.pad0 |= kGpuRuleFlagProductDiffComplex;
+            if (hasDestroyComplex) gr.pad0 |= kGpuRuleFlagDestroyComplexDedup;
+
+            if (nNodes == 1) {
+                gr.isTwoComponent = 0;
+                gr.matchList0 = internMatchList(
+                    static_cast<std::int32_t>(rule.pattern.nodes[0].molecule_type),
+                    -1, 0, 0, var.nodeC[0], {});
+                gr.matchList1 = 0xFFFFFFFFu;
+            } else if (nBonds == 1) {
+                gr.isTwoComponent = 0;
+                gr.matchList0 = internMatchList(
+                    static_cast<std::int32_t>(rule.pattern.nodes[0].molecule_type),
+                    static_cast<std::int32_t>(rule.pattern.nodes[1].molecule_type),
+                    var.bondSite0, var.bondSite1, var.nodeC[0], var.nodeC[1]);
+                gr.matchList1 = 0xFFFFFFFFu;
+            } else {
+                gr.isTwoComponent = 1;
+                gr.matchList0 = internMatchList(
+                    static_cast<std::int32_t>(rule.pattern.nodes[0].molecule_type),
+                    -1, 0, 0, var.nodeC[0], {});
+                gr.matchList1 = internMatchList(
+                    static_cast<std::int32_t>(rule.pattern.nodes[1].molecule_type),
+                    -1, 0, 0, var.nodeC[1], {});
+                if (isInterchangeable && var.swappedEqual && gr.matchList0 == gr.matchList1) {
+                    gr.isInterchangeable = 1u;
+                } else {
+                    gr.isInterchangeable = 0u;
+                }
+            }
+
+            // Compute exact variant multiplier relative to CPU embeddings / rule.symmetry_divisor.
+            // For single-component DestroyComplex rules, per-complex Gillespie thinning across
+            // [rFirst, rFirst + rCount) already collapses all embeddings within each complex to 1.
+            if (!(hasDestroyComplex && (nNodes == 1 || nBonds == 1))) {
+                const double collapsedPerms =
+                    static_cast<double>(var.hitCount) / static_cast<double>(std::max<std::size_t>(1, unmentionedFactor));
+                double mult = collapsedPerms / rule.symmetry_divisor;
+                if (nNodes == 2 && nBonds == 0 && isInterchangeable && gr.isInterchangeable == 0u) {
+                    // Cross-site mirror (b0, b1)/(b1, b0) collapsed into 1 variant; ordered c0*c1
+                    // already counts both particle orders (p1, p2) and (p2, p1).
+                    mult *= 0.5;
+                }
+                if (std::abs(mult - 1.0) < 1e-9) {
+                    // Exact 1x multiplier.
+                } else if (std::abs(mult - 0.5) < 1e-9) {
+                    gr.pad0 |= kGpuRuleFlagHalfSymmetry;
+                } else if (!isDynamic && !rule.total_rate && std::isfinite(mult) && mult > 0.0) {
+                    const double scaled = rule.rate * mult;
+                    gr.rate = static_cast<float>(scaled);
+                    if (!std::isfinite(gr.rate) || (scaled > 0.0 && gr.rate == 0.0f)) {
+                        refuse("symmetry-scaled rule rate is not representable in float32");
+                    }
+                } else {
+                    refuse("rule symmetry divisor outside GPU graph kernel slice");
+                }
+            }
+            plan.rules.push_back(gr);
+        }
         if (rule.total_rate && (plan.rules.size() - rulesBeforeExpand) != 1) {
             refuse("TotalRate on multivalent site-expanded rule is outside GPU graph kernel slice");
         }

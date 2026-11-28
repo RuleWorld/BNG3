@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -57,7 +58,8 @@ struct PatternIR {
         State = 0,
         StateSet = 1,
         Free = 2,
-        Bound = 3
+        Bound = 3,
+        AnyBond = 4
     };
 
     struct SiteConstraint {
@@ -83,6 +85,9 @@ struct PatternIR {
         }
         void siteBound(std::uint32_t site) {
             constraints.push_back({SiteConstraintKind::Bound, site, 0, {}});
+        }
+        void siteAnyBond(std::uint32_t site) {
+            constraints.push_back({SiteConstraintKind::AnyBond, site, 0, {}});
         }
     };
 
@@ -236,6 +241,8 @@ struct ExpandedRuleIR {
     // True when a compartment transport rule uses species-level prefix compartments
     // (@SRC:pattern -> @DST:pattern) so bound cargo moves with the species.
     bool species_level_transport{false};
+    // Species-level 2D surface-to-surface transport triples (anchor node, src 2D comp, dst 2D comp).
+    std::vector<std::tuple<PatternNodeId, CompartmentId, CompartmentId>> surface_transports;
 };
 
 struct RuleFamilyIR {

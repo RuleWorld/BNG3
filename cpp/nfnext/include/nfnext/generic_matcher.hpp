@@ -92,6 +92,9 @@ struct IndependentMatchCount {
     std::size_t count{0};
     std::vector<std::vector<ParticleId>> candidates;
     std::vector<std::vector<std::vector<std::uint16_t>>> candidate_site_maps;
+    // Compact representation for duplicate-site nodes with a single mentioned site.
+    std::vector<std::uint16_t> single_mentioned_site;
+    std::vector<std::vector<std::uint16_t>> candidate_concrete_sites;
     bool interchangeable_pair{false};
     bool different_complex{false};
     bool same_type_pair{false};
@@ -113,6 +116,13 @@ public:
                              const GenericGraphState& state,
                              const std::vector<ParticleId>& allowed_particles) const;
 
+    // Exact match count without materializing Embedding vectors when possible.
+    std::size_t countMatches(const PatternIR& pattern, const GenericGraphState& state) const;
+
+    // Fast exact count + uniform single sample for 2-node, 1-bond patterns.
+    std::optional<std::pair<std::size_t, Embedding>> countAndSampleSimpleBond(
+        const PatternIR& pattern, const GenericGraphState& state, double u01) const;
+
     // Full (node, site) automorphism count for a pattern (used for energy pattern
     // symmetry divisors and within-pattern rule symmetry).
     std::size_t fullAutomorphismCount(const PatternIR& pattern) const;
@@ -129,6 +139,9 @@ public:
 
 private:
     const ModelIR* model_;
+    mutable std::vector<std::uint32_t> freq_stamp_;
+    mutable std::vector<std::size_t> freq_count_;
+    mutable std::uint32_t freq_epoch_{0};
 };
 
 } // namespace nfnext

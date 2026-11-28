@@ -3,6 +3,7 @@
 #include "nfnext/validator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -229,6 +230,8 @@ bool siteConstraintMatches(const PatternIR::SiteConstraint& constraint,
             return !state.bound(particle, concrete_site);
         case PatternIR::SiteConstraintKind::Bound:
             return state.bound(particle, concrete_site);
+        case PatternIR::SiteConstraintKind::AnyBond:
+            return true;
     }
     return false;
 }
@@ -261,69 +264,136 @@ std::vector<std::uint16_t> mentionedSitesForNode(const PatternIR& pattern, std::
     return sites;
 }
 
+struct NodeSiteSpec {
+    std::uint16_t total_sites{0};
+    std::vector<std::uint16_t> mentioned;
+    std::vector<std::vector<std::size_t>> constraints_by_site;
+    std::vector<std::vector<std::uint16_t>> same_name_sites;
+};
+
+NodeSiteSpec buildNodeSiteSpec(const PatternIR& pattern,
+                               std::size_t node_index,
+                               const MoleculeTypeIR& type) {
+    NodeSiteSpec spec;
+    spec.total_sites = static_cast<std::uint16_t>(type.sites.size());
+    spec.mentioned = mentionedSitesForNode(pattern, node_index);
+    spec.constraints_by_site.resize(spec.total_sites);
+    const auto& node = pattern.nodes[node_index];
+    for (std::size_t ci = 0; ci < node.constraints.size(); ++ci) {
+        spec.constraints_by_site[node.constraints[ci].site].push_back(ci);
+    }
+    spec.same_name_sites.resize(spec.total_sites);
+    for (std::uint16_t ps = 0; ps < spec.total_sites; ++ps) {
+        const auto& target_name = type.sites[ps].name;
+        for (std::uint16_t cs = 0; cs < spec.total_sites; ++cs) {
+            if (type.sites[cs].name == target_name) {
+                spec.same_name_sites[ps].push_back(cs);
+            }
+        }
+    }
+    return spec;
+}
+
+inline bool concreteSiteSatisfies(const PatternIR::Node& node,
+                                  const NodeSiteSpec& spec,
+                                  std::uint16_t pat_site,
+                                  std::uint16_t conc_site,
+                                  ParticleId particle,
+                                  const GenericGraphState& state) {
+    for (const auto ci : spec.constraints_by_site[pat_site]) {
+        if (!siteConstraintMatches(node.constraints[ci], particle, conc_site, state))
+            return false;
+    }
+    return true;
+}
+
 template <class Callback>
-void enumerateNodeSiteMaps(const PatternIR::Node& node,
-                           const MoleculeTypeIR& type,
-                           const std::vector<std::uint16_t>& mentioned_sites,
-                           ParticleId particle,
-                           const GenericGraphState& state,
-                           std::optional<std::pair<std::uint16_t, std::uint16_t>> pinned_site,
-                           Callback&& on_map) {
+void enumerateNodeSiteMapsWithSpec(const PatternIR::Node& node,
+                                   const NodeSiteSpec& spec,
+                                   ParticleId particle,
+                                   const GenericGraphState& state,
+                                   std::optional<std::pair<std::uint16_t, std::uint16_t>> pinned_site,
+                                   Callback&& on_map) {
     if (state.type(particle) != node.molecule_type) return;
     if (node.compartment.has_value() && state.compartment(particle) != *node.compartment) return;
 
-    const std::size_t total_sites = type.sites.size();
-    std::vector<std::uint16_t> site_map(total_sites, 0);
-    std::iota(site_map.begin(), site_map.end(), static_cast<std::uint16_t>(0));
+    const std::size_t total_sites = spec.total_sites;
+    std::array<std::uint16_t, 16> smap_stack{};
+    std::array<std::uint8_t, 16> used_stack{};
+    std::vector<std::uint16_t> smap_heap;
+    std::vector<std::uint8_t> used_heap;
+    std::uint16_t* site_map = smap_stack.data();
+    std::uint8_t* used = used_stack.data();
+    if (total_sites > smap_stack.size()) {
+        smap_heap.resize(total_sites, 0);
+        used_heap.resize(total_sites, 0);
+        site_map = smap_heap.data();
+        used = used_heap.data();
+    }
+    for (std::size_t s = 0; s < total_sites; ++s) site_map[s] = static_cast<std::uint16_t>(s);
 
-    if (mentioned_sites.empty()) {
-        on_map(site_map);
+    if (spec.mentioned.empty()) {
+        on_map(site_map, total_sites);
         return;
     }
 
-    // Group constraints by pattern site for O(1) lookup during backtracking.
-    std::vector<std::vector<std::size_t>> constraints_by_site(total_sites);
-    for (std::size_t ci = 0; ci < node.constraints.size(); ++ci) {
-        constraints_by_site[node.constraints[ci].site].push_back(ci);
-    }
-
-    auto concreteSatisfies = [&](std::uint16_t pat_site, std::uint16_t conc_site) -> bool {
-        if (type.sites[conc_site].name != type.sites[pat_site].name) return false;
-        for (const auto ci : constraints_by_site[pat_site]) {
-            if (!siteConstraintMatches(node.constraints[ci], particle, conc_site, state))
-                return false;
-        }
-        return true;
-    };
-
-    std::vector<std::uint8_t> used(total_sites, 0);
     if (pinned_site.has_value()) {
         if (pinned_site->first >= total_sites || pinned_site->second >= total_sites) return;
-        if (!concreteSatisfies(pinned_site->first, pinned_site->second)) return;
+        const auto& allowed = spec.same_name_sites[pinned_site->first];
+        if (std::find(allowed.begin(), allowed.end(), pinned_site->second) == allowed.end()) return;
+        if (!concreteSiteSatisfies(node, spec, pinned_site->first, pinned_site->second, particle, state)) return;
         site_map[pinned_site->first] = pinned_site->second;
         used[pinned_site->second] = 1;
     }
 
-    std::function<void(std::size_t)> assign = [&](std::size_t idx) {
-        if (idx == mentioned_sites.size()) {
-            on_map(site_map);
-            return;
-        }
-        const std::uint16_t pat_site = mentioned_sites[idx];
+    // Fast path for a single mentioned site (avoids recursion completely).
+    if (spec.mentioned.size() == 1) {
+        const std::uint16_t pat_site = spec.mentioned[0];
         if (pinned_site.has_value() && pat_site == pinned_site->first) {
-            assign(idx + 1);
+            on_map(site_map, total_sites);
             return;
         }
-        for (std::uint16_t conc = 0; conc < static_cast<std::uint16_t>(total_sites); ++conc) {
+        for (const std::uint16_t conc : spec.same_name_sites[pat_site]) {
             if (used[conc]) continue;
-            if (!concreteSatisfies(pat_site, conc)) continue;
+            if (!concreteSiteSatisfies(node, spec, pat_site, conc, particle, state)) continue;
             site_map[pat_site] = conc;
-            used[conc] = 1;
-            assign(idx + 1);
-            used[conc] = 0;
+            on_map(site_map, total_sites);
+        }
+        return;
+    }
+
+    struct Rec {
+        const PatternIR::Node& node;
+        const NodeSiteSpec& spec;
+        ParticleId particle;
+        const GenericGraphState& state;
+        std::optional<std::pair<std::uint16_t, std::uint16_t>> pinned;
+        std::uint16_t* site_map;
+        std::uint8_t* used;
+        std::size_t total_sites;
+        Callback& on_map;
+
+        void run(std::size_t idx) const {
+            if (idx == spec.mentioned.size()) {
+                on_map(site_map, total_sites);
+                return;
+            }
+            const std::uint16_t pat_site = spec.mentioned[idx];
+            if (pinned.has_value() && pat_site == pinned->first) {
+                run(idx + 1);
+                return;
+            }
+            for (const std::uint16_t conc : spec.same_name_sites[pat_site]) {
+                if (used[conc]) continue;
+                if (!concreteSiteSatisfies(node, spec, pat_site, conc, particle, state)) continue;
+                site_map[pat_site] = conc;
+                used[conc] = 1;
+                run(idx + 1);
+                used[conc] = 0;
+            }
         }
     };
-    assign(0);
+    Rec{node, spec, particle, state, pinned_site, site_map, used, total_sites, on_map}.run(0);
 }
 
 bool exactBondMapped(const PatternIR::Bond& bond,
@@ -905,12 +975,17 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
                                      const ModelIR& model,
                                      const GenericGraphState& state,
                                      const std::vector<ParticleId>* allowed_particles,
-                                     bool stop_on_first) {
+                                     bool stop_on_first,
+                                     std::size_t* count_only = nullptr) {
     validatePatternOnly(pattern, model);
     const std::size_t n = pattern.nodes.size();
     std::vector<Embedding> matches;
     if (n == 0) {
-        matches.emplace_back();
+        if (count_only != nullptr) {
+            *count_only = 1;
+        } else {
+            matches.emplace_back();
+        }
         return matches;
     }
 
@@ -918,13 +993,13 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
     bool use_site_maps = false;
     std::vector<const MoleculeTypeIR*> node_types(n, nullptr);
     std::vector<bool> node_dup_sites(n, false);
-    std::vector<std::vector<std::uint16_t>> mentioned(n);
+    std::vector<NodeSiteSpec> node_specs(n);
     for (std::size_t u = 0; u < n; ++u) {
         node_types[u] = findType(model, pattern.nodes[u].molecule_type);
         if (node_types[u] && typeHasDuplicateSiteNames(*node_types[u])) {
             node_dup_sites[u] = true;
             use_site_maps = true;
-            mentioned[u] = mentionedSitesForNode(pattern, u);
+            node_specs[u] = buildNodeSiteSpec(pattern, u, *node_types[u]);
         }
     }
 
@@ -1070,7 +1145,9 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
     std::function<void(std::size_t)> visit = [&](std::size_t depth) {
         if (stop_on_first && found_any) return;
         if (depth == n) {
-            if (use_site_maps) {
+            if (count_only != nullptr) {
+                ++(*count_only);
+            } else if (use_site_maps) {
                 matches.emplace_back(assignment, types, site_maps);
             } else {
                 matches.emplace_back(assignment, types);
@@ -1081,10 +1158,12 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
 
         const auto& step = plan[depth];
         const std::size_t node = step.node;
+        const bool node_needs_bond = !bond_adj[node].empty();
 
         auto tryParticle = [&](ParticleId particle,
                                std::optional<std::pair<std::uint16_t, std::uint16_t>> pinned_site) {
             if (stop_on_first && found_any) return;
+            if (node_needs_bond && !state.anySiteBound(particle)) return;
             if (!particleAvailableForNode(node, particle)) return;
 
             if (!node_dup_sites[node]) {
@@ -1101,14 +1180,14 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
                 return;
             }
 
-            enumerateNodeSiteMaps(
-                pattern.nodes[node], *node_types[node], mentioned[node],
+            enumerateNodeSiteMapsWithSpec(
+                pattern.nodes[node], node_specs[node],
                 particle, state, pinned_site,
-                [&](const std::vector<std::uint16_t>& smap) {
+                [&](const std::uint16_t* smap, std::size_t smap_len) {
                     if (stop_on_first && found_any) return;
                     assignment[node] = particle;
                     types[node] = state.type(particle);
-                    site_maps[node] = smap;
+                    for (std::size_t si = 0; si < smap_len; ++si) site_maps[node][si] = smap[si];
                     assigned[node] = true;
                     if (partialTopologyMatchesForNode(pattern, node, assigned, assignment,
                                                       site_maps, use_site_maps, state, model, scratch)) {
@@ -1157,7 +1236,7 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
     };
 
     visit(0);
-    if (stop_on_first) return matches;
+    if (stop_on_first || count_only != nullptr) return matches;
     return canonicalizeForPattern(pattern, matches);
 }
 
@@ -1205,7 +1284,10 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
 
     auto collectNodeCandidates = [&](std::size_t nodeIdx,
                                      std::vector<ParticleId>& out_particles,
-                                     std::vector<std::vector<std::uint16_t>>& out_maps) -> bool {
+                                     std::vector<std::vector<std::uint16_t>>& out_maps,
+                                     std::uint16_t& out_single_site,
+                                     std::vector<std::uint16_t>& out_concrete_sites) -> bool {
+        out_single_site = 0xFFFFu;
         const auto& node = pattern.nodes[nodeIdx];
         const auto* type = findType(*model_, node.molecule_type);
         if (!type) return false;
@@ -1219,14 +1301,35 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
             }
             return true;
         }
-        const auto mentioned = mentionedSitesForNode(pattern, nodeIdx);
+        const NodeSiteSpec spec = buildNodeSiteSpec(pattern, nodeIdx, *type);
+        if (spec.mentioned.size() == 1) {
+            const std::uint16_t pat_site = spec.mentioned[0];
+            out_single_site = pat_site;
+            const auto& same_sites = spec.same_name_sites[pat_site];
+            out_particles.reserve(slots.size() * same_sites.size());
+            out_concrete_sites.reserve(slots.size() * same_sites.size());
+            const bool has_comp = node.compartment.has_value();
+            const CompartmentId req_comp = has_comp ? *node.compartment : 0;
+            for (const auto slot : slots) {
+                const auto p = state.particleAtSlot(slot);
+                if (has_comp && state.compartment(p) != req_comp) continue;
+                for (const std::uint16_t conc : same_sites) {
+                    if (concreteSiteSatisfies(node, spec, pat_site, conc, p, state)) {
+                        out_particles.push_back(p);
+                        out_concrete_sites.push_back(conc);
+                    }
+                }
+            }
+            return true;
+        }
+        out_particles.reserve(slots.size());
         for (const auto slot : slots) {
             const auto p = state.particleAtSlot(slot);
-            enumerateNodeSiteMaps(
-                node, *type, mentioned, p, state, std::nullopt,
-                [&](const std::vector<std::uint16_t>& smap) {
+            enumerateNodeSiteMapsWithSpec(
+                node, spec, p, state, std::nullopt,
+                [&](const std::uint16_t* smap, std::size_t smap_len) {
                     out_particles.push_back(p);
-                    out_maps.push_back(smap);
+                    out_maps.emplace_back(smap, smap + smap_len);
                 });
         }
         return true;
@@ -1237,7 +1340,10 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
         IndependentMatchCount result;
         result.candidates.resize(1);
         result.candidate_site_maps.resize(1);
-        if (!collectNodeCandidates(0, result.candidates[0], result.candidate_site_maps[0]))
+        result.single_mentioned_site.assign(1, 0xFFFFu);
+        result.candidate_concrete_sites.resize(1);
+        if (!collectNodeCandidates(0, result.candidates[0], result.candidate_site_maps[0],
+                                   result.single_mentioned_site[0], result.candidate_concrete_sites[0]))
             return std::nullopt;
         result.count = result.candidates[0].size();
         return result;
@@ -1250,11 +1356,14 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
         IndependentMatchCount result;
         result.candidates.resize(2);
         result.candidate_site_maps.resize(2);
+        result.single_mentioned_site.assign(2, 0xFFFFu);
+        result.candidate_concrete_sites.resize(2);
         result.interchangeable_pair = has_interchangeable;
         result.different_complex = !pattern.molecularity.empty();
         result.same_type_pair = (pattern.nodes[0].molecule_type == pattern.nodes[1].molecule_type);
 
-        if (!collectNodeCandidates(0, result.candidates[0], result.candidate_site_maps[0]))
+        if (!collectNodeCandidates(0, result.candidates[0], result.candidate_site_maps[0],
+                                   result.single_mentioned_site[0], result.candidate_concrete_sites[0]))
             return std::nullopt;
         if (result.candidates[0].empty()) {
             result.count = 0;
@@ -1263,8 +1372,11 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
         if (has_interchangeable) {
             result.candidates[1] = result.candidates[0];
             result.candidate_site_maps[1] = result.candidate_site_maps[0];
+            result.single_mentioned_site[1] = result.single_mentioned_site[0];
+            result.candidate_concrete_sites[1] = result.candidate_concrete_sites[0];
         } else {
-            if (!collectNodeCandidates(1, result.candidates[1], result.candidate_site_maps[1]))
+            if (!collectNodeCandidates(1, result.candidates[1], result.candidate_site_maps[1],
+                                       result.single_mentioned_site[1], result.candidate_concrete_sites[1]))
                 return std::nullopt;
             if (result.candidates[1].empty()) {
                 result.count = 0;
@@ -1295,28 +1407,58 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
             return std::nullopt;
         }
         std::size_t invalid_pairs = 0;
-        if (result.different_complex) {
-            std::unordered_map<std::uint32_t, std::size_t> freq0;
-            freq0.reserve(c0);
-            for (const auto p : result.candidates[0]) ++freq0[state.complexId(p)];
-            if (has_interchangeable) {
-                for (const auto& [_, f] : freq0) invalid_pairs += f * f;
-            } else {
-                for (const auto p : result.candidates[1]) {
-                    const auto it = freq0.find(state.complexId(p));
-                    if (it != freq0.end()) invalid_pairs += it->second;
-                }
+        if (result.different_complex || result.same_type_pair) {
+            const std::size_t cap = state.capacity();
+            if (freq_stamp_.size() < cap) {
+                freq_stamp_.resize(cap, 0);
+                freq_count_.resize(cap, 0);
             }
-        } else if (result.same_type_pair) {
-            std::unordered_map<std::uint32_t, std::size_t> freq0;
-            freq0.reserve(c0);
-            for (const auto p : result.candidates[0]) ++freq0[p.index];
+            if (++freq_epoch_ == 0) {
+                std::fill(freq_stamp_.begin(), freq_stamp_.end(), 0);
+                freq_epoch_ = 1;
+            }
+            const std::uint32_t ep = freq_epoch_;
+            const bool use_complex = result.different_complex;
+            const bool skip_unbound = use_complex && !result.same_type_pair;
+
             if (has_interchangeable) {
-                for (const auto& [_, f] : freq0) invalid_pairs += f * f;
+                std::vector<std::uint32_t> touched;
+                touched.reserve(std::min<std::size_t>(c0, cap));
+                for (const auto p : result.candidates[0]) {
+                    const std::uint32_t k = use_complex ? state.complexId(p) : p.index;
+                    if (freq_stamp_[k] != ep) {
+                        freq_stamp_[k] = ep;
+                        freq_count_[k] = 1;
+                        touched.push_back(k);
+                    } else {
+                        ++freq_count_[k];
+                    }
+                }
+                for (const auto k : touched) {
+                    const std::size_t f = freq_count_[k];
+                    invalid_pairs += f * f;
+                }
             } else {
-                for (const auto p : result.candidates[1]) {
-                    const auto it = freq0.find(p.index);
-                    if (it != freq0.end()) invalid_pairs += it->second;
+                const auto& build_vec = (c1 < c0) ? result.candidates[1] : result.candidates[0];
+                const auto& probe_vec = (c1 < c0) ? result.candidates[0] : result.candidates[1];
+                std::size_t stamped = 0;
+                for (const auto p : build_vec) {
+                    if (skip_unbound && !state.anySiteBound(p)) continue;
+                    const std::uint32_t k = use_complex ? state.complexId(p) : p.index;
+                    if (freq_stamp_[k] != ep) {
+                        freq_stamp_[k] = ep;
+                        freq_count_[k] = 1;
+                    } else {
+                        ++freq_count_[k];
+                    }
+                    ++stamped;
+                }
+                if (stamped > 0) {
+                    for (const auto p : probe_vec) {
+                        if (skip_unbound && !state.anySiteBound(p)) continue;
+                        const std::uint32_t k = use_complex ? state.complexId(p) : p.index;
+                        if (freq_stamp_[k] == ep) invalid_pairs += freq_count_[k];
+                    }
                 }
             }
         }
@@ -1336,10 +1478,13 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
     IndependentMatchCount result;
     result.candidates.resize(n);
     result.candidate_site_maps.resize(n);
+    result.single_mentioned_site.assign(n, 0xFFFFu);
+    result.candidate_concrete_sites.resize(n);
     result.different_complex = !pattern.molecularity.empty();
     double product = 1.0;
     for (std::size_t i = 0; i < n; ++i) {
-        if (!collectNodeCandidates(i, result.candidates[i], result.candidate_site_maps[i]))
+        if (!collectNodeCandidates(i, result.candidates[i], result.candidate_site_maps[i],
+                                   result.single_mentioned_site[i], result.candidate_concrete_sites[i]))
             return std::nullopt;
         if (!pattern.molecularity.empty()) {
             for (const auto p : result.candidates[i]) {
@@ -1357,6 +1502,160 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
     }
     result.count = static_cast<std::size_t>(product);
     return result;
+}
+
+std::size_t GenericMatcher::countMatches(const PatternIR& pattern,
+                                         const GenericGraphState& state) const {
+    if (pattern.nodes.size() == 1 && pattern.bonds.empty() && pattern.aliases.empty() &&
+        pattern.connected_to.empty() && pattern.species_compartments.empty() &&
+        pattern.molecularity.empty() && pattern.interchangeable.empty()) {
+        const auto& node = pattern.nodes[0];
+        const auto* type = findType(*model_, node.molecule_type);
+        if (!type) return 0;
+        const auto& slots = state.liveSlotsOfType(node.molecule_type);
+        if (!typeHasDuplicateSiteNames(*type)) {
+            std::size_t total = 0;
+            for (const auto slot : slots) {
+                if (nodeMatchesDirect(node, state.particleAtSlot(slot), state)) ++total;
+            }
+            return total;
+        }
+        const NodeSiteSpec spec = buildNodeSiteSpec(pattern, 0, *type);
+        std::size_t total = 0;
+        for (const auto slot : slots) {
+            const auto p = state.particleAtSlot(slot);
+            enumerateNodeSiteMapsWithSpec(
+                node, spec, p, state, std::nullopt,
+                [&](const std::uint16_t*, std::size_t) { ++total; });
+        }
+        return total;
+    }
+    if (pattern.interchangeable.empty()) {
+        std::size_t count = 0;
+        enumerateCore(pattern, *model_, state, nullptr, false, &count);
+        return count;
+    }
+    return enumerateCore(pattern, *model_, state, nullptr, false).size();
+}
+
+std::optional<std::pair<std::size_t, Embedding>> GenericMatcher::countAndSampleSimpleBond(
+    const PatternIR& pattern, const GenericGraphState& state, double u01) const {
+    if (pattern.nodes.size() != 2 || pattern.bonds.size() != 1 ||
+        !pattern.aliases.empty() || !pattern.connected_to.empty() ||
+        !pattern.species_compartments.empty() || !pattern.interchangeable.empty()) {
+        return std::nullopt;
+    }
+    for (const auto& mc : pattern.molecularity) {
+        if (mc.kind != MolecularityKind::SameComplex) return std::nullopt;
+    }
+    const auto& bond = pattern.bonds.front();
+    if (bond.first == bond.second) return std::nullopt;
+
+    const auto* type0 = findType(*model_, pattern.nodes[0].molecule_type);
+    const auto* type1 = findType(*model_, pattern.nodes[1].molecule_type);
+    if (!type0 || !type1) return std::nullopt;
+
+    const bool dup0 = typeHasDuplicateSiteNames(*type0);
+    const bool dup1 = typeHasDuplicateSiteNames(*type1);
+    NodeSiteSpec spec0;
+    NodeSiteSpec spec1;
+    if (dup0) {
+        spec0 = buildNodeSiteSpec(pattern, 0, *type0);
+        if (spec0.mentioned.size() > 1) return std::nullopt;
+    }
+    if (dup1) {
+        spec1 = buildNodeSiteSpec(pattern, 1, *type1);
+        if (spec1.mentioned.size() > 1) return std::nullopt;
+    }
+
+    const std::size_t sz0 = state.liveSlotsOfType(pattern.nodes[0].molecule_type).size();
+    const std::size_t sz1 = state.liveSlotsOfType(pattern.nodes[1].molecule_type).size();
+    const std::size_t aNode = (sz1 < sz0) ? 1 : 0;
+    const std::size_t bNode = 1 - aNode;
+
+    const std::uint16_t aPatSite = static_cast<std::uint16_t>(
+        (bond.first == aNode) ? bond.first_site : bond.second_site);
+    const std::uint16_t bPatSite = static_cast<std::uint16_t>(
+        (bond.first == aNode) ? bond.second_site : bond.first_site);
+    const auto& nodeA = pattern.nodes[aNode];
+    const auto& nodeB = pattern.nodes[bNode];
+    const bool dupA = (aNode == 0) ? dup0 : dup1;
+    const bool dupB = (bNode == 0) ? dup0 : dup1;
+    const NodeSiteSpec& specA = (aNode == 0) ? spec0 : spec1;
+    const NodeSiteSpec& specB = (bNode == 0) ? spec0 : spec1;
+    const auto& slotsA = state.liveSlotsOfType(nodeA.molecule_type);
+
+    struct BondHit {
+        ParticleId pA;
+        ParticleId pB;
+        std::uint16_t sA;
+        std::uint16_t sB;
+    };
+    std::vector<BondHit> hits;
+    hits.reserve(slotsA.size());
+
+    std::array<std::uint16_t, 1> singleA{aPatSite};
+    const std::uint16_t* aSitesData = dupA ? specA.same_name_sites[aPatSite].data() : singleA.data();
+    const std::size_t aSitesLen = dupA ? specA.same_name_sites[aPatSite].size() : 1;
+
+    const bool hasCompA = nodeA.compartment.has_value();
+    const CompartmentId reqCompA = hasCompA ? *nodeA.compartment : 0;
+    const bool hasCompB = nodeB.compartment.has_value();
+    const CompartmentId reqCompB = hasCompB ? *nodeB.compartment : 0;
+
+    for (const auto slot : slotsA) {
+        const auto pA = state.particleAtSlot(slot);
+        if (!state.anySiteBound(pA)) continue;
+        if (hasCompA && state.compartment(pA) != reqCompA) continue;
+        if (!dupA && !nodeMatchesDirect(nodeA, pA, state)) continue;
+
+        for (std::size_t ai = 0; ai < aSitesLen; ++ai) {
+            const std::uint16_t sA = aSitesData[ai];
+            const auto bi = state.bond(pA, sA);
+            if (!bi.particle.valid() || bi.particle == pA) continue;
+            const auto pB = bi.particle;
+            if (!state.alive(pB) || state.type(pB) != nodeB.molecule_type) continue;
+            if (hasCompB && state.compartment(pB) != reqCompB) continue;
+            if (dupA && !concreteSiteSatisfies(nodeA, specA, aPatSite, sA, pA, state)) continue;
+            const std::uint16_t sB = bi.site;
+            if (!dupB) {
+                if (sB != bPatSite) continue;
+                if (!nodeMatchesDirect(nodeB, pB, state)) continue;
+            } else {
+                const auto& allowedB = specB.same_name_sites[bPatSite];
+                if (std::find(allowedB.begin(), allowedB.end(), sB) == allowedB.end()) continue;
+                if (!concreteSiteSatisfies(nodeB, specB, bPatSite, sB, pB, state)) continue;
+            }
+            hits.push_back({pA, pB, sA, sB});
+        }
+    }
+
+    const std::size_t count = hits.size();
+    if (count == 0) {
+        return std::make_pair(std::size_t{0}, Embedding{});
+    }
+    std::size_t pick = static_cast<std::size_t>(u01 * static_cast<double>(count));
+    if (pick >= count) pick = count - 1;
+    const auto& chosen = hits[pick];
+
+    std::vector<ParticleId> particles(2);
+    std::vector<TypeId> types(2);
+    particles[aNode] = chosen.pA;
+    particles[bNode] = chosen.pB;
+    types[aNode] = nodeA.molecule_type;
+    types[bNode] = nodeB.molecule_type;
+
+    if (dup0 || dup1) {
+        std::vector<std::vector<std::uint16_t>> smaps(2);
+        smaps[0].resize(type0->sites.size());
+        std::iota(smaps[0].begin(), smaps[0].end(), static_cast<std::uint16_t>(0));
+        smaps[1].resize(type1->sites.size());
+        std::iota(smaps[1].begin(), smaps[1].end(), static_cast<std::uint16_t>(0));
+        if (dupA) smaps[aNode][aPatSite] = chosen.sA;
+        if (dupB) smaps[bNode][bPatSite] = chosen.sB;
+        return std::make_pair(count, Embedding(std::move(particles), std::move(types), std::move(smaps)));
+    }
+    return std::make_pair(count, Embedding(std::move(particles), std::move(types)));
 }
 
 std::vector<Embedding> GenericMatcher::enumerate(const PatternIR& pattern,

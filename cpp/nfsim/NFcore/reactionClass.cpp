@@ -195,14 +195,7 @@ ReactionClass::ReactionClass(string name, double baseRate, string baseRateParame
 		}
 
 		if(rxnCenterSets>2) {
-			cout.flush();
-			cerr<<"\n\n   Error in Reaction Rule: "<<name<<endl;
-			cerr<<"   You created a reaction with a pattern that includes the connected-to\n";
-			cerr<<"   syntax (ie: A().B()).  You included 3 or more disjoint sets of molecules\n";
-			cerr<<"   where there are more than 2 sets with rxn centers.  This may work ok, \n";
-			cerr<<"   but you really shouldn't ever do something this crazy, so I'm just going\n";
-			cerr<<"   to stop you now.  Goodbye.\n"<<endl;
-			exit(1);
+			throw std::runtime_error("Reaction rule '" + name + "' has more than 2 disjoint reactant sets with reaction centers");
 		}
 
 
@@ -320,6 +313,28 @@ ReactionClass::ReactionClass(string name, double baseRate, string baseRateParame
 
 void ReactionClass::appendConnectedRxn(ReactionClass * rxn) {
 	this->connectedReactions.push_back(rxn);
+}
+
+bool ReactionClass::requiresFilteredReactantCounts() const {
+	if (transformationSet == nullptr) return false;
+	const bool hasFilters = transformationSet->hasReactantFilters() ||
+	                        transformationSet->hasProductFilters();
+	return hasFilters && (isNonlinearRateLaw() || totalRateFlag);
+}
+
+void ReactionClass::applySymmetryFactor(double factor) {
+	if (transformationSet == nullptr || this->totalRateFlag) return;
+	if (!std::isfinite(factor) || factor <= 0.0) {
+		throw std::invalid_argument("Reaction symmetry factor must be finite and positive");
+	}
+	const double existing = transformationSet->usingSymmetryFactor()
+		? transformationSet->getSymmetryFactor()
+		: (isDimerStyle ? 0.5 : 1.0);
+	const double scale = factor / existing;
+	transformationSet->setSymmetryFactor(factor);
+	this->baseRate *= scale;
+	this->reactantUnscaledBaseRate *= scale;
+	this->zeroOrderUnscaledBaseRate *= scale;
 }
 
 bool ReactionClass::hasDisjointReactantPattern() const {

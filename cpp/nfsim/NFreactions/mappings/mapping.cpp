@@ -2,6 +2,7 @@
 
 
 #include "mapping.hh"
+#include <stdexcept>
 
 using namespace NFcore;
 
@@ -57,7 +58,7 @@ void NFcore::Mapping::clone(Mapping *original, Mapping *newClone)
 		cerr<<"Error in Mapping!! : When cloning an existing Mapping into a new Mapping,\n";
 		cerr<<"the new Mapping has a different index and/or type!  That means you cannot\n";
 		cerr<<"clone the original onto this Mapping!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/mappings/mapping.cpp:60");
 	}
 
 	//Assign properly the molecule

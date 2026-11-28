@@ -54,12 +54,94 @@ namespace {
 
 // Check whether an expanded variant's constraints are compatible with all
 // rule-level site constraints and compartments (ETH-07 / L2-08-02).
+// Determine whether `ruleContext.reactantCompartments` statically fixes the
+// complex's species compartment relative to `targetSpComp`.
+// Returns: 1 = statically matches, 0 = statically mismatches, -1 = undetermined.
+int staticSpeciesCompartmentMatch(
+    const ArrheniusRuleContext &ruleContext,
+    Compartment *targetSpComp,
+    bool isBindingRule)
+{
+    if (targetSpComp == nullptr) return -1;
+    Compartment *c0 = ruleContext.reactantCompartments[0];
+    Compartment *c1 = isBindingRule ? ruleContext.reactantCompartments[1] : nullptr;
+
+    if (targetSpComp->getSpatialDimensions() == 2) {
+        if (!isBindingRule) {
+            if (c0 == nullptr) return -1;
+            return (c0 == targetSpComp) ? 1 : 0;
+        }
+        if (c0 == targetSpComp) {
+            if (c1 == nullptr || c1 == targetSpComp || targetSpComp->adjacent(c1)) return 1;
+            return 0;
+        }
+        if (c1 == targetSpComp) {
+            if (c0 == nullptr || c0 == targetSpComp || targetSpComp->adjacent(c0)) return 1;
+            return 0;
+        }
+        if ((c0 != nullptr && c0->getSpatialDimensions() == 2) ||
+            (c1 != nullptr && c1->getSpatialDimensions() == 2)) {
+            return 0;
+        }
+        if (c0 != nullptr && c1 != nullptr &&
+            !targetSpComp->adjacent(c0) && !targetSpComp->adjacent(c1)) {
+            return 0;
+        }
+        return -1;
+    }
+
+    if (!isBindingRule) {
+        if (c0 == nullptr) return -1;
+        return (c0 == targetSpComp) ? 1 : 0;
+    }
+    if ((c0 != nullptr && c0 != targetSpComp) ||
+        (c1 != nullptr && c1 != targetSpComp)) {
+        return 0;
+    }
+    if (c0 == targetSpComp && c1 == targetSpComp) {
+        return 1;
+    }
+    return -1;
+}
+
+// Find the unique sibling component name in the same equivalence class as
+// `runtimeSite` on `mt` (returns "" if not bivalent symmetric).
+std::string uniqueSymmetricSiblingName(MoleculeType *mt, const std::string &runtimeSite) {
+    if (mt == nullptr || runtimeSite.empty()) return "";
+    try {
+        const int cIdx = mt->getCompIndexFromName(runtimeSite);
+        if (!mt->isEquivalentComponent(cIdx)) return "";
+        const int eqClass = mt->getEquivalenceClassNumber(cIdx);
+        std::string sibling;
+        int count = 0;
+        for (int i = 0; i < mt->getNumOfComponents(); ++i) {
+            if (i != cIdx && mt->isEquivalentComponent(i) &&
+                mt->getEquivalenceClassNumber(i) == eqClass) {
+                sibling = mt->getComponentName(i);
+                ++count;
+            }
+        }
+        return (count == 1) ? sibling : "";
+    } catch (...) {
+        return "";
+    }
+}
+
 bool variantCompatibleWithRuleContext(
     const ExpandedRuleInfo &rule,
     const ArrheniusRuleContext &ruleContext,
-    const std::function<std::string(int, const std::string&)> &mapCompName)
+    System *s,
+    bool isBindingRule,
+    const std::function<std::string(int, const std::string&, bool)> &mapCompName)
 {
     for (const auto &cc : rule.constraints) {
+        if (cc.kind == ContextCondition::Kind::SpeciesCompartment) {
+            Compartment *spComp = s ? s->getCompartment(cc.stateValue) : nullptr;
+            const int match = staticSpeciesCompartmentMatch(ruleContext, spComp, isBindingRule);
+            if (match == 1 && !cc.mustBeBound) return false;
+            if (match == 0 && cc.mustBeBound) return false;
+            continue;
+        }
         if (cc.kind == ContextCondition::Kind::Compartment) {
             if (cc.reactantIdx >= 0 && cc.reactantIdx < 2) {
                 Compartment *ruleComp = ruleContext.reactantCompartments[cc.reactantIdx];
@@ -74,9 +156,10 @@ bool variantCompatibleWithRuleContext(
     }
     for (const auto &rc : ruleContext.siteConstraints) {
         for (const auto &cc : rule.constraints) {
-            if (cc.kind == ContextCondition::Kind::Compartment) continue;
+            if (cc.kind == ContextCondition::Kind::Compartment ||
+                cc.kind == ContextCondition::Kind::SpeciesCompartment) continue;
             if (cc.reactantIdx != rc.reactantIdx) continue;
-            const std::string mappedComp = mapCompName(cc.reactantIdx, cc.compName);
+            const std::string mappedComp = mapCompName(cc.reactantIdx, cc.compName, cc.isCenterSite);
             if (mappedComp != rc.compName) continue;
 
             if (!rc.stateName.empty() && cc.kind == ContextCondition::Kind::State) {
@@ -107,7 +190,7 @@ bool applyConstraintsToTemplates(
     TemplateMolecule *t0,
     TemplateMolecule *t1,
     System *s,
-    const std::function<std::string(int, const std::string&)> &mapCompName,
+    const std::function<std::string(int, const std::string&, bool)> &mapCompName,
     std::vector<TemplateMolecule*> &ownedPartners)
 {
     auto targetFor = [&](int rIdx) -> TemplateMolecule* {
@@ -121,6 +204,60 @@ bool applyConstraintsToTemplates(
     std::map<std::pair<int, std::string>, std::set<std::pair<std::string, std::string>>> boundPartnerAppliedStates;
 
     for (const auto &cc : rule.constraints) {
+        if (cc.kind == ContextCondition::Kind::SpeciesCompartment) {
+            Compartment *spComp = s->getCompartment(cc.stateValue);
+            if (spComp == nullptr) return false;
+            const bool isBindingRule = (t1 != nullptr);
+            const int match = staticSpeciesCompartmentMatch(ruleContext, spComp, isBindingRule);
+            if ((cc.mustBeBound && match == 1) || (!cc.mustBeBound && match == 0)) {
+                continue;
+            }
+            if ((cc.mustBeBound && match == 0) || (!cc.mustBeBound && match == 1)) {
+                return false;
+            }
+            if (!isBindingRule) {
+                if (cc.mustBeBound) {
+                    if (t0->getCompartment() != nullptr && t0->getCompartment() != spComp) return false;
+                    t0->setCompartment(spComp);
+                } else {
+                    if (t0->getCompartment() == spComp) return false;
+                    t0->addExcludedCompartment(spComp);
+                }
+                continue;
+            }
+            if (spComp->getSpatialDimensions() == 3) {
+                if (cc.mustBeBound) {
+                    if ((t0->getCompartment() != nullptr && t0->getCompartment() != spComp) ||
+                        (t1->getCompartment() != nullptr && t1->getCompartment() != spComp)) return false;
+                    t0->setCompartment(spComp);
+                    t1->setCompartment(spComp);
+                    continue;
+                }
+                if (t0->getCompartment() == spComp && t1->getCompartment() == spComp) return false;
+                if (t0->getCompartment() == spComp) {
+                    t1->addExcludedCompartment(spComp);
+                    continue;
+                }
+                if (t1->getCompartment() == spComp) {
+                    t0->addExcludedCompartment(spComp);
+                    continue;
+                }
+                return false;
+            }
+            if (t0->getCompartment() != nullptr && t1->getCompartment() == nullptr &&
+                spComp->adjacent(t0->getCompartment())) {
+                if (cc.mustBeBound) t1->setCompartment(spComp);
+                else t1->addExcludedCompartment(spComp);
+                continue;
+            }
+            if (t1->getCompartment() != nullptr && t0->getCompartment() == nullptr &&
+                spComp->adjacent(t1->getCompartment())) {
+                if (cc.mustBeBound) t0->setCompartment(spComp);
+                else t0->addExcludedCompartment(spComp);
+                continue;
+            }
+            return false;
+        }
         TemplateMolecule *target = targetFor(cc.reactantIdx);
         if (target == nullptr) return false;
         if (cc.kind == ContextCondition::Kind::Compartment) {
@@ -137,7 +274,7 @@ bool applyConstraintsToTemplates(
             }
             continue;
         }
-        const std::string compName = mapCompName(cc.reactantIdx, cc.compName);
+        const std::string compName = mapCompName(cc.reactantIdx, cc.compName, cc.isCenterSite);
         if (target->getMoleculeType()->isEquivalentComponent(compName)) return false;
         const auto siteKey = std::make_pair(cc.reactantIdx, compName);
 
@@ -331,6 +468,7 @@ bool parseEnergyPatterns(
         TiXmlElement *pPattern = pEP->FirstChildElement("Pattern");
         const string patternComp = (pPattern && pPattern->Attribute("compartment"))
             ? pPattern->Attribute("compartment") : "";
+        epInfo.speciesCompartment = patternComp;
         TiXmlElement *pListOfMols = pPattern ? pPattern->FirstChildElement("ListOfMolecules") : pEP->FirstChildElement("ListOfMolecules");
         if (!pListOfMols) {
             cerr << "Error: EnergyPattern " << epId << " has no ListOfMolecules." << endl;
@@ -346,7 +484,7 @@ bool parseEnergyPatterns(
             mol.xmlId = pMol->Attribute("id") ? pMol->Attribute("id") : "";
             mol.typeName = pMol->Attribute("name") ? pMol->Attribute("name") : "";
             mol.compartment = pMol->Attribute("compartment")
-                ? pMol->Attribute("compartment") : patternComp;
+                ? pMol->Attribute("compartment") : "";
             int molIdx = (int)epInfo.molecules.size();
 
             TiXmlElement *pListOfComps = pMol->FirstChildElement("ListOfComponents");
@@ -492,7 +630,7 @@ bool createExpandedBindingReactions(
     string mt2Name = molType2->getName();
     const string energyBindSite1 = energySite1.empty() ? bindSite1 : energySite1;
     const string energyBindSite2 = energySite2.empty() ? bindSite2 : energySite2;
-    const double barrier = ef->barrierForBinding(mt1Name, bindSite1, mt2Name, bindSite2);
+    const double barrier = ef->barrierForBinding(mt1Name, energyBindSite1, mt2Name, energyBindSite2);
 
     EnergyBindingContext compactContext;
     bool useCompact = ef->getBindingContext(
@@ -585,11 +723,17 @@ bool createExpandedBindingReactions(
         return true;
     }
 
-    auto mapCompName = [&](int rIdx, const std::string &cName) -> std::string {
-        if (rIdx == 0 && !energySite1.empty() && energyBindSite1 != bindSite1 && cName == bindSite1)
-            return energyBindSite1;
-        if (rIdx == 1 && !energySite2.empty() && energyBindSite2 != bindSite2 && cName == bindSite2)
-            return energyBindSite2;
+    const std::string sibling1 = uniqueSymmetricSiblingName(molType1, bindSite1);
+    const std::string sibling2 = uniqueSymmetricSiblingName(molType2, bindSite2);
+    auto mapCompName = [&](int rIdx, const std::string &cName, bool isCenterSite) -> std::string {
+        if (rIdx == 0 && energyBindSite1 != bindSite1 && cName == energyBindSite1) {
+            if (isCenterSite) return bindSite1;
+            if (!sibling1.empty()) return sibling1;
+        }
+        if (rIdx == 1 && energyBindSite2 != bindSite2 && cName == energyBindSite2) {
+            if (isCenterSite) return bindSite2;
+            if (!sibling2.empty()) return sibling2;
+        }
         return cName;
     };
 
@@ -602,10 +746,20 @@ bool createExpandedBindingReactions(
     auto ruleContextIsSymmetric = [&]() -> bool {
         if (molType1 != molType2 || energyBindSite1 != energyBindSite2) return false;
         if (ruleContext.reactantCompartments[0] != ruleContext.reactantCompartments[1]) return false;
+        auto canonicalSiteName = [&](int rIdx, const std::string &cName) -> std::string {
+            MoleculeType *mt = (rIdx == 0) ? molType1 : molType2;
+            try {
+                int cIdx = mt->getCompIndexFromName(cName);
+                if (mt->isEquivalentComponent(cIdx)) {
+                    return mt->getEquivalenceClassComponentNameFromComponentIndex(cIdx);
+                }
+            } catch (...) {}
+            return cName;
+        };
         using SiteTuple = std::tuple<std::string, std::string, bool, bool>;
         std::vector<SiteTuple> r0Sites, r1Sites;
         for (const auto &rc : ruleContext.siteConstraints) {
-            SiteTuple entry {rc.compName, rc.stateName, rc.requireEmpty, rc.requireBound};
+            SiteTuple entry {canonicalSiteName(rc.reactantIdx, rc.compName), rc.stateName, rc.requireEmpty, rc.requireBound};
             if (rc.reactantIdx == 0) r0Sites.push_back(std::move(entry));
             else if (rc.reactantIdx == 1) r1Sites.push_back(std::move(entry));
         }
@@ -617,7 +771,7 @@ bool createExpandedBindingReactions(
 
     for (const auto &rule : expanded) {
         if ((rule.isForward && !includeForward) || (!rule.isForward && !includeReverse)) continue;
-        if (!variantCompatibleWithRuleContext(rule, ruleContext, mapCompName)) continue;
+        if (!variantCompatibleWithRuleContext(rule, ruleContext, s, true, mapCompName)) continue;
         if (!std::isfinite(rule.rate) || rule.rate < 0.0) {
             cerr << "Error: Arrhenius rate for " << rule.name << " is not finite and non-negative." << endl;
             return false;
@@ -716,9 +870,12 @@ bool createExpandedStateChangeReactions(
     const double barrier = ef->barrierForStateChange(
         molType->getName(), energyStateComponent, stateFrom, stateTo);
 
-    auto mapCompName = [&](int rIdx, const std::string &cName) -> std::string {
-        if (rIdx == 0 && !energyComponent.empty() && energyStateComponent != component && cName == component)
-            return energyStateComponent;
+    const std::string sibling = uniqueSymmetricSiblingName(molType, component);
+    auto mapCompName = [&](int rIdx, const std::string &cName, bool isCenterSite) -> std::string {
+        if (rIdx == 0 && energyStateComponent != component && cName == energyStateComponent) {
+            if (isCenterSite) return component;
+            if (!sibling.empty()) return sibling;
+        }
         return cName;
     };
 
@@ -729,7 +886,7 @@ bool createExpandedStateChangeReactions(
     bool createdAny = false;
     for (const auto &rule : expanded) {
         if (!includeReverse && !rule.isForward) continue;
-        if (!variantCompatibleWithRuleContext(rule, ruleContext, mapCompName)) continue;
+        if (!variantCompatibleWithRuleContext(rule, ruleContext, s, false, mapCompName)) continue;
         const string &fromState = rule.isForward ? stateFrom : stateTo;
         const string &toState = rule.isForward ? stateTo : stateFrom;
         if (molType->isEquivalentComponent(component)) return false;

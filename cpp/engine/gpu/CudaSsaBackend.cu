@@ -212,6 +212,32 @@ __device__ __forceinline__ float evalObsCuda(
     return sum;
 }
 
+__device__ __forceinline__ float evalObsCudaChecked(
+    unsigned int g,
+    const unsigned int* __restrict__ obsOffsets,
+    const unsigned int* __restrict__ obsSpecies,
+    const float* __restrict__ obsWeights,
+    const int* __restrict__ y,
+    bool& precisionOk
+) {
+    double sum = 0.0;
+    const unsigned int start = obsOffsets[g];
+    const unsigned int end = obsOffsets[g + 1];
+    for (unsigned int i = start; i < end; ++i) {
+        const int pop = y[obsSpecies[i]];
+        if (pop > 16777216 || pop < -16777216) {
+            precisionOk = false;
+            return 0.0f;
+        }
+        sum += static_cast<double>(obsWeights[i]) * static_cast<double>(pop);
+    }
+    if (!isfinite(sum) || fabs(sum) > 16777216.0) {
+        precisionOk = false;
+        return 0.0f;
+    }
+    return static_cast<float>(sum);
+}
+
 __device__ float evalVmCuda(
     unsigned int vmOffset,
     unsigned int vmLen,
@@ -221,7 +247,8 @@ __device__ float evalVmCuda(
     const unsigned int* __restrict__ obsSpecies,
     const float* __restrict__ obsWeights,
     const int* __restrict__ y,
-    bool& ok
+    bool& ok,
+    bool& precisionOk
 ) {
     float stack[32];
     unsigned int top = 0u;
@@ -232,9 +259,14 @@ __device__ float evalVmCuda(
         if (op == 0u) {
             stack[top++] = ins.value;
         } else if (op == 1u) {
-            stack[top++] = (ins.index < 64u)
-                ? obsCache[ins.index]
-                : evalObsCuda(ins.index, obsOffsets, obsSpecies, obsWeights, y);
+            if (ins.index < 64u) {
+                stack[top++] = obsCache[ins.index];
+            } else {
+                const float ov = evalObsCudaChecked(
+                    ins.index, obsOffsets, obsSpecies, obsWeights, y, precisionOk);
+                if (!precisionOk) return 0.0f;
+                stack[top++] = ov;
+            }
         } else if (op == 2u) {
             float b = stack[--top]; stack[top - 1u] += b;
         } else if (op == 3u) {
@@ -284,17 +316,22 @@ __device__ float evalVmCuda(
         } else if (op == 24u) {
             pc = ins.index;
         } else if (op == 25u) {
-            stack[top++] = fmaxf(0.0f, static_cast<float>(y[ins.index]) - ins.value);
+            const int pop = y[ins.index];
+            if (pop > 16777216 || pop < -16777216) {
+                precisionOk = false;
+                return 0.0f;
+            }
+            stack[top++] = fmaxf(0.0f, static_cast<float>(pop) - ins.value);
         } else {
             ok = false;
             return 0.0f;
         }
     }
-    if (top != 1u || !isfinite(stack[0]) || stack[0] < 0.0f) {
+    if (top != 1u || !isfinite(stack[0])) {
         ok = false;
         return 0.0f;
     }
-    return stack[0];
+    return fmaxf(0.0f, stack[0]);
 }
 
 __device__ __forceinline__ float computePropensity(
@@ -312,14 +349,15 @@ __device__ __forceinline__ float computePropensity(
     const unsigned int* __restrict__ reactantSpecies,
     const float* __restrict__ reactantStoichOffsets,
     const int* __restrict__ y,
-    bool& ok
+    bool& ok,
+    bool& precisionOk
 ) {
     const uint8_t flags = reactionFlags[r];
     float prop = rateConstants[r];
     if ((flags & 2u) != 0u) {
         prop = evalVmCuda(rxnVmOffsets[r], rxnVmLens[r], vmCode, obsCache,
-                          obsOffsets, obsSpecies, obsWeights, y, ok);
-        if (!ok) return 0.0f;
+                          obsOffsets, obsSpecies, obsWeights, y, ok, precisionOk);
+        if (!ok || !precisionOk) return 0.0f;
     }
     const unsigned int rStart = reactantOffsets[r];
     const unsigned int rEnd = reactantOffsets[r + 1];
@@ -438,10 +476,17 @@ __global__ void cuda_batch_direct_ssa(
             break;
         }
 
+        bool precisionOk = true;
         if (params.hasFunctional != 0u) {
             const unsigned int limit = (params.numObservables < 64u) ? params.numObservables : 64u;
             for (unsigned int g = 0; g < limit; ++g) {
-                obsCache[g] = evalObsCuda(g, obsOffsets, obsSpecies, obsWeights, y);
+                obsCache[g] = evalObsCudaChecked(
+                    g, obsOffsets, obsSpecies, obsWeights, y, precisionOk);
+                if (!precisionOk) {
+                    errorFlags[trajId] = 4u;
+                    trajectoryEventCounts[trajId] = ssaStepCount;
+                    return;
+                }
             }
         }
 
@@ -455,7 +500,12 @@ __global__ void cuda_batch_direct_ssa(
                                               rxnVmOffsets, rxnVmLens, vmCode, obsCache,
                                               obsOffsets, obsSpecies, obsWeights,
                                               reactantOffsets, reactantSpecies,
-                                              reactantStoichOffsets, y, ok);
+                                              reactantStoichOffsets, y, ok, precisionOk);
+            if (!precisionOk) {
+                errorFlags[trajId] = 4u;
+                trajectoryEventCounts[trajId] = ssaStepCount;
+                return;
+            }
             if (!ok) {
                 errorFlags[trajId] = 1u;
                 trajectoryEventCounts[trajId] = ssaStepCount;
@@ -514,7 +564,12 @@ __global__ void cuda_batch_direct_ssa(
                                               rxnVmOffsets, rxnVmLens, vmCode, obsCache,
                                               obsOffsets, obsSpecies, obsWeights,
                                               reactantOffsets, reactantSpecies,
-                                              reactantStoichOffsets, y, ok);
+                                              reactantStoichOffsets, y, ok, precisionOk);
+            if (!precisionOk) {
+                errorFlags[trajId] = 4u;
+                trajectoryEventCounts[trajId] = ssaStepCount;
+                return;
+            }
             if (!ok) {
                 errorFlags[trajId] = 1u;
                 trajectoryEventCounts[trajId] = ssaStepCount;
@@ -548,7 +603,13 @@ __global__ void cuda_batch_direct_ssa(
         const unsigned int pcStart = prodChangeOffsets[selected];
         const unsigned int pcEnd = prodChangeOffsets[selected + 1];
         for (unsigned int i = pcStart; i < pcEnd; ++i) {
-            y[prodChangeSpecies[i]] += 1;
+            const unsigned int s = prodChangeSpecies[i];
+            if (y[s] >= 2147483647) {
+                errorFlags[trajId] = 3u;
+                trajectoryEventCounts[trajId] = ssaStepCount;
+                return;
+            }
+            y[s] += 1;
         }
 
         ++ssaStepCount;
@@ -607,8 +668,8 @@ BatchSsaMetrics CudaSsaBackend::simulate(const FlattenedReactionNetwork& net,
     if (options.batchSize == 0 || options.batchSize > UINT32_MAX) {
         throw std::runtime_error("CUDA backend: batch_size must be in [1, UINT32_MAX]");
     }
-    if (options.nSteps < 0 || static_cast<uint64_t>(options.nSteps) + 1 > UINT32_MAX) {
-        throw std::runtime_error("CUDA backend: n_steps is out of range");
+    if (options.nSteps <= 0 || static_cast<uint64_t>(options.nSteps) + 1 > UINT32_MAX) {
+        throw std::runtime_error("CUDA backend: n_steps must be positive and within uint32 range");
     }
     if (!std::isfinite(options.tStart) || !std::isfinite(options.tEnd) ||
         options.tEnd < options.tStart) {
@@ -639,6 +700,18 @@ BatchSsaMetrics CudaSsaBackend::simulate(const FlattenedReactionNetwork& net,
                     net.initialSpecies[s] < -kMaxExactFloat32Int) {
                     throw std::runtime_error(
                         "CUDA backend: functional rate with species count exceeding float32 "
+                        "exact integer range (2^24); falling back to CPU");
+                }
+            }
+            for (uint32_t g = 0; g < net.numObservables; ++g) {
+                double obsVal = 0.0;
+                for (uint32_t i = net.obsOffsets[g]; i < net.obsOffsets[g + 1]; ++i) {
+                    obsVal += static_cast<double>(net.obsWeights[i]) *
+                              static_cast<double>(net.initialSpecies[net.obsSpecies[i]]);
+                }
+                if (!std::isfinite(obsVal) || std::abs(obsVal) > 16777216.0) {
+                    throw std::runtime_error(
+                        "CUDA backend: functional rate with observable value exceeding float32 "
                         "exact integer range (2^24); falling back to CPU");
                 }
             }
@@ -853,6 +926,17 @@ BatchSsaMetrics CudaSsaBackend::simulate(const FlattenedReactionNetwork& net,
     std::vector<uint32_t> hErrorFlags(batchSize, 0u);
     dErrorFlags.download(hErrorFlags.data(), errorBytes);
     for (std::size_t b = 0; b < batchSize; ++b) {
+        if (hErrorFlags[b] == 4u) {
+            throw std::runtime_error(
+                "CUDA backend: runtime functional rate species/observable count exceeded "
+                "float32 exact integer range (2^24) in trajectory " +
+                std::to_string(b) + "; falling back to CPU");
+        }
+        if (hErrorFlags[b] == 3u) {
+            throw std::runtime_error(
+                "CUDA backend: population overflowed int32 range in trajectory " +
+                std::to_string(b) + "; falling back to CPU");
+        }
         if (hErrorFlags[b] == 2u) {
             throw std::runtime_error(
                 "CUDA backend: runtime propensity dynamic range exceeded float32 resolution in trajectory " +

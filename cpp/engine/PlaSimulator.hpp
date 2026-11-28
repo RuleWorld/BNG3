@@ -123,6 +123,7 @@ private:
     std::vector<bool> fixedSpecies_;
     std::vector<double> speciesG_;
     std::size_t nSpecies_ = 0;
+    bool tIsUserSymbol_ = false;
 };
 
 } // namespace bng::engine

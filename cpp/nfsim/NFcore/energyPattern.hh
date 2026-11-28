@@ -78,6 +78,7 @@ namespace NFcore {
     struct EnergyPatternInfo {
         std::string id;           // pattern id from XML
         double      energyValue;  // Gibbs free energy of formation
+        std::string speciesCompartment; // optional species-prefix compartment (e.g. @PM:L.R)
         std::vector<EpMolecule> molecules;
 
         // Bond pairs within this pattern: (mol_idx_1, comp_idx_1, mol_idx_2, comp_idx_2)
@@ -99,10 +100,11 @@ namespace NFcore {
      * is: "S.B must be bound to B.s".
      */
     struct ContextCondition {
-        enum class Kind { Bond, State, Unbound, Compartment };
+        enum class Kind { Bond, State, Unbound, Compartment, SpeciesCompartment };
         std::string molType;      // molecule type name (e.g. "S")
         int         reactantIdx = 0;  // which reactant (0 or 1) this is on
         std::string compName;     // component name (e.g. "B")
+        bool        isCenterSite = false; // true if condition is on the reaction-center site itself
         // The partner type and site, if the condition requires a specific bond
         std::string partnerType;  // e.g. "B" (empty for wildcard !+)
         std::string partnerComp;  // e.g. "s"
@@ -128,6 +130,7 @@ namespace NFcore {
             int         reactantIdx = 0;
             std::string compName;
             bool        mustBeBound = false;
+            bool        isCenterSite = false;
             ContextCondition::Kind kind = ContextCondition::Kind::Bond;
             std::string stateValue;   // for Kind::State: required/excluded state; for Kind::Compartment: required/excluded compartment
             std::string partnerType;  // for Kind::Bond: specific partner molecule type (empty for wildcard !+)

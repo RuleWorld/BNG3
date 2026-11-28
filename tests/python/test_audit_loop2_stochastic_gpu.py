@@ -329,7 +329,13 @@ end model
 """
     model = cpp.parse_string(src)
     net = cpp.generate_network(model)
-    # Canonical BNG2 ODE with 1/V_PM = 1/3 gives S_dim(5.0) ~ 108.6 (buggy 1.0 gave ~181).
+    # Per BNG3 TotalRate contract (test_engine_network_factor_agreement.py),
+    # TotalRate bypasses compartment volume scaling across ODE, SSA, PLA, and PSA.
+    ode_dim = float(
+        cpp.simulate_ode(model, net, method="cvode", t_end=5.0, n_steps=10)[
+            "observables"
+        ]["S_dim"][-1]
+    )
     psa_dim = float(
         np.mean(
             [
@@ -341,8 +347,8 @@ end model
         )
     )
     assert (
-        90.0 < psa_dim < 128.0
-    ), f"Expected S_dim ~ 108.6 (with 1/V_PM), got {psa_dim:.2f}"
+        abs(psa_dim - ode_dim) < 15.0
+    ), f"Expected PSA S_dim ~ ODE {ode_dim:.2f}, got {psa_dim:.2f}"
 
 
 def test_psa_builtin_sat_mm_hill_rate_laws() -> None:

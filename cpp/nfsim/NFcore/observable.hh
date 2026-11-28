@@ -107,6 +107,12 @@ namespace NFcore
 			void setTermGroupIds(const vector<int> &groups) { termGroupIds = groups; }
 			const vector<int>& getTermGroupIds() const { return termGroupIds; }
 
+			void setCountUnique(bool value) { countUnique = value; }
+			bool isCountUnique() const { return countUnique; }
+			void setTemplateAutomorphisms(const vector<int> &auts) { templateAutomorphisms = auts; }
+			const vector<int>& getTemplateAutomorphisms() const { return templateAutomorphisms; }
+			virtual bool usesComplexTracking() const { return type == SPECIES; }
+
 			void addReferenceToMyself(mu::Parser *p);
 			void addReferenceToMyself(string referenceName, mu::Parser *p);
 			void addDependentRxn(ReactionClass *r);
@@ -160,6 +166,8 @@ namespace NFcore
 
 			vector <LocalFunction *> localFunctionReferences;
 			vector <int> termGroupIds;
+			bool countUnique = false;
+			vector <int> templateAutomorphisms;
 
 			void notifyLocalFunctions();
 			void updateDependentReactions();
@@ -182,6 +190,8 @@ namespace NFcore
 
 			virtual int isObservable(Molecule *m) const;
 			virtual int isObservable(Complex *c) const;
+			int isObservableMembers(const list<Molecule *> &members) const;
+			virtual bool usesComplexTracking() const;
 
 
 		protected:

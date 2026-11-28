@@ -50,6 +50,7 @@ namespace NFcore
 			int reactantIndex;
 			TemplateMolecule *pattern;
 			bool isExclude;
+			int clauseId = -1;
 			map<string, TemplateMolecule*> parsedTemplates;
 		};
 
@@ -57,6 +58,7 @@ namespace NFcore
 			int productPatternIndex;
 			TemplateMolecule *pattern;
 			bool isExclude;
+			int clauseId = -1;
 			map<string, TemplateMolecule*> parsedTemplates;
 			bool anchorIsAdded = false;
 			int anchorAddIndex = -1;
@@ -408,11 +410,12 @@ namespace NFcore
 			bool checkConnection(ReactionClass * rxn);
 
 			void addExcludeReactant(int reactantIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates);
-			void addIncludeReactant(int reactantIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates);
+			void addIncludeReactant(int reactantIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, int clauseId = -1);
+			bool hasReactantFilters() const { return !reactantFilters.empty(); }
 			bool checkReactantFilters(int reactantIndex, Molecule *mol) const;
 
 			void addExcludeProduct(int productPatternIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, TemplateMolecule *anchorTemplate, int anchorAddIndex = -1);
-			void addIncludeProduct(int productPatternIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, TemplateMolecule *anchorTemplate, int anchorAddIndex = -1);
+			void addIncludeProduct(int productPatternIndex, TemplateMolecule *pattern, const map<string, TemplateMolecule*>& parsedTemplates, TemplateMolecule *anchorTemplate, int anchorAddIndex = -1, int clauseId = -1);
 			bool hasProductFilters() const { return !productFilters.empty(); }
 			bool checkProductFilters(MappingSet **mappingSets) const;
 

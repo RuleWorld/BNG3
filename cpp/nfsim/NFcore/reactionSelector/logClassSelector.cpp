@@ -8,6 +8,7 @@
 
 
 #include <cstdlib>
+#include <stdexcept>
 #include "reactionSelector.hh"
 
 using namespace std;
@@ -25,7 +26,7 @@ LogClassSelector::LogClassSelector(vector <ReactionClass *> &rxns, System *sys) 
 		if((int)r!=rxns.at(r)->getRxnId()) {
 			cerr<<"Internal Error in LogClassSelector: RxnIDs do not match position in vector."<<endl;
 			cerr<<"For now, just turn off the LogClassSelector."<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim runtime error in NFcore/reactionSelector/logClassSelector.cpp:28");
 		}
 	}
 

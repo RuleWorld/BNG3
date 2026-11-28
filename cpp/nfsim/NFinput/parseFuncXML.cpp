@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <sstream>
+#include <stdexcept>
 
 
 
@@ -184,9 +185,8 @@ bool createCompositeFunction(string name,
 
 	for(unsigned int rn=0; rn<refNames.size(); rn++) {
 		if(refTypes.at(rn)=="Observable" || refTypes.at(rn)=="MoleculeObservable" || refTypes.at(rn)=="SpeciesObservable") {
-			cerr<<"Composite Functions (functions that call other functions) cannot have"<<endl;
-			cerr<<"references to observables.  You must put those in base level functions."<<endl;
-			exit(1);
+			throw std::runtime_error(
+				"Composite function '" + name + "' cannot directly reference observable '" + refNames.at(rn) + "'");
 		}
 	}
 

@@ -6,6 +6,7 @@
 
 
 #include "reactantTree.hh"
+#include <stdexcept>
 #define DEBUG_MESSAGE 0
 #include <math.h>
 
@@ -302,7 +303,7 @@ void ReactantTree::confirmPush(int mappingSetId, double rateFactor)
 void ReactantTree::popLastMappingSet() {
 	if(n_mappingSets<=0) {
 		cerr<<"Trying to pop an empty ReactantTree!!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactantLists/reactantTree.cpp:305");
 	}
 	if (system != 0 && system->isProfileReactionActive())
 		system->recordProfileMappingPop();
@@ -318,7 +319,7 @@ void ReactantTree::popLastMappingSet() {
 	if(msTreePositionMap[mappingSets[n_mappingSets-1]->getId()]>=0) {
 		this->printDetails();
 		cout<<"Can't pop the last mappingSet if it was already confirmed to be in the tree!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactantLists/reactantTree.cpp:321");
 	}
 
 	//Clear out the mappingSet (just in case) and decrease the count
@@ -377,7 +378,7 @@ void ReactantTree::removeMappingSet(unsigned int mappingSetId)
 {
 	if(n_mappingSets==0) {
 		cerr<<"Trying to remove from an empty ReactantTree!!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactantLists/reactantTree.cpp:380");
 	}
 	if (system != 0 && system->isProfileReactionActive())
 		system->recordProfileMappingRemove();
@@ -410,7 +411,7 @@ void ReactantTree::removeMappingSet(unsigned int mappingSetId)
 	if(pos+1>(n_mappingSets)) {
 		cout<<"Error in ReactantTree:  you can't remove a mappingSet that has been cleared! (trying to remove: ";
 		cout<< mappingSetId << " in pos " << pos <<" but size is: "<<size()<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactantLists/reactantTree.cpp:413");
 	}
 
 	//If the array has only one element, or we just happened to select the last element,
@@ -536,7 +537,7 @@ bool ReactantTree::updateValue(unsigned int mappingSetId, double newRateFactor)
 	unsigned int treeIndex = msTreePositionMap[mappingSetId];
 	if(treeIndex<(unsigned int)0 || treeIndex>(unsigned int)maxElementCount) {
 		cout<<"Error in ReacantTree! Trying to update a node that is not in the tree!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactantLists/reactantTree.cpp:539");
 	}
 	unsigned int cn = treeIndex + this->maxElementCount;
 

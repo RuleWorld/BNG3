@@ -30,7 +30,8 @@ namespace {
 
 struct ConditionKey {
     int reactantIdx = 0;
-    int kind = 0; // 0=Bond, 1=State, 2=Unbound, 3=Compartment
+    int kind = 0; // 0=Bond, 1=State, 2=Unbound, 3=Compartment, 4=SpeciesCompartment
+    bool isCenterSite = false;
     std::string molType;
     std::string compName;
     std::string stateValue;
@@ -40,15 +41,15 @@ struct ConditionKey {
     std::string partnerCompartment;
 
     bool operator<(const ConditionKey &o) const {
-        return std::tie(reactantIdx, kind, molType, compName, stateValue,
+        return std::tie(reactantIdx, kind, isCenterSite, molType, compName, stateValue,
                         partnerType, partnerComp, partnerStates, partnerCompartment) <
-               std::tie(o.reactantIdx, o.kind, o.molType, o.compName, o.stateValue,
+               std::tie(o.reactantIdx, o.kind, o.isCenterSite, o.molType, o.compName, o.stateValue,
                         o.partnerType, o.partnerComp, o.partnerStates, o.partnerCompartment);
     }
     bool operator==(const ConditionKey &o) const {
-        return std::tie(reactantIdx, kind, molType, compName, stateValue,
+        return std::tie(reactantIdx, kind, isCenterSite, molType, compName, stateValue,
                         partnerType, partnerComp, partnerStates, partnerCompartment) ==
-               std::tie(o.reactantIdx, o.kind, o.molType, o.compName, o.stateValue,
+               std::tie(o.reactantIdx, o.kind, o.isCenterSite, o.molType, o.compName, o.stateValue,
                         o.partnerType, o.partnerComp, o.partnerStates, o.partnerCompartment);
     }
 };
@@ -57,6 +58,7 @@ ConditionKey makeConditionKey(const ContextCondition &cc) {
     ConditionKey key;
     key.reactantIdx = cc.reactantIdx;
     key.kind = static_cast<int>(cc.kind);
+    key.isCenterSite = cc.isCenterSite;
     key.molType = cc.molType;
     key.compName = cc.compName;
     key.stateValue = cc.stateValue;
@@ -156,17 +158,29 @@ struct CenterEmbedding {
     std::uint64_t requiredMask = 0;
 };
 
-// Extract all context conditions on a single molecule `mi` in `ep`, skipping
-// component index `centerCompIdx` (which is the reaction center on `mi`),
-// and optionally skipping a specific bond to `otherCenterMolIdx`.
+// Extract all context conditions on a single molecule `mi` in `ep`.
+// For a Binding center (`centerIsStateChange == false`), keep state constraints
+// on `centerCompIdx` while skipping its center bond/unbound constraint.
+// For a StateChange center (`centerIsStateChange == true`), keep bond/unbound
+// constraints on `centerCompIdx` while skipping its state constraint.
 void extractMoleculeContextConditions(
     const EnergyPatternInfo &ep,
     int mi,
     int reactantIdx,
     int centerCompIdx,
     int otherCenterMolIdx,
+    bool centerIsStateChange,
+    bool emitSpeciesCompartment,
     std::vector<ContextCondition> &out) {
     const EpMolecule &mol = ep.molecules[static_cast<std::size_t>(mi)];
+    if (emitSpeciesCompartment && !ep.speciesCompartment.empty()) {
+        ContextCondition spCond;
+        spCond.kind = ContextCondition::Kind::SpeciesCompartment;
+        spCond.molType = mol.typeName;
+        spCond.reactantIdx = 0;
+        spCond.stateValue = ep.speciesCompartment;
+        out.push_back(std::move(spCond));
+    }
     if (!mol.compartment.empty()) {
         ContextCondition compCond;
         compCond.kind = ContextCondition::Kind::Compartment;
@@ -176,69 +190,74 @@ void extractMoleculeContextConditions(
         out.push_back(std::move(compCond));
     }
     for (int ci = 0; ci < static_cast<int>(mol.components.size()); ++ci) {
-        if (ci == centerCompIdx) continue;
         const auto &comp = mol.components[static_cast<std::size_t>(ci)];
+        const bool isCenter = (ci == centerCompIdx);
 
-        if (!comp.stateConstraint.empty()) {
+        if ((!isCenter || !centerIsStateChange) && !comp.stateConstraint.empty()) {
             ContextCondition sc;
             sc.kind = ContextCondition::Kind::State;
             sc.molType = mol.typeName;
             sc.reactantIdx = reactantIdx;
             sc.compName = comp.name;
+            sc.isCenterSite = isCenter;
             sc.stateValue = comp.stateConstraint;
             out.push_back(std::move(sc));
         }
 
-        if (comp.isBound) {
-            ContextCondition bc;
-            bc.kind = ContextCondition::Kind::Bond;
-            bc.molType = mol.typeName;
-            bc.reactantIdx = reactantIdx;
-            bc.compName = comp.name;
+        if (!isCenter || centerIsStateChange) {
+            if (comp.isBound) {
+                ContextCondition bc;
+                bc.kind = ContextCondition::Kind::Bond;
+                bc.molType = mol.typeName;
+                bc.reactantIdx = reactantIdx;
+                bc.compName = comp.name;
+                bc.isCenterSite = isCenter;
 
-            if (!comp.isWildcardBound) {
-                int partnerMolIdx = -1;
-                int partnerCompIdx = -1;
-                for (const auto &bond : ep.bonds) {
-                    if (bond.mol1 == mi && bond.comp1 == ci) {
-                        partnerMolIdx = bond.mol2;
-                        partnerCompIdx = bond.comp2;
-                        break;
-                    }
-                    if (bond.mol2 == mi && bond.comp2 == ci) {
-                        partnerMolIdx = bond.mol1;
-                        partnerCompIdx = bond.comp1;
-                        break;
-                    }
-                }
-                if (partnerMolIdx >= 0 && partnerMolIdx != otherCenterMolIdx &&
-                    static_cast<std::size_t>(partnerMolIdx) < ep.molecules.size()) {
-                    const auto &partnerMol = ep.molecules[static_cast<std::size_t>(partnerMolIdx)];
-                    bc.partnerType = partnerMol.typeName;
-                    bc.partnerCompartment = partnerMol.compartment;
-                    if (partnerCompIdx >= 0 &&
-                        static_cast<std::size_t>(partnerCompIdx) < partnerMol.components.size()) {
-                        bc.partnerComp = partnerMol.components[static_cast<std::size_t>(partnerCompIdx)].name;
-                    }
-                    for (const auto &pComp : partnerMol.components) {
-                        if (!pComp.stateConstraint.empty()) {
-                            bc.partnerStates.emplace_back(pComp.name, pComp.stateConstraint);
+                if (!comp.isWildcardBound) {
+                    int partnerMolIdx = -1;
+                    int partnerCompIdx = -1;
+                    for (const auto &bond : ep.bonds) {
+                        if (bond.mol1 == mi && bond.comp1 == ci) {
+                            partnerMolIdx = bond.mol2;
+                            partnerCompIdx = bond.comp2;
+                            break;
+                        }
+                        if (bond.mol2 == mi && bond.comp2 == ci) {
+                            partnerMolIdx = bond.mol1;
+                            partnerCompIdx = bond.comp1;
+                            break;
                         }
                     }
-                    std::sort(bc.partnerStates.begin(), bc.partnerStates.end());
-                } else if (partnerMolIdx == otherCenterMolIdx) {
-                    // Bond connects the two reaction-center molecules directly; skip here.
-                    continue;
+                    if (partnerMolIdx >= 0 && partnerMolIdx != otherCenterMolIdx &&
+                        static_cast<std::size_t>(partnerMolIdx) < ep.molecules.size()) {
+                        const auto &partnerMol = ep.molecules[static_cast<std::size_t>(partnerMolIdx)];
+                        bc.partnerType = partnerMol.typeName;
+                        bc.partnerCompartment = partnerMol.compartment;
+                        if (partnerCompIdx >= 0 &&
+                            static_cast<std::size_t>(partnerCompIdx) < partnerMol.components.size()) {
+                            bc.partnerComp = partnerMol.components[static_cast<std::size_t>(partnerCompIdx)].name;
+                        }
+                        for (const auto &pComp : partnerMol.components) {
+                            if (!pComp.stateConstraint.empty()) {
+                                bc.partnerStates.emplace_back(pComp.name, pComp.stateConstraint);
+                            }
+                        }
+                        std::sort(bc.partnerStates.begin(), bc.partnerStates.end());
+                    } else if (partnerMolIdx == otherCenterMolIdx) {
+                        // Bond connects the two reaction-center molecules directly; skip here.
+                        continue;
+                    }
                 }
+                out.push_back(std::move(bc));
+            } else if (comp.isUnbound && !isCenter) {
+                ContextCondition uc;
+                uc.kind = ContextCondition::Kind::Unbound;
+                uc.molType = mol.typeName;
+                uc.reactantIdx = reactantIdx;
+                uc.compName = comp.name;
+                uc.isCenterSite = isCenter;
+                out.push_back(std::move(uc));
             }
-            out.push_back(std::move(bc));
-        } else if (comp.isUnbound) {
-            ContextCondition uc;
-            uc.kind = ContextCondition::Kind::Unbound;
-            uc.molType = mol.typeName;
-            uc.reactantIdx = reactantIdx;
-            uc.compName = comp.name;
-            out.push_back(std::move(uc));
         }
     }
 }
@@ -263,12 +282,15 @@ bool isComboContradictory(std::uint64_t combo, const std::vector<ContextConditio
         const auto &ci = conditions[static_cast<std::size_t>(i)];
         for (int j = i + 1; j < n; ++j) {
             const auto &cj = conditions[static_cast<std::size_t>(j)];
-            if (ci.reactantIdx != cj.reactantIdx || ci.compName != cj.compName) continue;
+            if (ci.reactantIdx != cj.reactantIdx || ci.compName != cj.compName ||
+                ci.isCenterSite != cj.isCenterSite) continue;
             const bool metJ = ((combo >> j) & std::uint64_t{1}) != 0;
 
-            // Both are Compartment conditions on the same reactant
-            if (ci.kind == ContextCondition::Kind::Compartment &&
-                cj.kind == ContextCondition::Kind::Compartment) {
+            // Both are Compartment or SpeciesCompartment conditions on the same reactant
+            if ((ci.kind == ContextCondition::Kind::Compartment &&
+                 cj.kind == ContextCondition::Kind::Compartment) ||
+                (ci.kind == ContextCondition::Kind::SpeciesCompartment &&
+                 cj.kind == ContextCondition::Kind::SpeciesCompartment)) {
                 if (metI && metJ && ci.stateValue != cj.stateValue) return true;
                 if (metI != metJ && ci.stateValue == cj.stateValue) return true;
             }
@@ -346,6 +368,7 @@ std::vector<ExpandedRuleInfo::ContextConstraint> buildConstraintsForCombo(
         cc.reactantIdx = cond.reactantIdx;
         cc.compName = cond.compName;
         cc.mustBeBound = conditionMet;
+        cc.isCenterSite = cond.isCenterSite;
         cc.kind = cond.kind;
         cc.stateValue = cond.stateValue;
         cc.partnerType = cond.partnerType;
@@ -501,6 +524,9 @@ bng::compile::energy::EnergyDeltaPlan EnergyFunction::compileBindingDeltaPlan(
             }
         }
 
+        if (!ep.speciesCompartment.empty())
+            return EnergyDeltaPlan::materializedFallback();
+
         for (const auto &mol : ep.molecules) {
             if (!mol.compartment.empty())
                 return EnergyDeltaPlan::materializedFallback();
@@ -517,8 +543,13 @@ bng::compile::energy::EnergyDeltaPlan EnergyFunction::compileBindingDeltaPlan(
                 continue;
             }
             for (const auto &comp : mol.components) {
-                if (mol.typeName == molType1 && comp.name == bindSite1) continue;
-                if (mol.typeName == molType2 && comp.name == bindSite2) continue;
+                if ((mol.typeName == molType1 && comp.name == bindSite1) ||
+                    (mol.typeName == molType2 && comp.name == bindSite2)) {
+                    if (!comp.stateConstraint.empty()) {
+                        return EnergyDeltaPlan::materializedFallback();
+                    }
+                    continue;
+                }
                 if (!comp.stateConstraint.empty() || comp.isUnbound || comp.isWildcardBound) {
                     return EnergyDeltaPlan::materializedFallback();
                 }
@@ -682,6 +713,8 @@ bng::compile::energy::EnergyDeltaPlan EnergyFunction::compileStateChangeDeltaPla
 
     for (int pi : relevant) {
         const auto &ep = patterns[static_cast<std::size_t>(pi)];
+        if (!ep.speciesCompartment.empty())
+            return EnergyDeltaPlan::materializedFallback();
         bool hasExtraContext = false;
         int weightedMoleculeCount = 0;
         int centerMolIdx = -1;
@@ -702,7 +735,12 @@ bng::compile::energy::EnergyDeltaPlan EnergyFunction::compileStateChangeDeltaPla
                 continue;
             }
             for (const auto &component : mol.components) {
-                if (component.name == comp) continue;
+                if (component.name == comp) {
+                    if (component.isBound || component.isUnbound || component.isWildcardBound) {
+                        return EnergyDeltaPlan::materializedFallback();
+                    }
+                    continue;
+                }
                 if (!component.stateConstraint.empty() || component.isUnbound || component.isWildcardBound) {
                     return EnergyDeltaPlan::materializedFallback();
                 }
@@ -866,7 +904,9 @@ vector<ContextCondition> EnergyFunction::extractContextConditions(
             }
 
             std::vector<ContextCondition> localConds;
-            extractMoleculeContextConditions(ep, mi, reactantIdx, centerCompIdx, -1, localConds);
+            const bool isStateChange = molType2.empty();
+            extractMoleculeContextConditions(
+                ep, mi, reactantIdx, centerCompIdx, -1, isStateChange, reactantIdx == 0, localConds);
             for (auto &cc : localConds) {
                 const ConditionKey key = makeConditionKey(cc);
                 auto it = condMap.find(key);
@@ -963,8 +1003,8 @@ vector<ExpandedRuleInfo> EnergyFunction::expandBindingRule(
                 CenterEmbedding emb;
                 emb.patternIndex = pi;
                 emb.sign = +1.0;
-                extractMoleculeContextConditions(ep, r0Mol, 0, r0Comp, r1Mol, emb.rawConditions);
-                extractMoleculeContextConditions(ep, r1Mol, 1, r1Comp, r0Mol, emb.rawConditions);
+                extractMoleculeContextConditions(ep, r0Mol, 0, r0Comp, r1Mol, false, true, emb.rawConditions);
+                extractMoleculeContextConditions(ep, r1Mol, 1, r1Comp, r0Mol, false, false, emb.rawConditions);
 
                 std::vector<ConditionKey> sig;
                 for (const auto &c : emb.rawConditions) sig.push_back(makeConditionKey(c));
@@ -1003,7 +1043,7 @@ vector<ExpandedRuleInfo> EnergyFunction::expandBindingRule(
                         emb.patternIndex = pi;
                         // Binding creates a bond: !+ is GAINED (+1), unbound is LOST (-1).
                         emb.sign = comp.isWildcardBound ? +1.0 : -1.0;
-                        extractMoleculeContextConditions(ep, mi, reactantIdx, ci, -1, emb.rawConditions);
+                        extractMoleculeContextConditions(ep, mi, reactantIdx, ci, -1, false, true, emb.rawConditions);
 
                         std::vector<ConditionKey> sig;
                         for (const auto &c : emb.rawConditions) sig.push_back(makeConditionKey(c));
@@ -1177,7 +1217,7 @@ vector<ExpandedRuleInfo> EnergyFunction::expandStateChangeRule(
                 CenterEmbedding emb;
                 emb.patternIndex = pi;
                 emb.sign = sign;
-                extractMoleculeContextConditions(ep, mi, 0, ci, -1, emb.rawConditions);
+                extractMoleculeContextConditions(ep, mi, 0, ci, -1, true, true, emb.rawConditions);
 
                 std::vector<ConditionKey> sig;
                 for (const auto &cond : emb.rawConditions) sig.push_back(makeConditionKey(cond));

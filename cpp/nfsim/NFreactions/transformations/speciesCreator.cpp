@@ -1,6 +1,7 @@
 
 
 #include "speciesCreator.hh"
+#include <stdexcept>
 
 using namespace NFcore;
 
@@ -63,7 +64,7 @@ SpeciesCreator::SpeciesCreator(
 	} catch(std::exception& err){
 		cout<<"Error when creating a new SpeciesCreator object: SpeciesCreator was not properly creaated... quitting."<<endl;
 		err.what();
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFreactions/transformations/speciesCreator.cpp:66");
 	}
 }
 
@@ -71,7 +72,7 @@ SpeciesCreator::SpeciesCreator(vector <TemplateMolecule *> &templates)
 {
 
 	cerr<<"Calling an old and nonfunctional SpeciesCreator constructor.  Quitting."<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFreactions/transformations/speciesCreator.cpp:74");
 }
 
 

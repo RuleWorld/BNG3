@@ -1,4 +1,5 @@
 #include "NFfunction.hh"
+#include <stdexcept>
 
 #include <math.h>
 
@@ -181,7 +182,7 @@ void FuncFactory::test()
 		cout<<"pass."<<endl;
 	else {
 		cout<<"fail! Exception not thrown."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFfunction/funcParser.cpp:184");
 	}
 	}
 
@@ -202,7 +203,7 @@ void FuncFactory::test()
 		cout<<"pass."<<endl;
 	else {
 		cout<<"fail! Exception not thrown."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFfunction/funcParser.cpp:205");
 	}
 	}
 
@@ -223,7 +224,7 @@ void FuncFactory::test()
 		cout<<"pass."<<endl;
 	else {
 		cout<<"fail! Exception not thrown."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFfunction/funcParser.cpp:226");
 	}
 	}
 
@@ -240,7 +241,7 @@ void FuncFactory::test()
 		cout<<"pass."<<endl;
 	else {
 		cout<<"fail! Exception not thrown."<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFfunction/funcParser.cpp:243");
 	}
 	}
 
@@ -259,7 +260,7 @@ void FuncFactory::test()
 		delete p;
 		if(value != expected[i]) {
 			cout<<"fail! "<<expressions[i]<<" = "<<value<<"  but should be: "<<expected[i]<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim runtime error in NFfunction/funcParser.cpp:262");
 		}
 	}
 	cout<<"pass."<<endl;
@@ -284,7 +285,7 @@ void FuncFactory::test()
 		if(value != expected[i]) {
 			cout.precision(17);
 			cout<<"fail! "<<expressions[i]<<" was read as "<<value<<"  but should be: "<<expected[i]<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim runtime error in NFfunction/funcParser.cpp:287");
 		}
 	}
 	cout<<"pass."<<endl;
@@ -310,7 +311,7 @@ void FuncFactory::test()
 		delete p;
 		if(!threw) {
 			cout<<"fail! "<<expressions[i]<<" was not refused; it gave "<<value<<endl;
-			exit(1);
+			throw std::runtime_error("NFsim runtime error in NFfunction/funcParser.cpp:313");
 		}
 	}
 	cout<<"pass."<<endl;

@@ -182,13 +182,21 @@ void GlobalFunction::prepareForSimulation(System *s)
 		}
 
 		if (this->ctrType == "System") {
-			// Keep both spellings live throughout NFsim's event loop.  The
-			// pointer is stable while the System advances current_time.
+			// Keep simulation time live throughout NFsim's event loop without
+			// shadowing a user-declared parameter, observable, or function named t.
 			double *currentTime = s->getCurrentTimePtr();
 			p->DefineVar("time", currentTime);
-			p->DefineVar("t", currentTime);
 			zeroArgumentCalls.insert("time");
-			zeroArgumentCalls.insert("t");
+			const bool tIsUserSymbol =
+				s->hasParameter("t") ||
+				s->getObservableByName("t") != nullptr ||
+				s->getGlobalFunctionByName("t") != nullptr ||
+				s->getCompositeFunctionByName("t") != nullptr ||
+				s->getLocalFunctionByName("t") != nullptr;
+			if (!tIsUserSymbol) {
+				p->DefineVar("t", currentTime);
+				zeroArgumentCalls.insert("t");
+			}
 		}
 
 		if (this->fileFunc && !this->ctrName.empty()) {

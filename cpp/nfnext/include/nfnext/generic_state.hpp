@@ -44,7 +44,11 @@ public:
         return ParticleId{slot, generations_[slot]};
     }
     bool anySiteBound(ParticleId id) const noexcept;
+    std::uint16_t boundSiteCount(ParticleId id) const noexcept;
     bool sameComplex(ParticleId a, ParticleId b) const;
+    bool stillConnectedWithoutBond(ParticleId a, std::uint16_t sa,
+                                   ParticleId b, std::uint16_t sb) const;
+    bool hasCycleInCurrentState() const;
     std::uint32_t complexId(ParticleId id) const;
     void complexMembers(ParticleId root, std::vector<ParticleId>& out) const;
     std::string snapshot() const;
@@ -82,6 +86,9 @@ private:
     mutable std::vector<std::uint32_t> bfs_stamp_;
     mutable std::uint32_t bfs_epoch_{0};
     mutable std::vector<ParticleId> bfs_queue_;
+    std::uint64_t topology_version_{1};
+    mutable std::vector<std::uint32_t> complex_id_cache_;
+    mutable std::vector<std::uint64_t> complex_id_version_;
     std::size_t live_count_{0};
 };
 

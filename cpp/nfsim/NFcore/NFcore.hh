@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 
 //Include stl containers
@@ -778,7 +779,7 @@ namespace NFcore
 
 
 			void addLocalFunction(LocalFunction *lf);
-			void getLocalFunction(string funcName) const { cout<<"getLocalFunction not yet implemented."<<endl;exit(1);};
+			void getLocalFunction(string funcName) const { throw std::runtime_error("getLocalFunction not yet implemented."); };
 
 
 			/* functions to output simulation properties to the registered file*/
@@ -1151,6 +1152,8 @@ namespace NFcore
 			double timeTablePropensityAt(double t);
 			double nextTimeTableFiring(double &hazardLeft, double tLim, double readEnd, double hmax);
 			bool advanceTimeTables(double tStop);
+			vector<ReactionClass *> filteredNonlinearReactions;
+			void refreshFilteredNonlinearReactions();
 		    bool anyRxnTagged; /*< sets whether any reaction is tagged for output when it fires */
 		    bool connectivityFlag; /* Whether to infer and use reaction connectivity  for updating molecule rxn membership*/
 		    bool trackConnected = false; /* Whether to track connected reactions after each reaction firing. Useful for debugging */
@@ -2637,10 +2640,12 @@ namespace NFcore
 
 			//For DOR reactions
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex) = 0;
-			virtual int getDORreactantPosition() const { cerr<<"Trying to get DOR reactant Position from a reaction that is not of type DOR!"<<endl;
-															cerr<<"this is an internal error, and so I will quit."<<endl; exit(1); return -1; };
-			virtual int getDORreactantPosition2() const { cerr<<"Trying to get DOR reactant Position2 from a reaction that is not of type DOR2!"<<endl;
-															cerr<<"this is an internal error, and so I will quit."<<endl; exit(1); return -1; };
+			virtual int getDORreactantPosition() const { throw std::runtime_error("Trying to get DOR reactant Position from a reaction that is not of type DOR!"); };
+			virtual int getDORreactantPosition2() const { throw std::runtime_error("Trying to get DOR reactant Position2 from a reaction that is not of type DOR2!"); };
+
+			virtual bool isNonlinearRateLaw() const { return false; }
+			virtual bool requiresFilteredReactantCounts() const;
+			void applySymmetryFactor(double factor);
 
 			//RuleMonkey mode
 			void setUseRuleMonkey(bool flag) { useRuleMonkey = flag; };

@@ -337,7 +337,7 @@ bool MoleculeType::isIntegerComponent(const string& cName) const {
 	cerr<<"!!! error !!! cannot find site name "<< cName << " in MoleculeType: "<<name;
 	cerr<<"in function isIntegerComponent(string cName).  "<<endl;
 	this->printDetails();
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:340");
 }
 bool MoleculeType::isIntegerComponent(int cIndex) const {
 	if(cIndex>=0 && cIndex<numOfComponents) {
@@ -346,7 +346,7 @@ bool MoleculeType::isIntegerComponent(int cIndex) const {
 		cerr<<"!!! error !!! "<< cIndex << " is not a valid component index in MoleculeType: "<<name;
 		cerr<<"in function isIntegerComponent(int cIndex).  "<<endl;
 		this->printDetails();
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:349");
 	}
 }
 
@@ -381,7 +381,7 @@ string MoleculeType::getEquivalenceClassComponentNameFromComponentIndex(int cInd
 		}
 	}
 	cerr<<"Could not find equivalency class component string for component number: "<<cIndex<<"!!!"<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:384");
 }
 
 void MoleculeType::getEquivalencyClass(int *&components, int &n_components, const string& cName) const {
@@ -400,7 +400,7 @@ int MoleculeType::getEquivalencyClassNumber(const string& cName) const {
 		}
 	}
 	cerr<<"Could not find equivalency class number for component named: "<<cName<<"!!!"<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:403");
 }
 
 
@@ -410,11 +410,11 @@ string MoleculeType::getComponentStateName(int cIndex, int cValue) {
 	if(cValue==Molecule::NOSTATE) return "NO_STATE";
 	if( cIndex>=(int)possibleCompStates.size() || cIndex<0 ){
 		cerr<<"Component index out of range (moltype="<<getName()<<" cIndex="<<cIndex<<")!!!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:413");
 	}
 	if( cValue>=(int)possibleCompStates.at(cIndex).size() || cValue<0 ){
 		cerr<<"State index out of range (moltype="<<getName()<<" cIndex="<<cIndex<<" cValue="<<cValue<<")!!!"<<endl;
-		exit(1);
+		throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:417");
 	}
 	return possibleCompStates.at(cIndex).at(cValue);
 }
@@ -621,7 +621,7 @@ int MoleculeType::getStateValueFromName(int cIndex, const string& stateName) con
 	cerr<<"Error!  '"<<stateName<<" is not a recognized possible state for '"<<compName[cIndex]<<"' in MoleculeType: '"<<name<<"'"<<endl;
 	cerr<<"For that, I'm quitting!";
 	printDetails();
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:624");
 }
 
 
@@ -3256,7 +3256,7 @@ int MoleculeType::getRxnIndex(ReactionClass * rxn, int rxnPosition)
 				return r;
 	}
 	cerr<<"Could not find this rxn: " << rxn->getName() << " in molecule Type: "<<name<<endl;
-	exit(1);
+	throw std::runtime_error("NFsim runtime error in NFcore/moleculeType.cpp:3259");
 }
 
 

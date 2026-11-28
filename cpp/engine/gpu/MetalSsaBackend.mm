@@ -124,14 +124,43 @@ struct TrajectoryContext {
         return sum;
     }
 
-    void refresh_obs_cache() {
-        uint limit = (params.numObservables < 64u) ? params.numObservables : 64u;
-        for (uint g = 0; g < limit; ++g) {
-            obsCache[g] = eval_obs(g);
+    float eval_obs_checked(uint g, thread bool& precisionOk) {
+        float sum_hi = 0.0f;
+        float sum_lo = 0.0f;
+        uint start = obsOffsets[g];
+        uint end = obsOffsets[g + 1];
+        for (uint i = start; i < end; ++i) {
+            int pop = get_pop(obsSpecies[i]);
+            if (pop > 16777216 || pop < -16777216) {
+                precisionOk = false;
+                return 0.0f;
+            }
+            float term = obsWeights[i] * (float)pop;
+            float s1 = sum_hi + term;
+            float v1 = s1 - sum_hi;
+            float e1 = (sum_hi - (s1 - v1)) + (term - v1) + sum_lo;
+            sum_hi = s1 + e1;
+            sum_lo = e1 - (sum_hi - s1);
         }
+        if (!isfinite(sum_hi) || fabs(sum_hi) > 16777216.0f ||
+            (fabs(sum_hi) == 16777216.0f && sum_lo != 0.0f)) {
+            precisionOk = false;
+            return 0.0f;
+        }
+        return sum_hi + sum_lo;
     }
 
-    float eval_vm(uint vmOffset, uint vmLen, thread bool& ok) {
+    bool refresh_obs_cache() {
+        bool precisionOk = true;
+        uint limit = (params.numObservables < 64u) ? params.numObservables : 64u;
+        for (uint g = 0; g < limit; ++g) {
+            obsCache[g] = eval_obs_checked(g, precisionOk);
+            if (!precisionOk) return false;
+        }
+        return true;
+    }
+
+    float eval_vm(uint vmOffset, uint vmLen, thread bool& ok, thread bool& precisionOk) {
         float stack[32];
         uint top = 0u;
         uint pc = 0u;
@@ -141,7 +170,13 @@ struct TrajectoryContext {
             if (op == 0u) {
                 stack[top++] = ins.value;
             } else if (op == 1u) {
-                stack[top++] = (ins.index < 64u) ? obsCache[ins.index] : eval_obs(ins.index);
+                if (ins.index < 64u) {
+                    stack[top++] = obsCache[ins.index];
+                } else {
+                    float ov = eval_obs_checked(ins.index, precisionOk);
+                    if (!precisionOk) return 0.0f;
+                    stack[top++] = ov;
+                }
             } else if (op == 2u) {
                 float b = stack[--top]; stack[top - 1u] += b;
             } else if (op == 3u) {
@@ -153,7 +188,20 @@ struct TrajectoryContext {
                 if (b == 0.0f) { ok = false; return 0.0f; }
                 stack[top - 1u] /= b;
             } else if (op == 6u) {
-                float b = stack[--top]; stack[top - 1u] = pow(stack[top - 1u], b);
+                float b = stack[--top];
+                float a = stack[top - 1u];
+                if (a < 0.0f) {
+                    float rb = rint(b);
+                    if (b == rb) {
+                        float mag = pow(-a, b);
+                        long ib = (long)rb;
+                        stack[top - 1u] = ((ib & 1L) != 0L) ? -mag : mag;
+                    } else {
+                        stack[top - 1u] = pow(a, b);
+                    }
+                } else {
+                    stack[top - 1u] = pow(a, b);
+                }
             } else if (op == 7u) {
                 stack[top - 1u] = -stack[top - 1u];
             } else if (op == 8u) {
@@ -191,25 +239,30 @@ struct TrajectoryContext {
             } else if (op == 24u) {
                 pc = ins.index;
             } else if (op == 25u) {
-                stack[top++] = max(0.0f, (float)get_pop(ins.index) - ins.value);
+                int pop = get_pop(ins.index);
+                if (pop > 16777216 || pop < -16777216) {
+                    precisionOk = false;
+                    return 0.0f;
+                }
+                stack[top++] = max(0.0f, (float)pop - ins.value);
             } else {
                 ok = false;
                 return 0.0f;
             }
         }
-        if (top != 1u || !isfinite(stack[0]) || stack[0] < 0.0f) {
+        if (top != 1u || !isfinite(stack[0])) {
             ok = false;
             return 0.0f;
         }
-        return stack[0];
+        return max(0.0f, stack[0]);
     }
 
-    float compute_prop(uint r, thread bool& ok) {
+    float compute_prop(uint r, thread bool& ok, thread bool& precisionOk) {
         const uchar flags = reactionFlags[r];
         float prop = rateConstants[r];
         if ((flags & 2u) != 0u) {
-            prop = eval_vm(rxnVmOffsets[r], rxnVmLens[r], ok);
-            if (!ok) return 0.0f;
+            prop = eval_vm(rxnVmOffsets[r], rxnVmLens[r], ok, precisionOk);
+            if (!ok || !precisionOk) return 0.0f;
         }
         uint rStart = reactantOffsets[r];
         uint rEnd = reactantOffsets[r + 1];
@@ -298,17 +351,27 @@ struct TrajectoryContext {
             }
 
             if (params.hasFunctional != 0u) {
-                refresh_obs_cache();
+                if (!refresh_obs_cache()) {
+                    errorFlags[trajId] = 4u;
+                    trajectoryEventCounts[trajId] = ssaStepCount;
+                    return;
+                }
             }
 
             // Pass 1: compute total propensity using double-float summation
             // and guard float32 dynamic range so slow channels are never starved.
             bool ok = true;
+            bool precisionOk = true;
             float tot_hi = 0.0f;
             float tot_lo = 0.0f;
             float minPosProp = kFltMax;
             for (uint r = 0; r < params.numReactions; ++r) {
-                float p = compute_prop(r, ok);
+                float p = compute_prop(r, ok, precisionOk);
+                if (!precisionOk) {
+                    errorFlags[trajId] = 4u;
+                    trajectoryEventCounts[trajId] = ssaStepCount;
+                    return;
+                }
                 if (!ok) {
                     errorFlags[trajId] = 1u;
                     trajectoryEventCounts[trajId] = ssaStepCount;
@@ -374,7 +437,12 @@ struct TrajectoryContext {
             uint selected = params.numReactions;
             uint lastPositive = params.numReactions;
             for (uint r = 0; r < params.numReactions; ++r) {
-                float p = compute_prop(r, ok);
+                float p = compute_prop(r, ok, precisionOk);
+                if (!precisionOk) {
+                    errorFlags[trajId] = 4u;
+                    trajectoryEventCounts[trajId] = ssaStepCount;
+                    return;
+                }
                 if (!ok) {
                     errorFlags[trajId] = 1u;
                     trajectoryEventCounts[trajId] = ssaStepCount;
@@ -422,11 +490,21 @@ struct TrajectoryContext {
             if (params.numSpecies <= 64) {
                 for (uint i = pcStart; i < pcEnd; ++i) {
                     uint s = prodChangeSpecies[i];
+                    if (local_y[s] >= 2147483647) {
+                        errorFlags[trajId] = 3u;
+                        trajectoryEventCounts[trajId] = ssaStepCount;
+                        return;
+                    }
                     local_y[s] += 1;
                 }
             } else {
                 for (uint i = pcStart; i < pcEnd; ++i) {
                     uint s = prodChangeSpecies[i];
+                    if (y[s] >= 2147483647) {
+                        errorFlags[trajId] = 3u;
+                        trajectoryEventCounts[trajId] = ssaStepCount;
+                        return;
+                    }
                     y[s] += 1;
                 }
             }
@@ -673,8 +751,8 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
     if (options.batchSize == 0 || options.batchSize > UINT32_MAX) {
         throw std::runtime_error("Metal backend: batch_size must be in [1, UINT32_MAX]");
     }
-    if (options.nSteps < 0 || static_cast<uint64_t>(options.nSteps) + 1 > UINT32_MAX) {
-        throw std::runtime_error("Metal backend: n_steps is out of range");
+    if (options.nSteps <= 0 || static_cast<uint64_t>(options.nSteps) + 1 > UINT32_MAX) {
+        throw std::runtime_error("Metal backend: n_steps must be positive and within uint32 range");
     }
     if (!std::isfinite(options.tStart) || !std::isfinite(options.tEnd) ||
         options.tEnd < options.tStart) {
@@ -705,6 +783,19 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
                     impl_->flatNet.initialSpecies[s] < -kMaxExactFloat32Int) {
                     throw std::runtime_error(
                         "Metal backend: functional rate with species count exceeding float32 "
+                        "exact integer range (2^24); falling back to CPU");
+                }
+            }
+            for (uint32_t g = 0; g < impl_->flatNet.numObservables; ++g) {
+                double obsVal = 0.0;
+                for (uint32_t i = impl_->flatNet.obsOffsets[g];
+                     i < impl_->flatNet.obsOffsets[g + 1]; ++i) {
+                    obsVal += static_cast<double>(impl_->flatNet.obsWeights[i]) *
+                              static_cast<double>(impl_->flatNet.initialSpecies[impl_->flatNet.obsSpecies[i]]);
+                }
+                if (!std::isfinite(obsVal) || std::abs(obsVal) > 16777216.0) {
+                    throw std::runtime_error(
+                        "Metal backend: functional rate with observable value exceeding float32 "
                         "exact integer range (2^24); falling back to CPU");
                 }
             }
@@ -900,6 +991,17 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
         }
         const auto* errFlags = static_cast<const uint32_t*>([bufErrorFlags contents]);
         for (uint32_t b = 0; b < batchSize; ++b) {
+            if (errFlags[b] == 4u) {
+                throw std::runtime_error(
+                    "Metal backend: runtime functional rate species/observable count exceeded "
+                    "float32 exact integer range (2^24) in trajectory " +
+                    std::to_string(b) + "; falling back to CPU");
+            }
+            if (errFlags[b] == 3u) {
+                throw std::runtime_error(
+                    "Metal backend: population overflowed int32 range in trajectory " +
+                    std::to_string(b) + "; falling back to CPU");
+            }
             if (errFlags[b] == 2u) {
                 throw std::runtime_error(
                     "Metal backend: runtime propensity dynamic range exceeded float32 resolution in trajectory " +
