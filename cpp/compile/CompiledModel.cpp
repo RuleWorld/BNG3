@@ -697,9 +697,17 @@ CompiledModel::CompiledModel(const ast::Model& model)
             const double normalized = compiled.volume * compartment.getUnit()->factor;
             if (std::isfinite(normalized)) compiled.normalizedVolume = normalized;
         } else if (unitAnalysis.enabled) {
-            if (const auto unit = defaultUnit(model, "volumeUnits")) {
+            std::string defaultRole = "volumeUnits";
+            if (compiled.dimension == 2 &&
+                model.getUnitDefaults().count("areaUnits") != 0) {
+                defaultRole = "areaUnits";
+            } else if (compiled.dimension == 1 &&
+                       model.getUnitDefaults().count("lengthUnits") != 0) {
+                defaultRole = "lengthUnits";
+            }
+            if (const auto unit = defaultUnit(model, defaultRole)) {
                 compiled.declaredUnit = unit;
-                compiled.unitName = model.getUnitDefaults().at("volumeUnits");
+                compiled.unitName = model.getUnitDefaults().at(defaultRole);
                 const double normalized = compiled.volume * unit->factor;
                 if (std::isfinite(normalized)) compiled.normalizedVolume = normalized;
             }
@@ -922,7 +930,31 @@ CompiledModel::CompiledModel(const ast::Model& model)
             compiled.declaredUnit = seed.getUnit();
             compiled.unitName = seed.getUnitName();
         } else if (unitAnalysis.enabled) {
-            if (const auto unit = defaultUnit(model, "substanceUnits")) {
+            if (seed.getAmount().kind() == ast::ExpressionKind::Identifier &&
+                model.getParameters().contains(seed.getAmount().name()) &&
+                model.getParameters().get(seed.getAmount().name()).hasUnit()) {
+                const auto& param = model.getParameters().get(seed.getAmount().name());
+                compiled.declaredUnit = param.getUnit();
+                compiled.unitName = param.getUnitName();
+            } else {
+                const auto inferred = unitAnalysis.inferredExpressions.find(compiled.amountExpression);
+                if (inferred != unitAnalysis.inferredExpressions.end()) {
+                    compiled.declaredUnit = inferred->second;
+                    compiled.unitName = units::formatUnit(inferred->second);
+                } else if (seed.getAmount().kind() == ast::ExpressionKind::Identifier) {
+                    const auto inferredParam =
+                        unitAnalysis.inferredParameters.find(seed.getAmount().name());
+                    if (inferredParam != unitAnalysis.inferredParameters.end() &&
+                        !inferredParam->second.isDimensionless()) {
+                        compiled.declaredUnit = inferredParam->second;
+                        compiled.unitName = units::formatUnit(inferredParam->second);
+                    }
+                }
+            }
+            if (compiled.declaredUnit.has_value()) {
+                recordResolvedUnitReference(metadata_, model, compiled.unitName,
+                                            *compiled.declaredUnit);
+            } else if (const auto unit = defaultUnit(model, "substanceUnits")) {
                 compiled.declaredUnit = unit;
                 compiled.unitName = model.getUnitDefaults().at("substanceUnits");
             }

@@ -21,22 +21,22 @@ std::string unmangleKeywordIdent(std::string name) {
 
 std::string moleculePatternName(BNGParser::Molecule_patternContext* ctx) {
     if (ctx->STRING() != nullptr) {
-        return ctx->STRING()->getText();
+        return unmangleKeywordIdent(ctx->STRING()->getText());
     }
     if (ctx->keyword_as_mol_name() != nullptr) {
-        return ctx->keyword_as_mol_name()->getText();
+        return unmangleKeywordIdent(ctx->keyword_as_mol_name()->getText());
     }
-    return ctx->getText();
+    return unmangleKeywordIdent(ctx->getText());
 }
 
 std::string componentPatternName(BNGParser::Component_patternContext* ctx) {
     if (ctx->STRING() != nullptr) {
-        return ctx->STRING()->getText();
+        return unmangleKeywordIdent(ctx->STRING()->getText());
     }
     if (ctx->INT() != nullptr) {
         return ctx->INT()->getText();
     }
-    return ctx->keyword_as_component_name()->getText();
+    return unmangleKeywordIdent(ctx->keyword_as_component_name()->getText());
 }
 
 const bng::ast::MoleculeType* findMoleculeType(const bng::ast::Model& model, const std::string& name) {
@@ -66,7 +66,7 @@ bng::ast::MoleculeType inferMoleculeTypeFromPattern(BNGParser::Molecule_patternC
         for (auto* componentPattern : componentList->component_pattern()) {
             std::vector<std::string> states;
             for (auto* state : componentPattern->state_value()) {
-                states.push_back(state->getText());
+                states.push_back(unmangleKeywordIdent(state->getText()));
             }
             components.push_back({componentPatternName(componentPattern), std::move(states)});
         }
@@ -168,7 +168,9 @@ BNGcore::PatternGraph buildPatternGraph(
                 const auto& runtimeStateType = componentNode->get_type().get_state_type();
                 if (const auto* labelStateType = dynamic_cast<const BNGcore::LabelStateType*>(&runtimeStateType)) {
                     if (!componentPattern->state_value().empty()) {
-                        BNGcore::LabelState state(*labelStateType, componentPattern->state_value().front()->getText());
+                        BNGcore::LabelState state(
+                            *labelStateType,
+                            unmangleKeywordIdent(componentPattern->state_value().front()->getText()));
                         componentNode->set_state(state);
                     } else {
                         // No state specified in pattern → wildcard (matches any state)
@@ -181,7 +183,7 @@ BNGcore::PatternGraph buildPatternGraph(
                 bool handledBond = false;
                 for (auto* bondSpec : componentPattern->bond_spec()) {
                     if (bondSpec->bond_id() != nullptr) {
-                        const auto bondId = bondSpec->bond_id()->getText();
+                        const auto bondId = unmangleKeywordIdent(bondSpec->bond_id()->getText());
                         auto* bondNode = bondNodesById[bondId];
                         if (bondNode == nullptr) {
                             BNGcore::Node bondNodeValue(BNGcore::BOND_NODE_TYPE);
@@ -233,7 +235,7 @@ BNGcore::PatternGraph buildPatternGraph(
                     if (!tag.empty() && tag[0] == '%') {
                         tag = tag.substr(1);
                     }
-                    componentNode->set_label_tag(tag);
+                    componentNode->set_label_tag(unmangleKeywordIdent(tag));
                 }
             }
         }

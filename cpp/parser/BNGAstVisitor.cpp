@@ -723,8 +723,41 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                 !inParameters &&
                 (lowerCode.rfind("begin ", 0) == 0 || lowerCode.rfind("end ", 0) == 0 ||
                  lowerCode == "begin" || lowerCode == "end");
-            if (isBlockBoundary || inMoleculeTypes) {
+            if (isBlockBoundary) {
                 result.append(source, lineStart, afterNewline - lineStart);
+            } else if (inMoleculeTypes) {
+                // Preserve a trailing `population` modifier keyword on a molecule
+                // type declaration while mangling molecule/component/state names
+                // that collide with parameter keywords (e.g., `ode`, `model`).
+                const auto commentPosInLine = rawLine.find('#');
+                const std::string_view codeSpan = commentPosInLine == std::string_view::npos
+                    ? rawLine
+                    : rawLine.substr(0, commentPosInLine);
+                std::size_t codeTrimEnd = codeSpan.size();
+                while (codeTrimEnd > 0 &&
+                       (codeSpan[codeTrimEnd - 1] == ' ' ||
+                        codeSpan[codeTrimEnd - 1] == '\t' ||
+                        codeSpan[codeTrimEnd - 1] == '\r')) {
+                    --codeTrimEnd;
+                }
+                constexpr std::string_view kPopTag = "population";
+                bool hasTrailingPopTag = false;
+                if (codeTrimEnd > kPopTag.size() &&
+                    codeSpan.compare(codeTrimEnd - kPopTag.size(), kPopTag.size(), kPopTag) == 0) {
+                    const char beforePop = codeSpan[codeTrimEnd - kPopTag.size() - 1];
+                    hasTrailingPopTag = (beforePop == ' ' || beforePop == '\t');
+                }
+                if (hasTrailingPopTag) {
+                    const std::size_t prefixEnd = codeTrimEnd - kPopTag.size();
+                    result.append(rewriteKeywordTokensInSegment(
+                        rawLine.substr(0, prefixEnd), keywordParams, keywordFuncs));
+                    result.append(rawLine.substr(prefixEnd));
+                } else {
+                    result.append(rewriteKeywordTokensInSegment(rawLine, keywordParams, keywordFuncs));
+                }
+                if (lineEnd != std::string::npos) {
+                    result.push_back('\n');
+                }
             } else {
                 result.append(rewriteKeywordTokensInSegment(rawLine, keywordParams, keywordFuncs));
                 if (lineEnd != std::string::npos) {
@@ -1114,6 +1147,82 @@ std::string normalizeLooseActionsInsideModel(const std::string& source) {
     return normalized.str();
 }
 
+std::string normalizeMixedTopLevelActions(const std::string& source) {
+    bool hasBeginModel = false;
+    std::size_t lastModelBlockEndLine = 0;
+    bool sawAnyNonActionBlock = false;
+    {
+        bool inModel = false;
+        int depth = 0;
+        std::size_t lineIdx = 0;
+        std::size_t lineStart = 0;
+        while (lineStart <= source.size()) {
+            const auto lineEnd = source.find('\n', lineStart);
+            const auto lineLen = (lineEnd == std::string::npos)
+                                     ? (source.size() - lineStart)
+                                     : (lineEnd - lineStart);
+            const std::string_view rawLine(source.data() + lineStart, lineLen);
+            const auto comment = rawLine.find('#');
+            const auto code = toLower(trimCopy(std::string(
+                comment == std::string::npos ? rawLine : rawLine.substr(0, comment))));
+            if (code == "begin model") {
+                hasBeginModel = true;
+                inModel = true;
+            } else if (code == "end model") {
+                inModel = false;
+            } else if (!inModel) {
+                if (code.rfind("begin ", 0) == 0 && code != "begin actions") {
+                    ++depth;
+                    sawAnyNonActionBlock = true;
+                } else if (code.rfind("end ", 0) == 0 && code != "end actions") {
+                    if (depth > 0) --depth;
+                    if (depth == 0) {
+                        lastModelBlockEndLine = lineIdx;
+                        sawAnyNonActionBlock = true;
+                    }
+                }
+            }
+            if (lineEnd == std::string::npos) break;
+            lineStart = lineEnd + 1;
+            ++lineIdx;
+        }
+    }
+
+    std::string result;
+    result.reserve(source.size());
+    bool inModel = false;
+    std::size_t lineIdx = 0;
+    std::size_t lineStart = 0;
+    while (lineStart <= source.size()) {
+        const auto lineEnd = source.find('\n', lineStart);
+        const auto lineLen = (lineEnd == std::string::npos)
+                                 ? (source.size() - lineStart)
+                                 : (lineEnd - lineStart);
+        const std::string_view rawLine(source.data() + lineStart, lineLen);
+        const auto comment = rawLine.find('#');
+        const auto code = toLower(trimCopy(std::string(
+            comment == std::string::npos ? rawLine : rawLine.substr(0, comment))));
+        if (code == "begin model") {
+            inModel = true;
+            result.append(rawLine);
+        } else if (code == "end model") {
+            inModel = false;
+            result.append(rawLine);
+        } else if (!inModel &&
+                   (hasBeginModel || !sawAnyNonActionBlock || lineIdx > lastModelBlockEndLine) &&
+                   (code == "begin actions" || code == "end actions")) {
+            result.append("# BNG3: unwrapped top-level actions delimiter");
+        } else {
+            result.append(rawLine);
+        }
+        if (lineEnd == std::string::npos) break;
+        result.push_back('\n');
+        lineStart = lineEnd + 1;
+        ++lineIdx;
+    }
+    return result;
+}
+
 int maximumIntegerState(const std::string& source) {
     int maximum = -1;
     for (std::size_t index = 0; index < source.size(); ++index) {
@@ -1261,7 +1370,7 @@ bool removeTrailingUnitAnnotation(std::string& line, std::string& unit) {
     return true;
 }
 
-std::string declarationName(const std::string& line) {
+std::string declarationName(const std::string& line, bool stripAssignment) {
     const auto codeEnd = line.find('#');
     const auto code = trimCopy(line.substr(0, codeEnd == std::string::npos ? line.size() : codeEnd));
     std::istringstream words(code);
@@ -1277,7 +1386,16 @@ std::string declarationName(const std::string& line) {
         ++index;
     }
     if (index < tokens.size() && !tokens[index].empty() && tokens[index].back() == ':') ++index;
-    return index < tokens.size() ? tokens[index] : std::string {};
+    if (index >= tokens.size()) return {};
+    std::string name = tokens[index];
+    if (stripAssignment) {
+        const auto eq = name.find('=');
+        if (eq != std::string::npos) name = name.substr(0, eq);
+        const auto colon = name.find(':');
+        if (colon != std::string::npos) name = name.substr(colon + 1);
+        name = unmangleKeywordIdent(std::move(name));
+    }
+    return name;
 }
 
 std::string normalizeUnitSyntax(const std::string& source) {
@@ -1363,7 +1481,7 @@ std::string normalizeUnitSyntax(const std::string& source) {
             std::string unit;
             if (insideParameters || insideCompartments || insideSeeds) {
                 if (removeTrailingUnitAnnotation(line, unit)) {
-                    const auto name = declarationName(line);
+                    const auto name = declarationName(line, insideParameters || insideCompartments);
                     if (name.empty()) throw std::runtime_error("unit annotation has no declaration name");
                     if (insideParameters) {
                         annotations.push_back(quoteSyntheticOption(
@@ -1857,32 +1975,32 @@ std::vector<std::string> collectStateNames(BNGParser::State_listContext* ctx) {
         return names;
     }
     for (auto* state : ctx->state_name()) {
-        names.push_back(state->getText());
+        names.push_back(unmangleKeywordIdent(state->getText()));
     }
     return names;
 }
 
 std::string getMoleculeName(BNGParser::Molecule_defContext* ctx) {
     if (ctx->STRING() != nullptr) {
-        return ctx->STRING()->getText();
+        return unmangleKeywordIdent(ctx->STRING()->getText());
     }
     if (ctx->keyword_as_mol_name() != nullptr) {
-        return ctx->keyword_as_mol_name()->getText();
+        return unmangleKeywordIdent(ctx->keyword_as_mol_name()->getText());
     }
-    return ctx->getText();
+    return unmangleKeywordIdent(ctx->getText());
 }
 
 std::string getComponentName(BNGParser::Component_defContext* ctx) {
     if (ctx->STRING() != nullptr) {
-        return ctx->STRING()->getText();
+        return unmangleKeywordIdent(ctx->STRING()->getText());
     }
     if (ctx->INT() != nullptr) {
         return ctx->INT()->getText();
     }
     if (ctx->keyword_as_component_name() != nullptr) {
-        return ctx->keyword_as_component_name()->getText();
+        return unmangleKeywordIdent(ctx->keyword_as_component_name()->getText());
     }
-    return ctx->getText();
+    return unmangleKeywordIdent(ctx->getText());
 }
 
 template <typename Context>
@@ -2187,7 +2305,29 @@ ast::Expression buildUnary(BNGParser::Unary_exprContext* ctx) {
     return expr;
 }
 
+template <typename UnaryCtx>
+std::string leadingUnaryOperator(UnaryCtx* ctx) {
+    if (ctx == nullptr) return {};
+    if (ctx->MINUS() != nullptr) return "-";
+    if (ctx->PLUS() != nullptr) return "+";
+    if (ctx->EMARK() != nullptr) return "!";
+    if (ctx->TILDE() != nullptr) return "~";
+    return {};
+}
+
 ast::Expression buildPower(BNGParser::Power_exprContext* ctx) {
+    auto children = ctx->unary_expr();
+    if (children.size() > 1) {
+        const std::string leadingOp = leadingUnaryOperator(children.front());
+        if (!leadingOp.empty()) {
+            auto* first = children.front();
+            auto expr = buildLeftAssociativeExpression<BNGParser::Power_exprContext, BNGParser::Unary_exprContext>(
+                ctx, [first](auto* child) {
+                    return child == first ? buildPrimary(child->primary_expr()) : buildUnary(child);
+                });
+            return ast::Expression::unary(leadingOp, std::move(expr));
+        }
+    }
     return buildLeftAssociativeExpression<BNGParser::Power_exprContext, BNGParser::Unary_exprContext>(
         ctx, [](auto* child) { return buildUnary(child); });
 }
@@ -2259,6 +2399,18 @@ ast::Expression buildRateLawUnary(BNGParser::Rate_law_unary_exprContext* ctx) {
 }
 
 ast::Expression buildRateLawPower(BNGParser::Rate_law_pow_exprContext* ctx) {
+    auto children = ctx->rate_law_unary_expr();
+    if (children.size() > 1) {
+        const std::string leadingOp = leadingUnaryOperator(children.front());
+        if (!leadingOp.empty()) {
+            auto* first = children.front();
+            auto expr = buildLeftAssociativeExpression<BNGParser::Rate_law_pow_exprContext, BNGParser::Rate_law_unary_exprContext>(
+                ctx, [first](auto* child) {
+                    return child == first ? buildRateLawPrimary(child->rate_law_primary_expr()) : buildRateLawUnary(child);
+                });
+            return ast::Expression::unary(leadingOp, std::move(expr));
+        }
+    }
     return buildLeftAssociativeExpression<BNGParser::Rate_law_pow_exprContext, BNGParser::Rate_law_unary_exprContext>(
         ctx, [](auto* child) { return buildRateLawUnary(child); });
 }
@@ -2418,10 +2570,99 @@ std::string normalizeCommentedSimulateContinuations(const std::string& source) {
     return result;
 }
 
+std::string joinLineContinuations(const std::string& source) {
+    std::string result;
+    result.reserve(source.size());
+    const bool hadTrailingNewline = !source.empty() && source.back() == '\n';
+
+    auto findContinuationSlash = [](std::string_view line) -> std::size_t {
+        char quote = '\0';
+        bool escaped = false;
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            const char ch = line[i];
+            if (quote != '\0') {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == quote) {
+                    quote = '\0';
+                }
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+                continue;
+            }
+            if (ch == '#') {
+                return std::string_view::npos;
+            }
+            if (ch == '\\') {
+                std::size_t j = i + 1;
+                while (j < line.size() &&
+                       (line[j] == ' ' || line[j] == '\t' || line[j] == '\r')) {
+                    ++j;
+                }
+                if (j == line.size() || line[j] == '#') {
+                    return i;
+                }
+            }
+        }
+        return std::string_view::npos;
+    };
+
+    std::size_t lineStart = 0;
+    bool firstOutputLine = true;
+    while (lineStart <= source.size()) {
+        auto lineEnd = source.find('\n', lineStart);
+        auto lineLen = (lineEnd == std::string::npos)
+                           ? (source.size() - lineStart)
+                           : (lineEnd - lineStart);
+        if (lineLen > 0 && source[lineStart + lineLen - 1] == '\r') {
+            --lineLen;
+        }
+        std::string logicalLine(source.data() + lineStart, lineLen);
+        while (lineEnd != std::string::npos) {
+            const auto slashPos = findContinuationSlash(logicalLine);
+            if (slashPos == std::string_view::npos) break;
+
+            logicalLine.resize(slashPos);
+            const auto nextStart = lineEnd + 1;
+            if (nextStart > source.size()) break;
+            lineEnd = source.find('\n', nextStart);
+            auto nextLen = (lineEnd == std::string::npos)
+                               ? (source.size() - nextStart)
+                               : (lineEnd - nextStart);
+            if (nextLen > 0 && source[nextStart + nextLen - 1] == '\r') {
+                --nextLen;
+            }
+            std::string_view nextLine(source.data() + nextStart, nextLen);
+            const auto firstNonWs = nextLine.find_first_not_of(" \t");
+            if (firstNonWs != std::string_view::npos) {
+                if (!logicalLine.empty() &&
+                    !std::isspace(static_cast<unsigned char>(logicalLine.back()))) {
+                    logicalLine.push_back(' ');
+                }
+                logicalLine.append(nextLine.substr(firstNonWs));
+            }
+        }
+        if (!firstOutputLine) result.push_back('\n');
+        firstOutputLine = false;
+        result.append(logicalLine);
+        if (lineEnd == std::string::npos) break;
+        lineStart = lineEnd + 1;
+    }
+    if (hadTrailingNewline && (result.empty() || result.back() != '\n')) {
+        result.push_back('\n');
+    }
+    return result;
+}
+
 } // namespace
 
 std::string normalizeBNGLSource(const std::string& sourceText) {
     auto normalized = normalizeCommentedSimulateContinuations(sourceText);
+    normalized = joinLineContinuations(normalized);
     normalized = normalizeTrailingCommasInLists(normalized);
     normalized = normalizeTfunSyntax(normalized);
     normalized = normalizeLegacyBlockHeaders(normalized);
@@ -2434,6 +2675,7 @@ std::string normalizeBNGLSource(const std::string& sourceText) {
     normalized = normalizeEmptyHybridActionList(normalized);
     normalized = normalizeIntegerStateTransitions(normalized);
     normalized = normalizeLooseActionsInsideModel(normalized);
+    normalized = normalizeMixedTopLevelActions(normalized);
     normalized = normalizeKeywordIdentifiersAndFunctions(normalized);
     normalized = normalizeUnitSyntax(normalized);
     // Runs last so that `begin barrier patterns` has already survived legacy
@@ -3014,7 +3256,7 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
 
     ast::ReactionRule rule(
         "R" + std::to_string(currentModel_->getReactionRules().size() + 1),
-        ctx->label_def() != nullptr ? unmangleKeywordIdent(ctx->label_def()->getText()) : std::string(),
+        ctx->label_def() != nullptr ? stripKeywordIdentPrefix(ctx->label_def()->getText()) : std::string(),
         std::move(reactants),
         std::move(products),
         std::move(rates),

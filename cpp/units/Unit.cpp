@@ -465,9 +465,10 @@ ConversionResult concentrationToItemAmount(double value, const Unit& concentrati
     if (!std::isfinite(value) || !std::isfinite(volume) || volume < 0.0) {
         return {std::nullopt, "concentration and volume must be finite and non-negative"};
     }
-    if (concentration.dimension.length != -3 || concentration.dimension.time != 0 ||
-        volumeUnit.dimension.length != 3 || volumeUnit.dimension.substance != 0 ||
-        volumeUnit.dimension.time != 0) {
+    if (concentration.dimension.substance != 1 || concentration.dimension.time != 0 ||
+        concentration.dimension.length >= 0 || concentration.dimension.length < -3 ||
+        volumeUnit.dimension.substance != 0 || volumeUnit.dimension.time != 0 ||
+        volumeUnit.dimension.length != -concentration.dimension.length) {
         return {std::nullopt, "concentration-to-amount conversion requires concentration and volume units"};
     }
 
@@ -509,7 +510,8 @@ ConversionResult stochasticRateFactor(const Unit& rateUnit, std::size_t molecula
     }
     if (!context.compartmentVolume.has_value() || !context.volumeUnit.has_value() ||
         !std::isfinite(*context.compartmentVolume) || *context.compartmentVolume <= 0.0 ||
-        context.volumeUnit->dimension.length != 3 ||
+        context.volumeUnit->dimension.length <= 0 ||
+        context.volumeUnit->dimension.length > 3 ||
         context.volumeUnit->dimension.substance != 0 ||
         context.volumeUnit->dimension.time != 0) {
         return {std::nullopt,

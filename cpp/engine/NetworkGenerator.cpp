@@ -272,7 +272,8 @@ double normalizeSeedAmountImpl(const compile::CompiledModel& model,
     const auto context = conversionContext(model, seed);
     const auto& unit = *seed.declaredUnit;
     units::ConversionResult converted;
-    if (unit.dimension.length == -3 && unit.dimension.time == 0) {
+    if (unit.dimension.length < 0 && unit.dimension.length >= -3 &&
+        unit.dimension.substance == 1 && unit.dimension.time == 0) {
         if (!context.compartmentVolume.has_value() || !context.volumeUnit.has_value()) {
             throw std::runtime_error(
                 "unit-aware concentration seed requires a declared compartment volume unit");

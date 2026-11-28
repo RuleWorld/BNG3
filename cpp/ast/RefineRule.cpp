@@ -666,6 +666,15 @@ ExpandRuleResult expandRule(
         return result;
     }
 
+    const bool ruleHasMatchOnce = std::any_of(
+        rule.getModifiers().begin(), rule.getModifiers().end(),
+        [](const std::string& mod) {
+            std::string lower = mod;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return lower == "matchonce";
+        });
+
     const auto& reactantPatterns = rule.getReactantPatterns();
     const std::size_t nReactants = reactantPatterns.size();
 
@@ -736,11 +745,15 @@ ExpandRuleResult expandRule(
             // reaction-center images rather than graph automorphisms.
             auto maps = rule.filterIdenticalByReactionCenter(
                 ipatt, findAllMaps(patt.getGraph(), sgList[si].getGraph()));
+            const double weight = (ruleHasMatchOnce && maps.size() > 1)
+                ? (1.0 / static_cast<double>(maps.size()))
+                : 1.0;
             for (auto& m : maps) {
                 ReactionRule::EmbeddingResult embed;
                 embed.speciesIndex = si;
                 embed.map = std::move(m);
                 embed.multiplicity = 1;
+                embed.matchOnceWeight = weight;
                 rmatches[ipatt].push_back(std::move(embed));
             }
         }
@@ -868,14 +881,6 @@ ExpandRuleResult expandRule(
                                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                 return lower == "totalrate";
             });
-        const bool ruleHasMatchOnce = std::any_of(
-            rule.getModifiers().begin(), rule.getModifiers().end(),
-            [](const std::string& mod) {
-                std::string lower = mod;
-                std::transform(lower.begin(), lower.end(), lower.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                return lower == "matchonce";
-            });
         const double parentScale = ruleSymmetryFactorForRefinement(rule);
         std::vector<bool> parentWholeDel(nReactants, false);
         std::vector<std::size_t> selfRxnCenterMult(nReactants, 1);
@@ -930,7 +935,13 @@ ExpandRuleResult expandRule(
                             }
                         }
                     }
-                    factorMap[sid] += (parentScale / childScale) * selfWholeDelCorrection;
+                    double matchOnceScale = 1.0;
+                    if (ruleHasMatchOnce) {
+                        for (std::size_t i = 0; i < nReactants; ++i) {
+                            matchOnceScale *= ruleInstance[i].matchOnceWeight;
+                        }
+                    }
+                    factorMap[sid] += (parentScale / childScale) * selfWholeDelCorrection * matchOnceScale;
                 }
             }
 

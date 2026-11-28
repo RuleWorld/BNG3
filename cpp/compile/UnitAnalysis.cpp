@@ -132,11 +132,29 @@ public:
             }
         }
         for (const auto& seed : model_.getSeedSpecies()) {
-            if (!seed.hasUnit()) continue;
-            const auto& dimension = seed.getUnit()->dimension;
-            if (dimension.substance == 0) {
-                addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
-                                  "seed species quantity must have substance dimensions");
+            const auto inferred = expressionUnit(seed.getAmount(), seed.getPattern());
+            if (seed.hasUnit()) {
+                const auto& dimension = seed.getUnit()->dimension;
+                if (dimension.substance == 0) {
+                    addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
+                                      "seed species quantity must have substance dimensions");
+                } else if (inferred.unit.has_value() && inferred.hasKnownOperand) {
+                    const auto conversion = units::conversionFactor(
+                        *inferred.unit, *seed.getUnit(), context_);
+                    if (!conversion) {
+                        addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
+                                          "declared seed unit '" + seed.getUnitName() +
+                                          "' is incompatible with the inferred expression unit: " +
+                                          conversion.error);
+                    }
+                }
+            } else if (inferred.unit.has_value() && inferred.hasKnownOperand) {
+                if (inferred.unit->dimension.substance == 0) {
+                    addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
+                                      "seed species quantity must have substance dimensions");
+                } else {
+                    result_.inferredExpressions[seed.getAmount().toString()] = *inferred.unit;
+                }
             }
         }
 
@@ -150,10 +168,16 @@ public:
             const auto& rates = rule.getRates();
             for (std::size_t rateIndex = 0; rateIndex < rates.size(); ++rateIndex) {
                 const auto& rate = rates[rateIndex];
-                const auto molecularity = (rule.isBidirectional() && rateIndex == 1)
-                    ? rule.getProductPatterns().size()
-                    : rule.getReactantPatterns().size();
-                const auto expected = expectedRateUnit(molecularity, "mole");
+                const bool isReverse = rule.isBidirectional() && rateIndex == 1;
+                const auto& reactantSide = isReverse
+                    ? rule.getProductPatterns()
+                    : rule.getReactantPatterns();
+                const auto& productSide = isReverse
+                    ? rule.getReactantPatterns()
+                    : rule.getProductPatterns();
+                const auto molecularity = reactantSide.size();
+                const auto expected = expectedRateUnitForDirection(
+                    reactantSide, productSide, "mole");
                 if (!expected.has_value()) continue;
                 const auto inferred = expressionUnit(rate, rule.getRuleName());
                 if (inferred.unit.has_value()) {
@@ -167,7 +191,8 @@ public:
                     }
                     continue;
                 }
-                const auto countExpected = expectedRateUnit(molecularity, "item");
+                const auto countExpected = expectedRateUnitForDirection(
+                    reactantSide, productSide, "item");
                 const auto moleConversion = units::conversionFactor(
                     *inferred.unit, *expected, context_);
                 const auto itemConversion = countExpected
@@ -247,8 +272,37 @@ private:
         return inferred;
     }
 
-    std::optional<units::Unit> expectedRateUnit(std::size_t molecularity,
-                                                const std::string& substance) const {
+    int patternSpatialDimension(const ast::SpeciesGraph& pattern) const {
+        std::string compName = pattern.getCompartment();
+        if (compName.empty()) {
+            compName = pattern.inferCompartment(model_.getCompartments());
+        }
+        if (!compName.empty()) {
+            for (const auto& comp : model_.getCompartments()) {
+                if (comp.getName() != compName) continue;
+                if (comp.hasUnit()) return comp.getUnit()->dimension.length;
+                const int dim = comp.getDimension();
+                if (dim == 2) {
+                    if (model_.getUnitDefaults().count("areaUnits") != 0) return 2;
+                    if (model_.getUnitDefaults().count("volumeUnits") != 0) return 3;
+                    return 2;
+                }
+                if (dim == 1) {
+                    if (model_.getUnitDefaults().count("lengthUnits") != 0) return 1;
+                    if (model_.getUnitDefaults().count("volumeUnits") != 0) return 3;
+                    return 1;
+                }
+                return dim;
+            }
+        }
+        return 3;
+    }
+
+    std::optional<units::Unit> expectedRateUnitForDirection(
+        const std::vector<ast::SpeciesGraph>& reactantPatterns,
+        const std::vector<ast::SpeciesGraph>& productPatterns,
+        const std::string& substance) const {
+        const std::size_t molecularity = reactantPatterns.size();
         if (molecularity > static_cast<std::size_t>(std::numeric_limits<int>::max() - 1)) {
             return std::nullopt;
         }
@@ -256,11 +310,39 @@ private:
         const auto metre = model_.getUnitSystem().parse("metre");
         const auto second = model_.getUnitSystem().parse("second");
         if (!mole || !metre || !second) return std::nullopt;
-        const auto concentration = units::divideUnits(
-            *mole.unit, units::powerUnit(*metre.unit, 3));
-        const auto exponent = 1 - static_cast<int>(molecularity);
+
+        const int substanceExponent = 1 - static_cast<int>(molecularity);
+        int lengthExponent = 0;
+        if (molecularity == 0) {
+            int prodDim = 3;
+            for (const auto& pattern : productPatterns) {
+                std::string compName = pattern.getCompartment();
+                if (compName.empty()) {
+                    compName = pattern.inferCompartment(model_.getCompartments());
+                }
+                if (!compName.empty()) {
+                    prodDim = patternSpatialDimension(pattern);
+                    break;
+                }
+            }
+            lengthExponent = -prodDim;
+        } else if (molecularity >= 2) {
+            std::vector<int> dims;
+            dims.reserve(reactantPatterns.size());
+            for (const auto& pattern : reactantPatterns) {
+                dims.push_back(patternSpatialDimension(pattern));
+            }
+            auto anchorIt = std::find(dims.begin(), dims.end(), 2);
+            if (anchorIt == dims.end()) anchorIt = std::find(dims.begin(), dims.end(), 3);
+            if (anchorIt == dims.end()) anchorIt = dims.begin();
+            dims.erase(anchorIt);
+            for (const int d : dims) lengthExponent += d;
+        }
+
         return units::multiplyUnits(
-            units::powerUnit(concentration, exponent),
+            units::multiplyUnits(
+                units::powerUnit(*mole.unit, substanceExponent),
+                units::powerUnit(*metre.unit, lengthExponent)),
             units::powerUnit(*second.unit, -1));
     }
 
