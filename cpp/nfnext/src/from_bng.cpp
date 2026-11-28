@@ -1145,11 +1145,16 @@ bool appendDeletionActions(
             break;
         }
     }
-    if (!hasDeleteMoleculesModifier(rule) && hasOrphanRiskUnmappedReactant &&
-        !nodes.createdProducts.empty()) {
-        issue(result, BngLoweringSeverity::Error, entity,
-              "simultaneous molecule replacement requires orphan-context semantics "
-              "not yet representable in NFIR v5");
+    if (!hasDeleteMoleculesModifier(rule) && hasOrphanRiskUnmappedReactant) {
+        if (!nodes.createdProducts.empty()) {
+            issue(result, BngLoweringSeverity::Error, entity,
+                  "simultaneous molecule replacement requires orphan-context semantics "
+                  "not yet representable in NFIR v5");
+        } else {
+            issue(result, BngLoweringSeverity::Error, entity,
+                  "conditional partial pattern deletion is unsupported; "
+                  "requires DeleteMolecules");
+        }
         return false;
     }
 
@@ -2020,6 +2025,9 @@ void addDirection(const bng::compile::CompiledRule& rule,
 
     // Determine per-reactant-pattern MatchOnce flags before symmetry computation
     // so MatchOnce-deduplicated patterns are not divided a second time.
+    // Also mark untransformed non-population catalyst reactant patterns as
+    // contextCountsPerComplex (reactantMatchOnce[pi] = true), matching canonical
+    // BNG2 and NFcore semantics.
     bool anyPerPatternMatchOnce = false;
     std::vector<bool> reactantMatchOnce(direction.reactantPatterns.size(), false);
     for (std::size_t pi = 0; pi < direction.reactantPatterns.size(); ++pi) {
@@ -2030,6 +2038,49 @@ void addDirection(const bng::compile::CompiledRule& rule,
     }
     if (!anyPerPatternMatchOnce && matchOnce) {
         reactantMatchOnce.assign(direction.reactantPatterns.size(), true);
+    }
+    const bool explicitMatchOnce = anyPerPatternMatchOnce || matchOnce;
+    bool anyPureContextMatchOnce = false;
+    for (std::size_t pi = 0; pi < direction.reactantPatterns.size(); ++pi) {
+        if (reactantMatchOnce[pi]) continue;
+        const std::size_t start = flattened->patternOffsets[pi];
+        const std::size_t end = (pi + 1 < flattened->patternOffsets.size())
+            ? flattened->patternOffsets[pi + 1]
+            : loweredPattern.nodes.size();
+        if (start >= end) continue;
+        bool hasPopulationNode = false;
+        for (std::size_t u = start; u < end; ++u) {
+            const auto* mt = source.moleculeType(
+                bng::compile::MoleculeTypeId::fromDenseIndex(loweredPattern.nodes[u].molecule_type));
+            if (mt && mt->isPopulation) {
+                hasPopulationNode = true;
+                break;
+            }
+        }
+        if (hasPopulationNode) continue;
+        bool hasActionInPattern = false;
+        for (const auto& act : loweredActions) {
+            if (act.target_node >= start && act.target_node < end) {
+                hasActionInPattern = true;
+                break;
+            }
+            if ((act.kind == ActionKind::Bind || act.kind == ActionKind::Unbind) &&
+                act.partner_node >= start && act.partner_node < end) {
+                hasActionInPattern = true;
+                break;
+            }
+        }
+        if (hasActionInPattern) continue;
+        bool hasLocalScopeInPattern = false;
+        for (const auto& scope : direction.localScopes) {
+            if (scope.side == BngPatternSide::Reactant && scope.patternIndex == pi) {
+                hasLocalScopeInPattern = true;
+                break;
+            }
+        }
+        if (hasLocalScopeInPattern) continue;
+        reactantMatchOnce[pi] = true;
+        anyPureContextMatchOnce = true;
     }
 
     // Cross-pattern reactant interchangeability and symmetry divisors (including
@@ -2258,7 +2309,13 @@ void addDirection(const bng::compile::CompiledRule& rule,
         return;
     }
     lowered.annotations.emplace("bng.rule_label", rule.label());
-    if (anyPerPatternMatchOnce || matchOnce) {
+    if (explicitMatchOnce) {
+        lowered.annotations.emplace("bng.explicit_match_once", "1");
+    }
+    if (hasDeleteMoleculesModifier(rule)) {
+        lowered.annotations.emplace("bng.delete_molecules", "1");
+    }
+    if (explicitMatchOnce || anyPureContextMatchOnce) {
         lowered.match_once = true;
         lowered.reactant_match_once = std::move(reactantMatchOnce);
     } else {
@@ -2333,12 +2390,31 @@ void addDirection(const bng::compile::CompiledRule& rule,
 
     double volumeFactor = 1.0;
     if (!source.compartments().empty()) {
+        auto effectivePatternCompartment = [&](const BngPattern& pat, bool& anyMolMissing)
+            -> std::optional<bng::compile::CompartmentId> {
+            anyMolMissing = false;
+            if (pat.compartmentId()) return pat.compartmentId();
+            std::optional<bng::compile::CompartmentId> surfaceComp;
+            std::optional<bng::compile::CompartmentId> firstComp;
+            for (const auto& mol : pat.molecules()) {
+                if (!mol.compartmentId) {
+                    anyMolMissing = true;
+                    continue;
+                }
+                if (!firstComp) firstComp = mol.compartmentId;
+                const auto* c = source.compartment(*mol.compartmentId);
+                if (c && c->dimension == 2) {
+                    surfaceComp = mol.compartmentId;
+                }
+            }
+            if (pat.molecules().empty()) anyMolMissing = true;
+            return surfaceComp ? surfaceComp : firstComp;
+        };
         if (direction.reactantPatterns.empty()) {
             if (!direction.productPatterns.empty()) {
-                const auto& prod = direction.productPatterns.front();
-                auto pCompId = prod.compartmentId();
-                if (!pCompId && !prod.molecules().empty()) pCompId = prod.molecules().front().compartmentId;
-                if (pCompId) {
+                bool anyMissing = false;
+                if (const auto pCompId = effectivePatternCompartment(
+                        direction.productPatterns.front(), anyMissing)) {
                     const auto* comp = source.compartment(*pCompId);
                     if (comp && std::isfinite(comp->volume) && comp->volume > 0.0) {
                         volumeFactor = comp->volume * numberPerQuantityUnit;
@@ -2349,9 +2425,9 @@ void addDirection(const bng::compile::CompiledRule& rule,
             std::vector<bng::compile::ReactantCompartment> rcList;
             bool anyUnqualified = false;
             for (const auto& rPat : direction.reactantPatterns) {
-                auto rCompId = rPat.compartmentId();
-                if (!rCompId && !rPat.molecules().empty()) rCompId = rPat.molecules().front().compartmentId;
-                if (rCompId) {
+                bool molMissing = false;
+                const auto rCompId = effectivePatternCompartment(rPat, molMissing);
+                if (rCompId && !molMissing) {
                     const auto* comp = source.compartment(*rCompId);
                     if (comp && std::isfinite(comp->volume) && comp->volume > 0.0) {
                         rcList.push_back({comp->dimension, comp->volume * numberPerQuantityUnit});
@@ -4459,8 +4535,13 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         bool isDynamic{false};
         double staticEnergy{0.0};
         std::optional<CompiledFunction> compiledFunction;
+        bool isLocalBondConnected{false};
+        std::size_t radius{0};
+        std::unordered_set<TypeId> nodeTypes;
     };
     std::vector<PreparedEnergyPattern> preparedEnergyPatterns;
+    bool allEnergyPatternsLocal = true;
+    std::size_t maxEnergyPatternRadius = 0;
     const bool anyRuntimeArrhenius = std::any_of(
         model.expanded_rules.begin(), model.expanded_rules.end(),
         [](const ExpandedRuleIR& r) { return r.runtime_arrhenius.enabled; });
@@ -4473,6 +4554,39 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             PreparedEnergyPattern pep;
             pep.pattern = epFlat->pattern;
             pep.aut = static_cast<double>(std::max<std::size_t>(1, matcher.fullAutomorphismCount(pep.pattern)));
+            for (const auto& nd : pep.pattern.nodes) {
+                pep.nodeTypes.insert(nd.molecule_type);
+            }
+            const std::size_t pNodes = pep.pattern.nodes.size();
+            pep.radius = pNodes > 0 ? (pNodes - 1) : 0;
+            bool connectedByBonds = pNodes > 0 &&
+                pep.pattern.species_compartments.empty() &&
+                pep.pattern.aliases.empty() &&
+                pep.pattern.connected_to.empty();
+            if (connectedByBonds && pNodes > 1) {
+                std::vector<std::vector<std::size_t>> adj(pNodes);
+                for (const auto& b : pep.pattern.bonds) {
+                    if (b.first < pNodes && b.second < pNodes) {
+                        adj[b.first].push_back(b.second);
+                        adj[b.second].push_back(b.first);
+                    }
+                }
+                std::vector<bool> vis(pNodes, false);
+                std::vector<std::size_t> q{0};
+                vis[0] = true;
+                for (std::size_t h = 0; h < q.size(); ++h) {
+                    for (const auto nb : adj[q[h]]) {
+                        if (!vis[nb]) { vis[nb] = true; q.push_back(nb); }
+                    }
+                }
+                connectedByBonds = (q.size() == pNodes);
+            }
+            pep.isLocalBondConnected = connectedByBonds;
+            if (!pep.isLocalBondConnected) {
+                allEnergyPatternsLocal = false;
+            } else {
+                maxEnergyPatternRadius = std::max(maxEnergyPatternRadius, pep.radius);
+            }
             if (isDynamicEnergyFactor(ep, source)) {
                 std::set<std::size_t> activeFunctions;
                 const auto expandedEp = expandZeroArgumentRateFunctions(
@@ -5085,14 +5199,13 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         return false;
     };
 
-    // Reject molecule-level transport matches whose POST-reaction complex would span
-    // incompatible compartments (3D-3D across a 2D membrane, or 2D surface with non-adjacent
-    // partner) without MoveConnected or species-level prefix transport.
+    // Reject transport matches whose POST-reaction complex would span incompatible
+    // compartments (3D-3D across a 2D membrane, multiple 2D surfaces, or 2D surface
+    // bonded to a non-adjacent 3D compartment).
     auto violatesTransportHierarchy = [&](const ExpandedRuleIR& rule,
                                           const Embedding& match,
                                           const std::map<std::size_t, std::size_t>* nodeRemap = nullptr) -> bool {
-        if (model.compartments.empty() || !has2DCompartment ||
-            rule.move_connected || rule.species_level_transport) {
+        if (model.compartments.empty() || !has2DCompartment) {
             return false;
         }
         auto mappedIdx = [&](PatternNodeId node) -> std::optional<std::size_t> {
@@ -5109,10 +5222,15 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
 
         std::unordered_map<std::uint32_t, CompartmentId> postComp;
         std::vector<std::pair<ParticleId, CompartmentId>> movedParticles;
+        std::unordered_set<std::uint32_t> explicitParticles;
+        std::unordered_set<std::uint32_t> explicitSetComp;
         std::unordered_set<std::uint32_t> deletedParticles;
         std::set<std::pair<std::uint32_t, std::uint16_t>> brokenBondEnds;
         std::unordered_map<std::uint32_t, std::vector<ParticleId>> addedAdj;
 
+        for (const auto p : match.particles()) {
+            explicitParticles.insert(p.index);
+        }
         for (const auto& action : rule.actions) {
             if (action.kind == ActionKind::SetCompartment &&
                 action.target_node < rule.pattern.nodes.size()) {
@@ -5120,6 +5238,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     const auto pid = match.particle(*mi);
                     const auto dstComp = static_cast<CompartmentId>(action.value);
                     postComp[pid.index] = dstComp;
+                    explicitSetComp.insert(pid.index);
                     movedParticles.emplace_back(pid, dstComp);
                 }
             } else if (action.kind == ActionKind::Destroy &&
@@ -5160,25 +5279,15 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 }
             }
         }
-        if (movedParticles.empty()) return false;
+        if (movedParticles.empty() && rule.surface_transports.empty()) return false;
 
         std::vector<ParticleId> queue;
         std::unordered_set<std::uint32_t> visited;
-        for (const auto& [pid, dstComp] : movedParticles) {
-            if (deletedParticles.count(pid.index)) continue;
-            const auto srcComp = state.compartment(pid);
-            if (srcComp == dstComp) continue;
-            const bool is3DMove = is3DSeparatedByHierarchy(srcComp, dstComp);
-            const bool is2DMove =
-                srcComp < model.compartments.size() && dstComp < model.compartments.size() &&
-                model.compartments[srcComp].dimensions == 2 &&
-                model.compartments[dstComp].dimensions == 2;
-            if (!is3DMove && !is2DMove) continue;
-
+        auto collectPostComponent = [&](ParticleId start) {
             queue.clear();
             visited.clear();
-            queue.push_back(pid);
-            visited.insert(pid.index);
+            queue.push_back(start);
+            visited.insert(start.index);
             for (std::size_t head = 0; head < queue.size(); ++head) {
                 const auto cur = queue[head];
                 const auto siteCount = model.molecule_types.at(state.type(cur)).sites.size();
@@ -5198,6 +5307,147 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     }
                 }
             }
+        };
+
+        if (rule.move_connected || rule.species_level_transport || !rule.surface_transports.empty()) {
+            std::unordered_set<std::uint32_t> surfaceHandled;
+            std::vector<ParticleId> transportRoots;
+            for (const auto& [anchorNode, srcSurf, dstSurf] : rule.surface_transports) {
+                const auto mi = mappedIdx(anchorNode);
+                if (!mi) continue;
+                const auto anchorPid = match.particle(*mi);
+                if (deletedParticles.count(anchorPid.index)) continue;
+                const auto compMap = buildSurfaceTransportMap(srcSurf, dstSurf);
+                if (compMap.empty()) return true;
+                collectPostComponent(anchorPid);
+                for (const auto member : queue) {
+                    surfaceHandled.insert(member.index);
+                    if (explicitSetComp.count(member.index)) continue;
+                    const auto it = compMap.find(state.compartment(member));
+                    if (it != compMap.end()) {
+                        postComp[member.index] = it->second;
+                    }
+                }
+                transportRoots.push_back(anchorPid);
+            }
+            for (const auto& [pid, dstComp] : movedParticles) {
+                if (deletedParticles.count(pid.index) || surfaceHandled.count(pid.index)) continue;
+                const auto srcComp = state.compartment(pid);
+                if (srcComp == dstComp) continue;
+                transportRoots.push_back(pid);
+                std::unordered_map<CompartmentId, CompartmentId> compMap;
+                if (srcComp < model.compartments.size() && dstComp < model.compartments.size() &&
+                    model.compartments[srcComp].dimensions == 2 &&
+                    model.compartments[dstComp].dimensions == 2) {
+                    compMap = buildSurfaceTransportMap(srcComp, dstComp);
+                }
+                if (compMap.empty()) {
+                    compMap[srcComp] = dstComp;
+                }
+                std::vector<ParticleId> bfsQ{pid};
+                std::unordered_set<std::uint32_t> bfsVis{pid.index};
+                for (std::size_t head = 0; head < bfsQ.size(); ++head) {
+                    const auto cur = bfsQ[head];
+                    const auto siteCount = model.molecule_types.at(state.type(cur)).sites.size();
+                    for (std::size_t s = 0; s < siteCount; ++s) {
+                        const auto site = static_cast<std::uint16_t>(s);
+                        if (!state.bound(cur, site)) continue;
+                        if (brokenBondEnds.count({cur.index, site})) continue;
+                        const auto partner = state.bond(cur, site).particle;
+                        if (!bfsVis.insert(partner.index).second) continue;
+                        if (!state.alive(partner) || deletedParticles.count(partner.index) ||
+                            explicitParticles.count(partner.index)) {
+                            continue;
+                        }
+                        const auto it = compMap.find(state.compartment(partner));
+                        if (it != compMap.end()) {
+                            postComp[partner.index] = it->second;
+                            bfsQ.push_back(partner);
+                        }
+                    }
+                }
+            }
+            auto postCompOf = [&](ParticleId p) -> CompartmentId {
+                const auto it = postComp.find(p.index);
+                return (it != postComp.end()) ? it->second : state.compartment(p);
+            };
+            for (const auto root : transportRoots) {
+                if (deletedParticles.count(root.index)) continue;
+                collectPostComponent(root);
+                std::vector<CompartmentId> surfaces;
+                std::vector<CompartmentId> volumes;
+                for (const auto member : queue) {
+                    const auto mc = postCompOf(member);
+                    if (mc >= model.compartments.size()) continue;
+                    if (model.compartments[mc].dimensions == 2) {
+                        if (std::find(surfaces.begin(), surfaces.end(), mc) == surfaces.end()) {
+                            surfaces.push_back(mc);
+                        }
+                    } else if (model.compartments[mc].dimensions == 3) {
+                        if (std::find(volumes.begin(), volumes.end(), mc) == volumes.end()) {
+                            volumes.push_back(mc);
+                        }
+                    }
+                    const auto siteCount = model.molecule_types.at(state.type(member)).sites.size();
+                    for (std::size_t s = 0; s < siteCount; ++s) {
+                        const auto site = static_cast<std::uint16_t>(s);
+                        if (!state.bound(member, site)) continue;
+                        if (brokenBondEnds.count({member.index, site})) continue;
+                        const auto partner = state.bond(member, site).particle;
+                        if (!state.alive(partner) || deletedParticles.count(partner.index)) continue;
+                        const auto pc = postCompOf(partner);
+                        if (mc == pc) continue;
+                        if (is3DSeparatedByHierarchy(mc, pc)) return true;
+                        if (mc < model.compartments.size() && model.compartments[mc].dimensions == 2 &&
+                            !isSurfaceAdjacentTo(mc, pc)) {
+                            return true;
+                        }
+                        if (pc < model.compartments.size() && model.compartments[pc].dimensions == 2 &&
+                            !isSurfaceAdjacentTo(pc, mc)) {
+                            return true;
+                        }
+                    }
+                    const auto ait = addedAdj.find(member.index);
+                    if (ait != addedAdj.end()) {
+                        for (const auto partner : ait->second) {
+                            if (!state.alive(partner) || deletedParticles.count(partner.index)) continue;
+                            const auto pc = postCompOf(partner);
+                            if (mc == pc) continue;
+                            if (is3DSeparatedByHierarchy(mc, pc)) return true;
+                            if (mc < model.compartments.size() && model.compartments[mc].dimensions == 2 &&
+                                !isSurfaceAdjacentTo(mc, pc)) {
+                                return true;
+                            }
+                            if (pc < model.compartments.size() && model.compartments[pc].dimensions == 2 &&
+                                !isSurfaceAdjacentTo(pc, mc)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if (surfaces.size() > 1) return true;
+                if (surfaces.size() == 1) {
+                    const auto surf = surfaces.front();
+                    for (const auto vol : volumes) {
+                        if (!isSurfaceAdjacentTo(surf, vol)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        for (const auto& [pid, dstComp] : movedParticles) {
+            if (deletedParticles.count(pid.index)) continue;
+            const auto srcComp = state.compartment(pid);
+            if (srcComp == dstComp) continue;
+            const bool is3DMove = is3DSeparatedByHierarchy(srcComp, dstComp);
+            const bool is2DMove =
+                srcComp < model.compartments.size() && dstComp < model.compartments.size() &&
+                model.compartments[srcComp].dimensions == 2 &&
+                model.compartments[dstComp].dimensions == 2;
+            if (!is3DMove && !is2DMove) continue;
+
+            collectPostComponent(pid);
             for (const auto member : queue) {
                 const auto it = postComp.find(member.index);
                 const auto memberAfter = (it != postComp.end()) ? it->second : state.compartment(member);
@@ -5891,19 +6141,32 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         return true;
     };
 
-    // NFN-10 / ETH-08..11 / ETH-13 / L2-08-02: Exact per-match Arrhenius rate via G_after - G_before
-    // on the local complex substate.
-    auto evaluateRuntimeArrheniusRate = [&](const ExpandedRuleIR& rule,
-                                            std::size_t ruleIdx,
-                                            const Embedding& match,
-                                            std::unordered_map<ObservableId, double>& currentObservableValues,
-                                            const std::map<std::size_t, std::size_t>* nodeRemap = nullptr) -> double {
-        GenericGraphState subState(model);
-        MatchEmbedding subEmb;
-        std::vector<ParticleId> beforeParticles;
-        extractLocalSubState(match, subState, subEmb, beforeParticles);
+    // NFN-10 / ETH-08..11 / ETH-13 / L2-08-02 / R2-CORE-11: Exact per-match Arrhenius rate
+    // via local-neighborhood deltaG with per-step canonical neighborhood memoization and in-place
+    // state mutation (falling back to full-complex extractLocalSubState for transport/nonlocal rules).
+    struct VecU32Hash {
+        std::size_t operator()(const std::vector<std::uint32_t>& v) const noexcept {
+            std::size_t h = 14695981039346656037ULL;
+            for (const std::uint32_t x : v) {
+                h ^= x;
+                h *= 1099511628211ULL;
+            }
+            return h;
+        }
+    };
+    std::vector<double> stepEpValues;
+    bool stepEpValuesReady = false;
+    std::vector<std::uint32_t> arrVisitEpoch;
+    std::vector<std::uint32_t> arrVisitLocalId;
+    std::uint32_t arrCurrentEpoch = 0;
+    std::vector<ParticleId> arrNeighbors;
+    std::vector<std::size_t> arrDepths;
+    std::vector<std::uint32_t> arrKeyBuf;
+    std::unordered_map<std::vector<std::uint32_t>, double, VecU32Hash> arrDeltaGCache;
 
-        std::vector<double> epValues(preparedEnergyPatterns.size(), 0.0);
+    auto ensureStepEpValues = [&](std::unordered_map<ObservableId, double>& currentObservableValues) {
+        if (stepEpValuesReady) return;
+        stepEpValues.resize(preparedEnergyPatterns.size(), 0.0);
         for (std::size_t epi = 0; epi < preparedEnergyPatterns.size(); ++epi) {
             const auto& pep = preparedEnergyPatterns[epi];
             if (pep.isDynamic) {
@@ -5918,98 +6181,309 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     }
                     functionEnvironment.set("observable_" + std::to_string(depId), obsIt->second);
                 }
-                epValues[epi] = pep.compiledFunction->evaluate(functionEnvironment);
+                stepEpValues[epi] = pep.compiledFunction->evaluate(functionEnvironment);
             } else {
-                epValues[epi] = pep.staticEnergy;
+                stepEpValues[epi] = pep.staticEnergy;
             }
         }
+        stepEpValuesReady = true;
+    };
 
-        double gBefore = 0.0;
-        for (std::size_t epi = 0; epi < preparedEnergyPatterns.size(); ++epi) {
-            const auto& pep = preparedEnergyPatterns[epi];
-            if (epValues[epi] == 0.0) continue;
-            const auto cnt = matcher.enumerateInParticles(pep.pattern, subState, beforeParticles).size();
-            if (cnt > 0) gBefore += (static_cast<double>(cnt) / pep.aut) * epValues[epi];
-        }
+    auto evaluateRuntimeArrheniusRate = [&](const ExpandedRuleIR& rule,
+                                            std::size_t ruleIdx,
+                                            const Embedding& match,
+                                            std::unordered_map<ObservableId, double>& currentObservableValues,
+                                            const std::map<std::size_t, std::size_t>* nodeRemap = nullptr) -> double {
+        ensureStepEpValues(currentObservableValues);
 
-        std::vector<CompartmentId> subBeforeComps;
-        std::set<ParticleId> subExplicit;
-        if (rule.move_connected || rule.species_level_transport) {
-            subBeforeComps.reserve(match.particles().size());
-            for (std::size_t ni = 0; ni < match.particles().size(); ++ni) {
-                const auto sp = subEmb.particle(ni);
-                subBeforeComps.push_back(subState.compartment(sp));
-                subExplicit.insert(sp);
-            }
-        }
-        std::vector<std::pair<CreatedMoleculeId, CompartmentId>> subInherited;
-        if (nodeRemap == nullptr && !rule.created_compartment_inherit.empty()) {
-            subInherited.reserve(rule.created_compartment_inherit.size());
-            for (const auto& [createdNode, donorNode] : rule.created_compartment_inherit) {
-                const auto cidIt = ruleCreatedIds[ruleIdx].find(createdNode);
-                if (cidIt != ruleCreatedIds[ruleIdx].end() && donorNode < match.particles().size()) {
-                    subInherited.emplace_back(
-                        cidIt->second, subState.compartment(subEmb.particle(donorNode)));
-                }
-            }
-        }
-        if (nodeRemap != nullptr) {
-            std::map<PatternNodeId, ParticleId> mixedCreated;
-            if (!applyMixedActionsToSubState(rule, *nodeRemap, subState, subEmb, mixedCreated)) {
-                refuse("runtime Arrhenius action failed on mixed-lumped substate");
-            }
-        } else {
-            const auto txRes = applyTransformation(compiled_transformations[ruleIdx], subEmb, subState);
-            for (const auto& [cid, comp] : subInherited) {
-                const auto createdPid = txRes.created(cid);
-                if (subState.alive(createdPid)) subState.setCompartment(createdPid, comp);
-            }
+        bool canUseLocalFast = allEnergyPatternsLocal && nodeRemap == nullptr &&
+                               !rule.move_connected && !rule.species_level_transport &&
+                               !rule.actions.empty();
+        if (canUseLocalFast) {
             for (const auto& action : rule.actions) {
-                if (action.kind == ActionKind::SetCompartment && action.target_node < match.particles().size()) {
-                    const auto sp = subEmb.particle(action.target_node);
-                    if (subState.alive(sp)) subState.setCompartment(sp, static_cast<CompartmentId>(action.value));
+                if (action.kind == ActionKind::SetSiteState) {
+                    if (action.target_node >= match.particles().size()) {
+                        canUseLocalFast = false;
+                        break;
+                    }
+                } else if (action.kind == ActionKind::Bind || action.kind == ActionKind::Unbind) {
+                    if (action.target_node >= match.particles().size() ||
+                        action.partner_node >= match.particles().size()) {
+                        canUseLocalFast = false;
+                        break;
+                    }
+                } else {
+                    canUseLocalFast = false;
+                    break;
                 }
             }
         }
-        if (rule.move_connected || rule.species_level_transport) {
-            for (std::size_t ni = 0; ni < match.particles().size(); ++ni) {
-                const auto sp = subEmb.particle(ni);
-                if (!subState.alive(sp)) continue;
-                const auto srcComp = subBeforeComps[ni];
-                const auto dstComp = subState.compartment(sp);
-                if (dstComp == srcComp) continue;
-                std::queue<ParticleId> q;
-                std::set<ParticleId> visited;
-                q.push(sp);
-                visited.insert(sp);
-                while (!q.empty()) {
-                    const auto curr = q.front();
-                    q.pop();
-                    const auto& type = model.molecule_types.at(subState.type(curr));
-                    for (std::size_t s = 0; s < type.sites.size(); ++s) {
-                        const auto site = static_cast<std::uint16_t>(s);
-                        if (!subState.bound(curr, site)) continue;
-                        const auto partner = subState.bond(curr, site).particle;
-                        if (visited.insert(partner).second && !subExplicit.count(partner) &&
-                            subState.alive(partner) && subState.compartment(partner) == srcComp) {
-                            subState.setCompartment(partner, dstComp);
-                            q.push(partner);
+
+        double deltaG = 0.0;
+        if (canUseLocalFast) {
+            const std::size_t cap = state.capacity();
+            if (arrVisitEpoch.size() < cap) {
+                arrVisitEpoch.resize(cap, 0);
+                arrVisitLocalId.resize(cap, 0);
+            }
+            if (++arrCurrentEpoch == 0) {
+                std::fill(arrVisitEpoch.begin(), arrVisitEpoch.end(), 0);
+                arrCurrentEpoch = 1;
+            }
+            arrNeighbors.clear();
+            arrDepths.clear();
+            for (const auto& action : rule.actions) {
+                auto addCenter = [&](PatternNodeId n) {
+                    const auto p = match.particle(n);
+                    if (arrVisitEpoch[p.index] != arrCurrentEpoch) {
+                        arrVisitEpoch[p.index] = arrCurrentEpoch;
+                        arrVisitLocalId[p.index] = static_cast<std::uint32_t>(arrNeighbors.size());
+                        arrNeighbors.push_back(p);
+                        arrDepths.push_back(0);
+                    }
+                };
+                addCenter(action.target_node);
+                if (action.kind == ActionKind::Bind || action.kind == ActionKind::Unbind) {
+                    addCenter(action.partner_node);
+                }
+            }
+            const std::size_t centerCount = arrNeighbors.size();
+            for (std::size_t head = 0; head < arrNeighbors.size(); ++head) {
+                const std::size_t d = arrDepths[head];
+                if (d >= maxEnergyPatternRadius) continue;
+                const auto cur = arrNeighbors[head];
+                const std::size_t siteCount = model.molecule_types.at(state.type(cur)).sites.size();
+                for (std::size_t s = 0; s < siteCount; ++s) {
+                    const auto site = static_cast<std::uint16_t>(s);
+                    if (!state.bound(cur, site)) continue;
+                    const auto partner = state.bond(cur, site).particle;
+                    if (!state.alive(partner) || arrVisitEpoch[partner.index] == arrCurrentEpoch) continue;
+                    arrVisitEpoch[partner.index] = arrCurrentEpoch;
+                    arrVisitLocalId[partner.index] = static_cast<std::uint32_t>(arrNeighbors.size());
+                    arrNeighbors.push_back(partner);
+                    arrDepths.push_back(d + 1);
+                }
+            }
+
+            arrKeyBuf.clear();
+            arrKeyBuf.push_back(static_cast<std::uint32_t>(arrNeighbors.size()));
+            for (const auto p : arrNeighbors) {
+                const auto t = state.type(p);
+                const auto& mt = model.molecule_types.at(t);
+                arrKeyBuf.push_back(t);
+                arrKeyBuf.push_back(state.compartment(p));
+                for (std::size_t s = 0; s < mt.sites.size(); ++s) {
+                    const auto site = static_cast<std::uint16_t>(s);
+                    arrKeyBuf.push_back(mt.sites[s].states.empty()
+                        ? 0u
+                        : static_cast<std::uint32_t>(state.siteState(p, site) + 1));
+                    if (!state.bound(p, site)) {
+                        arrKeyBuf.push_back(0u);
+                    } else {
+                        const auto b = state.bond(p, site);
+                        if (arrVisitEpoch[b.particle.index] == arrCurrentEpoch) {
+                            arrKeyBuf.push_back(1u);
+                            arrKeyBuf.push_back(arrVisitLocalId[b.particle.index]);
+                            arrKeyBuf.push_back(b.site);
+                        } else {
+                            arrKeyBuf.push_back(2u);
                         }
                     }
                 }
             }
-        }
-        const auto afterParticles = subState.liveParticles();
-        double gAfter = 0.0;
-        for (std::size_t epi = 0; epi < preparedEnergyPatterns.size(); ++epi) {
-            const auto& pep = preparedEnergyPatterns[epi];
-            if (epValues[epi] == 0.0) continue;
-            const auto cnt = matcher.enumerateInParticles(pep.pattern, subState, afterParticles).size();
-            if (cnt > 0) gAfter += (static_cast<double>(cnt) / pep.aut) * epValues[epi];
+            for (const auto& action : rule.actions) {
+                arrKeyBuf.push_back(static_cast<std::uint32_t>(action.kind));
+                const auto p0 = match.particle(action.target_node);
+                const auto s0 = match.mappedSite(action.target_node, action.site);
+                arrKeyBuf.push_back(arrVisitLocalId[p0.index]);
+                arrKeyBuf.push_back(s0);
+                if (action.kind == ActionKind::SetSiteState) {
+                    arrKeyBuf.push_back(static_cast<std::uint32_t>(action.value));
+                } else {
+                    const auto p1 = match.particle(action.partner_node);
+                    const auto s1 = match.mappedSite(action.partner_node, action.partner_site);
+                    arrKeyBuf.push_back(arrVisitLocalId[p1.index]);
+                    arrKeyBuf.push_back(s1);
+                }
+            }
+
+            const auto cachedIt = arrDeltaGCache.find(arrKeyBuf);
+            if (cachedIt != arrDeltaGCache.end()) {
+                deltaG = cachedIt->second;
+            } else {
+                std::vector<std::size_t> relEpIndices;
+                relEpIndices.reserve(preparedEnergyPatterns.size());
+                for (std::size_t epi = 0; epi < preparedEnergyPatterns.size(); ++epi) {
+                    if (stepEpValues[epi] == 0.0) continue;
+                    const auto& pep = preparedEnergyPatterns[epi];
+                    bool touchesCenterType = false;
+                    for (std::size_t ci = 0; ci < centerCount; ++ci) {
+                        if (pep.nodeTypes.count(state.type(arrNeighbors[ci])) != 0) {
+                            touchesCenterType = true;
+                            break;
+                        }
+                    }
+                    if (touchesCenterType) relEpIndices.push_back(epi);
+                }
+
+                double gBefore = 0.0;
+                for (const std::size_t epi : relEpIndices) {
+                    const auto& pep = preparedEnergyPatterns[epi];
+                    const auto cnt = matcher.enumerateInParticles(pep.pattern, state, arrNeighbors).size();
+                    if (cnt > 0) gBefore += (static_cast<double>(cnt) / pep.aut) * stepEpValues[epi];
+                }
+
+                struct UndoAction {
+                    ActionKind kind;
+                    ParticleId p0{};
+                    std::uint16_t s0{0};
+                    ParticleId p1{};
+                    std::uint16_t s1{0};
+                    std::int32_t prevState{0};
+                    bool didMutate{false};
+                };
+                std::vector<UndoAction> undos;
+                undos.reserve(rule.actions.size());
+                for (const auto& action : rule.actions) {
+                    UndoAction u{};
+                    u.kind = action.kind;
+                    u.p0 = match.particle(action.target_node);
+                    u.s0 = match.mappedSite(action.target_node, action.site);
+                    if (action.kind == ActionKind::SetSiteState) {
+                        u.prevState = state.siteState(u.p0, u.s0);
+                        state.setSiteState(u.p0, u.s0, action.value);
+                        u.didMutate = true;
+                    } else if (action.kind == ActionKind::Bind) {
+                        u.p1 = match.particle(action.partner_node);
+                        u.s1 = match.mappedSite(action.partner_node, action.partner_site);
+                        state.bind(u.p0, u.s0, u.p1, u.s1);
+                        u.didMutate = true;
+                    } else if (action.kind == ActionKind::Unbind) {
+                        if (state.bound(u.p0, u.s0)) {
+                            const auto b = state.bond(u.p0, u.s0);
+                            u.p1 = b.particle;
+                            u.s1 = b.site;
+                            state.unbind(u.p0, u.s0);
+                            u.didMutate = true;
+                        }
+                    }
+                    undos.push_back(u);
+                }
+
+                double gAfter = 0.0;
+                for (const std::size_t epi : relEpIndices) {
+                    const auto& pep = preparedEnergyPatterns[epi];
+                    const auto cnt = matcher.enumerateInParticles(pep.pattern, state, arrNeighbors).size();
+                    if (cnt > 0) gAfter += (static_cast<double>(cnt) / pep.aut) * stepEpValues[epi];
+                }
+
+                for (auto it = undos.rbegin(); it != undos.rend(); ++it) {
+                    if (!it->didMutate) continue;
+                    if (it->kind == ActionKind::SetSiteState) {
+                        state.setSiteState(it->p0, it->s0, it->prevState);
+                    } else if (it->kind == ActionKind::Bind) {
+                        state.unbind(it->p0, it->s0);
+                    } else if (it->kind == ActionKind::Unbind) {
+                        state.bind(it->p0, it->s0, it->p1, it->s1);
+                    }
+                }
+
+                deltaG = gAfter - gBefore;
+                arrDeltaGCache.emplace(arrKeyBuf, deltaG);
+            }
+        } else {
+            GenericGraphState subState(model);
+            MatchEmbedding subEmb;
+            std::vector<ParticleId> beforeParticles;
+            extractLocalSubState(match, subState, subEmb, beforeParticles);
+
+            double gBefore = 0.0;
+            for (std::size_t epi = 0; epi < preparedEnergyPatterns.size(); ++epi) {
+                const auto& pep = preparedEnergyPatterns[epi];
+                if (stepEpValues[epi] == 0.0) continue;
+                const auto cnt = matcher.enumerateInParticles(pep.pattern, subState, beforeParticles).size();
+                if (cnt > 0) gBefore += (static_cast<double>(cnt) / pep.aut) * stepEpValues[epi];
+            }
+
+            std::vector<CompartmentId> subBeforeComps;
+            std::set<ParticleId> subExplicit;
+            if (rule.move_connected || rule.species_level_transport) {
+                subBeforeComps.reserve(match.particles().size());
+                for (std::size_t ni = 0; ni < match.particles().size(); ++ni) {
+                    const auto sp = subEmb.particle(ni);
+                    subBeforeComps.push_back(subState.compartment(sp));
+                    subExplicit.insert(sp);
+                }
+            }
+            std::vector<std::pair<CreatedMoleculeId, CompartmentId>> subInherited;
+            if (nodeRemap == nullptr && !rule.created_compartment_inherit.empty()) {
+                subInherited.reserve(rule.created_compartment_inherit.size());
+                for (const auto& [createdNode, donorNode] : rule.created_compartment_inherit) {
+                    const auto cidIt = ruleCreatedIds[ruleIdx].find(createdNode);
+                    if (cidIt != ruleCreatedIds[ruleIdx].end() && donorNode < match.particles().size()) {
+                        subInherited.emplace_back(
+                            cidIt->second, subState.compartment(subEmb.particle(donorNode)));
+                    }
+                }
+            }
+            if (nodeRemap != nullptr) {
+                std::map<PatternNodeId, ParticleId> mixedCreated;
+                if (!applyMixedActionsToSubState(rule, *nodeRemap, subState, subEmb, mixedCreated)) {
+                    refuse("runtime Arrhenius action failed on mixed-lumped substate");
+                }
+            } else {
+                const auto txRes = applyTransformation(compiled_transformations[ruleIdx], subEmb, subState);
+                for (const auto& [cid, comp] : subInherited) {
+                    const auto createdPid = txRes.created(cid);
+                    if (subState.alive(createdPid)) subState.setCompartment(createdPid, comp);
+                }
+                for (const auto& action : rule.actions) {
+                    if (action.kind == ActionKind::SetCompartment && action.target_node < match.particles().size()) {
+                        const auto sp = subEmb.particle(action.target_node);
+                        if (subState.alive(sp)) subState.setCompartment(sp, static_cast<CompartmentId>(action.value));
+                    }
+                }
+            }
+            if (rule.move_connected || rule.species_level_transport) {
+                for (std::size_t ni = 0; ni < match.particles().size(); ++ni) {
+                    const auto sp = subEmb.particle(ni);
+                    if (!subState.alive(sp)) continue;
+                    const auto srcComp = subBeforeComps[ni];
+                    const auto dstComp = subState.compartment(sp);
+                    if (dstComp == srcComp) continue;
+                    std::queue<ParticleId> q;
+                    std::set<ParticleId> visited;
+                    q.push(sp);
+                    visited.insert(sp);
+                    while (!q.empty()) {
+                        const auto curr = q.front();
+                        q.pop();
+                        const auto& type = model.molecule_types.at(subState.type(curr));
+                        for (std::size_t s = 0; s < type.sites.size(); ++s) {
+                            const auto site = static_cast<std::uint16_t>(s);
+                            if (!subState.bound(curr, site)) continue;
+                            const auto partner = subState.bond(curr, site).particle;
+                            if (visited.insert(partner).second && !subExplicit.count(partner) &&
+                                subState.alive(partner) && subState.compartment(partner) == srcComp) {
+                                subState.setCompartment(partner, dstComp);
+                                q.push(partner);
+                            }
+                        }
+                    }
+                }
+            }
+            const auto afterParticles = subState.liveParticles();
+            double gAfter = 0.0;
+            for (std::size_t epi = 0; epi < preparedEnergyPatterns.size(); ++epi) {
+                const auto& pep = preparedEnergyPatterns[epi];
+                if (stepEpValues[epi] == 0.0) continue;
+                const auto cnt = matcher.enumerateInParticles(pep.pattern, subState, afterParticles).size();
+                if (cnt > 0) gAfter += (static_cast<double>(cnt) / pep.aut) * stepEpValues[epi];
+            }
+            deltaG = gAfter - gBefore;
         }
 
         const auto& info = rule.runtime_arrhenius;
-        const double deltaG = gAfter - gBefore;
         const double phiEff = info.reverse ? (1.0 - info.phi) : info.phi;
         const double exponent = info.ea + info.barrier + phiEff * deltaG +
                                 (info.reverse ? phiEff * info.work : -phiEff * info.work);
@@ -6170,6 +6644,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 std::vector<double> currentRates(model.expanded_rules.size(), 0.0);
                 std::vector<double> populationFactors(model.expanded_rules.size(), 1.0);
                 std::unordered_map<ObservableId, double> currentObservableValues;
+                stepEpValuesReady = false;
                 std::uint64_t matchOnceAuxSeq = 0;
                 double total = 0.0;
                 for (std::size_t index = 0; index < model.expanded_rules.size(); ++index) {
@@ -6454,6 +6929,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             }
                             auto& weights = matchWeights[index];
                             weights.reserve(rawMatches.size());
+                            if (rule.runtime_arrhenius.enabled) arrDeltaGCache.clear();
                             double prop = 0.0;
                             for (const auto& match : rawMatches) {
                                 double mRate = rate;
@@ -6889,6 +7365,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                         }
                         auto& weights = matchWeights[index];
                         weights.reserve(rawMatches.size());
+                        if (rule.runtime_arrhenius.enabled) arrDeltaGCache.clear();
                         double prop = 0.0;
                         for (const auto& match : rawMatches) {
                             double mRate = rate;

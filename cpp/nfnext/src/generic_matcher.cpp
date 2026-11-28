@@ -203,7 +203,12 @@ std::optional<CompartmentId> complexSpeciesCompartment(const GenericGraphState& 
             surface = cid;
         }
     }
-    if (!surface.has_value()) return std::nullopt;
+    if (!surface.has_value()) {
+        // Cross-3D complex with no 2D surface (e.g. @CP:R(l!1).L(r!1)@CP.K(l!2)@EC):
+        // resolve to the matched particle's compartment while still rejecting any
+        // complex anchored on a 2D surface above.
+        return state.compartment(root);
+    }
     const auto& sRec = model.compartments[*surface];
     for (const auto p : scratch) {
         const CompartmentId cid = state.compartment(p);

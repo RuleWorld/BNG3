@@ -558,10 +558,6 @@ struct BatchVmCompiler {
             }
             case B::Saturation: {
                 // Sat(k0, K, S): (K + S != 0) ? (k0 * S / (K + S)) : 0
-                if (expr.arguments.size() == 2) {
-                    compileExpr(expr.arguments[0]);
-                    return;
-                }
                 if (expr.arguments.size() >= 3) {
                     compileExpr(expr.arguments[1]);
                     compileExpr(expr.arguments[2]);
@@ -584,7 +580,7 @@ struct BatchVmCompiler {
                     out[baseOffset + jmpPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     return;
                 }
-                throw std::runtime_error("Batch SSA: Sat() requires 2 or 3 arguments; failing closed.");
+                throw std::runtime_error("Batch SSA: Sat() requires 3 arguments; failing closed.");
             }
             case B::Hill: {
                 // Hill(Vmax, Kh, n, S): den = Kh^n + S^n; (den != 0) ? Vmax * S^n / den : 0
@@ -624,7 +620,24 @@ struct BatchVmCompiler {
             }
             case B::MichaelisMenten: {
                 if (expr.arguments.size() == 3) {
-                    // MM(Vmax, Km, S) == Sat(Vmax, Km, S)
+                    // MM(Vmax, Km, S): if Km == 0 -> (S > 0 ? Vmax : 0), else Sat(Vmax, Km, S)
+                    compileExpr(expr.arguments[1]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmEqual, -1);
+                    const uint32_t jzKmNotZero = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    const int32_t stackKm = curStack;
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzSNonPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[0]);
+                    const uint32_t jmpKmZeroDone = emitOp(kBatchVmJump, 0, 0u);
+                    out[baseOffset + jzSNonPos].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackKm;
+                    emitConst(0.0);
+                    const uint32_t jmpKmBranchDone = emitOp(kBatchVmJump, 0, 0u);
+                    out[baseOffset + jzKmNotZero].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackKm;
                     compileExpr(expr.arguments[1]);
                     compileExpr(expr.arguments[2]);
                     emitOp(kBatchVmAdd, -1);
@@ -643,15 +656,47 @@ struct BatchVmCompiler {
                     out[baseOffset + jzPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
                     emitConst(0.0);
-                    out[baseOffset + jmpPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    const uint32_t endPc = static_cast<uint32_t>(out.size()) - baseOffset;
+                    out[baseOffset + jmpPc].index = endPc;
+                    out[baseOffset + jmpKmZeroDone].index = endPc;
+                    out[baseOffset + jmpKmBranchDone].index = endPc;
                     return;
                 }
                 if (expr.arguments.size() == 4) {
                     // Self-consistent MM(kcat, Km, St, Et):
-                    // b = St - Km - Et
-                    // q = sqrt(b*b + 4*St*Km)
-                    // S = (b >= 0) ? 0.5*(b + q) : 2*St*Km / (q - b)
-                    // rate = (Km + S != 0) ? kcat * Et * S / (Km + S) : 0
+                    // if Km == 0 -> (St > 0 && Et > 0) ? kcat * min(St, Et) : 0
+                    // else:
+                    //   b = St - Km - Et
+                    //   q = sqrt(b*b + 4*St*Km)
+                    //   S = (b >= 0) ? 0.5*(b + q) : 2*St*Km / (q - b)
+                    //   rate = (Km + S != 0) ? kcat * Et * S / (Km + S) : 0
+                    compileExpr(expr.arguments[1]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmEqual, -1);
+                    const uint32_t jzKmNotZero = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    const int32_t stackKm = curStack;
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzStNonPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[3]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzEtNonPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[0]);
+                    compileExpr(expr.arguments[2]);
+                    compileExpr(expr.arguments[3]);
+                    emitOp(kBatchVmMin, -1);
+                    emitOp(kBatchVmMul, -1);
+                    const uint32_t jmpKmZeroDone = emitOp(kBatchVmJump, 0, 0u);
+                    const uint32_t kmZeroElsePc = static_cast<uint32_t>(out.size()) - baseOffset;
+                    out[baseOffset + jzStNonPos].index = kmZeroElsePc;
+                    out[baseOffset + jzEtNonPos].index = kmZeroElsePc;
+                    curStack = stackKm;
+                    emitConst(0.0);
+                    const uint32_t jmpKmBranchDone = emitOp(kBatchVmJump, 0, 0u);
+                    out[baseOffset + jzKmNotZero].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackKm;
                     auto emitB = [&]() {
                         compileExpr(expr.arguments[2]);
                         compileExpr(expr.arguments[1]);
@@ -716,7 +761,10 @@ struct BatchVmCompiler {
                     out[baseOffset + jzDen].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackDen;
                     emitConst(0.0);
-                    out[baseOffset + jmpDen].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    const uint32_t endMmPc = static_cast<uint32_t>(out.size()) - baseOffset;
+                    out[baseOffset + jmpDen].index = endMmPc;
+                    out[baseOffset + jmpKmZeroDone].index = endMmPc;
+                    out[baseOffset + jmpKmBranchDone].index = endMmPc;
                     return;
                 }
                 throw std::runtime_error("Batch SSA: MM() requires 3 or 4 arguments; failing closed.");
