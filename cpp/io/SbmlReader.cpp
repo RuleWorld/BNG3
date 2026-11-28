@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "nfsim/NFinput/TinyXML/tinyxml.h"
+#include "compile/RuleUnitConversion.hpp"
 #include "compile/TotalRate.hpp"
 
 namespace bng::io {
@@ -1217,6 +1218,7 @@ NetReader::ParseResult SbmlReader::parse(
         }
 
         std::unordered_map<std::string, double> speciesConcDivisors;
+        std::unordered_map<std::string, std::string> speciesCompartments;
         const auto* speciesList = model->FirstChildElement("listOfSpecies");
         if (speciesList != nullptr) {
             int index = 0;
@@ -1251,6 +1253,7 @@ NetReader::ParseResult SbmlReader::parse(
                 std::string pattern;
                 if (!compartment.empty()) {
                     pattern = "@" + compartment + "::";
+                    speciesCompartments[id] = compartment;
                 }
                 if (parseBool(attribute(species, "constant")) ||
                     parseBool(attribute(species, "boundaryCondition"))) {
@@ -1346,6 +1349,7 @@ NetReader::ParseResult SbmlReader::parse(
                 }
 
                 std::vector<int> productIndices;
+                std::vector<std::string> productIds;
                 const auto* products = reaction->FirstChildElement("listOfProducts");
                 if (products != nullptr) {
                     for (auto* reference = products->FirstChildElement("speciesReference");
@@ -1360,6 +1364,7 @@ NetReader::ParseResult SbmlReader::parse(
                         const int stoich = stoichiometry(reference);
                         for (int copy = 0; copy < stoich; ++copy) {
                             productIndices.push_back(found->second);
+                            productIds.push_back(id);
                         }
                     }
                 }
@@ -1408,13 +1413,62 @@ NetReader::ParseResult SbmlReader::parse(
                 auto expression = (absoluteFlux || totalRate)
                     ? mathExpression(math, 0, &idSubs)
                     : stripReactantFactors(mathExpression(math, 0, &idSubs), reactantIds);
-                if (!absoluteFlux && !totalRate && !speciesConcDivisors.empty()) {
+                if (!absoluteFlux && !totalRate) {
                     double totalDivisor = 1.0;
                     for (const auto& reactantId : reactantIds) {
                         if (const auto it = speciesConcDivisors.find(reactantId);
                             it != speciesConcDivisors.end()) {
                             totalDivisor *= it->second;
                         }
+                    }
+                    // Downstream network simulation applies BNG compartment
+                    // scaling V^(1-order) to imported reactions. Pre-divide by
+                    // that exact factor so effective fluxes match SBML without
+                    // double-applying compartment volumes.
+                    if (result.parameterUnits.empty() && !result.compartmentSizes.empty()) {
+                        double bngUnitFactor = 1.0;
+                        if (!reactantIds.empty()) {
+                            std::vector<compile::ReactantCompartment> reactantComps;
+                            reactantComps.reserve(reactantIds.size());
+                            for (const auto& reactantId : reactantIds) {
+                                const auto compIt = speciesCompartments.find(reactantId);
+                                if (compIt == speciesCompartments.end()) continue;
+                                const auto sizeIt = result.compartmentSizes.find(compIt->second);
+                                const auto dimIt = result.compartmentDimensions.find(compIt->second);
+                                if (sizeIt == result.compartmentSizes.end() ||
+                                    dimIt == result.compartmentDimensions.end()) {
+                                    continue;
+                                }
+                                reactantComps.push_back({dimIt->second, sizeIt->second});
+                            }
+                            if (const auto uf = compile::reactantUnitConversionFactor(reactantComps);
+                                uf.has_value()) {
+                                bngUnitFactor = *uf;
+                            }
+                        } else if (!productIds.empty()) {
+                            std::string prodComp;
+                            bool allSame = true;
+                            for (const auto& productId : productIds) {
+                                const auto compIt = speciesCompartments.find(productId);
+                                if (compIt == speciesCompartments.end() || compIt->second.empty()) {
+                                    allSame = false;
+                                    break;
+                                }
+                                if (prodComp.empty()) {
+                                    prodComp = compIt->second;
+                                } else if (prodComp != compIt->second) {
+                                    allSame = false;
+                                    break;
+                                }
+                            }
+                            if (allSame && !prodComp.empty()) {
+                                if (const auto sizeIt = result.compartmentSizes.find(prodComp);
+                                    sizeIt != result.compartmentSizes.end()) {
+                                    bngUnitFactor = sizeIt->second;
+                                }
+                            }
+                        }
+                        totalDivisor *= bngUnitFactor;
                     }
                     if (std::abs(totalDivisor - 1.0) > 1e-15) {
                         std::ostringstream scaled;

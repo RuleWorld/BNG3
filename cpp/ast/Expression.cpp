@@ -220,7 +220,7 @@ double interpolateTable(const std::vector<double>& xs,
     }
     if (std::isnan(x)) return std::numeric_limits<double>::quiet_NaN();
     if (xs.size() == 1) return ys.front();
-    if (x <= xs.front()) return ys.front();
+    if (x < xs.front()) return ys.front();
     if (x >= xs.back()) return ys.back();
 
     const auto upper = std::upper_bound(xs.begin(), xs.end(), x);
@@ -241,13 +241,38 @@ bool numericValue(const Expression& expression, double& value) {
     return true;
 }
 
-bool containsScopedObservableRef(const Expression& expression) {
+constexpr std::size_t kMaxPartialEvalDepth = 512;
+constexpr std::size_t kMaxPartialEvalNodes = 200000;
+constexpr std::size_t kMaxInlineTreeNodes = 4096;
+
+bool containsScopedObservableRef(const Expression& expression, std::size_t depth = 0) {
+    if (depth > kMaxPartialEvalDepth) {
+        return true;
+    }
     if (expression.kind() == ExpressionKind::ObservableRef &&
         !expression.args().empty()) {
         return true;
     }
-    return std::any_of(expression.args().begin(), expression.args().end(),
-                       containsScopedObservableRef);
+    for (const auto& arg : expression.args()) {
+        if (containsScopedObservableRef(arg, depth + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::size_t countExpressionNodesCapped(const Expression& expression,
+                                       std::size_t limit,
+                                       std::size_t depth = 0) {
+    if (depth > kMaxPartialEvalDepth) {
+        return limit;
+    }
+    std::size_t total = 1;
+    for (const auto& arg : expression.args()) {
+        if (total >= limit) return limit;
+        total += countExpressionNodesCapped(arg, limit - total, depth + 1);
+    }
+    return total > limit ? limit : total;
 }
 
 bool isSpecialFunction(const std::string& name) {
@@ -257,7 +282,13 @@ bool isSpecialFunction(const std::string& name) {
 
 Expression substituteIdentifiers(
     const Expression& expression,
-    const std::unordered_map<std::string, Expression>& substitutions) {
+    const std::unordered_map<std::string, Expression>& substitutions,
+    std::size_t depth = 0) {
+    if (depth > kMaxPartialEvalDepth) {
+        throw std::runtime_error(
+            "Maximum expression substitution depth (" +
+            std::to_string(kMaxPartialEvalDepth) + ") exceeded");
+    }
     switch (expression.kind()) {
     case ExpressionKind::Number:
         return expression;
@@ -269,18 +300,18 @@ Expression substituteIdentifiers(
     case ExpressionKind::Unary:
         return Expression::unary(
             expression.name(),
-            substituteIdentifiers(expression.args().front(), substitutions));
+            substituteIdentifiers(expression.args().front(), substitutions, depth + 1));
     case ExpressionKind::Binary:
         return Expression::binary(
             expression.name(),
-            substituteIdentifiers(expression.args()[0], substitutions),
-            substituteIdentifiers(expression.args()[1], substitutions));
+            substituteIdentifiers(expression.args()[0], substitutions, depth + 1),
+            substituteIdentifiers(expression.args()[1], substitutions, depth + 1));
     case ExpressionKind::Function:
     case ExpressionKind::ObservableRef: {
         std::vector<Expression> arguments;
         arguments.reserve(expression.args().size());
         for (const auto& argument : expression.args()) {
-            arguments.push_back(substituteIdentifiers(argument, substitutions));
+            arguments.push_back(substituteIdentifiers(argument, substitutions, depth + 1));
         }
         return expression.kind() == ExpressionKind::Function
                    ? Expression::function(expression.name(), std::move(arguments))
@@ -292,23 +323,45 @@ Expression substituteIdentifiers(
         return Expression::tableFunction(
             expression.tableXValues(), expression.tableYValues(),
             expression.tableFilePath(),
-            substituteIdentifiers(expression.args().front(), substitutions),
+            substituteIdentifiers(expression.args().front(), substitutions, depth + 1),
             expression.tableMethod());
     }
     return expression;
 }
 
+struct PartialEvalState {
+    std::unordered_set<std::string> expanding;
+    struct MemoEntry {
+        bool inlined = false;
+        Expression result;
+        std::size_t treeNodes = 1;
+    };
+    std::unordered_map<std::string, MemoEntry> nullaryMemo;
+    std::size_t visitedNodes = 0;
+};
+
 Expression partialEvaluateImpl(const Expression& expression,
                                 const FunctionExpander& expandFunction,
-                                std::unordered_set<std::string>& expanding,
+                                PartialEvalState& state,
+                                std::size_t depth,
                                 bool& folded) {
+    if (depth > kMaxPartialEvalDepth) {
+        throw std::runtime_error(
+            "Maximum expression evaluation depth (" +
+            std::to_string(kMaxPartialEvalDepth) + ") exceeded");
+    }
+    if (++state.visitedNodes > kMaxPartialEvalNodes) {
+        throw std::runtime_error(
+            "Maximum expression expansion node budget (" +
+            std::to_string(kMaxPartialEvalNodes) + ") exceeded");
+    }
     switch (expression.kind()) {
     case ExpressionKind::Number:
     case ExpressionKind::Identifier:
         return expression;
     case ExpressionKind::Unary: {
         const auto operand = partialEvaluateImpl(
-            expression.args().front(), expandFunction, expanding, folded);
+            expression.args().front(), expandFunction, state, depth + 1, folded);
         double value = 0.0;
         if (numericValue(operand, value)) {
             try {
@@ -334,7 +387,7 @@ Expression partialEvaluateImpl(const Expression& expression,
     }
     case ExpressionKind::Binary: {
         const auto lhs = partialEvaluateImpl(
-            expression.args()[0], expandFunction, expanding, folded);
+            expression.args()[0], expandFunction, state, depth + 1, folded);
         double left = 0.0;
         const bool leftIsNumber = numericValue(lhs, left);
         if (leftIsNumber && expression.name() == "&&" && left == 0.0) {
@@ -347,7 +400,7 @@ Expression partialEvaluateImpl(const Expression& expression,
         }
 
         const auto rhs = partialEvaluateImpl(
-            expression.args()[1], expandFunction, expanding, folded);
+            expression.args()[1], expandFunction, state, depth + 1, folded);
         double right = 0.0;
         const bool rightIsNumber = numericValue(rhs, right);
 
@@ -396,19 +449,19 @@ Expression partialEvaluateImpl(const Expression& expression,
     case ExpressionKind::Function: {
         if (expression.name() == "if" && expression.args().size() == 3) {
             const auto condition = partialEvaluateImpl(
-                expression.args()[0], expandFunction, expanding, folded);
+                expression.args()[0], expandFunction, state, depth + 1, folded);
             double value = 0.0;
             if (numericValue(condition, value)) {
                 folded = true;
                 const auto branch = value != 0.0 ? 1u : 2u;
                 return partialEvaluateImpl(expression.args()[branch],
-                                           expandFunction, expanding, folded);
+                                           expandFunction, state, depth + 1, folded);
             }
             return Expression::function(
                 expression.name(),
                 {condition,
-                 partialEvaluateImpl(expression.args()[1], expandFunction, expanding, folded),
-                 partialEvaluateImpl(expression.args()[2], expandFunction, expanding, folded)});
+                 partialEvaluateImpl(expression.args()[1], expandFunction, state, depth + 1, folded),
+                 partialEvaluateImpl(expression.args()[2], expandFunction, state, depth + 1, folded)});
         }
 
         std::vector<Expression> arguments;
@@ -416,7 +469,7 @@ Expression partialEvaluateImpl(const Expression& expression,
         bool allNumeric = true;
         for (const auto& argument : expression.args()) {
             arguments.push_back(
-                partialEvaluateImpl(argument, expandFunction, expanding, folded));
+                partialEvaluateImpl(argument, expandFunction, state, depth + 1, folded));
             double unused = 0.0;
             allNumeric = allNumeric && numericValue(arguments.back(), unused);
         }
@@ -441,21 +494,50 @@ Expression partialEvaluateImpl(const Expression& expression,
 
         if (expandFunction && !builtins::isBuiltin(expression.name()) &&
             !isSpecialFunction(expression.name()) &&
-            expanding.count(expression.name()) == 0) {
+            state.expanding.count(expression.name()) == 0) {
+            if (arguments.empty()) {
+                const auto cached = state.nullaryMemo.find(expression.name());
+                if (cached != state.nullaryMemo.end()) {
+                    if (cached->second.inlined) {
+                        state.visitedNodes += cached->second.treeNodes;
+                        if (state.visitedNodes > kMaxPartialEvalNodes) {
+                            throw std::runtime_error(
+                                "Maximum expression expansion node budget (" +
+                                std::to_string(kMaxPartialEvalNodes) + ") exceeded");
+                        }
+                        folded = true;
+                        return cached->second.result;
+                    }
+                    return rebuilt;
+                }
+            }
             const auto expanded = expandFunction(expression.name(), arguments);
             if (expanded.has_value()) {
-                expanding.insert(expression.name());
+                state.expanding.insert(expression.name());
                 bool expansionFolded = false;
                 const auto result = partialEvaluateImpl(
-                    *expanded, expandFunction, expanding, expansionFolded);
-                expanding.erase(expression.name());
+                    *expanded, expandFunction, state, depth + 1, expansionFolded);
+                state.expanding.erase(expression.name());
                 double constantValue = 0.0;
                 // Keep dynamic function identity for downstream consumers;
-                // expand only when it enables an actual fold.
-                if ((expansionFolded || numericValue(result, constantValue)) &&
-                    !containsScopedObservableRef(result)) {
+                // expand only when it enables an actual fold within size limits.
+                const bool canInline =
+                    (expansionFolded || numericValue(result, constantValue)) &&
+                    !containsScopedObservableRef(result);
+                const std::size_t treeNodes = canInline
+                    ? countExpressionNodesCapped(result, kMaxInlineTreeNodes + 1)
+                    : 1;
+                if (canInline && treeNodes <= kMaxInlineTreeNodes) {
+                    if (arguments.empty()) {
+                        state.nullaryMemo[expression.name()] =
+                            PartialEvalState::MemoEntry{true, result, treeNodes};
+                    }
                     folded = true;
                     return result;
+                }
+                if (arguments.empty()) {
+                    state.nullaryMemo[expression.name()] =
+                        PartialEvalState::MemoEntry{false, rebuilt, 1};
                 }
             }
         }
@@ -466,25 +548,54 @@ Expression partialEvaluateImpl(const Expression& expression,
         arguments.reserve(expression.args().size());
         for (const auto& argument : expression.args()) {
             arguments.push_back(
-                partialEvaluateImpl(argument, expandFunction, expanding, folded));
+                partialEvaluateImpl(argument, expandFunction, state, depth + 1, folded));
         }
         const auto rebuilt =
             Expression::observableRef(expression.name(), arguments);
         if (expandFunction && !builtins::isBuiltin(expression.name()) &&
             !isSpecialFunction(expression.name()) &&
-            expanding.count(expression.name()) == 0) {
+            state.expanding.count(expression.name()) == 0) {
+            if (arguments.empty()) {
+                const auto cached = state.nullaryMemo.find(expression.name());
+                if (cached != state.nullaryMemo.end()) {
+                    if (cached->second.inlined) {
+                        state.visitedNodes += cached->second.treeNodes;
+                        if (state.visitedNodes > kMaxPartialEvalNodes) {
+                            throw std::runtime_error(
+                                "Maximum expression expansion node budget (" +
+                                std::to_string(kMaxPartialEvalNodes) + ") exceeded");
+                        }
+                        folded = true;
+                        return cached->second.result;
+                    }
+                    return rebuilt;
+                }
+            }
             const auto expanded = expandFunction(expression.name(), arguments);
             if (expanded.has_value()) {
-                expanding.insert(expression.name());
+                state.expanding.insert(expression.name());
                 bool expansionFolded = false;
                 const auto result = partialEvaluateImpl(
-                    *expanded, expandFunction, expanding, expansionFolded);
-                expanding.erase(expression.name());
+                    *expanded, expandFunction, state, depth + 1, expansionFolded);
+                state.expanding.erase(expression.name());
                 double constantValue = 0.0;
-                if ((expansionFolded || numericValue(result, constantValue)) &&
-                    !containsScopedObservableRef(result)) {
+                const bool canInline =
+                    (expansionFolded || numericValue(result, constantValue)) &&
+                    !containsScopedObservableRef(result);
+                const std::size_t treeNodes = canInline
+                    ? countExpressionNodesCapped(result, kMaxInlineTreeNodes + 1)
+                    : 1;
+                if (canInline && treeNodes <= kMaxInlineTreeNodes) {
+                    if (arguments.empty()) {
+                        state.nullaryMemo[expression.name()] =
+                            PartialEvalState::MemoEntry{true, result, treeNodes};
+                    }
                     folded = true;
                     return result;
+                }
+                if (arguments.empty()) {
+                    state.nullaryMemo[expression.name()] =
+                        PartialEvalState::MemoEntry{false, rebuilt, 1};
                 }
             }
         }
@@ -493,7 +604,7 @@ Expression partialEvaluateImpl(const Expression& expression,
     case ExpressionKind::TableFunction: {
         if (expression.args().size() != 1) return expression;
         const auto counter = partialEvaluateImpl(
-            expression.args().front(), expandFunction, expanding, folded);
+            expression.args().front(), expandFunction, state, depth + 1, folded);
         return Expression::tableFunction(
             expression.tableXValues(), expression.tableYValues(),
             expression.tableFilePath(), counter, expression.tableMethod());
@@ -1068,9 +1179,9 @@ std::string Expression::renderExpression(bool canonicalFunctionNames) const {
 
 Expression partialEvaluate(const Expression& expression,
                            const FunctionExpander& expandFunction) {
-    std::unordered_set<std::string> expanding;
+    PartialEvalState state;
     bool folded = false;
-    return partialEvaluateImpl(expression, expandFunction, expanding, folded);
+    return partialEvaluateImpl(expression, expandFunction, state, 0, folded);
 }
 
 Expression partialEvaluate(const Expression& expression,

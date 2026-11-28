@@ -58,11 +58,66 @@ py::array_t<T> vector_to_array(const std::vector<T>& values) {
     return array;
 }
 
+constexpr std::size_t kMaxSimSteps = 10000000;
+
 std::size_t requireNonNegativeSteps(int n_steps) {
     if (n_steps < 0) {
         throw std::invalid_argument("n_steps must be non-negative");
     }
+    if (static_cast<std::size_t>(n_steps) > kMaxSimSteps) {
+        throw std::invalid_argument(
+            "n_steps exceeds maximum supported step count (" +
+            std::to_string(kMaxSimSteps) + ")");
+    }
     return static_cast<std::size_t>(n_steps);
+}
+
+void collectModelTfunFiles(const Expression& expr,
+                           std::set<std::string>& loaded,
+                           OdeIntegrator& integrator) {
+    if (expr.kind() == ExpressionKind::TableFunction &&
+        !expr.tableFilePath().empty()) {
+        const std::string key = expr.tableFileKey();
+        if (loaded.insert(key).second) {
+            integrator.loadTfun(key, expr.tableFilePath(), expr.tableMethod());
+        }
+    }
+    for (const auto& child : expr.args()) {
+        collectModelTfunFiles(child, loaded, integrator);
+    }
+}
+
+void loadModelTfunFiles(OdeIntegrator& integrator, const Model& model) {
+    std::set<std::string> loaded;
+    for (const auto& fn : model.getFunctions()) {
+        collectModelTfunFiles(fn.getExpression(), loaded, integrator);
+    }
+    for (const auto& param : model.getParameters().all()) {
+        collectModelTfunFiles(param.getExpression(), loaded, integrator);
+    }
+    for (const auto& rule : model.getReactionRules()) {
+        for (const auto& rate : rule.getRates()) {
+            collectModelTfunFiles(rate, loaded, integrator);
+        }
+        if (rule.getDelayExpression().has_value()) {
+            collectModelTfunFiles(*rule.getDelayExpression(), loaded, integrator);
+        }
+    }
+    for (const auto& ep : model.getEnergyPatterns()) {
+        collectModelTfunFiles(ep.getExpression(), loaded, integrator);
+    }
+    for (const auto& ev : model.getEvents()) {
+        collectModelTfunFiles(ev.trigger, loaded, integrator);
+        if (ev.delay.has_value()) {
+            collectModelTfunFiles(*ev.delay, loaded, integrator);
+        }
+        if (ev.priority.has_value()) {
+            collectModelTfunFiles(*ev.priority, loaded, integrator);
+        }
+        for (const auto& assign : ev.assignments) {
+            collectModelTfunFiles(assign.value, loaded, integrator);
+        }
+    }
 }
 } // namespace
 
@@ -127,9 +182,10 @@ public:
                     end = parseActionOverrideNumber(value, key);
                 } else if (key == "n_steps") {
                     const double count = parseActionOverrideNumber(value, key);
-                    if (count < 1.0 || std::floor(count) != count) {
+                    if (count < 1.0 || std::floor(count) != count ||
+                        count > static_cast<double>(kMaxSimSteps)) {
                         throw std::invalid_argument(
-                            "action override 'n_steps' must be a positive integer");
+                            "action override 'n_steps' must be a positive integer within supported range");
                     }
                 }
                 const auto original = actions[index].arguments.find(key);
@@ -322,15 +378,23 @@ py::dict metrics_to_dict(const BatchSsaMetrics& m) {
 
     py::dict obs_means;
     py::dict obs_stds;
-    const size_t obsSteps = m.observableMeans.size();
+    const bool useDoubleMeans = !m.meanObservables.empty();
+    const bool useDoubleStds = !m.stdObservables.empty();
+    const size_t obsSteps = useDoubleMeans ? m.meanObservables.size() : m.observableMeans.size();
     for (size_t g = 0; g < m.observableNames.size(); ++g) {
-        py::array_t<float> m_arr(obsSteps);
-        py::array_t<float> s_arr(obsSteps);
+        py::array_t<double> m_arr(obsSteps);
+        py::array_t<double> s_arr(obsSteps);
         auto mb = m_arr.mutable_unchecked<1>();
         auto sb = s_arr.mutable_unchecked<1>();
         for (size_t step = 0; step < obsSteps; ++step) {
-            mb(step) = m.observableMeans[step][g];
-            sb(step) = m.observableStdDevs[step][g];
+            mb(step) = useDoubleMeans
+                ? m.meanObservables[step][g]
+                : static_cast<double>(m.observableMeans[step][g]);
+            sb(step) = (useDoubleStds && step < m.stdObservables.size())
+                ? m.stdObservables[step][g]
+                : (step < m.observableStdDevs.size()
+                       ? static_cast<double>(m.observableStdDevs[step][g])
+                       : 0.0);
         }
         obs_means[py::cast(m.observableNames[g])] = m_arr;
         obs_stds[py::cast(m.observableNames[g])] = s_arr;
@@ -567,6 +631,7 @@ void bind_engine(py::module_& m) {
         {
             py::gil_scoped_release release;
             OdeIntegrator integrator(model, network);
+            loadModelTfunFiles(integrator, model);
             const auto& compiledReactions = integrator.getCompiledReactions();
             const auto& fixed = integrator.getFixedSpecies();
             const auto& groups = integrator.getCompiledGroups();
@@ -670,6 +735,7 @@ void bind_engine(py::module_& m) {
         std::vector<double> derivative(state.size(), 0.0);
         py::gil_scoped_release release;
         OdeIntegrator integrator(model, network);
+        loadModelTfunFiles(integrator, model);
         integrator.derivs(time, state.data(), derivative.data());
         return derivative;
     }, py::arg("model"), py::arg("network"), py::arg("time"), py::arg("state"),
@@ -687,6 +753,7 @@ void bind_engine(py::module_& m) {
         }
         py::gil_scoped_release release;
         OdeIntegrator integrator(model, network);
+        loadModelTfunFiles(integrator, model);
         return integrator.evaluateRateCoefficients(time, state.data());
     }, py::arg("model"), py::arg("network"), py::arg("time"), py::arg("state"),
        "Internal parity-validation hook for compiled per-reaction rate coefficients");
@@ -705,6 +772,9 @@ void bind_engine(py::module_& m) {
                              const std::vector<std::pair<std::string, std::string>>& algebraic_rules,
                              int seed) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (!std::isfinite(max_step) || max_step < 0.0) {
+            throw std::invalid_argument("max_step must be finite and non-negative");
+        }
         if (seed < 0) {
             throw std::invalid_argument("seed must be non-negative");
         }
@@ -739,6 +809,7 @@ void bind_engine(py::module_& m) {
         auto t_opts = std::chrono::steady_clock::now();
 
         OdeIntegrator integrator(model, network);
+        loadModelTfunFiles(integrator, model);
         integrator.setAlgebraicRules(algebraic_rules);
         auto t_ctor = std::chrono::steady_clock::now();
         const bool probe = probeOn();
@@ -840,6 +911,7 @@ void bind_engine(py::module_& m) {
         opts.freshFromInitialState = fresh_from_initial_state;
 
         OdeIntegrator integrator(model, network);
+        loadModelTfunFiles(integrator, model);
         OdeResult result = integrator.integrate(opts);
         if (continue_simulation && !result.concentrations.empty()) {
             const auto& finalState = result.concentrations.back();
@@ -1006,6 +1078,9 @@ void bind_engine(py::module_& m) {
                                      std::size_t output_step_interval, bool sparse,
                                      double check_product_scale) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (!std::isfinite(max_step) || max_step < 0.0) {
+            throw std::invalid_argument("max_step must be finite and non-negative");
+        }
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;

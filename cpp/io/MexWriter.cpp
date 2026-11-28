@@ -4,6 +4,7 @@
 
 #include "EnergyExportGuard.hpp"
 #include "NetWriter.hpp"
+#include "TfunReader.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
 
 #include <sstream>
@@ -11,11 +12,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
 
 #include "engine/ObservableProjection.hpp"
@@ -190,11 +193,45 @@ ast::Expression inlineModelFunctions(
     return expr;
 }
 
-std::optional<ast::Expression> parseRateLawExpression(const std::string& rawRate) {
+std::optional<ast::Expression> parseRateLawExpression(const std::string& rawRate,
+                                                      double& leadingFactor) {
+    leadingFactor = 1.0;
     auto first = rawRate.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return std::nullopt;
     auto last = rawRate.find_last_not_of(" \t\r\n");
     std::string trimmed = rawRate.substr(first, last - first + 1);
+
+    {
+        std::string work = trimmed;
+        double accum = 1.0;
+        bool parsedAny = false;
+        while (true) {
+            char* endPtr = nullptr;
+            const double val = std::strtod(work.c_str(), &endPtr);
+            if (endPtr == work.c_str() || !std::isfinite(val)) break;
+            const char* p = endPtr;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p != '*') break;
+            ++p;
+            while (*p == ' ' || *p == '\t') ++p;
+            accum *= val;
+            parsedAny = true;
+            work = std::string(p);
+        }
+        if (parsedAny) {
+            const std::string wLower = toLowerAscii(work);
+            for (const char* kw : {"sat", "mm", "hill"}) {
+                const std::size_t kwLen = std::char_traits<char>::length(kw);
+                if (wLower.rfind(kw, 0) == 0 && work.size() > kwLen &&
+                    (std::isspace(static_cast<unsigned char>(work[kwLen])) != 0 ||
+                     work[kwLen] == '(')) {
+                    leadingFactor = accum;
+                    trimmed = std::move(work);
+                    break;
+                }
+            }
+        }
+    }
 
     std::string lower = toLowerAscii(trimmed);
     for (const char* kw : {"sat", "mm", "hill"}) {
@@ -266,7 +303,7 @@ ast::Expression expandTopLevelRateExpression(
                     }
                     return res;
                 }
-            } else if (lower == "mm" && args.size() >= 2 && !reactants.empty()) {
+            } else if (lower == "mm" && args.size() >= 2 && (!reactants.empty() || args.size() >= 3)) {
                 consumedReactants = true;
                 if (args.size() >= 3) {
                     ast::Expression res = ast::Expression::function("Sat", {args[0], args[1], args[2]});
@@ -276,19 +313,20 @@ ast::Expression expandTopLevelRateExpression(
                     return res;
                 }
                 if (reactants.size() >= 2) {
-                    ast::Expression res = ast::Expression::function(
-                        "MM", {args[0], args[1], spRef(reactants[0]), spRef(reactants[1])});
+                    ast::Expression etExpr = spRef(reactants[1]);
                     for (std::size_t ri = 2; ri < reactants.size(); ++ri) {
-                        res = ast::Expression::binary("*", std::move(res), spRef(reactants[ri]));
+                        etExpr = ast::Expression::binary("+", std::move(etExpr), spRef(reactants[ri]));
                     }
-                    return res;
+                    return ast::Expression::function(
+                        "MM", {args[0], args[1], spRef(reactants[0]), std::move(etExpr)});
                 }
                 return ast::Expression::function("Sat", {args[0], args[1], spRef(reactants[0])});
-            } else if (lower == "hill" && args.size() >= 2 && !reactants.empty()) {
+            } else if (lower == "hill" && args.size() >= 2 && (!reactants.empty() || args.size() >= 4)) {
                 consumedReactants = true;
                 const auto nExpr = (args.size() >= 3) ? args[2] : ast::Expression::number(1.0);
+                const auto sExpr = (args.size() >= 4) ? args[3] : spRef(reactants[0]);
                 ast::Expression res = ast::Expression::function(
-                    "Hill", {args[0], args[1], nExpr, spRef(reactants[0])});
+                    "Hill", {args[0], args[1], nExpr, sExpr});
                 for (std::size_t ri = 1; ri < reactants.size(); ++ri) {
                     res = ast::Expression::binary("*", std::move(res), spRef(reactants[ri]));
                 }
@@ -299,10 +337,16 @@ ast::Expression expandTopLevelRateExpression(
     return inlineModelFunctions(rawExpr, functions, paramIndex, obsIndex);
 }
 
+struct MexExportHelpers {
+    bool needMratio = false;
+    std::vector<std::pair<std::vector<double>, std::vector<double>>> tfunTables;
+};
+
 std::string renderExprToC(
     const ast::Expression& expr,
     const std::unordered_map<std::string, std::size_t>& paramIndex,
-    const std::unordered_map<std::string, std::size_t>& obsIndex) {
+    const std::unordered_map<std::string, std::size_t>& obsIndex,
+    MexExportHelpers& helpers) {
     using Kind = ast::ExpressionKind;
     switch (expr.kind()) {
     case Kind::Number: {
@@ -327,7 +371,7 @@ std::string renderExprToC(
         return name;
     }
     case Kind::Unary: {
-        const auto arg = renderExprToC(expr.args().front(), paramIndex, obsIndex);
+        const auto arg = renderExprToC(expr.args().front(), paramIndex, obsIndex, helpers);
         if (expr.name() == "-" || expr.name() == "+") {
             return "(" + expr.name() + "(" + arg + "))";
         }
@@ -337,8 +381,8 @@ std::string renderExprToC(
         return arg;
     }
     case Kind::Binary: {
-        const auto lhs = renderExprToC(expr.args()[0], paramIndex, obsIndex);
-        const auto rhs = renderExprToC(expr.args()[1], paramIndex, obsIndex);
+        const auto lhs = renderExprToC(expr.args()[0], paramIndex, obsIndex, helpers);
+        const auto rhs = renderExprToC(expr.args()[1], paramIndex, obsIndex, helpers);
         const auto& op = expr.name();
         if (op == "^" || op == "**") {
             return "pow(" + lhs + ", " + rhs + ")";
@@ -369,7 +413,7 @@ std::string renderExprToC(
         std::vector<std::string> rendered;
         rendered.reserve(expr.args().size());
         for (const auto& a : expr.args()) {
-            rendered.push_back(renderExprToC(a, paramIndex, obsIndex));
+            rendered.push_back(renderExprToC(a, paramIndex, obsIndex, helpers));
         }
         const std::string lowerName = toLowerAscii(name);
         if ((lowerName == "sat" || lowerName == "mm") && rendered.size() == 3) {
@@ -389,6 +433,10 @@ std::string renderExprToC(
             const auto& n = rendered[2];
             const auto& s = rendered[3];
             return "((" + vmax + ") * pow(" + s + ", " + n + ") / (pow(" + kh + ", " + n + ") + pow(" + s + ", " + n + ")))";
+        }
+        if (lowerName == "mratio" && rendered.size() == 3) {
+            helpers.needMratio = true;
+            return "bng_mratio(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
         if (name == "if" && rendered.size() == 3) {
             return "((" + rendered[0] + ") != 0.0 ? (" + rendered[1] + ") : (" + rendered[2] + "))";
@@ -429,8 +477,25 @@ std::string renderExprToC(
         call << ")";
         return call.str();
     }
-    case Kind::TableFunction:
-        return expr.toString();
+    case Kind::TableFunction: {
+        std::vector<double> xs = expr.tableXValues();
+        std::vector<double> ys = expr.tableYValues();
+        if (xs.empty() && !expr.tableFilePath().empty()) {
+            const auto table = TfunReader::read(expr.tableFilePath());
+            xs = table.times;
+            ys = table.values;
+        }
+        if (xs.empty() || xs.size() != ys.size() || expr.args().size() != 1) {
+            throw std::invalid_argument("MEX export cannot lower malformed table function");
+        }
+        const std::size_t tableId = helpers.tfunTables.size();
+        const std::size_t tableSize = xs.size();
+        helpers.tfunTables.emplace_back(std::move(xs), std::move(ys));
+        const std::string counter = renderExprToC(expr.args().front(), paramIndex, obsIndex, helpers);
+        return "bng_tfun(bng_tfun_x_" + std::to_string(tableId) + ", bng_tfun_y_" +
+               std::to_string(tableId) + ", " + std::to_string(tableSize) + ", " +
+               counter + ", " + (expr.tableMethod() == "step" ? "1" : "0") + ")";
+    }
     }
     return expr.toString();
 }
@@ -612,10 +677,14 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
         obsIndex[groups[g].name] = g;
     }
 
-    // ===== calc_expressions =====
-    out << "/* Calculate expressions */\n";
-    out << "static void calc_expressions(double *expressions, const double *parameters)\n";
-    out << "{\n";
+    // ===== calc_expressions, calc_observables, calc_ratelaws =====
+    const auto derivedRateParams = NetWriter::buildDerivedRateParams(model, network);
+    MexExportHelpers helpers;
+    std::ostringstream funcsOut;
+
+    funcsOut << "/* Calculate expressions */\n";
+    funcsOut << "static void calc_expressions(double *expressions, const double *parameters)\n";
+    funcsOut << "{\n";
     {
         const auto& allParams = model.getParameters().all();
         std::vector<int> state(nParams, 0);
@@ -644,48 +713,48 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
             if (allKnown) {
                 const auto expandedParam = inlineModelFunctions(
                     expr, model.getFunctions(), paramIndex, obsIndex);
-                out << "    expressions[" << i << "] = "
-                    << renderExprToC(expandedParam, paramIndex, obsIndex) << ";";
+                funcsOut << "    expressions[" << i << "] = "
+                         << renderExprToC(expandedParam, paramIndex, obsIndex, helpers) << ";";
             } else {
-                out << "    expressions[" << i << "] = parameters[" << i << "];";
+                funcsOut << "    expressions[" << i << "] = parameters[" << i << "];";
             }
-            out << "   /* " << sanitizeCBlockComment(paramNames[i]) << " */\n";
+            funcsOut << "   /* " << sanitizeCBlockComment(paramNames[i]) << " */\n";
         }
     }
-    out << "}\n\n";
+    funcsOut << "}\n\n";
 
     // ===== calc_observables =====
-    out << "/* Calculate observables */\n";
-    out << "static void calc_observables(double *observables, const double *species, const double *expressions)\n";
-    out << "{\n";
+    funcsOut << "/* Calculate observables */\n";
+    funcsOut << "static void calc_observables(double *observables, const double *species, const double *expressions)\n";
+    funcsOut << "{\n";
     for (std::size_t g = 0; g < groups.size(); ++g) {
         if (groups[g].entries.empty()) {
-            out << "    observables[" << g << "] = 0;";
+            funcsOut << "    observables[" << g << "] = 0;";
         } else {
-            out << "    observables[" << g << "] = ";
+            funcsOut << "    observables[" << g << "] = ";
             bool first = true;
             for (const auto& [specIdx, weight] : groups[g].entries) {
-                if (!first) out << " + ";
+                if (!first) funcsOut << " + ";
                 if (weight > 1) {
-                    out << weight << "*";
+                    funcsOut << weight << "*";
                 }
-                out << "species[" << specIdx << "]";
+                funcsOut << "species[" << specIdx << "]";
                 first = false;
             }
-            out << ";";
+            funcsOut << ";";
         }
-        out << "   /* " << sanitizeCBlockComment(groups[g].name) << " */\n";
+        funcsOut << "   /* " << sanitizeCBlockComment(groups[g].name) << " */\n";
     }
-    out << "}\n\n";
+    funcsOut << "}\n\n";
 
     // ===== calc_ratelaws =====
-    out << "/* Calculate ratelaws */\n";
-    out << "static void calc_ratelaws(double *ratelaws, const double *species, const double *expressions, const double *observables, double t)\n";
-    out << "{\n";
-    out << "    (void)t;\n";
+    funcsOut << "/* Calculate ratelaws */\n";
+    funcsOut << "static void calc_ratelaws(double *ratelaws, const double *species, const double *expressions, const double *observables, double t)\n";
+    funcsOut << "{\n";
+    funcsOut << "    (void)t;\n";
     for (std::size_t r = 0; r < nRxns; ++r) {
         const auto& rxn = network.reactions.all()[r];
-        out << "    ratelaws[" << r << "] = ";
+        funcsOut << "    ratelaws[" << r << "] = ";
 
         const std::string& rateLaw = rxn.getRateLaw();
         std::string cleanRate = rateLaw;
@@ -707,9 +776,30 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
         }
 
         bool consumedReactants = false;
-        std::optional<ast::Expression> parsedRate = rxn.getRateExpression();
+        std::optional<ast::Expression> parsedRate;
+        if (const auto dIt = derivedRateParams.find(rxn.getOriginRuleName());
+            dIt != derivedRateParams.end() &&
+            (dIt->second.isLocalFunction || dIt->second.isPerReactionLocalFunction)) {
+            if (const auto fnIt = dIt->second.perReactionRateFunctions.find(r);
+                fnIt != dIt->second.perReactionRateFunctions.end()) {
+                parsedRate = fnIt->second.second;
+            } else if (const auto rxnIt = dIt->second.perReactionRates.find(r);
+                       rxnIt != dIt->second.perReactionRates.end()) {
+                parsedRate = ast::Expression::number(rxnIt->second.second);
+            } else if (!rxn.getReactants().empty()) {
+                if (const auto spIt = dIt->second.perSpeciesRates.find(rxn.getReactants()[0]);
+                    spIt != dIt->second.perSpeciesRates.end()) {
+                    parsedRate = ast::Expression::number(spIt->second.second);
+                }
+            }
+        }
         if (!parsedRate.has_value()) {
-            parsedRate = parseRateLawExpression(cleanRate);
+            parsedRate = rxn.getRateExpression();
+        }
+        if (!parsedRate.has_value()) {
+            double leadingFactor = 1.0;
+            parsedRate = parseRateLawExpression(cleanRate, leadingFactor);
+            statFactor *= leadingFactor;
         }
 
         if (parsedRate.has_value()) {
@@ -718,17 +808,17 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
                     *parsedRate, rxn, model.getFunctions(), paramIndex, obsIndex, consumedReactants),
                 model.getFunctions());
             if (expanded.kind() == ast::ExpressionKind::Number) {
-                out << std::setprecision(17) << (statFactor * expanded.numberValue());
+                funcsOut << std::setprecision(17) << (statFactor * expanded.numberValue());
             } else {
-                const std::string rateRef = renderExprToC(expanded, paramIndex, obsIndex);
+                const std::string rateRef = renderExprToC(expanded, paramIndex, obsIndex, helpers);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
-                    out << std::setprecision(17) << statFactor << "*" << safeRef;
+                    funcsOut << std::setprecision(17) << statFactor << "*" << safeRef;
                 } else {
-                    out << safeRef;
+                    funcsOut << safeRef;
                 }
             }
         } else {
@@ -742,7 +832,7 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
 
             if (isNumeric) {
                 double combined = statFactor * rateVal;
-                out << std::setprecision(17) << combined;
+                funcsOut << std::setprecision(17) << combined;
             } else {
                 std::string rateRef = convertRateToC(cleanRate, paramNames);
                 const bool willMultiply =
@@ -750,9 +840,9 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
-                    out << std::setprecision(17) << statFactor << "*" << safeRef;
+                    funcsOut << std::setprecision(17) << statFactor << "*" << safeRef;
                 } else {
-                    out << safeRef;
+                    funcsOut << safeRef;
                 }
             }
         }
@@ -760,13 +850,79 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
         // Multiply by reactant concentrations (unless absoluteFlux or special rate law already includes them)
         if (!absoluteFlux && !consumedReactants) {
             for (const auto idx : rxn.getReactants()) {
-                out << "*species[" << idx << "]";
+                funcsOut << "*species[" << idx << "]";
             }
         }
 
-        out << ";\n";
+        funcsOut << ";\n";
     }
-    out << "}\n\n";
+    funcsOut << "}\n\n";
+
+    if (helpers.needMratio) {
+        out << "static double bng_mratio(double a, double b, double z) {\n"
+            << "    const double eps = 1e-16;\n"
+            << "    const double tiny = 1e-32;\n"
+            << "    double f_save = tiny, c_save = tiny, d_save = 0.0, err = 1.0 + eps, f = tiny;\n"
+            << "    int i_odd = 0, i_even = 0, j;\n"
+            << "    if (!isfinite(a) || !isfinite(b) || !isfinite(z)) return NAN;\n"
+            << "    for (j = 1; err > eps && j <= 1000000; ++j) {\n"
+            << "        double p = 1.0, d, c, delta;\n"
+            << "        if (j > 1) {\n"
+            << "            double den = (b + (double)(j - 2)) * (b + (double)(j - 1));\n"
+            << "            double num = 0.0;\n"
+            << "            if (den == 0.0) return NAN;\n"
+            << "            if ((j % 2) != 0) { ++i_odd; num = z * (a + (double)i_odd); }\n"
+            << "            else { ++i_even; num = z * (a - (b + (double)(i_even - 1))); }\n"
+            << "            p = num / den;\n"
+            << "        }\n"
+            << "        d = 1.0 + p * d_save; if (fabs(d) < tiny) d = tiny;\n"
+            << "        c = 1.0 + p / c_save; if (fabs(c) < tiny) c = tiny;\n"
+            << "        d = 1.0 / d;\n"
+            << "        delta = c * d;\n"
+            << "        f = delta * f_save;\n"
+            << "        if (!isfinite(f)) return NAN;\n"
+            << "        err = fabs(delta - 1.0);\n"
+            << "        f_save = f; c_save = c; d_save = d;\n"
+            << "    }\n"
+            << "    return f;\n"
+            << "}\n\n";
+    }
+    if (!helpers.tfunTables.empty()) {
+        for (std::size_t ti = 0; ti < helpers.tfunTables.size(); ++ti) {
+            const auto& [xs, ys] = helpers.tfunTables[ti];
+            out << std::setprecision(17) << "static const double bng_tfun_x_" << ti << "[] = {";
+            for (std::size_t i = 0; i < xs.size(); ++i) {
+                if (i > 0) out << ", ";
+                out << xs[i];
+            }
+            out << "};\n";
+            out << std::setprecision(17) << "static const double bng_tfun_y_" << ti << "[] = {";
+            for (std::size_t i = 0; i < ys.size(); ++i) {
+                if (i > 0) out << ", ";
+                out << ys[i];
+            }
+            out << "};\n";
+        }
+        out << "static double bng_tfun(const double *xs, const double *ys, int n, double x, int is_step) {\n"
+            << "    int lo, hi, i;\n"
+            << "    if (n <= 0) return 0.0;\n"
+            << "    if (isnan(x)) return NAN;\n"
+            << "    if (n == 1 || x < xs[0]) return ys[0];\n"
+            << "    if (x >= xs[n - 1]) return ys[n - 1];\n"
+            << "    lo = 0; hi = n;\n"
+            << "    while (lo < hi) {\n"
+            << "        int mid = lo + (hi - lo) / 2;\n"
+            << "        if (xs[mid] <= x) lo = mid + 1;\n"
+            << "        else hi = mid;\n"
+            << "    }\n"
+            << "    if (lo <= 0) return ys[0];\n"
+            << "    if (lo >= n) return ys[n - 1];\n"
+            << "    i = lo - 1;\n"
+            << "    if (is_step || xs[lo] == xs[i]) return ys[i];\n"
+            << "    return ys[i] + ((x - xs[i]) / (xs[lo] - xs[i])) * (ys[lo] - ys[i]);\n"
+            << "}\n\n";
+    }
+    out << funcsOut.str();
 
     // ===== calc_species_deriv =====
     out << "/* Calculate species derivatives */\n";

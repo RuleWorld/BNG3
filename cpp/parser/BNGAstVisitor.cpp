@@ -2061,10 +2061,10 @@ std::any BNGAstVisitor::visitCompartment_def(BNGParser::Compartment_defContext* 
     } catch (const std::exception&) {
         dimension = -1;
     }
-    if (dimension < 0 || dimension > 3) {
+    if (dimension < 0 || dimension > static_cast<long long>(std::numeric_limits<int>::max())) {
         throw std::runtime_error(
             "Invalid spatial dimension '" + dimText + "' for compartment '" +
-            compName + "': must be an integer in [0, 3]");
+            compName + "': must be a finite non-negative integer");
     }
     if (!parentName.empty() && parentName == compName) {
         throw std::runtime_error(
@@ -2303,8 +2303,8 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
         const auto& parameters = currentModel_->getParameters();
         const auto delayDependencies = delayExpression->getDependencies();
         if (std::any_of(delayDependencies.begin(), delayDependencies.end(),
-                        [](const std::string& name) {
-                            return name == "time" || name == "t";
+                        [&](const std::string& name) {
+                            return name == "time" || (name == "t" && !parameters.contains("t"));
                         })) {
             throw std::runtime_error("Reaction delay must be constant during a run and cannot depend on time");
         }

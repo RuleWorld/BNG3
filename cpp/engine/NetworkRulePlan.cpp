@@ -183,6 +183,8 @@ struct RuntimeFilter {
 struct RuntimeObservable {
     std::string name;
     std::size_t observableIndex = 0;
+    bool isSpeciesObservable = false;
+    bool speciesCountUnique = false;
     std::string localScopeName;
   compile::PatternSide side = compile::PatternSide::Reactant;
   std::size_t patternIndex = 0;
@@ -193,6 +195,27 @@ struct RuntimeObservable {
   std::vector<ast::SpeciesGraph> patterns;
   std::optional<ast::SpeciesGraph> scopePattern;
 };
+
+std::size_t evaluateRuntimeObservableCount(
+    const RuntimeObservable& observable,
+    const BNGcore::PatternGraph& graph,
+    const BNGcore::Node* scopedMolecule) {
+    std::size_t count = 0;
+    for (const auto& pattern : observable.patterns) {
+        const std::size_t raw = (observable.scopeKind == compile::LocalScopeKind::Species)
+            ? core::countPatternMatches(pattern.getGraph(), graph)
+            : core::countPatternMatchesForScopedMolecule(pattern, graph, scopedMolecule);
+        if (observable.isSpeciesObservable) {
+            if (raw > 0) {
+                ++count;
+                if (observable.speciesCountUnique) break;
+            }
+        } else {
+            count += raw;
+        }
+    }
+    return count;
+}
 
 std::vector<RuntimeFilter> lowerFilters(
     const compile::CompiledRuleDirection& direction,
@@ -236,6 +259,10 @@ std::vector<RuntimeObservable> lowerLocalObservableDependencies(
         RuntimeObservable runtime;
         runtime.name = observable->name;
         runtime.observableIndex = key.observableIndex;
+        runtime.isSpeciesObservable = (observable->kind == compile::ObservableKind::Species);
+        const auto spOpt = model.metadata().options.find("SpeciesObservables");
+        runtime.speciesCountUnique =
+            (spOpt != model.metadata().options.end() && spOpt->second == "CountUnique");
         runtime.localScopeName = key.localScopeName;
     runtime.side = key.side;
     runtime.patternIndex = key.patternIndex;
@@ -376,15 +403,8 @@ std::optional<double> evaluateLocalObservable(
                 [*scope->moleculeOccurrence];
             if (scopedMolecule == nullptr) return std::nullopt;
         }
-        for (const auto& pattern : observable->patterns) {
-            if (scope->kind == compile::LocalScopeKind::Species) {
-                count += core::countPatternMatches(
-                    pattern.getGraph(), *candidate.speciesGraphs[scope->patternIndex]);
-            } else {
-                count += core::countPatternMatchesForScopedMolecule(
-                    pattern, *candidate.speciesGraphs[scope->patternIndex], scopedMolecule);
-            }
-        }
+        count = evaluateRuntimeObservableCount(
+            *observable, *candidate.speciesGraphs[scope->patternIndex], scopedMolecule);
         return static_cast<double>(count);
     }
 
@@ -433,11 +453,8 @@ std::optional<double> evaluateLocalObservable(
                 const auto* scopedMolecule = map->mapf(
                     const_cast<BNGcore::Node*>(scopePatternMolecule));
                 if (scopedMolecule == nullptr) return std::nullopt;
-                std::size_t mappedCount = 0;
-                for (const auto& pattern : observable->patterns) {
-                    mappedCount += core::countPatternMatchesForScopedMolecule(
-                        pattern, *productGraph, scopedMolecule);
-                }
+                const std::size_t mappedCount = evaluateRuntimeObservableCount(
+                    *observable, *productGraph, scopedMolecule);
                 if (commonMappedCount.has_value() &&
                     *commonMappedCount != mappedCount) {
                     return std::nullopt;
@@ -448,9 +465,7 @@ std::optional<double> evaluateLocalObservable(
             count += *commonMappedCount;
             continue;
         }
-        for (const auto& pattern : observable->patterns) {
-            count += core::countPatternMatches(pattern.getGraph(), *productGraph);
-        }
+        count += evaluateRuntimeObservableCount(*observable, *productGraph, nullptr);
     }
     if (!foundProduct) return std::nullopt;
     return static_cast<double>(count);
@@ -1398,15 +1413,8 @@ struct NetworkRulePlan::Impl {
                     if (observable.scopeKind == compile::LocalScopeKind::Molecule &&
                         observable.moleculeOccurrence.has_value() &&
                         *observable.moleculeOccurrence != moleculeIndex) continue;
-                    std::size_t count = 0;
-                    for (const auto& pattern : observable.patterns) {
-                        if (observable.scopeKind == compile::LocalScopeKind::Species) {
-                            count += core::countPatternMatches(pattern, speciesGraph);
-                        } else {
-                            count += core::countPatternMatchesForScopedMolecule(
-                                pattern, speciesGraph, scopedMolecule);
-                        }
-                    }
+                    const std::size_t count = evaluateRuntimeObservableCount(
+                        observable, speciesGraph, scopedMolecule);
               if (qualifyLocalScope) {
                 out << observable.localScopeName << "::" << observable.name
                     << '=' << count << ';';
@@ -1495,9 +1503,8 @@ struct NetworkRulePlan::Impl {
                   const auto &productGraph = products[productIndex].getGraph();
                   if (observable.scopeKind ==
                       compile::LocalScopeKind::Species) {
-                    for (const auto &pattern : observable.patterns) {
-                      count += core::countPatternMatches(pattern, productGraph);
-                    }
+                    count += evaluateRuntimeObservableCount(
+                        observable, productGraph, nullptr);
                     continue;
                   }
 
@@ -1511,10 +1518,8 @@ struct NetworkRulePlan::Impl {
                       const_cast<BNGcore::Node *>(scopePatternMolecule));
                   if (scopedMolecule == nullptr)
                     continue;
-                  for (const auto &pattern : observable.patterns) {
-                    count += core::countPatternMatchesForScopedMolecule(
-                        pattern, productGraph, scopedMolecule);
-                  }
+                  count += evaluateRuntimeObservableCount(
+                      observable, productGraph, scopedMolecule);
                 }
                 if (!foundScopeProduct) {
                   throw std::runtime_error(

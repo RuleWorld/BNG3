@@ -207,9 +207,11 @@ std::vector<const BNGcore::Node*> allBonds(const BNGcore::Node& component) {
             bonds.push_back(*edge);
         }
     }
+    const std::size_t inCount = bonds.size();
     for (auto edge = component.edges_out_begin(); edge != component.edges_out_end(); ++edge) {
         if (isBondNode(**edge) &&
-            std::find(bonds.begin(), bonds.end(), *edge) == bonds.end()) {
+            std::find(bonds.begin(), bonds.begin() + static_cast<std::ptrdiff_t>(inCount), *edge) ==
+                bonds.begin() + static_cast<std::ptrdiff_t>(inCount)) {
             bonds.push_back(*edge);
         }
     }

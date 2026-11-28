@@ -4,6 +4,7 @@
 
 #include "EnergyExportGuard.hpp"
 #include "NetWriter.hpp"
+#include "TfunReader.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
 
 #include <sstream>
@@ -11,11 +12,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
 
 #include "engine/ObservableProjection.hpp"
@@ -193,11 +196,45 @@ ast::Expression inlineModelFunctions(
     return expr;
 }
 
-std::optional<ast::Expression> parseRateLawExpression(const std::string& rawRate) {
+std::optional<ast::Expression> parseRateLawExpression(const std::string& rawRate,
+                                                      double& leadingFactor) {
+    leadingFactor = 1.0;
     auto first = rawRate.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return std::nullopt;
     auto last = rawRate.find_last_not_of(" \t\r\n");
     std::string trimmed = rawRate.substr(first, last - first + 1);
+
+    {
+        std::string work = trimmed;
+        double accum = 1.0;
+        bool parsedAny = false;
+        while (true) {
+            char* endPtr = nullptr;
+            const double val = std::strtod(work.c_str(), &endPtr);
+            if (endPtr == work.c_str() || !std::isfinite(val)) break;
+            const char* p = endPtr;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p != '*') break;
+            ++p;
+            while (*p == ' ' || *p == '\t') ++p;
+            accum *= val;
+            parsedAny = true;
+            work = std::string(p);
+        }
+        if (parsedAny) {
+            const std::string wLower = toLowerAscii(work);
+            for (const char* kw : {"sat", "mm", "hill"}) {
+                const std::size_t kwLen = std::char_traits<char>::length(kw);
+                if (wLower.rfind(kw, 0) == 0 && work.size() > kwLen &&
+                    (std::isspace(static_cast<unsigned char>(work[kwLen])) != 0 ||
+                     work[kwLen] == '(')) {
+                    leadingFactor = accum;
+                    trimmed = std::move(work);
+                    break;
+                }
+            }
+        }
+    }
 
     std::string lower = toLowerAscii(trimmed);
     for (const char* kw : {"sat", "mm", "hill"}) {
@@ -269,7 +306,7 @@ ast::Expression expandTopLevelRateExpression(
                     }
                     return res;
                 }
-            } else if (lower == "mm" && args.size() >= 2 && !reactants.empty()) {
+            } else if (lower == "mm" && args.size() >= 2 && (!reactants.empty() || args.size() >= 3)) {
                 consumedReactants = true;
                 if (args.size() >= 3) {
                     ast::Expression res = ast::Expression::function("Sat", {args[0], args[1], args[2]});
@@ -279,19 +316,20 @@ ast::Expression expandTopLevelRateExpression(
                     return res;
                 }
                 if (reactants.size() >= 2) {
-                    ast::Expression res = ast::Expression::function(
-                        "MM", {args[0], args[1], spRef(reactants[0]), spRef(reactants[1])});
+                    ast::Expression etExpr = spRef(reactants[1]);
                     for (std::size_t ri = 2; ri < reactants.size(); ++ri) {
-                        res = ast::Expression::binary("*", std::move(res), spRef(reactants[ri]));
+                        etExpr = ast::Expression::binary("+", std::move(etExpr), spRef(reactants[ri]));
                     }
-                    return res;
+                    return ast::Expression::function(
+                        "MM", {args[0], args[1], spRef(reactants[0]), std::move(etExpr)});
                 }
                 return ast::Expression::function("Sat", {args[0], args[1], spRef(reactants[0])});
-            } else if (lower == "hill" && args.size() >= 2 && !reactants.empty()) {
+            } else if (lower == "hill" && args.size() >= 2 && (!reactants.empty() || args.size() >= 4)) {
                 consumedReactants = true;
                 const auto nExpr = (args.size() >= 3) ? args[2] : ast::Expression::number(1.0);
+                const auto sExpr = (args.size() >= 4) ? args[3] : spRef(reactants[0]);
                 ast::Expression res = ast::Expression::function(
-                    "Hill", {args[0], args[1], nExpr, spRef(reactants[0])});
+                    "Hill", {args[0], args[1], nExpr, sExpr});
                 for (std::size_t ri = 1; ri < reactants.size(); ++ri) {
                     res = ast::Expression::binary("*", std::move(res), spRef(reactants[ri]));
                 }
@@ -403,6 +441,9 @@ std::string renderExprToMatlab(
             const auto& s = rendered[3];
             return "((" + vmax + ") * ((" + s + ") ^ (" + n + ")) / (((" + kh + ") ^ (" + n + ")) + ((" + s + ") ^ (" + n + "))))";
         }
+        if (lowerName == "mratio" && rendered.size() == 3) {
+            return "bng_mratio(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
+        }
         if (name == "if" && rendered.size() == 3) {
             return "bng_if(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
@@ -437,8 +478,34 @@ std::string renderExprToMatlab(
         call << ")";
         return call.str();
     }
-    case Kind::TableFunction:
-        return expr.toString();
+    case Kind::TableFunction: {
+        std::vector<double> loadedX;
+        std::vector<double> loadedY;
+        if (expr.tableXValues().empty() && !expr.tableFilePath().empty()) {
+            const auto table = TfunReader::read(expr.tableFilePath());
+            loadedX = table.times;
+            loadedY = table.values;
+        }
+        const auto& xs = loadedX.empty() ? expr.tableXValues() : loadedX;
+        const auto& ys = loadedY.empty() ? expr.tableYValues() : loadedY;
+        if (xs.empty() || xs.size() != ys.size() || expr.args().size() != 1) {
+            throw std::invalid_argument("MATLAB export cannot lower malformed table function");
+        }
+        const std::string counter = renderExprToMatlab(expr.args().front(), paramIndex, obsIndex);
+        std::ostringstream out;
+        out << std::setprecision(17) << "bng_tfun([";
+        for (std::size_t i = 0; i < xs.size(); ++i) {
+            if (i > 0) out << ", ";
+            out << xs[i];
+        }
+        out << "], [";
+        for (std::size_t i = 0; i < ys.size(); ++i) {
+            if (i > 0) out << ", ";
+            out << ys[i];
+        }
+        out << "], " << counter << ", " << (expr.tableMethod() == "step" ? "true" : "false") << ")";
+        return out.str();
+    }
     }
     return expr.toString();
 }
@@ -756,6 +823,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
     m << "end\n\n";
 
     // ===== Nested function: calc_ratelaws =====
+    const auto derivedRateParams = NetWriter::buildDerivedRateParams(model, network);
     m << "%% Calculate rate laws\n";
     m << "function ratelaws = calc_ratelaws(species, expressions, observables, t)\n";
     m << "    if (nargin < 4)\n";
@@ -788,9 +856,30 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
         }
 
         bool consumedReactants = false;
-        std::optional<ast::Expression> parsedRate = rxn.getRateExpression();
+        std::optional<ast::Expression> parsedRate;
+        if (const auto dIt = derivedRateParams.find(rxn.getOriginRuleName());
+            dIt != derivedRateParams.end() &&
+            (dIt->second.isLocalFunction || dIt->second.isPerReactionLocalFunction)) {
+            if (const auto fnIt = dIt->second.perReactionRateFunctions.find(r);
+                fnIt != dIt->second.perReactionRateFunctions.end()) {
+                parsedRate = fnIt->second.second;
+            } else if (const auto rxnIt = dIt->second.perReactionRates.find(r);
+                       rxnIt != dIt->second.perReactionRates.end()) {
+                parsedRate = ast::Expression::number(rxnIt->second.second);
+            } else if (!rxn.getReactants().empty()) {
+                if (const auto spIt = dIt->second.perSpeciesRates.find(rxn.getReactants()[0]);
+                    spIt != dIt->second.perSpeciesRates.end()) {
+                    parsedRate = ast::Expression::number(spIt->second.second);
+                }
+            }
+        }
         if (!parsedRate.has_value()) {
-            parsedRate = parseRateLawExpression(cleanRate);
+            parsedRate = rxn.getRateExpression();
+        }
+        if (!parsedRate.has_value()) {
+            double leadingFactor = 1.0;
+            parsedRate = parseRateLawExpression(cleanRate, leadingFactor);
+            statFactor *= leadingFactor;
         }
 
         if (parsedRate.has_value()) {
@@ -972,13 +1061,64 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
         m << "end\n\n";
     }
 
-    if (m.str().find("bng_if(") != std::string::npos) {
+    const std::string bodySoFar = m.str();
+    if (bodySoFar.find("bng_if(") != std::string::npos) {
         m << "%% Conditional helper for BNGL if(cond, a, b)\n";
         m << "function val = bng_if(cond, a, b)\n";
         m << "    if (cond ~= 0)\n";
         m << "        val = a;\n";
         m << "    else\n";
         m << "        val = b;\n";
+        m << "    end\n";
+        m << "end\n\n";
+    }
+    if (bodySoFar.find("bng_mratio(") != std::string::npos) {
+        m << "%% Kummer confluent hypergeometric ratio M(a+1, b+1, z) / M(a, b, z)\n";
+        m << "function val = bng_mratio(a, b, z)\n";
+        m << "    if (~isfinite(a) || ~isfinite(b) || ~isfinite(z))\n";
+        m << "        val = NaN; return;\n";
+        m << "    end\n";
+        m << "    eps_tol = 1e-16; tiny = 1e-32;\n";
+        m << "    f_save = tiny; c_save = tiny; d_save = 0.0; err = 1.0 + eps_tol; f = tiny;\n";
+        m << "    i_odd = 0; i_even = 0;\n";
+        m << "    for j = 1:1000000\n";
+        m << "        if (err <= eps_tol), break; end\n";
+        m << "        p = 1.0;\n";
+        m << "        if (j > 1)\n";
+        m << "            den = (b + (j - 2)) * (b + (j - 1));\n";
+        m << "            if (den == 0.0), val = NaN; return; end\n";
+        m << "            if (mod(j, 2) ~= 0)\n";
+        m << "                i_odd = i_odd + 1; num = z * (a + i_odd);\n";
+        m << "            else\n";
+        m << "                i_even = i_even + 1; num = z * (a - (b + (i_even - 1)));\n";
+        m << "            end\n";
+        m << "            p = num / den;\n";
+        m << "        end\n";
+        m << "        d = 1.0 + p * d_save; if (abs(d) < tiny), d = tiny; end\n";
+        m << "        c = 1.0 + p / c_save; if (abs(c) < tiny), c = tiny; end\n";
+        m << "        d = 1.0 / d; delta = c * d; f = delta * f_save;\n";
+        m << "        if (~isfinite(f)), val = NaN; return; end\n";
+        m << "        err = abs(delta - 1.0);\n";
+        m << "        f_save = f; c_save = c; d_save = d;\n";
+        m << "    end\n";
+        m << "    val = f;\n";
+        m << "end\n\n";
+    }
+    if (bodySoFar.find("bng_tfun(") != std::string::npos) {
+        m << "%% Table function interpolation helper\n";
+        m << "function val = bng_tfun(xs, ys, x, is_step)\n";
+        m << "    n = numel(xs);\n";
+        m << "    if (n == 0), val = 0.0; return; end\n";
+        m << "    if (isnan(x)), val = NaN; return; end\n";
+        m << "    if (n == 1 || x < xs(1)), val = ys(1); return; end\n";
+        m << "    if (x >= xs(n)), val = ys(n); return; end\n";
+        m << "    idx = find(xs <= x, 1, 'last');\n";
+        m << "    if (isempty(idx)), val = ys(1); return; end\n";
+        m << "    if (idx >= n), val = ys(n); return; end\n";
+        m << "    if (is_step || xs(idx + 1) == xs(idx))\n";
+        m << "        val = ys(idx);\n";
+        m << "    else\n";
+        m << "        val = ys(idx) + ((x - xs(idx)) / (xs(idx + 1) - xs(idx))) * (ys(idx + 1) - ys(idx));\n";
         m << "    end\n";
         m << "end\n\n";
     }

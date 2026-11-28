@@ -391,9 +391,15 @@ GeneratedNetwork NetworkGenerator::generateNative(std::size_t maxIter) {
                 }
             }
         }
-        network.species.add(ast::Species(
+        const auto [existingIndex, inserted] = network.species.add(ast::Species(
             std::move(seedGraph), NetworkGenerator::normalizeSeedAmount(compiled, seed),
             seed.constant, seedComp));
+        if (!inserted && network.species.get(existingIndex).isConstant() == seed.constant) {
+            throw std::runtime_error(
+                "Species " + seed.sourcePattern +
+                " isomorphic to previously defined species index " +
+                std::to_string(existingIndex + 1));
+        }
     }
 
     // TEMP timing: end of phase 3 (seed lowering)

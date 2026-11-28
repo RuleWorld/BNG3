@@ -442,6 +442,7 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
         BNGcore::PatternGraph pattern;
         std::string compartment;
         bool hasMoleculeCompartment = false;
+        bool isCompartmentPrefix = false;
         std::string quantifier;
         int quantifierThreshold = 0;
         bool hasQuantifier = false;
@@ -508,6 +509,7 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
 
         auto pattern = bng::parser::buildPatternGraph(species, model, false);
         const auto patternCompartment = bng::parser::extractSpeciesCompartment(species);
+        const bool isCompPrefix = bng::parser::isSpeciesCompartmentPrefix(species);
         bool hasMoleculeCompartment = false;
         for (auto it = pattern.begin(); it != pattern.end(); ++it) {
             if (!(*it)->get_compartment().empty()) {
@@ -527,7 +529,7 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
         }
         compiledPatterns.push_back(CompiledBngsimPattern{
             std::move(pattern), patternCompartment, hasMoleculeCompartment,
-            std::move(quantifier), quantifierThreshold, hasQuantifier,
+            isCompPrefix, std::move(quantifier), quantifierThreshold, hasQuantifier,
             automorphisms});
     }
 
@@ -539,7 +541,8 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
 
         for (const auto& cp : compiledPatterns) {
             bool compartmentMatches = true;
-            if (!cp.compartment.empty() && !cp.hasMoleculeCompartment &&
+            if (!cp.compartment.empty() &&
+                (cp.isCompartmentPrefix || !cp.hasMoleculeCompartment) &&
                 targetSpecies.getCompartment() != cp.compartment) {
                 compartmentMatches = false;
             }
@@ -602,12 +605,15 @@ std::string bngsimTableCounterName(
         if (counter.name().empty()) {
             throw std::runtime_error("BNGsim adapter rejected TFUN: empty counter name");
         }
-        if (counter.name() == "t" || counter.name() == "time") {
+        if (counter.name() == "time") {
             return "time";
         }
         if (model.getParameters().contains(counter.name()) ||
             modelHasObservable(model, counter.name())) {
             return counter.name();
+        }
+        if (counter.name() == "t") {
+            return "time";
         }
         throw std::runtime_error(
             "BNGsim adapter rejected TFUN: counter must be time or a named parameter/observable");
@@ -651,7 +657,10 @@ bool expressionReferencesDynamicOrPromoted(
         return false;
     case ast::ExpressionKind::Identifier: {
         const auto& name = expression.name();
-        if (name == "time" || name == "t" ||
+        const bool isUnshadowedT =
+            name == "t" && !model.getParameters().contains("t") &&
+            !modelHasObservable(model, "t");
+        if (name == "time" || isUnshadowedT ||
             modelHasObservable(model, name) ||
             promotedParams.count(name) > 0) {
             return true;

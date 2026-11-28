@@ -16,6 +16,12 @@ using namespace BNGcore;
 
 namespace {
 
+bool isOptionalWildcardBond(const Node* node) {
+    if (node == nullptr || node->in_degree() != 1) return false;
+    if (!(node->get_type() == BOND_NODE_TYPE)) return false;
+    return node->get_state().get_BNG2_string() == "!?";
+}
+
 bool isSingleSiteWildcardBond(const Node* node) {
     if (node == nullptr || node->in_degree() != 1) return false;
     if (!(node->get_type() == BOND_NODE_TYPE)) return false;
@@ -23,13 +29,15 @@ bool isSingleSiteWildcardBond(const Node* node) {
     return state == "!+" || state == "!?";
 }
 
-// Multiple bond nodes attached to the SAME pattern component (e.g. b!1!+ or
-// b!+!+) still require distinct target bond nodes, whereas wildcard bond nodes
-// on DISTINCT pattern components may witness the same shared target bond
-// (e.g. parallel double bonds, closed rings, or self-bonds).
+// Multiple mandatory bond nodes attached to the SAME pattern component (e.g.
+// b!1!+ or b!+!+) still require distinct target bond nodes, whereas an optional
+// wildcard bond (`!?`) represents zero-or-more extra bonds and may share a
+// sibling bond's target when zero extra bonds are present. Wildcard bond nodes
+// on DISTINCT pattern components may witness the same shared target bond.
 bool siblingBondAlreadyUsesTarget(const Node* bondNode,
                                   const Node* targetBond,
                                   const Map& currentMap) {
+    if (isOptionalWildcardBond(bondNode)) return false;
     for (auto ci = bondNode->edges_in_begin(); ci != bondNode->edges_in_end(); ++ci) {
         Node* parentComp = *ci;
         if (parentComp->out_degree() <= 1) continue;
@@ -37,6 +45,7 @@ bool siblingBondAlreadyUsesTarget(const Node* bondNode,
             Node* sibling = *e;
             if (sibling == bondNode) continue;
             if (!(sibling->get_type() == BOND_NODE_TYPE)) continue;
+            if (isOptionalWildcardBond(sibling)) continue;
             if (currentMap.mapf(sibling) == targetBond) return true;
         }
     }
@@ -383,6 +392,18 @@ UllmannSGIso::build_M0 ( )
         node_a = *node_iter_a;
         in_deg_a  = node_a->in_degree();
         out_deg_a = node_a->out_degree();
+        size_t required_out_deg_a = out_deg_a;
+        if ( out_deg_a > 1 ) {
+            size_t optional_wildcards = 0;
+            for ( auto e = node_a->edges_out_begin(); e != node_a->edges_out_end(); ++e ) {
+                if ( isOptionalWildcardBond(*e) ) ++optional_wildcards;
+            }
+            if ( optional_wildcards > 0 ) {
+                required_out_deg_a = (out_deg_a > optional_wildcards)
+                    ? (out_deg_a - optional_wildcards)
+                    : 1;
+            }
+        }
         
         // Reuse or allocate container for row node_a
         node_container_t * possible_match_nodes;
@@ -401,7 +422,7 @@ UllmannSGIso::build_M0 ( )
         {
             node_b = *node_iter_b;
             // check degree - cheapest of the three tests, so it goes first
-            if (  !(in_deg_a <= node_b->in_degree())  ||  !(out_deg_a <= node_b->out_degree())  )
+            if (  !(in_deg_a <= node_b->in_degree())  ||  !(required_out_deg_a <= node_b->out_degree())  )
                 continue;
 
             // see if the types match, reusing this row's earlier verdict for

@@ -36,6 +36,8 @@ public:
         std::vector<std::string> reactions;
         std::unordered_set<std::size_t> absoluteFluxReactionIndices;
         std::unordered_map<std::string, double> parameters;
+        std::vector<ast::Parameter> parameterAsts;
+        std::unordered_map<std::string, std::string> parameterExpressions;
         std::unordered_map<std::string, std::string> parameterComments;
         // SBML Core unit metadata.  These maps preserve authored UnitSIds so
         // callers can rebuild the same AST annotations without guessing from
@@ -49,6 +51,7 @@ public:
         std::vector<std::string> speciesUnits;
         std::vector<bool> speciesInitialConcentrations;
         std::vector<std::string> compartments;
+        std::vector<ast::Compartment> parsedCompartments;
         std::vector<std::pair<std::string, std::vector<std::string>>> observables; // name, patterns
         std::vector<std::pair<std::string, std::string>> functions;  // name, expression
         // Raw sections for passthrough writing

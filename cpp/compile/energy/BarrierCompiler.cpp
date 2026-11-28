@@ -131,10 +131,12 @@ bool patternListHasCompartment(const std::vector<ast::SpeciesGraph>& patterns) {
     return false;
 }
 
+} // namespace
+
 // A BarrierTable entry is keyed only by its single reaction center, so any
 // extra spectator molecule, compartment, or non-wildcard context constraint on
 // a barrier pattern would be silently stripped and leak onto unrelated species.
-// Fail closed when such context is present on a barrier pattern.
+// Fail closed when such context is present on a declared barrier pattern.
 bool validateUnconditionalBarrierTransition(
     const ast::ReactionRule& transition,
     std::string& diagnostic) {
@@ -235,8 +237,6 @@ bool validateUnconditionalBarrierTransition(
     }
 }
 
-} // namespace
-
 bool compileBarrierCenter(
     const ast::ReactionRule& transition,
     ReactionCenterKey& key,
@@ -284,9 +284,6 @@ bool compileBarrierCenter(
             diagnostic = "barrier state transition does not change the state";
             return false;
         }
-        if (!validateUnconditionalBarrierTransition(transition, diagnostic)) {
-            return false;
-        }
         key = ReactionCenterKey::stateChange(moleculeType, componentName, fromState, toState);
         return true;
     }
@@ -302,9 +299,6 @@ bool compileBarrierCenter(
         std::string stateB;
         if (!resolveComponent(reactants, operation.source, typeA, nameA, stateA, diagnostic) ||
             !resolveComponent(reactants, operation.partner, typeB, nameB, stateB, diagnostic)) {
-            return false;
-        }
-        if (!validateUnconditionalBarrierTransition(transition, diagnostic)) {
             return false;
         }
         key = ReactionCenterKey::binding(typeA, nameA, typeB, nameB);

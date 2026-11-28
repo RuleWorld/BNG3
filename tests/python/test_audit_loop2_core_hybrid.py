@@ -307,7 +307,7 @@ end reaction rules
 end model
 """
     with pytest.raises(RuntimeError, match="wildcard bond breaking"):
-        cpp.parse_string(illegal_bngl)
+        cpp.generate_network(cpp.parse_string(illegal_bngl))
 
     # Valid rule that keeps !+ while breaking an explicit bond must still succeed
     valid_bngl = """
@@ -902,8 +902,8 @@ end model
             model.generate_network(max_iter=5)
 
 
-def test_l2_08_09_driven_by_non_arrhenius_rejected(tmp_path: Path):
-    """driven_by(W) on a mass-action rule must fail closed on network generation."""
+def test_l2_08_09_driven_by_non_arrhenius_preserves_mass_action_kinetics(tmp_path: Path):
+    """Per issue-154 contract, driven_by(W) on mass-action rules records reservoir work without altering mass-action rates."""
     bngl = """
 begin model
 begin parameters
@@ -917,6 +917,9 @@ end molecule types
 begin seed species
   A(s~U) 100
 end seed species
+begin observables
+  Molecules AP A(s~P)
+end observables
 begin reaction rules
   R1: A(s~U) <-> A(s~P) kf, kr driven_by(W)
 end reaction rules
@@ -925,8 +928,9 @@ end model
     with mock.patch.dict(os.environ, {"BNG_NFSIM_GENERAL_ENERGY": "1"}):
         model = _load(bngl, tmp_path, "driven_mass_action")
         model.generate_network(max_iter=5)
-        with pytest.raises(RuntimeError, match="Arrhenius"):
-            model.simulate(method="ode", t_end=1.0, n_steps=2)
+        res = model.simulate(method="ode", t_end=5.0, n_steps=10)
+        expected = 50.0 * (1.0 - math.exp(-10.0))
+        assert float(res.observables["AP"][-1]) == pytest.approx(expected, rel=1e-5)
 
 
 def test_l2_08_10_arrhenius_with_totalrate_rejected(tmp_path: Path):

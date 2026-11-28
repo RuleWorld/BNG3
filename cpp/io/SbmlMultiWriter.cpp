@@ -7,6 +7,7 @@
 #include <sstream>
 #include <cctype>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include "compile/CompiledModel.hpp"
@@ -110,11 +111,174 @@ bool multiObservablePatternSupported(const std::string& text) {
     }
 }
 
+// Resolve a pattern's compartment from either pattern-level @C: or molecule-level @C.
+std::string multiPatternCompartment(const bng::ast::Model& model,
+                                    const MultiPattern& pattern) {
+    if (!pattern.compartment().empty()) {
+        return pattern.compartment();
+    }
+    std::vector<std::string> distinct;
+    for (const auto& molecule : pattern.molecules()) {
+        if (molecule.compartment.empty()) continue;
+        if (std::find(distinct.begin(), distinct.end(), molecule.compartment) == distinct.end()) {
+            distinct.push_back(molecule.compartment);
+        }
+    }
+    if (distinct.empty()) return {};
+    if (distinct.size() == 1) return distinct.front();
+    std::string surface;
+    std::size_t surfaceCount = 0;
+    for (const auto& name : distinct) {
+        for (const auto& comp : model.getCompartments()) {
+            if (comp.getName() == name && comp.getDimension() == 2) {
+                surface = name;
+                ++surfaceCount;
+                break;
+            }
+        }
+    }
+    if (surfaceCount == 1) return surface;
+    return distinct.front();
+}
+
+struct MultiStateFeatureGroup {
+    std::size_t firstIndex = 0;
+    std::string name;
+    std::vector<std::string> allowedStates;
+    std::vector<std::size_t> componentIndexes;
+};
+
+std::vector<MultiStateFeatureGroup> collectMultiStateFeatureGroups(
+    const bng::ast::MoleculeType& molType,
+    const std::vector<std::string>& molBindingSiteIds) {
+    std::vector<MultiStateFeatureGroup> groups;
+    for (std::size_t c = 0; c < molType.getComponents().size(); ++c) {
+        if (c < molBindingSiteIds.size() && !molBindingSiteIds[c].empty()) {
+            continue;
+        }
+        const auto& component = molType.getComponents()[c];
+        bool merged = false;
+        for (auto& group : groups) {
+            if (group.name == component.name &&
+                group.allowedStates == component.allowedStates) {
+                group.componentIndexes.push_back(c);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            MultiStateFeatureGroup group;
+            group.firstIndex = c;
+            group.name = component.name;
+            group.allowedStates = component.allowedStates;
+            group.componentIndexes.push_back(c);
+            groups.push_back(std::move(group));
+        }
+    }
+    return groups;
+}
+
+std::size_t multiFactorial(std::size_t n) {
+    std::size_t result = 1;
+    for (std::size_t i = 2; i <= n; ++i) result *= i;
+    return result;
+}
+
+std::size_t multiPatternAutomorphismCount(const MultiPattern& pattern) {
+    const std::size_t n = pattern.moleculeCount();
+    if (n == 0 || n > 8) return 1;
+
+    using SiteSig = std::tuple<std::string, std::string, int>;
+    using EdgeEndpoint = std::tuple<std::size_t, std::string, std::string>;
+    using Edge = std::pair<EdgeEndpoint, EdgeEndpoint>;
+
+    std::vector<std::vector<SiteSig>> nonExactSites(n);
+    std::map<std::size_t, std::vector<EdgeEndpoint>> bondGroups;
+    std::size_t withinMolSym = 1;
+    for (std::size_t m = 0; m < n; ++m) {
+        const auto& mol = pattern.molecules()[m];
+        std::map<SiteSig, std::size_t> nonExactCounts;
+        for (const auto& site : mol.sites) {
+            if (site.bondKind == BondKind::Exact) {
+                bondGroups[site.bondGroup.value].emplace_back(
+                    m, site.componentName, site.stateConstraint);
+            } else {
+                SiteSig sig{site.componentName, site.stateConstraint,
+                            static_cast<int>(site.bondKind)};
+                nonExactSites[m].push_back(sig);
+                ++nonExactCounts[sig];
+            }
+        }
+        std::sort(nonExactSites[m].begin(), nonExactSites[m].end());
+        for (const auto& [sig, count] : nonExactCounts) {
+            (void)sig;
+            withinMolSym *= multiFactorial(count);
+        }
+    }
+
+    std::vector<Edge> baseEdges;
+    std::map<Edge, std::size_t> edgeCounts;
+    for (const auto& [group, endpoints] : bondGroups) {
+        (void)group;
+        if (endpoints.size() != 2) continue;
+        Edge e = endpoints[0] <= endpoints[1]
+            ? Edge{endpoints[0], endpoints[1]}
+            : Edge{endpoints[1], endpoints[0]};
+        baseEdges.push_back(e);
+        ++edgeCounts[e];
+    }
+    std::sort(baseEdges.begin(), baseEdges.end());
+    std::size_t bondSym = 1;
+    for (const auto& [edge, count] : edgeCounts) {
+        bondSym *= multiFactorial(count);
+        if (edge.first == edge.second) {
+            for (std::size_t k = 0; k < count; ++k) bondSym *= 2;
+        }
+    }
+
+    std::vector<std::size_t> perm(n);
+    for (std::size_t i = 0; i < n; ++i) perm[i] = i;
+    std::size_t validPerms = 0;
+    do {
+        bool ok = true;
+        for (std::size_t m = 0; m < n; ++m) {
+            const auto& a = pattern.molecules()[m];
+            const auto& b = pattern.molecules()[perm[m]];
+            if (a.moleculeType != b.moleculeType ||
+                a.compartment != b.compartment ||
+                nonExactSites[m] != nonExactSites[perm[m]]) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        std::vector<Edge> mappedEdges;
+        mappedEdges.reserve(baseEdges.size());
+        for (const auto& e : baseEdges) {
+            EdgeEndpoint p0{perm[std::get<0>(e.first)], std::get<1>(e.first), std::get<2>(e.first)};
+            EdgeEndpoint p1{perm[std::get<0>(e.second)], std::get<1>(e.second), std::get<2>(e.second)};
+            mappedEdges.push_back(p0 <= p1 ? Edge{p0, p1} : Edge{p1, p0});
+        }
+        std::sort(mappedEdges.begin(), mappedEdges.end());
+        if (mappedEdges == baseEdges) {
+            ++validPerms;
+        }
+    } while (std::next_permutation(perm.begin(), perm.end()));
+
+    const std::size_t total = std::max<std::size_t>(1, validPerms) * withinMolSym * bondSym;
+    return std::max<std::size_t>(1, total);
+}
+
 // The species each observable sums.  A pattern written exactly like a seed
 // species or a rule pattern refers to that species, as BNG2's species set
 // (keyed by the exact pattern string) does; any other pattern adds a species.
+struct MultiObservableTerm {
+    std::string speciesId;
+    std::size_t weight = 1;
+};
+
 struct MultiObservableSpecies {
-    std::vector<std::vector<std::string>> terms;              // per observable
+    std::vector<std::vector<MultiObservableTerm>> terms;      // per observable
     std::vector<std::pair<std::string, std::string>> added;   // (text, id)
 };
 
@@ -195,20 +359,164 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
                           prefix + "_P" + std::to_string(p + 1));
         }
     }
+    // Collect binding components directly from seeds and rules (avoiding
+    // recursion into multiObservableSpecies).
+    std::map<std::string, std::set<std::string>> seedRuleBinding;
+    auto collectBindingsFromPattern = [&](const std::string& text) {
+        try {
+            const auto pat = MultiPattern::parse(text);
+            for (const auto& mol : pat.molecules()) {
+                for (const auto& site : mol.sites) {
+                    if (site.bondKind == BondKind::Exact ||
+                        site.bondKind == BondKind::Bound ||
+                        site.bondKind == BondKind::Any) {
+                        seedRuleBinding[mol.moleculeType].insert(site.componentName);
+                    }
+                }
+            }
+        } catch (const std::exception&) {
+        }
+    };
+    for (const auto& seed : model.getSeedSpecies()) {
+        collectBindingsFromPattern(seed.getPattern());
+    }
+    for (const auto& rule : model.getReactionRules()) {
+        for (const auto& r : rule.getReactants()) collectBindingsFromPattern(r);
+        for (const auto& p : rule.getProducts()) collectBindingsFromPattern(p);
+    }
+
+    auto formatSingleMolPattern = [](const MultiPattern& pat,
+                                     const std::string& repeatedComp,
+                                     const std::string& repeatedState,
+                                     std::size_t targetCount) -> std::string {
+        const auto& mol = pat.molecules().front();
+        std::ostringstream oss;
+        if (!pat.compartment().empty()) {
+            oss << "@" << pat.compartment() << ":";
+        }
+        oss << mol.moleculeType << "(";
+        bool first = true;
+        bool emittedRepeated = false;
+        for (const auto& site : mol.sites) {
+            if (site.componentName == repeatedComp && site.stateConstraint == repeatedState &&
+                (site.bondKind == BondKind::Unspecified || site.bondKind == BondKind::Unbound)) {
+                if (!emittedRepeated) {
+                    for (std::size_t k = 0; k < targetCount; ++k) {
+                        if (!first) oss << ",";
+                        first = false;
+                        oss << repeatedComp << "~" << repeatedState;
+                    }
+                    emittedRepeated = true;
+                }
+                continue;
+            }
+            if (!first) oss << ",";
+            first = false;
+            oss << site.componentName;
+            if (!site.stateConstraint.empty()) oss << "~" << site.stateConstraint;
+            if (site.bondKind == BondKind::Bound) oss << "!+";
+            else if (site.bondKind == BondKind::Any) oss << "!?";
+        }
+        oss << ")";
+        if (!mol.compartment.empty()) {
+            oss << "@" << mol.compartment;
+        }
+        return oss.str();
+    };
+
     MultiObservableSpecies result;
+    auto registerTerm = [&](const std::string& patText, const std::string& newId) -> std::string {
+        const auto identity = multiPatternIdentityKey(model, patText);
+        auto found = known.find(identity);
+        if (found == known.end()) {
+            found = known.emplace(identity, newId).first;
+            result.added.emplace_back(patText, newId);
+        }
+        return found->second;
+    };
+
     for (std::size_t index = 0; index < model.getObservables().size(); ++index) {
-        const auto& patterns = model.getObservables()[index].getPatterns();
-        std::vector<std::string> terms;
+        const auto& observable = model.getObservables()[index];
+        const bool isMolecules = (observable.getType() != "Species");
+        const auto& patterns = observable.getPatterns();
+        std::vector<MultiObservableTerm> terms;
         for (std::size_t p = 0; p < patterns.size(); ++p) {
             if (!multiObservablePatternSupported(patterns[p])) continue;
-            const auto identity = multiPatternIdentityKey(model, patterns[p]);
-            auto found = known.find(identity);
-            if (found == known.end()) {
-                const auto id = multiObservableSpeciesId(index, p);
-                found = known.emplace(identity, id).first;
-                result.added.emplace_back(patterns[p], id);
+            const auto pat = MultiPattern::parse(patterns[p]);
+            bool expandedRepeatedSite = false;
+            if (isMolecules && pat.moleculeCount() == 1) {
+                const auto& mol = pat.molecules().front();
+                const auto* molDecl = [&]() -> const bng::ast::MoleculeType* {
+                    for (const auto& mt : model.getMoleculeTypes()) {
+                        if (mt.getName() == mol.moleculeType) return &mt;
+                    }
+                    return nullptr;
+                }();
+                if (molDecl != nullptr) {
+                    std::vector<std::string> bindingFlags(molDecl->getComponents().size());
+                    for (std::size_t c = 0; c < molDecl->getComponents().size(); ++c) {
+                        const auto& comp = molDecl->getComponents()[c];
+                        const bool isBind = comp.allowedStates.empty() ||
+                            (seedRuleBinding.count(mol.moleculeType) != 0 &&
+                             seedRuleBinding.at(mol.moleculeType).count(comp.name) != 0);
+                        if (isBind) bindingFlags[c] = "1";
+                    }
+                    const auto groups = collectMultiStateFeatureGroups(*molDecl, bindingFlags);
+                    std::string targetComp;
+                    std::string targetState;
+                    std::size_t totalOccur = 0;
+                    std::size_t specifiedCount = 0;
+                    std::size_t repeatedPartialGroups = 0;
+                    for (const auto& group : groups) {
+                        if (group.componentIndexes.size() <= 1) continue;
+                        std::map<std::string, std::size_t> stateCounts;
+                        for (const auto& site : mol.sites) {
+                            if (site.componentName == group.name &&
+                                !site.stateConstraint.empty() &&
+                                site.stateConstraint != "?" &&
+                                site.stateConstraint != "*") {
+                                ++stateCounts[site.stateConstraint];
+                            }
+                        }
+                        if (stateCounts.size() == 1) {
+                            const auto& [st, cnt] = *stateCounts.begin();
+                            if (cnt >= 1 && cnt < group.componentIndexes.size()) {
+                                ++repeatedPartialGroups;
+                                targetComp = group.name;
+                                targetState = st;
+                                totalOccur = group.componentIndexes.size();
+                                specifiedCount = cnt;
+                            }
+                        }
+                    }
+                    if (repeatedPartialGroups == 1) {
+                        expandedRepeatedSite = true;
+                        // Identity: k! * C(m, k) = sum_{j=k}^{N} (k! * C(j - 1, k - 1)) * I(m >= j)
+                        const std::size_t k = specifiedCount;
+                        const std::size_t kFact = multiFactorial(k);
+                        for (std::size_t j = k; j <= totalOccur; ++j) {
+                            const std::string patJ = (j == k)
+                                ? patterns[p]
+                                : formatSingleMolPattern(pat, targetComp, targetState, j);
+                            const std::string idJ = (j == k)
+                                ? multiObservableSpeciesId(index, p)
+                                : multiObservableSpeciesId(index, p) + "_occ" + std::to_string(j);
+                            const std::string spId = registerTerm(patJ, idJ);
+                            // C(j - 1, k - 1) * k!
+                            std::size_t binom = 1;
+                            for (std::size_t t = 1; t < k; ++t) {
+                                binom = (binom * (j - t)) / t;
+                            }
+                            terms.push_back({spId, kFact * binom});
+                        }
+                    }
+                }
             }
-            terms.push_back(found->second);
+            if (!expandedRepeatedSite) {
+                const std::string spId = registerTerm(patterns[p], multiObservableSpeciesId(index, p));
+                const std::size_t weight = isMolecules ? multiPatternAutomorphismCount(pat) : 1;
+                terms.push_back({spId, weight});
+            }
         }
         result.terms.push_back(std::move(terms));
     }
@@ -672,7 +980,7 @@ std::string SbmlMultiWriter::writeCompartments(
             if (needsDefault) return;
             const auto pattern = MultiPattern::parse(text);
             if (pattern.moleculeCount() == 0) return;
-            std::string compartment = pattern.compartment();
+            std::string compartment = multiPatternCompartment(model, pattern);
             if (compartment.empty()) {
                 needsDefault = true;
             }
@@ -790,31 +1098,21 @@ std::string SbmlMultiWriter::writeSpeciesTypes(const ast::Model& model) {
         sbml << "      <multi:speciesType multi:id=\"" << stId
              << "\" multi:name=\"" << escapeXml(molType.getName()) << "\">\n";
 
-        // State-bearing components are represented by speciesFeatureTypes.
-        bool hasStateComponents = false;
-        for (std::size_t componentIndex = 0;
-             componentIndex < molType.getComponents().size(); ++componentIndex) {
-            hasStateComponents = hasStateComponents ||
-                bindingSiteIds[molIndex][componentIndex].empty();
-        }
-        if (hasStateComponents) {
+        // State-bearing components are represented by speciesFeatureTypes;
+        // repeated identical non-binding stateful sites share one feature type
+        // with multi:occur="N" to preserve SBML-Multi site symmetry.
+        const auto featureGroups = collectMultiStateFeatureGroups(molType, bindingSiteIds[molIndex]);
+        if (!featureGroups.empty()) {
             sbml << "        <multi:listOfSpeciesFeatureTypes>\n";
 
-            for (std::size_t componentIndex = 0;
-                 componentIndex < molType.getComponents().size();
-                 ++componentIndex) {
-                const auto& component = molType.getComponents()[componentIndex];
-                // Binding sites, with or without states, are instances below.
-                if (!bindingSiteIds[molIndex][componentIndex].empty()) {
-                    continue;
-                }
-                std::string compId = stId + "_" + makeValidSBMLId(component.name) +
-                    "_" + std::to_string(componentIndex + 1);
+            for (const auto& group : featureGroups) {
+                std::string compId = stId + "_" + makeValidSBMLId(group.name) +
+                    "_" + std::to_string(group.firstIndex + 1);
                 sbml << "          <multi:speciesFeatureType multi:id=\"" << compId
-                     << "\" multi:name=\"" << escapeXml(component.name)
-                     << "\" multi:occur=\"1\">\n";
+                     << "\" multi:name=\"" << escapeXml(group.name)
+                     << "\" multi:occur=\"" << group.componentIndexes.size() << "\">\n";
                 sbml << "            <multi:listOfPossibleSpeciesFeatureValues>\n";
-                for (const auto& state : component.allowedStates) {
+                for (const auto& state : group.allowedStates) {
                     std::string stateId = compId + "_" + makeValidSBMLId(state);
                     sbml << "              <multi:possibleSpeciesFeatureValue multi:id=\""
                          << stateId << "\" multi:name=\"" << escapeXml(state) << "\"/>\n";
@@ -901,23 +1199,18 @@ std::string SbmlMultiWriter::writeSpeciesTypes(const ast::Model& model) {
             }
             sbml << "      <multi:speciesType multi:id=\"" << roleType << "\" multi:name=\""
                  << escapeXml(molecule.moleculeType) << "\">\n";
-            bool hasFeatures = false;
-            for (std::size_t c = 0; c < molType.getComponents().size(); ++c) {
-                hasFeatures = hasFeatures || (roleBindingIds[c].empty() &&
-                    !molType.getComponents()[c].allowedStates.empty());
-            }
-            if (hasFeatures) {
+            const auto roleFeatureGroups = collectMultiStateFeatureGroups(molType, roleBindingIds);
+            if (!roleFeatureGroups.empty()) {
                 sbml << "        <multi:listOfSpeciesFeatureTypes>\n";
-                for (std::size_t c = 0; c < molType.getComponents().size(); ++c) {
-                    const auto& component = molType.getComponents()[c];
-                    if (!roleBindingIds[c].empty() || component.allowedStates.empty()) continue;
-                    const auto feature = roleType + "_" + makeValidSBMLId(component.name) + "_" +
-                        std::to_string(c + 1);
+                for (const auto& group : roleFeatureGroups) {
+                    if (group.allowedStates.empty()) continue;
+                    const auto feature = roleType + "_" + makeValidSBMLId(group.name) + "_" +
+                        std::to_string(group.firstIndex + 1);
                     sbml << "          <multi:speciesFeatureType multi:id=\"" << feature
-                         << "\" multi:name=\"" << escapeXml(component.name)
-                         << "\" multi:occur=\"1\">\n"
+                         << "\" multi:name=\"" << escapeXml(group.name)
+                         << "\" multi:occur=\"" << group.componentIndexes.size() << "\">\n"
                          << "            <multi:listOfPossibleSpeciesFeatureValues>\n";
-                    for (const auto& state : component.allowedStates) {
+                    for (const auto& state : group.allowedStates) {
                         sbml << "              <multi:possibleSpeciesFeatureValue multi:id=\""
                              << feature << "_" << makeValidSBMLId(state) << "\" multi:name=\""
                              << escapeXml(state) << "\"/>\n";
@@ -1080,7 +1373,8 @@ std::string SbmlMultiWriter::writeSeedSpecies(
             : std::vector<bool>(pattern.moleculeCount(), false);
         double amount = 0;
         bool constant = false;
-        std::string compartment = pattern.compartment().empty() ? "default" : pattern.compartment();
+        std::string compartment = multiPatternCompartment(model, pattern);
+        if (compartment.empty()) compartment = "default";
         const auto identity = multiPatternIdentityKey(model, text);
         for (std::size_t index = 0; index < model.getSeedSpecies().size(); ++index) {
             const auto& seed = model.getSeedSpecies()[index];
@@ -1109,6 +1403,7 @@ std::string SbmlMultiWriter::writeSeedSpecies(
             const auto& molecule = pattern.molecules()[m];
             const auto& declaration = multiMoleculeType(model, molecule.moleculeType);
             const auto indexes = multiComponentIndexes(model, molecule);
+            std::vector<std::string> molBindingFlags(declaration.getComponents().size());
             for (std::size_t c = 0; c < declaration.getComponents().size(); ++c) {
                 const auto& component = declaration.getComponents()[c];
                 const compile::PatternSiteDescriptor* site = nullptr;
@@ -1116,6 +1411,7 @@ std::string SbmlMultiWriter::writeSeedSpecies(
                     if (indexes[p] == c) site = &molecule.sites[p];
                 }
                 const bool bindingSite = isMultiBindingSite(binding, molecule.moleculeType, component);
+                if (bindingSite) molBindingFlags[c] = "1";
                 if (!component.allowedStates.empty() && bindingSite) {
                     // The state is a feature of the binding-site instance; the
                     // bond status is an outward binding site, as for any site.
@@ -1142,24 +1438,6 @@ std::string SbmlMultiWriter::writeSeedSpecies(
                     }
                 }
                 if (!component.allowedStates.empty() && !bindingSite) {
-                    if (site != nullptr && !site->stateConstraint.empty() && site->stateConstraint != "?" && site->stateConstraint != "*") {
-                        if (std::find(component.allowedStates.begin(), component.allowedStates.end(),
-                                      site->stateConstraint) == component.allowedStates.end()) {
-                            throw std::invalid_argument("SBML-Multi requires a single declared state in a species feature");
-                        }
-                        const auto baseFeature = "st_" + makeValidSBMLId(molecule.moleculeType) + "_" +
-                            makeValidSBMLId(component.name) + "_" + std::to_string(c + 1);
-                        const auto feature = cloned[m]
-                            ? multiRoleSpeciesTypeId(molecule.moleculeType, type, m) + "_" +
-                                  makeValidSBMLId(component.name) + "_" + std::to_string(c + 1)
-                            : baseFeature;
-                        const auto parent = pattern.moleculeCount() > 1
-                            ? " multi:component=\"" + type + "_M" + std::to_string(m + 1) + "\"" : "";
-                        features.push_back("          <multi:speciesFeature multi:speciesFeatureType=\"" + feature +
-                            "\" multi:occur=\"1\"" + parent + "><multi:listOfSpeciesFeatureValues>"
-                            "<multi:speciesFeatureValue multi:value=\"" + feature + "_" + makeValidSBMLId(site->stateConstraint) +
-                            "\"/></multi:listOfSpeciesFeatureValues></multi:speciesFeature>\n");
-                    }
                     // A state component that never binds in this model is only
                     // a feature; an explicitly unbound site says nothing more.
                     if (site != nullptr && site->bondKind != BondKind::Unspecified &&
@@ -1174,6 +1452,44 @@ std::string SbmlMultiWriter::writeSeedSpecies(
                 outward << "          <multi:outwardBindingSite multi:component=\""
                      << multiComponentId(type, m, c, pattern.moleculeCount() > 1)
                      << "\" multi:bindingStatus=\"" << status << "\"/>\n";
+            }
+            const auto featureGroups = collectMultiStateFeatureGroups(declaration, molBindingFlags);
+            for (const auto& group : featureGroups) {
+                if (group.allowedStates.empty()) continue;
+                std::map<std::string, std::size_t> stateCounts;
+                for (const std::size_t c : group.componentIndexes) {
+                    const compile::PatternSiteDescriptor* site = nullptr;
+                    for (std::size_t p = 0; p < indexes.size(); ++p) {
+                        if (indexes[p] == c) site = &molecule.sites[p];
+                    }
+                    if (site == nullptr || site->stateConstraint.empty() ||
+                        site->stateConstraint == "?" || site->stateConstraint == "*") {
+                        continue;
+                    }
+                    if (std::find(group.allowedStates.begin(), group.allowedStates.end(),
+                                  site->stateConstraint) == group.allowedStates.end()) {
+                        throw std::invalid_argument("SBML-Multi requires a single declared state in a species feature");
+                    }
+                    ++stateCounts[site->stateConstraint];
+                }
+                if (stateCounts.empty()) continue;
+                const auto baseFeature = "st_" + makeValidSBMLId(molecule.moleculeType) + "_" +
+                    makeValidSBMLId(group.name) + "_" + std::to_string(group.firstIndex + 1);
+                const auto feature = cloned[m]
+                    ? multiRoleSpeciesTypeId(molecule.moleculeType, type, m) + "_" +
+                          makeValidSBMLId(group.name) + "_" + std::to_string(group.firstIndex + 1)
+                    : baseFeature;
+                const auto parent = pattern.moleculeCount() > 1
+                    ? " multi:component=\"" + type + "_M" + std::to_string(m + 1) + "\"" : "";
+                for (const auto& state : group.allowedStates) {
+                    const auto found = stateCounts.find(state);
+                    if (found == stateCounts.end() || found->second == 0) continue;
+                    features.push_back("          <multi:speciesFeature multi:speciesFeatureType=\"" + feature +
+                        "\" multi:occur=\"" + std::to_string(found->second) + "\"" + parent +
+                        "><multi:listOfSpeciesFeatureValues>"
+                        "<multi:speciesFeatureValue multi:value=\"" + feature + "_" + makeValidSBMLId(state) +
+                        "\"/></multi:listOfSpeciesFeatureValues></multi:speciesFeature>\n");
+                }
             }
         }
         if (!outward.str().empty()) {
@@ -1220,13 +1536,24 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
             ? makeValidSBMLId(observable.getName()) : idIt->second;
         sbml << "      <assignmentRule variable=\"" << id
              << "\">\n        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
+        auto emitTerm = [&](const MultiObservableTerm& term, const std::string& indent) {
+            if (term.weight <= 1) {
+                sbml << indent << "<ci> " << term.speciesId << " </ci>\n";
+            } else {
+                sbml << indent << "<apply>\n"
+                     << indent << "  <times/>\n"
+                     << indent << "  <cn> " << term.weight << " </cn>\n"
+                     << indent << "  <ci> " << term.speciesId << " </ci>\n"
+                     << indent << "</apply>\n";
+            }
+        };
         if (terms.empty()) {
             sbml << "          <cn> 0 </cn>\n";
         } else if (terms.size() == 1) {
-            sbml << "          <ci> " << terms.front() << " </ci>\n";
+            emitTerm(terms.front(), "          ");
         } else {
             sbml << "          <apply>\n            <plus/>\n";
-            for (const auto& term : terms) sbml << "            <ci> " << term << " </ci>\n";
+            for (const auto& term : terms) emitTerm(term, "            ");
             sbml << "          </apply>\n";
         }
         sbml << "        </math>\n      </assignmentRule>\n";

@@ -284,18 +284,29 @@ PatternInfo describePattern(const SpeciesGraph& patternGraph, std::size_t patter
         auto& molecule = info.molecules[moleculeIndex];
         for (std::size_t componentIndex = 0; componentIndex < molecule.components.size(); ++componentIndex) {
             auto& component = molecule.components[componentIndex];
+            std::unordered_set<const BNGcore::Node*> seenSelfBonds;
             for (auto* bn : component.bondNodes) {
                 if (bn->get_state().get_BNG2_string() != "!+") {
                     continue;
                 }
+                std::size_t selfInCount = 0;
+                BNGcore::Node* otherEndpoint = nullptr;
                 for (auto inEdge = bn->edges_in_begin(); inEdge != bn->edges_in_end(); ++inEdge) {
                     if (*inEdge == component.node) {
-                        continue;
+                        ++selfInCount;
+                    } else if (otherEndpoint == nullptr) {
+                        otherEndpoint = *inEdge;
                     }
-                    const auto found = componentRefs.find(*inEdge);
+                }
+                if (selfInCount >= 2) {
+                    if (seenSelfBonds.insert(bn).second) {
+                        component.partners.push_back(
+                            ReactionRule::ComponentRef{patternIndex, moleculeIndex, componentIndex});
+                    }
+                } else if (otherEndpoint != nullptr) {
+                    const auto found = componentRefs.find(otherEndpoint);
                     if (found != componentRefs.end()) {
                         component.partners.push_back(found->second);
-                        break;
                     }
                 }
             }
@@ -348,8 +359,8 @@ BondPair canonicalBondPair(ReactionRule::ComponentRef lhs, ReactionRule::Compone
     return {lhs, rhs};
 }
 
-std::set<BondPair> collectBonds(const std::vector<PatternInfo>& infos) {
-    std::set<BondPair> bonds;
+std::map<BondPair, std::size_t> collectBonds(const std::vector<PatternInfo>& infos) {
+    std::map<BondPair, std::size_t> bonds;
     for (std::size_t patternIndex = 0; patternIndex < infos.size(); ++patternIndex) {
         for (std::size_t moleculeIndex = 0; moleculeIndex < infos[patternIndex].molecules.size(); ++moleculeIndex) {
             const auto& molecule = infos[patternIndex].molecules[moleculeIndex];
@@ -358,10 +369,13 @@ std::set<BondPair> collectBonds(const std::vector<PatternInfo>& infos) {
                 if (component.partners.empty()) {
                     continue;
                 }
+                const ReactionRule::ComponentRef selfRef{patternIndex, moleculeIndex, componentIndex};
                 for (const auto& ptnr : component.partners) {
-                    bonds.insert(canonicalBondPair(
-                        ReactionRule::ComponentRef {patternIndex, moleculeIndex, componentIndex},
-                        ptnr));
+                    // Count each undirected bond once: self-bonds once on their
+                    // single site, inter-site bonds only from the smaller ref.
+                    if (selfRef == ptnr || selfRef < ptnr) {
+                        ++bonds[canonicalBondPair(selfRef, ptnr)];
+                    }
                 }
             }
         }
@@ -436,8 +450,23 @@ BNGcore::Node* findSharedBondNode(BNGcore::Node* lhsComponent, BNGcore::Node* rh
     if (lhsComponent == nullptr || rhsComponent == nullptr) {
         return nullptr;
     }
+    if (lhsComponent == rhsComponent) {
+        for (auto lhsEdge = lhsComponent->edges_out_begin(); lhsEdge != lhsComponent->edges_out_end(); ++lhsEdge) {
+            if (!isBondNode(**lhsEdge) || (*lhsEdge)->get_state() != BNGcore::BOUND_STATE) {
+                continue;
+            }
+            auto rhsEdge = lhsEdge;
+            ++rhsEdge;
+            for (; rhsEdge != lhsComponent->edges_out_end(); ++rhsEdge) {
+                if (*lhsEdge == *rhsEdge) {
+                    return *lhsEdge;
+                }
+            }
+        }
+        return nullptr;
+    }
     for (auto lhsEdge = lhsComponent->edges_out_begin(); lhsEdge != lhsComponent->edges_out_end(); ++lhsEdge) {
-        if (!isBondNode(**lhsEdge)) {
+        if (!isBondNode(**lhsEdge) || (*lhsEdge)->get_state() != BNGcore::BOUND_STATE) {
             continue;
         }
         for (auto rhsEdge = rhsComponent->edges_out_begin(); rhsEdge != rhsComponent->edges_out_end(); ++rhsEdge) {
@@ -1545,6 +1574,7 @@ struct ReactionRule::PatternCache {
     std::vector<PatternInfo> productInfo;
     std::vector<std::optional<std::size_t>> speciesTransportTarget;
     double ruleSymmetryFactor = 1.0;
+    std::string wildcardBondBreakError;
 };
 
 struct ReactionRule::ExecutionState::Impl {
@@ -2123,72 +2153,68 @@ void ReactionRule::initialize() {
         }
     }
 
-    // Validate wildcard bond preservation across mapped components (BNG2
-    // RxnRule::findMap): breaking a wildcard bond (`!+` or `!?`) without a
-    // corresponding wildcard bond on the product side is illegal because the
-    // unspecified partner cannot be detached.
+    // Validate mandatory `!+` wildcard bond preservation across mapped
+    // components (BNG2 RxnRule::findMap): breaking a `!+` wildcard bond without
+    // a corresponding `!+` wildcard bond on the product side is illegal during
+    // network expansion because the unspecified partner cannot be detached.
+    // Optional `!?` wildcards remain unconstrained and are valid on either side.
+    patternCache_->wildcardBondBreakError.clear();
     {
-        auto countBonds = [](const ComponentInfo& comp) -> std::pair<std::size_t, std::size_t> {
+        auto countMandatoryWildcards = [](const ComponentInfo& comp) -> std::size_t {
             std::size_t wildcards = 0;
-            std::size_t explicits = 0;
             for (const auto* bn : comp.bondNodes) {
-                const std::string st = bn->get_state().get_BNG2_string();
-                if (bn->in_degree() == 1) {
-                    if (st == "!+" || st == "!?") ++wildcards;
-                } else if (bn->in_degree() >= 2 && st == "!+") {
-                    ++explicits;
+                if (bn->in_degree() == 1 && bn->get_state().get_BNG2_string() == "!+") {
+                    ++wildcards;
                 }
             }
-            return {wildcards, explicits};
+            return wildcards;
         };
-        struct BondTotals {
+        struct WildcardTotals {
             std::size_t rWild = 0;
-            std::size_t rExplicit = 0;
             std::size_t pWild = 0;
-            std::size_t pExplicit = 0;
         };
         using MolCompKey = std::tuple<std::size_t, std::size_t, std::size_t, std::size_t, std::string>;
-        std::map<MolCompKey, BondTotals> wildcardCounts;
+        std::map<MolCompKey, WildcardTotals> wildcardCounts;
         for (const auto& [pRef, rRef] : componentMappings_) {
             const auto& pComp = productInfo[pRef.patternIndex].molecules[pRef.moleculeIndex].components[pRef.componentIndex];
             const auto& rComp = reactantInfo[rRef.patternIndex].molecules[rRef.moleculeIndex].components[rRef.componentIndex];
             auto& entry = wildcardCounts[MolCompKey{
                 rRef.patternIndex, rRef.moleculeIndex,
                 pRef.patternIndex, pRef.moleculeIndex, rComp.name}];
-            const auto [rw, re] = countBonds(rComp);
-            const auto [pw, pe] = countBonds(pComp);
-            entry.rWild += rw;
-            entry.rExplicit += re;
-            entry.pWild += pw;
-            entry.pExplicit += pe;
+            entry.rWild += countMandatoryWildcards(rComp);
+            entry.pWild += countMandatoryWildcards(pComp);
         }
         for (const auto& [key, counts] : wildcardCounts) {
             (void)key;
-            if (counts.rWild > counts.pWild && counts.pExplicit <= counts.rExplicit) {
-                throw std::runtime_error(
+            if (counts.rWild > counts.pWild) {
+                patternCache_->wildcardBondBreakError =
                     "Found illegal wildcard bond breaking in rule '" + ruleName_ +
-                    "': a wildcard bond in reactants does not have a corresponding wildcard bond in products");
+                    "': a wildcard bond in reactants does not have a corresponding wildcard bond in products";
+                break;
             }
-            if (bidirectional_ && counts.pWild > counts.rWild && counts.rExplicit <= counts.pExplicit) {
-                throw std::runtime_error(
+            if (bidirectional_ && counts.pWild > counts.rWild) {
+                patternCache_->wildcardBondBreakError =
                     "Found illegal wildcard bond breaking in reverse of rule '" + ruleName_ +
-                    "': a wildcard bond in products does not have a corresponding wildcard bond in reactants");
+                    "': a wildcard bond in products does not have a corresponding wildcard bond in reactants";
+                break;
             }
         }
     }
 
     const auto reactantBonds = collectBonds(reactantInfo);
-    std::set<BondPair> remappedProductBonds;
+    std::map<BondPair, std::size_t> remappedProductBonds;
     crossBonds_.clear();
     newMoleculeBonds_.clear();
-    for (const auto& productBond : collectBonds(productInfo)) {
+    for (const auto& [productBond, mult] : collectBonds(productInfo)) {
         const auto lhs = productToReactantComponent.find(productBond.first);
         const auto rhs = productToReactantComponent.find(productBond.second);
         if (lhs != productToReactantComponent.end() && rhs != productToReactantComponent.end()) {
-            remappedProductBonds.insert(canonicalBondPair(lhs->second, rhs->second));
+            remappedProductBonds[canonicalBondPair(lhs->second, rhs->second)] += mult;
         } else if (lhs != productToReactantComponent.end() && rhs == productToReactantComponent.end()) {
             // Bond from matched reactant component to new product molecule component
-            crossBonds_.push_back(CrossBondRef{lhs->second, productBond.second});
+            for (std::size_t m = 0; m < mult; ++m) {
+                crossBonds_.push_back(CrossBondRef{lhs->second, productBond.second});
+            }
             // The matched component gains a bond, so it is part of the
             // reaction center: A(b) -> A(b!1).B(a!1) on A(b,b) has one
             // reaction per b site, as BNG2 counts it (rate 2*k).
@@ -2197,7 +2223,9 @@ void ReactionRule::initialize() {
                 lhs->second.componentIndex});
         } else if (lhs == productToReactantComponent.end() && rhs != productToReactantComponent.end()) {
             // Bond from new product molecule component to matched reactant component
-            crossBonds_.push_back(CrossBondRef{rhs->second, productBond.first});
+            for (std::size_t m = 0; m < mult; ++m) {
+                crossBonds_.push_back(CrossBondRef{rhs->second, productBond.first});
+            }
             reactionCenter_[rhs->second.patternIndex].push_back(ReactionCenterRef{
                 rhs->second.patternIndex, rhs->second.moleculeIndex, true,
                 rhs->second.componentIndex});
@@ -2207,13 +2235,17 @@ void ReactionRule::initialize() {
             // bonds within the same new molecule are handled by cloneProductMolecule.
             if (productBond.first.patternIndex != productBond.second.patternIndex ||
                 productBond.first.moleculeIndex != productBond.second.moleculeIndex) {
-                newMoleculeBonds_.push_back(NewMoleculeBondRef{productBond.first, productBond.second});
+                for (std::size_t m = 0; m < mult; ++m) {
+                    newMoleculeBonds_.push_back(NewMoleculeBondRef{productBond.first, productBond.second});
+                }
             }
         }
     }
 
-    for (const auto& productBond : remappedProductBonds) {
-        if (reactantBonds.find(productBond) == reactantBonds.end()) {
+    for (const auto& [productBond, pCount] : remappedProductBonds) {
+        const auto rIt = reactantBonds.find(productBond);
+        const std::size_t rCount = (rIt != reactantBonds.end()) ? rIt->second : 0;
+        for (std::size_t k = rCount; k < pCount; ++k) {
             operations_.push_back(TransformOp {
                 TransformOp::Type::AddBond,
                 productBond.first,
@@ -2228,8 +2260,10 @@ void ReactionRule::initialize() {
                 ReactionCenterRef {productBond.second.patternIndex, productBond.second.moleculeIndex, true, productBond.second.componentIndex});
         }
     }
-    for (const auto& reactantBond : reactantBonds) {
-        if (remappedProductBonds.find(reactantBond) == remappedProductBonds.end()) {
+    for (const auto& [reactantBond, rCount] : reactantBonds) {
+        const auto pIt = remappedProductBonds.find(reactantBond);
+        const std::size_t pCount = (pIt != remappedProductBonds.end()) ? pIt->second : 0;
+        for (std::size_t k = pCount; k < rCount; ++k) {
             operations_.push_back(TransformOp {
                 TransformOp::Type::DeleteBond,
                 reactantBond.first,
@@ -2310,7 +2344,9 @@ void ReactionRule::initialize() {
         if (mappedProductMolsFromRpi != pMolCount) continue;
         const auto& compR = reactantPatterns_[rpi].getCompartment();
         const auto& compP = productPatterns_[ppi].getCompartment();
-        if (!compR.empty() && !compP.empty() && compR != compP) {
+        if (reactantPatterns_[rpi].isCompartmentPrefix() &&
+            productPatterns_[ppi].isCompartmentPrefix() &&
+            !compR.empty() && !compP.empty() && compR != compP) {
             patternCache_->speciesTransportTarget[rpi] = ppi;
         }
     }
@@ -2654,6 +2690,9 @@ std::size_t ReactionRule::expandRule(
     const Model* model,
     const ExecutionHooks* hooks) const {
     prepareExecutionState(state);
+    if (patternCache_ && !patternCache_->wildcardBondBreakError.empty()) {
+        throw std::runtime_error(patternCache_->wildcardBondBreakError);
+    }
     auto& execution = *state.impl_;
 
     // --- Reverse rule delegation ---
@@ -3301,7 +3340,7 @@ bool ReactionRule::buildReaction(
             }
             // Remove unbound marker bonds if present (for components gaining a new bond)
             if (lhsBond) safeDeleteNode(*graph, lhsBond);
-            if (rhsBond) safeDeleteNode(*graph, rhsBond);
+            if (rhsBond && rhsBond != lhsBond) safeDeleteNode(*graph, rhsBond);
             auto* bondNode = new BNGcore::Node(BNGcore::BOND_NODE_TYPE);
             bondNode->set_state(BNGcore::BOUND_STATE);
             graph->add_node(bondNode);
@@ -3621,6 +3660,13 @@ bool ReactionRule::buildReaction(
             if (dimRIt->second == 2) {
                 // Surface-to-surface: determine endocytosis vs exocytosis
                 int cytosis = separatedByVolume(compR, compP);
+                if (cytosis == 0) {
+                    throw std::runtime_error(
+                        "Reaction Rule '" + ruleName_ +
+                        "' attempts to transport a membrane species from '" + compR +
+                        "' to '" + compP +
+                        "', which is not connected to the source compartment by a volume");
+                }
                 std::string outsideR = getOutside(compR);
                 std::string insideR = getInside(compR);
                 std::string outsideP = getOutside(compP);
@@ -4464,7 +4510,9 @@ double ruleSymmetryFactorForRefinement(const ReactionRule& rule) {
         if (mappedProductMolsFromRpi != rMolCount) continue;
         const auto& compR = reactantPatterns[rpi].getCompartment();
         const auto& compP = productPatterns[ppi].getCompartment();
-        if (!compR.empty() && !compP.empty() && compR != compP) {
+        if (reactantPatterns[rpi].isCompartmentPrefix() &&
+            productPatterns[ppi].isCompartmentPrefix() &&
+            !compR.empty() && !compP.empty() && compR != compP) {
             speciesTransportTarget[rpi] = ppi;
         }
     }

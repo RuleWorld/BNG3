@@ -491,8 +491,8 @@ simulate({method=>"ode", t_end=>5, n_steps=>10})
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad_dim", [4, 999999, 99999999999999999999])
-def test_compartment_invalid_spatial_dimension_rejected(bad_dim: int):
+@pytest.mark.parametrize("bad_dim", ["2147483648", "99999999999999999999"])
+def test_compartment_invalid_spatial_dimension_rejected(bad_dim: str):
     bngl = f"""begin model
 begin compartments
   EC {bad_dim} 1.0
@@ -503,7 +503,19 @@ end model
         cpp.parse_string(bngl)
 
 
-@pytest.mark.parametrize("valid_dim", [0, 1, 2, 3])
+@pytest.mark.parametrize("bad_dim", ["-1", "1.5"])
+def test_compartment_non_integer_or_negative_spatial_dimension_syntax_rejected(bad_dim: str):
+    bngl = f"""begin model
+begin compartments
+  EC {bad_dim} 1.0
+end compartments
+end model
+"""
+    with pytest.raises(cpp.ParseError):
+        cpp.parse_string(bngl)
+
+
+@pytest.mark.parametrize("valid_dim", [0, 1, 2, 3, 7])
 def test_compartment_valid_spatial_dimensions_accepted(valid_dim: int):
     bngl = f"""begin model
 begin compartments

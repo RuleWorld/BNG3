@@ -1,5 +1,6 @@
 #pragma once
 
+#include <exception>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -124,17 +125,30 @@ public:
     // finding.  One root per group: the events that share a trigger are
     // triggered at the same instant, so they cross together.
     void cvodeEventRoots(double time, const double* scaledState, double* roots) const;
+    void captureSolverCallbackException(std::exception_ptr ex) const noexcept {
+        if (!solverCallbackException_) {
+            solverCallbackException_ = std::move(ex);
+        }
+    }
+    void clearSolverCallbackException() const noexcept {
+        solverCallbackException_ = nullptr;
+    }
+    void rethrowSolverCallbackException() const {
+        if (solverCallbackException_) {
+            std::exception_ptr ex = solverCallbackException_;
+            solverCallbackException_ = nullptr;
+            std::rethrow_exception(ex);
+        }
+    }
 
     void loadTfun(const std::string& name,
                   const std::string& filePath,
                   const std::string& method = "linear") {
         auto table = io::TfunReader::read(filePath);
         if (!method.empty()) table.method = method;
-        if (table.method == "step") {
-            tfunFileStepKnots_.insert(
-                tfunFileStepKnots_.end(), table.times.begin(), table.times.end());
-            tfunFileStepKnotsByName_[name] = table.times;
-        }
+        tfunFileStepKnots_.insert(
+            tfunFileStepKnots_.end(), table.times.begin(), table.times.end());
+        tfunFileStepKnotsByName_[name] = table.times;
         tfunRegistry_.addTable(name, std::move(table));
     }
     io::TfunRegistry& getTfunRegistry() { return tfunRegistry_; }
@@ -215,9 +229,11 @@ private:
     std::unordered_map<std::string, std::size_t> observableIndex_; // O(1) observable lookup
     std::unordered_map<std::string, std::size_t> functionIndex_;   // O(1) function lookup
     bool tIsUserSymbol_ = false;                                   // true if model declares param/obs/fn named 't'
-    std::vector<double> tfunInlineStepKnots_;                      // knot times of inline method=>"step" tfuns
-    std::vector<double> tfunFileStepKnots_;                        // knot times of file-backed method=>"step" tfuns
+    std::vector<double> tfunInlineStepKnots_;                      // knot times of inline time-indexed tfuns
+    std::vector<double> tfunFileStepKnots_;                        // knot times of file-backed tfuns
     std::unordered_map<std::string, std::vector<double>> tfunFileStepKnotsByName_;
+    std::unordered_set<std::string> timeIndexedTfunKeys_;
+    mutable std::exception_ptr solverCallbackException_;
     struct StateTfunStepSpec {
         ast::Expression counter;
         std::vector<double> inlineKnots;
@@ -251,6 +267,7 @@ private:
     std::vector<ast::Expression> algebraicResiduals_;
     bool algebraicRulesDependOnTime_ = false;
     bool hasTimeDependentEventTrigger_ = false;
+    bool hasTimeDependentReactionRate_ = false;
     std::vector<std::size_t> resultFunctionIndices_;                // zero-argument, user-visible, declaration order
 
     // One native event: the trigger that fires it, the delay between the
@@ -358,6 +375,9 @@ private:
         bool rightLimit = false,
         const std::vector<double>* continuousRates = nullptr,
         const std::vector<bool>* continuousSpecies = nullptr);
+    void pruneNonPersistentAtRightLimit(
+        double time, const std::vector<double>& state,
+        const std::vector<double>& derivatives);
     // Earliest time in (time, tLimit] at which any affine-in-time / continuous
     // rateRule trigger changes truth value relative to triggerHeld, or +inf if none.
     double nextSsaTimeTriggerTime(

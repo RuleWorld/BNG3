@@ -188,7 +188,7 @@ ResolvedExpression resolveExpression(const ast::Expression& expression,
             resolved.localName = expression.name();
             return resolved;
         }
-        if (expression.name() == "time" || expression.name() == "t") {
+        if (expression.name() == "time") {
             resolved.kind = ResolvedExpressionKind::TimeRef;
             resolved.operation = expression.name();
             resolved.builtin = BuiltinFunction::Time;
@@ -221,6 +221,11 @@ ResolvedExpression resolveExpression(const ast::Expression& expression,
         } else if (const auto function = symbols.resolveFunction(expression.name())) {
             resolved.kind = ResolvedExpressionKind::FunctionRef;
             resolved.symbol = SymbolRef{SymbolKind::Function, function->value()};
+        } else if (expression.name() == "t") {
+            resolved.kind = ResolvedExpressionKind::TimeRef;
+            resolved.operation = expression.name();
+            resolved.builtin = BuiltinFunction::Time;
+            return resolved;
         } else if (expression.name() == "_Na") {
             resolved.kind = ResolvedExpressionKind::Number;
             resolved.numberValue = 6.02214076e23;

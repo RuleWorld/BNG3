@@ -25,8 +25,9 @@ struct TfunTable {
         if (std::isnan(t)) return std::numeric_limits<double>::quiet_NaN();
         if (times.size() == 1) return values[0];
 
-        // Clamp to range (constant extrapolation)
-        if (t <= times.front()) return values.front();
+        // Clamp to range (constant extrapolation); preserve right-continuity
+        // when duplicate x-values occur at times.front().
+        if (t < times.front()) return values.front();
         if (t >= times.back()) return values.back();
 
         // Select the interval to the left of t.  upper_bound makes an exact

@@ -235,7 +235,8 @@ std::size_t HybridModelGenerator::countMatches(const std::string& obsPattern,
         BNGParser parser2(&tokens2);
         auto* species2 = parser2.species_def();
         if (parser2.getNumberOfSyntaxErrors() != 0) return 0;
-        const auto target = bng::parser::buildPatternGraph(species2, mutableModel, false);
+        auto target = bng::parser::buildPatternGraph(species2, mutableModel, false);
+        const bool observableIsPrefix = bng::parser::isSpeciesCompartmentPrefix(species1);
         auto observableCompartment =
             bng::parser::extractSpeciesCompartment(species1);
         if (observableCompartment.empty()) {
@@ -248,7 +249,14 @@ std::size_t HybridModelGenerator::countMatches(const std::string& obsPattern,
             targetCompartment =
                 ast::SpeciesGraph(target).inferCompartment(model_.getCompartments());
         }
-        if (!observableCompartment.empty() &&
+        if (!targetCompartment.empty()) {
+            for (auto it = target.begin(); it != target.end(); ++it) {
+                if ((*it)->in_degree() == 0 && (*it)->get_compartment().empty()) {
+                    (*it)->set_compartment(targetCompartment);
+                }
+            }
+        }
+        if (observableIsPrefix && !observableCompartment.empty() &&
             observableCompartment != targetCompartment) {
             return 0;
         }
@@ -303,34 +311,67 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
             " has zero reaction rule definitions.");
     }
 
-    // Determine output paths
-    // prefix = defined prefix ? model.getOutputPrefix(prefix) : model.getOutputPrefix()
-    // prefix += "_" + suffix
-    std::string prefix;
+    // Determine output paths and validate suffix / directory confinement
+    if (opts.suffix.empty() ||
+        opts.suffix.find('/') != std::string::npos ||
+        opts.suffix.find('\\') != std::string::npos ||
+        opts.suffix.find("..") != std::string::npos) {
+        throw std::runtime_error(
+            "generate_hybrid_model: invalid suffix '" + opts.suffix +
+            "' (must be non-empty and contain no path separators or '..')");
+    }
+    std::filesystem::path basePrefixPath;
     if (!opts.prefix.empty()) {
         const std::filesystem::path prefixPath(opts.prefix);
         if (prefixPath.is_relative() && !sourcePath.parent_path().empty()) {
-            prefix = (sourcePath.parent_path() / prefixPath).string();
+            basePrefixPath = sourcePath.parent_path() / prefixPath;
         } else {
-            prefix = opts.prefix;
+            basePrefixPath = prefixPath;
         }
     } else {
-        prefix = (sourcePath.parent_path() / sourcePath.stem()).string();
+        basePrefixPath = sourcePath.parent_path() / sourcePath.stem();
     }
-    prefix += "_" + opts.suffix;
+    const std::filesystem::path expectedParent =
+        basePrefixPath.lexically_normal().parent_path();
+    const std::string prefix = basePrefixPath.string() + "_" + opts.suffix;
 
-    const std::string modelname = std::filesystem::path(prefix).filename().string();
-    const auto outdir = std::filesystem::path(prefix).parent_path();
-    const std::string modelfile = prefix + ".bngl";
+    const std::filesystem::path modelfilePath =
+        std::filesystem::path(prefix + ".bngl").lexically_normal();
+    if (modelfilePath.parent_path() != expectedParent ||
+        modelfilePath.filename().empty() ||
+        modelfilePath.filename() == "." ||
+        modelfilePath.filename() == "..") {
+        throw std::runtime_error(
+            "generate_hybrid_model: output path '" + modelfilePath.string() +
+            "' escapes target output directory");
+    }
+    if (!expectedParent.empty()) {
+        std::error_code ec;
+        const auto canonParent = std::filesystem::weakly_canonical(expectedParent, ec);
+        const auto canonModel = std::filesystem::weakly_canonical(modelfilePath, ec);
+        if (!ec && !canonParent.empty() && !canonModel.empty()) {
+            const auto rel = canonModel.lexically_relative(canonParent);
+            if (rel.empty() || rel.is_absolute() || rel == "." ||
+                (!rel.empty() && *rel.begin() == "..")) {
+                throw std::runtime_error(
+                    "generate_hybrid_model: output path '" + modelfilePath.string() +
+                    "' resolves outside target output directory");
+            }
+        }
+    }
+
+    const std::string modelname = modelfilePath.stem().string();
+    const auto outdir = modelfilePath.parent_path();
+    const std::string modelfile = modelfilePath.string();
 
     result.hybridBnglPath = modelfile;
     result.hybridModelName = modelname;
 
     // Check if file exists
-    if (std::filesystem::exists(modelfile)) {
+    if (std::filesystem::exists(modelfilePath) || std::filesystem::is_symlink(modelfilePath)) {
         if (opts.overwrite) {
             std::cerr << "WARNING: Overwriting older model file: " << modelfile << "\n";
-            std::filesystem::remove(modelfile);
+            std::filesystem::remove(modelfilePath);
         } else {
             throw std::runtime_error(
                 "Model file " + modelfile +
@@ -660,7 +701,9 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
 
                 std::string populationPattern = pop.populationName + "()";
                 if (!observableCompartment.empty()) {
-                    populationPattern = "@" + observableCompartment + ":" + populationPattern;
+                    const std::string& qualComp =
+                        !pop.compartment.empty() ? pop.compartment : observableCompartment;
+                    populationPattern = "@" + qualComp + ":" + populationPattern;
                 }
                 // An unqualified NFsim population pattern already counts all
                 // compartments of one population type. Add it only once when
@@ -709,6 +752,39 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
     result.nFunctions = model_.getFunctions().size();
     std::cerr << "found " << result.nFunctions << " functions.\n";
 
+    // Copy energy patterns and derive population-species energy contributions
+    // so Arrhenius thermodynamics are preserved in the hybrid model.
+    if (!model_.getEnergyPatterns().empty()) {
+        for (const auto& ep : model_.getEnergyPatterns()) {
+            hybridModel.addEnergyPattern(ep);
+        }
+        std::set<std::string> emittedPopEnergyKeys;
+        for (const auto& ep : model_.getEnergyPatterns()) {
+            const std::size_t aut = patternAutomorphismCount(ep.getPattern());
+            for (const auto& pop : populations) {
+                const std::size_t rawMatches = countMatches(ep.getPattern(), pop.speciesPattern);
+                if (rawMatches == 0) continue;
+                const std::size_t mult =
+                    (aut > 1 && rawMatches % aut == 0) ? (rawMatches / aut) : rawMatches;
+                if (mult == 0) continue;
+                std::string popPat = pop.populationName + "()";
+                if (!pop.compartment.empty()) {
+                    popPat = "@" + pop.compartment + ":" + popPat;
+                }
+                const std::string key =
+                    popPat + "\x1f" + ep.getPattern() + "\x1f" + ep.getExpression().toString();
+                if (!emittedPopEnergyKeys.insert(key).second) continue;
+                const ast::Expression popExpr = (mult == 1)
+                    ? ep.getExpression()
+                    : ast::Expression::binary(
+                          "*", ast::Expression::number(static_cast<double>(mult)),
+                          ep.getExpression());
+                hybridModel.addEnergyPattern(ast::EnergyPattern(
+                    std::string(), popPat, popExpr, ast::SpeciesGraph()));
+            }
+        }
+    }
+
     for (const auto& action : model_.getSimulationProtocol()) {
         hybridModel.addProtocolAction(action);
     }
@@ -735,6 +811,13 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
         auto particleComp = bng::parser::extractSpeciesCompartment(particleSpecies);
         if (particleComp.empty() && !model_.getCompartments().empty()) {
             particleComp = ast::SpeciesGraph(particleGraph).inferCompartment(model_.getCompartments());
+        }
+        if (!particleComp.empty()) {
+            for (auto it = particleGraph.begin(); it != particleGraph.end(); ++it) {
+                if ((*it)->in_degree() == 0 && (*it)->get_compartment().empty()) {
+                    (*it)->set_compartment(particleComp);
+                }
+            }
         }
         popSpeciesPatterns.emplace_back(std::move(particleGraph), std::move(particleComp));
 
@@ -846,6 +929,7 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
                     continue;
                 }
                 std::unordered_map<std::string, std::string> nestedScopes;
+                std::unordered_map<std::string, ast::Expression> unboundParamSubs;
                 bool anyBound = false;
                 for (std::size_t ai = 0; ai < args.size(); ++ai) {
                     if (args[ai].kind() == ast::ExpressionKind::Identifier) {
@@ -853,12 +937,52 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
                         if (scopeIt != scopeToSpecies.end()) {
                             nestedScopes[modelFn.getArgs()[ai]] = scopeIt->second;
                             anyBound = true;
+                            continue;
                         }
                     }
+                    unboundParamSubs.emplace(modelFn.getArgs()[ai], args[ai]);
                 }
                 if (anyBound) {
                     substituted = true;
-                    return self(self, modelFn.getExpression(), nestedScopes, substituted, depth + 1);
+                    auto substExpr = [&](const auto& subSelf,
+                                         const ast::Expression& e) -> ast::Expression {
+                        if (unboundParamSubs.empty()) return e;
+                        switch (e.kind()) {
+                        case ast::ExpressionKind::Number:
+                            return e;
+                        case ast::ExpressionKind::Identifier: {
+                            const auto it = unboundParamSubs.find(e.name());
+                            return it != unboundParamSubs.end() ? it->second : e;
+                        }
+                        case ast::ExpressionKind::Unary:
+                            return e.args().empty()
+                                ? e
+                                : ast::Expression::unary(e.name(), subSelf(subSelf, e.args()[0]));
+                        case ast::ExpressionKind::Binary:
+                            return e.args().size() < 2
+                                ? e
+                                : ast::Expression::binary(e.name(),
+                                                          subSelf(subSelf, e.args()[0]),
+                                                          subSelf(subSelf, e.args()[1]));
+                        case ast::ExpressionKind::Function:
+                        case ast::ExpressionKind::ObservableRef: {
+                            std::vector<ast::Expression> subArgs;
+                            subArgs.reserve(e.args().size());
+                            for (const auto& a : e.args()) subArgs.push_back(subSelf(subSelf, a));
+                            return e.kind() == ast::ExpressionKind::Function
+                                ? ast::Expression::function(e.name(), std::move(subArgs))
+                                : ast::Expression::observableRef(e.name(), std::move(subArgs));
+                        }
+                        case ast::ExpressionKind::TableFunction:
+                            if (e.args().size() != 1) return e;
+                            return ast::Expression::tableFunction(
+                                e.tableXValues(), e.tableYValues(), e.tableFilePath(),
+                                subSelf(subSelf, e.args()[0]), e.tableMethod());
+                        }
+                        return e;
+                    };
+                    const ast::Expression instantiated = substExpr(substExpr, modelFn.getExpression());
+                    return self(self, instantiated, nestedScopes, substituted, depth + 1);
                 }
             }
             std::vector<ast::Expression> newArgs;
@@ -941,11 +1065,24 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
                             prodStr = parsed.remainder;
                         }
                     }
+                    std::vector<std::string> remainingScopes;
+                    std::set<std::string> remainingScopeSet;
+                    auto collectRemainingScope = [&](const std::string& patStr) {
+                        const auto parsed = splitLeadingScopePrefix(patStr);
+                        if (!parsed.name.empty() &&
+                            exprMentionsIdentifier(specialized, parsed.name) &&
+                            remainingScopeSet.insert(parsed.name).second) {
+                            remainingScopes.push_back(parsed.name);
+                        }
+                    };
+                    for (const auto& rStr : updatedReactants) collectRemainingScope(rStr);
+                    for (const auto& pStr : updatedProducts) collectRemainingScope(pStr);
+
                     std::string baseRule = childRule.getRuleName();
                     const auto cut = baseRule.rfind("_v");
                     if (cut != std::string::npos) baseRule = baseRule.substr(0, cut);
                     std::vector<ast::Expression> newRates;
-                    if (exprCanLiveInParameters(specialized, model_)) {
+                    if (remainingScopes.empty() && exprCanLiveInParameters(specialized, model_)) {
                         std::string derivedName;
                         for (int suffix = 1;; ++suffix) {
                             derivedName = "_" + baseRule + "_local" + std::to_string(suffix);
@@ -963,8 +1100,13 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
                             }
                             if (!exists) break;
                         }
-                        hybridModel.addFunction(ast::Function(derivedName, {}, specialized));
-                        newRates.push_back(ast::Expression::function(derivedName, {}));
+                        std::vector<ast::Expression> callArgs;
+                        callArgs.reserve(remainingScopes.size());
+                        for (const auto& sName : remainingScopes) {
+                            callArgs.push_back(ast::Expression::identifier(sName));
+                        }
+                        hybridModel.addFunction(ast::Function(derivedName, remainingScopes, specialized));
+                        newRates.push_back(ast::Expression::function(derivedName, std::move(callArgs)));
                     }
                     for (std::size_t ri = 1; ri < childRule.getRates().size(); ++ri) {
                         newRates.push_back(childRule.getRates()[ri]);

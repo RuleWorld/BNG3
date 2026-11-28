@@ -17,6 +17,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <string>
@@ -161,9 +162,55 @@ std::vector<BNGcore::Map> findAllMaps(const BNGcore::PatternGraph& pattern,
     return result;
 }
 
+// Check exact pattern equivalence (not wildcard subsumption): node types,
+// degrees, exact state tokens (e.g. ~u vs ~?, !- vs !?), and effective
+// compartments must match identically under a bijection.
+bool arePatternsExactlyIsomorphic(const SpeciesGraph& a, const SpeciesGraph& b) {
+    if (a.getCompartment() != b.getCompartment()) return false;
+    const auto& ga = a.getGraph();
+    const auto& gb = b.getGraph();
+    if (ga.size() != gb.size()) return false;
+    if (ga.empty()) return true;
+
+    auto maps = findAllMaps(ga, gb);
+    for (const auto& m : maps) {
+        bool exact = true;
+        for (auto it = ga.begin(); it != ga.end(); ++it) {
+            const BNGcore::Node* na = *it;
+            const BNGcore::Node* nb = m.mapf(const_cast<BNGcore::Node*>(na));
+            if (nb == nullptr ||
+                na->in_degree() != nb->in_degree() ||
+                na->out_degree() != nb->out_degree() ||
+                !(na->get_type() == nb->get_type()) ||
+                na->get_state().get_BNG2_string() != nb->get_state().get_BNG2_string()) {
+                exact = false;
+                break;
+            }
+            if (isMoleculeNode(*na)) {
+                const std::string& compA =
+                    na->get_compartment().empty() ? a.getCompartment() : na->get_compartment();
+                const std::string& compB =
+                    nb->get_compartment().empty() ? b.getCompartment() : nb->get_compartment();
+                if (compA != compB) {
+                    exact = false;
+                    break;
+                }
+            }
+        }
+        if (exact) return true;
+    }
+    return false;
+}
+
+std::string canonicalDedupString(const SpeciesGraph& sg) {
+    SpeciesGraph copy = sg;
+    (void)copy.canonicalLabel();
+    return copy.toStringForDedup();
+}
+
 // Build a string representation of reactants + products for dedup (StringID).
 // Perl lines 704-711: join reactant strings with '+', append '->', join product strings.
-// Uses compartment-aware dedup keys so distinct compartment child rules never merge.
+// Canonicalizes each SpeciesGraph before dedup so isomorphic products merge.
 std::string buildStringID(const std::vector<SpeciesGraph>& reactants,
                           const std::vector<SpeciesGraph>& products,
                           std::size_t nProductPatterns)
@@ -171,20 +218,20 @@ std::string buildStringID(const std::vector<SpeciesGraph>& reactants,
     std::string sid;
     for (std::size_t i = 0; i < reactants.size(); ++i) {
         if (i > 0) sid += '+';
-        sid += reactants[i].toStringForDedup();
+        sid += canonicalDedupString(reactants[i]);
     }
     sid += "->";
     // First nProductPatterns products in order
     std::size_t nProd = std::min(products.size(), nProductPatterns);
     for (std::size_t i = 0; i < nProd; ++i) {
         if (i > 0) sid += '+';
-        sid += products[i].toStringForDedup();
+        sid += canonicalDedupString(products[i]);
     }
     // Extra products sorted
     if (products.size() > nProductPatterns) {
         std::vector<std::string> extras;
         for (std::size_t i = nProductPatterns; i < products.size(); ++i) {
-            extras.push_back(products[i].toStringForDedup());
+            extras.push_back(canonicalDedupString(products[i]));
         }
         std::sort(extras.begin(), extras.end());
         for (const auto& e : extras) {
@@ -429,6 +476,14 @@ bool expressionCanBeParameter(const Expression& expr, const Model& model) {
         return true;
     case ExpressionKind::Function: {
         const auto& fn = expr.name();
+        std::string fnLower = fn;
+        std::transform(fnLower.begin(), fnLower.end(), fnLower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (fnLower == "time" || fnLower == "tfun" ||
+            fnLower == "sat" || fnLower == "mm" || fnLower == "hill" ||
+            fnLower == "arrhenius" || fnLower == "functionproduct" || fnLower == "hybrid") {
+            return false;
+        }
         for (const auto& modelFn : model.getFunctions()) {
             if (modelFn.getName() == fn) return false;
         }
@@ -438,7 +493,7 @@ bool expressionCanBeParameter(const Expression& expr, const Model& model) {
         for (const auto& arg : expr.args()) {
             if (!expressionCanBeParameter(arg, model)) return false;
         }
-        return fn != "time" && fn != "tfun";
+        return true;
     }
     default:
         return false;
@@ -549,12 +604,27 @@ ExpandRuleResult expandRule(
     // Children of the reverse direction are named _reverse_<rule>_v<n>.
     if (rule.isBidirectional() && rule.getRates().size() == 2 &&
         !rule.hasDrivingWork()) {
+        std::vector<std::string> reverseModifiers;
+        reverseModifiers.reserve(rule.getModifiers().size());
+        for (const auto& mod : rule.getModifiers()) {
+            std::string transformed = mod;
+            if (mod.find("exclude_reactants") == 0) {
+                transformed.replace(0, 17, "exclude_products");
+            } else if (mod.find("include_reactants") == 0) {
+                transformed.replace(0, 17, "include_products");
+            } else if (mod.find("exclude_products") == 0) {
+                transformed.replace(0, 16, "exclude_reactants");
+            } else if (mod.find("include_products") == 0) {
+                transformed.replace(0, 16, "include_reactants");
+            }
+            reverseModifiers.push_back(std::move(transformed));
+        }
         ReactionRule forward(rule.getRuleName(), rule.getLabel(), rule.getReactants(),
                              rule.getProducts(), {rule.getRates()[0]}, rule.getModifiers(),
                              false, rule.getReactantPatterns(), rule.getProductPatterns());
         ReactionRule reverse("_reverse_" + rule.getRuleName(), "_reverse_" + rule.getLabel(),
                              rule.getProducts(), rule.getReactants(), {rule.getRates()[1]},
-                             rule.getModifiers(), false, rule.getProductPatterns(),
+                             std::move(reverseModifiers), false, rule.getProductPatterns(),
                              rule.getReactantPatterns());
         forward.setHasScopePrefix(rule.hasScopePrefix());
         reverse.setHasScopePrefix(rule.hasScopePrefix());
@@ -601,15 +671,13 @@ ExpandRuleResult expandRule(
                 rmatches[ipatt].push_back(std::move(selfEmbed));
             }
         } else {
-            // Non-safe: add self-embedding only if pattern is NOT isomorphic
-            // to any species in sgList (Perl lines 343-362)
+            // Non-safe: add self-embedding only if pattern is NOT exactly
+            // isomorphic to any species in sgList (Perl lines 343-362).
+            // A wildcard pattern such as A(s) is strictly more general than
+            // A(s~u) and must keep its particle self-embedding.
             bool isIsomorph = false;
             for (const auto& sg : sgList) {
-                // A pattern without a compartment also matches particles in
-                // compartments the population does not lump, so it is not
-                // isomorphic to @EC:L(r) even when the graphs are.
-                if (sg.getCompartment() != patt.getCompartment()) continue;
-                if (hasSubgraphIso(sg.getGraph(), patt.getGraph())) {
+                if (arePatternsExactlyIsomorphic(patt, sg)) {
                     isIsomorph = true;
                     break;
                 }
@@ -631,10 +699,11 @@ ExpandRuleResult expandRule(
         // Find all embeddings of pattern into each species graph in sgList
         // (Perl lines 367-368)
         for (std::size_t si = 0; si < sgList.size(); ++si) {
-            // Particle graph isomorphism ignores compartment annotations, but
-            // a compartment-qualified rule pattern can only be represented by
-            // the population that lumps particles in that same compartment.
-            if (!patt.getCompartment().empty() &&
+            // A species-level prefix compartment restricts the entire complex's
+            // compartment; per-molecule suffix compartments are checked on each
+            // molecule node by UllmannSGIso.
+            if (patt.isCompartmentPrefix() &&
+                !patt.getCompartment().empty() &&
                 patt.getCompartment() != sgList[si].getCompartment()) {
                 continue;
             }
@@ -770,6 +839,14 @@ ExpandRuleResult expandRule(
         // 739-745), computed from exact rule automorphisms including both
         // inter-pattern permutations and within-pattern reaction-center
         // symmetries.
+        const bool ruleIsTotalRate = std::any_of(
+            rule.getModifiers().begin(), rule.getModifiers().end(),
+            [](const std::string& mod) {
+                std::string lower = mod;
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                return lower == "totalrate";
+            });
         const double parentScale = ruleSymmetryFactorForRefinement(rule);
         std::unordered_map<std::string, double> factorMap;
         std::fill(indices.begin(), indices.end(), 0);
@@ -790,8 +867,13 @@ ExpandRuleResult expandRule(
                     crProducts.push_back(p);
                 std::string sid = buildStringID(
                     crReactants, crProducts, rule.getProductPatterns().size());
-                const double childScale = ruleSymmetryFactorForRefinement(*childRule);
-                factorMap[sid] += parentScale / childScale;
+                if (ruleIsTotalRate) {
+                    // TotalRate fixes the total channel rate without symmetry scaling.
+                    factorMap[sid] = 1.0;
+                } else {
+                    const double childScale = ruleSymmetryFactorForRefinement(*childRule);
+                    factorMap[sid] += parentScale / childScale;
+                }
             }
 
             std::size_t carry = nReactants;
@@ -813,17 +895,19 @@ ExpandRuleResult expandRule(
         std::sort(childOrder.begin(), childOrder.end());
         for (const auto& [idx, sid] : childOrder) {
             double factor = factorMap.count(sid) ? factorMap[sid] : 1.0;
-            if (std::abs(factor - 1.0) > 1e-12 && idx < result.childRules.size()) {
+            if (!ruleIsTotalRate && std::abs(factor - 1.0) > 1e-12 && idx < result.childRules.size()) {
                 auto& childRule = result.childRules[idx];
                 const auto& rates = childRule.getRates();
                 if (!rates.empty()) {
                     const Expression factorExpr = Expression::number(factor);
                     const Expression origExpr = rates[0];
-                    const Expression newExpr = Expression::binary("*", factorExpr, origExpr);
 
-                    std::vector<Expression> newRates;
-                    if (expressionCanBeParameter(origExpr, model)) {
-                        const std::string rawParamName = origExpr.toString();
+                    auto hoistScaledParameter = [&](const Expression& baseExpr) -> Expression {
+                        const Expression scaled = Expression::binary("*", factorExpr, baseExpr);
+                        if (!expressionCanBeParameter(baseExpr, model)) {
+                            return scaled;
+                        }
+                        const std::string rawParamName = baseExpr.toString();
                         const std::string baseParamName =
                             isValidBnglIdentifier(rawParamName) ? rawParamName : "_rateLaw";
                         std::string newParamName;
@@ -831,10 +915,24 @@ ExpandRuleResult expandRule(
                             newParamName = baseParamName + "_" + std::to_string(suffix);
                             if (!hybridModel.getParameters().contains(newParamName)) break;
                         }
-                        hybridModel.addParameter(Parameter(newParamName, newExpr));
-                        newRates.push_back(Expression::identifier(newParamName));
+                        hybridModel.addParameter(Parameter(newParamName, scaled));
+                        return Expression::identifier(newParamName);
+                    };
+
+                    std::vector<Expression> newRates;
+                    std::string origFnLower;
+                    if (origExpr.kind() == ExpressionKind::Function) {
+                        origFnLower = origExpr.name();
+                        std::transform(origFnLower.begin(), origFnLower.end(), origFnLower.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    }
+                    if ((origFnLower == "sat" || origFnLower == "mm" || origFnLower == "hill") &&
+                        !origExpr.args().empty()) {
+                        std::vector<Expression> scaledArgs = origExpr.args();
+                        scaledArgs[0] = hoistScaledParameter(scaledArgs[0]);
+                        newRates.push_back(Expression::function(origExpr.name(), std::move(scaledArgs)));
                     } else {
-                        newRates.push_back(newExpr);
+                        newRates.push_back(hoistScaledParameter(origExpr));
                     }
                     for (std::size_t i = 1; i < rates.size(); ++i) {
                         newRates.push_back(rates[i]);
@@ -1243,6 +1341,202 @@ std::unique_ptr<ReactionRule> restrictRule(
         for (auto* node : speciesNodes) safeDeleteNode(aggregateGraph, node);
     }
 
+    // ---- Step 3b: Compartment transport on aggregate graph ----
+    // Mirror ReactionRule's species-level prefix transport (including 2D->2D
+    // endocytosis/exocytosis orientation via separatedByVolume) and per-molecule
+    // compartment transport (+ MoveConnected cargo) before splitting products.
+    if (!model.getCompartments().empty()) {
+        std::unordered_map<std::string, int> compDims;
+        std::unordered_map<std::string, std::string> compParents;
+        for (const auto& c : model.getCompartments()) {
+            compDims[c.getName()] = c.getDimension();
+            if (!c.getParent().empty()) {
+                compParents[c.getName()] = c.getParent();
+            }
+        }
+        auto getOutside = [&](const std::string& comp) -> std::string {
+            auto it = compParents.find(comp);
+            return it != compParents.end() ? it->second : std::string();
+        };
+        auto getInside = [&](const std::string& comp) -> std::string {
+            for (const auto& [child, parent] : compParents) {
+                if (parent == comp) return child;
+            }
+            return {};
+        };
+        auto separatedByVolumeLocal = [&](const std::string& c1, const std::string& c2) -> int {
+            auto d1 = compDims.find(c1);
+            auto d2 = compDims.find(c2);
+            if (d1 == compDims.end() || d2 == compDims.end()) return 0;
+            if (d1->second != 2 || d2->second != 2) return 0;
+            const std::string out1 = getOutside(c1);
+            const std::string out2 = getOutside(c2);
+            if (!out1.empty() && !out2.empty() && out1 == out2 &&
+                !getInside(c1).empty() && !getInside(c2).empty()) {
+                return -1;
+            }
+            if (!out2.empty()) {
+                const std::string out2Out = getOutside(out2);
+                if (!out2Out.empty() && out2Out == c1 &&
+                    !getInside(c2).empty() && !out1.empty()) {
+                    return 1;
+                }
+            }
+            if (!out1.empty()) {
+                const std::string out1Out = getOutside(out1);
+                if (!out1Out.empty() && out1Out == c2 &&
+                    !getInside(c1).empty() && !out2.empty()) {
+                    return 1;
+                }
+            }
+            return 0;
+        };
+
+        const auto& molMappings = rule.getMoleculeMappings();
+        std::unordered_set<BNGcore::Node*> aggNodes(aggregateGraph.begin(), aggregateGraph.end());
+
+        // 1. Species-level prefix transport (1-to-1 reactant -> product pattern)
+        for (std::size_t rpi = 0; rpi < nReactants && rpi < cloneMaps.size(); ++rpi) {
+            if (!reactantPatterns[rpi].isCompartmentPrefix()) continue;
+            const std::string& compR = reactantPatterns[rpi].getCompartment();
+            if (compR.empty()) continue;
+
+            const std::size_t rMolCount = countMolecules(reactantPatterns[rpi].getGraph());
+            if (rMolCount == 0) continue;
+            std::set<std::size_t> mappedProdPatterns;
+            std::size_t mappedRMols = 0;
+            for (const auto& [pRef, rRef] : molMappings) {
+                if (rRef.patternIndex == rpi) {
+                    mappedProdPatterns.insert(pRef.patternIndex);
+                    ++mappedRMols;
+                }
+            }
+            if (mappedRMols != rMolCount || mappedProdPatterns.size() != 1) continue;
+            const std::size_t ppi = *mappedProdPatterns.begin();
+            if (ppi >= nProducts || !productPatterns[ppi].isCompartmentPrefix()) continue;
+            const std::size_t pMolCount = countMolecules(productPatterns[ppi].getGraph());
+            if (pMolCount != rMolCount) continue;
+            const std::string& compP = productPatterns[ppi].getCompartment();
+            if (compP.empty() || compP == compR) continue;
+
+            auto dR = compDims.find(compR);
+            auto dP = compDims.find(compP);
+            if (dR == compDims.end() || dP == compDims.end() || dR->second != dP->second) continue;
+
+            std::unordered_map<std::string, std::string> compMap;
+            compMap[compR] = compP;
+            if (dR->second == 2) {
+                const int cytosis = separatedByVolumeLocal(compR, compP);
+                if (cytosis == 0) {
+                    return nullptr;
+                }
+                std::string outsideR = getOutside(compR);
+                std::string insideR = getInside(compR);
+                std::string outsideP = getOutside(compP);
+                std::string insideP = getInside(compP);
+                if (cytosis == 1) {
+                    std::swap(insideP, outsideP);
+                }
+                if (!outsideR.empty() && !outsideP.empty()) compMap[outsideR] = outsideP;
+                if (!insideR.empty() && !insideP.empty()) compMap[insideR] = insideP;
+            }
+            for (const auto& [srcNode, clonedNode] : cloneMaps[rpi]) {
+                (void)srcNode;
+                if (aggNodes.count(clonedNode) == 0 || !isMoleculeNode(*clonedNode)) continue;
+                const auto mapIt = compMap.find(clonedNode->get_compartment());
+                if (mapIt != compMap.end()) {
+                    clonedNode->set_compartment(mapIt->second);
+                }
+            }
+        }
+
+        // 2. Per-molecule suffix compartment transport (+ MoveConnected cargo)
+        auto getPatternMolNode = [](const SpeciesGraph& sg, std::size_t molIdx) -> BNGcore::Node* {
+            std::size_t cur = 0;
+            for (auto it = sg.getGraph().begin(); it != sg.getGraph().end(); ++it) {
+                if (!isMoleculeNode(**it)) continue;
+                if (cur++ == molIdx) return *it;
+            }
+            return nullptr;
+        };
+        std::unordered_map<BNGcore::Node*, std::pair<std::string, std::string>> movedMols;
+        for (const auto& [pRef, rRef] : molMappings) {
+            if (pRef.patternIndex >= nProducts || rRef.patternIndex >= nReactants ||
+                rRef.patternIndex >= cloneMaps.size()) {
+                continue;
+            }
+            BNGcore::Node* pMol = getPatternMolNode(productPatterns[pRef.patternIndex], pRef.moleculeIndex);
+            BNGcore::Node* rMol = getPatternMolNode(reactantPatterns[rRef.patternIndex], rRef.moleculeIndex);
+            if (!pMol || !rMol) continue;
+            const std::string& pComp = pMol->get_compartment();
+            const std::string& rComp = rMol->get_compartment();
+            if (pComp.empty() || pComp == rComp) continue;
+            BNGcore::Node* targetMol = matches[rRef.patternIndex].mapf(rMol);
+            if (!targetMol) continue;
+            auto cloneIt = cloneMaps[rRef.patternIndex].find(targetMol);
+            if (cloneIt == cloneMaps[rRef.patternIndex].end()) continue;
+            BNGcore::Node* aggMol = cloneIt->second;
+            if (aggNodes.count(aggMol) == 0) continue;
+            const std::string origComp = aggMol->get_compartment();
+            aggMol->set_compartment(pComp);
+            movedMols[aggMol] = {origComp, pComp};
+        }
+        bool hasMoveConnected = false;
+        for (const auto& mod : rule.getModifiers()) {
+            std::string lower = mod;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower == "moveconnected") {
+                hasMoveConnected = true;
+                break;
+            }
+        }
+        if (hasMoveConnected && !movedMols.empty()) {
+            std::unordered_set<BNGcore::Node*> patternAggMols;
+            for (std::size_t pi = 0; pi < nReactants && pi < cloneMaps.size(); ++pi) {
+                for (auto it = reactantPatterns[pi].getGraph().begin();
+                     it != reactantPatterns[pi].getGraph().end(); ++it) {
+                    if (!isMoleculeNode(**it)) continue;
+                    BNGcore::Node* t = matches[pi].mapf(*it);
+                    if (!t) continue;
+                    auto cIt = cloneMaps[pi].find(t);
+                    if (cIt != cloneMaps[pi].end()) patternAggMols.insert(cIt->second);
+                }
+            }
+            for (const auto& [seedMol, compPair] : movedMols) {
+                const std::string& origComp = compPair.first;
+                const std::string& dstComp = compPair.second;
+                std::queue<BNGcore::Node*> q;
+                std::unordered_set<BNGcore::Node*> visited;
+                q.push(seedMol);
+                visited.insert(seedMol);
+                while (!q.empty()) {
+                    BNGcore::Node* mol = q.front();
+                    q.pop();
+                    for (auto ce = mol->edges_out_begin(); ce != mol->edges_out_end(); ++ce) {
+                        if (!isComponentNode(**ce)) continue;
+                        for (auto be = (*ce)->edges_out_begin(); be != (*ce)->edges_out_end(); ++be) {
+                            if (!isBondNode(**be)) continue;
+                            const std::string bs = (*be)->get_state().get_BNG2_string();
+                            if (bs != "!+" && bs != "+") continue;
+                            for (auto pce = (*be)->edges_in_begin(); pce != (*be)->edges_in_end(); ++pce) {
+                                if (*pce == *ce) continue;
+                                for (auto pme = (*pce)->edges_in_begin(); pme != (*pce)->edges_in_end(); ++pme) {
+                                    if (!isMoleculeNode(**pme) || visited.count(*pme)) continue;
+                                    visited.insert(*pme);
+                                    if (patternAggMols.count(*pme)) continue;
+                                    if (!origComp.empty() && (*pme)->get_compartment() != origComp) continue;
+                                    (*pme)->set_compartment(dstComp);
+                                    q.push(*pme);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Split aggregate into product species graphs
     auto products = splitConnected(aggregateGraph);
 
@@ -1367,6 +1661,279 @@ std::unique_ptr<ReactionRule> restrictRule(
         }
     }
 
+    // ---- Step 4b: Evaluate include/exclude filters on concrete species ----
+    // Concrete population complexes lose their particle structure once replaced
+    // by Pop(), so include_*/exclude_* modifiers targeting population slots must
+    // be evaluated here (rejecting invalid instances and dropping satisfied
+    // filters on population slots).
+    std::vector<bool> productMatchesPopulation(products.size(), false);
+    if (params.populationParticleGraphs && params.populationGraphs) {
+        const auto count = std::min(params.populationParticleGraphs->size(),
+                                    params.populationGraphs->size());
+        for (std::size_t ip = 0; ip < products.size(); ++ip) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& particlePattern = (*params.populationParticleGraphs)[i];
+                if ((!products[ip].getCompartment().empty() &&
+                     products[ip].getCompartment() != particlePattern.getCompartment()) ||
+                    !particlePattern.graphIsomorphicTo(products[ip].getGraph())) {
+                    continue;
+                }
+                productMatchesPopulation[ip] = true;
+                break;
+            }
+        }
+    }
+    const bool allReactantsConcrete = !ruleInstance.empty() &&
+        std::all_of(ruleInstance.begin(), ruleInstance.end(),
+                    [](const ReactionRule::EmbeddingResult& e) {
+                        return e.speciesIndex != static_cast<std::size_t>(-1);
+                    });
+
+    auto trimSpaces = [](std::string s) {
+        const auto first = s.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return std::string();
+        const auto last = s.find_last_not_of(" \t\r\n");
+        return s.substr(first, last - first + 1);
+    };
+
+    auto filterTokenMatchesSpecies = [&](std::string token, const SpeciesGraph& sg) -> bool {
+        token = trimSpaces(token);
+        if (token.empty()) return false;
+        // Optional species-level @COMP: prefix
+        std::string reqPrefixComp;
+        if (token.front() == '@') {
+            const auto colon = token.find(':');
+            if (colon != std::string::npos) {
+                reqPrefixComp = trimSpaces(token.substr(1, colon - 1));
+                token = trimSpaces(token.substr(colon + 1));
+                if (!token.empty() && token.front() == ':') token.erase(0, 1);
+            }
+        }
+        if (!reqPrefixComp.empty() && sg.getCompartment() != reqPrefixComp) {
+            return false;
+        }
+        // Split complex pattern on top-level '.' into molecule specs.
+        std::vector<std::string> molSpecs;
+        {
+            int depth = 0;
+            std::size_t start = 0;
+            for (std::size_t i = 0; i <= token.size(); ++i) {
+                if (i < token.size() && token[i] == '(') ++depth;
+                else if (i < token.size() && token[i] == ')') --depth;
+                else if (i == token.size() || (token[i] == '.' && depth == 0)) {
+                    auto part = trimSpaces(token.substr(start, i - start));
+                    if (!part.empty()) molSpecs.push_back(std::move(part));
+                    start = i + 1;
+                }
+            }
+        }
+        if (molSpecs.empty()) return false;
+
+        // Collect all molecule nodes in sg
+        std::vector<const BNGcore::Node*> sgMols;
+        for (auto it = sg.getGraph().begin(); it != sg.getGraph().end(); ++it) {
+            if (isMoleculeNode(**it)) sgMols.push_back(*it);
+        }
+
+        // Check if a single molecule spec (Name[@C][(comp~state!bond,...)][@C]) matches a node.
+        auto molSpecMatchesNode = [&](std::string spec, const BNGcore::Node* molNode) -> bool {
+            std::string reqMolComp;
+            const auto lparen = spec.find('(');
+            const auto rparen = spec.rfind(')');
+            std::string head = (lparen == std::string::npos) ? spec : spec.substr(0, lparen);
+            std::string compsPart;
+            if (lparen != std::string::npos && rparen != std::string::npos && rparen > lparen) {
+                compsPart = spec.substr(lparen + 1, rparen - lparen - 1);
+                if (rparen + 1 < spec.size() && spec[rparen + 1] == '@') {
+                    reqMolComp = trimSpaces(spec.substr(rparen + 2));
+                }
+            }
+            const auto atHead = head.find('@');
+            if (atHead != std::string::npos) {
+                reqMolComp = trimSpaces(head.substr(atHead + 1));
+                head = head.substr(0, atHead);
+            }
+            const std::string molName = trimSpaces(head);
+            if (molNode->get_type().get_type_name() != molName) return false;
+            if (!reqMolComp.empty()) {
+                const std::string actualComp =
+                    molNode->get_compartment().empty() ? sg.getCompartment() : molNode->get_compartment();
+                if (actualComp != reqMolComp) return false;
+            }
+            compsPart = trimSpaces(compsPart);
+            if (compsPart.empty()) return true;
+
+            // Match each specified component constraint against distinct components of molNode
+            std::vector<std::string> compSpecs;
+            {
+                std::size_t start = 0;
+                for (std::size_t i = 0; i <= compsPart.size(); ++i) {
+                    if (i == compsPart.size() || compsPart[i] == ',') {
+                        auto cs = trimSpaces(compsPart.substr(start, i - start));
+                        if (!cs.empty()) compSpecs.push_back(std::move(cs));
+                        start = i + 1;
+                    }
+                }
+            }
+            std::vector<const BNGcore::Node*> nodeComps;
+            for (auto e = molNode->edges_out_begin(); e != molNode->edges_out_end(); ++e) {
+                if (isComponentNode(**e)) nodeComps.push_back(*e);
+            }
+            std::vector<bool> usedComp(nodeComps.size(), false);
+            for (const auto& cs : compSpecs) {
+                const auto tilde = cs.find('~');
+                const auto bang = cs.find('!');
+                const std::size_t nameEnd = std::min(tilde, bang);
+                const std::string cName = trimSpaces(cs.substr(0, nameEnd));
+                std::string reqState;
+                if (tilde != std::string::npos) {
+                    const std::size_t stEnd = (bang != std::string::npos && bang > tilde) ? bang : cs.size();
+                    reqState = trimSpaces(cs.substr(tilde + 1, stEnd - tilde - 1));
+                }
+                std::string reqBond = (bang != std::string::npos) ? trimSpaces(cs.substr(bang + 1)) : std::string();
+
+                bool matchedComp = false;
+                for (std::size_t ci = 0; ci < nodeComps.size(); ++ci) {
+                    if (usedComp[ci]) continue;
+                    const auto* cNode = nodeComps[ci];
+                    if (cNode->get_type().get_type_name() != cName) continue;
+                    if (!reqState.empty() && reqState != "?") {
+                        std::string st = cNode->get_state().get_BNG2_string();
+                        if (!st.empty() && st.front() == '~') st.erase(0, 1);
+                        if (st != reqState) continue;
+                    }
+                    if (reqBond != "?") {
+                        std::size_t boundCount = 0;
+                        for (auto be = cNode->edges_out_begin(); be != cNode->edges_out_end(); ++be) {
+                            if (isBondNode(**be) && (*be)->get_state() == BNGcore::BOUND_STATE) {
+                                ++boundCount;
+                            }
+                        }
+                        if (reqBond.empty()) {
+                            if (boundCount != 0) continue;
+                        } else if (reqBond == "+") {
+                            if (boundCount == 0) continue;
+                        } else {
+                            if (boundCount == 0) continue;
+                        }
+                    }
+                    usedComp[ci] = true;
+                    matchedComp = true;
+                    break;
+                }
+                if (!matchedComp) return false;
+            }
+            return true;
+        };
+
+        // Backtrack to assign distinct molecule nodes in sg to each spec in molSpecs
+        std::vector<bool> usedMol(sgMols.size(), false);
+        std::function<bool(std::size_t)> matchMols = [&](std::size_t idx) -> bool {
+            if (idx == molSpecs.size()) return true;
+            for (std::size_t mi = 0; mi < sgMols.size(); ++mi) {
+                if (usedMol[mi]) continue;
+                if (!molSpecMatchesNode(molSpecs[idx], sgMols[mi])) continue;
+                usedMol[mi] = true;
+                if (matchMols(idx + 1)) return true;
+                usedMol[mi] = false;
+            }
+            return false;
+        };
+        return matchMols(0);
+    };
+
+    std::vector<std::string> filteredModifiers;
+    filteredModifiers.reserve(rule.getModifiers().size());
+    for (const auto& mod : rule.getModifiers()) {
+        bool isFilter = false;
+        bool isInclude = false;
+        bool isProduct = false;
+        if (mod.rfind("include_reactants(", 0) == 0 || mod.rfind("include_reactants (", 0) == 0) {
+            isFilter = true; isInclude = true; isProduct = false;
+        } else if (mod.rfind("exclude_reactants(", 0) == 0 || mod.rfind("exclude_reactants (", 0) == 0) {
+            isFilter = true; isInclude = false; isProduct = false;
+        } else if (mod.rfind("include_products(", 0) == 0 || mod.rfind("include_products (", 0) == 0) {
+            isFilter = true; isInclude = true; isProduct = true;
+        } else if (mod.rfind("exclude_products(", 0) == 0 || mod.rfind("exclude_products (", 0) == 0) {
+            isFilter = true; isInclude = false; isProduct = true;
+        }
+        if (!isFilter) {
+            filteredModifiers.push_back(mod);
+            continue;
+        }
+        const auto lparen = mod.find('(');
+        const auto rparen = mod.rfind(')');
+        if (lparen == std::string::npos || rparen == std::string::npos || rparen <= lparen) {
+            filteredModifiers.push_back(mod);
+            continue;
+        }
+        const std::string inner = mod.substr(lparen + 1, rparen - lparen - 1);
+        std::vector<std::string> parts;
+        {
+            int depth = 0;
+            std::size_t start = 0;
+            for (std::size_t i = 0; i <= inner.size(); ++i) {
+                if (i < inner.size() && inner[i] == '(') ++depth;
+                else if (i < inner.size() && inner[i] == ')') --depth;
+                else if (i == inner.size() || (inner[i] == ',' && depth == 0)) {
+                    parts.push_back(trimSpaces(inner.substr(start, i - start)));
+                    start = i + 1;
+                }
+            }
+        }
+        if (parts.size() < 2) {
+            filteredModifiers.push_back(mod);
+            continue;
+        }
+        std::size_t slotIdx = 0;
+        try {
+            const long long parsedIdx = std::stoll(parts[0]);
+            if (parsedIdx < 1) {
+                filteredModifiers.push_back(mod);
+                continue;
+            }
+            slotIdx = static_cast<std::size_t>(parsedIdx - 1);
+        } catch (...) {
+            filteredModifiers.push_back(mod);
+            continue;
+        }
+
+        if (!isProduct) {
+            if (slotIdx < reactants.size() && slotIdx < ruleInstance.size() &&
+                ruleInstance[slotIdx].speciesIndex != static_cast<std::size_t>(-1)) {
+                bool anyMatched = false;
+                for (std::size_t pi = 1; pi < parts.size(); ++pi) {
+                    if (filterTokenMatchesSpecies(parts[pi], reactants[slotIdx])) {
+                        anyMatched = true;
+                        break;
+                    }
+                }
+                const bool passes = isInclude ? anyMatched : !anyMatched;
+                if (!passes) return nullptr;
+                // Statically resolved on this concrete population slot: omit from child rule.
+                continue;
+            }
+        } else {
+            if (slotIdx < products.size() &&
+                (productMatchesPopulation[slotIdx] || allReactantsConcrete)) {
+                bool anyMatched = false;
+                for (std::size_t pi = 1; pi < parts.size(); ++pi) {
+                    if (filterTokenMatchesSpecies(parts[pi], products[slotIdx])) {
+                        anyMatched = true;
+                        break;
+                    }
+                }
+                const bool passes = isInclude ? anyMatched : !anyMatched;
+                if (!passes) return nullptr;
+                if (productMatchesPopulation[slotIdx]) {
+                    // Product becomes a population type: omit satisfied filter from child rule.
+                    continue;
+                }
+            }
+        }
+        filteredModifiers.push_back(mod);
+    }
+
     // ---- Step 5: Replace complete mapped complexes with populations ----
     if (params.populationParticleGraphs && params.populationGraphs) {
         const auto count = std::min(params.populationParticleGraphs->size(),
@@ -1435,11 +2002,8 @@ std::unique_ptr<ReactionRule> restrictRule(
         rates.push_back(r);
     }
 
-    // Copy modifiers, handling include/exclude for population reactants/products
-    std::vector<std::string> modifiers;
-    for (const auto& mod : rule.getModifiers()) {
-        modifiers.push_back(mod);
-    }
+    // Copy modifiers (with population-resolved include/exclude filters already processed)
+    std::vector<std::string> modifiers = std::move(filteredModifiers);
 
     // Build the child rule
     auto childRule = std::make_unique<ReactionRule>(

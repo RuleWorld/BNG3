@@ -1282,7 +1282,7 @@ std::string formatNetExpression(const ast::Expression& expr, const ast::Model& m
     }
     case Kind::ObservableRef: {
         if (expr.args().empty()) {
-            return expr.name() + "()";
+            return expr.name();
         }
         return expr.name() + "(" + joinArgs(expr.args()) + ")";
     }
@@ -1624,6 +1624,20 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
     std::unordered_map<std::string, DerivedRateInfo> derived;
     int rateLawCounter = 1;
     const compile::CompiledModel compiledModel(model);
+    const engine::ObservableProjection observableProjection(compiledModel);
+    auto evaluateObservableCountOnSpecies = [&](const std::string& obsName,
+                                                std::size_t speciesIdx) -> std::size_t {
+        if (speciesIdx >= network.species.size()) return 0;
+        const auto& sp = network.species.get(speciesIdx);
+        for (std::size_t obsIdx = 0; obsIdx < observableProjection.size(); ++obsIdx) {
+            if (observableProjection.name(obsIdx) == obsName) {
+                const int w = observableProjection.weight(
+                    obsIdx, sp.getSpeciesGraph().getGraph(), sp.getCompartment());
+                return w > 0 ? static_cast<std::size_t>(w) : 0;
+            }
+        }
+        return 0;
+    };
 
     // Helper: Check if expression is a bare identifier (parameter or function name,
     // NOT a bare numeric literal like 0.01 which BNG2 .net requires wrapped in a rateLaw parameter).
@@ -2068,21 +2082,11 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                             }
                         }
                     } else {
-                        // No local suffix — use total species-level observable counts
+                        // No local suffix — use species-level observable counts
+                        // respecting Species vs Molecules semantics and quantifiers.
                         for (const auto& localObsName : localObsNames) {
-                            std::size_t obsCount = 0;
-                            for (const auto& obs : model.getObservables()) {
-                                if (obs.getName() != localObsName) continue;
-                                for (const auto& patternText : obs.getPatterns()) {
-                                    const auto& speciesGraph = network.species.get(speciesIdx).getSpeciesGraph().getGraph();
-                                    if (speciesGraph.empty()) continue;
-                                    auto pattern = parseObservablePattern(patternText, const_cast<ast::Model&>(model));
-                                    BNGcore::UllmannSGIso matcher(pattern, speciesGraph);
-                                    BNGcore::List<BNGcore::Map> maps;
-                                    obsCount += matcher.find_maps(maps);
-                                }
-                                break;
-                            }
+                            const std::size_t obsCount =
+                                evaluateObservableCountOnSpecies(localObsName, speciesIdx);
                             for (const auto& farg : formalArgs) {
                                 std::string pat = localObsName + "(" + farg + ")";
                                 std::string::size_type pos = 0;
@@ -2212,19 +2216,8 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                                 }
                             } else {
                                 for (const auto& obsName : revObsNames) {
-                                    std::size_t obsCount = 0;
-                                    for (const auto& obs : model.getObservables()) {
-                                        if (obs.getName() != obsName) continue;
-                                        for (const auto& patternText : obs.getPatterns()) {
-                                            const auto& speciesGraph = network.species.get(speciesIdx).getSpeciesGraph().getGraph();
-                                            if (speciesGraph.empty()) continue;
-                                            auto pattern = parseObservablePattern(patternText, const_cast<ast::Model&>(model));
-                                            BNGcore::UllmannSGIso matcher(pattern, speciesGraph);
-                                            BNGcore::List<BNGcore::Map> maps;
-                                            obsCount += matcher.find_maps(maps);
-                                        }
-                                        break;
-                                    }
+                                    const std::size_t obsCount =
+                                        evaluateObservableCountOnSpecies(obsName, speciesIdx);
                                     for (const auto& farg : revFormalArgs) {
                                         std::string pat = obsName + "(" + farg + ")";
                                         std::string::size_type pos = 0;
@@ -2295,26 +2288,30 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 });
                 continue;
             }
-            if (isModelFunction) {
-                // Keep numeric model functions out of local-rate parameter
-                // synthesis; normal rate serialization preserves the call's
-                // arguments. A forward function rate can still be reversible;
-                // do not skip a complex reverse-rate derivation here.
+            if (isModelFunction && functionRateExprObj.args().empty()) {
+                // Only bare no-arg model functions can be referenced directly
+                // in begin reactions; argument-bearing calls fall through to
+                // derived _rateLaw synthesis. A forward function rate can still
+                // be reversible; derive any compound reverse rate here.
                 if (rule.isBidirectional() && rule.getRates().size() > 1) {
+                    const auto& rawReverseRate = rule.getRates()[1];
                     const auto reverseRateExprObj = ast::partialEvaluate(
-                        rule.getRates()[1], model.getFunctions());
+                        rawReverseRate, model.getFunctions());
                     const std::string reverseRateExpr = reverseRateExprObj.toBnglString();
-                    bool reverseIsModelFunction = false;
-                    if (reverseRateExprObj.kind() == ast::ExpressionKind::Function ||
-                        reverseRateExprObj.kind() == ast::ExpressionKind::ObservableRef) {
+                    bool reverseIsDirectModelFunction = false;
+                    if ((rawReverseRate.kind() == ast::ExpressionKind::Function ||
+                         rawReverseRate.kind() == ast::ExpressionKind::ObservableRef ||
+                         rawReverseRate.kind() == ast::ExpressionKind::Identifier) &&
+                        rawReverseRate.args().empty()) {
                         for (const auto& function : model.getFunctions()) {
-                            if (function.getName() == reverseRateExprObj.name()) {
-                                reverseIsModelFunction = true;
+                            if (function.getName() == rawReverseRate.name() &&
+                                function.getArgs().empty()) {
+                                reverseIsDirectModelFunction = true;
                                 break;
                             }
                         }
                     }
-                    if (!reverseIsModelFunction && !isSimpleExpression(reverseRateExpr)) {
+                    if (!reverseIsDirectModelFunction && !isSimpleExpression(reverseRateExpr)) {
                         const bool reverseAsFunction = isDynamicRateExpression(
                             reverseRateExpr, reverseRateExprObj);
                         const std::string reverseParamName =
@@ -2339,24 +2336,28 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
             if (!rule.isBidirectional() || rule.getRates().size() <= 1) return;
             const std::string reverseRuleName = "_reverse__" + ruleName;
             if (derived.find(reverseRuleName) != derived.end()) return;
+            const auto& rawReverseRate = rule.getRates()[1];
             const auto reverseRateExprObj = ast::partialEvaluate(
-                rule.getRates()[1], model.getFunctions());
+                rawReverseRate, model.getFunctions());
             if (reverseRateExprObj.kind() == ast::ExpressionKind::Function &&
                 builtinRateLawFunctions.count(reverseRateExprObj.name()) > 0) {
                 return;
             }
-            bool reverseIsModelFunction = false;
-            if (reverseRateExprObj.kind() == ast::ExpressionKind::Function ||
-                reverseRateExprObj.kind() == ast::ExpressionKind::ObservableRef) {
+            bool reverseIsDirectModelFunction = false;
+            if ((rawReverseRate.kind() == ast::ExpressionKind::Function ||
+                 rawReverseRate.kind() == ast::ExpressionKind::ObservableRef ||
+                 rawReverseRate.kind() == ast::ExpressionKind::Identifier) &&
+                rawReverseRate.args().empty()) {
                 for (const auto& function : model.getFunctions()) {
-                    if (function.getName() == reverseRateExprObj.name()) {
-                        reverseIsModelFunction = true;
+                    if (function.getName() == rawReverseRate.name() &&
+                        function.getArgs().empty()) {
+                        reverseIsDirectModelFunction = true;
                         break;
                     }
                 }
             }
             const std::string reverseRateExpr = reverseRateExprObj.toBnglString();
-            if (!reverseIsModelFunction && !isSimpleExpression(reverseRateExpr)) {
+            if (!reverseIsDirectModelFunction && !isSimpleExpression(reverseRateExpr)) {
                 const bool reverseAsFunction = isDynamicRateExpression(
                     reverseRateExpr, reverseRateExprObj);
                 const std::string reverseParamName =
@@ -2423,13 +2424,20 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
         // because every Arrhenius rule consults it.
         compile::energy::BarrierTable barrierTable;
         if (!model.getBarrierPatterns().empty()) {
+            if (!compile::energy::generalEnergyEnabled()) {
+                throw std::runtime_error(
+                    std::string("model uses barrier patterns but ") +
+                    compile::energy::generalEnergyGateName() + " is not set");
+            }
             std::vector<std::string> barrierDiagnostics;
             const bool built = compile::energy::buildBarrierTable(
                 model,
                 [&](const ast::BarrierPattern& barrier, double& value,
                     std::string& diagnostic) {
                     try {
-                        value = barrier.expression().evaluate(paramResolver, 0.0);
+                        const auto expandedBarrier = ast::partialEvaluate(
+                            barrier.expression(), model.getFunctions());
+                        value = expandedBarrier.evaluate(paramResolver, 0.0);
                     } catch (...) {
                         diagnostic = "transition-state energy is not statically evaluable";
                         return false;
@@ -2574,11 +2582,28 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                     double phi = 0.0;
                     double eact0 = 0.0;
                     try {
+                        std::string phiText = arrhenius->phiArg;
+                        std::string eaText = arrhenius->eaArg;
+                        if (originRule != nullptr && !originRule->getRates().empty()) {
+                            const ast::Expression& origRate =
+                                (reverseDirection && originRule->getRates().size() > 1 &&
+                                 originRule->getRates()[1].kind() == ast::ExpressionKind::Function &&
+                                 originRule->getRates()[1].args().size() >= 2)
+                                    ? originRule->getRates()[1]
+                                    : originRule->getRates()[0];
+                            if (origRate.kind() == ast::ExpressionKind::Function &&
+                                origRate.args().size() >= 2) {
+                                phiText = ast::partialEvaluate(
+                                    origRate.args()[0], model.getFunctions()).toString();
+                                eaText = ast::partialEvaluate(
+                                    origRate.args()[1], model.getFunctions()).toString();
+                            }
+                        }
                         const std::string phiExpr = reverseDirection
-                            ? ("1-(" + arrhenius->phiArg + ")")
-                            : arrhenius->phiArg;
+                            ? ("1-(" + phiText + ")")
+                            : phiText;
                         phi = evaluateExpressionString(phiExpr, paramResolver);
-                        eact0 = evaluateExpressionString(arrhenius->eaArg, paramResolver);
+                        eact0 = evaluateExpressionString(eaText, paramResolver);
                     } catch (const std::exception& e) {
                         throw std::runtime_error(
                             "Cannot statically evaluate Arrhenius rate law '" +
@@ -3125,14 +3150,12 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
         } else if (derivedFound != derivedRateParams.end()) {
             const auto unitFactor = unitConversionFactor(reaction, model, network);
             const auto unitExpr = unitConversionExpression(reaction, model, network);
-            bool wrotePrefix = false;
+            double combinedFactor = totalRate ? 1.0 : reaction.getFactor();
             if (!totalRate && !absoluteFlux && unitFactor.has_value()) {
-                out << formatDoubleScientific(*unitFactor) << "*";
-                wrotePrefix = true;
+                combinedFactor *= *unitFactor;
             }
-            if (!totalRate && std::abs(reaction.getFactor() - 1.0) >= 1e-9) {
-                out << formatFactor(reaction.getFactor()) << "*";
-                wrotePrefix = true;
+            if (std::abs(combinedFactor - 1.0) >= 1e-9) {
+                out << formatFactor(combinedFactor) << "*";
             }
             out << derivedFound->second.paramName;
             writeDelayMetadata();
@@ -3231,7 +3254,43 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
                     out << ")";
                 }
             } else if (rateExpr.has_value()) {
-                out << formatNetExpression(*rateExpr, model);
+                // If the authored rule rate is a parameterless model function
+                // call that NetworkGenerator partially evaluated onto the
+                // reaction, emit the model function name instead of an inline
+                // compound expression (BNG2 .net syntax requires a symbol).
+                std::string directModelFunctionName;
+                const std::string& origin = reaction.getOriginRuleName();
+                if (!origin.empty()) {
+                    const bool isRev = origin.rfind("_reverse__", 0) == 0;
+                    const std::string baseOrigin = isRev
+                        ? origin.substr(std::string("_reverse__").size())
+                        : origin;
+                    for (const auto& rule : model.getReactionRules()) {
+                        if (rule.getRuleName() != baseOrigin) continue;
+                        const std::size_t rateIdx = isRev ? 1u : 0u;
+                        if (rateIdx < rule.getRates().size()) {
+                            const auto& origRate = rule.getRates()[rateIdx];
+                            if ((origRate.kind() == ast::ExpressionKind::Function ||
+                                 origRate.kind() == ast::ExpressionKind::ObservableRef ||
+                                 origRate.kind() == ast::ExpressionKind::Identifier) &&
+                                origRate.args().empty()) {
+                                for (const auto& func : model.getFunctions()) {
+                                    if (func.getName() == origRate.name() &&
+                                        func.getArgs().empty()) {
+                                        directModelFunctionName = func.getName();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (!directModelFunctionName.empty()) {
+                    out << directModelFunctionName;
+                } else {
+                    out << formatNetExpression(*rateExpr, model);
+                }
             } else {
                 out << reaction.getRateLaw();
             }

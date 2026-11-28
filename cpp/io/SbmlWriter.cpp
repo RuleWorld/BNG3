@@ -25,6 +25,7 @@
 #include "engine/ObservableProjection.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
 #include "io/NetWriter.hpp"
+#include "io/TfunReader.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/TotalRate.hpp"
 #include "ast/ModelFunctionEvaluator.hpp"
@@ -1575,8 +1576,15 @@ std::string SbmlWriter::exprToMathML(
         }
 
         case ast::ExpressionKind::TableFunction: {
-            const auto& xValues = node.tableXValues();
-            const auto& yValues = node.tableYValues();
+            std::vector<double> loadedX;
+            std::vector<double> loadedY;
+            if (node.tableXValues().empty() && !node.tableFilePath().empty()) {
+                const auto table = TfunReader::read(node.tableFilePath());
+                loadedX = table.times;
+                loadedY = table.values;
+            }
+            const auto& xValues = loadedX.empty() ? node.tableXValues() : loadedX;
+            const auto& yValues = loadedY.empty() ? node.tableYValues() : loadedY;
             if (xValues.empty() || xValues.size() != yValues.size()) {
                 throw std::invalid_argument(
                     "SBML writer cannot lower an empty or mismatched BNGL table function");
@@ -1637,23 +1645,22 @@ std::string SbmlWriter::exprToMathML(
                         << emitNumber(yValues[index], valueIndent + "  ")
                         << valueIndent << "  <apply>\n"
                         << valueIndent << "    <times/>\n"
+                        << valueIndent << "    <apply>\n"
+                        << valueIndent << "      <divide/>\n"
                         << valueIndent << "      <apply>\n"
-                        << valueIndent << "        <divide/>\n"
-                        << valueIndent << "          <apply>\n"
-                        << valueIndent << "            <minus/>\n"
-                        << emit(counter, valueIndent + "            ", false)
-                        << emitNumber(xValues[index], valueIndent + "            ")
-                        << valueIndent << "          </apply>\n"
-                        << emitNumber(denominator, valueIndent + "          ")
-                        << valueIndent << "        </apply>\n"
-                        << valueIndent << "        <apply>\n"
-                        << valueIndent << "          <minus/>\n"
-                        << emitNumber(yValues[index + 1], valueIndent + "          ")
-                        << emitNumber(yValues[index], valueIndent + "          ")
-                        << valueIndent << "        </apply>\n"
+                        << valueIndent << "        <minus/>\n"
+                        << emit(counter, valueIndent + "        ", false)
+                        << emitNumber(xValues[index], valueIndent + "        ")
                         << valueIndent << "      </apply>\n"
+                        << emitNumber(denominator, valueIndent + "      ")
                         << valueIndent << "    </apply>\n"
-                        << valueIndent << "  </apply>\n";
+                        << valueIndent << "    <apply>\n"
+                        << valueIndent << "      <minus/>\n"
+                        << emitNumber(yValues[index + 1], valueIndent + "      ")
+                        << emitNumber(yValues[index], valueIndent + "      ")
+                        << valueIndent << "    </apply>\n"
+                        << valueIndent << "  </apply>\n"
+                        << valueIndent << "</apply>\n";
                 }
                 out << emitCondition(xValues[index + 1], valueIndent)
                     << pieceIndent << "</piece>\n";

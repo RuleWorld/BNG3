@@ -32,12 +32,18 @@ struct BarrierCenter {
     std::string label;
 };
 
-// Extracts the reaction center of a single barrier transition.
+// Extracts the reaction center of a single transition or rule.
 // Returns false and fills `diagnostic` when the rewrite is not a single
 // supported state change or bond change.
 bool compileBarrierCenter(
     const ast::ReactionRule& transition,
     ReactionCenterKey& key,
+    std::string& diagnostic);
+
+// Validates that a declared barrier pattern has no extra context molecules,
+// compartments, or unsupported center/spectator constraints.
+bool validateUnconditionalBarrierTransition(
+    const ast::ReactionRule& transition,
     std::string& diagnostic);
 
 // Builds the barrier table for a whole model.
