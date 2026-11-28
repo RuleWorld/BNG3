@@ -130,8 +130,9 @@ bool isHybridSimulationAction(const std::string& name) {
 /// It reaches the same population-aware event loop and is supported on HPP
 /// models for the same reason.
 bool isHybridNfsimAction(const std::string& requested) {
-    if (hybridActionName(requested) == "simulate_nf") return true;
-    if (hybridActionName(requested) != "simulate") return false;
+    const auto actionName = hybridActionName(requested);
+    if (actionName == "simulate_nf" || actionName == "simulate_rm") return true;
+    if (actionName != "simulate") return false;
 
     std::string compact;
     compact.reserve(requested.size());
@@ -142,7 +143,9 @@ bool isHybridNfsimAction(const std::string& requested) {
     for (const std::string option : {
              "method=>nf", "method=>\"nf\"", "method=>'nf'",
              "method=>nfnext", "method=>\"nfnext\"", "method=>'nfnext'",
-             "method=>nfcore", "method=>\"nfcore\"", "method=>'nfcore'"}) {
+             "method=>nfcore", "method=>\"nfcore\"", "method=>'nfcore'",
+             "method=>rm", "method=>\"rm\"", "method=>'rm'",
+             "method=>rulemonkey", "method=>\"rulemonkey\"", "method=>'rulemonkey'"}) {
         std::size_t position = compact.find(option);
         while (position != std::string::npos && position != 0 &&
                compact[position - 1] != '{' && compact[position - 1] != ',') {
@@ -1930,6 +1933,9 @@ std::string resolveSimulationMethod(const ast::Action& action) {
     if (name == "simulate_ssa") {
         return "ssa";
     }
+    if (name == "simulate_rm") {
+        return "rm";
+    }
 
     std::string method = lowercase(stripQuotes(readArgument(action, "method", "ode")));
     if (method == "ode") {
@@ -1938,8 +1944,12 @@ std::string resolveSimulationMethod(const ast::Action& action) {
     if (method == "pla") {
         return "pla";
     }
-    if (method == "nf" || method == "nfnext" || method == "nfcore") {
+    if (method == "nf" || method == "nfnext" || method == "nfcore" ||
+        method == "rm") {
         return method;
+    }
+    if (method == "rulemonkey") {
+        return "rm";
     }
     if (method == "nfcore2") {
         throw std::runtime_error(
@@ -1954,7 +1964,8 @@ std::string resolveSimulationMethod(const ast::Action& action) {
 }
 
 bool isNetworkFreeMethod(const std::string& method) {
-    return method == "nf" || method == "nfnext" || method == "nfcore";
+    return method == "nf" || method == "nfnext" || method == "nfcore" ||
+           method == "rm";
 }
 
 std::optional<std::size_t> findSpeciesIndex(
@@ -3105,12 +3116,11 @@ void runSimulation(
     const auto steadyStateTolText = readArgument(action, "steady_state_tol", "");
     if (!steadyStateTolText.empty()) {
         opts.steadyStateTol = parseScalarValue(steadyStateTolText, model);
-        if (!std::isfinite(opts.steadyStateTol) || opts.steadyStateTol <= 0.0) {
-            throw std::runtime_error(
-                "steady_state_tol must be finite and positive");
-        }
     } else if (compiledOptions != nullptr && compiledOptions->steadyStateTol.has_value()) {
         opts.steadyStateTol = *compiledOptions->steadyStateTol;
+    }
+    if (const auto decision = bng::compile::positiveToleranceError(opts.steadyStateTol)) {
+        throw std::runtime_error("steady_state_tol " + *decision);
     }
 
     // Parse stop_if expression (BNG2 parity)
@@ -3495,8 +3505,18 @@ void runSimulation(
             } catch (...) {}
         }
         for (const auto& comp : model.getCompartments()) {
-            point.parameters[std::string("\x1f__bng3_comp_vol__") + comp.getName()] =
-                comp.getVolume();
+            double vol = comp.getVolume();
+            if (comp.getVolumeExpression().has_value()) {
+                try {
+                    vol = comp.getVolumeExpression()->evaluate(
+                        [&](const std::string& pName) {
+                            return model.getParameters().evaluate(
+                                pName, session.currentTime);
+                        },
+                        session.currentTime);
+                } catch (...) {}
+            }
+            point.parameters[std::string("\x1f__bng3_comp_vol__") + comp.getName()] = vol;
         }
         if (!session.history.empty() &&
             std::abs(session.history.back().time - point.time) <= 1e-14) {
@@ -4354,6 +4374,10 @@ void executeActionsWithState(ast::Model& model,
         }
         if (!stripQuotes(trim(readArgument(action, "nfsim_exec", ""))).empty()) {
             throw std::runtime_error("NFnext action does not support 'nfsim_exec'");
+        }
+        if (!stripQuotes(trim(readArgument(action, "stop_if", ""))).empty()) {
+            throw std::runtime_error(
+                "NFnext action does not support 'stop_if'; use a finite-network method (ode, ssa, psa, or pla) instead");
         }
         for (const char* nfcoreOnlyOption :
              {"param", "utl", "equil", "gml", "nocslf", "pcg", "notf",
@@ -5236,7 +5260,21 @@ void executeActionsWithState(ast::Model& model,
             const auto* compiledSimulationOptions = simulationOptionsAt(actionIndex);
             const auto rawProtoName = lowercase(protoAction.name);
             const auto protoName = rawProtoName == "simulate_ps" ? std::string("simulate_pla") : rawProtoName;
-            if (protoName == "simulate_nf" ||
+            const auto impliedProtocolEnd = [&](const ast::Action& act) -> std::optional<double> {
+                const auto tEndRaw = stripQuotes(readArgument(act, "t_end", ""));
+                if (!tEndRaw.empty()) {
+                    return parseScalarValue(tEndRaw, model);
+                }
+                const auto sampleTimesRaw = readArgument(act, "sample_times", "");
+                if (!trim(stripQuotes(sampleTimesRaw)).empty()) {
+                    const auto sampleTimes = parseSampleTimes(sampleTimesRaw, model);
+                    if (!sampleTimes.empty()) {
+                        return sampleTimes.back();
+                    }
+                }
+                return std::nullopt;
+            };
+            if (protoName == "simulate_nf" || protoName == "simulate_rm" ||
                 (protoName == "simulate" &&
                  isNetworkFreeMethod(resolveSimulationMethod(protoAction)))) {
                 ast::Action actualAction = protoAction;
@@ -5247,9 +5285,8 @@ void executeActionsWithState(ast::Model& model,
                 if (hybridStage != nullptr &&
                     actualAction.arguments.find("continue") == actualAction.arguments.end() &&
                     actualAction.arguments.find("t_start") == actualAction.arguments.end()) {
-                    const auto tEndRaw = stripQuotes(readArgument(actualAction, "t_end", ""));
-                    if (!tEndRaw.empty() &&
-                        parseScalarValue(tEndRaw, model) > hybridStage->getCurrentTime()) {
+                    if (const auto impliedEnd = impliedProtocolEnd(actualAction);
+                        impliedEnd.has_value() && *impliedEnd > hybridStage->getCurrentTime()) {
                         actualAction.arguments["continue"] = "1";
                     }
                 }
@@ -5274,9 +5311,8 @@ void executeActionsWithState(ast::Model& model,
                 if (!lastSimulationState.empty() && lastSimulationEndTime.has_value() &&
                     actualAction.arguments.find("continue") == actualAction.arguments.end() &&
                     actualAction.arguments.find("t_start") == actualAction.arguments.end()) {
-                    const auto tEndRaw = stripQuotes(readArgument(actualAction, "t_end", ""));
-                    if (!tEndRaw.empty() &&
-                        parseScalarValue(tEndRaw, model) > *lastSimulationEndTime) {
+                    if (const auto impliedEnd = impliedProtocolEnd(actualAction);
+                        impliedEnd.has_value() && *impliedEnd > *lastSimulationEndTime) {
                         actualAction.arguments["continue"] = "1";
                     }
                 }
@@ -5332,6 +5368,10 @@ void executeActionsWithState(ast::Model& model,
                 } else {
                     throw std::runtime_error(
                         "setVolume in a protocol requires a volume value");
+                }
+                if (!std::isfinite(value) || value <= 0.0) {
+                    throw std::runtime_error(
+                        "setVolume requires a finite positive volume value");
                 }
                 bool found = false;
                 for (auto& comp : model.getCompartments()) {
@@ -5822,6 +5862,10 @@ void executeActionsWithState(ast::Model& model,
                 throw std::runtime_error("setVolume requires a 'target' compartment name");
             }
             const double value = parseScalarValue(valueText, model);
+            if (!std::isfinite(value) || value <= 0.0) {
+                throw std::runtime_error(
+                    "setVolume requires a finite positive volume value");
+            }
             bool found = false;
             for (auto& comp : model.getCompartments()) {
                 if (comp.getName() == target) {
@@ -5898,7 +5942,7 @@ void executeActionsWithState(ast::Model& model,
             continue;
         }
 
-        if (actionName == "simulate_nf" ||
+        if (actionName == "simulate_nf" || actionName == "simulate_rm" ||
             (actionName == "simulate" && isNetworkFreeMethod(resolveSimulationMethod(action)))) {
             runNfSimulation(action);
             continue;

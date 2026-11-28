@@ -387,6 +387,13 @@ private:
         const double* state,
         const std::vector<double>* continuousRates = nullptr,
         const std::vector<bool>* continuousSpecies = nullptr) const;
+    // Right-limit check using full nonlinear root values and solver state
+    // derivatives (used in ODE/DAE applyDueEvents when root localization leaves
+    // a small rounding residual at the trigger surface).
+    bool triggerHoldsAtRightLimitWithDerivatives(
+        const ast::Expression& trigger, double time,
+        const double* state,
+        const std::vector<double>& derivatives) const;
     // Remove pending non-persistent events whose trigger no longer holds.
     void pruneNonPersistentEvents(
         double time, const std::vector<double>& state,
@@ -527,7 +534,16 @@ private:
     void updateFunctions(const std::vector<double>& groupValues,
                          double time,
                          std::vector<double>& functionValues,
-                         const std::vector<double>* stateOverride = nullptr) const;
+                         const std::vector<double>* stateOverride = nullptr,
+                         const std::unordered_map<std::string, double>* parametersOverride = nullptr) const;
+    double evaluateCompartmentVolume(
+        const ast::Compartment& comp, double time, const double* state,
+        const std::unordered_map<std::string, double>& eventValues,
+        const std::vector<double>* presetGroupValues = nullptr) const;
+    void populateHistoryParameters(
+        double time, const std::vector<double>& state,
+        const std::unordered_map<std::string, double>& eventValues,
+        std::unordered_map<std::string, double>& parameters) const;
     std::vector<double> historyStateAt(double time) const;
     std::unordered_map<std::string, double> historyParametersAt(double time) const;
     double evaluateExpressionWithHistory(
