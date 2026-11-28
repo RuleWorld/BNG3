@@ -5,8 +5,9 @@ import math
 import bionetgen._bionetgen_cpp as cpp
 
 
-def test_nfnext_barrier_only_arrhenius_state_change_matches_analytic_ctmc():
+def test_nfnext_barrier_only_arrhenius_state_change_matches_analytic_ctmc(monkeypatch):
     """Barrier-only Arrhenius state change (no energy patterns) is exp(-(Ea+Gbar))."""
+    monkeypatch.setenv("BNG_NFSIM_GENERAL_ENERGY", "1")
     bngl = """begin model
 begin parameters
   Gbar 1.0
