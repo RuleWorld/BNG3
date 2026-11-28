@@ -55,11 +55,8 @@ def test_l3_11_03_outdir_symlink_confinement_blocks_escape(tmp_path: Path) -> No
     outside = tmp_path / "outside"
     outdir.mkdir()
     outside.mkdir()
-    try:
-        os.symlink(outside, outdir / "link", target_is_directory=True)
-        os.symlink(outside / "dangling_target.bngl", outdir / "dangling.bngl")
-    except OSError as exc:
-        pytest.skip(f"symlinks unavailable in this environment: {exc}")
+    os.symlink(outside, outdir / "link", target_is_directory=True)
+    os.symlink(outside / "dangling_target.bngl", outdir / "dangling.bngl")
     secret = outside / "pwned.bngl"
     secret.write_text("ORIGINAL_SECRET_CONTENT\n", encoding="utf-8")
 
