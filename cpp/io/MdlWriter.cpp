@@ -4,6 +4,7 @@
 
 #include "EnergyExportGuard.hpp"
 #include "NetWriter.hpp"
+#include "RateLawExportHelper.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
 
 #include <sstream>
@@ -107,71 +108,33 @@ std::string MdlWriter::write(const ast::Model& model, const engine::GeneratedNet
     out << "{\n";
     for (std::size_t r = 0; r < nRxns; ++r) {
         const auto& rxn = network.reactions.all()[r];
-        out << "  ";
+        const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
+        const auto spec = detail::lowerParticleReaction(
+            rxn, model, network, unitFactor, "MCell MDL");
+        if (spec.skip) continue;
 
-        // Reactants
-        const auto& reactants = rxn.getReactants();
-        if (reactants.empty()) {
+        out << "  ";
+        if (spec.reactants.empty()) {
             out << "NULL";
         } else {
-            for (std::size_t i = 0; i < reactants.size(); ++i) {
+            for (std::size_t i = 0; i < spec.reactants.size(); ++i) {
                 if (i > 0) out << " + ";
-                out << speciesNames[reactants[i]];
+                out << speciesNames[spec.reactants[i]];
             }
         }
 
         out << " -> ";
 
-        // Products
-        const auto& products = rxn.getProducts();
-        if (products.empty()) {
+        if (spec.products.empty()) {
             out << "NULL";
         } else {
-            for (std::size_t i = 0; i < products.size(); ++i) {
+            for (std::size_t i = 0; i < spec.products.size(); ++i) {
                 if (i > 0) out << " + ";
-                out << speciesNames[products[i]];
+                out << speciesNames[spec.products[i]];
             }
         }
 
-        // Rate
-        const std::string& rateLaw = rxn.getRateLaw();
-        std::string cleanRate = rateLaw;
-        auto localPos = cleanRate.find("|local:");
-        if (localPos != std::string::npos) {
-            cleanRate = cleanRate.substr(0, localPos);
-        }
-
-        const bool absoluteFlux = compile::isAbsoluteFluxReaction(model, rxn);
-        const bool totalRate =
-            compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
-            absoluteFlux;
-        double statFactor = totalRate ? 1.0 : rxn.getFactor();
-        if (!totalRate && !absoluteFlux) {
-            if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
-                unitFactor.has_value()) {
-                statFactor *= *unitFactor;
-            }
-        }
-        bool isNumeric = false;
-        double rateVal = 0.0;
-        try {
-            std::size_t pos = 0;
-            rateVal = std::stod(cleanRate, &pos);
-            if (pos == cleanRate.size()) isNumeric = true;
-        } catch (...) {}
-
-        if (isNumeric) {
-            double combined = statFactor * rateVal;
-            out << " [" << std::setprecision(15) << combined << "]";
-        } else {
-            if (std::abs(statFactor - 1.0) > 1e-12) {
-                out << " [" << std::setprecision(15) << statFactor << "*" << cleanRate << "]";
-            } else {
-                out << " [" << cleanRate << "]";
-            }
-        }
-
-        out << "\n";
+        out << " [" << spec.rateText << "]\n";
     }
     out << "}\n\n";
 
