@@ -6988,9 +6988,11 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     // same-type pairs, interchangeable pairs, duplicate sites, and
                     // DifferentComplex molecularity).
                     const bool populationMap = rule.annotations.count("bng.population_map_index") != 0;
-                    bool hasHierarchyCheckedTransport = false;
+                    bool hasHierarchyCheckedTransport =
+                        !model.compartments.empty() && has2DCompartment &&
+                        !rule.surface_transports.empty();
                     if (!model.compartments.empty() && has2DCompartment &&
-                        !rule.move_connected && !rule.species_level_transport) {
+                        !hasHierarchyCheckedTransport) {
                         for (const auto& action : rule.actions) {
                             if (action.kind == ActionKind::SetCompartment &&
                                 action.target_node < rule.pattern.nodes.size()) {

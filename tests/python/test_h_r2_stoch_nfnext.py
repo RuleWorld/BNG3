@@ -417,7 +417,8 @@ end model""",
                     mode="graph",
                 )
 
-    # Full-constrained 3-copy (1 modified, 2 identically constrained unmodified) must run on BOTH CPU & GPU!
+    # Full-constrained 3-copy rules (with 2 identically constrained unmodified sites) must run on BOTH CPU & GPU!
+    # 1) Unimolecular state flip (compare against exact analytical Markov expectation 20*(1 - exp(-3*k*t)))
     full_3copy_src = """begin model
 begin parameters
   k 0.2
@@ -436,15 +437,12 @@ begin reaction rules
 end reaction rules
 end model"""
     m_full = cpp.parse_string(full_3copy_src)
-    net_full = cpp.generate_network(m_full)
-    ode_full = float(
-        cpp.simulate_ode(m_full, net_full, t_end=1.0, n_steps=5)["observables"]["A1"][-1]
-    )
+    analytic_full = 20.0 * (1.0 - math.exp(-3.0 * 0.2 * 1.0))
     cpu_full = [
         float(cpp.simulate_nfnext(m_full, [0.0, 1.0], seed=500 + i)["observables"]["A1"][-1])
         for i in range(120)
     ]
-    _assert_ensemble_close(cpu_full, ode_full, min_tol=1.0)
+    _assert_ensemble_close(cpu_full, analytic_full, min_tol=1.0)
     if gpu_backend is not None:
         g_full = cpp.simulate_nfnext_gpu(
             m_full,
@@ -454,7 +452,48 @@ end model"""
             backend=gpu_backend,
             mode="graph",
         )
-        _assert_ensemble_close(np.asarray(g_full["observables"]["A1"], dtype=float)[:, -1], ode_full)
+        _assert_ensemble_close(np.asarray(g_full["observables"]["A1"], dtype=float)[:, -1], analytic_full)
+
+    # 2) Bimolecular 3-copy binding (ODE == CPU == GPU)
+    full_3copy_bond_src = """begin model
+begin parameters
+  kf 0.05
+end parameters
+begin molecule types
+  A(b~0~1,b~0~1,b~0~1)
+  B(a)
+end molecule types
+begin seed species
+  A(b~0,b~0,b~0) 20
+  B(a) 20
+end seed species
+begin observables
+  Molecules AB A(b!1).B(a!1)
+end observables
+begin reaction rules
+  A(b~0,b~0,b~0) + B(a) -> A(b~0!1,b~0,b~0).B(a!1) kf
+end reaction rules
+end model"""
+    m_full_b = cpp.parse_string(full_3copy_bond_src)
+    net_full_b = cpp.generate_network(m_full_b)
+    ode_full_b = float(
+        cpp.simulate_ode(m_full_b, net_full_b, t_end=1.0, n_steps=5)["observables"]["AB"][-1]
+    )
+    cpu_full_b = [
+        float(cpp.simulate_nfnext(m_full_b, [0.0, 1.0], seed=520 + i)["observables"]["AB"][-1])
+        for i in range(120)
+    ]
+    _assert_ensemble_close(cpu_full_b, ode_full_b, min_tol=1.0)
+    if gpu_backend is not None:
+        g_full_b = cpp.simulate_nfnext_gpu(
+            m_full_b,
+            sample_times=[0.0, 1.0],
+            seed=521,
+            batch_size=400,
+            backend=gpu_backend,
+            mode="graph",
+        )
+        _assert_ensemble_close(np.asarray(g_full_b["observables"]["AB"], dtype=float)[:, -1], ode_full_b)
 
 
 def test_r2_nfnext_02_pure_context_catalyst_per_complex() -> None:
