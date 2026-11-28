@@ -3496,7 +3496,7 @@ void runSimulation(
         }
         for (const auto& comp : model.getCompartments()) {
             point.parameters[std::string("\x1f__bng3_comp_vol__") + comp.getName()] =
-                comp.getSize();
+                comp.getVolume();
         }
         if (!session.history.empty() &&
             std::abs(session.history.back().time - point.time) <= 1e-14) {

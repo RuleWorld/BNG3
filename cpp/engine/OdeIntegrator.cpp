@@ -4137,7 +4137,7 @@ void OdeIntegrator::recordHistoryPoint(double time,
     }
     for (const auto& comp : model_.getCompartments()) {
         point.parameters[std::string(kCompartmentVolumePrefix) + comp.getName()] =
-            comp.getSize();
+            comp.getVolume();
     }
     if (!session->history.empty() &&
         std::abs(session->history.back().time - time) <= 1e-14) {
@@ -4166,7 +4166,7 @@ void OdeIntegrator::recordHistoryJump(double time,
     }
     for (const auto& comp : model_.getCompartments()) {
         point.parameters[std::string(kCompartmentVolumePrefix) + comp.getName()] =
-            comp.getSize();
+            comp.getVolume();
     }
     if (!session->history.empty() &&
         std::abs(session->history.back().time - time) <= 1e-14) {
@@ -6207,7 +6207,7 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
                     const auto previous = previousParameters.find(
                         std::string(kCompartmentVolumePrefix) + comp.getName());
                     if (previous != previousParameters.end() &&
-                        std::abs(previous->second - comp.getSize()) > 1e-12) {
+                        std::abs(previous->second - comp.getVolume()) > 1e-12) {
                         hasParameterIntervention = true;
                         break;
                     }

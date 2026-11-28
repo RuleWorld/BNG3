@@ -1085,9 +1085,9 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
         if (compile::energy::compileBarrierCenter(bp.transition(), bpKey, bpDiag)) {
             auto it = barrierExpressionsByCenter.find(bpKey);
             if (it == barrierExpressionsByCenter.end()) {
-                barrierExpressionsByCenter.emplace(std::move(bpKey), bp.energyExpression());
+                barrierExpressionsByCenter.emplace(std::move(bpKey), bp.expression());
             } else {
-                it->second = ast::Expression::binary("+", it->second, bp.energyExpression());
+                it->second = ast::Expression::binary("+", it->second, bp.expression());
             }
         }
     }

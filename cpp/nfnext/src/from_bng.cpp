@@ -2052,7 +2052,7 @@ void addDirection(const bng::compile::CompiledRule& rule,
         for (std::size_t u = start; u < end; ++u) {
             const auto* mt = source.moleculeType(
                 bng::compile::MoleculeTypeId::fromDenseIndex(loweredPattern.nodes[u].molecule_type));
-            if (mt && mt->isPopulation) {
+            if (mt && mt->population) {
                 hasPopulationNode = true;
                 break;
             }

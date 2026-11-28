@@ -454,32 +454,31 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
         return found->second;
     };
 
-    const auto emitPatternForCompartments = [&](const std::string& patText,
-                                                 const std::string& baseId,
-                                                 std::size_t weight) {
-        const auto parsed = MultiPattern::parse(patText);
-        if (!model.getCompartments().empty() &&
-            multiPatternCompartment(model, parsed).empty()) {
-            for (std::size_t c = 0; c < model.getCompartments().size(); ++c) {
-                const std::string compText =
-                    "@" + model.getCompartments()[c].getName() + ":" + patText;
-                const std::string compId = (c == 0)
-                    ? baseId
-                    : (baseId + "_c" + std::to_string(c + 1));
-                const std::string spId = registerTerm(compText, compId);
-                terms.push_back({spId, weight});
-            }
-        } else {
-            const std::string spId = registerTerm(patText, baseId);
-            terms.push_back({spId, weight});
-        }
-    };
-
     for (std::size_t index = 0; index < model.getObservables().size(); ++index) {
         const auto& observable = model.getObservables()[index];
         const bool isMolecules = (observable.getType() != "Species");
         const auto& patterns = observable.getPatterns();
         std::vector<MultiObservableTerm> terms;
+        const auto emitPatternForCompartments = [&](const std::string& patText,
+                                                     const std::string& baseId,
+                                                     std::size_t weight) {
+            const auto parsed = MultiPattern::parse(patText);
+            if (!model.getCompartments().empty() &&
+                multiPatternCompartment(model, parsed).empty()) {
+                for (std::size_t c = 0; c < model.getCompartments().size(); ++c) {
+                    const std::string compText =
+                        "@" + model.getCompartments()[c].getName() + ":" + patText;
+                    const std::string compId = (c == 0)
+                        ? baseId
+                        : (baseId + "_c" + std::to_string(c + 1));
+                    const std::string spId = registerTerm(compText, compId);
+                    terms.push_back({spId, weight});
+                }
+            } else {
+                const std::string spId = registerTerm(patText, baseId);
+                terms.push_back({spId, weight});
+            }
+        };
         for (std::size_t p = 0; p < patterns.size(); ++p) {
             if (!multiObservablePatternSupported(patterns[p])) {
                 throw std::invalid_argument(

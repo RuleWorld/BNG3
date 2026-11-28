@@ -464,8 +464,9 @@ writeSBMLMulti({prefix=>"multi_fix", suffix=>""})
     # No illegal L2 outside="..." attribute on L3 compartments
     for comp in compartments:
         assert "outside" not in comp.attrib
-    # Uncompartmented observable pattern requires declared "default" compartment
-    assert "default" in comp_ids
+    # Uncompartmented observable pattern expands across declared compartments without inventing a spurious "default" compartment
+    assert "default" not in comp_ids
+    assert "CP" in comp_ids
     # Parameterized functionDefinition must pass referenced global parameter k0 as <bvar>
     fn_def = root.find(".//sbml:functionDefinition[@id='scaled']", ns)
     assert fn_def is not None

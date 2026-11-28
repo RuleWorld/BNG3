@@ -2230,13 +2230,13 @@ bool buildExpandedEnergyPattern(
                 const auto* mt = model.moleculeType(*mol.moleculeTypeId);
                 if (site.componentType.has_value()) {
                     const auto* ct = model.component(*site.componentType);
-                    if (ct != nullptr && !ct->states.empty()) {
+                    if (ct != nullptr && !ct->stateNames.empty()) {
                         os.stateWildcard = true;
                         if (isCompleteSpecies) out.completeSpecies = false;
                     }
                 } else if (mt != nullptr) {
                     for (const auto& comp : mt->components) {
-                        if (comp.name == site.componentName && !comp.states.empty()) {
+                        if (comp.name == site.componentName && !comp.stateNames.empty()) {
                             os.stateWildcard = true;
                             if (isCompleteSpecies) out.completeSpecies = false;
                             break;
