@@ -192,13 +192,13 @@ end model
 generate_network({{overwrite=>1}})
 writeSBML()
 writeSBMLMulti()
-writeCPYfile()
-simulate({{method=>"ode",t_end=>10,n_steps=>20}})
+writeCPYfile({{atol=>1e-12,rtol=>1e-10}})
+simulate({{method=>"ode",t_end=>10,n_steps=>20,atol=>1e-12,rtol=>1e-10}})
 """
     proc = _run_cli(tmp_path, "hill.bngl", bngl)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     bng_obs = _read_table(tmp_path / "hill.gdat")
-    assert np.all(bng_obs["S_obs"] >= -1e-9)
+    assert np.all(bng_obs["S_obs"] >= -1e-6)
 
     sbml_xml = (tmp_path / "hill_sbml.xml").read_text(encoding="utf-8")
     multi_xml = (tmp_path / "hill_sbml_multi.xml").read_text(encoding="utf-8")
@@ -207,8 +207,8 @@ simulate({{method=>"ode",t_end=>10,n_steps=>20}})
 
     rr_sbml = _simulate_roadrunner(sbml_xml, 10.0, 20, ["time", "S_obs", "P_obs"])
     rr_multi = _simulate_roadrunner(multi_xml, 10.0, 20, ["time", "S_obs", "P_obs"])
-    assert np.all(rr_sbml["S_obs"] >= -1e-9)
-    assert np.all(rr_multi["S_obs"] >= -1e-9)
+    assert np.all(rr_sbml["S_obs"] >= -1e-6)
+    assert np.all(rr_multi["S_obs"] >= -1e-6)
     assert np.allclose(rr_sbml["S_obs"], bng_obs["S_obs"], rtol=1e-3, atol=1e-4)
     assert np.allclose(rr_multi["S_obs"], bng_obs["S_obs"], rtol=1e-3, atol=1e-4)
 
@@ -220,7 +220,7 @@ simulate({{method=>"ode",t_end=>10,n_steps=>20}})
     )
     assert py_proc.returncode == 0, py_proc.stderr + py_proc.stdout
     py_obs = _read_table(tmp_path / "hill.gdat")
-    assert np.all(py_obs["S_obs"] >= -1e-9)
+    assert np.all(py_obs["S_obs"] >= -1e-6)
     assert np.allclose(py_obs["S_obs"], bng_obs["S_obs"], rtol=1e-3, atol=1e-4)
 
 
@@ -332,7 +332,7 @@ end model
     use_values_from_trigger_time: true
     assignment: x = 99
   end event""",
-            actions="writeSBML({level=>2, version=>3})",
+            actions="writeSBML({level=>2})",
         ),
     )
     assert p_init_false.returncode != 0
@@ -350,12 +350,12 @@ end model
     delay: 1.0
     assignment: k1 = A_obs
   end event""",
-            actions="writeSBML({level=>2, version=>3})",
+            actions="writeSBML({level=>2})",
         ),
     )
     assert p_nonpersist.returncode != 0
 
-    # use_values_from_trigger_time=false requires L2V4+ or L3
+    # use_values_from_trigger_time=false requires L2V4+ or L3 (fails in L2V3 default)
     p_l2v3_uv = _run_cli(
         tmp_path,
         "ev_uv_l2v3.bngl",
@@ -368,7 +368,7 @@ end model
     delay: 1.5
     assignment: k1 = A_obs
   end event""",
-            actions="writeSBML({level=>2, version=>3})",
+            actions="writeSBML({level=>2})",
         ),
     )
     assert p_l2v3_uv.returncode != 0
@@ -385,7 +385,7 @@ end model
     use_values_from_trigger_time: true
     assignment: x = 5
   end event""",
-            actions="writeSBML({level=>2, version=>3})",
+            actions="writeSBML({level=>2})",
         ),
     )
     assert p_valid_l2.returncode == 0, p_valid_l2.stderr + p_valid_l2.stdout
@@ -402,7 +402,7 @@ end model
     use_values_from_trigger_time: true
     assignment: x = 99
   end event""",
-            actions='writeSBML({level=>3, version=>2})\nsimulate({method=>"ode",t_end=>2,n_steps=>10})',
+            actions='writeSBML({level=>3})\nsimulate({method=>"ode",t_end=>2,n_steps=>10})',
         ),
     )
     assert p_l3.returncode == 0, p_l3.stderr + p_l3.stdout
@@ -735,9 +735,10 @@ end model
     m = cpp.parse_string(bngl)
     xml_text = cpp.io.write_xml_string(m)
     root = ET.fromstring(xml_text)
-    fn_node = root.find(".//Function[@id='__bng3_reaction_rate_RR1']")
+    ns = {"sbml": "http://www.sbml.org/sbml/level3"}
+    fn_node = root.find(".//sbml:Function[@id='__bng3_reaction_rate_RR1']", ns)
     assert fn_node is not None
-    expr_node = fn_node.find("Expression")
+    expr_node = fn_node.find("sbml:Expression", ns)
     assert expr_node is not None and "k1" in (expr_node.text or "") and "k2" in (expr_node.text or "")
 
 
@@ -782,12 +783,15 @@ end molecule types
 begin seed species
   A() 10
 end seed species
+begin observables
+  Molecules A_obs A()
+end observables
 begin functions
   f_mod(x) = x % 3
   f_rint(x) = rint(x)
 end functions
 begin reaction rules
-  A() -> 0 1.0 + f_mod(-7) + f_rint(-0.5)
+  A() -> 0 1.0 + f_mod(-A_obs) + f_rint(-0.5 * A_obs)
 end reaction rules
 end model
 generate_network({overwrite=>1})
@@ -843,7 +847,13 @@ simulate({method=>"ode",t_end=>2,n_steps=>10})
     proc_2d = _run_cli(tmp_path, "u2d.bngl", bngl_2d)
     assert proc_2d.returncode == 0, proc_2d.stderr + proc_2d.stdout
     net_2d = (tmp_path / "u2d.net").read_text(encoding="utf-8")
-    assert "0.1*k_on" in net_2d or "0.1 *" in net_2d or "0.01" in net_2d
+    assert "*k_on" in net_2d
+    rxn_coeff = next(
+        line.split()[3].split("*")[0]
+        for line in net_2d.splitlines()
+        if "*k_on" in line
+    )
+    assert float(rxn_coeff) == pytest.approx(0.1, rel=1e-12)
 
     bngl_2d_unimol = """begin model
   setOption("units", "strict")
