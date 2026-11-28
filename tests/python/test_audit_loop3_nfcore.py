@@ -116,7 +116,7 @@ begin observables
   Molecules A1 A(s~1)
 end observables
 begin functions
-  g() = tfun("{tf}", time)
+  g() = tfun("{tf.as_posix()}", time)
   f() = 0.001 / g()
 end functions
 begin reaction rules

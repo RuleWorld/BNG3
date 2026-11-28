@@ -29,10 +29,21 @@ def _read_table(path: Path) -> tuple[list[str], list[list[float]]]:
 
 
 def _find_bng_cpp() -> Path:
+    configured = os.environ.get("BNG_CPP")
+    if configured:
+        path = Path(configured)
+        if path.is_file():
+            return path
     repo_root = Path(__file__).resolve().parents[2]
-    candidate = repo_root / "build" / "cpp" / "bng_cpp"
-    if candidate.is_file():
-        return candidate
+    for rel in (
+        "build/cpp/bng_cpp.exe",
+        "build/cpp/bng_cpp",
+        "build/bng_cpp.exe",
+        "build/bng_cpp",
+    ):
+        candidate = repo_root / rel
+        if candidate.is_file():
+            return candidate
     found = shutil.which("bng_cpp")
     assert found is not None, "bng_cpp CLI binary not found"
     return Path(found)
@@ -44,8 +55,11 @@ def test_l3_11_03_outdir_symlink_confinement_blocks_escape(tmp_path: Path) -> No
     outside = tmp_path / "outside"
     outdir.mkdir()
     outside.mkdir()
-    os.symlink(outside, outdir / "link")
-    os.symlink(outside / "dangling_target.bngl", outdir / "dangling.bngl")
+    try:
+        os.symlink(outside, outdir / "link", target_is_directory=True)
+        os.symlink(outside / "dangling_target.bngl", outdir / "dangling.bngl")
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable in this environment: {exc}")
     secret = outside / "pwned.bngl"
     secret.write_text("ORIGINAL_SECRET_CONTENT\n", encoding="utf-8")
 
@@ -767,7 +781,7 @@ begin observables
   Molecules B_tot B()
 end observables
 begin functions
-  r_file() = tfun("{tf}", A_tot, method=>"linear")
+  r_file() = tfun("{tf.as_posix()}", A_tot, method=>"linear")
 end functions
 begin reaction rules
   A() -> B() r_file()

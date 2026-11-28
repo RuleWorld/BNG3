@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -46,10 +47,18 @@ def _require_bng_cpp() -> Path:
         if path.is_file():
             return path
         pytest.fail(f"BNG_CPP points to missing binary: {path}")
-    for rel in ("build/cpp/bng_cpp", "build/bng_cpp"):
+    for rel in (
+        "build/cpp/bng_cpp.exe",
+        "build/cpp/bng_cpp",
+        "build/bng_cpp.exe",
+        "build/bng_cpp",
+    ):
         candidate = REPO_ROOT / rel
         if candidate.is_file():
             return candidate
+    found = shutil.which("bng_cpp")
+    if found is not None:
+        return Path(found)
     pytest.fail(f"bng_cpp not found under {REPO_ROOT / 'build'}")
 
 

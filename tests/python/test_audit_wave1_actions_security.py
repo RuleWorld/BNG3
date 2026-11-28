@@ -144,7 +144,7 @@ begin reaction rules
 end reaction rules
 end model
 generate_network({{overwrite=>1}})
-writeXML({{prefix=>"{outside / 'escaped'}"}})
+writeXML({{prefix=>"{(outside / 'escaped').as_posix()}"}})
 """,
         encoding="utf-8",
     )

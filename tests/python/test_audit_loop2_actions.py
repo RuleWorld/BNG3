@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -26,10 +27,21 @@ def _read_table(path: Path) -> tuple[list[str], list[list[float]]]:
 
 
 def _find_bng_cpp() -> Path:
+    configured = os.environ.get("BNG_CPP")
+    if configured:
+        path = Path(configured)
+        if path.is_file():
+            return path
     repo_root = Path(__file__).resolve().parents[2]
-    candidate = repo_root / "build" / "cpp" / "bng_cpp"
-    if candidate.is_file():
-        return candidate
+    for rel in (
+        "build/cpp/bng_cpp.exe",
+        "build/cpp/bng_cpp",
+        "build/bng_cpp.exe",
+        "build/bng_cpp",
+    ):
+        candidate = repo_root / rel
+        if candidate.is_file():
+            return candidate
     found = shutil.which("bng_cpp")
     assert found is not None, "bng_cpp CLI binary not found"
     return Path(found)
