@@ -1373,7 +1373,7 @@ NetReader::ParseResult SbmlReader::parse(
                 }
                 const bool hasOnlySubstanceUnits =
                     parseBool(attribute(species, "hasOnlySubstanceUnits"));
-                if (!hasOnlySubstanceUnits && unitlessModel && !compartment.empty() &&
+                if (!hasOnlySubstanceUnits && !compartment.empty() &&
                     std::abs(compSize - 1.0) > 1e-15) {
                     speciesConcDivisors[id] = compSize;
                 }

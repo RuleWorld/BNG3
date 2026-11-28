@@ -144,7 +144,12 @@ simulate_ode({t_end=>0.2, n_steps=>2})
             if len(parts) >= 3:
                 param_values.append(float(parts[2]))
     assert sum(1 for v in param_values if math.isclose(v, math.exp(-1.5), rel_tol=1e-9)) >= 2
-    assert sum(1 for v in param_values if math.isclose(v, 0.5 * math.exp(-1.0), rel_tol=1e-9)) >= 1
+    assert sum(1 for v in param_values if math.isclose(v, math.exp(-1.0), rel_tol=1e-9)) >= 1
+    assert any(
+        "*R2Rate_1" in line and math.isclose(float(line.split()[3].split("*")[0]), 0.5, rel_tol=1e-9)
+        for line in net_text.splitlines()
+        if "#R2" in line
+    )
     headers, rows = _read_table(tmp_path / "arrhenius_bi.gdat")
     dimer_idx = headers.index("Dimers")
     sym_idx = headers.index("SymDimers")
@@ -457,7 +462,6 @@ def test_r1_core_09_corpus_01_05_syntax_compat(tmp_path: Path) -> None:
     bngl = tmp_path / "syntax_compat.bngl"
     bngl.write_text(
         """begin protocol
-  generate_network({overwrite=>1})
   simulate_ode({sample_times=>[0.0, 0.25, 0.5,],})
 end protocol
 Begin model
@@ -485,6 +489,7 @@ begin reaction rules
   A() -> B() method() * end
 end reaction rules
 End model
+generate_network({overwrite=>1})
 simulate_protocol({prefix=>"syntax_compat"})
 """,
         encoding="utf-8",

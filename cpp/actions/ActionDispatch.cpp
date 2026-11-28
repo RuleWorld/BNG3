@@ -3369,7 +3369,7 @@ void runSimulation(
         }
         const auto plaConfigStr = stripQuotes(readArgument(action, "pla_config", defaultPlaConfig));
         auto plaConfig = engine::PlaConfig::parse(plaConfigStr);
-        validateTfunInputPaths(model, inputRootDir, inputSourcePath, allowExternalReads);
+        validateTfunInputPaths(model, inputRootDir, inputSourcePath, inputReadPolicy);
         engine::PlaSimulator simulator(model, network, inputSourcePath.parent_path());
         result = simulator.simulate(opts, plaConfig);
     } else if (opts.method == "psa") {
@@ -3385,7 +3385,7 @@ void runSimulation(
         if (const auto decision = bng::compile::poplevelDecisionError(poplevel)) {
             throw std::runtime_error(*decision);
         }
-        validateTfunInputPaths(model, inputRootDir, inputSourcePath, allowExternalReads);
+        validateTfunInputPaths(model, inputRootDir, inputSourcePath, inputReadPolicy);
         engine::PsaSimulator simulator(model, network, inputSourcePath.parent_path());
         const bool pScaleChecker = checkProductScaleSpecified ? (opts.checkProductScale != 0.0) : true;
         result = simulator.simulate(opts, poplevel, pScaleChecker);
@@ -5795,7 +5795,7 @@ void executeActionsWithState(ast::Model& model,
             // Don't re-write .net file - already written by generate_network
             // Re-writing would cause duplicate parameters and corrupt stat factors
             runSimulation(model, actualAction, sourcePath, inputSourcePath,
-                          state.inputRootBaseDir, state.allowExternalReads,
+                          state.inputRootBaseDir, state.inputReadPolicy,
                           *network, verbose, lastSimulationState,
                           lastSimulationEndTime, compiledSimulationOptions);
             markPostSimulationConcentrations();
@@ -6490,7 +6490,9 @@ void executeActionsWithState(ast::Model& model,
                 refreshNetworkForParameterChange({}, /*preserveCurrentAmounts=*/false);
                 applyConcentrationSnapshot(
                     *network, priorSnapshot, /*reevaluateSeedsIfNotRegenerated=*/false);
-                writeCurrentNetwork();
+                if (model.getEvents().empty()) {
+                    writeCurrentNetwork();
+                }
                 network->resetSimulationSession();
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();

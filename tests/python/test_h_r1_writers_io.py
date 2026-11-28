@@ -380,9 +380,9 @@ begin seed species
   $Sink() 0
 end seed species
 begin reaction rules
-  R1: $A() + B() -> B() + B() k
+  R1: A() + B() -> B() + B() k
   R2: B() -> Sink() k
-  R3: $A() -> 0 k
+  R3: A() -> 0 k
 end reaction rules
 end model
 begin actions

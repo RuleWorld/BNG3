@@ -1613,7 +1613,7 @@ detail::NfnextGraphPlan compileGraphPlan(
                         for (const auto& [k, st] : a) {
                             const auto kind = static_cast<nfnext::PatternIR::SiteConstraintKind>(k);
                             if (kind == nfnext::PatternIR::SiteConstraintKind::Free) aFree = true;
-                            else if (kind == nfnext::PatternIR::SiteConstraintKind::BoundAny) aBound = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::Bound) aBound = true;
                             else if (kind == nfnext::PatternIR::SiteConstraintKind::State) {
                                 aHasState = true;
                                 aState = st;
@@ -1622,7 +1622,7 @@ detail::NfnextGraphPlan compileGraphPlan(
                         for (const auto& [k, st] : b) {
                             const auto kind = static_cast<nfnext::PatternIR::SiteConstraintKind>(k);
                             if (kind == nfnext::PatternIR::SiteConstraintKind::Free) bFree = true;
-                            else if (kind == nfnext::PatternIR::SiteConstraintKind::BoundAny) bBound = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::Bound) bBound = true;
                             else if (kind == nfnext::PatternIR::SiteConstraintKind::State) {
                                 bHasState = true;
                                 bState = st;

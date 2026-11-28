@@ -6327,7 +6327,7 @@ System* buildSystemFromAstWithSeedOverrides(
         for (const auto& rule : compiledModel.rules()) {
             const bool hasComplexModifier = std::any_of(
                 rule.modifiers().begin(), rule.modifiers().end(),
-                [](const bng::compile::RuleModifier& modifier) {
+                [](const bng::compile::CompiledModifier& modifier) {
                     return modifier.kind == bng::compile::ModifierKind::MatchOnce ||
                            modifier.kind == bng::compile::ModifierKind::MoveConnected;
                 });

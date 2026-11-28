@@ -348,7 +348,7 @@ bool DORRxnClass::tryToAdd(Molecule *m, unsigned int reactantPos) {
 
 	if(DEBUG_MESSAGE)cout<<endl<<endl<<"adding molecule to DORRxnClass"<<endl;
 	if(DEBUG_MESSAGE)m->printDetails();
-	if (countsOncePerComplex(reactantPos) && m->getComplex() != 0) {
+	if (countsOncePerComplex(reactantPos) && m->getComplexID() >= 0 && m->getComplex() != 0) {
 		if (reactantPos == (unsigned)DORreactantIndex)
 			reactantTree->noteMappedComplexSize(m->getComplex()->getComplexSize());
 		else
@@ -2308,7 +2308,7 @@ bool DOR2RxnClass::tryToAdd(Molecule *m, unsigned int reactantPos) {
 
 	// adding molecule to DOR2RxnClass
 	//if(DEBUG_MESSAGE)m->printDetails();
-	if (countsOncePerComplex(reactantPos) && m->getComplex() != 0) {
+	if (countsOncePerComplex(reactantPos) && m->getComplexID() >= 0 && m->getComplex() != 0) {
 		if (reactantPos == (unsigned)DORreactantIndex1)
 			reactantTree1->noteMappedComplexSize(m->getComplex()->getComplexSize());
 		else if (reactantPos == (unsigned)DORreactantIndex2)
