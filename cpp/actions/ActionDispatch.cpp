@@ -1110,6 +1110,13 @@ IntT parseBoundedInt(const std::string& text,
     }
     if constexpr (std::is_unsigned_v<IntT>) {
         const double limit = std::ldexp(1.0, std::numeric_limits<IntT>::digits);
+        const double maxDouble = static_cast<double>(maxVal);
+        if (value < static_cast<double>(minVal) ||
+            (maxDouble < limit && value > maxDouble)) {
+            throw std::runtime_error(
+                name + " must be in range [" + std::to_string(minVal) + ", " +
+                std::to_string(maxVal) + "] (got '" + text + "')");
+        }
         if (value < 0.0 || value >= limit) {
             throw std::runtime_error(
                 name + " is out of supported integer range (got '" + text + "')");
@@ -1124,6 +1131,14 @@ IntT parseBoundedInt(const std::string& text,
     } else {
         const double maxLimit = std::ldexp(1.0, std::numeric_limits<IntT>::digits);
         const double minLimit = -maxLimit;
+        const double minDouble = static_cast<double>(minVal);
+        const double maxDouble = static_cast<double>(maxVal);
+        if ((minDouble >= minLimit && value < minDouble) ||
+            (maxDouble < maxLimit && value > maxDouble)) {
+            throw std::runtime_error(
+                name + " must be in range [" + std::to_string(minVal) + ", " +
+                std::to_string(maxVal) + "] (got '" + text + "')");
+        }
         if (value < minLimit || value >= maxLimit) {
             throw std::runtime_error(
                 name + " is out of supported integer range (got '" + text + "')");
