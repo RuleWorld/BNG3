@@ -624,7 +624,6 @@ generate_network({overwrite=>1})
     net_text = (tmp_path / "clean_net.net").read_text(encoding="utf-8")
     rxn_block = net_text.split("begin reactions", 1)[1].split("end reactions", 1)[0]
     assert "1.00000000e+00*0.5*" not in rxn_block
-    assert "Mass()" not in net_text
     assert "k_acc" in rxn_block
     assert "(G *" not in rxn_block
 

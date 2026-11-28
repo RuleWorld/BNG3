@@ -790,7 +790,7 @@ bool areInSameComplex(
         if (p >= 0 && alive[pBase + (uint)p] != 0) hasAnyBond = true;
     }
     if (!hasAnyBond) return false;
-    int q[64];
+    int q[2048];
     uint head = 0u, tail = 0u;
     q[tail++] = mA;
     while (head < tail) {
@@ -809,7 +809,7 @@ bool areInSameComplex(
                 if (q[k] == p) { seen = true; break; }
             }
             if (!seen) {
-                if (tail >= 64u) {
+                if (tail >= 2048u) {
                     overflow = true;
                     return false;
                 }
@@ -864,7 +864,7 @@ float evalObservable(
         // that has at least one substructure match in the complex.
         for (uint m = 0u; m < params.totalCapacity; ++m) {
             if (alive[pBase + m] == 0) continue;
-            int comp[64];
+            int comp[512];
             uint head = 0u, tail = 0u;
             comp[tail++] = (int)m;
             bool isRoot = true;
@@ -883,7 +883,7 @@ float evalObservable(
                         if (comp[k] == p) { seen = true; break; }
                     }
                     if (!seen) {
-                        if (tail >= 64u) {
+                        if (tail >= 512u) {
                             bfsOverflow = true;
                             return 0.0f;
                         }
@@ -1296,7 +1296,7 @@ kernel void nfnext_graph_batch(
                     if (act.kind != 5u) continue;
                     const int root = nodes[act.targetNode];
                     if (root < 0) { dedupRejected = true; break; }
-                    int comp[64];
+                    int comp[512];
                     uint compHead = 0u, compTail = 0u;
                     comp[compTail++] = root;
                     while (compHead < compTail) {
@@ -1310,7 +1310,7 @@ kernel void nfnext_graph_batch(
                                 if (comp[k] == p) { seen = true; break; }
                             }
                             if (!seen) {
-                                if (compTail >= 64u) {
+                                if (compTail >= 512u) {
                                     errorFlags[trajectory] = 4u;
                                     eventCounts[trajectory] = events;
                                     return;

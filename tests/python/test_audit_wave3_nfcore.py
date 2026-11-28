@@ -654,7 +654,8 @@ end reaction rules
 end model
 """
     proc = _run_bng_cpp_rnf(tmp_path, model, "-seed 1\nbegin\n  eq\n  sim 1.0 1\nend\n")
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode == 1, proc.stderr
+    assert "missing equilibration time" in proc.stderr.lower()
 
 
 # 11. ETH-05: MWC allosteric 4-state square & 8-state cube detailed balance

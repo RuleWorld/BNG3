@@ -1282,7 +1282,7 @@ std::string formatNetExpression(const ast::Expression& expr, const ast::Model& m
     }
     case Kind::ObservableRef: {
         if (expr.args().empty()) {
-            return expr.name();
+            return expr.name() + "()";
         }
         return expr.name() + "(" + joinArgs(expr.args()) + ")";
     }

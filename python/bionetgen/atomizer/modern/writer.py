@@ -15123,8 +15123,10 @@ def generate_bngl(
                         promoted_model.rules.append(
                             SBMLRule(type="rate", variable=snap_var, math="0")
                         )
-                    promoted_std = {
-                        standardize_name(var) for var in assigned_parameters
+                    promoted_comp_std = {
+                        standardize_name(var)
+                        for var in assigned_parameters
+                        if standardize_name(var) in native_conc_compartments
                     }
                     promotion_native_events = list(native_events)
                     known_native_ids = {id(ev) for ev in promotion_native_events}
@@ -15133,7 +15135,7 @@ def generate_bngl(
                             continue
                         if any(
                             standardize_name(str(getattr(a, "variable", "") or ""))
-                            in promoted_std
+                            in promoted_comp_std
                             for a in ev.assignments
                         ):
                             promotion_native_events.append(ev)

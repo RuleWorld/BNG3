@@ -721,7 +721,7 @@ __device__ bool areInSameComplexCuda(
         if (p >= 0 && alive[pBase + static_cast<std::uint32_t>(p)] != 0) hasAnyBond = true;
     }
     if (!hasAnyBond) return false;
-    std::int32_t q[64];
+    std::int32_t q[2048];
     std::uint32_t head = 0u, tail = 0u;
     q[tail++] = mA;
     while (head < tail) {
@@ -742,7 +742,7 @@ __device__ bool areInSameComplexCuda(
                 if (q[k] == p) { seen = true; break; }
             }
             if (!seen) {
-                if (tail >= 64u) {
+                if (tail >= 2048u) {
                     overflow = true;
                     return false;
                 }
@@ -794,7 +794,7 @@ __device__ float evalObservableCuda(
     } else if (obs.termCount > 0u) {
         for (std::uint32_t m = 0u; m < params.totalCapacity; ++m) {
             if (alive[pBase + m] == 0) continue;
-            std::int32_t comp[64];
+            std::int32_t comp[512];
             std::uint32_t head = 0u, tail = 0u;
             comp[tail++] = static_cast<std::int32_t>(m);
             bool isRoot = true;
@@ -815,7 +815,7 @@ __device__ float evalObservableCuda(
                         if (comp[k] == p) { seen = true; break; }
                     }
                     if (!seen) {
-                        if (tail >= 64u) {
+                        if (tail >= 512u) {
                             bfsOverflow = true;
                             return 0.0f;
                         }
@@ -1231,7 +1231,7 @@ __global__ void nfnextGraphBatchKernel(
                     if (act.kind != 5u) continue;
                     const std::int32_t root = nodes[act.targetNode];
                     if (root < 0) { dedupRejected = true; break; }
-                    std::int32_t comp[64];
+                    std::int32_t comp[512];
                     std::uint32_t compHead = 0u, compTail = 0u;
                     comp[compTail++] = root;
                     while (compHead < compTail) {
@@ -1247,7 +1247,7 @@ __global__ void nfnextGraphBatchKernel(
                                 if (comp[k] == p) { seen = true; break; }
                             }
                             if (!seen) {
-                                if (compTail >= 64u) {
+                                if (compTail >= 512u) {
                                     errorFlags[trajectory] = 4u;
                                     eventCounts[trajectory] = events;
                                     return;

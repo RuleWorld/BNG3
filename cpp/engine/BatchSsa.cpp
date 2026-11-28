@@ -23,11 +23,13 @@ namespace {
 // nearly equal raw moments when the ensemble has a small spread.
 struct RunningMoments {
     std::size_t count = 0;
+    double sum = 0.0;
     double mean = 0.0;
     double centeredSumSquares = 0.0;
 
     void add(double value) {
         ++count;
+        sum += value;
         const double delta = value - mean;
         mean += delta / static_cast<double>(count);
         centeredSumSquares += delta * (value - mean);
@@ -44,12 +46,15 @@ struct RunningMoments {
         const double otherWeight = static_cast<double>(other.count) / combinedCount;
         centeredSumSquares += other.centeredSumSquares
             + delta * delta * static_cast<double>(count) * otherWeight;
+        sum += other.sum;
         mean += delta * otherWeight;
         count = combinedCount;
     }
 
     double average() const {
-        return count > 0 ? mean : std::numeric_limits<double>::quiet_NaN();
+        return count > 0
+            ? (sum / static_cast<double>(count))
+            : std::numeric_limits<double>::quiet_NaN();
     }
 
     double standardDeviation() const {

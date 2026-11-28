@@ -4238,17 +4238,7 @@ void executeActionsWithState(ast::Model& model,
                 ? "Hybrid NFcore continuation requires a previous final state"
                 : "NFsim does not support 'continue' option");
         }
-        const bool resuming = modelUsesPopulationTypes && hybridStage && continueRequested;
         const auto tStartText = stripQuotes(readArgument(action, "t_start", ""));
-        const double startTime = tStartText.empty()
-            ? (resuming ? hybridStage->getCurrentTime() : 0.0)
-            : parseScalarValue(tStartText, model);
-        if (resuming && startTime != hybridStage->getCurrentTime()) {
-            throw std::runtime_error("Hybrid NFcore continuation must start at the previous endpoint");
-        }
-        if (!std::isfinite(startTime)) {
-            throw std::runtime_error("NFsim 't_start' must be finite");
-        }
         if (!stripQuotes(trim(readArgument(action, "nfsim_exec", ""))).empty()) {
             throw std::runtime_error(
                 "NFsim action does not support 'nfsim_exec' yet");
@@ -4258,19 +4248,6 @@ void executeActionsWithState(ast::Model& model,
         std::map<std::string, std::string> rnfArgMap;
         std::vector<std::string> rnfCommands;
         const bool hasRnf = legacyParam.rnfFile.has_value();
-        if (hasRnf) {
-            if (resuming) {
-                throw std::runtime_error(
-                    "NFsim -rnf cannot be combined with hybrid continuation");
-            }
-            const auto rnfPath = resolveRnfPath(*legacyParam.rnfFile, sourcePath);
-            rnfArgMap["rnf"] = rnfPath.string();
-            if (!NFinput::readRNFfile(rnfArgMap, rnfCommands, /*verbose=*/false)) {
-                throw std::runtime_error(
-                    "Failed to read NFsim RNF script: " + rnfPath.string());
-            }
-            legacyParam = mergeRnfHeaderParams(legacyParam, rnfArgMap, model);
-        }
 
         // Parse simulation parameters using the same defaults as the
         // standalone simulate_nf action.
@@ -4284,6 +4261,36 @@ void executeActionsWithState(ast::Model& model,
         const double endTime = tEndRaw.empty()
             ? (!sampleTimes.empty() ? sampleTimes.back() : 10.0)
             : parseScalarValue(tEndRaw, model);
+        const bool implicitHybridResume =
+            !hasRnf && modelUsesPopulationTypes && hybridStage &&
+            trim(stripQuotes(continueText)).empty() &&
+            tStartText.empty() &&
+            std::isfinite(endTime) &&
+            endTime > hybridStage->getCurrentTime();
+        const bool resuming = modelUsesPopulationTypes && hybridStage &&
+            (continueRequested || implicitHybridResume);
+        const double startTime = tStartText.empty()
+            ? (resuming ? hybridStage->getCurrentTime() : 0.0)
+            : parseScalarValue(tStartText, model);
+        if (resuming && startTime != hybridStage->getCurrentTime()) {
+            throw std::runtime_error("Hybrid NFcore continuation must start at the previous endpoint");
+        }
+        if (!std::isfinite(startTime)) {
+            throw std::runtime_error("NFsim 't_start' must be finite");
+        }
+        if (hasRnf) {
+            if (resuming) {
+                throw std::runtime_error(
+                    "NFsim -rnf cannot be combined with hybrid continuation");
+            }
+            const auto rnfPath = resolveRnfPath(*legacyParam.rnfFile, sourcePath);
+            rnfArgMap["rnf"] = rnfPath.string();
+            if (!NFinput::readRNFfile(rnfArgMap, rnfCommands, /*verbose=*/false)) {
+                throw std::runtime_error(
+                    "Failed to read NFsim RNF script: " + rnfPath.string());
+            }
+            legacyParam = mergeRnfHeaderParams(legacyParam, rnfArgMap, model);
+        }
         if (!std::isfinite(endTime) || endTime < startTime) {
             throw std::runtime_error(
                 "NFsim 't_end' must be finite and greater than or equal to t_start");
