@@ -768,22 +768,28 @@ def analyze_structural_topology(model: SBMLModel) -> Dict[str, object]:
             len(distinct_reactants) == 1
             and len(distinct_products) == 1
             and distinct_reactants[0] != distinct_products[0]
-            and unit_reactants
-            and unit_products
         ):
-            product_species = model.species.get(distinct_products[0])
-            sbo = normalize_sbo_term(getattr(product_species, "sbo_term", None))
-            entry = modifications.setdefault(
-                distinct_products[0],
-                {
-                    "reactant": distinct_reactants[0],
-                    "sbo": None,
-                    "reaction": reaction_id,
-                },
-            )
-            if sbo and entry.get("sbo") is None:
-                entry["sbo"] = sbo
-                entry["reaction"] = reaction_id
+            if unit_reactants and unit_products:
+                product_species = model.species.get(distinct_products[0])
+                sbo = normalize_sbo_term(getattr(product_species, "sbo_term", None))
+                entry = modifications.setdefault(
+                    distinct_products[0],
+                    {
+                        "reactant": distinct_reactants[0],
+                        "sbo": None,
+                        "reaction": reaction_id,
+                    },
+                )
+                if sbo and entry.get("sbo") is None:
+                    entry["sbo"] = sbo
+                    entry["reaction"] = reaction_id
+            else:
+                rejected.setdefault(
+                    distinct_products[0],
+                    "the conversion is not one to one, so the reaction "
+                    "stoichiometry is a mass balance rather than a molecular "
+                    "modification",
+                )
 
     return {
         "complexes": complexes,
@@ -1703,7 +1709,9 @@ def _infer_species_structure(
         _report_unparsed_fragments(context.model, species_id, name, unparsed)
         record.alternatives.extend(alternatives)
         return explicit, explicit.get_molecule_names(), {}, record
-    modification_info = topology["modifications"].get(species_id)
+    modification_info = (
+        None if species_id in rejected else topology["modifications"].get(species_id)
+    )
     base_id = str(modification_info["reactant"]) if modification_info else ""
     base_entry = context.entries.get(base_id) if base_id else None
 
@@ -1793,7 +1801,7 @@ def _infer_species_structure(
             )
         )
 
-    if base_id and base_entry is not None:
+    if species_id not in rejected and base_id and base_entry is not None:
         modification = _modification_from_name(context, name, base_id)
         if modification:
             structure = _modified_species(base_entry, modification, item)
@@ -1818,110 +1826,111 @@ def _infer_species_structure(
             record.alternatives.extend(alternatives)
             return structure, [base_id], {"state": modification}, record
 
-    for candidate_base in context.modification_bases.get(species_id, []):
-        if candidate_base == base_id:
-            continue
-        candidate_entry = context.entries.get(candidate_base)
-        if candidate_entry is None:
-            continue
-        modification = _modification_from_name(context, name, candidate_base)
-        if not modification:
-            continue
-        structure = _modified_species(candidate_entry, modification, item)
-        _sanitize_structure(structure)
-        record = _structure_inference(
-            species_id,
-            name,
-            structure,
-            "name-heuristic",
-            f'the species name "{name}" names the '
-            f'{modification.lower()} state of species "{candidate_base}"',
-        )
-        _report_unparsed_fragments(context.model, species_id, name, unparsed)
-        record.alternatives.extend(alternatives)
-        return structure, [candidate_base], {"state": modification}, record
-
-    naming_bases = list(context.naming_dependencies.get(species_id) or [])
-    if naming_bases:
-        if len(naming_bases) == 1:
-            naming_base = naming_bases[0]
-            naming_entry = context.entries.get(naming_base)
-            modification = (
-                _modification_from_name(context, name, naming_base)
-                if naming_entry is not None
-                else None
-            )
-            if modification and naming_entry is not None:
-                structure = _modified_species(naming_entry, modification, item)
-                _sanitize_structure(structure)
-                record = _structure_inference(
-                    species_id,
-                    name,
-                    structure,
-                    "name-heuristic",
-                    f'the species name "{name}" names the '
-                    f'{modification.lower()} state of species "{naming_base}"',
-                )
-                _report_unparsed_fragments(context.model, species_id, name, unparsed)
-                record.alternatives.extend(alternatives)
-                return (
-                    structure,
-                    [naming_base],
-                    {"state": modification},
-                    record,
-                )
-        structure = _complex_species(naming_bases, context.entries, context.use_id)
-        _sanitize_structure(structure)
-        record = _structure_inference(
-            species_id,
-            name,
-            structure,
-            "name-heuristic",
-            "the species name is a naming-convention variant of "
-            + ", ".join(naming_bases),
-        )
-        _report_unparsed_fragments(context.model, species_id, name, unparsed)
-        record.alternatives.extend(alternatives)
-        return structure, naming_bases, {}, record
-
-    if name_candidates:
-        separator, parts = name_candidates[0]
-        resolved_parts = [context.names_to_ids.get(part, part) for part in parts]
-        if _components_are_monomers(resolved_parts, context) and (
-            _components_are_uncontested(resolved_parts, context)
-        ):
-            structure = _complex_species(
-                resolved_parts, context.entries, context.use_id
-            )
+    if species_id not in rejected:
+        for candidate_base in context.modification_bases.get(species_id, []):
+            if candidate_base == base_id:
+                continue
+            candidate_entry = context.entries.get(candidate_base)
+            if candidate_entry is None:
+                continue
+            modification = _modification_from_name(context, name, candidate_base)
+            if not modification:
+                continue
+            structure = _modified_species(candidate_entry, modification, item)
             _sanitize_structure(structure)
             record = _structure_inference(
                 species_id,
                 name,
                 structure,
                 "name-heuristic",
-                f'the species name splits on "{separator}" into ' + ", ".join(parts),
+                f'the species name "{name}" names the '
+                f'{modification.lower()} state of species "{candidate_base}"',
             )
-            for other_separator, other_parts in name_candidates[1:]:
-                record.alternatives.append(
-                    _alternative_inference(
-                        "name-heuristic",
-                        f'the species name also splits on "{other_separator}" into '
-                        + ", ".join(other_parts),
-                        molecules=list(other_parts),
-                    )
-                )
+            _report_unparsed_fragments(context.model, species_id, name, unparsed)
             record.alternatives.extend(alternatives)
-            return structure, resolved_parts, {}, record
-        alternatives.append(
-            _alternative_inference(
+            return structure, [candidate_base], {"state": modification}, record
+
+        naming_bases = list(context.naming_dependencies.get(species_id) or [])
+        if naming_bases:
+            if len(naming_bases) == 1:
+                naming_base = naming_bases[0]
+                naming_entry = context.entries.get(naming_base)
+                modification = (
+                    _modification_from_name(context, name, naming_base)
+                    if naming_entry is not None
+                    else None
+                )
+                if modification and naming_entry is not None:
+                    structure = _modified_species(naming_entry, modification, item)
+                    _sanitize_structure(structure)
+                    record = _structure_inference(
+                        species_id,
+                        name,
+                        structure,
+                        "name-heuristic",
+                        f'the species name "{name}" names the '
+                        f'{modification.lower()} state of species "{naming_base}"',
+                    )
+                    _report_unparsed_fragments(context.model, species_id, name, unparsed)
+                    record.alternatives.extend(alternatives)
+                    return (
+                        structure,
+                        [naming_base],
+                        {"state": modification},
+                        record,
+                    )
+            structure = _complex_species(naming_bases, context.entries, context.use_id)
+            _sanitize_structure(structure)
+            record = _structure_inference(
+                species_id,
+                name,
+                structure,
                 "name-heuristic",
-                f'the species name splits on "{separator}" into '
-                + ", ".join(parts)
-                + ", but one of them is itself a complex, which has no exact "
-                "binding-site representation",
-                molecules=list(parts),
+                "the species name is a naming-convention variant of "
+                + ", ".join(naming_bases),
             )
-        )
+            _report_unparsed_fragments(context.model, species_id, name, unparsed)
+            record.alternatives.extend(alternatives)
+            return structure, naming_bases, {}, record
+
+        if name_candidates:
+            separator, parts = name_candidates[0]
+            resolved_parts = [context.names_to_ids.get(part, part) for part in parts]
+            if _components_are_monomers(resolved_parts, context) and (
+                _components_are_uncontested(resolved_parts, context)
+            ):
+                structure = _complex_species(
+                    resolved_parts, context.entries, context.use_id
+                )
+                _sanitize_structure(structure)
+                record = _structure_inference(
+                    species_id,
+                    name,
+                    structure,
+                    "name-heuristic",
+                    f'the species name splits on "{separator}" into ' + ", ".join(parts),
+                )
+                for other_separator, other_parts in name_candidates[1:]:
+                    record.alternatives.append(
+                        _alternative_inference(
+                            "name-heuristic",
+                            f'the species name also splits on "{other_separator}" into '
+                            + ", ".join(other_parts),
+                            molecules=list(other_parts),
+                        )
+                    )
+                record.alternatives.extend(alternatives)
+                return structure, resolved_parts, {}, record
+            alternatives.append(
+                _alternative_inference(
+                    "name-heuristic",
+                    f'the species name splits on "{separator}" into '
+                    + ", ".join(parts)
+                    + ", but one of them is itself a complex, which has no exact "
+                    "binding-site representation",
+                    molecules=list(parts),
+                )
+            )
 
     structure = _elemental_species(item)
     _sanitize_structure(structure)
@@ -2112,7 +2121,8 @@ def build_species_composition_table(
         else:
             structure = _elemental_species(item)
 
-        _apply_name_compartments(item_name, structure)
+        if not multi_pattern:
+            _apply_name_compartments(item_name, structure)
         declared = {
             standardize_name(compartment_id) for compartment_id in model.compartments
         }

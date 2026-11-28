@@ -4268,7 +4268,7 @@ class SBMLParser:
                 parent_local = (
                     parent_tag.rsplit("}", 1)[-1] if "}" in parent_tag else parent_tag
                 )
-                if parent_local == "eventAssignment":
+                if parent_local in {"eventAssignment", "initialAssignment"}:
                     return True
                 parent = element_parents.get(parent)
             return False
