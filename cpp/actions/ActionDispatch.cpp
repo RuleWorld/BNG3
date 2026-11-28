@@ -3363,7 +3363,8 @@ void runSimulation(
         }
         const auto plaConfigStr = stripQuotes(readArgument(action, "pla_config", defaultPlaConfig));
         auto plaConfig = engine::PlaConfig::parse(plaConfigStr);
-        engine::PlaSimulator simulator(model, network);
+        validateTfunInputPaths(model, inputRootDir, inputSourcePath, allowExternalReads);
+        engine::PlaSimulator simulator(model, network, inputSourcePath.parent_path());
         result = simulator.simulate(opts, plaConfig);
     } else if (opts.method == "psa") {
         if (compiledOptions != nullptr && compiledOptions->poplevelDiagnostic.has_value()) {
@@ -3378,7 +3379,8 @@ void runSimulation(
         if (const auto decision = bng::compile::poplevelDecisionError(poplevel)) {
             throw std::runtime_error(*decision);
         }
-        engine::PsaSimulator simulator(model, network);
+        validateTfunInputPaths(model, inputRootDir, inputSourcePath, allowExternalReads);
+        engine::PsaSimulator simulator(model, network, inputSourcePath.parent_path());
         const bool pScaleChecker = checkProductScaleSpecified ? (opts.checkProductScale != 0.0) : true;
         result = simulator.simulate(opts, poplevel, pScaleChecker);
     } else {

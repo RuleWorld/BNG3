@@ -6879,6 +6879,7 @@ OdeResult OdeIntegrator::integrateBatchSSA(const OdeOptions& opts) {
                         batchOpts.nSteps    = static_cast<int>(opts.nSteps);
                         batchOpts.baseSeed  = resolvedBaseSeed;
                         batchOpts.maxSimSteps = opts.maxSimSteps;
+                        batchOpts.maxSimStepsSpecified = opts.maxSimStepsSpecified;
                         auto metrics = backend->simulate(flat, batchOpts);
 
                         // Convert BatchSsaMetrics -> OdeResult (mean trajectory + std devs)
