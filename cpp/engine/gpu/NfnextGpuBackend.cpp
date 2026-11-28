@@ -1258,22 +1258,30 @@ detail::NfnextGraphPlan compileGraphPlan(
         }
     }
     for (const auto& r : model.expanded_rules) {
+        std::unordered_map<nfnext::PatternNodeId, nfnext::TypeId> createdNodeTypes;
+        for (const auto& act : r.actions) {
+            if (act.kind == nfnext::ActionKind::Create) {
+                createdNodeTypes[act.target_node] = act.molecule_type;
+            }
+        }
+        auto markBoundNode = [&](nfnext::PatternNodeId nodeId) {
+            if (nodeId < r.pattern.nodes.size()) {
+                typeCanBeBound.at(r.pattern.nodes[nodeId].molecule_type) = true;
+                return;
+            }
+            const auto it = createdNodeTypes.find(nodeId);
+            if (it != createdNodeTypes.end()) {
+                typeCanBeBound.at(it->second) = true;
+            }
+        };
         for (const auto& b : r.pattern.bonds) {
-            if (b.first < r.pattern.nodes.size()) {
-                typeCanBeBound.at(r.pattern.nodes[b.first].molecule_type) = true;
-            }
-            if (b.second < r.pattern.nodes.size()) {
-                typeCanBeBound.at(r.pattern.nodes[b.second].molecule_type) = true;
-            }
+            markBoundNode(static_cast<nfnext::PatternNodeId>(b.first));
+            markBoundNode(static_cast<nfnext::PatternNodeId>(b.second));
         }
         for (const auto& act : r.actions) {
             if (act.kind == nfnext::ActionKind::Bind) {
-                if (act.target_node < r.pattern.nodes.size()) {
-                    typeCanBeBound.at(r.pattern.nodes[act.target_node].molecule_type) = true;
-                }
-                if (act.partner_node < r.pattern.nodes.size()) {
-                    typeCanBeBound.at(r.pattern.nodes[act.partner_node].molecule_type) = true;
-                }
+                markBoundNode(act.target_node);
+                markBoundNode(act.partner_node);
             }
         }
     }
