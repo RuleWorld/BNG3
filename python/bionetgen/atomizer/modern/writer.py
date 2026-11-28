@@ -28,6 +28,7 @@ from typing import (
 )
 from urllib.parse import quote
 
+from .core import _distrib_initial_assignment_closure
 from .events import (
     EventTranslationResult,
     EventTranslationContext,
@@ -9933,7 +9934,7 @@ def write_reaction_rules(
                             rate = f"({fwd_part.strip()}) / ({scale_div}), {rev_part.strip()}"
                         else:
                             rate = f"({rate}) / ({scale_div})"
-            if len(products) > 1:
+            if len(products) > 1 and arrow == "<->":
                 joined_p = _join_intra_species_patterns(products)
                 if joined_p is None:
                     _record_import_warning(
@@ -9944,7 +9945,25 @@ def write_reaction_rules(
                         severity="dropped",
                     )
                     continue
-                products = [joined_p]
+                if "," in rate:
+                    fwd_part, rev_part = rate.split(",", 1)
+                else:
+                    fwd_part, rev_part = rate, rate
+                fwd_mod = " TotalRate" if processed.forward_is_total_rate else ""
+                rev_mod = " TotalRate" if processed.reverse_is_total_rate else ""
+                fwd_lbl = f"{candidate}_forward"
+                rev_lbl = f"{candidate}_reverse"
+                while fwd_lbl in used_labels or rev_lbl in used_labels:
+                    fwd_lbl = f"{fwd_lbl}_2"
+                    rev_lbl = f"{rev_lbl}_2"
+                used_labels.update((fwd_lbl, rev_lbl))
+                lines.append(
+                    f"{fwd_lbl}: {' + '.join(reactants)} -> {' + '.join(products)} {fwd_part.strip()}{fwd_mod}"
+                )
+                lines.append(
+                    f"{rev_lbl}: {joined_p} -> {' + '.join(reactants)} {rev_part.strip()}{rev_mod}"
+                )
+                continue
         if model.multi_executable and _multi_has_incompatible_cross_compartment_bond(
             [*reactants, *products], model
         ):
@@ -10531,31 +10550,19 @@ def generate_bngl(
     caller_model = model
     model, comp_param_swaps = _disambiguate_colliding_compartment_parameters(model)
     if _promoted_event_parameters is None and getattr(model, "initial_assignments", None):
-        distrib_ia_symbols: Set[str] = set()
-        for ia in model.initial_assignments:
-            if getattr(ia, "symbol", None) and re.search(
-                r"\bdistrib_[A-Za-z0-9_]+\s*\(", str(getattr(ia, "math", "") or "")
-            ):
-                distrib_ia_symbols.add(str(ia.symbol))
-        while distrib_ia_symbols:
-            added = False
-            for ia in model.initial_assignments:
-                sym = str(getattr(ia, "symbol", "") or "")
-                if sym and sym not in distrib_ia_symbols:
-                    expr = str(getattr(ia, "math", "") or "")
-                    if any(
-                        re.search(rf"\b{re.escape(s)}\b", expr)
-                        for s in distrib_ia_symbols
-                    ):
-                        distrib_ia_symbols.add(sym)
-                        added = True
-            if not added:
-                break
+        distrib_ia_symbols, distrib_dep_symbols = _distrib_initial_assignment_closure(model)
         if distrib_ia_symbols:
             ia_by_sym = {
                 str(getattr(ia, "symbol", "") or ""): ia
                 for ia in model.initial_assignments
                 if str(getattr(ia, "symbol", "") or "") in distrib_ia_symbols
+            }
+            assign_by_sym = {
+                str(getattr(rule, "variable", "") or ""): str(getattr(rule, "math", "") or "")
+                for rule in getattr(model, "rules", ())
+                if getattr(rule, "type", "") == "assignment"
+                and getattr(rule, "variable", None)
+                and not getattr(rule, "math_from_empty_boolean", False)
             }
             dep_cache: Dict[str, int] = {}
 
@@ -10564,20 +10571,22 @@ def generate_bngl(
                     return dep_cache[sym]
                 if sym in visiting:
                     return 0
-                ia = ia_by_sym.get(sym)
-                if ia is None:
+                if sym in ia_by_sym:
+                    expr = str(getattr(ia_by_sym[sym], "math", "") or "")
+                elif sym in assign_by_sym:
+                    expr = assign_by_sym[sym]
+                else:
                     return 0
-                expr = str(getattr(ia, "math", "") or "")
                 deps = [
                     other
-                    for other in distrib_ia_symbols
+                    for other in distrib_dep_symbols
                     if other != sym and re.search(rf"\b{re.escape(other)}\b", expr)
                 ]
                 sp_obj = model.species.get(sym)
                 if (
                     sp_obj is not None
                     and not sp_obj.has_only_substance_units
-                    and sp_obj.compartment in distrib_ia_symbols
+                    and sp_obj.compartment in distrib_dep_symbols
                     and sp_obj.compartment not in deps
                 ):
                     deps.append(sp_obj.compartment)
@@ -15790,9 +15799,22 @@ def generate_bngl(
                 # Prepare execution-time volume-scaling snapshot state variables
                 # for delayed useValuesFromTriggerTime="true" events assigning
                 # concentration species in dynamic compartments (SBML L3V2 §4.12.5).
-                dynamic_comp_std = {
-                    standardize_name(cid) for cid in rate_ruled_compartment_ids
-                } | {standardize_name(var) for var in assigned_parameters}
+                assign_ruled_comp_std = {
+                    standardize_name(str(rule.variable))
+                    for rule in model.rules
+                    if rule.type == "assignment"
+                    and rule.variable
+                    and not getattr(rule, "math_from_empty_boolean", False)
+                    and any(
+                        standardize_name(cid) == standardize_name(str(rule.variable))
+                        for cid in model.compartments
+                    )
+                }
+                dynamic_comp_std = (
+                    {standardize_name(cid) for cid in rate_ruled_compartment_ids}
+                    | {standardize_name(var) for var in assigned_parameters}
+                    | assign_ruled_comp_std
+                )
                 delayed_snapshot_map: Dict[
                     Tuple[str, str, str], Tuple[str, Tuple[str, ...]]
                 ] = {}

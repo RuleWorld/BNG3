@@ -17,6 +17,7 @@ namespace NFcore
 	class Molecule;
 	class TemplateMolecule;
 	class Complex;
+	class Compartment;
 	// AS-2021
 	class GlobalFunction;
 	class CompositeFunction;
@@ -111,6 +112,9 @@ namespace NFcore
 			bool isCountUnique() const { return countUnique; }
 			void setTemplateAutomorphisms(const vector<int> &auts) { templateAutomorphisms = auts; }
 			const vector<int>& getTemplateAutomorphisms() const { return templateAutomorphisms; }
+			void setTermSpeciesCompartments(const vector<Compartment *> &comps) { termSpeciesCompartments = comps; }
+			const vector<Compartment *>& getTermSpeciesCompartments() const { return termSpeciesCompartments; }
+			bool hasSpeciesCompartmentConstraints() const;
 			virtual bool usesComplexTracking() const { return type == SPECIES; }
 
 			void addReferenceToMyself(mu::Parser *p);
@@ -168,6 +172,7 @@ namespace NFcore
 			vector <int> termGroupIds;
 			bool countUnique = false;
 			vector <int> templateAutomorphisms;
+			vector <Compartment *> termSpeciesCompartments;
 
 			void notifyLocalFunctions();
 			void updateDependentReactions();

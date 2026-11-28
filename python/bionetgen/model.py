@@ -1535,14 +1535,36 @@ class BioNetGenModel:
             )
         except RuntimeError as exc:
             msg = str(exc).lower()
-            if key in ("", "auto") and any(
+            is_arg_error = any(
                 tok in msg
                 for tok in (
-                    "falling back to cpu",
-                    "unavailable",
-                    "not supported",
-                    "unsupported",
-                    "gpu",
+                    "batch_size",
+                    "n_steps",
+                    "t_end",
+                    "t_start",
+                    "simulation interval",
+                    "max_sim_steps",
+                    "different network",
+                )
+            )
+            if (
+                key in ("", "auto")
+                and not is_arg_error
+                and any(
+                    tok in msg
+                    for tok in (
+                        "falling back to cpu",
+                        "unavailable",
+                        "not supported",
+                        "unsupported",
+                        "gpu",
+                        "metal backend:",
+                        "cuda backend:",
+                        "invalid/non-finite functional rate",
+                        "overflowed int32",
+                        "exceeded float32",
+                        "exceeds float32",
+                    )
                 )
             ):
                 return _cpp.simulate_batch_ssa_cpu(
@@ -2236,7 +2258,7 @@ class BioNetGenModel:
     def execute(self, verbose: bool = False) -> None:
         """Execute all actions defined in the model's action block."""
         self._require_export_supported("Action execution")
-        source = self._source_path or "."
+        source = self._source_path or "model.bngl"
         self._nf_continuation = None
         _cpp.execute(self._model, source, verbose=verbose)
 

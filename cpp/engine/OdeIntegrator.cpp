@@ -3382,7 +3382,8 @@ void OdeIntegrator::updateFunctions(
     const std::vector<double>& groupValues,
     double time,
     std::vector<double>& functionValues,
-    const std::vector<double>* stateOverride) const {
+    const std::vector<double>* stateOverride,
+    const std::unordered_map<std::string, double>* parametersOverride) const {
     functionValues.clear();
 
     // Functions are not state variables, but zero-argument functions are
@@ -3403,7 +3404,9 @@ void OdeIntegrator::updateFunctions(
     // All result functions share this state and instant, so resolve the
     // observable snapshot and historical parameters once instead of once per
     // function.
-    const auto functionParameters = historyParametersAt(time);
+    const auto functionParameters = parametersOverride != nullptr
+        ? *parametersOverride
+        : historyParametersAt(time);
     std::vector<double> functionGroupValues;
     const std::vector<double>* groupsPtr = &functionGroupValues;
     if (stateOverride != nullptr && stateOverride->size() == nSpecies_ &&
@@ -3844,6 +3847,75 @@ std::vector<double> OdeIntegrator::historyStateAt(double time) const {
     return result;
 }
 
+double OdeIntegrator::evaluateCompartmentVolume(
+    const ast::Compartment& comp, double time, const double* state,
+    const std::unordered_map<std::string, double>& eventValues,
+    const std::vector<double>* presetGroupValues) const {
+    if (!comp.getVolumeExpression().has_value()) {
+        return comp.getVolume();
+    }
+    std::vector<double> localGroupValues;
+    const std::vector<double>* groupsPtr = presetGroupValues;
+    if (groupsPtr == nullptr && state != nullptr) {
+        updateGroups(state, localGroupValues);
+        groupsPtr = &localGroupValues;
+    }
+    std::function<double(const std::string&)> resolver;
+    resolver = [&](const std::string& name) -> double {
+        if (isClockSymbol(name)) return time;
+        if (groupsPtr != nullptr) {
+            const auto obsIt = observableIndex_.find(name);
+            if (obsIt != observableIndex_.end() &&
+                obsIt->second < groupsPtr->size()) {
+                return (*groupsPtr)[obsIt->second];
+            }
+        }
+        if (eventValues.find(name) != eventValues.end() ||
+            model_.getParameters().contains(name)) {
+            return evaluateParameterWithEventState(name, time, eventValues);
+        }
+        if (functionIndex_.find(name) != functionIndex_.end()) {
+            return functionEvaluator_.evaluate(
+                ast::Expression::identifier(name), resolver, time);
+        }
+        return evaluateParameterWithEventState(name, time, eventValues);
+    };
+    return functionEvaluator_.evaluate(*comp.getVolumeExpression(), resolver, time);
+}
+
+void OdeIntegrator::populateHistoryParameters(
+    double time, const std::vector<double>& state,
+    const std::unordered_map<std::string, double>& eventValues,
+    std::unordered_map<std::string, double>& parameters) const {
+    for (const auto& parameter : model_.getParameters().all()) {
+        try {
+            parameters[parameter.getName()] =
+                evaluateParameterWithEventState(
+                    parameter.getName(), time, eventValues);
+        } catch (...) {}
+    }
+    const auto& compartments = model_.getCompartments();
+    const bool anyExpr = std::any_of(
+        compartments.begin(), compartments.end(),
+        [](const ast::Compartment& c) { return c.getVolumeExpression().has_value(); });
+    std::vector<double> groupValues;
+    const double* statePtr = state.size() == nSpecies_ ? state.data() : nullptr;
+    if (anyExpr && statePtr != nullptr) {
+        updateGroups(statePtr, groupValues);
+    }
+    for (const auto& comp : compartments) {
+        double vol = comp.getVolume();
+        if (comp.getVolumeExpression().has_value()) {
+            try {
+                vol = evaluateCompartmentVolume(
+                    comp, time, statePtr, eventValues,
+                    statePtr != nullptr ? &groupValues : nullptr);
+            } catch (...) {}
+        }
+        parameters[std::string(kCompartmentVolumePrefix) + comp.getName()] = vol;
+    }
+}
+
 std::unordered_map<std::string, double> OdeIntegrator::historyParametersAt(
     double time) const {
     std::optional<SimulationSession> fallbackSession;
@@ -3861,27 +3933,7 @@ std::unordered_map<std::string, double> OdeIntegrator::historyParametersAt(
         const auto& eventValues = activeSimulationSession_
             ? activeSimulationSession_->eventParameterValues
             : noEventValues;
-        for (const auto& parameter : model_.getParameters().all()) {
-            try {
-                current[parameter.getName()] =
-                    evaluateParameterWithEventState(
-                        parameter.getName(), time, eventValues);
-            } catch (...) {}
-        }
-        for (const auto& comp : model_.getCompartments()) {
-            double vol = comp.getVolume();
-            if (comp.getVolumeExpression().has_value()) {
-                try {
-                    vol = comp.getVolumeExpression()->evaluate(
-                        [&](const std::string& pName) {
-                            return evaluateParameterWithEventState(
-                                pName, time, eventValues);
-                        },
-                        time);
-                } catch (...) {}
-            }
-            current[std::string(kCompartmentVolumePrefix) + comp.getName()] = vol;
-        }
+        populateHistoryParameters(time, session->state, eventValues, current);
         return current;
     }
     auto right = std::upper_bound(
@@ -4013,17 +4065,29 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
                 return evaluateParameterWithEventState(
                     name, currentTime, eventValues);
             }
-            const auto historicalParameter = currentParameters.find(name);
-            if (historicalParameter != currentParameters.end()) {
-                return historicalParameter->second;
-            }
             if (name.rfind(kCompartmentVolumePrefix, 0) == 0) {
+                if (!(useCurrentEventValues && preferLiveEventParameters)) {
+                    const auto histVol = currentParameters.find(name);
+                    if (histVol != currentParameters.end()) {
+                        return histVol->second;
+                    }
+                }
                 const std::string compName = name.substr(std::strlen(kCompartmentVolumePrefix));
                 for (const auto& comp : model_.getCompartments()) {
                     if (comp.getName() == compName) {
+                        if (comp.getVolumeExpression().has_value()) {
+                            return evaluateCompartmentVolume(
+                                comp, currentTime, currentState,
+                                useCurrentEventValues ? eventValues : noEventValues,
+                                &currentGroupValues);
+                        }
                         return comp.getVolume();
                     }
                 }
+            }
+            const auto historicalParameter = currentParameters.find(name);
+            if (historicalParameter != currentParameters.end()) {
+                return historicalParameter->second;
             }
             if (useCurrentEventValues && !eventValues.empty() &&
                 eventDependentParameterNames_.find(name) !=
@@ -4128,17 +4192,8 @@ void OdeIntegrator::recordHistoryPoint(double time,
     point.time = time;
     point.state = state;
     point.derivative = std::move(derivative);
-    for (const auto& parameter : model_.getParameters().all()) {
-        try {
-            point.parameters[parameter.getName()] =
-                evaluateParameterWithEventState(
-                    parameter.getName(), time, session->eventParameterValues);
-        } catch (...) {}
-    }
-    for (const auto& comp : model_.getCompartments()) {
-        point.parameters[std::string(kCompartmentVolumePrefix) + comp.getName()] =
-            comp.getVolume();
-    }
+    populateHistoryParameters(time, state, session->eventParameterValues,
+                              point.parameters);
     if (!session->history.empty() &&
         std::abs(session->history.back().time - time) <= 1e-14) {
         session->history.back() = std::move(point);
@@ -4157,17 +4212,8 @@ void OdeIntegrator::recordHistoryJump(double time,
     point.time = time;
     point.state = state;
     point.derivative = std::move(derivative);
-    for (const auto& parameter : model_.getParameters().all()) {
-        try {
-            point.parameters[parameter.getName()] =
-                evaluateParameterWithEventState(
-                    parameter.getName(), time, session->eventParameterValues);
-        } catch (...) {}
-    }
-    for (const auto& comp : model_.getCompartments()) {
-        point.parameters[std::string(kCompartmentVolumePrefix) + comp.getName()] =
-            comp.getVolume();
-    }
+    populateHistoryParameters(time, state, session->eventParameterValues,
+                              point.parameters);
     if (!session->history.empty() &&
         std::abs(session->history.back().time - time) <= 1e-14) {
         session->history.push_back(std::move(point));
@@ -4302,13 +4348,23 @@ bool OdeIntegrator::steadyStateReached(
     if (hasDynamicExpressionDelay_) {
         return false;
     }
-    if (!historyDelays_.empty() && activeSimulationSession_ != nullptr &&
-        !activeSimulationSession_->history.empty()) {
+    if (!historyDelays_.empty()) {
+        const double historyStart = activeSimulationSession_ != nullptr
+            ? activeSimulationSession_->startTime
+            : options.tStart;
         for (const double delay : historyDelays_) {
-            const auto laggedState = historyStateAt(time - delay);
-            for (std::size_t i = 0; i < nSpecies_ && i < laggedState.size(); ++i) {
-                if (std::abs(state[i] - laggedState[i]) > options.steadyStateTol) {
-                    return false;
+            if (time < historyStart + delay) {
+                return false;
+            }
+        }
+        if (activeSimulationSession_ != nullptr &&
+            !activeSimulationSession_->history.empty()) {
+            for (const double delay : historyDelays_) {
+                const auto laggedState = historyStateAt(time - delay);
+                for (std::size_t i = 0; i < nSpecies_ && i < laggedState.size(); ++i) {
+                    if (std::abs(state[i] - laggedState[i]) > options.steadyStateTol) {
+                        return false;
+                    }
                 }
             }
         }
@@ -5479,6 +5535,29 @@ bool OdeIntegrator::triggerHoldsAtRightLimit(
     return true;
 }
 
+bool OdeIntegrator::triggerHoldsAtRightLimitWithDerivatives(
+    const ast::Expression& trigger, double time, const double* state,
+    const std::vector<double>& derivatives) const {
+    const auto clock = periodicClockTriggers_.find(&trigger);
+    if (clock != periodicClockTriggers_.end()) {
+        return time >= periodicEventClocks_[clock->second].next;
+    }
+    for (const auto* conjunct : triggerConjuncts(trigger)) {
+        if (discreteEventConjuncts_.count(conjunct) || conjunct->name() == "==") {
+            if (!triggerHolds(*conjunct, time, state)) return false;
+            continue;
+        }
+        const double val = eventRootValue(*conjunct, time, state);
+        const double tol = 1e-12 * (1.0 + std::abs(val));
+        if (val > tol) continue;
+        if (val < -tol) return false;
+        const double deriv = eventRootDerivative(*conjunct, time, state, derivatives);
+        const bool strict = (conjunct->name() == "<" || conjunct->name() == ">");
+        if (strict ? !(deriv > 0.0) : !(deriv >= 0.0)) return false;
+    }
+    return true;
+}
+
 void OdeIntegrator::pruneNonPersistentEvents(
     double time, const std::vector<double>& state, bool rightLimit,
     const std::vector<double>* continuousRates,
@@ -5974,8 +6053,11 @@ bool OdeIntegrator::applyDueEvents(
                 std::abs(triggerRoseAt_[pending.event] - instant) <= timeTolerance;
             const bool holdsRight =
                 justRoseHere &&
-                triggerHoldsAtRightLimit(event.trigger, instant, state.data(),
-                                         continuousRates, continuousSpecies);
+                (triggerHoldsAtRightLimit(event.trigger, instant, state.data(),
+                                          continuousRates, continuousSpecies) ||
+                 (continuousRates != nullptr &&
+                  triggerHoldsAtRightLimitWithDerivatives(
+                      event.trigger, instant, state.data(), *continuousRates)));
             if (!holdsNow && !holdsRight) {
                 // SBML L3V2 Core Sec. 4.12.2: a trigger that is not persistent is
                 // re-evaluated before the execution, and the event is not executed
@@ -6206,10 +6288,17 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
                 for (const auto& comp : model_.getCompartments()) {
                     const auto previous = previousParameters.find(
                         std::string(kCompartmentVolumePrefix) + comp.getName());
-                    if (previous != previousParameters.end() &&
-                        std::abs(previous->second - comp.getVolume()) > 1e-12) {
-                        hasParameterIntervention = true;
-                        break;
+                    if (previous != previousParameters.end()) {
+                        double currentVol = comp.getVolume();
+                        try {
+                            currentVol = evaluateCompartmentVolume(
+                                comp, options.tStart, working.state.data(),
+                                working.eventParameterValues);
+                        } catch (...) {}
+                        if (std::abs(previous->second - currentVol) > 1e-12) {
+                            hasParameterIntervention = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -6551,7 +6640,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
             updateGroups(emptyState.data(), result.observables.back());
             updateFunctions(result.observables.back(), targetTime,
                             result.functions.back(), &emptyState);
-            if (step > 0 && options.steadyState &&
+            if (targetTime > options.tStart && options.steadyState &&
                 steadyStateReached(options, targetTime, emptyState)) {
                 break;
             }
@@ -6610,6 +6699,15 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
         if (options.enforceNonnegative) {
             return runCvodeWithDenseFallback(options);
         }
+        const std::optional<SimulationSession> sessionBeforeCvode =
+            activeSimulationSession_
+                ? std::optional<SimulationSession>(*activeSimulationSession_)
+                : std::nullopt;
+        const auto restoreSessionBeforeCvode = [&]() {
+            if (activeSimulationSession_ && sessionBeforeCvode) {
+                *activeSimulationSession_ = *sessionBeforeCvode;
+            }
+        };
         const auto integrateWithExistingRetries = [&]() -> OdeResult {
             try {
                 // SBML state variables are not inherently nonnegative.
@@ -6621,6 +6719,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                 if (std::string(error.what()).find("CVODE") == std::string::npos) {
                     throw;
                 }
+                restoreSessionBeforeCvode();
                 OdeOptions retry = options;
                 retry.enforceNonnegative = true;
                 try {
@@ -6637,6 +6736,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                             std::string::npos) {
                         throw;
                     }
+                    restoreSessionBeforeCvode();
                     OdeOptions stepped = options;
                     const double span = std::abs(options.tEnd - options.tStart);
                     stepped.maxStep = std::max(span / 2000.0, 1e-6);
@@ -6645,16 +6745,10 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
             }
         };
 
-        const std::optional<SimulationSession> sessionBeforeCvode =
-            activeSimulationSession_
-                ? std::optional<SimulationSession>(*activeSimulationSession_)
-                : std::nullopt;
         try {
             return integrateWithExistingRetries();
         } catch (const std::runtime_error& error) {
-            if (activeSimulationSession_ && sessionBeforeCvode) {
-                *activeSimulationSession_ = *sessionBeforeCvode;
-            }
+            restoreSessionBeforeCvode();
             const std::string message = error.what();
             if (message != "CVODE failed with flag " +
                                std::to_string(CV_CONV_FAILURE)) {
@@ -6786,7 +6880,7 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
         result.timePoints.push_back(targetTime);
         result.concentrations.push_back(y);
 
-        if (step > 0 && steadyStateReached(opts, targetTime, y)) {
+        if (targetTime > opts.tStart && steadyStateReached(opts, targetTime, y)) {
             break;
         }
         if (stopIfExpr.has_value() &&
@@ -6943,7 +7037,7 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
         result.timePoints.push_back(targetT);
         result.concentrations.push_back(y);
 
-        if (outputStep > 0 && steadyStateReached(opts, targetT, y)) {
+        if (targetT > opts.tStart && steadyStateReached(opts, targetT, y)) {
             break;
         }
         if (stopIfExpr.has_value() &&
@@ -7757,11 +7851,6 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
             ? activeSimulationSession_->state[i]
             : network_.species.get(i).getAmount();
     }
-    if (stopIfExpr.has_value() &&
-        stopConditionMet(*stopIfExpr, opts.tStart, initialState) &&
-        times.front() != opts.tStart) {
-        times.insert(times.begin(), opts.tStart);
-    }
     initializePeriodicEventClocks(initialState, opts.continueSimulation, opts.tStart);
     const auto refreshLastRootValues = [&](double atTime, const std::vector<double>& atState) {
         if (lastRootValues_.size() != nativeEventGroups_.size()) {
@@ -7775,7 +7864,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     const auto triggerCrossedAtRoot = [&](const ast::Expression& trigger,
                                           double atTime,
                                           const double* atState,
-                                          const std::vector<double>& derivatives) -> bool {
+                                          const std::vector<double>& derivatives,
+                                          bool atEndOfHorizon) -> bool {
         bool hasRisingConjunct = false;
         for (const auto* conjunct : triggerConjuncts(trigger)) {
             if (discreteEventConjuncts_.count(conjunct)) {
@@ -7786,6 +7876,10 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
             const double ctol = 1e-9 * (1.0 + std::abs(cval));
             if (cval < -ctol) return false;
             if (std::abs(cval) <= ctol) {
+                if (atEndOfHorizon &&
+                    (conjunct->name() == "<" || conjunct->name() == ">")) {
+                    return false;
+                }
                 if (eventRootDerivative(*conjunct, atTime, atState, derivatives) <= 0.0) {
                     return false;
                 }
@@ -7794,6 +7888,11 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         }
         return hasRisingConjunct;
     };
+    const double horizonSpan = std::abs(opts.tEnd - opts.tStart);
+    const double endEps = std::min(
+        1e-3 * horizonSpan,
+        256.0 * std::numeric_limits<double>::epsilon() *
+            std::max(1.0, std::abs(opts.tEnd)));
     std::vector<double> tStartOutputState = initialState;
     if (!nativeEvents_.empty()) {
         // The root function value of every group at the start of the run.
@@ -7817,7 +7916,10 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
             interventionPreState_->size() == nSpecies_) {
             std::vector<bool> heldBefore;
             evaluatePreInterventionHeldBefore(opts.tStart, heldBefore);
-            pruneNonPersistentEvents(opts.tStart, initialState);
+            std::vector<double> preStartRates(nSpecies_);
+            derivs(opts.tStart, initialState.data(), preStartRates.data());
+            pruneNonPersistentEvents(opts.tStart, initialState, false,
+                                     &preStartRates, &continuousSpecies_);
             retestTriggers(opts.tStart, initialState, heldBefore);
         }
         // First apply events that genuinely hold at tStart with initial_value=false
@@ -7840,18 +7942,45 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                 pendingEvents_.push_back(std::move(pending));
             }
         }
-        if (applyDueEvents(opts.tStart, initialState)) {
-            recordHistoryJump(opts.tStart, initialState);
+        if (!pendingEvents_.empty()) {
+            std::vector<double> preStartRates(nSpecies_);
+            derivs(opts.tStart, initialState.data(), preStartRates.data());
+            if (applyDueEvents(opts.tStart, initialState, &preStartRates,
+                               &continuousSpecies_)) {
+                recordHistoryJump(opts.tStart, initialState);
+            }
         }
         refreshLastRootValues(opts.tStart, initialState);
         tStartOutputState = initialState;
+    }
+    if (!opts.continueSimulation || !activeSimulationSession_ ||
+        activeSimulationSession_->history.empty() ||
+        std::abs(activeSimulationSession_->history.back().time - opts.tStart) > 1e-14) {
+        recordHistoryPoint(opts.tStart, tStartOutputState);
+    }
+    std::unordered_map<std::string, double> tStartOutputParameters;
+    if (activeSimulationSession_ && !activeSimulationSession_->history.empty()) {
+        tStartOutputParameters = activeSimulationSession_->history.back().parameters;
+    } else {
+        static const std::unordered_map<std::string, double> noEventValues;
+        populateHistoryParameters(opts.tStart, tStartOutputState, noEventValues,
+                                  tStartOutputParameters);
+    }
+    const bool stopAtInitial =
+        stopIfExpr.has_value() &&
+        stopConditionMet(*stopIfExpr, opts.tStart, tStartOutputState);
+    if (stopAtInitial && times.front() != opts.tStart) {
+        times.insert(times.begin(), opts.tStart);
+    }
+    if (!nativeEvents_.empty()) {
         // Now queue strict triggers whose root starts at zero and is rising at
         // tStart (e.g. ``time > 0``). The trigger itself is false at tStart and
         // becomes true at tStart+, so the recorded t=tStart output preserves
         // tStartOutputState while CVODE starts integrating t > tStart from the
         // post-trigger state.
         for (std::size_t index = 0;
-             !opts.continueSimulation && index < nativeEvents_.size(); ++index) {
+             !opts.continueSimulation && opts.tStart < opts.tEnd &&
+             index < nativeEvents_.size(); ++index) {
             if (triggerRoseAt_[index] >= opts.tStart) continue;
             const auto& event = nativeEvents_[index];
             const auto& trigger = event.trigger;
@@ -7897,8 +8026,13 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
             }
         }
         // Apply right-limit strict events before CVODE takes its first step.
-        if (applyDueEvents(opts.tStart, initialState)) {
-            recordHistoryJump(opts.tStart, initialState);
+        if (!pendingEvents_.empty()) {
+            std::vector<double> preRightRates(nSpecies_);
+            derivs(opts.tStart, initialState.data(), preRightRates.data());
+            if (applyDueEvents(opts.tStart, initialState, &preRightRates,
+                               &continuousSpecies_)) {
+                recordHistoryJump(opts.tStart, initialState);
+            }
         }
         if (!pendingEvents_.empty() && opts.tStart < opts.tEnd) {
             std::vector<double> rightLimitRates(nSpecies_);
@@ -8142,7 +8276,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     result.concentrations.reserve(times.size());
 
     double t = opts.tStart;
-    {
+    if (!activeSimulationSession_ || activeSimulationSession_->history.empty() ||
+        std::abs(activeSimulationSession_->history.back().time - t) > 1e-14) {
         std::vector<double> state(nSpecies_);
         for (std::size_t i = 0; i < nSpecies_; ++i) {
             state[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];
@@ -8272,7 +8407,13 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         dueState[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];
                     }
                     queueDuePeriodicEventClocks(t, dueState);
-                    if (applyDueEvents(t, dueState)) {
+                    std::vector<double> dueRates(nSpecies_);
+                    if (!pendingEvents_.empty()) {
+                        derivs(t, dueState.data(), dueRates.data());
+                    }
+                    if (applyDueEvents(t, dueState,
+                                       pendingEvents_.empty() ? nullptr : &dueRates,
+                                       &continuousSpecies_)) {
                         if (!pendingEvents_.empty() && t < opts.tEnd) {
                             std::vector<double> rightLimitRates(nSpecies_);
                             derivs(t, dueState.data(), rightLimitRates.data());
@@ -8333,14 +8474,19 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         throw std::runtime_error("CVodeGetCurrentTime failed");
                     }
                     if (target < tOut - stepKnotTol || recordsHistory() ||
-                        nextStepKnotIdx < stepKnots.size()) {
+                        nextStepKnotIdx < stepKnots.size() ||
+                        (!nativeEvents_.empty() && target >= opts.tEnd - stepKnotTol)) {
                         // CV_NORMAL may step past a returned output/root time.
                         // Never allow CVODE to step internally past a pending
-                        // stop target or an upcoming tfun step discontinuity.
+                        // stop target, an upcoming tfun step discontinuity, or
+                        // the closed horizon [tStart, tEnd] when events exist.
                         double stopAt = target;
                         if (!(target < tOut - stepKnotTol || recordsHistory()) &&
                             nextStepKnotIdx < stepKnots.size()) {
                             stopAt = stepKnots[nextStepKnotIdx];
+                        }
+                        if (!nativeEvents_.empty() && stopAt > opts.tEnd) {
+                            stopAt = opts.tEnd;
                         }
                         if (stopAt > internalTime &&
                             CVodeSetStopTime(cvode_mem, stopAt) != CV_SUCCESS) {
@@ -8432,6 +8578,9 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         std::vector<double> state(nSpecies_);
                         for (std::size_t i = 0; i < nSpecies_; ++i) state[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];
                         recordHistoryPoint(t, state);
+                        std::vector<double> derivatives(nSpecies_);
+                        derivs(t, state.data(), derivatives.data());
+                        const bool atEndOfHorizon = t >= opts.tEnd - endEps;
                         // Cancel any pending non-persistent events whose trigger
                         // just crossed downward (SBML L3V2 Core §4.12.2).
                         std::set<std::size_t> fallingGroups;
@@ -8465,10 +8614,9 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                                         }),
                                     pendingEvents_.end());
                             }
-                            pruneNonPersistentEvents(t, state);
+                            pruneNonPersistentEvents(t, state, false, &derivatives,
+                                                     &continuousSpecies_);
                         }
-                        std::vector<double> derivatives(nSpecies_);
-                        derivs(t, state.data(), derivatives.data());
                         std::set<std::size_t> risingGroups;
                         for (std::size_t rootIndex = 0; rootIndex < eventRootCount; ++rootIndex) {
                             if (rootsFound[rootIndex] <= 0) continue;
@@ -8483,10 +8631,19 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             // A conjunction rises only when every surface holds.
                             // At this root, the selected surface is exactly zero;
                             // its positive direction makes it conceptually true.
+                            // At the closed horizon endpoint t_end, a strict
+                            // trigger that is just reaching equality does not
+                            // hold on [t_start, t_end].
                             bool conjunctionHolds = true;
                             const auto* risingConjunct = nativeEventRoots_[rootIndex].second;
+                            if (atEndOfHorizon &&
+                                (risingConjunct->name() == "<" ||
+                                 risingConjunct->name() == ">")) {
+                                conjunctionHolds = false;
+                            }
                             for (const auto* conjunct : triggerConjuncts(
                                      nativeEventGroups_[group].trigger)) {
+                                if (!conjunctionHolds) break;
                                 // CVODE reported this conjunct's root with an
                                 // increasing direction, so it is rising here even
                                 // where its slope has no analytic form (a user
@@ -8504,6 +8661,12 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                                 }
                                 const double value = eventRootValue(*conjunct, t, state.data());
                                 const double tolerance = 1e-9 * (1.0 + std::abs(value));
+                                if (atEndOfHorizon &&
+                                    (conjunct->name() == "<" || conjunct->name() == ">") &&
+                                    value <= tolerance) {
+                                    conjunctionHolds = false;
+                                    break;
+                                }
                                 if (value < -tolerance ||
                                     (std::abs(value) <= tolerance &&
                                      eventRootDerivative(*conjunct, t, state.data(),
@@ -8543,7 +8706,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                                 // Check every conjunct (handling && properly).
                                 crossed = triggerCrossedAtRoot(
                                     nativeEventGroups_[other].trigger, t,
-                                    state.data(), derivatives);
+                                    state.data(), derivatives, atEndOfHorizon);
                             }
                             if (crossed) {
                                 if (other < zeroRootStrictGroups_.size()) {
@@ -8555,7 +8718,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         // The trigger just became true, so the events that
                         // execute at this instant run now.  A delayed event
                         // waits in the queue until its delay has elapsed.
-                        if (applyDueEvents(t, state)) {
+                        if (applyDueEvents(t, state, &derivatives,
+                                           &continuousSpecies_)) {
                             if (!pendingEvents_.empty() && t < opts.tEnd) {
                                 std::vector<double> rightLimitRates(nSpecies_);
                                 derivs(t, state.data(), rightLimitRates.data());
@@ -8606,11 +8770,19 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         dueState[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];
                     }
                     recordHistoryPoint(t, dueState);
+                    std::vector<double> dueRates(nSpecies_);
                     if (!pendingEvents_.empty()) {
-                        pruneNonPersistentEvents(t, dueState);
+                        derivs(t, dueState.data(), dueRates.data());
+                        pruneNonPersistentEvents(t, dueState, false, &dueRates,
+                                                 &continuousSpecies_);
                     }
                     queueDuePeriodicEventClocks(t, dueState);
-                    if (applyDueEvents(t, dueState)) {
+                    if (!pendingEvents_.empty() && dueRates.empty()) {
+                        derivs(t, dueState.data(), dueRates.data());
+                    }
+                    if (applyDueEvents(t, dueState,
+                                       pendingEvents_.empty() ? nullptr : &dueRates,
+                                       &continuousSpecies_)) {
                         if (!pendingEvents_.empty() && t < opts.tEnd) {
                             std::vector<double> rightLimitRates(nSpecies_);
                             derivs(t, dueState.data(), rightLimitRates.data());
@@ -8710,15 +8882,15 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
             }
         }
 
-        if (step > 0 && steadyStateReached(opts, tOut, conc)) {
+        if (tOut > opts.tStart && steadyStateReached(opts, tOut, conc)) {
             break;
         }
         if (stopIfExpr.has_value()) {
-            // CVODE integrates a scaled vector. At the initial point, use the
-            // original model state for stop_if so a scale/unscale round trip
-            // cannot change a threshold comparison by one ULP.
-            const auto& stopState = tOut == opts.tStart ? tStartOutputState : conc;
-            if (stopConditionMet(*stopIfExpr, tOut, stopState)) {
+            if (tOut == opts.tStart) {
+                if (stopAtInitial) {
+                    break;
+                }
+            } else if (stopConditionMet(*stopIfExpr, tOut, conc)) {
                 break;
             }
         }
@@ -8729,8 +8901,13 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     result.functions.resize(result.timePoints.size());
     for (std::size_t step = 0; step < result.timePoints.size(); ++step) {
         updateGroups(result.concentrations[step].data(), result.observables[step]);
+        const auto* paramsOverride =
+            (step == 0 && result.timePoints[step] == opts.tStart &&
+             !tStartOutputParameters.empty())
+                ? &tStartOutputParameters
+                : nullptr;
         updateFunctions(result.observables[step], result.timePoints[step], result.functions[step],
-                        &result.concentrations[step]);
+                        &result.concentrations[step], paramsOverride);
     }
 
     // Optional solver profile for bench/ode_large_bench.py: one stderr line
@@ -8813,10 +8990,20 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                 nativeEventGroups_[g].trigger, atTime, atState.data());
         }
     };
+    std::vector<bool> idaContinuousSpecies = continuousSpecies_;
+    if (idaContinuousSpecies.size() < nSpecies_) {
+        idaContinuousSpecies.resize(nSpecies_, false);
+    }
+    for (const auto index : algebraicSpeciesIndices_) {
+        if (index < idaContinuousSpecies.size()) {
+            idaContinuousSpecies[index] = true;
+        }
+    }
     const auto triggerCrossedAtRoot = [&](const ast::Expression& trigger,
                                           double atTime,
                                           const double* atState,
-                                          const std::vector<double>& derivatives) -> bool {
+                                          const std::vector<double>& derivatives,
+                                          bool atEndOfHorizon) -> bool {
         bool hasRisingConjunct = false;
         for (const auto* conjunct : triggerConjuncts(trigger)) {
             if (discreteEventConjuncts_.count(conjunct)) {
@@ -8827,6 +9014,10 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
             const double ctol = 1e-9 * (1.0 + std::abs(cval));
             if (cval < -ctol) return false;
             if (std::abs(cval) <= ctol) {
+                if (atEndOfHorizon &&
+                    (conjunct->name() == "<" || conjunct->name() == ">")) {
+                    return false;
+                }
                 if (eventRootDerivative(*conjunct, atTime, atState, derivatives) <= 0.0) {
                     return false;
                 }
@@ -8835,6 +9026,11 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         }
         return hasRisingConjunct;
     };
+    const double horizonSpan = std::abs(opts.tEnd - opts.tStart);
+    const double endEps = std::min(
+        1e-3 * horizonSpan,
+        256.0 * std::numeric_limits<double>::epsilon() *
+            std::max(1.0, std::abs(opts.tEnd)));
     lastRootValues_.clear();
     zeroRootStrictGroups_.assign(nativeEventGroups_.size(), false);
     for (std::size_t groupIndex = 0; groupIndex < nativeEventGroups_.size();
@@ -8850,7 +9046,10 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         interventionPreState_->size() == nSpecies_ && !nativeEvents_.empty()) {
         std::vector<bool> heldBefore;
         evaluatePreInterventionHeldBefore(opts.tStart, heldBefore);
-        pruneNonPersistentEvents(opts.tStart, initialState);
+        std::vector<double> preStartRates(nSpecies_);
+        derivs(opts.tStart, initialState.data(), preStartRates.data());
+        pruneNonPersistentEvents(opts.tStart, initialState, false,
+                                 &preStartRates, &idaContinuousSpecies);
         retestTriggers(opts.tStart, initialState, heldBefore);
     }
     // First apply events that genuinely hold at tStart with initial_value=false
@@ -8872,8 +9071,13 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
             pendingEvents_.push_back(std::move(pending));
         }
     }
-    if (applyDueEvents(opts.tStart, initialState, nullptr, nullptr, algebraicTol)) {
-        correctAlgebraicState(initialState, opts.tStart, algebraicTol);
+    if (!pendingEvents_.empty()) {
+        std::vector<double> preStartRates(nSpecies_);
+        derivs(opts.tStart, initialState.data(), preStartRates.data());
+        if (applyDueEvents(opts.tStart, initialState, &preStartRates,
+                           &idaContinuousSpecies, algebraicTol)) {
+            correctAlgebraicState(initialState, opts.tStart, algebraicTol);
+        }
     }
     refreshLastRootValues(opts.tStart, initialState);
     std::vector<double> tStartOutputState = initialState;
@@ -9021,7 +9225,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         // tStart (using IDA's consistent physical derivatives for both
         // differential and algebraic species).
         for (std::size_t index = 0;
-             !opts.continueSimulation && index < nativeEvents_.size(); ++index) {
+             !opts.continueSimulation && opts.tStart < opts.tEnd &&
+             index < nativeEvents_.size(); ++index) {
             if (triggerRoseAt_[index] >= opts.tStart) continue;
             const auto& event = nativeEvents_[index];
             if (isStrictTrigger(event.trigger)) {
@@ -9066,7 +9271,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                 (std::abs(consistentRoot) <= 1e-14 && isStrictTrigger(group.trigger));
         }
         if (!opts.continueSimulation &&
-            applyDueEvents(opts.tStart, consistentState, nullptr, nullptr, algebraicTol)) {
+            applyDueEvents(opts.tStart, consistentState, &consistentYdot,
+                           &idaContinuousSpecies, algebraicTol)) {
             correctAlgebraicState(consistentState, opts.tStart, algebraicTol);
             for (std::size_t i = 0; i < nSpecies_; ++i) {
                 NV_Ith_S(session.y, i) = consistentState[i] / cvodeStateScale_[i];
@@ -9177,7 +9383,9 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
                         dueState[i] = NV_Ith_S(session.y, i) * cvodeStateScale_[i];
                     }
-                    if (applyDueEvents(time, dueState, nullptr, nullptr, algebraicTol)) {
+                    const auto dueYdot = readPhysicalIdaYdot();
+                    if (applyDueEvents(time, dueState, &dueYdot,
+                                       &idaContinuousSpecies, algebraicTol)) {
                         correctAlgebraicState(dueState, time, algebraicTol);
                         refreshLastRootValues(time, dueState);
                         for (std::size_t i = 0; i < nSpecies_; ++i) {
@@ -9236,11 +9444,15 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                     throw std::runtime_error("IDAClearStopTime failed");
                 }
                 if (target < outputTime - stepTol ||
-                    nextStepKnotIdx < stepKnots.size()) {
+                    nextStepKnotIdx < stepKnots.size() ||
+                    (!nativeEvents_.empty() && target >= opts.tEnd - stepTol)) {
                     double stopAt = target;
                     if (!(target < outputTime - stepTol) &&
                         nextStepKnotIdx < stepKnots.size()) {
                         stopAt = stepKnots[nextStepKnotIdx];
+                    }
+                    if (!nativeEvents_.empty() && stopAt > opts.tEnd) {
+                        stopAt = opts.tEnd;
                     }
                     sunrealtype internalTime = 0.0;
                     if (IDAGetCurrentTime(session.ida_mem, &internalTime) != IDA_SUCCESS) {
@@ -9310,6 +9522,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             state[i] = NV_Ith_S(session.y, i) * cvodeStateScale_[i];
                         }
                         recordHistoryPoint(time, state);
+                        const std::vector<double> derivatives = readPhysicalIdaYdot();
+                        const bool atEndOfHorizon = time >= opts.tEnd - endEps;
                         std::set<std::size_t> fallingGroups;
                         if (anyFallingRoot) {
                             std::unordered_set<std::size_t> fallingEvents;
@@ -9339,10 +9553,10 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                         }),
                                     pendingEvents_.end());
                             }
-                            pruneNonPersistentEvents(time, state);
+                            pruneNonPersistentEvents(time, state, false, &derivatives,
+                                                     &idaContinuousSpecies);
                         }
                         std::set<std::size_t> risingGroups;
-                        const std::vector<double> derivatives = readPhysicalIdaYdot();
                         for (std::size_t root = 0; root < idaEventRootCount; ++root) {
                             if (rootsFound[root] <= 0) continue;
                             const auto [group, risingConjunct] = nativeEventRoots_[root];
@@ -9351,8 +9565,14 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                 zeroRootStrictGroups_[group] = false;
                             }
                             bool conjunctionHolds = true;
+                            if (atEndOfHorizon &&
+                                (risingConjunct->name() == "<" ||
+                                 risingConjunct->name() == ">")) {
+                                conjunctionHolds = false;
+                            }
                             for (const auto* conjunct : triggerConjuncts(
                                      nativeEventGroups_[group].trigger)) {
+                                if (!conjunctionHolds) break;
                                 if (conjunct == risingConjunct) continue;
                                 if (discreteEventConjuncts_.count(conjunct)) {
                                     if (!triggerHolds(*conjunct, time, state.data())) {
@@ -9364,6 +9584,12 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                 const double value = eventRootValue(
                                     *conjunct, time, state.data());
                                 const double tolerance = 1e-9 * (1.0 + std::abs(value));
+                                if (atEndOfHorizon &&
+                                    (conjunct->name() == "<" || conjunct->name() == ">") &&
+                                    value <= tolerance) {
+                                    conjunctionHolds = false;
+                                    break;
+                                }
                                 if (value < -tolerance ||
                                     (std::abs(value) <= tolerance &&
                                      eventRootDerivative(*conjunct, time, state.data(),
@@ -9395,7 +9621,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             if (std::abs(value) <= tolerance) {
                                 crossed = triggerCrossedAtRoot(
                                     nativeEventGroups_[group].trigger, time, state.data(),
-                                    derivatives);
+                                    derivatives, atEndOfHorizon);
                             }
                             if (crossed) {
                                 if (group < zeroRootStrictGroups_.size()) {
@@ -9404,7 +9630,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                 queueTriggeredGroup(group, time, state);
                             }
                         }
-                        if (applyDueEvents(time, state, nullptr, nullptr, algebraicTol)) {
+                        if (applyDueEvents(time, state, &derivatives,
+                                           &idaContinuousSpecies, algebraicTol)) {
                             correctAlgebraicState(state, time, algebraicTol);
                             for (std::size_t i = 0; i < nSpecies_; ++i) {
                                 NV_Ith_S(session.y, i) = state[i] / cvodeStateScale_[i];
@@ -9479,10 +9706,15 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                 for (std::size_t i = 0; i < nSpecies_; ++i) {
                     dueState[i] = NV_Ith_S(session.y, i) * cvodeStateScale_[i];
                 }
+                std::vector<double> dueYdot;
                 if (!pendingEvents_.empty()) {
-                    pruneNonPersistentEvents(time, dueState);
+                    dueYdot = readPhysicalIdaYdot();
+                    pruneNonPersistentEvents(time, dueState, false, &dueYdot,
+                                             &idaContinuousSpecies);
                 }
-                if (applyDueEvents(time, dueState, nullptr, nullptr, algebraicTol)) {
+                if (!pendingEvents_.empty() &&
+                    applyDueEvents(time, dueState, &dueYdot,
+                                   &idaContinuousSpecies, algebraicTol)) {
                     correctAlgebraicState(dueState, time, algebraicTol);
                     refreshLastRootValues(time, dueState);
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
@@ -9547,7 +9779,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         result.concentrations.push_back(state);
         recordHistoryPoint(outputTime, state);
         if (stopIfExpr && stopConditionMet(*stopIfExpr, outputTime, state)) break;
-        if (step > 0 && opts.steadyState) {
+        if (outputTime > opts.tStart && opts.steadyState) {
             std::vector<double> physicalYdot(nSpecies_);
             for (std::size_t i = 0; i < nSpecies_; ++i) {
                 physicalYdot[i] = NV_Ith_S(session.ydot, i) * cvodeStateScale_[i];
@@ -9615,6 +9847,9 @@ double OdeIntegrator::computePropensity(const CompiledReaction& rxn,
 
         // Discrete formula: multiply by (population - offset)
         double population = y[idx];
+        if (!std::isfinite(population)) {
+            throw std::runtime_error("SSA produced a non-finite reaction propensity");
+        }
         propensity *= std::max(0.0, population - n_offset);
     }
 
@@ -9765,6 +10000,16 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     for (std::size_t i = 0; i < nSpecies_; ++i) {
         const double state = session && session->state.size() == nSpecies_
             ? session->state[i] : network_.species.get(i).getAmount();
+        if (!std::isfinite(state)) {
+            throw std::runtime_error("SSA requires finite initial species counts");
+        }
+        const bool isContinuousRateRuleState =
+            hasContinuousRateRules &&
+            i < hybridPlan.continuousSpecies.size() &&
+            hybridPlan.continuousSpecies[i];
+        if (!isContinuousRateRuleState && state < 0.0) {
+            throw std::runtime_error("SSA requires non-negative initial species counts");
+        }
         y[i] = participatesInSsa[i] ? std::round(state) : state;
     }
     std::vector<bool> everPopulated(nSpecies_, false);

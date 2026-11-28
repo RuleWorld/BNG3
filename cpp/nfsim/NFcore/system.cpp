@@ -2382,36 +2382,126 @@ void System::addConcentration(const string& speciesPattern, int count) {
 		bondPairs.emplace_back(kv.second[0], kv.second[1]);
 	}
 
-	for (int i = 0; i < count; ++i) {
-		vector<Molecule *> created(parsedMols.size(), nullptr);
-		for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
-			Molecule *mol = parsedMols[mi].mt->genDefaultMolecule(parsedMols[mi].comp);
-			for (const auto &rs : resolvedSites[mi]) {
-				if (rs.stateVal >= 0) {
-					mol->setComponentState(rs.compIdx, rs.stateVal);
+	bool anyPopulation = false;
+	for (const auto &pm : parsedMols) {
+		if (pm.mt->isPopulationType()) {
+			anyPopulation = true;
+			break;
+		}
+	}
+	if (anyPopulation) {
+		if (parsedMols.size() != 1 || !bondPairs.empty()) {
+			throw std::invalid_argument(
+			    "Population molecule type in addConcentration must be a single unbonded molecule: " +
+			    speciesPattern);
+		}
+		MoleculeType *mt = parsedMols[0].mt;
+		Compartment *targetComp = parsedMols[0].comp;
+		const int nComps = mt->getNumOfComponents();
+		vector<int> targetStates(static_cast<size_t>(nComps));
+		for (int c = 0; c < nComps; ++c) {
+			targetStates[static_cast<size_t>(c)] = mt->getDefaultComponentState(c);
+		}
+		for (const auto &rs : resolvedSites[0]) {
+			if (rs.stateVal >= 0 && rs.compIdx >= 0 && rs.compIdx < nComps) {
+				targetStates[static_cast<size_t>(rs.compIdx)] = rs.stateVal;
+			}
+		}
+
+		Molecule *popMol = nullptr;
+		for (int j = 0; j < mt->getMoleculeCount(); ++j) {
+			Molecule *cand = mt->getMolecule(j);
+			if (cand == nullptr || !cand->isAlive()) continue;
+			if (cand->getCompartment() != targetComp) continue;
+			bool statesMatch = true;
+			for (int c = 0; c < nComps; ++c) {
+				if (cand->getComponentState(c) != targetStates[static_cast<size_t>(c)]) {
+					statesMatch = false;
+					break;
 				}
 			}
-			created[mi] = mol;
+			if (statesMatch) {
+				popMol = cand;
+				break;
+			}
 		}
-		for (const auto &bp : bondPairs) {
-			Molecule::bind(created[bp.first.first], bp.first.second,
-			               created[bp.second.first], bp.second.second);
-		}
-		for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
-			parsedMols[mi].mt->addMoleculeToRunningSystemButDontUpdate(created[mi]);
-		}
-		for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
-			created[mi]->addToObservables();
-			parsedMols[mi].mt->updateRxnMembership(created[mi]);
-		}
-		if (isUsingComplex() && !speciesObservables.empty()) {
-			unordered_set<Complex *> seenComplexes;
-			for (Molecule *mol : created) {
-				Complex *c = mol->getComplex();
-				if (c != nullptr && c->isAlive() && seenComplexes.insert(c).second) {
+
+		if (popMol != nullptr) {
+			if (count > 0) {
+				popMol->removeFromObservables();
+				if (isUsingComplex() && !speciesObservables.empty()) {
+					Complex *c = popMol->getComplex();
+					if (c != nullptr && c->isAlive()) {
+						for (Observable *obs : speciesObservables) {
+							int m = obs->isObservable(c);
+							if (m > 0) obs->subtract(m);
+						}
+					}
+				}
+				popMol->setPopulation(popMol->getPopulation() + count);
+				popMol->addToObservables();
+				mt->updateRxnMembership(popMol);
+				if (isUsingComplex() && !speciesObservables.empty()) {
+					Complex *c = popMol->getComplex();
+					if (c != nullptr && c->isAlive()) {
+						for (Observable *obs : speciesObservables) {
+							int m = obs->isObservable(c);
+							if (m > 0) obs->add(m);
+						}
+					}
+				}
+			}
+		} else {
+			popMol = mt->genDefaultMolecule(targetComp);
+			for (int c = 0; c < nComps; ++c) {
+				popMol->setComponentState(c, targetStates[static_cast<size_t>(c)]);
+			}
+			popMol->setPopulation(count);
+			mt->addMoleculeToRunningSystemButDontUpdate(popMol);
+			popMol->addToObservables();
+			mt->updateRxnMembership(popMol);
+			if (isUsingComplex() && !speciesObservables.empty()) {
+				Complex *c = popMol->getComplex();
+				if (c != nullptr && c->isAlive()) {
 					for (Observable *obs : speciesObservables) {
 						int m = obs->isObservable(c);
 						if (m > 0) obs->add(m);
+					}
+				}
+			}
+		}
+	} else {
+		for (int i = 0; i < count; ++i) {
+			vector<Molecule *> created(parsedMols.size(), nullptr);
+			for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
+				Molecule *mol = parsedMols[mi].mt->genDefaultMolecule(parsedMols[mi].comp);
+				for (const auto &rs : resolvedSites[mi]) {
+					if (rs.stateVal >= 0) {
+						mol->setComponentState(rs.compIdx, rs.stateVal);
+					}
+				}
+				created[mi] = mol;
+			}
+			for (const auto &bp : bondPairs) {
+				Molecule::bind(created[bp.first.first], bp.first.second,
+				               created[bp.second.first], bp.second.second);
+			}
+			for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
+				parsedMols[mi].mt->addMoleculeToRunningSystemButDontUpdate(created[mi]);
+			}
+			for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
+				created[mi]->addToObservables();
+				parsedMols[mi].mt->updateRxnMembership(created[mi]);
+			}
+			if (isUsingComplex() && !speciesObservables.empty()) {
+				unordered_set<Complex *> seenComplexes;
+				for (Molecule *mol : created) {
+					Complex *c = mol->getComplex();
+					if (c != nullptr && c->isAlive() && seenComplexes.insert(c).second) {
+						for (Observable *obs : speciesObservables) {
+							int m = obs->isObservable(c);
+							if (m > 0) obs->add(m);
+						}
 					}
 				}
 			}

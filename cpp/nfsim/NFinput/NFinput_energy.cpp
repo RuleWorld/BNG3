@@ -190,8 +190,7 @@ bool applyConstraintsToTemplates(
     TemplateMolecule *t0,
     TemplateMolecule *t1,
     System *s,
-    const std::function<std::string(int, const std::string&, bool)> &mapCompName,
-    std::vector<TemplateMolecule*> &ownedPartners)
+    const std::function<std::string(int, const std::string&, bool)> &mapCompName)
 {
     auto targetFor = [&](int rIdx) -> TemplateMolecule* {
         return (rIdx == 0) ? t0 : t1;
@@ -310,7 +309,6 @@ bool applyConstraintsToTemplates(
                     auto pIt = boundPartners.find(siteKey);
                     if (pIt == boundPartners.end()) {
                         partnerTM = new TemplateMolecule(partnerMT);
-                        ownedPartners.push_back(partnerTM);
                         boundPartners.emplace(siteKey, partnerTM);
                         TemplateMolecule::bind(target, compName, "", partnerTM, cc.partnerComp, "");
                     } else {
@@ -828,7 +826,6 @@ bool createExpandedBindingReactions(
         }
         TemplateMolecule *t1 = new TemplateMolecule(molType1);
         TemplateMolecule *t2 = new TemplateMolecule(molType2);
-        std::vector<TemplateMolecule*> ownedPartners;
         TransformationSet *ts = nullptr;
         try {
             if (ruleContext.reactantCompartments[0] != nullptr) {
@@ -845,10 +842,9 @@ bool createExpandedBindingReactions(
                 TemplateMolecule::bind(t1, bindSite1, "", t2, bindSite2, "");
             }
 
-            if (!applyConstraintsToTemplates(rule, ruleContext, t1, t2, s, mapCompName, ownedPartners)) {
-                for (auto *p : ownedPartners) delete p;
-                delete t1;
-                delete t2;
+            // MoleculeType::allTemplates owns every constructed TemplateMolecule
+            // via TemplateMolecule::TemplateMolecule(); do not delete them here.
+            if (!applyConstraintsToTemplates(rule, ruleContext, t1, t2, s, mapCompName)) {
                 return false;
             }
 
@@ -866,9 +862,6 @@ bool createExpandedBindingReactions(
             ts->finalize();
         } catch (const std::exception &) {
             delete ts;
-            for (auto *p : ownedPartners) delete p;
-            delete t1;
-            delete t2;
             return false;
         }
 
@@ -958,16 +951,15 @@ bool createExpandedStateChangeReactions(
         if (molType->isEquivalentComponent(component)) return false;
 
         TemplateMolecule *t = new TemplateMolecule(molType);
-        std::vector<TemplateMolecule*> ownedPartners;
         TransformationSet *ts = nullptr;
         try {
             if (ruleContext.reactantCompartments[0] != nullptr) {
                 t->setCompartment(ruleContext.reactantCompartments[0]);
             }
             t->addComponentConstraint(component, fromState);
-            if (!applyConstraintsToTemplates(rule, ruleContext, t, nullptr, s, mapCompName, ownedPartners)) {
-                for (auto *p : ownedPartners) delete p;
-                delete t;
+            // MoleculeType::allTemplates owns every constructed TemplateMolecule
+            // via TemplateMolecule::TemplateMolecule(); do not delete them here.
+            if (!applyConstraintsToTemplates(rule, ruleContext, t, nullptr, s, mapCompName)) {
                 return false;
             }
 
@@ -975,23 +967,17 @@ bool createExpandedStateChangeReactions(
             ts = new TransformationSet(templates);
             if (!ts->addStateChangeTransform(t, component, toState)) {
                 delete ts;
-                for (auto *p : ownedPartners) delete p;
-                delete t;
                 return false;
             }
             ts->setComplexBookkeeping(blockSameComplexBinding);
             ts->finalize();
         } catch (const std::exception &) {
             delete ts;
-            for (auto *p : ownedPartners) delete p;
-            delete t;
             return false;
         }
 
         if (!std::isfinite(rule.rate) || rule.rate < 0.0) {
             delete ts;
-            for (auto *p : ownedPartners) delete p;
-            delete t;
             return false;
         }
         auto *reaction = new BasicRxnClass(rule.name, rule.rate, "", ts, s);

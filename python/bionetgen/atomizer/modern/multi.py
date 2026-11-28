@@ -2452,7 +2452,16 @@ def _species_pattern_from_multi(
             branch_flat.molecules[mol_idx].components[comp_idx].active_state = value
         branch_bonded = {id(ep) for bond in branch_flat.bonds for ep in bond}
         retained_positions: List[Tuple[int, int]] = []
+        mol_name_counts: Dict[str, int] = {}
+        for molecule in branch_flat.molecules:
+            mol_name_counts[molecule.name] = mol_name_counts.get(molecule.name, 0) + 1
         for mol_idx, molecule in enumerate(branch_flat.molecules):
+            comp_label_counts: Dict[str, int] = {}
+            for component in molecule.components:
+                comp_label_counts[component.label] = (
+                    comp_label_counts.get(component.label, 0) + 1
+                )
+            has_repeated_context = mol_name_counts.get(molecule.name, 0) > 1
             retained: List[_FlatComponent] = []
             for comp_idx, component in enumerate(molecule.components):
                 if (
@@ -2461,6 +2470,8 @@ def _species_pattern_from_multi(
                     and id(component) not in branch_bonded
                     and (mol_idx, comp_idx) not in explicit_either_positions
                     and not component.active_state
+                    and comp_label_counts.get(component.label, 0) <= 1
+                    and not has_repeated_context
                 ):
                     continue
                 if (

@@ -8,10 +8,11 @@ unsupported population-map reconstruction fail closed.
 
 from __future__ import annotations
 
+import ast
+import itertools
 import json
 import math
 import re
-import ast
 from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
@@ -5358,19 +5359,20 @@ def _count_pattern_embeddings(
                 continue
             if len(p_num) != len(s_num):
                 continue
-            if len(p_num) == 1:
-                b1, b2 = p_num[0], s_num[0]
-                if (b1 in b_fwd and b_fwd[b1] != b2) or (
-                    b2 in b_rev and b_rev[b2] != b1
-                ):
-                    continue
+            for perm in itertools.permutations(s_num):
                 nf = dict(b_fwd)
                 nr = dict(b_rev)
-                nf[b1] = b2
-                nr[b2] = b1
-                used_s[j] = True
-                match_sites(psites, ssites, s_idx + 1, used_s, nf, nr, cont)
-                used_s[j] = False
+                ok = True
+                for b1, b2 in zip(p_num, perm):
+                    if (b1 in nf and nf[b1] != b2) or (b2 in nr and nr[b2] != b1):
+                        ok = False
+                        break
+                    nf[b1] = b2
+                    nr[b2] = b1
+                if ok:
+                    used_s[j] = True
+                    match_sites(psites, ssites, s_idx + 1, used_s, nf, nr, cont)
+                    used_s[j] = False
 
     def match_mol(m_idx: int, b_fwd: dict[str, str], b_rev: dict[str, str]) -> None:
         nonlocal count

@@ -248,6 +248,34 @@ def _is_special_rate_law_expr(node: Any) -> bool:
     )
 
 
+def _has_special_rate_law_expr(
+    node: Any,
+    functions: Optional[Dict[int, Any]] = None,
+    _visiting: Optional[set[int]] = None,
+) -> bool:
+    """Return True if expression or any referenced function uses Sat/MM/Hill."""
+    if not isinstance(node, dict):
+        return False
+    if _is_special_rate_law_expr(node):
+        return True
+    if node.get("kind") == "function_ref" and functions is not None:
+        sym = node.get("symbol", {})
+        if isinstance(sym, dict) and "index" in sym:
+            fn_idx = sym["index"]
+            seen = _visiting if _visiting is not None else set()
+            if fn_idx in functions and fn_idx not in seen:
+                if _has_special_rate_law_expr(
+                    functions[fn_idx].get("expression", {}),
+                    functions,
+                    seen | {fn_idx},
+                ):
+                    return True
+    for arg in node.get("arguments", []):
+        if _has_special_rate_law_expr(arg, functions, _visiting):
+            return True
+    return False
+
+
 def _eval_expr(
     node: Dict[str, Any],
     time: Any,
@@ -281,6 +309,7 @@ def _eval_expr(
                 obs_name_to_idx,
                 dtype,
                 locals_dict,
+                rxn_reactant_vals=rxn_reactant_vals,
             )
             for arg in node.get("arguments", [])
         ]
@@ -471,6 +500,7 @@ def _eval_expr(
                     obs_name_to_idx,
                     dtype,
                     locals_dict,
+                    rxn_reactant_vals=rxn_reactant_vals,
                 )
                 for arg in node.get("arguments", [])
             ]
@@ -491,6 +521,7 @@ def _eval_expr(
                 obs_name_to_idx,
                 dtype,
                 new_locals,
+                rxn_reactant_vals=rxn_reactant_vals,
             )
         raise NotImplementedError(f"Function index {idx} not found in model functions")
     elif kind == "unary":
@@ -505,6 +536,7 @@ def _eval_expr(
             obs_name_to_idx,
             dtype,
             locals_dict,
+            rxn_reactant_vals=rxn_reactant_vals,
         )
         if op == "plus":
             return +arg
@@ -526,6 +558,7 @@ def _eval_expr(
             obs_name_to_idx,
             dtype,
             locals_dict,
+            rxn_reactant_vals=rxn_reactant_vals,
         )
         right = _eval_expr(
             node["arguments"][1],
@@ -537,6 +570,7 @@ def _eval_expr(
             obs_name_to_idx,
             dtype,
             locals_dict,
+            rxn_reactant_vals=rxn_reactant_vals,
         )
         if op == "add":
             return left + right
@@ -1167,7 +1201,7 @@ def _compile_dynamic_rhs(
         )
         if dynamic_vol_scales is not None:
             dyn_v = dynamic_vol_scales[rxn_idx]
-            if _is_special_rate_law_expr(expr):
+            if _has_special_rate_law_expr(expr, functions_by_id):
                 stat_f = (
                     one_scalar
                     if authored_total_rate
@@ -1190,7 +1224,7 @@ def _compile_dynamic_rhs(
                 else:
                     base_stat = r_factor
                 stat_f = jnp.asarray(base_stat, dtype=initial_state.dtype) * dyn_v
-        elif _is_special_rate_law_expr(expr):
+        elif _has_special_rate_law_expr(expr, functions_by_id):
             v_scale = (
                 float(volume_scales[rxn_idx])
                 if volume_scales is not None and rxn_idx < len(volume_scales)
@@ -1256,7 +1290,7 @@ def _compile_dynamic_rhs(
             ] is not None:
                 r_vals = (
                     [state[sp_i] for sp_i in rxn_reactant_indices[i]]
-                    if _is_special_rate_law_expr(rxn_exprs[i])
+                    if _has_special_rate_law_expr(rxn_exprs[i], functions_by_id)
                     else None
                 )
                 rate_val = stat_factors_jax[i] * _eval_expr(

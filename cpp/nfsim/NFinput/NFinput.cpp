@@ -3751,6 +3751,7 @@ static bool initReactionRulesBody(
 					}
 
 					if ( !ts->addMoveTransform(c->t, comp, moveConnected) ) return false;
+					s->setUsingComplex(true);
 
 					if (verbose)
 					{
@@ -3984,6 +3985,7 @@ static bool initReactionRulesBody(
 						 * than defaulting to zero, because a silently dropped
 						 * drive changes the model's cycle affinity. */
 						double rule_drivingWork = 0.0;
+						string rule_drivingWorkExpr;
 						if (pRateLaw->Attribute("drivingWork")) {
 							if (!bng::compile::energy::generalEnergyEnabled()) {
 								cerr << "Error!! ReactionRule " << rxnName
@@ -3993,6 +3995,7 @@ static bool initReactionRulesBody(
 								return false;
 							}
 							const string workText = pRateLaw->Attribute("drivingWork");
+							rule_drivingWorkExpr = workText;
 							try {
 								rule_drivingWork = NFinput::evaluateEnergyExpression(workText, parameter);
 							} catch (...) {
@@ -4079,6 +4082,12 @@ static bool initReactionRulesBody(
 							map<string, double> params = s->getParameterMap();
 							return NFinput::evaluateEnergyExpression(rateValue, params);
 						};
+						if (!rule_drivingWorkExpr.empty()) {
+							xmlRuleCtx.drivingWorkExpr = [s, rule_drivingWorkExpr]() -> double {
+								map<string, double> params = s->getParameterMap();
+								return NFinput::evaluateEnergyExpression(rule_drivingWorkExpr, params);
+							};
+						}
 						if (reactantCompartments.size() >= 1) xmlRuleCtx.reactantCompartments[0] = reactantCompartments[0];
 						if (reactantCompartments.size() >= 2) xmlRuleCtx.reactantCompartments[1] = reactantCompartments[1];
 						if (addBondCount == 1 && ts->getNreactants() == 2 && s->getNumCompartments() > 0) {
@@ -4261,8 +4270,15 @@ static bool initReactionRulesBody(
 								paired = isPairedArrheniusUnbindingDirection(pRxnRule);
 							if (!paired) {
 								rule_phi = 1.0 - rule_phi;
-								auto origPhi = xmlRuleCtx.phiExpr;
-								xmlRuleCtx.phiExpr = [origPhi]() -> double { return 1.0 - origPhi(); };
+								if (xmlRuleCtx.phiExpr) {
+									auto origPhi = xmlRuleCtx.phiExpr;
+									xmlRuleCtx.phiExpr = [origPhi]() -> double { return 1.0 - origPhi(); };
+								}
+								rule_drivingWork = -rule_drivingWork;
+								if (xmlRuleCtx.drivingWorkExpr) {
+									auto origWork = xmlRuleCtx.drivingWorkExpr;
+									xmlRuleCtx.drivingWorkExpr = [origWork]() -> double { return -origWork(); };
+								}
 							}
 							const string energyDel1 = baseEnergyCompName(deleteBondType1, deleteBondSite1);
 							const string energyDel2 = baseEnergyCompName(deleteBondType2, deleteBondSite2);
@@ -5538,7 +5554,8 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		bool verbose,
 		int &suggestedTraversalLimit,
 		vector <int> *termGroupIds,
-		vector <int> *templateAutomorphisms) {
+		vector <int> *templateAutomorphisms,
+		vector <Compartment *> *termSpeciesCompartments) {
 
 
 	TiXmlElement *pListOfPatterns = pObs->FirstChildElement("ListOfPatterns");
@@ -5582,10 +5599,15 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		}
 
 		//cout<<"   --- reading pattern "<<patternName<<" for symmetry"<<endl;
-		// Species-level Pattern/@compartment (e.g. `@EC:A()`): molecules
-		// lacking Molecule/@compartment inherit this default.
+		// Species-level Pattern/@compartment (e.g. `@EC:A()`): enforce complex-level
+		// species compartment matching on the observable, and for 3D compartments
+		// molecules lacking Molecule/@compartment also inherit this default.
 		Compartment *observablePatternCompartment = NULL;
 		if (!NFinput::resolvePatternDefaultCompartment(pPattern, s, string(patternName), "Pattern", observablePatternCompartment)) return false;
+		Compartment *observableDefaultMolCompartment =
+			(observablePatternCompartment != nullptr && observablePatternCompartment->getSpatialDimensions() == 2)
+			? nullptr
+			: observablePatternCompartment;
 		TiXmlElement *pListOfMols = pPattern->FirstChildElement("ListOfMolecules");
 		if(pListOfMols) {
 			int patternAut = 1;
@@ -5626,7 +5648,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 				{
 					map <string,component> symMap = permutations.at(p);
 					map <string,TemplateMolecule *> allTemplatesMap;
-					TemplateMolecule *tm = readPattern(pListOfMols, s, parameter, allowedStates, patternName, allTemplatesMap, comps, symMap, verbose, suggestedTraversalLimit, observablePatternCompartment);
+					TemplateMolecule *tm = readPattern(pListOfMols, s, parameter, allowedStates, patternName, allTemplatesMap, comps, symMap, verbose, suggestedTraversalLimit, observableDefaultMolCompartment);
 					if(tm==NULL) return false;
 					tmList.push_back(tm);
 
@@ -5634,6 +5656,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 					stochQuantity.push_back(quantity);
 					if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
 					if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
+					if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(observablePatternCompartment);
 					if(verbose && !relation.empty()) {
 						cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 					}
@@ -5647,13 +5670,14 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 				map <string, component> comps;
 				map <string, component> symMap;
 
-				TemplateMolecule *tm = readPattern(pListOfMols, s, parameter, allowedStates, patternName, allTemplatesMap, comps, symMap, verbose, suggestedTraversalLimit, observablePatternCompartment);
+				TemplateMolecule *tm = readPattern(pListOfMols, s, parameter, allowedStates, patternName, allTemplatesMap, comps, symMap, verbose, suggestedTraversalLimit, observableDefaultMolCompartment);
 				if(tm==NULL) return false;
 				tmList.push_back(tm);
 				stochRelation.push_back(relation);
 				stochQuantity.push_back(quantity);
 				if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
 				if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
+				if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(observablePatternCompartment);
 				if(verbose && !relation.empty()) {
 					cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 				}
@@ -5728,7 +5752,8 @@ bool NFinput::initObservables(
 				vector <int> stochQuantity;
 				vector <int> termGroupIds;
 				vector <int> templateAutomorphisms;
-				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds,&templateAutomorphisms)) {return false;}
+				vector <Compartment *> termSpeciesCompartments;
+				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds,&templateAutomorphisms,&termSpeciesCompartments)) {return false;}
 
 				//Check if there are stoichiometric constraints
 				bool hasStoichiometricConstraints = false;
@@ -5752,6 +5777,7 @@ bool NFinput::initObservables(
 					mo = new MoleculesObservable(observableName, tmList);
 				}
 				mo->setTermGroupIds(termGroupIds);
+				mo->setTermSpeciesCompartments(termSpeciesCompartments);
 				if (countUnique) {
 					mo->setCountUnique(true);
 					mo->setTemplateAutomorphisms(templateAutomorphisms);
@@ -5801,10 +5827,12 @@ bool NFinput::initObservables(
 				vector <string> stochRelation;
 				vector <int> stochQuantity;
 				vector <int> termGroupIds;
-				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::SPECIES,verbose, suggestedTraversalLimit, &termGroupIds)) {return false;}
+				vector <Compartment *> termSpeciesCompartments;
+				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::SPECIES,verbose, suggestedTraversalLimit, &termGroupIds, nullptr, &termSpeciesCompartments)) {return false;}
 
 				SpeciesObservable *so = new SpeciesObservable(observableName,tmList,stochRelation,stochQuantity);
 				so->setTermGroupIds(termGroupIds);
+				so->setTermSpeciesCompartments(termSpeciesCompartments);
 				if (countUnique) {
 					so->setCountUnique(true);
 				}

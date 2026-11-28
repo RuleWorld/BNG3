@@ -1,4 +1,5 @@
 #include "compile/CompiledModel.hpp"
+#include "compile/Document.hpp"
 #include "compile/TotalRate.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -831,6 +832,15 @@ void bind_engine(py::module_& m) {
                              int seed,
                              const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (const auto decision = bng::compile::positiveToleranceError(rtol)) {
+            throw std::invalid_argument("rtol " + *decision);
+        }
+        if (const auto decision = bng::compile::positiveToleranceError(atol)) {
+            throw std::invalid_argument("atol " + *decision);
+        }
+        if (const auto decision = bng::compile::positiveToleranceError(steady_state_tol)) {
+            throw std::invalid_argument("steady_state_tol " + *decision);
+        }
         if (!std::isfinite(max_step) || max_step < 0.0) {
             throw std::invalid_argument("max_step must be finite and non-negative");
         }
@@ -1149,6 +1159,15 @@ void bind_engine(py::module_& m) {
                                      std::size_t output_step_interval, bool sparse,
                                      double check_product_scale) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        if (const auto decision = bng::compile::positiveToleranceError(rtol)) {
+            throw std::invalid_argument("rtol " + *decision);
+        }
+        if (const auto decision = bng::compile::positiveToleranceError(atol)) {
+            throw std::invalid_argument("atol " + *decision);
+        }
+        if (const auto decision = bng::compile::positiveToleranceError(steady_state_tol)) {
+            throw std::invalid_argument("steady_state_tol " + *decision);
+        }
         if (!std::isfinite(max_step) || max_step < 0.0) {
             throw std::invalid_argument("max_step must be finite and non-negative");
         }

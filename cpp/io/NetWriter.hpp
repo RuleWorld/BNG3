@@ -56,6 +56,13 @@ public:
         const ast::Rxn& reaction,
         const ast::Model& model,
         const engine::GeneratedNetwork& network);
+    static bool isDynamicCompartment(
+        const ast::Compartment& compartment,
+        const ast::Model& model);
+    static std::optional<ast::Expression> dynamicUnitConversionExpression(
+        const ast::Rxn& reaction,
+        const ast::Model& model,
+        const engine::GeneratedNetwork& network);
 };
 
 namespace detail {

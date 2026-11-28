@@ -128,7 +128,8 @@ private:
         const std::vector<ObservableGroup>& groups,
         const SymbolIds& symbolIds,
         const engine::GeneratedNetwork* network,
-        int level);
+        int level,
+        double startTime);
 
     static std::vector<ObservableGroup> computeObservableGroups(
         const ast::Model& model, const engine::GeneratedNetwork& network);

@@ -2271,7 +2271,8 @@ bool buildExpandedEnergyPattern(
                 }
             }
             const auto applyBond = [&](const bng::compile::PatternBondDescriptor& bond) {
-                if (bond.kind == BondConstraintKind::Unbound) {
+                if (bond.kind == BondConstraintKind::Unbound ||
+                    bond.kind == BondConstraintKind::Unspecified) {
                     os.isUnbound = true;
                 } else if (bond.kind == BondConstraintKind::Bound) {
                     os.isWildcardBound = true;
@@ -2434,6 +2435,7 @@ std::optional<int> countEnergyFactorMatchesOnExpanded(
         else for (const auto& b : su.bondConstraints) parseSuBond(b);
 
         bool matchedAnySite = false;
+        bool sawExplicitMismatch = false;
         for (std::size_t svIdx = 0; svIdx < vMol.sites.size(); ++svIdx) {
             if (siteUsed[static_cast<std::size_t>(v)][svIdx]) continue;
             const auto& sv = vMol.sites[svIdx];
@@ -2448,19 +2450,29 @@ std::optional<int> countEnergyFactorMatchesOnExpanded(
                     if (!vMol.completeSpecies) { ambiguous = true; return; }
                     continue;
                 }
-                if (*sv.exactState != suState) continue;
+                if (*sv.exactState != suState) {
+                    sawExplicitMismatch = true;
+                    continue;
+                }
             }
             if (suReqUnbound) {
                 if (sv.bondAmbiguous || sv.isWildcardBound || sv.bondGroup != 0) {
                     if (sv.bondAmbiguous && !vMol.completeSpecies) { ambiguous = true; return; }
+                    sawExplicitMismatch = true;
                     continue;
                 }
             } else if (suReqWildBound) {
                 if (sv.bondAmbiguous && !vMol.completeSpecies) { ambiguous = true; return; }
-                if (sv.isUnbound || (!sv.isWildcardBound && sv.bondGroup == 0)) continue;
+                if (sv.isUnbound || (!sv.isWildcardBound && sv.bondGroup == 0)) {
+                    sawExplicitMismatch = true;
+                    continue;
+                }
             } else if (suReqBondGroup != 0) {
                 if (sv.bondAmbiguous && !vMol.completeSpecies) { ambiguous = true; return; }
-                if (sv.bondGroup == 0) continue;
+                if (sv.bondGroup == 0) {
+                    sawExplicitMismatch = true;
+                    continue;
+                }
                 bool bondOk = true;
                 for (const auto& nb : epAdj[u][sIdx]) {
                     if (nb.mol < u || (nb.mol == u && nb.site < sIdx)) {
@@ -2471,7 +2483,10 @@ std::optional<int> countEnergyFactorMatchesOnExpanded(
                         if (nsvObj.bondGroup != sv.bondGroup) { bondOk = false; break; }
                     }
                 }
-                if (!bondOk) continue;
+                if (!bondOk) {
+                    sawExplicitMismatch = true;
+                    continue;
+                }
             }
 
             matchedAnySite = true;
@@ -2482,9 +2497,24 @@ std::optional<int> countEnergyFactorMatchesOnExpanded(
             siteMap[u][sIdx] = -1;
             if (ambiguous) return;
         }
-        // If completeSpecies (from a population map), an unmentioned component is unbound/absent;
-        // if !completeSpecies (particle reactant), missing component with bond/state constraint is ambiguous.
+        // If completeSpecies (from a population map), an unmentioned component is unbound/absent.
+        // On a particle reactant (!completeSpecies), an explicit mismatch on all declared sites
+        // of that component name is a definite 0-match rather than ambiguity; only omitted or
+        // wildcard-constrained sites are ambiguous.
+        const auto* vMt = model.moleculeType(vMol.moleculeTypeId);
+        std::size_t declaredCount = 0;
+        if (vMt != nullptr) {
+            for (const auto& c : vMt->components) {
+                if (c.name == su.componentName) ++declaredCount;
+            }
+        }
+        std::size_t vSiteCount = 0;
+        for (const auto& sv : vMol.sites) {
+            if (sv.componentName == su.componentName) ++vSiteCount;
+        }
+        const bool allNamedSitesExplicit = (declaredCount > 0 && vSiteCount >= declaredCount);
         if (!matchedAnySite && !vMol.completeSpecies &&
+            !(sawExplicitMismatch && allNamedSitesExplicit) &&
             (suNeedsExactState || suNeedsSetState || suReqUnbound || suReqWildBound || suReqBondGroup != 0)) {
             ambiguous = true;
         }
@@ -2646,18 +2676,86 @@ NFcore::ReactionClass* makePopulationArrheniusReaction(
         }
     }
 
+    std::function<double(NFcore::EnergyFunction*)> barrierLookup;
+    if (direction.mutations.size() == 1) {
+        const auto& mutation = direction.mutations.front();
+        if (mutation.kind == MutationKind::ChangeState &&
+            mutation.source.side == PatternSide::Reactant &&
+            mutation.newState != "PLUS" && mutation.newState != "MINUS") {
+            const auto* mol = referencedMolecule(
+                direction, PatternMoleculeRef{PatternSide::Reactant,
+                                              mutation.source.patternIndex,
+                                              mutation.source.moleculeIndex});
+            const auto* site = referencedSite(direction, mutation.source);
+            if (mol != nullptr && site != nullptr &&
+                mol->moleculeTypeId.has_value() && site->componentType.has_value() &&
+                site->stateConstraintResolved.kind == bng::compile::StateConstraintKind::Exact &&
+                site->stateConstraintResolved.exact.has_value()) {
+                const auto* molDecl = model.moleculeType(*mol->moleculeTypeId);
+                const auto* compDecl = model.component(*site->componentType);
+                const auto* fromState = model.stateName(*site->stateConstraintResolved.exact);
+                if (molDecl != nullptr && compDecl != nullptr && fromState != nullptr) {
+                    const std::string mtName = molDecl->name;
+                    const std::string compName = compDecl->name;
+                    const std::string srcState = *fromState;
+                    const std::string dstState = mutation.newState;
+                    barrierLookup = [mtName, compName, srcState, dstState](
+                                        NFcore::EnergyFunction* curEf) -> double {
+                        return curEf ? curEf->barrierForStateChange(
+                                           mtName, compName, srcState, dstState)
+                                     : 0.0;
+                    };
+                }
+            }
+        } else if ((mutation.kind == MutationKind::AddBond ||
+                    mutation.kind == MutationKind::DeleteBond) &&
+                   mutation.source.side == PatternSide::Reactant &&
+                   mutation.partner.side == PatternSide::Reactant) {
+            const auto* lhsMol = referencedMolecule(
+                direction, PatternMoleculeRef{PatternSide::Reactant,
+                                              mutation.source.patternIndex,
+                                              mutation.source.moleculeIndex});
+            const auto* rhsMol = referencedMolecule(
+                direction, PatternMoleculeRef{PatternSide::Reactant,
+                                              mutation.partner.patternIndex,
+                                              mutation.partner.moleculeIndex});
+            const auto* lhsSite = referencedSite(direction, mutation.source);
+            const auto* rhsSite = referencedSite(direction, mutation.partner);
+            if (lhsMol != nullptr && rhsMol != nullptr && lhsSite != nullptr && rhsSite != nullptr &&
+                lhsMol->moleculeTypeId.has_value() && rhsMol->moleculeTypeId.has_value() &&
+                lhsSite->componentType.has_value() && rhsSite->componentType.has_value()) {
+                const auto* lhsDecl = model.moleculeType(*lhsMol->moleculeTypeId);
+                const auto* rhsDecl = model.moleculeType(*rhsMol->moleculeTypeId);
+                const auto* lhsComp = model.component(*lhsSite->componentType);
+                const auto* rhsComp = model.component(*rhsSite->componentType);
+                if (lhsDecl != nullptr && rhsDecl != nullptr && lhsComp != nullptr && rhsComp != nullptr) {
+                    const std::string mt1 = lhsDecl->name;
+                    const std::string s1 = lhsComp->name;
+                    const std::string mt2 = rhsDecl->name;
+                    const std::string s2 = rhsComp->name;
+                    barrierLookup = [mt1, s1, mt2, s2](NFcore::EnergyFunction* curEf) -> double {
+                        return curEf ? curEf->barrierForBinding(mt1, s1, mt2, s2) : 0.0;
+                    };
+                }
+            }
+        }
+    }
+
     auto phiFn = makeLiveCompiledSystemEvaluator(model, expression.arguments[0], &system);
     auto ea0Fn = makeLiveCompiledSystemEvaluator(model, expression.arguments[1], &system);
     const double staticPhi = *phi;
     const double staticEa0 = *activationEnergy;
     const bool dirIsForward = !reverse;
+    const bool hasLiveBarrier =
+        system.getEnergyFunction()->hasBarriers() && static_cast<bool>(barrierLookup);
 
     auto computeRate = [&system, phiFn, ea0Fn, workFn, staticPhi, staticEa0,
-                        drivingWork, contribs, dirIsForward]() -> double {
+                        drivingWork, contribs, barrierLookup, dirIsForward]() -> double {
         const double curPhi = phiFn ? phiFn() : staticPhi;
         const double curEa0 = ea0Fn ? ea0Fn() : staticEa0;
         const double curWork = workFn ? workFn() : drivingWork;
         double dirDeltaG = 0.0;
+        double curBarrier = 0.0;
         NFcore::EnergyFunction* curEf = system.getEnergyFunction();
         if (curEf != nullptr) {
             for (const auto& entry : contribs) {
@@ -2665,10 +2763,13 @@ NFcore::ReactionClass* makePopulationArrheniusReaction(
                     dirDeltaG += entry.second * curEf->getPattern(entry.first).energyValue;
                 }
             }
+            if (barrierLookup) {
+                curBarrier = barrierLookup(curEf);
+            }
         }
         const double fwdDeltaG = dirIsForward ? dirDeltaG : -dirDeltaG;
         return bng::compile::energy::drivenArrheniusRate(
-            curEa0, 0.0, fwdDeltaG, curWork, curPhi, 1.0, dirIsForward);
+            curEa0, curBarrier, fwdDeltaG, curWork, curPhi, 1.0, dirIsForward);
     };
 
     const double initialRate = computeRate();
@@ -2678,7 +2779,7 @@ NFcore::ReactionClass* makePopulationArrheniusReaction(
     }
     transformations->finalize();
     auto* reaction = new NFcore::BasicRxnClass(reactionName, initialRate, "", transformations, &system);
-    if (phiFn || ea0Fn || workFn || !contribs.empty()) {
+    if (phiFn || ea0Fn || workFn || !contribs.empty() || hasLiveBarrier) {
         reaction->setBaseRateExpression(computeRate);
     }
     return reaction;

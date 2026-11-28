@@ -1210,10 +1210,33 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
         std::vector<int> quantities;
         std::vector<int> termGroupIds;
         std::vector<int> templateAutomorphisms;
+        std::vector<NFcore::Compartment*> termSpeciesCompartments;
         for (std::size_t termIdx = 0; termIdx < observable.terms.size(); ++termIdx) {
             const auto& term = observable.terms[termIdx];
             bool hasDisjointSets = false;
             std::string diagnostic;
+            NFcore::Compartment* speciesCompartment = nullptr;
+            bool applyPrefixToMolecules = true;
+            if (term.pattern.compartmentIsPrefix()) {
+                std::string prefixCompName = term.pattern.compartment();
+                if (prefixCompName.empty() && term.pattern.compartmentId().has_value()) {
+                    if (const auto* decl = model.compartment(*term.pattern.compartmentId())) {
+                        prefixCompName = decl->name;
+                    }
+                }
+                if (!prefixCompName.empty()) {
+                    speciesCompartment = system->getCompartment(prefixCompName);
+                    if (speciesCompartment == nullptr) {
+                        std::cerr << "[nfsim/compiled] cannot lower observable '"
+                                  << observable.name << "': unknown compartment '"
+                                  << prefixCompName << "'\n";
+                        return false;
+                    }
+                    if (speciesCompartment->getSpatialDimensions() == 2) {
+                        applyPrefixToMolecules = false;
+                    }
+                }
+            }
             int termAut = 1;
             if (moleculesObservable && moleculesCountUnique) {
                 const std::size_t aut = countPatternDescriptorAutomorphisms(term.pattern);
@@ -1266,7 +1289,8 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 std::vector<NFcore2::RuntimeComponentNames> assignments;
                 if (!NFcore2::lowerPatternToNFsimPermutations(
                         term.pattern, *system, symmetricSites, builds, assignments,
-                        hasDisjointSets, suggestedTraversalLimit, diagnostic) ||
+                        hasDisjointSets, suggestedTraversalLimit, diagnostic,
+                        applyPrefixToMolecules) ||
                     builds.empty()) {
                     std::cerr << "[nfsim/compiled] cannot lower observable '"
                               << observable.name << "': " << diagnostic << "\n";
@@ -1284,12 +1308,14 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                     quantities.push_back(term.quantity);
                     termGroupIds.push_back(static_cast<int>(termIdx));
                     templateAutomorphisms.push_back(termAut);
+                    termSpeciesCompartments.push_back(speciesCompartment);
                 }
             } else {
                 std::vector<NFcore::TemplateMolecule*> lowered;
                 if (!NFcore2::lowerPatternToNFsim(
                         term.pattern, *system, lowered, hasDisjointSets,
-                        suggestedTraversalLimit, diagnostic) || lowered.empty()) {
+                        suggestedTraversalLimit, diagnostic,
+                        applyPrefixToMolecules) || lowered.empty()) {
                     std::cerr << "[nfsim/compiled] cannot lower observable '"
                               << observable.name << "': " << diagnostic << "\n";
                     return false;
@@ -1299,6 +1325,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 quantities.push_back(term.quantity);
                 termGroupIds.push_back(static_cast<int>(termIdx));
                 templateAutomorphisms.push_back(termAut);
+                termSpeciesCompartments.push_back(speciesCompartment);
             }
             if (hasDisjointSets || !term.relation.empty()) system->setUsingComplex(true);
         }
@@ -1314,6 +1341,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 created = new NFcore::MoleculesObservable(observable.name, roots);
             }
             created->setTermGroupIds(termGroupIds);
+            created->setTermSpeciesCompartments(termSpeciesCompartments);
             if (moleculesCountUnique) {
                 created->setCountUnique(true);
                 created->setTemplateAutomorphisms(templateAutomorphisms);
@@ -1332,6 +1360,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
             created = new NFcore::SpeciesObservable(
                 observable.name, roots, relations, quantities);
             created->setTermGroupIds(termGroupIds);
+            created->setTermSpeciesCompartments(termSpeciesCompartments);
             if (speciesCountUnique) {
                 created->setCountUnique(true);
             }

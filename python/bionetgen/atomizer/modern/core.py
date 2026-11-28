@@ -2454,28 +2454,65 @@ def structural_report(sct: SpeciesCompositionTable) -> Dict[str, Any]:
     }
 
 
-def _distrib_initial_assignment_symbols(model: SBMLModel) -> Set[str]:
-    """Return symbols initialized by distrib calls or transitively dependent on them."""
+def _distrib_initial_assignment_closure(
+    model: SBMLModel,
+) -> Tuple[Set[str], Set[str]]:
+    """Return (distrib_ia_symbols, distrib_dep_symbols) closed over compartments and assignmentRules."""
     distrib_ia_symbols: Set[str] = set()
     for ia in model.initial_assignments:
         if getattr(ia, "symbol", None) and re.search(
             r"\bdistrib_[A-Za-z0-9_]+\s*\(", str(getattr(ia, "math", "") or "")
         ):
             distrib_ia_symbols.add(str(ia.symbol))
-    while distrib_ia_symbols:
+    distrib_dep_symbols: Set[str] = set(distrib_ia_symbols)
+    assign_rules = [
+        rule
+        for rule in getattr(model, "rules", ())
+        if getattr(rule, "type", "") == "assignment"
+        and getattr(rule, "variable", None)
+        and not getattr(rule, "math_from_empty_boolean", False)
+    ]
+
+    def _is_conc_in_dep_comp(sym: str) -> bool:
+        sp = model.species.get(sym)
+        if sp is None or sp.has_only_substance_units or not sp.compartment:
+            return False
+        if sp.compartment not in distrib_dep_symbols:
+            return False
+        comp = model.compartments.get(sp.compartment)
+        return comp is None or comp.spatial_dimensions != 0
+
+    while distrib_dep_symbols:
         added = False
         for ia in model.initial_assignments:
             sym = str(getattr(ia, "symbol", "") or "")
             if sym and sym not in distrib_ia_symbols:
                 expr = str(getattr(ia, "math", "") or "")
-                if any(
+                if _is_conc_in_dep_comp(sym) or any(
                     re.search(rf"\b{re.escape(s)}\b", expr)
-                    for s in distrib_ia_symbols
+                    for s in distrib_dep_symbols
                 ):
                     distrib_ia_symbols.add(sym)
+                    distrib_dep_symbols.add(sym)
+                    added = True
+        for rule in assign_rules:
+            var = str(getattr(rule, "variable", "") or "")
+            if var and var not in distrib_dep_symbols:
+                expr = str(getattr(rule, "math", "") or "")
+                if _is_conc_in_dep_comp(var) or any(
+                    re.search(rf"\b{re.escape(s)}\b", expr)
+                    for s in distrib_dep_symbols
+                ):
+                    distrib_dep_symbols.add(var)
                     added = True
         if not added:
             break
+    return distrib_ia_symbols, distrib_dep_symbols
+
+
+def _distrib_initial_assignment_symbols(model: SBMLModel) -> Set[str]:
+    """Return symbols initialized by distrib calls or transitively dependent on them."""
+    distrib_ia_symbols, _ = _distrib_initial_assignment_closure(model)
     return distrib_ia_symbols
 
 

@@ -73,6 +73,17 @@ int32_t checkedPopulation(double population) {
     return static_cast<int32_t>(population);
 }
 
+void validateInitialSpeciesPopulations(const GeneratedNetwork& network) {
+    for (std::size_t i = 0; i < network.species.size(); ++i) {
+        const double amt = network.species.get(i).getAmount();
+        if (!std::isfinite(amt) || amt < 0.0) {
+            throw std::runtime_error(
+                "Batch SSA: initial population for species " + std::to_string(i) +
+                " must be finite and non-negative");
+        }
+    }
+}
+
 int32_t recordFinalSpeciesPopulation(double value, bool allowContinuousEventRange) {
     const double rounded = std::round(value);
     if (!allowContinuousEventRange) {
@@ -583,8 +594,18 @@ struct BatchVmCompiler {
                 throw std::runtime_error("Batch SSA: Sat() requires 3 arguments; failing closed.");
             }
             case B::Hill: {
-                // Hill(Vmax, Kh, n, S): den = Kh^n + S^n; (den != 0) ? Vmax * S^n / den : 0
+                // Hill(Vmax, Kh, n, S):
+                // if S <= 0 -> 0; else den = Kh^n + S^n; (den != 0) ? Vmax * S^n / den : 0
                 if (expr.arguments.size() >= 4) {
+                    compileExpr(expr.arguments[3]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmLessEq, -1);
+                    const uint32_t jzSPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    const int32_t stackBefore = curStack;
+                    emitConst(0.0);
+                    const uint32_t jmpSNonPos = emitOp(kBatchVmJump, 0, 0u);
+                    out[baseOffset + jzSPos].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
                     compileExpr(expr.arguments[1]);
                     compileExpr(expr.arguments[2]);
                     emitOp(kBatchVmPow, -1);
@@ -595,7 +616,6 @@ struct BatchVmCompiler {
                     emitConst(0.0);
                     emitOp(kBatchVmNotEqual, -1);
                     const uint32_t jzPc = emitOp(kBatchVmJumpIfZero, -1, 0u);
-                    const int32_t stackBefore = curStack;
                     compileExpr(expr.arguments[0]);
                     compileExpr(expr.arguments[3]);
                     compileExpr(expr.arguments[2]);
@@ -613,7 +633,9 @@ struct BatchVmCompiler {
                     out[baseOffset + jzPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
                     emitConst(0.0);
-                    out[baseOffset + jmpPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    const uint32_t endPc = static_cast<uint32_t>(out.size()) - baseOffset;
+                    out[baseOffset + jmpSNonPos].index = endPc;
+                    out[baseOffset + jmpPc].index = endPc;
                     return;
                 }
                 throw std::runtime_error("Batch SSA: Hill() requires 4 arguments; failing closed.");
@@ -854,10 +876,11 @@ FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
     flat.numObservables = static_cast<uint32_t>(compiledGroups.size());
 
     // Initial species populations (exact integers)
+    validateInitialSpeciesPopulations(network);
     flat.initialSpecies.resize(flat.numSpecies);
     for (std::size_t i = 0; i < flat.numSpecies; ++i) {
         double amt = network.species.get(i).getAmount();
-        flat.initialSpecies[i] = checkedPopulation(std::max(0.0, std::round(amt)));
+        flat.initialSpecies[i] = checkedPopulation(std::round(amt));
     }
 
     // A constant species carries the model's "this amount does not change"
@@ -1026,12 +1049,14 @@ CpuBatchSsaSimulator::CpuBatchSsaSimulator(const ast::Model& model, const Genera
     // isolated OdeIntegrator with its own seeded SimulationSession. GPU/JAX
     // flattening remains fail-closed via FlattenedReactionNetwork.
     requireNoExpressionDelaySemantics(model_, network_, "batch SSA");
+    validateInitialSpeciesPopulations(network_);
 }
 
 BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions& options) {
     if (options.nSteps <= 0) {
         throw std::runtime_error("n_steps must be positive");
     }
+    validateInitialSpeciesPopulations(network_);
     auto tStartTotal = std::chrono::high_resolution_clock::now();
 
     auto tStartPrep = std::chrono::high_resolution_clock::now();
@@ -1174,6 +1199,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     if (options.nSteps <= 0) {
         throw std::runtime_error("n_steps must be positive");
     }
+    validateInitialSpeciesPopulations(network_);
     auto tStartTotal = std::chrono::high_resolution_clock::now();
 
     auto tStartPrep = std::chrono::high_resolution_clock::now();

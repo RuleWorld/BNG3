@@ -1,11 +1,29 @@
 #include <iostream>
 #include <stdexcept>
 #include "observable.hh"
+#include "compartment.hh"
 #include "../NFfunction/NFfunction.hh"
 
 
 using namespace std;
 using namespace NFcore;
+
+namespace {
+
+Compartment *complexSpeciesCompartment(const list<Molecule *> &members)
+{
+	Compartment *first = nullptr;
+	for (Molecule *mol : members) {
+		if (mol == nullptr || !mol->isAlive()) continue;
+		Compartment *c = mol->getCompartment();
+		if (c == nullptr) continue;
+		if (c->getSpatialDimensions() == 2) return c;
+		if (first == nullptr) first = c;
+	}
+	return first;
+}
+
+} // namespace
 
 
 
@@ -156,6 +174,14 @@ void Observable::getTemplateMoleculeList(int &n_templates, TemplateMolecule **&t
 {
 	n_templates = this->n_templates;
 	tmList = this->templateMolecules;
+}
+
+bool Observable::hasSpeciesCompartmentConstraints() const
+{
+	for (Compartment *c : termSpeciesCompartments) {
+		if (c != nullptr) return true;
+	}
+	return false;
 }
 // AS-2021
 void Observable::addReferenceToGlobalFunction(GlobalFunction *f) {
@@ -350,6 +376,7 @@ Observable * MoleculesObservable::clone() {
 		cloned->setTermGroupIds(termGroupIds);
 		cloned->setCountUnique(countUnique);
 		cloned->setTemplateAutomorphisms(templateAutomorphisms);
+		cloned->setTermSpeciesCompartments(termSpeciesCompartments);
 		return cloned;
 	}
 
@@ -357,11 +384,13 @@ Observable * MoleculesObservable::clone() {
 	cloned->setTermGroupIds(termGroupIds);
 	cloned->setCountUnique(countUnique);
 	cloned->setTemplateAutomorphisms(templateAutomorphisms);
+	cloned->setTermSpeciesCompartments(termSpeciesCompartments);
 	return cloned;
 }
 
 bool MoleculesObservable::usesComplexTracking() const
 {
+	if (hasSpeciesCompartmentConstraints()) return true;
 	if (!countUnique) return false;
 	for (int aut : templateAutomorphisms) {
 		if (aut > 1) return true;
@@ -371,10 +400,22 @@ bool MoleculesObservable::usesComplexTracking() const
 
 int MoleculesObservable::isObservable(Molecule *m) const
 {
+	const bool hasSpComps = hasSpeciesCompartmentConstraints();
+	Compartment *spComp = nullptr;
+	if (hasSpComps && m != nullptr) {
+		spComp = (m->getComplex() != nullptr)
+			? complexSpeciesCompartment(m->getComplex()->complexMembers)
+			: m->getCompartment();
+	}
 	const bool hasAuts = countUnique && (static_cast<int>(templateAutomorphisms.size()) == n_templates);
 	if (!hasAuts) {
 		int matches = 0;
 		for(int t=0; t<n_templates; t++) {
+			if (hasSpComps && t < static_cast<int>(termSpeciesCompartments.size()) &&
+				termSpeciesCompartments[t] != nullptr &&
+				spComp != termSpeciesCompartments[t]) {
+				continue;
+			}
 			bool usedCompiledSimple = false;
 			bool matched = templateMolecules[t]->matchesCompiledSimple(
 					m, usedCompiledSimple);
@@ -393,6 +434,12 @@ int MoleculesObservable::isObservable(Molecule *m) const
 		const int g = groupOf(t);
 		int end = t + 1;
 		while (end < n_templates && groupOf(end) == g) ++end;
+		if (hasSpComps && t < static_cast<int>(termSpeciesCompartments.size()) &&
+			termSpeciesCompartments[t] != nullptr &&
+			spComp != termSpeciesCompartments[t]) {
+			t = end;
+			continue;
+		}
 
 		int groupMatches = 0;
 		for (int k = t; k < end; ++k) {
@@ -422,8 +469,9 @@ int MoleculesObservable::isObservable(Molecule *m) const
 
 int MoleculesObservable::isObservableMembers(const list<Molecule *> &members) const
 {
+	const bool hasSpComps = hasSpeciesCompartmentConstraints();
 	const bool hasAuts = countUnique && (static_cast<int>(templateAutomorphisms.size()) == n_templates);
-	if (!hasStoichiometricConstraints && !hasAuts) {
+	if (!hasStoichiometricConstraints && !hasAuts && !hasSpComps) {
 		int total = 0;
 		for (auto molIter = members.begin(); molIter != members.end(); ++molIter) {
 			total += isObservable(*molIter);
@@ -431,6 +479,7 @@ int MoleculesObservable::isObservableMembers(const list<Molecule *> &members) co
 		return total;
 	}
 
+	Compartment *spComp = hasSpComps ? complexSpeciesCompartment(members) : nullptr;
 	const bool hasGroups = (static_cast<int>(termGroupIds.size()) == n_templates);
 	auto groupOf = [&](int t) -> int { return hasGroups ? termGroupIds[t] : t; };
 	auto relationSatisfied = [](int rel, int localMatches, int qty) -> bool {
@@ -450,6 +499,12 @@ int MoleculesObservable::isObservableMembers(const list<Molecule *> &members) co
 		const int g = groupOf(t);
 		int end = t + 1;
 		while (end < n_templates && groupOf(end) == g) ++end;
+		if (hasSpComps && t < static_cast<int>(termSpeciesCompartments.size()) &&
+			termSpeciesCompartments[t] != nullptr &&
+			spComp != termSpeciesCompartments[t]) {
+			t = end;
+			continue;
+		}
 
 		int rawMatches = 0;
 		int popMatches = 0;
@@ -593,6 +648,7 @@ Observable * SpeciesObservable::clone() {
 	auto *cloned = new SpeciesObservable(obsName + "_clone", tmList, stochRelation, stochQuantity);
 	cloned->setTermGroupIds(termGroupIds);
 	cloned->setCountUnique(countUnique);
+	cloned->setTermSpeciesCompartments(termSpeciesCompartments);
 	return cloned;
 }
 
@@ -607,6 +663,8 @@ int SpeciesObservable::isObservableMembers(const list<Molecule *> &members) cons
 {
 	if (members.empty()) return 0;
 	const int pop = members.front()->getPopulation();
+	const bool hasSpComps = hasSpeciesCompartmentConstraints();
+	Compartment *spComp = hasSpComps ? complexSpeciesCompartment(members) : nullptr;
 	const bool hasGroups = (static_cast<int>(termGroupIds.size()) == n_templates);
 	auto groupOf = [&](int t) -> int { return hasGroups ? termGroupIds[t] : t; };
 
@@ -615,6 +673,12 @@ int SpeciesObservable::isObservableMembers(const list<Molecule *> &members) cons
 		const int g = groupOf(t);
 		int end = t + 1;
 		while (end < n_templates && groupOf(end) == g) ++end;
+		if (hasSpComps && t < static_cast<int>(termSpeciesCompartments.size()) &&
+			termSpeciesCompartments[t] != nullptr &&
+			spComp != termSpeciesCompartments[t]) {
+			t = end;
+			continue;
+		}
 
 		if (relation[t] == NO_RELATION) {
 			bool matched = false;
