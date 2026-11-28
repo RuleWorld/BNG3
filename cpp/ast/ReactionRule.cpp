@@ -872,7 +872,9 @@ std::string reactionCenterSignature(
     const std::vector<PatternInfo>& infos,
     const std::vector<ReactionRule::ReactionCenterRef>& reactionCenter,
     const BNGcore::Map& map,
-    const BNGcore::PatternGraph& /*targetGraph*/) {
+    const BNGcore::PatternGraph& /*targetGraph*/,
+    std::size_t patternIndex = 0,
+    const std::vector<ReactionRule::TransformOp>* operations = nullptr) {
     // Perl BNG2 convention (filter_identical_by_rxn_center) compares the
     // ordered image of each reaction-center node in the target graph: two
     // embeddings are identical up to the reaction center iff every source
@@ -888,6 +890,70 @@ std::string reactionCenterSignature(
                << (ref.isComponent ? 1 : 0) << '.'
                << ref.componentIndex << '='
                << reinterpret_cast<std::uintptr_t>(target) << ';';
+    }
+    if (operations != nullptr && patternIndex < infos.size()) {
+        struct PairCount {
+            ReactionRule::ComponentRef a;
+            ReactionRule::ComponentRef b;
+            std::size_t deletes = 0;
+        };
+        std::vector<PairCount> deletedPairs;
+        for (const auto& op : *operations) {
+            if (op.type != ReactionRule::TransformOp::Type::DeleteBond ||
+                op.source.patternIndex != patternIndex ||
+                op.partner.patternIndex != patternIndex) {
+                continue;
+            }
+            auto a = op.source;
+            auto b = op.partner;
+            if (b < a) std::swap(a, b);
+            auto it = std::find_if(deletedPairs.begin(), deletedPairs.end(),
+                [&](const PairCount& p) { return p.a == a && p.b == b; });
+            if (it == deletedPairs.end()) {
+                deletedPairs.push_back({a, b, 1});
+            } else {
+                ++it->deletes;
+            }
+        }
+        std::sort(deletedPairs.begin(), deletedPairs.end(),
+            [](const PairCount& lhs, const PairCount& rhs) {
+                return std::tie(lhs.a, lhs.b) < std::tie(rhs.a, rhs.b);
+            });
+        const auto& info = infos.at(patternIndex);
+        for (const auto& pair : deletedPairs) {
+            if (pair.a.moleculeIndex >= info.molecules.size() ||
+                pair.b.moleculeIndex >= info.molecules.size()) {
+                continue;
+            }
+            const auto& molA = info.molecules[pair.a.moleculeIndex];
+            const auto& molB = info.molecules[pair.b.moleculeIndex];
+            if (pair.a.componentIndex >= molA.components.size() ||
+                pair.b.componentIndex >= molB.components.size()) {
+                continue;
+            }
+            const auto& bondsA = molA.components[pair.a.componentIndex].bondNodes;
+            const auto& bondsB = molB.components[pair.b.componentIndex].bondNodes;
+            std::vector<std::uintptr_t> targetBonds;
+            for (auto* bn : bondsA) {
+                if (bn == nullptr || bn->in_degree() < 2) continue;
+                if (std::find(bondsB.begin(), bondsB.end(), bn) == bondsB.end()) continue;
+                if (auto* targetBond = map.mapf(bn)) {
+                    targetBonds.push_back(reinterpret_cast<std::uintptr_t>(targetBond));
+                }
+            }
+            if (targetBonds.size() > 1 ||
+                (targetBonds.size() == 1 && (bondsA.size() > 1 || bondsB.size() > 1))) {
+                if (pair.deletes >= targetBonds.size()) {
+                    std::sort(targetBonds.begin(), targetBonds.end());
+                }
+                joined << "db(" << pair.a.moleculeIndex << '.' << pair.a.componentIndex
+                       << ',' << pair.b.moleculeIndex << '.' << pair.b.componentIndex << ")=";
+                for (std::uintptr_t ptr : targetBonds) {
+                    joined << ptr << ',';
+                }
+                joined << ';';
+            }
+        }
     }
     return joined.str();
 }
@@ -2419,6 +2485,18 @@ void ReactionRule::validateSynthesizedProducts(
                 }
             }
         }
+        for (const auto& comp : mol.components) {
+            for (const auto* bn : comp.bondNodes) {
+                if (bn == nullptr) continue;
+                const std::string bondState = bn->get_state().get_BNG2_string();
+                if (bondState == "!?" || (bondState != "!-" && bn->in_degree() < 2)) {
+                    throw std::runtime_error(
+                        "Synthesized molecule '" + mol.name + "' component '" + comp.name +
+                        "' in rule '" + ruleName_ +
+                        "' cannot have wildcard or dangling bonds");
+                }
+            }
+        }
     };
 
     for (const auto& op : operations_) {
@@ -2435,6 +2513,14 @@ void ReactionRule::validateSynthesizedProducts(
                 checkSynthesizedMolecule(
                     patternCache_->reactantInfo[op.patternIndex].molecules[op.moleculeIndex],
                     op.patternIndex, op.moleculeIndex, false);
+            }
+        }
+    }
+    if (bidirectional_ && productPatterns_.empty()) {
+        for (std::size_t rpi = 0; rpi < patternCache_->reactantInfo.size(); ++rpi) {
+            for (std::size_t mi = 0; mi < patternCache_->reactantInfo[rpi].molecules.size(); ++mi) {
+                checkSynthesizedMolecule(
+                    patternCache_->reactantInfo[rpi].molecules[mi], rpi, mi, false);
             }
         }
     }
@@ -2504,7 +2590,7 @@ std::vector<BNGcore::Map> ReactionRule::filterIdenticalByReactionCenter(
     for (auto& map : maps) {
         const auto* target = map.get_target_graph();
         if (target == nullptr) continue;
-        if (seen.insert(reactionCenterSignature(infos, center, map, *target)).second) {
+        if (seen.insert(reactionCenterSignature(infos, center, map, *target, patternIndex, &operations_)).second) {
             kept.push_back(std::move(map));
         }
     }
@@ -2625,11 +2711,12 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
             *this, patternIndex, hooks);
         const bool matchOnce = hasModifier(modifiers_, "matchonce");
         bool foundEmbeddingForSpecies = false;
+        const std::size_t speciesStart = results.size();
 
         // Track signature → index in results for multiplicity counting
         std::unordered_map<std::string, std::size_t> signatureToResultIndex;
         for (auto mapIter = maps.begin(); mapIter != maps.end(); ++mapIter) {
-            if ((speciesLevelTransport || speciesLevelDeletion || matchOnce) && foundEmbeddingForSpecies) break;
+            if ((speciesLevelTransport || speciesLevelDeletion) && foundEmbeddingForSpecies) break;
             if (!embeddingRespectsNodeStates(pattern, *mapIter)) {
                 continue;
             }
@@ -2650,7 +2737,9 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
                     ? (isDeleteMoleculesDegradation
                         ? embeddingSignature(pattern, *mapIter, targetGraph, /*distinguishMolecules=*/true)
                         : std::string())
-                    : reactionCenterSignature(reactantInfo, reactionCenter_.at(patternIndex), *mapIter, targetGraph));
+                    : reactionCenterSignature(
+                          reactantInfo, reactionCenter_.at(patternIndex), *mapIter, targetGraph,
+                          patternIndex, &operations_));
             // For rules with local function rates (scope-prefix %x:: or tag-label %x
             // with energy patterns), distinguish embeddings by observable counts for
             // the scoped molecule. Different observable counts → different rate values.
@@ -2702,8 +2791,17 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
                 continue;
             }
             signatureToResultIndex[signature] = results.size();
-            results.push_back(EmbeddingResult {speciesIndex, *mapIter, 1});
-            if (speciesLevelTransport || speciesLevelDeletion || matchOnce) foundEmbeddingForSpecies = true;
+            results.push_back(EmbeddingResult {speciesIndex, *mapIter, 1, 1.0});
+            if (speciesLevelTransport || speciesLevelDeletion) foundEmbeddingForSpecies = true;
+        }
+        if (matchOnce && !(speciesLevelTransport || speciesLevelDeletion)) {
+            const std::size_t speciesCount = results.size() - speciesStart;
+            if (speciesCount > 1) {
+                const double weight = 1.0 / static_cast<double>(speciesCount);
+                for (std::size_t i = speciesStart; i < results.size(); ++i) {
+                    results[i].matchOnceWeight = weight;
+                }
+            }
         }
         if (debug && mapsBeforeDedup > 0) {
             std::cerr << "[DEBUG] Rule " << ruleName_ << " pattern " << patternIndex
@@ -3230,12 +3328,23 @@ bool ReactionRule::buildReaction(
     BNGcore::PatternGraph aggregateGraph;
     std::vector<std::unordered_map<BNGcore::Node*, BNGcore::Node*>> cloneMaps;
     cloneMaps.reserve(matchSet.size());
+    std::unordered_map<const BNGcore::Node*, std::string> aggMolSpeciesComp;
 
     for (const auto& match : matchSet) {
         const auto& matchedGraph = speciesList.get(match.speciesIndex).getSpeciesGraph().getGraph();
-        cloneMaps.push_back(cloneGraphIntoTarget(matchedGraph, aggregateGraph));
-        reactantIndices.push_back(match.speciesIndex);
+        auto cloneMap = cloneGraphIntoTarget(matchedGraph, aggregateGraph);
         const auto& compartment = speciesList.get(match.speciesIndex).getCompartment();
+        if (!compartment.empty()) {
+            for (const auto& [srcNode, dstNode] : cloneMap) {
+                (void)srcNode;
+                if (dstNode != nullptr && isMoleculeNode(*dstNode) &&
+                    dstNode->get_compartment().empty()) {
+                    aggMolSpeciesComp[dstNode] = compartment;
+                }
+            }
+        }
+        cloneMaps.push_back(std::move(cloneMap));
+        reactantIndices.push_back(match.speciesIndex);
         if (reactantIndices.size() == 1) {
             inferredCompartment = compartment;
         } else if (compartment != inferredCompartment) {
@@ -3797,6 +3906,13 @@ bool ReactionRule::buildReaction(
             std::string targetCompartment;
         };
         std::unordered_map<BNGcore::Node*, TransportedMolecule> moleculeTransported;
+        auto effectiveAggComp = [&](const BNGcore::Node* node) -> std::string {
+            if (node == nullptr) return {};
+            const auto& molComp = node->get_compartment();
+            if (!molComp.empty()) return molComp;
+            const auto it = aggMolSpeciesComp.find(node);
+            return it != aggMolSpeciesComp.end() ? it->second : std::string();
+        };
         for (const auto& mct : moleculeCompartmentTransports_) {
             const std::size_t rpi = mct.reactantPatternIndex;
             const std::size_t rmi = mct.reactantMoleculeIndex;
@@ -3807,7 +3923,7 @@ bool ReactionRule::buildReaction(
             if (!targetMolNode) continue;
             auto cloneIt = cloneMaps[rpi].find(targetMolNode);
             if (cloneIt == cloneMaps[rpi].end()) continue;
-            const std::string originalComp = cloneIt->second->get_compartment();
+            const std::string originalComp = effectiveAggComp(cloneIt->second);
             cloneIt->second->set_compartment(mct.productCompartment);
             moleculeTransported[cloneIt->second] =
                 TransportedMolecule{originalComp, mct.productCompartment};
@@ -3866,7 +3982,8 @@ bool ReactionRule::buildReaction(
                                     // Skip pattern molecules (they have their own compartment handling)
                                     if (patternMols.count(*pme)) continue;
                                     // Only move connected cargo in the same original compartment.
-                                    if (!originalComp.empty() && (*pme)->get_compartment() != originalComp) {
+                                    const std::string cargoComp = effectiveAggComp(*pme);
+                                    if (!originalComp.empty() && cargoComp != originalComp) {
                                         continue;
                                     }
                                     // Transport this cargo molecule
@@ -4328,6 +4445,11 @@ bool ReactionRule::buildReaction(
     double factor = absoluteFlux_
                         ? 1.0
                         : patternCache_->ruleSymmetryFactor;
+    if (!absoluteFlux_) {
+        for (const auto& match : matchSet) {
+            factor *= match.matchOnceWeight;
+        }
+    }
     // NOTE: For -> 0 DeleteMolecules rules (operations_ empty, productPatterns_
     // empty), we intentionally do NOT apply the embedding multiplicity as a stat
     // factor.  The multiplicity counts automorphic embeddings that map the pattern

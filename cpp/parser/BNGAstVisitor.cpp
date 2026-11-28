@@ -326,11 +326,16 @@ std::string normalizeLegacyBlockHeaders(const std::string& source) {
                     return;
                 }
             }
-            // Lowercase at least begin/end for remaining blocks (e.g., bng3_events, event).
-            result.append(line, 0, keywordStart);
-            result.append(keyword);
-            result.append(line, keywordStart + keyword.size(), std::string::npos);
-            return;
+            position = blockStart;
+            if (matchWord("bng3_events") && hasBoundary()) {
+                emitNormalizedHeader("bng3_events");
+                return;
+            }
+            position = blockStart;
+            if (matchWord("event") && hasBoundary()) {
+                emitNormalizedHeader("event");
+                return;
+            }
         }
         result.append(line);
     };
@@ -2322,8 +2327,8 @@ private:
 };
 
 ast::Expression parseExpressionImpl(const std::string& exprText) {
-    const std::string normalizedExpr =
-        normalizeExpressionKeywords(normalizeTfunSyntax(exprText));
+    const std::string normalizedExpr = normalizeExpressionKeywords(
+        normalizeTfunSyntax(normalizeTrailingCommasInLists(exprText)));
     validateNestingDepth(normalizedExpr);
     antlr4::ANTLRInputStream input(normalizedExpr);
     BNGLexer lexer(&input);
@@ -2417,10 +2422,10 @@ std::string normalizeCommentedSimulateContinuations(const std::string& source) {
 
 std::string normalizeBNGLSource(const std::string& sourceText) {
     auto normalized = normalizeCommentedSimulateContinuations(sourceText);
+    normalized = normalizeTrailingCommasInLists(normalized);
     normalized = normalizeTfunSyntax(normalized);
     normalized = normalizeLegacyBlockHeaders(normalized);
     normalized = normalizeTopLevelProtocolBlocks(normalized);
-    normalized = normalizeTrailingCommasInLists(normalized);
     normalized = normalizeFixedSeedCompartmentMarkers(normalized);
     normalized = normalizePopulationTypesBlock(normalized);
     normalized = normalizePopulationMapRates(normalized);
@@ -2683,8 +2688,9 @@ std::any BNGAstVisitor::visitCompartment_def(BNGParser::Compartment_defContext* 
         return {};
     }
 
-    const std::string compName = names.front()->getText();
-    const std::string parentName = names.size() > 1 ? names.back()->getText() : std::string {};
+    const std::string compName = unmangleKeywordIdent(names.front()->getText());
+    const std::string parentName =
+        names.size() > 1 ? unmangleKeywordIdent(names.back()->getText()) : std::string {};
     const std::string dimText = ctx->INT()->getText();
     long long dimension = -1;
     try {
@@ -2799,7 +2805,7 @@ std::any BNGAstVisitor::visitSeed_species_def(BNGParser::Seed_species_defContext
 
     std::string compartment;
     if (ctx->AT() != nullptr && !ctx->STRING().empty()) {
-        compartment = ctx->STRING().back()->getText();
+        compartment = unmangleKeywordIdent(ctx->STRING().back()->getText());
     } else if (isSpeciesCompartmentPrefix(ctx->species_def())) {
         compartment = extractSpeciesCompartment(ctx->species_def());
     }
@@ -2808,11 +2814,11 @@ std::any BNGAstVisitor::visitSeed_species_def(BNGParser::Seed_species_defContext
         compartment = tempGraph.inferCompartment(currentModel_->getCompartments());
     }
     if (compartment.empty()) {
-        compartment = extractTrailingCompartment(ctx->species_def());
+        compartment = unmangleKeywordIdent(extractTrailingCompartment(ctx->species_def()));
     }
 
     ast::SeedSpecies seed(
-        ctx->species_def()->getText(),
+        stripKeywordIdentPrefix(ctx->species_def()->getText()),
         ctx->expression() != nullptr ? buildExpression(ctx->expression()) : ast::Expression::number(0.0),
         ctx->DOLLAR() != nullptr,
         std::move(compartment),
@@ -2838,8 +2844,8 @@ std::any BNGAstVisitor::visitEnergy_pattern_def(BNGParser::Energy_pattern_defCon
         sg.setCompartmentIsPrefix(true);
     }
     currentModel_->addEnergyPattern(ast::EnergyPattern(
-        ctx->STRING() != nullptr ? ctx->STRING()->getText() : std::string(),
-        ctx->species_def()->getText(),
+        ctx->STRING() != nullptr ? unmangleKeywordIdent(ctx->STRING()->getText()) : std::string(),
+        stripKeywordIdentPrefix(ctx->species_def()->getText()),
         buildExpression(ctx->expression()),
         std::move(sg)));
     return {};
@@ -2852,10 +2858,10 @@ std::any BNGAstVisitor::visitObservable_def(BNGParser::Observable_defContext* ct
 
     std::vector<std::string> patterns;
     for (auto* pattern : ctx->observable_pattern_list()->observable_pattern()) {
-        patterns.push_back(pattern->getText());
+        patterns.push_back(stripKeywordIdentPrefix(pattern->getText()));
     }
 
-    const std::string name = ctx->observable_name()->getText();
+    const std::string name = unmangleKeywordIdent(ctx->observable_name()->getText());
     const std::string type = ctx->observable_type() != nullptr ? ctx->observable_type()->getText() : "Molecules";
     if (toLower(type) == "concentration") {
         // BNG2 refuses this type ("Observable type is not valid") and so must
@@ -2886,10 +2892,10 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
     std::vector<std::string> modifiers;
 
     for (auto* species : ctx->reactant_patterns()->species_def()) {
-        reactants.push_back(species->getText());
+        reactants.push_back(stripKeywordIdentPrefix(species->getText()));
     }
     for (auto* species : ctx->product_patterns()->species_def()) {
-        products.push_back(species->getText());
+        products.push_back(stripKeywordIdentPrefix(species->getText()));
     }
     for (auto* rateExpr : ctx->rate_law()->rate_law_expr()) {
         // rate_law_expr has the same structure as expression but without MOD operator
@@ -3008,7 +3014,7 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
 
     ast::ReactionRule rule(
         "R" + std::to_string(currentModel_->getReactionRules().size() + 1),
-        ctx->label_def() != nullptr ? ctx->label_def()->getText() : std::string(),
+        ctx->label_def() != nullptr ? unmangleKeywordIdent(ctx->label_def()->getText()) : std::string(),
         std::move(reactants),
         std::move(products),
         std::move(rates),
@@ -3117,13 +3123,13 @@ std::any BNGAstVisitor::visitPopulation_map_def(BNGParser::Population_map_defCon
     ast::PopulationMap pm;
     const auto strings = ctx->STRING();
     if (strings.size() >= 2) {
-        pm.label = strings[0]->getText();
-        pm.populationName = strings[1]->getText();
+        pm.label = unmangleKeywordIdent(strings[0]->getText());
+        pm.populationName = unmangleKeywordIdent(strings[1]->getText());
     } else if (strings.size() == 1) {
-        pm.populationName = strings[0]->getText();
+        pm.populationName = unmangleKeywordIdent(strings[0]->getText());
     }
     pm.populationFunction = pm.populationName; // compatibility alias
-    pm.patternText = ctx->species_def()->getText();
+    pm.patternText = stripKeywordIdentPrefix(ctx->species_def()->getText());
 
     if (ctx->param_list() != nullptr) {
         for (auto* token : ctx->param_list()->STRING()) {
@@ -3142,7 +3148,7 @@ std::any BNGAstVisitor::visitPopulation_map_def(BNGParser::Population_map_defCon
                 pm.rateExpression = parseExpressionImpl(pm.rateText);
                 pm.hasExplicitRate = true;
             } else {
-                pm.populationArgs.push_back(text);
+                pm.populationArgs.push_back(unmangleKeywordIdent(text));
             }
         }
     }
@@ -3330,6 +3336,9 @@ std::unique_ptr<ast::Model> parseModelSource(const std::string& sourceText,
     // model, with no diagnostic.
     visitor.finalizeThermodynamicMetadata();
     auto model = visitor.takeModel();
+    if (!sourceName.empty() && sourceName != "<string>") {
+        model->setSourcePath(sourceName);
+    }
     timer.lap("finalize");
     captureParameterComments(sourceText, *model);
     timer.lap("param_comments");
@@ -3351,7 +3360,11 @@ std::unique_ptr<ast::Model> parseModelFromFile(const std::string& filePath) {
     }
     std::string content((std::istreambuf_iterator<char>(inputStream)),
                          std::istreambuf_iterator<char>());
-    return parseModel(content);
+    try {
+        return parseModelSource(content, filePath);
+    } catch (const BNGSyntaxError&) {
+        throw std::runtime_error("Cannot build model from source with syntax errors");
+    }
 }
 
 ast::Expression parseExpression(const std::string& exprText) {

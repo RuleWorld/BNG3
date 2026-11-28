@@ -868,7 +868,30 @@ ExpandRuleResult expandRule(
                                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                 return lower == "totalrate";
             });
+        const bool ruleHasMatchOnce = std::any_of(
+            rule.getModifiers().begin(), rule.getModifiers().end(),
+            [](const std::string& mod) {
+                std::string lower = mod;
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                return lower == "matchonce";
+            });
         const double parentScale = ruleSymmetryFactorForRefinement(rule);
+        std::vector<bool> parentWholeDel(nReactants, false);
+        std::vector<std::size_t> selfRxnCenterMult(nReactants, 1);
+        for (std::size_t i = 0; i < nReactants; ++i) {
+            parentWholeDel[i] = rule.deletesWholeReactantPattern(i);
+            if (!parentWholeDel[i] && !ruleHasMatchOnce) {
+                BNGcore::PatternGraph copyGraph;
+                auto cloneMap = cloneGraphInto(reactantPatterns[i].getGraph(), copyGraph);
+                (void)cloneMap;
+                const auto distinctSelf = rule.filterIdenticalByReactionCenter(
+                    i, findAllMaps(reactantPatterns[i].getGraph(), copyGraph));
+                if (!distinctSelf.empty()) {
+                    selfRxnCenterMult[i] = distinctSelf.size();
+                }
+            }
+        }
         std::unordered_map<std::string, double> factorMap;
         std::fill(indices.begin(), indices.end(), 0);
         bool done2 = hasEmpty || nReactants == 0;
@@ -893,7 +916,21 @@ ExpandRuleResult expandRule(
                     factorMap[sid] = 1.0;
                 } else {
                     const double childScale = ruleSymmetryFactorForRefinement(*childRule);
-                    factorMap[sid] += parentScale / childScale;
+                    // Whole-species population replacement (e.g. A(b!1).A(b!1) -> pop_A() + pop_A())
+                    // collapses reaction-center automorphisms inside childScale=1.0 because
+                    // wholeSpeciesDeleted skips intra-pattern center checks. Restore the parent's
+                    // self-embedding center multiplicity so the refined rate is not divided twice.
+                    double selfWholeDelCorrection = 1.0;
+                    if (!ruleHasMatchOnce) {
+                        for (std::size_t i = 0; i < nReactants; ++i) {
+                            if (ruleInstance[i].speciesIndex == static_cast<std::size_t>(-1) &&
+                                !parentWholeDel[i] &&
+                                childRule->deletesWholeReactantPattern(i)) {
+                                selfWholeDelCorrection *= static_cast<double>(selfRxnCenterMult[i]);
+                            }
+                        }
+                    }
+                    factorMap[sid] += (parentScale / childScale) * selfWholeDelCorrection;
                 }
             }
 

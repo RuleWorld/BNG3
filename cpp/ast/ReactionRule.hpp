@@ -101,6 +101,7 @@ public:
         std::size_t speciesIndex = 0;
         BNGcore::Map map;
         std::size_t multiplicity = 1;  // Number of Ullmann maps that collapse to this embedding
+        double matchOnceWeight = 1.0;  // 1/N weight when MatchOnce splits across N sites in one species
     };
 
     // Per-expansion state. Caches and iteration bookkeeping belong to an
