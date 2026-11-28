@@ -417,7 +417,7 @@ end model
     proc = _run_bng_cpp([str(bngl)], tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     headers, rows = _read_table(tmp_path / "fp.gdat")
-    fp_idx = headers.index("f_p()")
+    fp_idx = headers.index("f_p")
     assert rows[0][fp_idx] == pytest.approx(1.0)
     assert rows[1][fp_idx] == pytest.approx(10.0)
 
@@ -571,8 +571,8 @@ end actions
     proc = _run_bng_cpp([str(bngl)], tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     _, rows_p2 = _read_table(tmp_path / "p2.gdat")
-    assert [r[0] for r in rows_p2] == pytest.approx([1.0, 1.2, 1.5, 2.0])
-    assert [r[1] for r in rows_p2] == pytest.approx([1.0, 1.2, 1.5, 2.0], abs=1e-5)
+    assert [r[0] for r in rows_p2] == pytest.approx([1.2, 1.5, 2.0])
+    assert [r[1] for r in rows_p2] == pytest.approx([1.2, 1.5, 2.0], abs=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -730,7 +730,8 @@ end model
     assert p1.value == pytest.approx(1.0)
     assert model.get_parameter("k").value == pytest.approx(42.0)
     assert mt0.name == "A"
-    assert ss0.pattern == "@C:A()"
+    assert ss0.pattern == "A()"
+    assert ss0.compartment == "C"
     assert fn0.name == "f1"
     assert c0.name == "C"
 

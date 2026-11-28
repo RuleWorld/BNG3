@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <deque>
 #include <map>
 #include <numeric>
 #include <regex>
@@ -2922,6 +2923,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         generatedRateFunctions.push_back(std::move(generated));
     };
 
+    std::deque<ast::Expression> ownedRateExpressions;
     const auto symbolTable = compile::SymbolTable::fromModel(model);
     for (std::size_t index = 0; index < model.getReactionRules().size(); ++index) {
         const auto& rule = model.getReactionRules()[index];
@@ -2931,8 +2933,9 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         const auto compiledRule = compile::CompiledRule::compile(
             rule, model, symbolTable, &scopeDiagnostics);
         if (!rates.empty()) {
-            const ast::Expression effectiveForward = inlineNonLocalFunctionCalls(
-                rates.front(), model, &compiledRule.forward());
+            ownedRateExpressions.push_back(inlineNonLocalFunctionCalls(
+                rates.front(), model, &compiledRule.forward()));
+            const ast::Expression& effectiveForward = ownedRateExpressions.back();
             if (needsGeneratedDynamicRateFunction(model, effectiveForward) ||
                 needsTotalRateFunctionWrapper(model, rule, effectiveForward)) {
                 addGeneratedRateFunction(
@@ -2941,8 +2944,9 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         }
         if (rule.isBidirectional() && rates.size() >= 2 &&
             compiledRule.reverse().has_value()) {
-            const ast::Expression effectiveReverse = inlineNonLocalFunctionCalls(
-                rates[1], model, &(*compiledRule.reverse()));
+            ownedRateExpressions.push_back(inlineNonLocalFunctionCalls(
+                rates[1], model, &(*compiledRule.reverse())));
+            const ast::Expression& effectiveReverse = ownedRateExpressions.back();
             if (needsGeneratedDynamicRateFunction(model, effectiveReverse) ||
                 needsTotalRateFunctionWrapper(model, rule, effectiveReverse)) {
                 addGeneratedRateFunction(
