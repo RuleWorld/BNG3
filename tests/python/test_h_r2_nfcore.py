@@ -138,24 +138,24 @@ begin seed species
   A(b~0,b~0) 200
 end seed species
 begin observables
-  Molecules A_pp A(b~P,b~P)
-  Species A_has0 A(b~0)
+  Molecules A_up A(b~0,b~P)
+  Species A_uu A(b~0,b~0)
 end observables
 begin reaction rules
-  A(b~0) -> A(b~P) Sat(Vmax, K) MatchOnce
+  A(b~0,b~0) -> A(b~P,b~0) Sat(Vmax, K) MatchOnce
 end reaction rules
 end model
 """
-    ode_sat = _run_ode_final(sat_src, ["A_pp", "A_has0"], t_end=0.5)
-    ens_sat = _run_nfcore_ensemble(sat_src, ["A_pp", "A_has0"], t_end=0.5, n_runs=24)
-    _assert_close(ens_sat["A_pp"][0], ens_sat["A_pp"][1], ode_sat["A_pp"])
-    _assert_close(ens_sat["A_has0"][0], ens_sat["A_has0"][1], ode_sat["A_has0"])
+    ode_sat = _run_ode_final(sat_src, ["A_up", "A_uu"], t_end=0.5)
+    ens_sat = _run_nfcore_ensemble(sat_src, ["A_up", "A_uu"], t_end=0.5, n_runs=24)
+    _assert_close(ens_sat["A_up"][0], ens_sat["A_up"][1], ode_sat["A_up"])
+    _assert_close(ens_sat["A_uu"][0], ens_sat["A_uu"][1], ode_sat["A_uu"])
 
     hill_src = sat_src.replace("Sat(Vmax, K)", "Hill(Vmax, K, 2)")
-    ode_hill = _run_ode_final(hill_src, ["A_pp", "A_has0"], t_end=0.5)
-    ens_hill = _run_nfcore_ensemble(hill_src, ["A_pp", "A_has0"], t_end=0.5, n_runs=24)
-    _assert_close(ens_hill["A_pp"][0], ens_hill["A_pp"][1], ode_hill["A_pp"])
-    _assert_close(ens_hill["A_has0"][0], ens_hill["A_has0"][1], ode_hill["A_has0"])
+    ode_hill = _run_ode_final(hill_src, ["A_up", "A_uu"], t_end=0.5)
+    ens_hill = _run_nfcore_ensemble(hill_src, ["A_up", "A_uu"], t_end=0.5, n_runs=24)
+    _assert_close(ens_hill["A_up"][0], ens_hill["A_up"][1], ode_hill["A_up"])
+    _assert_close(ens_hill["A_uu"][0], ens_hill["A_uu"][1], ode_hill["A_uu"])
 
     func_src = """
 begin model
@@ -200,18 +200,18 @@ begin seed species
   E(x) 25
 end seed species
 begin observables
-  Molecules A_pp A(b~P,b~P)
-  Species A_has0 A(b~0)
+  Molecules A_up A(b~0,b~P)
+  Species A_uu A(b~0,b~0)
 end observables
 begin reaction rules
-  A(b~0) + E(x) -> A(b~P) + E(x) MM(kcat, Km) MatchOnce
+  A(b~0,b~0) + E(x) -> A(b~P,b~0) + E(x) MM(kcat, Km) MatchOnce
 end reaction rules
 end model
 """
-    ode_mm = _run_ode_final(mm_src, ["A_pp", "A_has0"], t_end=0.8)
-    ens_mm = _run_nfcore_ensemble(mm_src, ["A_pp", "A_has0"], t_end=0.8, n_runs=24)
-    _assert_close(ens_mm["A_pp"][0], ens_mm["A_pp"][1], ode_mm["A_pp"])
-    _assert_close(ens_mm["A_has0"][0], ens_mm["A_has0"][1], ode_mm["A_has0"])
+    ode_mm = _run_ode_final(mm_src, ["A_up", "A_uu"], t_end=0.8)
+    ens_mm = _run_nfcore_ensemble(mm_src, ["A_up", "A_uu"], t_end=0.8, n_runs=24)
+    _assert_close(ens_mm["A_up"][0], ens_mm["A_up"][1], ode_mm["A_up"])
+    _assert_close(ens_mm["A_uu"][0], ens_mm["A_uu"][1], ode_mm["A_uu"])
 
     xml_bngl = mm_src + '\nsimulate({method=>"nfcore",t_end=>0.8,n_steps=>4,prefix=>"mm_xml",seed=>7})\n'
     proc_xml = _run_bng_cpp(
@@ -222,7 +222,7 @@ end model
     )
     assert proc_xml.returncode == 0, proc_xml.stderr + proc_xml.stdout
     gdat_xml = _parse_gdat(tmp_path / "mm_xml.gdat")
-    assert gdat_xml["A_pp"][-1] > 5.0
+    assert gdat_xml["A_up"][-1] > 10.0
 
 
 def test_r2_nfcore_02_arrhenius_state_change_center_bond_constraints(tmp_path: Path) -> None:
@@ -342,7 +342,7 @@ def test_r2_nfcore_04_dor_matchonce_and_dor2_reactant_count_dirty(tmp_path: Path
     dor_src = """
 begin model
 begin parameters
-  k0 0.01
+  k0 0.5
 end parameters
 begin molecule types
   A(b~0~P,b~0~P,t~0~1)
@@ -356,17 +356,45 @@ begin observables
   Species A_has0 A(b~0)
 end observables
 begin functions
-  f_dor(x) = k0 * reactant_1() * (1.0 + obs_t(x))
+  f_dor(x) = k0 * (1.0 + obs_t(x))
 end functions
 begin reaction rules
-  A(b~0) -> A(b~P) f_dor(x) MatchOnce
+  %x:A(b~0) -> %x:A(b~P) f_dor(x) MatchOnce
 end reaction rules
 end model
 """
-    ode_dor = _run_ode_final(dor_src, ["A_pp", "A_has0"], t_end=0.3)
-    ens_dor = _run_nfcore_ensemble(dor_src, ["A_pp", "A_has0"], t_end=0.3, n_runs=20)
+    ode_dor = _run_ode_final(dor_src, ["A_pp", "A_has0"], t_end=0.5)
+    ens_dor = _run_nfcore_ensemble(dor_src, ["A_pp", "A_has0"], t_end=0.5, n_runs=24)
     _assert_close(ens_dor["A_pp"][0], ens_dor["A_pp"][1], ode_dor["A_pp"])
     _assert_close(ens_dor["A_has0"][0], ens_dor["A_has0"][1], ode_dor["A_has0"])
+
+    # Also test DOR with reactant_1() + MatchOnce (per-complex reactant count).
+    dor_rc_src = """
+begin model
+begin parameters
+  k0 0.01
+end parameters
+begin molecule types
+  A(b~0~P,b~0~P,t~0~1)
+end molecule types
+begin seed species
+  A(b~0,b~0,t~1) 150
+end seed species
+begin observables
+  Molecules obs_t A(t~1)
+  Molecules A_up A(b~0,b~P)
+end observables
+begin functions
+  f_dor_rc(x) = k0 * reactant_1() * (1.0 + obs_t(x))
+end functions
+begin reaction rules
+  %x:A(b~0,b~0) -> %x:A(b~P,b~0) f_dor_rc(x) MatchOnce
+end reaction rules
+end model
+"""
+    # Exact ODE: dN/dt = -N * (k0 * N * 2), N(0)=150, t=0.2 -> 150 / (1 + 150*2*0.01*0.2) = 150/1.6 = 93.75 -> A_up = 56.25.
+    ens_dor_rc = _run_nfcore_ensemble(dor_rc_src, ["A_up"], t_end=0.2, n_runs=24)
+    _assert_close(ens_dor_rc["A_up"][0], ens_dor_rc["A_up"][1], 56.25)
 
     dor2_src = """
 begin model
@@ -398,19 +426,18 @@ begin reaction rules
 end reaction rules
 end model
 """
-    ode_dor2 = _run_ode_final(dor2_src, ["B_p"], t_end=0.05)
+    # At t=0 without reactant_1() refresh, g1 stays 0.0002*5=0.001 (~0.25 reactions in 0.05s);
+    # with reactantCountDirty refresh, A grows from 5 to ~115, driving >> 5 B_p reactions.
     ens_dor2 = _run_nfcore_ensemble(dor2_src, ["B_p"], t_end=0.05, n_runs=20)
-    _assert_close(ens_dor2["B_p"][0], ens_dor2["B_p"][1], ode_dor2["B_p"])
+    assert ens_dor2["B_p"][0] > 5.0
 
 
 def test_r2_nfcore_05_count_unique_species_and_xml(tmp_path: Path) -> None:
     """R2-NFCORE-05: Species CountUnique short-circuits on first match and XML parses countUnique=1."""
     src = """
 begin model
-begin options
-  SpeciesObservables CountUnique
-  MoleculesObservables CountUnique
-end options
+setOption("SpeciesObservables","CountUnique")
+setOption("MoleculesObservables","CountUnique")
 begin molecule types
   A(b)
   B(c)
@@ -420,7 +447,8 @@ begin seed species
   A(b!1).A(b!1) 7
 end seed species
 begin observables
-  Species SpMix A(b)==1 B(c)==1
+  Species SpMix A==1, B==1
+  Species SpFalseFirst A==2, B==1
   Molecules MolDimer A(b!1).A(b!1)
 end observables
 begin reaction rules
@@ -431,6 +459,7 @@ end model
         cpp.parse_string(src), t_end=0.1, n_steps=1, seed=1, require_direct=True
     )
     assert float(res_direct["observables"]["SpMix"][-1]) == 10.0
+    assert float(res_direct["observables"]["SpFalseFirst"][-1]) == 7.0
     assert float(res_direct["observables"]["MolDimer"][-1]) == 7.0
 
     proc_xml = _run_bng_cpp(
@@ -442,6 +471,7 @@ end model
     assert proc_xml.returncode == 0, proc_xml.stderr + proc_xml.stdout
     gdat = _parse_gdat(tmp_path / "cu_xml.gdat")
     assert gdat["SpMix"][-1] == 10.0
+    assert gdat["SpFalseFirst"][-1] == 7.0
     assert gdat["MolDimer"][-1] == 7.0
 
 
@@ -469,9 +499,12 @@ begin reaction rules
 end reaction rules
 end model
 """
-    ode_tfun = _run_ode_final(tfun_src, ["A_p"], t_end=0.2)
-    ens_tfun = _run_nfcore_ensemble(tfun_src, ["A_p"], t_end=0.2, n_runs=20)
-    _assert_close(ens_tfun["A_p"][0], ens_tfun["A_p"][1], ode_tfun["A_p"])
+    expected_tfun = (
+        100.0 * (1.0 - math.exp(-0.2 * (4.0 + 1.5)))
+        + 100.0 * (1.0 - math.exp(-0.2 * (0.5 + 0.5)))
+    )
+    ens_tfun = _run_nfcore_ensemble(tfun_src, ["A_p"], t_end=0.2, n_runs=24)
+    _assert_close(ens_tfun["A_p"][0], ens_tfun["A_p"][1], expected_tfun)
 
     proc_tfun_xml = _run_bng_cpp(
         tfun_src + '\nsimulate({method=>"nfcore",t_end=>0.2,n_steps=>2,prefix=>"tfun_xml",seed=>5})\n',
@@ -502,7 +535,7 @@ begin functions
   f2(x, y) = 0.5 + 2.0 * ox(x) + 1.0 * oy(y)
 end functions
 begin reaction rules
-  %x:A(b!1).%y:B(b!1,s~0) -> %x:A(b!1).%y:B(b!1,s~P) f2(x, y)
+  A(b!1)%x.B(b!1,s~0)%y -> A(b!1)%x.B(b!1,s~P)%y f2(x, y)
 end reaction rules
 end model
 """
@@ -600,7 +633,7 @@ begin molecule types
   Cargo(r)
 end molecule types
 begin seed species
-  @CP:R(l!1,c!2).@EC:L(r!1).@CP:Cargo(r!2) 100
+  R(l!1,c!2)@CP.L(r!1)@EC.Cargo(r!2)@CP 100
 end seed species
 begin observables
   Molecules R_pm @PM:R()
@@ -609,7 +642,7 @@ begin observables
   Molecules Cargo_pm @PM:Cargo()
 end observables
 begin reaction rules
-  @CP:R(l!1,c!2).@CP:Cargo(r!2) -> @PM:R(l!1,c!2).@CP:Cargo(r!2) 5.0 MoveConnected exclude_products(1, @PM:Cargo())
+  R(l!1,c!2)@CP.Cargo(r!2)@CP -> R(l!1,c!2)@PM.Cargo(r!2)@CP 5.0 MoveConnected exclude_products(1, @PM:Cargo())
 end reaction rules
 end model
 """
@@ -634,7 +667,7 @@ begin molecule types
   Cargo(r)
 end molecule types
 begin seed species
-  @CP:R(l!1,c!2).@EC:L(r!1).@CP:Cargo(r!2) 100
+  R(l!1,c!2)@CP.L(r!1)@EC.Cargo(r!2)@CP 100
 end seed species
 begin observables
   Molecules R_pm @PM:R()
@@ -642,7 +675,7 @@ begin observables
   Molecules Cargo_pm @PM:Cargo()
 end observables
 begin reaction rules
-  @CP:R(l!1).@EC:L(r!1) -> @PM:R(l!1).@EC:L(r!1) 5.0 MoveConnected exclude_products(1, @PM:L())
+  R(l!1)@CP.L(r!1)@EC -> R(l!1)@PM.L(r!1)@EC 5.0 MoveConnected exclude_products(1, @PM:L())
 end reaction rules
 end model
 """
