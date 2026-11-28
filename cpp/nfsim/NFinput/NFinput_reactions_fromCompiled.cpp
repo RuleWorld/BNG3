@@ -388,7 +388,7 @@ bool buildDirectProductMolecule(const CompiledModel& model,
     if (lowerName == "null" || lowerName == "trash") return true;
 
     auto* moleculeType = system.getMoleculeTypeByName(declaration->name);
-    if (moleculeType == nullptr || moleculeType->isPopulationType()) {
+    if (moleculeType == nullptr) {
         diagnostic = "product molecule type cannot be materialized directly";
         return false;
     }
@@ -400,6 +400,31 @@ bool buildDirectProductMolecule(const CompiledModel& model,
         return false;
     }
     templateMolecule->setCompartment(compartment);
+    if (moleculeType->isPopulationType()) {
+        if (!molecule.sites.empty()) {
+            diagnostic = "population product molecule cannot specify component constraints";
+            delete templateMolecule;
+            return false;
+        }
+        int seedMatches = 0;
+        for (int im = 0; im < moleculeType->getMoleculeCount(); ++im) {
+            NFcore::Molecule* existing = moleculeType->getMolecule(im);
+            if (existing != nullptr && existing->isAlive() &&
+                templateMolecule->compare(existing)) {
+                ++seedMatches;
+            }
+        }
+        if (seedMatches != 1) {
+            diagnostic = "population product molecule requires a unique seeded population species";
+            delete templateMolecule;
+            return false;
+        }
+        result.templateMolecule = templateMolecule;
+        std::vector<std::pair<int, int>> componentStates;
+        result.creator = new NFcore::MoleculeCreator(
+            templateMolecule, moleculeType, componentStates, compartment);
+        return true;
+    }
     for (int component = 0; component < moleculeType->getNumOfComponents(); ++component)
         templateMolecule->addEmptyComponent(moleculeType->getComponentName(component));
 
@@ -2199,6 +2224,7 @@ bool buildExpandedEnergyPattern(
     const CompiledModel& model,
     const bng::compile::Pattern& pattern,
     const std::unordered_map<std::string, const bng::compile::CompiledPopulationMap*>& popMapByName,
+    const std::unordered_set<std::string>& directEnergyPopTypes,
     std::vector<ExpandedEnergyPatMol>& outMols,
     std::string& diagnostic) {
     outMols.clear();
@@ -2283,7 +2309,7 @@ bool buildExpandedEnergyPattern(
             return false;
         }
         const auto* mt = model.moleculeType(*mol.moleculeTypeId);
-        if (mt != nullptr && mt->population) {
+        if (mt != nullptr && mt->population && directEnergyPopTypes.count(mt->name) == 0) {
             auto it = popMapByName.find(mt->name);
             if (it == popMapByName.end() || it->second == nullptr) {
                 diagnostic = "population molecule '" + mt->name + "' has no compiled population map for Arrhenius deltaG";
@@ -2296,7 +2322,7 @@ bool buildExpandedEnergyPattern(
                 }
             }
         } else {
-            if (!appendMol(mol, pattern.compartment(), false, ruleGroupRemap)) {
+            if (!appendMol(mol, pattern.compartment(), mt != nullptr && mt->population, ruleGroupRemap)) {
                 return false;
             }
         }
@@ -2573,16 +2599,28 @@ NFcore::ReactionClass* makePopulationArrheniusReaction(
     for (const auto& pm : model.populationMaps()) {
         popMapByName.emplace(pm.populationName, &pm);
     }
+    std::unordered_set<std::string> directEnergyPopTypes;
+    for (const auto& factor : model.energyFactors()) {
+        for (const auto& fMol : factor.pattern.molecules()) {
+            if (!fMol.moleculeTypeId.has_value()) continue;
+            const auto* mt = model.moleculeType(*fMol.moleculeTypeId);
+            if (mt != nullptr && mt->population) {
+                directEnergyPopTypes.insert(mt->name);
+            }
+        }
+    }
 
     std::vector<std::vector<ExpandedEnergyPatMol>> lhsExpanded(direction.reactantPatterns.size());
     for (std::size_t i = 0; i < direction.reactantPatterns.size(); ++i) {
-        if (!buildExpandedEnergyPattern(model, direction.reactantPatterns[i], popMapByName, lhsExpanded[i], diagnostic)) {
+        if (!buildExpandedEnergyPattern(model, direction.reactantPatterns[i], popMapByName,
+                                        directEnergyPopTypes, lhsExpanded[i], diagnostic)) {
             return nullptr;
         }
     }
     std::vector<std::vector<ExpandedEnergyPatMol>> rhsExpanded(direction.productPatterns.size());
     for (std::size_t i = 0; i < direction.productPatterns.size(); ++i) {
-        if (!buildExpandedEnergyPattern(model, direction.productPatterns[i], popMapByName, rhsExpanded[i], diagnostic)) {
+        if (!buildExpandedEnergyPattern(model, direction.productPatterns[i], popMapByName,
+                                        directEnergyPopTypes, rhsExpanded[i], diagnostic)) {
             return nullptr;
         }
     }

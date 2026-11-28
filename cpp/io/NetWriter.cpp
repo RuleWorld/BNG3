@@ -1752,28 +1752,43 @@ ast::Expression substituteRuleExprParams(
 ast::Expression expandParameterizedModelFunctions(
     const ast::Expression& expr,
     const std::vector<ast::Function>& functions,
-    int depth) {
+    int depth,
+    bool expandZeroArg = false) {
     if (depth > 32) return expr;
     switch (expr.kind()) {
     case ast::ExpressionKind::Number:
+        return expr;
     case ast::ExpressionKind::Identifier:
+        if (expandZeroArg) {
+            for (const auto& fn : functions) {
+                if (fn.getArgs().empty() && fn.getName() == expr.name()) {
+                    return expandParameterizedModelFunctions(
+                        fn.getExpression(), functions, depth + 1, expandZeroArg);
+                }
+            }
+        }
         return expr;
     case ast::ExpressionKind::Unary:
         return ast::Expression::unary(
-            expr.name(), expandParameterizedModelFunctions(expr.args().front(), functions, depth + 1));
+            expr.name(),
+            expandParameterizedModelFunctions(
+                expr.args().front(), functions, depth + 1, expandZeroArg));
     case ast::ExpressionKind::Binary:
         return ast::Expression::binary(
             expr.name(),
-            expandParameterizedModelFunctions(expr.args()[0], functions, depth + 1),
-            expandParameterizedModelFunctions(expr.args()[1], functions, depth + 1));
+            expandParameterizedModelFunctions(
+                expr.args()[0], functions, depth + 1, expandZeroArg),
+            expandParameterizedModelFunctions(
+                expr.args()[1], functions, depth + 1, expandZeroArg));
     case ast::ExpressionKind::Function:
     case ast::ExpressionKind::ObservableRef: {
         std::vector<ast::Expression> newArgs;
         newArgs.reserve(expr.args().size());
         for (const auto& arg : expr.args()) {
-            newArgs.push_back(expandParameterizedModelFunctions(arg, functions, depth + 1));
+            newArgs.push_back(expandParameterizedModelFunctions(
+                arg, functions, depth + 1, expandZeroArg));
         }
-        if (!newArgs.empty()) {
+        if (!newArgs.empty() || expandZeroArg) {
             for (const auto& fn : functions) {
                 if (fn.getName() == expr.name() &&
                     fn.getArgs().size() == newArgs.size()) {
@@ -1782,7 +1797,8 @@ ast::Expression expandParameterizedModelFunctions(
                         subs.emplace(fn.getArgs()[i], newArgs[i]);
                     }
                     return expandParameterizedModelFunctions(
-                        substituteRuleExprParams(fn.getExpression(), subs, 0), functions, depth + 1);
+                        substituteRuleExprParams(fn.getExpression(), subs, 0),
+                        functions, depth + 1, expandZeroArg);
                 }
             }
         }
@@ -1794,7 +1810,8 @@ ast::Expression expandParameterizedModelFunctions(
         if (expr.args().empty()) return expr;
         return ast::Expression::tableFunction(
             expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
-            expandParameterizedModelFunctions(expr.args().front(), functions, depth + 1),
+            expandParameterizedModelFunctions(
+                expr.args().front(), functions, depth + 1, expandZeroArg),
             expr.tableMethod());
     }
     }
@@ -1831,7 +1848,7 @@ std::optional<ArrheniusInfo> extractExpandedArrhenius(
         return direct;
     }
     const auto expanded = ast::partialEvaluate(
-        expandParameterizedModelFunctions(expr, model.getFunctions(), 0),
+        expandParameterizedModelFunctions(expr, model.getFunctions(), 0, true),
         model.getFunctions());
     return extractArrheniusFromAst(expanded);
 }
