@@ -79,6 +79,127 @@ double evaluateRateString(const std::string& rateStr,
     return bng::compile::evaluateRateString(rateStr, resolve);
 }
 
+constexpr const char* kCompartmentVolumePrefix = "\x1f__bng3_comp_vol__";
+
+std::string toLowerAscii(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return value;
+}
+
+bool containsArrheniusCall(const ast::Expression& expr) {
+    if (expr.kind() == ast::ExpressionKind::Function &&
+        toLowerAscii(expr.name()) == "arrhenius" &&
+        expr.args().size() == 2) {
+        return true;
+    }
+    for (const auto& child : expr.args()) {
+        if (containsArrheniusCall(child)) return true;
+    }
+    return false;
+}
+
+struct ExtractedArrhenius {
+    ast::Expression phiExpr;
+    ast::Expression eaExpr;
+    std::optional<ast::Expression> prefactorExpr;
+};
+
+std::optional<ExtractedArrhenius> extractArrheniusFromExpr(const ast::Expression& expr) {
+    using Kind = ast::ExpressionKind;
+    switch (expr.kind()) {
+    case Kind::Function:
+        if (toLowerAscii(expr.name()) == "arrhenius" && expr.args().size() == 2) {
+            return ExtractedArrhenius{expr.args()[0], expr.args()[1], std::nullopt};
+        }
+        return std::nullopt;
+    case Kind::Unary: {
+        if (expr.args().size() != 1) return std::nullopt;
+        if (expr.name() != "+" && expr.name() != "-") return std::nullopt;
+        auto inner = extractArrheniusFromExpr(expr.args().front());
+        if (!inner.has_value()) return std::nullopt;
+        if (expr.name() == "-") {
+            inner->prefactorExpr = inner->prefactorExpr.has_value()
+                ? ast::Expression::unary("-", *inner->prefactorExpr)
+                : ast::Expression::number(-1.0);
+        }
+        return inner;
+    }
+    case Kind::Binary: {
+        if (expr.args().size() != 2) return std::nullopt;
+        const auto& op = expr.name();
+        const auto& lhs = expr.args()[0];
+        const auto& rhs = expr.args()[1];
+        if (op == "*") {
+            const bool lhsHas = containsArrheniusCall(lhs);
+            const bool rhsHas = containsArrheniusCall(rhs);
+            if (lhsHas && !rhsHas) {
+                auto inner = extractArrheniusFromExpr(lhs);
+                if (!inner.has_value()) return std::nullopt;
+                inner->prefactorExpr = inner->prefactorExpr.has_value()
+                    ? ast::Expression::binary("*", *inner->prefactorExpr, rhs)
+                    : rhs;
+                return inner;
+            }
+            if (rhsHas && !lhsHas) {
+                auto inner = extractArrheniusFromExpr(rhs);
+                if (!inner.has_value()) return std::nullopt;
+                inner->prefactorExpr = inner->prefactorExpr.has_value()
+                    ? ast::Expression::binary("*", lhs, *inner->prefactorExpr)
+                    : lhs;
+                return inner;
+            }
+            return std::nullopt;
+        }
+        if (op == "/") {
+            if (containsArrheniusCall(lhs) && !containsArrheniusCall(rhs)) {
+                auto inner = extractArrheniusFromExpr(lhs);
+                if (!inner.has_value()) return std::nullopt;
+                const ast::Expression num = inner->prefactorExpr.has_value()
+                    ? *inner->prefactorExpr
+                    : ast::Expression::number(1.0);
+                inner->prefactorExpr = ast::Expression::binary("/", num, rhs);
+                return inner;
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+    default:
+        return std::nullopt;
+    }
+}
+
+bool isImplicitSaturatingMacro(
+    const ast::Expression& expr, const std::vector<std::size_t>& reactants) {
+    if (expr.kind() != ast::ExpressionKind::Function || expr.args().empty()) {
+        return false;
+    }
+    const std::string lower = toLowerAscii(expr.name());
+    const std::size_t nargs = expr.args().size();
+    if (lower == "sat") {
+        return nargs == 1 ||
+               (!reactants.empty() && nargs >= 2 && nargs <= reactants.size() + 1);
+    }
+    if (lower == "mm") {
+        return nargs == 2 && !reactants.empty();
+    }
+    if (lower == "hill") {
+        return (nargs == 2 || nargs == 3) && !reactants.empty();
+    }
+    return false;
+}
+
+bool containsImplicitSaturatingMacro(
+    const ast::Expression& expr, const std::vector<std::size_t>& reactants) {
+    if (isImplicitSaturatingMacro(expr, reactants)) return true;
+    for (const auto& child : expr.args()) {
+        if (containsImplicitSaturatingMacro(child, reactants)) return true;
+    }
+    return false;
+}
+
 // Checks if 'target' exists in 'text' bounded by non-word characters
 // Word characters are defined as alphanumeric or underscore.
 bool hasWordBoundaryMatch(std::string_view text, std::string_view target) {
@@ -745,6 +866,50 @@ double OdeIntegrator::capTargetForStateTfun(
     return capped;
 }
 
+double OdeIntegrator::capTargetForStateTfunExplicit(
+    double t, double target,
+    const std::vector<double>& state,
+    const std::vector<double>& derivatives,
+    bool& hitStateTfunKnot) const {
+    hitStateTfunKnot = false;
+    if (stateTfunSortedKnots_.empty() || target <= t) return target;
+    double capped = target;
+    const double minDtTol =
+        64.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(t));
+    for (const auto& group : stateTfunSortedKnots_) {
+        if (group.knots.empty()) continue;
+        const double c = evaluateExpressionWithHistory(group.counter, t, state.data());
+        const double dc = eventSideDerivative(group.counter, t, state.data(), derivatives);
+        if (!std::isfinite(c) || !std::isfinite(dc) || std::abs(dc) <= 1e-15) {
+            continue;
+        }
+        const double knotTol = 1e-9 * std::max(1.0, std::abs(c));
+        if (dc > 0.0) {
+            auto it = std::upper_bound(
+                group.knots.begin(), group.knots.end(), c + knotTol);
+            if (it != group.knots.end()) {
+                const double dtHit = (*it - c) / dc;
+                if (dtHit > minDtTol && t + dtHit <= capped + minDtTol) {
+                    if (t + dtHit < capped) capped = t + dtHit;
+                    hitStateTfunKnot = true;
+                }
+            }
+        } else {
+            auto it = std::lower_bound(
+                group.knots.begin(), group.knots.end(), c - knotTol);
+            if (it != group.knots.begin()) {
+                --it;
+                const double dtHit = (c - *it) / (-dc);
+                if (dtHit > minDtTol && t + dtHit <= capped + minDtTol) {
+                    if (t + dtHit < capped) capped = t + dtHit;
+                    hitStateTfunKnot = true;
+                }
+            }
+        }
+    }
+    return capped;
+}
+
 void OdeIntegrator::setAlgebraicRules(
     const std::vector<std::pair<std::string, std::string>>& rules) {
     algebraicSpeciesIndices_.clear();
@@ -1099,18 +1264,23 @@ void OdeIntegrator::compile() {
                 hasRuntimeRateDependencies(*comp.getVolumeExpression()));
     };
     const auto compartmentSizeExpr = [&](const ast::Compartment& comp,
-                                         bool applyNpq) -> ast::Expression {
-        ast::Expression expr = comp.getVolumeExpression().has_value()
-            ? *comp.getVolumeExpression()
-            : ast::Expression::number(comp.getVolume());
+                                         bool applyNpq,
+                                         bool historicalVolumeRefs = false) -> ast::Expression {
+        ast::Expression expr = historicalVolumeRefs
+            ? ast::Expression::identifier(std::string(kCompartmentVolumePrefix) + comp.getName())
+            : (comp.getVolumeExpression().has_value()
+                ? *comp.getVolumeExpression()
+                : ast::Expression::number(comp.getVolume()));
         if (applyNpq && numberPerQuantityUnit.has_value()) {
             expr = ast::Expression::binary(
                 "*", ast::Expression::number(*numberPerQuantityUnit), std::move(expr));
         }
         return expr;
     };
-    const auto computeUnitConversionForRxn = [&](const ast::Rxn& rxn) -> UnitConversionResult {
-        if (!anyDynamicCompartmentVolume || network_.ratesIncludeUnitConversion ||
+    const auto computeUnitConversionForRxn = [&](const ast::Rxn& rxn,
+                                                 bool historicalVolumeRefs = false) -> UnitConversionResult {
+        if ((!historicalVolumeRefs && !anyDynamicCompartmentVolume) ||
+            network_.ratesIncludeUnitConversion ||
             model_.getCompartments().empty()) {
             return {bng::io::NetWriter::computeUnitConversionFactor(rxn, model_, network_),
                     std::nullopt};
@@ -1141,17 +1311,17 @@ void OdeIntegrator::compile() {
             if (remaining.empty()) {
                 return {std::nullopt, std::nullopt};
             }
-            const bool hasDynamic = std::any_of(
+            const bool hasDynamic = historicalVolumeRefs || std::any_of(
                 remaining.begin(), remaining.end(),
                 [&](const ast::Compartment* comp) { return compartmentIsDynamic(*comp); });
             if (!hasDynamic) {
                 return {bng::io::NetWriter::computeUnitConversionFactor(rxn, model_, network_),
                         std::nullopt};
             }
-            ast::Expression denom = compartmentSizeExpr(*remaining.front(), true);
+            ast::Expression denom = compartmentSizeExpr(*remaining.front(), true, historicalVolumeRefs);
             for (std::size_t i = 1; i < remaining.size(); ++i) {
                 denom = ast::Expression::binary(
-                    "*", std::move(denom), compartmentSizeExpr(*remaining[i], true));
+                    "*", std::move(denom), compartmentSizeExpr(*remaining[i], true, historicalVolumeRefs));
             }
             return {std::nullopt,
                     ast::Expression::binary("/", ast::Expression::number(1.0), std::move(denom))};
@@ -1167,8 +1337,9 @@ void OdeIntegrator::compile() {
                 else if (prodComp != compName) return {std::nullopt, std::nullopt};
             }
             const auto it = compartmentsByName.find(prodComp);
-            if (it != compartmentsByName.end() && compartmentIsDynamic(*it->second)) {
-                return {std::nullopt, compartmentSizeExpr(*it->second, false)};
+            if (it != compartmentsByName.end() &&
+                (historicalVolumeRefs || compartmentIsDynamic(*it->second))) {
+                return {std::nullopt, compartmentSizeExpr(*it->second, false, historicalVolumeRefs)};
             }
             return {bng::io::NetWriter::computeUnitConversionFactor(rxn, model_, network_),
                     std::nullopt};
@@ -1177,9 +1348,10 @@ void OdeIntegrator::compile() {
     };
     const auto applyUnitAndStatToExpr = [&](ast::Expression expr,
                                             const ast::Rxn& rxn,
-                                            bool omitConversionAndStat) -> ast::Expression {
+                                            bool omitConversionAndStat,
+                                            bool historicalVolumeRefs = false) -> ast::Expression {
         if (omitConversionAndStat) return expr;
-        const auto uc = computeUnitConversionForRxn(rxn);
+        const auto uc = computeUnitConversionForRxn(rxn, historicalVolumeRefs);
         if (uc.dynamicFactorExpr.has_value()) {
             expr = ast::Expression::binary("*", *uc.dynamicFactorExpr, std::move(expr));
             if (std::abs(rxn.getFactor() - 1.0) >= 1e-9) {
@@ -1497,32 +1669,39 @@ void OdeIntegrator::compile() {
                     for (const auto& [rxnIdx, paramPair] : info.perReactionRates) {
                         (void)paramPair;
                         const auto& rxn = network_.reactions.all()[rxnIdx];
-                        std::optional<ast::Expression> phiArg;
-                        std::optional<ast::Expression> eaArg;
-                        auto extractArrheniusArgs = [&](const ast::Expression& e) -> bool {
-                            if (e.kind() != ast::ExpressionKind::Function || e.args().size() != 2) {
-                                return false;
-                            }
-                            std::string lo = e.name();
-                            std::transform(lo.begin(), lo.end(), lo.begin(),
-                                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                            if (lo != "arrhenius") return false;
-                            phiArg = e.args()[0];
-                            eaArg = e.args()[1];
-                            return true;
-                        };
-                        bool extracted = rxn.getRateExpression().has_value() &&
-                                         extractArrheniusArgs(*rxn.getRateExpression());
-                        if (!extracted) {
+                        std::optional<ExtractedArrhenius> extractedArr;
+                        if (rxn.getRateExpression().has_value()) {
                             try {
-                                extracted = extractArrheniusArgs(parser::parseExpression(rxn.getRateLaw()));
+                                extractedArr = extractArrheniusFromExpr(
+                                    functionEvaluator_.expandFunctions(*rxn.getRateExpression()));
                             } catch (...) {}
                         }
-                        if (!extracted || !phiArg.has_value() || !eaArg.has_value()) continue;
+                        if (!extractedArr.has_value()) {
+                            try {
+                                extractedArr = extractArrheniusFromExpr(
+                                    functionEvaluator_.expandFunctions(
+                                        parser::parseExpression(rxn.getRateLaw())));
+                            } catch (...) {}
+                        }
+                        if (!extractedArr.has_value() && !originRule.getRates().empty()) {
+                            const ast::Expression& origRate =
+                                (reverseDirection && originRule.getRates().size() > 1)
+                                    ? originRule.getRates()[1]
+                                    : originRule.getRates()[0];
+                            try {
+                                extractedArr = extractArrheniusFromExpr(
+                                    functionEvaluator_.expandFunctions(origRate));
+                            } catch (...) {}
+                        }
+                        if (!extractedArr.has_value()) continue;
 
-                        ast::Expression phiDirExpr = reverseDirection
-                            ? ast::Expression::binary("-", ast::Expression::number(1.0), *phiArg)
-                            : *phiArg;
+                        const ast::Expression& phiArg = extractedArr->phiExpr;
+                        const ast::Expression& eaArg = extractedArr->eaExpr;
+                        const std::optional<ast::Expression>& prefArg = extractedArr->prefactorExpr;
+                        ast::Expression phiDirExpr =
+                            (reverseDirection && originRule.getRates().size() <= 1)
+                                ? ast::Expression::binary("-", ast::Expression::number(1.0), phiArg)
+                                : phiArg;
 
                         std::optional<ast::Expression> deltaGExpr;
                         for (const auto& ep : model_.getEnergyPatterns()) {
@@ -1553,7 +1732,8 @@ void OdeIntegrator::compile() {
                         const bool promoteDynamic =
                             !eventDependentParameterNames_.empty() &&
                             (hasRuntimeRateDependencies(phiDirExpr) ||
-                             hasRuntimeRateDependencies(*eaArg) ||
+                             hasRuntimeRateDependencies(eaArg) ||
+                             (prefArg.has_value() && hasRuntimeRateDependencies(*prefArg)) ||
                              (barrierExpr.has_value() && hasRuntimeRateDependencies(*barrierExpr)) ||
                              (deltaGExpr.has_value() && hasRuntimeRateDependencies(*deltaGExpr)) ||
                              (directedWorkExpr.has_value() && hasRuntimeRateDependencies(*directedWorkExpr)));
@@ -1566,7 +1746,7 @@ void OdeIntegrator::compile() {
                             effectiveDg = ast::Expression::binary(
                                 "-", std::move(effectiveDg), *directedWorkExpr);
                         }
-                        ast::Expression exponent = *eaArg;
+                        ast::Expression exponent = eaArg;
                         if (barrierExpr.has_value()) {
                             exponent = ast::Expression::binary(
                                 "+", std::move(exponent), *barrierExpr);
@@ -1577,6 +1757,10 @@ void OdeIntegrator::compile() {
                                 "*", std::move(phiDirExpr), std::move(effectiveDg)));
                         ast::Expression rateExpr = ast::Expression::function(
                             "exp", {ast::Expression::unary("-", std::move(exponent))});
+                        if (prefArg.has_value()) {
+                            rateExpr = ast::Expression::binary(
+                                "*", *prefArg, std::move(rateExpr));
+                        }
                         if (promoteDynamic) {
                             perRxnDerivedRateFunctions[rxnIdx] = rateExpr;
                             perRxnDerivedRates.erase(rxnIdx);
@@ -1823,7 +2007,8 @@ void OdeIntegrator::compile() {
                 if (const auto srcIt = perRxnSourceRateExprs.find(rxnIndex);
                     srcIt != perRxnSourceRateExprs.end()) {
                     crxn.sourceRateExpr = applyUnitAndStatToExpr(
-                        srcIt->second, rxn, crxn.isTotalRate);
+                        srcIt->second, rxn, crxn.isTotalRate,
+                        rxn.getDelayExpression().has_value());
                 }
                 compiledRxns_.push_back(crxn);
                 ++rxnIndex;
@@ -1833,6 +2018,11 @@ void OdeIntegrator::compile() {
             if (functionIt != perRxnDerivedRateFunctions.end()) {
                 auto rateExpression = applyUnitAndStatToExpr(
                     functionIt->second, rxn, crxn.isTotalRate);
+                if (rxn.getDelayExpression().has_value()) {
+                    crxn.sourceRateExpr = applyUnitAndStatToExpr(
+                        functionIt->second, rxn, crxn.isTotalRate,
+                        /*historicalVolumeRefs=*/true);
+                }
                 crxn.functionalRateExpr = std::move(rateExpression);
                 crxn.compiledRateLaw = bng::compile::CompiledRateLaw::compile(
                     *crxn.functionalRateExpr, rateSymbols);
@@ -1879,7 +2069,8 @@ void OdeIntegrator::compile() {
                 if (const auto srcIt = perRxnSourceRateExprs.find(rxnIndex);
                     srcIt != perRxnSourceRateExprs.end()) {
                     crxn.sourceRateExpr = applyUnitAndStatToExpr(
-                        srcIt->second, rxn, crxn.isTotalRate);
+                        srcIt->second, rxn, crxn.isTotalRate,
+                        rxn.getDelayExpression().has_value());
                 }
                 compiledRxns_.push_back(crxn);
                 ++rxnIndex;
@@ -2381,9 +2572,239 @@ void OdeIntegrator::compile() {
                     // Authored TotalRate keeps the coefficient as written:
                     // canonical BioNetGen forces the statistical factor to one
                     // (Rxn.pm) and omits its unit conversion.
+                    if (rxn.getDelayExpression().has_value()) {
+                        crxn.sourceRateExpr = applyUnitAndStatToExpr(
+                            baseExpr, rxn, ruleIsTotalRate,
+                            /*historicalVolumeRefs=*/true);
+                    }
                     baseExpr = applyUnitAndStatToExpr(
                         std::move(baseExpr), rxn, ruleIsTotalRate);
                     crxn.functionalRateExpr = std::move(baseExpr);
+                }
+            }
+        }
+
+        if (!crxn.isFunctional) {
+            std::optional<ast::Expression> candidateRateExpr;
+            if (rxn.getRateExpression().has_value()) {
+                candidateRateExpr = *rxn.getRateExpression();
+            } else {
+                try {
+                    candidateRateExpr = parser::parseExpression(rawRateLaw);
+                } catch (...) {}
+            }
+            if (candidateRateExpr.has_value()) {
+                const ast::Expression expandedRate =
+                    functionEvaluator_.expandFunctions(*candidateRateExpr);
+                if (containsImplicitSaturatingMacro(expandedRate, crxn.reactantIndices)) {
+                    const auto plainReactantRef = [&crxn](std::size_t position) {
+                        return ast::Expression::identifier(
+                            "__substrate_" + std::to_string(crxn.reactantIndices[position]));
+                    };
+                    const auto reactantReference = [&crxn](std::size_t position) {
+                        const std::size_t species = crxn.reactantIndices[position];
+                        const std::size_t offset =
+                            identicalReactantOffset(crxn.reactantIndices, position);
+                        if (offset == 0) {
+                            return ast::Expression::identifier(
+                                "__substrate_" + std::to_string(species));
+                        }
+                        return ast::Expression::identifier(
+                            "__substrate_" + std::to_string(species) + "_off" +
+                            std::to_string(offset));
+                    };
+                    const auto multiplyByReactants = [&](ast::Expression expr) {
+                        for (std::size_t ri = 0; ri < crxn.reactantIndices.size(); ++ri) {
+                            expr = ast::Expression::binary(
+                                "*", std::move(expr), reactantReference(ri));
+                        }
+                        return expr;
+                    };
+                    const auto expandImplicitMacro = [&](const ast::Expression& macroExpr,
+                                                         bool& consumedReactants) -> std::optional<ast::Expression> {
+                        if (!isImplicitSaturatingMacro(macroExpr, crxn.reactantIndices)) {
+                            return std::nullopt;
+                        }
+                        const std::string lower = toLowerAscii(macroExpr.name());
+                        const auto& argExprs = macroExpr.args();
+                        if (lower == "sat") {
+                            consumedReactants = true;
+                            if (argExprs.size() == 1) {
+                                return argExprs[0];
+                            }
+                            const std::size_t nDenom =
+                                std::min(argExprs.size() - 1, crxn.reactantIndices.size());
+                            ast::Expression res = ast::Expression::function(
+                                "Sat", {argExprs[0], argExprs[1], plainReactantRef(0)});
+                            for (std::size_t ri = 1; ri < nDenom; ++ri) {
+                                auto denom = ast::Expression::binary(
+                                    "+", argExprs[ri + 1], plainReactantRef(ri));
+                                auto satTerm = ast::Expression::function(
+                                    "if",
+                                    {ast::Expression::binary(
+                                         "!=", denom, ast::Expression::number(0.0)),
+                                     ast::Expression::binary("/", reactantReference(ri), denom),
+                                     ast::Expression::number(0.0)});
+                                res = ast::Expression::binary(
+                                    "*", std::move(res), std::move(satTerm));
+                            }
+                            for (std::size_t ri = nDenom; ri < crxn.reactantIndices.size(); ++ri) {
+                                res = ast::Expression::binary(
+                                    "*", std::move(res), reactantReference(ri));
+                            }
+                            return res;
+                        }
+                        if (lower == "mm") {
+                            consumedReactants = true;
+                            if (crxn.reactantIndices.size() >= 2) {
+                                if (crxn.reactantIndices[0] == crxn.reactantIndices[1]) {
+                                    throw std::runtime_error(
+                                        "MM(kcat,Km) with identical substrate and enzyme "
+                                        "reactants is unsupported; canonical BioNetGen "
+                                        "rejects this rate-law configuration");
+                                }
+                                ast::Expression etExpr = plainReactantRef(1);
+                                for (std::size_t ri = 2; ri < crxn.reactantIndices.size(); ++ri) {
+                                    etExpr = ast::Expression::binary(
+                                        "+", std::move(etExpr), plainReactantRef(ri));
+                                }
+                                return ast::Expression::function(
+                                    "MM", {argExprs[0], argExprs[1],
+                                           plainReactantRef(0), std::move(etExpr)});
+                            }
+                            return ast::Expression::function(
+                                "Sat", {argExprs[0], argExprs[1], plainReactantRef(0)});
+                        }
+                        if (lower == "hill") {
+                            consumedReactants = true;
+                            const ast::Expression& nExpr =
+                                (argExprs.size() >= 3) ? argExprs[2] : ast::Expression::number(1.0);
+                            const ast::Expression sRef = plainReactantRef(0);
+                            auto rawHill = ast::Expression::function(
+                                "Hill", {argExprs[0], argExprs[1], nExpr, sRef});
+                            auto smoothFactor = ast::Expression::function(
+                                "if", {ast::Expression::binary("<=", nExpr, ast::Expression::number(0.0)),
+                                       ast::Expression::binary("/", sRef,
+                                           ast::Expression::binary("+", sRef, ast::Expression::number(1e-9))),
+                                       ast::Expression::number(1.0)});
+                            ast::Expression res = ast::Expression::function(
+                                "if", {ast::Expression::binary(">", sRef, ast::Expression::number(0.0)),
+                                       ast::Expression::binary("*", std::move(smoothFactor), std::move(rawHill)),
+                                       ast::Expression::number(0.0)});
+                            for (std::size_t ri = 1; ri < crxn.reactantIndices.size(); ++ri) {
+                                res = ast::Expression::binary(
+                                    "*", std::move(res), reactantReference(ri));
+                            }
+                            return res;
+                        }
+                        return std::nullopt;
+                    };
+                    std::function<ast::Expression(const ast::Expression&, bool&)> lowerCompound =
+                        [&](const ast::Expression& expr, bool& consumedReactants) -> ast::Expression {
+                        using Kind = ast::ExpressionKind;
+                        if (!containsImplicitSaturatingMacro(expr, crxn.reactantIndices)) {
+                            consumedReactants = false;
+                            return expr;
+                        }
+                        if (auto single = expandImplicitMacro(expr, consumedReactants);
+                            single.has_value()) {
+                            return *single;
+                        }
+                        if (expr.kind() == Kind::Unary &&
+                            (expr.name() == "-" || expr.name() == "+")) {
+                            return ast::Expression::unary(
+                                expr.name(),
+                                lowerCompound(expr.args().front(), consumedReactants));
+                        }
+                        if (expr.kind() == Kind::Binary && expr.args().size() == 2) {
+                            const auto& op = expr.name();
+                            const auto& lhs = expr.args()[0];
+                            const auto& rhs = expr.args()[1];
+                            const bool lhsMacro =
+                                containsImplicitSaturatingMacro(lhs, crxn.reactantIndices);
+                            const bool rhsMacro =
+                                containsImplicitSaturatingMacro(rhs, crxn.reactantIndices);
+                            if (op == "*") {
+                                if (lhsMacro && !rhsMacro) {
+                                    return ast::Expression::binary(
+                                        "*", lowerCompound(lhs, consumedReactants), rhs);
+                                }
+                                if (rhsMacro && !lhsMacro) {
+                                    return ast::Expression::binary(
+                                        "*", lhs, lowerCompound(rhs, consumedReactants));
+                                }
+                                throw std::runtime_error(
+                                    "Unsupported product of multiple implicit-reactant Sat/MM/Hill expressions");
+                            }
+                            if (op == "/") {
+                                if (lhsMacro && !rhsMacro) {
+                                    return ast::Expression::binary(
+                                        "/", lowerCompound(lhs, consumedReactants), rhs);
+                                }
+                                throw std::runtime_error(
+                                    "Unsupported implicit-reactant Sat/MM/Hill expression in divisor");
+                            }
+                            if (op == "+" || op == "-") {
+                                bool lhsConsumed = false;
+                                bool rhsConsumed = false;
+                                ast::Expression loweredLhs = lhsMacro
+                                    ? lowerCompound(lhs, lhsConsumed)
+                                    : lhs;
+                                ast::Expression loweredRhs = rhsMacro
+                                    ? lowerCompound(rhs, rhsConsumed)
+                                    : rhs;
+                                if (!lhsConsumed) {
+                                    loweredLhs = multiplyByReactants(std::move(loweredLhs));
+                                }
+                                if (!rhsConsumed) {
+                                    loweredRhs = multiplyByReactants(std::move(loweredRhs));
+                                }
+                                consumedReactants = true;
+                                return ast::Expression::binary(
+                                    op, std::move(loweredLhs), std::move(loweredRhs));
+                            }
+                        }
+                        if (expr.kind() == Kind::Function && expr.name() == "if" &&
+                            expr.args().size() == 3) {
+                            if (!containsImplicitSaturatingMacro(
+                                    expr.args()[0], crxn.reactantIndices)) {
+                                bool tConsumed = false;
+                                bool fConsumed = false;
+                                ast::Expression tBranch =
+                                    lowerCompound(expr.args()[1], tConsumed);
+                                ast::Expression fBranch =
+                                    lowerCompound(expr.args()[2], fConsumed);
+                                if (!tConsumed) {
+                                    tBranch = multiplyByReactants(std::move(tBranch));
+                                }
+                                if (!fConsumed) {
+                                    fBranch = multiplyByReactants(std::move(fBranch));
+                                }
+                                consumedReactants = true;
+                                return ast::Expression::function(
+                                    "if", {expr.args()[0], std::move(tBranch), std::move(fBranch)});
+                            }
+                        }
+                        throw std::runtime_error(
+                            "Unsupported compound rate expression containing implicit-reactant Sat/MM/Hill");
+                    };
+                    bool consumedReactants = false;
+                    ast::Expression lowered = lowerCompound(expandedRate, consumedReactants);
+                    if (!consumedReactants) {
+                        lowered = multiplyByReactants(std::move(lowered));
+                    }
+                    if (rxn.getDelayExpression().has_value()) {
+                        crxn.sourceRateExpr = applyUnitAndStatToExpr(
+                            lowered, rxn, ruleIsTotalRate,
+                            /*historicalVolumeRefs=*/true);
+                    }
+                    crxn.functionalRateExpr = applyUnitAndStatToExpr(
+                        std::move(lowered), rxn, ruleIsTotalRate);
+                    crxn.isFunctional = true;
+                    crxn.isTotalRate = true;
+                    crxn.isAbsoluteFlux = true;
+                    crxn.rateConstant = 0.0;
+                    hasFunctionalRates_ = true;
                 }
             }
         }
@@ -2431,6 +2852,11 @@ void OdeIntegrator::compile() {
 
             if (isFunctional) {
                 crxn.isFunctional = true;
+                if (rxn.getDelayExpression().has_value()) {
+                    crxn.sourceRateExpr = applyUnitAndStatToExpr(
+                        *rateExpr, rxn, crxn.isTotalRate,
+                        /*historicalVolumeRefs=*/true);
+                }
                 // Use the original parsed rate expression, but wrap with unit
                 // conversion factor and stat factor so that compartment-volume
                 // scaling is applied even for functional rates.
@@ -2462,6 +2888,11 @@ void OdeIntegrator::compile() {
                         funcExpr2 = ast::Expression::identifier(func.getName());
                     }
 
+                    if (rxn.getDelayExpression().has_value()) {
+                        crxn.sourceRateExpr = applyUnitAndStatToExpr(
+                            funcExpr2, rxn, crxn.isTotalRate,
+                            /*historicalVolumeRefs=*/true);
+                    }
                     // Apply unit conversion and stat factor
                     funcExpr2 = applyUnitAndStatToExpr(
                         std::move(funcExpr2), rxn, crxn.isTotalRate);
@@ -2481,6 +2912,11 @@ void OdeIntegrator::compile() {
         if (!crxn.isFunctional && hasDynamicUnitConversion) {
             try {
                 ast::Expression dynExpr = parser::parseExpression(rawRateLaw);
+                if (rxn.getDelayExpression().has_value()) {
+                    crxn.sourceRateExpr = applyUnitAndStatToExpr(
+                        dynExpr, rxn, crxn.isTotalRate,
+                        /*historicalVolumeRefs=*/true);
+                }
                 crxn.functionalRateExpr = applyUnitAndStatToExpr(
                     std::move(dynExpr), rxn, crxn.isTotalRate);
                 crxn.isFunctional = true;
@@ -2498,26 +2934,25 @@ void OdeIntegrator::compile() {
             // Try the ANTLR expression parser first — it handles function
             // calls, power operators, and all arithmetic correctly.
             auto tryParseAndEval = [&](const std::string& str) -> bool {
+                std::optional<ast::Expression> parsed;
                 try {
-                    auto parsed = parser::parseExpression(str);
-
-                    // Dependency kinds come from one typed expression walk;
-                    // time-dependent parameter values remain model metadata.
-                    const bool needsRuntime = hasRuntimeRateDependencies(parsed);
-
-                    if (needsRuntime) {
-                        crxn.isFunctional = true;
-                        crxn.functionalRateExpr = std::move(parsed);
-                        crxn.rateConstant = 0.0;
-                        hasFunctionalRates_ = true;
-                    } else {
-                        crxn.sourceRateExpr = parsed;
-                        crxn.rateConstant = parsed.evaluate(paramResolver);
-                    }
-                    return true;
+                    parsed = parser::parseExpression(str);
                 } catch (...) {
                     return false;
                 }
+                // Dependency kinds come from one typed expression walk;
+                // time-dependent parameter values remain model metadata.
+                const bool needsRuntime = hasRuntimeRateDependencies(*parsed);
+                if (needsRuntime) {
+                    crxn.isFunctional = true;
+                    crxn.functionalRateExpr = std::move(*parsed);
+                    crxn.rateConstant = 0.0;
+                    hasFunctionalRates_ = true;
+                } else {
+                    crxn.sourceRateExpr = *parsed;
+                    crxn.rateConstant = parsed->evaluate(paramResolver);
+                }
+                return true;
             };
 
             // Prefer the full rateStr (includes unit/stat factor prefixes).
@@ -2542,6 +2977,22 @@ void OdeIntegrator::compile() {
                     crxn.isFunctional = true;
                     crxn.rateConstant = 0.0;
                     hasFunctionalRates_ = true;
+                }
+            }
+
+            if (!crxn.isFunctional && rxn.getDelayExpression().has_value() &&
+                !crxn.isTotalRate && !network_.ratesIncludeUnitConversion &&
+                !model_.getCompartments().empty()) {
+                std::optional<ast::Expression> baseSource = rxn.getRateExpression();
+                if (!baseSource.has_value()) {
+                    try {
+                        baseSource = parser::parseExpression(rawRateLaw);
+                    } catch (...) {}
+                }
+                if (baseSource.has_value()) {
+                    crxn.sourceRateExpr = applyUnitAndStatToExpr(
+                        std::move(*baseSource), rxn, crxn.isTotalRate,
+                        /*historicalVolumeRefs=*/true);
                 }
             }
         }
@@ -3087,6 +3538,18 @@ void OdeIntegrator::evaluateFunctionalRateCoefficients(
                 return histIt->second;
             }
         }
+        if (name.rfind(kCompartmentVolumePrefix, 0) == 0) {
+            const std::string compName = name.substr(std::strlen(kCompartmentVolumePrefix));
+            for (const auto& comp : model_.getCompartments()) {
+                if (comp.getName() == compName) {
+                    if (comp.getVolumeExpression().has_value()) {
+                        return functionEvaluator_.evaluate(
+                            *comp.getVolumeExpression(), resolver, t);
+                    }
+                    return comp.getVolume();
+                }
+            }
+        }
         if (eventValues.find(name) != eventValues.end() ||
             model_.getParameters().contains(name)) {
             return evaluateParameterWithEventState(
@@ -3405,6 +3868,20 @@ std::unordered_map<std::string, double> OdeIntegrator::historyParametersAt(
                         parameter.getName(), time, eventValues);
             } catch (...) {}
         }
+        for (const auto& comp : model_.getCompartments()) {
+            double vol = comp.getVolume();
+            if (comp.getVolumeExpression().has_value()) {
+                try {
+                    vol = comp.getVolumeExpression()->evaluate(
+                        [&](const std::string& pName) {
+                            return evaluateParameterWithEventState(
+                                pName, time, eventValues);
+                        },
+                        time);
+                } catch (...) {}
+            }
+            current[std::string(kCompartmentVolumePrefix) + comp.getName()] = vol;
+        }
         return current;
     }
     auto right = std::upper_bound(
@@ -3540,6 +4017,14 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
             if (historicalParameter != currentParameters.end()) {
                 return historicalParameter->second;
             }
+            if (name.rfind(kCompartmentVolumePrefix, 0) == 0) {
+                const std::string compName = name.substr(std::strlen(kCompartmentVolumePrefix));
+                for (const auto& comp : model_.getCompartments()) {
+                    if (comp.getName() == compName) {
+                        return comp.getVolume();
+                    }
+                }
+            }
             if (useCurrentEventValues && !eventValues.empty() &&
                 eventDependentParameterNames_.find(name) !=
                     eventDependentParameterNames_.end()) {
@@ -3650,6 +4135,10 @@ void OdeIntegrator::recordHistoryPoint(double time,
                     parameter.getName(), time, session->eventParameterValues);
         } catch (...) {}
     }
+    for (const auto& comp : model_.getCompartments()) {
+        point.parameters[std::string(kCompartmentVolumePrefix) + comp.getName()] =
+            comp.getSize();
+    }
     if (!session->history.empty() &&
         std::abs(session->history.back().time - time) <= 1e-14) {
         session->history.back() = std::move(point);
@@ -3674,6 +4163,10 @@ void OdeIntegrator::recordHistoryJump(double time,
                 evaluateParameterWithEventState(
                     parameter.getName(), time, session->eventParameterValues);
         } catch (...) {}
+    }
+    for (const auto& comp : model_.getCompartments()) {
+        point.parameters[std::string(kCompartmentVolumePrefix) + comp.getName()] =
+            comp.getSize();
     }
     if (!session->history.empty() &&
         std::abs(session->history.back().time - time) <= 1e-14) {
@@ -5709,6 +6202,17 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
                     }
                 } catch (...) {}
             }
+            if (!hasParameterIntervention) {
+                for (const auto& comp : model_.getCompartments()) {
+                    const auto previous = previousParameters.find(
+                        std::string(kCompartmentVolumePrefix) + comp.getName());
+                    if (previous != previousParameters.end() &&
+                        std::abs(previous->second - comp.getSize()) > 1e-12) {
+                        hasParameterIntervention = true;
+                        break;
+                    }
+                }
+            }
         }
         std::vector<double> networkState(nSpecies_);
         bool networkDiffers = false;
@@ -6141,9 +6645,16 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
             }
         };
 
+        const std::optional<SimulationSession> sessionBeforeCvode =
+            activeSimulationSession_
+                ? std::optional<SimulationSession>(*activeSimulationSession_)
+                : std::nullopt;
         try {
             return integrateWithExistingRetries();
         } catch (const std::runtime_error& error) {
+            if (activeSimulationSession_ && sessionBeforeCvode) {
+                *activeSimulationSession_ = *sessionBeforeCvode;
+            }
             const std::string message = error.what();
             if (message != "CVODE failed with flag " +
                                std::to_string(CV_CONV_FAILURE)) {
@@ -6155,6 +6666,9 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                 // tolerances, output grid, and unconstrained semantics.
                 return integrateCvode(options, true);
             } catch (const std::exception& fallbackError) {
+                if (activeSimulationSession_ && sessionBeforeCvode) {
+                    *activeSimulationSession_ = *sessionBeforeCvode;
+                }
                 throw std::runtime_error(
                     message + "; Adams fixed-point fallback failed: " +
                     fallbackError.what());
@@ -6204,6 +6718,7 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
     }
 
     const std::vector<double> stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
+    buildStateTfunKnotRoots();
     std::size_t nextStepKnotIdx = 0;
     const double knotTol =
         64.0 * std::numeric_limits<double>::epsilon() *
@@ -6226,6 +6741,12 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
             if (nextStepKnotIdx < stepKnots.size() &&
                 stepKnots[nextStepKnotIdx] < segEnd - knotTol) {
                 segEnd = stepKnots[nextStepKnotIdx];
+            }
+            if (!stateTfunSortedKnots_.empty() && segEnd > currentTime) {
+                derivs(currentTime, y.data(), dydt.data());
+                bool hitStateTfunKnot = false;
+                segEnd = capTargetForStateTfunExplicit(
+                    currentTime, segEnd, y, dydt, hitStateTfunKnot);
             }
             const double segDt = segEnd - currentTime;
             if (segDt <= 0.0) {
@@ -6308,6 +6829,7 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
     }
 
     const std::vector<double> stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
+    buildStateTfunKnotRoots();
     std::size_t nextStepKnotIdx = 0;
     const double knotTol =
         64.0 * std::numeric_limits<double>::epsilon() *
@@ -6339,6 +6861,13 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
                 } else if (nextStepKnotIdx < stepKnots.size() &&
                            std::abs(stepKnots[nextStepKnotIdx] - segEnd) <= knotTol) {
                     endsAtStepKnot = true;
+                }
+                if (!stateTfunSortedKnots_.empty() && segEnd > t) {
+                    derivs(t, y.data(), k1.data());
+                    bool hitStateTfunKnot = false;
+                    segEnd = capTargetForStateTfunExplicit(
+                        t, segEnd, y, k1, hitStateTfunKnot);
+                    endsAtStepKnot = endsAtStepKnot || hitStateTfunKnot;
                 }
                 const double segDt = segEnd - t;
                 if (segDt <= 0.0) {
@@ -7795,24 +8324,28 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                     throw std::runtime_error(
                         "CVODE failed to advance past stalled internal stop target");
                 }
-                if (periodicEventClocks_.empty() &&
-                    (target < tOut - stepKnotTol || recordsHistory() ||
-                     nextStepKnotIdx < stepKnots.size())) {
-                    // CV_NORMAL may step past a returned output/root time.
-                    // Never allow CVODE to step internally past a pending
-                    // stop target or an upcoming tfun step discontinuity.
-                    double stopAt = target;
-                    if (!(target < tOut - stepKnotTol || recordsHistory()) &&
-                        nextStepKnotIdx < stepKnots.size()) {
-                        stopAt = stepKnots[nextStepKnotIdx];
+                sunrealtype internalTime = t;
+                if (periodicEventClocks_.empty()) {
+                    if (CVodeClearStopTime(cvode_mem) != CV_SUCCESS) {
+                        throw std::runtime_error("CVodeClearStopTime failed");
                     }
-                    sunrealtype internalTime;
                     if (CVodeGetCurrentTime(cvode_mem, &internalTime) != CV_SUCCESS) {
                         throw std::runtime_error("CVodeGetCurrentTime failed");
                     }
-                    if (stopAt > internalTime &&
-                        CVodeSetStopTime(cvode_mem, stopAt) != CV_SUCCESS) {
-                        throw std::runtime_error("CVodeSetStopTime failed");
+                    if (target < tOut - stepKnotTol || recordsHistory() ||
+                        nextStepKnotIdx < stepKnots.size()) {
+                        // CV_NORMAL may step past a returned output/root time.
+                        // Never allow CVODE to step internally past a pending
+                        // stop target or an upcoming tfun step discontinuity.
+                        double stopAt = target;
+                        if (!(target < tOut - stepKnotTol || recordsHistory()) &&
+                            nextStepKnotIdx < stepKnots.size()) {
+                            stopAt = stepKnots[nextStepKnotIdx];
+                        }
+                        if (stopAt > internalTime &&
+                            CVodeSetStopTime(cvode_mem, stopAt) != CV_SUCCESS) {
+                            throw std::runtime_error("CVodeSetStopTime failed");
+                        }
                     }
                 }
                 // Method-of-steps needs every accepted solver state in the
@@ -7828,8 +8361,10 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                     t = target;
                     flag = CV_SUCCESS;
                 } else {
-                    flag = CVode(cvode_mem, target, y, &t,
-                                 recordsHistory() ? CV_ONE_STEP : CV_NORMAL);
+                    flag = CVode(
+                        cvode_mem, target, y, &t,
+                        (recordsHistory() && target > internalTime) ? CV_ONE_STEP
+                                                                    : CV_NORMAL);
                     rethrowSolverCallbackException();
                 }
                 bypassTightClamp = false;
@@ -8572,7 +9107,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
     for (std::size_t step = 0; step < times.size(); ++step) {
         const double outputTime = times[step];
         if (outputTime > time) {
-            while (time < outputTime - stepTol) {
+            while (true) {
                 double target = outputTime;
                 while (nextStepKnotIdx < stepKnots.size() &&
                        stepKnots[nextStepKnotIdx] <= time + stepTol) {
@@ -8630,7 +9165,9 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         }
                     }
                 }
-                const double closeTol = stepTol;
+                const double closeTol =
+                    256.0 * std::numeric_limits<double>::epsilon() *
+                    std::max(std::abs(time), std::abs(target));
                 if (target <= time + closeTol) {
                     const double previousTime = time;
                     const std::size_t pendingBefore = pendingEvents_.size();
@@ -8666,14 +9203,52 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         recordHistoryJump(time, dueState);
                         continue;
                     }
+                    bool reachedStepKnot = false;
+                    while (nextStepKnotIdx < stepKnots.size() &&
+                           stepKnots[nextStepKnotIdx] <= time + stepTol) {
+                        ++nextStepKnotIdx;
+                        reachedStepKnot = true;
+                    }
+                    if (reachedStepKnot && time < opts.tEnd) {
+                        if (IDAReInit(session.ida_mem, time - idaTimeOffset, session.y,
+                                      session.ydot) != IDA_SUCCESS ||
+                            IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
+                            throw std::runtime_error("DAE tfun step knot reinitialization failed");
+                        }
+                        const double icTarget = (time - idaTimeOffset) + icDelta;
+                        if (IDACalcIC(session.ida_mem, IDA_YA_YDP_INIT, icTarget) !=
+                                IDA_SUCCESS ||
+                            IDAGetConsistentIC(session.ida_mem, session.y,
+                                               session.ydot) != IDA_SUCCESS) {
+                            throw std::runtime_error(
+                                "DAE tfun step knot left inconsistent algebraic state");
+                        }
+                    }
                     if (time >= outputTime - closeTol) break;
-                    if (time > previousTime || pendingEvents_.size() != pendingBefore) {
+                    if (time > previousTime || reachedStepKnot ||
+                        pendingEvents_.size() != pendingBefore) {
                         continue;
                     }
                     break;
                 }
-                if (IDASetStopTime(session.ida_mem, target - idaTimeOffset) != IDA_SUCCESS) {
-                    throw std::runtime_error("IDA DAE stop time setup failed");
+                if (IDAClearStopTime(session.ida_mem) != IDA_SUCCESS) {
+                    throw std::runtime_error("IDAClearStopTime failed");
+                }
+                if (target < outputTime - stepTol ||
+                    nextStepKnotIdx < stepKnots.size()) {
+                    double stopAt = target;
+                    if (!(target < outputTime - stepTol) &&
+                        nextStepKnotIdx < stepKnots.size()) {
+                        stopAt = stepKnots[nextStepKnotIdx];
+                    }
+                    sunrealtype internalTime = 0.0;
+                    if (IDAGetCurrentTime(session.ida_mem, &internalTime) != IDA_SUCCESS) {
+                        throw std::runtime_error("IDAGetCurrentTime failed");
+                    }
+                    if (stopAt - idaTimeOffset > internalTime &&
+                        IDASetStopTime(session.ida_mem, stopAt - idaTimeOffset) != IDA_SUCCESS) {
+                        throw std::runtime_error("IDA DAE stop time setup failed");
+                    }
                 }
                 clearSolverCallbackException();
                 double idaTau = time - idaTimeOffset;
@@ -8892,6 +9467,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             lastStateTfunReinitTime = time;
                         }
                     }
+                    if (time >= outputTime) break;
                     continue;
                 }
                 if (flag != IDA_SUCCESS && flag != IDA_TSTOP_RETURN) {
@@ -8953,6 +9529,9 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             "DAE tfun step knot left inconsistent algebraic state");
                     }
                 }
+                if (time < target - stepTol) continue;
+                if (target < outputTime - stepTol) continue;
+                break;
             }
         }
         result.timePoints.push_back(outputTime);
@@ -9293,17 +9872,39 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
         return applied;
     };
+    std::vector<double> tStartOutputState = y;
+    std::size_t tStartEverPopulated = everPopulatedCount();
     if (!opts.continueSimulation) {
+        std::vector<bool> holdsAtStartList(nativeEvents_.size(), false);
+        std::vector<bool> queuedAtStart(nativeEvents_.size(), false);
         for (std::size_t index = 0; index < nativeEvents_.size(); ++index) {
             const auto& event = nativeEvents_[index];
-            const bool holdsAtStart = triggerHolds(event.trigger, opts.tStart, y.data());
+            holdsAtStartList[index] =
+                triggerHolds(event.trigger, opts.tStart, y.data());
+            if (!event.initialValue && holdsAtStartList[index]) {
+                queueEventAt(index, opts.tStart);
+                queuedAtStart[index] = true;
+            }
+        }
+        if (applyDueEvents(opts.tStart, y, continuousRatesPtr,
+                           continuousSpeciesPtr)) {
+            markCurrentPopulations();
+            recomputeContinuousRates();
+        }
+        tStartOutputState = y;
+        tStartEverPopulated = everPopulatedCount();
+        if (!opts.isolatedTrajectory) {
+            recordHistoryPoint(opts.tStart, tStartOutputState);
+        }
+        for (std::size_t index = 0; index < nativeEvents_.size(); ++index) {
+            if (queuedAtStart[index]) continue;
+            const auto& event = nativeEvents_[index];
             const bool holdsRight =
                 opts.tEnd > opts.tStart &&
                 triggerHoldsAtRightLimit(event.trigger, opts.tStart, y.data(),
                                          continuousRatesPtr,
                                          continuousSpeciesPtr);
-            if ((!event.initialValue && holdsAtStart) ||
-                (!holdsAtStart && holdsRight)) {
+            if (!holdsAtStartList[index] && holdsRight) {
                 queueEventAt(index, opts.tStart);
             }
         }
@@ -9311,6 +9912,9 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                            continuousSpeciesPtr)) {
             markCurrentPopulations();
             recomputeContinuousRates();
+            if (!opts.isolatedTrajectory) {
+                recordHistoryJump(opts.tStart, y);
+            }
         }
         syncTriggerHeldForAdvance(opts.tStart);
     } else {
@@ -9327,13 +9931,16 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                 recomputeContinuousRates();
             }
         }
+        tStartOutputState = y;
+        tStartEverPopulated = everPopulatedCount();
+        if (!opts.isolatedTrajectory) {
+            recordHistoryPoint(opts.tStart, tStartOutputState);
+        }
         syncTriggerHeldForAdvance(opts.tStart);
     }
-    if (!opts.isolatedTrajectory) {
-        recordHistoryPoint(opts.tStart, y);
-    }
     const bool stopAtInitial =
-        stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, opts.tStart, y);
+        stopIfExpr.has_value() &&
+        stopConditionMet(*stopIfExpr, opts.tStart, tStartOutputState);
     if (stopAtInitial && times.front() != opts.tStart) {
         times.insert(times.begin(), opts.tStart);
     }
@@ -9571,11 +10178,17 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
 
     // Record initial state
     if (opts.outputStepInterval == 0 || explicitTimes) {
-        appendScheduledThrough(t);
+        while (nextOutputTime < times.size() &&
+               times[nextOutputTime] <= opts.tStart + outputTimeTol) {
+            result.timePoints.push_back(times[nextOutputTime]);
+            result.concentrations.push_back(tStartOutputState);
+            result.everPopulatedSpeciesCounts.push_back(tStartEverPopulated);
+            ++nextOutputTime;
+        }
     } else {
         result.timePoints.push_back(t);
-        result.concentrations.push_back(y);
-        result.everPopulatedSpeciesCounts.push_back(everPopulatedCount());
+        result.concentrations.push_back(tStartOutputState);
+        result.everPopulatedSpeciesCounts.push_back(tStartEverPopulated);
     }
 
     // Initial-state checks use the rounded molecule-count state and run before

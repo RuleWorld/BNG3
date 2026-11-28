@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cctype>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <random>
@@ -59,6 +60,49 @@ py::array_t<T> vector_to_array(const std::vector<T>& values) {
 }
 
 constexpr std::size_t kMaxSimSteps = 10000000;
+constexpr std::size_t kMaxBatchSize = 10000000;
+
+void validateBatchSize(std::size_t batch_size) {
+    if (batch_size > kMaxBatchSize) {
+        throw std::invalid_argument(
+            "batch_size exceeds maximum supported batch count (" +
+            std::to_string(kMaxBatchSize) + ")");
+    }
+}
+
+std::filesystem::path resolveTfunSourceDir(
+    const Model& model, const std::string& sourcePathOverride = {}) {
+    if (!sourcePathOverride.empty() && sourcePathOverride != "<string>") {
+        std::error_code ec;
+        const std::filesystem::path p(sourcePathOverride);
+        if (std::filesystem::is_directory(p, ec) && !ec) {
+            return p;
+        }
+        if (p.has_parent_path()) {
+            return p.parent_path();
+        }
+    }
+    const auto& modelSource = model.getSourcePath();
+    if (!modelSource.empty() && modelSource != "<string>" &&
+        modelSource.has_parent_path()) {
+        return modelSource.parent_path();
+    }
+    return {};
+}
+
+std::string resolveTfunPath(const std::string& rawPath,
+                            const std::filesystem::path& baseDir) {
+    const std::filesystem::path p(rawPath);
+    if (p.is_absolute() || baseDir.empty()) {
+        return rawPath;
+    }
+    const auto candidate = (baseDir / p).lexically_normal();
+    std::error_code ec;
+    if (std::filesystem::exists(candidate, ec) && !ec) {
+        return candidate.string();
+    }
+    return rawPath;
+}
 
 std::size_t requireNonNegativeSteps(int n_steps) {
     if (n_steps < 0) {
@@ -74,48 +118,56 @@ std::size_t requireNonNegativeSteps(int n_steps) {
 
 void collectModelTfunFiles(const Expression& expr,
                            std::set<std::string>& loaded,
-                           OdeIntegrator& integrator) {
+                           OdeIntegrator& integrator,
+                           const std::filesystem::path& baseDir) {
     if (expr.kind() == ExpressionKind::TableFunction &&
         !expr.tableFilePath().empty()) {
         const std::string key = expr.tableFileKey();
         if (loaded.insert(key).second) {
-            integrator.loadTfun(key, expr.tableFilePath(), expr.tableMethod());
+            integrator.loadTfun(
+                key, resolveTfunPath(expr.tableFilePath(), baseDir),
+                expr.tableMethod());
         }
     }
     for (const auto& child : expr.args()) {
-        collectModelTfunFiles(child, loaded, integrator);
+        collectModelTfunFiles(child, loaded, integrator, baseDir);
     }
 }
 
-void loadModelTfunFiles(OdeIntegrator& integrator, const Model& model) {
+void loadModelTfunFiles(OdeIntegrator& integrator,
+                        const Model& model,
+                        const std::string& sourcePathOverride = {}) {
+    const std::filesystem::path baseDir =
+        resolveTfunSourceDir(model, sourcePathOverride);
     std::set<std::string> loaded;
     for (const auto& fn : model.getFunctions()) {
-        collectModelTfunFiles(fn.getExpression(), loaded, integrator);
+        collectModelTfunFiles(fn.getExpression(), loaded, integrator, baseDir);
     }
     for (const auto& param : model.getParameters().all()) {
-        collectModelTfunFiles(param.getExpression(), loaded, integrator);
+        collectModelTfunFiles(param.getExpression(), loaded, integrator, baseDir);
     }
     for (const auto& rule : model.getReactionRules()) {
         for (const auto& rate : rule.getRates()) {
-            collectModelTfunFiles(rate, loaded, integrator);
+            collectModelTfunFiles(rate, loaded, integrator, baseDir);
         }
         if (rule.getDelayExpression().has_value()) {
-            collectModelTfunFiles(*rule.getDelayExpression(), loaded, integrator);
+            collectModelTfunFiles(
+                *rule.getDelayExpression(), loaded, integrator, baseDir);
         }
     }
     for (const auto& ep : model.getEnergyPatterns()) {
-        collectModelTfunFiles(ep.getExpression(), loaded, integrator);
+        collectModelTfunFiles(ep.getExpression(), loaded, integrator, baseDir);
     }
     for (const auto& ev : model.getEvents()) {
-        collectModelTfunFiles(ev.trigger, loaded, integrator);
+        collectModelTfunFiles(ev.trigger, loaded, integrator, baseDir);
         if (ev.delay.has_value()) {
-            collectModelTfunFiles(*ev.delay, loaded, integrator);
+            collectModelTfunFiles(*ev.delay, loaded, integrator, baseDir);
         }
         if (ev.priority.has_value()) {
-            collectModelTfunFiles(*ev.priority, loaded, integrator);
+            collectModelTfunFiles(*ev.priority, loaded, integrator, baseDir);
         }
         for (const auto& assign : ev.assignments) {
-            collectModelTfunFiles(assign.value, loaded, integrator);
+            collectModelTfunFiles(assign.value, loaded, integrator, baseDir);
         }
     }
 }
@@ -597,7 +649,8 @@ void bind_engine(py::module_& m) {
        "Carry a successful native trajectory into a regenerated network");
 
     m.def("jax_ode_flatten", [](Model& model, GeneratedNetwork& network,
-                                const std::vector<std::pair<std::string, std::string>>& algebraic_rules) {
+                                const std::vector<std::pair<std::string, std::string>>& algebraic_rules,
+                                const std::string& source_path) {
         bng::compile::requireNoNativeEvents(model, "JAX ODE flattening");
         bng::engine::requireNoDelayedSemantics(model, network, "JAX ODE flattening");
         if (!algebraic_rules.empty()) {
@@ -631,7 +684,7 @@ void bind_engine(py::module_& m) {
         {
             py::gil_scoped_release release;
             OdeIntegrator integrator(model, network);
-            loadModelTfunFiles(integrator, model);
+            loadModelTfunFiles(integrator, model, source_path);
             const auto& compiledReactions = integrator.getCompiledReactions();
             const auto& fixed = integrator.getFixedSpecies();
             const auto& groups = integrator.getCompiledGroups();
@@ -719,6 +772,7 @@ void bind_engine(py::module_& m) {
         return result;
     }, py::arg("model"), py::arg("network"),
        py::arg("algebraic_rules") = std::vector<std::pair<std::string, std::string>>{},
+       py::arg("source_path") = std::string(),
        "Export the native compiled ODE reaction data used by the optional JAX ODE backend");
 
     // Private validation hook: parity tests need the engine's instantaneous
@@ -727,7 +781,8 @@ void bind_engine(py::module_& m) {
     m.def("_validation_ode_rhs", [](Model& model,
                                     GeneratedNetwork& network,
                                     double time,
-                                    const std::vector<double>& state) {
+                                    const std::vector<double>& state,
+                                    const std::string& source_path) {
         if (state.size() != network.species.size()) {
             throw std::invalid_argument(
                 "RHS state length must match generated network species count");
@@ -735,10 +790,11 @@ void bind_engine(py::module_& m) {
         std::vector<double> derivative(state.size(), 0.0);
         py::gil_scoped_release release;
         OdeIntegrator integrator(model, network);
-        loadModelTfunFiles(integrator, model);
+        loadModelTfunFiles(integrator, model, source_path);
         integrator.derivs(time, state.data(), derivative.data());
         return derivative;
     }, py::arg("model"), py::arg("network"), py::arg("time"), py::arg("state"),
+       py::arg("source_path") = std::string(),
        "Internal parity-validation hook for instantaneous ODE derivatives");
 
     // Private validation hook: return the engine's compiled per-reaction
@@ -746,16 +802,18 @@ void bind_engine(py::module_& m) {
     m.def("_validation_ode_rate_coefficients", [](Model& model,
                                                   GeneratedNetwork& network,
                                                   double time,
-                                                  const std::vector<double>& state) {
+                                                  const std::vector<double>& state,
+                                                  const std::string& source_path) {
         if (state.size() != network.species.size()) {
             throw std::invalid_argument(
                 "rate state length must match generated network species count");
         }
         py::gil_scoped_release release;
         OdeIntegrator integrator(model, network);
-        loadModelTfunFiles(integrator, model);
+        loadModelTfunFiles(integrator, model, source_path);
         return integrator.evaluateRateCoefficients(time, state.data());
     }, py::arg("model"), py::arg("network"), py::arg("time"), py::arg("state"),
+       py::arg("source_path") = std::string(),
        "Internal parity-validation hook for compiled per-reaction rate coefficients");
 
     m.def("simulate_ode", [](Model& model, GeneratedNetwork& network,
@@ -770,7 +828,8 @@ void bind_engine(py::module_& m) {
                              bool continue_simulation,
                              bool fresh_from_initial_state,
                              const std::vector<std::pair<std::string, std::string>>& algebraic_rules,
-                             int seed) {
+                             int seed,
+                             const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
         if (!std::isfinite(max_step) || max_step < 0.0) {
             throw std::invalid_argument("max_step must be finite and non-negative");
@@ -809,7 +868,7 @@ void bind_engine(py::module_& m) {
         auto t_opts = std::chrono::steady_clock::now();
 
         OdeIntegrator integrator(model, network);
-        loadModelTfunFiles(integrator, model);
+        loadModelTfunFiles(integrator, model, source_path);
         integrator.setAlgebraicRules(algebraic_rules);
         auto t_ctor = std::chrono::steady_clock::now();
         const bool probe = probeOn();
@@ -865,6 +924,7 @@ void bind_engine(py::module_& m) {
         py::arg("fresh_from_initial_state") = false,
         py::arg("algebraic_rules") = std::vector<std::pair<std::string, std::string>>{},
         py::arg("seed") = 0,
+        py::arg("source_path") = std::string(),
         "Run ODE simulation on a generated network");
 
     m.def("simulate_ssa", [](Model& model, GeneratedNetwork& network,
@@ -877,8 +937,10 @@ void bind_engine(py::module_& m) {
                              bool batch_gpu_preferred,
                              const std::string& batch_gpu_backend,
                              bool continue_simulation,
-                             bool fresh_from_initial_state) {
+                             bool fresh_from_initial_state,
+                             const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        validateBatchSize(batch_size);
         if (seed < 0) {
             throw std::invalid_argument("seed must be non-negative");
         }
@@ -911,7 +973,7 @@ void bind_engine(py::module_& m) {
         opts.freshFromInitialState = fresh_from_initial_state;
 
         OdeIntegrator integrator(model, network);
-        loadModelTfunFiles(integrator, model);
+        loadModelTfunFiles(integrator, model, source_path);
         OdeResult result = integrator.integrate(opts);
         if (continue_simulation && !result.concentrations.empty()) {
             const auto& finalState = result.concentrations.back();
@@ -949,6 +1011,7 @@ void bind_engine(py::module_& m) {
         py::arg("batch_gpu_backend") = std::string("auto"),
         py::arg("continue_simulation") = false,
         py::arg("fresh_from_initial_state") = false,
+        py::arg("source_path") = std::string(),
         "Run SSA simulation on a generated network. "
         "Set batch_size > 1 to run many independent trajectories and return mean + std-dev trajectories; "
         "uses a GPU backend (CUDA or Metal) when one is available and beneficial, "
@@ -958,11 +1021,14 @@ void bind_engine(py::module_& m) {
     m.def("simulate_pla", [](Model& model, GeneratedNetwork& network,
                              double t_end, int n_steps, const std::string& config_str,
                              double t_start, int seed,
-                             const std::vector<double>& sample_times) {
+                             const std::vector<double>& sample_times,
+                             const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
         if (seed < 0) {
             throw std::invalid_argument("seed must be non-negative");
         }
+        const std::filesystem::path sourceDir =
+            resolveTfunSourceDir(model, source_path);
         py::gil_scoped_release release;
 
         OdeOptions opts;
@@ -977,7 +1043,7 @@ void bind_engine(py::module_& m) {
             config = PlaConfig::parse(config_str);
         }
 
-        PlaSimulator simulator(model, network);
+        PlaSimulator simulator(model, network, sourceDir);
         OdeResult result = simulator.simulate(opts, config);
 
         py::gil_scoped_acquire acquire;
@@ -991,13 +1057,15 @@ void bind_engine(py::module_& m) {
         py::arg("t_start") = 0.0,
         py::arg("seed") = 0,
         py::arg("sample_times") = std::vector<double>{},
+        py::arg("source_path") = std::string(),
         "Run PLA simulation on a generated network");
 
     m.def("simulate_psa", [](Model& model, GeneratedNetwork& network,
                              double t_end, int n_steps, double poplevel,
                              double t_start, int seed,
                              const std::vector<double>& sample_times,
-                             py::object check_product_scale) {
+                             py::object check_product_scale,
+                             const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
         if (seed < 0) {
             throw std::invalid_argument("seed must be non-negative");
@@ -1018,6 +1086,8 @@ void bind_engine(py::module_& m) {
                 pScaleChecker = (scaleVal != 0.0);
             }
         }
+        const std::filesystem::path sourceDir =
+            resolveTfunSourceDir(model, source_path);
         py::gil_scoped_release release;
 
         OdeOptions opts;
@@ -1027,7 +1097,7 @@ void bind_engine(py::module_& m) {
         opts.seed = static_cast<unsigned int>(seed);
         opts.sampleTimes = sample_times;
 
-        PsaSimulator simulator(model, network);
+        PsaSimulator simulator(model, network, sourceDir);
         OdeResult result = simulator.simulate(opts, poplevel, pScaleChecker);
 
         py::gil_scoped_acquire acquire;
@@ -1042,6 +1112,7 @@ void bind_engine(py::module_& m) {
         py::arg("seed") = 0,
         py::arg("sample_times") = std::vector<double>{},
         py::arg("check_product_scale") = py::none(),
+        py::arg("source_path") = std::string(),
         "Run PSA simulation on a generated network");
 
     // --- Finite backend dispatch (BNGsim canonical backend) ---
@@ -1226,6 +1297,7 @@ void bind_engine(py::module_& m) {
                                        double t_start, uint64_t base_seed, unsigned int threads,
                                        std::size_t max_sim_steps) {
         (void)requireNonNegativeSteps(n_steps);
+        validateBatchSize(batch_size);
         py::gil_scoped_release release;
 
         BatchSsaOptions opts;
@@ -1270,6 +1342,7 @@ void bind_engine(py::module_& m) {
                                        std::size_t max_sim_steps,
                                        const std::string& backend) {
         (void)requireNonNegativeSteps(n_steps);
+        validateBatchSize(batch_size);
         py::gil_scoped_release release;
 
         // Flatten and validate (fails closed on unsupported rate laws)
