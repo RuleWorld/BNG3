@@ -636,7 +636,10 @@ simulate({method=>"ode", t_end=>1.0, n_steps=>4, prefix=>"func_arr"})
     fn_net = (tmp_path / "func_arr.net").read_text(encoding="utf-8")
     assert "R1Rate_1" in fn_net
     assert "R1rRate_1" in fn_net
-    ref_fn_bngl = func_bngl.replace("f_arr()", "Arrhenius(phi, Ea0)").replace("func_arr", "ref_arr")
+    ref_fn_bngl = func_bngl.replace(
+        "R1: A(b) + B(a) <-> A(b!1).B(a!1) f_arr()",
+        "R1: A(b) + B(a) <-> A(b!1).B(a!1) Arrhenius(phi, Ea0)",
+    ).replace("func_arr", "ref_arr")
     p_ref = _run_cli(tmp_path, "ref_arr.bngl", ref_fn_bngl)
     assert p_ref.returncode == 0, p_ref.stderr
     np.testing.assert_allclose(

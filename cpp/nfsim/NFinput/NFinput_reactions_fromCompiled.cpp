@@ -2309,15 +2309,13 @@ bool buildExpandedEnergyPattern(
             return false;
         }
         const auto* mt = model.moleculeType(*mol.moleculeTypeId);
-        if (mt != nullptr && mt->population && directEnergyPopTypes.count(mt->name) == 0) {
-            auto it = popMapByName.find(mt->name);
-            if (it == popMapByName.end() || it->second == nullptr) {
-                diagnostic = "population molecule '" + mt->name + "' has no compiled population map for Arrhenius deltaG";
-                return false;
-            }
+        auto popIt = (mt != nullptr && mt->population && directEnergyPopTypes.count(mt->name) == 0)
+            ? popMapByName.find(mt->name)
+            : popMapByName.end();
+        if (popIt != popMapByName.end() && popIt->second != nullptr) {
             std::unordered_map<std::size_t, std::size_t> popGroupRemap;
-            for (const auto& popMol : it->second->pattern.molecules()) {
-                if (!appendMol(popMol, it->second->pattern.compartment(), true, popGroupRemap)) {
+            for (const auto& popMol : popIt->second->pattern.molecules()) {
+                if (!appendMol(popMol, popIt->second->pattern.compartment(), true, popGroupRemap)) {
                     return false;
                 }
             }
