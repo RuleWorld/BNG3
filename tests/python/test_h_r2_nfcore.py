@@ -636,10 +636,10 @@ begin seed species
   R(l!1,c!2)@CP.L(r!1)@EC.Cargo(r!2)@CP 100
 end seed species
 begin observables
-  Molecules R_pm @PM:R()
-  Molecules L_ec @EC:L()
-  Molecules Cargo_cp @CP:Cargo()
-  Molecules Cargo_pm @PM:Cargo()
+  Molecules R_pm R()@PM
+  Molecules L_ec L()@EC
+  Molecules Cargo_cp Cargo()@CP
+  Molecules Cargo_pm Cargo()@PM
 end observables
 begin reaction rules
   R(l!1,c!2)@CP.Cargo(r!2)@CP -> R(l!1,c!2)@PM.Cargo(r!2)@CP 5.0 MoveConnected exclude_products(1, @PM:Cargo())
@@ -670,9 +670,9 @@ begin seed species
   R(l!1,c!2)@CP.L(r!1)@EC.Cargo(r!2)@CP 100
 end seed species
 begin observables
-  Molecules R_pm @PM:R()
-  Molecules L_ec @EC:L()
-  Molecules Cargo_pm @PM:Cargo()
+  Molecules R_pm R()@PM
+  Molecules L_ec L()@EC
+  Molecules Cargo_pm Cargo()@PM
 end observables
 begin reaction rules
   R(l!1)@CP.L(r!1)@EC -> R(l!1)@PM.L(r!1)@EC 5.0 MoveConnected exclude_products(1, @PM:L())
