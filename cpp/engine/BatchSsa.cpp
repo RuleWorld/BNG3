@@ -1177,7 +1177,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
         const std::size_t tileEnd = std::min(tileStart + tilesPerWorker, numTiles);
         if (tileStart >= tileEnd) continue;
 
-        futures.push_back(std::async(std::launch::async, [this, &options, effectiveBaseSeed, timeTol, hasNativeEvents, tileStart, tileEnd, batchSize, numPoints, numObs, numSpecies, flatObsCount, &metrics, &tileMoments]() -> uint64_t {
+        futures.push_back(std::async(std::launch::async, [this, &options, effectiveBaseSeed, timeTol, hasNativeEvents, tileStart, tileEnd, batchSize, numPoints, numObs, numSpecies, flatObsCount, kMomentTileSize, &metrics, &tileMoments]() -> uint64_t {
             uint64_t workerEvents = 0;
             OdeIntegrator workerIntegrator(model_, network_);
 

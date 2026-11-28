@@ -1711,6 +1711,105 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                referencesModelFunction(expressionTree);
     };
 
+    // Expand non-local argument-bearing user functions (e.g. rate_adjust(k1+k2)
+    // where rate_adjust(k) = k*2) before synthesizing a .net rateLaw/_rateLaw.
+    // BNG2 .net syntax cannot invoke parameterized functions inside derived
+    // rate laws; expanding them preserves exact parameter dependence and lets
+    // pure-parameter expressions lower to numeric rateLaw parameters.
+    std::function<ast::Expression(const ast::Expression&,
+                                  const std::unordered_map<std::string, ast::Expression>&,
+                                  int)> substituteParams;
+    substituteParams = [&](const ast::Expression& expr,
+                           const std::unordered_map<std::string, ast::Expression>& subs,
+                           int depth) -> ast::Expression {
+        if (depth > 64) return expr;
+        switch (expr.kind()) {
+        case ast::ExpressionKind::Number:
+            return expr;
+        case ast::ExpressionKind::Identifier: {
+            const auto it = subs.find(expr.name());
+            return it != subs.end() ? it->second : expr;
+        }
+        case ast::ExpressionKind::Unary:
+            return ast::Expression::unary(
+                expr.name(), substituteParams(expr.args().front(), subs, depth + 1));
+        case ast::ExpressionKind::Binary:
+            return ast::Expression::binary(
+                expr.name(),
+                substituteParams(expr.args()[0], subs, depth + 1),
+                substituteParams(expr.args()[1], subs, depth + 1));
+        case ast::ExpressionKind::Function:
+        case ast::ExpressionKind::ObservableRef: {
+            std::vector<ast::Expression> newArgs;
+            newArgs.reserve(expr.args().size());
+            for (const auto& arg : expr.args()) {
+                newArgs.push_back(substituteParams(arg, subs, depth + 1));
+            }
+            return expr.kind() == ast::ExpressionKind::Function
+                ? ast::Expression::function(expr.name(), std::move(newArgs))
+                : ast::Expression::observableRef(expr.name(), std::move(newArgs));
+        }
+        case ast::ExpressionKind::TableFunction: {
+            if (expr.args().empty()) return expr;
+            return ast::Expression::tableFunction(
+                expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+                substituteParams(expr.args().front(), subs, depth + 1),
+                expr.tableMethod());
+        }
+        }
+        return expr;
+    };
+
+    std::function<ast::Expression(const ast::Expression&, int)> expandParameterizedFunctions;
+    expandParameterizedFunctions = [&](const ast::Expression& expr, int depth) -> ast::Expression {
+        if (depth > 32) return expr;
+        switch (expr.kind()) {
+        case ast::ExpressionKind::Number:
+        case ast::ExpressionKind::Identifier:
+            return expr;
+        case ast::ExpressionKind::Unary:
+            return ast::Expression::unary(
+                expr.name(), expandParameterizedFunctions(expr.args().front(), depth + 1));
+        case ast::ExpressionKind::Binary:
+            return ast::Expression::binary(
+                expr.name(),
+                expandParameterizedFunctions(expr.args()[0], depth + 1),
+                expandParameterizedFunctions(expr.args()[1], depth + 1));
+        case ast::ExpressionKind::Function:
+        case ast::ExpressionKind::ObservableRef: {
+            std::vector<ast::Expression> newArgs;
+            newArgs.reserve(expr.args().size());
+            for (const auto& arg : expr.args()) {
+                newArgs.push_back(expandParameterizedFunctions(arg, depth + 1));
+            }
+            if (!newArgs.empty()) {
+                for (const auto& fn : model.getFunctions()) {
+                    if (fn.getName() == expr.name() &&
+                        fn.getArgs().size() == newArgs.size()) {
+                        std::unordered_map<std::string, ast::Expression> subs;
+                        for (std::size_t i = 0; i < newArgs.size(); ++i) {
+                            subs.emplace(fn.getArgs()[i], newArgs[i]);
+                        }
+                        return expandParameterizedFunctions(
+                            substituteParams(fn.getExpression(), subs, 0), depth + 1);
+                    }
+                }
+            }
+            return expr.kind() == ast::ExpressionKind::Function
+                ? ast::Expression::function(expr.name(), std::move(newArgs))
+                : ast::Expression::observableRef(expr.name(), std::move(newArgs));
+        }
+        case ast::ExpressionKind::TableFunction: {
+            if (expr.args().empty()) return expr;
+            return ast::Expression::tableFunction(
+                expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+                expandParameterizedFunctions(expr.args().front(), depth + 1),
+                expr.tableMethod());
+        }
+        }
+        return expr;
+    };
+
     // Process rules in BNGL order to match Perl output
     std::size_t sourceRuleIndex = 0;
     for (const auto& rule : model.getReactionRules()) {
@@ -2296,7 +2395,8 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 if (rule.isBidirectional() && rule.getRates().size() > 1) {
                     const auto& rawReverseRate = rule.getRates()[1];
                     const auto reverseRateExprObj = ast::partialEvaluate(
-                        rawReverseRate, model.getFunctions());
+                        expandParameterizedFunctions(rawReverseRate, 0),
+                        model.getFunctions());
                     const std::string reverseRateExpr = reverseRateExprObj.toBnglString();
                     bool reverseIsDirectModelFunction = false;
                     if ((rawReverseRate.kind() == ast::ExpressionKind::Function ||
@@ -2338,7 +2438,8 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
             if (derived.find(reverseRuleName) != derived.end()) return;
             const auto& rawReverseRate = rule.getRates()[1];
             const auto reverseRateExprObj = ast::partialEvaluate(
-                rawReverseRate, model.getFunctions());
+                expandParameterizedFunctions(rawReverseRate, 0),
+                model.getFunctions());
             if (reverseRateExprObj.kind() == ast::ExpressionKind::Function &&
                 builtinRateLawFunctions.count(reverseRateExprObj.name()) > 0) {
                 return;
@@ -2377,7 +2478,10 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
 
         // Skip forward derivation if rate expression is a simple identifier
         // (parameter or function name), while still deriving complex reverse rates.
-        if (isSimpleExpression(rateExpr)) {
+        const auto expandedRateExprObj = ast::partialEvaluate(
+            expandParameterizedFunctions(rateExprObj, 0), model.getFunctions());
+        const std::string expandedRateExpr = expandedRateExprObj.toBnglString();
+        if (isSimpleExpression(expandedRateExpr)) {
             maybeDeriveReverseRate();
             continue;
         }
@@ -2385,15 +2489,15 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
         // Complex expression - create rateLaw entry
         // Perl convention: _rateLaw (underscore) for functions referencing observables,
         // rateLaw (no underscore) for pure constant expressions.
-        bool asFunction = isDynamicRateExpression(rateExpr, rateExprObj);
+        bool asFunction = isDynamicRateExpression(expandedRateExpr, expandedRateExprObj);
         std::string paramName = (asFunction ? "_rateLaw" : "rateLaw") + std::to_string(rateLawCounter++);
 
         derived.emplace(
             ruleName,
             DerivedRateInfo {
                 paramName,
-                rateExpr,
-                rateExprObj,  // Store actual expression for evaluation
+                expandedRateExpr,
+                expandedRateExprObj,  // Store actual expression for evaluation
                 false,  // reverseDirection
                 asFunction
             });
