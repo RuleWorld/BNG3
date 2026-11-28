@@ -242,8 +242,9 @@ void simulate(const string& command,System *s, bool verbose)
 	if (!std::isfinite(simTime) || simTime < 0.0) {
 		throw std::invalid_argument("RNF sim duration must be finite and non-negative");
 	}
-	if (oSteps < 0) {
-		throw std::invalid_argument("RNF sim output steps must be non-negative");
+	constexpr int kMaxRnfSteps = 10000000;
+	if (oSteps < 0 || oSteps > kMaxRnfSteps) {
+		throw std::invalid_argument("RNF sim output steps must be between 0 and " + std::to_string(kMaxRnfSteps));
 	}
 	cout<<">> ";
 	s->sim(simTime,oSteps,verbose);
@@ -290,8 +291,9 @@ void equilibrate(const string& command,System *s)
 	if (!std::isfinite(simTime) || simTime < 0.0) {
 		throw std::invalid_argument("RNF eq duration must be finite and non-negative");
 	}
-	if (oSteps < 0) {
-		throw std::invalid_argument("RNF eq output steps must be non-negative");
+	constexpr int kMaxRnfSteps = 10000000;
+	if (oSteps < 0 || oSteps > kMaxRnfSteps) {
+		throw std::invalid_argument("RNF eq output steps must be between 0 and " + std::to_string(kMaxRnfSteps));
 	}
 	cout<<">> equilibrating the system for "<<simTime<<" seconds"<<endl;
 	s->equilibrate(simTime,oSteps);

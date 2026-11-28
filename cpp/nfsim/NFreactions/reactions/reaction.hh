@@ -52,6 +52,7 @@ namespace NFcore
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
+			virtual void collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const;
 			virtual ReactantContainer *getReactantContainer(unsigned int r) const { return reactantLists[r]; }
 
 			virtual void printFullDetails() const;
@@ -237,9 +238,11 @@ namespace NFcore
 			virtual int checkForCollision(Molecule *m, MappingSet* ms,int rxnIndex);
 
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
+			virtual bool isNonlinearRateLaw() const { return true; }
 			virtual void markGlobalObservableDirty() override { globalObsDirty = true; }
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
+			virtual void collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const;
 			virtual ReactantContainer *getReactantContainer(unsigned int r) const {
 				return r == (unsigned)DORreactantIndex
 					? static_cast<ReactantContainer *>(reactantTree)
@@ -387,7 +390,9 @@ namespace NFcore
 			void setLiveEnergyExpressions(
 					std::function<double()> phiExprFn,
 					std::function<double()> ea0ExprFn,
-					double barrierVal);
+					double barrierVal,
+					double ea0Val = 0.0,
+					std::function<double(EnergyFunction*)> barrierExprFn = {});
 			virtual void resetBaseRateFromSystemParamter();
 
 		protected:
@@ -424,7 +429,9 @@ namespace NFcore
 			bool isForward;
 			std::function<double()> phiExpression;
 			std::function<double()> ea0Expression;
+			std::function<double(EnergyFunction*)> barrierExpression;
 			double barrierEnergy;
+			double staticEa0 = 0.0;
 			std::uint64_t weightedDependencyMask;
 			bool dependencyMaskValid;
 			bool singleConditionalTermFastPath;
@@ -473,9 +480,11 @@ namespace NFcore
 			CompositeFunction *getCompositeFunction2() const { return cf2; };
 
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
+			virtual bool isNonlinearRateLaw() const { return true; }
 			virtual void markGlobalObservableDirty() override { globalObsDirty = true; }
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
+			virtual void collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const;
 			virtual ReactantContainer *getReactantContainer(unsigned int r) const {
 				if (r == (unsigned)DORreactantIndex1) return reactantTree1;
 				if (r == (unsigned)DORreactantIndex2) return reactantTree2;
@@ -515,6 +524,7 @@ namespace NFcore
 			bool hasRefreshedTimeDependentLocalFunctions;
 			double lastTimeDependentLocalFunctionRefresh;
 			bool globalObsDirty = false;
+			vector<int> lastEvaluatedReactantCounts;
 
 			//Parameters to keep track of local functions
 			int DORreactantIndex1;

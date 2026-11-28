@@ -5617,6 +5617,78 @@ def _match_observables_exact(
     return True, obs_map
 
 
+def _match_observables_by_species_weights(
+    left_obs: list[Any],
+    right_obs: list[Any],
+    ordered_species_l: Sequence[str],
+    species_mapping: Mapping[str, str],
+) -> tuple[bool, dict[str, str]]:
+    """Match observables bijectively via exact embedding weights on all generated species.
+
+    Two observables are semantically identical on the reachable CRN iff they share
+    type (Molecules vs Species) and evaluate identically on every reachable species
+    under the species bijection ``species_mapping``.
+    """
+    if len(left_obs) != len(right_obs):
+        return False, {}
+    if not left_obs:
+        return True, {}
+
+    parsed_l_sp = [_parse_graph_pattern(sp) for sp in ordered_species_l]
+    parsed_r_sp = [_parse_graph_pattern(species_mapping[sp]) for sp in ordered_species_l]
+    if any(g is None for g in parsed_l_sp) or any(g is None for g in parsed_r_sp):
+        return False, {}
+
+    def _obs_signature(
+        obs: Any, species_graphs: Sequence[dict[str, Any]]
+    ) -> tuple[str, tuple[int, ...]] | None:
+        if obs.type not in ("Molecules", "Species"):
+            return None
+        pat_graphs = []
+        for pat in obs.patterns:
+            pg = _parse_graph_pattern(pat)
+            if pg is None or pg.get("quantifier"):
+                return None
+            pat_graphs.append(pg)
+        if not pat_graphs:
+            return None
+        weights: list[int] = []
+        for sp_g in species_graphs:
+            if obs.type == "Species":
+                w = 1 if any(_count_pattern_embeddings(pg, sp_g) > 0 for pg in pat_graphs) else 0
+            else:
+                w = sum(_count_pattern_embeddings(pg, sp_g) for pg in pat_graphs)
+            weights.append(w)
+        return (obs.type, tuple(weights))
+
+    l_sigs = [_obs_signature(o, parsed_l_sp) for o in left_obs]
+    r_sigs = [_obs_signature(o, parsed_r_sp) for o in right_obs]
+    if any(sig is None for sig in l_sigs) or any(sig is None for sig in r_sigs):
+        return False, {}
+
+    n = len(left_obs)
+    adj = [
+        [j for j in range(n) if l_sigs[i] == r_sigs[j]]
+        for i in range(n)
+    ]
+    match_r = [-1] * n
+
+    def dfs(u: int, visited: list[bool]) -> bool:
+        for v in adj[u]:
+            if not visited[v]:
+                visited[v] = True
+                if match_r[v] < 0 or dfs(match_r[v], visited):
+                    match_r[v] = u
+                    return True
+        return False
+
+    for u in range(n):
+        if not dfs(u, [False] * n):
+            return False, {}
+
+    return True, {left_obs[match_r[j]].name: right_obs[j].name for j in range(n)}
+
+
 # ---------------------------------------------------------------------------
 # Exact Lindemann-Weierstrass / TFUN / rational hazard representation
 # ---------------------------------------------------------------------------
@@ -7300,6 +7372,10 @@ def exact_process_equal(
         obs_ok, obs_map = _match_observables_exact(
             obs_l, obs_r, id_mol, id_comp, id_state
         )
+        if not obs_ok:
+            obs_ok, obs_map = _match_observables_by_species_weights(
+                obs_l, obs_r, species_l, {sp: sp for sp in species_l}
+            )
         fn_status, fn_info = _compare_functions_exact(
             left_model,
             right_model,
@@ -7509,6 +7585,10 @@ def exact_process_equal(
         obs_ok, obs_map = _match_observables_exact(
             obs_l, obs_r, mol_map, comp_map, state_map, cmap
         )
+        if not obs_ok:
+            obs_ok, obs_map = _match_observables_by_species_weights(
+                obs_l, obs_r, species_l, mapping
+            )
         eff_jumps_l = jumps_l
         if obs_ok and any(k != v for k, v in obs_map.items()):
             eff_jumps_l, _, _, _, _, _ = _extract_jump_hazards(

@@ -1156,8 +1156,36 @@ double computeScaledTypedPropensity(
             unscaled = rate;
         }
     } else if (rateLawKindInt == 2) {
-        // Michaelis-Menten: MM(kcat, Km) or MM(Vmax, Km, S)
-        if (args.size() >= 3) {
+        // Michaelis-Menten: MM(kcat, Km), MM(Vmax, Km, S), or MM(kcat, Km, St, Et)
+        auto evalSelfConsistentMM = [](double kcat, double km, double st, double et) -> double {
+            if (st <= 0.0 || et <= 0.0) return 0.0;
+            if (km == 0.0) {
+                return kcat * std::min(st, et);
+            }
+            const double b = st - km - et;
+            const double disc = b * b + 4.0 * st * km;
+            if (disc < 0.0) return 0.0;
+            const double q = std::sqrt(disc);
+            const double sFree = (b >= 0.0)
+                ? (0.5 * (b + q))
+                : ((q - b) > 0.0 ? (2.0 * st * km / (q - b)) : 0.0);
+            const double denom = km + sFree;
+            return (denom > 0.0) ? (kcat * et * sFree / denom) : 0.0;
+        };
+        if (args.size() >= 4) {
+            // Gate on availability of every non-constant reactant so mass is conserved.
+            for (std::size_t i = 0; i < nReactants; ++i) {
+                if (reactants[i] < fixedSpecies.size() && fixedSpecies[reactants[i]] != 0u) continue;
+                const double required = reactantOffsets[i] + 1.0;
+                if (state[reactants[i]] < required) return 0.0;
+            }
+            double rate = statFactor * evalSelfConsistentMM(args[0], args[1], args[2], args[3]);
+            for (std::size_t i = 1; i < nReactants; ++i) {
+                const double n = reactantOffsets[i];
+                rate *= std::max(0.0, state[reactants[i]] - scaling * n);
+            }
+            unscaled = rate;
+        } else if (args.size() >= 3) {
             // Gate on availability of every non-constant reactant so mass is conserved.
             for (std::size_t i = 0; i < nReactants; ++i) {
                 if (reactants[i] < fixedSpecies.size() && fixedSpecies[reactants[i]] != 0u) continue;
@@ -1167,9 +1195,10 @@ double computeScaledTypedPropensity(
             const double vmax = args[0];
             const double km = args[1];
             const double sVal = args[2];
+            if (sVal <= 0.0) return 0.0;
             const double denom = km + sVal;
-            if (denom == 0.0 || sVal <= 0.0) return 0.0;
-            double rate = statFactor * vmax * sVal / denom;
+            if (km != 0.0 && denom == 0.0) return 0.0;
+            double rate = statFactor * ((km == 0.0) ? vmax : (vmax * sVal / denom));
             for (std::size_t i = 1; i < nReactants; ++i) {
                 const double n = reactantOffsets[i];
                 rate *= std::max(0.0, state[reactants[i]] - scaling * n);
@@ -1189,23 +1218,15 @@ double computeScaledTypedPropensity(
                 const double required = reactantOffsets[i] + 1.0;
                 if (state[reactants[i]] < required) return 0.0;
             }
-            const double b = st - km - et;
-            const double disc = b * b + 4.0 * st * km;
-            if (disc < 0.0) return 0.0;
-            const double q = std::sqrt(disc);
-            const double sFree = (b >= 0.0)
-                ? (0.5 * (b + q))
-                : ((q - b) > 0.0 ? (2.0 * st * km / (q - b)) : 0.0);
-            const double denom = km + sFree;
-            if (denom <= 0.0) return 0.0;
-            unscaled = statFactor * kcat * et * sFree / denom;
+            unscaled = statFactor * evalSelfConsistentMM(kcat, km, st, et);
         } else if (nReactants == 1) {
             const double kcat = args[0];
             const double km = args[1];
             const double st = state[reactants[0]];
+            if (st <= 0.0) return 0.0;
             const double denom = km + st;
-            if (denom <= 0.0 || st <= 0.0) return 0.0;
-            unscaled = statFactor * kcat * st / denom;
+            if (km != 0.0 && denom <= 0.0) return 0.0;
+            unscaled = statFactor * ((km == 0.0) ? kcat : (kcat * st / denom));
         }
     } else if (rateLawKindInt == 3) {
         // Hill: Hill(Vmax, Kh, n) or Hill(Vmax, Kh, n, S)

@@ -477,6 +477,7 @@ namespace NFcore
 			virtual TemplateMolecule * getTemplateMolecule() const {return this->tm;};
 
 			bool isMoveConnected() const { return moveConnected; }
+			int getReactantIndex() const { return reactantIndex; }
 			Compartment * getNewCompartment() const { return newCompartment; }
 			string getNewCompartmentId() const;
 			const vector<int> & getExcludedMappingIndices() const {

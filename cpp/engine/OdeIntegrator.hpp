@@ -491,6 +491,10 @@ private:
                                  const std::vector<double>& derivatives,
                                  bool justHitRoot,
                                  bool& atKnot) const;
+    double capTargetForStateTfunExplicit(double t, double target,
+                                         const std::vector<double>& state,
+                                         const std::vector<double>& derivatives,
+                                         bool& hitStateTfunKnot) const;
     std::vector<double> collectStepKnots(double tStart, double tEnd) const;
     void compile();
     void compileGroups();

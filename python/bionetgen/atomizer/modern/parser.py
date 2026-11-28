@@ -4572,10 +4572,41 @@ class SBMLParser:
                 continue
             count = package_counts[package]
             if count == 0:
+                if package == "dyn":
+                    dyn_cbo_terms = [
+                        {
+                            "element": _local_name(elem.tag),
+                            "id": _attribute(elem, "id") or _attribute(elem, "metaid") or "",
+                            "cboTerm": str(val),
+                        }
+                        for elem in root.iter()
+                        for attr_key, val in getattr(elem, "attrib", {}).items()
+                        if attr_key.startswith("{")
+                        and "/dyn/" in attr_key[1:].split("}", 1)[0].lower()
+                        and _local_name(attr_key) == "cboTerm"
+                    ]
+                    if dyn_cbo_terms:
+                        result.package_metadata.setdefault("dyn", {})["cboTerms"] = (
+                            dyn_cbo_terms
+                        )
+                    result.import_warnings.append(
+                        {
+                            "category": "package:dyn",
+                            "message": (
+                                'SBML "dyn" package metadata annotations '
+                                "(e.g. dyn:cboTerm) were preserved and core "
+                                "kinetic/event semantics remain unaffected."
+                            ),
+                            "count": len(dyn_cbo_terms) or 1,
+                            "severity": "info",
+                        }
+                    )
+                    continue
                 if package_required.get(package) and package not in {
                     "comp",
                     "arrays",
                     "distrib",
+                    "dyn",
                 }:
                     result.import_warnings.append(
                         {
@@ -4600,6 +4631,70 @@ class SBMLParser:
                         ),
                         "count": 1,
                         "severity": "info",
+                    }
+                )
+                continue
+            if package == "dyn":
+                spatial_elems = [
+                    elem
+                    for elem in root.iter()
+                    if _local_name(elem.tag) == "spatialComponent"
+                    and str(getattr(elem, "tag", "")).startswith("{")
+                    and "/dyn/" in str(elem.tag)[1:].split("}", 1)[0].lower()
+                ]
+                dyn_elems = [
+                    elem
+                    for elem in root.iter()
+                    if _local_name(elem.tag) == "dynElement"
+                    and str(getattr(elem, "tag", "")).startswith("{")
+                    and "/dyn/" in str(elem.tag)[1:].split("}", 1)[0].lower()
+                ]
+                unlowered_dyn_targets: List[str] = []
+                for de in dyn_elems:
+                    parent = element_parents.get(de)
+                    while parent is not None and _local_name(parent.tag) != "event":
+                        parent = element_parents.get(parent)
+                    target_ref = _attribute(de, "idRef") or _attribute(de, "metaIdRef") or ""
+                    if parent is None:
+                        unlowered_dyn_targets.append(target_ref or "<dynElement>")
+                        continue
+                    ev_id = _attribute(parent, "id") or ""
+                    ev_obj = next((e for e in events if e.id == ev_id), None)
+                    assigned_vars = (
+                        {str(a.variable) for a in ev_obj.assignments}
+                        if ev_obj is not None
+                        else set()
+                    )
+                    if not target_ref or target_ref not in assigned_vars:
+                        unlowered_dyn_targets.append(target_ref or "<dynElement>")
+                if not spatial_elems and not unlowered_dyn_targets:
+                    result.import_warnings.append(
+                        {
+                            "category": "package:dyn",
+                            "message": (
+                                'SBML "dyn" package elements annotate events '
+                                "already represented by core eventAssignments; "
+                                "core kinetic semantics are preserved."
+                            ),
+                            "count": count,
+                            "severity": "info",
+                        }
+                    )
+                    continue
+                detail = (
+                    "spatialComponent coordinate mappings"
+                    if spatial_elems
+                    else f"dynamic cellular/agent elements ({', '.join(unlowered_dyn_targets[:3])})"
+                )
+                result.import_warnings.append(
+                    {
+                        "category": "package:dyn",
+                        "message": (
+                            f'SBML "dyn" package detected ({count} element(s)): '
+                            f"{detail} cannot be represented in BNGL ODE/SSA semantics."
+                        ),
+                        "count": count or 1,
+                        "severity": "dropped",
                     }
                 )
                 continue

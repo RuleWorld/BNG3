@@ -1147,6 +1147,17 @@ bool System::noteHeldFiringPropensityUpdate(ReactionClass *r)
 		return false;
 	if (r->markDeferredFiringUpdate(deferredFiringUpdateGeneration))
 		heldFiringReactions.push_back(r);
+	if (r->hasSiblingComplexCounts()) {
+		const auto &siblings = r->getPermutationSiblings();
+		for (size_t k = 0; k < siblings.size(); ++k) {
+			for (ReactionClass *sib : siblings[k]) {
+				if (sib != nullptr && sib->getReadsObservable() &&
+				    sib->markDeferredFiringUpdate(deferredFiringUpdateGeneration)) {
+					heldFiringReactions.push_back(sib);
+				}
+			}
+		}
+	}
 	return true;
 }
 

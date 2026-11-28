@@ -516,6 +516,7 @@ namespace NFcore {
 				void addFunctionPointer(GlobalFunction *f);
 				void setCounterFromTime(System *s);
 			void setCounterFromParameter(System *s, string paramName);
+			void setCounterFromLocalFunction(const string &localFuncName, int scopeArgIdx);
 			void addSystemPointer(System *s);
 			string getCtrType() const { return ctrType; }
 			// The table's counter values, which are its breakpoints.
@@ -576,7 +577,7 @@ namespace NFcore {
 				struct RefComposite {
 					CompositeFunction *cf = nullptr;
 					string refName;
-					int scope = 0;
+					vector<int> scopes;
 					double value = 0.0;
 				};
 				vector<RefComposite> refCfs;
@@ -595,6 +596,10 @@ namespace NFcore {
 				string filePath;
 				string counterParamName;
 				string interpolationMethod;
+				string counterLocalFuncName;
+				int counterLocalScope = 0;
+				int counterRefLfIndex = -1;
+				double counterLocalValue = 0.0;
 				// AS-2021
 		};
 

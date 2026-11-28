@@ -1952,10 +1952,36 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 			} else if (type == (int)TransformationFactory::MOVE) {
 				auto *mv = static_cast<MoveTransformation *>(tr);
 				if (mv->isMoveConnected()) {
+					Compartment *srcComp = s1->getCompartment();
+					std::unordered_set<Molecule *> excludedShadows;
+					int rIdx = mv->getReactantIndex();
+					if (rIdx < 0 && r < n_reactants) {
+						rIdx = static_cast<int>(r);
+					}
+					if (rIdx >= 0 && static_cast<unsigned int>(rIdx) < n_reactants &&
+					    mappingSets != nullptr && mappingSets[rIdx] != nullptr) {
+						for (int exIdx : mv->getExcludedMappingIndices()) {
+							if (exIdx >= 0 &&
+							    static_cast<unsigned int>(exIdx) < mappingSets[rIdx]->getNumOfMappings()) {
+								Mapping *exMp = mappingSets[rIdx]->get(static_cast<unsigned int>(exIdx));
+								if (exMp != nullptr && exMp->getMolecule() != nullptr) {
+									auto it = origToIdx.find(exMp->getMolecule());
+									if (it != origToIdx.end()) {
+										excludedShadows.insert(shadowMols[it->second].get());
+									}
+								}
+							}
+						}
+					}
 					list<Molecule *> connected;
 					s1->traverseBondedNeighborhood(connected, ReactionClass::NO_LIMIT);
+					s1->setShadowCompartment(mv->getNewCompartment());
 					for (Molecule *cm : connected) {
-						cm->setShadowCompartment(mv->getNewCompartment());
+						if (cm == nullptr || cm == s1) continue;
+						if (excludedShadows.count(cm) != 0) continue;
+						if (cm->getCompartment() == srcComp && cm->getCompartment() != mv->getNewCompartment()) {
+							cm->setShadowCompartment(mv->getNewCompartment());
+						}
 					}
 				} else {
 					s1->setShadowCompartment(mv->getNewCompartment());

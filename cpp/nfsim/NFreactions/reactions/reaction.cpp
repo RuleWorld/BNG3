@@ -50,7 +50,7 @@ namespace {
 			if (!ms || ms->getNumOfMappings() == 0) continue;
 			Mapping *mapping = ms->get(0);
 			if (mapping && mapping->getMolecule())
-				complexScratch.push_back(mapping->getMolecule()->getComplexID());
+				complexScratch.push_back(ReactionClass::complexIdentityKey(mapping->getMolecule()));
 		}
 		sort(complexScratch.begin(), complexScratch.end());
 		return static_cast<int>(unique(complexScratch.begin(), complexScratch.end()) -
@@ -79,7 +79,7 @@ double NFcore::perComplexRateFactorSum(ReactantTree *tree)
 		if (!ms || ms->getNumOfMappings() == 0) continue;
 		Mapping *mapping = ms->get(0);
 		if (!mapping || !mapping->getMolecule()) continue;
-		if (seen.insert(mapping->getMolecule()->getComplexID()).second)
+		if (seen.insert(ReactionClass::complexIdentityKey(mapping->getMolecule())).second)
 			sum += tree->getRateFactor(i);
 	}
 	return sum;
@@ -107,7 +107,7 @@ void NFcore::collectReactantRepresentatives(ReactantList *rl, bool perComplex,
 		if (!ms || ms->getNumOfMappings() == 0) continue;
 		Mapping *mapping = ms->get(0);
 		if (!mapping || !mapping->getMolecule()) continue;
-		if (seen.insert(mapping->getMolecule()->getComplexID()).second) {
+		if (seen.insert(ReactionClass::complexIdentityKey(mapping->getMolecule())).second) {
 			out.push_back(ms);
 			if (flatIndices) flatIndices->push_back(i);
 		}
@@ -136,7 +136,7 @@ void NFcore::collectReactantRepresentatives(ReactantTree *tree, bool perComplex,
 		if (!ms || ms->getNumOfMappings() == 0) continue;
 		Mapping *mapping = ms->get(0);
 		if (!mapping || !mapping->getMolecule()) continue;
-		if (seen.insert(mapping->getMolecule()->getComplexID()).second) {
+		if (seen.insert(ReactionClass::complexIdentityKey(mapping->getMolecule())).second) {
 			out.push_back(ms);
 			if (flatIndices) flatIndices->push_back(i);
 		}
@@ -153,7 +153,7 @@ void NFcore::pickPerComplexFromTree(ReactantTree *tree, MappingSet *&ms, double 
 		if (!candidate || candidate->getNumOfMappings() == 0) continue;
 		Mapping *mapping = candidate->get(0);
 		if (!mapping || !mapping->getMolecule()) continue;
-		if (!seen.insert(mapping->getMolecule()->getComplexID()).second) continue;
+		if (!seen.insert(ReactionClass::complexIdentityKey(mapping->getMolecule())).second) continue;
 		lastRep = candidate;
 		cumulative += tree->getRateFactor(i);
 		if (targetValue <= cumulative) {
@@ -185,7 +185,8 @@ void NFcore::pickRandomPerComplex(ReactantList *rl, MappingSet *&ms, NfsimRNG &r
 		if (!cand || cand->getNumOfMappings() == 0) continue;
 		Mapping *mapping = cand->get(0);
 		if (!mapping || !mapping->getMolecule()) continue;
-		complexMatchScratch.emplace_back(mapping->getMolecule()->getComplexID(), cand);
+		complexMatchScratch.emplace_back(
+			ReactionClass::complexIdentityKey(mapping->getMolecule()), cand);
 	}
 	MappingSet *selected = selectGroupUniformly(complexMatchScratch, rng);
 	if (selected == nullptr) {
@@ -299,6 +300,7 @@ double FunctionalRxnClass::update_a() {
 	if(!this->totalRateFlag) {
 		for(unsigned int i=0; i<n_reactants; i++)
 			a*=(double)getCorrectedReactantCount(i);
+		a *= siblingComplexScaleFactor();
 	}
 	else
 	{
@@ -485,6 +487,7 @@ double MMRxnClass::update_a()
 	// canonical BNG2 writes it as a prefix on the rate law for every rate
 	// law type as well, so the saturating builtins have to carry it too.
 	a *= baseRate;
+	a *= siblingComplexScaleFactor();
 	return a;
 }
 
@@ -587,7 +590,7 @@ double SatRxnClass::update_a()
     // constructor folds it into the base rate for every rate law type, and
     // canonical BNG2 writes it as a prefix on the rate law for every rate
     // law type as well, so the saturating builtins have to carry it too.
-    a = rate * volumeConversionFactor * baseRate;
+    a = rate * volumeConversionFactor * baseRate * siblingComplexScaleFactor();
     if (!std::isfinite(a) || a < 0.0) a = 0.0;
     return a;
 }
@@ -683,7 +686,7 @@ double HillRxnClass::update_a()
     // constructor folds it into the base rate for every rate law type, and
     // canonical BNG2 writes it as a prefix on the rate law for every rate
     // law type as well, so the saturating builtins have to carry it too.
-    a *= volumeConversionFactor * baseRate;
+    a *= volumeConversionFactor * baseRate * siblingComplexScaleFactor();
     if (!std::isfinite(a) || a < 0.0) a = 0.0;
     return a;
 }
@@ -1085,6 +1088,7 @@ double BasicRxnClass::update_a()
 			a*=getCorrectedReactantCount(i);
 		}
 		a*=baseRate;
+		a*=siblingComplexScaleFactor();
 	}
 	return a;
 }
@@ -1098,6 +1102,37 @@ int BasicRxnClass::getReactantCount(unsigned int reactantIndex) const
 }
 
 
+void BasicRxnClass::collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const
+{
+	ReactantList *rl = reactantLists[reactantIndex];
+	const int sz = rl->size();
+	if (requiresFilteredReactantCounts()) {
+		const bool checkSingleProduct = (n_reactants == 1 && transformationSet->hasProductFilters());
+		for (int i = 0; i < sz; ++i) {
+			MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+			if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+			Mapping *m0 = ms->get(0);
+			if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
+			Molecule *mol = m0->getMolecule();
+			if (!transformationSet->checkReactantFilters(static_cast<int>(reactantIndex), mol)) continue;
+			if (checkSingleProduct) {
+				MappingSet *single[1] = { ms };
+				if (!transformationSet->checkProductFilters(single)) continue;
+			}
+			out.push_back(ReactionClass::complexIdentityKey(mol));
+		}
+		return;
+	}
+	for (int i = 0; i < sz; ++i) {
+		MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+		if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+		Mapping *m0 = ms->get(0);
+		if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
+		out.push_back(ReactionClass::complexIdentityKey(m0->getMolecule()));
+	}
+}
+
+
 int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 {
 	if (requiresFilteredReactantCounts()) {
@@ -1106,28 +1141,16 @@ int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 				"NFsim cannot combine multi-reactant nonlinear or TotalRate rule '" +
 				name + "' with product filters");
 		}
+		if (countsOncePerComplex(reactantIndex)) {
+			if (reactantIndex < permutationSiblings.size() &&
+					!permutationSiblings[reactantIndex].empty()) {
+				return countUnionDistinctComplexes(reactantIndex);
+			}
+			return countSelfDistinctComplexes(reactantIndex);
+		}
 		ReactantList *rl = reactantLists[reactantIndex];
 		const int sz = rl->size();
 		const bool checkSingleProduct = (n_reactants == 1 && transformationSet->hasProductFilters());
-		if (countsOncePerComplex(reactantIndex)) {
-			complexScratch.clear();
-			for (int i = 0; i < sz; ++i) {
-				MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
-				if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
-				Mapping *m0 = ms->get(0);
-				if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
-				Molecule *mol = m0->getMolecule();
-				if (!transformationSet->checkReactantFilters(static_cast<int>(reactantIndex), mol)) continue;
-				if (checkSingleProduct) {
-					MappingSet *single[1] = { ms };
-					if (!transformationSet->checkProductFilters(single)) continue;
-				}
-				complexScratch.push_back(mol->getComplexID());
-			}
-			if (complexScratch.empty()) return 0;
-			std::sort(complexScratch.begin(), complexScratch.end());
-			return static_cast<int>(std::unique(complexScratch.begin(), complexScratch.end()) - complexScratch.begin());
-		}
 		int validCount = 0;
 		for (int i = 0; i < sz; ++i) {
 			MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
@@ -1152,6 +1175,10 @@ int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 	// per complex, and nonlinear rate laws count MatchOnce / whole-species
 	// deletion reactants once per complex without thinning in fire().
 	if (countsOncePerComplex(reactantIndex)) {
+		if (reactantIndex < permutationSiblings.size() &&
+				!permutationSiblings[reactantIndex].empty()) {
+			return countUnionDistinctComplexes(reactantIndex);
+		}
 		return countDistinctComplexes(reactantLists[reactantIndex]);
 	}
 
@@ -1272,7 +1299,7 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 				complexMatchScratch.reserve(valid.size());
 				for (MappingSet *cand : valid) {
 					complexMatchScratch.emplace_back(
-						cand->get(0)->getMolecule()->getComplexID(), cand);
+						ReactionClass::complexIdentityKey(cand->get(0)->getMolecule()), cand);
 				}
 				mappingSet[i] = selectGroupUniformly(complexMatchScratch, rng);
 			} else {

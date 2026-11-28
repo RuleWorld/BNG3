@@ -2,9 +2,9 @@
 
 
 #include "reaction.hh"
-#include <stdexcept>
-
 #include <cmath>
+#include <set>
+#include <stdexcept>
 
 #define DEBUG_MESSAGE 0
 
@@ -176,8 +176,21 @@ DORRxnClass::DORRxnClass(
 
 	//Add type I molecule dependencies, so that when this function
 	//is reevaluated on a molecule, the molecule knows to update this reaction.
-	//This is only necessary for the DOR reactant.
-	cf->addTypeIMoleculeDependency( reactantTemplates[DORreactantIndex]->getMoleculeType() );
+	//Register the DOR reactant and any mapped argument molecule types.
+	std::set<MoleculeType *> registeredDeps;
+	auto registerDep = [&](MoleculeType *mt) {
+		if (mt != nullptr && registeredDeps.insert(mt).second) {
+			cf->addTypeIMoleculeDependency(mt);
+		}
+	};
+	registerDep(reactantTemplates[DORreactantIndex]->getMoleculeType());
+	for (int i = 0; i < this->n_argMolecules; ++i) {
+		Transformation *tr = transformationSet->getTransformation(
+				DORreactantIndex, argIndexIntoMappingSet[i]);
+		if (tr != nullptr && tr->getTemplateMolecule() != nullptr) {
+			registerDep(tr->getTemplateMolecule()->getMoleculeType());
+		}
+	}
 	if (cf != nullptr && s != nullptr) {
 		cf->setGlobalObservableDependency(this, s);
 	}
@@ -595,17 +608,46 @@ int DORRxnClass::getReactantCount(unsigned int reactantIndex) const
 }
 
 
+void DORRxnClass::collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const
+{
+	if (reactantIndex == (unsigned)this->DORreactantIndex) {
+		for (int i = 0; i < reactantTree->size(); ++i) {
+			MappingSet *ms = reactantTree->getMappingSetByIndex(static_cast<unsigned int>(i));
+			if (!ms || ms->getNumOfMappings() == 0) continue;
+			Mapping *m0 = ms->get(0);
+			if (m0 && m0->getMolecule()) {
+				out.push_back(ReactionClass::complexIdentityKey(m0->getMolecule()));
+			}
+		}
+		return;
+	}
+	ReactantList *rl = reactantLists[reactantIndex];
+	for (int i = 0; i < rl->size(); ++i) {
+		MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+		if (!ms || ms->getNumOfMappings() == 0) continue;
+		Mapping *m0 = ms->get(0);
+		if (m0 && m0->getMolecule()) {
+			out.push_back(ReactionClass::complexIdentityKey(m0->getMolecule()));
+		}
+	}
+}
+
+
 int DORRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 {
-	if(reactantIndex==(unsigned)this->DORreactantIndex) {
-		return contextCountsPerComplex[reactantIndex]
-				? countDistinctComplexes(reactantTree)
-				: reactantTree->size();
+	if (countsOncePerComplex(reactantIndex)) {
+		if (reactantIndex < permutationSiblings.size() &&
+				!permutationSiblings[reactantIndex].empty()) {
+			return countUnionDistinctComplexes(reactantIndex);
+		}
+		if (reactantIndex == (unsigned)this->DORreactantIndex) {
+			return countDistinctComplexes(reactantTree);
+		}
+		return countDistinctComplexes(reactantLists[reactantIndex]);
 	}
 
-	if (contextCountsPerComplex[reactantIndex] &&
-			!isPopulationType[reactantIndex]) {
-		return countDistinctComplexes(reactantLists[reactantIndex]);
+	if(reactantIndex==(unsigned)this->DORreactantIndex) {
+		return reactantTree->size();
 	}
 
 	return isPopulationType[reactantIndex] ?
@@ -734,11 +776,12 @@ double DORRxnClass::update_a() {
 		if(i!=DORreactantIndex) {
 			a*=(double)getCorrectedReactantCount(i);
 		} else {
-			a *= contextCountsPerComplex[i]
+			a *= countsOncePerComplex(i)
 					? perComplexRateFactorSum(reactantTree)
 					: reactantTree->getRateFactorSum();
 		}
 	}
+	a *= siblingComplexScaleFactor(DORreactantIndex);
 	return a;
 }
 
@@ -773,7 +816,7 @@ double DORRxnClass::exactRuleMonkey_a()
 		validCombinations = 1.0;
 	} else if (n_reactants == 1) {
 		if (0 == DORreactantIndex) {
-			validCombinations = contextCountsPerComplex[0]
+			validCombinations = countsOncePerComplex(0)
 					? perComplexRateFactorSum(reactantTree)
 					: reactantTree->getRateFactorSum();
 		} else {
@@ -783,19 +826,21 @@ double DORRxnClass::exactRuleMonkey_a()
 		static thread_local vector<MappingSet*> reps0, reps1;
 		static thread_local vector<int> idx0, idx1;
 		if (0 == DORreactantIndex)
-			collectReactantRepresentatives(reactantTree, contextCountsPerComplex[0], reps0, &idx0);
+			collectReactantRepresentatives(reactantTree, countsOncePerComplex(0), reps0, &idx0);
 		else
-			collectReactantRepresentatives(reactantLists[0], contextCountsPerComplex[0], reps0, &idx0);
+			collectReactantRepresentatives(reactantLists[0], countsOncePerComplex(0), reps0, &idx0);
 		if (1 == DORreactantIndex)
-			collectReactantRepresentatives(reactantTree, contextCountsPerComplex[1], reps1, &idx1);
+			collectReactantRepresentatives(reactantTree, countsOncePerComplex(1), reps1, &idx1);
 		else
-			collectReactantRepresentatives(reactantLists[1], contextCountsPerComplex[1], reps1, &idx1);
+			collectReactantRepresentatives(reactantLists[1], countsOncePerComplex(1), reps1, &idx1);
 		double totalCombinations = 1.0;
 		for(unsigned int i=0; i<n_reactants; i++) {
 			if(i!=DORreactantIndex) {
-				totalCombinations*=(double)getCorrectedReactantCount(i);
+				totalCombinations *= (double)(countsOncePerComplex(i)
+						? countSelfDistinctComplexes(i)
+						: getCorrectedReactantCount(i));
 			} else {
-				totalCombinations *= contextCountsPerComplex[i]
+				totalCombinations *= countsOncePerComplex(i)
 						? perComplexRateFactorSum(reactantTree)
 						: reactantTree->getRateFactorSum();
 			}
@@ -827,11 +872,12 @@ double DORRxnClass::exactRuleMonkey_a()
 			if(i!=DORreactantIndex) {
 				validCombinations*=(double)getCorrectedReactantCount(i);
 			} else {
-				validCombinations *= contextCountsPerComplex[i]
+				validCombinations *= countsOncePerComplex(i)
 						? perComplexRateFactorSum(reactantTree)
 						: reactantTree->getRateFactorSum();
 			}
 		}
+		validCombinations *= siblingComplexScaleFactor(DORreactantIndex);
 	}
 
 	return validCombinations * baseRate;
@@ -845,18 +891,20 @@ void DORRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 			if(i!=(unsigned)DORreactantIndex) {
 				if ( isPopulationType[i] ) {
 					reactantLists[i]->pickRandomFromPopulation(mappingSet[i], system->getMappingRNG());
-				} else if ( contextCountsPerComplex[i] ) {
+				} else if ( countsOncePerComplex(i) ) {
 					pickRandomPerComplex(reactantLists[i], mappingSet[i], system->getMappingRNG());
 				} else {
 					reactantLists[i]->pickRandom(mappingSet[i], system->getMappingRNG());
 				}
-				rateFactorMultiplier *= getCorrectedReactantCount(i);
+				rateFactorMultiplier *= countsOncePerComplex(i)
+						? countSelfDistinctComplexes(i)
+						: getCorrectedReactantCount(i);
 			}
 		}
 
 		double rval = random_A_number;
 		if (rval < 0) rval = system->getRNG().random(this->a);
-		if (contextCountsPerComplex[DORreactantIndex]) {
+		if (countsOncePerComplex(DORreactantIndex)) {
 			const double target = (rateFactorMultiplier > 0.0) ? (rval / rateFactorMultiplier) : 0.0;
 			pickPerComplexFromTree(reactantTree, mappingSet[DORreactantIndex], target);
 		} else {
@@ -873,13 +921,13 @@ void DORRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 	static thread_local vector<MappingSet*> reps0, reps1;
 	static thread_local vector<int> idx0, idx1;
 	if (0 == DORreactantIndex)
-		collectReactantRepresentatives(reactantTree, contextCountsPerComplex[0], reps0, &idx0);
+		collectReactantRepresentatives(reactantTree, countsOncePerComplex(0), reps0, &idx0);
 	else
-		collectReactantRepresentatives(reactantLists[0], contextCountsPerComplex[0], reps0, &idx0);
+		collectReactantRepresentatives(reactantLists[0], countsOncePerComplex(0), reps0, &idx0);
 	if (1 == DORreactantIndex)
-		collectReactantRepresentatives(reactantTree, contextCountsPerComplex[1], reps1, &idx1);
+		collectReactantRepresentatives(reactantTree, countsOncePerComplex(1), reps1, &idx1);
 	else
-		collectReactantRepresentatives(reactantLists[1], contextCountsPerComplex[1], reps1, &idx1);
+		collectReactantRepresentatives(reactantLists[1], countsOncePerComplex(1), reps1, &idx1);
 
 	validPairsBuffer.clear();
 	validWeightsBuffer.clear();
@@ -940,17 +988,19 @@ void DORRxnClass::pickMappingSets(double randNumber) const
 		if(i!=(unsigned)DORreactantIndex) {
 			if ( isPopulationType[i] ) {
 				reactantLists[i]->pickRandomFromPopulation(mappingSet[i], system->getMappingRNG());
-			} else if ( contextCountsPerComplex[i] ) {
+			} else if ( countsOncePerComplex(i) ) {
 				pickRandomPerComplex(reactantLists[i], mappingSet[i], system->getMappingRNG());
 			} else {
 				reactantLists[i]->pickRandom(mappingSet[i], system->getMappingRNG());
 			}
-			rateFactorMultiplier *= getCorrectedReactantCount(i);
+			rateFactorMultiplier *= countsOncePerComplex(i)
+					? countSelfDistinctComplexes(i)
+					: getCorrectedReactantCount(i);
 		}
 	}
 
 	if(randNumber<0) randNumber = system->getRNG().random(this->a);
-	if (contextCountsPerComplex[DORreactantIndex]) {
+	if (countsOncePerComplex(DORreactantIndex)) {
 		const double target = (rateFactorMultiplier > 0.0) ? (randNumber / rateFactorMultiplier) : 0.0;
 		pickPerComplexFromTree(reactantTree, mappingSet[DORreactantIndex], target);
 	} else {
@@ -1242,11 +1292,15 @@ void EnergyRxnClass::rebuildFactorCache()
 void EnergyRxnClass::setLiveEnergyExpressions(
 		std::function<double()> phiExprFn,
 		std::function<double()> ea0ExprFn,
-		double barrierVal)
+		double barrierVal,
+		double ea0Val,
+		std::function<double(EnergyFunction*)> barrierExprFn)
 {
 	phiExpression = std::move(phiExprFn);
 	ea0Expression = std::move(ea0ExprFn);
 	barrierEnergy = barrierVal;
+	staticEa0 = ea0Val;
+	barrierExpression = std::move(barrierExprFn);
 }
 
 void EnergyRxnClass::resetBaseRateFromSystemParamter()
@@ -1259,8 +1313,16 @@ void EnergyRxnClass::resetBaseRateFromSystemParamter()
 			changed = true;
 		}
 	}
-	if (ea0Expression) {
-		const double newEa0 = ea0Expression();
+	EnergyFunction *ef = (system != 0) ? system->getEnergyFunction() : 0;
+	if (ef != 0 && barrierExpression) {
+		const double newBarrier = barrierExpression(ef);
+		if (std::isfinite(newBarrier) && newBarrier != barrierEnergy) {
+			barrierEnergy = newBarrier;
+			changed = true;
+		}
+	}
+	if (ea0Expression || barrierExpression) {
+		const double newEa0 = ea0Expression ? ea0Expression() : staticEa0;
 		if (std::isfinite(newEa0)) {
 			double updatedBaseRate = std::exp(-(newEa0 + barrierEnergy) / RT);
 			if (!this->totalRateFlag) {
@@ -1280,7 +1342,6 @@ void EnergyRxnClass::resetBaseRateFromSystemParamter()
 			}
 		}
 	}
-	EnergyFunction *ef = (system != 0) ? system->getEnergyFunction() : 0;
 	if (ef != 0) {
 		if (!basePatternIndices.empty()) {
 			double newBaseG = 0.0;
@@ -2440,20 +2501,63 @@ int DOR2RxnClass::getReactantCount(unsigned int reactantIndex) const
 }
 
 
+void DOR2RxnClass::collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const
+{
+	if (reactantIndex == (unsigned)DORreactantIndex1) {
+		for (int i = 0; i < reactantTree1->size(); ++i) {
+			MappingSet *ms = reactantTree1->getMappingSetByIndex(static_cast<unsigned int>(i));
+			if (!ms || ms->getNumOfMappings() == 0) continue;
+			Mapping *m0 = ms->get(0);
+			if (m0 && m0->getMolecule()) {
+				out.push_back(ReactionClass::complexIdentityKey(m0->getMolecule()));
+			}
+		}
+		return;
+	}
+	if (reactantIndex == (unsigned)DORreactantIndex2) {
+		for (int i = 0; i < reactantTree2->size(); ++i) {
+			MappingSet *ms = reactantTree2->getMappingSetByIndex(static_cast<unsigned int>(i));
+			if (!ms || ms->getNumOfMappings() == 0) continue;
+			Mapping *m0 = ms->get(0);
+			if (m0 && m0->getMolecule()) {
+				out.push_back(ReactionClass::complexIdentityKey(m0->getMolecule()));
+			}
+		}
+		return;
+	}
+	ReactantList *rl = reactantLists[reactantIndex];
+	for (int i = 0; i < rl->size(); ++i) {
+		MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+		if (!ms || ms->getNumOfMappings() == 0) continue;
+		Mapping *m0 = ms->get(0);
+		if (m0 && m0->getMolecule()) {
+			out.push_back(ReactionClass::complexIdentityKey(m0->getMolecule()));
+		}
+	}
+}
+
+
 int DOR2RxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 {
-	if (reactantIndex==(unsigned)DORreactantIndex1) {
-		return contextCountsPerComplex[reactantIndex]
-				? countDistinctComplexes(reactantTree1) : reactantTree1->size();
-	}
-	else if (reactantIndex==(unsigned)DORreactantIndex2) {
-		return contextCountsPerComplex[reactantIndex]
-				? countDistinctComplexes(reactantTree2) : reactantTree2->size();
+	if (countsOncePerComplex(reactantIndex)) {
+		if (reactantIndex < permutationSiblings.size() &&
+				!permutationSiblings[reactantIndex].empty()) {
+			return countUnionDistinctComplexes(reactantIndex);
+		}
+		if (reactantIndex == (unsigned)DORreactantIndex1) {
+			return countDistinctComplexes(reactantTree1);
+		}
+		if (reactantIndex == (unsigned)DORreactantIndex2) {
+			return countDistinctComplexes(reactantTree2);
+		}
+		return countDistinctComplexes(reactantLists[reactantIndex]);
 	}
 
-	if (contextCountsPerComplex[reactantIndex] &&
-			!isPopulationType[reactantIndex]) {
-		return countDistinctComplexes(reactantLists[reactantIndex]);
+	if (reactantIndex==(unsigned)DORreactantIndex1) {
+		return reactantTree1->size();
+	}
+	else if (reactantIndex==(unsigned)DORreactantIndex2) {
+		return reactantTree2->size();
 	}
 
 	return isPopulationType[reactantIndex] ?
@@ -2523,7 +2627,23 @@ double DOR2RxnClass::evaluateLocalFunctions2(MappingSet *ms)
 
 double DOR2RxnClass::update_a() {
 	refreshTimeDependentLocalFunctions();
-	if (globalObsDirty) {
+	bool reactantCountDirty = false;
+	const bool tracksReactantCount =
+		(cf1 != nullptr && cf1->getNumOfReactantCounts() > 0) ||
+		(cf2 != nullptr && cf2->getNumOfReactantCounts() > 0);
+	if (tracksReactantCount) {
+		if (lastEvaluatedReactantCounts.size() != n_reactants) {
+			lastEvaluatedReactantCounts.resize(n_reactants, -1);
+		}
+		for (unsigned int r = 0; r < n_reactants; ++r) {
+			const int currentCount = getCorrectedReactantCount(r);
+			if (lastEvaluatedReactantCounts[r] != currentCount) {
+				lastEvaluatedReactantCounts[r] = currentCount;
+				reactantCountDirty = true;
+			}
+		}
+	}
+	if (globalObsDirty || reactantCountDirty) {
 		globalObsDirty = false;
 		for (int i = 0; i < reactantTree1->size(); ++i) {
 			MappingSet *ms = reactantTree1->getMappingSetByIndex(static_cast<unsigned int>(i));
@@ -2545,13 +2665,13 @@ double DOR2RxnClass::update_a() {
 	//cout << "baseRate=" << baseRate << endl;
 	for (unsigned int i=0; i<n_reactants; i++) {
 		if (i==(unsigned int)DORreactantIndex1) {
-			a *= contextCountsPerComplex[i]
+			a *= countsOncePerComplex(i)
 					? perComplexRateFactorSum(reactantTree1)
 					: reactantTree1->getRateFactorSum();
 			//cout << i << ":rateFactorSum1=" << reactantTree1->getRateFactorSum() << endl;
 		}
 		else if (i==(unsigned int)DORreactantIndex2) {
-			a *= contextCountsPerComplex[i]
+			a *= countsOncePerComplex(i)
 					? perComplexRateFactorSum(reactantTree2)
 					: reactantTree2->getRateFactorSum();
 			//cout << i << ":rateFactorSum2=" << reactantTree2->getRateFactorSum() << endl;
@@ -2561,6 +2681,7 @@ double DOR2RxnClass::update_a() {
 			//cout << i << ":ReactantCount=" << (double)getCorrectedReactantCount(i) << endl;
 		}
 	}
+	a *= siblingComplexScaleFactor(DORreactantIndex1, DORreactantIndex2);
 	//cout << "update_a=" << a << endl;
 	return a;
 }
@@ -2609,11 +2730,11 @@ double DOR2RxnClass::exactRuleMonkey_a()
 		validCombinations = 1.0;
 	} else if (n_reactants == 1) {
 		if (0 == DORreactantIndex1) {
-			validCombinations = contextCountsPerComplex[0]
+			validCombinations = countsOncePerComplex(0)
 					? perComplexRateFactorSum(reactantTree1)
 					: reactantTree1->getRateFactorSum();
 		} else if (0 == DORreactantIndex2) {
-			validCombinations = contextCountsPerComplex[0]
+			validCombinations = countsOncePerComplex(0)
 					? perComplexRateFactorSum(reactantTree2)
 					: reactantTree2->getRateFactorSum();
 		} else {
@@ -2624,26 +2745,28 @@ double DOR2RxnClass::exactRuleMonkey_a()
 		static thread_local vector<int> idx0, idx1;
 		auto collectFor = [&](int r, vector<MappingSet*> &reps, vector<int> &idx) {
 			if (r == DORreactantIndex1)
-				collectReactantRepresentatives(reactantTree1, contextCountsPerComplex[r], reps, &idx);
+				collectReactantRepresentatives(reactantTree1, countsOncePerComplex(r), reps, &idx);
 			else if (r == DORreactantIndex2)
-				collectReactantRepresentatives(reactantTree2, contextCountsPerComplex[r], reps, &idx);
+				collectReactantRepresentatives(reactantTree2, countsOncePerComplex(r), reps, &idx);
 			else
-				collectReactantRepresentatives(reactantLists[r], contextCountsPerComplex[r], reps, &idx);
+				collectReactantRepresentatives(reactantLists[r], countsOncePerComplex(r), reps, &idx);
 		};
 		collectFor(0, reps0, idx0);
 		collectFor(1, reps1, idx1);
 		double totalCombinations = 1.0;
 		for (unsigned int i=0; i<n_reactants; i++) {
 			if (i==(unsigned int)DORreactantIndex1) {
-				totalCombinations *= contextCountsPerComplex[i]
+				totalCombinations *= countsOncePerComplex(i)
 						? perComplexRateFactorSum(reactantTree1)
 						: reactantTree1->getRateFactorSum();
 			} else if (i==(unsigned int)DORreactantIndex2) {
-				totalCombinations *= contextCountsPerComplex[i]
+				totalCombinations *= countsOncePerComplex(i)
 						? perComplexRateFactorSum(reactantTree2)
 						: reactantTree2->getRateFactorSum();
 			} else {
-				totalCombinations*=(double)getCorrectedReactantCount(i);
+				totalCombinations *= (double)(countsOncePerComplex(i)
+						? countSelfDistinctComplexes(i)
+						: getCorrectedReactantCount(i));
 			}
 		}
 
@@ -2669,17 +2792,18 @@ double DOR2RxnClass::exactRuleMonkey_a()
 		validCombinations = 1.0;
 		for (unsigned int i=0; i<n_reactants; i++) {
 			if (i==(unsigned int)DORreactantIndex1) {
-				validCombinations *= contextCountsPerComplex[i]
+				validCombinations *= countsOncePerComplex(i)
 						? perComplexRateFactorSum(reactantTree1)
 						: reactantTree1->getRateFactorSum();
 			} else if (i==(unsigned int)DORreactantIndex2) {
-				validCombinations *= contextCountsPerComplex[i]
+				validCombinations *= countsOncePerComplex(i)
 						? perComplexRateFactorSum(reactantTree2)
 						: reactantTree2->getRateFactorSum();
 			} else {
 				validCombinations*=(double)getCorrectedReactantCount(i);
 			}
 		}
+		validCombinations *= siblingComplexScaleFactor(DORreactantIndex1, DORreactantIndex2);
 	}
 
 	return validCombinations * baseRate;
@@ -2693,7 +2817,7 @@ void DOR2RxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 			if( i!=(unsigned)DORreactantIndex1 && i!=(unsigned)DORreactantIndex2) {
 				if ( isPopulationType[i] ) {
 					reactantLists[i]->pickRandomFromPopulation(mappingSet[i], system->getMappingRNG());
-				} else if ( contextCountsPerComplex[i] ) {
+				} else if ( countsOncePerComplex(i) ) {
 					pickRandomPerComplex(reactantLists[i], mappingSet[i], system->getMappingRNG());
 				} else {
 					reactantLists[i]->pickRandom(mappingSet[i], system->getMappingRNG());
@@ -2701,7 +2825,7 @@ void DOR2RxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 			}
 		}
 
-		if (contextCountsPerComplex[DORreactantIndex1]) {
+		if (countsOncePerComplex(DORreactantIndex1)) {
 			double r1 = system->getRNG().random(perComplexRateFactorSum(reactantTree1));
 			pickPerComplexFromTree(reactantTree1, mappingSet[DORreactantIndex1], r1);
 		} else {
@@ -2709,7 +2833,7 @@ void DOR2RxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 			reactantTree1->pickReactantFromValue(mappingSet[DORreactantIndex1], r1, 1.0);
 		}
 
-		if (contextCountsPerComplex[DORreactantIndex2]) {
+		if (countsOncePerComplex(DORreactantIndex2)) {
 			double r2 = system->getRNG().random(perComplexRateFactorSum(reactantTree2));
 			pickPerComplexFromTree(reactantTree2, mappingSet[DORreactantIndex2], r2);
 		} else {
@@ -2727,11 +2851,11 @@ void DOR2RxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 	static thread_local vector<int> idx0, idx1;
 	auto collectFor = [&](int r, vector<MappingSet*> &reps, vector<int> &idx) {
 		if (r == DORreactantIndex1)
-			collectReactantRepresentatives(reactantTree1, contextCountsPerComplex[r], reps, &idx);
+			collectReactantRepresentatives(reactantTree1, countsOncePerComplex(r), reps, &idx);
 		else if (r == DORreactantIndex2)
-			collectReactantRepresentatives(reactantTree2, contextCountsPerComplex[r], reps, &idx);
+			collectReactantRepresentatives(reactantTree2, countsOncePerComplex(r), reps, &idx);
 		else
-			collectReactantRepresentatives(reactantLists[r], contextCountsPerComplex[r], reps, &idx);
+			collectReactantRepresentatives(reactantLists[r], countsOncePerComplex(r), reps, &idx);
 	};
 	collectFor(0, reps0, idx0);
 	collectFor(1, reps1, idx1);
@@ -2792,7 +2916,7 @@ void DOR2RxnClass::pickMappingSets(double randNumber) const
 		if( i!=(unsigned)DORreactantIndex1 && i!=(unsigned)DORreactantIndex2) {
 			if ( isPopulationType[i] ) {
 				reactantLists[i]->pickRandomFromPopulation(mappingSet[i], system->getMappingRNG());
-			} else if ( contextCountsPerComplex[i] ) {
+			} else if ( countsOncePerComplex(i) ) {
 				pickRandomPerComplex(reactantLists[i], mappingSet[i], system->getMappingRNG());
 			} else {
 				reactantLists[i]->pickRandom(mappingSet[i], system->getMappingRNG());
@@ -2800,7 +2924,7 @@ void DOR2RxnClass::pickMappingSets(double randNumber) const
 		}
 	}
 
-	if (contextCountsPerComplex[DORreactantIndex1]) {
+	if (countsOncePerComplex(DORreactantIndex1)) {
 		double randNumber1 = system->getRNG().random( perComplexRateFactorSum(reactantTree1) );
 		pickPerComplexFromTree( reactantTree1, mappingSet[DORreactantIndex1], randNumber1 );
 	} else {
@@ -2808,7 +2932,7 @@ void DOR2RxnClass::pickMappingSets(double randNumber) const
 		reactantTree1->pickReactantFromValue( mappingSet[DORreactantIndex1], randNumber1, 1.0);
 	}
 
-	if (contextCountsPerComplex[DORreactantIndex2]) {
+	if (countsOncePerComplex(DORreactantIndex2)) {
 		double randNumber2 = system->getRNG().random( perComplexRateFactorSum(reactantTree2) );
 		pickPerComplexFromTree( reactantTree2, mappingSet[DORreactantIndex2], randNumber2 );
 	} else {

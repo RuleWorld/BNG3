@@ -670,6 +670,13 @@ class EventTranslationContext:
     delayed_volume_snapshots: Mapping[
         Tuple[str, str, str], Tuple[str, Tuple[str, ...]]
     ] = field(default_factory=dict)
+    or_trigger_vars: Mapping[
+        Tuple[str, str], Tuple[str, Tuple[str, ...]]
+    ] = field(default_factory=dict)
+    resolve_assignment_rule_expression: Callable[[str], Optional[str]] = (
+        lambda _identifier: None
+    )
+    is_algebraic_state: Callable[[str], bool] = lambda _identifier: False
 
     @property
     def resolveSpeciesPattern(self):
@@ -3104,7 +3111,10 @@ def _native_static_text(
 
 
 def _native_continuous_expression(
-    expression: str, context: EventTranslationContext
+    expression: str,
+    context: EventTranslationContext,
+    *,
+    allow_delay: bool = False,
 ) -> Optional[Tuple[str, bool, bool]]:
     """Render a continuous SBML expression over native state and constants."""
     expanded = context.expand_functions(str(expression or "").strip())
@@ -3156,10 +3166,17 @@ def _native_continuous_expression(
             raise ValueError(f"non-static identifier {node.id}")
 
         def visit_Call(self, node: ast.Call) -> ast.AST:
-            if not isinstance(node.func, ast.Name) or node.func.id.lower() not in {
-                "abs",
-                "floor",
-            }:
+            nonlocal has_state
+            if not isinstance(node.func, ast.Name):
+                raise ValueError("unsupported continuous trigger function")
+            func_id = node.func.id.lower()
+            if func_id == "delay":
+                if not allow_delay or len(node.args) != 2:
+                    raise ValueError("unsupported continuous delay call")
+                has_state = True
+                node.args = [self.visit(argument) for argument in node.args]
+                return node
+            if func_id not in {"abs", "floor"}:
                 raise ValueError("unsupported continuous trigger function")
             node.args = [self.visit(argument) for argument in node.args]
             return node
@@ -3189,6 +3206,7 @@ _NATIVE_VALUE_CALLS = {
     "sqrt",
     "ln",
     "root",
+    "delay",
     "gt",
     "lt",
     "geq",
@@ -3345,29 +3363,112 @@ def complement_negated_comparison(trigger: str) -> str:
     return f"{_COMPARISON_COMPLEMENTS[operator]}({arguments_text})"
 
 
+def _extract_affine_time(
+    expression: str, context: EventTranslationContext
+) -> Optional[Tuple[float, float]]:
+    """Return ``(slope, offset)`` for ``slope * time + offset`` when ``slope != 0``."""
+
+    expanded = context.expand_functions(str(expression or "").strip()).replace("^", "**")
+    if not expanded:
+        return None
+    try:
+        tree = ast.parse(expanded, mode="eval").body
+    except (TypeError, ValueError, SyntaxError):
+        return None
+
+    def eval_affine(node: ast.AST) -> Optional[Tuple[float, float]]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            val = float(node.value)
+            return (0.0, val) if math.isfinite(val) else None
+        if isinstance(node, ast.Name):
+            if node.id.lower() in {"time", "t"}:
+                return (1.0, 0.0)
+            if (
+                context.resolve_native_state(node.id) is not None
+                or context.resolve_native_assignment_function(node.id) is not None
+                or context.resolve_explicit_rate_rule_expression(node.id) is not None
+            ):
+                return None
+            folded = _native_fold_term_text(node.id, context)
+            if folded is not None and math.isfinite(folded):
+                return (0.0, float(folded))
+            return None
+        if isinstance(node, ast.UnaryOp):
+            inner = eval_affine(node.operand)
+            if inner is None:
+                return None
+            if isinstance(node.op, ast.UAdd):
+                return inner
+            if isinstance(node.op, ast.USub):
+                return (-inner[0], -inner[1])
+            return None
+        if isinstance(node, ast.BinOp):
+            left = eval_affine(node.left)
+            right = eval_affine(node.right)
+            if left is None or right is None:
+                return None
+            a1, b1 = left
+            a2, b2 = right
+            if isinstance(node.op, ast.Add):
+                res = (a1 + a2, b1 + b2)
+            elif isinstance(node.op, ast.Sub):
+                res = (a1 - a2, b1 - b2)
+            elif isinstance(node.op, ast.Mult):
+                if a1 != 0.0 and a2 != 0.0:
+                    return None
+                if a1 == 0.0:
+                    res = (b1 * a2, b1 * b2)
+                else:
+                    res = (a1 * b2, b1 * b2)
+            elif isinstance(node.op, ast.Div):
+                if a2 != 0.0 or b2 == 0.0:
+                    return None
+                res = (a1 / b2, b1 / b2)
+            else:
+                return None
+            if math.isfinite(res[0]) and math.isfinite(res[1]):
+                return res
+            return None
+        return None
+
+    parsed = eval_affine(tree)
+    if parsed is None or parsed[0] == 0.0:
+        return None
+    return parsed
+
+
 def _native_time_against_static(
     left_text: str, right_text: str, context: EventTranslationContext
 ) -> bool:
-    """True when one side is the time symbol and the other a static value.
+    """True when one side is affine in time and the other a static value.
 
-    Time increases at rate one, so ``time >= c`` and ``time <= c`` cross
-    their threshold transversally: a non-strict comparison of time against
-    a static value has no tangential contact, and its rising edge is the
-    root of ``time - c``.
+    Time increases at rate one, so affine time comparisons cross their
+    threshold transversally: a non-strict comparison of affine time against a
+    static value has no tangential contact, and its rising edge is the root of
+    ``a * time + b - c``.
     """
 
-    def is_time(text: str) -> bool:
-        return _strip_outer_parens(text).strip().lower() in {"time", "t"}
+    def is_time_affine(text: str) -> bool:
+        stripped = _strip_outer_parens(text).strip()
+        if stripped.lower() in {"time", "t"}:
+            return True
+        return _extract_affine_time(stripped, context) is not None
 
     if context.scheduled_events_present:
         # The other events are scheduled actions, which split the run into
         # phases at fixed times; a native fixed-time trigger at a phase
         # boundary has no defined order relative to them.
         return False
-    if is_time(left_text):
-        return _native_static_text(right_text, context) is not None
-    if is_time(right_text):
-        return _native_static_text(left_text, context) is not None
+    if is_time_affine(left_text):
+        return (
+            _native_static_text(right_text, context) is not None
+            or _native_fold_term_text(right_text, context) is not None
+        )
+    if is_time_affine(right_text):
+        return (
+            _native_static_text(left_text, context) is not None
+            or _native_fold_term_text(left_text, context) is not None
+        )
     return False
 
 
@@ -3620,6 +3721,7 @@ def _native_state_is_monotone(
     event: SBMLEvent,
     context: EventTranslationContext,
     threshold: Optional[float] = None,
+    _visited: Optional[Set[str]] = None,
 ) -> bool:
     """True when the state has a provably monotone trajectory.
 
@@ -3670,10 +3772,164 @@ def _native_state_is_monotone(
             and math.isfinite(float(squared_slope))
         ):
             return float(squared_slope) >= 0.0
+    explicit_rate = context.resolve_explicit_rate_rule_expression(identifier)
+    if explicit_rate is not None:
+        # dX/dt = a * X + b with finite constants a, b has solution whose derivative
+        # is (a*X0 + b) * exp(a*t), so it never reverses sign between events.
+        try:
+            rate_ast = ast.parse(
+                context.expand_functions(explicit_rate).replace("^", "**"), mode="eval"
+            ).body
+        except (TypeError, ValueError, SyntaxError):
+            rate_ast = None
+        if rate_ast is not None:
+            ident_std = standardize_name(identifier)
+
+            def _rate_linear(node: ast.AST) -> Optional[Tuple[float, float]]:
+                if isinstance(node, ast.Constant) and isinstance(
+                    node.value, (int, float)
+                ):
+                    v = float(node.value)
+                    return (0.0, v) if math.isfinite(v) else None
+                if isinstance(node, ast.Name):
+                    if node.id == identifier or standardize_name(node.id) == ident_std:
+                        return (1.0, 0.0)
+                    v = _native_fold_term_text(node.id, context)
+                    if v is not None and math.isfinite(v):
+                        return (0.0, float(v))
+                    return None
+                if isinstance(node, ast.UnaryOp):
+                    inner = _rate_linear(node.operand)
+                    if inner is None:
+                        return None
+                    if isinstance(node.op, ast.UAdd):
+                        return inner
+                    if isinstance(node.op, ast.USub):
+                        return (-inner[0], -inner[1])
+                    return None
+                if isinstance(node, ast.BinOp):
+                    l = _rate_linear(node.left)
+                    r = _rate_linear(node.right)
+                    if l is None or r is None:
+                        return None
+                    la, lb = l
+                    ra, rb = r
+                    if isinstance(node.op, ast.Add):
+                        return (la + ra, lb + rb)
+                    if isinstance(node.op, ast.Sub):
+                        return (la - ra, lb - rb)
+                    if isinstance(node.op, ast.Mult):
+                        if la != 0.0 and ra != 0.0:
+                            return None
+                        if la == 0.0:
+                            return (lb * ra, lb * rb)
+                        return (la * rb, lb * rb)
+                    if isinstance(node.op, ast.Div) and ra == 0.0 and rb != 0.0:
+                        return (la / rb, lb / rb)
+                return None
+
+            parsed_rate = _rate_linear(rate_ast)
+            if (
+                parsed_rate is not None
+                and math.isfinite(parsed_rate[0])
+                and math.isfinite(parsed_rate[1])
+            ):
+                return True
     if threshold is not None and math.isfinite(float(threshold)):
-        return _native_piecewise_time_rate_crosses_transversally(
+        if _native_piecewise_time_rate_crosses_transversally(
             identifier, float(threshold), event, context
-        )
+        ):
+            return True
+    if not context.unapplied_algebraic_rule and context.is_algebraic_state(identifier):
+        return True
+    assign_expr = context.resolve_assignment_rule_expression(identifier)
+    if assign_expr is not None:
+        visited = set(_visited or ())
+        if identifier not in visited:
+            visited.add(identifier)
+            try:
+                tree = ast.parse(
+                    context.expand_functions(assign_expr).replace("^", "**"), mode="eval"
+                ).body
+            except (TypeError, ValueError, SyntaxError):
+                tree = None
+
+            def extract_linear_terms(
+                node: ast.AST,
+            ) -> Optional[Tuple[float, Dict[str, float]]]:
+                if isinstance(node, ast.Constant) and isinstance(
+                    node.value, (int, float)
+                ):
+                    val = float(node.value)
+                    return (val, {}) if math.isfinite(val) else None
+                if isinstance(node, ast.Name):
+                    folded = _native_fold_term_text(node.id, context)
+                    if (
+                        folded is not None
+                        and math.isfinite(folded)
+                        and context.resolve_native_state(node.id) is None
+                        and context.resolve_assignment_rule_expression(node.id) is None
+                        and context.resolve_explicit_rate_rule_expression(node.id) is None
+                        and not context.is_algebraic_state(node.id)
+                    ):
+                        return (float(folded), {})
+                    return (0.0, {node.id: 1.0})
+                if isinstance(node, ast.UnaryOp):
+                    inner = extract_linear_terms(node.operand)
+                    if inner is None:
+                        return None
+                    if isinstance(node.op, ast.UAdd):
+                        return inner
+                    if isinstance(node.op, ast.USub):
+                        return (-inner[0], {k: -v for k, v in inner[1].items()})
+                    return None
+                if isinstance(node, ast.BinOp):
+                    left = extract_linear_terms(node.left)
+                    right = extract_linear_terms(node.right)
+                    if left is None or right is None:
+                        return None
+                    lc, lt = left
+                    rc, rt = right
+                    if isinstance(node.op, ast.Add):
+                        merged = dict(lt)
+                        for k, v in rt.items():
+                            merged[k] = merged.get(k, 0.0) + v
+                        return (lc + rc, {k: v for k, v in merged.items() if v != 0.0})
+                    if isinstance(node.op, ast.Sub):
+                        merged = dict(lt)
+                        for k, v in rt.items():
+                            merged[k] = merged.get(k, 0.0) - v
+                        return (lc - rc, {k: v for k, v in merged.items() if v != 0.0})
+                    if isinstance(node.op, ast.Mult):
+                        if not lt:
+                            return (lc * rc, {k: lc * v for k, v in rt.items()})
+                        if not rt:
+                            return (lc * rc, {k: rc * v for k, v in lt.items()})
+                        return None
+                    if isinstance(node.op, ast.Div) and not rt and rc != 0.0:
+                        return (lc / rc, {k: v / rc for k, v in lt.items()})
+                return None
+
+            linear = extract_linear_terms(tree) if tree is not None else None
+            if linear is not None and linear[1]:
+                active_monotone = 0
+                ok = True
+                for dep_id in linear[1]:
+                    if dep_id.lower() in {"time", "t"}:
+                        active_monotone += 1
+                        continue
+                    dep_affine = context.resolve_affine_rate_for_event(dep_id, event)
+                    if dep_affine is not None and dep_affine[1] == 0.0:
+                        continue
+                    if dep_id not in visited and _native_state_is_monotone(
+                        dep_id, event, context, None, visited
+                    ):
+                        active_monotone += 1
+                        continue
+                    ok = False
+                    break
+                if ok and active_monotone == 1:
+                    return True
     return False
 
 
@@ -3983,8 +4239,17 @@ def _native_trigger_expression(
     stochastic = str(context.method or "ode").lower() in {"ssa", "stochastic"}
     if operator == "eq":
         if _native_time_against_static(left_text, right_text, context):
-            threshold = right_text if left_text.lower() in {"time", "t"} else left_text
-            instant = _native_fold_term_text(threshold, context)
+            left_aff = _extract_affine_time(left_text, context)
+            right_aff = _extract_affine_time(right_text, context)
+            instant: Optional[float] = None
+            if left_aff is not None and right_aff is None:
+                rhs_val = _native_fold_term_text(right_text, context)
+                if rhs_val is not None and math.isfinite(rhs_val):
+                    instant = (rhs_val - left_aff[1]) / left_aff[0]
+            elif right_aff is not None and left_aff is None:
+                lhs_val = _native_fold_term_text(left_text, context)
+                if lhs_val is not None and math.isfinite(lhs_val):
+                    instant = (lhs_val - right_aff[1]) / right_aff[0]
             if instant is not None and math.isfinite(instant):
                 # A positive, fixed clock instant produces one rising edge. With
                 # immediate execution its subsequent falling edge cannot cancel work.
@@ -4250,7 +4515,9 @@ def _native_term_expression(
         expression = ast.unparse(LowerDistributionRoots().visit(node))
         if sign < 0:
             expression = f"-({expression})"
-        if target.amount_factor != 1.0:
+        if target.volume_observable:
+            expression = f"({expression}) * {target.volume_observable}"
+        elif target.amount_factor != 1.0:
             expression = f"({expression}) * ({_format_number(target.amount_factor)})"
         return expression
     factors = _native_multiplicative_factors(node)
@@ -4302,7 +4569,9 @@ def _native_term_expression(
             parts.append(_format_number(coefficient))
         parts.append("time")
         parts.extend(names)
-        if target.amount_factor != 1.0:
+        if target.volume_observable:
+            parts.append(target.volume_observable)
+        elif target.amount_factor != 1.0:
             parts.append(f"({_format_number(target.amount_factor)})")
         return " * ".join(parts)
     if not names and coefficient == 0:
@@ -4311,7 +4580,9 @@ def _native_term_expression(
     if coefficient != 1.0:
         parts.append(_format_number(coefficient))
     parts.extend(names)
-    if target.amount_factor != 1.0:
+    if target.volume_observable:
+        parts.append(target.volume_observable)
+    elif target.amount_factor != 1.0:
         parts.append(f"({_format_number(target.amount_factor)})")
     if not parts:
         parts.append("1")
@@ -4328,7 +4599,7 @@ def _native_value_expression(
     # Keep the narrow linear lowering above for simple expressions.  When a
     # source value is nonlinear, render the full continuous expression and
     # convert from SBML units to the native amount units exactly once.
-    continuous = _native_continuous_expression(text, context)
+    continuous = _native_continuous_expression(text, context, allow_delay=True)
     if continuous is None:
         # An assignment value is evaluated once at execution and has no
         # root, so it may also hold the comparisons, logic and ``if`` of an
@@ -4341,7 +4612,7 @@ def _native_value_expression(
         if target.amount_factor != 1.0:
             return f"({rendered}) * {_format_number(target.amount_factor)}"
         return rendered
-    if target.volume_observable:
+    if target.volume_observable and "distrib_" not in text:
         folded = _native_fold_term_text(text, context)
         if folded is not None and math.isfinite(folded):
             return f"({_format_number(folded)}) * {target.volume_observable}"
@@ -4403,15 +4674,28 @@ def _native_fixed_trigger_instant(
     if arguments is None or len(arguments) != 2:
         return None
     left_text, right_text = (_strip_outer_parens(arg) for arg in arguments)
-    time_left = left_text.strip().lower() in {"time", "t"}
-    time_right = right_text.strip().lower() in {"time", "t"}
-    if time_left == time_right:
+    left_aff = _extract_affine_time(left_text, context)
+    right_aff = _extract_affine_time(right_text, context)
+    if (left_aff is not None) == (right_aff is not None):
         return None
-    value = _native_fold_term_text(right_text if time_left else left_text, context)
-    if value is None or not math.isfinite(value):
+    if left_aff is not None:
+        other_val = _native_fold_term_text(right_text, context)
+        if other_val is None or not math.isfinite(other_val):
+            return None
+        slope, offset = left_aff
+        value = (other_val - offset) / slope
+    else:
+        assert right_aff is not None
+        other_val = _native_fold_term_text(left_text, context)
+        if other_val is None or not math.isfinite(other_val):
+            return None
+        slope, offset = right_aff
+        value = (other_val - offset) / slope
+    if not math.isfinite(value):
         return None
     if operator in {"gt", "lt"}:
-        value += -1e-9 if operator == "lt" else 1e-9
+        eff_lt = (operator == "lt") if slope > 0 else (operator == "gt")
+        value += -1e-9 if eff_lt else 1e-9
     return value
 
 
@@ -4476,56 +4760,106 @@ def _is_ssa_affine_trigger_expression(
     return check_bool(tree)
 
 
-def _split_native_or_trigger_branches(normalized_trigger: str) -> Optional[List[str]]:
-    """Split a disjunctive normalized SBML trigger into DNF branches."""
+def parse_disjunctive_trigger_ast(
+    trigger: Optional[str],
+    context: Optional[EventTranslationContext] = None,
+) -> Optional[Tuple[List[Tuple[str, str, str]], Any]]:
+    """Parse a disjunctive/boolean SBML trigger into unique inequality leaves and a boolean AST.
 
-    def _call_args(expr: str, name: str) -> Optional[List[str]]:
+    Returns ``(leaves, ast_node)`` when the normalized boolean trigger uses
+    ``or`` or ``xor`` (and contains at most 16 inequality leaves), or ``None``
+    otherwise. Each leaf is ``(operator, lhs_text, rhs_text)``.
+    """
+
+    raw = str(trigger or "").strip()
+    if not raw:
+        return None
+    normalized = (
+        _normalize_native_trigger_boolean(raw, context)
+        if context is not None
+        else _strip_outer_parens(raw)
+    )
+    if not re.search(r"\b(?:or|xor)\s*\(", normalized):
+        return None
+
+    leaves: List[Tuple[str, str, str]] = []
+    leaf_index: Dict[Tuple[str, str, str], int] = {}
+
+    def _call(expr: str) -> Optional[Tuple[str, List[str]]]:
         stripped = _strip_outer_parens(expr)
-        match = re.match(rf"^{re.escape(name)}\s*\((.*)\)$", stripped, re.DOTALL)
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$", stripped, re.DOTALL)
         if not match:
             return None
-        return _split_arguments(match.group(1))
+        args = _split_arguments(match.group(2))
+        if args is None:
+            return None
+        return match.group(1), args
 
-    def _expand(expr: str) -> Optional[List[str]]:
-        or_args = _call_args(expr, "or")
-        if or_args is not None:
-            if not or_args or len(or_args) > 8:
+    def _parse(expr: str) -> Optional[Any]:
+        stripped = _strip_outer_parens(expr)
+        call = _call(stripped)
+        if call is None:
+            return None
+        op, args = call
+        if op in {"and", "or", "xor"}:
+            if not args or len(args) > 8:
                 return None
-            out: List[str] = []
-            for arg in or_args:
-                sub = _expand(_strip_outer_parens(arg))
+            children: List[Any] = []
+            for arg in args:
+                sub = _parse(arg)
                 if sub is None:
                     return None
-                out.extend(sub)
-                if len(out) > 16:
-                    return None
-            return out
-        and_args = _call_args(expr, "and")
-        if and_args is not None:
-            if not and_args:
+                children.append(sub)
+            if op == "xor":
+                node = children[0]
+                for nxt in children[1:]:
+                    node = ("xor", (node, nxt))
+                return node
+            return (op, tuple(children))
+        if op == "not":
+            if len(args) != 1:
                 return None
-            factor_lists: List[List[str]] = []
-            total = 1
-            for arg in and_args:
-                sub = _expand(_strip_outer_parens(arg))
-                if sub is None:
+            sub = _parse(args[0])
+            return ("not", sub) if sub is not None else None
+        if op in {"lt", "leq", "gt", "geq"} and len(args) == 2:
+            key = (op, _strip_outer_parens(args[0]), _strip_outer_parens(args[1]))
+            idx = leaf_index.get(key)
+            if idx is None:
+                if len(leaves) >= 16:
                     return None
-                total *= len(sub)
-                if total > 16:
-                    return None
-                factor_lists.append(sub)
-            if total == 1:
-                return [expr]
-            branches: List[str] = []
-            for combo in itertools.product(*factor_lists):
-                branches.append(f"and({', '.join(combo)})")
-            return branches
-        return [expr]
-
-    expanded = _expand(_strip_outer_parens(normalized_trigger))
-    if expanded is None or len(expanded) <= 1:
+                idx = len(leaves)
+                leaf_index[key] = idx
+                leaves.append(key)
+            return ("leaf", idx)
         return None
-    return expanded
+
+    parsed = _parse(normalized)
+    if parsed is None or not leaves:
+        return None
+    return leaves, parsed
+
+
+def _render_disjunctive_formula(node: Any, leaf_observables: Sequence[str]) -> str:
+    """Render a parsed boolean AST into an exact {0, 1} arithmetic expression."""
+
+    kind = node[0]
+    if kind == "leaf":
+        return str(leaf_observables[node[1]])
+    if kind == "not":
+        inner = _render_disjunctive_formula(node[1], leaf_observables)
+        return f"(1 - {inner})"
+    if kind == "and":
+        parts = [_render_disjunctive_formula(child, leaf_observables) for child in node[1]]
+        return "(" + " * ".join(parts) + ")"
+    if kind == "or":
+        parts = [_render_disjunctive_formula(child, leaf_observables) for child in node[1]]
+        factors = " * ".join(f"(1 - {part})" for part in parts)
+        return f"(1 - {factors})"
+    if kind == "xor":
+        left = _render_disjunctive_formula(node[1][0], leaf_observables)
+        right = _render_disjunctive_formula(node[1][1], leaf_observables)
+        return f"({left} + {right} - 2 * {left} * {right})"
+    raise ValueError(f"unsupported disjunctive AST node: {kind}")
 
 
 def _lower_native_event(
@@ -4598,34 +4932,100 @@ def _lower_native_event(
     trigger = _native_trigger_expression(
         event, trigger_context, instantaneous=delay is None
     )
-    split_triggers: Optional[List[str]] = None
-    if trigger is None and (
-        delay is None or event.trigger_persistent is not False
-    ):
-        normalized_trig = _normalize_native_trigger_boolean(
-            event.trigger, trigger_context
-        )
-        or_branches = _split_native_or_trigger_branches(normalized_trig)
-        if or_branches:
-            lowered_branches: List[str] = []
-            for idx, branch_expr in enumerate(or_branches):
-                others = [prev for j, prev in enumerate(or_branches) if j != idx]
-                if others:
-                    guards = ", ".join(f"not({prev})" for prev in others)
-                    guarded = f"and({branch_expr}, {guards})"
-                else:
-                    guarded = branch_expr
-                branch_event = replace(event, trigger=guarded)
-                rendered_branch = _native_trigger_expression(
-                    branch_event, trigger_context, instantaneous=delay is None
+    aux_entries: List[NativeEventEntry] = []
+    or_all_triggers: List[str] = []
+    if trigger is None:
+        disj_parsed = parse_disjunctive_trigger_ast(event.trigger, trigger_context)
+        if disj_parsed is None:
+            return None
+        leaves, bool_ast = disj_parsed
+        event_key = (str(event.id or ""), str(event.trigger or ""))
+        or_spec = context.or_trigger_vars.get(event_key)
+        if or_spec is None:
+            return None
+        gate_var, leaf_vars = or_spec
+        if len(leaf_vars) != len(leaves):
+            return None
+        gate_target = context.resolve_native_state(gate_var)
+        if gate_target is None:
+            return None
+        leaf_targets: List[NativeStateTarget] = []
+        leaf_conditions: List[Tuple[str, str]] = []
+        for (op, lhs, rhs), p_var in zip(leaves, leaf_vars):
+            p_target = context.resolve_native_state(p_var)
+            if p_target is None:
+                return None
+            rise_cond = _native_comparison_expression(
+                lhs, rhs, op, event, trigger_context
+            )
+            fall_cond = _native_comparison_expression(
+                lhs, rhs, _COMPARISON_COMPLEMENTS[op], event, trigger_context
+            )
+            if rise_cond is None or fall_cond is None:
+                return None
+            leaf_targets.append(p_target)
+            leaf_conditions.append((rise_cond, fall_cond))
+        idx_match = re.search(r"(\d+)$", gate_var)
+        base_idx = (int(idx_match.group(1)) if idx_match else 0) * 64
+        base_id = event.id or "event"
+        for m, (p_target, (rise_cond, fall_cond)) in enumerate(
+            zip(leaf_targets, leaf_conditions)
+        ):
+            p_obs = p_target.observable
+            rise_trig = f"({rise_cond}) && ({p_obs} < 0.5)"
+            fall_trig = f"({fall_cond}) && ({p_obs} > 0.5)"
+            or_all_triggers.extend((rise_trig, fall_trig))
+            aux_entries.append(
+                NativeEventEntry(
+                    identifier=f"{base_id}__or_rise_{m}",
+                    trigger=rise_trig,
+                    initial_value=False,
+                    persistent=True,
+                    use_values_from_trigger_time=True,
+                    delay=None,
+                    priority=_format_number(1e13 + base_idx + 2 * m),
+                    assignments=((p_obs, "1"),),
                 )
-                if rendered_branch is None:
-                    lowered_branches = []
-                    break
-                lowered_branches.append(rendered_branch)
-            if lowered_branches:
-                split_triggers = lowered_branches
-    if trigger is None and not split_triggers:
+            )
+            aux_entries.append(
+                NativeEventEntry(
+                    identifier=f"{base_id}__or_fall_{m}",
+                    trigger=fall_trig,
+                    initial_value=False,
+                    persistent=True,
+                    use_values_from_trigger_time=True,
+                    delay=None,
+                    priority=_format_number(1e13 + base_idx + 2 * m + 1),
+                    assignments=((p_obs, "0"),),
+                )
+            )
+        d_expr = _render_disjunctive_formula(
+            bool_ast, [target_item.observable for target_item in leaf_targets]
+        )
+        gate_obs = gate_target.observable
+        if event.trigger_initial_value is False:
+            gate_trig = f"(time >= 0) && ({gate_obs} < 0.5)"
+            gate_pers = True
+            gate_id = f"{base_id}__or_gate"
+        else:
+            gate_trig = f"(({d_expr}) < 0.5) && ({gate_obs} < 0.5)"
+            gate_pers = False
+            gate_id = f"{base_id}__or_arm"
+        aux_entries.append(
+            NativeEventEntry(
+                identifier=gate_id,
+                trigger=gate_trig,
+                initial_value=False,
+                persistent=gate_pers,
+                use_values_from_trigger_time=True,
+                delay=None,
+                priority=_format_number(1e12 + base_idx),
+                assignments=((gate_obs, "1"),),
+            )
+        )
+        trigger = f"({gate_obs} >= 0.5) && (({d_expr}) >= 0.5)"
+        or_all_triggers.extend((gate_trig, trigger))
+    if trigger is None:
         return None
     if (
         is_ssa
@@ -4633,7 +5033,7 @@ def _lower_native_event(
         and ssa_continuous_observables
         and any(
             not _is_ssa_affine_trigger_expression(trig, ssa_continuous_observables)
-            for trig in (split_triggers or [trigger])
+            for trig in (or_all_triggers or [trigger])
         )
     ):
         return None
@@ -4731,6 +5131,7 @@ def _lower_native_event(
         trigger_assignments.append((arm_target.observable, "1"))
         apply_assignments.append((arm_target.observable, "0"))
         return [
+            *aux_entries,
             NativeEventEntry(
                 identifier=event.id or "event",
                 trigger=trigger,
@@ -4775,20 +5176,18 @@ def _lower_native_event(
             if value is None:
                 return None
             assignments.append((target.observable, value))
-    active_triggers = split_triggers or [trigger]
-    base_id = event.id or "event"
     return [
+        *aux_entries,
         NativeEventEntry(
-            identifier=base_id if len(active_triggers) == 1 else f"{base_id}__or_{idx + 1}",
-            trigger=branch_trigger,
+            identifier=event.id or "event",
+            trigger=trigger,
             initial_value=event.trigger_initial_value is not False,
             persistent=event.trigger_persistent is not False,
             use_values_from_trigger_time=use_trigger_values,
             delay=delay,
             priority=priority,
             assignments=tuple(assignments),
-        )
-        for idx, branch_trigger in enumerate(active_triggers)
+        ),
     ]
 
 
@@ -4972,7 +5371,9 @@ def synthesize_event_actions(
             re.search(r"\bdistrib_[A-Za-z0-9_]+\s*\(", _event_assignment(item)[1])
             for item in event.assignments
         )
-        if has_distribution_draw:
+        if has_distribution_draw or str(getattr(event, "id", "") or "").startswith(
+            "__distrib_ia_"
+        ):
             distribution_events.append(event)
         else:
             remaining_events.append(event)

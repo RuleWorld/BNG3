@@ -445,6 +445,22 @@ void EnergyFunction::updateEnergiesFromSystem(const System *s) {
             }
         }
     }
+    if (!barrierEntries.empty()) {
+        bng::compile::energy::BarrierTable updatedTable;
+        for (auto &entry : barrierEntries) {
+            double val = entry.staticValue;
+            if (entry.evaluator) {
+                const double evalVal = entry.evaluator(params);
+                if (std::isfinite(evalVal)) {
+                    val = evalVal;
+                    entry.staticValue = evalVal;
+                }
+            }
+            std::string diagnostic;
+            updatedTable.add(entry.key, val, entry.label, diagnostic);
+        }
+        barrierTable = std::move(updatedTable);
+    }
 }
 
 double EnergyFunction::barrierForBinding(

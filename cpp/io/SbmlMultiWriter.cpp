@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <numeric>
 #include <sstream>
 #include <cctype>
 #include <stdexcept>
@@ -15,6 +16,7 @@
 #include "engine/DelayedSemanticsGuard.hpp"
 #include "SbmlUnitWriter.hpp"
 #include "SbmlWriter.hpp"
+#include "io/NetWriter.hpp"
 #include "compile/TotalRate.hpp"
 #include "compile/Pattern.hpp"
 #include <map>
@@ -283,6 +285,22 @@ struct MultiObservableSpecies {
     std::vector<std::pair<std::string, std::string>> added;   // (text, id)
 };
 
+std::string multiSeedPatternText(const bng::ast::SeedSpecies& seed) {
+    const auto& pat = seed.getPattern();
+    const auto& comp = seed.getCompartment();
+    if (comp.empty()) return pat;
+    try {
+        const auto parsed = MultiPattern::parse(pat);
+        if (!parsed.compartment().empty()) return pat;
+        for (const auto& m : parsed.molecules()) {
+            if (!m.compartment.empty()) return pat;
+        }
+    } catch (const std::exception&) {
+        return pat;
+    }
+    return "@" + comp + ":" + pat;
+}
+
 std::string multiPatternIdentityKey(const bng::ast::Model& model,
                                     const std::string& pattern) {
     const auto key = [](const bng::ast::SpeciesGraph& graph,
@@ -294,7 +312,7 @@ std::string multiPatternIdentityKey(const bng::ast::Model& model,
                "|prefix=" + (compartmentPrefix ? "1" : "0");
     };
     for (const auto& seed : model.getSeedSpecies()) {
-        if (seed.getPattern() == pattern) {
+        if (multiSeedPatternText(seed) == pattern) {
             return key(bng::ast::SpeciesGraph(seed.getGraph()), seed.getCompartment(), false);
         }
     }
@@ -321,7 +339,7 @@ std::string multiPatternSpeciesId(const bng::ast::Model& model,
                                   const std::string& fallback) {
     const auto identity = multiPatternIdentityKey(model, pattern);
     for (std::size_t index = 0; index < model.getSeedSpecies().size(); ++index) {
-        if (multiPatternIdentityKey(model, model.getSeedSpecies()[index].getPattern()) == identity) {
+        if (multiPatternIdentityKey(model, multiSeedPatternText(model.getSeedSpecies()[index])) == identity) {
             return "S" + std::to_string(index + 1);
         }
     }
@@ -345,7 +363,7 @@ std::string multiPatternSpeciesId(const bng::ast::Model& model,
 MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
     std::map<std::string, std::string> known;
     for (std::size_t index = 0; index < model.getSeedSpecies().size(); ++index) {
-        known.emplace(multiPatternIdentityKey(model, model.getSeedSpecies()[index].getPattern()),
+        known.emplace(multiPatternIdentityKey(model, multiSeedPatternText(model.getSeedSpecies()[index])),
                       "S" + std::to_string(index + 1));
     }
     for (std::size_t index = 0; index < model.getReactionRules().size(); ++index) {
@@ -436,13 +454,39 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
         return found->second;
     };
 
+    const auto emitPatternForCompartments = [&](const std::string& patText,
+                                                 const std::string& baseId,
+                                                 std::size_t weight) {
+        const auto parsed = MultiPattern::parse(patText);
+        if (!model.getCompartments().empty() &&
+            multiPatternCompartment(model, parsed).empty()) {
+            for (std::size_t c = 0; c < model.getCompartments().size(); ++c) {
+                const std::string compText =
+                    "@" + model.getCompartments()[c].getName() + ":" + patText;
+                const std::string compId = (c == 0)
+                    ? baseId
+                    : (baseId + "_c" + std::to_string(c + 1));
+                const std::string spId = registerTerm(compText, compId);
+                terms.push_back({spId, weight});
+            }
+        } else {
+            const std::string spId = registerTerm(patText, baseId);
+            terms.push_back({spId, weight});
+        }
+    };
+
     for (std::size_t index = 0; index < model.getObservables().size(); ++index) {
         const auto& observable = model.getObservables()[index];
         const bool isMolecules = (observable.getType() != "Species");
         const auto& patterns = observable.getPatterns();
         std::vector<MultiObservableTerm> terms;
         for (std::size_t p = 0; p < patterns.size(); ++p) {
-            if (!multiObservablePatternSupported(patterns[p])) continue;
+            if (!multiObservablePatternSupported(patterns[p])) {
+                throw std::invalid_argument(
+                    "SBML-Multi writer cannot represent observable '" +
+                    observable.getName() + "' pattern '" + patterns[p] +
+                    "' with stoichiometry or count quantifiers");
+            }
             const auto pat = MultiPattern::parse(patterns[p]);
             bool expandedRepeatedSite = false;
             if (isMolecules && pat.moleculeCount() == 1) {
@@ -502,21 +546,19 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
                             const std::string idJ = (j == k)
                                 ? multiObservableSpeciesId(index, p)
                                 : multiObservableSpeciesId(index, p) + "_occ" + std::to_string(j);
-                            const std::string spId = registerTerm(patJ, idJ);
                             // C(j - 1, k - 1) * k!
                             std::size_t binom = 1;
                             for (std::size_t t = 1; t < k; ++t) {
                                 binom = (binom * (j - t)) / t;
                             }
-                            terms.push_back({spId, kFact * binom});
+                            emitPatternForCompartments(patJ, idJ, kFact * binom);
                         }
                     }
                 }
             }
             if (!expandedRepeatedSite) {
-                const std::string spId = registerTerm(patterns[p], multiObservableSpeciesId(index, p));
                 const std::size_t weight = isMolecules ? multiPatternAutomorphismCount(pat) : 1;
-                terms.push_back({spId, weight});
+                emitPatternForCompartments(patterns[p], multiObservableSpeciesId(index, p), weight);
             }
         }
         result.terms.push_back(std::move(terms));
@@ -533,7 +575,7 @@ void visitMultiPatterns(const bng::ast::Model& model, Visitor visit) {
         if (visited.insert(multiPatternIdentityKey(model, text)).second) visit(text, id);
     };
     for (std::size_t index = 0; index < model.getSeedSpecies().size(); ++index) {
-        visitUnique(model.getSeedSpecies()[index].getPattern(), "S" + std::to_string(index + 1));
+        visitUnique(multiSeedPatternText(model.getSeedSpecies()[index]), "S" + std::to_string(index + 1));
     }
     for (std::size_t index = 0; index < model.getReactionRules().size(); ++index) {
         const auto& rule = model.getReactionRules()[index];
@@ -805,6 +847,129 @@ bng::ast::Expression rewriteMultiExprCalls(
     }
     return expr;
 }
+
+bool expressionContainsImplicitSaturatingMacroMulti(
+    const bng::ast::Expression& expr,
+    const bng::ast::Model& model,
+    int depth = 0) {
+    if (depth > 32) return false;
+    if (expr.kind() == bng::ast::ExpressionKind::Function ||
+        expr.kind() == bng::ast::ExpressionKind::ObservableRef) {
+        const std::string lower = bng::io::detail::toLowerAscii(expr.name());
+        const std::size_t nargs = expr.args().size();
+        if ((lower == "sat" && (nargs == 1 || nargs == 2)) ||
+            (lower == "mm" && nargs == 2) ||
+            (lower == "hill" && (nargs == 2 || nargs == 3))) {
+            return true;
+        }
+        if (expr.args().empty()) {
+            for (const auto& fn : model.getFunctions()) {
+                if (fn.getName() == expr.name() && fn.getArgs().empty()) {
+                    if (expressionContainsImplicitSaturatingMacroMulti(
+                            fn.getExpression(), model, depth + 1)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    } else if (expr.kind() == bng::ast::ExpressionKind::Identifier) {
+        if (!model.getParameters().contains(expr.name())) {
+            for (const auto& fn : model.getFunctions()) {
+                if (fn.getName() == expr.name() && fn.getArgs().empty()) {
+                    if (expressionContainsImplicitSaturatingMacroMulti(
+                            fn.getExpression(), model, depth + 1)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& child : expr.args()) {
+        if (expressionContainsImplicitSaturatingMacroMulti(child, model, depth)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool expressionContainsAnySaturatingMacroMulti(
+    const bng::ast::Expression& expr,
+    const bng::ast::Model& model,
+    int depth = 0) {
+    if (depth > 32) return false;
+    if (expr.kind() == bng::ast::ExpressionKind::Function ||
+        expr.kind() == bng::ast::ExpressionKind::ObservableRef) {
+        const std::string lower = bng::io::detail::toLowerAscii(expr.name());
+        if (lower == "sat" || lower == "mm" || lower == "hill") {
+            return true;
+        }
+        for (const auto& fn : model.getFunctions()) {
+            if (fn.getName() == expr.name() && fn.getArgs().size() == expr.args().size()) {
+                if (expressionContainsAnySaturatingMacroMulti(
+                        fn.getExpression(), model, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+    } else if (expr.kind() == bng::ast::ExpressionKind::Identifier) {
+        if (!model.getParameters().contains(expr.name())) {
+            for (const auto& fn : model.getFunctions()) {
+                if (fn.getName() == expr.name() && fn.getArgs().empty()) {
+                    if (expressionContainsAnySaturatingMacroMulti(
+                            fn.getExpression(), model, depth + 1)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& child : expr.args()) {
+        if (expressionContainsAnySaturatingMacroMulti(child, model, depth)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bng::ast::Expression substituteMultiSpeciesRefs(
+    const bng::ast::Expression& expr,
+    const std::vector<std::string>& reactantIds) {
+    using Kind = bng::ast::ExpressionKind;
+    switch (expr.kind()) {
+    case Kind::Number:
+    case Kind::TableFunction:
+        return expr;
+    case Kind::Identifier:
+        if (expr.name().rfind("__bng_sp_", 0) == 0) {
+            const auto idx = std::stoull(expr.name().substr(9));
+            if (idx < reactantIds.size()) {
+                return bng::ast::Expression::identifier(reactantIds[idx]);
+            }
+        }
+        return expr;
+    case Kind::Unary:
+        return bng::ast::Expression::unary(
+            expr.name(), substituteMultiSpeciesRefs(expr.args().front(), reactantIds));
+    case Kind::Binary:
+        return bng::ast::Expression::binary(
+            expr.name(),
+            substituteMultiSpeciesRefs(expr.args()[0], reactantIds),
+            substituteMultiSpeciesRefs(expr.args()[1], reactantIds));
+    case Kind::Function:
+    case Kind::ObservableRef: {
+        std::vector<bng::ast::Expression> args;
+        args.reserve(expr.args().size());
+        for (const auto& arg : expr.args()) {
+            args.push_back(substituteMultiSpeciesRefs(arg, reactantIds));
+        }
+        return expr.kind() == Kind::Function
+            ? bng::ast::Expression::function(expr.name(), std::move(args))
+            : bng::ast::Expression::observableRef(expr.name(), std::move(args));
+    }
+    }
+    return expr;
+}
+
 } // namespace
 
 SbmlWriter::SymbolIds SbmlMultiWriter::computeMultiSymbolIds(const bng::ast::Model& model) {
@@ -1355,7 +1520,8 @@ std::string SbmlMultiWriter::writeParameters(
     const ast::Model& model, const compile::CompiledModel& compiled) {
     bool hasZeroArgFunctions = false;
     for (const auto& func : model.getFunctions()) {
-        if (func.getArgs().empty()) {
+        if (func.getArgs().empty() &&
+            !expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             hasZeroArgFunctions = true;
             break;
         }
@@ -1391,7 +1557,10 @@ std::string SbmlMultiWriter::writeParameters(
     // Zero-argument BNGL functions are Core non-constant parameters backed by
     // assignmentRules (matching SbmlWriter).
     for (const auto& func : model.getFunctions()) {
-        if (!func.getArgs().empty()) continue;
+        if (!func.getArgs().empty() ||
+            expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
+            continue;
+        }
         const auto idIt = symbols.functions.find(func.getName());
         const auto id = idIt == symbols.functions.end()
             ? makeValidSBMLId(func.getName()) : idIt->second;
@@ -1424,7 +1593,7 @@ std::string SbmlMultiWriter::writeSeedSpecies(
         const auto identity = multiPatternIdentityKey(model, text);
         for (std::size_t index = 0; index < model.getSeedSpecies().size(); ++index) {
             const auto& seed = model.getSeedSpecies()[index];
-            if (multiPatternIdentityKey(model, seed.getPattern()) != identity) continue;
+            if (multiPatternIdentityKey(model, multiSeedPatternText(seed)) != identity) continue;
             double seedAmount = seed.getAmount().evaluate([&](const std::string& name) {
                 return model.getParameters().evaluate(name);
             }, 0.0);
@@ -1556,7 +1725,8 @@ std::string SbmlMultiWriter::writeSeedSpecies(
 std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
     bool hasZeroArgFunctions = false;
     for (const auto& func : model.getFunctions()) {
-        if (func.getArgs().empty()) {
+        if (func.getArgs().empty() &&
+            !expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             hasZeroArgFunctions = true;
             break;
         }
@@ -1598,7 +1768,10 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
         sbml << "        </math>\n      </assignmentRule>\n";
     }
     for (const auto& func : model.getFunctions()) {
-        if (!func.getArgs().empty()) continue;
+        if (!func.getArgs().empty() ||
+            expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
+            continue;
+        }
         const auto idIt = symbols.functions.find(func.getName());
         const auto id = idIt == symbols.functions.end()
             ? makeValidSBMLId(func.getName()) : idIt->second;
@@ -1618,6 +1791,14 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
     std::ostringstream sbml;
     auto symbols = computeMultiSymbolIds(model);
     const auto extraGlobals = computeParameterizedFunctionExtraGlobals(model);
+    std::unordered_map<std::string, std::size_t> paramIndex;
+    for (std::size_t i = 0; i < model.getParameters().all().size(); ++i) {
+        paramIndex.emplace(model.getParameters().all()[i].getName(), i);
+    }
+    std::unordered_map<std::string, std::size_t> obsIndex;
+    for (std::size_t i = 0; i < model.getObservables().size(); ++i) {
+        obsIndex.emplace(model.getObservables()[i].getName(), i);
+    }
     sbml << "    <listOfReactions>\n";
     for (std::size_t index = 0; index < model.getReactionRules().size(); ++index) {
         const auto& rule = model.getReactionRules()[index];
@@ -1704,111 +1885,51 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
             // The semantic flag belongs to this exact rule, including
             // unnamed rules.  A name-based lookup loses absolute-flux
             // semantics when no rule name was authored.
-            const auto rateExpr = rewriteMultiExprCalls(rule.getRates()[rateIndex], extraGlobals, false);
             const auto volume = absolute ? std::string{} : multiMassActionVolume(model, reactants);
-            std::string lowerRateName;
-            if (rateExpr.kind() == ast::ExpressionKind::Function) {
-                lowerRateName = rateExpr.name();
-                std::transform(lowerRateName.begin(), lowerRateName.end(), lowerRateName.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            }
-            const bool isSaturatingMacro = !absolute &&
-                rateExpr.kind() == ast::ExpressionKind::Function &&
-                (lowerRateName == "sat" || lowerRateName == "mm" || lowerRateName == "hill");
-            if (isSaturatingMacro) {
-                const auto& args = rateExpr.args();
-                auto wrapVolume = [&](const std::string& innerMath) {
-                    if (volume.empty()) return innerMath;
-                    std::ostringstream wrapped;
-                    wrapped << "            <apply><divide/>\n" << innerMath;
+            const auto& rawRuleRate = rule.getRates()[rateIndex];
+            if (!absolute && expressionContainsAnySaturatingMacroMulti(rawRuleRate, model)) {
+                std::vector<std::size_t> dummyReactants(reactantIds.size());
+                std::iota(dummyReactants.begin(), dummyReactants.end(), 0);
+                ast::Rxn dummyRxn("", dummyReactants, {}, "");
+                bool consumedReactants = false;
+                const auto expanded = ast::partialEvaluate(
+                    detail::expandTopLevelRateExpression(
+                        rawRuleRate, dummyRxn, model.getFunctions(),
+                        paramIndex, obsIndex, consumedReactants),
+                    model.getFunctions());
+                const auto rateExpr = rewriteMultiExprCalls(
+                    substituteMultiSpeciesRefs(expanded, reactantIds),
+                    extraGlobals, false);
+                const bool multiplyReactants = !consumedReactants && !reactantIds.empty();
+                const bool hasPerm = permutationFactor != 1.0;
+                if (!volume.empty()) sbml << "            <apply><divide/>\n";
+                if (multiplyReactants || hasPerm) {
+                    sbml << "            <apply><times/>\n";
+                }
+                if (hasPerm) {
+                    sbml << "              <cn> " << std::setprecision(17)
+                         << permutationFactor << " </cn>\n";
+                }
+                sbml << SbmlWriter::exprToMathML(rateExpr, "              ", symbols);
+                if (multiplyReactants) {
+                    for (const auto& species : reactantIds) {
+                        sbml << "              <ci>" << species << "</ci>\n";
+                    }
+                }
+                if (multiplyReactants || hasPerm) {
+                    sbml << "            </apply>\n";
+                }
+                if (!volume.empty()) {
                     if (reactantIds.size() == 2) {
-                        wrapped << "              <ci>" << makeValidSBMLId(volume) << "</ci>\n";
+                        sbml << "              <ci>" << makeValidSBMLId(volume) << "</ci>\n";
                     } else {
-                        wrapped << "              <apply><power/><ci>" << makeValidSBMLId(volume)
-                                << "</ci><cn>" << (reactantIds.size() - 1) << "</cn></apply>\n";
+                        sbml << "              <apply><power/><ci>" << makeValidSBMLId(volume)
+                             << "</ci><cn>" << (reactantIds.size() - 1) << "</cn></apply>\n";
                     }
-                    wrapped << "            </apply>\n";
-                    return wrapped.str();
-                };
-                if (lowerRateName == "sat") {
-                    if (args.empty()) {
-                        throw std::invalid_argument("SBML-Multi writer cannot lower Sat without a rate constant");
-                    }
-                    if (args.size() == 1) {
-                        std::ostringstream inner;
-                        if (permutationFactor != 1.0) {
-                            inner << "            <apply><times/>\n"
-                                  << "              <cn> " << std::setprecision(17) << permutationFactor << " </cn>\n"
-                                  << SbmlWriter::exprToMathML(args[0], "              ", symbols)
-                                  << "            </apply>\n";
-                        } else {
-                            inner << SbmlWriter::exprToMathML(args[0], "            ", symbols);
-                        }
-                        sbml << wrapVolume(inner.str());
-                    } else {
-                        if (args.size() - 1 > reactantIds.size()) {
-                            throw std::invalid_argument(
-                                "SBML-Multi writer cannot lower Sat with more saturation constants than reactants");
-                        }
-                        std::ostringstream inner;
-                        inner << "            <apply><divide/>\n"
-                              << "              <apply><times/>\n";
-                        if (permutationFactor != 1.0) {
-                            inner << "                <cn> " << std::setprecision(17) << permutationFactor << " </cn>\n";
-                        }
-                        inner << SbmlWriter::exprToMathML(args[0], "                ", symbols);
-                        for (const auto& sp : reactantIds) {
-                            inner << "                <ci> " << sp << " </ci>\n";
-                        }
-                        inner << "              </apply>\n";
-                        if (args.size() == 2) {
-                            inner << "              <apply><plus/>\n"
-                                  << SbmlWriter::exprToMathML(args[1], "                ", symbols)
-                                  << "                <ci> " << reactantIds[0] << " </ci>\n"
-                                  << "              </apply>\n";
-                        } else {
-                            inner << "              <apply><times/>\n";
-                            for (std::size_t a = 1; a < args.size(); ++a) {
-                                inner << "                <apply><plus/>\n"
-                                      << SbmlWriter::exprToMathML(args[a], "                  ", symbols)
-                                      << "                  <ci> " << reactantIds[a - 1] << " </ci>\n"
-                                      << "                </apply>\n";
-                            }
-                            inner << "              </apply>\n";
-                        }
-                        inner << "            </apply>\n";
-                        sbml << wrapVolume(inner.str());
-                    }
-                } else if (lowerRateName == "mm") {
-                    if (args.size() != 2 || reactantIds.size() != 2) {
-                        throw std::invalid_argument(
-                            "SBML-Multi writer requires MM to have two constants and two reactants");
-                    }
-                    const auto St = ast::Expression::identifier(reactantIds[0]);
-                    const auto Et = ast::Expression::identifier(reactantIds[1]);
-                    const auto mmExpr = ast::Expression::function("MM", {args[0], args[1], St, Et});
-                    const auto scaled = (permutationFactor != 1.0)
-                        ? ast::Expression::binary("*", ast::Expression::number(permutationFactor), mmExpr)
-                        : mmExpr;
-                    sbml << wrapVolume(SbmlWriter::exprToMathML(scaled, "            ", symbols));
-                } else {
-                    if (args.size() != 3 || reactantIds.empty()) {
-                        throw std::invalid_argument(
-                            "SBML-Multi writer requires Hill to have three constants and at least one reactant");
-                    }
-                    const auto S = ast::Expression::identifier(reactantIds[0]);
-                    ast::Expression hillExpr = ast::Expression::function("Hill", {args[0], args[1], args[2], S});
-                    for (std::size_t rIdx = 1; rIdx < reactantIds.size(); ++rIdx) {
-                        hillExpr = ast::Expression::binary(
-                            "*", hillExpr, ast::Expression::identifier(reactantIds[rIdx]));
-                    }
-                    if (permutationFactor != 1.0) {
-                        hillExpr = ast::Expression::binary(
-                            "*", ast::Expression::number(permutationFactor), hillExpr);
-                    }
-                    sbml << wrapVolume(SbmlWriter::exprToMathML(hillExpr, "            ", symbols));
+                    sbml << "            </apply>\n";
                 }
             } else {
+                const auto rateExpr = rewriteMultiExprCalls(rawRuleRate, extraGlobals, false);
                 if (!volume.empty()) sbml << "            <apply><divide/>\n";
                 if (!absolute && (!reactantIds.empty() || permutationFactor != 1.0)) {
                     sbml << "            <apply><times/>\n";

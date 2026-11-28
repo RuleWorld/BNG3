@@ -234,7 +234,7 @@ void CompositeFunction::finalizeInitialization(System *s)
 		if(cf!=0 && cf!=this) {
 			if (cf->getNumOfArgs() == 0) {
 				cf_tempVector.push_back(cf);
-			} else if (cf->getNumOfArgs() == 1 &&
+			} else if (cf->getNumOfArgs() > 0 &&
 					   s->getLocalFunctionByName(allFuncNames[i]) == 0) {
 				argCf_tempVector.push_back(cf);
 			}
@@ -265,6 +265,15 @@ void CompositeFunction::finalizeInitialization(System *s)
 	for(int i=0; i<n_lfs; i++) {
 		lfNames[i] = lf_tempVector.at(i)->getName();
 		lfs[i] = lf_tempVector.at(i);
+	}
+	counterRefLfIndex = -1;
+	if (ctrType == "LocalFunction" && !counterLocalFuncName.empty()) {
+		for (int i = 0; i < n_lfs; ++i) {
+			if (lfNames[i] == counterLocalFuncName) {
+				counterRefLfIndex = i;
+				break;
+			}
+		}
 	}
 
 
@@ -374,10 +383,12 @@ void CompositeFunction::finalizeInitialization(System *s)
 		this->refLfValues[i]=0;
 	}
 
-	// Bind one-argument nested CompositeFunction calls (e.g. f(x) calling h(x)).
+	// Bind one-argument and multi-argument nested CompositeFunction calls (e.g. f(x) calling h(x) or g(x, y)).
 	refCfs.clear();
 	for (CompositeFunction *argCf : argCf_tempVector) {
 		const string &cfName = argCf->getName();
+		const int expectedArgs = argCf->getNumOfArgs();
+		if (expectedArgs <= 0) continue;
 		string::size_type sPos = parsedExpression.find(cfName);
 		for (; sPos != string::npos; sPos = parsedExpression.find(cfName, sPos + 1)) {
 			if (sPos > 0 && (std::isalnum(static_cast<unsigned char>(parsedExpression[sPos - 1])) ||
@@ -395,19 +406,40 @@ void CompositeFunction::finalizeInitialization(System *s)
 			const string::size_type openPar = afterName;
 			const string::size_type closePar = parsedExpression.find_first_of(')', openPar);
 			if (closePar == string::npos || closePar <= openPar) continue;
-			string possibleArg = parsedExpression.substr(openPar + 1, closePar - openPar - 1);
-			NFutil::trim(possibleArg);
-			for (unsigned int a = 0; a < n_args; ++a) {
-				if (possibleArg == argNames[a]) {
-					const string identifier = "_" + argNames[a];
-					parsedExpression.replace(openPar, closePar - openPar + 1, identifier);
-					const string refName = cfName + identifier;
-					const bool exists = std::any_of(refCfs.begin(), refCfs.end(),
-						[&](const RefComposite &existing) { return existing.refName == refName; });
-					if (!exists) {
-						refCfs.push_back(RefComposite{argCf, refName, static_cast<int>(a), 0.0});
+			const string inside = parsedExpression.substr(openPar + 1, closePar - openPar - 1);
+			vector<int> callScopes;
+			string identifier;
+			bool argsValid = true;
+			size_t tokStart = 0;
+			while (tokStart <= inside.size()) {
+				const size_t comma = inside.find(',', tokStart);
+				string part = (comma == string::npos)
+					? inside.substr(tokStart)
+					: inside.substr(tokStart, comma - tokStart);
+				NFutil::trim(part);
+				int matchedScope = -1;
+				for (unsigned int a = 0; a < n_args; ++a) {
+					if (part == argNames[a]) {
+						matchedScope = static_cast<int>(a);
+						break;
 					}
+				}
+				if (matchedScope < 0) {
+					argsValid = false;
 					break;
+				}
+				callScopes.push_back(matchedScope);
+				identifier += "_" + argNames[matchedScope];
+				if (comma == string::npos) break;
+				tokStart = comma + 1;
+			}
+			if (argsValid && static_cast<int>(callScopes.size()) == expectedArgs) {
+				parsedExpression.replace(openPar, closePar - openPar + 1, identifier);
+				const string refName = cfName + identifier;
+				const bool exists = std::any_of(refCfs.begin(), refCfs.end(),
+					[&](const RefComposite &existing) { return existing.refName == refName; });
+				if (!exists) {
+					refCfs.push_back(RefComposite{argCf, refName, std::move(callScopes), 0.0});
 				}
 			}
 		}
@@ -646,10 +678,14 @@ void CompositeFunction::addTypeIMoleculeDependency(MoleculeType *mt) {
 		// add typeI dependency, which means this local function influences
 		//  the propensity of some DOR reaction for which mt is the head template molecule.
 		lfs[i]->addTypeIMoleculeDependency(mt);
-		if ( refLfScopes[i]==LocalFunction::SPECIES ) {
-			// enable complex-scoped evaluation for this local fcn!
-			lfs[i]->setEvaluateComplexScope( true );
+	}
+	for (int i = 0; i < n_refLfs; ++i) {
+		if (refLfScopes[i] == LocalFunction::SPECIES) {
+			lfs[refLfInds[i]]->setEvaluateComplexScope(true);
 		}
+	}
+	if (counterRefLfIndex >= 0 && counterRefLfIndex < n_lfs) {
+		lfs[counterRefLfIndex]->setEvaluateComplexScope(true);
 	}
 	for (const auto &ref : refCfs) {
 		if (ref.cf != nullptr) {
@@ -712,12 +748,18 @@ double CompositeFunction::evaluateOn(Molecule **molList, int *scope, int *curRea
 	if (!refCfs.empty()) {
 		if (molList != 0 && scope != 0) {
 			for (auto &ref : refCfs) {
-				Molecule *argMol = molList[ref.scope];
-				int argSc = scope[ref.scope];
+				vector<Molecule *> argMols;
+				vector<int> argScs;
+				argMols.reserve(ref.scopes.size());
+				argScs.reserve(ref.scopes.size());
+				for (int scIdx : ref.scopes) {
+					argMols.push_back(molList[scIdx]);
+					argScs.push_back(scope[scIdx]);
+				}
 				try {
-					ref.value = ref.cf->evaluateOn(&argMol, &argSc, curReactantCounts, n_reactants);
+					ref.value = ref.cf->evaluateOn(argMols.data(), argScs.data(), curReactantCounts, n_reactants);
 				} catch (LocalFunctionException &lfe) {
-					lfe.setIndex(ref.scope);
+					if (!ref.scopes.empty()) lfe.setIndex(ref.scopes.front());
 					throw lfe;
 				}
 			}
@@ -775,6 +817,22 @@ double CompositeFunction::evaluateOn(Molecule **molList, int *scope, int *curRea
 	}
 
 
+	if (this->ctrType == "LocalFunction") {
+		if (counterRefLfIndex >= 0 && counterRefLfIndex < n_lfs &&
+			molList != 0 && scope != 0 &&
+			counterLocalScope >= 0 && static_cast<unsigned int>(counterLocalScope) < n_args) {
+			try {
+				counterLocalValue = lfs[counterRefLfIndex]->getValue(
+					molList[counterLocalScope], scope[counterLocalScope]);
+			} catch (LocalFunctionException &lfe) {
+				lfe.setIndex(counterLocalScope);
+				throw lfe;
+			}
+		} else {
+			throw std::runtime_error("CompositeFunction '" + name + "' LocalFunction TFUN counter is unbound");
+		}
+	}
+
 	// cout<<"evaluating composite function: "<<name<<endl;
 	// AS-2021
 	if (this->fileFunc==true) {
@@ -830,6 +888,14 @@ void CompositeFunction::setCounterFromParameter(System *s, string paramName) {
 	this->ctrType = "Parameter";
 	this->sysPtr = s;
 	this->counterParamName = paramName;
+}
+
+void CompositeFunction::setCounterFromLocalFunction(const string &localFuncName, int scopeArgIdx) {
+	this->ctrType = "LocalFunction";
+	this->counterLocalFuncName = localFuncName;
+	this->counterLocalScope = scopeArgIdx;
+	this->counterRefLfIndex = -1;
+	this->counterLocalValue = 0.0;
 }
 
 void CompositeFunction::addSystemPointer(System *s) {
@@ -907,6 +973,11 @@ double CompositeFunction::getCounterValue() {
 			throw std::runtime_error("NFsim function runtime error at line 823");
 		}
 		ctrVal = this->sysPtr->getParameter(counterParamName);
+	} else if (ctrType == "LocalFunction") {
+		if (counterRefLfIndex < 0) {
+			throw std::runtime_error("TFUN local observable counter is not bound for composite function " + name);
+		}
+		ctrVal = this->counterLocalValue;
 	} else {
 		cerr<<"Error preparing function "<<name<<" in class CompositeFunction!!"<<endl;
 		cerr<<"TFUN counter type '"<<ctrType<<"' is not supported."<<endl;

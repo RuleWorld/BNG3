@@ -159,7 +159,8 @@ namespace NFinput {
 			int obsType,
 			bool verbose,
 			int &suggestedTraversalLimit,
-			vector <int> *termGroupIds = nullptr);
+			vector <int> *termGroupIds = nullptr,
+			vector <int> *templateAutomorphisms = nullptr);
 
 
 

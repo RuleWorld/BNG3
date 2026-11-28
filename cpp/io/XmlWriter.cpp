@@ -2631,11 +2631,23 @@ std::string XmlWriter::writeObservables(const ast::Model& model) {
     std::ostringstream xml;
     xml << "    <ListOfObservables>\n";
 
+    const auto isCountUnique = [&](const std::string& type) {
+        const std::string key = (type == "Species")
+            ? "SpeciesObservables"
+            : "MoleculesObservables";
+        const auto found = model.getOptions().find(key);
+        return found != model.getOptions().end() && found->second == "CountUnique";
+    };
+
     for (std::size_t i = 0; i < model.getObservables().size(); ++i) {
         const auto& obs = model.getObservables()[i];
         xml << "      <Observable id=\"O" << (i + 1)
             << "\" name=\"" << escapeXml(obs.getName())
-            << "\" type=\"" << obs.getType() << "\">\n";
+            << "\" type=\"" << obs.getType() << "\"";
+        if (isCountUnique(obs.getType())) {
+            xml << " countUnique=\"1\"";
+        }
+        xml << ">\n";
         xml << "        <ListOfPatterns>\n";
 
         for (std::size_t p = 0; p < obs.getPatterns().size(); ++p) {

@@ -163,7 +163,8 @@ bool createCompositeFunction(string name,
 			map <string,double> &parameter,
 			TiXmlElement * pListOfObservables,
 			map<string,int> &allowedStates,
-			bool verbose);
+			bool verbose,
+			const string &tfunLocalCounter = "");
 
 bool createFunctionWithTfunCounter(string name,
 		string expression,
@@ -203,12 +204,12 @@ bool createFunctionWithTfunCounter(string name,
 	}
 
 
-	if(otherFuncRefCounter!=0) {
+	if(otherFuncRefCounter!=0 || argNames.size() > 1) {
 
 		//Must be a composite function, so parse as such
 		//cout<<"creating composite function\n";
 		return createCompositeFunction(name, expression, argNames, refNames, refTypes, paramNames,
-			s, parameter, pListOfObservables, allowedStates, verbose);
+			s, parameter, pListOfObservables, allowedStates, verbose, tfunLocalCounter);
 		//	exit(1);
 	}
 	else if(argNames.size()==0) //&& otherFuncRefCounter==0)
@@ -266,7 +267,8 @@ bool createCompositeFunction(string name,
 			map <string,double> &parameter,
 			TiXmlElement * pListOfObservables,
 			map<string,int> &allowedStates,
-			bool verbose)
+			bool verbose,
+			const string &tfunLocalCounter)
 {
 //	cout<<"must be a composite function..."<<endl;
 
@@ -380,6 +382,31 @@ bool createCompositeFunction(string name,
 		}
 	}
 
+
+	if (!tfunLocalCounter.empty()) {
+		string tfunObsName;
+		int tfunArgIdx = -1;
+		if (parseScopedCounterCall(tfunLocalCounter, argNames, tfunObsName, tfunArgIdx) &&
+			localObsWrappers.find(tfunObsName) == localObsWrappers.end()) {
+			const string wrapperName = uniqueFuncName(
+				"__bng3_composite_local_obs_" + name + "_" + tfunObsName);
+			vector<string> wArgs{"__arg"};
+			vector<string> wRefs{tfunObsName, "__arg"};
+			vector<string> wTypes{"Observable", "Local"};
+			if (tfunObsName.size() < std::string("__arg").size()) {
+				std::swap(wRefs[0], wRefs[1]);
+				std::swap(wTypes[0], wTypes[1]);
+			}
+			if (!createLocalFunction(wrapperName, tfunObsName + "(__arg)", wArgs,
+			                         wRefs, wTypes, s, parameter,
+			                         pListOfObservables, allowedStates, verbose)) {
+				return false;
+			}
+			localObsWrappers.emplace(tfunObsName, wrapperName);
+			functionsCalled.push_back(wrapperName);
+			s->addFunctionReference(name, wrapperName);
+		}
+	}
 
 	CompositeFunction *cf = new CompositeFunction(s,name, expression,functionsCalled,argNames,paramNames);
 	s->addCompositeFunction(cf);
@@ -1090,7 +1117,23 @@ bool NFinput::initFunctions(
 
 					if (ctrType == "LocalObservable") {
 						Observable *obs = system->getObservableByName(scopedObsName);
-						if (!obs || !lf || !lf->setCounterFromLocalObservable(scopedObsName, scopedArgIdx)) {
+						bool bound = false;
+						if (obs && lf) {
+							bound = lf->setCounterFromLocalObservable(scopedObsName, scopedArgIdx);
+						} else if (obs && cf) {
+							const string wrapperPrefix =
+								"__bng3_composite_local_obs_" + funcName + "_" + scopedObsName;
+							for (int fi = 0; fi < cf->getNumOfFunctions(); ++fi) {
+								const string cand = cf->getFunctionName(fi);
+								if (cand.rfind(wrapperPrefix, 0) == 0 &&
+									system->getLocalFunctionByName(cand) != nullptr) {
+									cf->setCounterFromLocalFunction(cand, scopedArgIdx);
+									bound = true;
+									break;
+								}
+							}
+						}
+						if (!bound) {
 							cerr<<"!!!Error:  TFUN function "<<funcName<<" local observable counter '"<<ctrName
 							    <<"' could not be bound.  Quitting."<<endl;
 							return false;
