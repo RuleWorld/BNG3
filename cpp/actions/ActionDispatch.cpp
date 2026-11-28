@@ -972,17 +972,167 @@ LegacyNfParamOptions parseLegacyNfParams(const std::string& raw, ast::Model& mod
     return options;
 }
 
+std::filesystem::path normalizedDir(std::filesystem::path dir) {
+    if (dir.empty()) {
+        dir = std::filesystem::current_path();
+    } else {
+        dir = std::filesystem::absolute(dir);
+    }
+    dir = dir.lexically_normal();
+    while (dir.has_relative_path() &&
+           (dir.filename().empty() || dir.filename() == ".")) {
+        dir = dir.parent_path();
+    }
+    return dir;
+}
+
+std::filesystem::path normalizedOutputBaseDir(const std::filesystem::path& sourcePath) {
+    return normalizedDir(sourcePath.parent_path());
+}
+
+std::filesystem::path resolveConfinedPath(
+    const std::filesystem::path& confinementBaseDir,
+    const std::filesystem::path& relativeResolveDir,
+    const std::filesystem::path& rawPath,
+    const std::string& contextLabel,
+    const char* directionLabel,
+    const char* dirRoleLabel,
+    bool allowCanonicalPrefixMatch) {
+    if (rawPath.empty()) {
+        throw std::runtime_error(
+            contextLabel + ": " + directionLabel + " path must not be empty");
+    }
+    const auto baseDir = normalizedDir(confinementBaseDir);
+    const auto resolveDir = normalizedDir(relativeResolveDir);
+    const auto combined = rawPath.is_absolute() ? rawPath : (resolveDir / rawPath);
+    const auto normalized = combined.lexically_normal();
+
+    // Resolve symlinks on both the root and every traversed component
+    // (including dangling symlinks) so symlinks cannot escape confinement.
+    std::error_code baseEc;
+    auto canonicalBase = std::filesystem::weakly_canonical(baseDir, baseEc);
+    if (baseEc || canonicalBase.empty()) {
+        canonicalBase = baseDir;
+    }
+    while (canonicalBase.has_relative_path() &&
+           (canonicalBase.filename().empty() || canonicalBase.filename() == ".")) {
+        canonicalBase = canonicalBase.parent_path();
+    }
+
+    auto relative = normalized.lexically_relative(baseDir);
+    auto isValidRelative = [](const std::filesystem::path& rel) {
+        if (rel.empty() || rel.is_absolute() || rel == ".") return false;
+        return *rel.begin() != "..";
+    };
+    std::filesystem::path walkRelative = relative;
+    if (!isValidRelative(relative)) {
+        bool matchedCanonical = false;
+        if (allowCanonicalPrefixMatch && rawPath.is_absolute()) {
+            std::error_code canonEc;
+            auto canonicalNormalized = std::filesystem::weakly_canonical(normalized, canonEc);
+            if (!canonEc && !canonicalNormalized.empty()) {
+                const auto canonRel = canonicalNormalized.lexically_relative(canonicalBase);
+                if (isValidRelative(canonRel)) {
+                    walkRelative = canonRel;
+                    matchedCanonical = true;
+                }
+            }
+        }
+        if (!matchedCanonical) {
+            throw std::runtime_error(
+                contextLabel + ": " + directionLabel + " path '" + rawPath.string() +
+                "' escapes " + dirRoleLabel + " directory '" + baseDir.string() + "'");
+        }
+    }
+
+    std::filesystem::path probe = canonicalBase;
+    for (const auto& part : walkRelative) {
+        probe /= part;
+        int hops = 0;
+        for (; hops < 16; ++hops) {
+            std::error_code symEc;
+            const auto st = std::filesystem::symlink_status(probe, symEc);
+            if (symEc || !std::filesystem::is_symlink(st)) {
+                break;
+            }
+            auto linkTarget = std::filesystem::read_symlink(probe, symEc);
+            if (symEc) {
+                throw std::runtime_error(
+                    contextLabel + ": " + directionLabel + " path '" + rawPath.string() +
+                    "' contains unreadable symlink inside '" + baseDir.string() + "'");
+            }
+            if (!linkTarget.is_absolute()) {
+                linkTarget = probe.parent_path() / linkTarget;
+            }
+            std::error_code targetEc;
+            auto resolvedLink = std::filesystem::weakly_canonical(linkTarget, targetEc);
+            if (targetEc || resolvedLink.empty()) {
+                resolvedLink = linkTarget.lexically_normal();
+            }
+            const auto linkRel = resolvedLink.lexically_relative(canonicalBase);
+            if (linkRel.empty() || linkRel.is_absolute() ||
+                *linkRel.begin() == "..") {
+                throw std::runtime_error(
+                    contextLabel + ": " + directionLabel + " path '" + rawPath.string() +
+                    "' escapes " + dirRoleLabel + " directory '" + baseDir.string() + "' via symlink");
+            }
+            probe = resolvedLink;
+        }
+        if (hops == 16) {
+            throw std::runtime_error(
+                contextLabel + ": " + directionLabel + " path '" + rawPath.string() +
+                "' exceeds symlink depth limit inside '" + baseDir.string() + "'");
+        }
+    }
+
+    std::error_code targetEc;
+    auto canonicalTarget = std::filesystem::weakly_canonical(normalized, targetEc);
+    if (!targetEc && !canonicalTarget.empty()) {
+        const auto canonRel = canonicalTarget.lexically_relative(canonicalBase);
+        if (!isValidRelative(canonRel)) {
+            throw std::runtime_error(
+                contextLabel + ": " + directionLabel + " path '" + rawPath.string() +
+                "' escapes " + dirRoleLabel + " directory '" + baseDir.string() + "' via symlink");
+        }
+    }
+    return normalized;
+}
+
+std::filesystem::path resolveConfinedOutputPath(
+    const std::filesystem::path& sourcePath,
+    const std::filesystem::path& rawPath,
+    const std::string& contextLabel) {
+    const auto baseDir = sourcePath.parent_path();
+    return resolveConfinedPath(
+        baseDir, baseDir, rawPath, contextLabel, "output", "output", false);
+}
+
+std::filesystem::path resolveConfinedInputPath(
+    const std::filesystem::path& inputRootDir,
+    const std::filesystem::path& currentInputSourcePath,
+    const std::filesystem::path& rawPath,
+    const std::string& contextLabel,
+    bool allowExternalReads) {
+    if (rawPath.empty()) {
+        throw std::runtime_error(contextLabel + ": input path must not be empty");
+    }
+    if (allowExternalReads) {
+        if (rawPath.is_absolute()) {
+            return rawPath.lexically_normal();
+        }
+        return (normalizedOutputBaseDir(currentInputSourcePath) / rawPath).lexically_normal();
+    }
+    return resolveConfinedPath(
+        inputRootDir, currentInputSourcePath.parent_path(), rawPath,
+        contextLabel, "input", "model", true);
+}
+
 std::filesystem::path resolveRnfPath(const std::string& rawPath,
-                                     const std::filesystem::path& sourcePath) {
-    const std::filesystem::path candidate(rawPath);
-    if (candidate.is_absolute() || std::filesystem::exists(candidate)) {
-        return candidate;
-    }
-    const auto besideSource = sourcePath.parent_path() / candidate;
-    if (std::filesystem::exists(besideSource)) {
-        return besideSource;
-    }
-    return candidate;
+                                     const std::filesystem::path& inputRootDir,
+                                     const std::filesystem::path& currentInputSourcePath,
+                                     bool allowExternalReads) {
+    return resolveConfinedInputPath(
+        inputRootDir, currentInputSourcePath, rawPath, "simulate_nf -rnf", allowExternalReads);
 }
 
 LegacyNfParamOptions mergeRnfHeaderParams(
@@ -1156,104 +1306,7 @@ IntT parseBoundedInt(const std::string& text,
 constexpr std::size_t kMaxSimSteps = 10000000;
 constexpr std::size_t kMaxScanPts = 1000000;
 
-std::filesystem::path normalizedOutputBaseDir(const std::filesystem::path& sourcePath) {
-    auto dir = sourcePath.parent_path();
-    if (dir.empty()) {
-        dir = std::filesystem::current_path();
-    } else {
-        dir = std::filesystem::absolute(dir);
-    }
-    dir = dir.lexically_normal();
-    while (dir.has_relative_path() &&
-           (dir.filename().empty() || dir.filename() == ".")) {
-        dir = dir.parent_path();
-    }
-    return dir;
-}
-
-std::filesystem::path resolveConfinedOutputPath(
-    const std::filesystem::path& sourcePath,
-    const std::filesystem::path& rawPath,
-    const std::string& contextLabel) {
-    if (rawPath.empty()) {
-        throw std::runtime_error(contextLabel + ": output path must not be empty");
-    }
-    const auto baseDir = normalizedOutputBaseDir(sourcePath);
-    const auto combined = rawPath.is_absolute() ? rawPath : (baseDir / rawPath);
-    const auto normalized = combined.lexically_normal();
-    const auto relative = normalized.lexically_relative(baseDir);
-    if (relative.empty() || relative.is_absolute()) {
-        throw std::runtime_error(
-            contextLabel + ": output path '" + rawPath.string() +
-            "' escapes output directory '" + baseDir.string() + "'");
-    }
-    const auto firstPart = *relative.begin();
-    if (firstPart == ".." || relative == ".") {
-        throw std::runtime_error(
-            contextLabel + ": output path '" + rawPath.string() +
-            "' escapes output directory '" + baseDir.string() + "'");
-    }
-
-    // Resolve symlinks on both the output directory root and every traversed
-    // component (including dangling symlinks) so symlinks inside --outdir
-    // cannot escape to read, write, or remove external files.
-    std::error_code baseEc;
-    auto canonicalBase = std::filesystem::weakly_canonical(baseDir, baseEc);
-    if (baseEc || canonicalBase.empty()) {
-        canonicalBase = baseDir;
-    }
-    while (canonicalBase.has_relative_path() &&
-           (canonicalBase.filename().empty() || canonicalBase.filename() == ".")) {
-        canonicalBase = canonicalBase.parent_path();
-    }
-
-    std::filesystem::path probe = canonicalBase;
-    for (const auto& part : relative) {
-        probe /= part;
-        for (int hops = 0; hops < 16; ++hops) {
-            std::error_code symEc;
-            const auto st = std::filesystem::symlink_status(probe, symEc);
-            if (symEc || !std::filesystem::is_symlink(st)) {
-                break;
-            }
-            auto linkTarget = std::filesystem::read_symlink(probe, symEc);
-            if (symEc) {
-                throw std::runtime_error(
-                    contextLabel + ": output path '" + rawPath.string() +
-                    "' contains unreadable symlink inside '" + baseDir.string() + "'");
-            }
-            if (!linkTarget.is_absolute()) {
-                linkTarget = probe.parent_path() / linkTarget;
-            }
-            std::error_code targetEc;
-            auto resolvedLink = std::filesystem::weakly_canonical(linkTarget, targetEc);
-            if (targetEc || resolvedLink.empty()) {
-                resolvedLink = linkTarget.lexically_normal();
-            }
-            const auto linkRel = resolvedLink.lexically_relative(canonicalBase);
-            if (linkRel.empty() || linkRel.is_absolute() ||
-                *linkRel.begin() == "..") {
-                throw std::runtime_error(
-                    contextLabel + ": output path '" + rawPath.string() +
-                    "' escapes output directory '" + baseDir.string() + "' via symlink");
-            }
-            probe = resolvedLink;
-        }
-    }
-
-    std::error_code targetEc;
-    auto canonicalTarget = std::filesystem::weakly_canonical(normalized, targetEc);
-    if (!targetEc && !canonicalTarget.empty()) {
-        const auto canonRel = canonicalTarget.lexically_relative(canonicalBase);
-        if (canonRel.empty() || canonRel.is_absolute() ||
-            *canonRel.begin() == ".." || canonRel == ".") {
-            throw std::runtime_error(
-                contextLabel + ": output path '" + rawPath.string() +
-                "' escapes output directory '" + baseDir.string() + "' via symlink");
-        }
-    }
-    return normalized;
-}
+// Remove duplicate standalone resolveConfinedOutputPath/normalizedOutputBaseDir block now unified above.
 
 std::size_t parseNonNegativeCount(const std::string& text,
                                   ast::Model& model,
@@ -2656,12 +2709,28 @@ std::vector<TfunFileReference> findTfunReferences(const ast::Model& model) {
     return references;
 }
 
-void loadTfunFiles(engine::OdeIntegrator& integrator, const ast::Model& model, const std::filesystem::path& sourcePath) {
+void validateTfunInputPaths(
+    const ast::Model& model,
+    const std::filesystem::path& inputRootDir,
+    const std::filesystem::path& inputSourcePath,
+    bool allowExternalReads) {
+    for (const auto& reference : findTfunReferences(model)) {
+        (void)resolveConfinedInputPath(
+            inputRootDir, inputSourcePath, reference.path, "tfun", allowExternalReads);
+    }
+}
+
+void loadTfunFiles(
+    engine::OdeIntegrator& integrator,
+    const ast::Model& model,
+    const std::filesystem::path& inputRootDir,
+    const std::filesystem::path& inputSourcePath,
+    bool allowExternalReads) {
     const auto references = findTfunReferences(model);
     std::set<std::string> loaded;
     for (const auto& reference : references) {
-        const std::filesystem::path source(reference.path);
-        const auto tfunPath = source.is_absolute() ? source : sourcePath.parent_path() / source;
+        const auto tfunPath = resolveConfinedInputPath(
+            inputRootDir, inputSourcePath, reference.path, "tfun", allowExternalReads);
         if (!loaded.insert(reference.key).second) continue;
         if (std::filesystem::exists(tfunPath)) {
             integrator.loadTfun(reference.key, tfunPath.string(), reference.method);
@@ -2702,6 +2771,9 @@ void runSimulation(
     ast::Model& model,
     const ast::Action& actionOrig,
     const std::filesystem::path& sourcePath,
+    const std::filesystem::path& inputSourcePath,
+    const std::filesystem::path& inputRootDir,
+    bool allowExternalReads,
     engine::GeneratedNetwork& network,
     bool verbose,
     std::vector<double>& lastSimulationState,
@@ -2713,10 +2785,9 @@ void runSimulation(
     {
         const auto argfileText = stripQuotes(readArgument(action, "argfile", ""));
         if (!argfileText.empty()) {
-            std::filesystem::path argfilePath(argfileText);
-            if (!argfilePath.is_absolute()) {
-                argfilePath = sourcePath.parent_path() / argfileText;
-            }
+            const auto argfilePath = resolveConfinedInputPath(
+                inputRootDir, inputSourcePath, argfileText, "simulate argfile",
+                allowExternalReads);
             std::ifstream argfile(argfilePath);
             if (!argfile) {
                 throw std::runtime_error("Could not open argfile: " + argfilePath.string());
@@ -2908,8 +2979,8 @@ void runSimulation(
             "print_n_species_active is currently supported only for ODE and single-trajectory SSA methods");
     }
 
-    // Parse seed for stochastic finite-network methods.
-    if (opts.method == "ssa" || opts.method == "pla" || opts.method == "psa") {
+    // Parse seed for stochastic and ODE event/distrib methods.
+    {
         const auto seedText = readArgument(action, "seed", "");
         if (!seedText.empty()) {
             opts.seed = parseBoundedInt<unsigned int>(
@@ -3312,8 +3383,9 @@ void runSimulation(
         result = simulator.simulate(opts, poplevel, pScaleChecker);
     } else {
         // ODE/SSA integration
+        validateTfunInputPaths(model, inputRootDir, inputSourcePath, allowExternalReads);
         engine::OdeIntegrator integrator(model, network);
-        loadTfunFiles(integrator, model, sourcePath);
+        loadTfunFiles(integrator, model, inputRootDir, inputSourcePath, allowExternalReads);
         result = integrator.integrate(opts);
     }
 
@@ -3331,15 +3403,28 @@ void runSimulation(
     lastSimulationEndTime = result.timePoints.empty()
         ? opts.tEnd : result.timePoints.back();
 
-    // Write output files
+    // Write output files (validate every materialized output filename against --outdir)
     const auto prefix = simulationPrefix(action, sourcePath, std::nullopt, &model);
     const auto outputPrefix = resolveConfinedOutputPath(sourcePath, prefix, "simulate");
+    if (opts.printCDAT) {
+        (void)resolveConfinedOutputPath(sourcePath, prefix + ".cdat", "simulate");
+    }
+    (void)resolveConfinedOutputPath(sourcePath, prefix + ".gdat", "simulate");
+    if (printActiveSpecies) {
+        (void)resolveConfinedOutputPath(sourcePath, prefix + ".jdat", "simulate");
+    }
+    if (result.batchSize > 0 && !opts.binaryOutput) {
+        (void)resolveConfinedOutputPath(sourcePath, prefix + ".bdat", "simulate");
+    }
+    validateTfunInputPaths(model, inputRootDir, inputSourcePath, allowExternalReads);
     engine::OdeIntegrator integrator(model, network);
-    loadTfunFiles(integrator, model, sourcePath);
+    loadTfunFiles(integrator, model, inputRootDir, inputSourcePath, allowExternalReads);
     if (opts.binaryOutput) {
-        integrator.writeBinaryOutputFiles(outputPrefix.string(), result, opts.printCDAT);
+        integrator.writeBinaryOutputFiles(
+            outputPrefix.string(), result, opts.printCDAT, continueSimulation);
     } else {
-        integrator.writeOutputFiles(outputPrefix.string(), result, opts.printCDAT, opts.printFunctions, continueSimulation);
+        integrator.writeOutputFiles(
+            outputPrefix.string(), result, opts.printCDAT, opts.printFunctions, continueSimulation);
     }
     if (printActiveSpecies) {
         integrator.writeSpeciesStatsFile(
@@ -3420,9 +3505,18 @@ void runSimulation(
     }
 }
 
+struct SavedNfSnapshot {
+    std::shared_ptr<const nfnext::BngExecutionState> nfnextStage;
+    std::optional<std::vector<NfSeedEntry>> nfSpeciesState;
+    bool nfStateModifiedByConcAction = false;
+    double nfnextTimeOffset = 0.0;
+    std::optional<double> lastSimulationEndTime;
+};
+
 struct ActionExecutionState {
     std::optional<engine::GeneratedNetwork> network;
     std::unordered_map<std::string, ConcentrationSnapshot> savedConcentrations;
+    std::unordered_map<std::string, SavedNfSnapshot> savedNfConcentrations;
     std::unordered_map<std::string, std::vector<ast::Parameter>> savedParameters;
     std::unordered_map<std::size_t, ast::Expression> activeConcExpressions;
     std::vector<bool> activeNumericOverrides;
@@ -3432,11 +3526,13 @@ struct ActionExecutionState {
     bool loadedNetFromSbml = false;
     std::set<std::string> retainedSetParameterTargets;
     std::unique_ptr<NFcore::System> hybridStage;
-    std::shared_ptr<nfnext::BngExecutionState> nfnextStage;
+    std::shared_ptr<const nfnext::BngExecutionState> nfnextStage;
     std::optional<std::vector<NfSeedEntry>> nfSpeciesState;
     bool nfStateModifiedByConcAction = false;
     double nfnextTimeOffset = 0.0;
     std::filesystem::path outputBaseSourcePath;
+    std::filesystem::path inputRootBaseDir;
+    bool allowExternalReads = false;
 };
 
 void executeActionsWithState(ast::Model& model,
@@ -3447,6 +3543,7 @@ void executeActionsWithState(ast::Model& model,
     engine::NetworkGenerator generator(model);
     auto& network = state.network;
     auto& savedConcentrations = state.savedConcentrations;
+    auto& savedNfConcentrations = state.savedNfConcentrations;
     auto& savedParameters = state.savedParameters;
     auto& activeConcExpressions = state.activeConcExpressions;
     auto& activeNumericOverrides = state.activeNumericOverrides;
@@ -4010,6 +4107,91 @@ void executeActionsWithState(ast::Model& model,
         nfStateModifiedByConcAction = false;
         nfnextTimeOffset = 0.0;
     };
+    const auto saveConcentrationsByLabel = [&](const std::string& label) {
+        if (nfnextStage != nullptr || nfSpeciesState.has_value()) {
+            SavedNfSnapshot nfSnap;
+            nfSnap.nfnextStage = nfnextStage;
+            nfSnap.nfSpeciesState = nfSpeciesState;
+            if (!nfSnap.nfSpeciesState.has_value() && nfSnap.nfnextStage != nullptr) {
+                nfSnap.nfSpeciesState = parseSpeciesTextToNfEntries(
+                    nfnext::formatFinalSpecies(*nfSnap.nfnextStage), model);
+            }
+            nfSnap.nfStateModifiedByConcAction = nfStateModifiedByConcAction;
+            nfSnap.nfnextTimeOffset = nfnextTimeOffset;
+            nfSnap.lastSimulationEndTime = lastSimulationEndTime;
+            savedNfConcentrations[label] = std::move(nfSnap);
+            savedConcentrations.erase(label);
+            return;
+        }
+        ensureNetwork();
+        savedConcentrations[label] = captureConcentrationSnapshot();
+        savedNfConcentrations.erase(label);
+    };
+    const auto resetConcentrationsByLabel = [&](const std::string& label,
+                                                bool throwOnSeedEvalError) {
+        const auto nfFound = savedNfConcentrations.find(label);
+        const bool hasActiveNfStage =
+            nfnextStage != nullptr || nfSpeciesState.has_value();
+        if (nfFound != savedNfConcentrations.end() &&
+            (hasActiveNfStage || !network.has_value() ||
+             savedConcentrations.find(label) == savedConcentrations.end())) {
+            nfnextStage = nfFound->second.nfnextStage;
+            nfSpeciesState = nfFound->second.nfSpeciesState;
+            if (!nfSpeciesState.has_value() && nfnextStage != nullptr) {
+                nfSpeciesState = parseSpeciesTextToNfEntries(
+                    nfnext::formatFinalSpecies(*nfnextStage), model);
+            }
+            nfStateModifiedByConcAction = nfFound->second.nfStateModifiedByConcAction;
+            nfnextTimeOffset = nfFound->second.nfnextTimeOffset;
+            lastSimulationEndTime = nfFound->second.lastSimulationEndTime;
+            lastSimulationState.clear();
+            hybridStage.reset();
+            return;
+        }
+        const auto found = savedConcentrations.find(label);
+        if (!network.has_value() && hasActiveNfStage &&
+            found == savedConcentrations.end() && label == "default") {
+            resetNfStages();
+            lastSimulationState.clear();
+            lastSimulationEndTime.reset();
+            return;
+        }
+        resetNfStages();
+        ensureNetwork();
+        network->resetSimulationSession();
+        lastSimulationState.clear();
+        lastSimulationEndTime.reset();
+        if (found != savedConcentrations.end()) {
+            applyConcentrationSnapshot(
+                *network, found->second, /*reevaluateSeedsIfNotRegenerated=*/true);
+        } else if (label != "default") {
+            throw std::runtime_error("resetConcentrations label not found: " + label);
+        } else {
+            resetActiveConcentrationTracking(network->species.size());
+            if (loadedNetData.has_value()) {
+                refreshLoadedNetSeedAmounts(*network);
+            } else {
+                const compile::Document currentDocument(model);
+                for (std::size_t i = 0; i < network->species.size(); ++i) {
+                    if (i < currentDocument.model().seeds().size()) {
+                        try {
+                            network->species.get(i).setAmount(
+                                normalizedSeedAmount(currentDocument, i));
+                        } catch (const std::exception& error) {
+                            if (throwOnSeedEvalError) {
+                                throw std::runtime_error(
+                                    "resetConcentrations could not evaluate seed species " +
+                                    std::to_string(i + 1) + ": " + error.what());
+                            }
+                            network->species.get(i).setAmount(0.0);
+                        }
+                    } else {
+                        network->species.get(i).setAmount(0.0);
+                    }
+                }
+            }
+        }
+    };
     const auto loadNfFinalSpeciesFromText = [&](const std::string& speciesText) {
         auto parsedEntries = parseSpeciesTextToNfEntries(speciesText, model);
         if (network.has_value()) {
@@ -4159,6 +4341,8 @@ void executeActionsWithState(ast::Model& model,
         if (nfVerbose) {
             std::cerr << "[bng_cpp] Running NFnext in-process from compiled model\n";
         }
+        validateTfunInputPaths(
+            model, state.inputRootBaseDir, inputSourcePath, state.allowExternalReads);
         std::unique_ptr<ast::Model> reseededModel;
         const ast::Model* effectiveModel = &model;
         if (!useDirectContinuation && nfSpeciesState.has_value()) {
@@ -4168,8 +4352,8 @@ void executeActionsWithState(ast::Model& model,
         const bng::compile::CompiledModel compiled(*effectiveModel);
         const auto result = nfnext::executeFromBioNetGen(compiled, req);
 
-        const auto outputPrefix = resolveConfinedOutputPath(sourcePath, prefix, "simulate_nf");
-        const auto gdatPath = outputPrefix.string() + ".gdat";
+        const auto gdatPath = resolveConfinedOutputPath(
+            sourcePath, prefix + ".gdat", "simulate_nf").string();
         {
             const bool appendGdat = continueRequested && std::filesystem::exists(gdatPath);
             std::ofstream gdatOut(
@@ -4204,7 +4388,8 @@ void executeActionsWithState(ast::Model& model,
         }
         if (getFinalState && result.final_state) {
             const auto speciesText = nfnext::formatFinalSpecies(*result.final_state);
-            const auto speciesPath = outputPrefix.string() + ".species";
+            const auto speciesPath = resolveConfinedOutputPath(
+                sourcePath, prefix + ".species", "simulate_nf").string();
             std::ofstream speciesOut(speciesPath);
             if (!speciesOut) {
                 throw std::runtime_error("Failed to open NFnext species output: " + speciesPath);
@@ -4216,9 +4401,11 @@ void executeActionsWithState(ast::Model& model,
             if (explicitGetFinalState) {
                 loadNfFinalSpeciesFromText(speciesText);
             } else {
+                nfSpeciesState.reset();
                 nfStateModifiedByConcAction = false;
             }
         } else {
+            nfSpeciesState.reset();
             nfStateModifiedByConcAction = false;
         }
         nfnextStage = result.final_state;
@@ -4298,9 +4485,23 @@ void executeActionsWithState(ast::Model& model,
                 throw std::runtime_error(
                     "NFsim -rnf cannot be combined with hybrid continuation");
             }
-            const auto rnfPath = resolveRnfPath(*legacyParam.rnfFile, sourcePath);
+            const auto rnfPath = resolveRnfPath(
+                *legacyParam.rnfFile, state.inputRootBaseDir, inputSourcePath,
+                state.allowExternalReads);
             rnfArgMap["rnf"] = rnfPath.string();
-            if (!NFinput::readRNFfile(rnfArgMap, rnfCommands, /*verbose=*/false)) {
+            bool rnfOk = false;
+            {
+                // Suppress raw script-line echoes on stdout so malformed or
+                // non-RNF files never leak their contents in diagnostics.
+                std::ostringstream capturedCout;
+                struct CoutGuard {
+                    std::streambuf* prev;
+                    explicit CoutGuard(std::streambuf* next) : prev(std::cout.rdbuf(next)) {}
+                    ~CoutGuard() { std::cout.rdbuf(prev); }
+                } coutGuard(capturedCout.rdbuf());
+                rnfOk = NFinput::readRNFfile(rnfArgMap, rnfCommands, /*verbose=*/false);
+            }
+            if (!rnfOk) {
                 throw std::runtime_error(
                     "Failed to read NFsim RNF script: " + rnfPath.string());
             }
@@ -4424,8 +4625,9 @@ void executeActionsWithState(ast::Model& model,
                 for (std::size_t index = 0; index < network->species.size(); ++index) {
                     const auto& species = network->species.get(index);
                     const auto pattern = species.getSpeciesGraph().toString();
-                    seedAmountOverrides[pattern] = species.getAmount();
-                    if (!species.getCompartment().empty()) {
+                    if (species.getCompartment().empty()) {
+                        seedAmountOverrides[pattern] = species.getAmount();
+                    } else {
                         const auto& compartment = species.getCompartment();
                         seedAmountOverrides["@" + compartment + "::" + pattern] =
                             species.getAmount();
@@ -4438,6 +4640,9 @@ void executeActionsWithState(ast::Model& model,
             // Direct construction is the default. Population reaction transforms
             // are not yet directly constructible, so population models use the
             // NFcore XML reader that preserves its established count semantics.
+            validateTfunInputPaths(
+                *effectiveNfModel, state.inputRootBaseDir, inputSourcePath,
+                state.allowExternalReads);
             std::string directUnavailableReason;
             bool directSemanticsUnsupported = false;
             const bool modelUsesUnits = bng::compile::featuresUsed(*effectiveNfModel).contains(
@@ -4449,7 +4654,7 @@ void executeActionsWithState(ast::Model& model,
                 globalMoleculeLimit,
                 nfVerbose,
                 suggestedTraversalLimit,
-                sourcePath,
+                inputSourcePath,
                 seedAmountOverrides,
                 &directUnavailableReason,
                 &directSemanticsUnsupported));
@@ -4811,7 +5016,11 @@ void executeActionsWithState(ast::Model& model,
         if (!network.has_value()) {
             resetNfStages();
             ensureNetwork();
-        } else if (nfSpeciesState.has_value()) {
+        } else if (nfSpeciesState.has_value() || nfnextStage != nullptr) {
+            if (!nfSpeciesState.has_value() && nfnextStage != nullptr) {
+                nfSpeciesState = parseSpeciesTextToNfEntries(
+                    nfnext::formatFinalSpecies(*nfnextStage), model);
+            }
             nfStateModifiedByConcAction = true;
         } else {
             resetNfStages();
@@ -4918,9 +5127,10 @@ void executeActionsWithState(ast::Model& model,
                         actualAction.arguments["continue"] = "1";
                     }
                 }
-                runSimulation(model, actualAction, sourcePath, *network, verbose,
-                              lastSimulationState, lastSimulationEndTime,
-                              compiledSimulationOptions);
+                runSimulation(model, actualAction, sourcePath, inputSourcePath,
+                              state.inputRootBaseDir, state.allowExternalReads,
+                              *network, verbose, lastSimulationState,
+                              lastSimulationEndTime, compiledSimulationOptions);
                 markPostSimulationConcentrations();
                 continue;
             }
@@ -5053,53 +5263,20 @@ void executeActionsWithState(ast::Model& model,
             }
 
             if (protoName == "saveconcentrations" || protoName == "save_concentrations") {
-                ensureNetwork();
                 const auto* options = saveConcentrationsOptionsAt(actionIndex);
                 const auto label = options != nullptr
                     ? options->label
                     : stripQuotes(readArgument(protoAction, "value", "default"));
-                savedConcentrations[label] = captureConcentrationSnapshot();
+                saveConcentrationsByLabel(label);
                 continue;
             }
 
             if (protoName == "resetconcentrations" || protoName == "reset_concentrations") {
-                resetNfStages();
-                ensureNetwork();
-                network->resetSimulationSession();
-                lastSimulationState.clear();
-                lastSimulationEndTime.reset();
                 const auto* options = resetConcentrationsOptionsAt(actionIndex);
                 const auto label = options != nullptr
                     ? options->label
                     : stripQuotes(readArgument(protoAction, "value", "default"));
-                const auto found = savedConcentrations.find(label);
-                if (found != savedConcentrations.end()) {
-                    applyConcentrationSnapshot(
-                        *network, found->second, /*reevaluateSeedsIfNotRegenerated=*/true);
-                } else if (label != "default") {
-                    throw std::runtime_error("resetConcentrations label not found: " + label);
-                } else {
-                    resetActiveConcentrationTracking(network->species.size());
-                    if (loadedNetData.has_value()) {
-                        refreshLoadedNetSeedAmounts(*network);
-                    } else {
-                        const compile::Document currentDocument(model);
-                        for (std::size_t i = 0; i < network->species.size(); ++i) {
-                            if (i < currentDocument.model().seeds().size()) {
-                                try {
-                                    network->species.get(i).setAmount(
-                                        normalizedSeedAmount(currentDocument, i));
-                                } catch (const std::exception& error) {
-                                    throw std::runtime_error(
-                                        "resetConcentrations could not evaluate seed species "
-                                        + std::to_string(i + 1) + ": " + error.what());
-                                }
-                            } else {
-                                network->species.get(i).setAmount(0.0);
-                            }
-                        }
-                    }
-                }
+                resetConcentrationsByLabel(label, /*throwOnSeedEvalError=*/true);
                 continue;
             }
 
@@ -5142,10 +5319,9 @@ void executeActionsWithState(ast::Model& model,
             }
 
             // Determine file type
-            std::filesystem::path path(filepath);
-            if (!path.is_absolute()) {
-                path = inputSourcePath.parent_path() / filepath;
-            }
+            const auto path = resolveConfinedInputPath(
+                state.inputRootBaseDir, inputSourcePath, filepath,
+                "readFile", state.allowExternalReads);
 
             const auto extension = lowercase(path.extension().string());
             if (extension == ".net") {
@@ -5297,10 +5473,9 @@ void executeActionsWithState(ast::Model& model,
             if (filepath.empty()) {
                 throw std::runtime_error("include_model requires a 'file' argument");
             }
-            std::filesystem::path incPath(filepath);
-            if (!incPath.is_absolute()) {
-                incPath = inputSourcePath.parent_path() / filepath;
-            }
+            const auto incPath = resolveConfinedInputPath(
+                state.inputRootBaseDir, inputSourcePath, filepath,
+                "include_model", state.allowExternalReads);
             auto includedModel = bng::parser::parseModelFromFile(incPath.string());
             mergeModelAndRefresh(*includedModel);
             if (verbose) {
@@ -5322,10 +5497,9 @@ void executeActionsWithState(ast::Model& model,
             if (filepath.empty()) {
                 throw std::runtime_error("include_network requires a 'file' argument");
             }
-            std::filesystem::path incPath(filepath);
-            if (!incPath.is_absolute()) {
-                incPath = inputSourcePath.parent_path() / filepath;
-            }
+            const auto incPath = resolveConfinedInputPath(
+                state.inputRootBaseDir, inputSourcePath, filepath,
+                "include_network", state.allowExternalReads);
             auto parseResult = io::NetReader::parse(incPath);
             if (!parseResult.success) {
                 throw std::runtime_error("Failed to read .net file for include_network: " + parseResult.error);
@@ -5571,48 +5745,14 @@ void executeActionsWithState(ast::Model& model,
         }
 
         if (actionName == "saveconcentrations") {
-            ensureNetwork();
             const auto label = stripQuotes(readArgument(action, "value", "default"));
-            savedConcentrations[label] = captureConcentrationSnapshot();
+            saveConcentrationsByLabel(label);
             continue;
         }
 
         if (actionName == "resetconcentrations") {
             const auto label = stripQuotes(readArgument(action, "value", "default"));
-            const auto found = savedConcentrations.find(label);
-            if (!network.has_value() && nfSpeciesState.has_value() &&
-                found == savedConcentrations.end() && label == "default") {
-                resetNfStages();
-                continue;
-            }
-            resetNfStages();
-            ensureNetwork();
-            if (found != savedConcentrations.end()) {
-                applyConcentrationSnapshot(
-                    *network, found->second, /*reevaluateSeedsIfNotRegenerated=*/true);
-            } else if (label != "default") {
-                throw std::runtime_error("resetConcentrations label not found: " + label);
-            } else {
-                // Perl BNG2 behavior: reset to initial seed species concentrations
-                resetActiveConcentrationTracking(network->species.size());
-                if (loadedNetData.has_value()) {
-                    refreshLoadedNetSeedAmounts(*network);
-                } else {
-                    const compile::Document currentDocument(model);
-                    for (std::size_t i = 0; i < network->species.size(); ++i) {
-                        if (i < currentDocument.model().seeds().size()) {
-                            try {
-                                network->species.get(i).setAmount(
-                                    normalizedSeedAmount(currentDocument, i));
-                            } catch (...) {
-                                network->species.get(i).setAmount(0.0);
-                            }
-                        } else {
-                            network->species.get(i).setAmount(0.0);
-                        }
-                    }
-                }
-            }
+            resetConcentrationsByLabel(label, /*throwOnSeedEvalError=*/false);
             continue;
         }
 
@@ -5646,9 +5786,10 @@ void executeActionsWithState(ast::Model& model,
             }
             // Don't re-write .net file - already written by generate_network
             // Re-writing would cause duplicate parameters and corrupt stat factors
-            runSimulation(model, actualAction, sourcePath, *network, verbose,
-                          lastSimulationState, lastSimulationEndTime,
-                          compiledSimulationOptions);
+            runSimulation(model, actualAction, sourcePath, inputSourcePath,
+                          state.inputRootBaseDir, state.allowExternalReads,
+                          *network, verbose, lastSimulationState,
+                          lastSimulationEndTime, compiledSimulationOptions);
             markPostSimulationConcentrations();
             continue;
         }
@@ -5773,9 +5914,11 @@ void executeActionsWithState(ast::Model& model,
             }
 
             ensureNetwork();
+            const auto originalSession = network->snapshotSimulationSession();
             const auto scanInitialSnapshot = captureConcentrationSnapshot();
             const auto originalLastState = lastSimulationState;
             const auto originalLastEndTime = lastSimulationEndTime;
+            const auto originalNfnextStage = nfnextStage;
             const auto originalNfSpeciesState = nfSpeciesState;
             const bool originalNfModified = nfStateModifiedByConcAction;
             const double originalNfTimeOffset = nfnextTimeOffset;
@@ -5784,6 +5927,7 @@ void executeActionsWithState(ast::Model& model,
                 originalParameters.push_back(parameter);
             }
             const auto savedConcentrationsBeforeScan = savedConcentrations;
+            const auto savedNfConcentrationsBeforeScan = savedNfConcentrations;
             const auto savedParametersBeforeScan = savedParameters;
 
             std::filesystem::path scanBase = stripQuotes(
@@ -5810,12 +5954,15 @@ void executeActionsWithState(ast::Model& model,
                 refreshNetworkForParameterChange({}, /*preserveCurrentAmounts=*/false);
                 applyConcentrationSnapshot(
                     *network, scanInitialSnapshot, /*reevaluateSeedsIfNotRegenerated=*/false);
+                network->replaceSimulationSession(originalSession);
                 lastSimulationState = originalLastState;
                 lastSimulationEndTime = originalLastEndTime;
+                nfnextStage = originalNfnextStage;
                 nfSpeciesState = originalNfSpeciesState;
                 nfStateModifiedByConcAction = originalNfModified;
                 nfnextTimeOffset = originalNfTimeOffset;
                 savedConcentrations = savedConcentrationsBeforeScan;
+                savedNfConcentrations = savedNfConcentrationsBeforeScan;
                 savedParameters = savedParametersBeforeScan;
             };
 
@@ -5829,9 +5976,11 @@ void executeActionsWithState(ast::Model& model,
                     *network,
                     resetConcentrations ? scanInitialSnapshot : priorSnapshot,
                     /*reevaluateSeedsIfNotRegenerated=*/false);
+                network->resetSimulationSession();
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();
                 savedConcentrations.clear();
+                savedNfConcentrations.clear();
                 savedParameters.clear();
 
                 std::ostringstream localName;
@@ -5856,8 +6005,9 @@ void executeActionsWithState(ast::Model& model,
                     simulateAction.name = "simulate";
                     simulateAction.arguments["prefix"] = localPrefix.string();
                     simulateAction.arguments.erase("suffix");
-                    runSimulation(model, simulateAction, sourcePath, *network,
-                                  verbose, lastSimulationState,
+                    runSimulation(model, simulateAction, sourcePath, inputSourcePath,
+                                  state.inputRootBaseDir, state.allowExternalReads,
+                                  *network, verbose, lastSimulationState,
                                   lastSimulationEndTime);
                     markPostSimulationConcentrations();
                 }
@@ -5909,8 +6059,10 @@ void executeActionsWithState(ast::Model& model,
                     for (std::size_t begin = 0; begin < scanValues.size();
                          begin += batchSize) {
                         const auto end = std::min(begin + batchSize, scanValues.size());
-                        const auto errorPath = workdir /
-                            (localStem + "_worker_" + std::to_string(begin) + ".error");
+                        const auto errorPath = resolveConfinedOutputPath(
+                            sourcePath,
+                            workdir / (localStem + "_worker_" + std::to_string(begin) + ".error"),
+                            "parameter_scan");
                         std::error_code removeError;
                         std::filesystem::remove(errorPath, removeError);
                         const auto pid = fork();
@@ -5974,7 +6126,9 @@ void executeActionsWithState(ast::Model& model,
                             readLastGdat(localPrefix.string() + ".gdat", model));
                     }
                 }
-                writeScanFile(scanBase.string() + ".scan", parameterName,
+                const auto scanOutputPath = resolveConfinedOutputPath(
+                    sourcePath, scanBase.string() + ".scan", "parameter_scan");
+                writeScanFile(scanOutputPath.string(), parameterName,
                               scanValues, scanData);
             } catch (...) {
                 restoreScanContext();
@@ -5987,13 +6141,13 @@ void executeActionsWithState(ast::Model& model,
         if (actionName == "linearparametersensitivity") {
             const auto netFileArg = stripQuotes(readArgument(action, "net_file", ""));
             if (!netFileArg.empty()) {
-                std::filesystem::path netPath(netFileArg);
-                if (netPath.extension() != ".net") {
-                    netPath += ".net";
+                std::filesystem::path rawNetPath(netFileArg);
+                if (rawNetPath.extension() != ".net") {
+                    rawNetPath += ".net";
                 }
-                if (!netPath.is_absolute()) {
-                    netPath = inputSourcePath.parent_path() / netPath;
-                }
+                const auto netPath = resolveConfinedInputPath(
+                    state.inputRootBaseDir, inputSourcePath, rawNetPath,
+                    "LinearParameterSensitivity net_file", state.allowExternalReads);
                 auto parseResult = io::NetReader::parse(netPath);
                 if (!parseResult.success) {
                     throw std::runtime_error(
@@ -6036,7 +6190,6 @@ void executeActionsWithState(ast::Model& model,
             (void)resolveConfinedOutputPath(
                 sourcePath, prefix + "_basecase_" + suffix + ".gdat",
                 "LinearParameterSensitivity");
-            const auto outputDir = normalizedOutputBaseDir(sourcePath);
 
             // Optional input perturbations (inp_ppert / inp_cpert)
             auto parsePerturbationPairs = [](const std::string& raw,
@@ -6075,6 +6228,9 @@ void executeActionsWithState(ast::Model& model,
 
             // Save original parameter ASTs BEFORE any input perturbations so
             // symbolic parameter dependencies (e.g. k2 = 2*k1) remain intact.
+            const auto originalSession = network->snapshotSimulationSession();
+            const auto originalLastState = lastSimulationState;
+            const auto originalLastEndTime = lastSimulationEndTime;
             const std::vector<ast::Parameter> originalParameters = model.getParameters().all();
 
             // Save initial species concentrations (including symbolic overrides)
@@ -6116,7 +6272,12 @@ void executeActionsWithState(ast::Model& model,
             if (initEquil) {
                 std::string equilPrefix = prefix + "_baseequil_" + suffix;
                 auto equilAction = makeSimulateAction(equilPrefix, tEquil, true);
-                runSimulation(model, equilAction, sourcePath, *network, verbose, lastSimulationState, lastSimulationEndTime);
+                network->resetSimulationSession();
+                lastSimulationState.clear();
+                lastSimulationEndTime.reset();
+                runSimulation(model, equilAction, sourcePath, inputSourcePath,
+                              state.inputRootBaseDir, state.allowExternalReads,
+                              *network, verbose, lastSimulationState, lastSimulationEndTime);
                 if (!lastSimulationState.empty()) {
                     restoreConcentrations(*network, lastSimulationState);
                 }
@@ -6133,7 +6294,12 @@ void executeActionsWithState(ast::Model& model,
             {
                 std::string basePrefix = prefix + "_basecase_" + suffix;
                 auto baseAction = makeSimulateAction(basePrefix, parseScalarValue(tEndText, model), false);
-                runSimulation(model, baseAction, sourcePath, *network, verbose, lastSimulationState, lastSimulationEndTime);
+                network->resetSimulationSession();
+                lastSimulationState.clear();
+                lastSimulationEndTime.reset();
+                runSimulation(model, baseAction, sourcePath, inputSourcePath,
+                              state.inputRootBaseDir, state.allowExternalReads,
+                              *network, verbose, lastSimulationState, lastSimulationEndTime);
                 markPostSimulationConcentrations();
             }
 
@@ -6170,7 +6336,12 @@ void executeActionsWithState(ast::Model& model,
                 if (reEquil) {
                     std::string equilPrefix = prefix + "_equil_" + paramName + "_" + suffix;
                     auto equilAction = makeSimulateAction(equilPrefix, tEquil, true);
-                    runSimulation(model, equilAction, sourcePath, *network, verbose, lastSimulationState, lastSimulationEndTime);
+                    network->resetSimulationSession();
+                    lastSimulationState.clear();
+                    lastSimulationEndTime.reset();
+                    runSimulation(model, equilAction, sourcePath, inputSourcePath,
+                                  state.inputRootBaseDir, state.allowExternalReads,
+                                  *network, verbose, lastSimulationState, lastSimulationEndTime);
                     if (!lastSimulationState.empty()) {
                         restoreConcentrations(*network, lastSimulationState);
                     }
@@ -6183,18 +6354,25 @@ void executeActionsWithState(ast::Model& model,
                 // Run bumped simulation
                 std::string bumpPrefix = prefix + "_" + paramName + "_" + suffix;
                 auto bumpAction = makeSimulateAction(bumpPrefix, parseScalarValue(tEndText, model), false);
-                runSimulation(model, bumpAction, sourcePath, *network, verbose, lastSimulationState, lastSimulationEndTime);
+                network->resetSimulationSession();
+                lastSimulationState.clear();
+                lastSimulationEndTime.reset();
+                runSimulation(model, bumpAction, sourcePath, inputSourcePath,
+                              state.inputRootBaseDir, state.allowExternalReads,
+                              *network, verbose, lastSimulationState, lastSimulationEndTime);
                 markPostSimulationConcentrations();
 
                 const double parameterDelta = newValue - paramValue;
                 writeSensitivityFile(
-                    outputDir / (prefix + "_basecase_" + suffix + ".cdat"),
-                    outputDir / (bumpPrefix + ".cdat"),
-                    outputDir / (bumpPrefix + ".csc"), parameterDelta);
+                    resolveConfinedOutputPath(sourcePath, prefix + "_basecase_" + suffix + ".cdat", "LinearParameterSensitivity"),
+                    resolveConfinedOutputPath(sourcePath, bumpPrefix + ".cdat", "LinearParameterSensitivity"),
+                    resolveConfinedOutputPath(sourcePath, bumpPrefix + ".csc", "LinearParameterSensitivity"),
+                    parameterDelta);
                 writeSensitivityFile(
-                    outputDir / (prefix + "_basecase_" + suffix + ".gdat"),
-                    outputDir / (bumpPrefix + ".gdat"),
-                    outputDir / (bumpPrefix + ".gsc"), parameterDelta);
+                    resolveConfinedOutputPath(sourcePath, prefix + "_basecase_" + suffix + ".gdat", "LinearParameterSensitivity"),
+                    resolveConfinedOutputPath(sourcePath, bumpPrefix + ".gdat", "LinearParameterSensitivity"),
+                    resolveConfinedOutputPath(sourcePath, bumpPrefix + ".gsc", "LinearParameterSensitivity"),
+                    parameterDelta);
 
                 if (verbose) {
                     std::cerr << "[bng_cpp] LinearParameterSensitivity: completed bump for '" << paramName
@@ -6210,6 +6388,9 @@ void executeActionsWithState(ast::Model& model,
             refreshNetworkForParameterChange({}, /*preserveCurrentAmounts=*/false);
             applyConcentrationSnapshot(
                 *network, initialConcSnapshot, /*reevaluateSeedsIfNotRegenerated=*/false);
+            network->replaceSimulationSession(originalSession);
+            lastSimulationState = originalLastState;
+            lastSimulationEndTime = originalLastEndTime;
 
             if (verbose) {
                 std::cerr << "[bng_cpp] LinearParameterSensitivity: complete ("
@@ -6286,6 +6467,7 @@ void executeActionsWithState(ast::Model& model,
                 sourcePath, prefix, "bifurcate");
 
             // Save original parameters and initial concentrations for post-scan restoration
+            const auto originalSession = network->snapshotSimulationSession();
             const auto originalParameters = model.getParameters().all();
             const auto initialConcSnapshot = captureConcentrationSnapshot();
             const auto originalLastState = lastSimulationState;
@@ -6301,10 +6483,13 @@ void executeActionsWithState(ast::Model& model,
                 applyConcentrationSnapshot(
                     *network, priorSnapshot, /*reevaluateSeedsIfNotRegenerated=*/false);
                 writeCurrentNetwork();
+                network->resetSimulationSession();
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();
                 simulateAction.arguments["prefix"] = scanPrefix;
-                runSimulation(model, simulateAction, sourcePath, *network, verbose, lastSimulationState, lastSimulationEndTime);
+                runSimulation(model, simulateAction, sourcePath, inputSourcePath,
+                              state.inputRootBaseDir, state.allowExternalReads,
+                              *network, verbose, lastSimulationState, lastSimulationEndTime);
                 markPostSimulationConcentrations();
             };
 
@@ -6343,6 +6528,7 @@ void executeActionsWithState(ast::Model& model,
             refreshNetworkForParameterChange({}, /*preserveCurrentAmounts=*/false);
             applyConcentrationSnapshot(
                 *network, initialConcSnapshot, /*reevaluateSeedsIfNotRegenerated=*/false);
+            network->replaceSimulationSession(originalSession);
             lastSimulationState = originalLastState;
             lastSimulationEndTime = originalLastEndTime;
 
@@ -6398,7 +6584,8 @@ void executeActionsWithState(ast::Model& model,
             }
 
             // === Write combined bifurcation .gdat file ===
-            const auto bifurcationPath = std::filesystem::path(confinedPrefix.string() + "_bifurcation.gdat");
+            const auto bifurcationPath = resolveConfinedOutputPath(
+                sourcePath, confinedPrefix.string() + "_bifurcation.gdat", "bifurcate");
             std::ofstream bifOut(bifurcationPath);
             if (!bifOut) {
                 throw std::runtime_error("Failed to open " + bifurcationPath.string() + " for writing");
@@ -7334,10 +7521,9 @@ void executeActionsWithState(ast::Model& model,
             if (filepath.empty()) {
                 throw std::runtime_error("readNFspecies requires a file path");
             }
-            std::filesystem::path speciesPath(filepath);
-            if (!speciesPath.is_absolute()) {
-                speciesPath = sourcePath.parent_path() / filepath;
-            }
+            const auto speciesPath = resolveConfinedInputPath(
+                state.inputRootBaseDir, inputSourcePath, filepath,
+                "readNFspecies", state.allowExternalReads);
             std::ifstream in(speciesPath);
             if (!in) {
                 throw std::runtime_error("Couldn't read from file " + speciesPath.string());
@@ -7427,9 +7613,23 @@ void executeActionsWithState(ast::Model& model,
 
 } // namespace
 
-void ActionDispatch::execute(ast::Model& model, const std::filesystem::path& sourcePath, bool verbose) {
+void ActionDispatch::execute(ast::Model& model,
+                             const std::filesystem::path& sourcePath,
+                             bool verbose,
+                             const std::filesystem::path& outputDirectory,
+                             bool allowExternalReads) {
     ActionExecutionState state;
-    state.outputBaseSourcePath = sourcePath;
+    if (!outputDirectory.empty()) {
+        const auto modelName = sourcePath.filename();
+        state.outputBaseSourcePath = outputDirectory /
+            (modelName.empty() ? std::filesystem::path("model.bngl") : modelName);
+    } else {
+        state.outputBaseSourcePath = sourcePath;
+    }
+    state.inputRootBaseDir = sourcePath.has_parent_path()
+        ? sourcePath.parent_path()
+        : std::filesystem::current_path();
+    state.allowExternalReads = allowExternalReads;
     executeActionsWithState(model, sourcePath, verbose, state);
 }
 
