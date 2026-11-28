@@ -416,6 +416,7 @@ std::string normalizeTrailingCommasInLists(const std::string& source) {
     bool escaped = false;
     bool inComment = false;
     std::size_t bracketDepth = 0;
+    std::size_t braceDepth = 0;
 
     for (std::size_t index = 0; index < source.size(); ++index) {
         const char ch = source[index];
@@ -455,7 +456,17 @@ std::string normalizeTrailingCommasInLists(const std::string& source) {
             result.push_back(ch);
             continue;
         }
-        if (ch == ',' && bracketDepth > 0) {
+        if (ch == '{') {
+            ++braceDepth;
+            result.push_back(ch);
+            continue;
+        }
+        if (ch == '}') {
+            if (braceDepth > 0) --braceDepth;
+            result.push_back(ch);
+            continue;
+        }
+        if (ch == ',' && (bracketDepth > 0 || braceDepth > 0)) {
             std::size_t look = index + 1;
             bool skipComment = false;
             while (look < source.size()) {
@@ -472,7 +483,9 @@ std::string normalizeTrailingCommasInLists(const std::string& source) {
                     break;
                 }
             }
-            if (look < source.size() && source[look] == ']') {
+            if (look < source.size() &&
+                ((bracketDepth > 0 && source[look] == ']') ||
+                 (braceDepth > 0 && source[look] == '}'))) {
                 continue;
             }
         }

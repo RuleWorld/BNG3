@@ -8,6 +8,7 @@ used by the native and accelerator engines.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import operator
 import os
@@ -15,13 +16,12 @@ import sys
 import time as _time
 from typing import Any, Dict
 
+_USER_EXPLICIT_BACKEND = (
+    "JAX_PLATFORMS" in os.environ or "JAX_PLATFORM_NAME" in os.environ
+)
 # On Darwin (macOS), the experimental jax-metal plugin is incompatible with
 # recent StableHLO bytecode (error code 22). Default to CPU unless explicitly overridden.
-if (
-    sys.platform == "darwin"
-    and "JAX_PLATFORMS" not in os.environ
-    and "JAX_PLATFORM_NAME" not in os.environ
-):
+if sys.platform == "darwin" and not _USER_EXPLICIT_BACKEND:
     os.environ["JAX_PLATFORMS"] = "cpu"
 
 try:
@@ -40,6 +40,19 @@ import numpy as np
 from bionetgen import _bionetgen_cpp as cpp
 
 
+def _execution_device_context():
+    if (
+        _JAX_AVAILABLE
+        and sys.platform == "darwin"
+        and not _USER_EXPLICIT_BACKEND
+        and jax.default_backend().lower() == "metal"
+    ):
+        cpu_devices = jax.devices("cpu")
+        if cpu_devices:
+            return jax.default_device(cpu_devices[0])
+    return contextlib.nullcontext()
+
+
 def _check_jax() -> None:
     if not _JAX_AVAILABLE:
         raise NotImplementedError(
@@ -47,10 +60,8 @@ def _check_jax() -> None:
             "The 'jax' and 'jaxlib' packages are required. "
             "Install with: pip install 'bionetgen[jax]'"
         )
-    try:
+    with _execution_device_context():
         _ = jnp.zeros(1) + 1.0
-    except Exception:
-        jax.config.update("jax_platform_name", "cpu")
 
 
 def simulate(
@@ -316,9 +327,10 @@ def simulate(
     keys = jax.random.split(master_key, batch_size)
 
     t_sim_start = _time.perf_counter()
-    vmapped_sim = jax.jit(jax.vmap(simulate_one))
-    final_y_batch, events_batch, obs_batch, overflow_batch = vmapped_sim(keys)
-    final_y_batch.block_until_ready()
+    with _execution_device_context():
+        vmapped_sim = jax.jit(jax.vmap(simulate_one))
+        final_y_batch, events_batch, obs_batch, overflow_batch = vmapped_sim(keys)
+        final_y_batch.block_until_ready()
     t_sim_end = _time.perf_counter()
 
     if bool(jnp.any(overflow_batch)):

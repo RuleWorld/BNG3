@@ -900,7 +900,7 @@ bool BasicRxnClass::tryToAddWithIndex(Molecule *m, unsigned int reactantPos,
 
 	//Here we get the standard update...
 	MappingIdSet deleteMs = m->getRxnListMappingSet(rxnIndex);
-	if (contextCountsPerComplex[reactantPos] && m->getComplex() != 0) {
+	if (countsOncePerComplex(reactantPos) && m->getComplex() != 0) {
 		rl->noteMappedComplexSize(m->getComplex()->getComplexSize());
 	}
 

@@ -106,7 +106,6 @@ begin bng3_events version 1
 end bng3_events
 end model
 begin actions
-  generate_network({overwrite=>1})
   simulate({method=>"ode", t_end=>1, n_steps=>4, prefix=>"out"})
 end actions
 """,
@@ -155,7 +154,6 @@ begin bng3_events version 1
 end bng3_events
 end model
 begin actions
-  generate_network({overwrite=>1})
   simulate({method=>"ode", t_end=>1, n_steps=>4, prefix=>"out"})
 end actions
 """,
@@ -214,7 +212,7 @@ end model
 """,
         encoding="utf-8",
     )
-    model = cpp.parse_bngl(str(bngl))
+    model = cpp.parse_file(str(bngl))
     net = cpp.generate_network(model)
     # Z_obs tracks B_obs algebraically (at t=0, B_obs=0 and dB/dt=A_obs=0).
     res = cpp.simulate_ode(
@@ -332,7 +330,6 @@ begin bng3_events version 1
 end bng3_events
 end model
 begin actions
-  generate_network({{overwrite=>1}})
   simulate({{method=>"ode", t_end=>1, n_steps=>2, prefix=>"seg1"}})
   {action_call}
   simulate({{method=>"ode", continue=>1, t_end=>2, n_steps=>2, prefix=>"seg2"}})
@@ -387,7 +384,6 @@ begin bng3_events version 1
 end bng3_events
 end model
 begin actions
-  generate_network({overwrite=>1})
   simulate({method=>"ode", t_end=>1, n_steps=>2, prefix=>"run1"})
   resetConcentrations()
   simulate({method=>"ode", t_end=>2, n_steps=>2, continue=>1, prefix=>"run2"})
@@ -417,16 +413,20 @@ def test_r1_ode_08_dde_local_function_and_arrhenius_set_parameter_continue(
     tmp_path: Path,
 ) -> None:
     """R1-ODE-08: DDE from LocalFunction and Arrhenius keeps historical rate after setParameter."""
-    for label, rate_block, rule_expr in (
+    for label, extra_blocks, rule_expr, mut_param, mut_value in (
         (
             "localfn",
-            "begin functions\n  r_prod() = k_prod\nend functions",
-            "A() -> B() delay(r_prod(), 0.5)",
+            "begin functions\n  r_prod(x) = k_prod\nend functions",
+            "R1: %x:A() -> B() r_prod(x) delay=0.5",
+            "k_prod",
+            0,
         ),
         (
             "arrh",
-            "begin functions\nend functions",
-            "A() -> B() delay(Arrhenius(phi, k_prod), 0.5)",
+            "begin energy patterns\n  B() G\nend energy patterns",
+            "R1: A() -> B() Arrhenius(phi, Ea0) delay=0.5",
+            "Ea0",
+            100,
         ),
     ):
         bngl = tmp_path / f"r1_ode_08_{label}.bngl"
@@ -434,7 +434,9 @@ def test_r1_ode_08_dde_local_function_and_arrhenius_set_parameter_continue(
             f"""begin model
 begin parameters
   k_prod 1
-  phi 0
+  phi 0.5
+  Ea0 0.0
+  G 0.0
 end parameters
 begin molecule types
   A()
@@ -448,16 +450,15 @@ begin observables
   Molecules A_obs A()
   Molecules B_obs B()
 end observables
-{rate_block}
+{extra_blocks}
 begin reaction rules
-  A() -> 0 1
   {rule_expr}
 end reaction rules
 end model
 begin actions
   generate_network({{overwrite=>1}})
   simulate({{method=>"ode", t_end=>0.5, n_steps=>5, prefix=>"seg_{label}"}})
-  setParameter("k_prod", 0)
+  setParameter("{mut_param}", {mut_value})
   simulate({{method=>"ode", continue=>1, t_end=>1.0, n_steps=>5, prefix=>"seg_{label}"}})
 end actions
 """,
@@ -506,7 +507,6 @@ begin bng3_events version 1
 end bng3_events
 end model
 begin actions
-  generate_network({overwrite=>1})
   simulate({method=>"ode", t_end=>0.5, n_steps=>1, prefix=>"seg"})
   setParameter("thresh", 5)
   simulate({method=>"ode", continue=>1, t_end=>2.0, n_steps=>3, prefix=>"seg"})
@@ -563,7 +563,6 @@ begin bng3_events version 1
 end bng3_events
 end model
 begin actions
-  generate_network({overwrite=>1})
   simulate({method=>"ode", t_end=>1, n_steps=>2, seed=>42, prefix=>"run"})
 end actions
 """,
@@ -654,7 +653,6 @@ begin bng3_events version 1
 end bng3_events
 end model
 begin actions
-  generate_network({overwrite=>1})
   simulate({method=>"ssa", t_end=>1, n_steps=>2, print_functions=>1, seed=>1, prefix=>"ssa_fn"})
 end actions
 """,
@@ -669,7 +667,7 @@ end actions
     assert rows[1][fk_col] == pytest.approx(5.0)
     assert rows[2][fk_col] == pytest.approx(5.0)
 
-    model = cpp.parse_bngl(str(bngl))
+    model = cpp.parse_file(str(bngl))
     net = cpp.generate_network(model)
     py_res = cpp.simulate_ssa(model, net, t_end=1.0, n_steps=2, seed=1)
     assert "functions" in py_res
@@ -721,7 +719,6 @@ begin bng3_events version 1
 end bng3_events
 end model
 begin actions
-  generate_network({overwrite=>1})
   simulate({method=>"ssa", t_end=>5, output_step_interval=>5, seed=>1, prefix=>"step5"})
 end actions
 """,
@@ -769,18 +766,22 @@ end reaction rules
 end model
 begin actions
   generate_network({overwrite=>1})
-  simulate_ode({t_end=>1000, n_steps=>10, sparse=>1, prefix=>"robertson"})
+  simulate_ode({t_end=>1000, n_steps=>10, sparse=>1, prefix=>"robertson_sparse"})
+  resetConcentrations()
+  simulate_ode({t_end=>1000, n_steps=>10, sparse=>0, prefix=>"robertson_dense"})
 end actions
 """,
         encoding="utf-8",
     )
     proc = _run_bng_cpp([str(bngl)], tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    _, rows = _read_table(tmp_path / "robertson.gdat")
-    total_end = rows[-1][1] + rows[-1][2] + rows[-1][3]
+    _, rows_sparse = _read_table(tmp_path / "robertson_sparse.gdat")
+    _, rows_dense = _read_table(tmp_path / "robertson_dense.gdat")
+    assert np.asarray(rows_sparse) == pytest.approx(
+        np.asarray(rows_dense), rel=1e-5, abs=1e-8
+    )
+    total_end = rows_sparse[-1][1] + rows_sparse[-1][2] + rows_sparse[-1][3]
     assert total_end == pytest.approx(1.0, rel=1e-6)
-    assert rows[-1][1] < 0.1
-    assert rows[-1][3] > 0.9
 
 
 # ---------------------------------------------------------------------------

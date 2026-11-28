@@ -805,6 +805,59 @@ class BioNetGenModel:
                     matches.append(index)
         return span, matches
 
+    @staticmethod
+    def _format_action_bngl(action) -> str:
+        name = str(action.name)
+        args = dict(getattr(action, "arguments", {}) or {})
+        if name in {"setconcentration", "addconcentration", "setparameter"} and (
+            "target" in args and "value" in args
+        ):
+            target = str(args["target"]).replace("\\", "\\\\").replace('"', '\\"')
+            return f'{name}("{target}", {args["value"]})'
+        if not args:
+            return f"{name}()"
+        if list(args.keys()) == ["value"]:
+            return f"{name}({args['value']})"
+        formatted = ", ".join(f"{k}=>{v}" for k, v in args.items())
+        return f"{name}({{{formatted}}})"
+
+    @staticmethod
+    def _inject_preserved_directives(
+        bngl_text: str,
+        *,
+        model_name: str = "",
+        actions: Optional[Sequence[Any]] = None,
+        protocol_actions: Optional[Sequence[Any]] = None,
+    ) -> str:
+        text = bngl_text
+        if model_name and not re.search(
+            r"(?im)^[ \t]*setModelName\s*\(", text
+        ):
+            escaped = str(model_name).replace("\\", "\\\\").replace('"', '\\"')
+            text = f'setModelName("{escaped}")\n' + text
+        if protocol_actions:
+            proto_lines = "\n".join(
+                "  " + BioNetGenModel._format_action_bngl(act)
+                for act in protocol_actions
+            )
+            end_model = BioNetGenModel._block_line("model", "end").search(text)
+            if end_model is not None:
+                text = (
+                    text[: end_model.start()]
+                    + "begin protocol\n"
+                    + proto_lines
+                    + "\nend protocol\n"
+                    + text[end_model.start() :]
+                )
+        if actions:
+            action_lines = "\n".join(
+                BioNetGenModel._format_action_bngl(act) for act in actions
+            )
+            if not text.endswith("\n"):
+                text += "\n"
+            text += action_lines + "\n"
+        return text
+
     def _edit_topology(
         self,
         operation: str,
@@ -815,7 +868,16 @@ class BioNetGenModel:
         self._require_export_supported(operation)
         if _cpp is None:
             raise RuntimeError("the BNG3 native extension is not available")
+        saved_name = str(getattr(self._model, "model_name", "") or "")
+        saved_actions = list(getattr(self._model, "actions", []) or [])
+        saved_protocol = list(getattr(self._model, "protocol_actions", []) or [])
         edited = edit(_cpp.io.write_bngl_string(self._model))
+        edited = self._inject_preserved_directives(
+            edited,
+            model_name=saved_name,
+            actions=saved_actions,
+            protocol_actions=saved_protocol,
+        )
         try:
             model = _cpp.parse_string(edited, source_path=self._source_path or "")
         except TypeError:
@@ -823,6 +885,8 @@ class BioNetGenModel:
             model = _cpp.parse_string(edited)
         except Exception as exc:
             raise ValueError(f"{operation} produced an invalid model: {exc}") from exc
+        if saved_name and not model.model_name:
+            model.set_model_name(saved_name)
         overrides = self.__dict__.get("_parameter_overrides", {})
         for name, value in overrides.items():
             if name == drop_parameter_override:
@@ -2076,7 +2140,12 @@ class BioNetGenModel:
     def to_bngl(self) -> str:
         """Serialize the model to an in-memory BNGL string."""
         self._require_export_supported("BNGL export")
-        return _cpp.io.write_bngl_string(self._model)
+        text = _cpp.io.write_bngl_string(self._model)
+        saved_name = str(getattr(self._model, "model_name", "") or "")
+        if saved_name and not re.search(r"(?im)^[ \t]*setModelName\s*\(", text):
+            escaped = saved_name.replace("\\", "\\\\").replace('"', '\\"')
+            text = f'setModelName("{escaped}")\n' + text
+        return text
 
     def to_bngir(self, *, provenance=None, version="0.2") -> str:
         """Serialize semantic model entities as deterministic BNGIR JSON.

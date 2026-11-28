@@ -296,6 +296,7 @@ void System::setUsingComplex(bool val)
 	// existing molecules that don't have them yet (those created before complex
 	// bookkeeping was enabled will have ID_complex = -1)
 	if (val) {
+		std::vector<Molecule*> newlyTracked;
 		for (unsigned int mt = 0; mt < allMoleculeTypes.size(); ++mt) {
 			MoleculeType * molType = allMoleculeTypes.at(mt);
 			int numMols = molType->getMoleculeCount();
@@ -306,6 +307,23 @@ void System::setUsingComplex(bool val)
 				if (mol->getComplexID() == -1) {
 					int complexID = allComplexes.createComplex(mol);
 					mol->setComplexID(complexID);
+					newlyTracked.push_back(mol);
+				}
+			}
+		}
+		// Seed molecules created before complex tracking may already be bonded
+		// into multi-molecule species; merge each connected component so
+		// complex counts and per-complex matching see the true complex size.
+		for (Molecule * mol : newlyTracked) {
+			if (mol->getBoundComponentMask() == 0 && mol->getDegree() == 0) continue;
+			std::list<Molecule*> members;
+			mol->traverseBondedNeighborhood(members, ReactionClass::NO_LIMIT);
+			Complex *primary = mol->getComplex();
+			if (primary == 0) continue;
+			for (Molecule *member : members) {
+				Complex *other = member->getComplex();
+				if (other != 0 && other != primary) {
+					primary->mergeWithList(other);
 				}
 			}
 		}

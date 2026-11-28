@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import functools
 import math
 import operator
 import os
 import sys
 from typing import Any, Callable, Dict, Optional
 
+_USER_EXPLICIT_BACKEND = (
+    "JAX_PLATFORMS" in os.environ or "JAX_PLATFORM_NAME" in os.environ
+)
 # On Darwin (macOS), the experimental jax-metal plugin is incompatible with
 # recent StableHLO bytecode (error code 22). Default to CPU unless explicitly overridden.
-if (
-    sys.platform == "darwin"
-    and "JAX_PLATFORMS" not in os.environ
-    and "JAX_PLATFORM_NAME" not in os.environ
-):
+if sys.platform == "darwin" and not _USER_EXPLICIT_BACKEND:
     os.environ["JAX_PLATFORMS"] = "cpu"
 
 import numpy as np
@@ -36,16 +37,34 @@ except ImportError:
 from bionetgen import _bionetgen_cpp as cpp
 
 
+def _execution_device():
+    """Return CPU device on Darwin when JAX defaulted to Metal without user override."""
+    if (
+        _JAX_AVAILABLE
+        and sys.platform == "darwin"
+        and not _USER_EXPLICIT_BACKEND
+        and jax.default_backend().lower() == "metal"
+    ):
+        cpu_devices = jax.devices("cpu")
+        if cpu_devices:
+            return cpu_devices[0]
+    return None
+
+
+def _execution_device_context():
+    """Place JAX array creation and compilation on CPU when Darwin defaults to Metal."""
+    dev = _execution_device()
+    return jax.default_device(dev) if dev is not None else contextlib.nullcontext()
+
+
 def _check_jax() -> None:
     if not _JAX_AVAILABLE:
         raise ImportError(
             "JAX ODE backend requires 'jax' and 'jaxlib' packages. "
             "Install with: pip install 'bionetgen[jax]'"
         )
-    try:
+    with _execution_device_context():
         _ = jnp.zeros(1) + 1.0
-    except Exception:
-        jax.config.update("jax_platform_name", "cpu")
 
 
 def _species_compartment_from_name(sp_name: str) -> str:
@@ -624,7 +643,13 @@ def _compile_mass_action_rhs(
         change_stoichiometry, dtype=initial_state.dtype
     )
 
-    @jit
+    _rhs_jit = (
+        functools.partial(jit, device=_execution_device())
+        if _execution_device() is not None
+        else jit
+    )
+
+    @_rhs_jit
     def rhs(time: float, state: jax.Array) -> jax.Array:
         if state.ndim != 1 or state.shape[0] != n_species:
             raise ValueError("state length must match generated network species count")
@@ -1201,7 +1226,13 @@ def _compile_dynamic_rhs(
         else jnp.zeros((0,), dtype=initial_state.dtype)
     )
 
-    @jit
+    _rhs_jit = (
+        functools.partial(jit, device=_execution_device())
+        if _execution_device() is not None
+        else jit
+    )
+
+    @_rhs_jit
     def rhs(time: float, state: jax.Array) -> jax.Array:
         if state.ndim != 1 or state.shape[0] != n_species:
             raise ValueError("state length must match generated network species count")
@@ -1291,11 +1322,12 @@ def compile_rhs(
     and initial amounts outside its normal finite range are rejected.
     """
     _check_jax()
-    return _compile_rhs_from_data(
-        _extract_ode_data(model),
-        custom_rate_constants=rate_constants,
-        custom_parameters=parameters,
-    )
+    with _execution_device_context():
+        return _compile_rhs_from_data(
+            _extract_ode_data(model),
+            custom_rate_constants=rate_constants,
+            custom_parameters=parameters,
+        )
 
 
 def simulate_jax_ode(
@@ -1342,43 +1374,44 @@ def simulate_jax_ode(
     if n_steps <= 0:
         raise ValueError("n_steps must be a positive integer")
 
-    data = _extract_ode_data(model)
-    rhs = _compile_rhs_from_data(
-        data,
-        custom_rate_constants=rate_constants,
-        custom_parameters=parameters,
-    )
-    float_dtype = jnp.asarray(0.0).dtype
-    if initial_state is not None:
-        init_state = jnp.asarray(initial_state, dtype=float_dtype)
-    elif parameters is not None and data.get("seed_species_indices") is not None:
-        init_state = _eval_initial_state_from_params(data, parameters, float_dtype)
-    else:
-        init_state = jnp.asarray(data["initial_state"], dtype=float_dtype)
-    time_points = np.linspace(start_time, final_time, n_steps + 1)
-    scan_times = _as_jax_float(time_points[:-1], "time points", init_state.dtype)
-    step_size = _as_jax_float(
-        (final_time - start_time) / n_steps, "time step", init_state.dtype
-    )
-    half_step = step_size * 0.5
+    with _execution_device_context():
+        data = _extract_ode_data(model)
+        rhs = _compile_rhs_from_data(
+            data,
+            custom_rate_constants=rate_constants,
+            custom_parameters=parameters,
+        )
+        float_dtype = jnp.asarray(0.0).dtype
+        if initial_state is not None:
+            init_state = jnp.asarray(initial_state, dtype=float_dtype)
+        elif parameters is not None and data.get("seed_species_indices") is not None:
+            init_state = _eval_initial_state_from_params(data, parameters, float_dtype)
+        else:
+            init_state = jnp.asarray(data["initial_state"], dtype=float_dtype)
+        time_points = np.linspace(start_time, final_time, n_steps + 1)
+        scan_times = _as_jax_float(time_points[:-1], "time points", init_state.dtype)
+        step_size = _as_jax_float(
+            (final_time - start_time) / n_steps, "time step", init_state.dtype
+        )
+        half_step = step_size * 0.5
 
-    def rk4_step(state, time):
-        k1 = rhs(time, state)
-        k2 = rhs(time + half_step, state + half_step * k1)
-        k3 = rhs(time + half_step, state + half_step * k2)
-        k4 = rhs(time + step_size, state + step_size * k3)
-        next_state = state + (step_size / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-        return next_state, next_state
+        def rk4_step(state, time):
+            k1 = rhs(time, state)
+            k2 = rhs(time + half_step, state + half_step * k1)
+            k3 = rhs(time + half_step, state + half_step * k2)
+            k4 = rhs(time + step_size, state + step_size * k3)
+            next_state = state + (step_size / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            return next_state, next_state
 
-    # JAX lowers a fixed-length scan as one loop instead of unrolling Python iterations.
-    # Source: https://docs.jax.dev/en/latest/_autosummary/jax.lax.scan.html
-    _, later_states = lax.scan(rk4_step, init_state, scan_times)
-    trajectory = jnp.concatenate((init_state[None, :], later_states), axis=0)
-    concs = trajectory if return_jax else np.asarray(trajectory)
-    return {
-        "time": time_points,
-        "concentrations": concs,
-    }
+        # JAX lowers a fixed-length scan as one loop instead of unrolling Python iterations.
+        # Source: https://docs.jax.dev/en/latest/_autosummary/jax.lax.scan.html
+        _, later_states = lax.scan(rk4_step, init_state, scan_times)
+        trajectory = jnp.concatenate((init_state[None, :], later_states), axis=0)
+        concs = trajectory if return_jax else np.asarray(trajectory)
+        return {
+            "time": time_points,
+            "concentrations": concs,
+        }
 
 
 __all__ = ["compile_rhs", "simulate_jax_ode", "_check_jax"]

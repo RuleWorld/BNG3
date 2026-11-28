@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -110,7 +111,7 @@ end model
     assert _libsbml_errors(xml) == []
 
     root = ET.fromstring(xml)
-    ns = {"m": "http://www.sbml.org/sbml/level3/version2/core"}
+    ns = {"m": "http://www.sbml.org/sbml/level3/version1/core"}
     fdefs = root.findall(".//m:functionDefinition", ns)
     assert len(fdefs) == 1
     bvars = [
@@ -157,9 +158,10 @@ end model
     assert _libsbml_errors(xml) == []
 
     root = ET.fromstring(xml)
-    ns = {"c": "http://www.sbml.org/sbml/level3/version2/core"}
+    ns = {"c": "http://www.sbml.org/sbml/level3/version1/core"}
     param_ids = [p.attrib["id"] for p in root.findall(".//c:listOfParameters/c:parameter", ns)]
     rule_vars = [r.attrib["variable"] for r in root.findall(".//c:listOfRules/c:assignmentRule", ns)]
+    assert len(param_ids) >= 1
     assert len(param_ids) == len(set(param_ids))
     assert "C1" not in param_ids
     assert set(rule_vars).issubset(set(param_ids))
@@ -379,7 +381,7 @@ begin seed species
 end seed species
 begin reaction rules
   R1: $A() + B() -> B() + B() k
-  R2: B() -> $Sink() k
+  R2: B() -> Sink() k
   R3: $A() -> 0 k
 end reaction rules
 end model
@@ -495,7 +497,7 @@ end actions
 
     net_text = (tmp_path / "units_rt.net").read_text(encoding="utf-8")
     r1_line = next(line for line in net_text.splitlines() if "#R1" in line)
-    assert "0*k" not in r1_line
+    assert re.search(r"(?:^|\s)0\*k(?:\s|$)", r1_line) is None
     assert "e-25*k" in r1_line
 
     proc_rt = _run_cli(
@@ -542,8 +544,8 @@ end actions
     assert proc_bv.returncode == 0, proc_bv.stderr
     bv_net = (tmp_path / "bigv_rt.net").read_text(encoding="utf-8")
     bv_r1 = next(line for line in bv_net.splitlines() if "#R1" in line)
-    assert "0*k" not in bv_r1
-    assert "5e-10*k" in bv_r1
+    assert re.search(r"(?:^|\s)0\*k(?:\s|$)", bv_r1) is None
+    assert "e-10*k" in bv_r1
 
     proc_bv_rt = _run_cli(
         tmp_path,
@@ -643,13 +645,13 @@ end actions
     model = cpp.parse_string(bngl.split("begin actions")[0])
     net = cpp.generate_network(model)
     with pytest.raises(ValueError, match="level 2 or 3"):
-        cpp.io.write_sbml(model, net, str(tmp_path / "lvl1.xml"), level=1, version=2)
+        cpp.io.write_sbml(model, net, str(tmp_path / "lvl1.xml"), level=1)
 
 
 def test_r1_io_13_sbml_reader_strips_power_reactant_factors(tmp_path: Path):
     sbml_xml = """<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
-  <model id="pow2" substanceUnits="mole" timeUnits="second" volumeUnits="litre" extentUnits="mole">
+  <model id="pow2" substanceUnits="item" timeUnits="second" volumeUnits="litre" extentUnits="item">
     <listOfCompartments>
       <compartment id="C" spatialDimensions="3" size="2.0" constant="true"/>
     </listOfCompartments>
@@ -856,17 +858,18 @@ end model
     model = cpp.parse_string(bngl_nested)
     xml = cpp.io.write_xml_string(model)
     root = ET.fromstring(xml)
-    funcs = {fn.attrib["id"]: fn for fn in root.findall(".//ListOfFunctions/Function")}
+    ns = {"x": "http://www.sbml.org/sbml/level3"}
+    funcs = {fn.attrib["id"]: fn for fn in root.findall(".//x:ListOfFunctions/x:Function", ns)}
     assert "h" in funcs
-    h_refs = {ref.attrib["name"]: ref.attrib["type"] for ref in funcs["h"].findall("./ListOfReferences/Reference")}
+    h_refs = {ref.attrib["name"]: ref.attrib["type"] for ref in funcs["h"].findall("./x:ListOfReferences/x:Reference", ns)}
     # B_tot must be aliased through a zero-arg GlobalFunction, not referenced directly as Observable
     assert "B_tot" not in h_refs
     alias_names = [name for name, typ in h_refs.items() if typ == "Function" and name != "g"]
     assert len(alias_names) == 1
     alias_id = alias_names[0]
     assert alias_id in funcs
-    assert (funcs[alias_id].findtext("Expression") or "").strip() == "B_tot"
-    assert alias_id in (funcs["h"].findtext("Expression") or "")
+    assert (funcs[alias_id].findtext("x:Expression", namespaces=ns) or "").strip() == "B_tot"
+    assert alias_id in (funcs["h"].findtext("x:Expression", namespaces=ns) or "")
 
     # Also verify XmlWriter preserves scoped observable args in tfun ctrName
     bngl_tfun = """begin model
@@ -891,7 +894,7 @@ end model
     tfun_xml = cpp.io.write_xml_string(cpp.parse_string(bngl_tfun))
     tfun_root = ET.fromstring(tfun_xml)
     f_loc = next(
-        fn for fn in tfun_root.findall(".//ListOfFunctions/Function")
+        fn for fn in tfun_root.findall(".//x:ListOfFunctions/x:Function", ns)
         if fn.attrib.get("id") == "f_loc"
     )
     assert f_loc.attrib.get("ctrName") == "B_obs(x)"

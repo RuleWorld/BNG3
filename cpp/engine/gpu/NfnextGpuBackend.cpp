@@ -1580,33 +1580,72 @@ detail::NfnextGraphPlan compileGraphPlan(
                     indices.begin(), indices.end(),
                     [&](std::uint32_t si) { return relevantSites[ni].count(si) != 0; });
                 if (anyRel) continue;
-                std::map<std::uint32_t, std::vector<std::pair<int, std::int32_t>>> siteConds;
-                bool anyConstrained = false;
+                using SiteSig = std::vector<std::pair<int, std::int32_t>>;
+                std::map<std::uint32_t, SiteSig> siteConds;
+                std::size_t constrainedCount = 0;
                 for (const auto& c : rule.pattern.nodes[ni].constraints) {
                     if (std::find(indices.begin(), indices.end(), c.site) == indices.end()) continue;
-                    anyConstrained = true;
                     if (c.kind == nfnext::PatternIR::SiteConstraintKind::StateSet) {
                         refuse("state-set site constraints are outside the GPU graph kernel slice");
                     }
-                    siteConds[c.site].emplace_back(static_cast<int>(c.kind), c.state);
+                    auto& conds = siteConds[c.site];
+                    if (conds.empty()) ++constrainedCount;
+                    conds.emplace_back(static_cast<int>(c.kind), c.state);
                 }
                 for (auto& [_, conds] : siteConds) {
                     std::sort(conds.begin(), conds.end());
                 }
-                if (anyConstrained) {
-                    const auto& refConds = siteConds[indices[0]];
-                    const bool allEqual = std::all_of(
-                        indices.begin(), indices.end(),
-                        [&](std::uint32_t si) { return siteConds[si] == refConds; });
-                    if (!allEqual) {
-                        refuse("unmodified partial duplicate-site pattern is outside GPU graph kernel slice");
+                if (constrainedCount > 0 && constrainedCount < indices.size()) {
+                    refuse("unmodified partial duplicate-site pattern is outside GPU graph kernel slice");
+                }
+                std::size_t symFactor = 1;
+                if (constrainedCount == 0) {
+                    for (std::size_t f = 2; f <= indices.size(); ++f) symFactor *= f;
+                } else {
+                    std::map<SiteSig, std::size_t> sigCounts;
+                    for (std::uint32_t si : indices) {
+                        ++sigCounts[siteConds[si]];
+                    }
+                    auto sigsMutuallyExclusive = [](const SiteSig& a, const SiteSig& b) {
+                        bool aFree = false, aBound = false, aHasState = false;
+                        bool bFree = false, bBound = false, bHasState = false;
+                        std::int32_t aState = 0, bState = 0;
+                        for (const auto& [k, st] : a) {
+                            const auto kind = static_cast<nfnext::PatternIR::SiteConstraintKind>(k);
+                            if (kind == nfnext::PatternIR::SiteConstraintKind::Free) aFree = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::BoundAny) aBound = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::State) {
+                                aHasState = true;
+                                aState = st;
+                            }
+                        }
+                        for (const auto& [k, st] : b) {
+                            const auto kind = static_cast<nfnext::PatternIR::SiteConstraintKind>(k);
+                            if (kind == nfnext::PatternIR::SiteConstraintKind::Free) bFree = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::BoundAny) bBound = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::State) {
+                                bHasState = true;
+                                bState = st;
+                            }
+                        }
+                        if (aHasState && bHasState && aState != bState) return true;
+                        if ((aFree && bBound) || (aBound && bFree)) return true;
+                        return false;
+                    };
+                    for (auto it1 = sigCounts.begin(); it1 != sigCounts.end(); ++it1) {
+                        for (auto it2 = it1; ++it2 != sigCounts.end();) {
+                            if (!sigsMutuallyExclusive(it1->first, it2->first)) {
+                                refuse("unmodified overlapping duplicate-site pattern is outside GPU graph kernel slice");
+                            }
+                        }
+                        for (std::size_t f = 2; f <= it1->second; ++f) symFactor *= f;
                     }
                 }
-                // Unconstrained or identically-constrained unmodified-unbonded duplicate sites
-                // match each particle at most once per match list; divide out all indices.size()!
-                // permutations (regardless of whether mentioned_sites counted any of them).
+                // Unconstrained or non-overlapping unmodified duplicate sites match each
+                // particle at most once across their disjoint variants; divide out the product
+                // of identical-signature permutation factorials collapsed by variant keys.
                 handledUnmodifiedNames.insert(sName);
-                for (std::size_t f = 2; f <= indices.size(); ++f) unmentionedFactor *= f;
+                unmentionedFactor *= symFactor;
             }
             for (const auto& [sName, totalCnt] : totalByName) {
                 if (handledUnmodifiedNames.count(sName) != 0) continue;

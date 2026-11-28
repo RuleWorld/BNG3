@@ -2,7 +2,6 @@
 
 #include "EnergyExportGuard.hpp"
 #include "NetWriter.hpp"
-#include "RateLawExportHelper.hpp"
 #include "TfunReader.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
 

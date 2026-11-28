@@ -1107,16 +1107,22 @@ std::filesystem::path resolveConfinedOutputPath(
         baseDir, baseDir, rawPath, contextLabel, "output", "output", false);
 }
 
+struct InputReadPolicy {
+    bool allowExternalReads = false;
+    bool confineExternalAbsolute = true;
+};
+
 std::filesystem::path resolveConfinedInputPath(
     const std::filesystem::path& inputRootDir,
     const std::filesystem::path& currentInputSourcePath,
     const std::filesystem::path& rawPath,
     const std::string& contextLabel,
-    bool allowExternalReads) {
+    const InputReadPolicy& policy) {
     if (rawPath.empty()) {
         throw std::runtime_error(contextLabel + ": input path must not be empty");
     }
-    if (allowExternalReads) {
+    if (policy.allowExternalReads ||
+        (rawPath.is_absolute() && !policy.confineExternalAbsolute)) {
         if (rawPath.is_absolute()) {
             return rawPath.lexically_normal();
         }
@@ -1130,9 +1136,9 @@ std::filesystem::path resolveConfinedInputPath(
 std::filesystem::path resolveRnfPath(const std::string& rawPath,
                                      const std::filesystem::path& inputRootDir,
                                      const std::filesystem::path& currentInputSourcePath,
-                                     bool allowExternalReads) {
+                                     const InputReadPolicy& policy) {
     return resolveConfinedInputPath(
-        inputRootDir, currentInputSourcePath, rawPath, "simulate_nf -rnf", allowExternalReads);
+        inputRootDir, currentInputSourcePath, rawPath, "simulate_nf -rnf", policy);
 }
 
 LegacyNfParamOptions mergeRnfHeaderParams(
@@ -2713,10 +2719,10 @@ void validateTfunInputPaths(
     const ast::Model& model,
     const std::filesystem::path& inputRootDir,
     const std::filesystem::path& inputSourcePath,
-    bool allowExternalReads) {
+    const InputReadPolicy& policy) {
     for (const auto& reference : findTfunReferences(model)) {
         (void)resolveConfinedInputPath(
-            inputRootDir, inputSourcePath, reference.path, "tfun", allowExternalReads);
+            inputRootDir, inputSourcePath, reference.path, "tfun", policy);
     }
 }
 
@@ -2725,12 +2731,12 @@ void loadTfunFiles(
     const ast::Model& model,
     const std::filesystem::path& inputRootDir,
     const std::filesystem::path& inputSourcePath,
-    bool allowExternalReads) {
+    const InputReadPolicy& policy) {
     const auto references = findTfunReferences(model);
     std::set<std::string> loaded;
     for (const auto& reference : references) {
         const auto tfunPath = resolveConfinedInputPath(
-            inputRootDir, inputSourcePath, reference.path, "tfun", allowExternalReads);
+            inputRootDir, inputSourcePath, reference.path, "tfun", policy);
         if (!loaded.insert(reference.key).second) continue;
         if (std::filesystem::exists(tfunPath)) {
             integrator.loadTfun(reference.key, tfunPath.string(), reference.method);
@@ -2773,7 +2779,7 @@ void runSimulation(
     const std::filesystem::path& sourcePath,
     const std::filesystem::path& inputSourcePath,
     const std::filesystem::path& inputRootDir,
-    bool allowExternalReads,
+    const InputReadPolicy& inputReadPolicy,
     engine::GeneratedNetwork& network,
     bool verbose,
     std::vector<double>& lastSimulationState,
@@ -2787,7 +2793,7 @@ void runSimulation(
         if (!argfileText.empty()) {
             const auto argfilePath = resolveConfinedInputPath(
                 inputRootDir, inputSourcePath, argfileText, "simulate argfile",
-                allowExternalReads);
+                inputReadPolicy);
             std::ifstream argfile(argfilePath);
             if (!argfile) {
                 throw std::runtime_error("Could not open argfile: " + argfilePath.string());
@@ -3385,9 +3391,9 @@ void runSimulation(
         result = simulator.simulate(opts, poplevel, pScaleChecker);
     } else {
         // ODE/SSA integration
-        validateTfunInputPaths(model, inputRootDir, inputSourcePath, allowExternalReads);
+        validateTfunInputPaths(model, inputRootDir, inputSourcePath, inputReadPolicy);
         engine::OdeIntegrator integrator(model, network);
-        loadTfunFiles(integrator, model, inputRootDir, inputSourcePath, allowExternalReads);
+        loadTfunFiles(integrator, model, inputRootDir, inputSourcePath, inputReadPolicy);
         result = integrator.integrate(opts);
     }
 
@@ -3418,9 +3424,9 @@ void runSimulation(
     if (result.batchSize > 0 && !opts.binaryOutput) {
         (void)resolveConfinedOutputPath(sourcePath, prefix + ".bdat", "simulate");
     }
-    validateTfunInputPaths(model, inputRootDir, inputSourcePath, allowExternalReads);
+    validateTfunInputPaths(model, inputRootDir, inputSourcePath, inputReadPolicy);
     engine::OdeIntegrator integrator(model, network);
-    loadTfunFiles(integrator, model, inputRootDir, inputSourcePath, allowExternalReads);
+    loadTfunFiles(integrator, model, inputRootDir, inputSourcePath, inputReadPolicy);
     if (opts.binaryOutput) {
         integrator.writeBinaryOutputFiles(
             outputPrefix.string(), result, opts.printCDAT, continueSimulation);
@@ -3534,7 +3540,7 @@ struct ActionExecutionState {
     double nfnextTimeOffset = 0.0;
     std::filesystem::path outputBaseSourcePath;
     std::filesystem::path inputRootBaseDir;
-    bool allowExternalReads = false;
+    InputReadPolicy inputReadPolicy;
 };
 
 void executeActionsWithState(ast::Model& model,
@@ -4344,7 +4350,7 @@ void executeActionsWithState(ast::Model& model,
             std::cerr << "[bng_cpp] Running NFnext in-process from compiled model\n";
         }
         validateTfunInputPaths(
-            model, state.inputRootBaseDir, inputSourcePath, state.allowExternalReads);
+            model, state.inputRootBaseDir, inputSourcePath, state.inputReadPolicy);
         std::unique_ptr<ast::Model> reseededModel;
         const ast::Model* effectiveModel = &model;
         if (!useDirectContinuation && nfSpeciesState.has_value()) {
@@ -4489,7 +4495,7 @@ void executeActionsWithState(ast::Model& model,
             }
             const auto rnfPath = resolveRnfPath(
                 *legacyParam.rnfFile, state.inputRootBaseDir, inputSourcePath,
-                state.allowExternalReads);
+                state.inputReadPolicy);
             rnfArgMap["rnf"] = rnfPath.string();
             bool rnfOk = false;
             {
@@ -4644,7 +4650,7 @@ void executeActionsWithState(ast::Model& model,
             // NFcore XML reader that preserves its established count semantics.
             validateTfunInputPaths(
                 *effectiveNfModel, state.inputRootBaseDir, inputSourcePath,
-                state.allowExternalReads);
+                state.inputReadPolicy);
             std::string directUnavailableReason;
             bool directSemanticsUnsupported = false;
             const bool modelUsesUnits = bng::compile::featuresUsed(*effectiveNfModel).contains(
@@ -5130,7 +5136,7 @@ void executeActionsWithState(ast::Model& model,
                     }
                 }
                 runSimulation(model, actualAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.allowExternalReads,
+                              state.inputRootBaseDir, state.inputReadPolicy,
                               *network, verbose, lastSimulationState,
                               lastSimulationEndTime, compiledSimulationOptions);
                 markPostSimulationConcentrations();
@@ -5323,7 +5329,7 @@ void executeActionsWithState(ast::Model& model,
             // Determine file type
             const auto path = resolveConfinedInputPath(
                 state.inputRootBaseDir, inputSourcePath, filepath,
-                "readFile", state.allowExternalReads);
+                "readFile", state.inputReadPolicy);
 
             const auto extension = lowercase(path.extension().string());
             if (extension == ".net") {
@@ -5477,7 +5483,7 @@ void executeActionsWithState(ast::Model& model,
             }
             const auto incPath = resolveConfinedInputPath(
                 state.inputRootBaseDir, inputSourcePath, filepath,
-                "include_model", state.allowExternalReads);
+                "include_model", state.inputReadPolicy);
             auto includedModel = bng::parser::parseModelFromFile(incPath.string());
             mergeModelAndRefresh(*includedModel);
             if (verbose) {
@@ -5501,7 +5507,7 @@ void executeActionsWithState(ast::Model& model,
             }
             const auto incPath = resolveConfinedInputPath(
                 state.inputRootBaseDir, inputSourcePath, filepath,
-                "include_network", state.allowExternalReads);
+                "include_network", state.inputReadPolicy);
             auto parseResult = io::NetReader::parse(incPath);
             if (!parseResult.success) {
                 throw std::runtime_error("Failed to read .net file for include_network: " + parseResult.error);
@@ -6008,7 +6014,7 @@ void executeActionsWithState(ast::Model& model,
                     simulateAction.arguments["prefix"] = localPrefix.string();
                     simulateAction.arguments.erase("suffix");
                     runSimulation(model, simulateAction, sourcePath, inputSourcePath,
-                                  state.inputRootBaseDir, state.allowExternalReads,
+                                  state.inputRootBaseDir, state.inputReadPolicy,
                                   *network, verbose, lastSimulationState,
                                   lastSimulationEndTime);
                     markPostSimulationConcentrations();
@@ -6149,7 +6155,7 @@ void executeActionsWithState(ast::Model& model,
                 }
                 const auto netPath = resolveConfinedInputPath(
                     state.inputRootBaseDir, inputSourcePath, rawNetPath,
-                    "LinearParameterSensitivity net_file", state.allowExternalReads);
+                    "LinearParameterSensitivity net_file", state.inputReadPolicy);
                 auto parseResult = io::NetReader::parse(netPath);
                 if (!parseResult.success) {
                     throw std::runtime_error(
@@ -6278,7 +6284,7 @@ void executeActionsWithState(ast::Model& model,
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();
                 runSimulation(model, equilAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.allowExternalReads,
+                              state.inputRootBaseDir, state.inputReadPolicy,
                               *network, verbose, lastSimulationState, lastSimulationEndTime);
                 if (!lastSimulationState.empty()) {
                     restoreConcentrations(*network, lastSimulationState);
@@ -6300,7 +6306,7 @@ void executeActionsWithState(ast::Model& model,
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();
                 runSimulation(model, baseAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.allowExternalReads,
+                              state.inputRootBaseDir, state.inputReadPolicy,
                               *network, verbose, lastSimulationState, lastSimulationEndTime);
                 markPostSimulationConcentrations();
             }
@@ -6342,7 +6348,7 @@ void executeActionsWithState(ast::Model& model,
                     lastSimulationState.clear();
                     lastSimulationEndTime.reset();
                     runSimulation(model, equilAction, sourcePath, inputSourcePath,
-                                  state.inputRootBaseDir, state.allowExternalReads,
+                                  state.inputRootBaseDir, state.inputReadPolicy,
                                   *network, verbose, lastSimulationState, lastSimulationEndTime);
                     if (!lastSimulationState.empty()) {
                         restoreConcentrations(*network, lastSimulationState);
@@ -6360,7 +6366,7 @@ void executeActionsWithState(ast::Model& model,
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();
                 runSimulation(model, bumpAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.allowExternalReads,
+                              state.inputRootBaseDir, state.inputReadPolicy,
                               *network, verbose, lastSimulationState, lastSimulationEndTime);
                 markPostSimulationConcentrations();
 
@@ -6490,7 +6496,7 @@ void executeActionsWithState(ast::Model& model,
                 lastSimulationEndTime.reset();
                 simulateAction.arguments["prefix"] = scanPrefix;
                 runSimulation(model, simulateAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.allowExternalReads,
+                              state.inputRootBaseDir, state.inputReadPolicy,
                               *network, verbose, lastSimulationState, lastSimulationEndTime);
                 markPostSimulationConcentrations();
             };
@@ -6792,7 +6798,10 @@ void executeActionsWithState(ast::Model& model,
                               << genResult.hybridBnglPath << "\n";
                 }
                 bng::actions::ActionDispatch::execute(
-                    *hybridModel, genResult.hybridBnglPath, verbose);
+                    *hybridModel, genResult.hybridBnglPath, verbose,
+                    state.outputBaseSourcePath.parent_path(),
+                    state.inputReadPolicy.allowExternalReads,
+                    state.inputReadPolicy.confineExternalAbsolute);
             }
             continue;
         }
@@ -7525,7 +7534,7 @@ void executeActionsWithState(ast::Model& model,
             }
             const auto speciesPath = resolveConfinedInputPath(
                 state.inputRootBaseDir, inputSourcePath, filepath,
-                "readNFspecies", state.allowExternalReads);
+                "readNFspecies", state.inputReadPolicy);
             std::ifstream in(speciesPath);
             if (!in) {
                 throw std::runtime_error("Couldn't read from file " + speciesPath.string());
@@ -7619,7 +7628,8 @@ void ActionDispatch::execute(ast::Model& model,
                              const std::filesystem::path& sourcePath,
                              bool verbose,
                              const std::filesystem::path& outputDirectory,
-                             bool allowExternalReads) {
+                             bool allowExternalReads,
+                             bool confineExternalAbsoluteReads) {
     ActionExecutionState state;
     if (!outputDirectory.empty()) {
         const auto modelName = sourcePath.filename();
@@ -7631,7 +7641,9 @@ void ActionDispatch::execute(ast::Model& model,
     state.inputRootBaseDir = sourcePath.has_parent_path()
         ? sourcePath.parent_path()
         : std::filesystem::current_path();
-    state.allowExternalReads = allowExternalReads;
+    state.inputReadPolicy.allowExternalReads = allowExternalReads;
+    state.inputReadPolicy.confineExternalAbsolute =
+        confineExternalAbsoluteReads || !outputDirectory.empty();
     executeActionsWithState(model, sourcePath, verbose, state);
 }
 

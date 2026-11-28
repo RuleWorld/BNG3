@@ -128,9 +128,28 @@ simulate_ode({t_end=>0.2, n_steps=>2})
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     net_text = (tmp_path / "arrhenius_bi.net").read_text(encoding="utf-8")
-    assert "Arrhenius(0.3,1.5)" in net_text or "Arrhenius(0.3, 1.5)" in net_text
-    assert "Arrhenius(0.7,1.5)" in net_text or "Arrhenius(0.7, 1.5)" in net_text
     assert "*Arrhenius(" not in net_text
+    param_values: list[float] = []
+    in_params = False
+    for raw in net_text.splitlines():
+        line = raw.strip()
+        if line == "begin parameters":
+            in_params = True
+            continue
+        if line == "end parameters":
+            in_params = False
+            continue
+        if in_params and line and not line.startswith("#"):
+            parts = line.split()
+            if len(parts) >= 3:
+                param_values.append(float(parts[2]))
+    assert sum(1 for v in param_values if math.isclose(v, math.exp(-1.5), rel_tol=1e-9)) >= 2
+    assert sum(1 for v in param_values if math.isclose(v, 0.5 * math.exp(-1.0), rel_tol=1e-9)) >= 1
+    headers, rows = _read_table(tmp_path / "arrhenius_bi.gdat")
+    dimer_idx = headers.index("Dimers")
+    sym_idx = headers.index("SymDimers")
+    assert rows[-1][dimer_idx] > 0.0
+    assert rows[-1][sym_idx] > 0.0
 
 
 def test_r1_core_03_hybrid_model_preserves_barrier_patterns(tmp_path: Path) -> None:
@@ -155,7 +174,7 @@ begin energy patterns
   A(x!1).B(y!1) e_val
 end energy patterns
 begin barrier patterns
-  A(x!1).B(y!1) b_val
+  bind_bar: A(x) + B(y) -> A(x!1).B(y!1) b_val
 end barrier patterns
 begin observables
   Molecules AB A(x!1).B(y!1)
@@ -302,11 +321,11 @@ def test_r1_core_07_and_r1_ode_05_sat_mm_hill_zero_guards(tmp_path: Path) -> Non
     bngl.write_text(
         """begin model
 begin parameters
-  p_sat Sat(2.0, 0.0)
+  p_sat Sat(2.0, 0.0, 0.0)
   p_mm3 MM(2.0, 0.0, 0.0)
   p_mm4_zero MM(2.0, 0.0, 0.0, 5.0)
   p_mm4_sat MM(2.0, 0.0, 3.0, 5.0)
-  p_hill Hill(2.0, 0.0, 2.0)
+  p_hill Hill(2.0, 0.0, 2.0, 0.0)
 end parameters
 begin molecule types
   S()
