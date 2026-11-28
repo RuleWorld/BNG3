@@ -130,7 +130,8 @@ public:
     // Returns nullopt when the pattern is not an independent product; callers
     // then fall back to full enumeration. No approximation is made here.
     std::optional<IndependentMatchCount> countIndependent(
-        const PatternIR& pattern, const GenericGraphState& state) const;
+        const PatternIR& pattern, const GenericGraphState& state,
+        const std::vector<std::vector<std::uint16_t>>* relevant_sites = nullptr) const;
     std::vector<Embedding> canonicalEmbeddings(const PatternIR& pattern,
                                                const GenericGraphState& state) const;
     std::vector<Embedding> canonicalize(const std::vector<Embedding>& embeddings) const;

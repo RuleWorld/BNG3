@@ -472,7 +472,8 @@ __global__ void cuda_batch_direct_ssa(
             ++nextOutputTime;
         }
 
-        if (params.maxSimSteps > 0 && ssaStepCount >= params.maxSimSteps) {
+        if ((params.maxSimStepsSpecified != 0u || params.maxSimSteps > 0u) &&
+            ssaStepCount >= params.maxSimSteps) {
             break;
         }
 
@@ -806,7 +807,7 @@ BatchSsaMetrics CudaSsaBackend::simulate(const FlattenedReactionNetwork& net,
     params.tEnd = durationF32;
     params.baseSeed = effectiveSeed;
     params.hasFunctional = net.hasFunctional ? 1u : 0u;
-    params.pad0 = 0u;
+    params.maxSimStepsSpecified = options.maxSimStepsSpecified ? 1u : 0u;
 
     const std::size_t stateBytes = checkedCudaBytes(batchSize, numSpecies * sizeof(int32_t));
     const std::size_t obsBytes = checkedCudaBytes(

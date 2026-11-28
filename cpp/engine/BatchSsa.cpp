@@ -1024,6 +1024,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     odeOpts.nSteps = options.nSteps;
     odeOpts.method = "ssa";
     odeOpts.maxSimSteps = options.maxSimSteps;
+    odeOpts.maxSimStepsSpecified = options.maxSimStepsSpecified;
     odeOpts.isolatedTrajectory = true;
 
     const double timeTol = 1e-12 * std::max(0.0, options.tEnd - options.tStart);
@@ -1187,6 +1188,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
             odeOpts.nSteps = options.nSteps;
             odeOpts.method = "ssa";
             odeOpts.maxSimSteps = options.maxSimSteps;
+            odeOpts.maxSimStepsSpecified = options.maxSimStepsSpecified;
             odeOpts.isolatedTrajectory = true;
 
             for (std::size_t tile = tileStart; tile < tileEnd; ++tile) {

@@ -37,7 +37,7 @@ struct GpuSimParams {
     float tEnd = 0.0f;
     uint64_t baseSeed = 0;
     uint32_t hasFunctional = 0;
-    uint32_t pad0 = 0;
+    uint32_t maxSimStepsSpecified = 0;
 };
 static_assert(sizeof(GpuSimParams) == 48);
 

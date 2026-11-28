@@ -1531,6 +1531,20 @@ detail::NfnextGraphPlan compileGraphPlan(
         // computing the exact per-variant symmetry multiplier so deduplicated
         // variants are never divided twice.
         std::size_t unmentionedFactor = 1;
+        std::vector<std::set<std::uint32_t>> relevantSites(nNodes);
+        for (const auto& b : rule.pattern.bonds) {
+            if (b.first < nNodes) relevantSites[b.first].insert(b.first_site);
+            if (b.second < nNodes) relevantSites[b.second].insert(b.second_site);
+        }
+        for (const auto& act : rule.actions) {
+            if (act.kind == nfnext::ActionKind::SetSiteState && act.target_node < nNodes) {
+                relevantSites[act.target_node].insert(act.site);
+            } else if (act.kind == nfnext::ActionKind::Bind ||
+                       act.kind == nfnext::ActionKind::Unbind) {
+                if (act.target_node < nNodes) relevantSites[act.target_node].insert(act.site);
+                if (act.partner_node < nNodes) relevantSites[act.partner_node].insert(act.partner_site);
+            }
+        }
         for (std::size_t ni = 0; ni < nNodes; ++ni) {
             const auto& mt = model.molecule_types.at(rule.pattern.nodes[ni].molecule_type);
             std::set<std::uint32_t> mentioned;
@@ -1551,13 +1565,51 @@ detail::NfnextGraphPlan compileGraphPlan(
             }
             std::map<std::string, std::size_t> totalByName;
             std::map<std::string, std::size_t> mentionedByName;
+            std::map<std::string, std::vector<std::uint32_t>> sitesByName;
             for (std::size_t si = 0; si < mt.sites.size(); ++si) {
                 ++totalByName[mt.sites[si].name];
+                sitesByName[mt.sites[si].name].push_back(static_cast<std::uint32_t>(si));
                 if (mentioned.count(static_cast<std::uint32_t>(si)) != 0) {
                     ++mentionedByName[mt.sites[si].name];
                 }
             }
+            std::set<std::string> handledUnmodifiedNames;
+            for (const auto& [sName, indices] : sitesByName) {
+                if (indices.size() < 2) continue;
+                const bool anyRel = std::any_of(
+                    indices.begin(), indices.end(),
+                    [&](std::uint32_t si) { return relevantSites[ni].count(si) != 0; });
+                if (anyRel) continue;
+                std::map<std::uint32_t, std::vector<std::pair<int, std::int32_t>>> siteConds;
+                bool anyConstrained = false;
+                for (const auto& c : rule.pattern.nodes[ni].constraints) {
+                    if (std::find(indices.begin(), indices.end(), c.site) == indices.end()) continue;
+                    anyConstrained = true;
+                    if (c.kind == nfnext::PatternIR::SiteConstraintKind::StateSet) {
+                        refuse("state-set site constraints are outside the GPU graph kernel slice");
+                    }
+                    siteConds[c.site].emplace_back(static_cast<int>(c.kind), c.state);
+                }
+                for (auto& [_, conds] : siteConds) {
+                    std::sort(conds.begin(), conds.end());
+                }
+                if (anyConstrained) {
+                    const auto& refConds = siteConds[indices[0]];
+                    const bool allEqual = std::all_of(
+                        indices.begin(), indices.end(),
+                        [&](std::uint32_t si) { return siteConds[si] == refConds; });
+                    if (!allEqual) {
+                        refuse("unmodified partial duplicate-site pattern is outside GPU graph kernel slice");
+                    }
+                }
+                // Unconstrained or identically-constrained unmodified-unbonded duplicate sites
+                // match each particle at most once per match list; divide out all indices.size()!
+                // permutations (regardless of whether mentioned_sites counted any of them).
+                handledUnmodifiedNames.insert(sName);
+                for (std::size_t f = 2; f <= indices.size(); ++f) unmentionedFactor *= f;
+            }
             for (const auto& [sName, totalCnt] : totalByName) {
+                if (handledUnmodifiedNames.count(sName) != 0) continue;
                 const std::size_t mCnt = mentionedByName[sName];
                 const std::size_t rem = totalCnt > mCnt ? (totalCnt - mCnt) : 0;
                 for (std::size_t f = 2; f <= rem; ++f) unmentionedFactor *= f;
@@ -1803,9 +1855,10 @@ detail::NfnextGraphPlan compileGraphPlan(
             }
 
             // Compute exact variant multiplier relative to CPU embeddings / rule.symmetry_divisor.
-            // For single-component DestroyComplex rules, per-complex Gillespie thinning across
-            // [rFirst, rFirst + rCount) already collapses all embeddings within each complex to 1.
-            if (!(hasDestroyComplex && (nNodes == 1 || nBonds == 1))) {
+            // For DestroyComplex rules (1-component, 2-node 1-bond, or 2-component with
+            // variants.size() == 1), per-complex/per-pair match lists + dedupRejected already
+            // execute once per complex/pair on GPU.
+            if (!hasDestroyComplex) {
                 const double collapsedPerms =
                     static_cast<double>(var.hitCount) / static_cast<double>(std::max<std::size_t>(1, unmentionedFactor));
                 double mult = collapsedPerms / rule.symmetry_divisor;

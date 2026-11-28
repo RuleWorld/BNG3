@@ -26,6 +26,7 @@ struct BatchSsaOptions {
     uint64_t baseSeed = 42;
     std::size_t batchSize = 1000;
     std::size_t maxSimSteps = 0; // 0 = unlimited
+    bool maxSimStepsSpecified = false; // Distinguish an action limit of 0 from no limit
 };
 
 struct BatchSsaMetrics {

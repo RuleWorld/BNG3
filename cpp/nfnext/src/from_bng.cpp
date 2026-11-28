@@ -1445,6 +1445,27 @@ double computeWithinPatternSymmetry(
     }
     const auto baseActionKeys = actionKeysFor(idPerm, idSiteMaps);
 
+    std::vector<std::vector<std::uint16_t>> relevantSites(n);
+    for (const auto& b : pattern.bonds) {
+        if (b.first < n) relevantSites[b.first].push_back(static_cast<std::uint16_t>(b.first_site));
+        if (b.second < n) relevantSites[b.second].push_back(static_cast<std::uint16_t>(b.second_site));
+    }
+    for (const auto& a : actions) {
+        if (a.kind == ActionKind::SetSiteState && a.target_node < n) {
+            relevantSites[a.target_node].push_back(a.site);
+        } else if (a.kind == ActionKind::Bind || a.kind == ActionKind::Unbind) {
+            if (a.target_node < n) relevantSites[a.target_node].push_back(a.site);
+            if (a.partner_node < n) relevantSites[a.partner_node].push_back(a.partner_site);
+        }
+    }
+    for (auto& r : relevantSites) {
+        std::sort(r.begin(), r.end());
+        r.erase(std::unique(r.begin(), r.end()), r.end());
+    }
+    auto isRelevantSite = [&](std::size_t u, std::uint16_t s) -> bool {
+        return std::binary_search(relevantSites[u].begin(), relevantSites[u].end(), s);
+    };
+
     double divisor = 1.0;
     for (std::size_t pi = 0; pi < offsets.size(); ++pi) {
         if (destroySet.count(pi)) continue; // whole-species deletion deduplicated per complex
@@ -1454,23 +1475,24 @@ double computeWithinPatternSymmetry(
         const std::size_t len = end - start;
         if (len == 0) continue;
 
-        // Fast skip: single node with no duplicate mentioned site names.
+        // Fast skip: single node with no duplicate relevant (modified or bonded) site names.
+        // Unmodified-unbonded duplicate sites are collapsed deterministically at match time.
         if (len == 1) {
             const auto* mt = source.moleculeType(
                 bng::compile::MoleculeTypeId::fromDenseIndex(pattern.nodes[start].molecule_type));
-            bool hasDupMentioned = false;
-            if (mt && mentioned[start].size() >= 2) {
-                for (std::size_t i = 0; i < mentioned[start].size() && !hasDupMentioned; ++i) {
-                    for (std::size_t j = i + 1; j < mentioned[start].size(); ++j) {
-                        if (mt->components[mentioned[start][i]].name ==
-                            mt->components[mentioned[start][j]].name) {
-                            hasDupMentioned = true;
+            bool hasDupRelevant = false;
+            if (mt && relevantSites[start].size() >= 2) {
+                for (std::size_t i = 0; i < relevantSites[start].size() && !hasDupRelevant; ++i) {
+                    for (std::size_t j = i + 1; j < relevantSites[start].size(); ++j) {
+                        if (mt->components[relevantSites[start][i]].name ==
+                            mt->components[relevantSites[start][j]].name) {
+                            hasDupRelevant = true;
                             break;
                         }
                     }
                 }
             }
-            if (!hasDupMentioned) continue;
+            if (!hasDupRelevant) continue;
         }
 
         // Collect undirected bonds inside [start, end).
@@ -1531,14 +1553,51 @@ double computeWithinPatternSymmetry(
             if (uSites.size() != puSites.size()) return;
             auto smap = idSiteMaps[u];
             if (uSites.empty()) { cb(smap); return; }
-            std::vector<std::uint8_t> usedT(puSites.size(), 0);
+
+            std::vector<std::uint16_t> uRel, uUnmod, puRel, puUnmod;
+            for (const auto s : uSites) {
+                if (isRelevantSite(u, s)) uRel.push_back(s);
+                else uUnmod.push_back(s);
+            }
+            for (const auto s : puSites) {
+                if (isRelevantSite(pu, s)) puRel.push_back(s);
+                else puUnmod.push_back(s);
+            }
+            if (uRel.size() != puRel.size() || uUnmod.size() != puUnmod.size()) return;
+
+            if (!uUnmod.empty()) {
+                if (u == pu) {
+                    if (uUnmod != puUnmod) return;
+                } else {
+                    auto cmpU = [&](std::uint16_t a, std::uint16_t b) {
+                        return std::tie(mt->components[a].name, siteSigs[u][a], a) <
+                               std::tie(mt->components[b].name, siteSigs[u][b], b);
+                    };
+                    auto cmpPU = [&](std::uint16_t a, std::uint16_t b) {
+                        return std::tie(mt->components[a].name, siteSigs[pu][a], a) <
+                               std::tie(mt->components[b].name, siteSigs[pu][b], b);
+                    };
+                    std::sort(uUnmod.begin(), uUnmod.end(), cmpU);
+                    std::sort(puUnmod.begin(), puUnmod.end(), cmpPU);
+                    for (std::size_t k = 0; k < uUnmod.size(); ++k) {
+                        if (mt->components[uUnmod[k]].name != mt->components[puUnmod[k]].name ||
+                            siteSigs[u][uUnmod[k]] != siteSigs[pu][puUnmod[k]]) {
+                            return;
+                        }
+                        smap[uUnmod[k]] = puUnmod[k];
+                    }
+                }
+            }
+
+            if (uRel.empty()) { cb(smap); return; }
+            std::vector<std::uint8_t> usedT(puRel.size(), 0);
             std::function<void(std::size_t)> assignS = [&](std::size_t idx) {
-                if (idx == uSites.size()) { cb(smap); return; }
-                const auto us = uSites[idx];
+                if (idx == uRel.size()) { cb(smap); return; }
+                const auto us = uRel[idx];
                 const auto& uSig = siteSigs[u][us];
-                for (std::size_t j = 0; j < puSites.size(); ++j) {
+                for (std::size_t j = 0; j < puRel.size(); ++j) {
                     if (usedT[j]) continue;
-                    const auto ps = puSites[j];
+                    const auto ps = puRel[j];
                     if (mt->components[us].name != mt->components[ps].name) continue;
                     if (uSig != siteSigs[pu][ps]) continue;
                     smap[us] = ps;
@@ -4127,8 +4186,15 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 refuse("unit-bearing seed conversion failed: " + converted.error);
             }
             amount = std::floor(*converted.factor + 0.5);
-        } else if (std::floor(*amount) != *amount) {
-            refuse("seeds require bounded static integer particle counts");
+        } else {
+            if (*amount >= std::ldexp(1.0, std::numeric_limits<long long>::digits)) {
+                if (*amount >= std::ldexp(1.0, std::numeric_limits<std::uint64_t>::digits) ||
+                    std::floor(*amount) != *amount) {
+                    refuse("seeds require bounded static integer particle counts");
+                }
+            } else {
+                amount = static_cast<double>(std::llround(*amount));
+            }
         }
         for (const auto& molecule : seed.pattern.molecules()) {
             for (const auto& site : molecule.sites) {
@@ -6022,6 +6088,70 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         return key;
     };
 
+    // R1-NFNEXT-03: Precompute action/bond-relevant sites per rule node so unmodified-unbonded
+    // duplicate-site embeddings collapse deterministically to 1 per physical outcome.
+    std::vector<std::vector<std::vector<std::uint16_t>>> ruleRelevantSites(model.expanded_rules.size());
+    std::vector<bool> ruleNeedsUnmodDedup(model.expanded_rules.size(), false);
+    for (std::size_t ri = 0; ri < model.expanded_rules.size(); ++ri) {
+        const auto& rule = model.expanded_rules[ri];
+        const std::size_t n = rule.pattern.nodes.size();
+        auto& rel = ruleRelevantSites[ri];
+        rel.resize(n);
+        for (const auto& b : rule.pattern.bonds) {
+            if (b.first < n) rel[b.first].push_back(static_cast<std::uint16_t>(b.first_site));
+            if (b.second < n) rel[b.second].push_back(static_cast<std::uint16_t>(b.second_site));
+        }
+        for (const auto& a : rule.actions) {
+            if (a.kind == ActionKind::SetSiteState && a.target_node < n) {
+                rel[a.target_node].push_back(a.site);
+            } else if (a.kind == ActionKind::Bind || a.kind == ActionKind::Unbind) {
+                if (a.target_node < n) rel[a.target_node].push_back(a.site);
+                if (a.partner_node < n) rel[a.partner_node].push_back(a.partner_site);
+            }
+        }
+        for (std::size_t u = 0; u < n; ++u) {
+            std::sort(rel[u].begin(), rel[u].end());
+            rel[u].erase(std::unique(rel[u].begin(), rel[u].end()), rel[u].end());
+            const auto& mt = model.molecule_types.at(rule.pattern.nodes[u].molecule_type);
+            std::unordered_set<std::string> seenNames;
+            bool hasDupNames = false;
+            for (const auto& s : mt.sites) {
+                if (!seenNames.insert(s.name).second) {
+                    hasDupNames = true;
+                    break;
+                }
+            }
+            if (hasDupNames && rel[u].size() < mt.sites.size()) {
+                ruleNeedsUnmodDedup[ri] = true;
+            }
+        }
+    }
+
+    auto deduplicateByRelevantSites = [](const std::vector<std::vector<std::uint16_t>>& relSites,
+                                         std::vector<Embedding>& rawMatches) {
+        if (rawMatches.size() <= 1 || !rawMatches.front().hasSiteMaps()) return;
+        using RelKey = std::pair<std::vector<std::uint32_t>, std::vector<std::uint16_t>>;
+        std::set<RelKey> seen;
+        std::vector<Embedding> uniqueMatches;
+        uniqueMatches.reserve(rawMatches.size());
+        for (auto& m : rawMatches) {
+            std::vector<std::uint32_t> pKey;
+            pKey.reserve(m.particles().size());
+            for (const auto p : m.particles()) pKey.push_back(p.index);
+            std::vector<std::uint16_t> sKey;
+            const auto& smaps = m.siteMaps();
+            for (std::size_t u = 0; u < relSites.size() && u < smaps.size(); ++u) {
+                for (const auto rs : relSites[u]) {
+                    if (rs < smaps[u].size()) sKey.push_back(smaps[u][rs]);
+                }
+            }
+            if (seen.emplace(std::move(pKey), std::move(sKey)).second) {
+                uniqueMatches.push_back(std::move(m));
+            }
+        }
+        rawMatches = std::move(uniqueMatches);
+    };
+
     const auto layout = RngLayout::exactSSA();
     double time = request.start_time;
     double next_time = std::numeric_limits<double>::infinity();
@@ -6105,6 +6235,17 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                         for (std::size_t pi = 0; pi < info.particleReactantNodes.size(); ++pi)
                             oldToNewParticle[info.particleReactantNodes[pi]] = pi;
                         auto rawMatches = matcher.enumerate(info.particlePattern, state);
+                        if (ruleNeedsUnmodDedup[index] && !rawMatches.empty()) {
+                            std::vector<std::vector<std::uint16_t>> mixedRelSites(
+                                info.particleReactantNodes.size());
+                            for (const auto& [oldNode, newNode] : oldToNewParticle) {
+                                if (oldNode < ruleRelevantSites[index].size() &&
+                                    newNode < mixedRelSites.size()) {
+                                    mixedRelSites[newNode] = ruleRelevantSites[index][oldNode];
+                                }
+                            }
+                            deduplicateByRelevantSites(mixedRelSites, rawMatches);
+                        }
                         // NFN-09b / L2-06-12: Enforce cBNGL compartment adjacency across particle and lumped reactants.
                         if (!model.compartments.empty() && rule.reactant_pattern_offsets.size() >= 2 &&
                             !rawMatches.empty()) {
@@ -6389,7 +6530,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                         !rule.runtime_arrhenius.enabled && !hasHierarchyCheckedTransport &&
                         (model.compartments.empty() || rule.pattern.nodes.size() <= 1);
                     if (canUseIndependent) {
-                        if (const auto independent = matcher.countIndependent(rule.pattern, state)) {
+                        const auto* relPtr =
+                            ruleNeedsUnmodDedup[index] ? &ruleRelevantSites[index] : nullptr;
+                        if (const auto independent = matcher.countIndependent(rule.pattern, state, relPtr)) {
                             std::vector<Embedding> sampled;
                             if (independent->count > 0) {
                                 std::uint64_t auxWord = output.event_count * 65536ULL +
@@ -6555,6 +6698,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     }
 
                     auto rawMatches = matcher.enumerate(rule.pattern, state);
+                    if (ruleNeedsUnmodDedup[index] && !rawMatches.empty()) {
+                        deduplicateByRelevantSites(ruleRelevantSites[index], rawMatches);
+                    }
                     if (populationMap) {
                         const auto firstPartialMatch = std::remove_if(
                             rawMatches.begin(), rawMatches.end(),
