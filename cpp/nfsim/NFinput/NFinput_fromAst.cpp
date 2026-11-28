@@ -4730,15 +4730,18 @@ bool addSpeciesFromAstWithOverrides(
         }
         std::string diagnostic;
         int count = 0;
-        std::vector<std::string> overrideKeys = {
-            seed.getPattern(), seed.getGraph().get_BNG2_string()};
+        std::vector<std::string> overrideKeys;
         if (!seed.getCompartment().empty()) {
             const auto& compartment = seed.getCompartment();
             overrideKeys.push_back("@" + compartment + "::" + seed.getPattern());
             overrideKeys.push_back("@" + compartment + ":" + seed.getPattern());
             overrideKeys.push_back(
                 "@" + compartment + "::" + seed.getGraph().get_BNG2_string());
+            overrideKeys.push_back(
+                "@" + compartment + ":" + seed.getGraph().get_BNG2_string());
         }
+        overrideKeys.push_back(seed.getPattern());
+        overrideKeys.push_back(seed.getGraph().get_BNG2_string());
 
         auto overrideIt = seedAmountOverrides.end();
         for (const auto& key : overrideKeys) {

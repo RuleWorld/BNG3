@@ -15,6 +15,29 @@ using namespace NFcore;
 
 namespace {
 	thread_local vector<int> complexScratch;
+	thread_local vector<pair<int, MappingSet*>> complexMatchScratch;
+	thread_local vector<pair<size_t, size_t>> complexRangeScratch;
+
+	MappingSet* selectGroupUniformly(vector<pair<int, MappingSet*>> &byComplex, NfsimRNG &rng)
+	{
+		if (byComplex.empty()) return nullptr;
+		std::sort(byComplex.begin(), byComplex.end(),
+				  [](const auto &a, const auto &b) { return a.first < b.first; });
+		complexRangeScratch.clear();
+		for (size_t i = 0; i < byComplex.size(); ) {
+			size_t j = i + 1;
+			while (j < byComplex.size() && byComplex[j].first == byComplex[i].first) ++j;
+			complexRangeScratch.emplace_back(i, j);
+			i = j;
+		}
+		const unsigned int groupIdx = rng.random_int(0, static_cast<unsigned int>(complexRangeScratch.size()));
+		const auto [start, end] = complexRangeScratch[std::min<size_t>(groupIdx, complexRangeScratch.size() - 1)];
+		const size_t span = end - start;
+		const size_t pick = (span > 1)
+			? start + static_cast<size_t>(rng.random_int(0, static_cast<unsigned int>(span)))
+			: start;
+		return byComplex[pick].second;
+	}
 
 	template <typename Container>
 	int distinctComplexesOf(Container *container, int size)
@@ -149,15 +172,27 @@ void NFcore::pickRandomPerComplex(ReactantList *rl, MappingSet *&ms, NfsimRNG &r
 		rl->pickRandom(ms, rng);
 		return;
 	}
-	static thread_local vector<MappingSet*> reps;
-	collectReactantRepresentatives(rl, true, reps);
-	if (reps.empty()) {
+	const int sz = rl->size();
+	if (sz <= 0) {
 		rl->pickRandom(ms, rng);
 		return;
 	}
-	unsigned int idx = rng.random_int(0, static_cast<unsigned int>(reps.size()));
-	if (idx >= reps.size()) idx = static_cast<unsigned int>(reps.size()) - 1;
-	ms = reps[idx];
+	complexMatchScratch.clear();
+	if (static_cast<int>(complexMatchScratch.capacity()) < sz)
+		complexMatchScratch.reserve(static_cast<size_t>(sz));
+	for (int i = 0; i < sz; ++i) {
+		MappingSet *cand = rl->getMappingSetByIndex(i);
+		if (!cand || cand->getNumOfMappings() == 0) continue;
+		Mapping *mapping = cand->get(0);
+		if (!mapping || !mapping->getMolecule()) continue;
+		complexMatchScratch.emplace_back(mapping->getMolecule()->getComplexID(), cand);
+	}
+	MappingSet *selected = selectGroupUniformly(complexMatchScratch, rng);
+	if (selected == nullptr) {
+		rl->pickRandom(ms, rng);
+		return;
+	}
+	ms = selected;
 }
 
 
@@ -224,7 +259,7 @@ double FunctionalRxnClass::update_a() {
 			reactantCountBuffer.resize(n_reactants);
 		}
 		for(unsigned int r=0; r<n_reactants; r++) {
-			reactantCountBuffer[r] = (int)getReactantCount(r);
+			reactantCountBuffer[r] = (int)getCorrectedReactantCount(r);
 		}
 		int *reactantCountsPtr = (n_reactants > 0) ? &reactantCountBuffer[0] : 0;
 		a=cf->evaluateOn(0,0, reactantCountsPtr, n_reactants);
@@ -299,7 +334,7 @@ void FunctionalRxnClass::printDetails() const {
 	} else if(cf!=0) {
 		int * reactantCounts = new int[this->n_reactants];
 		for(unsigned int r=0; r<n_reactants; r++) {
-			reactantCounts[r]=getReactantCount(r);
+			reactantCounts[r]=getCorrectedReactantCount(r);
 		}
 		double value=cf->evaluateOn(0,0, reactantCounts, n_reactants);
 		delete [] reactantCounts;
@@ -1000,10 +1035,10 @@ double BasicRxnClass::exactRuleMonkey_a()
 	} else if (n_reactants == 1) {
 		validCombinations = getCorrectedReactantCount(0);
 	} else if (n_reactants == 2) {
-		// Enumerate one representative per complex for pure context reactants.
+		// Enumerate one representative per complex for reactants counted once per complex.
 		static thread_local vector<MappingSet*> reps0, reps1;
-		collectReactantRepresentatives(reactantLists[0], contextCountsPerComplex[0], reps0);
-		collectReactantRepresentatives(reactantLists[1], contextCountsPerComplex[1], reps1);
+		collectReactantRepresentatives(reactantLists[0], countsOncePerComplex(0), reps0);
+		collectReactantRepresentatives(reactantLists[1], countsOncePerComplex(1), reps1);
 		double totalCombinations = (double)reps0.size() * (double)reps1.size();
 		double invalidCombinations = 0;
 
@@ -1074,7 +1109,7 @@ int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 		ReactantList *rl = reactantLists[reactantIndex];
 		const int sz = rl->size();
 		const bool checkSingleProduct = (n_reactants == 1 && transformationSet->hasProductFilters());
-		if (contextCountsPerComplex[reactantIndex] && !isPopulationType[reactantIndex]) {
+		if (countsOncePerComplex(reactantIndex)) {
 			complexScratch.clear();
 			for (int i = 0; i < sz; ++i) {
 				MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
@@ -1114,11 +1149,9 @@ int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 	}
 
 	// contextCountsPerComplex counts a reactant the rule never transforms once
-	// per complex, which is how BNG counts one.  A MatchOnce reactant is counted
-	// once per match like any other, and fire() thins a pick of it back to once
-	// per complex.
-	if (contextCountsPerComplex[reactantIndex] &&
-			!isPopulationType[reactantIndex]) {
+	// per complex, and nonlinear rate laws count MatchOnce / whole-species
+	// deletion reactants once per complex without thinning in fire().
+	if (countsOncePerComplex(reactantIndex)) {
 		return countDistinctComplexes(reactantLists[reactantIndex]);
 	}
 
@@ -1143,6 +1176,8 @@ void BasicRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 		for(unsigned int i=0; i<n_reactants; i++) {
 			if ( isPopulationType[i] ) {
 				reactantLists[i]->pickRandomFromPopulation(mappingSet[i], rng);
+			} else if (countsOncePerComplex(i)) {
+				pickRandomPerComplex(reactantLists[i], mappingSet[i], rng);
 			} else {
 				reactantLists[i]->pickRandom(mappingSet[i], rng);
 			}
@@ -1151,14 +1186,15 @@ void BasicRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 	}
 
 	// For molecularity=2, we have to find a valid pair (no null events)
-	int size0 = getReactantCount(0);
-	int size1 = getReactantCount(1);
+	static thread_local vector<MappingSet*> reps0, reps1;
+	collectReactantRepresentatives(reactantLists[0], countsOncePerComplex(0), reps0);
+	collectReactantRepresentatives(reactantLists[1], countsOncePerComplex(1), reps1);
 
 	validPairsBuffer.clear();
-	for (int i = 0; i < size0; ++i) {
-		msPairBuffer[0] = reactantLists[0]->getMappingSet(i);
-		for (int j = 0; j < size1; ++j) {
-			msPairBuffer[1] = reactantLists[1]->getMappingSet(j);
+	for (int i = 0; i < static_cast<int>(reps0.size()); ++i) {
+		msPairBuffer[0] = reps0[static_cast<size_t>(i)];
+		for (int j = 0; j < static_cast<int>(reps1.size()); ++j) {
+			msPairBuffer[1] = reps1[static_cast<size_t>(j)];
 
 			if (transformationSet->checkMolecularity(msPairBuffer)) {
 				validPairsBuffer.push_back(make_pair(i, j));
@@ -1170,6 +1206,8 @@ void BasicRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 		for(unsigned int i=0; i<n_reactants; i++) {
 			if ( isPopulationType[i] ) {
 				reactantLists[i]->pickRandomFromPopulation(mappingSet[i], rng);
+			} else if (countsOncePerComplex(i)) {
+				pickRandomPerComplex(reactantLists[i], mappingSet[i], rng);
 			} else {
 				reactantLists[i]->pickRandom(mappingSet[i], rng);
 			}
@@ -1182,8 +1220,8 @@ void BasicRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 	int i = validPairsBuffer[selectedIndex].first;
 	int j = validPairsBuffer[selectedIndex].second;
 
-	mappingSet[0] = reactantLists[0]->getMappingSet(i);
-	mappingSet[1] = reactantLists[1]->getMappingSet(j);
+	mappingSet[0] = reps0[static_cast<size_t>(i)];
+	mappingSet[1] = reps1[static_cast<size_t>(j)];
 }
 
 
@@ -1229,6 +1267,14 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 						break;
 					}
 				}
+			} else if (countsOncePerComplex(i)) {
+				complexMatchScratch.clear();
+				complexMatchScratch.reserve(valid.size());
+				for (MappingSet *cand : valid) {
+					complexMatchScratch.emplace_back(
+						cand->get(0)->getMolecule()->getComplexID(), cand);
+				}
+				mappingSet[i] = selectGroupUniformly(complexMatchScratch, rng);
 			} else {
 				mappingSet[i] = valid[static_cast<size_t>(rng.random_int(0, static_cast<int>(valid.size())))];
 			}
@@ -1240,6 +1286,8 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 	{
 		if ( isPopulationType[i] ) {
 			reactantLists[i]->pickRandomFromPopulation(mappingSet[i], rng);
+		} else if (countsOncePerComplex(i)) {
+			pickRandomPerComplex(reactantLists[i], mappingSet[i], rng);
 		} else {
 			reactantLists[i]->pickRandom(mappingSet[i], rng);
 		}

@@ -6,6 +6,7 @@
  */
 
 #include "NFfunction.hh"
+#include <algorithm>
 #include <stdexcept>
 #include <cctype>
 
@@ -132,7 +133,7 @@ CompositeFunction::CompositeFunction(System *s,
 bool CompositeFunction::isMembershipOnlyRate() const
 {
 	if (fileFunc || !ctrType.empty() || containsTimeExpression(originalExpression) ||
-			n_lfs != 0 || n_refLfs != 0)
+			n_lfs != 0 || n_refLfs != 0 || !refCfs.empty())
 		return false;
 	for (int i = 0; i < n_gfs; ++i)
 		if (gfs[i] == 0 || !gfs[i]->isRuntimeInvariant())
@@ -197,6 +198,11 @@ void CompositeFunction::setGlobalObservableDependency(ReactionClass *r, System *
 	for(int i=0; i<this->n_cfs; i++) {
 		cfs[i]->setGlobalObservableDependency(r, s);
 	}
+	for(const auto &ref : refCfs) {
+		if (ref.cf != nullptr) {
+			ref.cf->setGlobalObservableDependency(r, s);
+		}
+	}
 }
 
 //call this immediately after you have read in all the functions, but before preparing for the simulation
@@ -220,13 +226,19 @@ void CompositeFunction::finalizeInitialization(System *s)
 		gfs[i] = gf_tempVector.at(i);
 	}
 
-	// Find referenced zero-argument composite functions. Older NFsim only
-	// wired global and local dependencies here, but compiled BNG3 functions can
-	// form a bounded chain of zero-argument composites.
+	// Find referenced zero-argument and one-argument composite functions.
 	vector <CompositeFunction *> cf_tempVector;
+	vector <CompositeFunction *> argCf_tempVector;
 	for(unsigned int i=0; i<n_allFuncs; i++) {
 		CompositeFunction *cf=s->getCompositeFunctionByName(allFuncNames[i]);
-		if(cf!=0 && cf!=this) cf_tempVector.push_back(cf);
+		if(cf!=0 && cf!=this) {
+			if (cf->getNumOfArgs() == 0) {
+				cf_tempVector.push_back(cf);
+			} else if (cf->getNumOfArgs() == 1 &&
+					   s->getLocalFunctionByName(allFuncNames[i]) == 0) {
+				argCf_tempVector.push_back(cf);
+			}
+		}
 	}
 
 	this->n_cfs = cf_tempVector.size();
@@ -362,6 +374,45 @@ void CompositeFunction::finalizeInitialization(System *s)
 		this->refLfValues[i]=0;
 	}
 
+	// Bind one-argument nested CompositeFunction calls (e.g. f(x) calling h(x)).
+	refCfs.clear();
+	for (CompositeFunction *argCf : argCf_tempVector) {
+		const string &cfName = argCf->getName();
+		string::size_type sPos = parsedExpression.find(cfName);
+		for (; sPos != string::npos; sPos = parsedExpression.find(cfName, sPos + 1)) {
+			if (sPos > 0 && (std::isalnum(static_cast<unsigned char>(parsedExpression[sPos - 1])) ||
+							 parsedExpression[sPos - 1] == '_')) {
+				continue;
+			}
+			string::size_type afterName = sPos + cfName.size();
+			while (afterName < parsedExpression.size() &&
+				   std::isspace(static_cast<unsigned char>(parsedExpression[afterName]))) {
+				++afterName;
+			}
+			if (afterName >= parsedExpression.size() || parsedExpression[afterName] != '(') {
+				continue;
+			}
+			const string::size_type openPar = afterName;
+			const string::size_type closePar = parsedExpression.find_first_of(')', openPar);
+			if (closePar == string::npos || closePar <= openPar) continue;
+			string possibleArg = parsedExpression.substr(openPar + 1, closePar - openPar - 1);
+			NFutil::trim(possibleArg);
+			for (unsigned int a = 0; a < n_args; ++a) {
+				if (possibleArg == argNames[a]) {
+					const string identifier = "_" + argNames[a];
+					parsedExpression.replace(openPar, closePar - openPar + 1, identifier);
+					const string refName = cfName + identifier;
+					const bool exists = std::any_of(refCfs.begin(), refCfs.end(),
+						[&](const RefComposite &existing) { return existing.refName == refName; });
+					if (!exists) {
+						refCfs.push_back(RefComposite{argCf, refName, static_cast<int>(a), 0.0});
+					}
+					break;
+				}
+			}
+		}
+	}
+
 
 
 	// Parse out the ability to get reactant counts in composite reactions
@@ -475,6 +526,9 @@ void CompositeFunction::prepareForSimulation(System *s)
 		//Define local function variables here...
 		for(int f=0; f<this->n_refLfs; f++) {
 			p->DefineVar(refLfRefNames[f],&refLfValues[f]);
+		}
+		for(auto &ref : refCfs) {
+			p->DefineVar(ref.refName, &ref.value);
 		}
 
 		for(unsigned int i=0; i<n_params; i++) {
@@ -597,6 +651,11 @@ void CompositeFunction::addTypeIMoleculeDependency(MoleculeType *mt) {
 			lfs[i]->setEvaluateComplexScope( true );
 		}
 	}
+	for (const auto &ref : refCfs) {
+		if (ref.cf != nullptr) {
+			ref.cf->addTypeIMoleculeDependency(mt);
+		}
+	}
 }
 
 bool CompositeFunction::hasTimeDependentLocalFunction() const {
@@ -608,6 +667,11 @@ bool CompositeFunction::hasTimeDependentLocalFunction() const {
 	}
 	for (int i = 0; i < n_cfs; ++i) {
 		if (cfs[i] != nullptr && cfs[i]->hasTimeDependentLocalFunction()) {
+			return true;
+		}
+	}
+	for (const auto &ref : refCfs) {
+		if (ref.cf != nullptr && ref.cf->hasTimeDependentLocalFunction()) {
 			return true;
 		}
 	}
@@ -645,6 +709,26 @@ double CompositeFunction::evaluateOn(Molecule **molList, int *scope, int *curRea
 	//cout << "scope[0]=" << scope[0] << endl;
 	//cout << "molList[0]" << molList[0]->getMoleculeTypeName() << endl;
 	
+	if (!refCfs.empty()) {
+		if (molList != 0 && scope != 0) {
+			for (auto &ref : refCfs) {
+				Molecule *argMol = molList[ref.scope];
+				int argSc = scope[ref.scope];
+				try {
+					ref.value = ref.cf->evaluateOn(&argMol, &argSc, curReactantCounts, n_reactants);
+				} catch (LocalFunctionException &lfe) {
+					lfe.setIndex(ref.scope);
+					throw lfe;
+				}
+			}
+		} else {
+			cout<<"Error evaluating composite function: "<<name<<endl;
+			cout<<"This function depends on local functions, but you gave no molecules"<<endl;
+			cout<<"or scope when calling this function.  Time to quit."<<endl;
+			throw std::runtime_error("NFsim function runtime error at line 676");
+		}
+	}
+
 	if(n_lfs>0) {
 
 		//cout<<"evaluating composite function with local dependencies."<<endl;

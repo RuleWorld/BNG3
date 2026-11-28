@@ -3016,12 +3016,24 @@ namespace NFcore
 			 * rule that permute only that reactant; see setPermutationSiblings(). */
 			vector < vector <ReactionClass *> > permutationSiblings;
 
+			/* Whether reactant r is counted once per distinct complex without
+			 * thinning in fire(): pure context reactants, or MatchOnce /
+			 * whole-species-deletion reactants of a nonlinear rate law without
+			 * permutation siblings. */
+			bool countsOncePerComplex(unsigned int r) const {
+				if (isPopulationType == 0 || r >= n_reactants || isPopulationType[r]) return false;
+				if (contextCountsPerComplex[r]) return true;
+				return isNonlinearRateLaw() && !totalRateFlag &&
+						(matchOncePerReactant[r] || deletesWholeComplex[r]) &&
+						(r >= permutationSiblings.size() || permutationSiblings[r].empty());
+			}
+
 			/* Whether fire() thins a pick of reactant r to once per complex: it
 			 * is deleted whole or carries MatchOnce, and is not already counted
-			 * per complex (contextCountsPerComplex) or a population. */
+			 * per complex (countsOncePerComplex) or a population. */
 			bool thinsToOncePerComplex(unsigned int r) const {
 				return (deletesWholeComplex[r] || matchOncePerReactant[r]) &&
-						!contextCountsPerComplex[r] && !isPopulationType[r];
+						!countsOncePerComplex(r) && !isPopulationType[r];
 			}
 
 			/* if population reactants are identical, this is the discrete

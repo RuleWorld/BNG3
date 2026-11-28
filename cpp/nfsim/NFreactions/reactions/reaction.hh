@@ -42,7 +42,13 @@ namespace NFcore
 			 * the order-preserving scan without changing reaction order or RNG use. */
 			virtual bool supportsSparseSelection() const { return true; }
 			virtual bool supportsLazySparseSelection() const { return !supportsCompactPartnerPoolScale(); }
-			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts(); }
+			bool hasPerComplexCount() const {
+				for (unsigned int i = 0; i < n_reactants; ++i) {
+					if (countsOncePerComplex(i)) return true;
+				}
+				return false;
+			}
+			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts() && !hasPerComplexCount(); }
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
@@ -82,8 +88,9 @@ namespace NFcore
 			// update_a() multiplies volumeConversionFactor directly, so the
 			// reactant compartment conversion is stored there.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
+			virtual bool isNonlinearRateLaw() const { return true; }
 			virtual bool propensityDependsOnlyOnMembership() const {
-				if (hasPopulationReactant() || requiresFilteredReactantCounts()) return false;
+				if (hasPopulationReactant() || requiresFilteredReactantCounts() || hasPerComplexCount()) return false;
 				return (gf != 0 && gf->isRuntimeInvariant()) ||
 					(cf != 0 && cf->isMembershipOnlyRate());
 			}
@@ -115,7 +122,7 @@ namespace NFcore
 			// MM builds its propensity from kcat/Km and applies the reactant
 			// compartment conversion through volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
-			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts(); }
+			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts() && !hasPerComplexCount(); }
 				virtual double exactRuleMonkey_a();
 				virtual void pickRuleMonkeyMappingSets(double randNumber) const { BasicRxnClass::pickRuleMonkeyMappingSets(randNumber); }
 			virtual void printDetails() const;
@@ -272,6 +279,7 @@ namespace NFcore
 			bool hasRefreshedTimeDependentLocalFunctions;
 			double lastTimeDependentLocalFunctionRefresh;
 			bool globalObsDirty = false;
+			vector<int> lastEvaluatedReactantCounts;
 
 			//Parameters to keep track of local functions
 			int DORreactantIndex;

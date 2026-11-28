@@ -350,11 +350,11 @@ bool ReactionClass::hasDisjointReactantPattern() const {
 bool ReactionClass::dependsOnComplexMembership() const {
 	// A pattern such as A().B() matches only molecules in the same complex.
 	if (hasDisjointReactantPattern()) return true;
-	// A reactant counted once per complex (MatchOnce, or a reactant the rule
-	// never transforms while complexes are tracked) changes count whenever
-	// complexes split or join.
+	// A reactant counted once per complex (MatchOnce, whole-species deletion,
+	// or a reactant the rule never transforms while complexes are tracked)
+	// changes count whenever complexes split or join.
 	for (unsigned int i=0; i<n_reactants; i++) {
-		if (matchOncePerReactant[i] || contextCountsPerComplex[i]) return true;
+		if (matchOncePerReactant[i] || contextCountsPerComplex[i] || deletesWholeComplex[i]) return true;
 	}
 	// RuleMonkey's exact propensity leaves out reactant pairs in one complex.
 	if (useRuleMonkey && n_reactants > 1) return true;
