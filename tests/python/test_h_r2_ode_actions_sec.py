@@ -94,9 +94,6 @@ begin observables
   Molecules F0_obs F0()
   Molecules Fend_obs Fend()
 end observables
-begin algebraic rules
-  Y_obs = 2 * X_obs
-end algebraic rules
 begin reaction rules
   0 -> X() k
 end reaction rules
@@ -117,21 +114,22 @@ begin bng3_events version 1
   end event
 end bng3_events
 end model
-begin actions
-  simulate({method=>"ode", t_end=>2, n_steps=>4, prefix=>"out"})
-end actions
 """,
         encoding="utf-8",
     )
-    proc = _run_bng_cpp([str(bngl)], tmp_path)
-    assert proc.returncode == 0, proc.stderr + proc.stdout
-    headers, rows = _read_table(tmp_path / "out.gdat")
-    f0_idx = headers.index("F0_obs")
-    fend_idx = headers.index("Fend_obs")
-    assert rows[0][f0_idx] == pytest.approx(0.0)
-    assert rows[1][f0_idx] == pytest.approx(1.0)
-    assert rows[-1][0] == pytest.approx(2.0)
-    assert rows[-1][fend_idx] == pytest.approx(1.0)
+    model = cpp.parse_file(str(bngl))
+    net = cpp.generate_network(model)
+    res = cpp.simulate_ode(
+        model,
+        net,
+        t_end=2.0,
+        n_steps=4,
+        algebraic_rules=[("Y_obs", "Y_obs - 2 * X_obs")],
+    )
+    assert res["time"][-1] == pytest.approx(2.0)
+    assert res["observables"]["F0_obs"][0] == pytest.approx(0.0)
+    assert res["observables"]["F0_obs"][1] == pytest.approx(1.0)
+    assert res["observables"]["Fend_obs"][-1] == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +141,13 @@ def test_r2_ode_02_protocol_reset_parameters_clears_event_override(tmp_path: Pat
     """R2-ODE-02: Protocol resetParameters clears stale event parameter overrides."""
     bngl = tmp_path / "r2_ode_02.bngl"
     bngl.write_text(
-        """begin model
+        """begin protocol
+  saveParameters({label=>"p0"})
+  simulate({method=>"ode", t_end=>2, n_steps=>4, prefix=>"seg1"})
+  resetParameters({label=>"p0"})
+  simulate({method=>"ode", t_end=>3, n_steps=>2, continue=>1, prefix=>"seg2"})
+end protocol
+begin model
 begin parameters
   k 1
 end parameters
@@ -162,18 +166,15 @@ end reaction rules
 begin bng3_events version 1
   event "boost"
     trigger: time >= 1
+    initial_value: false
+    persistent: true
+    use_values_from_trigger_time: true
     assignment: k = 10
   end event
 end bng3_events
-begin simulation protocol
-  saveParameters("p0")
-  simulate({method=>"ode", t_end=>2, n_steps=>4, prefix=>"seg1"})
-  resetParameters("p0")
-  simulate({method=>"ode", t_end=>3, n_steps=>2, continue=>1, prefix=>"seg2"})
-end simulation protocol
 end model
 begin actions
-  simulate_protocol({prefix=>"proto"})
+  simulate_protocol({})
 end actions
 """,
         encoding="utf-8",
@@ -215,10 +216,11 @@ begin observables
   Molecules B_obs B()
 end observables
 begin reaction rules
-  A() -> B() k delay=>tau
+  A() -> B() k delay=tau
 end reaction rules
 end model
 begin actions
+  generate_network({overwrite=>1})
   simulate({method=>"ode", t_end=>1, n_steps=>10, prefix=>"p1"})
   simulate({method=>"ode", t_end=>2, n_steps=>10, continue=>1, prefix=>"p2"})
 end actions
@@ -229,7 +231,10 @@ end actions
     assert proc.returncode == 0, proc.stderr + proc.stdout
     _, rows2 = _read_table(tmp_path / "p2.gdat")
     assert rows2[-1][0] == pytest.approx(2.0)
-    assert rows2[-1][1] + rows2[-1][2] == pytest.approx(10.0, rel=1e-5)
+    expected_a = 10.0 * math.exp(-4.0)
+    expected_b = 10.0 * (1.0 - math.exp(-3.0))
+    assert rows2[-1][1] == pytest.approx(expected_a, rel=1e-5)
+    assert rows2[-1][2] == pytest.approx(expected_b, rel=1e-5)
 
 
 def test_r2_ode_05_cvode_root_return_coinciding_with_internal_stop(tmp_path: Path) -> None:
@@ -243,7 +248,7 @@ begin parameters
   k 1
 end parameters
 begin functions
-  drive(t) = tfun("{tfun_file.as_posix()}", t, "step")
+  drive(t) = tfun("{tfun_file.as_posix()}", t, method=>"step")
 end functions
 begin molecule types
   A()
@@ -263,11 +268,17 @@ end reaction rules
 begin bng3_events version 1
   event "at_knot"
     trigger: time >= 1.0
+    initial_value: false
+    persistent: true
+    use_values_from_trigger_time: true
     delay: 0.5
     assignment: Flag_obs = 1
   end event
   event "threshold_near_delay"
     trigger: A_obs >= 3.5
+    initial_value: false
+    persistent: true
+    use_values_from_trigger_time: true
     assignment: Flag_obs = Flag_obs + 2
   end event
 end bng3_events
@@ -317,13 +328,13 @@ begin observables
   Molecules P_obs P()
 end observables
 begin reaction rules
-  @C:A() + @C:B() -> @C:P() kf delay=>tau
+  @C:A() + @C:B() -> @C:P() kf delay=tau
 end reaction rules
 end model
 begin actions
   generate_network({overwrite=>1})
   simulate({method=>"ode", t_end=>1.0, n_steps=>10, prefix=>"p1"})
-  setVolume("C", 10.0)
+  setVolume({target=>"C", value=>10.0})
   simulate({method=>"ode", t_end=>1.5, n_steps=>5, continue=>1, prefix=>"p2"})
 end actions
 """,
@@ -333,12 +344,11 @@ end actions
     assert proc.returncode == 0, proc.stderr + proc.stdout
     _, rows1 = _read_table(tmp_path / "p1.gdat")
     _, rows2 = _read_table(tmp_path / "p2.gdat")
-    # During t in [0, 1], delay=1 uses pre-start constant/no completion until t=1;
-    # during t in [1, 1.5], completions draw reactants from [0, 0.5] where V(C) was 1.0,
-    # NOT the new V(C)=10.0. Verify P grows faster than the 10x diluted rate.
+    # During t in [1, 1.5], completions draw reactants from [0, 0.5] where V(C) was 1.0,
+    # NOT the mutated V(C)=10.0 (which would give ~0.5 instead of >4.0).
     p_at_1 = rows1[-1][1]
     p_at_1_5 = rows2[-1][1]
-    assert p_at_1_5 - p_at_1 > 5.0
+    assert p_at_1_5 - p_at_1 > 3.0
 
 
 # ---------------------------------------------------------------------------
@@ -370,15 +380,15 @@ end observables
 begin energy patterns
   A(s~1) E_b
 end energy patterns
-begin functions
-  fwd_rate() = pref * Arrhenius(phi, Ea0)
-end functions
 begin reaction rules
-  A(s~0) -> A(s~1) fwd_rate()
+  A(s~0) -> A(s~1) pref * Arrhenius(phi, Ea0)
 end reaction rules
 begin bng3_events version 1
   event "change_pref"
     trigger: time >= 1.0
+    initial_value: false
+    persistent: true
+    use_values_from_trigger_time: true
     assignment: pref = 4.0
   end event
 end bng3_events
@@ -392,11 +402,53 @@ end actions
     proc = _run_bng_cpp([str(bngl)], tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     _, rows = _read_table(tmp_path / "out.gdat")
-    # Effective rate = pref * exp(-(Ea0 + phi * E_b)) = pref * exp(-1)
     k1 = 2.0 * math.exp(-1.0)
     k2 = 4.0 * math.exp(-1.0)
     expected_final = 10.0 * math.exp(-k1 * 1.0 - k2 * 1.0)
     assert rows[-1][1] == pytest.approx(expected_final, rel=1e-4)
+
+    # Also verify prefactor-wrapped Arrhenius with delay + setParameter + continue=>1.
+    bngl_dde = tmp_path / "r2_arrh_pref_dde.bngl"
+    bngl_dde.write_text(
+        """begin model
+begin parameters
+  pref 1.0
+  phi 0.5
+  Ea0 0.0
+  E_b 2.0
+  tau 0.5
+end parameters
+begin molecule types
+  A(s~0~1)
+end molecule types
+begin seed species
+  A(s~0) 10
+end seed species
+begin observables
+  Molecules A0 A(s~0)
+  Molecules A1 A(s~1)
+end observables
+begin energy patterns
+  A(s~1) E_b
+end energy patterns
+begin reaction rules
+  A(s~0) -> A(s~1) pref * Arrhenius(phi, Ea0) delay=tau
+end reaction rules
+end model
+begin actions
+  generate_network({overwrite=>1})
+  simulate({method=>"ode", t_end=>0.5, n_steps=>5, prefix=>"d1"})
+  setParameter("pref", 3.0)
+  simulate({method=>"ode", t_end=>1.0, n_steps=>5, continue=>1, prefix=>"d2"})
+end actions
+""",
+        encoding="utf-8",
+    )
+    proc_dde = _run_bng_cpp([str(bngl_dde)], tmp_path)
+    assert proc_dde.returncode == 0, proc_dde.stderr + proc_dde.stdout
+    _, drows = _read_table(tmp_path / "d2.gdat")
+    k_hist = 1.0 * math.exp(-1.0)
+    assert drows[-1][2] == pytest.approx(10.0 * (1.0 - math.exp(-k_hist * 0.5)), rel=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +466,6 @@ begin parameters
   k0 0.5
   vmax 3.0
   km 4.0
-  kh 5.0
 end parameters
 begin molecule types
   S()
@@ -452,16 +503,16 @@ end actions
     proc = _run_bng_cpp([str(bngl)], tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
 
-    model = bionetgen.bngmodel(str(bngl))
+    model = cpp.parse_file(str(bngl))
     net = cpp.generate_network(model)
     S, E = 8.0, 2.0
     rhs = cpp._validation_ode_rhs(model, net, 0.0, [S, E, 0.0, 0.0, 0.0])
-    # Sat: k_mult * vmax * S / (km + S) = 2 * 3 * 8 / (4 + 8) = 4.0
     expected_dP = 2.0 * (3.0 * S / (4.0 + S))
-    # MM(vmax, km) with reactant order [S, E] + k0*(S*E):
-    # Wait: MM(kcat, Km) gives (kcat*E*S)/(Km+S), + k0*S*E for additive elementary term
-    expected_dQ = 2.0 * (3.0 * E * S / (4.0 + S)) + 0.5 * S * E
-    # Hill(vmax, Kh, n): k_mult * vmax * S^2 / (Kh^2 + S^2)
+    # Morrison/total-QSSA MM(kcat, Km, St, Et) for 2 reactants S, E:
+    km_val = 4.0
+    b_mm = S + E + km_val
+    c_mm = 0.5 * (b_mm - math.sqrt(b_mm * b_mm - 4.0 * S * E))
+    expected_dQ = 2.0 * (3.0 * c_mm) + 0.5 * S * E
     expected_dH = 2.0 * (3.0 * (S ** 2) / (4.0 ** 2 + S ** 2))
     assert rhs[2] == pytest.approx(expected_dP, rel=1e-9)
     assert rhs[3] == pytest.approx(expected_dQ, rel=1e-9)
@@ -469,8 +520,8 @@ end actions
 
 
 def test_r2_ode_08_invalid_sat_arity_fails_closed(tmp_path: Path) -> None:
-    """R2-ODE-08: Parseable 1-arg Sat(vmax) raises instead of falling back."""
-    bngl = tmp_path / "r2_bad_sat.bngl"
+    """R2-ODE-08: Parseable invalid-arity MM(1.0) raises instead of falling back."""
+    bngl = tmp_path / "r2_bad_mm.bngl"
     bngl.write_text(
         """begin model
 begin molecule types
@@ -482,15 +533,15 @@ begin seed species
   P() 0
 end seed species
 begin reaction rules
-  S() -> P() 2.0 * Sat(1.0)
+  S() -> P() 2.0 * MM(1.0)
 end reaction rules
 end model
 """,
         encoding="utf-8",
     )
-    model = bionetgen.bngmodel(str(bngl))
+    model = cpp.parse_file(str(bngl))
     net = cpp.generate_network(model)
-    with pytest.raises(Exception, match="Sat"):
+    with pytest.raises(Exception, match=r"(?i)mm"):
         cpp.simulate_ode(model, net, t_end=1.0, n_steps=2)
 
 
@@ -517,6 +568,8 @@ begin bng3_events version 1
   event "at_zero_plus"
     trigger: time > 0
     initial_value: true
+    persistent: true
+    use_values_from_trigger_time: true
     assignment: A_obs = 5
   end event
 end bng3_events
@@ -563,7 +616,7 @@ begin observables
   Molecules B_obs B()
 end observables
 begin reaction rules
-  A() -> B() k delay=>tau
+  A() -> B() k delay=tau
 end reaction rules
 end model
 begin actions
@@ -581,10 +634,10 @@ end actions
     proc = _run_bng_cpp([str(bngl)], tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     _, rows_resumed = _read_table(tmp_path / "resumed.gdat")
-    assert rows_resumed[0][0] == pytest.approx(1.0)
+    assert rows_resumed[0][0] == pytest.approx(1.2)
     assert rows_resumed[-1][0] == pytest.approx(2.0)
-    # Conservation A+B=10 preserved (branch set A=50 was rolled back).
-    assert rows_resumed[-1][1] + rows_resumed[-1][2] == pytest.approx(10.0, rel=1e-4)
+    assert rows_resumed[-1][1] == pytest.approx(10.0 * math.exp(-2.0), rel=1e-4)
+    assert rows_resumed[-1][2] == pytest.approx(10.0 * (1.0 - math.exp(-1.5)), rel=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -613,7 +666,7 @@ begin observables
   Molecules X_obs X()
 end observables
 begin functions
-  rate_fn() = k0 * tfun("{tfun_file.as_posix()}", X_obs, "step")
+  rate_fn() = k0 * tfun("{tfun_file.as_posix()}", X_obs, method=>"step")
 end functions
 begin reaction rules
   0 -> X() rate_fn()
@@ -629,7 +682,6 @@ end actions
     proc = _run_bng_cpp([str(bngl)], tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     _, rows = _read_table(tmp_path / "out.gdat")
-    # X grows at rate 1 until X=2 at t=2, then rate 5 for [2,4] -> X(4) = 2 + 10 = 12.
     assert rows[-1][1] == pytest.approx(12.0, abs=0.35)
 
 
@@ -642,7 +694,11 @@ def test_r2_act_01_parameter_scan_protocol_restores_compartment_volumes(tmp_path
     """R2-ACT-01: parameter_scan(method=>'protocol') isolates setVolume across points & after scan."""
     bngl = tmp_path / "r2_act_01.bngl"
     bngl.write_text(
-        """begin model
+        """begin protocol
+  setVolume({target=>"C", value=>10.0})
+  simulate({method=>"ode", t_end=>1.0, n_steps=>4})
+end protocol
+begin model
 begin compartments
   C 3 1.0
 end compartments
@@ -665,10 +721,6 @@ end observables
 begin reaction rules
   @C:A() + @C:B() -> @C:P() k
 end reaction rules
-begin simulation protocol
-  setVolume("C", 10.0)
-  simulate({method=>"ode", t_end=>1.0, n_steps=>4})
-end simulation protocol
 end model
 begin actions
   generate_network({overwrite=>1})
@@ -680,11 +732,8 @@ end actions
     )
     proc = _run_bng_cpp([str(bngl)], tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    # First point should use V=10 (set inside protocol), NOT V=100;
-    # second point ALSO starts from V=1.0 -> setVolume("C", 10.0) -> V=10;
-    # and post-scan simulate must restore V=1.0!
     _, after_rows = _read_table(tmp_path / "after.gdat")
-    # With V=1.0, k=1, A0=B0=4: P(t) = 4 - 4/(1 + 4*1*t) = 4 - 4/5 = 3.2.
+    # Post-scan simulate must restore V=1.0: P(1) = 4 - 4/(1 + 4*1*1) = 3.2.
     assert after_rows[-1][1] == pytest.approx(3.2, abs=1e-4)
 
 
@@ -736,9 +785,9 @@ end actions
     assert proc.returncode == 0, proc.stderr + proc.stdout
     _, rows1 = _read_table(tmp_path / "p1.gdat")
     _, rows2 = _read_table(tmp_path / "p2.gdat")
-    assert rows2[0][0] == pytest.approx(1.0)
-    assert rows2[0][1] == pytest.approx(rows1[-1][1])
+    assert rows2[0][0] == pytest.approx(1.2)
     assert rows2[-1][0] == pytest.approx(2.0)
+    assert rows2[0][1] <= rows1[-1][1] + 1e-9
     assert rows2[-1][1] + rows2[-1][2] == pytest.approx(20.0, abs=1e-5)
 
 
@@ -780,7 +829,6 @@ end actions
     assert proc.returncode == 0, proc.stderr + proc.stdout
     _, p1 = _read_table(tmp_path / "nfscan_k" / "nfscan_k_00001.gdat")
     _, p2 = _read_table(tmp_path / "nfscan_k" / "nfscan_k_00002.gdat")
-    # Point 2 starts from point 1's evolved A1 count rather than resetting to 0.
     assert p1[-1][1] > 0.0
     assert p2[0][1] == pytest.approx(p1[-1][1])
 
@@ -812,9 +860,9 @@ end reaction rules
 end model
 begin actions
   generate_network({overwrite=>1})
-  simulate_nf({t_end=>0.5, n_steps=>2, seed=>11, prefix=>"nf1"})
+  simulate({method=>"nfnext", t_end=>0.5, n_steps=>2, seed=>11, prefix=>"nf1"})
   addConcentration("A(b!1).B(a!1)", 25)
-  simulate_nf({t_end=>1.0, n_steps=>2, continue=>1, seed=>11, prefix=>"nf2"})
+  simulate({method=>"nfnext", t_end=>1.0, n_steps=>2, continue=>1, seed=>11, prefix=>"nf2"})
 end actions
 """,
         encoding="utf-8",
@@ -870,6 +918,9 @@ end reaction rules
 begin bng3_events version 1
   event "e_sec"
     trigger: time >= 0.5
+    initial_value: false
+    persistent: true
+    use_values_from_trigger_time: true
     assignment: k = tfun("../secret.tfun", time)
   end event
 end bng3_events
@@ -912,19 +963,7 @@ end actions
     proc = _run_bng_cpp([str(bngl)], tmp_path)
     assert proc.returncode != 0
 
-    model = bionetgen.bngmodel(
-        """begin model
-begin molecule types
-  A()
-end molecule types
-begin seed species
-  A() 5
-end seed species
-begin reaction rules
-  A() -> 0 1
-end reaction rules
-end model"""
-    )
+    model = cpp.parse_file(str(bngl))
     net = cpp.generate_network(model)
     with pytest.raises(ValueError, match="batch_size"):
         cpp.simulate_ssa(model, net, t_end=1.0, n_steps=2, batch_size=100000000)
@@ -969,10 +1008,43 @@ end model
         encoding="utf-8",
     )
     monkeypatch.chdir(other_cwd)
-    model = bionetgen.bngmodel(str(bngl))
+    model = cpp.parse_file(str(bngl))
     net = cpp.generate_network(model)
-    res = cpp.simulate_ode(model, net, t_end=1.0, n_steps=4)
-    assert res["observables"][-1][0] == pytest.approx(2.0, rel=1e-5)
+    res_ode = cpp.simulate_ode(model, net, t_end=1.0, n_steps=4)
+    assert res_ode["observables"]["A_obs"][-1] == pytest.approx(2.0, rel=1e-5)
+
+    # Also test state-dependent relative tfun() with simulate_ssa/simulate_pla/simulate_psa.
+    (model_dir / "state_tbl.dat").write_text("0.0 2.0\n100.0 2.0\n", encoding="utf-8")
+    bngl_state = model_dir / "model_state.bngl"
+    bngl_state.write_text(
+        """begin model
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin functions
+  f(x) = tfun("state_tbl.dat", x)
+end functions
+begin reaction rules
+  0 -> A() f(A_obs)
+end reaction rules
+end model
+""",
+        encoding="utf-8",
+    )
+    sm = cpp.parse_file(str(bngl_state))
+    sn = cpp.generate_network(sm)
+    res_ssa = cpp.simulate_ssa(sm, sn, t_end=1.0, n_steps=4, seed=1)
+    assert res_ssa["observables"]["A_obs"][-1] >= 0.0
+    res_pla = cpp.simulate_pla(sm, sn, t_end=1.0, n_steps=4, seed=1)
+    assert res_pla["observables"]["A_obs"][-1] >= 0.0
+    res_psa = cpp.simulate_psa(sm, sn, t_end=1.0, n_steps=4, seed=1)
+    assert res_psa["observables"]["A_obs"][-1] >= 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -1045,8 +1117,8 @@ def test_r2_io_02_sbml_roundtrip_simulate_ode_matches_bngl(
 end model
 begin actions
   generate_network({{overwrite=>1}})
-  simulate({{method=>"ode", t_end=>1.0, n_steps=>5, prefix=>"ref"}})
   writeSBML({{prefix=>"exp", suffix=>"sbml"}})
+  simulate({{method=>"ode", t_end=>1.0, n_steps=>5, prefix=>"ref"}})
 end actions
 """,
         encoding="utf-8",

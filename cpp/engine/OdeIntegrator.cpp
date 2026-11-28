@@ -9167,7 +9167,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                 }
                 const double closeTol =
                     256.0 * std::numeric_limits<double>::epsilon() *
-                    std::max(std::abs(time), std::abs(target));
+                    std::max(std::abs(time - idaTimeOffset),
+                             std::abs(target - idaTimeOffset));
                 if (target <= time + closeTol) {
                     const double previousTime = time;
                     const std::size_t pendingBefore = pendingEvents_.size();
