@@ -230,8 +230,6 @@ bool siteConstraintMatches(const PatternIR::SiteConstraint& constraint,
             return !state.bound(particle, concrete_site);
         case PatternIR::SiteConstraintKind::Bound:
             return state.bound(particle, concrete_site);
-        case PatternIR::SiteConstraintKind::AnyBond:
-            return true;
     }
     return false;
 }
@@ -254,6 +252,9 @@ std::vector<std::uint16_t> mentionedSitesForNode(const PatternIR& pattern, std::
     std::vector<std::uint16_t> sites;
     for (const auto& c : pattern.nodes[node_index].constraints) {
         sites.push_back(static_cast<std::uint16_t>(c.site));
+    }
+    for (const auto s : pattern.nodes[node_index].mentioned_sites) {
+        sites.push_back(static_cast<std::uint16_t>(s));
     }
     for (const auto& b : pattern.bonds) {
         if (b.first == node_index) sites.push_back(static_cast<std::uint16_t>(b.first_site));
@@ -577,7 +578,8 @@ std::vector<std::tuple<unsigned, std::size_t, std::size_t>> molecularityKeys(
 
 bool nodeEquivalent(const PatternIR::Node& a, const PatternIR::Node& b) {
     if (a.molecule_type != b.molecule_type || a.compartment != b.compartment ||
-        a.constraints.size() != b.constraints.size()) return false;
+        a.constraints.size() != b.constraints.size() ||
+        a.mentioned_sites != b.mentioned_sites) return false;
     return std::equal(a.constraints.begin(), a.constraints.end(), b.constraints.begin(),
         [](const auto& left, const auto& right) {
             return left.kind == right.kind && left.site == right.site &&

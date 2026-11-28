@@ -147,10 +147,13 @@ void validatePattern(const PatternIR& pattern,
                     if (state < 0 || static_cast<std::size_t>(state) >= states.size())
                         fail(std::string(context) + " pattern has an invalid state-set member");
             } else if (constraint.kind != PatternIR::SiteConstraintKind::Free &&
-                       constraint.kind != PatternIR::SiteConstraintKind::Bound &&
-                       constraint.kind != PatternIR::SiteConstraintKind::AnyBond) {
+                       constraint.kind != PatternIR::SiteConstraintKind::Bound) {
                 fail(std::string(context) + " pattern has an unknown site-constraint kind");
             }
+        }
+        for (const auto site : node.mentioned_sites) {
+            if (site >= type.sites.size())
+                fail(std::string(context) + " pattern mentioned site references an unknown site");
         }
     }
     auto requireNode = [&pattern, context](std::size_t node) {

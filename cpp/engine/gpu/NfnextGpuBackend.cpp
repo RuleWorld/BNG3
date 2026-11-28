@@ -317,8 +317,6 @@ std::vector<CanonicalConstraintKey> canonicalizeNodeConstraints(
             k = detail::kGpuConstraintFree;
         } else if (c.kind == nfnext::PatternIR::SiteConstraintKind::Bound) {
             k = detail::kGpuConstraintBound;
-        } else if (c.kind == nfnext::PatternIR::SiteConstraintKind::AnyBond) {
-            continue;
         } else {
             refuse("state-set site constraints are outside the GPU graph kernel slice");
         }
@@ -1038,6 +1036,7 @@ detail::NfnextGraphPlan compileGraphPlan(
             const auto& mt = model.molecule_types.at(basePat.nodes[ni].molecule_type);
             std::set<std::uint32_t> mentioned;
             for (const auto& c : basePat.nodes[ni].constraints) mentioned.insert(c.site);
+            for (const auto s : basePat.nodes[ni].mentioned_sites) mentioned.insert(s);
             for (const auto& b : basePat.bonds) {
                 if (b.first == ni) mentioned.insert(b.first_site);
                 if (b.second == ni) mentioned.insert(b.second_site);
@@ -1536,6 +1535,7 @@ detail::NfnextGraphPlan compileGraphPlan(
             const auto& mt = model.molecule_types.at(rule.pattern.nodes[ni].molecule_type);
             std::set<std::uint32_t> mentioned;
             for (const auto& c : rule.pattern.nodes[ni].constraints) mentioned.insert(c.site);
+            for (const auto s : rule.pattern.nodes[ni].mentioned_sites) mentioned.insert(s);
             for (const auto& b : rule.pattern.bonds) {
                 if (b.first == ni) mentioned.insert(b.first_site);
                 if (b.second == ni) mentioned.insert(b.second_site);

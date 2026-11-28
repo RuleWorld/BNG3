@@ -801,8 +801,6 @@ void addPredicates(const PatternIR& pattern, std::vector<PredicateIR>& predicate
             case PatternIR::SiteConstraintKind::Bound:
                 predicate.kind = PredicateKind::SiteBound;
                 break;
-            case PatternIR::SiteConstraintKind::AnyBond:
-                continue;
             }
             predicates.push_back(std::move(predicate));
         }
@@ -5196,8 +5194,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             if (fNode.molecule_type != popNode.molecule_type) continue;
             bool siteCompat = true;
             for (const auto& c : fNode.constraints) {
-                if (c.kind != PatternIR::SiteConstraintKind::Free &&
-                    c.kind != PatternIR::SiteConstraintKind::AnyBond) {
+                if (c.kind != PatternIR::SiteConstraintKind::Free) {
                     siteCompat = false;
                     break;
                 }
