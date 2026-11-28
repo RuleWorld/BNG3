@@ -377,9 +377,12 @@ def test_adversarial_valid_delay_fixture_roundtrips():
     except bionetgen.EqualityUndecided:
         # Delay semantics may require dedicated certificates; roundtrip must
         # still preserve the wire-level delay contract.
-        assert json.loads(bionetgen.to_bngir(v2, version="0.2"))["model"]["rules"][0][
-            "delay"
-        ] == doc["model"]["rules"][0]["delay"]
+        assert (
+            json.loads(bionetgen.to_bngir(v2, version="0.2"))["model"]["rules"][0][
+                "delay"
+            ]
+            == doc["model"]["rules"][0]["delay"]
+        )
 
 
 def test_mutation_dropped_delay_detected():
