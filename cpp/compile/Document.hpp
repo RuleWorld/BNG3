@@ -170,6 +170,9 @@ public:
 
     const CompiledModel& model() const noexcept { return model_; }
     const SimulationProtocol& protocol() const noexcept { return protocol_; }
+    // Recompile model metadata/seeds after parameter or compartment mutations
+    // without re-parsing an unchanged action protocol.
+    void recompileModel(const ast::Model& model) { model_ = CompiledModel(model); }
     const std::vector<Diagnostic>& diagnostics() const noexcept {
         return model_.diagnostics();
     }

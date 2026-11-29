@@ -945,3 +945,114 @@ end model
     result = bionetgen.load(str(bngl)).simulate(method="ode", t_end=1.0, n_steps=4)
     assert result.observables["Last_amt"][-1] == pytest.approx(1.0, abs=1e-6)
     assert result.observables["Val_amt"][-1] == pytest.approx(2.0, abs=1e-6)
+
+
+def test_many_scheduled_set_parameter_actions_avoid_quadratic_reparse(tmp_path):
+    """Repeated setParameter actions must refresh CompiledModel without re-parsing the protocol."""
+    import time
+    import _bionetgen_cpp as cpp
+
+    n_phases = 250
+    lines = [
+        "begin model",
+        "begin parameters",
+        "  p_val 0",
+        "end parameters",
+        "begin functions",
+        "  out_p() = p_val",
+        "end functions",
+        "end model",
+        "begin actions",
+        "  generate_network({overwrite=>1})",
+    ]
+    for i in range(1, n_phases + 1):
+        t0 = (i - 1) * 0.01
+        t1 = i * 0.01
+        cont = "continue=>1, " if i > 1 else ""
+        lines.append(
+            f'  simulate({{{cont}method=>"ode", t_start=>{t0:.4f}, t_end=>{t1:.4f}, '
+            f"n_steps=>1, print_functions=>1}})"
+        )
+        lines.append(f'  setParameter("p_val", "{t1:.4f}")')
+    lines.append("end actions")
+
+    bngl_path = tmp_path / "many_set_param.bngl"
+    bngl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    model = cpp.parse_string(bngl_path.read_text(encoding="utf-8"))
+    t_start = time.perf_counter()
+    cpp.execute(model, str(bngl_path), False)
+    elapsed = time.perf_counter() - t_start
+
+    gdat_lines = [
+        line.strip()
+        for line in (tmp_path / "many_set_param.gdat").read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert len(gdat_lines) >= n_phases
+    last_fields = [float(tok) for tok in gdat_lines[-1].split()]
+    assert last_fields[0] == pytest.approx(n_phases * 0.01, abs=1e-6)
+    assert last_fields[1] == pytest.approx((n_phases - 1) * 0.01, abs=1e-6)
+    assert elapsed < 15.0, f"Action execution regressed to quadratic: {elapsed:.2f}s"
+
+
+def test_event_gdat_print_functions_reuses_session_snapshot(tmp_path):
+    """writeOutputFiles with print_functions=1 must not deep-copy SimulationSession per cell."""
+    import time
+    import _bionetgen_cpp as cpp
+
+    fn_defs = "\n".join(f"  f_{i}() = X_obs + k_p + {i}" for i in range(20))
+    bngl_text = f"""begin model
+begin parameters
+  k_p 1
+  k_r 0.2
+end parameters
+begin molecule types
+  X()
+end molecule types
+begin seed species
+  X() 1
+end seed species
+begin observables
+  Species X_obs X()
+end observables
+begin functions
+{fn_defs}
+end functions
+begin reaction rules
+  grow: 0 -> X() k_r
+end reaction rules
+begin bng3_events version 1
+  event "bump_k"
+    trigger: time >= 5
+    initial_value: false
+    persistent: true
+    use_values_from_trigger_time: true
+    assignment: k_p = 10
+  end event
+end bng3_events
+end model
+begin actions
+  generate_network({{overwrite=>1}})
+  simulate({{method=>"ode", t_end=>10, n_steps=>400, print_functions=>1}})
+end actions
+"""
+    bngl_path = tmp_path / "event_gdat_perf.bngl"
+    bngl_path.write_text(bngl_text, encoding="utf-8")
+    model = cpp.parse_string(bngl_text)
+    t_start = time.perf_counter()
+    cpp.execute(model, str(bngl_path), False)
+    elapsed = time.perf_counter() - t_start
+
+    rows = [
+        [float(tok) for tok in line.split()]
+        for line in (tmp_path / "event_gdat_perf.gdat").read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert len(rows) == 401
+    # Before event (t=0): X=1, k_p=1 -> f_0 = 2.0, f_19 = 21.0
+    assert rows[0][2] == pytest.approx(2.0, abs=1e-6)
+    assert rows[0][21] == pytest.approx(21.0, abs=1e-6)
+    # After event (t=10): X=1 + 0.2*10 = 3.0, k_p=10 -> f_0 = 13.0, f_19 = 32.0
+    assert rows[-1][2] == pytest.approx(13.0, abs=1e-5)
+    assert rows[-1][21] == pytest.approx(32.0, abs=1e-5)
+    assert elapsed < 10.0, f"Event gdat print_functions took too long: {elapsed:.2f}s"

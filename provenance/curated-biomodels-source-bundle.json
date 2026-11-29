@@ -147,7 +147,7 @@
       "payload_path": "sha256/19240aac825726eae00a0a202875347b7bd479f3b4823f73709d8cf6d78ca289",
       "archive_inspection": {
         "method": "bionetgen.atomizer.modern.archive.extract_sbml_from_combine_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "candidate_sbml_members": [],
         "selected_sbml_member": null,
         "manifest_member": null,
@@ -170,7 +170,7 @@
       "payload_path": "sha256/f1a1c41aeab24ffc358a77d8eb7a9b59c49239e97a6277842c642d5f3e1cf8da",
       "archive_inspection": {
         "method": "bionetgen.atomizer.modern.archive.extract_sbml_from_combine_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "candidate_sbml_members": [
           "p_thermo.xml"
         ],
@@ -11925,7 +11925,7 @@
       "payload_path": "sha256/7d4ac800d6f2cd8592ccc0edc9bf8216df72908f400e865adbcd68b9864006a1",
       "archive_inspection": {
         "method": "bionetgen.atomizer.modern.archive.extract_sbml_from_combine_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "candidate_sbml_members": [
           "iHN446.xml"
         ],
@@ -11959,7 +11959,7 @@
       "payload_path": "sha256/9c38749e287b3a7909f4c00946a8a9c1aae5028b4f023e8d31a01c93dd6a59ef",
       "archive_inspection": {
         "method": "bionetgen.atomizer.modern.archive.extract_sbml_from_combine_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "candidate_sbml_members": [
           "iKS1317.xml"
         ],
@@ -11993,7 +11993,7 @@
       "payload_path": "sha256/9ca782d10ee23f8b3b6c1904630a3f6ecfe28d2349f15289ef4c92fe63dc4664",
       "archive_inspection": {
         "method": "bionetgen.atomizer.modern.archive.extract_sbml_from_combine_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "candidate_sbml_members": [
           "suppl_datasheet_s2_iCJ415.xml"
         ],
@@ -12027,7 +12027,7 @@
       "payload_path": "sha256/399cce16a6ea9bd05c22529364088251b88fd7b0dbdf6403cf59308244809250",
       "archive_inspection": {
         "method": "bionetgen.atomizer.modern.archive.extract_sbml_from_combine_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "candidate_sbml_members": [
           "iJB785.xml"
         ],
@@ -12059,7 +12059,7 @@
       "payload_path": "sha256/0c8fee627273a499fa198c6a0512e5a633b3135888273c35f8ca45f2afe1be3b",
       "archive_inspection": {
         "method": "bionetgen.atomizer.modern.archive.extract_sbml_from_combine_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "candidate_sbml_members": [
           "iPC815.xml"
         ],
@@ -12091,7 +12091,7 @@
       "payload_path": "sha256/688c2db3863a048d8c68adb442680d622f683ea2ffaf9d59a59e8bd39fee07b4",
       "archive_inspection": {
         "method": "bionetgen.atomizer.modern.archive.extract_sbml_from_combine_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "candidate_sbml_members": [
           "iMsOB3b.xml"
         ],
@@ -13576,7 +13576,7 @@
       "payload_included": false,
       "archive_inspection": {
         "method": "python.zipfile member audit plus bionetgen.atomizer.modern.archive.extract_sbml_from_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "source_archive_sha256": "5b4e1ae5ebc715ebe2e32fc9e7105773985e3b91ce2ce69958d61debb423b2f5",
         "source_archive_bytes": 87786133,
         "entry_count": 143,
@@ -14652,7 +14652,7 @@
       "payload_path": "sha256/2cceb7c18bbb756fa0b233cb77f6f6a9468142e21b18cb1bfe3ef28f2e890ad9",
       "archive_inspection": {
         "method": "bionetgen.atomizer.modern.archive.extract_sbml_from_combine_archive",
-        "archive_module_sha256": "034347da9c9c99134702b237122b1b6f0497064d09ca71bc8d2d8b4df539045e",
+        "archive_module_sha256": "c5c72608db8a1cdb8e57a7db81559d30932155b36cd3b2867ded5f7fb985d7e4",
         "candidate_sbml_members": [
           "253_2019_9630_MOESM3_ESM.xml"
         ],

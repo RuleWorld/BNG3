@@ -3803,9 +3803,10 @@ double OdeIntegrator::reactionFlux(const CompiledReaction& reaction,
     return flux;
 }
 
-std::vector<double> OdeIntegrator::historyStateAt(double time) const {
+std::vector<double> OdeIntegrator::historyStateAt(
+    double time, const SimulationSession* sessionOverride) const {
     std::optional<SimulationSession> fallbackSession;
-    const auto* session = activeSimulationSession_;
+    const auto* session = sessionOverride ? sessionOverride : activeSimulationSession_;
     if (!session) {
         fallbackSession = network_.snapshotSimulationSession();
         session = &*fallbackSession;
@@ -3917,9 +3918,9 @@ void OdeIntegrator::populateHistoryParameters(
 }
 
 std::unordered_map<std::string, double> OdeIntegrator::historyParametersAt(
-    double time) const {
+    double time, const SimulationSession* sessionOverride) const {
     std::optional<SimulationSession> fallbackSession;
-    const auto* session = activeSimulationSession_;
+    const auto* session = sessionOverride ? sessionOverride : activeSimulationSession_;
     if (!session) {
         fallbackSession = network_.snapshotSimulationSession();
         session = &*fallbackSession;
@@ -3976,8 +3977,9 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
     const std::unordered_map<std::string, double>& parameters,
     const std::vector<double>& groupValues,
     bool discreteReactantCounts,
-    bool preferLiveEventParameters) const {
-    const auto* session = activeSimulationSession_;
+    bool preferLiveEventParameters,
+    const SimulationSession* sessionOverride) const {
+    const auto* session = sessionOverride ? sessionOverride : activeSimulationSession_;
     double historyStart = 0.0;
     if (session != nullptr) {
         historyStart = !session->history.empty()
@@ -4170,9 +4172,9 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
                         }
                     }
                 } else {
-                    delayedState = historyStateAt(clampedTime);
+                    delayedState = historyStateAt(clampedTime, session);
                 }
-                const auto delayedParameters = historyParametersAt(clampedTime);
+                const auto delayedParameters = historyParametersAt(clampedTime, session);
                 return evaluateAt(delayedExpression, clampedTime,
                                   delayedState.data(), delayedParameters, false,
                                   nullptr);
@@ -7326,6 +7328,13 @@ void OdeIntegrator::writeOutputFiles(const std::string& prefix, const OdeResult&
                                       : result.observables.front().size()) +
                                      funcNames.size(),
                                  result.timePoints.size() - startStep));
+    std::optional<SimulationSession> outputSessionSnapshot;
+    const SimulationSession* outputSession = activeSimulationSession_;
+    if (printFunctions && !funcNames.empty() && outputSession == nullptr) {
+        outputSessionSnapshot = network_.snapshotSimulationSession();
+        outputSession = &*outputSessionSnapshot;
+    }
+    std::vector<double> outputGroupValues;
     for (std::size_t step = startStep; step < result.timePoints.size(); ++step) {
         const std::vector<double>& obs = result.observables[step];
         char* const row = rows.reserve(kMaxFieldBytes * (obs.size() + funcNames.size() + 2));
@@ -7346,10 +7355,12 @@ void OdeIntegrator::writeOutputFiles(const std::string& prefix, const OdeResult&
             // state instead.  Delayed subexpressions still consult the
             // history-aware evaluator below.
             const auto& state = result.concentrations[step];
+            const auto parameters = historyParametersAt(time, outputSession);
+            updateGroups(state.data(), outputGroupValues);
             for (const auto& expression : funcExprs) {
-                const double value = evaluateExpressionWithHistory(
-                    expression, time, state.data(), false,
-                    /*preferLiveEventParameters=*/false);
+                const double value = evaluateExpressionWithHistoryPrepared(
+                    expression, time, state.data(), parameters, outputGroupValues, false,
+                    /*preferLiveEventParameters=*/false, outputSession);
                 cursor = appendScientificField(cursor, value,
                                                /*leadingSpace=*/true);
             }

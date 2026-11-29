@@ -3714,11 +3714,11 @@ void executeActionsWithState(ast::Model& model,
         return snap;
     };
 
-    const auto normalizedSeedAmount = [](const compile::Document& document,
+    const auto normalizedSeedAmount = [](const compile::CompiledModel& compiled,
                                          std::size_t index) {
-        if (index >= document.model().seeds().size()) return 0.0;
+        if (index >= compiled.seeds().size()) return 0.0;
         return engine::NetworkGenerator::normalizeSeedAmount(
-            document.model(), document.model().seeds()[index]);
+            compiled, compiled.seeds()[index]);
     };
 
     const auto refreshLoadedNetSeedAmounts = [&](engine::GeneratedNetwork& net) {
@@ -3744,12 +3744,12 @@ void executeActionsWithState(ast::Model& model,
             if (loadedNetData.has_value()) {
                 refreshLoadedNetSeedAmounts(net);
             } else {
-                const auto& currentDocument = generator.document();
+                const auto& currentModel = generator.document().model();
                 for (std::size_t i = 0; i < net.species.size(); ++i) {
-                    if (i < currentDocument.model().seeds().size()) {
+                    if (i < currentModel.seeds().size()) {
                         try {
                             net.species.get(i).setAmount(
-                                normalizedSeedAmount(currentDocument, i));
+                                normalizedSeedAmount(currentModel, i));
                         } catch (const std::exception&) {
                             net.species.get(i).setAmount(0.0);
                         }
@@ -3788,13 +3788,13 @@ void executeActionsWithState(ast::Model& model,
     };
 
     const auto refreshModelSeedAmounts = [&](engine::GeneratedNetwork& net) {
-        const auto& currentDocument = generator.document();
-        const auto& seeds = currentDocument.model().seeds();
+        const auto& currentModel = generator.document().model();
+        const auto& seeds = currentModel.seeds();
         for (std::size_t i = 0; i < net.species.size(); ++i) {
             if (i < seeds.size()) {
                 try {
                     net.species.get(i).setAmount(
-                        normalizedSeedAmount(currentDocument, i));
+                        normalizedSeedAmount(currentModel, i));
                 } catch (const std::exception&) {
                     net.species.get(i).setAmount(0.0);
                 }
@@ -3878,7 +3878,7 @@ void executeActionsWithState(ast::Model& model,
         } else {
             model.updateParameters(model.getParameters());
         }
-        generator = engine::NetworkGenerator(model);
+        generator.refreshCompiledModel(model);
     };
 
     const auto mergeModelAndRefresh = [&](ast::Model& incoming) {
@@ -4116,7 +4116,7 @@ void executeActionsWithState(ast::Model& model,
         }
         model.updateParameters(std::move(parameters));
         retainedSetParameterTargets = std::move(retainedTargets);
-        generator = engine::NetworkGenerator(model);
+        generator.refreshCompiledModel(model);
     };
 
     const auto writeNetworkAt = [&](const std::filesystem::path& outputPath,
@@ -4319,12 +4319,12 @@ void executeActionsWithState(ast::Model& model,
             if (loadedNetData.has_value()) {
                 refreshLoadedNetSeedAmounts(*network);
             } else {
-                const compile::Document currentDocument(model);
+                const compile::CompiledModel currentModel(model);
                 for (std::size_t i = 0; i < network->species.size(); ++i) {
-                    if (i < currentDocument.model().seeds().size()) {
+                    if (i < currentModel.seeds().size()) {
                         try {
                             network->species.get(i).setAmount(
-                                normalizedSeedAmount(currentDocument, i));
+                                normalizedSeedAmount(currentModel, i));
                         } catch (const std::exception& error) {
                             if (throwOnSeedEvalError) {
                                 throw std::runtime_error(
@@ -5384,7 +5384,7 @@ void executeActionsWithState(ast::Model& model,
                 if (!found) {
                     throw std::runtime_error("setVolume: compartment not found: " + target);
                 }
-                generator = engine::NetworkGenerator(model);
+                generator.refreshCompiledModel(model);
                 const auto genPath = prefixOverride.has_value()
                     ? std::filesystem::path{}
                     : implicitNetworkPath();
@@ -5887,7 +5887,7 @@ void executeActionsWithState(ast::Model& model,
             if (!found) {
                 throw std::runtime_error("setVolume: compartment not found: " + target);
             }
-            generator = engine::NetworkGenerator(model);
+            generator.refreshCompiledModel(model);
             // Refresh network if one exists, since volume affects rate constants.
             refreshNetworkForParameterChange(implicitNetworkPath(), /*preserveCurrentAmounts=*/true);
             if (verbose) {

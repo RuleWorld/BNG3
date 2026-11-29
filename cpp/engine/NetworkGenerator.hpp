@@ -79,6 +79,10 @@ public:
                                       const compile::CompiledSeed& seed);
 
     const compile::Document& document() const noexcept { return document_; }
+    void refreshCompiledModel(ast::Model& model) {
+        sourceModel_ = &model;
+        document_.recompileModel(model);
+    }
 
 private:
     ast::Model* sourceModel_ = nullptr; // source-preserving NetWriter bridge only

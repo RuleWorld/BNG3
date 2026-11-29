@@ -544,8 +544,10 @@ private:
         double time, const std::vector<double>& state,
         const std::unordered_map<std::string, double>& eventValues,
         std::unordered_map<std::string, double>& parameters) const;
-    std::vector<double> historyStateAt(double time) const;
-    std::unordered_map<std::string, double> historyParametersAt(double time) const;
+    std::vector<double> historyStateAt(
+        double time, const SimulationSession* sessionOverride = nullptr) const;
+    std::unordered_map<std::string, double> historyParametersAt(
+        double time, const SimulationSession* sessionOverride = nullptr) const;
     double evaluateExpressionWithHistory(
         const ast::Expression& expression, double time,
         const double* state,
@@ -561,7 +563,8 @@ private:
         const std::unordered_map<std::string, double>& parameters,
         const std::vector<double>& groupValues,
         bool discreteReactantCounts = false,
-        bool preferLiveEventParameters = false) const;
+        bool preferLiveEventParameters = false,
+        const SimulationSession* sessionOverride = nullptr) const;
     void recordHistoryPoint(double time, const std::vector<double>& state);
     void recordHistoryJump(double time, const std::vector<double>& state);
     double reactionFlux(const CompiledReaction& reaction,
