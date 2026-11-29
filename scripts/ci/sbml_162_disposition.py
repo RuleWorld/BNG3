@@ -533,20 +533,14 @@ PINNED_REFUSAL_IDS = {
             "BIOMD0000000007",
             "BIOMD0000000087",
             "BIOMD0000000111",
-            "BIOMD0000000122",
-            "BIOMD0000000130",
-            "BIOMD0000000133",
-            "BIOMD0000000136",
             "BIOMD0000000137",
             "BIOMD0000000144",
             "BIOMD0000000148",
             "BIOMD0000000158",
             "BIOMD0000000195",
             "BIOMD0000000241",
-            "BIOMD0000000297",
             "BIOMD0000000340",
             "BIOMD0000000344",
-            "BIOMD0000000436",
             "BIOMD0000000613",
             "BIOMD0000000628",
             "BIOMD0000000659",
@@ -556,7 +550,6 @@ PINNED_REFUSAL_IDS = {
             "BIOMD0000000806",
             "BIOMD0000000814",
             "BIOMD0000000822",
-            "BIOMD0000000825",
             "BIOMD0000000828",
             "BIOMD0000000829",
             "BIOMD0000000856",
@@ -595,7 +588,7 @@ BORDER_TIMEOUT_REFUSAL_CLASS = "other"
 # events; the receipt's disjoint refusal classes therefore have 4 rather than
 # 5 fast-reaction rows.
 PINNED_BY_CAUSE_COUNTS = {
-    "events": 31,
+    "events": 24,
     "fast_reactions": 5,
     "mathml": 1,
 }

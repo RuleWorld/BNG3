@@ -15,7 +15,7 @@
     "by_construct": {
       "assignment:event-controlled-initial-value": 1,
       "constraints:flux-balance-not-kinetic": 18,
-      "events:untranslated": 30,
+      "events:untranslated": 23,
       "fast-reaction:no-fast-equilibrium-solve": 4,
       "format:no-usable-sbml": 2,
       "format:not-an-sbml-artifact": 11,
@@ -25,7 +25,7 @@
       "source:libsbml-invalid": 18
     },
     "by_side": {
-      "atomizer": 58,
+      "atomizer": 51,
       "not-applicable": 31
     }
   },
@@ -46,7 +46,8 @@
       "Measured in hosted GitHub Actions run 45431796452 (curated-biomodels job 138578852142, artifact 14946592989) at exact commit 11b9e732e7c903e98075116585bbdb5a46722fcf using the installed distribution package verified same-source against python/bionetgen.",
       "Preserves all observed raw verdicts and limitations: BIOMD0000000537 (failed, PLATFORM_SENSITIVE_LIMIT), BIOMD0000000943 (failed, NUMERICAL_LIMIT), BIOMD0000000696 (unsupported: rateOf explicit guard), 16 bounded-budget timeouts, and all roundtrip_structure diffs.",
       "Updated exactly 110 roundtrip_structure verdicts from failed to passed using retained exact-main artifact 15018970074 (curated-biomodels-41c66d26a340c4cf9ae6be44f57b7add8e96a76b-1, digest sha256:f4069c4ae880798e5a55f127e5a5cec52c658b64e65ddc254674b42e4d42745d, flat-report.json sha256:07cdcbef185735680ef01668dfccd91efa77c3ae6cb049ef5abb4608ef558c4c, workflow run 45589979861 at commit 41c66d26a340c4cf9ae6be44f57b7add8e96a76b) following #1020's written-SBML round-trip contract fix; preserves BIOMD0000000537, BIOMD0000000943, timeout handling, and all other stage verdicts unchanged.",
-      "Updated 5 ODE-event records (BIOMD0000000338, BIOMD0000000339, BIOMD0000000408, BIOMD0000000480, BIOMD0000000901) from events:untranslated unsupported to passed following ODE-event expansion (698fc589) and simultaneous CVODE root / strict t=0+ output / zero-arg time() fixes (c1475c1e); verified against hosted run 46063431106 and local BioModels flat+atomized validation on c1475c1e, with full hosted exact-main re-qualification run immediately after this commit."
+      "Updated 5 ODE-event records (BIOMD0000000338, BIOMD0000000339, BIOMD0000000408, BIOMD0000000480, BIOMD0000000901) from events:untranslated unsupported to passed following ODE-event expansion (698fc589) and simultaneous CVODE root / strict t=0+ output / zero-arg time() fixes (c1475c1e); verified against hosted run 46063431106 and local BioModels flat+atomized validation on c1475c1e, with full hosted exact-main re-qualification run immediately after this commit.",
+      "Updated 7 ODE-event records (BIOMD0000000122, BIOMD0000000130, BIOMD0000000133, BIOMD0000000136, BIOMD0000000297, BIOMD0000000436, BIOMD0000000825) from events:untranslated unsupported to passed following Round 2/3 ODE-event lowering (aa8b93d5, 7aa792c2) and EventSupport/OdeIntegrator clock-call & observable-ref fixes; verified against hosted run 46291061440 and local offline BioModels flat+atomized validation, with full hosted exact-main re-qualification run immediately after this commit."
     ],
     "run_budget": {
       "command": "python scripts/ci/validate_published_biomodels.py --manifest provenance/published-biomodels.json --cache-dir $RUNNER_TEMP/biomodels-cache --json $RUNNER_TEMP/biomodels-artifacts/flat-report.json --source-bundle-receipt $RUNNER_TEMP/biomodels-artifacts/source-bundle-receipt.json --source-bundle-manifest provenance/curated-biomodels-source-bundle.json --mode flat --offline --isolate-models --jobs 3 --model-timeout 180",
@@ -83,19 +84,19 @@
   "stage_counts": {
     "conversion": {
       "failed": 2,
-      "passed": 989,
+      "passed": 996,
       "timeout": 16,
-      "unsupported": 78,
+      "unsupported": 71,
       "unsupported_format": 11
     },
     "roundtrip_structure": {
-      "not_tested": 105,
-      "passed": 991
+      "not_tested": 98,
+      "passed": 998
     },
     "independent_comparison": {
       "failed": 2,
-      "not_tested": 105,
-      "passed": 989
+      "not_tested": 98,
+      "passed": 996
     }
   },
   "stages": [
@@ -240,7 +241,7 @@
     "BIOMD0000000119": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000120": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000121": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
-    "BIOMD0000000122": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events"], "construct": "events:untranslated", "side": "atomizer"}}},
+    "BIOMD0000000122": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000123": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000124": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000125": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
@@ -248,13 +249,13 @@
     "BIOMD0000000127": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000128": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000129": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
-    "BIOMD0000000130": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events"], "construct": "events:untranslated", "side": "atomizer"}}},
+    "BIOMD0000000130": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000131": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000132": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
-    "BIOMD0000000133": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events"], "construct": "events:untranslated", "side": "atomizer"}}},
+    "BIOMD0000000133": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000134": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000135": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
-    "BIOMD0000000136": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events"], "construct": "events:untranslated", "side": "atomizer"}}},
+    "BIOMD0000000136": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000137": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events", "fast_reactions"], "construct": "events:untranslated", "side": "atomizer"}}},
     "BIOMD0000000138": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000139": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
@@ -415,7 +416,7 @@
     "BIOMD0000000294": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000295": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000296": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
-    "BIOMD0000000297": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events"], "construct": "events:untranslated", "side": "atomizer"}}},
+    "BIOMD0000000297": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000298": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000299": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000300": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
@@ -554,7 +555,7 @@
     "BIOMD0000000433": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000434": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000435": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
-    "BIOMD0000000436": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events"], "construct": "events:untranslated", "side": "atomizer"}}},
+    "BIOMD0000000436": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000437": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000438": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000439": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
@@ -941,7 +942,7 @@
     "BIOMD0000000822": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events"], "construct": "events:untranslated", "side": "atomizer"}}},
     "BIOMD0000000823": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000824": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
-    "BIOMD0000000825": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events"], "construct": "events:untranslated", "side": "atomizer"}}},
+    "BIOMD0000000825": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000826": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000827": {"conversion": "passed", "roundtrip_structure": "passed", "independent_comparison": "passed"},
     "BIOMD0000000828": {"conversion": "unsupported", "roundtrip_structure": "not_tested", "independent_comparison": "not_tested", "gap": {"conversion": {"causes": ["events"], "construct": "events:untranslated", "side": "atomizer"}}},
