@@ -950,7 +950,7 @@ end model
 def test_many_scheduled_set_parameter_actions_avoid_quadratic_reparse(tmp_path):
     """Repeated setParameter actions must refresh CompiledModel without re-parsing the protocol."""
     import time
-    import _bionetgen_cpp as cpp
+    import bionetgen._bionetgen_cpp as cpp
 
     n_phases = 250
     lines = [
@@ -998,7 +998,7 @@ def test_many_scheduled_set_parameter_actions_avoid_quadratic_reparse(tmp_path):
 def test_event_gdat_print_functions_reuses_session_snapshot(tmp_path):
     """writeOutputFiles with print_functions=1 must not deep-copy SimulationSession per cell."""
     import time
-    import _bionetgen_cpp as cpp
+    import bionetgen._bionetgen_cpp as cpp
 
     fn_defs = "\n".join(f"  f_{i}() = X_obs + k_p + {i}" for i in range(20))
     bngl_text = f"""begin model
