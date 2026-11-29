@@ -137,24 +137,11 @@ std::string writeObservablesWithNetwork(const ast::Model& model,
 
 std::string BnglWriter::formatNumber(double value) {
     if (!std::isfinite(value)) return "0";
+    if (value == 0.0) return "0";
 
-    // Use scientific notation for very large or very small numbers
-    if (std::abs(value) > 1e6 || (std::abs(value) < 1e-3 && value != 0.0)) {
-        std::ostringstream oss;
-        oss << std::scientific << std::setprecision(6) << value;
-        return oss.str();
-    }
-
-    // For normal numbers, use fixed notation
     std::ostringstream oss;
-    oss << std::fixed << std::setprecision(6) << value;
-    std::string str = oss.str();
-
-    // Remove trailing zeros
-    str.erase(str.find_last_not_of('0') + 1, std::string::npos);
-    if (str.back() == '.') str.pop_back();
-
-    return str;
+    oss << std::setprecision(17) << value;
+    return oss.str();
 }
 
 std::string BnglWriter::write(const ast::Model& model, const engine::GeneratedNetwork* network) {
@@ -417,8 +404,16 @@ std::string BnglWriter::writeSeedSpecies(const ast::Model& model) {
         // Emit compartment prefix before '$' (canonical BNGL: @EC:$L(r)).
         bngl << "  ";
         const std::string& pattern = seed.getPattern();
-        const bool hasAt = pattern.find('@') != std::string::npos;
-        if (!seed.getCompartment().empty() && !hasAt) {
+        const bool hasSpeciesPrefix = [&]() {
+            std::size_t pos = 0;
+            if (pos < pattern.size() && pattern[pos] == '$') ++pos;
+            if (pos >= pattern.size() || pattern[pos] != '@') return false;
+            const auto colon = pattern.find(':', pos + 1);
+            if (colon == std::string::npos || colon <= pos + 1) return false;
+            const auto delim = pattern.find_first_of(".(", pos + 1);
+            return delim == std::string::npos || colon < delim;
+        }();
+        if (!seed.getCompartment().empty() && !hasSpeciesPrefix) {
             bngl << "@" << seed.getCompartment() << ":";
             if (seed.isConstant()) bngl << "$";
             bngl << pattern;
@@ -494,15 +489,23 @@ std::string BnglWriter::writeBarrierPatterns(const ast::Model& model) {
         // read-back, so this round-trips.
         const auto& transition = barrier.transition();
         const auto& reactants = transition.getReactants();
-        for (std::size_t index = 0; index < reactants.size(); ++index) {
-            if (index != 0) bngl << " + ";
-            bngl << reactants[index];
+        if (reactants.empty()) {
+            bngl << "0";
+        } else {
+            for (std::size_t index = 0; index < reactants.size(); ++index) {
+                if (index != 0) bngl << " + ";
+                bngl << reactants[index];
+            }
         }
         bngl << (transition.isBidirectional() ? " <-> " : " -> ");
         const auto& products = transition.getProducts();
-        for (std::size_t index = 0; index < products.size(); ++index) {
-            if (index != 0) bngl << " + ";
-            bngl << products[index];
+        if (products.empty()) {
+            bngl << "0";
+        } else {
+            for (std::size_t index = 0; index < products.size(); ++index) {
+                if (index != 0) bngl << " + ";
+                bngl << products[index];
+            }
         }
         if (barrier.hasExpression()) {
             bngl << " " << barrier.expression().toBnglString();

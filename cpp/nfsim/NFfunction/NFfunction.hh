@@ -352,6 +352,7 @@ namespace NFcore {
 			void setCounterFromTime(System *s);
 			void setCounterFromParameter(System *s, string paramName);
 			void setCounterFromObservable(Observable *observable);
+			bool setCounterFromLocalObservable(const string &observableName, int scope);
 			void refreshObservableCounter();
 			void addSystemPointer(System *s);
 			string getCtrType() const { return ctrType; }
@@ -410,6 +411,7 @@ namespace NFcore {
 			string counterParamName;
 			string interpolationMethod;
 			Observable *counterObservable;
+			int counterVarRefIndex;
 			// AS-2021
 
 			// true when at least one reference has global (-1) scope
@@ -440,6 +442,7 @@ namespace NFcore {
 			static list <Molecule *>::iterator molIter;
 
 			double evaluateWithoutUpdating(Molecule *m, int scope);
+			void updateTfunForEvaluation();
 
 			//Here we store back pointers into both type I and type II molecules
 			//Remember that type I molecules must store the value of this function
@@ -513,6 +516,7 @@ namespace NFcore {
 				void addFunctionPointer(GlobalFunction *f);
 				void setCounterFromTime(System *s);
 			void setCounterFromParameter(System *s, string paramName);
+			void setCounterFromLocalFunction(const string &localFuncName, int scopeArgIdx);
 			void addSystemPointer(System *s);
 			string getCtrType() const { return ctrType; }
 			// The table's counter values, which are its breakpoints.
@@ -570,6 +574,14 @@ namespace NFcore {
 				int *refLfScopes;
 				double * refLfValues;
 
+				struct RefComposite {
+					CompositeFunction *cf = nullptr;
+					string refName;
+					vector<int> scopes;
+					double value = 0.0;
+				};
+				vector<RefComposite> refCfs;
+
 				mu::Parser *p;
 
 				// AS-2021
@@ -584,6 +596,10 @@ namespace NFcore {
 				string filePath;
 				string counterParamName;
 				string interpolationMethod;
+				string counterLocalFuncName;
+				int counterLocalScope = 0;
+				int counterRefLfIndex = -1;
+				double counterLocalValue = 0.0;
 				// AS-2021
 		};
 

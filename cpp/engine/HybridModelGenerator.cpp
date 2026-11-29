@@ -18,6 +18,7 @@
 #include "core/Ullmann.hpp"
 #include "io/BnglWriter.hpp"
 #include "ast/RefineRule.hpp"
+#include "compile/energy/BarrierCompiler.hpp"
 
 namespace bng::engine {
 
@@ -785,6 +786,32 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
         }
     }
 
+    if (!model_.getBarrierPatterns().empty()) {
+        for (const auto& bp : model_.getBarrierPatterns()) {
+            const auto& transition = bp.transition();
+            ast::ReactionRule copiedTransition(
+                transition.getRuleName(),
+                transition.getLabel(),
+                transition.getReactants(),
+                transition.getProducts(),
+                transition.getRates(),
+                transition.getModifiers(),
+                transition.isBidirectional(),
+                transition.getReactantPatterns(),
+                transition.getProductPatterns());
+            copiedTransition.setHasScopePrefix(transition.hasScopePrefix());
+            if (transition.getDelayExpression()) {
+                copiedTransition.setDelay(
+                    *transition.getDelayExpression(), transition.isNonConsuming());
+            }
+            if (transition.hasDrivingWork()) {
+                copiedTransition.setDrivingWorkExpression(transition.drivingWorkExpression());
+            }
+            hybridModel.addBarrierPattern(
+                ast::BarrierPattern(bp.getLabel(), std::move(copiedTransition)));
+        }
+    }
+
     for (const auto& action : model_.getSimulationProtocol()) {
         hybridModel.addProtocolAction(action);
     }
@@ -1008,8 +1035,152 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
         return std::nullopt;
     };
 
+    const auto rewriteArrheniusEa = [&](const auto& self,
+                                        const ast::Expression& expr,
+                                        const ast::Expression& barrierSum,
+                                        bool& changed,
+                                        int depth) -> ast::Expression {
+        if (depth > 32) return expr;
+        using K = ast::ExpressionKind;
+        switch (expr.kind()) {
+        case K::Function:
+        case K::ObservableRef: {
+            const std::string& fnName = expr.name();
+            const auto& args = expr.args();
+            if (expr.kind() == K::Function) {
+                std::string lowerName = fnName;
+                for (char& ch : lowerName) {
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
+                if (lowerName == "arrhenius" && args.size() >= 2) {
+                    std::vector<ast::Expression> newArgs;
+                    newArgs.reserve(args.size());
+                    for (const auto& arg : args) {
+                        newArgs.push_back(self(self, arg, barrierSum, changed, depth + 1));
+                    }
+                    newArgs[1] = ast::Expression::binary("+", newArgs[1], barrierSum);
+                    changed = true;
+                    return ast::Expression::function(fnName, std::move(newArgs));
+                }
+            }
+            for (const auto& modelFn : model_.getFunctions()) {
+                if (modelFn.getName() != fnName ||
+                    modelFn.getArgs().size() != args.size()) {
+                    continue;
+                }
+                std::unordered_map<std::string, ast::Expression> paramSubs;
+                for (std::size_t ai = 0; ai < args.size(); ++ai) {
+                    paramSubs.emplace(modelFn.getArgs()[ai], args[ai]);
+                }
+                auto substExpr = [&](const auto& subSelf,
+                                     const ast::Expression& e) -> ast::Expression {
+                    if (paramSubs.empty()) return e;
+                    switch (e.kind()) {
+                    case K::Number:
+                        return e;
+                    case K::Identifier: {
+                        const auto it = paramSubs.find(e.name());
+                        return it != paramSubs.end() ? it->second : e;
+                    }
+                    case K::Unary:
+                        return e.args().empty()
+                            ? e
+                            : ast::Expression::unary(e.name(), subSelf(subSelf, e.args()[0]));
+                    case K::Binary:
+                        return e.args().size() < 2
+                            ? e
+                            : ast::Expression::binary(e.name(),
+                                                      subSelf(subSelf, e.args()[0]),
+                                                      subSelf(subSelf, e.args()[1]));
+                    case K::Function:
+                    case K::ObservableRef: {
+                        std::vector<ast::Expression> subArgs;
+                        subArgs.reserve(e.args().size());
+                        for (const auto& a : e.args()) subArgs.push_back(subSelf(subSelf, a));
+                        return e.kind() == K::Function
+                            ? ast::Expression::function(e.name(), std::move(subArgs))
+                            : ast::Expression::observableRef(e.name(), std::move(subArgs));
+                    }
+                    case K::TableFunction:
+                        if (e.args().size() != 1) return e;
+                        return ast::Expression::tableFunction(
+                            e.tableXValues(), e.tableYValues(), e.tableFilePath(),
+                            subSelf(subSelf, e.args()[0]), e.tableMethod());
+                    }
+                    return e;
+                };
+                const ast::Expression instantiated = substExpr(substExpr, modelFn.getExpression());
+                bool subChanged = false;
+                ast::Expression rewritten =
+                    self(self, instantiated, barrierSum, subChanged, depth + 1);
+                if (subChanged) {
+                    changed = true;
+                    return rewritten;
+                }
+                break;
+            }
+            std::vector<ast::Expression> newArgs;
+            newArgs.reserve(args.size());
+            for (const auto& arg : args) {
+                newArgs.push_back(self(self, arg, barrierSum, changed, depth + 1));
+            }
+            return expr.kind() == K::Function
+                ? ast::Expression::function(fnName, std::move(newArgs))
+                : ast::Expression::observableRef(fnName, std::move(newArgs));
+        }
+        case K::Unary:
+            if (!expr.args().empty()) {
+                return ast::Expression::unary(
+                    expr.name(), self(self, expr.args()[0], barrierSum, changed, depth + 1));
+            }
+            return expr;
+        case K::Binary:
+            if (expr.args().size() >= 2) {
+                return ast::Expression::binary(
+                    expr.name(),
+                    self(self, expr.args()[0], barrierSum, changed, depth + 1),
+                    self(self, expr.args()[1], barrierSum, changed, depth + 1));
+            }
+            return expr;
+        case K::TableFunction:
+            if (expr.args().size() == 1) {
+                return ast::Expression::tableFunction(
+                    expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+                    self(self, expr.args()[0], barrierSum, changed, depth + 1), expr.tableMethod());
+            }
+            return expr;
+        default:
+            return expr;
+        }
+    };
+
+    std::map<compile::energy::ReactionCenterKey, ast::Expression> barrierExpressionsByCenter;
+    for (const auto& bp : model_.getBarrierPatterns()) {
+        compile::energy::ReactionCenterKey bpKey;
+        std::string bpDiag;
+        if (compile::energy::compileBarrierCenter(bp.transition(), bpKey, bpDiag)) {
+            auto it = barrierExpressionsByCenter.find(bpKey);
+            if (it == barrierExpressionsByCenter.end()) {
+                barrierExpressionsByCenter.emplace(std::move(bpKey), bp.expression());
+            } else {
+                it->second = ast::Expression::binary("+", it->second, bp.expression());
+            }
+        }
+    }
+
     std::size_t ruleCount = 0;
     for (const auto& rule : model_.getReactionRules()) {
+        std::optional<ast::Expression> parentBarrierExpr;
+        if (!barrierExpressionsByCenter.empty()) {
+            compile::energy::ReactionCenterKey parentKey;
+            std::string parentDiag;
+            if (compile::energy::compileBarrierCenter(rule, parentKey, parentDiag)) {
+                if (auto found = barrierExpressionsByCenter.find(parentKey);
+                    found != barrierExpressionsByCenter.end()) {
+                    parentBarrierExpr = found->second;
+                }
+            }
+        }
         ast::RefineRuleParams refineParams;
         refineParams.verbose = opts.verbose;
         refineParams.safe = opts.safe;
@@ -1019,6 +1190,43 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
             rule, popSpeciesPatterns, model_, hybridModel, refineParams);
         const std::size_t childCount = expanded.childRules.size();
         for (auto& childRule : expanded.childRules) {
+            if (parentBarrierExpr.has_value()) {
+                compile::energy::ReactionCenterKey childKey;
+                std::string childDiag;
+                if (!compile::energy::compileBarrierCenter(childRule, childKey, childDiag)) {
+                    bool rateChanged = false;
+                    std::vector<ast::Expression> updatedRates;
+                    updatedRates.reserve(childRule.getRates().size());
+                    for (const auto& rateExpr : childRule.getRates()) {
+                        bool exprChanged = false;
+                        updatedRates.push_back(
+                            rewriteArrheniusEa(rewriteArrheniusEa, rateExpr, *parentBarrierExpr, exprChanged, 0));
+                        rateChanged = rateChanged || exprChanged;
+                    }
+                    if (rateChanged) {
+                        ast::ReactionRule barrierRule(
+                            childRule.getRuleName(),
+                            childRule.getLabel(),
+                            childRule.getReactants(),
+                            childRule.getProducts(),
+                            std::move(updatedRates),
+                            childRule.getModifiers(),
+                            childRule.isBidirectional(),
+                            childRule.getReactantPatterns(),
+                            childRule.getProductPatterns());
+                        barrierRule.setHasScopePrefix(childRule.hasScopePrefix());
+                        barrierRule.setAbsoluteFlux(childRule.isAbsoluteFlux());
+                        if (childRule.getDelayExpression()) {
+                            barrierRule.setDelay(*childRule.getDelayExpression(),
+                                                 childRule.isNonConsuming());
+                        }
+                        if (childRule.hasDrivingWork()) {
+                            barrierRule.setDrivingWorkExpression(childRule.drivingWorkExpression());
+                        }
+                        childRule = std::move(barrierRule);
+                    }
+                }
+            }
             // If any scoped reactant (%x:Pop()) was specialized to a concrete
             // population type, evaluate scoped functions referencing x against
             // that population's particle graph so the emitted hybrid rule is

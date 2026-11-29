@@ -602,8 +602,18 @@ ExpandRuleResult expandRule(
     // child left bidirectional would reverse once per forward child, so a
     // complex matched by two forward children dissociated at twice the rate.
     // Children of the reverse direction are named _reverse_<rule>_v<n>.
-    if (rule.isBidirectional() && rule.getRates().size() == 2 &&
-        !rule.hasDrivingWork()) {
+    // Bidirectional Arrhenius rules carry one rate expression Arrhenius(phi, Ea0)
+    // that encodes both forward (phi, +W) and reverse (1 - phi, -W).
+    const bool singleArrheniusBidir =
+        rule.isBidirectional() && rule.getRates().size() == 1 &&
+        rule.getRates()[0].kind() == ExpressionKind::Function &&
+        rule.getRates()[0].args().size() >= 2 && [&]() {
+            std::string fn = rule.getRates()[0].name();
+            std::transform(fn.begin(), fn.end(), fn.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return fn == "arrhenius";
+        }();
+    if (rule.isBidirectional() && (rule.getRates().size() == 2 || singleArrheniusBidir)) {
         std::vector<std::string> reverseModifiers;
         reverseModifiers.reserve(rule.getModifiers().size());
         for (const auto& mod : rule.getModifiers()) {
@@ -619,11 +629,18 @@ ExpandRuleResult expandRule(
             }
             reverseModifiers.push_back(std::move(transformed));
         }
+        const Expression forwardRate = rule.getRates()[0];
+        const Expression reverseRate = singleArrheniusBidir
+            ? Expression::function(
+                  forwardRate.name(),
+                  {Expression::binary("-", Expression::number(1.0), forwardRate.args()[0]),
+                   forwardRate.args()[1]})
+            : rule.getRates()[1];
         ReactionRule forward(rule.getRuleName(), rule.getLabel(), rule.getReactants(),
-                             rule.getProducts(), {rule.getRates()[0]}, rule.getModifiers(),
+                             rule.getProducts(), {forwardRate}, rule.getModifiers(),
                              false, rule.getReactantPatterns(), rule.getProductPatterns());
         ReactionRule reverse("_reverse_" + rule.getRuleName(), "_reverse_" + rule.getLabel(),
-                             rule.getProducts(), rule.getReactants(), {rule.getRates()[1]},
+                             rule.getProducts(), rule.getReactants(), {reverseRate},
                              std::move(reverseModifiers), false, rule.getProductPatterns(),
                              rule.getReactantPatterns());
         forward.setHasScopePrefix(rule.hasScopePrefix());
@@ -631,6 +648,10 @@ ExpandRuleResult expandRule(
         if (rule.getDelayExpression()) {
             forward.setDelay(*rule.getDelayExpression(), rule.isNonConsuming());
             reverse.setDelay(*rule.getDelayExpression(), rule.isNonConsuming());
+        }
+        if (rule.hasDrivingWork()) {
+            forward.setDrivingWorkExpression(rule.drivingWorkExpression());
+            reverse.setDrivingWorkExpression(Expression::unary("-", rule.drivingWorkExpression()));
         }
         for (auto* direction : {&forward, &reverse}) {
             auto expanded = expandRule(*direction, sgList, model, hybridModel, params);
@@ -644,6 +665,15 @@ ExpandRuleResult expandRule(
         }
         return result;
     }
+
+    const bool ruleHasMatchOnce = std::any_of(
+        rule.getModifiers().begin(), rule.getModifiers().end(),
+        [](const std::string& mod) {
+            std::string lower = mod;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return lower == "matchonce";
+        });
 
     const auto& reactantPatterns = rule.getReactantPatterns();
     const std::size_t nReactants = reactantPatterns.size();
@@ -715,11 +745,15 @@ ExpandRuleResult expandRule(
             // reaction-center images rather than graph automorphisms.
             auto maps = rule.filterIdenticalByReactionCenter(
                 ipatt, findAllMaps(patt.getGraph(), sgList[si].getGraph()));
+            const double weight = (ruleHasMatchOnce && maps.size() > 1)
+                ? (1.0 / static_cast<double>(maps.size()))
+                : 1.0;
             for (auto& m : maps) {
                 ReactionRule::EmbeddingResult embed;
                 embed.speciesIndex = si;
                 embed.map = std::move(m);
                 embed.multiplicity = 1;
+                embed.matchOnceWeight = weight;
                 rmatches[ipatt].push_back(std::move(embed));
             }
         }
@@ -848,6 +882,21 @@ ExpandRuleResult expandRule(
                 return lower == "totalrate";
             });
         const double parentScale = ruleSymmetryFactorForRefinement(rule);
+        std::vector<bool> parentWholeDel(nReactants, false);
+        std::vector<std::size_t> selfRxnCenterMult(nReactants, 1);
+        for (std::size_t i = 0; i < nReactants; ++i) {
+            parentWholeDel[i] = rule.deletesWholeReactantPattern(i);
+            if (!parentWholeDel[i] && !ruleHasMatchOnce) {
+                BNGcore::PatternGraph copyGraph;
+                auto cloneMap = cloneGraphInto(reactantPatterns[i].getGraph(), copyGraph);
+                (void)cloneMap;
+                const auto distinctSelf = rule.filterIdenticalByReactionCenter(
+                    i, findAllMaps(reactantPatterns[i].getGraph(), copyGraph));
+                if (!distinctSelf.empty()) {
+                    selfRxnCenterMult[i] = distinctSelf.size();
+                }
+            }
+        }
         std::unordered_map<std::string, double> factorMap;
         std::fill(indices.begin(), indices.end(), 0);
         bool done2 = hasEmpty || nReactants == 0;
@@ -872,7 +921,27 @@ ExpandRuleResult expandRule(
                     factorMap[sid] = 1.0;
                 } else {
                     const double childScale = ruleSymmetryFactorForRefinement(*childRule);
-                    factorMap[sid] += parentScale / childScale;
+                    // Whole-species population replacement (e.g. A(b!1).A(b!1) -> pop_A() + pop_A())
+                    // collapses reaction-center automorphisms inside childScale=1.0 because
+                    // wholeSpeciesDeleted skips intra-pattern center checks. Restore the parent's
+                    // self-embedding center multiplicity so the refined rate is not divided twice.
+                    double selfWholeDelCorrection = 1.0;
+                    if (!ruleHasMatchOnce) {
+                        for (std::size_t i = 0; i < nReactants; ++i) {
+                            if (ruleInstance[i].speciesIndex == static_cast<std::size_t>(-1) &&
+                                !parentWholeDel[i] &&
+                                childRule->deletesWholeReactantPattern(i)) {
+                                selfWholeDelCorrection *= static_cast<double>(selfRxnCenterMult[i]);
+                            }
+                        }
+                    }
+                    double matchOnceScale = 1.0;
+                    if (ruleHasMatchOnce) {
+                        for (std::size_t i = 0; i < nReactants; ++i) {
+                            matchOnceScale *= ruleInstance[i].matchOnceWeight;
+                        }
+                    }
+                    factorMap[sid] += (parentScale / childScale) * selfWholeDelCorrection * matchOnceScale;
                 }
             }
 
@@ -930,6 +999,26 @@ ExpandRuleResult expandRule(
                         !origExpr.args().empty()) {
                         std::vector<Expression> scaledArgs = origExpr.args();
                         scaledArgs[0] = hoistScaledParameter(scaledArgs[0]);
+                        newRates.push_back(Expression::function(origExpr.name(), std::move(scaledArgs)));
+                    } else if (origFnLower == "arrhenius" && origExpr.args().size() >= 2 &&
+                               factor > 0.0) {
+                        std::vector<Expression> scaledArgs = origExpr.args();
+                        const Expression shiftedEa = Expression::binary(
+                            "-", scaledArgs[1], Expression::number(std::log(factor)));
+                        if (expressionCanBeParameter(scaledArgs[1], model)) {
+                            const std::string rawParamName = scaledArgs[1].toString();
+                            const std::string baseParamName =
+                                isValidBnglIdentifier(rawParamName) ? rawParamName : "_rateLaw";
+                            std::string newParamName;
+                            for (int suffix = 1;; ++suffix) {
+                                newParamName = baseParamName + "_" + std::to_string(suffix);
+                                if (!hybridModel.getParameters().contains(newParamName)) break;
+                            }
+                            hybridModel.addParameter(Parameter(newParamName, shiftedEa));
+                            scaledArgs[1] = Expression::identifier(newParamName);
+                        } else {
+                            scaledArgs[1] = shiftedEa;
+                        }
                         newRates.push_back(Expression::function(origExpr.name(), std::move(scaledArgs)));
                     } else {
                         newRates.push_back(hoistScaledParameter(origExpr));

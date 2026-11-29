@@ -771,6 +771,14 @@ bool hasOnlyExplicitUnboundMonomerSeeds(const compile::CompiledModel& model) {
     return true;
 }
 
+bool hasDuplicateComponentNames(const compile::CompiledMoleculeType& type) {
+    std::set<std::string> seen;
+    for (const auto& comp : type.components) {
+        if (!seen.insert(comp.name).second) return true;
+    }
+    return false;
+}
+
 bool qualifiesDirectUnaryStateChange(
     const compile::CompiledRule& rule,
     const compile::CompiledRuleDirection& direction,
@@ -810,7 +818,8 @@ bool qualifiesDirectUnaryStateChange(
 
     const auto* moleculeType = model.moleculeType(*reactantMolecule.moleculeTypeId);
     if (moleculeType == nullptr ||
-        moleculeType->components.size() != reactantMolecule.sites.size()) {
+        moleculeType->components.size() != reactantMolecule.sites.size() ||
+        hasDuplicateComponentNames(*moleculeType)) {
         return false;
     }
 
@@ -910,14 +919,6 @@ bool qualifiesDirectUnaryDeletion(
     }
 
     return true;
-}
-
-bool hasDuplicateComponentNames(const compile::CompiledMoleculeType& type) {
-    std::set<std::string> seen;
-    for (const auto& comp : type.components) {
-        if (!seen.insert(comp.name).second) return true;
-    }
-    return false;
 }
 
 bool qualifiesDirectBinaryBinding(

@@ -108,7 +108,7 @@ public:
         const std::vector<std::pair<std::string, std::string>>& rules);
     void writeOutputFiles(const std::string& prefix, const OdeResult& result, bool printCDAT = true, bool printFunctions = false, bool append = false) const;
     void writeSpeciesStatsFile(const std::string& prefix, const OdeResult& result, bool append = false) const;
-    void writeBinaryOutputFiles(const std::string& prefix, const OdeResult& result, bool printCDAT = true) const;
+    void writeBinaryOutputFiles(const std::string& prefix, const OdeResult& result, bool printCDAT = true, bool append = false) const;
     void writeBatchStdDevsFile(const std::string& prefix, const OdeResult& result) const;
     void derivs(double t, const double* y, double* dydt) const;
     // Return compiled per-reaction coefficients in generated-network order,
@@ -144,7 +144,24 @@ public:
     void loadTfun(const std::string& name,
                   const std::string& filePath,
                   const std::string& method = "linear") {
-        auto table = io::TfunReader::read(filePath);
+        io::TfunTable table;
+        try {
+            table = io::TfunReader::read(filePath);
+        } catch (const std::exception& ex) {
+            std::string message = ex.what();
+            const std::string tokenPrefix = "TFUN file contains invalid numeric token '";
+            if (message.rfind(tokenPrefix, 0) == 0) {
+                const auto closingQuote = message.find('\'', tokenPrefix.size());
+                if (closingQuote != std::string::npos) {
+                    message = "TFUN file contains invalid numeric token" +
+                              message.substr(closingQuote + 1);
+                } else {
+                    message = "TFUN file contains invalid numeric token";
+                }
+                throw std::runtime_error(message);
+            }
+            throw;
+        }
         if (!method.empty()) table.method = method;
         tfunFileStepKnots_.insert(
             tfunFileStepKnots_.end(), table.times.begin(), table.times.end());
@@ -252,6 +269,7 @@ private:
     std::vector<StateTfunKnotRoot> stateTfunKnotRoots_;
     std::vector<StateTfunSortedKnots> stateTfunSortedKnots_;
     const std::vector<double>* interventionPreState_ = nullptr;    // pre-intervention state on continue=>1
+    const std::unordered_map<std::string, double>* interventionPreParameters_ = nullptr;
     std::vector<std::size_t> constantRxnIndices_;              // Fallback indices for small networks
     std::vector<CompiledConstantReaction> constantReactions_;  // Compact constant-rate reaction data
     std::vector<std::size_t> constantReactantIndices_;         // Flattened reactant species indices
@@ -369,6 +387,13 @@ private:
         const double* state,
         const std::vector<double>* continuousRates = nullptr,
         const std::vector<bool>* continuousSpecies = nullptr) const;
+    // Right-limit check using full nonlinear root values and solver state
+    // derivatives (used in ODE/DAE applyDueEvents when root localization leaves
+    // a small rounding residual at the trigger surface).
+    bool triggerHoldsAtRightLimitWithDerivatives(
+        const ast::Expression& trigger, double time,
+        const double* state,
+        const std::vector<double>& derivatives) const;
     // Remove pending non-persistent events whose trigger no longer holds.
     void pruneNonPersistentEvents(
         double time, const std::vector<double>& state,
@@ -408,6 +433,8 @@ private:
     // true.
     void retestTriggers(double time, std::vector<double>& state,
                         const std::vector<bool>& heldBefore);
+    void evaluatePreInterventionHeldBefore(double time,
+                                           std::vector<bool>& heldBefore) const;
     std::vector<NativeEvent> nativeEvents_;
     std::unordered_set<std::string> eventAssignedParameterNames_;
     std::unordered_set<std::string> eventDependentParameterNames_;
@@ -471,6 +498,10 @@ private:
                                  const std::vector<double>& derivatives,
                                  bool justHitRoot,
                                  bool& atKnot) const;
+    double capTargetForStateTfunExplicit(double t, double target,
+                                         const std::vector<double>& state,
+                                         const std::vector<double>& derivatives,
+                                         bool& hitStateTfunKnot) const;
     std::vector<double> collectStepKnots(double tStart, double tEnd) const;
     void compile();
     void compileGroups();
@@ -503,7 +534,16 @@ private:
     void updateFunctions(const std::vector<double>& groupValues,
                          double time,
                          std::vector<double>& functionValues,
-                         const std::vector<double>* stateOverride = nullptr) const;
+                         const std::vector<double>* stateOverride = nullptr,
+                         const std::unordered_map<std::string, double>* parametersOverride = nullptr) const;
+    double evaluateCompartmentVolume(
+        const ast::Compartment& comp, double time, const double* state,
+        const std::unordered_map<std::string, double>& eventValues,
+        const std::vector<double>* presetGroupValues = nullptr) const;
+    void populateHistoryParameters(
+        double time, const std::vector<double>& state,
+        const std::unordered_map<std::string, double>& eventValues,
+        std::unordered_map<std::string, double>& parameters) const;
     std::vector<double> historyStateAt(double time) const;
     std::unordered_map<std::string, double> historyParametersAt(double time) const;
     double evaluateExpressionWithHistory(
@@ -538,8 +578,9 @@ private:
 
     OdeResult integrateEuler(const OdeOptions& opts);
     OdeResult integrateRK4(const OdeOptions& opts);
-    OdeResult integrateCvode(const OdeOptions& opts, bool useAdamsFallback = false);
-    OdeResult integrateIda(const OdeOptions& opts);
+    OdeResult integrateCvode(const OdeOptions& opts, bool useAdamsFallback = false,
+                             bool forceDense = false);
+    OdeResult integrateIda(const OdeOptions& opts, bool forceDense = false);
     OdeResult integrateSSA(const OdeOptions& opts);
     OdeResult integrateBatchSSA(const OdeOptions& opts);
     OdeResult integrateCore(const OdeOptions& options);

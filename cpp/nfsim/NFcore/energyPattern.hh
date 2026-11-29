@@ -187,13 +187,23 @@ namespace NFcore {
          * barrier adds to the activation energy of both directions, so it
          * changes kinetics without changing k_fwd/k_rev.
          */
+        struct BarrierEntry {
+            bng::compile::energy::ReactionCenterKey key;
+            std::string label;
+            double staticValue = 0.0;
+            std::function<double(const std::map<std::string, double>&)> evaluator;
+        };
+
         void setBarrierTable(bng::compile::energy::BarrierTable table) {
             barrierTable = std::move(table);
+        }
+        void setBarrierEntries(std::vector<BarrierEntry> entries) {
+            barrierEntries = std::move(entries);
         }
         const bng::compile::energy::BarrierTable& getBarrierTable() const {
             return barrierTable;
         }
-        bool hasBarriers() const { return !barrierTable.empty(); }
+        bool hasBarriers() const { return !barrierTable.empty() || !barrierEntries.empty(); }
 
         /* Summed barrier for a binding or state-change reaction center, or 0
          * when no barrier pattern matches. */
@@ -280,6 +290,7 @@ namespace NFcore {
 
         std::vector<EnergyPatternInfo> patterns;
         bng::compile::energy::BarrierTable barrierTable;
+        std::vector<BarrierEntry> barrierEntries;
         std::map<BindingPatternKey, std::vector<int>> bindingPatternIndex;
         std::map<StatePatternKey, std::vector<int>> siteBondPatternIndex;
         std::map<StatePatternKey, std::vector<int>> statePatternIndex;

@@ -86,7 +86,7 @@ void bind_model(py::module_& m) {
         .def("__contains__", &ParameterList::contains)
         .def("__getitem__", [](const ParameterList& pl, const std::string& name) {
             return pl.get(name);
-        }, py::return_value_policy::reference_internal)
+        })
         .def("all", [](const ParameterList& pl) { return pl.all(); })
         .def("evaluate_all", &ParameterList::evaluateAll, py::arg("t") = 0.0);
 
@@ -240,27 +240,33 @@ void bind_model(py::module_& m) {
         .def_property_readonly("parameter_list",
             py::overload_cast<>(&Model::getParameters),
             py::return_value_policy::reference_internal)
-        .def_property_readonly("molecule_types", &Model::getMoleculeTypes,
-                               py::return_value_policy::reference_internal)
-        .def_property_readonly("seed_species", &Model::getSeedSpecies,
-                               py::return_value_policy::reference_internal)
-        .def_property_readonly("observables", &Model::getObservables,
-                               py::return_value_policy::reference_internal)
+        .def_property_readonly("molecule_types", [](const Model& m) {
+            return m.getMoleculeTypes();
+        })
+        .def_property_readonly("seed_species", [](const Model& m) {
+            return m.getSeedSpecies();
+        })
+        .def_property_readonly("observables", [](const Model& m) {
+            return m.getObservables();
+        })
         .def_property_readonly("reaction_rules",
             py::overload_cast<>(&Model::getReactionRules, py::const_),
             py::return_value_policy::reference_internal)
-        .def_property_readonly("functions", &Model::getFunctions,
-                               py::return_value_policy::reference_internal)
-        .def_property_readonly("energy_patterns", &Model::getEnergyPatterns,
-                               py::return_value_policy::reference_internal)
+        .def_property_readonly("functions", [](const Model& m) {
+            return m.getFunctions();
+        })
+        .def_property_readonly("energy_patterns", [](const Model& m) {
+            return m.getEnergyPatterns();
+        })
         .def_property_readonly("barrier_patterns",
             py::overload_cast<>(&Model::getBarrierPatterns, py::const_),
             py::return_value_policy::reference_internal)
-        .def_property_readonly("population_maps", &Model::getPopulationMaps,
-                               py::return_value_policy::reference_internal)
-        .def_property_readonly("compartments",
-            py::overload_cast<>(&Model::getCompartments, py::const_),
-            py::return_value_policy::reference_internal)
+        .def_property_readonly("population_maps", [](const Model& m) {
+            return m.getPopulationMaps();
+        })
+        .def_property_readonly("compartments", [](const Model& m) {
+            return m.getCompartments();
+        })
         .def_property_readonly("actions", [](const Model& m) {
             return m.getActions();
         })
@@ -325,9 +331,9 @@ void bind_model(py::module_& m) {
         .def("restore_parameters", [](Model& model, const ParameterList& snapshot) {
             model.updateParameters(snapshot);
         }, py::arg("parameters"))
-        .def("get_parameter", [](const Model& m, const std::string& name) -> const Parameter& {
+        .def("get_parameter", [](const Model& m, const std::string& name) {
             return m.getParameters().get(name);
-        }, py::return_value_policy::reference_internal)
+        })
         .def("__repr__", [](const Model& model) {
             std::string name = model.getModelName();
             if (name.empty()) name = "(unnamed)";

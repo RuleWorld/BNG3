@@ -203,7 +203,7 @@ def test_sbml04_abs_does_not_duplicate_distrib_draw():
     assert lowered.count("distrib_normal") == 1
 
 
-def test_sbml04_distrib_in_initial_assignment_fails_closed(tmp_path):
+def test_sbml04_distrib_in_initial_assignment_lowers_to_seeded_events(tmp_path):
     xml = """<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core"
       xmlns:distrib="http://www.sbml.org/sbml/level3/version1/distrib/version1"
@@ -228,14 +228,14 @@ def test_sbml04_distrib_in_initial_assignment_fails_closed(tmp_path):
     </listOfInitialAssignments>
   </model>
 </sbml>"""
-    parsed = SBMLParser().parse(xml)
-    assert any(
-        w.get("category") == "package:distrib" and w.get("severity") == "dropped"
-        for w in parsed.import_warnings
-    )
     path = _write_sbml(tmp_path, "distrib_ia.xml", xml)
-    with pytest.raises(BioNetGenError, match="package:distrib"):
-        bionetgen.from_sbml(path)
+    model = bionetgen.from_sbml(path)
+    assert "distrib_normal(5, 0.5)" in model.to_bngl()
+    res1 = model.simulate("ode", t_end=1.0, n_steps=2, seed=7)
+    res2 = model.simulate("ode", t_end=1.0, n_steps=2, seed=7)
+    assert res1.observables["A_amt"][-1] == pytest.approx(
+        res2.observables["A_amt"][-1], rel=1e-12
+    )
 
 
 # ---------------------------------------------------------------------------

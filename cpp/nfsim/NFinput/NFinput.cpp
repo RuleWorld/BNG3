@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -23,6 +24,21 @@ using namespace NFcore;
 namespace {
 static bool isReverseArrheniusStateDirection(TiXmlElement *rule);
 static bool isPairedArrheniusUnbindingDirection(TiXmlElement *rule);
+
+static std::function<double()> makeXmlRateExpression(System *s, const char *expression) {
+	if (s == nullptr || expression == nullptr || *expression == '\0') return {};
+	const auto parsed = bng::parser::parseExpression(expression);
+	for (const auto &dep : parsed.getDependencies()) {
+		if (!s->hasParameter(dep)) {
+			throw std::invalid_argument("Unknown parameter in NFsim rate expression: " + dep);
+		}
+	}
+	return [parsed, s]() -> double {
+		return parsed.evaluate([s](const std::string &dep) {
+			return s->getParameter(dep);
+		});
+	};
+}
 }
 
 
@@ -3735,6 +3751,7 @@ static bool initReactionRulesBody(
 					}
 
 					if ( !ts->addMoveTransform(c->t, comp, moveConnected) ) return false;
+					s->setUsingComplex(true);
 
 					if (verbose)
 					{
@@ -3968,6 +3985,7 @@ static bool initReactionRulesBody(
 						 * than defaulting to zero, because a silently dropped
 						 * drive changes the model's cycle affinity. */
 						double rule_drivingWork = 0.0;
+						string rule_drivingWorkExpr;
 						if (pRateLaw->Attribute("drivingWork")) {
 							if (!bng::compile::energy::generalEnergyEnabled()) {
 								cerr << "Error!! ReactionRule " << rxnName
@@ -3977,6 +3995,7 @@ static bool initReactionRulesBody(
 								return false;
 							}
 							const string workText = pRateLaw->Attribute("drivingWork");
+							rule_drivingWorkExpr = workText;
 							try {
 								rule_drivingWork = NFinput::evaluateEnergyExpression(workText, parameter);
 							} catch (...) {
@@ -4063,6 +4082,12 @@ static bool initReactionRulesBody(
 							map<string, double> params = s->getParameterMap();
 							return NFinput::evaluateEnergyExpression(rateValue, params);
 						};
+						if (!rule_drivingWorkExpr.empty()) {
+							xmlRuleCtx.drivingWorkExpr = [s, rule_drivingWorkExpr]() -> double {
+								map<string, double> params = s->getParameterMap();
+								return NFinput::evaluateEnergyExpression(rule_drivingWorkExpr, params);
+							};
+						}
 						if (reactantCompartments.size() >= 1) xmlRuleCtx.reactantCompartments[0] = reactantCompartments[0];
 						if (reactantCompartments.size() >= 2) xmlRuleCtx.reactantCompartments[1] = reactantCompartments[1];
 						if (addBondCount == 1 && ts->getNreactants() == 2 && s->getNumCompartments() > 0) {
@@ -4073,6 +4098,11 @@ static bool initReactionRulesBody(
 								double uSize = 0.0; int uDim = 0;
 								if (s->hasPlacementIndependentCompartmentSizes(uSize, uDim)) {
 									xmlRuleCtx.volumeCompartments.push_back(s->getCompartments().begin()->second);
+								} else {
+									cerr << "Arrhenius rule " << rxnName
+									     << " has wildcard reactant compartment on non-uniform compartment sizes, which is unsupported." << endl;
+									delete ts;
+									return false;
 								}
 							} else {
 								if (reactantCompartments[0]->getSpatialDimensions() == 2 &&
@@ -4137,13 +4167,34 @@ static bool initReactionRulesBody(
 											pComp != 0; pComp = pComp->NextSiblingElement("Component")) {
 										const string compId = pComp->Attribute("id") ? pComp->Attribute("id") : "";
 										const string compName = pComp->Attribute("name") ? pComp->Attribute("name") : "";
-										if (centerCompIds.count(compId) != 0) continue;
-
 										const string numBonds = pComp->Attribute("numberOfBonds") ? pComp->Attribute("numberOfBonds") : "?";
-										const string stateVal = pComp->Attribute("state") ? pComp->Attribute("state") : "";
-										const bool hasState = !stateVal.empty() && stateVal != "?" && stateVal != "*";
 										const bool requireEmpty = (numBonds == "0");
 										const bool requireBound = (numBonds == "+");
+										if (centerCompIds.count(compId) != 0) {
+											if (arrheniusStateChangeCount == 1) {
+												if (numBonds != "0" && numBonds != "+" && numBonds != "?" && numBonds != "*") {
+													cerr << "Arrhenius rule " << rxnName
+													     << " has explicit center bond context unsupported by XML energy expansion." << endl;
+													return false;
+												}
+												if (requireEmpty || requireBound) {
+													auto crtIt = centerRuntimeByReactant.find(slotIdx);
+													const string runtimeName = (crtIt != centerRuntimeByReactant.end() && !crtIt->second.second.empty())
+													    ? crtIt->second.second
+													    : compName;
+													ArrheniusRuleSiteConstraint sc;
+													sc.reactantIdx = slotIdx;
+													sc.compName = runtimeName;
+													sc.requireEmpty = requireEmpty;
+													sc.requireBound = requireBound;
+													xmlRuleCtx.siteConstraints.push_back(std::move(sc));
+												}
+											}
+											continue;
+										}
+
+										const string stateVal = pComp->Attribute("state") ? pComp->Attribute("state") : "";
+										const bool hasState = !stateVal.empty() && stateVal != "?" && stateVal != "*";
 										if (numBonds != "0" && numBonds != "+" && numBonds != "?" && numBonds != "*") {
 											cerr << "Arrhenius rule " << rxnName
 											     << " has explicit non-center bond context unsupported by XML energy expansion." << endl;
@@ -4219,8 +4270,15 @@ static bool initReactionRulesBody(
 								paired = isPairedArrheniusUnbindingDirection(pRxnRule);
 							if (!paired) {
 								rule_phi = 1.0 - rule_phi;
-								auto origPhi = xmlRuleCtx.phiExpr;
-								xmlRuleCtx.phiExpr = [origPhi]() -> double { return 1.0 - origPhi(); };
+								if (xmlRuleCtx.phiExpr) {
+									auto origPhi = xmlRuleCtx.phiExpr;
+									xmlRuleCtx.phiExpr = [origPhi]() -> double { return 1.0 - origPhi(); };
+								}
+								rule_drivingWork = -rule_drivingWork;
+								if (xmlRuleCtx.drivingWorkExpr) {
+									auto origWork = xmlRuleCtx.drivingWorkExpr;
+									xmlRuleCtx.drivingWorkExpr = [origWork]() -> double { return -origWork(); };
+								}
 							}
 							const string energyDel1 = baseEnergyCompName(deleteBondType1, deleteBondSite1);
 							const string energyDel2 = baseEnergyCompName(deleteBondType2, deleteBondSite2);
@@ -4360,6 +4418,7 @@ static bool initReactionRulesBody(
 							if (!NFutil::tryConvertToDouble(rateValue, rate)) {
 								if(parameter.find(rateValue)==parameter.end()) {
 									cerr<<"Could not find parameter: "<<rateValue<<" when reading rate for rxn "<<rxnName <<". Quitting"<<endl;
+									delete r;
 									return false;
 								}
 								rate = parameter.find(rateValue)->second;
@@ -4372,6 +4431,12 @@ static bool initReactionRulesBody(
 								cout<<endl;
 							}
 
+							if (!std::isfinite(rate) || rate < 0.0) {
+								cerr << "Rate Law Ele constant must be finite and nonnegative for reaction "
+								     << rxnName << "." << endl;
+								delete r;
+								return false;
+							}
 							r->setBaseRate(rate,rateValueParameterName);
                             if (const char *expression = pRateConstant->Attribute("bng3Expression")) {
                                 bindStaticRateExpression(*r, *s, bng::parser::parseExpression(expression));
@@ -4755,23 +4820,28 @@ static bool initReactionRulesBody(
 						Element *pListOfRateConstants = pRateLaw->FirstChildElement("ListOfRateConstants");
 						if(!pListOfRateConstants) {
 							cerr<<"Michaelis-Menten Rate Law definition for "<<rxnName<<" does not have a ListOfRateConstants tag!  Quiting"<<endl;
+							delete ts;
 							return false;
 						} else {
 							double kcat=0;
 							double Km=0;
 							string kcatParameterName = "";
 							string kmParameterName = "";
+							std::function<double()> kcatExpression;
+							std::function<double()> kmExpression;
 
 							//We should always get the catalytic rate (kcat) first!
 							Element *pRateConstant = pListOfRateConstants->FirstChildElement("RateConstant");
 							if(!pRateConstant) {
 								cerr<<"Michaelis-Menten Law definition for "<<rxnName<<" does not have kcat value defined!  Quiting"<<endl;
+								delete ts;
 								return false;
 							} else {
 								//Get the rate constant value
 								string kcatName;
 								if(!pRateConstant->Attribute("value")) {
 									cerr<<"Michaelis-Menten Rate Law definition for "<<rxnName<<" does not have a valid kcat RateConstant 'value'!  Quiting"<<endl;
+									delete ts;
 									return false;
 								} else {
 									kcatName = pRateConstant->Attribute("value");
@@ -4779,11 +4849,21 @@ static bool initReactionRulesBody(
 									if (!NFutil::tryConvertToDouble(kcatName, kcat)) {
 										if(parameter.find(kcatName)==parameter.end()) {
 											cerr<<"Could not find parameter: "<<kcatName<<" when reading kcat rate for rxn "<<rxnName <<". Quitting"<<endl;
+											delete ts;
 											return false;
 										}
 										kcat = parameter.find(kcatName)->second;
 										usedParam = true;
 										kcatParameterName = kcatName;
+									}
+									if (!std::isfinite(kcat) || kcat < 0.0) {
+										cerr << "Michaelis-Menten Rate Law kcat must be finite and nonnegative for reaction "
+										     << rxnName << "." << endl;
+										delete ts;
+										return false;
+									}
+									if (const char *expr = pRateConstant->Attribute("bng3Expression")) {
+										kcatExpression = makeXmlRateExpression(s, expr);
 									}
 									if(verbose) {
 										cout<<"\t\t\t\t...setting kcat rate to be: "<<kcatName;
@@ -4797,12 +4877,14 @@ static bool initReactionRulesBody(
 							pRateConstant = pRateConstant->NextSiblingElement("RateConstant");
 							if(!pRateConstant) {
 								cerr<<"Michaelis-Menten Law definition for "<<rxnName<<" does not have Km value defined!  Quiting"<<endl;
+								delete ts;
 								return false;
 							} else {
 								//Get the rate constant value
 								string KmName;
 								if(!pRateConstant->Attribute("value")) {
 									cerr<<"Michaelis-Menten Rate Law definition for "<<rxnName<<" does not have a valid Km RateConstant 'value'!  Quiting"<<endl;
+									delete ts;
 									return false;
 								} else {
 									KmName = pRateConstant->Attribute("value");
@@ -4810,11 +4892,21 @@ static bool initReactionRulesBody(
 									if (!NFutil::tryConvertToDouble(KmName, Km)) {
 										if(parameter.find(KmName)==parameter.end()) {
 											cerr<<"Could not find parameter: "<<KmName<<" when reading Km rate for rxn "<<rxnName <<". Quitting"<<endl;
+											delete ts;
 											return false;
 										}
 										Km = parameter.find(KmName)->second;
 										usedParam = true;
 										kmParameterName = KmName;
+									}
+									if (!std::isfinite(Km) || Km < 0.0) {
+										cerr << "Michaelis-Menten Rate Law Km must be finite and nonnegative for reaction "
+										     << rxnName << "." << endl;
+										delete ts;
+										return false;
+									}
+									if (const char *expr = pRateConstant->Attribute("bng3Expression")) {
+										kmExpression = makeXmlRateExpression(s, expr);
 									}
 									if(verbose) {
 										cout<<"\t\t\t\t...setting Km rate to be: "<<KmName;
@@ -4829,8 +4921,11 @@ static bool initReactionRulesBody(
 							r = new MMRxnClass(rxnName,kcat,Km,ts,s);
 							// Keep parameter-backed kcat/Km refreshable via
 							// setParameter()+update() (ruleworld/nfsim#105).
-							static_cast<MMRxnClass*>(r)->setRateParameterNames(kcatParameterName, kmParameterName);
-							
+							auto *mm = static_cast<MMRxnClass*>(r);
+							mm->setRateParameterNames(kcatParameterName, kmParameterName);
+							if (kcatExpression || kmExpression) {
+								mm->setRateExpressions(std::move(kcatExpression), std::move(kmExpression));
+							}
 						}
 					}
 					else if(rateLawType=="Sat" || rateLawType=="Hill") {
@@ -4861,6 +4956,7 @@ static bool initReactionRulesBody(
 
 						vector<double> constants;
 						vector<string> constantParameterNames;
+						vector<std::function<double()>> constantExpressions;
 						for (Element *pRateConstant =
 							 pListOfRateConstants->FirstChildElement("RateConstant");
 							 pRateConstant != 0;
@@ -4894,6 +4990,8 @@ static bool initReactionRulesBody(
 							}
 							constants.push_back(value);
 							constantParameterNames.push_back(valueParameterName);
+							constantExpressions.push_back(
+								makeXmlRateExpression(s, pRateConstant->Attribute("bng3Expression")));
 						}
 
 						if ((rateLawType == "Sat" &&
@@ -4908,12 +5006,16 @@ static bool initReactionRulesBody(
 
 						ts->finalize();
 						if (rateLawType == "Sat") {
-							r = new SatRxnClass(rxnName, constants, ts, s);
-							static_cast<SatRxnClass*>(r)->setConstantParameterNames(constantParameterNames);
+							auto *sat = new SatRxnClass(rxnName, constants, ts, s);
+							sat->setConstantParameterNames(constantParameterNames);
+							sat->setConstantExpressions(std::move(constantExpressions));
+							r = sat;
 						} else {
-							r = new HillRxnClass(
+							auto *hill = new HillRxnClass(
 								rxnName, constants[0], constants[1], constants[2], ts, s);
-							static_cast<HillRxnClass*>(r)->setConstantParameterNames(constantParameterNames);
+							hill->setConstantParameterNames(constantParameterNames);
+							hill->setConstantExpressions(std::move(constantExpressions));
+							r = hill;
 						}
 					}
 
@@ -5309,6 +5411,137 @@ bool NFinput::initReactionRules(
 			buildProductTemplates);
 }
 
+namespace {
+int computeXmlPatternAutomorphisms(TiXmlElement *pListOfMols, TiXmlElement *pListOfBonds) {
+	if (!pListOfMols) return 1;
+	struct XmlCompNode {
+		string id;
+		string name;
+		string state;
+		string numBonds;
+	};
+	struct XmlMolNode {
+		string name;
+		string compartment;
+		string label;
+		vector<XmlCompNode> comps;
+	};
+	vector<XmlMolNode> mols;
+	map<string, pair<int, int>> compById;
+	for (TiXmlElement *pMol = pListOfMols->FirstChildElement("Molecule");
+			pMol != 0; pMol = pMol->NextSiblingElement("Molecule")) {
+		XmlMolNode node;
+		node.name = pMol->Attribute("name") ? pMol->Attribute("name") : "";
+		node.compartment = pMol->Attribute("compartment") ? pMol->Attribute("compartment") : "";
+		node.label = pMol->Attribute("Label") ? pMol->Attribute("Label") : "";
+		int mIdx = static_cast<int>(mols.size());
+		TiXmlElement *pComps = pMol->FirstChildElement("ListOfComponents");
+		if (pComps) {
+			for (TiXmlElement *pComp = pComps->FirstChildElement("Component");
+					pComp != 0; pComp = pComp->NextSiblingElement("Component")) {
+				XmlCompNode c;
+				c.id = pComp->Attribute("id") ? pComp->Attribute("id") : "";
+				c.name = pComp->Attribute("name") ? pComp->Attribute("name") : "";
+				c.state = pComp->Attribute("state") ? pComp->Attribute("state") : "";
+				c.numBonds = pComp->Attribute("numberOfBonds") ? pComp->Attribute("numberOfBonds") : "?";
+				int cIdx = static_cast<int>(node.comps.size());
+				if (!c.id.empty()) compById[c.id] = std::make_pair(mIdx, cIdx);
+				node.comps.push_back(std::move(c));
+			}
+		}
+		mols.push_back(std::move(node));
+	}
+	const int nMols = static_cast<int>(mols.size());
+	if (nMols == 0) return 1;
+
+	vector<vector<vector<pair<int, int>>>> adj(nMols);
+	for (int i = 0; i < nMols; ++i) adj[i].resize(mols[i].comps.size());
+	if (pListOfBonds) {
+		for (TiXmlElement *pBond = pListOfBonds->FirstChildElement("Bond");
+				pBond != 0; pBond = pBond->NextSiblingElement("Bond")) {
+			const char *s1 = pBond->Attribute("site1");
+			const char *s2 = pBond->Attribute("site2");
+			if (!s1 || !s2) continue;
+			auto it1 = compById.find(s1);
+			auto it2 = compById.find(s2);
+			if (it1 == compById.end() || it2 == compById.end()) continue;
+			adj[it1->second.first][it1->second.second].push_back(it2->second);
+			adj[it2->second.first][it2->second.second].push_back(it1->second);
+		}
+	}
+
+	vector<int> molMap(nMols, -1);
+	vector<bool> molUsed(nMols, false);
+	vector<vector<int>> compMap(nMols);
+	vector<vector<bool>> compUsed(nMols);
+	for (int i = 0; i < nMols; ++i) {
+		compMap[i].assign(mols[i].comps.size(), -1);
+		compUsed[i].assign(mols[i].comps.size(), false);
+	}
+
+	int count = 0;
+	std::function<void(int, int)> dfsComp;
+	std::function<void(int)> dfsMol;
+
+	dfsComp = [&](int mIdx, int cIdx) {
+		if (cIdx == static_cast<int>(mols[mIdx].comps.size())) {
+			dfsMol(mIdx + 1);
+			return;
+		}
+		const int targetMol = molMap[mIdx];
+		const auto &srcC = mols[mIdx].comps[cIdx];
+		const auto &srcAdj = adj[mIdx][cIdx];
+		for (int tc = 0; tc < static_cast<int>(mols[targetMol].comps.size()); ++tc) {
+			if (compUsed[targetMol][tc]) continue;
+			const auto &dstC = mols[targetMol].comps[tc];
+			if (srcC.name != dstC.name || srcC.state != dstC.state || srcC.numBonds != dstC.numBonds) continue;
+			const auto &dstAdj = adj[targetMol][tc];
+			if (srcAdj.size() != dstAdj.size()) continue;
+			bool bondsOk = true;
+			for (const auto &nb : srcAdj) {
+				if (nb.first < mIdx || (nb.first == mIdx && nb.second < cIdx)) {
+					pair<int, int> mappedNb(molMap[nb.first], compMap[nb.first][nb.second]);
+					if (std::find(dstAdj.begin(), dstAdj.end(), mappedNb) == dstAdj.end()) {
+						bondsOk = false;
+						break;
+					}
+				}
+			}
+			if (!bondsOk) continue;
+			compMap[mIdx][cIdx] = tc;
+			compUsed[targetMol][tc] = true;
+			dfsComp(mIdx, cIdx + 1);
+			compUsed[targetMol][tc] = false;
+			compMap[mIdx][cIdx] = -1;
+		}
+	};
+
+	dfsMol = [&](int mIdx) {
+		if (mIdx == nMols) {
+			++count;
+			return;
+		}
+		const auto &srcM = mols[mIdx];
+		for (int tm = 0; tm < nMols; ++tm) {
+			if (molUsed[tm]) continue;
+			const auto &dstM = mols[tm];
+			if (srcM.name != dstM.name || srcM.compartment != dstM.compartment ||
+			    srcM.label != dstM.label || srcM.comps.size() != dstM.comps.size()) {
+				continue;
+			}
+			molMap[mIdx] = tm;
+			molUsed[tm] = true;
+			dfsComp(mIdx, 0);
+			molUsed[tm] = false;
+			molMap[mIdx] = -1;
+		}
+	};
+
+	dfsMol(0);
+	return count > 0 ? count : 1;
+}
+} // namespace
+
 bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		string observableName,
 		vector <TemplateMolecule *> &tmList,
@@ -5320,7 +5553,9 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		int obsType,
 		bool verbose,
 		int &suggestedTraversalLimit,
-		vector <int> *termGroupIds) {
+		vector <int> *termGroupIds,
+		vector <int> *templateAutomorphisms,
+		vector <Compartment *> *termSpeciesCompartments) {
 
 
 	TiXmlElement *pListOfPatterns = pObs->FirstChildElement("ListOfPatterns");
@@ -5364,12 +5599,48 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		}
 
 		//cout<<"   --- reading pattern "<<patternName<<" for symmetry"<<endl;
-		// Species-level Pattern/@compartment (e.g. `@EC:A()`): molecules
-		// lacking Molecule/@compartment inherit this default.
+		// Species-level Pattern/@compartment (e.g. `@EC:A()`): enforce complex-level
+		// species compartment matching on the observable, and for 3D compartments
+		// molecules lacking Molecule/@compartment also inherit this default.
 		Compartment *observablePatternCompartment = NULL;
 		if (!NFinput::resolvePatternDefaultCompartment(pPattern, s, string(patternName), "Pattern", observablePatternCompartment)) return false;
+		Compartment *observableDefaultMolCompartment =
+			(observablePatternCompartment != nullptr && observablePatternCompartment->getSpatialDimensions() == 2)
+			? nullptr
+			: observablePatternCompartment;
 		TiXmlElement *pListOfMols = pPattern->FirstChildElement("ListOfMolecules");
+		Compartment *effectiveSpeciesCompartment = observablePatternCompartment;
+		if (effectiveSpeciesCompartment != nullptr &&
+		    effectiveSpeciesCompartment->getSpatialDimensions() != 2 &&
+		    pListOfMols != nullptr) {
+			for (TiXmlElement *pMol = pListOfMols->FirstChildElement("Molecule");
+			     pMol != nullptr;
+			     pMol = pMol->NextSiblingElement("Molecule")) {
+				const char *molCompAttr = pMol->Attribute("compartment");
+				if (molCompAttr != nullptr && *molCompAttr != '\0' &&
+				    string(molCompAttr) != effectiveSpeciesCompartment->getId()) {
+					effectiveSpeciesCompartment = nullptr;
+					break;
+				}
+			}
+		}
 		if(pListOfMols) {
+			int patternAut = 1;
+			if (const char *autAttr = pPattern->Attribute("automorphisms")) {
+				try {
+					patternAut = NFutil::convertToInt(autAttr);
+				} catch (const std::runtime_error &e) {
+					cerr << "I couldn't parse the 'automorphisms' value when creating pattern: " << patternName << endl;
+					cerr << e.what() << endl;
+					return false;
+				}
+				if (patternAut <= 0) {
+					cerr << "Invalid 'automorphisms' value (" << patternAut << ") for observable pattern: " << patternName << endl;
+					return false;
+				}
+			} else if (obsType == Observable::MOLECULES) {
+				patternAut = computeXmlPatternAutomorphisms(pListOfMols, pPattern->FirstChildElement("ListOfBonds"));
+			}
 
 			// Expand equivalent-site permutations for Molecules observables and
 			// for quantified Species observables so all symmetric embeddings are counted.
@@ -5392,13 +5663,15 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 				{
 					map <string,component> symMap = permutations.at(p);
 					map <string,TemplateMolecule *> allTemplatesMap;
-					TemplateMolecule *tm = readPattern(pListOfMols, s, parameter, allowedStates, patternName, allTemplatesMap, comps, symMap, verbose, suggestedTraversalLimit, observablePatternCompartment);
+					TemplateMolecule *tm = readPattern(pListOfMols, s, parameter, allowedStates, patternName, allTemplatesMap, comps, symMap, verbose, suggestedTraversalLimit, observableDefaultMolCompartment);
 					if(tm==NULL) return false;
 					tmList.push_back(tm);
 
 					stochRelation.push_back(relation);
 					stochQuantity.push_back(quantity);
 					if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
+					if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
+					if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(effectiveSpeciesCompartment);
 					if(verbose && !relation.empty()) {
 						cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 					}
@@ -5412,12 +5685,14 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 				map <string, component> comps;
 				map <string, component> symMap;
 
-				TemplateMolecule *tm = readPattern(pListOfMols, s, parameter, allowedStates, patternName, allTemplatesMap, comps, symMap, verbose, suggestedTraversalLimit, observablePatternCompartment);
+				TemplateMolecule *tm = readPattern(pListOfMols, s, parameter, allowedStates, patternName, allTemplatesMap, comps, symMap, verbose, suggestedTraversalLimit, observableDefaultMolCompartment);
 				if(tm==NULL) return false;
 				tmList.push_back(tm);
 				stochRelation.push_back(relation);
 				stochQuantity.push_back(quantity);
 				if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
+				if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
+				if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(effectiveSpeciesCompartment);
 				if(verbose && !relation.empty()) {
 					cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 				}
@@ -5468,6 +5743,13 @@ bool NFinput::initObservables(
 			}
 			if(verbose) cout<<"\t\tCreating Observable: '"<<observableName<<"' of type: '"<<observableType<<"'"<<endl;
 
+			bool countUnique = false;
+			if (const char *cuAttr = pObs->Attribute("countUnique")) {
+				string cuStr(cuAttr);
+				NFutil::trim(cuStr);
+				countUnique = (cuStr == "1" || cuStr == "true" || cuStr == "True");
+			}
+
 			//Depending on the type of observable, we have to create it in a particular way
 			NFutil::trim(observableType);
 			if(observableType.compare("Molecules")==0)
@@ -5484,7 +5766,9 @@ bool NFinput::initObservables(
 				vector <string> stochRelation;
 				vector <int> stochQuantity;
 				vector <int> termGroupIds;
-				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds)) {return false;}
+				vector <int> templateAutomorphisms;
+				vector <Compartment *> termSpeciesCompartments;
+				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds,&templateAutomorphisms,&termSpeciesCompartments)) {return false;}
 
 				//Check if there are stoichiometric constraints
 				bool hasStoichiometricConstraints = false;
@@ -5508,22 +5792,33 @@ bool NFinput::initObservables(
 					mo = new MoleculesObservable(observableName, tmList);
 				}
 				mo->setTermGroupIds(termGroupIds);
+				mo->setTermSpeciesCompartments(termSpeciesCompartments);
+				if (countUnique) {
+					mo->setCountUnique(true);
+					mo->setTemplateAutomorphisms(templateAutomorphisms);
+				}
 
 				//Add the observable to each molecule type that will have to check in with this observable
 				//Generally, there is just one - but if there are multiple patterns, then we have to match
 				//each one separately...
-				vector <MoleculeType *> addedMolTypes;
-				for(unsigned int k=0; k<tmList.size(); k++) {
-					bool alreadyAdded = false;
-					for(unsigned int mtc=0; mtc<addedMolTypes.size(); mtc++) {
-						if(addedMolTypes.at(mtc)==tmList.at(k)->getMoleculeType()) {
-							alreadyAdded = true;
-							break;
-						}
+				if (mo->usesComplexTracking()) {
+					if(!s->isUsingComplex()) {
+						s->setUsingComplex(true);
 					}
-					if(alreadyAdded) continue;
-					tmList.at(k)->getMoleculeType()->addMolObs(mo);
-					addedMolTypes.push_back(tmList.at(k)->getMoleculeType());
+				} else {
+					vector <MoleculeType *> addedMolTypes;
+					for(unsigned int k=0; k<tmList.size(); k++) {
+						bool alreadyAdded = false;
+						for(unsigned int mtc=0; mtc<addedMolTypes.size(); mtc++) {
+							if(addedMolTypes.at(mtc)==tmList.at(k)->getMoleculeType()) {
+								alreadyAdded = true;
+								break;
+							}
+						}
+						if(alreadyAdded) continue;
+						tmList.at(k)->getMoleculeType()->addMolObs(mo);
+						addedMolTypes.push_back(tmList.at(k)->getMoleculeType());
+					}
 				}
 
 				//Finally, add the observable to the system so that we can keep track of it for output
@@ -5547,10 +5842,15 @@ bool NFinput::initObservables(
 				vector <string> stochRelation;
 				vector <int> stochQuantity;
 				vector <int> termGroupIds;
-				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::SPECIES,verbose, suggestedTraversalLimit, &termGroupIds)) {return false;}
+				vector <Compartment *> termSpeciesCompartments;
+				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::SPECIES,verbose, suggestedTraversalLimit, &termGroupIds, nullptr, &termSpeciesCompartments)) {return false;}
 
 				SpeciesObservable *so = new SpeciesObservable(observableName,tmList,stochRelation,stochQuantity);
 				so->setTermGroupIds(termGroupIds);
+				so->setTermSpeciesCompartments(termSpeciesCompartments);
+				if (countUnique) {
+					so->setCountUnique(true);
+				}
 				s->addObservableForOutput(so);
 
 			}

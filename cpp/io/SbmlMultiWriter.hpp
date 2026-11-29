@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include "ast/Model.hpp"
+#include "io/SbmlWriter.hpp"
 
 namespace bng::compile { class CompiledModel; }
 
@@ -43,6 +44,7 @@ public:
     static std::string write(const ast::Model& model, const Options& options);
 
 private:
+    static SbmlWriter::SymbolIds computeMultiSymbolIds(const ast::Model& model);
     static std::string escapeXml(const std::string& text);
     static std::string makeValidSBMLId(const std::string& text);
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -25,6 +26,7 @@
 #include "core/Ullmann.hpp"
 #include "generated/BNGLexer.h"
 #include "generated/BNGParser.h"
+#include "parser/BNGAstVisitor.hpp"
 #include "parser/PatternGraphBuilder.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/TotalRate.hpp"
@@ -1079,11 +1081,13 @@ std::string formatSpecies(const ast::Species& species) {
 }
 
 std::string formatFactor(double factor) {
-    if (std::abs(factor - std::round(factor)) < 1e-9) {
+    if (factor == 0.0 ||
+        (std::abs(factor) >= 0.5 && std::abs(factor) < 1e15 &&
+         std::abs(factor - std::round(factor)) < 1e-9)) {
         return std::to_string(static_cast<long long>(std::llround(factor)));
     }
     std::ostringstream out;
-    out << std::setprecision(12) << factor;
+    out << std::setprecision(17) << factor;
     return out.str();
 }
 
@@ -1344,55 +1348,149 @@ std::string energyDeltaExpression(
 struct ArrheniusInfo {
     std::string phiArg;
     std::string eaArg;
+    std::optional<ast::Expression> prefactorExpr;
+    std::optional<ast::Expression> phiExpr;
+    std::optional<ast::Expression> eaExpr;
 };
+
+bool containsArrheniusCall(const ast::Expression& expr) {
+    if (expr.kind() == ast::ExpressionKind::Function) {
+        std::string lo = expr.name();
+        std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (lo == "arrhenius" && expr.args().size() >= 2) {
+            return true;
+        }
+    }
+    for (const auto& child : expr.args()) {
+        if (containsArrheniusCall(child)) return true;
+    }
+    return false;
+}
+
+std::optional<ArrheniusInfo> extractArrheniusFromAst(const ast::Expression& expr) {
+    using Kind = ast::ExpressionKind;
+    switch (expr.kind()) {
+    case Kind::Function: {
+        std::string lo = expr.name();
+        std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (lo == "arrhenius" && expr.args().size() == 2) {
+            return ArrheniusInfo{
+                compactExpression(expr.args()[0].toBnglString()),
+                compactExpression(expr.args()[1].toBnglString()),
+                std::nullopt,
+                expr.args()[0],
+                expr.args()[1]};
+        }
+        return std::nullopt;
+    }
+    case Kind::Unary: {
+        if (expr.args().size() != 1) return std::nullopt;
+        if (expr.name() != "+" && expr.name() != "-") return std::nullopt;
+        auto inner = extractArrheniusFromAst(expr.args().front());
+        if (!inner.has_value()) return std::nullopt;
+        if (expr.name() == "-") {
+            inner->prefactorExpr = inner->prefactorExpr.has_value()
+                ? ast::Expression::unary("-", *inner->prefactorExpr)
+                : ast::Expression::number(-1.0);
+        }
+        return inner;
+    }
+    case Kind::Binary: {
+        if (expr.args().size() != 2) return std::nullopt;
+        const auto& op = expr.name();
+        const auto& lhs = expr.args()[0];
+        const auto& rhs = expr.args()[1];
+        if (op == "*") {
+            const bool lhsHas = containsArrheniusCall(lhs);
+            const bool rhsHas = containsArrheniusCall(rhs);
+            if (lhsHas && !rhsHas) {
+                auto inner = extractArrheniusFromAst(lhs);
+                if (!inner.has_value()) return std::nullopt;
+                inner->prefactorExpr = inner->prefactorExpr.has_value()
+                    ? ast::Expression::binary("*", *inner->prefactorExpr, rhs)
+                    : rhs;
+                return inner;
+            }
+            if (rhsHas && !lhsHas) {
+                auto inner = extractArrheniusFromAst(rhs);
+                if (!inner.has_value()) return std::nullopt;
+                inner->prefactorExpr = inner->prefactorExpr.has_value()
+                    ? ast::Expression::binary("*", lhs, *inner->prefactorExpr)
+                    : lhs;
+                return inner;
+            }
+            return std::nullopt;
+        }
+        if (op == "/") {
+            if (containsArrheniusCall(lhs) && !containsArrheniusCall(rhs)) {
+                auto inner = extractArrheniusFromAst(lhs);
+                if (!inner.has_value()) return std::nullopt;
+                const ast::Expression num = inner->prefactorExpr.has_value()
+                    ? *inner->prefactorExpr
+                    : ast::Expression::number(1.0);
+                inner->prefactorExpr = ast::Expression::binary("/", num, rhs);
+                return inner;
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+    default:
+        return std::nullopt;
+    }
+}
 
 std::optional<ArrheniusInfo> parseArrhenius(const std::string& rateLaw) {
     // Parse "Arrhenius(phi, Ea)" allowing balanced parentheses inside arguments,
-    // e.g. "Arrhenius(phi, (Ea0_SA / RT))".  A simple regex with [^)]+ fails
-    // on the nested parens, so we manually find the comma and closing paren
-    // while respecting parenthesis depth.
+    // e.g. "Arrhenius(phi, (Ea0_SA / RT))". Also handles multiplicative/divisive
+    // prefactors like "(0.5 * Arrhenius(phi, Ea0))".
     std::string s = rateLaw;
-    // Trim whitespace
     auto startPos = s.find_first_not_of(" \t");
     if (startPos == std::string::npos) return std::nullopt;
     s = s.substr(startPos);
     auto endPos = s.find_last_not_of(" \t");
     if (endPos != std::string::npos) s = s.substr(0, endPos + 1);
 
-    // Check for "arrhenius(" prefix (case-insensitive)
     std::string lower = s;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
-    if (lower.rfind("arrhenius(", 0) != 0 && lower.rfind("arrhenius (", 0) != 0)
-        return std::nullopt;
-
-    // Find opening paren
-    auto openParen = s.find('(');
-    if (openParen == std::string::npos) return std::nullopt;
-
-    // Find closing paren (must be last char)
-    if (s.back() != ')') return std::nullopt;
-
-    // Extract inner content between outer parens
-    std::string inner = s.substr(openParen + 1, s.size() - openParen - 2);
-
-    // Find the comma separating the two arguments at depth 0
-    int depth = 0;
-    std::size_t commaPos = std::string::npos;
-    for (std::size_t i = 0; i < inner.size(); ++i) {
-        if (inner[i] == '(') ++depth;
-        else if (inner[i] == ')') --depth;
-        else if (inner[i] == ',' && depth == 0) {
-            commaPos = i;
-            break;
+    if (lower.rfind("arrhenius(", 0) == 0 || lower.rfind("arrhenius (", 0) == 0) {
+        auto openParen = s.find('(');
+        if (openParen != std::string::npos && s.back() == ')') {
+            std::string inner = s.substr(openParen + 1, s.size() - openParen - 2);
+            int depth = 0;
+            std::size_t commaPos = std::string::npos;
+            for (std::size_t i = 0; i < inner.size(); ++i) {
+                if (inner[i] == '(') ++depth;
+                else if (inner[i] == ')') --depth;
+                else if (inner[i] == ',' && depth == 0) {
+                    commaPos = i;
+                    break;
+                }
+            }
+            if (commaPos != std::string::npos) {
+                std::string arg1 = inner.substr(0, commaPos);
+                std::string arg2 = inner.substr(commaPos + 1);
+                return ArrheniusInfo{compactExpression(arg1), compactExpression(arg2),
+                                     std::nullopt, std::nullopt, std::nullopt};
+            }
         }
     }
-    if (commaPos == std::string::npos) return std::nullopt;
 
-    std::string arg1 = inner.substr(0, commaPos);
-    std::string arg2 = inner.substr(commaPos + 1);
-    return ArrheniusInfo {compactExpression(arg1), compactExpression(arg2)};
+    if (lower.find("arrhenius") == std::string::npos) {
+        return std::nullopt;
+    }
+    try {
+        const auto parsed = bng::parser::parseExpression(s);
+        return extractArrheniusFromAst(parsed);
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 std::optional<std::string> unitConversionExpression(const ast::Rxn& reaction, const ast::Model& model, const engine::GeneratedNetwork& network) {
@@ -1458,7 +1556,8 @@ std::optional<units::Unit> annotatedRateUnit(const ast::Rxn& reaction,
 
 units::ConversionContext unitConversionContext(const ast::Rxn& reaction,
                                                 const ast::Model& model,
-                                                const engine::GeneratedNetwork& network) {
+                                                const engine::GeneratedNetwork& network,
+                                                const units::Unit* rateUnit = nullptr) {
     units::ConversionContext context;
     const auto numberPerQuantity = model.getOptions().find("NumberPerQuantityUnit");
     if (numberPerQuantity != model.getOptions().end()) {
@@ -1498,20 +1597,39 @@ units::ConversionContext unitConversionContext(const ast::Rxn& reaction,
         throw std::runtime_error(
             "unit-aware concentration rate requires a declared compartment");
     }
-    if (selected->getDimension() != 3) {
-        throw std::runtime_error(
-            "unit-aware concentration rates require a three-dimensional compartment");
+    if (rateUnit != nullptr && rateUnit->dimension.length != 0) {
+        const std::size_t mol = reaction.getReactants().size();
+        const int expectedDim = (mol == 0)
+            ? -rateUnit->dimension.length
+            : (mol > 1 ? rateUnit->dimension.length / static_cast<int>(mol - 1) : 0);
+        if (expectedDim == 3 && selected->getDimension() != 3) {
+            throw std::runtime_error(
+                "unit-aware concentration rates require a three-dimensional compartment");
+        }
+        if (expectedDim > 0 && selected->getDimension() != expectedDim) {
+            throw std::runtime_error(
+                "unit-aware rate spatial dimension does not match compartment '" +
+                selected->getName() + "' dimension");
+        }
     }
 
     std::optional<units::Unit> volumeUnit;
     if (selected->hasUnit()) {
         volumeUnit = selected->getUnit();
     } else {
-        const auto defaultVolume = model.getUnitDefaults().find("volumeUnits");
+        std::string defaultRole = "volumeUnits";
+        if (selected->getDimension() == 2 &&
+            model.getUnitDefaults().count("areaUnits") != 0) {
+            defaultRole = "areaUnits";
+        } else if (selected->getDimension() == 1 &&
+                   model.getUnitDefaults().count("lengthUnits") != 0) {
+            defaultRole = "lengthUnits";
+        }
+        const auto defaultVolume = model.getUnitDefaults().find(defaultRole);
         if (defaultVolume != model.getUnitDefaults().end()) {
             const auto parsed = model.getUnitSystem().parse(defaultVolume->second);
             if (!parsed) throw std::runtime_error(
-                "invalid volumeUnits default: " + parsed.error);
+                "invalid " + defaultRole + " default: " + parsed.error);
             volumeUnit = *parsed.unit;
         }
     }
@@ -1535,7 +1653,47 @@ std::optional<double> unitConversionFactor(const ast::Rxn& reaction, const ast::
 
     if (compile::unitMode(model) != compile::UnitMode::Off) {
         if (const auto rateUnit = annotatedRateUnit(reaction, model)) {
-            const auto context = unitConversionContext(reaction, model, network);
+            if (rateUnit->dimension.length == 0) {
+                // Reject physically inconsistent compartments (e.g. a 1D/2D compartment
+                // given a 3D volumetric unit like [fL]) even on 1st-order [s^-1] rates.
+                for (const auto index : reaction.getReactants()) {
+                    const auto& compName = network.species.get(index).getCompartment();
+                    if (compName.empty()) continue;
+                    for (const auto& compartment : model.getCompartments()) {
+                        if (compartment.getName() == compName && compartment.getDimension() != 3) {
+                            const bool has3DUnit = compartment.hasUnit()
+                                ? (compartment.getUnit()->dimension.length == 3)
+                                : (model.getUnitDefaults().count("volumeUnits") != 0 &&
+                                   !(compartment.getDimension() == 2 && model.getUnitDefaults().count("areaUnits") != 0) &&
+                                   !(compartment.getDimension() == 1 && model.getUnitDefaults().count("lengthUnits") != 0));
+                            if (has3DUnit) {
+                                throw std::runtime_error(
+                                    "unit-aware concentration rates require a three-dimensional compartment");
+                            }
+                        }
+                    }
+                }
+                units::ConversionContext context;
+                const auto numberPerQuantity = model.getOptions().find("NumberPerQuantityUnit");
+                if (numberPerQuantity != model.getOptions().end()) {
+                    const auto value = stripQuotes(numberPerQuantity->second);
+                    try {
+                        context.numberPerQuantityUnit = std::stod(value);
+                    } catch (...) {
+                        throw std::runtime_error(
+                            "NumberPerQuantityUnit must be numeric for unit-aware rate conversion");
+                    }
+                }
+                const auto converted = units::stochasticRateFactor(
+                    *rateUnit, reaction.getReactants().size(), context);
+                if (!converted) {
+                    throw std::runtime_error(
+                        "unit-aware rate conversion failed for '" + reaction.getRateLaw() + "': " +
+                        converted.error);
+                }
+                return converted.factor;
+            }
+            const auto context = unitConversionContext(reaction, model, network, &(*rateUnit));
             const auto converted = units::stochasticRateFactor(
                 *rateUnit, reaction.getReactants().size(), context);
             if (!converted) {
@@ -1609,7 +1767,386 @@ std::string formatDoubleScientific(double value) {
     return text;
 }
 
+ast::Expression substituteRuleExprParams(
+    const ast::Expression& expr,
+    const std::unordered_map<std::string, ast::Expression>& subs,
+    int depth) {
+    if (depth > 64) return expr;
+    switch (expr.kind()) {
+    case ast::ExpressionKind::Number:
+        return expr;
+    case ast::ExpressionKind::Identifier: {
+        const auto it = subs.find(expr.name());
+        return it != subs.end() ? it->second : expr;
+    }
+    case ast::ExpressionKind::Unary:
+        return ast::Expression::unary(
+            expr.name(), substituteRuleExprParams(expr.args().front(), subs, depth + 1));
+    case ast::ExpressionKind::Binary:
+        return ast::Expression::binary(
+            expr.name(),
+            substituteRuleExprParams(expr.args()[0], subs, depth + 1),
+            substituteRuleExprParams(expr.args()[1], subs, depth + 1));
+    case ast::ExpressionKind::Function:
+    case ast::ExpressionKind::ObservableRef: {
+        std::vector<ast::Expression> newArgs;
+        newArgs.reserve(expr.args().size());
+        for (const auto& arg : expr.args()) {
+            newArgs.push_back(substituteRuleExprParams(arg, subs, depth + 1));
+        }
+        return expr.kind() == ast::ExpressionKind::Function
+            ? ast::Expression::function(expr.name(), std::move(newArgs))
+            : ast::Expression::observableRef(expr.name(), std::move(newArgs));
+    }
+    case ast::ExpressionKind::TableFunction: {
+        if (expr.args().empty()) return expr;
+        return ast::Expression::tableFunction(
+            expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+            substituteRuleExprParams(expr.args().front(), subs, depth + 1),
+            expr.tableMethod());
+    }
+    }
+    return expr;
+}
+
+ast::Expression expandParameterizedModelFunctions(
+    const ast::Expression& expr,
+    const std::vector<ast::Function>& functions,
+    int depth,
+    bool expandZeroArg = false) {
+    if (depth > 32) return expr;
+    switch (expr.kind()) {
+    case ast::ExpressionKind::Number:
+        return expr;
+    case ast::ExpressionKind::Identifier:
+        if (expandZeroArg) {
+            for (const auto& fn : functions) {
+                if (fn.getArgs().empty() && fn.getName() == expr.name()) {
+                    return expandParameterizedModelFunctions(
+                        fn.getExpression(), functions, depth + 1, expandZeroArg);
+                }
+            }
+        }
+        return expr;
+    case ast::ExpressionKind::Unary:
+        return ast::Expression::unary(
+            expr.name(),
+            expandParameterizedModelFunctions(
+                expr.args().front(), functions, depth + 1, expandZeroArg));
+    case ast::ExpressionKind::Binary:
+        return ast::Expression::binary(
+            expr.name(),
+            expandParameterizedModelFunctions(
+                expr.args()[0], functions, depth + 1, expandZeroArg),
+            expandParameterizedModelFunctions(
+                expr.args()[1], functions, depth + 1, expandZeroArg));
+    case ast::ExpressionKind::Function:
+    case ast::ExpressionKind::ObservableRef: {
+        std::vector<ast::Expression> newArgs;
+        newArgs.reserve(expr.args().size());
+        for (const auto& arg : expr.args()) {
+            newArgs.push_back(expandParameterizedModelFunctions(
+                arg, functions, depth + 1, expandZeroArg));
+        }
+        if (!newArgs.empty() || expandZeroArg) {
+            for (const auto& fn : functions) {
+                if (fn.getName() == expr.name() &&
+                    fn.getArgs().size() == newArgs.size()) {
+                    std::unordered_map<std::string, ast::Expression> subs;
+                    for (std::size_t i = 0; i < newArgs.size(); ++i) {
+                        subs.emplace(fn.getArgs()[i], newArgs[i]);
+                    }
+                    return expandParameterizedModelFunctions(
+                        substituteRuleExprParams(fn.getExpression(), subs, 0),
+                        functions, depth + 1, expandZeroArg);
+                }
+            }
+        }
+        return expr.kind() == ast::ExpressionKind::Function
+            ? ast::Expression::function(expr.name(), std::move(newArgs))
+            : ast::Expression::observableRef(expr.name(), std::move(newArgs));
+    }
+    case ast::ExpressionKind::TableFunction: {
+        if (expr.args().empty()) return expr;
+        return ast::Expression::tableFunction(
+            expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+            expandParameterizedModelFunctions(
+                expr.args().front(), functions, depth + 1, expandZeroArg),
+            expr.tableMethod());
+    }
+    }
+    return expr;
+}
+
+bool containsImplicitSaturatingMacroForArity(
+    const ast::Expression& expr, std::size_t reactantCount) {
+    if (expr.kind() == ast::ExpressionKind::Function ||
+        expr.kind() == ast::ExpressionKind::ObservableRef) {
+        const std::string lower = detail::toLowerAscii(expr.name());
+        const std::size_t nargs = expr.args().size();
+        if (lower == "sat") {
+            if (nargs == 1 || (reactantCount > 0 && nargs >= 2 && nargs <= reactantCount + 1)) {
+                return true;
+            }
+        } else if (lower == "mm") {
+            if (nargs == 2 && reactantCount > 0) return true;
+        } else if (lower == "hill") {
+            if ((nargs == 2 || nargs == 3) && reactantCount > 0) return true;
+        }
+    }
+    for (const auto& child : expr.args()) {
+        if (containsImplicitSaturatingMacroForArity(child, reactantCount)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<ArrheniusInfo> extractExpandedArrhenius(
+    const ast::Expression& expr, const ast::Model& model) {
+    if (auto direct = extractArrheniusFromAst(expr); direct.has_value()) {
+        return direct;
+    }
+    const auto expanded = ast::partialEvaluate(
+        expandParameterizedModelFunctions(expr, model.getFunctions(), 0, true),
+        model.getFunctions());
+    return extractArrheniusFromAst(expanded);
+}
+
+std::optional<ast::Expression> dynamicCompartmentConversionImpl(
+    const ast::Rxn& reaction,
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network);
+
+bool expressionHasDynamicDependency(
+    const ast::Expression& expr,
+    const ast::Model& model,
+    const std::unordered_set<std::string>& eventTargets,
+    std::unordered_set<std::string>& visited) {
+    using Kind = ast::ExpressionKind;
+    switch (expr.kind()) {
+    case Kind::Number:
+        return false;
+    case Kind::Identifier: {
+        const auto& dep = expr.name();
+        if (dep == "time" || dep == "TIME") return true;
+        if (eventTargets.count(dep) != 0) return true;
+        for (const auto& obs : model.getObservables()) {
+            if (obs.getName() == dep) return true;
+        }
+        if (model.getParameters().contains(dep)) {
+            if (visited.insert("p:" + dep).second) {
+                return expressionHasDynamicDependency(
+                    model.getParameters().get(dep).getExpression(),
+                    model, eventTargets, visited);
+            }
+            return false;
+        }
+        for (const auto& fn : model.getFunctions()) {
+            if (fn.getName() == dep && fn.getArgs().empty()) {
+                if (visited.insert("f:" + dep).second) {
+                    return expressionHasDynamicDependency(
+                        fn.getExpression(), model, eventTargets, visited);
+                }
+                return false;
+            }
+        }
+        for (const auto& comp : model.getCompartments()) {
+            if (comp.getName() == dep) {
+                if (comp.isVolumeTimeDependent()) return true;
+                if (comp.getVolumeExpression().has_value() &&
+                    visited.insert("c:" + dep).second) {
+                    return expressionHasDynamicDependency(
+                        *comp.getVolumeExpression(), model, eventTargets, visited);
+                }
+            }
+        }
+        return false;
+    }
+    case Kind::ObservableRef:
+        for (const auto& obs : model.getObservables()) {
+            if (obs.getName() == expr.name()) return true;
+        }
+        [[fallthrough]];
+    case Kind::Function: {
+        for (const auto& fn : model.getFunctions()) {
+            if (fn.getName() == expr.name() &&
+                fn.getArgs().size() == expr.args().size()) {
+                if (visited.insert("f:" + expr.name() + "/" + std::to_string(expr.args().size())).second) {
+                    if (expressionHasDynamicDependency(
+                            fn.getExpression(), model, eventTargets, visited)) {
+                        return true;
+                    }
+                }
+                break;
+            }
+        }
+        for (const auto& arg : expr.args()) {
+            if (expressionHasDynamicDependency(arg, model, eventTargets, visited)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case Kind::Unary:
+    case Kind::Binary:
+    case Kind::TableFunction:
+        for (const auto& child : expr.args()) {
+            if (expressionHasDynamicDependency(child, model, eventTargets, visited)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+bool compartmentIsDynamic(const ast::Compartment& comp, const ast::Model& model) {
+    if (comp.isVolumeTimeDependent()) return true;
+    if (!comp.getVolumeExpression().has_value()) return false;
+    std::unordered_set<std::string> eventTargets;
+    for (const auto& ev : model.getEvents()) {
+        for (const auto& asgn : ev.assignments) {
+            eventTargets.insert(asgn.target);
+        }
+    }
+    std::unordered_set<std::string> visited;
+    visited.insert("c:" + comp.getName());
+    return expressionHasDynamicDependency(*comp.getVolumeExpression(), model, eventTargets, visited);
+}
+
+std::optional<ast::Expression> dynamicCompartmentConversionImpl(
+    const ast::Rxn& reaction,
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network) {
+    if (network.ratesIncludeUnitConversion || model.getCompartments().empty()) {
+        return std::nullopt;
+    }
+    if (compile::unitMode(model) != compile::UnitMode::Off) {
+        if (const auto rateUnit = annotatedRateUnit(reaction, model)) {
+            if (rateUnit->dimension.length == 0) return std::nullopt;
+        }
+    }
+
+    std::unordered_map<std::string, const ast::Compartment*> compsByName;
+    for (const auto& comp : model.getCompartments()) {
+        compsByName.emplace(comp.getName(), &comp);
+    }
+    std::optional<double> npq;
+    if (const auto npqIt = model.getOptions().find("NumberPerQuantityUnit");
+        npqIt != model.getOptions().end()) {
+        try {
+            npq = std::stod(stripQuotes(npqIt->second));
+        } catch (...) {}
+    }
+
+    const auto compartmentSizeExpr = [&](const ast::Compartment& comp, bool applyNpq) -> ast::Expression {
+        ast::Expression expr = comp.getVolumeExpression().has_value()
+            ? *comp.getVolumeExpression()
+            : ast::Expression::number(comp.getVolume());
+        if (applyNpq && npq.has_value()) {
+            expr = ast::Expression::binary("*", ast::Expression::number(*npq), std::move(expr));
+        }
+        return expr;
+    };
+
+    if (!reaction.getReactants().empty()) {
+        std::vector<const ast::Compartment*> surfaces;
+        std::vector<const ast::Compartment*> volumes;
+        std::vector<const ast::Compartment*> others;
+        for (const auto idx : reaction.getReactants()) {
+            const auto& compName = network.species.get(idx).getCompartment();
+            if (compName.empty()) continue;
+            const auto it = compsByName.find(compName);
+            if (it == compsByName.end()) continue;
+            const auto* comp = it->second;
+            if (comp->getDimension() == 2) surfaces.push_back(comp);
+            else if (comp->getDimension() == 3) volumes.push_back(comp);
+            else others.push_back(comp);
+        }
+        if (!surfaces.empty()) surfaces.erase(surfaces.begin());
+        else if (!volumes.empty()) volumes.erase(volumes.begin());
+        else if (!others.empty()) others.erase(others.begin());
+
+        std::vector<const ast::Compartment*> remaining;
+        remaining.reserve(surfaces.size() + volumes.size() + others.size());
+        remaining.insert(remaining.end(), surfaces.begin(), surfaces.end());
+        remaining.insert(remaining.end(), volumes.begin(), volumes.end());
+        remaining.insert(remaining.end(), others.begin(), others.end());
+        if (remaining.empty()) return std::nullopt;
+
+        const bool anyDyn = std::any_of(
+            remaining.begin(), remaining.end(),
+            [&](const ast::Compartment* comp) { return compartmentIsDynamic(*comp, model); });
+        if (!anyDyn) return std::nullopt;
+
+        ast::Expression denom = compartmentSizeExpr(*remaining.front(), true);
+        for (std::size_t i = 1; i < remaining.size(); ++i) {
+            denom = ast::Expression::binary(
+                "*", std::move(denom), compartmentSizeExpr(*remaining[i], true));
+        }
+        ast::Expression dynExpr = ast::Expression::binary(
+            "/", ast::Expression::number(1.0), std::move(denom));
+        if (compile::unitMode(model) != compile::UnitMode::Off) {
+            if (const auto staticFactor = unitConversionFactor(reaction, model, network)) {
+                double staticRemainingProd = 1.0;
+                for (const auto* comp : remaining) {
+                    staticRemainingProd *= comp->getVolume() * (npq ? *npq : 1.0);
+                }
+                const double bridgeFactor = (*staticFactor) * staticRemainingProd;
+                if (std::isfinite(bridgeFactor) && std::abs(bridgeFactor - 1.0) >= 1e-12) {
+                    dynExpr = ast::Expression::binary(
+                        "*", ast::Expression::number(bridgeFactor), std::move(dynExpr));
+                }
+            }
+        }
+        return dynExpr;
+    }
+
+    if (!reaction.getProducts().empty()) {
+        std::string prodComp;
+        for (const auto idx : reaction.getProducts()) {
+            const auto& compName = network.species.get(idx).getCompartment();
+            if (compName.empty()) return std::nullopt;
+            if (prodComp.empty()) prodComp = compName;
+            else if (prodComp != compName) return std::nullopt;
+        }
+        const auto it = compsByName.find(prodComp);
+        if (it == compsByName.end() || !compartmentIsDynamic(*it->second, model)) {
+            return std::nullopt;
+        }
+        ast::Expression dynExpr = compartmentSizeExpr(*it->second, false);
+        if (compile::unitMode(model) != compile::UnitMode::Off) {
+            if (const auto staticFactor = unitConversionFactor(reaction, model, network)) {
+                const double staticVol = it->second->getVolume();
+                if (staticVol > 0.0) {
+                    const double bridgeFactor = (*staticFactor) / staticVol;
+                    if (std::isfinite(bridgeFactor) && std::abs(bridgeFactor - 1.0) >= 1e-12) {
+                        dynExpr = ast::Expression::binary(
+                            "*", ast::Expression::number(bridgeFactor), std::move(dynExpr));
+                    }
+                }
+            }
+        }
+        return dynExpr;
+    }
+    return std::nullopt;
+}
+
 } // namespace
+
+bool NetWriter::isDynamicCompartment(
+    const ast::Compartment& compartment,
+    const ast::Model& model) {
+    return compartmentIsDynamic(compartment, model);
+}
+
+std::optional<ast::Expression> NetWriter::dynamicUnitConversionExpression(
+    const ast::Rxn& reaction,
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network) {
+    return dynamicCompartmentConversionImpl(reaction, model, network);
+}
 
 std::optional<double> NetWriter::computeUnitConversionFactor(
     const ast::Rxn& reaction,
@@ -1711,103 +2248,8 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                referencesModelFunction(expressionTree);
     };
 
-    // Expand non-local argument-bearing user functions (e.g. rate_adjust(k1+k2)
-    // where rate_adjust(k) = k*2) before synthesizing a .net rateLaw/_rateLaw.
-    // BNG2 .net syntax cannot invoke parameterized functions inside derived
-    // rate laws; expanding them preserves exact parameter dependence and lets
-    // pure-parameter expressions lower to numeric rateLaw parameters.
-    std::function<ast::Expression(const ast::Expression&,
-                                  const std::unordered_map<std::string, ast::Expression>&,
-                                  int)> substituteParams;
-    substituteParams = [&](const ast::Expression& expr,
-                           const std::unordered_map<std::string, ast::Expression>& subs,
-                           int depth) -> ast::Expression {
-        if (depth > 64) return expr;
-        switch (expr.kind()) {
-        case ast::ExpressionKind::Number:
-            return expr;
-        case ast::ExpressionKind::Identifier: {
-            const auto it = subs.find(expr.name());
-            return it != subs.end() ? it->second : expr;
-        }
-        case ast::ExpressionKind::Unary:
-            return ast::Expression::unary(
-                expr.name(), substituteParams(expr.args().front(), subs, depth + 1));
-        case ast::ExpressionKind::Binary:
-            return ast::Expression::binary(
-                expr.name(),
-                substituteParams(expr.args()[0], subs, depth + 1),
-                substituteParams(expr.args()[1], subs, depth + 1));
-        case ast::ExpressionKind::Function:
-        case ast::ExpressionKind::ObservableRef: {
-            std::vector<ast::Expression> newArgs;
-            newArgs.reserve(expr.args().size());
-            for (const auto& arg : expr.args()) {
-                newArgs.push_back(substituteParams(arg, subs, depth + 1));
-            }
-            return expr.kind() == ast::ExpressionKind::Function
-                ? ast::Expression::function(expr.name(), std::move(newArgs))
-                : ast::Expression::observableRef(expr.name(), std::move(newArgs));
-        }
-        case ast::ExpressionKind::TableFunction: {
-            if (expr.args().empty()) return expr;
-            return ast::Expression::tableFunction(
-                expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
-                substituteParams(expr.args().front(), subs, depth + 1),
-                expr.tableMethod());
-        }
-        }
-        return expr;
-    };
-
-    std::function<ast::Expression(const ast::Expression&, int)> expandParameterizedFunctions;
-    expandParameterizedFunctions = [&](const ast::Expression& expr, int depth) -> ast::Expression {
-        if (depth > 32) return expr;
-        switch (expr.kind()) {
-        case ast::ExpressionKind::Number:
-        case ast::ExpressionKind::Identifier:
-            return expr;
-        case ast::ExpressionKind::Unary:
-            return ast::Expression::unary(
-                expr.name(), expandParameterizedFunctions(expr.args().front(), depth + 1));
-        case ast::ExpressionKind::Binary:
-            return ast::Expression::binary(
-                expr.name(),
-                expandParameterizedFunctions(expr.args()[0], depth + 1),
-                expandParameterizedFunctions(expr.args()[1], depth + 1));
-        case ast::ExpressionKind::Function:
-        case ast::ExpressionKind::ObservableRef: {
-            std::vector<ast::Expression> newArgs;
-            newArgs.reserve(expr.args().size());
-            for (const auto& arg : expr.args()) {
-                newArgs.push_back(expandParameterizedFunctions(arg, depth + 1));
-            }
-            if (!newArgs.empty()) {
-                for (const auto& fn : model.getFunctions()) {
-                    if (fn.getName() == expr.name() &&
-                        fn.getArgs().size() == newArgs.size()) {
-                        std::unordered_map<std::string, ast::Expression> subs;
-                        for (std::size_t i = 0; i < newArgs.size(); ++i) {
-                            subs.emplace(fn.getArgs()[i], newArgs[i]);
-                        }
-                        return expandParameterizedFunctions(
-                            substituteParams(fn.getExpression(), subs, 0), depth + 1);
-                    }
-                }
-            }
-            return expr.kind() == ast::ExpressionKind::Function
-                ? ast::Expression::function(expr.name(), std::move(newArgs))
-                : ast::Expression::observableRef(expr.name(), std::move(newArgs));
-        }
-        case ast::ExpressionKind::TableFunction: {
-            if (expr.args().empty()) return expr;
-            return ast::Expression::tableFunction(
-                expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
-                expandParameterizedFunctions(expr.args().front(), depth + 1),
-                expr.tableMethod());
-        }
-        }
-        return expr;
+    const auto expandParameterizedFunctions = [&](const ast::Expression& expr, int depth) {
+        return expandParameterizedModelFunctions(expr, model.getFunctions(), depth);
     };
 
     // Process rules in BNGL order to match Perl output
@@ -2032,10 +2474,12 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
       if (derived.find(ruleName) != derived.end()) continue;
     }
 
-    // Skip built-in BNG rate law functions (Sat, MM, Hill, etc.)
-    // These are written directly in the reaction rate field
-    if (rateExprObj.kind() == ast::ExpressionKind::Function &&
-            builtinRateLawFunctions.count(rateExprObj.name()) > 0) {
+    // Skip built-in BNG rate law functions (Sat, MM, Hill, Arrhenius, etc.)
+    // These are written directly in the reaction rate field or handled by the
+    // Arrhenius energy-pattern pass below.
+    if ((rateExprObj.kind() == ast::ExpressionKind::Function &&
+         builtinRateLawFunctions.count(rateExprObj.name()) > 0) ||
+        extractExpandedArrhenius(sourceRateExprObj, model).has_value()) {
             continue;
         }
 
@@ -2411,7 +2855,10 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                             }
                         }
                     }
-                    if (!reverseIsDirectModelFunction && !isSimpleExpression(reverseRateExpr)) {
+                    if (!reverseIsDirectModelFunction && !isSimpleExpression(reverseRateExpr) &&
+                        !extractExpandedArrhenius(rawReverseRate, model).has_value() &&
+                        !containsImplicitSaturatingMacroForArity(
+                            reverseRateExprObj, rule.getProductPatterns().size())) {
                         const bool reverseAsFunction = isDynamicRateExpression(
                             reverseRateExpr, reverseRateExprObj);
                         const std::string reverseParamName =
@@ -2437,11 +2884,18 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
             const std::string reverseRuleName = "_reverse__" + ruleName;
             if (derived.find(reverseRuleName) != derived.end()) return;
             const auto& rawReverseRate = rule.getRates()[1];
+            if (extractExpandedArrhenius(rawReverseRate, model).has_value()) {
+                return;
+            }
             const auto reverseRateExprObj = ast::partialEvaluate(
                 expandParameterizedFunctions(rawReverseRate, 0),
                 model.getFunctions());
             if (reverseRateExprObj.kind() == ast::ExpressionKind::Function &&
                 builtinRateLawFunctions.count(reverseRateExprObj.name()) > 0) {
+                return;
+            }
+            if (containsImplicitSaturatingMacroForArity(
+                    reverseRateExprObj, rule.getProductPatterns().size())) {
                 return;
             }
             bool reverseIsDirectModelFunction = false;
@@ -2481,7 +2935,9 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
         const auto expandedRateExprObj = ast::partialEvaluate(
             expandParameterizedFunctions(rateExprObj, 0), model.getFunctions());
         const std::string expandedRateExpr = expandedRateExprObj.toBnglString();
-        if (isSimpleExpression(expandedRateExpr)) {
+        if (isSimpleExpression(expandedRateExpr) ||
+            containsImplicitSaturatingMacroForArity(
+                expandedRateExprObj, rule.getReactantPatterns().size())) {
             maybeDeriveReverseRate();
             continue;
         }
@@ -2507,15 +2963,51 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
     }
 
     // Handle Arrhenius expressions with per-reaction energy-dependent rates.
-    // Each reaction gets a unique rate parameter based on its specific energy delta
-    // (determined by counting energy pattern matches in reactant vs product species).
+    // Each reaction gets a unique rate parameter (or dynamic function when
+    // depending on time/observables/functions) based on its energy delta.
     {
+        std::unordered_set<std::string> modelObservableNames;
+        for (const auto& obs : model.getObservables()) {
+            modelObservableNames.insert(obs.getName());
+        }
+        std::function<bool(const ast::Expression&)> hasObservableAstRef;
+        hasObservableAstRef = [&](const ast::Expression& expr) -> bool {
+            if ((expr.kind() == ast::ExpressionKind::Identifier ||
+                 expr.kind() == ast::ExpressionKind::Function ||
+                 expr.kind() == ast::ExpressionKind::ObservableRef) &&
+                modelObservableNames.count(expr.name()) > 0 &&
+                !model.getParameters().contains(expr.name())) {
+                return true;
+            }
+            for (const auto& child : expr.args()) {
+                if (hasObservableAstRef(child)) return true;
+            }
+            return false;
+        };
+        auto hasRuntimeDeps = [&](const ast::Expression& expr) -> bool {
+            return referencesSimulationTime(expr) ||
+                   hasObservableAstRef(expr) ||
+                   referencesModelFunction(expr);
+        };
+
         // Group rules that use Arrhenius rate laws
         std::unordered_set<std::string> arrheniusRules;
         for (const auto& reaction : network.reactions.all()) {
             if (reaction.getOriginRuleName().empty()) continue;
             if (derived.find(reaction.getOriginRuleName()) != derived.end()) continue;
-            if (parseArrhenius(reaction.getRateLaw()).has_value()) {
+            bool hasArrhenius =
+                (reaction.getRateExpression().has_value() &&
+                 extractExpandedArrhenius(*reaction.getRateExpression(), model).has_value()) ||
+                parseArrhenius(reaction.getRateLaw()).has_value();
+            if (!hasArrhenius && !reaction.getRateExpression().has_value()) {
+                for (const auto& fn : model.getFunctions()) {
+                    if (fn.getArgs().empty() && fn.getName() == reaction.getRateLaw()) {
+                        hasArrhenius = extractExpandedArrhenius(fn.getExpression(), model).has_value();
+                        break;
+                    }
+                }
+            }
+            if (hasArrhenius) {
                 arrheniusRules.insert(reaction.getOriginRuleName());
             }
         }
@@ -2538,9 +3030,13 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 model,
                 [&](const ast::BarrierPattern& barrier, double& value,
                     std::string& diagnostic) {
+                    const auto expandedBarrier = ast::partialEvaluate(
+                        barrier.expression(), model.getFunctions());
+                    if (hasRuntimeDeps(expandedBarrier)) {
+                        value = 0.0;
+                        return true;
+                    }
                     try {
-                        const auto expandedBarrier = ast::partialEvaluate(
-                            barrier.expression(), model.getFunctions());
                         value = expandedBarrier.evaluate(paramResolver, 0.0);
                     } catch (...) {
                         diagnostic = "transition-state energy is not statically evaluable";
@@ -2571,6 +3067,7 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
 
             // Compute per-reaction rates, caching by energy delta fingerprint
             std::unordered_map<std::string, std::pair<std::string, double>> fingerprintToParam;
+            std::unordered_map<std::string, std::pair<std::string, ast::Expression>> fingerprintToDynamicParam;
             std::size_t nextParamIndex = 1;
 
             // Locate the originating AST rule so its driven_by() annotation
@@ -2584,12 +3081,9 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 }
             }
 
-            // Reservoir work is signed per traversal direction. The reverse
-            // reaction's own dG is already negated (its reactants and products
-            // are swapped), so W must be negated here to match; otherwise the
-            // reverse rate would use exp(-(Ea + (1-phi)(-dG - W))) instead of
-            // the correct exp(-(Ea + (1-phi)(W - dG))).
             double drivingWork = 0.0;
+            bool drivingWorkDynamic = false;
+            std::optional<ast::Expression> dynamicWorkExpr;
             if (originRule != nullptr && originRule->hasDrivingWork()) {
                 if (!compile::energy::generalEnergyEnabled()) {
                     throw std::runtime_error(
@@ -2597,37 +3091,76 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                         "' uses driven_by() but " +
                         compile::energy::generalEnergyGateName() + " is not set");
                 }
-                try {
-                    drivingWork = originRule->drivingWorkExpression().evaluate(
-                        paramResolver, 0.0);
-                } catch (...) {
-                    throw std::runtime_error(
-                        std::string("rule '") + ruleBase +
-                        "' has a driven_by() work expression that is not statically evaluable");
+                const auto workExpr = ast::partialEvaluate(
+                    originRule->drivingWorkExpression(), model.getFunctions());
+                if (hasRuntimeDeps(workExpr)) {
+                    drivingWorkDynamic = true;
+                    dynamicWorkExpr = reverseDirection
+                        ? ast::Expression::unary("-", workExpr)
+                        : workExpr;
+                } else {
+                    try {
+                        drivingWork = workExpr.evaluate(paramResolver, 0.0);
+                    } catch (...) {
+                        throw std::runtime_error(
+                            std::string("rule '") + ruleBase +
+                            "' has a driven_by() work expression that is not statically evaluable");
+                    }
+                    if (!std::isfinite(drivingWork)) {
+                        throw std::runtime_error(
+                            std::string("rule '") + ruleBase +
+                            "' has a non-finite driven_by() work expression");
+                    }
                 }
-                if (!std::isfinite(drivingWork)) {
-                    throw std::runtime_error(
-                        std::string("rule '") + ruleBase +
-                        "' has a non-finite driven_by() work expression");
-                }
-                // Deliberately NOT negated here: networkArrheniusRate() owns
-                // the direction handling and expects the rule's forward work.
-                // Negating here as well would double-negate it.
             }
 
             // A barrier is direction-independent: the same transition state is
             // crossed either way, so no sign flip applies to it.
             double barrier = 0.0;
-            if (!barrierTable.empty() && originRule != nullptr) {
+            bool barrierDynamic = false;
+            std::optional<ast::Expression> dynamicBarrierExpr;
+            if (!model.getBarrierPatterns().empty() && originRule != nullptr) {
                 compile::energy::ReactionCenterKey center;
                 std::string centerDiagnostic;
                 if (compile::energy::compileBarrierCenter(
                         *originRule, center, centerDiagnostic)) {
-                    barrier = barrierTable.lookup(center);
+                    for (const auto& bp : model.getBarrierPatterns()) {
+                        if (!bp.hasExpression()) continue;
+                        compile::energy::ReactionCenterKey bpKey;
+                        std::string bpDiag;
+                        if (compile::energy::compileBarrierCenter(
+                                bp.transition(), bpKey, bpDiag) &&
+                            bpKey == center) {
+                            const auto expandedBp = ast::partialEvaluate(
+                                bp.expression(), model.getFunctions());
+                            if (hasRuntimeDeps(expandedBp)) {
+                                barrierDynamic = true;
+                                dynamicBarrierExpr = dynamicBarrierExpr.has_value()
+                                    ? ast::Expression::binary("+", *dynamicBarrierExpr, expandedBp)
+                                    : expandedBp;
+                            }
+                        }
+                    }
+                    if (!barrierDynamic && !barrierTable.empty()) {
+                        barrier = barrierTable.lookup(center);
+                    } else if (barrierDynamic) {
+                        for (const auto& bp : model.getBarrierPatterns()) {
+                            if (!bp.hasExpression()) continue;
+                            compile::energy::ReactionCenterKey bpKey;
+                            std::string bpDiag;
+                            if (compile::energy::compileBarrierCenter(
+                                    bp.transition(), bpKey, bpDiag) &&
+                                bpKey == center) {
+                                const auto expandedBp = ast::partialEvaluate(
+                                    bp.expression(), model.getFunctions());
+                                if (!hasRuntimeDeps(expandedBp)) {
+                                    const double val = expandedBp.evaluate(paramResolver, 0.0);
+                                    barrier += val;
+                                }
+                            }
+                        }
+                    }
                 }
-                // A rule whose center cannot be keyed simply matches no
-                // barrier; that is not an error, because barrier patterns are
-                // optional annotations rather than required rate components.
             }
 
             DerivedRateInfo info;
@@ -2641,12 +3174,27 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 const auto& reaction = network.reactions.all()[rxnIdx];
                 if (reaction.getOriginRuleName() != ruleName) continue;
 
-                const auto arrhenius = parseArrhenius(reaction.getRateLaw());
+                std::optional<ArrheniusInfo> arrhenius;
+                if (reaction.getRateExpression().has_value()) {
+                    arrhenius = extractExpandedArrhenius(*reaction.getRateExpression(), model);
+                }
+                if (!arrhenius.has_value()) {
+                    arrhenius = parseArrhenius(reaction.getRateLaw());
+                }
+                if (!arrhenius.has_value() && !reaction.getRateExpression().has_value()) {
+                    for (const auto& fn : model.getFunctions()) {
+                        if (fn.getArgs().empty() && fn.getName() == reaction.getRateLaw()) {
+                            arrhenius = extractExpandedArrhenius(fn.getExpression(), model);
+                            break;
+                        }
+                    }
+                }
                 if (!arrhenius.has_value()) continue;
 
                 // Compute energy delta fingerprint for this specific reaction
                 std::string deltaFingerprint;
                 double deltaG = 0.0;
+                std::optional<ast::Expression> dynamicDeltaGExpr;
                 for (const auto& energyPattern : model.getEnergyPatterns()) {
                     long long delta = 0;
                     for (const auto reactantIndex : reaction.getReactants()) {
@@ -2659,55 +3207,196 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                     if (delta != 0) {
                         const auto epExpr = ast::partialEvaluate(
                             energyPattern.getExpression(), model.getFunctions());
-                        double gf = 0.0;
-                        try {
-                            gf = evaluateExpressionString(epExpr.toString(), paramResolver);
-                        } catch (const std::exception& e) {
-                            throw std::runtime_error(
-                                "Cannot statically evaluate energy pattern expression '" +
-                                energyPattern.getExpression().toString() + "': " + e.what());
+                        if (hasRuntimeDeps(epExpr)) {
+                            ast::Expression term = (delta == 1)
+                                ? epExpr
+                                : (delta == -1
+                                    ? ast::Expression::unary("-", epExpr)
+                                    : ast::Expression::binary(
+                                          "*", ast::Expression::number(static_cast<double>(delta)), epExpr));
+                            dynamicDeltaGExpr = dynamicDeltaGExpr.has_value()
+                                ? ast::Expression::binary("+", *dynamicDeltaGExpr, std::move(term))
+                                : std::move(term);
+                        } else {
+                            double gf = 0.0;
+                            try {
+                                gf = evaluateExpressionString(epExpr.toString(), paramResolver);
+                            } catch (const std::exception& e) {
+                                throw std::runtime_error(
+                                    "Cannot statically evaluate energy pattern expression '" +
+                                    energyPattern.getExpression().toString() + "': " + e.what());
+                            }
+                            if (!std::isfinite(gf)) {
+                                throw std::runtime_error(
+                                    "Energy pattern expression '" +
+                                    energyPattern.getExpression().toString() + "' evaluated to non-finite value");
+                            }
+                            deltaG += delta * gf;
                         }
-                        if (!std::isfinite(gf)) {
-                            throw std::runtime_error(
-                                "Energy pattern expression '" +
-                                energyPattern.getExpression().toString() + "' evaluated to non-finite value");
-                        }
-                        deltaG += delta * gf;
                     }
                 }
 
-                // Check if this fingerprint already has a parameter
-                auto fpIt = fingerprintToParam.find(deltaFingerprint);
+                // Extract phi, ea, and optional multiplicative prefactor
+                std::optional<ast::Expression> prefactorExpr = arrhenius->prefactorExpr;
+                ast::Expression rawPhiExpr = arrhenius->phiExpr.has_value()
+                    ? *arrhenius->phiExpr
+                    : bng::parser::parseExpression(arrhenius->phiArg);
+                ast::Expression rawEaExpr = arrhenius->eaExpr.has_value()
+                    ? *arrhenius->eaExpr
+                    : bng::parser::parseExpression(arrhenius->eaArg);
+
+                bool rateAlreadyDirectionSpecific = false;
+                if (originRule != nullptr && !originRule->getRates().empty()) {
+                    const bool hasExplicitReverseRate =
+                        reverseDirection && originRule->getRates().size() > 1;
+                    const ast::Expression& origRate = hasExplicitReverseRate
+                        ? originRule->getRates()[1]
+                        : originRule->getRates()[0];
+                    if (const auto origArr = extractExpandedArrhenius(origRate, model); origArr.has_value()) {
+                        if (origArr->phiExpr.has_value()) rawPhiExpr = *origArr->phiExpr;
+                        if (origArr->eaExpr.has_value()) rawEaExpr = *origArr->eaExpr;
+                        if (!prefactorExpr.has_value() && origArr->prefactorExpr.has_value()) {
+                            prefactorExpr = origArr->prefactorExpr;
+                        }
+                        if (hasExplicitReverseRate) {
+                            rateAlreadyDirectionSpecific = true;
+                        }
+                    }
+                }
+
+                const ast::Expression phiBaseExpr =
+                    ast::partialEvaluate(rawPhiExpr, model.getFunctions());
+                const ast::Expression phiDirExpr =
+                    (reverseDirection && !rateAlreadyDirectionSpecific)
+                        ? ast::Expression::binary("-", ast::Expression::number(1.0), phiBaseExpr)
+                        : phiBaseExpr;
+                const ast::Expression eaExpr =
+                    ast::partialEvaluate(rawEaExpr, model.getFunctions());
+                std::optional<ast::Expression> evalPrefactorExpr;
+                if (prefactorExpr.has_value()) {
+                    evalPrefactorExpr = ast::partialEvaluate(*prefactorExpr, model.getFunctions());
+                }
+
+                const bool phiDynamic = hasRuntimeDeps(phiDirExpr);
+                const bool eaDynamic = hasRuntimeDeps(eaExpr);
+                const bool prefactorDynamic =
+                    evalPrefactorExpr.has_value() && hasRuntimeDeps(*evalPrefactorExpr);
+                const bool anyDynamic =
+                    barrierDynamic || drivingWorkDynamic ||
+                    dynamicDeltaGExpr.has_value() ||
+                    phiDynamic || eaDynamic || prefactorDynamic;
+
+                if (anyDynamic) {
+                    auto resolveStaticOrKeep = [&](const ast::Expression& expr, bool isDyn,
+                                                   const char* label) -> ast::Expression {
+                        if (isDyn) return expr;
+                        double v = 0.0;
+                        try {
+                            v = evaluateExpressionString(expr.toString(), paramResolver);
+                        } catch (const std::exception& e) {
+                            throw std::runtime_error(
+                                std::string("Cannot statically evaluate ") + label + " '" +
+                                reaction.getRateLaw() + "': " + e.what());
+                        }
+                        if (!std::isfinite(v)) {
+                            throw std::runtime_error(
+                                std::string(label) + " in '" + reaction.getRateLaw() +
+                                "' evaluated to non-finite value");
+                        }
+                        return expr;
+                    };
+
+                    const ast::Expression phiNode = resolveStaticOrKeep(
+                        phiDirExpr, phiDynamic, "Arrhenius phi");
+                    const ast::Expression eaNode = resolveStaticOrKeep(
+                        eaExpr, eaDynamic, "Arrhenius Ea");
+
+                    std::optional<ast::Expression> effectiveDg;
+                    if (dynamicDeltaGExpr.has_value()) {
+                        effectiveDg = (deltaG == 0.0)
+                            ? *dynamicDeltaGExpr
+                            : ast::Expression::binary(
+                                  "+", ast::Expression::number(deltaG), *dynamicDeltaGExpr);
+                    } else if (deltaG != 0.0) {
+                        effectiveDg = ast::Expression::number(deltaG);
+                    }
+                    if (drivingWorkDynamic && dynamicWorkExpr.has_value()) {
+                        effectiveDg = effectiveDg.has_value()
+                            ? ast::Expression::binary("-", *effectiveDg, *dynamicWorkExpr)
+                            : ast::Expression::unary("-", *dynamicWorkExpr);
+                    } else if (drivingWork != 0.0) {
+                        const double directedW = reverseDirection ? -drivingWork : drivingWork;
+                        effectiveDg = effectiveDg.has_value()
+                            ? ast::Expression::binary(
+                                  "-", *effectiveDg, ast::Expression::number(directedW))
+                            : ast::Expression::number(-directedW);
+                    }
+
+                    ast::Expression exponent = eaNode;
+                    if (barrierDynamic && dynamicBarrierExpr.has_value()) {
+                        ast::Expression bNode = (barrier == 0.0)
+                            ? *dynamicBarrierExpr
+                            : ast::Expression::binary(
+                                  "+", ast::Expression::number(barrier), *dynamicBarrierExpr);
+                        exponent = ast::Expression::binary("+", std::move(exponent), std::move(bNode));
+                    } else if (barrier != 0.0) {
+                        exponent = ast::Expression::binary(
+                            "+", std::move(exponent), ast::Expression::number(barrier));
+                    }
+                    if (effectiveDg.has_value()) {
+                        exponent = ast::Expression::binary(
+                            "+", std::move(exponent),
+                            ast::Expression::binary("*", phiNode, *effectiveDg));
+                    }
+                    ast::Expression rateExpr = ast::Expression::function(
+                        "exp", {ast::Expression::unary("-", std::move(exponent))});
+                    if (evalPrefactorExpr.has_value()) {
+                        const ast::Expression prefNode = resolveStaticOrKeep(
+                            *evalPrefactorExpr, prefactorDynamic, "Arrhenius prefactor");
+                        rateExpr = ast::Expression::binary("*", prefNode, std::move(rateExpr));
+                    }
+
+                    const std::string dynKey = deltaFingerprint + "|" + rateExpr.toBnglString();
+                    auto dynIt = fingerprintToDynamicParam.find(dynKey);
+                    if (dynIt != fingerprintToDynamicParam.end()) {
+                        info.perReactionRateFunctions.emplace(rxnIdx, dynIt->second);
+                    } else {
+                        const std::string paramName = paramPrefix + std::to_string(nextParamIndex++);
+                        auto fnPair = std::make_pair(paramName, std::move(rateExpr));
+                        fingerprintToDynamicParam.emplace(dynKey, fnPair);
+                        info.perReactionRateFunctions.emplace(rxnIdx, std::move(fnPair));
+                    }
+                    continue;
+                }
+
+                const std::string staticKey = evalPrefactorExpr.has_value()
+                    ? (deltaFingerprint + "|" + evalPrefactorExpr->toBnglString())
+                    : deltaFingerprint;
+                auto fpIt = fingerprintToParam.find(staticKey);
                 if (fpIt != fingerprintToParam.end()) {
-                    // Reuse existing parameter for same energy fingerprint
                     info.perReactionRates[rxnIdx] = fpIt->second;
                 } else {
-                    // Compute the numeric rate value
+                    double prefactorVal = 1.0;
+                    if (evalPrefactorExpr.has_value()) {
+                        try {
+                            prefactorVal = evaluateExpressionString(
+                                evalPrefactorExpr->toString(), paramResolver);
+                        } catch (const std::exception& e) {
+                            throw std::runtime_error(
+                                "Cannot statically evaluate Arrhenius rate law '" +
+                                reaction.getRateLaw() + "': " + e.what());
+                        }
+                        if (!std::isfinite(prefactorVal)) {
+                            throw std::runtime_error(
+                                "Arrhenius rate law '" + reaction.getRateLaw() +
+                                "' evaluated to non-finite prefactor");
+                        }
+                    }
                     double phi = 0.0;
                     double eact0 = 0.0;
                     try {
-                        std::string phiText = arrhenius->phiArg;
-                        std::string eaText = arrhenius->eaArg;
-                        if (originRule != nullptr && !originRule->getRates().empty()) {
-                            const ast::Expression& origRate =
-                                (reverseDirection && originRule->getRates().size() > 1 &&
-                                 originRule->getRates()[1].kind() == ast::ExpressionKind::Function &&
-                                 originRule->getRates()[1].args().size() >= 2)
-                                    ? originRule->getRates()[1]
-                                    : originRule->getRates()[0];
-                            if (origRate.kind() == ast::ExpressionKind::Function &&
-                                origRate.args().size() >= 2) {
-                                phiText = ast::partialEvaluate(
-                                    origRate.args()[0], model.getFunctions()).toString();
-                                eaText = ast::partialEvaluate(
-                                    origRate.args()[1], model.getFunctions()).toString();
-                            }
-                        }
-                        const std::string phiExpr = reverseDirection
-                            ? ("1-(" + phiText + ")")
-                            : phiText;
-                        phi = evaluateExpressionString(phiExpr, paramResolver);
-                        eact0 = evaluateExpressionString(eaText, paramResolver);
+                        phi = evaluateExpressionString(phiDirExpr.toString(), paramResolver);
+                        eact0 = evaluateExpressionString(eaExpr.toString(), paramResolver);
                     } catch (const std::exception& e) {
                         throw std::runtime_error(
                             "Cannot statically evaluate Arrhenius rate law '" +
@@ -2718,18 +3407,12 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                             "Arrhenius rate law '" + reaction.getRateLaw() +
                             "' evaluated to non-finite parameters");
                     }
-                    // `phi` is already (1 - phi) for a reverse direction, and
-                    // `deltaG` is already negated because that reaction's
-                    // reactants and products are swapped. The helper applies
-                    // the matching work negation and the RT-folded convention;
-                    // it is cross-checked against the NFsim formula in
-                    // tests/energy/standalone/check_convention_parity.cpp.
-                    double rate = compile::energy::networkArrheniusRate(
+                    double rate = prefactorVal * compile::energy::networkArrheniusRate(
                         eact0, barrier, deltaG, drivingWork, phi, reverseDirection);
 
                     std::string paramName = paramPrefix + std::to_string(nextParamIndex++);
                     auto paramPair = std::make_pair(paramName, rate);
-                    fingerprintToParam[deltaFingerprint] = paramPair;
+                    fingerprintToParam[staticKey] = paramPair;
                     info.perReactionRates[rxnIdx] = paramPair;
                 }
             }
@@ -2876,6 +3559,131 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
         }
     }
 
+    std::map<std::size_t, std::pair<std::string, ast::Expression>> dynamicCompRateFunctions;
+    {
+        std::unordered_set<std::string> occupiedFuncNames = occupiedParameterNames;
+        for (const auto& func : model.getFunctions()) {
+            occupiedFuncNames.insert(func.getName());
+        }
+        for (const auto& obs : model.getObservables()) {
+            occupiedFuncNames.insert(obs.getName());
+        }
+        for (const auto& [ruleName, info] : derivedRateParams) {
+            if (info.asFunction) occupiedFuncNames.insert(info.paramName);
+            for (const auto& [idx, fp] : info.perReactionRateFunctions) {
+                (void)idx;
+                occupiedFuncNames.insert(fp.first);
+            }
+        }
+        std::size_t compFuncCounter = 0;
+        for (std::size_t rxnIdx = 0; rxnIdx < network.reactions.size(); ++rxnIdx) {
+            const auto& reaction = network.reactions.all()[rxnIdx];
+            const bool absoluteFlux = compile::isAbsoluteFluxReaction(model, reaction);
+            const bool totalRate =
+                hasTotalRateModifier(model, reaction.getOriginRuleName()) ||
+                absoluteFlux;
+            if (totalRate || absoluteFlux) continue;
+            const auto dynUnit = dynamicUnitConversionExpression(reaction, model, network);
+            if (!dynUnit.has_value()) continue;
+
+            std::optional<ast::Expression> baseRateExpr;
+            double combinedFactor = reaction.getFactor();
+            const auto derivedFound = derivedRateParams.find(reaction.getOriginRuleName());
+            if (derivedFound != derivedRateParams.end() &&
+                derivedFound->second.isPerReactionLocalFunction) {
+                const auto functionIt = derivedFound->second.perReactionRateFunctions.find(rxnIdx);
+                const auto rxnIt = derivedFound->second.perReactionRates.find(rxnIdx);
+                const std::string rateParamName =
+                    functionIt != derivedFound->second.perReactionRateFunctions.end()
+                        ? functionIt->second.first
+                        : (rxnIt != derivedFound->second.perReactionRates.end()
+                               ? rxnIt->second.first
+                               : derivedFound->second.paramName);
+                baseRateExpr = functionIt != derivedFound->second.perReactionRateFunctions.end()
+                    ? ast::Expression::function(rateParamName, {})
+                    : ast::Expression::identifier(rateParamName);
+            } else if (derivedFound != derivedRateParams.end() &&
+                       derivedFound->second.isPerReactionArrhenius) {
+                const auto functionIt = derivedFound->second.perReactionRateFunctions.find(rxnIdx);
+                const auto rxnIt = derivedFound->second.perReactionRates.find(rxnIdx);
+                const std::string rateParamName =
+                    functionIt != derivedFound->second.perReactionRateFunctions.end()
+                        ? functionIt->second.first
+                        : (rxnIt != derivedFound->second.perReactionRates.end()
+                               ? rxnIt->second.first
+                               : derivedFound->second.paramName);
+                baseRateExpr = functionIt != derivedFound->second.perReactionRateFunctions.end()
+                    ? ast::Expression::function(rateParamName, {})
+                    : ast::Expression::identifier(rateParamName);
+            } else if (derivedFound != derivedRateParams.end() &&
+                       derivedFound->second.isLocalFunction) {
+                std::string rateParamName = derivedFound->second.paramName + "_1";
+                const auto rxnIt = derivedFound->second.perReactionRates.find(rxnIdx);
+                if (rxnIt != derivedFound->second.perReactionRates.end()) {
+                    rateParamName = rxnIt->second.first;
+                } else if (!reaction.getReactants().empty()) {
+                    const auto specIt = derivedFound->second.perSpeciesRates.find(reaction.getReactants()[0]);
+                    if (specIt != derivedFound->second.perSpeciesRates.end()) {
+                        rateParamName = specIt->second.first;
+                    }
+                }
+                baseRateExpr = ast::Expression::identifier(rateParamName);
+            } else if (derivedFound != derivedRateParams.end()) {
+                baseRateExpr = derivedFound->second.asFunction
+                    ? ast::Expression::function(derivedFound->second.paramName, {})
+                    : ast::Expression::identifier(derivedFound->second.paramName);
+            } else {
+                const auto& rateExpr = reaction.getRateExpression();
+                if (rateExpr.has_value()) {
+                    if (rateExpr->kind() == ast::ExpressionKind::Function &&
+                        builtinRateLawFunctions.count(rateExpr->name()) > 0) {
+                        throw std::runtime_error(
+                            "NET export cannot represent saturating macro rate law '" +
+                            reaction.getRateLaw() + "' with dynamic compartment unit conversion");
+                    }
+                    const auto expandedRate = ast::partialEvaluate(
+                        expandParameterizedModelFunctions(*rateExpr, model.getFunctions(), 0),
+                        model.getFunctions());
+                    if (containsImplicitSaturatingMacroForArity(
+                            expandedRate, reaction.getReactants().size())) {
+                        throw std::runtime_error(
+                            "NET export cannot represent implicit saturating macro rate law '" +
+                            reaction.getRateLaw() + "' with dynamic compartment unit conversion");
+                    }
+                    baseRateExpr = *rateExpr;
+                } else {
+                    std::string cleanRate = reaction.getRateLaw();
+                    if (cleanRate.find("|local:") != std::string::npos) {
+                        throw std::runtime_error(
+                            "NET export cannot represent local functional rate law '" +
+                            reaction.getRateLaw() + "' with dynamic compartment unit conversion");
+                    }
+                    double leadingFactor = 1.0;
+                    baseRateExpr = detail::parseRateLawExpression(cleanRate, leadingFactor);
+                    combinedFactor *= leadingFactor;
+                }
+            }
+            if (!baseRateExpr.has_value()) {
+                throw std::runtime_error(
+                    "NET export could not construct rate expression for dynamic compartment conversion");
+            }
+            ast::Expression combinedExpr = *baseRateExpr;
+            if (std::abs(combinedFactor - 1.0) >= 1e-9) {
+                combinedExpr = ast::Expression::binary(
+                    "*", ast::Expression::number(combinedFactor), std::move(combinedExpr));
+            }
+            combinedExpr = ast::Expression::binary(
+                "*", *dynUnit, std::move(combinedExpr));
+            std::string funcName;
+            do {
+                funcName = "__comp_rate_" + std::to_string(compFuncCounter++);
+            } while (occupiedFuncNames.count(funcName) != 0);
+            occupiedFuncNames.insert(funcName);
+            dynamicCompRateFunctions.emplace(
+                rxnIdx, std::make_pair(std::move(funcName), std::move(combinedExpr)));
+        }
+    }
+
     out << "begin parameters\n";
     std::size_t parameterIndex = 1;
     const auto parameterCommentSuffix = [&](const std::string& name) {
@@ -3008,7 +3816,8 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
         out << "begin compartments\n";
         for (const auto& comp : model.getCompartments()) {
             out << "    " << comp.getName() << " " << comp.getDimension() << " ";
-            if (!writerOpts.evaluateExpressions && comp.getVolumeExpression().has_value()) {
+            if (!writerOpts.evaluateExpressions && comp.getVolumeExpression().has_value() &&
+                !isDynamicCompartment(comp, model)) {
                 out << formatNetExpression(*comp.getVolumeExpression(), model);
             } else {
                 out << std::setprecision(std::numeric_limits<double>::max_digits10)
@@ -3023,7 +3832,7 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
     }
 
     // Write functions section: model-level named functions + derived rate laws
-    bool hasDerivedFunctions = false;
+    bool hasDerivedFunctions = !dynamicCompRateFunctions.empty();
     for (const auto& [ruleName, info] : derivedRateParams) {
         if (info.asFunction || !info.perReactionRateFunctions.empty()) {
             hasDerivedFunctions = true;
@@ -3087,6 +3896,11 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
                 }
             }
         }
+        for (const auto& [rxnIdx, functionPair] : dynamicCompRateFunctions) {
+            (void)rxnIdx;
+            out << "    " << functionIndex++ << " " << functionPair.first
+                << "() " << formatNetExpression(functionPair.second, model) << '\n';
+        }
         out << "end functions\n";
     }
 
@@ -3131,8 +3945,19 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
             const auto& rateExpr = reaction.getRateExpression();
             if (rateExpr.has_value()) {
                 const auto kind = rateExpr->kind();
+                if (kind == ast::ExpressionKind::Function &&
+                    builtinRateLawFunctions.count(rateExpr->name()) > 0) {
+                    return false;
+                }
+                const auto expandedRate = ast::partialEvaluate(
+                    expandParameterizedModelFunctions(*rateExpr, model.getFunctions(), 0),
+                    model.getFunctions());
+                if (containsImplicitSaturatingMacroForArity(
+                        expandedRate, reaction.getReactants().size())) {
+                    return false;
+                }
                 if (kind == ast::ExpressionKind::Function) {
-                    return builtinRateLawFunctions.count(rateExpr->name()) == 0;
+                    return true;
                 }
                 if (kind == ast::ExpressionKind::ObservableRef) return false;
             }
@@ -3173,8 +3998,15 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
         }
         out << " ";
         const std::size_t rxnIdx = reactionIndex - 2; // reactionIndex was incremented above
+        const auto dynCompIt = dynamicCompRateFunctions.find(rxnIdx);
         const auto derivedFound = derivedRateParams.find(reaction.getOriginRuleName());
-    if (derivedFound != derivedRateParams.end() &&
+    if (dynCompIt != dynamicCompRateFunctions.end()) {
+        out << dynCompIt->second.first;
+        writeDelayMetadata();
+        if (const auto comment = reaction.getOriginRuleComment(); !comment.empty()) {
+            out << " #" << comment;
+        }
+    } else if (derivedFound != derivedRateParams.end() &&
         derivedFound->second.isPerReactionLocalFunction) {
       const auto functionIt =
           derivedFound->second.perReactionRateFunctions.find(rxnIdx);
@@ -3208,9 +4040,12 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
       }
     } else if (derivedFound != derivedRateParams.end() && derivedFound->second.isPerReactionArrhenius) {
             // Per-reaction energy-pattern Arrhenius rate
+            const auto functionIt = derivedFound->second.perReactionRateFunctions.find(rxnIdx);
             const auto rxnIt = derivedFound->second.perReactionRates.find(rxnIdx);
-            std::string rateParamName = rxnIt != derivedFound->second.perReactionRates.end()
-                ? rxnIt->second.first : derivedFound->second.paramName;
+            std::string rateParamName = functionIt != derivedFound->second.perReactionRateFunctions.end()
+                ? functionIt->second.first
+                : (rxnIt != derivedFound->second.perReactionRates.end()
+                    ? rxnIt->second.first : derivedFound->second.paramName);
             // Apply unit conversion for bimolecular+ reactions in compartments
             // Perl convention: combine stat factor with unit conversion into one coefficient
             const auto unitFactor = unitConversionFactor(reaction, model, network);
@@ -3393,7 +4228,21 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
                 if (!directModelFunctionName.empty()) {
                     out << directModelFunctionName;
                 } else {
-                    out << formatNetExpression(*rateExpr, model);
+                    const auto expandedRate = ast::partialEvaluate(
+                        expandParameterizedModelFunctions(*rateExpr, model.getFunctions(), 0),
+                        model.getFunctions());
+                    const ast::Expression& emittedExpr =
+                        containsImplicitSaturatingMacroForArity(
+                            expandedRate, reaction.getReactants().size())
+                            ? expandedRate
+                            : *rateExpr;
+                    const bool needsParens =
+                        std::abs(combinedFactor - 1.0) >= 1e-9 &&
+                        (emittedExpr.kind() == ast::ExpressionKind::Binary ||
+                         emittedExpr.kind() == ast::ExpressionKind::Unary);
+                    if (needsParens) out << "(";
+                    out << formatNetExpression(emittedExpr, model);
+                    if (needsParens) out << ")";
                 }
             } else {
                 out << reaction.getRateLaw();
@@ -3469,5 +4318,564 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
     }
     out << "end groups\n";
 }
+
+namespace detail {
+
+namespace {
+
+ast::Expression substituteExprArgs(
+    const ast::Expression& expr,
+    const std::unordered_map<std::string, ast::Expression>& argMap) {
+    using Kind = ast::ExpressionKind;
+    switch (expr.kind()) {
+    case Kind::Number:
+        return expr;
+    case Kind::TableFunction:
+        if (expr.args().empty()) return expr;
+        return ast::Expression::tableFunction(
+            expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+            substituteExprArgs(expr.args().front(), argMap),
+            expr.tableMethod());
+    case Kind::Identifier: {
+        if (auto it = argMap.find(expr.name()); it != argMap.end()) {
+            return it->second;
+        }
+        return expr;
+    }
+    case Kind::Unary:
+        return ast::Expression::unary(
+            expr.name(), substituteExprArgs(expr.args().front(), argMap));
+    case Kind::Binary:
+        return ast::Expression::binary(
+            expr.name(),
+            substituteExprArgs(expr.args()[0], argMap),
+            substituteExprArgs(expr.args()[1], argMap));
+    case Kind::Function:
+    case Kind::ObservableRef: {
+        if (expr.args().empty()) {
+            if (auto it = argMap.find(expr.name()); it != argMap.end()) {
+                return it->second;
+            }
+        }
+        std::vector<ast::Expression> args;
+        args.reserve(expr.args().size());
+        for (const auto& a : expr.args()) {
+            args.push_back(substituteExprArgs(a, argMap));
+        }
+        return expr.kind() == Kind::Function
+            ? ast::Expression::function(expr.name(), std::move(args))
+            : ast::Expression::observableRef(expr.name(), std::move(args));
+    }
+    }
+    return expr;
+}
+
+ast::Expression makeSpeciesRef(std::size_t idx) {
+    return ast::Expression::identifier("__bng_sp_" + std::to_string(idx));
+}
+
+ast::Expression multiplyByReactants(
+    ast::Expression expr, const std::vector<std::size_t>& reactants) {
+    for (const auto idx : reactants) {
+        expr = ast::Expression::binary("*", std::move(expr), makeSpeciesRef(idx));
+    }
+    return expr;
+}
+
+bool isImplicitSaturatingMacro(
+    const ast::Expression& expr, const std::vector<std::size_t>& reactants) {
+    if (expr.kind() != ast::ExpressionKind::Function || expr.args().empty()) {
+        return false;
+    }
+    const std::string lower = toLowerAscii(expr.name());
+    const std::size_t nargs = expr.args().size();
+    if (lower == "sat") {
+        return nargs == 1 || (!reactants.empty() && nargs >= 2 && nargs <= reactants.size() + 1);
+    }
+    if (lower == "mm") {
+        return nargs == 2 && !reactants.empty();
+    }
+    if (lower == "hill") {
+        return (nargs == 2 || nargs == 3) && !reactants.empty();
+    }
+    return false;
+}
+
+bool containsImplicitSaturatingMacro(
+    const ast::Expression& expr, const std::vector<std::size_t>& reactants) {
+    if (isImplicitSaturatingMacro(expr, reactants)) return true;
+    for (const auto& child : expr.args()) {
+        if (containsImplicitSaturatingMacro(child, reactants)) return true;
+    }
+    return false;
+}
+
+std::optional<ast::Expression> expandSingleSaturatingMacro(
+    const ast::Expression& macroExpr,
+    const std::vector<std::size_t>& reactants,
+    bool allowExplicitSubstrateTopLevel,
+    bool& consumedReactants) {
+    if (macroExpr.kind() != ast::ExpressionKind::Function || macroExpr.args().empty()) {
+        return std::nullopt;
+    }
+    const std::string lower = toLowerAscii(macroExpr.name());
+    const auto& args = macroExpr.args();
+    if (lower == "sat") {
+        if (args.size() == 1) {
+            consumedReactants = true;
+            return args[0];
+        }
+        if (!reactants.empty() &&
+            (allowExplicitSubstrateTopLevel || args.size() <= reactants.size() + 1)) {
+            consumedReactants = true;
+            const std::size_t nDenom = std::min(args.size() - 1, reactants.size());
+            ast::Expression res = ast::Expression::function(
+                "Sat", {args[0], args[1], makeSpeciesRef(reactants[0])});
+            for (std::size_t ri = 1; ri < nDenom; ++ri) {
+                auto denom = ast::Expression::binary("+", args[ri + 1], makeSpeciesRef(reactants[ri]));
+                res = ast::Expression::binary(
+                    "*", std::move(res),
+                    ast::Expression::binary("/", makeSpeciesRef(reactants[ri]), std::move(denom)));
+            }
+            for (std::size_t ri = nDenom; ri < reactants.size(); ++ri) {
+                res = ast::Expression::binary("*", std::move(res), makeSpeciesRef(reactants[ri]));
+            }
+            return res;
+        }
+        return std::nullopt;
+    }
+    if (lower == "mm" && args.size() >= 2 &&
+        (!reactants.empty() || (allowExplicitSubstrateTopLevel && args.size() >= 3))) {
+        if (!allowExplicitSubstrateTopLevel && args.size() >= 3) {
+            return std::nullopt;
+        }
+        consumedReactants = true;
+        if (args.size() >= 4) {
+            ast::Expression res = ast::Expression::function(
+                "MM", {args[0], args[1], args[2], args[3]});
+            for (std::size_t ri = 1; ri < reactants.size(); ++ri) {
+                res = ast::Expression::binary("*", std::move(res), makeSpeciesRef(reactants[ri]));
+            }
+            return res;
+        }
+        if (args.size() >= 3) {
+            ast::Expression res = ast::Expression::function("Sat", {args[0], args[1], args[2]});
+            for (std::size_t ri = 1; ri < reactants.size(); ++ri) {
+                res = ast::Expression::binary("*", std::move(res), makeSpeciesRef(reactants[ri]));
+            }
+            return res;
+        }
+        if (reactants.size() >= 2) {
+            ast::Expression etExpr = makeSpeciesRef(reactants[1]);
+            for (std::size_t ri = 2; ri < reactants.size(); ++ri) {
+                etExpr = ast::Expression::binary("+", std::move(etExpr), makeSpeciesRef(reactants[ri]));
+            }
+            return ast::Expression::function(
+                "MM", {args[0], args[1], makeSpeciesRef(reactants[0]), std::move(etExpr)});
+        }
+        return ast::Expression::function("Sat", {args[0], args[1], makeSpeciesRef(reactants[0])});
+    }
+    if (lower == "hill" && args.size() >= 2 &&
+        (!reactants.empty() || (allowExplicitSubstrateTopLevel && args.size() >= 4))) {
+        if (!allowExplicitSubstrateTopLevel && args.size() >= 4) {
+            return std::nullopt;
+        }
+        consumedReactants = true;
+        const auto nExpr = (args.size() >= 3) ? args[2] : ast::Expression::number(1.0);
+        const auto sExpr = (args.size() >= 4) ? args[3] : makeSpeciesRef(reactants[0]);
+        auto rawHill = ast::Expression::function(
+            "Hill", {args[0], args[1], nExpr, sExpr});
+        auto smoothFactor = ast::Expression::function(
+            "if", {ast::Expression::binary("<=", nExpr, ast::Expression::number(0.0)),
+                   ast::Expression::binary("/", sExpr,
+                       ast::Expression::binary("+", sExpr, ast::Expression::number(1e-9))),
+                   ast::Expression::number(1.0)});
+        ast::Expression res = ast::Expression::function(
+            "if", {ast::Expression::binary(">", sExpr, ast::Expression::number(0.0)),
+                   ast::Expression::binary("*", std::move(smoothFactor), std::move(rawHill)),
+                   ast::Expression::number(0.0)});
+        for (std::size_t ri = 1; ri < reactants.size(); ++ri) {
+            res = ast::Expression::binary("*", std::move(res), makeSpeciesRef(reactants[ri]));
+        }
+        return res;
+    }
+    return std::nullopt;
+}
+
+ast::Expression lowerCompoundSaturatingMacros(
+    const ast::Expression& expr,
+    const std::vector<std::size_t>& reactants,
+    bool& consumedReactants) {
+    using Kind = ast::ExpressionKind;
+    if (!containsImplicitSaturatingMacro(expr, reactants)) {
+        consumedReactants = false;
+        return expr;
+    }
+    if (isImplicitSaturatingMacro(expr, reactants)) {
+        auto expanded = expandSingleSaturatingMacro(expr, reactants, false, consumedReactants);
+        if (expanded.has_value()) return *expanded;
+    }
+    if (expr.kind() == Kind::Unary && (expr.name() == "-" || expr.name() == "+")) {
+        return ast::Expression::unary(
+            expr.name(),
+            lowerCompoundSaturatingMacros(expr.args().front(), reactants, consumedReactants));
+    }
+    if (expr.kind() == Kind::Binary && expr.args().size() == 2) {
+        const auto& op = expr.name();
+        const auto& lhs = expr.args()[0];
+        const auto& rhs = expr.args()[1];
+        const bool lhsMacro = containsImplicitSaturatingMacro(lhs, reactants);
+        const bool rhsMacro = containsImplicitSaturatingMacro(rhs, reactants);
+        if (op == "*") {
+            if (lhsMacro && !rhsMacro) {
+                return ast::Expression::binary(
+                    "*", lowerCompoundSaturatingMacros(lhs, reactants, consumedReactants), rhs);
+            }
+            if (rhsMacro && !lhsMacro) {
+                return ast::Expression::binary(
+                    "*", lhs, lowerCompoundSaturatingMacros(rhs, reactants, consumedReactants));
+            }
+            throw std::runtime_error(
+                "Unsupported product of multiple implicit-reactant Sat/MM/Hill expressions");
+        }
+        if (op == "/") {
+            if (lhsMacro && !rhsMacro) {
+                return ast::Expression::binary(
+                    "/", lowerCompoundSaturatingMacros(lhs, reactants, consumedReactants), rhs);
+            }
+            throw std::runtime_error(
+                "Unsupported implicit-reactant Sat/MM/Hill expression in divisor");
+        }
+        if (op == "+" || op == "-") {
+            bool lhsConsumed = false;
+            bool rhsConsumed = false;
+            ast::Expression loweredLhs = lhsMacro
+                ? lowerCompoundSaturatingMacros(lhs, reactants, lhsConsumed)
+                : lhs;
+            ast::Expression loweredRhs = rhsMacro
+                ? lowerCompoundSaturatingMacros(rhs, reactants, rhsConsumed)
+                : rhs;
+            if (!lhsConsumed) loweredLhs = multiplyByReactants(std::move(loweredLhs), reactants);
+            if (!rhsConsumed) loweredRhs = multiplyByReactants(std::move(loweredRhs), reactants);
+            consumedReactants = true;
+            return ast::Expression::binary(op, std::move(loweredLhs), std::move(loweredRhs));
+        }
+    }
+    if (expr.kind() == Kind::Function && expr.name() == "if" && expr.args().size() == 3) {
+        if (!containsImplicitSaturatingMacro(expr.args()[0], reactants)) {
+            bool tConsumed = false;
+            bool fConsumed = false;
+            ast::Expression tBranch = lowerCompoundSaturatingMacros(
+                expr.args()[1], reactants, tConsumed);
+            ast::Expression fBranch = lowerCompoundSaturatingMacros(
+                expr.args()[2], reactants, fConsumed);
+            if (!tConsumed) tBranch = multiplyByReactants(std::move(tBranch), reactants);
+            if (!fConsumed) fBranch = multiplyByReactants(std::move(fBranch), reactants);
+            consumedReactants = true;
+            return ast::Expression::function(
+                "if", {expr.args()[0], std::move(tBranch), std::move(fBranch)});
+        }
+    }
+    throw std::runtime_error(
+        "Unsupported compound rate expression containing implicit-reactant Sat/MM/Hill");
+}
+
+bool expressionUsesUnsupportedParticleRateFeature(
+    const ast::Expression& expr, const ast::Model& model) {
+    using Kind = ast::ExpressionKind;
+    if (expr.kind() == Kind::TableFunction) return true;
+    if (expr.kind() == Kind::Identifier || expr.kind() == Kind::Function ||
+        expr.kind() == Kind::ObservableRef) {
+        const auto& name = expr.name();
+        const std::string lower = toLowerAscii(name);
+        if (expr.kind() == Kind::Function &&
+            (lower == "sat" || lower == "mm" || lower == "hill" ||
+             lower == "arrhenius" || lower == "delay" || lower == "mratio")) {
+            return true;
+        }
+        if ((name == "time" || (name == "t" && !model.getParameters().contains("t"))) &&
+            expr.args().empty()) {
+            return true;
+        }
+        if (!model.getParameters().contains(name)) {
+            for (const auto& obs : model.getObservables()) {
+                if (obs.getName() == name) return true;
+            }
+        }
+    }
+    for (const auto& child : expr.args()) {
+        if (expressionUsesUnsupportedParticleRateFeature(child, model)) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+std::string toLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+ast::Expression inlineModelFunctions(
+    const ast::Expression& expr,
+    const std::vector<ast::Function>& functions,
+    const std::unordered_map<std::string, std::size_t>& paramIndex,
+    const std::unordered_map<std::string, std::size_t>& obsIndex,
+    int depth) {
+    if (depth >= 32) return expr;
+    auto findFn = [&](const std::string& name, std::size_t arity) -> const ast::Function* {
+        for (const auto& fn : functions) {
+            if (fn.getName() == name && fn.getArgs().size() == arity) {
+                return &fn;
+            }
+        }
+        return nullptr;
+    };
+    using Kind = ast::ExpressionKind;
+    switch (expr.kind()) {
+    case Kind::Number:
+        return expr;
+    case Kind::TableFunction:
+        if (expr.args().empty()) return expr;
+        return ast::Expression::tableFunction(
+            expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+            inlineModelFunctions(expr.args().front(), functions, paramIndex, obsIndex, depth),
+            expr.tableMethod());
+    case Kind::Identifier: {
+        if (paramIndex.find(expr.name()) == paramIndex.end() &&
+            obsIndex.find(expr.name()) == obsIndex.end()) {
+            if (const auto* fn = findFn(expr.name(), 0)) {
+                return inlineModelFunctions(fn->getExpression(), functions, paramIndex, obsIndex, depth + 1);
+            }
+        }
+        return expr;
+    }
+    case Kind::Unary:
+        return ast::Expression::unary(
+            expr.name(),
+            inlineModelFunctions(expr.args().front(), functions, paramIndex, obsIndex, depth));
+    case Kind::Binary:
+        return ast::Expression::binary(
+            expr.name(),
+            inlineModelFunctions(expr.args()[0], functions, paramIndex, obsIndex, depth),
+            inlineModelFunctions(expr.args()[1], functions, paramIndex, obsIndex, depth));
+    case Kind::Function:
+    case Kind::ObservableRef: {
+        std::vector<ast::Expression> inlinedArgs;
+        inlinedArgs.reserve(expr.args().size());
+        for (const auto& a : expr.args()) {
+            inlinedArgs.push_back(inlineModelFunctions(a, functions, paramIndex, obsIndex, depth));
+        }
+        const bool shadowedBySymbol =
+            inlinedArgs.empty() &&
+            (obsIndex.find(expr.name()) != obsIndex.end() ||
+             paramIndex.find(expr.name()) != paramIndex.end());
+        if (!shadowedBySymbol) {
+            if (const auto* fn = findFn(expr.name(), inlinedArgs.size())) {
+                std::unordered_map<std::string, ast::Expression> argMap;
+                for (std::size_t i = 0; i < fn->getArgs().size(); ++i) {
+                    argMap.emplace(fn->getArgs()[i], inlinedArgs[i]);
+                }
+                const auto body = substituteExprArgs(fn->getExpression(), argMap);
+                return inlineModelFunctions(body, functions, paramIndex, obsIndex, depth + 1);
+            }
+        }
+        return expr.kind() == Kind::Function
+            ? ast::Expression::function(expr.name(), std::move(inlinedArgs))
+            : ast::Expression::observableRef(expr.name(), std::move(inlinedArgs));
+    }
+    }
+    return expr;
+}
+
+std::optional<ast::Expression> parseRateLawExpression(
+    const std::string& rawRate, double& leadingFactor) {
+    leadingFactor = 1.0;
+    auto first = rawRate.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return std::nullopt;
+    auto last = rawRate.find_last_not_of(" \t\r\n");
+    std::string trimmed = rawRate.substr(first, last - first + 1);
+
+    // Strip optional leading numeric multipliers before space-separated special
+    // rate laws (e.g. "0.125*Sat k1 k2", "0.25*MM kcat Km", "0.5*Hill V Kh n").
+    {
+        std::string work = trimmed;
+        double accum = 1.0;
+        bool parsedAny = false;
+        while (true) {
+            char* endPtr = nullptr;
+            const double val = std::strtod(work.c_str(), &endPtr);
+            if (endPtr == work.c_str() || !std::isfinite(val)) break;
+            const char* p = endPtr;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p != '*') break;
+            ++p;
+            while (*p == ' ' || *p == '\t') ++p;
+            accum *= val;
+            parsedAny = true;
+            work = std::string(p);
+        }
+        if (parsedAny) {
+            const std::string wLower = toLowerAscii(work);
+            for (const char* kw : {"sat", "mm", "hill"}) {
+                const std::size_t kwLen = std::char_traits<char>::length(kw);
+                if (wLower.rfind(kw, 0) == 0 && work.size() > kwLen &&
+                    (std::isspace(static_cast<unsigned char>(work[kwLen])) != 0 ||
+                     work[kwLen] == '(')) {
+                    leadingFactor = accum;
+                    trimmed = std::move(work);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Support .net space-separated special rate laws: "Sat k1 k2", "MM kcat Km", "Hill Vmax Kh n"
+    std::string lower = toLowerAscii(trimmed);
+    for (const char* kw : {"sat", "mm", "hill"}) {
+        const std::size_t kwLen = std::char_traits<char>::length(kw);
+        if (lower.rfind(kw, 0) == 0 && trimmed.size() > kwLen &&
+            std::isspace(static_cast<unsigned char>(trimmed[kwLen])) != 0) {
+            std::istringstream iss(trimmed.substr(kwLen));
+            std::string tok;
+            std::vector<std::string> toks;
+            while (iss >> tok) toks.push_back(tok);
+            if (!toks.empty() && toks.front().front() != '(') {
+                std::ostringstream norm;
+                norm << trimmed.substr(0, kwLen) << "(";
+                for (std::size_t i = 0; i < toks.size(); ++i) {
+                    if (i > 0) norm << ", ";
+                    norm << toks[i];
+                }
+                norm << ")";
+                trimmed = norm.str();
+            }
+            break;
+        }
+    }
+
+    try {
+        return bng::parser::parseExpression(trimmed);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+ast::Expression expandTopLevelRateExpression(
+    const ast::Expression& rawExpr,
+    const ast::Rxn& rxn,
+    const std::vector<ast::Function>& functions,
+    const std::unordered_map<std::string, std::size_t>& paramIndex,
+    const std::unordered_map<std::string, std::size_t>& obsIndex,
+    bool& consumedReactants) {
+    consumedReactants = false;
+    const ast::Expression inlined = inlineModelFunctions(
+        rawExpr, functions, paramIndex, obsIndex);
+    if (auto topExpanded = expandSingleSaturatingMacro(
+            inlined, rxn.getReactants(), true, consumedReactants);
+        topExpanded.has_value()) {
+        return *topExpanded;
+    }
+    return lowerCompoundSaturatingMacros(inlined, rxn.getReactants(), consumedReactants);
+}
+
+ParticleReactionSpec lowerParticleReaction(
+    const ast::Rxn& rxn,
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    std::optional<double> unitFactor,
+    const std::string& formatName) {
+    const bool absoluteFlux = compile::isAbsoluteFluxReaction(model, rxn);
+    const bool totalRate =
+        compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
+        absoluteFlux;
+    if (totalRate) {
+        throw std::runtime_error(
+            formatName + " export does not support TotalRate or absolute-flux reactions");
+    }
+
+    const std::string& rateLaw = rxn.getRateLaw();
+    if (rateLaw.find("|local:") != std::string::npos) {
+        throw std::runtime_error(
+            formatName + " export does not support local functional rate laws");
+    }
+
+    double statFactor = rxn.getFactor();
+    if (unitFactor.has_value()) {
+        statFactor *= *unitFactor;
+    }
+
+    ParticleReactionSpec spec;
+    for (const auto idx : rxn.getReactants()) {
+        const auto& sp = network.species.get(idx);
+        if (sp.isConstant()) {
+            statFactor *= sp.getAmount();
+        } else {
+            spec.reactants.push_back(idx);
+        }
+    }
+    for (const auto idx : rxn.getProducts()) {
+        if (!network.species.get(idx).isConstant()) {
+            spec.products.push_back(idx);
+        }
+    }
+    if (spec.reactants.empty() && spec.products.empty()) {
+        spec.skip = true;
+        return spec;
+    }
+
+    std::optional<ast::Expression> rateExpr = rxn.getRateExpression();
+    if (!rateExpr.has_value()) {
+        try {
+            rateExpr = bng::parser::parseExpression(rateLaw);
+        } catch (...) {
+            throw std::runtime_error(
+                formatName + " export could not parse reaction rate expression '" + rateLaw + "'");
+        }
+    }
+    if (expressionUsesUnsupportedParticleRateFeature(*rateExpr, model)) {
+        throw std::runtime_error(
+            formatName + " export does not support non-constant, observable-dependent, "
+            "or special functional rate law '" + rateLaw + "'");
+    }
+
+    const ast::Expression expanded = ast::partialEvaluate(*rateExpr, model.getFunctions());
+    if (expressionUsesUnsupportedParticleRateFeature(expanded, model)) {
+        throw std::runtime_error(
+            formatName + " export does not support non-constant or observable-dependent rate law '" +
+            rateLaw + "'");
+    }
+    double rateVal = 0.0;
+    try {
+        rateVal = expanded.evaluate([&](const std::string& name) {
+            return model.getParameters().evaluate(name);
+        }, 0.0);
+    } catch (const std::exception& err) {
+        throw std::runtime_error(
+            formatName + " export cannot statically evaluate rate law '" + rateLaw +
+            "': " + err.what());
+    }
+    if (!std::isfinite(rateVal)) {
+        throw std::runtime_error(
+            formatName + " export encountered non-finite rate law '" + rateLaw + "'");
+    }
+
+    // Preserve bare parameter identifier when unscaled (e.g. "k_tr")
+    const bool isBareParam =
+        rateExpr->kind() == ast::ExpressionKind::Identifier &&
+        model.getParameters().contains(rateExpr->name());
+    if (isBareParam && std::abs(statFactor - 1.0) <= 1e-12) {
+        spec.rateText = rateExpr->name();
+    } else {
+        std::ostringstream oss;
+        oss << std::setprecision(15) << (statFactor * rateVal);
+        spec.rateText = oss.str();
+    }
+    return spec;
+}
+
+} // namespace detail
 
 } // namespace bng::io

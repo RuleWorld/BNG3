@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <optional>
 #include <random>
 #include <string>
@@ -64,7 +65,8 @@ enum class RxnClass {
  */
 class PlaSimulator {
 public:
-    PlaSimulator(const ast::Model& model, const GeneratedNetwork& network);
+    PlaSimulator(const ast::Model& model, const GeneratedNetwork& network,
+                 std::filesystem::path sourceDir = {});
 
     OdeResult simulate(const OdeOptions& opts, const PlaConfig& config);
 
@@ -118,6 +120,7 @@ private:
 
     const ast::Model& model_;
     const GeneratedNetwork& network_;
+    std::filesystem::path sourceDir_;
     std::vector<CompiledReaction> compiledRxns_;
     std::vector<CompiledGroup> compiledGroups_;
     std::vector<bool> fixedSpecies_;

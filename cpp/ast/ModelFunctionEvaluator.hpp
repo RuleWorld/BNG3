@@ -140,15 +140,17 @@ public:
             }
         };
         resolveSymbol = [&](const std::string& name) -> double {
-            const auto index = functionIndex_.find(name);
-            if (index != functionIndex_.end()) {
-                const auto& function = model_.getFunctions()[index->second];
-                if (!function.getArgs().empty()) {
-                    throw std::runtime_error(
-                        "Function '" + name + "' requires " +
-                        std::to_string(function.getArgs().size()) + " arguments");
+            if (!model_.getParameters().contains(name)) {
+                const auto index = functionIndex_.find(name);
+                if (index != functionIndex_.end()) {
+                    const auto& function = model_.getFunctions()[index->second];
+                    if (!function.getArgs().empty()) {
+                        throw std::runtime_error(
+                            "Function '" + name + "' requires " +
+                            std::to_string(function.getArgs().size()) + " arguments");
+                    }
+                    return resolveFunction(name, {});
                 }
-                return resolveFunction(name, {});
             }
             return resolveIdentifier(name);
         };
@@ -176,6 +178,10 @@ private:
             kind != ast::ExpressionKind::Identifier) {
             return nullptr;
         }
+        if (kind == ast::ExpressionKind::Identifier &&
+            model_.getParameters().contains(expression.name())) {
+            return nullptr;
+        }
         if (!expression.args().empty()) return nullptr;
         const auto declared = functionIndex_.find(expression.name());
         if (declared == functionIndex_.end()) return nullptr;
@@ -190,7 +196,10 @@ private:
     // same arity diagnostic instead of being read as a parameter.
     bool namesDeclaredFunction(const ast::Expression& expression) const {
         if (functionIndex_.find(expression.name()) != functionIndex_.end()) {
-            return true;
+            if (expression.kind() != ast::ExpressionKind::Identifier ||
+                !model_.getParameters().contains(expression.name())) {
+                return true;
+            }
         }
         for (const auto& child : expression.args()) {
             if (namesDeclaredFunction(child)) return true;
@@ -200,8 +209,9 @@ private:
 
     // True when expandFunctionCalls would rewrite this tree: a declared
     // function is called (either as Function/ObservableRef, or as a bare
-    // identifier naming a zero-argument function), or one of its arguments
-    // contains such a call.  Keep this in lockstep with expandFunctionCalls.
+    // identifier naming a zero-argument function that does not collide with a
+    // declared parameter), or one of its arguments contains such a call.
+    // Keep this in lockstep with expandFunctionCalls.
     bool needsExpansion(const ast::Expression& expression) const {
         const auto declared = functionIndex_.find(expression.name());
         if (declared != functionIndex_.end()) {
@@ -210,6 +220,7 @@ private:
                 return true;
             }
             if (expression.kind() == ast::ExpressionKind::Identifier &&
+                !model_.getParameters().contains(expression.name()) &&
                 model_.getFunctions()[declared->second].getArgs().empty()) {
                 return true;
             }
@@ -279,27 +290,29 @@ private:
             if (current.kind() == ast::ExpressionKind::Identifier) {
                 const auto local = locals.find(current.name());
                 if (local != locals.end()) return local->second;
-                const auto zeroArgFunction = functionIndex_.find(current.name());
-                if (zeroArgFunction != functionIndex_.end() &&
-                    model_.getFunctions()[zeroArgFunction->second].getArgs().empty()) {
-                    const auto index = zeroArgFunction->second;
-                    if (std::find(callStack.begin(), callStack.end(), index) !=
-                        callStack.end()) {
-                        throw std::runtime_error(
-                            "Recursive function dependency at '" + current.name() + "'");
-                    }
-                    auto savedLocals = std::move(locals);
-                    locals.clear();
-                    callStack.push_back(index);
-                    try {
-                        auto body = expand(model_.getFunctions()[index].getExpression(), depth + 1);
-                        callStack.pop_back();
-                        locals = std::move(savedLocals);
-                        return body;
-                    } catch (...) {
-                        callStack.pop_back();
-                        locals = std::move(savedLocals);
-                        throw;
+                if (!model_.getParameters().contains(current.name())) {
+                    const auto zeroArgFunction = functionIndex_.find(current.name());
+                    if (zeroArgFunction != functionIndex_.end() &&
+                        model_.getFunctions()[zeroArgFunction->second].getArgs().empty()) {
+                        const auto index = zeroArgFunction->second;
+                        if (std::find(callStack.begin(), callStack.end(), index) !=
+                            callStack.end()) {
+                            throw std::runtime_error(
+                                "Recursive function dependency at '" + current.name() + "'");
+                        }
+                        auto savedLocals = std::move(locals);
+                        locals.clear();
+                        callStack.push_back(index);
+                        try {
+                            auto body = expand(model_.getFunctions()[index].getExpression(), depth + 1);
+                            callStack.pop_back();
+                            locals = std::move(savedLocals);
+                            return body;
+                        } catch (...) {
+                            callStack.pop_back();
+                            locals = std::move(savedLocals);
+                            throw;
+                        }
                     }
                 }
                 return current;

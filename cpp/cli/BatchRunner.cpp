@@ -32,6 +32,7 @@ namespace fs = std::filesystem;
 struct Job {
     fs::path workingDirectory;
     fs::path localModelPath;
+    fs::path sourceModelPath;
 };
 
 struct ChildResult {
@@ -124,26 +125,30 @@ std::vector<Job> stageJobs(const ParallelBatchOptions& options, const fs::path& 
         if (error) {
             throw std::runtime_error("could not stage " + sourcePath.string() + ": " + error.message());
         }
-        jobs.push_back({workingDirectory, localModelPath});
+        jobs.push_back({workingDirectory, localModelPath, sourcePath});
     }
     return jobs;
 }
 
 std::vector<std::string> childArguments(const fs::path& executable,
-                                        const fs::path& localModelPath,
-                                        bool checkOnly, bool verbose) {
+                                        const Job& job,
+                                        bool checkOnly, bool verbose,
+                                        bool allowExternalReads) {
     std::vector<std::string> arguments;
-    arguments.reserve(4);
+    arguments.reserve(7);
     arguments.push_back(executable.string());
     if (checkOnly) arguments.emplace_back("--check");
     if (verbose) arguments.emplace_back("--verbose");
-    arguments.push_back(localModelPath.string());
+    if (allowExternalReads) arguments.emplace_back("--allow-external-reads");
+    arguments.emplace_back("--outdir");
+    arguments.push_back(job.workingDirectory.string());
+    arguments.push_back(job.sourceModelPath.string());
     return arguments;
 }
 
 int runChild(const fs::path& executable, const Job& job, bool checkOnly, bool verbose,
-             std::string& errorMessage) {
-    auto arguments = childArguments(executable, job.localModelPath, checkOnly, verbose);
+             bool allowExternalReads, std::string& errorMessage) {
+    auto arguments = childArguments(executable, job, checkOnly, verbose, allowExternalReads);
     std::vector<char*> nativeArguments;
     nativeArguments.reserve(arguments.size() + 1);
     for (auto& argument : arguments) nativeArguments.push_back(argument.data());
@@ -255,7 +260,7 @@ int runParallelBatch(const ParallelBatchOptions& options) {
                     try {
                         results[index].exitCode = runChild(
                             executable, jobs[index], options.checkOnly, options.verbose,
-                            results[index].error);
+                            options.allowExternalReads, results[index].error);
                     } catch (const std::exception& exception) {
                         results[index].error = exception.what();
                         results[index].exitCode = 1;

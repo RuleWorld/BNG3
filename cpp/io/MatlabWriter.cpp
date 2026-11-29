@@ -28,12 +28,10 @@ namespace bng::io {
 
 namespace {
 
-std::string toLowerAscii(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return s;
-}
+using detail::expandTopLevelRateExpression;
+using detail::inlineModelFunctions;
+using detail::parseRateLawExpression;
+using detail::toLowerAscii;
 
 std::string sanitizeMatlabComment(const std::string& text) {
     std::string out;
@@ -87,259 +85,6 @@ std::string wrapIfNeeded(const std::string& s) {
     return needsOuterParens(s) ? ("(" + s + ")") : s;
 }
 
-ast::Expression substituteExprArgs(
-    const ast::Expression& expr,
-    const std::unordered_map<std::string, ast::Expression>& argMap) {
-    using Kind = ast::ExpressionKind;
-    switch (expr.kind()) {
-    case Kind::Number:
-    case Kind::TableFunction:
-        return expr;
-    case Kind::Identifier: {
-        if (auto it = argMap.find(expr.name()); it != argMap.end()) {
-            return it->second;
-        }
-        return expr;
-    }
-    case Kind::Unary:
-        return ast::Expression::unary(
-            expr.name(), substituteExprArgs(expr.args().front(), argMap));
-    case Kind::Binary:
-        return ast::Expression::binary(
-            expr.name(),
-            substituteExprArgs(expr.args()[0], argMap),
-            substituteExprArgs(expr.args()[1], argMap));
-    case Kind::Function:
-    case Kind::ObservableRef: {
-        if (expr.args().empty()) {
-            if (auto it = argMap.find(expr.name()); it != argMap.end()) {
-                return it->second;
-            }
-        }
-        std::vector<ast::Expression> args;
-        args.reserve(expr.args().size());
-        for (const auto& a : expr.args()) {
-            args.push_back(substituteExprArgs(a, argMap));
-        }
-        return expr.kind() == Kind::Function
-            ? ast::Expression::function(expr.name(), std::move(args))
-            : ast::Expression::observableRef(expr.name(), std::move(args));
-    }
-    }
-    return expr;
-}
-
-ast::Expression inlineModelFunctions(
-    const ast::Expression& expr,
-    const std::vector<ast::Function>& functions,
-    const std::unordered_map<std::string, std::size_t>& paramIndex,
-    const std::unordered_map<std::string, std::size_t>& obsIndex,
-    int depth = 0) {
-    if (depth >= 32) return expr;
-    auto findFn = [&](const std::string& name, std::size_t arity) -> const ast::Function* {
-        for (const auto& fn : functions) {
-            if (fn.getName() == name && fn.getArgs().size() == arity) {
-                return &fn;
-            }
-        }
-        return nullptr;
-    };
-    using Kind = ast::ExpressionKind;
-    switch (expr.kind()) {
-    case Kind::Number:
-    case Kind::TableFunction:
-        return expr;
-    case Kind::Identifier: {
-        if (paramIndex.find(expr.name()) == paramIndex.end() &&
-            obsIndex.find(expr.name()) == obsIndex.end()) {
-            if (const auto* fn = findFn(expr.name(), 0)) {
-                return inlineModelFunctions(fn->getExpression(), functions, paramIndex, obsIndex, depth + 1);
-            }
-        }
-        return expr;
-    }
-    case Kind::Unary:
-        return ast::Expression::unary(
-            expr.name(),
-            inlineModelFunctions(expr.args().front(), functions, paramIndex, obsIndex, depth));
-    case Kind::Binary:
-        return ast::Expression::binary(
-            expr.name(),
-            inlineModelFunctions(expr.args()[0], functions, paramIndex, obsIndex, depth),
-            inlineModelFunctions(expr.args()[1], functions, paramIndex, obsIndex, depth));
-    case Kind::Function:
-    case Kind::ObservableRef: {
-        std::vector<ast::Expression> inlinedArgs;
-        inlinedArgs.reserve(expr.args().size());
-        for (const auto& a : expr.args()) {
-            inlinedArgs.push_back(inlineModelFunctions(a, functions, paramIndex, obsIndex, depth));
-        }
-        const bool shadowedBySymbol =
-            inlinedArgs.empty() &&
-            (obsIndex.find(expr.name()) != obsIndex.end() ||
-             paramIndex.find(expr.name()) != paramIndex.end());
-        if (!shadowedBySymbol) {
-            if (const auto* fn = findFn(expr.name(), inlinedArgs.size())) {
-                std::unordered_map<std::string, ast::Expression> argMap;
-                for (std::size_t i = 0; i < fn->getArgs().size(); ++i) {
-                    argMap.emplace(fn->getArgs()[i], inlinedArgs[i]);
-                }
-                const auto body = substituteExprArgs(fn->getExpression(), argMap);
-                return inlineModelFunctions(body, functions, paramIndex, obsIndex, depth + 1);
-            }
-        }
-        return expr.kind() == Kind::Function
-            ? ast::Expression::function(expr.name(), std::move(inlinedArgs))
-            : ast::Expression::observableRef(expr.name(), std::move(inlinedArgs));
-    }
-    }
-    return expr;
-}
-
-std::optional<ast::Expression> parseRateLawExpression(const std::string& rawRate,
-                                                      double& leadingFactor) {
-    leadingFactor = 1.0;
-    auto first = rawRate.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return std::nullopt;
-    auto last = rawRate.find_last_not_of(" \t\r\n");
-    std::string trimmed = rawRate.substr(first, last - first + 1);
-
-    {
-        std::string work = trimmed;
-        double accum = 1.0;
-        bool parsedAny = false;
-        while (true) {
-            char* endPtr = nullptr;
-            const double val = std::strtod(work.c_str(), &endPtr);
-            if (endPtr == work.c_str() || !std::isfinite(val)) break;
-            const char* p = endPtr;
-            while (*p == ' ' || *p == '\t') ++p;
-            if (*p != '*') break;
-            ++p;
-            while (*p == ' ' || *p == '\t') ++p;
-            accum *= val;
-            parsedAny = true;
-            work = std::string(p);
-        }
-        if (parsedAny) {
-            const std::string wLower = toLowerAscii(work);
-            for (const char* kw : {"sat", "mm", "hill"}) {
-                const std::size_t kwLen = std::char_traits<char>::length(kw);
-                if (wLower.rfind(kw, 0) == 0 && work.size() > kwLen &&
-                    (std::isspace(static_cast<unsigned char>(work[kwLen])) != 0 ||
-                     work[kwLen] == '(')) {
-                    leadingFactor = accum;
-                    trimmed = std::move(work);
-                    break;
-                }
-            }
-        }
-    }
-
-    std::string lower = toLowerAscii(trimmed);
-    for (const char* kw : {"sat", "mm", "hill"}) {
-        const std::size_t kwLen = std::char_traits<char>::length(kw);
-        if (lower.rfind(kw, 0) == 0 && trimmed.size() > kwLen &&
-            std::isspace(static_cast<unsigned char>(trimmed[kwLen])) != 0) {
-            std::istringstream iss(trimmed.substr(kwLen));
-            std::string tok;
-            std::vector<std::string> toks;
-            while (iss >> tok) toks.push_back(tok);
-            if (!toks.empty() && toks.front().front() != '(') {
-                std::ostringstream norm;
-                norm << trimmed.substr(0, kwLen) << "(";
-                for (std::size_t i = 0; i < toks.size(); ++i) {
-                    if (i > 0) norm << ", ";
-                    norm << toks[i];
-                }
-                norm << ")";
-                trimmed = norm.str();
-            }
-            break;
-        }
-    }
-
-    try {
-        return bng::parser::parseExpression(trimmed);
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-ast::Expression expandTopLevelRateExpression(
-    const ast::Expression& rawExpr,
-    const ast::Rxn& rxn,
-    const std::vector<ast::Function>& functions,
-    const std::unordered_map<std::string, std::size_t>& paramIndex,
-    const std::unordered_map<std::string, std::size_t>& obsIndex,
-    bool& consumedReactants) {
-    consumedReactants = false;
-    if (rawExpr.kind() == ast::ExpressionKind::Function) {
-        const std::string lower = toLowerAscii(rawExpr.name());
-        const auto& reactants = rxn.getReactants();
-        auto spRef = [](std::size_t idx) {
-            return ast::Expression::identifier("__bng_sp_" + std::to_string(idx));
-        };
-        if ((lower == "sat" || lower == "mm" || lower == "hill") && !rawExpr.args().empty()) {
-            std::vector<ast::Expression> args;
-            args.reserve(rawExpr.args().size());
-            for (const auto& a : rawExpr.args()) {
-                args.push_back(inlineModelFunctions(a, functions, paramIndex, obsIndex));
-            }
-            if (lower == "sat") {
-                if (args.size() == 1) {
-                    consumedReactants = true;
-                    return args[0];
-                }
-                if (!reactants.empty()) {
-                    consumedReactants = true;
-                    const std::size_t nDenom = std::min(args.size() - 1, reactants.size());
-                    ast::Expression res = ast::Expression::function("Sat", {args[0], args[1], spRef(reactants[0])});
-                    for (std::size_t ri = 1; ri < nDenom; ++ri) {
-                        auto denom = ast::Expression::binary("+", args[ri + 1], spRef(reactants[ri]));
-                        res = ast::Expression::binary(
-                            "*", std::move(res),
-                            ast::Expression::binary("/", spRef(reactants[ri]), std::move(denom)));
-                    }
-                    for (std::size_t ri = nDenom; ri < reactants.size(); ++ri) {
-                        res = ast::Expression::binary("*", std::move(res), spRef(reactants[ri]));
-                    }
-                    return res;
-                }
-            } else if (lower == "mm" && args.size() >= 2 && (!reactants.empty() || args.size() >= 3)) {
-                consumedReactants = true;
-                if (args.size() >= 3) {
-                    ast::Expression res = ast::Expression::function("Sat", {args[0], args[1], args[2]});
-                    for (std::size_t ri = 1; ri < reactants.size(); ++ri) {
-                        res = ast::Expression::binary("*", std::move(res), spRef(reactants[ri]));
-                    }
-                    return res;
-                }
-                if (reactants.size() >= 2) {
-                    ast::Expression etExpr = spRef(reactants[1]);
-                    for (std::size_t ri = 2; ri < reactants.size(); ++ri) {
-                        etExpr = ast::Expression::binary("+", std::move(etExpr), spRef(reactants[ri]));
-                    }
-                    return ast::Expression::function(
-                        "MM", {args[0], args[1], spRef(reactants[0]), std::move(etExpr)});
-                }
-                return ast::Expression::function("Sat", {args[0], args[1], spRef(reactants[0])});
-            } else if (lower == "hill" && args.size() >= 2 && (!reactants.empty() || args.size() >= 4)) {
-                consumedReactants = true;
-                const auto nExpr = (args.size() >= 3) ? args[2] : ast::Expression::number(1.0);
-                const auto sExpr = (args.size() >= 4) ? args[3] : spRef(reactants[0]);
-                ast::Expression res = ast::Expression::function(
-                    "Hill", {args[0], args[1], nExpr, sExpr});
-                for (std::size_t ri = 1; ri < reactants.size(); ++ri) {
-                    res = ast::Expression::binary("*", std::move(res), spRef(reactants[ri]));
-                }
-                return res;
-            }
-        }
-    }
-    return inlineModelFunctions(rawExpr, functions, paramIndex, obsIndex);
-}
-
 std::string renderExprToMatlab(
     const ast::Expression& expr,
     const std::unordered_map<std::string, std::size_t>& paramIndex,
@@ -386,7 +131,7 @@ std::string renderExprToMatlab(
             return "((" + lhs + ") ^ (" + rhs + "))";
         }
         if (op == "%") {
-            return "mod(" + lhs + ", " + rhs + ")";
+            return "rem(" + lhs + ", " + rhs + ")";
         }
         if (op == "!=" || op == "~=") {
             return "double((" + lhs + ") ~= (" + rhs + "))";
@@ -450,7 +195,7 @@ std::string renderExprToMatlab(
         if (name == "ln" && rendered.size() == 1) return "log(" + rendered[0] + ")";
         if (name == "ceiling" && rendered.size() == 1) return "ceil(" + rendered[0] + ")";
         if (name == "fabs" && rendered.size() == 1) return "abs(" + rendered[0] + ")";
-        if (name == "rint" && rendered.size() == 1) return "round(" + rendered[0] + ")";
+        if (name == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
         if (name == "sum") {
             if (rendered.empty()) return "0";
             std::string acc = "(" + rendered[0];

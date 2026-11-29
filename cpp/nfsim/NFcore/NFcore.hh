@@ -2653,6 +2653,7 @@ namespace NFcore
 			virtual int getDORreactantPosition2() const { throw std::runtime_error("Trying to get DOR reactant Position2 from a reaction that is not of type DOR2!"); };
 
 			virtual bool isNonlinearRateLaw() const { return false; }
+			virtual bool usesPerComplexCountForNonlinearThinning(unsigned int r) const { (void)r; return false; }
 			virtual bool requiresFilteredReactantCounts() const;
 			void applySymmetryFactor(double factor);
 
@@ -2828,6 +2829,25 @@ namespace NFcore
 			void setPermutationSiblings(const vector < vector <ReactionClass *> > &siblings) {
 				permutationSiblings = siblings;
 			}
+			const vector < vector <ReactionClass *> > &getPermutationSiblings() const {
+				return permutationSiblings;
+			}
+			bool hasSiblingComplexCounts() const {
+				for (unsigned int r = 0; r < n_reactants; ++r) {
+					if (nonlinearCountsOncePerComplex(r) && r < permutationSiblings.size() &&
+							!permutationSiblings[r].empty()) {
+						return true;
+					}
+				}
+				return false;
+			}
+			virtual void collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const {
+				(void)reactantIndex;
+				(void)out;
+			}
+			static int complexIdentityKey(Molecule *m) {
+				return (m->getComplexID() >= 0) ? m->getComplexID() : -(m->getUniqueID() + 1);
+			}
 
 			/* Whether fire() may thin a reactant counted once per match back to
 			 * once per complex (see deletesWholeComplex).  Thinning gives each
@@ -2862,6 +2882,7 @@ namespace NFcore
 			void appendConnectedRxn(ReactionClass * rxn);
 			void appendPreConnectedRxn(ReactionClass * rxn);
 			bool isReactionConnected(ReactionClass * rxn);
+			bool isReactionConnectedDirect(ReactionClass * rxn);
 			int getNumConnectedRxns() {return connectedReactions.size();};
 			ReactionClass * getconnectedRxn(int rxn2_id) {return connectedReactions.at(rxn2_id);};
 
@@ -3016,12 +3037,34 @@ namespace NFcore
 			 * rule that permute only that reactant; see setPermutationSiblings(). */
 			vector < vector <ReactionClass *> > permutationSiblings;
 
+			/* Whether reactant r uses per-complex counting specifically because
+			 * a nonlinear Sat/Hill or reactant_N()-dependent MatchOnce rate law
+			 * cannot thin MatchOnce / whole-species deletion in fire(). */
+			bool nonlinearCountsOncePerComplex(unsigned int r) const {
+				if (isPopulationType == 0 || r >= n_reactants || isPopulationType[r]) return false;
+				return usesPerComplexCountForNonlinearThinning(r) && !totalRateFlag &&
+						(matchOncePerReactant[r] || deletesWholeComplex[r]);
+			}
+
+			/* Whether reactant r is counted once per distinct complex without
+			 * thinning in fire(): pure context reactants, or MatchOnce /
+			 * whole-species-deletion reactants of Sat/Hill rate laws (MM fails
+			 * closed on multi-match complexes per upstream NFsim, while
+			 * linear/functional/DOR rate laws thin in fire()). */
+			bool countsOncePerComplex(unsigned int r) const {
+				if (isPopulationType == 0 || r >= n_reactants || isPopulationType[r]) return false;
+				return contextCountsPerComplex[r] || nonlinearCountsOncePerComplex(r);
+			}
+			int countSelfDistinctComplexes(unsigned int reactantIndex) const;
+			int countUnionDistinctComplexes(unsigned int reactantIndex) const;
+			double siblingComplexScaleFactor(int skipReactant1 = -1, int skipReactant2 = -1) const;
+
 			/* Whether fire() thins a pick of reactant r to once per complex: it
 			 * is deleted whole or carries MatchOnce, and is not already counted
-			 * per complex (contextCountsPerComplex) or a population. */
+			 * per complex (countsOncePerComplex) or a population. */
 			bool thinsToOncePerComplex(unsigned int r) const {
 				return (deletesWholeComplex[r] || matchOncePerReactant[r]) &&
-						!contextCountsPerComplex[r] && !isPopulationType[r];
+						!countsOncePerComplex(r) && !isPopulationType[r];
 			}
 
 			/* if population reactants are identical, this is the discrete

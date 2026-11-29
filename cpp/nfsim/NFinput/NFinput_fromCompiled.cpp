@@ -35,6 +35,13 @@ bool createLocalFunction(
     std::vector<std::string>& refTypes, NFcore::System* system,
     std::map<std::string, double>& parameter, TiXmlElement* observables,
     std::map<std::string, int>& allowedStates, bool verbose);
+bool createLocalFunctionWithTfunCounter(
+    std::string name, std::string expression,
+    std::vector<std::string>& argNames, std::vector<std::string>& refNames,
+    std::vector<std::string>& refTypes, NFcore::System* system,
+    std::map<std::string, double>& parameter, TiXmlElement* observables,
+    std::map<std::string, int>& allowedStates, bool verbose,
+    const std::string& tfunLocalCounter);
 
 namespace NFinput {
 namespace {
@@ -101,11 +108,23 @@ bool seedCount(const bng::compile::CompiledModel& model,
                const bng::compile::CompiledSeed& seed,
                const std::map<std::string, double>& overrides,
                int& count, std::string& diagnostic) {
-    auto found = overrides.find(seed.sourcePattern);
-    if (found == overrides.end() && !seed.compartment.empty()) {
-        found = overrides.find("@" + seed.compartment + ":" + seed.sourcePattern);
+    // Look up compartment-qualified keys before bare sourcePattern so a
+    // zeroed species in another compartment does not shadow a seeded compartment.
+    auto found = overrides.end();
+    std::string compName = seed.compartment;
+    if (compName.empty() && seed.compartmentId.has_value()) {
+        if (const auto* decl = model.compartment(*seed.compartmentId)) compName = decl->name;
+    }
+    if (compName.empty() && seed.pattern.compartmentId().has_value()) {
+        if (const auto* decl = model.compartment(*seed.pattern.compartmentId())) compName = decl->name;
+    }
+    if (!compName.empty()) {
+        found = overrides.find("@" + compName + ":" + seed.sourcePattern);
         if (found == overrides.end())
-            found = overrides.find("@" + seed.compartment + "::" + seed.sourcePattern);
+            found = overrides.find("@" + compName + "::" + seed.sourcePattern);
+    }
+    if (found == overrides.end()) {
+        found = overrides.find(seed.sourcePattern);
     }
     std::optional<double> amount = found == overrides.end()
                                        ? seed.evaluatedAmount
@@ -527,20 +546,70 @@ bool configureTableFunction(
         else local->setCounterFromParameter(system, parameter->name);
         return true;
     }
-    if (counter.kind == Kind::ObservableRef && counter.symbol.has_value() &&
-        counter.arguments.empty()) {
+    if (counter.kind == Kind::ObservableRef && counter.symbol.has_value()) {
         const auto* observableDecl = model.observable(
             bng::compile::ObservableId::fromDenseIndex(counter.symbol->index));
         auto* observable = observableDecl == nullptr ? nullptr
                                                      : system->getObservableByName(observableDecl->name);
-        if (observable == nullptr || !configureTarget()) {
-            diagnostic = "TFUN observable counter is not registered";
-            return false;
+        if (counter.arguments.empty()) {
+            if (observable == nullptr || !configureTarget()) {
+                diagnostic = "TFUN observable counter is not registered";
+                return false;
+            }
+            if (global) observable->addReferenceToGlobalFunction(global);
+            if (composite) observable->addReferenceToCompositeFunction(composite);
+            if (local) local->setCounterFromObservable(observable);
+            return true;
         }
-        if (global) observable->addReferenceToGlobalFunction(global);
-        if (composite) observable->addReferenceToCompositeFunction(composite);
-        if (local) local->setCounterFromObservable(observable);
-        return true;
+        if (counter.arguments.size() == 1 &&
+            counter.arguments.front().kind == Kind::LocalRef) {
+            if (observable == nullptr || !configureTarget()) {
+                diagnostic = "TFUN local observable counter is not registered";
+                return false;
+            }
+            const std::string& argName = counter.arguments.front().localName;
+            if (local != nullptr && argName == local->getArgName(0)) {
+                if (!local->setCounterFromLocalObservable(observableDecl->name, 0)) {
+                    diagnostic = "TFUN local observable counter could not bind to local scope";
+                    return false;
+                }
+                return true;
+            }
+            if (composite != nullptr) {
+                int scopeIdx = -1;
+                for (int a = 0; a < composite->getNumOfArgs(); ++a) {
+                    if (composite->getArgName(a) == argName) {
+                        scopeIdx = a;
+                        break;
+                    }
+                }
+                if (scopeIdx < 0) {
+                    diagnostic = "TFUN local observable counter argument '" + argName +
+                                 "' does not match composite function parameters";
+                    return false;
+                }
+                const std::string wrapperPrefix =
+                    "__bng3_local_obs_" + composite->getName() + "_" + observableDecl->name;
+                std::string wrapperName;
+                for (int fi = 0; fi < composite->getNumOfFunctions(); ++fi) {
+                    const std::string candidate = composite->getFunctionName(fi);
+                    if (candidate.rfind(wrapperPrefix, 0) == 0 &&
+                        system->getLocalFunctionByName(candidate) != nullptr) {
+                        wrapperName = candidate;
+                        break;
+                    }
+                }
+                if (wrapperName.empty()) {
+                    diagnostic = "TFUN local observable wrapper function was not registered on composite '" +
+                                 composite->getName() + "'";
+                    return false;
+                }
+                composite->setCounterFromLocalFunction(wrapperName, scopeIdx);
+                return true;
+            }
+        }
+        diagnostic = "TFUN local observable counter requires a declared local argument";
+        return false;
     }
     if (counter.kind == Kind::FunctionRef && counter.symbol.has_value() &&
         counter.arguments.empty() && composite != nullptr) {
@@ -1141,10 +1210,33 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
         std::vector<int> quantities;
         std::vector<int> termGroupIds;
         std::vector<int> templateAutomorphisms;
+        std::vector<NFcore::Compartment*> termSpeciesCompartments;
         for (std::size_t termIdx = 0; termIdx < observable.terms.size(); ++termIdx) {
             const auto& term = observable.terms[termIdx];
             bool hasDisjointSets = false;
             std::string diagnostic;
+            NFcore::Compartment* speciesCompartment = nullptr;
+            bool applyPrefixToMolecules = true;
+            if (term.pattern.compartmentIsPrefix()) {
+                std::string prefixCompName = term.pattern.compartment();
+                if (prefixCompName.empty() && term.pattern.compartmentId().has_value()) {
+                    if (const auto* decl = model.compartment(*term.pattern.compartmentId())) {
+                        prefixCompName = decl->name;
+                    }
+                }
+                if (!prefixCompName.empty()) {
+                    speciesCompartment = system->getCompartment(prefixCompName);
+                    if (speciesCompartment == nullptr) {
+                        std::cerr << "[nfsim/compiled] cannot lower observable '"
+                                  << observable.name << "': unknown compartment '"
+                                  << prefixCompName << "'\n";
+                        return false;
+                    }
+                    if (speciesCompartment->getSpatialDimensions() == 2) {
+                        applyPrefixToMolecules = false;
+                    }
+                }
+            }
             int termAut = 1;
             if (moleculesObservable && moleculesCountUnique) {
                 const std::size_t aut = countPatternDescriptorAutomorphisms(term.pattern);
@@ -1197,7 +1289,8 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 std::vector<NFcore2::RuntimeComponentNames> assignments;
                 if (!NFcore2::lowerPatternToNFsimPermutations(
                         term.pattern, *system, symmetricSites, builds, assignments,
-                        hasDisjointSets, suggestedTraversalLimit, diagnostic) ||
+                        hasDisjointSets, suggestedTraversalLimit, diagnostic,
+                        applyPrefixToMolecules) ||
                     builds.empty()) {
                     std::cerr << "[nfsim/compiled] cannot lower observable '"
                               << observable.name << "': " << diagnostic << "\n";
@@ -1215,12 +1308,14 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                     quantities.push_back(term.quantity);
                     termGroupIds.push_back(static_cast<int>(termIdx));
                     templateAutomorphisms.push_back(termAut);
+                    termSpeciesCompartments.push_back(speciesCompartment);
                 }
             } else {
                 std::vector<NFcore::TemplateMolecule*> lowered;
                 if (!NFcore2::lowerPatternToNFsim(
                         term.pattern, *system, lowered, hasDisjointSets,
-                        suggestedTraversalLimit, diagnostic) || lowered.empty()) {
+                        suggestedTraversalLimit, diagnostic,
+                        applyPrefixToMolecules) || lowered.empty()) {
                     std::cerr << "[nfsim/compiled] cannot lower observable '"
                               << observable.name << "': " << diagnostic << "\n";
                     return false;
@@ -1230,6 +1325,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 quantities.push_back(term.quantity);
                 termGroupIds.push_back(static_cast<int>(termIdx));
                 templateAutomorphisms.push_back(termAut);
+                termSpeciesCompartments.push_back(speciesCompartment);
             }
             if (hasDisjointSets || !term.relation.empty()) system->setUsingComplex(true);
         }
@@ -1245,6 +1341,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 created = new NFcore::MoleculesObservable(observable.name, roots);
             }
             created->setTermGroupIds(termGroupIds);
+            created->setTermSpeciesCompartments(termSpeciesCompartments);
             if (moleculesCountUnique) {
                 created->setCountUnique(true);
                 created->setTemplateAutomorphisms(templateAutomorphisms);
@@ -1263,6 +1360,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
             created = new NFcore::SpeciesObservable(
                 observable.name, roots, relations, quantities);
             created->setTermGroupIds(termGroupIds);
+            created->setTermSpeciesCompartments(termSpeciesCompartments);
             if (speciesCountUnique) {
                 created->setCountUnique(true);
             }
@@ -1706,6 +1804,7 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
             return false;
         }
         bng::compile::energy::BarrierTable barrierTable;
+        std::vector<NFcore::EnergyFunction::BarrierEntry> barrierEntries;
         for (const auto& barrier : model.barrierFactors()) {
             const std::string label =
                 barrier.label.empty() ? "barrier_" + std::to_string(barrier.index + 1)
@@ -1729,6 +1828,12 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
                 delete energyFunction;
                 return false;
             }
+            NFcore::EnergyFunction::BarrierEntry entry;
+            entry.key = barrier.reactionCenter;
+            entry.label = label;
+            entry.staticValue = *barrier.evaluatedValue;
+            entry.evaluator = makeLiveCompiledParamEvaluator(model, barrier.expression);
+            barrierEntries.push_back(std::move(entry));
             if (verbose) {
                 std::cerr << "[nfsim/compiled] barrier pattern " << label << " = "
                           << *barrier.evaluatedValue << " on "
@@ -1736,12 +1841,155 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
             }
         }
         energyFunction->setBarrierTable(std::move(barrierTable));
+        energyFunction->setBarrierEntries(std::move(barrierEntries));
     }
 
     system->setEnergyFunction(energyFunction);
     return true;
 }
 
+
+bool registerGlobalObservableAlias(
+    NFcore::System* system,
+    const std::string& ownerName,
+    const std::string& observableName,
+    std::size_t& aliasIndex,
+    std::string& aliasName) {
+    aliasName = "__bng3_function_observable_" + ownerName + "_" +
+                std::to_string(aliasIndex++);
+    std::size_t aliasSuffix = 1;
+    while (system->getGlobalFunctionByName(aliasName) != nullptr ||
+           system->getCompositeFunctionByName(aliasName) != nullptr ||
+           system->getLocalFunctionByName(aliasName) != nullptr) {
+        aliasName = "__bng3_function_observable_" + ownerName + "_" +
+                    std::to_string(aliasIndex - 1) + "_" +
+                    std::to_string(aliasSuffix++);
+    }
+    std::vector<std::string> references{observableName};
+    std::vector<std::string> referenceTypes{"Observable"};
+    std::vector<std::string> noParameters;
+    auto* alias = new NFcore::GlobalFunction(
+        aliasName, observableName, references, referenceTypes, noParameters, system);
+    if (!system->addGlobalFunction(alias)) {
+        delete alias;
+        return false;
+    }
+    return true;
+}
+
+bool registerLocalObservableWrapper(
+    NFcore::System* system,
+    const std::string& ownerName,
+    const std::string& observableName,
+    std::map<std::string, double>& legacyParameters,
+    std::map<std::string, int>& legacyAllowedStates,
+    bool verbose,
+    std::string& wrapperName) {
+    wrapperName = "__bng3_local_obs_" + ownerName + "_" + observableName;
+    std::size_t suffix = 1;
+    while (system->getGlobalFunctionByName(wrapperName) != nullptr ||
+           system->getCompositeFunctionByName(wrapperName) != nullptr ||
+           system->getLocalFunctionByName(wrapperName) != nullptr) {
+        wrapperName = "__bng3_local_obs_" + ownerName + "_" + observableName +
+                      "_" + std::to_string(suffix++);
+    }
+    std::vector<std::string> argNames{"__arg"};
+    std::vector<std::string> refNames{observableName, "__arg"};
+    std::vector<std::string> refTypes{"Observable", "Local"};
+    if (observableName.size() < std::string("__arg").size()) {
+        std::swap(refNames[0], refNames[1]);
+        std::swap(refTypes[0], refTypes[1]);
+    }
+    return ::createLocalFunction(
+               wrapperName, observableName + "(__arg)", argNames, refNames,
+               refTypes, system, legacyParameters, nullptr, legacyAllowedStates,
+               verbose) &&
+           system->getLocalFunctionByName(wrapperName) != nullptr;
+}
+
+void collectScopedAndUnscopedObservables(
+    const bng::compile::CompiledModel& model,
+    const bng::compile::ResolvedExpression& expr,
+    const std::vector<std::string>& localArgNames,
+    std::set<std::string>& unscopedObs,
+    std::set<std::string>& scopedObs,
+    bool& invalidObsCall) {
+    using Kind = bng::compile::ResolvedExpressionKind;
+    if (expr.kind == Kind::ObservableRef && expr.symbol.has_value()) {
+        const auto* o = model.observable(
+            bng::compile::ObservableId::fromDenseIndex(expr.symbol->index));
+        if (o == nullptr) {
+            invalidObsCall = true;
+            return;
+        }
+        if (expr.arguments.empty()) {
+            unscopedObs.insert(o->name);
+        } else if (expr.arguments.size() == 1 &&
+                   expr.arguments.front().kind == Kind::LocalRef &&
+                   std::find(localArgNames.begin(), localArgNames.end(),
+                             expr.arguments.front().localName) != localArgNames.end()) {
+            scopedObs.insert(o->name);
+        } else {
+            invalidObsCall = true;
+            return;
+        }
+    }
+    for (const auto& child : expr.arguments) {
+        collectScopedAndUnscopedObservables(
+            model, child, localArgNames, unscopedObs, scopedObs, invalidObsCall);
+    }
+}
+
+std::string replaceScopedObservableCalls(
+    const std::string& expression,
+    const std::map<std::string, std::string>& wrappers,
+    const std::vector<std::string>& localArgNames) {
+    if (wrappers.empty()) return expression;
+    std::string result;
+    result.reserve(expression.size());
+    std::size_t index = 0;
+    while (index < expression.size()) {
+        const unsigned char first = static_cast<unsigned char>(expression[index]);
+        if (!std::isalpha(first) && expression[index] != '_') {
+            result.push_back(expression[index++]);
+            continue;
+        }
+        const std::size_t start = index++;
+        while (index < expression.size()) {
+            const unsigned char current = static_cast<unsigned char>(expression[index]);
+            if (!std::isalnum(current) && expression[index] != '_') break;
+            ++index;
+        }
+        const std::string token = expression.substr(start, index - start);
+        const auto found = wrappers.find(token);
+        if (found == wrappers.end()) {
+            result.append(expression, start, index - start);
+            continue;
+        }
+        std::size_t lookahead = index;
+        while (lookahead < expression.size() &&
+               std::isspace(static_cast<unsigned char>(expression[lookahead]))) ++lookahead;
+        if (lookahead < expression.size() && expression[lookahead] == '(') {
+            const std::size_t close = expression.find(')', lookahead);
+            if (close != std::string::npos && close > lookahead) {
+                std::string inside = expression.substr(lookahead + 1, close - lookahead - 1);
+                const auto firstNonWs = inside.find_first_not_of(" \t\r\n");
+                if (firstNonWs != std::string::npos) {
+                    inside.erase(0, firstNonWs);
+                    inside.erase(inside.find_last_not_of(" \t\r\n") + 1);
+                    if (std::find(localArgNames.begin(), localArgNames.end(), inside) != localArgNames.end()) {
+                        result += found->second;
+                        result += "(" + inside + ")";
+                        index = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        result.append(expression, start, index - start);
+    }
+    return result;
+}
 
 bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
                               NFcore::System* system, bool verbose,
@@ -1755,10 +2003,11 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
         // composites.
         if (function.arguments.empty() && isReactantCountName(function.name)) continue;
         if (function.name.empty() || !declared.insert(function.name).second ||
-            function.arguments.size() > 1 ||
             system->getGlobalFunctionByName(function.name) != nullptr ||
             system->getCompositeFunctionByName(function.name) != nullptr ||
             system->getLocalFunctionByName(function.name) != nullptr) {
+            std::cerr << "[nfsim/compiled] duplicate or invalid function declaration '"
+                      << function.name << "'\n";
             return false;
         }
     }
@@ -1771,19 +2020,34 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
     std::map<std::string, int> legacyAllowedStates;
 
     std::vector<const bng::compile::CompiledFunction*> deferredLocalComposites;
-    // Build plain one-argument local functions first. A model-function call in
-    // the expression makes the function a nested local composite and is
-    // handled after base globals/locals are registered.
+    // Build plain one-argument local functions first. Any function-call
+    // dependency (including reactant_N()) or multi-argument local function
+    // is built as a local composite after base globals/locals are registered.
     for (const auto& function : model.functions()) {
         if (function.arguments.empty()) continue;
         ExpressionDependencies deps;
         collectDependencies(model, function.expression, deps);
-        bool hasModelFunctionDependency = false;
-        for (const auto& name : deps.functions)
-            if (!isReactantCountName(name)) hasModelFunctionDependency = true;
-        if (hasModelFunctionDependency) {
+        if (!deps.functions.empty() || function.arguments.size() > 1) {
             deferredLocalComposites.push_back(&function);
             continue;
+        }
+
+        std::vector<const bng::compile::ResolvedExpression*> tables;
+        collectTableFunctions(function.expression, tables);
+        if (tables.size() > 1) return false;
+        std::string tfunLocalCounter;
+        if (tables.size() == 1 &&
+            tables.front()->arguments.size() == 1 &&
+            tables.front()->arguments.front().kind == bng::compile::ResolvedExpressionKind::ObservableRef &&
+            tables.front()->arguments.front().symbol.has_value() &&
+            tables.front()->arguments.front().arguments.size() == 1 &&
+            tables.front()->arguments.front().arguments.front().kind == bng::compile::ResolvedExpressionKind::LocalRef &&
+            tables.front()->arguments.front().arguments.front().localName == function.arguments.front()) {
+            const auto* obsDecl = model.observable(
+                bng::compile::ObservableId::fromDenseIndex(
+                    tables.front()->arguments.front().symbol->index));
+            if (obsDecl == nullptr) return false;
+            tfunLocalCounter = obsDecl->name + "(" + function.arguments.front() + ")";
         }
 
         bool renderOk = true;
@@ -1805,19 +2069,17 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
             referenceTypes.push_back(type);
         }
         auto argumentNames = function.arguments;
-        if (!::createLocalFunction(function.name, expression, argumentNames,
+        if (!::createLocalFunctionWithTfunCounter(
+                function.name, expression, argumentNames,
                 referenceNames, referenceTypes, system, legacyParameters, nullptr,
-                legacyAllowedStates, verbose)) return false;
+                legacyAllowedStates, verbose, tfunLocalCounter)) return false;
         auto* local = system->getLocalFunctionByName(function.name);
         if (local == nullptr) return false;
-        std::vector<const bng::compile::ResolvedExpression*> tables;
-        collectTableFunctions(function.expression, tables);
-        if (tables.size() > 1) return false;
         if (!tables.empty()) {
             std::string diagnostic;
             if (!configureTableFunction(model, *tables.front(), sourcePath, system,
                                         nullptr, nullptr, local, diagnostic)) {
-                if (verbose) std::cerr << "[nfsim/compiled] " << diagnostic << "\n";
+                std::cerr << "[nfsim/compiled] " << diagnostic << "\n";
                 return false;
             }
         }
@@ -1900,26 +2162,9 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
                 std::map<std::string, std::string> observableAliases;
                 std::size_t aliasIndex = 1;
                 for (const auto& observableName : it->deps.observables) {
-                    std::string aliasName = "__bng3_function_observable_" +
-                                            it->function->name + "_" +
-                                            std::to_string(aliasIndex++);
-                    std::size_t aliasSuffix = 1;
-                    while (system->getGlobalFunctionByName(aliasName) != nullptr ||
-                           system->getCompositeFunctionByName(aliasName) != nullptr ||
-                           system->getLocalFunctionByName(aliasName) != nullptr) {
-                        aliasName = "__bng3_function_observable_" +
-                                    it->function->name + "_" +
-                                    std::to_string(aliasIndex - 1) + "_" +
-                                    std::to_string(aliasSuffix++);
-                    }
-                    std::vector<std::string> references{observableName};
-                    std::vector<std::string> referenceTypes{"Observable"};
-                    std::vector<std::string> noParameters;
-                    auto* alias = new NFcore::GlobalFunction(
-                        aliasName, observableName, references, referenceTypes,
-                        noParameters, system);
-                    if (!system->addGlobalFunction(alias)) {
-                        delete alias;
+                    std::string aliasName;
+                    if (!registerGlobalObservableAlias(
+                            system, it->function->name, observableName, aliasIndex, aliasName)) {
                         return false;
                     }
                     observableAliases.emplace(observableName, std::move(aliasName));
@@ -1965,49 +2210,119 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
     }
     if (!pending.empty()) return false;
 
-    // Build one-level nested local functions as CompositeFunctions once their
-    // plain local/global dependencies exist. This keeps local semantics in the
-    // compiled model and avoids reparsing BNGL expression text.
-    for (const auto* function : deferredLocalComposites) {
-        ExpressionDependencies deps;
-        collectDependencies(model, function->expression, deps);
-        if (!deps.observables.empty()) return false;
-        for (const auto& dependency : deps.functions) {
-            if (isReactantCountName(dependency)) continue;
-            if (system->getLocalFunctionByName(dependency) == nullptr &&
-                system->getGlobalFunctionByName(dependency) == nullptr &&
-                system->getCompositeFunctionByName(dependency) == nullptr)
-                return false;
-        }
-        bool ok = true;
-        const auto expression = expressionText(model, function->expression, ok);
-        if (!ok) return false;
-        std::vector<std::string> functionsCalled(deps.functions.begin(), deps.functions.end());
-        auto argumentNames = function->arguments;
-        std::vector<std::string> parameterNames(deps.parameters.begin(), deps.parameters.end());
-        auto* composite = new NFcore::CompositeFunction(
-            system, function->name, expression, functionsCalled,
-            argumentNames, parameterNames);
-        std::vector<const bng::compile::ResolvedExpression*> tables;
-        collectTableFunctions(function->expression, tables);
-        if (tables.size() > 1) { delete composite; return false; }
-        if (!tables.empty()) {
-            std::string diagnostic;
-            if (!configureTableFunction(model, *tables.front(), sourcePath, system,
-                                        nullptr, composite, nullptr, diagnostic)) {
-                delete composite; return false;
+    // Build nested local composite functions (including those mixing global
+    // observables, local observables, and reactant_N() counts) once their
+    // dependencies exist.
+    bool deferredProgress = true;
+    while (!deferredLocalComposites.empty() && deferredProgress) {
+        deferredProgress = false;
+        for (auto it = deferredLocalComposites.begin(); it != deferredLocalComposites.end();) {
+            const auto* function = *it;
+            ExpressionDependencies deps;
+            collectDependencies(model, function->expression, deps);
+            const bool functionsReady = std::all_of(
+                deps.functions.begin(), deps.functions.end(),
+                [&](const auto& dependency) {
+                    return isReactantCountName(dependency) ||
+                           system->getLocalFunctionByName(dependency) != nullptr ||
+                           system->getGlobalFunctionByName(dependency) != nullptr ||
+                           system->getCompositeFunctionByName(dependency) != nullptr;
+                });
+            if (!functionsReady) {
+                ++it;
+                continue;
             }
+
+            std::set<std::string> unscopedObs;
+            std::set<std::string> scopedObs;
+            bool invalidObsCall = false;
+            collectScopedAndUnscopedObservables(
+                model, function->expression, function->arguments,
+                unscopedObs, scopedObs, invalidObsCall);
+            std::vector<const bng::compile::ResolvedExpression*> tables;
+            collectTableFunctions(function->expression, tables);
+            if (tables.size() > 1) {
+                std::cerr << "[nfsim/compiled] function '" << function->name
+                          << "' uses multiple TFUN calls, which is unsupported\n";
+                return false;
+            }
+            if (!tables.empty()) {
+                collectScopedAndUnscopedObservables(
+                    model, tables.front()->arguments.front(), function->arguments,
+                    unscopedObs, scopedObs, invalidObsCall);
+            }
+            if (invalidObsCall) {
+                std::cerr << "[nfsim/compiled] function '" << function->name
+                          << "' has an invalid observable argument call\n";
+                return false;
+            }
+
+            bool ok = true;
+            std::string expression = expressionText(model, function->expression, ok);
+            if (!ok) return false;
+
+            std::vector<std::string> functionsCalled;
+            for (const auto& dependency : deps.functions) {
+                if (!isReactantCountName(dependency)) {
+                    functionsCalled.push_back(dependency);
+                }
+            }
+
+            std::map<std::string, std::string> localWrappers;
+            for (const auto& obsName : scopedObs) {
+                std::string wrapperName;
+                if (!registerLocalObservableWrapper(
+                        system, function->name, obsName, legacyParameters,
+                        legacyAllowedStates, verbose, wrapperName)) {
+                    return false;
+                }
+                localWrappers.emplace(obsName, wrapperName);
+                functionsCalled.push_back(std::move(wrapperName));
+            }
+            expression = replaceScopedObservableCalls(
+                expression, localWrappers, function->arguments);
+
+            std::map<std::string, std::string> globalAliases;
+            std::size_t aliasIndex = 1;
+            for (const auto& obsName : unscopedObs) {
+                std::string aliasName;
+                if (!registerGlobalObservableAlias(
+                        system, function->name, obsName, aliasIndex, aliasName)) {
+                    return false;
+                }
+                globalAliases.emplace(obsName, aliasName);
+                functionsCalled.push_back(std::move(aliasName));
+            }
+            expression = replaceCompiledObservableNames(expression, globalAliases);
+
+            auto argumentNames = function->arguments;
+            std::vector<std::string> parameterNames(deps.parameters.begin(), deps.parameters.end());
+            auto* composite = new NFcore::CompositeFunction(
+                system, function->name, expression, functionsCalled,
+                argumentNames, parameterNames);
+            if (!tables.empty()) {
+                std::string diagnostic;
+                if (!configureTableFunction(model, *tables.front(), sourcePath, system,
+                                            nullptr, composite, nullptr, diagnostic)) {
+                    std::cerr << "[nfsim/compiled] " << diagnostic << "\n";
+                    delete composite;
+                    return false;
+                }
+            }
+            if (!system->addCompositeFunction(composite)) { delete composite; return false; }
+            for (const auto& callee : functionsCalled) {
+                system->addFunctionReference(function->name, callee);
+            }
+            if (deps.usesTime && tables.empty()) {
+                composite->setCounterFromTime(system);
+                system->setHasTimeDependentFunctions(true);
+            }
+            built.insert(function->name);
+            it = deferredLocalComposites.erase(it);
+            deferredProgress = true;
         }
-        if (!system->addCompositeFunction(composite)) { delete composite; return false; }
-        for (const auto& callee : functionsCalled) {
-            system->addFunctionReference(function->name, callee);
-        }
-        if (deps.usesTime && tables.empty()) {
-            composite->setCounterFromTime(system);
-            system->setHasTimeDependentFunctions(true);
-        }
-        built.insert(function->name);
     }
+    if (!deferredLocalComposites.empty()) return false;
 
     system->finalizeCompositeFunctions();
     return true;

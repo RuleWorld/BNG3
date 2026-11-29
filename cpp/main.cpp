@@ -47,11 +47,12 @@ ParseResult parseFile(const std::string& path) {
 }
 
 void printUsage() {
-    std::cerr << "Usage: bng_cpp [--check] [--verbose] [--version] [--outdir DIR] [--console|-i] [--parallel JOBS] [--parallel-dir DIR] <model1.bngl> [model2.bngl ...]\n";
-    std::cerr << "  --outdir DIR    Write output files into DIR (alias: --output_dir)\n";
-    std::cerr << "  --console, -i   Enter interactive console mode\n";
-    std::cerr << "  --parallel JOBS Run independent models in isolated child processes (alias: --jobs)\n";
-    std::cerr << "  --parallel-dir DIR  Store isolated job outputs under DIR\n";
+    std::cerr << "Usage: bng_cpp [--check] [--verbose] [--version] [--outdir DIR] [--allow-external-reads] [--console|-i] [--parallel JOBS] [--parallel-dir DIR] <model1.bngl> [model2.bngl ...]\n";
+    std::cerr << "  --outdir DIR            Write output files into DIR (alias: --output_dir)\n";
+    std::cerr << "  --allow-external-reads  Allow reading input files outside the model directory\n";
+    std::cerr << "  --console, -i           Enter interactive console mode\n";
+    std::cerr << "  --parallel JOBS         Run independent models in isolated child processes (alias: --jobs)\n";
+    std::cerr << "  --parallel-dir DIR      Store isolated job outputs under DIR\n";
 }
 
 bool parsePositiveSize(const std::string& value, std::size_t& result) {
@@ -81,6 +82,7 @@ int main(int argc, char** argv) {
     bool checkOnly = false;
     bool verbose = false;
     bool consoleMode = false;
+    bool allowExternalReads = false;
     std::size_t parallelJobs = 0;
     std::filesystem::path parallelDirectory;
     std::filesystem::path outputDirectory;
@@ -94,6 +96,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verbose") {
             verbose = true;
+            continue;
+        }
+        if (arg == "--allow-external-reads") {
+            allowExternalReads = true;
             continue;
         }
         if (arg == "--version") {
@@ -200,6 +206,7 @@ int main(int argc, char** argv) {
         options.outputRoot = parallelDirectory;
         options.checkOnly = checkOnly;
         options.verbose = verbose;
+        options.allowExternalReads = allowExternalReads;
         for (const auto& input : inputs) options.inputs.emplace_back(input);
         return bng::cli::runParallelBatch(options);
     }
@@ -245,12 +252,12 @@ int main(int argc, char** argv) {
                     std::cerr << "[bng_cpp] executing actions for " << input << '\n';
                 }
                 try {
-                    std::filesystem::path dispatchPath = input;
                     if (!outputDirectory.empty()) {
                         std::filesystem::create_directories(outputDirectory);
-                        dispatchPath = outputDirectory / std::filesystem::path(input).filename();
                     }
-                    bng::actions::ActionDispatch::execute(*result.model, dispatchPath, verbose);
+                    bng::actions::ActionDispatch::execute(
+                        *result.model, input, verbose, outputDirectory,
+                        allowExternalReads, /*confineExternalAbsoluteReads=*/true);
                 } catch (const std::exception& ex) {
                     std::cerr << input << ": action execution failed: " << ex.what() << '\n';
                     ++failures;

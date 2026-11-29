@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -9,24 +10,33 @@ namespace bng::parser {
 
 namespace {
 
+constexpr std::string_view kKeywordIdentPrefix = "__bng3_kw_";
+
+std::string unmangleKeywordIdent(std::string name) {
+    if (name.rfind(kKeywordIdentPrefix, 0) == 0) {
+        return name.substr(kKeywordIdentPrefix.size());
+    }
+    return name;
+}
+
 std::string moleculePatternName(BNGParser::Molecule_patternContext* ctx) {
     if (ctx->STRING() != nullptr) {
-        return ctx->STRING()->getText();
+        return unmangleKeywordIdent(ctx->STRING()->getText());
     }
     if (ctx->keyword_as_mol_name() != nullptr) {
-        return ctx->keyword_as_mol_name()->getText();
+        return unmangleKeywordIdent(ctx->keyword_as_mol_name()->getText());
     }
-    return ctx->getText();
+    return unmangleKeywordIdent(ctx->getText());
 }
 
 std::string componentPatternName(BNGParser::Component_patternContext* ctx) {
     if (ctx->STRING() != nullptr) {
-        return ctx->STRING()->getText();
+        return unmangleKeywordIdent(ctx->STRING()->getText());
     }
     if (ctx->INT() != nullptr) {
         return ctx->INT()->getText();
     }
-    return ctx->keyword_as_component_name()->getText();
+    return unmangleKeywordIdent(ctx->keyword_as_component_name()->getText());
 }
 
 const bng::ast::MoleculeType* findMoleculeType(const bng::ast::Model& model, const std::string& name) {
@@ -56,7 +66,7 @@ bng::ast::MoleculeType inferMoleculeTypeFromPattern(BNGParser::Molecule_patternC
         for (auto* componentPattern : componentList->component_pattern()) {
             std::vector<std::string> states;
             for (auto* state : componentPattern->state_value()) {
-                states.push_back(state->getText());
+                states.push_back(unmangleKeywordIdent(state->getText()));
             }
             components.push_back({componentPatternName(componentPattern), std::move(states)});
         }
@@ -119,7 +129,7 @@ BNGcore::PatternGraph buildPatternGraph(
         std::string molComp;
         if (moleculePattern->molecule_compartment() != nullptr) {
             // Compartment inside molecule_pattern (e.g., A@CYT(...))
-            molComp = moleculePattern->molecule_compartment()->STRING()->getText();
+            molComp = unmangleKeywordIdent(moleculePattern->molecule_compartment()->STRING()->getText());
         } else {
             // Compartment at species_def level after this molecule (e.g., A(...)@CYT)
             const auto moleculeEnd = moleculePattern->getStop()->getTokenIndex();
@@ -136,7 +146,7 @@ BNGcore::PatternGraph buildPatternGraph(
                 });
             if (suffixCompartment != speciesMolComps.end() &&
                 *suffixCompartment != nullptr) {
-                molComp = (*suffixCompartment)->STRING()->getText();
+                molComp = unmangleKeywordIdent((*suffixCompartment)->STRING()->getText());
             }
         }
         if (!molComp.empty()) {
@@ -158,7 +168,9 @@ BNGcore::PatternGraph buildPatternGraph(
                 const auto& runtimeStateType = componentNode->get_type().get_state_type();
                 if (const auto* labelStateType = dynamic_cast<const BNGcore::LabelStateType*>(&runtimeStateType)) {
                     if (!componentPattern->state_value().empty()) {
-                        BNGcore::LabelState state(*labelStateType, componentPattern->state_value().front()->getText());
+                        BNGcore::LabelState state(
+                            *labelStateType,
+                            unmangleKeywordIdent(componentPattern->state_value().front()->getText()));
                         componentNode->set_state(state);
                     } else {
                         // No state specified in pattern → wildcard (matches any state)
@@ -171,7 +183,7 @@ BNGcore::PatternGraph buildPatternGraph(
                 bool handledBond = false;
                 for (auto* bondSpec : componentPattern->bond_spec()) {
                     if (bondSpec->bond_id() != nullptr) {
-                        const auto bondId = bondSpec->bond_id()->getText();
+                        const auto bondId = unmangleKeywordIdent(bondSpec->bond_id()->getText());
                         auto* bondNode = bondNodesById[bondId];
                         if (bondNode == nullptr) {
                             BNGcore::Node bondNodeValue(BNGcore::BOND_NODE_TYPE);
@@ -223,7 +235,7 @@ BNGcore::PatternGraph buildPatternGraph(
                     if (!tag.empty() && tag[0] == '%') {
                         tag = tag.substr(1);
                     }
-                    componentNode->set_label_tag(tag);
+                    componentNode->set_label_tag(unmangleKeywordIdent(tag));
                 }
             }
         }
@@ -242,7 +254,7 @@ std::string extractSpeciesCompartment(BNGParser::Species_defContext* ctx) {
         // There's a prefix compartment annotation (@COMP:)
         const auto& strings = ctx->STRING();
         if (!strings.empty()) {
-            return strings[0]->getText();
+            return unmangleKeywordIdent(strings[0]->getText());
         }
     }
 
@@ -254,7 +266,7 @@ std::string extractSpeciesCompartment(BNGParser::Species_defContext* ctx) {
     // override.
     const std::size_t prefixAtCount = (ctx->COLON() != nullptr) ? 1u : 0u;
     if (ctx->AT().size() > prefixAtCount && !ctx->STRING().empty()) {
-        return ctx->STRING().back()->getText();
+        return unmangleKeywordIdent(ctx->STRING().back()->getText());
     }
 
     // Finally, infer from per-molecule compartments (both `A@C(...)` and
@@ -272,7 +284,7 @@ std::string extractSpeciesCompartment(BNGParser::Species_defContext* ctx) {
         std::string molCompartment;
         if (molPattern->molecule_compartment() != nullptr &&
             molPattern->molecule_compartment()->STRING() != nullptr) {
-            molCompartment = molPattern->molecule_compartment()->STRING()->getText();
+            molCompartment = unmangleKeywordIdent(molPattern->molecule_compartment()->STRING()->getText());
         } else {
             const auto moleculeEnd = molPattern->getStop()->getTokenIndex();
             const auto nextMoleculeStart = mi + 1 < moleculePatterns.size()
@@ -289,7 +301,7 @@ std::string extractSpeciesCompartment(BNGParser::Species_defContext* ctx) {
             if (suffixCompartment != speciesMolComps.end() &&
                 *suffixCompartment != nullptr &&
                 (*suffixCompartment)->STRING() != nullptr) {
-                molCompartment = (*suffixCompartment)->STRING()->getText();
+                molCompartment = unmangleKeywordIdent((*suffixCompartment)->STRING()->getText());
             }
         }
 

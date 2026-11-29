@@ -4730,15 +4730,18 @@ bool addSpeciesFromAstWithOverrides(
         }
         std::string diagnostic;
         int count = 0;
-        std::vector<std::string> overrideKeys = {
-            seed.getPattern(), seed.getGraph().get_BNG2_string()};
+        std::vector<std::string> overrideKeys;
         if (!seed.getCompartment().empty()) {
             const auto& compartment = seed.getCompartment();
             overrideKeys.push_back("@" + compartment + "::" + seed.getPattern());
             overrideKeys.push_back("@" + compartment + ":" + seed.getPattern());
             overrideKeys.push_back(
                 "@" + compartment + "::" + seed.getGraph().get_BNG2_string());
+            overrideKeys.push_back(
+                "@" + compartment + ":" + seed.getGraph().get_BNG2_string());
         }
+        overrideKeys.push_back(seed.getPattern());
+        overrideKeys.push_back(seed.getGraph().get_BNG2_string());
 
         auto overrideIt = seedAmountOverrides.end();
         for (const auto& key : overrideKeys) {
@@ -6318,6 +6321,24 @@ System* buildSystemFromAstWithSeedOverrides(
     if (std::getenv("BNG_NFSIM_FORCE_XML")) {
         if (verbose) std::cerr << "[nfsim/ast] BNG_NFSIM_FORCE_XML set -> XML path\n";
         return fail("BNG_NFSIM_FORCE_XML is set; the XML path was requested explicitly");
+    }
+
+    if (!useComplex) {
+        for (const auto& rule : compiledModel.rules()) {
+            const bool hasComplexModifier = std::any_of(
+                rule.modifiers().begin(), rule.modifiers().end(),
+                [](const bng::compile::CompiledModifier& modifier) {
+                    return modifier.kind == bng::compile::ModifierKind::MatchOnce ||
+                           modifier.kind == bng::compile::ModifierKind::MoveConnected;
+                });
+            if (hasComplexModifier ||
+                !rule.forward().wholeSpeciesDeletions.empty() ||
+                (rule.reverse().has_value() &&
+                 !rule.reverse()->wholeSpeciesDeletions.empty())) {
+                useComplex = true;
+                break;
+            }
+        }
     }
 
     System* s = new System(name.empty() ? "model" : name,

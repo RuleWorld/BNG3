@@ -1,4 +1,5 @@
 #pragma once
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
@@ -75,6 +76,7 @@ public:
     void setVersion(std::string version);
     void setSubstanceUnits(std::string units);
     void setModelName(std::string modelName);
+    void setSourcePath(std::filesystem::path sourcePath);
     void setOption(std::string key, std::string value);
     void validateAbsoluteFluxRuleMetadata() const;
     void defineUnit(std::string id, std::string expression);
@@ -122,6 +124,7 @@ public:
     const std::string& getVersion() const;
     const std::string& getSubstanceUnits() const;
     const std::string& getModelName() const;
+    const std::filesystem::path& getSourcePath() const;
     const std::map<std::string, std::string>& getOptions() const;
     const units::UnitSystem& getUnitSystem() const;
     const std::map<std::string, std::string>& getUnitDefaults() const;
@@ -151,6 +154,7 @@ private:
     std::string version_;
     std::string substanceUnits_;
     std::string modelName_;
+    std::filesystem::path sourcePath_;
     std::map<std::string, std::string> options_;
     units::UnitSystem unitSystem_;
     std::map<std::string, std::string> unitDefaults_;

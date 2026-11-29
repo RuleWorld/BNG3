@@ -136,6 +136,10 @@ void Model::setModelName(std::string modelName) {
     modelName_ = std::move(modelName);
 }
 
+void Model::setSourcePath(std::filesystem::path sourcePath) {
+    sourcePath_ = std::move(sourcePath);
+}
+
 void Model::setOption(std::string key, std::string value) {
     // Single validation seam. Both entry points reach here: the parser's
     // inline setOption handling (parser/BNGAstVisitor.cpp) and the action
@@ -368,6 +372,9 @@ void Model::merge(Model& other) {
     for (const auto& [key, value] : other.getOptions()) {
         options_[key] = value;
     }
+    if (sourcePath_.empty() && !other.getSourcePath().empty()) {
+        sourcePath_ = other.getSourcePath();
+    }
 }
 
 const std::vector<Compartment>& Model::getCompartments() const {
@@ -510,6 +517,10 @@ const std::string& Model::getSubstanceUnits() const {
 
 const std::string& Model::getModelName() const {
     return modelName_;
+}
+
+const std::filesystem::path& Model::getSourcePath() const {
+    return sourcePath_;
 }
 
 const std::map<std::string, std::string>& Model::getOptions() const {

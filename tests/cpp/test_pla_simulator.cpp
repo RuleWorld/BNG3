@@ -59,14 +59,9 @@ TEST_CASE("PlaConfig parsing", "[PlaSimulator]") {
         REQUIRE_THAT(config.w, Catch::Matchers::WithinAbs(0.5, 1e-6));
     }
 
-    SECTION("Handling malformed inputs gracefully") {
-        PlaConfig c1 = PlaConfig::parse("invalidMethod|pre-neg:sb|eps=0.05");
-        REQUIRE(c1.method == PlaConfig::Method::fEuler);
-
-        PlaConfig c2 = PlaConfig::parse("||eps=invalid,tau=malformed,p=2");
-        REQUIRE_THAT(c2.eps, Catch::Matchers::WithinAbs(0.03, 1e-6));
-        REQUIRE_THAT(c2.fixedTau, Catch::Matchers::WithinAbs(0.0, 1e-6));
-        REQUIRE_THAT(c2.p, Catch::Matchers::WithinAbs(2.0, 1e-6));
+    SECTION("Handling malformed inputs fails closed") {
+        REQUIRE_THROWS(PlaConfig::parse("invalidMethod|pre-neg:sb|eps=0.05"));
+        REQUIRE_THROWS(PlaConfig::parse("||eps=invalid,tau=malformed,p=2"));
     }
 }
 

@@ -8,12 +8,14 @@ unsupported population-map reconstruction fail closed.
 
 from __future__ import annotations
 
+import ast
+import itertools
 import json
 import math
 import re
-import ast
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 FORMAT = "BNGIR"
@@ -2803,7 +2805,7 @@ def _validate_native_v02(root: Mapping[str, Any]) -> None:
                 or (states and len(states) < 2)
                 or any(
                     not isinstance(state, str)
-                    or re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", state) is None
+                    or re.fullmatch(r"[A-Za-z0-9_]+", state) is None
                     for state in states
                 )
                 or len(set(states)) != len(states)
@@ -3939,7 +3941,28 @@ def from_bngir(document: str | Mapping[str, Any], *, native: bool = False):
             )
             for comp in model_data.get("compartments", [])
         ]
-        result_cpp = _cpp._model_from_bngir_v02(native_data)
+        try:
+            result_cpp = _cpp._model_from_bngir_v02(native_data)
+        except RuntimeError as exc:
+            # C++ native v0.2 builder enforces alpha-start state names even though
+            # BNGL natively allows integer/digit-start states like ~0~1; fall back to
+            # _cpp.parse_string only after _validate_native_v02 succeeded and when a
+            # declared/used state starts with a digit, then still verify rebuilt == root.
+            has_digit_state = any(
+                str(state).strip()[:1].isdigit()
+                for mt in model_data.get("molecule_types", [])
+                if isinstance(mt, Mapping)
+                for comp in mt.get("components", [])
+                if isinstance(comp, Mapping)
+                for state in comp.get("states", [])
+            )
+            if (
+                has_digit_state
+                and "finite-state labels must be valid identifiers" in str(exc)
+            ):
+                result_cpp = _cpp.parse_string(_as_bngl_v02(root))
+            else:
+                raise
         result = BioNetGenModel(result_cpp)
         if preserved_vol_exprs:
             result._compartment_volume_expressions = preserved_vol_exprs
@@ -4522,6 +4545,164 @@ def _parse_rational_expr(
 # ---------------------------------------------------------------------------
 # Exact piecewise-linear / step inline TFUN normalization (EQ-time).
 # ---------------------------------------------------------------------------
+
+
+def _strip_and_bind_local_suffix(expr: str) -> str:
+    """Resolve `|local:obs=val;...` suffix by substituting local observable calls."""
+    if "|local:" not in expr:
+        return expr
+    body, local_part = expr.split("|local:", 1)
+    for entry in local_part.split(";"):
+        entry = entry.strip()
+        if "=" not in entry:
+            continue
+        obs_name, count_str = entry.split("=", 1)
+        obs_name = obs_name.strip()
+        count_str = count_str.strip()
+        if not obs_name or not count_str:
+            continue
+        body = re.sub(
+            rf"\b{re.escape(obs_name)}\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\)",
+            f"({count_str})",
+            body,
+        )
+    return body
+
+
+def _read_tfun_file_knots(
+    file_path: str, source_path: str | None
+) -> tuple[list[float], list[float]] | None:
+    """Load sorted (x, y) knots from a .tfun file relative to source_path."""
+    raw = str(file_path or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        if not source_path:
+            return None
+        candidate = Path(source_path).parent / candidate
+    try:
+        text = candidate.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    for line in text.splitlines():
+        clean = line.split("#", 1)[0].strip()
+        if not clean:
+            continue
+        parts = clean.split()
+        if len(parts) != 2:
+            return None
+        try:
+            xv = float(parts[0])
+            yv = float(parts[1])
+        except ValueError:
+            return None
+        if not (math.isfinite(xv) and math.isfinite(yv)):
+            return None
+        if xs and xv < xs[-1]:
+            return None
+        xs.append(xv)
+        ys.append(yv)
+    if not xs:
+        return None
+    return xs, ys
+
+
+def _resolve_tfun_files_in_doc(node: Any, source_path: str | None) -> tuple[Any, bool]:
+    """Resolve file-backed table_function AST nodes to inline knots.
+
+    Returns (resolved_copy, has_unresolved_file).
+    """
+    if isinstance(node, list):
+        out = []
+        unresolved = False
+        for item in node:
+            resolved_item, item_unresolved = _resolve_tfun_files_in_doc(
+                item, source_path
+            )
+            out.append(resolved_item)
+            unresolved = unresolved or item_unresolved
+        return out, unresolved
+    if isinstance(node, Mapping):
+        unresolved = False
+        out_dict: dict[str, Any] = {}
+        for k, v in node.items():
+            resolved_v, v_unresolved = _resolve_tfun_files_in_doc(v, source_path)
+            out_dict[k] = resolved_v
+            unresolved = unresolved or v_unresolved
+        if out_dict.get("kind") == "table_function" and out_dict.get("file"):
+            knots = _read_tfun_file_knots(str(out_dict["file"]), source_path)
+            if knots is not None:
+                xs, ys = knots
+                out_dict["x"] = xs
+                out_dict["y"] = ys
+                out_dict.pop("file", None)
+            else:
+                unresolved = True
+        return out_dict, unresolved
+    return node, False
+
+
+def _poly_exp_constant(rate: tuple[Any, ...]) -> Fraction | None:
+    if rate[0] != "poly_exp":
+        return None
+    terms = rate[1]
+    if not terms:
+        return Fraction(0)
+    if len(terms) == 1 and terms[0][0] == 0:
+        return terms[0][1]
+    return None
+
+
+def _tfun_rate_counterexample(
+    rate_l: tuple[Any, ...], rate_r: tuple[Any, ...]
+) -> dict[str, str] | None:
+    if rate_l[0] == "tfun" and rate_r[0] == "tfun":
+        if rate_l[2] == rate_r[2]:
+            return _tfun_counterexample(rate_l[1], rate_r[1])
+        # Compare scaled tfun curves at combined knots.
+        l_counter, l_method, l_pts = rate_l[1]
+        r_counter, r_method, r_pts = rate_r[1]
+        if l_counter != r_counter:
+            return None
+        l_xs = tuple(p[0] for p in l_pts)
+        l_ys = tuple(p[1] for p in l_pts)
+        r_xs = tuple(p[0] for p in r_pts)
+        r_ys = tuple(p[1] for p in r_pts)
+        candidates = sorted(set(l_xs) | set(r_xs) | {Fraction(0)})
+        for t in candidates:
+            lv = rate_l[2] * _eval_tfun_exact(l_xs, l_ys, l_method, t)
+            rv = rate_r[2] * _eval_tfun_exact(r_xs, r_ys, r_method, t)
+            if lv != rv:
+                return {
+                    "counter": l_counter[0],
+                    "point": str(t),
+                    "left": str(lv),
+                    "right": str(rv),
+                }
+        return None
+    for tfun_side, const_side, flipped in (
+        (rate_l, rate_r, False),
+        (rate_r, rate_l, True),
+    ):
+        if tfun_side[0] == "tfun":
+            c_val = _poly_exp_constant(const_side)
+            if c_val is not None:
+                counter, method, pts = tfun_side[1]
+                xs = tuple(p[0] for p in pts)
+                ys = tuple(p[1] for p in pts)
+                for t in sorted(set(xs) | {Fraction(0)}):
+                    tv = tfun_side[2] * _eval_tfun_exact(xs, ys, method, t)
+                    if tv != c_val:
+                        return {
+                            "counter": counter[0],
+                            "point": str(t),
+                            "left": str(c_val if flipped else tv),
+                            "right": str(tv if flipped else c_val),
+                        }
+    return None
 
 
 def _eval_tfun_exact(
@@ -5181,19 +5362,20 @@ def _count_pattern_embeddings(
                 continue
             if len(p_num) != len(s_num):
                 continue
-            if len(p_num) == 1:
-                b1, b2 = p_num[0], s_num[0]
-                if (b1 in b_fwd and b_fwd[b1] != b2) or (
-                    b2 in b_rev and b_rev[b2] != b1
-                ):
-                    continue
+            for perm in itertools.permutations(s_num):
                 nf = dict(b_fwd)
                 nr = dict(b_rev)
-                nf[b1] = b2
-                nr[b2] = b1
-                used_s[j] = True
-                match_sites(psites, ssites, s_idx + 1, used_s, nf, nr, cont)
-                used_s[j] = False
+                ok = True
+                for b1, b2 in zip(p_num, perm):
+                    if (b1 in nf and nf[b1] != b2) or (b2 in nr and nr[b2] != b1):
+                        ok = False
+                        break
+                    nf[b1] = b2
+                    nr[b2] = b1
+                if ok:
+                    used_s[j] = True
+                    match_sites(psites, ssites, s_idx + 1, used_s, nf, nr, cont)
+                    used_s[j] = False
 
     def match_mol(m_idx: int, b_fwd: dict[str, str], b_rev: dict[str, str]) -> None:
         nonlocal count
@@ -5438,6 +5620,81 @@ def _match_observables_exact(
 
     obs_map = {left_obs[match_r[j]].name: right_obs[j].name for j in range(n)}
     return True, obs_map
+
+
+def _match_observables_by_species_weights(
+    left_obs: list[Any],
+    right_obs: list[Any],
+    ordered_species_l: Sequence[str],
+    species_mapping: Mapping[str, str],
+) -> tuple[bool, dict[str, str]]:
+    """Match observables bijectively via exact embedding weights on all generated species.
+
+    Two observables are semantically identical on the reachable CRN iff they share
+    type (Molecules vs Species) and evaluate identically on every reachable species
+    under the species bijection ``species_mapping``.
+    """
+    if len(left_obs) != len(right_obs):
+        return False, {}
+    if not left_obs:
+        return True, {}
+
+    parsed_l_sp = [_parse_graph_pattern(sp) for sp in ordered_species_l]
+    parsed_r_sp = [
+        _parse_graph_pattern(species_mapping[sp]) for sp in ordered_species_l
+    ]
+    if any(g is None for g in parsed_l_sp) or any(g is None for g in parsed_r_sp):
+        return False, {}
+
+    def _obs_signature(
+        obs: Any, species_graphs: Sequence[dict[str, Any]]
+    ) -> tuple[str, tuple[int, ...]] | None:
+        if obs.type not in ("Molecules", "Species"):
+            return None
+        pat_graphs = []
+        for pat in obs.patterns:
+            pg = _parse_graph_pattern(pat)
+            if pg is None or pg.get("quantifier"):
+                return None
+            pat_graphs.append(pg)
+        if not pat_graphs:
+            return None
+        weights: list[int] = []
+        for sp_g in species_graphs:
+            if obs.type == "Species":
+                w = (
+                    1
+                    if any(_count_pattern_embeddings(pg, sp_g) > 0 for pg in pat_graphs)
+                    else 0
+                )
+            else:
+                w = sum(_count_pattern_embeddings(pg, sp_g) for pg in pat_graphs)
+            weights.append(w)
+        return (obs.type, tuple(weights))
+
+    l_sigs = [_obs_signature(o, parsed_l_sp) for o in left_obs]
+    r_sigs = [_obs_signature(o, parsed_r_sp) for o in right_obs]
+    if any(sig is None for sig in l_sigs) or any(sig is None for sig in r_sigs):
+        return False, {}
+
+    n = len(left_obs)
+    adj = [[j for j in range(n) if l_sigs[i] == r_sigs[j]] for i in range(n)]
+    match_r = [-1] * n
+
+    def dfs(u: int, visited: list[bool]) -> bool:
+        for v in adj[u]:
+            if not visited[v]:
+                visited[v] = True
+                if match_r[v] < 0 or dfs(match_r[v], visited):
+                    match_r[v] = u
+                    return True
+        return False
+
+    for u in range(n):
+        if not dfs(u, [False] * n):
+            return False, {}
+
+    return True, {left_obs[match_r[j]].name: right_obs[j].name for j in range(n)}
 
 
 # ---------------------------------------------------------------------------
@@ -5945,7 +6202,7 @@ def _extract_jump_hazards(
         if reactants == jump_products and delay_spec is None:
             continue
 
-        rate_law_str = rate_laws[idx]
+        rate_law_str = _strip_and_bind_local_suffix(rate_laws[idx])
         factor = Fraction(str(factors[idx]))
 
         vol_factor = Fraction(1)
@@ -6276,17 +6533,12 @@ def _initial_state_counterexample(
                             "left_rate": str(l_val),
                             "right_rate": str(r_val),
                         }
-            if left_rate[0] == "tfun" and right_rate[0] == "tfun":
-                if left_rate[2] == right_rate[2]:
-                    w = _tfun_counterexample(left_rate[1], right_rate[1])
-                    if w is not None:
-                        return w
-                else:
-                    return {
-                        "jump": [list(key[0]), list(key[1])],
-                        "left_rate": str(left_rate),
-                        "right_rate": str(right_rate),
-                    }
+            tfun_w = _tfun_rate_counterexample(left_rate, right_rate)
+            if tfun_w is not None:
+                return {
+                    "jump": [list(key[0]), list(key[1])],
+                    **tfun_w,
+                }
     for key in right_jumps:
         if key not in left_jumps and enabled(key, right_init):
             return {
@@ -6850,6 +7102,12 @@ def exact_process_equal(
         right_structural = _parse_document(to_bngir(right_model, version="0.2"))[
             "model"
         ]
+        left_structural, _ = _resolve_tfun_files_in_doc(
+            left_structural, getattr(left_model, "source_path", None)
+        )
+        right_structural, _ = _resolve_tfun_files_in_doc(
+            right_structural, getattr(right_model, "source_path", None)
+        )
     except Exception as exc:
         raise EqualityUndecided(
             f"Could not inspect full execution contracts for exact equality: {exc}",
@@ -7122,6 +7380,10 @@ def exact_process_equal(
         obs_ok, obs_map = _match_observables_exact(
             obs_l, obs_r, id_mol, id_comp, id_state
         )
+        if not obs_ok:
+            obs_ok, obs_map = _match_observables_by_species_weights(
+                obs_l, obs_r, species_l, {sp: sp for sp in species_l}
+            )
         fn_status, fn_info = _compare_functions_exact(
             left_model,
             right_model,
@@ -7186,12 +7448,8 @@ def exact_process_equal(
                             r_val = rate_r[1].eval_at(init_obs_r)
                             if l_val != r_val:
                                 return False
-                    if rate_l[0] == "tfun" and rate_r[0] == "tfun":
-                        if (
-                            rate_l[2] != rate_r[2]
-                            or _tfun_counterexample(rate_l[1], rate_r[1]) is not None
-                        ):
-                            return False
+                    if _tfun_rate_counterexample(rate_l, rate_r) is not None:
+                        return False
                 raise EqualityUndecided(
                     "Generated rate coefficients differ without a verified counterexample",
                     {"jump": key, "left_rate": str(rate_l), "right_rate": str(rate_r)},
@@ -7335,6 +7593,10 @@ def exact_process_equal(
         obs_ok, obs_map = _match_observables_exact(
             obs_l, obs_r, mol_map, comp_map, state_map, cmap
         )
+        if not obs_ok:
+            obs_ok, obs_map = _match_observables_by_species_weights(
+                obs_l, obs_r, species_l, mapping
+            )
         eff_jumps_l = jumps_l
         if obs_ok and any(k != v for k, v in obs_map.items()):
             eff_jumps_l, _, _, _, _, _ = _extract_jump_hazards(
@@ -7468,6 +7730,22 @@ def semantic_equal(left: Any, right: Any, *, version: str = DEFAULT_VERSION) -> 
             f"Right model cannot be serialized for exact equality: {exc}",
             {"error": str(exc)},
         ) from exc
+    left_unresolved_tfun = False
+    right_unresolved_tfun = False
+    if version == STRUCTURAL_VERSION:
+        left_doc, left_unresolved_tfun = _resolve_tfun_files_in_doc(
+            left_doc, getattr(left, "source_path", None)
+        )
+        right_doc, right_unresolved_tfun = _resolve_tfun_files_in_doc(
+            right_doc, getattr(right, "source_path", None)
+        )
+    else:
+        left_unresolved_tfun = bool(
+            re.search(r"\btfun\s*\(", json.dumps(left_doc), re.IGNORECASE)
+        )
+        right_unresolved_tfun = bool(
+            re.search(r"\btfun\s*\(", json.dumps(right_doc), re.IGNORECASE)
+        )
     left_semantic = {k: v for k, v in left_doc.items() if k != "provenance"}
     right_semantic = {k: v for k, v in right_doc.items() if k != "provenance"}
     arrhenius_sig_matches = True
@@ -7475,7 +7753,12 @@ def semantic_equal(left: Any, right: Any, *, version: str = DEFAULT_VERSION) -> 
         arrhenius_sig_matches = _v01_has_exact_arrhenius_signature(
             left
         ) == _v01_has_exact_arrhenius_signature(right)
-    if left_semantic == right_semantic and arrhenius_sig_matches:
+    if (
+        left_semantic == right_semantic
+        and arrhenius_sig_matches
+        and not left_unresolved_tfun
+        and not right_unresolved_tfun
+    ):
         return True
     return exact_process_equal(
         left, right, left_doc=left_doc, right_doc=right_doc, version=version

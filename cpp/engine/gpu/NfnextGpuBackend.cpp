@@ -1245,14 +1245,79 @@ detail::NfnextGraphPlan compileGraphPlan(
     constexpr std::uint32_t kGpuMaxDynamicObservables = 64u;
     constexpr int kGpuMaxVmStack = 32;
 
+    std::vector<bool> typeCanBeBound(model.molecule_types.size(), false);
+    for (std::size_t slot = 0; slot < plan.initAlive.size(); ++slot) {
+        if (plan.initAlive[slot] == 0) continue;
+        const auto mtIdx = static_cast<std::size_t>(plan.initMolType[slot]);
+        if (mtIdx >= typeCanBeBound.size()) continue;
+        for (std::uint32_t s = 0; s < plan.maxSites; ++s) {
+            if (plan.initSiteBondMol[slot * plan.maxSites + s] >= 0) {
+                typeCanBeBound[mtIdx] = true;
+                break;
+            }
+        }
+    }
+    for (const auto& r : model.expanded_rules) {
+        std::unordered_map<nfnext::PatternNodeId, nfnext::TypeId> createdNodeTypes;
+        for (const auto& act : r.actions) {
+            if (act.kind == nfnext::ActionKind::Create) {
+                createdNodeTypes[act.target_node] = act.molecule_type;
+            }
+        }
+        auto markBoundNode = [&](nfnext::PatternNodeId nodeId) {
+            if (nodeId < r.pattern.nodes.size()) {
+                typeCanBeBound.at(r.pattern.nodes[nodeId].molecule_type) = true;
+                return;
+            }
+            const auto it = createdNodeTypes.find(nodeId);
+            if (it != createdNodeTypes.end()) {
+                typeCanBeBound.at(it->second) = true;
+            }
+        };
+        for (const auto& b : r.pattern.bonds) {
+            markBoundNode(static_cast<nfnext::PatternNodeId>(b.first));
+            markBoundNode(static_cast<nfnext::PatternNodeId>(b.second));
+        }
+        for (const auto& act : r.actions) {
+            if (act.kind == nfnext::ActionKind::Bind) {
+                markBoundNode(act.target_node);
+                markBoundNode(act.partner_node);
+            }
+        }
+    }
+
     for (const auto& rule : model.expanded_rules) {
         if (rule.runtime_arrhenius.enabled) {
             refuse("runtime per-match Arrhenius energy evaluation is outside the GPU graph kernel slice");
         }
-        if (rule.volume_factor != 1.0 || rule.match_once ||
-            rule.move_connected ||
+        if (rule.volume_factor != 1.0 || rule.move_connected ||
             !rule.pattern.aliases.empty() || !rule.pattern.connected_to.empty()) {
             refuse("rule modifiers/aliases are outside GPU graph kernel slice");
+        }
+        if (rule.match_once) {
+            if (rule.annotations.count("bng.explicit_match_once") != 0) {
+                refuse("rule modifiers/aliases are outside GPU graph kernel slice");
+            }
+            const bool isZeroElementary =
+                (rule.rate_law.kind == nfnext::RateLawKind::Elementary && rule.rate == 0.0);
+            if (!isZeroElementary) {
+                const auto& offs = rule.reactant_pattern_offsets;
+                const std::size_t patCount = offs.empty() ? 1 : offs.size();
+                for (std::size_t pi = 0; pi < patCount; ++pi) {
+                    const bool patMo = rule.reactant_match_once.empty()
+                        ? true
+                        : (pi < rule.reactant_match_once.size() && rule.reactant_match_once[pi]);
+                    if (!patMo) continue;
+                    const std::size_t start = offs.empty() ? 0 : offs[pi];
+                    const std::size_t end = (!offs.empty() && pi + 1 < offs.size())
+                        ? offs[pi + 1]
+                        : rule.pattern.nodes.size();
+                    if (end - start != 1 ||
+                        typeCanBeBound.at(rule.pattern.nodes[start].molecule_type)) {
+                        refuse("pure-context complex catalyst is outside GPU graph kernel slice");
+                    }
+                }
+            }
         }
         const auto nNodes = rule.pattern.nodes.size();
         const auto nBonds = rule.pattern.bonds.size();
@@ -1531,6 +1596,20 @@ detail::NfnextGraphPlan compileGraphPlan(
         // computing the exact per-variant symmetry multiplier so deduplicated
         // variants are never divided twice.
         std::size_t unmentionedFactor = 1;
+        std::vector<std::set<std::uint32_t>> relevantSites(nNodes);
+        for (const auto& b : rule.pattern.bonds) {
+            if (b.first < nNodes) relevantSites[b.first].insert(b.first_site);
+            if (b.second < nNodes) relevantSites[b.second].insert(b.second_site);
+        }
+        for (const auto& act : rule.actions) {
+            if (act.kind == nfnext::ActionKind::SetSiteState && act.target_node < nNodes) {
+                relevantSites[act.target_node].insert(act.site);
+            } else if (act.kind == nfnext::ActionKind::Bind ||
+                       act.kind == nfnext::ActionKind::Unbind) {
+                if (act.target_node < nNodes) relevantSites[act.target_node].insert(act.site);
+                if (act.partner_node < nNodes) relevantSites[act.partner_node].insert(act.partner_site);
+            }
+        }
         for (std::size_t ni = 0; ni < nNodes; ++ni) {
             const auto& mt = model.molecule_types.at(rule.pattern.nodes[ni].molecule_type);
             std::set<std::uint32_t> mentioned;
@@ -1551,13 +1630,93 @@ detail::NfnextGraphPlan compileGraphPlan(
             }
             std::map<std::string, std::size_t> totalByName;
             std::map<std::string, std::size_t> mentionedByName;
+            std::map<std::string, std::vector<std::uint32_t>> sitesByName;
             for (std::size_t si = 0; si < mt.sites.size(); ++si) {
                 ++totalByName[mt.sites[si].name];
+                sitesByName[mt.sites[si].name].push_back(static_cast<std::uint32_t>(si));
                 if (mentioned.count(static_cast<std::uint32_t>(si)) != 0) {
                     ++mentionedByName[mt.sites[si].name];
                 }
             }
+            std::set<std::string> handledUnmodifiedNames;
+            for (const auto& [sName, indices] : sitesByName) {
+                std::vector<std::uint32_t> unmodIndices;
+                unmodIndices.reserve(indices.size());
+                for (const std::uint32_t si : indices) {
+                    if (relevantSites[ni].count(si) == 0) {
+                        unmodIndices.push_back(si);
+                    }
+                }
+                if (unmodIndices.size() < 2) continue;
+                using SiteSig = std::vector<std::pair<int, std::int32_t>>;
+                std::map<std::uint32_t, SiteSig> siteConds;
+                std::size_t constrainedCount = 0;
+                for (const auto& c : rule.pattern.nodes[ni].constraints) {
+                    if (std::find(unmodIndices.begin(), unmodIndices.end(), c.site) == unmodIndices.end()) continue;
+                    if (c.kind == nfnext::PatternIR::SiteConstraintKind::StateSet) {
+                        refuse("state-set site constraints are outside the GPU graph kernel slice");
+                    }
+                    auto& conds = siteConds[c.site];
+                    if (conds.empty()) ++constrainedCount;
+                    conds.emplace_back(static_cast<int>(c.kind), c.state);
+                }
+                for (auto& [_, conds] : siteConds) {
+                    std::sort(conds.begin(), conds.end());
+                }
+                if (constrainedCount > 0 && constrainedCount < unmodIndices.size()) {
+                    refuse("unmodified partial duplicate-site pattern is outside GPU graph kernel slice");
+                }
+                std::size_t symFactor = 1;
+                if (constrainedCount == 0) {
+                    for (std::size_t f = 2; f <= unmodIndices.size(); ++f) symFactor *= f;
+                } else {
+                    std::map<SiteSig, std::size_t> sigCounts;
+                    for (std::uint32_t si : unmodIndices) {
+                        ++sigCounts[siteConds[si]];
+                    }
+                    auto sigsMutuallyExclusive = [](const SiteSig& a, const SiteSig& b) {
+                        bool aFree = false, aBound = false, aHasState = false;
+                        bool bFree = false, bBound = false, bHasState = false;
+                        std::int32_t aState = 0, bState = 0;
+                        for (const auto& [k, st] : a) {
+                            const auto kind = static_cast<nfnext::PatternIR::SiteConstraintKind>(k);
+                            if (kind == nfnext::PatternIR::SiteConstraintKind::Free) aFree = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::Bound) aBound = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::State) {
+                                aHasState = true;
+                                aState = st;
+                            }
+                        }
+                        for (const auto& [k, st] : b) {
+                            const auto kind = static_cast<nfnext::PatternIR::SiteConstraintKind>(k);
+                            if (kind == nfnext::PatternIR::SiteConstraintKind::Free) bFree = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::Bound) bBound = true;
+                            else if (kind == nfnext::PatternIR::SiteConstraintKind::State) {
+                                bHasState = true;
+                                bState = st;
+                            }
+                        }
+                        if (aHasState && bHasState && aState != bState) return true;
+                        if ((aFree && bBound) || (aBound && bFree)) return true;
+                        return false;
+                    };
+                    for (auto it1 = sigCounts.begin(); it1 != sigCounts.end(); ++it1) {
+                        for (auto it2 = it1; ++it2 != sigCounts.end();) {
+                            if (!sigsMutuallyExclusive(it1->first, it2->first)) {
+                                refuse("unmodified overlapping duplicate-site pattern is outside GPU graph kernel slice");
+                            }
+                        }
+                        for (std::size_t f = 2; f <= it1->second; ++f) symFactor *= f;
+                    }
+                }
+                // Unconstrained or non-overlapping unmodified duplicate sites match each
+                // particle at most once across their disjoint variants; divide out the product
+                // of identical-signature permutation factorials collapsed by variant keys.
+                handledUnmodifiedNames.insert(sName);
+                unmentionedFactor *= symFactor;
+            }
             for (const auto& [sName, totalCnt] : totalByName) {
+                if (handledUnmodifiedNames.count(sName) != 0) continue;
                 const std::size_t mCnt = mentionedByName[sName];
                 const std::size_t rem = totalCnt > mCnt ? (totalCnt - mCnt) : 0;
                 for (std::size_t f = 2; f <= rem; ++f) unmentionedFactor *= f;
@@ -1682,6 +1841,9 @@ detail::NfnextGraphPlan compileGraphPlan(
                     ga.targetNode = mapNode(action.target_node);
                     ga.value = static_cast<std::int32_t>(action.molecule_type);
                 } else if (action.kind == nfnext::ActionKind::Destroy) {
+                    if (rule.annotations.count("bng.delete_molecules") == 0) {
+                        refuse("conditional partial pattern deletion without DeleteMolecules is outside GPU graph kernel slice");
+                    }
                     ga.kind = detail::kGpuActionDestroy;
                     ga.targetNode = mapNode(action.target_node);
                 } else if (action.kind == nfnext::ActionKind::DestroyComplex) {
@@ -1803,9 +1965,10 @@ detail::NfnextGraphPlan compileGraphPlan(
             }
 
             // Compute exact variant multiplier relative to CPU embeddings / rule.symmetry_divisor.
-            // For single-component DestroyComplex rules, per-complex Gillespie thinning across
-            // [rFirst, rFirst + rCount) already collapses all embeddings within each complex to 1.
-            if (!(hasDestroyComplex && (nNodes == 1 || nBonds == 1))) {
+            // For DestroyComplex rules (1-component, 2-node 1-bond, or 2-component with
+            // variants.size() == 1), per-complex/per-pair match lists + dedupRejected already
+            // execute once per complex/pair on GPU.
+            if (!hasDestroyComplex) {
                 const double collapsedPerms =
                     static_cast<double>(var.hitCount) / static_cast<double>(std::max<std::size_t>(1, unmentionedFactor));
                 double mult = collapsedPerms / rule.symmetry_divisor;

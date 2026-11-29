@@ -190,8 +190,7 @@ bool applyConstraintsToTemplates(
     TemplateMolecule *t0,
     TemplateMolecule *t1,
     System *s,
-    const std::function<std::string(int, const std::string&, bool)> &mapCompName,
-    std::vector<TemplateMolecule*> &ownedPartners)
+    const std::function<std::string(int, const std::string&, bool)> &mapCompName)
 {
     auto targetFor = [&](int rIdx) -> TemplateMolecule* {
         return (rIdx == 0) ? t0 : t1;
@@ -310,7 +309,6 @@ bool applyConstraintsToTemplates(
                     auto pIt = boundPartners.find(siteKey);
                     if (pIt == boundPartners.end()) {
                         partnerTM = new TemplateMolecule(partnerMT);
-                        ownedPartners.push_back(partnerTM);
                         boundPartners.emplace(siteKey, partnerTM);
                         TemplateMolecule::bind(target, compName, "", partnerTM, cc.partnerComp, "");
                     } else {
@@ -354,6 +352,7 @@ bool applyConstraintsToTemplates(
         TemplateMolecule *target = targetFor(rc.reactantIdx);
         if (target == nullptr) return false;
         if (target->getMoleculeType()->isEquivalentComponent(rc.compName)) return false;
+        if (rc.requireEmpty && rc.requireBound) return false;
         const auto siteKey = std::make_pair(rc.reactantIdx, rc.compName);
 
         if (!rc.stateName.empty() && appliedExactState.insert(siteKey).second) {
@@ -381,10 +380,14 @@ void attachLiveArrheniusRateExpression(
     double staticWork,
     double rt,
     const std::vector<std::pair<int, double>> &contribs,
-    const ArrheniusRuleContext &ruleContext)
+    const ArrheniusRuleContext &ruleContext,
+    std::function<double(EnergyFunction*)> barrierLookupFn = {})
 {
+    const bool hasLiveBarrier =
+        barrierLookupFn && s != nullptr && s->getEnergyFunction() != nullptr &&
+        s->getEnergyFunction()->hasBarriers();
     if (!ruleContext.phiExpr && !ruleContext.ea0Expr &&
-        !ruleContext.drivingWorkExpr && contribs.empty()) {
+        !ruleContext.drivingWorkExpr && contribs.empty() && !hasLiveBarrier) {
         return;
     }
     auto phiFn = ruleContext.phiExpr;
@@ -392,11 +395,12 @@ void attachLiveArrheniusRateExpression(
     auto workFn = ruleContext.drivingWorkExpr;
     reaction->setBaseRateExpression(
         [s, isForward, staticPhi, staticEa0, staticBarrier, staticWork, rt,
-         contribs, phiFn, ea0Fn, workFn]() -> double {
+         contribs, phiFn, ea0Fn, workFn, barrierLookupFn]() -> double {
             const double curPhi = phiFn ? phiFn() : staticPhi;
             const double curEa0 = ea0Fn ? ea0Fn() : staticEa0;
             const double curWork = workFn ? workFn() : staticWork;
             double curDeltaG = 0.0;
+            double curBarrier = staticBarrier;
             EnergyFunction *curEf = s->getEnergyFunction();
             if (curEf != nullptr) {
                 for (const auto &entry : contribs) {
@@ -404,9 +408,12 @@ void attachLiveArrheniusRateExpression(
                         curDeltaG += entry.second * curEf->getPattern(entry.first).energyValue;
                     }
                 }
+                if (barrierLookupFn) {
+                    curBarrier = barrierLookupFn(curEf);
+                }
             }
             return bng::compile::energy::drivenArrheniusRate(
-                curEa0, staticBarrier, curDeltaG, curWork, curPhi, rt, isForward);
+                curEa0, curBarrier, curDeltaG, curWork, curPhi, rt, isForward);
         });
 }
 
@@ -546,6 +553,7 @@ bool parseEnergyPatterns(
             return false;
         }
         bng::compile::energy::BarrierTable barrierTable;
+        std::vector<EnergyFunction::BarrierEntry> barrierEntries;
         TiXmlElement *pBP;
         int barrierIndex = 0;
         for (pBP = pBarrierList->FirstChildElement("BarrierPattern"); pBP != 0;
@@ -587,11 +595,21 @@ bool parseEnergyPatterns(
                 delete ef;
                 return false;
             }
+            EnergyFunction::BarrierEntry entry;
+            entry.key = key;
+            entry.label = label;
+            entry.staticValue = barrierValue;
+            entry.evaluator = [expressionText](const std::map<std::string, double> &params) -> double {
+                std::map<std::string, double> mutableParams = params;
+                return evaluateEnergyExpression(expressionText, mutableParams);
+            };
+            barrierEntries.push_back(std::move(entry));
             if (verbose)
                 cout << "\n\tBarrier pattern " << label << " = " << barrierValue
                      << " on " << key.toString() << endl;
         }
         ef->setBarrierTable(std::move(barrierTable));
+        ef->setBarrierEntries(std::move(barrierEntries));
     }
 
     if (verbose)
@@ -631,6 +649,19 @@ bool createExpandedBindingReactions(
     const string energyBindSite1 = energySite1.empty() ? bindSite1 : energySite1;
     const string energyBindSite2 = energySite2.empty() ? bindSite2 : energySite2;
     const double barrier = ef->barrierForBinding(mt1Name, energyBindSite1, mt2Name, energyBindSite2);
+    auto barrierLookup = [mt1Name, energyBindSite1, mt2Name, energyBindSite2](EnergyFunction *curEf) -> double {
+        return curEf ? curEf->barrierForBinding(mt1Name, energyBindSite1, mt2Name, energyBindSite2) : 0.0;
+    };
+
+    auto isEquivalentSite = [](MoleculeType *mt, const std::string &site) -> bool {
+        if (!mt || site.empty()) return false;
+        try {
+            const int idx = mt->getCompIndexFromName(site);
+            return idx >= 0 && mt->isEquivalentComponent(idx);
+        } catch (...) {
+            return mt->isEquivalentComponent(site);
+        }
+    };
 
     EnergyBindingContext compactContext;
     bool useCompact = ef->getBindingContext(
@@ -638,6 +669,7 @@ bool createExpandedBindingReactions(
     if (mt1Name == mt2Name) useCompact = false;
     if (!ruleContext.siteConstraints.empty()) useCompact = false;
     if (energyBindSite1 != bindSite1 || energyBindSite2 != bindSite2) useCompact = false;
+    if (isEquivalentSite(molType1, bindSite1) || isEquivalentSite(molType2, bindSite2)) useCompact = false;
 
     if (drivingWork != 0.0) {
         if (verbose && useCompact) {
@@ -705,7 +737,7 @@ bool createExpandedBindingReactions(
             EnergyRxnClass *r = new EnergyRxnClass(
                 directionName, activationRate, "", ts, 0, compactContext,
                 phi_val, ef->getRT(), isForward, s);
-            r->setLiveEnergyExpressions(ruleContext.phiExpr, ruleContext.ea0Expr, barrier);
+            r->setLiveEnergyExpressions(ruleContext.phiExpr, ruleContext.ea0Expr, barrier, Ea0, barrierLookup);
             if (isForward && !ruleContext.volumeCompartments.empty()) {
                 r->setReactantVolumeCompartments(ruleContext.volumeCompartments);
             }
@@ -723,16 +755,32 @@ bool createExpandedBindingReactions(
         return true;
     }
 
+    auto isConcreteSite = [](MoleculeType *mt, const std::string &site) -> bool {
+        if (!mt || site.empty()) return false;
+        try {
+            return mt->getCompIndexFromName(site) >= 0;
+        } catch (...) {
+            return false;
+        }
+    };
     const std::string sibling1 = uniqueSymmetricSiblingName(molType1, bindSite1);
     const std::string sibling2 = uniqueSymmetricSiblingName(molType2, bindSite2);
     auto mapCompName = [&](int rIdx, const std::string &cName, bool isCenterSite) -> std::string {
-        if (rIdx == 0 && energyBindSite1 != bindSite1 && cName == energyBindSite1) {
-            if (isCenterSite) return bindSite1;
-            if (!sibling1.empty()) return sibling1;
+        if (rIdx == 0 && energyBindSite1 != bindSite1) {
+            if (cName == energyBindSite1) {
+                if (isCenterSite) return bindSite1;
+                if (!sibling1.empty()) return sibling1;
+            } else if (!isCenterSite && cName == bindSite1 && isConcreteSite(molType1, energyBindSite1)) {
+                return energyBindSite1;
+            }
         }
-        if (rIdx == 1 && energyBindSite2 != bindSite2 && cName == energyBindSite2) {
-            if (isCenterSite) return bindSite2;
-            if (!sibling2.empty()) return sibling2;
+        if (rIdx == 1 && energyBindSite2 != bindSite2) {
+            if (cName == energyBindSite2) {
+                if (isCenterSite) return bindSite2;
+                if (!sibling2.empty()) return sibling2;
+            } else if (!isCenterSite && cName == bindSite2 && isConcreteSite(molType2, energyBindSite2)) {
+                return energyBindSite2;
+            }
         }
         return cName;
     };
@@ -778,7 +826,6 @@ bool createExpandedBindingReactions(
         }
         TemplateMolecule *t1 = new TemplateMolecule(molType1);
         TemplateMolecule *t2 = new TemplateMolecule(molType2);
-        std::vector<TemplateMolecule*> ownedPartners;
         TransformationSet *ts = nullptr;
         try {
             if (ruleContext.reactantCompartments[0] != nullptr) {
@@ -795,10 +842,9 @@ bool createExpandedBindingReactions(
                 TemplateMolecule::bind(t1, bindSite1, "", t2, bindSite2, "");
             }
 
-            if (!applyConstraintsToTemplates(rule, ruleContext, t1, t2, s, mapCompName, ownedPartners)) {
-                for (auto *p : ownedPartners) delete p;
-                delete t1;
-                delete t2;
+            // MoleculeType::allTemplates owns every constructed TemplateMolecule
+            // via TemplateMolecule::TemplateMolecule(); do not delete them here.
+            if (!applyConstraintsToTemplates(rule, ruleContext, t1, t2, s, mapCompName)) {
                 return false;
             }
 
@@ -816,9 +862,6 @@ bool createExpandedBindingReactions(
             ts->finalize();
         } catch (const std::exception &) {
             delete ts;
-            for (auto *p : ownedPartners) delete p;
-            delete t1;
-            delete t2;
             return false;
         }
 
@@ -826,7 +869,7 @@ bool createExpandedBindingReactions(
         BasicRxnClass *r = new BasicRxnClass(rule.name, rate, "", ts, s);
         attachLiveArrheniusRateExpression(
             r, s, rule.isForward, phi_val, Ea0, barrier, drivingWork, ef->getRT(),
-            rule.activePatternContributions, ruleContext);
+            rule.activePatternContributions, ruleContext, barrierLookup);
         if (rule.isForward && !ruleContext.volumeCompartments.empty()) {
             r->setReactantVolumeCompartments(ruleContext.volumeCompartments);
         }
@@ -869,12 +912,28 @@ bool createExpandedStateChangeReactions(
         energyComponent.empty() ? component : energyComponent;
     const double barrier = ef->barrierForStateChange(
         molType->getName(), energyStateComponent, stateFrom, stateTo);
+    const string mtName = molType->getName();
+    auto barrierLookup = [mtName, energyStateComponent, stateFrom, stateTo](EnergyFunction *curEf) -> double {
+        return curEf ? curEf->barrierForStateChange(mtName, energyStateComponent, stateFrom, stateTo) : 0.0;
+    };
 
+    auto isConcreteSite = [](MoleculeType *mt, const std::string &site) -> bool {
+        if (!mt || site.empty()) return false;
+        try {
+            return mt->getCompIndexFromName(site) >= 0;
+        } catch (...) {
+            return false;
+        }
+    };
     const std::string sibling = uniqueSymmetricSiblingName(molType, component);
     auto mapCompName = [&](int rIdx, const std::string &cName, bool isCenterSite) -> std::string {
-        if (rIdx == 0 && energyStateComponent != component && cName == energyStateComponent) {
-            if (isCenterSite) return component;
-            if (!sibling.empty()) return sibling;
+        if (rIdx == 0 && energyStateComponent != component) {
+            if (cName == energyStateComponent) {
+                if (isCenterSite) return component;
+                if (!sibling.empty()) return sibling;
+            } else if (!isCenterSite && cName == component && isConcreteSite(molType, energyStateComponent)) {
+                return energyStateComponent;
+            }
         }
         return cName;
     };
@@ -892,16 +951,15 @@ bool createExpandedStateChangeReactions(
         if (molType->isEquivalentComponent(component)) return false;
 
         TemplateMolecule *t = new TemplateMolecule(molType);
-        std::vector<TemplateMolecule*> ownedPartners;
         TransformationSet *ts = nullptr;
         try {
             if (ruleContext.reactantCompartments[0] != nullptr) {
                 t->setCompartment(ruleContext.reactantCompartments[0]);
             }
             t->addComponentConstraint(component, fromState);
-            if (!applyConstraintsToTemplates(rule, ruleContext, t, nullptr, s, mapCompName, ownedPartners)) {
-                for (auto *p : ownedPartners) delete p;
-                delete t;
+            // MoleculeType::allTemplates owns every constructed TemplateMolecule
+            // via TemplateMolecule::TemplateMolecule(); do not delete them here.
+            if (!applyConstraintsToTemplates(rule, ruleContext, t, nullptr, s, mapCompName)) {
                 return false;
             }
 
@@ -909,29 +967,23 @@ bool createExpandedStateChangeReactions(
             ts = new TransformationSet(templates);
             if (!ts->addStateChangeTransform(t, component, toState)) {
                 delete ts;
-                for (auto *p : ownedPartners) delete p;
-                delete t;
                 return false;
             }
             ts->setComplexBookkeeping(blockSameComplexBinding);
             ts->finalize();
         } catch (const std::exception &) {
             delete ts;
-            for (auto *p : ownedPartners) delete p;
-            delete t;
             return false;
         }
 
         if (!std::isfinite(rule.rate) || rule.rate < 0.0) {
             delete ts;
-            for (auto *p : ownedPartners) delete p;
-            delete t;
             return false;
         }
         auto *reaction = new BasicRxnClass(rule.name, rule.rate, "", ts, s);
         attachLiveArrheniusRateExpression(
             reaction, s, rule.isForward, phi_val, Ea0, barrier, drivingWork, ef->getRT(),
-            rule.activePatternContributions, ruleContext);
+            rule.activePatternContributions, ruleContext, barrierLookup);
         s->addReaction(reaction);
         ++reaction_count;
         createdAny = true;

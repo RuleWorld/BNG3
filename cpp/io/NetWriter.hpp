@@ -1,11 +1,15 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
-#include "ast/Model.hpp"
 #include "ast/Expression.hpp"
+#include "ast/Function.hpp"
+#include "ast/Model.hpp"
+#include "ast/Rxn.hpp"
 #include "engine/NetworkGenerator.hpp"
 
 namespace bng::io {
@@ -52,6 +56,52 @@ public:
         const ast::Rxn& reaction,
         const ast::Model& model,
         const engine::GeneratedNetwork& network);
+    static bool isDynamicCompartment(
+        const ast::Compartment& compartment,
+        const ast::Model& model);
+    static std::optional<ast::Expression> dynamicUnitConversionExpression(
+        const ast::Rxn& reaction,
+        const ast::Model& model,
+        const engine::GeneratedNetwork& network);
 };
+
+namespace detail {
+
+std::string toLowerAscii(std::string s);
+
+ast::Expression inlineModelFunctions(
+    const ast::Expression& expr,
+    const std::vector<ast::Function>& functions,
+    const std::unordered_map<std::string, std::size_t>& paramIndex,
+    const std::unordered_map<std::string, std::size_t>& obsIndex,
+    int depth = 0);
+
+std::optional<ast::Expression> parseRateLawExpression(
+    const std::string& rawRate,
+    double& leadingFactor);
+
+ast::Expression expandTopLevelRateExpression(
+    const ast::Expression& rawExpr,
+    const ast::Rxn& rxn,
+    const std::vector<ast::Function>& functions,
+    const std::unordered_map<std::string, std::size_t>& paramIndex,
+    const std::unordered_map<std::string, std::size_t>& obsIndex,
+    bool& consumedReactants);
+
+struct ParticleReactionSpec {
+    bool skip = false;
+    std::vector<std::size_t> reactants;
+    std::vector<std::size_t> products;
+    std::string rateText;
+};
+
+ParticleReactionSpec lowerParticleReaction(
+    const ast::Rxn& rxn,
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    std::optional<double> unitFactor,
+    const std::string& formatName);
+
+} // namespace detail
 
 } // namespace bng::io

@@ -43,10 +43,22 @@ std::string stripPlaLocalTag(std::string rateLaw) {
 }
 
 bool isUnsupportedPlaTypedRateLaw(const std::string& rawRateLaw) {
-    std::string lower = rawRateLaw;
-    const auto first = lower.find_first_not_of(" \t\r\n");
+    std::string work = rawRateLaw;
+    const auto first = work.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return false;
-    lower = lower.substr(first);
+    work = work.substr(first);
+    while (true) {
+        char* endPtr = nullptr;
+        const double val = std::strtod(work.c_str(), &endPtr);
+        if (endPtr == work.c_str() || !std::isfinite(val)) break;
+        const char* p = endPtr;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p != '*') break;
+        ++p;
+        while (*p == ' ' || *p == '\t') ++p;
+        work = std::string(p);
+    }
+    std::string lower = std::move(work);
     std::transform(lower.begin(), lower.end(), lower.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     auto hasWordPrefix = [&](const std::string& kw) {
@@ -142,24 +154,25 @@ bool plaExprUsesObservableImpl(const ast::Expression& expression,
     return false;
 }
 
-ast::Expression materializePlaTfunExpression(const ast::Expression& expr) {
+ast::Expression materializePlaTfunExpression(const ast::Expression& expr,
+                                             const std::filesystem::path& sourceDir) {
     switch (expr.kind()) {
         case ast::ExpressionKind::Number:
         case ast::ExpressionKind::Identifier:
             return expr;
         case ast::ExpressionKind::Unary:
             return ast::Expression::unary(
-                expr.name(), materializePlaTfunExpression(expr.args().front()));
+                expr.name(), materializePlaTfunExpression(expr.args().front(), sourceDir));
         case ast::ExpressionKind::Binary:
             return ast::Expression::binary(
                 expr.name(),
-                materializePlaTfunExpression(expr.args()[0]),
-                materializePlaTfunExpression(expr.args()[1]));
+                materializePlaTfunExpression(expr.args()[0], sourceDir),
+                materializePlaTfunExpression(expr.args()[1], sourceDir));
         case ast::ExpressionKind::Function: {
             std::vector<ast::Expression> args;
             args.reserve(expr.args().size());
             for (const auto& arg : expr.args()) {
-                args.push_back(materializePlaTfunExpression(arg));
+                args.push_back(materializePlaTfunExpression(arg, sourceDir));
             }
             return ast::Expression::function(expr.name(), std::move(args));
         }
@@ -167,7 +180,7 @@ ast::Expression materializePlaTfunExpression(const ast::Expression& expr) {
             std::vector<ast::Expression> args;
             args.reserve(expr.args().size());
             for (const auto& arg : expr.args()) {
-                args.push_back(materializePlaTfunExpression(arg));
+                args.push_back(materializePlaTfunExpression(arg, sourceDir));
             }
             return ast::Expression::observableRef(expr.name(), std::move(args));
         }
@@ -175,9 +188,14 @@ ast::Expression materializePlaTfunExpression(const ast::Expression& expr) {
             if (expr.args().size() != 1) {
                 throw std::runtime_error("TFUN expression must have one counter expression");
             }
-            auto counter = materializePlaTfunExpression(expr.args().front());
+            auto counter = materializePlaTfunExpression(expr.args().front(), sourceDir);
             if (!expr.tableFilePath().empty()) {
-                auto table = bng::io::TfunReader::read(expr.tableFilePath());
+                const std::filesystem::path rawPath(expr.tableFilePath());
+                const std::filesystem::path resolvedPath =
+                    (rawPath.is_absolute() || sourceDir.empty())
+                        ? rawPath
+                        : (sourceDir / rawPath);
+                auto table = bng::io::TfunReader::read(resolvedPath.string());
                 return ast::Expression::tableFunction(
                     std::move(table.times),
                     std::move(table.values),
@@ -261,60 +279,130 @@ std::vector<double> plaOutputTimes(const OdeOptions& opts) {
 PlaConfig PlaConfig::parse(const std::string& configStr) {
     PlaConfig config;
 
-    // Split by '|'
+    auto trimCopy = [](const std::string& s) -> std::string {
+        const auto first = s.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return {};
+        const auto last = s.find_last_not_of(" \t\r\n");
+        return s.substr(first, last - first + 1);
+    };
+
+    // Split by '|' preserving empty trailing parts (e.g. "fEuler||")
     std::vector<std::string> parts;
-    std::string current;
-    for (char c : configStr) {
-        if (c == '|') {
-            parts.push_back(current);
-            current.clear();
-        } else {
-            current += c;
+    std::size_t start = 0;
+    while (true) {
+        const auto barPos = configStr.find('|', start);
+        if (barPos == std::string::npos) {
+            parts.push_back(configStr.substr(start));
+            break;
         }
+        parts.push_back(configStr.substr(start, barPos - start));
+        start = barPos + 1;
     }
-    if (!current.empty()) parts.push_back(current);
+    if (parts.size() > 3) {
+        throw std::runtime_error(
+            "Invalid pla_config '" + configStr + "': expected at most 3 '|'-separated sections");
+    }
 
     // Part 1: Method
     if (!parts.empty()) {
-        const auto& m = parts[0];
-        if (m == "fEuler" || m == "feuler") config.method = Method::fEuler;
-        else if (m == "midpt" || m == "midpoint") config.method = Method::Midpoint;
-        else if (m == "rk4" || m == "RK4") config.method = Method::RK4;
-        else config.method = Method::fEuler;
+        const std::string m = trimCopy(parts[0]);
+        if (!m.empty()) {
+            if (m == "fEuler" || m == "feuler") config.method = Method::fEuler;
+            else if (m == "midpt" || m == "midpoint") config.method = Method::Midpoint;
+            else if (m == "rk4" || m == "RK4") config.method = Method::RK4;
+            else {
+                throw std::runtime_error("Invalid PLA method '" + m + "' in pla_config");
+            }
+        }
     }
 
     // Part 2: Check type + basis
     if (parts.size() > 1) {
-        const auto& check = parts[1];
-        if (check.find("pre-neg") != std::string::npos) config.checkType = CheckType::PreNeg;
-        else if (check.find("pre-eps") != std::string::npos) config.checkType = CheckType::PreEps;
-        else if (check.find("post-neg") != std::string::npos) config.checkType = CheckType::PostNeg;
-        else if (check.find("post-eps") != std::string::npos) config.checkType = CheckType::PostEps;
-        else if (check.find("fixed") != std::string::npos) config.checkType = CheckType::Fixed;
-
-        if (check.find(":rb") != std::string::npos) config.basis = Basis::ReactionBased;
-        else config.basis = Basis::SpeciesBased;
+        const std::string checkPart = trimCopy(parts[1]);
+        if (!checkPart.empty()) {
+            const auto colonPos = checkPart.find(':');
+            if (colonPos != std::string::npos &&
+                checkPart.find(':', colonPos + 1) != std::string::npos) {
+                throw std::runtime_error(
+                    "Invalid PLA check/basis specification '" + checkPart + "' in pla_config");
+            }
+            const std::string checkTok = trimCopy(
+                colonPos == std::string::npos ? checkPart : checkPart.substr(0, colonPos));
+            if (!checkTok.empty()) {
+                if (checkTok == "pre-neg") config.checkType = CheckType::PreNeg;
+                else if (checkTok == "pre-eps") config.checkType = CheckType::PreEps;
+                else if (checkTok == "post-neg") config.checkType = CheckType::PostNeg;
+                else if (checkTok == "post-eps") config.checkType = CheckType::PostEps;
+                else if (checkTok == "fixed") config.checkType = CheckType::Fixed;
+                else {
+                    throw std::runtime_error(
+                        "Invalid PLA check type '" + checkTok + "' in pla_config");
+                }
+            }
+            if (colonPos != std::string::npos) {
+                const std::string basisTok = trimCopy(checkPart.substr(colonPos + 1));
+                if (basisTok == "sb") config.basis = Basis::SpeciesBased;
+                else if (basisTok == "rb") config.basis = Basis::ReactionBased;
+                else {
+                    throw std::runtime_error(
+                        "Invalid PLA basis '" + basisTok + "' in pla_config");
+                }
+            }
+        }
     }
 
     // Part 3: Parameters
     if (parts.size() > 2) {
-        // Split by ','
-        std::istringstream paramStream(parts[2]);
-        std::string param;
-        while (std::getline(paramStream, param, ',')) {
-            auto eqPos = param.find('=');
-            if (eqPos == std::string::npos) continue;
-            std::string key = param.substr(0, eqPos);
-            std::string val = param.substr(eqPos + 1);
-            try {
-                if (key == "eps") config.eps = std::stod(val);
-                else if (key == "p") config.p = std::stod(val);
-                else if (key == "q") config.q = std::stod(val);
-                else if (key == "w") config.w = std::stod(val);
-                else if (key == "tau") config.fixedTau = std::stod(val);
-                else if (key == "apx1") config.apx1 = std::stod(val);
-                else if (key == "gg1") config.gg1 = std::stod(val);
-            } catch (...) {}
+        const std::string paramPart = trimCopy(parts[2]);
+        if (!paramPart.empty()) {
+            std::size_t pStart = 0;
+            while (true) {
+                const auto commaPos = paramPart.find(',', pStart);
+                const std::string rawParam = (commaPos == std::string::npos)
+                    ? paramPart.substr(pStart)
+                    : paramPart.substr(pStart, commaPos - pStart);
+                const std::string param = trimCopy(rawParam);
+                if (param.empty()) {
+                    throw std::runtime_error(
+                        "Empty parameter entry in pla_config '" + configStr + "'");
+                }
+                const auto eqPos = param.find('=');
+                if (eqPos == std::string::npos) {
+                    throw std::runtime_error(
+                        "Malformed PLA parameter '" + param + "' (expected key=value)");
+                }
+                const std::string key = trimCopy(param.substr(0, eqPos));
+                const std::string val = trimCopy(param.substr(eqPos + 1));
+                if (key.empty() || val.empty()) {
+                    throw std::runtime_error(
+                        "Malformed PLA parameter '" + param + "' (empty key or value)");
+                }
+                std::size_t parsedLen = 0;
+                double numVal = 0.0;
+                try {
+                    numVal = std::stod(val, &parsedLen);
+                } catch (const std::exception&) {
+                    throw std::runtime_error(
+                        "Non-numeric value '" + val + "' for PLA parameter '" + key + "'");
+                }
+                if (parsedLen != val.size() || !std::isfinite(numVal)) {
+                    throw std::runtime_error(
+                        "Invalid numeric value '" + val + "' for PLA parameter '" + key + "'");
+                }
+                if (key == "eps") config.eps = numVal;
+                else if (key == "p") config.p = numVal;
+                else if (key == "q") config.q = numVal;
+                else if (key == "w") config.w = numVal;
+                else if (key == "tau") config.fixedTau = numVal;
+                else if (key == "apx1") config.apx1 = numVal;
+                else if (key == "gg1") config.gg1 = numVal;
+                else {
+                    throw std::runtime_error(
+                        "Unknown PLA parameter '" + key + "' in pla_config");
+                }
+                if (commaPos == std::string::npos) break;
+                pStart = commaPos + 1;
+            }
         }
     }
 
@@ -323,8 +411,9 @@ PlaConfig PlaConfig::parse(const std::string& configStr) {
 
 // ===== PlaSimulator =====
 
-PlaSimulator::PlaSimulator(const ast::Model& model, const GeneratedNetwork& network)
-    : model_(model), network_(network) {
+PlaSimulator::PlaSimulator(const ast::Model& model, const GeneratedNetwork& network,
+                           std::filesystem::path sourceDir)
+    : model_(model), network_(network), sourceDir_(std::move(sourceDir)) {
     requireNoDelayedSemantics(model_, network_, "PLA");
     if (model_.getEventFormatVersion().has_value()) {
         throw std::runtime_error(ast::kUnsupportedEventExecutionMessage);
@@ -448,7 +537,7 @@ void PlaSimulator::compile() {
                     "PLA does not support explicitly time-dependent rate laws");
             }
             const auto expanded = materializePlaTfunExpression(
-                fnEval.expandFunctions(fnIt->second));
+                fnEval.expandFunctions(fnIt->second), sourceDir_);
             if (plaExprUsesObservableImpl(expanded, obsNames)) {
                 crxn.usesObservables = true;
                 crxn.functionalExpr = expanded;
@@ -491,7 +580,7 @@ void PlaSimulator::compile() {
                         "PLA does not support explicitly time-dependent rate laws");
                 }
                 const auto expanded = materializePlaTfunExpression(
-                    fnEval.expandFunctions(*parsedRate));
+                    fnEval.expandFunctions(*parsedRate), sourceDir_);
                 if (plaExprUsesObservableImpl(expanded, obsNames)) {
                     crxn.usesObservables = true;
                     crxn.functionalExpr = expanded;
@@ -852,7 +941,8 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
     if (!opts.stopIf.empty()) {
         try {
             stopIfExpr = materializePlaTfunExpression(
-                fnEval.expandFunctions(parser::parseExpression(opts.stopIf)));
+                fnEval.expandFunctions(parser::parseExpression(opts.stopIf)),
+                sourceDir_);
         } catch (const std::exception& error) {
             throw std::runtime_error(
                 "Failed to parse stop_if expression: " + std::string(error.what()));
@@ -959,9 +1049,23 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
 
     auto applySingleReaction = [&](std::vector<double>& st, std::size_t rxnIdx) {
         if (rxnIdx >= compiledRxns_.size()) return;
+        double extent = 1.0;
+        for (const auto& [idx, coeff] : compiledRxns_[rxnIdx].stoich) {
+            if (!fixedSpecies_[idx] && coeff < 0) {
+                const double avail = std::max(0.0, st[idx]);
+                const double need = static_cast<double>(-coeff);
+                if (avail < need) {
+                    extent = std::min(extent, avail / need);
+                }
+            }
+        }
+        if (extent <= 0.0) return;
         for (const auto& [idx, coeff] : compiledRxns_[rxnIdx].stoich) {
             if (!fixedSpecies_[idx]) {
-                st[idx] += static_cast<double>(coeff);
+                st[idx] += static_cast<double>(coeff) * extent;
+                if (st[idx] < 0.0 && st[idx] > -1e-12) {
+                    st[idx] = 0.0;
+                }
             }
         }
     };
@@ -1226,7 +1330,6 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             }
         }
         applySingleReaction(st, chosen);
-        clampNegatives(st);
         dtOut = minTau;
         return true;
     };
@@ -1259,7 +1362,6 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             chosen = lastPositive;
         }
         applySingleReaction(st, chosen);
-        clampNegatives(st);
         dtOut = ssaTau;
         return true;
     };
@@ -1400,7 +1502,6 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                         }
                     }
                     applySingleReaction(state, esRxn);
-                    clampNegatives(state);
                     t += tau;
                     hasPostTau = false;
                     if (stopIfExpr.has_value() && stopConditionMet(t, state)) {

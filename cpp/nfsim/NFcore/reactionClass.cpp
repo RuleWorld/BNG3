@@ -3,6 +3,7 @@
 
 #include "NFcore.hh"
 #include "compartment.hh"
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <unordered_set>
@@ -350,11 +351,11 @@ bool ReactionClass::hasDisjointReactantPattern() const {
 bool ReactionClass::dependsOnComplexMembership() const {
 	// A pattern such as A().B() matches only molecules in the same complex.
 	if (hasDisjointReactantPattern()) return true;
-	// A reactant counted once per complex (MatchOnce, or a reactant the rule
-	// never transforms while complexes are tracked) changes count whenever
-	// complexes split or join.
+	// A reactant counted once per complex (MatchOnce, whole-species deletion,
+	// or a reactant the rule never transforms while complexes are tracked)
+	// changes count whenever complexes split or join.
 	for (unsigned int i=0; i<n_reactants; i++) {
-		if (matchOncePerReactant[i] || contextCountsPerComplex[i]) return true;
+		if (matchOncePerReactant[i] || contextCountsPerComplex[i] || deletesWholeComplex[i]) return true;
 	}
 	// RuleMonkey's exact propensity leaves out reactant pairs in one complex.
 	if (useRuleMonkey && n_reactants > 1) return true;
@@ -378,7 +379,59 @@ bool ReactionClass::lacksConnectivityTemplates() const {
 	return n_reactants == 0 ? allProductTemplates.empty() : allReactantTemplates.empty();
 }
 
+int ReactionClass::countSelfDistinctComplexes(unsigned int reactantIndex) const {
+	vector<int> keys;
+	collectReactantComplexKeys(reactantIndex, keys);
+	if (keys.empty()) return 0;
+	std::sort(keys.begin(), keys.end());
+	return static_cast<int>(std::unique(keys.begin(), keys.end()) - keys.begin());
+}
+
+int ReactionClass::countUnionDistinctComplexes(unsigned int reactantIndex) const {
+	vector<int> keys;
+	collectReactantComplexKeys(reactantIndex, keys);
+	if (reactantIndex < permutationSiblings.size()) {
+		for (ReactionClass *sib : permutationSiblings[reactantIndex]) {
+			if (sib != nullptr) sib->collectReactantComplexKeys(reactantIndex, keys);
+		}
+	}
+	if (keys.empty()) return 0;
+	std::sort(keys.begin(), keys.end());
+	return static_cast<int>(std::unique(keys.begin(), keys.end()) - keys.begin());
+}
+
+double ReactionClass::siblingComplexScaleFactor(int skipReactant1, int skipReactant2) const {
+	if (totalRateFlag) return 1.0;
+	double scale = 1.0;
+	for (unsigned int r = 0; r < n_reactants; ++r) {
+		if (static_cast<int>(r) == skipReactant1 || static_cast<int>(r) == skipReactant2) continue;
+		if (nonlinearCountsOncePerComplex(r) && r < permutationSiblings.size() &&
+				!permutationSiblings[r].empty()) {
+			const int unionCount = countUnionDistinctComplexes(r);
+			if (unionCount <= 0) return 0.0;
+			const int selfCount = countSelfDistinctComplexes(r);
+			if (selfCount <= 0) return 0.0;
+			scale *= static_cast<double>(selfCount) / static_cast<double>(unionCount);
+		}
+	}
+	return scale;
+}
+
 bool ReactionClass::isReactionConnected(ReactionClass * rxn) {
+	if (isReactionConnectedDirect(rxn)) return true;
+	if (rxn->hasSiblingComplexCounts()) {
+		const auto &siblings = rxn->getPermutationSiblings();
+		for (unsigned int k = 0; k < rxn->getNumOfReactants(); ++k) {
+			if (!rxn->nonlinearCountsOncePerComplex(k) || k >= siblings.size()) continue;
+			for (ReactionClass *sib : siblings[k]) {
+				if (sib != nullptr && isReactionConnectedDirect(sib)) return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool ReactionClass::isReactionConnectedDirect(ReactionClass * rxn) {
 	// Without templates nothing can be compared, so assume a connection.
 	if (this->lacksConnectivityTemplates() || rxn->lacksConnectivityTemplates())
 		return true;
@@ -854,6 +907,22 @@ string ReactionClass::fire(double random_A_number, bool track) {
 	// numbers it drew before.
 	if (!this->totalRateFlag) {
 		for (unsigned int k=0; k<n_reactants; k++) {
+			if (nonlinearCountsOncePerComplex(k)) {
+				if (k < permutationSiblings.size() && !permutationSiblings[k].empty()) {
+					Molecule *picked = mappingSet[k]->get(0)->getMolecule();
+					int matchingSiblings = 1;
+					for (unsigned int sib=0; sib<permutationSiblings[k].size(); sib++) {
+						if (permutationSiblings[k][sib]->countMatchesInComplex(k, picked) > 0)
+							++matchingSiblings;
+					}
+					if (matchingSiblings >= 2 && system->getRNG().random_int(0, matchingSiblings) != 0) {
+						++(System::NULL_EVENT_COUNTER);
+						return string("");
+					}
+				}
+				continue;
+			}
+			if (countsOncePerComplex(k)) continue;
 			if (!thinsToOncePerComplex(k)) continue;
 			Molecule *picked = mappingSet[k]->get(0)->getMolecule();
 			int matches = countMatchesInComplex(k, picked);

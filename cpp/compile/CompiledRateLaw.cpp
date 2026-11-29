@@ -36,6 +36,10 @@ std::string lower(std::string value) {
     return value;
 }
 
+bool isTruthy(double value) noexcept {
+    return value != 0.0 && !std::isnan(value);
+}
+
 bool isReactantCountName(const std::string& name) {
     return name.size() == 10 && name.compare(0, 9, "reactant_") == 0 &&
            name.back() >= '1' && name.back() <= '9';
@@ -538,16 +542,24 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         switch (*unaryOp) {
         case UnaryOp::Plus: return val;
         case UnaryOp::Negate: return -val;
-        case UnaryOp::LogicalNot: return (val == 0.0) ? 1.0 : 0.0;
+        case UnaryOp::LogicalNot: return !isTruthy(val) ? 1.0 : 0.0;
         default: return val;
         }
     }
 
     case ResolvedExpressionKind::Binary: {
         if (arguments.size() < 2) return 0.0;
-        const double lhs = arguments[0].evaluate(context);
-        const double rhs = arguments[1].evaluate(context);
         if (!binaryOp.has_value()) return 0.0;
+        const double lhs = arguments[0].evaluate(context);
+        if (*binaryOp == BinaryOp::LogicalAnd) {
+            if (!isTruthy(lhs)) return 0.0;
+            return isTruthy(arguments[1].evaluate(context)) ? 1.0 : 0.0;
+        }
+        if (*binaryOp == BinaryOp::LogicalOr) {
+            if (isTruthy(lhs)) return 1.0;
+            return isTruthy(arguments[1].evaluate(context)) ? 1.0 : 0.0;
+        }
+        const double rhs = arguments[1].evaluate(context);
         switch (*binaryOp) {
         case BinaryOp::Add: return lhs + rhs;
         case BinaryOp::Subtract: return lhs - rhs;
@@ -561,9 +573,7 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         case BinaryOp::GreaterEqual: return (lhs >= rhs) ? 1.0 : 0.0;
         case BinaryOp::Equal: return (lhs == rhs) ? 1.0 : 0.0;
         case BinaryOp::NotEqual: return (lhs != rhs) ? 1.0 : 0.0;
-        case BinaryOp::LogicalAnd: return (lhs != 0.0 && rhs != 0.0) ? 1.0 : 0.0;
-        case BinaryOp::LogicalOr: return (lhs != 0.0 || rhs != 0.0) ? 1.0 : 0.0;
-        case BinaryOp::LogicalXor: return ((lhs != 0.0) != (rhs != 0.0)) ? 1.0 : 0.0;
+        case BinaryOp::LogicalXor: return (isTruthy(lhs) != isTruthy(rhs)) ? 1.0 : 0.0;
         default: return 0.0;
         }
     }
@@ -612,7 +622,7 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             return res;
         }
         case BuiltinFunction::If:
-            return evalArg(0) != 0.0 ? evalArg(1) : evalArg(2);
+            return isTruthy(evalArg(0)) ? evalArg(1) : evalArg(2);
         case BuiltinFunction::Ln:
             return std::log(evalArg(0));
         case BuiltinFunction::Log10:
@@ -722,11 +732,13 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         }
         case BuiltinFunction::Arrhenius: {
             if (arguments.size() >= 2) {
-                const double A = evalArg(0);
+                const double phi = evalArg(0);
                 const double Ea = evalArg(1);
                 // Energies in BNGL are expressed in dimensionless RT units
-                // (RT = 1.0 by default, consistent with NetWriter), not SI Joules.
-                return A * std::exp(-Ea);
+                // (RT = 1.0 by default, consistent with NetWriter); with dG=0
+                // the scalar Arrhenius rate is exp(-Ea).
+                if (std::isnan(phi)) return phi;
+                return std::exp(-Ea);
             }
             return 0.0;
         }
