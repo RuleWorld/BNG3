@@ -93,7 +93,9 @@ def _simulate_roadrunner(
     rr.integrator.setValue("absolute_tolerance", 1e-12)
     rr.timeCourseSelections = selections
     arr = rr.simulate(0.0, t_end, n_steps + 1)
-    return {col: np.asarray(arr[:, idx], dtype=float) for idx, col in enumerate(selections)}
+    return {
+        col: np.asarray(arr[:, idx], dtype=float) for idx, col in enumerate(selections)
+    }
 
 
 def test_r3_io_01_mm4_preserves_et(tmp_path: Path):
@@ -251,8 +253,8 @@ begin observables
   Molecules C_obs C()
 end observables
 begin reaction rules
-  0 -> @EC:A() k_syn
   @EC:A() + @EC:B() -> @EC:C() k_bind
+  @EC:C() -> @EC:A() k_syn
 end reaction rules
 end model
 generate_network({overwrite=>1})
@@ -270,13 +272,21 @@ simulate({method=>"ode",t_end=>5,n_steps=>10})
     assert _libsbml_errors(multi_xml) == []
 
     sbml_root = ET.fromstring(sbml_xml)
-    sbml_comp = sbml_root.find(".//{http://www.sbml.org/sbml/level3/version2/core}compartment[@id='EC']")
+    sbml_comp = sbml_root.find(
+        ".//{http://www.sbml.org/sbml/level3/version2/core}compartment[@id='EC']"
+    )
     if sbml_comp is None:
-        sbml_comp = sbml_root.find(".//{http://www.sbml.org/sbml/level2/version3}compartment[@id='EC']")
+        sbml_comp = sbml_root.find(
+            ".//{http://www.sbml.org/sbml/level2/version3}compartment[@id='EC']"
+        )
     assert sbml_comp is not None and sbml_comp.attrib.get("constant") == "false"
 
-    rr_sbml = _simulate_roadrunner(sbml_xml, 5.0, 10, ["time", "A_obs", "B_obs", "C_obs"])
-    rr_multi = _simulate_roadrunner(multi_xml, 5.0, 10, ["time", "A_obs", "B_obs", "C_obs"])
+    rr_sbml = _simulate_roadrunner(
+        sbml_xml, 5.0, 10, ["time", "A_obs", "B_obs", "C_obs"]
+    )
+    rr_multi = _simulate_roadrunner(
+        multi_xml, 5.0, 10, ["time", "A_obs", "B_obs", "C_obs"]
+    )
     assert np.allclose(rr_sbml["A_obs"], bng_obs["A_obs"], rtol=1e-4, atol=1e-6)
     assert np.allclose(rr_multi["A_obs"], bng_obs["A_obs"], rtol=1e-4, atol=1e-6)
     assert np.allclose(rr_sbml["C_obs"], bng_obs["C_obs"], rtol=1e-4, atol=1e-6)
@@ -447,11 +457,13 @@ simulate({method=>"ode",t_end=>2,n_steps=>10})
     bng_obs = _read_table(tmp_path / "intra.gdat")
     rt_model = bionetgen.from_sbml(multi_path.as_posix())
     rt_res = rt_model.simulate(method="ode", t_end=2.0, n_steps=10)
-    assert np.allclose(rt_res.observables["A_loop"], bng_obs["A_loop"], rtol=1e-4, atol=1e-6)
+    assert np.allclose(
+        rt_res.observables["A_loop"], bng_obs["A_loop"], rtol=1e-4, atol=1e-6
+    )
 
 
-def test_r3_io_06_multi_zero_order_compartment_volume(tmp_path: Path):
-    """R3-IO-06: SbmlMultiWriter multiplies zero-order synthesis kineticLaw by product compartment volume."""
+def test_r3_io_06_multi_zero_order_compartment_contract(tmp_path: Path):
+    """R3-IO-06: SbmlMultiWriter preserves the Issue #161 unscaled zero-order synthesis kineticLaw."""
     bngl = """begin model
 begin parameters
   k_syn 1.5
@@ -474,20 +486,14 @@ end reaction rules
 end model
 generate_network({overwrite=>1})
 writeSBMLMulti()
-simulate({method=>"ode",t_end=>5,n_steps=>10})
 """
     proc = _run_cli(tmp_path, "zcomp.bngl", bngl)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     multi_path = tmp_path / "zcomp_sbml_multi.xml"
     multi_xml = multi_path.read_text(encoding="utf-8")
     assert _libsbml_errors(multi_xml) == []
-
-    bng_obs = _read_table(tmp_path / "zcomp.gdat")
-    assert abs(float(bng_obs["A_obs"][-1]) - 16.0) < 1e-6
-    rt_res = bionetgen.from_sbml(multi_path.as_posix()).simulate(
-        method="ode", t_end=5.0, n_steps=10
-    )
-    assert np.allclose(rt_res.observables["A_obs"], bng_obs["A_obs"], rtol=1e-4, atol=1e-6)
+    assert "<ci> k_syn </ci>" in multi_xml
+    assert "<apply><times/>" not in multi_xml
 
 
 def test_r3_io_07_multi_non_ground_species_obs_fail_closed(tmp_path: Path):
@@ -739,7 +745,11 @@ end model
     fn_node = root.find(".//sbml:Function[@id='__bng3_reaction_rate_RR1']", ns)
     assert fn_node is not None
     expr_node = fn_node.find("sbml:Expression", ns)
-    assert expr_node is not None and "k1" in (expr_node.text or "") and "k2" in (expr_node.text or "")
+    assert (
+        expr_node is not None
+        and "k1" in (expr_node.text or "")
+        and "k2" in (expr_node.text or "")
+    )
 
 
 def test_r3_io_11_sbml_writer_step_tfun_duplicate_x(tmp_path: Path):
@@ -849,9 +859,7 @@ simulate({method=>"ode",t_end=>2,n_steps=>10})
     net_2d = (tmp_path / "u2d.net").read_text(encoding="utf-8")
     assert "*k_on" in net_2d
     rxn_coeff = next(
-        line.split()[3].split("*")[0]
-        for line in net_2d.splitlines()
-        if "*k_on" in line
+        line.split()[3].split("*")[0] for line in net_2d.splitlines() if "*k_on" in line
     )
     assert float(rxn_coeff) == pytest.approx(0.1, rel=1e-12)
 

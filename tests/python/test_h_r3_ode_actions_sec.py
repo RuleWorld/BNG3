@@ -107,7 +107,8 @@ end model
 """
     bngl = tmp_path / "r3_ode_01.bngl"
     bngl.write_text(
-        model_text + '\nsimulate({method=>"ode", t_end=>1.0, n_steps=>10, prefix=>"cv"})\n',
+        model_text
+        + '\nsimulate({method=>"ode", t_end=>1.0, n_steps=>10, prefix=>"cv"})\n',
         encoding="utf-8",
     )
     proc = _run_bng_cpp([str(bngl)], tmp_path)
@@ -237,7 +238,9 @@ end actions
     exact_ev_p_15 = 10.0 - exact_ev_a_1
     assert ev_rows[10][ev_a_idx] == pytest.approx(exact_ev_a_1, rel=1e-5)
     assert ev_rows[-1][ev_p_idx] == pytest.approx(exact_ev_p_15, rel=1e-5)
-    assert ev_rows[10][ev_a_idx] + ev_rows[-1][ev_p_idx] == pytest.approx(10.0, abs=1e-5)
+    assert ev_rows[10][ev_a_idx] + ev_rows[-1][ev_p_idx] == pytest.approx(
+        10.0, abs=1e-5
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +295,8 @@ end model
 """
     bngl = tmp_path / "r3_ode_03.bngl"
     bngl.write_text(
-        model_text + '\nsimulate({method=>"ode", t_end=>1.0, n_steps=>10, prefix=>"out"})\n',
+        model_text
+        + '\nsimulate({method=>"ode", t_end=>1.0, n_steps=>10, prefix=>"out"})\n',
         encoding="utf-8",
     )
     proc = _run_bng_cpp([str(bngl)], tmp_path)
@@ -690,8 +694,7 @@ end model
 
 def test_r3_sec_01_model_getters_survive_reallocation() -> None:
     """R3-SEC-01: Handles from observables / get_parameter / parameter_list survive mutations."""
-    model = cpp.parse_string(
-        """begin model
+    model = cpp.parse_string("""begin model
 begin parameters
   k 1.0
 end parameters
@@ -711,8 +714,7 @@ begin functions
   f1() = k
 end functions
 end model
-"""
-    )
+""")
     obs0 = model.observables[0]
     p0 = model.get_parameter("k")
     p1 = model.parameter_list["k"]

@@ -15,6 +15,7 @@
 #include <deque>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <regex>
 #include <set>
 #include <stdexcept>
@@ -817,7 +818,7 @@ struct GeneratedRateFunction {
     std::vector<std::string> arguments;
     std::string expandedExpression;
     std::map<std::string, std::string> references;
-    const ast::Expression* tableFunction = nullptr;
+    std::optional<ast::Expression> tableFunction;
     std::map<std::string, std::string> observableAliases;
 };
 
@@ -1177,9 +1178,9 @@ void collectFunctionReferences(const ast::Expression& expression,
 }
 
 void collectTableFunctions(const ast::Expression& expression,
-                           std::vector<const ast::Expression*>& tables) {
+                           std::vector<ast::Expression>& tables) {
     if (expression.kind() == ast::ExpressionKind::TableFunction) {
-        tables.push_back(&expression);
+        tables.push_back(expression);
     }
     for (const auto& child : expression.args()) {
         collectTableFunctions(child, tables);
@@ -1222,7 +1223,7 @@ bool expandDynamicRateExpression(
     const ast::Expression& expression,
     const ast::Model& model,
     std::map<std::string, std::string>& references,
-    std::vector<const ast::Expression*>& tableFunctions,
+    std::vector<ast::Expression>& tableFunctions,
     std::set<std::string>& activeFunctions,
     std::string& expanded,
     std::string& diagnostic) {
@@ -1471,7 +1472,7 @@ bool expandDynamicRateExpression(
             diagnostic = "unsupported TFUN counter '" + counterName + "'";
             return false;
         }
-        tableFunctions.push_back(&expression);
+        tableFunctions.push_back(expression);
         expanded = "__TFUN_VAL__";
         return true;
     }
@@ -2869,7 +2870,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
             throw std::runtime_error(diagnostic);
         }
         std::set<std::string> activeFunctions;
-        std::vector<const ast::Expression*> tableFunctions;
+        std::vector<ast::Expression> tableFunctions;
         const std::set<std::string> localNames(
             generated.arguments.begin(), generated.arguments.end());
         if (generated.arguments.empty()) {
@@ -2891,7 +2892,11 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
             throw std::runtime_error(
                 "dynamic reaction rates support at most one TFUN expression");
         }
-        generated.tableFunction = tableFunctions.empty() ? nullptr : tableFunctions.front();
+        if (!tableFunctions.empty()) {
+            generated.tableFunction = std::move(tableFunctions.front());
+        } else {
+            generated.tableFunction.reset();
+        }
         const bool hasModelFunctionReference = std::any_of(
             generated.references.begin(), generated.references.end(),
             [](const auto& reference) { return reference.second == "Function"; });
@@ -2961,7 +2966,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
     std::size_t modelFuncIndex = 0;
     for (const auto& func : model.getFunctions()) {
         ++modelFuncIndex;
-        std::vector<const ast::Expression*> tableFunctions;
+        std::vector<ast::Expression> tableFunctions;
         std::map<std::string, std::string> references;
         std::map<std::string, std::string> observableAliases;
         std::string functionExpression;
@@ -3023,7 +3028,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
                 "function '" + func.getName() +
                 "' has more than one TFUN expression; XML supports one table per function");
         }
-        const auto* table = tableFunctions.empty() ? nullptr : tableFunctions.front();
+        const ast::Expression* table = tableFunctions.empty() ? nullptr : &tableFunctions.front();
         xml << "      <Function id=\"" << escapeXml(func.getName()) << "\"";
         if (table != nullptr) {
             xml << " type=\"TFUN\" mode=\""
@@ -3091,7 +3096,8 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
     // the same live observable/time dependencies as the direct adapter.
     for (const auto& generated : generatedRateFunctions) {
         const auto& name = generated.name;
-        const auto* table = generated.tableFunction;
+        const ast::Expression* table =
+            generated.tableFunction.has_value() ? &(*generated.tableFunction) : nullptr;
         xml << "      <Function id=\"" << escapeXml(name) << "\"";
         if (table != nullptr) {
             xml << " type=\"TFUN\" mode=\""

@@ -77,15 +77,19 @@ def _usable_nfnext_gpu_backend() -> str | None:
 
 
 def _assert_ensemble_close(
-    vals: list[float] | np.ndarray, expected: float, *, z_max: float = 4.5, min_tol: float = 0.6
+    vals: list[float] | np.ndarray,
+    expected: float,
+    *,
+    z_max: float = 4.5,
+    min_tol: float = 0.6,
 ) -> None:
     arr = np.asarray(vals, dtype=float)
     mean = float(arr.mean())
     se = float(arr.std(ddof=1) / math.sqrt(len(arr))) if len(arr) > 1 else 0.0
     tol = max(z_max * se, min_tol)
-    assert abs(mean - expected) <= tol, (
-        f"mean={mean:.4f} +/- {se:.4f} disagrees with expected={expected:.4f} (tol={tol:.4f})"
-    )
+    assert (
+        abs(mean - expected) <= tol
+    ), f"mean={mean:.4f} +/- {se:.4f} disagrees with expected={expected:.4f} (tol={tol:.4f})"
 
 
 def test_r1_stoch_01_psa_4arg_hill_and_zero_reactant_hill() -> None:
@@ -149,12 +153,14 @@ end model
 """
     m2 = cpp.parse_string(bngl_0rxn)
     net2 = cpp.generate_network(m2)
-    ode_c = float(cpp.simulate_ode(m2, net2, t_end=1.0, n_steps=4)["observables"]["C_obs"][-1])
+    ode_c = float(
+        cpp.simulate_ode(m2, net2, t_end=1.0, n_steps=4)["observables"]["C_obs"][-1]
+    )
     psa_vals = [
         float(
-            cpp.simulate_psa(m2, net2, t_end=1.0, n_steps=2, poplevel=10.0, seed=100 + i)[
-                "observables"
-            ]["C_obs"][-1]
+            cpp.simulate_psa(
+                m2, net2, t_end=1.0, n_steps=2, poplevel=10.0, seed=100 + i
+            )["observables"]["C_obs"][-1]
         )
         for i in range(60)
     ]
@@ -279,8 +285,7 @@ def test_r1_stoch_03_pla_fractional_mass_conservation(tmp_path: Path) -> None:
     bng_cpp = _find_bng_cpp()
 
     # Case A: Fractional seed A=0.3 -> B
-    m_frac = cpp.parse_string(
-        """begin model
+    m_frac = cpp.parse_string("""begin model
 begin species
   A() 0.3
   B() 0
@@ -293,8 +298,7 @@ begin reaction rules
   A() -> B() 1.0
 end reaction rules
 end model
-"""
-    )
+""")
     net_frac = cpp.generate_network(m_frac)
     res_a = cpp.simulate_pla(m_frac, net_frac, t_end=10.0, n_steps=5, seed=1)
     assert float(res_a["observables"]["OA"][-1]) + float(
@@ -302,8 +306,7 @@ end model
     ) == pytest.approx(0.3, abs=1e-9)
 
     # Case B: Large integer A=100000 -> B decaying through Langevin -> Poisson -> ExactStochastic
-    m_int = cpp.parse_string(
-        """begin model
+    m_int = cpp.parse_string("""begin model
 begin species
   A() 100000
   B() 0
@@ -316,8 +319,7 @@ begin reaction rules
   A() -> B() 1.0
 end reaction rules
 end model
-"""
-    )
+""")
     net_int = cpp.generate_network(m_int)
     for seed in range(1, 12):
         r = cpp.simulate_pla(m_int, net_int, t_end=20.0, n_steps=20, seed=seed)
@@ -345,13 +347,14 @@ simulate({method=>"pla",t_end=>6.0,n_steps=>5,continue=>1,seed=>3,prefix=>"phase
 """,
         encoding="utf-8",
     )
-    subprocess.run([str(bng_cpp), str(cont_bngl)], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        [str(bng_cpp), str(cont_bngl)], cwd=tmp_path, check=True, capture_output=True
+    )
     _, rows = _read_gdat(tmp_path / "phase2.gdat")
     assert rows[-1][1] + rows[-1][2] == pytest.approx(10.0, abs=1e-7)
 
     # Case D: Homodimer A + A -> B with A=1.5 cannot fire -2
-    m_dim = cpp.parse_string(
-        """begin model
+    m_dim = cpp.parse_string("""begin model
 begin species
   A() 1.5
   B() 0
@@ -364,8 +367,7 @@ begin reaction rules
   A() + A() -> B() 1.0
 end reaction rules
 end model
-"""
-    )
+""")
     net_dim = cpp.generate_network(m_dim)
     res_d = cpp.simulate_pla(m_dim, net_dim, t_end=5.0, n_steps=5, seed=1)
     assert float(res_d["observables"]["OA"][-1]) + 2.0 * float(
@@ -406,22 +408,29 @@ simulate({{method=>"ssa",t_end=>2.0,n_steps=>2,batch_size=>1000,batch_gpu=>1,max
         encoding="utf-8",
     )
     res = subprocess.run(
-        [str(bng_cpp), str(bngl)], cwd=tmp_path, capture_output=True, text=True, timeout=60
+        [str(bng_cpp), str(bngl)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert res.returncode == 0, res.stderr
     assert "backend skipped" not in res.stderr
     for tag in ("cpu", "gpu"):
         _, rows = _read_gdat(tmp_path / f"{tag}.gdat")
-        assert rows[-1][1] == pytest.approx(0.0, abs=1e-9), f"{tag}: P0_obs={rows[-1][1]}"
-        assert rows[-1][2] == pytest.approx(100.0, abs=1e-9), f"{tag}: S0_obs={rows[-1][2]}"
+        assert rows[-1][1] == pytest.approx(
+            0.0, abs=1e-9
+        ), f"{tag}: P0_obs={rows[-1][1]}"
+        assert rows[-1][2] == pytest.approx(
+            100.0, abs=1e-9
+        ), f"{tag}: S0_obs={rows[-1][2]}"
 
     # Direct GPU binding check for finite max_sim_steps=1 (in Python bindings,
     # max_sim_steps=0 is the default sentinel meaning unlimited, whereas BNGL
     # max_sim_steps=>0 sets maxSimStepsSpecified=true).
     backend = _usable_batch_gpu_backend()
     if backend is not None:
-        m = cpp.parse_string(
-            """begin model
+        m = cpp.parse_string("""begin model
 begin species
   A() 100
   B() 0
@@ -434,17 +443,25 @@ begin reaction rules
   A() -> B() 1.0
 end reaction rules
 end model
-"""
-        )
+""")
         net = cpp.generate_network(m)
         gpu_res = cpp.simulate_batch_ssa_gpu(
-            m, net, batch_size=64, t_end=2.0, n_steps=2, max_sim_steps=1, base_seed=7, backend=backend
+            m,
+            net,
+            batch_size=64,
+            t_end=2.0,
+            n_steps=2,
+            max_sim_steps=1,
+            base_seed=7,
+            backend=backend,
         )
         assert float(gpu_res["observable_means"]["Aobs"][-1]) == pytest.approx(99.0)
         assert float(gpu_res["observable_means"]["Bobs"][-1]) == pytest.approx(1.0)
 
 
-def test_r1_stoch_05_pla_and_psa_resolve_relative_tfun_from_parent_cwd(tmp_path: Path) -> None:
+def test_r1_stoch_05_pla_and_psa_resolve_relative_tfun_from_parent_cwd(
+    tmp_path: Path,
+) -> None:
     """R1-STOCH-05: PLA and PSA resolve relative tfun paths against model source directory."""
     bng_cpp = _find_bng_cpp()
     outer_dir = tmp_path / "outer"
@@ -512,7 +529,9 @@ end model
         "||eps=0.05",
         "",
     ):
-        res = cpp.simulate_pla(m, net, t_end=0.5, n_steps=2, config_str=valid_cfg, seed=1)
+        res = cpp.simulate_pla(
+            m, net, t_end=0.5, n_steps=2, config_str=valid_cfg, seed=1
+        )
         assert len(res["time"]) == 3
 
     bad_configs = [
@@ -533,11 +552,16 @@ end model
 
     cli_bad = tmp_path / "bad_cfg.bngl"
     cli_bad.write_text(
-        src + 'simulate({method=>"pla",t_end=>0.5,n_steps=>2,pla_config=>"bogus_method|pre-neg:sb|eps=0.03",seed=>1})\n',
+        src
+        + 'simulate({method=>"pla",t_end=>0.5,n_steps=>2,pla_config=>"bogus_method|pre-neg:sb|eps=0.03",seed=>1})\n',
         encoding="utf-8",
     )
     cli_res = subprocess.run(
-        [str(bng_cpp), str(cli_bad)], cwd=tmp_path, capture_output=True, text=True, timeout=30
+        [str(bng_cpp), str(cli_bad)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert cli_res.returncode != 0
 
@@ -605,15 +629,26 @@ end model""",
     for src in cases:
         m = cpp.parse_string(src)
         net = cpp.generate_network(m)
-        ode_val = float(cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"]["Atot"][-1])
+        ode_val = float(
+            cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"]["Atot"][-1]
+        )
         cpu_vals = [
-            float(cpp.simulate_nfnext(m, [0.0, 1.0], seed=200 + i)["observables"]["Atot"][-1])
+            float(
+                cpp.simulate_nfnext(m, [0.0, 1.0], seed=200 + i)["observables"]["Atot"][
+                    -1
+                ]
+            )
             for i in range(120)
         ]
         _assert_ensemble_close(cpu_vals, ode_val)
         if gpu_backend is not None:
             g = cpp.simulate_nfnext_gpu(
-                m, sample_times=[0.0, 1.0], seed=4000, batch_size=400, backend=gpu_backend, mode="graph"
+                m,
+                sample_times=[0.0, 1.0],
+                seed=4000,
+                batch_size=400,
+                backend=gpu_backend,
+                mode="graph",
             )
             gpu_vals = np.asarray(g["observables"]["Atot"], dtype=float)[:, -1]
             _assert_ensemble_close(gpu_vals, ode_val)
@@ -740,9 +775,13 @@ end model""",
     for name, src, obs in cases:
         m = cpp.parse_string(src)
         net = cpp.generate_network(m)
-        ode_val = float(cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"][obs][-1])
+        ode_val = float(
+            cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"][obs][-1]
+        )
         cpu_vals = [
-            float(cpp.simulate_nfnext(m, [0.0, 1.0], seed=500 + i)["observables"][obs][-1])
+            float(
+                cpp.simulate_nfnext(m, [0.0, 1.0], seed=500 + i)["observables"][obs][-1]
+            )
             for i in range(160)
         ]
         _assert_ensemble_close(cpu_vals, ode_val)
@@ -778,9 +817,15 @@ end reaction rules
 end model"""
     m_eq = cpp.parse_string(all_eq_src)
     net_eq = cpp.generate_network(m_eq)
-    ode_eq = float(cpp.simulate_ode(m_eq, net_eq, t_end=1.0, n_steps=5)["observables"]["Ctot"][-1])
+    ode_eq = float(
+        cpp.simulate_ode(m_eq, net_eq, t_end=1.0, n_steps=5)["observables"]["Ctot"][-1]
+    )
     cpu_eq = [
-        float(cpp.simulate_nfnext(m_eq, [0.0, 1.0], seed=900 + i)["observables"]["Ctot"][-1])
+        float(
+            cpp.simulate_nfnext(m_eq, [0.0, 1.0], seed=900 + i)["observables"]["Ctot"][
+                -1
+            ]
+        )
         for i in range(160)
     ]
     _assert_ensemble_close(cpu_eq, ode_eq)
@@ -793,7 +838,9 @@ end model"""
             backend=gpu_backend,
             mode="graph",
         )
-        _assert_ensemble_close(np.asarray(g_eq["observables"]["Ctot"], dtype=float)[:, -1], ode_eq)
+        _assert_ensemble_close(
+            np.asarray(g_eq["observables"]["Ctot"], dtype=float)[:, -1], ode_eq
+        )
 
     # Disjoint fully-constrained unmodified duplicate sites (S(p~0,p~1) -> S(p~0,p~1) + C()) work on BOTH CPU & GPU
     full_diff_src = """begin model
@@ -816,9 +863,15 @@ end reaction rules
 end model"""
     m_fd = cpp.parse_string(full_diff_src)
     net_fd = cpp.generate_network(m_fd)
-    ode_fd = float(cpp.simulate_ode(m_fd, net_fd, t_end=1.0, n_steps=5)["observables"]["Ctot"][-1])
+    ode_fd = float(
+        cpp.simulate_ode(m_fd, net_fd, t_end=1.0, n_steps=5)["observables"]["Ctot"][-1]
+    )
     cpu_fd = [
-        float(cpp.simulate_nfnext(m_fd, [0.0, 1.0], seed=950 + i)["observables"]["Ctot"][-1])
+        float(
+            cpp.simulate_nfnext(m_fd, [0.0, 1.0], seed=950 + i)["observables"]["Ctot"][
+                -1
+            ]
+        )
         for i in range(160)
     ]
     _assert_ensemble_close(cpu_fd, ode_fd)
@@ -831,7 +884,9 @@ end model"""
             backend=gpu_backend,
             mode="graph",
         )
-        _assert_ensemble_close(np.asarray(g_fd["observables"]["Ctot"], dtype=float)[:, -1], ode_fd)
+        _assert_ensemble_close(
+            np.asarray(g_fd["observables"]["Ctot"], dtype=float)[:, -1], ode_fd
+        )
 
 
 def test_r1_corpus_03_nfnext_float_seed_rounding_and_guards(tmp_path: Path) -> None:
@@ -880,7 +935,11 @@ simulate({method=>"nf",t_end=>1,n_steps=>2,seed=>1,prefix=>"float_out"})
         encoding="utf-8",
     )
     cli_res = subprocess.run(
-        [str(bng_cpp), str(cli_bngl)], cwd=tmp_path, capture_output=True, text=True, timeout=30
+        [str(bng_cpp), str(cli_bngl)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert cli_res.returncode == 0, cli_res.stderr
     _, rows = _read_gdat(tmp_path / "float_out.gdat")
@@ -888,8 +947,7 @@ simulate({method=>"nf",t_end=>1,n_steps=>2,seed=>1,prefix=>"float_out"})
 
     # Negative, non-finite, and overflowing seed amounts must still fail closed
     for bad_amt in ("-0.5", "1/0", "0/0", "1e30"):
-        bad_m = cpp.parse_string(
-            f"""begin model
+        bad_m = cpp.parse_string(f"""begin model
 begin molecule types
   A()
 end molecule types
@@ -900,7 +958,6 @@ begin reaction rules
   A() -> 0 0.1
 end reaction rules
 end model
-"""
-        )
+""")
         with pytest.raises(RuntimeError):
             cpp.simulate_nfnext(bad_m, [0.0, 1.0], seed=1)

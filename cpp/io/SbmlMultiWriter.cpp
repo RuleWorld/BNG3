@@ -84,42 +84,31 @@ std::string multiComponentId(const std::string& type, std::size_t molecule,
 // BNGL simulator. Multi-compartment encounter geometry needs a separate
 // lowering and must not be silently treated as a single-compartment rule.
 std::string multiMassActionVolume(const bng::ast::Model& model,
-                                  const std::vector<std::string>& reactants,
-                                  const std::vector<std::string>& products) {
-    if (model.getCompartments().empty()) return {};
-    const auto commonCompartment = [&](const std::vector<std::string>& sidePatterns,
-                                       const char* sideLabel) -> std::string {
-        std::string common;
-        for (const auto& text : sidePatterns) {
-            const auto pattern = MultiPattern::parse(text);
-            for (const auto& molecule : pattern.molecules()) {
-                const auto compartment = molecule.compartment.empty()
-                    ? pattern.compartment() : molecule.compartment;
-                if (compartment.empty()) {
-                    return {};
-                }
-                if (!common.empty() && compartment != common) {
-                    throw std::invalid_argument(
-                        std::string("SBML-Multi mass-action volume cannot use one compartment for mixed ") +
-                        sideLabel);
-                }
-                common = compartment;
+                                  const std::vector<std::string>& reactants) {
+    if (model.getCompartments().empty() || reactants.size() < 2) return {};
+    std::string common;
+    for (const auto& text : reactants) {
+        const auto pattern = MultiPattern::parse(text);
+        for (const auto& molecule : pattern.molecules()) {
+            const auto compartment = molecule.compartment.empty()
+                ? pattern.compartment() : molecule.compartment;
+            if (compartment.empty()) {
+                return {};
             }
+            if (!common.empty() && compartment != common) {
+                throw std::invalid_argument(
+                    "SBML-Multi mass-action volume cannot use one compartment for mixed reactants");
+            }
+            common = compartment;
         }
-        if (common.empty()) return {};
-        if (std::none_of(model.getCompartments().begin(), model.getCompartments().end(),
-                         [&](const auto& compartment) { return compartment.getName() == common; })) {
-            throw std::invalid_argument(
-                "SBML-Multi mass-action volume references an undeclared compartment");
-        }
-        return common;
-    };
-    if (reactants.empty()) {
-        if (products.empty()) return {};
-        return commonCompartment(products, "products");
     }
-    if (reactants.size() < 2) return {};
-    return commonCompartment(reactants, "reactants");
+    if (common.empty()) return {};
+    if (std::none_of(model.getCompartments().begin(), model.getCompartments().end(),
+                     [&](const auto& compartment) { return compartment.getName() == common; })) {
+        throw std::invalid_argument(
+            "SBML-Multi mass-action volume references an undeclared compartment");
+    }
+    return common;
 }
 
 std::string multiObservableSpeciesId(std::size_t observable, std::size_t pattern) {
@@ -1973,7 +1962,7 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
             // The semantic flag belongs to this exact rule, including
             // unnamed rules.  A name-based lookup loses absolute-flux
             // semantics when no rule name was authored.
-            const auto volume = absolute ? std::string{} : multiMassActionVolume(model, reactants, products);
+            const auto volume = absolute ? std::string{} : multiMassActionVolume(model, reactants);
             const auto& rawRuleRate = rule.getRates()[rateIndex];
             if (!absolute && expressionContainsAnySaturatingMacroMulti(rawRuleRate, model)) {
                 std::vector<std::size_t> dummyReactants(reactantIds.size());
@@ -1990,10 +1979,7 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
                     extraGlobals, false);
                 const bool multiplyReactants = !consumedReactants && !reactantIds.empty();
                 const bool hasPerm = permutationFactor != 1.0;
-                const bool zeroOrderVol = !volume.empty() && reactantIds.empty();
-                if (!volume.empty()) {
-                    sbml << (zeroOrderVol ? "            <apply><times/>\n" : "            <apply><divide/>\n");
-                }
+                if (!volume.empty()) sbml << "            <apply><divide/>\n";
                 if (multiplyReactants || hasPerm) {
                     sbml << "            <apply><times/>\n";
                 }
@@ -2011,7 +1997,7 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
                     sbml << "            </apply>\n";
                 }
                 if (!volume.empty()) {
-                    if (zeroOrderVol || reactantIds.size() == 2) {
+                    if (reactantIds.size() == 2) {
                         sbml << "              <ci>" << makeValidSBMLId(volume) << "</ci>\n";
                     } else {
                         sbml << "              <apply><power/><ci>" << makeValidSBMLId(volume)
@@ -2021,10 +2007,7 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
                 }
             } else {
                 const auto rateExpr = rewriteMultiExprCalls(rawRuleRate, extraGlobals, false);
-                const bool zeroOrderVol = !volume.empty() && reactantIds.empty();
-                if (!volume.empty()) {
-                    sbml << (zeroOrderVol ? "            <apply><times/>\n" : "            <apply><divide/>\n");
-                }
+                if (!volume.empty()) sbml << "            <apply><divide/>\n";
                 if (!absolute && (!reactantIds.empty() || permutationFactor != 1.0)) {
                     sbml << "            <apply><times/>\n";
                 }
@@ -2042,7 +2025,7 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
                     sbml << "            </apply>\n";
                 }
                 if (!volume.empty()) {
-                    if (zeroOrderVol || reactantIds.size() == 2) {
+                    if (reactantIds.size() == 2) {
                         sbml << "              <ci>" << makeValidSBMLId(volume) << "</ci>\n";
                     } else {
                         sbml << "              <apply><power/><ci>" << makeValidSBMLId(volume)

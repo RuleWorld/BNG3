@@ -4576,7 +4576,9 @@ class SBMLParser:
                     dyn_cbo_terms = [
                         {
                             "element": _local_name(elem.tag),
-                            "id": _attribute(elem, "id") or _attribute(elem, "metaid") or "",
+                            "id": _attribute(elem, "id")
+                            or _attribute(elem, "metaid")
+                            or "",
                             "cboTerm": str(val),
                         }
                         for elem in root.iter()
@@ -4586,9 +4588,9 @@ class SBMLParser:
                         and _local_name(attr_key) == "cboTerm"
                     ]
                     if dyn_cbo_terms:
-                        result.package_metadata.setdefault("dyn", {})["cboTerms"] = (
-                            dyn_cbo_terms
-                        )
+                        result.package_metadata.setdefault("dyn", {})[
+                            "cboTerms"
+                        ] = dyn_cbo_terms
                     result.import_warnings.append(
                         {
                             "category": "package:dyn",
@@ -4654,7 +4656,9 @@ class SBMLParser:
                     parent = element_parents.get(de)
                     while parent is not None and _local_name(parent.tag) != "event":
                         parent = element_parents.get(parent)
-                    target_ref = _attribute(de, "idRef") or _attribute(de, "metaIdRef") or ""
+                    target_ref = (
+                        _attribute(de, "idRef") or _attribute(de, "metaIdRef") or ""
+                    )
                     if parent is None:
                         unlowered_dyn_targets.append(target_ref or "<dynElement>")
                         continue

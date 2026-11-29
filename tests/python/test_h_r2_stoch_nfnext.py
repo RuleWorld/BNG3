@@ -75,9 +75,9 @@ def _assert_ensemble_close(
     mean = float(arr.mean())
     se = float(arr.std(ddof=1) / math.sqrt(len(arr))) if len(arr) > 1 else 0.0
     tol = max(z_max * se, min_tol)
-    assert abs(mean - expected) <= tol, (
-        f"mean={mean:.4f} +/- {se:.4f} disagrees with expected={expected:.4f} (tol={tol:.4f})"
-    )
+    assert (
+        abs(mean - expected) <= tol
+    ), f"mean={mean:.4f} +/- {se:.4f} disagrees with expected={expected:.4f} (tol={tol:.4f})"
 
 
 def _read_gdat(path: Path) -> tuple[list[str], list[list[float]]]:
@@ -123,7 +123,9 @@ end model
 """
     m = cpp.parse_string(src)
     net = cpp.generate_network(m)
-    ode_val = float(cpp.simulate_ode(m, net, t_end=1.0, n_steps=4)["observables"]["P_obs"][-1])
+    ode_val = float(
+        cpp.simulate_ode(m, net, t_end=1.0, n_steps=4)["observables"]["P_obs"][-1]
+    )
     psa_vals = [
         float(
             cpp.simulate_psa(m, net, t_end=1.0, n_steps=4, poplevel=5.0, seed=1 + i)[
@@ -217,7 +219,9 @@ end model
                 base_seed=1,
                 backend=gpu_backend,
             )
-            assert abs(float(bgpu["observable_means"]["P_obs"][-1]) - ode_val) < 1.5, label
+            assert (
+                abs(float(bgpu["observable_means"]["P_obs"][-1]) - ode_val) < 1.5
+            ), label
 
 
 def test_r2_stoch_06_batch_gpu_rejects_2arg_sat_in_function() -> None:
@@ -245,7 +249,9 @@ end model
     m = cpp.parse_string(src)
     net = cpp.generate_network(m)
     with pytest.raises(RuntimeError):
-        cpp.simulate_batch_ssa_cpu(m, net, batch_size=8, t_end=1.0, n_steps=2, base_seed=1)
+        cpp.simulate_batch_ssa_cpu(
+            m, net, batch_size=8, t_end=1.0, n_steps=2, base_seed=1
+        )
     gpu_backend = _usable_batch_gpu_backend()
     if gpu_backend is not None:
         with pytest.raises(RuntimeError, match="Sat\\(\\) requires 3 arguments"):
@@ -400,9 +406,13 @@ end model""",
     for name, src, obs in partial_unmod_cases:
         m = cpp.parse_string(src)
         net = cpp.generate_network(m)
-        ode_val = float(cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"][obs][-1])
+        ode_val = float(
+            cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"][obs][-1]
+        )
         cpu_vals = [
-            float(cpp.simulate_nfnext(m, [0.0, 1.0], seed=200 + i)["observables"][obs][-1])
+            float(
+                cpp.simulate_nfnext(m, [0.0, 1.0], seed=200 + i)["observables"][obs][-1]
+            )
             for i in range(120)
         ]
         _assert_ensemble_close(cpu_vals, ode_val, min_tol=1.0)
@@ -439,7 +449,11 @@ end model"""
     m_full = cpp.parse_string(full_3copy_src)
     analytic_full = 20.0 * (1.0 - math.exp(-3.0 * 0.2 * 1.0))
     cpu_full = [
-        float(cpp.simulate_nfnext(m_full, [0.0, 1.0], seed=500 + i)["observables"]["A1"][-1])
+        float(
+            cpp.simulate_nfnext(m_full, [0.0, 1.0], seed=500 + i)["observables"]["A1"][
+                -1
+            ]
+        )
         for i in range(120)
     ]
     _assert_ensemble_close(cpu_full, analytic_full, min_tol=1.0)
@@ -452,7 +466,9 @@ end model"""
             backend=gpu_backend,
             mode="graph",
         )
-        _assert_ensemble_close(np.asarray(g_full["observables"]["A1"], dtype=float)[:, -1], analytic_full)
+        _assert_ensemble_close(
+            np.asarray(g_full["observables"]["A1"], dtype=float)[:, -1], analytic_full
+        )
 
     # 2) Bimolecular 3-copy binding (ODE == CPU == GPU)
     full_3copy_bond_src = """begin model
@@ -477,10 +493,16 @@ end model"""
     m_full_b = cpp.parse_string(full_3copy_bond_src)
     net_full_b = cpp.generate_network(m_full_b)
     ode_full_b = float(
-        cpp.simulate_ode(m_full_b, net_full_b, t_end=1.0, n_steps=5)["observables"]["AB"][-1]
+        cpp.simulate_ode(m_full_b, net_full_b, t_end=1.0, n_steps=5)["observables"][
+            "AB"
+        ][-1]
     )
     cpu_full_b = [
-        float(cpp.simulate_nfnext(m_full_b, [0.0, 1.0], seed=520 + i)["observables"]["AB"][-1])
+        float(
+            cpp.simulate_nfnext(m_full_b, [0.0, 1.0], seed=520 + i)["observables"][
+                "AB"
+            ][-1]
+        )
         for i in range(120)
     ]
     _assert_ensemble_close(cpu_full_b, ode_full_b, min_tol=1.0)
@@ -493,7 +515,9 @@ end model"""
             backend=gpu_backend,
             mode="graph",
         )
-        _assert_ensemble_close(np.asarray(g_full_b["observables"]["AB"], dtype=float)[:, -1], ode_full_b)
+        _assert_ensemble_close(
+            np.asarray(g_full_b["observables"]["AB"], dtype=float)[:, -1], ode_full_b
+        )
 
 
 def test_r2_nfnext_02_pure_context_catalyst_per_complex() -> None:
@@ -596,9 +620,13 @@ end model""",
     for name, src, obs in cases:
         m = cpp.parse_string(src)
         net = cpp.generate_network(m)
-        ode_val = float(cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"][obs][-1])
+        ode_val = float(
+            cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"][obs][-1]
+        )
         cpu_vals = [
-            float(cpp.simulate_nfnext(m, [0.0, 1.0], seed=600 + i)["observables"][obs][-1])
+            float(
+                cpp.simulate_nfnext(m, [0.0, 1.0], seed=600 + i)["observables"][obs][-1]
+            )
             for i in range(160)
         ]
         _assert_ensemble_close(cpu_vals, ode_val, min_tol=1.0)
@@ -682,9 +710,13 @@ end model
 """
     m = cpp.parse_string(src)
     net = cpp.generate_network(m)
-    ode_val = float(cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"]["ABC"][-1])
+    ode_val = float(
+        cpp.simulate_ode(m, net, t_end=1.0, n_steps=5)["observables"]["ABC"][-1]
+    )
     cpu_vals = [
-        float(cpp.simulate_nfnext(m, [0.0, 1.0], seed=700 + i)["observables"]["ABC"][-1])
+        float(
+            cpp.simulate_nfnext(m, [0.0, 1.0], seed=700 + i)["observables"]["ABC"][-1]
+        )
         for i in range(160)
     ]
     _assert_ensemble_close(cpu_vals, ode_val, min_tol=1.0)
@@ -817,7 +849,9 @@ simulate({method=>"nfnext",t_end=>1.0,n_steps=>2,seed=>1,prefix=>"arrh_perf"})
     )
     elapsed = time.perf_counter() - t0
     assert res.returncode == 0, res.stderr
-    assert elapsed < 2.0, f"NFnext runtime Arrhenius took {elapsed:.3f}s (expected < 2.0s)"
+    assert (
+        elapsed < 2.0
+    ), f"NFnext runtime Arrhenius took {elapsed:.3f}s (expected < 2.0s)"
     _, rows = _read_gdat(tmp_path / "arrh_perf.gdat")
     assert rows[-1][1] > 50.0
 

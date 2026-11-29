@@ -1871,7 +1871,9 @@ def _infer_species_structure(
                         f'the species name "{name}" names the '
                         f'{modification.lower()} state of species "{naming_base}"',
                     )
-                    _report_unparsed_fragments(context.model, species_id, name, unparsed)
+                    _report_unparsed_fragments(
+                        context.model, species_id, name, unparsed
+                    )
                     record.alternatives.extend(alternatives)
                     return (
                         structure,
@@ -1908,7 +1910,8 @@ def _infer_species_structure(
                     name,
                     structure,
                     "name-heuristic",
-                    f'the species name splits on "{separator}" into ' + ", ".join(parts),
+                    f'the species name splits on "{separator}" into '
+                    + ", ".join(parts),
                 )
                 for other_separator, other_parts in name_candidates[1:]:
                     record.alternatives.append(
@@ -2489,8 +2492,7 @@ def _distrib_initial_assignment_closure(
             if sym and sym not in distrib_ia_symbols:
                 expr = str(getattr(ia, "math", "") or "")
                 if _is_conc_in_dep_comp(sym) or any(
-                    re.search(rf"\b{re.escape(s)}\b", expr)
-                    for s in distrib_dep_symbols
+                    re.search(rf"\b{re.escape(s)}\b", expr) for s in distrib_dep_symbols
                 ):
                     distrib_ia_symbols.add(sym)
                     distrib_dep_symbols.add(sym)
@@ -2500,8 +2502,7 @@ def _distrib_initial_assignment_closure(
             if var and var not in distrib_dep_symbols:
                 expr = str(getattr(rule, "math", "") or "")
                 if _is_conc_in_dep_comp(var) or any(
-                    re.search(rf"\b{re.escape(s)}\b", expr)
-                    for s in distrib_dep_symbols
+                    re.search(rf"\b{re.escape(s)}\b", expr) for s in distrib_dep_symbols
                 ):
                     distrib_dep_symbols.add(var)
                     added = True

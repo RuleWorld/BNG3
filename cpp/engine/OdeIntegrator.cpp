@@ -10773,7 +10773,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         recordHistoryPoint(t, y);
     }
 
-    // Compute observables (and zero-arg functions) for each time point
+    // Compute observables (and nullary functions) for each time point
     result.observables.resize(result.timePoints.size());
     if (!opts.isolatedTrajectory) {
         result.functions.resize(result.timePoints.size());

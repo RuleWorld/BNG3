@@ -13,7 +13,7 @@ import itertools
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -4610,9 +4610,7 @@ def _read_tfun_file_knots(
     return xs, ys
 
 
-def _resolve_tfun_files_in_doc(
-    node: Any, source_path: str | None
-) -> tuple[Any, bool]:
+def _resolve_tfun_files_in_doc(node: Any, source_path: str | None) -> tuple[Any, bool]:
     """Resolve file-backed table_function AST nodes to inline knots.
 
     Returns (resolved_copy, has_unresolved_file).
@@ -4678,7 +4676,12 @@ def _tfun_rate_counterexample(
             lv = rate_l[2] * _eval_tfun_exact(l_xs, l_ys, l_method, t)
             rv = rate_r[2] * _eval_tfun_exact(r_xs, r_ys, r_method, t)
             if lv != rv:
-                return {"counter": l_counter[0], "point": str(t), "left": str(lv), "right": str(rv)}
+                return {
+                    "counter": l_counter[0],
+                    "point": str(t),
+                    "left": str(lv),
+                    "right": str(rv),
+                }
         return None
     for tfun_side, const_side, flipped in (
         (rate_l, rate_r, False),
@@ -5637,7 +5640,9 @@ def _match_observables_by_species_weights(
         return True, {}
 
     parsed_l_sp = [_parse_graph_pattern(sp) for sp in ordered_species_l]
-    parsed_r_sp = [_parse_graph_pattern(species_mapping[sp]) for sp in ordered_species_l]
+    parsed_r_sp = [
+        _parse_graph_pattern(species_mapping[sp]) for sp in ordered_species_l
+    ]
     if any(g is None for g in parsed_l_sp) or any(g is None for g in parsed_r_sp):
         return False, {}
 
@@ -5657,7 +5662,11 @@ def _match_observables_by_species_weights(
         weights: list[int] = []
         for sp_g in species_graphs:
             if obs.type == "Species":
-                w = 1 if any(_count_pattern_embeddings(pg, sp_g) > 0 for pg in pat_graphs) else 0
+                w = (
+                    1
+                    if any(_count_pattern_embeddings(pg, sp_g) > 0 for pg in pat_graphs)
+                    else 0
+                )
             else:
                 w = sum(_count_pattern_embeddings(pg, sp_g) for pg in pat_graphs)
             weights.append(w)
@@ -5669,10 +5678,7 @@ def _match_observables_by_species_weights(
         return False, {}
 
     n = len(left_obs)
-    adj = [
-        [j for j in range(n) if l_sigs[i] == r_sigs[j]]
-        for i in range(n)
-    ]
+    adj = [[j for j in range(n) if l_sigs[i] == r_sigs[j]] for i in range(n)]
     match_r = [-1] * n
 
     def dfs(u: int, visited: list[bool]) -> bool:

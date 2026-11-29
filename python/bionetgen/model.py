@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import sys
 from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 # Development builds: the native extension may live in build/cpp (the CMake
 # binary directory for this checkout) rather than inside the installed
@@ -209,9 +209,7 @@ class BioNetGenModel:
                     comp_vol = {k: v * npq for k, v in comp_vol.items()}
                 species_comp: list[Optional[str]] = []
                 for sname in network.species_names:
-                    m_pre = re.match(
-                        r"^\$?@([A-Za-z_][A-Za-z0-9_]*)::?", sname.strip()
-                    )
+                    m_pre = re.match(r"^\$?@([A-Za-z_][A-Za-z0-9_]*)::?", sname.strip())
                     if m_pre:
                         species_comp.append(m_pre.group(1))
                         continue
@@ -223,7 +221,9 @@ class BioNetGenModel:
                     if reactants:
                         r_geoms = []
                         for idx in reactants:
-                            cname = species_comp[idx] if idx < len(species_comp) else None
+                            cname = (
+                                species_comp[idx] if idx < len(species_comp) else None
+                            )
                             if cname and cname in comp_dim:
                                 r_geoms.append((comp_dim[cname], comp_vol[cname]))
                         if len(r_geoms) > 1:
@@ -929,9 +929,7 @@ class BioNetGenModel:
         protocol_actions: Optional[Sequence[Any]] = None,
     ) -> str:
         text = bngl_text
-        if model_name and not re.search(
-            r"(?im)^[ \t]*setModelName\s*\(", text
-        ):
+        if model_name and not re.search(r"(?im)^[ \t]*setModelName\s*\(", text):
             escaped = str(model_name).replace("\\", "\\\\").replace('"', '\\"')
             text = f'setModelName("{escaped}")\n' + text
         if protocol_actions:

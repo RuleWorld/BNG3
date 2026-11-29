@@ -35,7 +35,9 @@ def _sim_and_compare_rr(
     sim = m.simulate(method="ode", t_end=t_end, n_steps=n_steps)
 
     rr = roadrunner.RoadRunner(xml)
-    cols = list(rr.model.getFloatingSpeciesIds()) + list(rr.model.getBoundarySpeciesIds())
+    cols = list(rr.model.getFloatingSpeciesIds()) + list(
+        rr.model.getBoundarySpeciesIds()
+    )
     rr.timeCourseSelections = ["time", *cols]
     rres = rr.simulate(0.0, t_end, n_steps + 1)
 
@@ -44,9 +46,9 @@ def _sim_and_compare_rr(
         assert bng_key in sim.observables, f"{name}: missing {col}"
         bng_val = float(sim.observables[bng_key][-1])
         rr_val = float(rres[-1, j])
-        assert abs(bng_val - rr_val) <= tol, (
-            f"{name} {col}: BNG3={bng_val} vs RoadRunner={rr_val}"
-        )
+        assert (
+            abs(bng_val - rr_val) <= tol
+        ), f"{name} {col}: BNG3={bng_val} vs RoadRunner={rr_val}"
     return m, sim
 
 
@@ -174,7 +176,9 @@ def test_r2_sbml_01_or_trigger_simultaneous_handoff_and_delayed_nonpersistent(
     </listOfEvents>
   </model>
 </sbml>"""
-    _, sim_np = _sim_and_compare_rr(tmp_path, "or_delay_nonpers", xml_delay_np, tol=1e-4)
+    _, sim_np = _sim_and_compare_rr(
+        tmp_path, "or_delay_nonpers", xml_delay_np, tol=1e-4
+    )
     assert math.isclose(float(sim_np.observables["Count"][-1]), 1.0, abs_tol=1e-9)
 
 
@@ -220,7 +224,9 @@ def test_r2_sbml_02_distrib_ia_priority_order_species_and_bngl_export(
     assert math.isclose(float(sim_dep.observables["p_rand"][-1]), 5.0, abs_tol=1e-4)
     assert math.isclose(float(sim_dep.observables["p_dep"][-1]), 15.0, abs_tol=1e-4)
     assert math.isclose(float(sim_dep.observables["S_amt"][-1]), 15.0, abs_tol=1e-4)
-    assert math.isclose(float(sim_dep.observables["p_rate_amt"][-1]), 30.0, abs_tol=1e-4)
+    assert math.isclose(
+        float(sim_dep.observables["p_rate_amt"][-1]), 30.0, abs_tol=1e-4
+    )
 
     xml_conc = f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core"

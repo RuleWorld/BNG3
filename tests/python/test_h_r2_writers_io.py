@@ -98,7 +98,9 @@ def _simulate_roadrunner(
         rr.timeCourseSelections = ["time", *selections]
     res = rr.simulate(0.0, t_end, n_steps + 1)
     colnames = list(res.colnames)
-    return {name: np.asarray(res[:, idx], dtype=float) for idx, name in enumerate(colnames)}
+    return {
+        name: np.asarray(res[:, idx], dtype=float) for idx, name in enumerate(colnames)
+    }
 
 
 def test_r2_io_01_compound_sat_mm_hill_net_and_sbml(tmp_path: Path):
@@ -157,7 +159,9 @@ simulate({method=>"ode", t_end=>2.0, n_steps=>10, prefix=>"sat_ode"})
     multi_rt = bionetgen.from_sbml((tmp_path / "sat_multi.xml").as_posix()).simulate(
         method="ode", t_end=2.0, n_steps=10
     )
-    np.testing.assert_allclose(multi_rt.observables["Xo"], ode_gdat["Xo"], rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(
+        multi_rt.observables["Xo"], ode_gdat["Xo"], rtol=1e-6, atol=1e-8
+    )
 
     mm_hill_bngl = """begin model
 begin parameters
@@ -219,11 +223,15 @@ simulate({method=>"ode", t_end=>2.0, n_steps=>10, prefix=>"mm_hill_ode"})
 
     multi2 = (tmp_path / "mm_hill_multi.xml").read_text(encoding="utf-8")
     assert _libsbml_errors(multi2) == []
-    multi2_rt = bionetgen.from_sbml((tmp_path / "mm_hill_multi.xml").as_posix()).simulate(
-        method="ode", t_end=2.0, n_steps=10
+    multi2_rt = bionetgen.from_sbml(
+        (tmp_path / "mm_hill_multi.xml").as_posix()
+    ).simulate(method="ode", t_end=2.0, n_steps=10)
+    np.testing.assert_allclose(
+        multi2_rt.observables["So"], ode2["So"], rtol=1e-6, atol=1e-8
     )
-    np.testing.assert_allclose(multi2_rt.observables["So"], ode2["So"], rtol=1e-6, atol=1e-8)
-    np.testing.assert_allclose(multi2_rt.observables["Ho"], ode2["Ho"], rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(
+        multi2_rt.observables["Ho"], ode2["Ho"], rtol=1e-6, atol=1e-8
+    )
 
 
 def test_r2_io_02_sbml_unitless_roundtrip_ode(tmp_path: Path):
@@ -262,7 +270,9 @@ simulate({{method=>"ode", t_end=>2.0, n_steps=>10, prefix=>"cl_l{level}_ode"}})
         assert rt1.returncode == 0, rt1.stderr
         orig_g = _read_gdat(tmp_path / f"cl_l{level}_ode.gdat")
         rt_g = _read_gdat(tmp_path / f"cl_l{level}_rt.gdat")
-        np.testing.assert_allclose(rt_g["A_mono"], orig_g["A_mono"], rtol=1e-7, atol=1e-9)
+        np.testing.assert_allclose(
+            rt_g["A_mono"], orig_g["A_mono"], rtol=1e-7, atol=1e-9
+        )
         np.testing.assert_allclose(rt_g["A_dim"], orig_g["A_dim"], rtol=1e-7, atol=1e-9)
 
         comp_3d2d = f"""begin model
@@ -345,12 +355,20 @@ end model
 
     xml_path = tmp_path / "multi_seeds.xml"
     xml_path.write_text(xml_str, encoding="utf-8")
-    rt = bionetgen.from_sbml(xml_path.as_posix()).simulate(method="ode", t_end=2.0, n_steps=10)
-    np.testing.assert_allclose(rt.observables["A_ec"], orig["observables"]["A_ec"], rtol=1e-6, atol=1e-8)
-    np.testing.assert_allclose(rt.observables["A_cp"], orig["observables"]["A_cp"], rtol=1e-6, atol=1e-8)
+    rt = bionetgen.from_sbml(xml_path.as_posix()).simulate(
+        method="ode", t_end=2.0, n_steps=10
+    )
+    np.testing.assert_allclose(
+        rt.observables["A_ec"], orig["observables"]["A_ec"], rtol=1e-6, atol=1e-8
+    )
+    np.testing.assert_allclose(
+        rt.observables["A_cp"], orig["observables"]["A_cp"], rtol=1e-6, atol=1e-8
+    )
 
 
-def test_r2_io_04_sbml_multi_uncompartmented_observables_in_compartmental_model(tmp_path: Path):
+def test_r2_io_04_sbml_multi_uncompartmented_observables_in_compartmental_model(
+    tmp_path: Path,
+):
     """R2-IO-04: Uncompartmented observables in compartmental models sum across declared compartments."""
     bngl = """begin model
 begin parameters
@@ -395,9 +413,15 @@ end model
 
     xml_path = tmp_path / "multi_obs.xml"
     xml_path.write_text(xml_str, encoding="utf-8")
-    rt = bionetgen.from_sbml(xml_path.as_posix()).simulate(method="ode", t_end=2.0, n_steps=10)
-    np.testing.assert_allclose(rt.observables["AB"], orig["observables"]["AB"], rtol=1e-6, atol=1e-8)
-    np.testing.assert_allclose(rt.observables["Cp"], orig["observables"]["Cp"], rtol=1e-6, atol=1e-8)
+    rt = bionetgen.from_sbml(xml_path.as_posix()).simulate(
+        method="ode", t_end=2.0, n_steps=10
+    )
+    np.testing.assert_allclose(
+        rt.observables["AB"], orig["observables"]["AB"], rtol=1e-6, atol=1e-8
+    )
+    np.testing.assert_allclose(
+        rt.observables["Cp"], orig["observables"]["Cp"], rtol=1e-6, atol=1e-8
+    )
 
 
 def test_r2_io_05_sbml_multi_rejects_quantifier_observables():
@@ -455,9 +479,21 @@ writeModel({evaluate_expressions=>1, prefix=>"eval_out"})
     assert proc.returncode == 0, proc.stderr
     out_text = (tmp_path / "eval_out.bngl").read_text(encoding="utf-8")
     reparsed = cpp.parse_string(out_text)
-    assert math.isclose(reparsed.get_parameter("k").value, 1.234567890123456, rel_tol=1e-15, abs_tol=0.0)
-    assert math.isclose(reparsed.get_parameter("k2").value, 2.0 * 1.234567890123456, rel_tol=1e-15, abs_tol=0.0)
-    assert math.isclose(reparsed.get_parameter("tiny").value, 1.234567890123456e-12, rel_tol=1e-15, abs_tol=0.0)
+    assert math.isclose(
+        reparsed.get_parameter("k").value, 1.234567890123456, rel_tol=1e-15, abs_tol=0.0
+    )
+    assert math.isclose(
+        reparsed.get_parameter("k2").value,
+        2.0 * 1.234567890123456,
+        rel_tol=1e-15,
+        abs_tol=0.0,
+    )
+    assert math.isclose(
+        reparsed.get_parameter("tiny").value,
+        1.234567890123456e-12,
+        rel_tol=1e-15,
+        abs_tol=0.0,
+    )
 
 
 def test_r2_io_07_sbml_standalone_4arg_hill_and_3arg_mm(tmp_path: Path):
@@ -497,16 +533,26 @@ end model
     sbml_xml = sbml_path.read_text(encoding="utf-8")
     assert _libsbml_errors(sbml_xml) == []
     rr_res = _simulate_roadrunner(sbml_xml, 2.0, 10, ["At", "Bt"])
-    np.testing.assert_allclose(rr_res["At"], orig["observables"]["At"], rtol=1e-5, atol=1e-7)
-    np.testing.assert_allclose(rr_res["Bt"], orig["observables"]["Bt"], rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(
+        rr_res["At"], orig["observables"]["At"], rtol=1e-5, atol=1e-7
+    )
+    np.testing.assert_allclose(
+        rr_res["Bt"], orig["observables"]["Bt"], rtol=1e-5, atol=1e-7
+    )
 
     multi_xml = cpp.viz.write_sbml_multi(model)
     assert _libsbml_errors(multi_xml) == []
     multi_path = tmp_path / "standalone_hill_mm_multi.xml"
     multi_path.write_text(multi_xml, encoding="utf-8")
-    multi_rt = bionetgen.from_sbml(multi_path.as_posix()).simulate(method="ode", t_end=2.0, n_steps=10)
-    np.testing.assert_allclose(multi_rt.observables["At"], orig["observables"]["At"], rtol=1e-6, atol=1e-8)
-    np.testing.assert_allclose(multi_rt.observables["Bt"], orig["observables"]["Bt"], rtol=1e-6, atol=1e-8)
+    multi_rt = bionetgen.from_sbml(multi_path.as_posix()).simulate(
+        method="ode", t_end=2.0, n_steps=10
+    )
+    np.testing.assert_allclose(
+        multi_rt.observables["At"], orig["observables"]["At"], rtol=1e-6, atol=1e-8
+    )
+    np.testing.assert_allclose(
+        multi_rt.observables["Bt"], orig["observables"]["Bt"], rtol=1e-6, atol=1e-8
+    )
 
 
 def test_r2_core_01_hybrid_barrier_ode_parity(tmp_path: Path):
@@ -588,7 +634,10 @@ generate_hybrid_model({overwrite=>1, execute=>0, prefix=>"hyb"})
 
     hyb_hpp = tmp_path / "hyb_hpp.bngl"
     assert hyb_hpp.is_file()
-    hyb_text = hyb_hpp.read_text(encoding="utf-8") + '\ngenerate_network({overwrite=>1})\nsimulate({method=>"ode", t_end=>0.2, n_steps=>4, prefix=>"hyb_ode"})\n'
+    hyb_text = (
+        hyb_hpp.read_text(encoding="utf-8")
+        + '\ngenerate_network({overwrite=>1})\nsimulate({method=>"ode", t_end=>0.2, n_steps=>4, prefix=>"hyb_ode"})\n'
+    )
     p_hyb_run = _run_cli(tmp_path, "hyb_run.bngl", hyb_text, extra_env=env)
     assert p_hyb_run.returncode == 0, p_hyb_run.stderr
 
@@ -722,7 +771,10 @@ end model
     assert obs_by_name["Mol_cu"].attrib.get("countUnique") == "1"
     assert obs_by_name["Sp_cu"].attrib.get("countUnique") == "1"
 
-    xml_nf = bngl + 'simulate({method=>"nfcore", t_end=>0.1, n_steps=>1, seed=>1, prefix=>"cu_xml"})\n'
+    xml_nf = (
+        bngl
+        + 'simulate({method=>"nfcore", t_end=>0.1, n_steps=>1, seed=>1, prefix=>"cu_xml"})\n'
+    )
     proc = _run_cli(
         tmp_path,
         "cu_xml.bngl",

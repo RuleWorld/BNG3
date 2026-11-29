@@ -1427,12 +1427,12 @@ def simulate_jax_ode(
         step_size = _as_jax_float(
             (final_time - start_time) / n_steps, "time step", init_state.dtype
         )
-        half_step = step_size * 0.5
+        mid_dt = step_size * 0.5
 
         def rk4_step(state, time):
             k1 = rhs(time, state)
-            k2 = rhs(time + half_step, state + half_step * k1)
-            k3 = rhs(time + half_step, state + half_step * k2)
+            k2 = rhs(time + mid_dt, state + mid_dt * k1)
+            k3 = rhs(time + mid_dt, state + mid_dt * k2)
             k4 = rhs(time + step_size, state + step_size * k3)
             next_state = state + (step_size / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
             return next_state, next_state

@@ -71,9 +71,9 @@ def _assert_ensemble_close(
     mean = float(arr.mean())
     se = float(arr.std(ddof=1) / math.sqrt(len(arr))) if len(arr) > 1 else 0.0
     tol = max(z_max * se, min_tol)
-    assert abs(mean - expected) <= tol, (
-        f"mean={mean:.4f} +/- {se:.4f} disagrees with expected={expected:.4f} (tol={tol:.4f})"
-    )
+    assert (
+        abs(mean - expected) <= tol
+    ), f"mean={mean:.4f} +/- {se:.4f} disagrees with expected={expected:.4f} (tol={tol:.4f})"
 
 
 def _read_gdat(path: Path) -> tuple[list[str], list[list[float]]]:
@@ -90,7 +90,9 @@ def _read_gdat(path: Path) -> tuple[list[str], list[list[float]]]:
     return headers, rows
 
 
-def _make_hill_bngl(n_val: str, init_a: int, expr: str = "Hill(Vmax, Kh, n, ObsA)") -> str:
+def _make_hill_bngl(
+    n_val: str, init_a: int, expr: str = "Hill(Vmax, Kh, n, ObsA)"
+) -> str:
     return f"""begin model
 begin parameters
   Vmax 10.0
@@ -154,7 +156,9 @@ def test_r3_stoch_01_batch_vm_hill_nonpositive_s() -> None:
     m_pos = cpp.parse_string(_make_hill_bngl("2.0", 5, "Hill(Vmax, Kh, n, ObsA)"))
     net_pos = cpp.generate_network(m_pos)
     ode_pos = float(
-        cpp.simulate_ode(m_pos, net_pos, t_end=1.0, n_steps=4)["observables"]["ObsA"][-1]
+        cpp.simulate_ode(m_pos, net_pos, t_end=1.0, n_steps=4)["observables"]["ObsA"][
+            -1
+        ]
     )
     cpu_pos = cpp.simulate_batch_ssa_cpu(
         m_pos, net_pos, batch_size=400, t_end=1.0, n_steps=4, base_seed=7
@@ -320,7 +324,12 @@ end model
         encoding="utf-8",
     )
     proc = subprocess.run(
-        [_find_bng_cpp().as_posix(), "--outdir", tmp_path.as_posix(), cli_bngl.as_posix()],
+        [
+            _find_bng_cpp().as_posix(),
+            "--outdir",
+            tmp_path.as_posix(),
+            cli_bngl.as_posix(),
+        ],
         capture_output=True,
         text=True,
         check=False,

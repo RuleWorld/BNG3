@@ -15,7 +15,9 @@ from bionetgen.bngir import semantic_equal
 from bionetgen.jax_ode import simulate_jax_ode
 
 MML_NS = "http://www.w3.org/1998/Math/MathML"
-TIME_CSYMBOL = '<csymbol definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol>'
+TIME_CSYMBOL = (
+    '<csymbol definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol>'
+)
 MULTI_NS = "http://www.sbml.org/sbml/level3/version1/multi/version1"
 DISTRIB_NS = "http://www.sbml.org/sbml/level3/version1/distrib/version1"
 
@@ -289,9 +291,13 @@ def test_r3_sbml_03_delayed_use_trigger_time_assignment_rule_compartment(
 
     m = bionetgen.from_sbml(p.as_posix())
     res = m.simulate("ode", t_end=3.0, n_steps=30)
-    assert math.isclose(float(res.observables["S1_amt"][-1]), float(rres["S1"][-1]), abs_tol=1e-6)
+    assert math.isclose(
+        float(res.observables["S1_amt"][-1]), float(rres["S1"][-1]), abs_tol=1e-6
+    )
     assert math.isclose(float(res.observables["S1_amt"][-1]), 15.0, abs_tol=1e-6)
-    assert math.isclose(float(res.functions["C"][-1]), float(rres["C"][-1]), abs_tol=1e-6)
+    assert math.isclose(
+        float(res.functions["C"][-1]), float(rres["C"][-1]), abs_tol=1e-6
+    )
 
 
 def test_r3_sbml_04_distrib_ia_transitive_compartment_and_assignment_rule(
@@ -316,7 +322,9 @@ def test_r3_sbml_04_distrib_ia_transitive_compartment_and_assignment_rule(
     res_comp = m_comp.simulate("ode", t_end=1.0, n_steps=5, seed=7)
     c0 = float(res_comp.observables["C"][0])
     assert 2.0 <= c0 <= 4.0
-    assert math.isclose(float(res_comp.observables["S1_amt"][0]), 5.0 * c0, rel_tol=1e-9)
+    assert math.isclose(
+        float(res_comp.observables["S1_amt"][0]), 5.0 * c0, rel_tol=1e-9
+    )
 
     xml_ar = f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core"
@@ -403,8 +411,12 @@ def test_r3_sbml_05_multi_intra_species_1to2_dissociation(tmp_path: Path) -> Non
     res = m.simulate("ode", t_end=2.0, n_steps=20)
     expected_dimer = 10.0 * math.exp(-0.5 * 2.0)
     expected_free = 2.0 * (10.0 - expected_dimer)
-    assert math.isclose(float(res.observables["A_dimer_amt"][-1]), expected_dimer, rel_tol=1e-5)
-    assert math.isclose(float(res.observables["A_free_amt"][-1]), expected_free, rel_tol=1e-5)
+    assert math.isclose(
+        float(res.observables["A_dimer_amt"][-1]), expected_dimer, rel_tol=1e-5
+    )
+    assert math.isclose(
+        float(res.observables["A_free_amt"][-1]), expected_free, rel_tol=1e-5
+    )
 
 
 def test_r3_sbml_06_multi_outward_omitted_site_on_repeated_instance(
@@ -498,9 +510,7 @@ begin reaction rules
   A(x!1!2,y).A(x!1!2,y) -> A(x!1!2,y).A(x!1!2,y) k
 end reaction rules
 end model"""
-    m2_src = m1_src.replace(
-        "Molecules Obs A(x!1!2,y).A(x!1!2,y)", "Molecules Obs B()"
-    )
+    m2_src = m1_src.replace("Molecules Obs A(x!1!2,y).A(x!1!2,y)", "Molecules Obs B()")
     m3_src = m1_src.replace(
         "Molecules Obs A(x!1!2,y).A(x!1!2,y)",
         "Molecules Obs A(y,x!2!1).A(y,x!2!1)",
@@ -549,9 +559,9 @@ end model"""
         )
         jax_res = simulate_jax_ode(m, t_end=1.0, n_steps=100)
         jax_final = np.asarray(jax_res["concentrations"][-1])
-        assert np.allclose(jax_final, nat, rtol=1e-4, atol=1e-4), (
-            f"{rate_expr}: jax={jax_final} vs native={nat}"
-        )
+        assert np.allclose(
+            jax_final, nat, rtol=1e-4, atol=1e-4
+        ), f"{rate_expr}: jax={jax_final} vs native={nat}"
 
 
 def test_r3_api_03_execute_in_memory_string_model(
@@ -611,7 +621,9 @@ end model"""
     res_auto = m.simulate_batch_ssa(
         t_end=5.0, n_steps=5, batch_size=20, base_seed=1, backend="auto"
     )
-    assert math.isclose(float(res_auto["observable_means"]["ObsA"][-1]), 0.0, abs_tol=1e-9)
+    assert math.isclose(
+        float(res_auto["observable_means"]["ObsA"][-1]), 0.0, abs_tol=1e-9
+    )
 
     from bionetgen import model as model_mod
 

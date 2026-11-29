@@ -19,7 +19,12 @@ TIME_CSYMBOL = '<csymbol encoding="text" definitionURL="http://www.sbml.org/sbml
 
 
 def _sim_and_compare_roadrunner(
-    tmp_path: Path, name: str, xml: str, t_end: float = 5.0, n_steps: int = 50, tol: float = 1e-4
+    tmp_path: Path,
+    name: str,
+    xml: str,
+    t_end: float = 5.0,
+    n_steps: int = 50,
+    tol: float = 1e-4,
 ) -> None:
     xml_path = tmp_path / f"{name}.xml"
     xml_path.write_text(xml, encoding="utf-8")
@@ -40,12 +45,14 @@ def _sim_and_compare_roadrunner(
         if col.startswith("["):
             comp_vol = float(rr.getValue(rr.model.getCompartmentIds()[0]))
             rval *= comp_vol
-        assert abs(bval - rval) <= tol * max(1.0, abs(rval)), (
-            f"{name} species {sp_id}: bng3={bval} vs roadrunner={rval}"
-        )
+        assert abs(bval - rval) <= tol * max(
+            1.0, abs(rval)
+        ), f"{name} species {sp_id}: bng3={bval} vs roadrunner={rval}"
 
 
-def test_r1_sbml_01_asymmetric_stoichiometry_and_homodimer_atomize(tmp_path: Path) -> None:
+def test_r1_sbml_01_asymmetric_stoichiometry_and_homodimer_atomize(
+    tmp_path: Path,
+) -> None:
     xml_2a = f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
   <model id="m_2a_ab">
@@ -116,11 +123,23 @@ def test_r1_sbml_01_asymmetric_stoichiometry_and_homodimer_atomize(tmp_path: Pat
     m_atom.generate_network()
     sim_atom = m_atom.simulate(method="ode", t_end=5.0, n_steps=50)
     rr_hom = roadrunner.RoadRunner(xml_homodim).simulate(0, 5.0, 51)
-    assert math.isclose(float(sim_atom.observables["A_amt"][-1]), float(rr_hom[-1, 1]), rel_tol=1e-4, abs_tol=1e-6)
-    assert math.isclose(float(sim_atom.observables["A_A_amt"][-1]), float(rr_hom[-1, 2]), rel_tol=1e-4, abs_tol=1e-6)
+    assert math.isclose(
+        float(sim_atom.observables["A_amt"][-1]),
+        float(rr_hom[-1, 1]),
+        rel_tol=1e-4,
+        abs_tol=1e-6,
+    )
+    assert math.isclose(
+        float(sim_atom.observables["A_A_amt"][-1]),
+        float(rr_hom[-1, 2]),
+        rel_tol=1e-4,
+        abs_tol=1e-6,
+    )
 
 
-def test_r1_sbml_02_reaction_compartment_does_not_override_species_compartment(tmp_path: Path) -> None:
+def test_r1_sbml_02_reaction_compartment_does_not_override_species_compartment(
+    tmp_path: Path,
+) -> None:
     xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
   <model id="rxn_comp_override">
@@ -148,11 +167,23 @@ def test_r1_sbml_02_reaction_compartment_does_not_override_species_compartment(t
     m.generate_network()
     sim = m.simulate(method="ode", t_end=5.0, n_steps=50)
     rr_res = roadrunner.RoadRunner(xml).simulate(0, 5.0, 51)
-    assert math.isclose(float(sim.observables["A_amt"][-1]), float(rr_res[-1, 1]) * 2.0, rel_tol=1e-4, abs_tol=1e-5)
-    assert math.isclose(float(sim.observables["B_amt"][-1]), float(rr_res[-1, 2]) * 2.0, rel_tol=1e-4, abs_tol=1e-5)
+    assert math.isclose(
+        float(sim.observables["A_amt"][-1]),
+        float(rr_res[-1, 1]) * 2.0,
+        rel_tol=1e-4,
+        abs_tol=1e-5,
+    )
+    assert math.isclose(
+        float(sim.observables["B_amt"][-1]),
+        float(rr_res[-1, 2]) * 2.0,
+        rel_tol=1e-4,
+        abs_tol=1e-5,
+    )
 
 
-def test_r1_sbml_03_piecewise_compound_time_discontinuity_breakpoints(tmp_path: Path) -> None:
+def test_r1_sbml_03_piecewise_compound_time_discontinuity_breakpoints(
+    tmp_path: Path,
+) -> None:
     xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
   <model id="pw_compound">
@@ -249,7 +280,9 @@ def test_r1_sbml_04_multi_intraspecies_reaction_semantics(tmp_path: Path) -> Non
     assert float(sim.observables["AB_b"][-1]) == 0.0
 
 
-def test_r1_sbml_05_multi_compartment_reference_3d_hierarchy_and_guard(tmp_path: Path) -> None:
+def test_r1_sbml_05_multi_compartment_reference_3d_hierarchy_and_guard(
+    tmp_path: Path,
+) -> None:
     xml_3d_bond = f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version1/core"
       xmlns:multi="{MULTI_NS}" level="3" version="1" multi:required="true">
@@ -503,7 +536,9 @@ def test_r1_sbml_07_core_events_and_distrib_initial_assignment(tmp_path: Path) -
             rr_amt = float(rres[-1, 1]) * float(rres[-1, 2])
             assert abs(float(sim.observables["A_amt"][-1]) - rr_amt) <= 1e-4
         else:
-            _sim_and_compare_roadrunner(tmp_path, name, xml, t_end=t_end, n_steps=n_steps)
+            _sim_and_compare_roadrunner(
+                tmp_path, name, xml, t_end=t_end, n_steps=n_steps
+            )
 
     xml_distrib_ia = f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" xmlns:distrib="{DISTRIB_NS}" level="3" version="2" distrib:required="true">
@@ -579,7 +614,9 @@ end model
     assert semantic_equal(m1, m3) is True
 
 
-def test_r1_io_12_bngir_numeric_states_and_local_fn_semantic_equal(tmp_path: Path) -> None:
+def test_r1_io_12_bngir_numeric_states_and_local_fn_semantic_equal(
+    tmp_path: Path,
+) -> None:
     bngl_numeric = """begin model
 begin molecule types
   A(s~0~1)
@@ -633,7 +670,9 @@ end model
     assert semantic_equal(ml1, ml2) is False
 
 
-def test_r1_api_02_model_name_and_actions_preserved_across_topology_edits(tmp_path: Path) -> None:
+def test_r1_api_02_model_name_and_actions_preserved_across_topology_edits(
+    tmp_path: Path,
+) -> None:
     bngl = """setModelName("my_custom_model")
 begin model
 begin parameters
@@ -693,5 +732,8 @@ end model
     m.generate_network()
     res = simulate_jax_ode(m, 1.0, n_steps=100)
     assert math.isclose(
-        float(res["concentrations"][-1, 0]), 10.0 * math.exp(-0.1), rel_tol=1e-4, abs_tol=1e-4
+        float(res["concentrations"][-1, 0]),
+        10.0 * math.exp(-0.1),
+        rel_tol=1e-4,
+        abs_tol=1e-4,
     )

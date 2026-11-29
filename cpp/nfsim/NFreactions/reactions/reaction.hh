@@ -154,6 +154,7 @@ namespace NFcore
 			virtual void resetBaseRateFromSystemParamter();
 
 			virtual bool isNonlinearRateLaw() const { return true; }
+			virtual bool usesPerComplexCountForNonlinearThinning() const { return true; }
 			virtual double update_a();
 			// Sat's update_a() already multiplies volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
@@ -178,6 +179,7 @@ namespace NFcore
 			virtual void resetBaseRateFromSystemParamter();
 
 			virtual bool isNonlinearRateLaw() const { return true; }
+			virtual bool usesPerComplexCountForNonlinearThinning() const { return true; }
 			virtual double update_a();
 			// Hill's update_a() already multiplies volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }

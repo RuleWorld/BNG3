@@ -2653,6 +2653,7 @@ namespace NFcore
 			virtual int getDORreactantPosition2() const { throw std::runtime_error("Trying to get DOR reactant Position2 from a reaction that is not of type DOR2!"); };
 
 			virtual bool isNonlinearRateLaw() const { return false; }
+			virtual bool usesPerComplexCountForNonlinearThinning() const { return false; }
 			virtual bool requiresFilteredReactantCounts() const;
 			void applySymmetryFactor(double factor);
 
@@ -3038,11 +3039,13 @@ namespace NFcore
 
 			/* Whether reactant r is counted once per distinct complex without
 			 * thinning in fire(): pure context reactants, or MatchOnce /
-			 * whole-species-deletion reactants of a nonlinear rate law. */
+			 * whole-species-deletion reactants of Sat/Hill rate laws (MM fails
+			 * closed on multi-match complexes per upstream NFsim, while
+			 * linear/functional/DOR rate laws thin in fire()). */
 			bool countsOncePerComplex(unsigned int r) const {
 				if (isPopulationType == 0 || r >= n_reactants || isPopulationType[r]) return false;
 				if (contextCountsPerComplex[r]) return true;
-				return isNonlinearRateLaw() && !totalRateFlag &&
+				return usesPerComplexCountForNonlinearThinning() && !totalRateFlag &&
 						(matchOncePerReactant[r] || deletesWholeComplex[r]);
 			}
 			int countSelfDistinctComplexes(unsigned int reactantIndex) const;

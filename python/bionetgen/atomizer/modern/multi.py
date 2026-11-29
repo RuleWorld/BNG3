@@ -3959,6 +3959,55 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
 
     _mark_strictly_concrete_repeated_features()
 
+    # An unbonded composite speciesType used in reactions without any explicit
+    # bonds, direct features/sites, or species-level feature/binding-site
+    # annotations cannot be represented as a connected BNGL complex of its
+    # unbonded child instances; lower it as an atomic speciesType molecule.
+    reactive_species_ids: Set[str] = set()
+    reactions_el_for_opaque = _first_child(model, "listOfReactions")
+    for rxn_el in (
+        list(reactions_el_for_opaque) if reactions_el_for_opaque is not None else ()
+    ):
+        for container_name in ("listOfReactants", "listOfProducts"):
+            ref_list = _first_child(rxn_el, container_name)
+            for ref_el in _children(ref_list, "speciesReference"):
+                ref_sp = _attribute(ref_el, "species")
+                if ref_sp:
+                    reactive_species_ids.add(ref_sp)
+    species_by_type_for_opaque: Dict[str, List[Any]] = {}
+    species_list_el_for_opaque = _first_child(model, "listOfSpecies")
+    for sp_el in _children(species_list_el_for_opaque, "species"):
+        sp_tid = _namespaced_attribute(sp_el, namespace, "speciesType")
+        if sp_tid:
+            species_by_type_for_opaque.setdefault(sp_tid, []).append(sp_el)
+    for tid, st_obj in types.items():
+        if (
+            st_obj.is_binding_site
+            or st_obj.bonds
+            or st_obj.feature_definitions
+            or st_obj.component_indexes
+        ):
+            continue
+        non_bs_children = [
+            inst
+            for inst in st_obj.instances
+            if inst.type_id in types and not types[inst.type_id].is_binding_site
+        ]
+        if len(non_bs_children) <= 1 or len(non_bs_children) != len(st_obj.instances):
+            continue
+        sp_els = species_by_type_for_opaque.get(tid, [])
+        if not sp_els or not any(
+            _attribute(sp_el, "id") in reactive_species_ids for sp_el in sp_els
+        ):
+            continue
+        if any(
+            _first_child(sp_el, "listOfSpeciesFeatures", namespace) is not None
+            or _first_child(sp_el, "listOfOutwardBindingSites", namespace) is not None
+            for sp_el in sp_els
+        ):
+            continue
+        st_obj.instances = []
+
     anchor_links_by_leaf = _compute_anchor_links_by_leaf(types)
     type_patterns: Dict[str, str] = {}
     component_aliases: Dict[str, Dict[str, List[Tuple[Any, ...]]]] = {}

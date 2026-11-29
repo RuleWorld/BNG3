@@ -8,12 +8,11 @@ remains explicit because the BNGL action language has no trigger scheduler.
 from __future__ import annotations
 
 import ast
-import itertools
 import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .types import SBMLEvent, SBMLRule, standardize_name
 
@@ -670,9 +669,9 @@ class EventTranslationContext:
     delayed_volume_snapshots: Mapping[
         Tuple[str, str, str], Tuple[str, Tuple[str, ...]]
     ] = field(default_factory=dict)
-    or_trigger_vars: Mapping[
-        Tuple[str, str], Tuple[str, Tuple[str, ...]]
-    ] = field(default_factory=dict)
+    or_trigger_vars: Mapping[Tuple[str, str], Tuple[str, Tuple[str, ...]]] = field(
+        default_factory=dict
+    )
     resolve_assignment_rule_expression: Callable[[str], Optional[str]] = (
         lambda _identifier: None
     )
@@ -1065,7 +1064,9 @@ class _NumericParser:
                         return None
                     if function_name == "xor" and arguments:
                         if all(value is not None for value in arguments):
-                            return float(sum(1 for value in arguments if value != 0) % 2)
+                            return float(
+                                sum(1 for value in arguments if value != 0) % 2
+                            )
                         return None
                     if (
                         function_name == "not"
@@ -3178,9 +3179,7 @@ def _native_continuous_expression(
                             _visited=visited | {node.id},
                         )
                         if inlined is None:
-                            raise ValueError(
-                                f"unsupported assignment rule {node.id}"
-                            )
+                            raise ValueError(f"unsupported assignment rule {node.id}")
                         if inlined[1]:
                             has_state = True
                         if inlined[2]:
@@ -3207,9 +3206,7 @@ def _native_continuous_expression(
                     and isinstance(node.right.op, ast.USub)
                     and isinstance(node.right.operand, ast.Constant)
                     and node.right.operand.value == 1
-                ) or (
-                    isinstance(node.right, ast.Constant) and node.right.value == -1
-                )
+                ) or (isinstance(node.right, ast.Constant) and node.right.value == -1)
                 if not is_neg_one:
                     raise ValueError("unsupported power in continuous trigger")
             return node
@@ -3418,7 +3415,9 @@ def _extract_affine_time(
 ) -> Optional[Tuple[float, float]]:
     """Return ``(slope, offset)`` for ``slope * time + offset`` when ``slope != 0``."""
 
-    expanded = context.expand_functions(str(expression or "").strip()).replace("^", "**")
+    expanded = context.expand_functions(str(expression or "").strip()).replace(
+        "^", "**"
+    )
     if not expanded:
         return None
     try:
@@ -3637,9 +3636,15 @@ def _extract_time_only_piecewise_branches(
                 if isinstance(right, ast.Name) and right.id.lower() in {"time", "t"}:
                     val = _native_fold_term(left, context)
                     if val is not None and math.isfinite(val):
-                        flipped = {"lt": "gt", "leq": "geq", "gt": "lt", "geq": "leq"}[op]
+                        flipped = {"lt": "gt", "leq": "geq", "gt": "lt", "geq": "leq"}[
+                            op
+                        ]
                         return flipped, float(val)
-        if isinstance(cond, ast.Compare) and len(cond.ops) == 1 and len(cond.comparators) == 1:
+        if (
+            isinstance(cond, ast.Compare)
+            and len(cond.ops) == 1
+            and len(cond.comparators) == 1
+        ):
             op_map = {ast.Lt: "lt", ast.LtE: "leq", ast.Gt: "gt", ast.GtE: "geq"}
             op = op_map.get(type(cond.ops[0]))
             if op is not None:
@@ -3651,13 +3656,17 @@ def _extract_time_only_piecewise_branches(
                 if isinstance(right, ast.Name) and right.id.lower() in {"time", "t"}:
                     val = _native_fold_term(left, context)
                     if val is not None and math.isfinite(val):
-                        flipped = {"lt": "gt", "leq": "geq", "gt": "lt", "geq": "leq"}[op]
+                        flipped = {"lt": "gt", "leq": "geq", "gt": "lt", "geq": "leq"}[
+                            op
+                        ]
                         return flipped, float(val)
         return None
 
     def _collect(
         cur: ast.AST, lo: Optional[float], hi: Optional[float]
-    ) -> Optional[Tuple[List[Tuple[Optional[float], Optional[float], float]], Set[float]]]:
+    ) -> Optional[
+        Tuple[List[Tuple[Optional[float], Optional[float], float]], Set[float]]
+    ]:
         if lo is not None and hi is not None and lo >= hi:
             return [], set()
         if (
@@ -3899,7 +3908,8 @@ def _native_state_is_monotone(
             visited.add(identifier)
             try:
                 tree = ast.parse(
-                    context.expand_functions(assign_expr).replace("^", "**"), mode="eval"
+                    context.expand_functions(assign_expr).replace("^", "**"),
+                    mode="eval",
                 ).body
             except (TypeError, ValueError, SyntaxError):
                 tree = None
@@ -3919,7 +3929,8 @@ def _native_state_is_monotone(
                         and math.isfinite(folded)
                         and context.resolve_native_state(node.id) is None
                         and context.resolve_assignment_rule_expression(node.id) is None
-                        and context.resolve_explicit_rate_rule_expression(node.id) is None
+                        and context.resolve_explicit_rate_rule_expression(node.id)
+                        is None
                         and not context.is_algebraic_state(node.id)
                     ):
                         return (float(folded), {})
@@ -4903,10 +4914,14 @@ def _render_disjunctive_formula(node: Any, leaf_observables: Sequence[str]) -> s
         inner = _render_disjunctive_formula(node[1], leaf_observables)
         return f"(1 - {inner})"
     if kind == "and":
-        parts = [_render_disjunctive_formula(child, leaf_observables) for child in node[1]]
+        parts = [
+            _render_disjunctive_formula(child, leaf_observables) for child in node[1]
+        ]
         return "(" + " * ".join(parts) + ")"
     if kind == "or":
-        parts = [_render_disjunctive_formula(child, leaf_observables) for child in node[1]]
+        parts = [
+            _render_disjunctive_formula(child, leaf_observables) for child in node[1]
+        ]
         factors = " * ".join(f"(1 - {part})" for part in parts)
         return f"(1 - {factors})"
     if kind == "xor":
@@ -4919,10 +4934,10 @@ def _render_disjunctive_formula(node: Any, leaf_observables: Sequence[str]) -> s
 def _shift_fall_comparison(
     fall_cond: str, rhs_text: str, context: EventTranslationContext
 ) -> str:
-    """Shift a leaf's falling comparison slightly past the shared boundary.
+    """Shift a leaf's falling comparison slightly past the shared threshold.
 
     CVODE root localization stops within numerical tolerance of ``lhs == rhs``;
-    without a hysteresis margin past the boundary, ``fall`` fires immediately in
+    without a hysteresis margin past the threshold, ``fall`` fires immediately in
     the same event-resolution pass (or at ``t = 0`` for ``geq`` with
     ``initialValue="false"``) and resets ``p_m = 0``.
     """

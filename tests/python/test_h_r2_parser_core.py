@@ -67,7 +67,9 @@ def _read_table(path: Path) -> tuple[list[str], list[list[float]]]:
     return headers, rows
 
 
-def test_r2_corpus_01_legacy_headers_preserve_compartment_named_end(tmp_path: Path) -> None:
+def test_r2_corpus_01_legacy_headers_preserve_compartment_named_end(
+    tmp_path: Path,
+) -> None:
     bngl = tmp_path / "end_comp.bngl"
     bngl.write_text(
         """Begin model
@@ -171,7 +173,9 @@ simulate({method=>"ode",t_end=>1.0,n_steps=>2})
     assert rows[-1][idx] == pytest.approx(15.0, rel=1e-4)
 
 
-def test_r2_core_01_hybrid_arrhenius_barrier_folded_into_pop_rules(tmp_path: Path) -> None:
+def test_r2_core_01_hybrid_arrhenius_barrier_folded_into_pop_rules(
+    tmp_path: Path,
+) -> None:
     model_body = """begin parameters
   k 1
   e_val -2
@@ -215,7 +219,9 @@ end model
         + 'generate_hybrid_model({overwrite=>1,suffix=>"hpp"})\n',
         encoding="utf-8",
     )
-    proc_hyb = _run_bng_cpp(hybrid_bngl, tmp_path, extra_env={"BNG_NFSIM_GENERAL_ENERGY": "1"})
+    proc_hyb = _run_bng_cpp(
+        hybrid_bngl, tmp_path, extra_env={"BNG_NFSIM_GENERAL_ENERGY": "1"}
+    )
     assert proc_hyb.returncode == 0, proc_hyb.stderr + proc_hyb.stdout
 
     hpp_bngl = tmp_path / "hyb_barrier_hpp.bngl"
@@ -231,7 +237,9 @@ end model
         + 'simulate({method=>"ode",t_end=>0.2,n_steps=>4,prefix=>"hyb_out"})\n',
         encoding="utf-8",
     )
-    proc_hpp_ode = _run_bng_cpp(hpp_run, tmp_path, extra_env={"BNG_NFSIM_GENERAL_ENERGY": "1"})
+    proc_hpp_ode = _run_bng_cpp(
+        hpp_run, tmp_path, extra_env={"BNG_NFSIM_GENERAL_ENERGY": "1"}
+    )
     assert proc_hpp_ode.returncode == 0, proc_hpp_ode.stderr + proc_hpp_ode.stdout
 
     atom_bngl = tmp_path / "atom_barrier.bngl"
@@ -242,19 +250,27 @@ end model
         + 'simulate({method=>"ode",t_end=>0.2,n_steps=>4,prefix=>"atom_out"})\n',
         encoding="utf-8",
     )
-    proc_atom = _run_bng_cpp(atom_bngl, tmp_path, extra_env={"BNG_NFSIM_GENERAL_ENERGY": "1"})
+    proc_atom = _run_bng_cpp(
+        atom_bngl, tmp_path, extra_env={"BNG_NFSIM_GENERAL_ENERGY": "1"}
+    )
     assert proc_atom.returncode == 0, proc_atom.stderr + proc_atom.stdout
 
     h_hyb, r_hyb = _read_table(tmp_path / "hyb_out.gdat")
     h_atom, r_atom = _read_table(tmp_path / "atom_out.gdat")
-    assert r_hyb[-1][h_hyb.index("AB")] == pytest.approx(r_atom[-1][h_atom.index("AB")], rel=1e-4)
-    assert r_hyb[-1][h_hyb.index("Afree")] == pytest.approx(r_atom[-1][h_atom.index("Afree")], rel=1e-4)
+    assert r_hyb[-1][h_hyb.index("AB")] == pytest.approx(
+        r_atom[-1][h_atom.index("AB")], rel=1e-4
+    )
+    assert r_hyb[-1][h_hyb.index("Afree")] == pytest.approx(
+        r_atom[-1][h_atom.index("Afree")], rel=1e-4
+    )
     # Forward effective rate is exp(-((1.5 + 1.2) + 0.3 * (-2))) = exp(-2.1).
     hyb_net = (tmp_path / "hyb_barrier_hpp_run.net").read_text(encoding="utf-8")
     assert f"{math.exp(-2.1):.6f}" in hyb_net
 
 
-def test_r2_core_02_hybrid_homodimer_dissociation_plain_and_arrhenius(tmp_path: Path) -> None:
+def test_r2_core_02_hybrid_homodimer_dissociation_plain_and_arrhenius(
+    tmp_path: Path,
+) -> None:
     # Plain mass-action homodimer dissociation
     plain_template = """begin model
 begin parameters
@@ -312,8 +328,12 @@ end model
 
     hp_h, rp_h = _read_table(tmp_path / "p_hyb.gdat")
     hp_a, rp_a = _read_table(tmp_path / "p_atom.gdat")
-    assert rp_h[-1][hp_h.index("Dim")] == pytest.approx(rp_a[-1][hp_a.index("Dim")], rel=1e-4)
-    assert rp_h[-1][hp_h.index("Mono")] == pytest.approx(rp_a[-1][hp_a.index("Mono")], rel=1e-4)
+    assert rp_h[-1][hp_h.index("Dim")] == pytest.approx(
+        rp_a[-1][hp_a.index("Dim")], rel=1e-4
+    )
+    assert rp_h[-1][hp_h.index("Mono")] == pytest.approx(
+        rp_a[-1][hp_a.index("Mono")], rel=1e-4
+    )
 
     # Arrhenius homodimer dissociation
     arr_template = """begin model
@@ -376,8 +396,12 @@ end model
 
     ha_h, ra_h = _read_table(tmp_path / "a_hyb.gdat")
     ha_a, ra_a = _read_table(tmp_path / "a_atom.gdat")
-    assert ra_h[-1][ha_h.index("Dim")] == pytest.approx(ra_a[-1][ha_a.index("Dim")], rel=1e-4)
-    assert ra_h[-1][ha_h.index("Mono")] == pytest.approx(ra_a[-1][ha_a.index("Mono")], rel=1e-4)
+    assert ra_h[-1][ha_h.index("Dim")] == pytest.approx(
+        ra_a[-1][ha_a.index("Dim")], rel=1e-4
+    )
+    assert ra_h[-1][ha_h.index("Mono")] == pytest.approx(
+        ra_a[-1][ha_a.index("Mono")], rel=1e-4
+    )
 
 
 @pytest.mark.parametrize(
@@ -413,7 +437,9 @@ generate_network({{overwrite=>1}})
     assert proc.returncode != 0
 
 
-def test_r2_core_07_parallel_bond_wildcard_unbinding_multiplicity(tmp_path: Path) -> None:
+def test_r2_core_07_parallel_bond_wildcard_unbinding_multiplicity(
+    tmp_path: Path,
+) -> None:
     bngl = tmp_path / "parallel_wildcard.bngl"
     bngl.write_text(
         """begin model
@@ -470,10 +496,14 @@ simulate({method=>"ode",t_end=>0.2,n_steps=>4})
     proc_both = _run_bng_cpp(both_bngl, tmp_path)
     assert proc_both.returncode == 0, proc_both.stderr + proc_both.stdout
     h_both, r_both = _read_table(tmp_path / "parallel_both.gdat")
-    assert r_both[-1][h_both.index("AB2")] == pytest.approx(200.0 * math.exp(-0.2), rel=1e-4)
+    assert r_both[-1][h_both.index("AB2")] == pytest.approx(
+        200.0 * math.exp(-0.2), rel=1e-4
+    )
 
 
-def test_r2_core_08_matchonce_preserves_distinct_asymmetric_isomers(tmp_path: Path) -> None:
+def test_r2_core_08_matchonce_preserves_distinct_asymmetric_isomers(
+    tmp_path: Path,
+) -> None:
     bngl = tmp_path / "matchonce_asym.bngl"
     bngl.write_text(
         """begin model
@@ -527,7 +557,9 @@ simulate({method=>"ode",t_end=>1.0,n_steps=>2})
     proc_sym = _run_bng_cpp(sym_bngl, tmp_path)
     assert proc_sym.returncode == 0, proc_sym.stderr + proc_sym.stdout
     h_sym, r_sym = _read_table(tmp_path / "matchonce_sym.gdat")
-    assert r_sym[-1][h_sym.index("S0")] == pytest.approx(100.0 * math.exp(-1.0), rel=1e-4)
+    assert r_sym[-1][h_sym.index("S0")] == pytest.approx(
+        100.0 * math.exp(-1.0), rel=1e-4
+    )
 
 
 def test_r2_core_10_moveconnected_cargo_compartment_guard(tmp_path: Path) -> None:
@@ -608,7 +640,9 @@ simulate({method=>"ode",t_end=>1.0,n_steps=>2})
     assert r_br[-1][h_br.index("K_EM")] == pytest.approx(0.0, abs=1e-12)
 
 
-def test_r2_api_03_source_path_resolves_relative_tfun_with_outdir(tmp_path: Path) -> None:
+def test_r2_api_03_source_path_resolves_relative_tfun_with_outdir(
+    tmp_path: Path,
+) -> None:
     src_dir = tmp_path / "subdir"
     out_dir = tmp_path / "out"
     src_dir.mkdir(parents=True, exist_ok=True)

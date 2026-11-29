@@ -236,7 +236,13 @@ end model
     ode_src = nf_src.replace("P_B() population", "P_B()")
     ode_val = _run_ode_final(ode_src, ["A1"], t_end=0.2)["A1"]
     ens = _run_nfcore_ensemble(
-        nf_src, ["A1"], t_end=0.2, n_steps=5, n_runs=20, seed_base=1, require_direct=True
+        nf_src,
+        ["A1"],
+        t_end=0.2,
+        n_steps=5,
+        n_runs=20,
+        seed_base=1,
+        require_direct=True,
     )
     _assert_close(ens["A1"][0], ens["A1"][1], ode_val, rel_tol=0.1, z_max=4.5)
     assert ens["A1"][0] < 1.0
@@ -271,7 +277,13 @@ end model
     ode_src = nf_src.replace("P_B() population", "P_B()")
     ode_val = _run_ode_final(ode_src, ["A1"], t_end=0.2)["A1"]
     ens = _run_nfcore_ensemble(
-        nf_src, ["A1"], t_end=0.2, n_steps=5, n_runs=20, seed_base=1, require_direct=True
+        nf_src,
+        ["A1"],
+        t_end=0.2,
+        n_steps=5,
+        n_runs=20,
+        seed_base=1,
+        require_direct=True,
     )
     _assert_close(ens["A1"][0], ens["A1"][1], ode_val, rel_tol=0.1, z_max=4.5)
 
@@ -306,11 +318,19 @@ end model
 """
     ode_val = _run_ode_final(model_src, ["A1"], t_end=0.2)["A1"]
     ens_dir = _run_nfcore_ensemble(
-        model_src, ["A1"], t_end=0.2, n_steps=5, n_runs=20, seed_base=1, require_direct=True
+        model_src,
+        ["A1"],
+        t_end=0.2,
+        n_steps=5,
+        n_runs=20,
+        seed_base=1,
+        require_direct=True,
     )
     _assert_close(ens_dir["A1"][0], ens_dir["A1"][1], ode_val, rel_tol=0.08, z_max=4.5)
 
-    xml_bngl = model_src + '\nsimulate({method=>"nfcore", t_end=>0.2, n_steps=>5, seed=>1})\n'
+    xml_bngl = (
+        model_src + '\nsimulate({method=>"nfcore", t_end=>0.2, n_steps=>5, seed=>1})\n'
+    )
     proc = _run_bng_cpp(
         xml_bngl,
         tmp_path,
@@ -355,7 +375,10 @@ end reaction rules
 end model
 """
     ode_env = {"BNG_NFSIM_GENERAL_ENERGY": "1"}
-    ode_bngl = base_src + '\ngenerate_network({overwrite=>1})\nsimulate({method=>"ode", t_end=>5.0, n_steps=>5})\n'
+    ode_bngl = (
+        base_src
+        + '\ngenerate_network({overwrite=>1})\nsimulate({method=>"ode", t_end=>5.0, n_steps=>5})\n'
+    )
     ode_dir = tmp_path / "ode"
     ode_dir.mkdir()
     proc_ode = _run_bng_cpp(ode_bngl, ode_dir, filename="ode.bngl", extra_env=ode_env)
@@ -364,13 +387,23 @@ end model
 
     for mode, env in (
         ("dir", {"BNG_NFSIM_ALLOW_XML_FALLBACK": "0", "BNG_NFSIM_GENERAL_ENERGY": "1"}),
-        ("xml", {"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1", "BNG_NFSIM_GENERAL_ENERGY": "1"}),
+        (
+            "xml",
+            {
+                "BNG_NFSIM_FORCE_XML": "1",
+                "BNG_NFSIM_ALLOW_XML_FALLBACK": "1",
+                "BNG_NFSIM_GENERAL_ENERGY": "1",
+            },
+        ),
     ):
         vals = []
         for seed in range(1, 21):
             sub = tmp_path / f"{mode}_{seed}"
             sub.mkdir()
-            src = base_src + f'\nsimulate({{method=>"nfcore", t_end=>5.0, n_steps=>5, seed=>{seed}}})\n'
+            src = (
+                base_src
+                + f'\nsimulate({{method=>"nfcore", t_end=>5.0, n_steps=>5, seed=>{seed}}})\n'
+            )
             proc = _run_bng_cpp(src, sub, filename="run.bngl", extra_env=env)
             assert proc.returncode == 0, proc.stdout + proc.stderr
             vals.append(float(_parse_gdat(sub / "run.gdat")["Afree"][-1]))
@@ -407,13 +440,17 @@ begin observables
 end observables
 end model
 """
-    ode_val = _run_ode_final(base_src, ["B_sp_cp", "B_mol_cp", "B_sp_only", "B_sp_pm"], t_end=0.1)
+    ode_val = _run_ode_final(
+        base_src, ["B_sp_cp", "B_mol_cp", "B_sp_only", "B_sp_pm"], t_end=0.1
+    )
     assert ode_val["B_sp_cp"] == pytest.approx(50.0)
     assert ode_val["B_mol_cp"] == pytest.approx(150.0)
     assert ode_val["B_sp_only"] == pytest.approx(50.0)
     assert ode_val["B_sp_pm"] == pytest.approx(100.0)
 
-    nf_bngl = base_src + '\nsimulate({method=>"nfcore", t_end=>0.1, n_steps=>1, seed=>1})\n'
+    nf_bngl = (
+        base_src + '\nsimulate({method=>"nfcore", t_end=>0.1, n_steps=>1, seed=>1})\n'
+    )
     for mode, env in (
         ("dir", {"BNG_NFSIM_ALLOW_XML_FALLBACK": "0"}),
         ("xml", {"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1"}),
@@ -463,7 +500,9 @@ end model
     assert ode_val["B_en"] == pytest.approx(0.0)
     assert ode_val["C_en"] == pytest.approx(0.0)
 
-    nf_bngl = base_src + '\nsimulate({method=>"nfcore", t_end=>0.5, n_steps=>5, seed=>1})\n'
+    nf_bngl = (
+        base_src + '\nsimulate({method=>"nfcore", t_end=>0.5, n_steps=>5, seed=>1})\n'
+    )
     for mode, env in (
         ("dir", {"BNG_NFSIM_ALLOW_XML_FALLBACK": "0"}),
         ("xml", {"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1"}),

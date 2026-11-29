@@ -546,6 +546,4 @@ simulate({method=>"ode",t_end=>1.0,n_steps=>2,suffix=>"after_block"})
         10.0 * math.exp(-2.0 * 0.5), rel=1e-4
     )
     h2, r2 = _read_table(tmp_path / "mixed_actions_after_block.gdat")
-    assert r2[-1][h2.index("A_obs")] == pytest.approx(
-        10.0 * math.exp(-3.0), rel=1e-4
-    )
+    assert r2[-1][h2.index("A_obs")] == pytest.approx(10.0 * math.exp(-3.0), rel=1e-4)

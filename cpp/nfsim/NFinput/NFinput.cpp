@@ -5609,6 +5609,21 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 			? nullptr
 			: observablePatternCompartment;
 		TiXmlElement *pListOfMols = pPattern->FirstChildElement("ListOfMolecules");
+		Compartment *effectiveSpeciesCompartment = observablePatternCompartment;
+		if (effectiveSpeciesCompartment != nullptr &&
+		    effectiveSpeciesCompartment->getSpatialDimensions() != 2 &&
+		    pListOfMols != nullptr) {
+			for (TiXmlElement *pMol = pListOfMols->FirstChildElement("Molecule");
+			     pMol != nullptr;
+			     pMol = pMol->NextSiblingElement("Molecule")) {
+				const char *molCompAttr = pMol->Attribute("compartment");
+				if (molCompAttr != nullptr && *molCompAttr != '\0' &&
+				    string(molCompAttr) != effectiveSpeciesCompartment->getId()) {
+					effectiveSpeciesCompartment = nullptr;
+					break;
+				}
+			}
+		}
 		if(pListOfMols) {
 			int patternAut = 1;
 			if (const char *autAttr = pPattern->Attribute("automorphisms")) {
@@ -5656,7 +5671,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 					stochQuantity.push_back(quantity);
 					if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
 					if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
-					if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(observablePatternCompartment);
+					if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(effectiveSpeciesCompartment);
 					if(verbose && !relation.empty()) {
 						cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 					}
@@ -5677,7 +5692,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 				stochQuantity.push_back(quantity);
 				if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
 				if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
-				if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(observablePatternCompartment);
+				if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(effectiveSpeciesCompartment);
 				if(verbose && !relation.empty()) {
 					cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 				}

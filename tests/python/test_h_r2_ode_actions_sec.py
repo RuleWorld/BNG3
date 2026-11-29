@@ -137,7 +137,9 @@ end model
 # ---------------------------------------------------------------------------
 
 
-def test_r2_ode_02_protocol_reset_parameters_clears_event_override(tmp_path: Path) -> None:
+def test_r2_ode_02_protocol_reset_parameters_clears_event_override(
+    tmp_path: Path,
+) -> None:
     """R2-ODE-02: Protocol resetParameters clears stale event parameter overrides."""
     bngl = tmp_path / "r2_ode_02.bngl"
     bngl.write_text(
@@ -237,7 +239,9 @@ end actions
     assert rows2[-1][2] == pytest.approx(expected_b, rel=1e-5)
 
 
-def test_r2_ode_05_cvode_root_return_coinciding_with_internal_stop(tmp_path: Path) -> None:
+def test_r2_ode_05_cvode_root_return_coinciding_with_internal_stop(
+    tmp_path: Path,
+) -> None:
     """R2-ODE-05: CV_ROOT_RETURN coinciding with tfun(step)/delayed event avoids CV_ILL_INPUT."""
     tfun_file = tmp_path / "drive.dat"
     tfun_file.write_text("0.0 1.0\n1.0 5.0\n2.0 5.0\n", encoding="utf-8")
@@ -448,7 +452,9 @@ end actions
     assert proc_dde.returncode == 0, proc_dde.stderr + proc_dde.stdout
     _, drows = _read_table(tmp_path / "d2.gdat")
     k_hist = 1.0 * math.exp(-1.0)
-    assert drows[-1][2] == pytest.approx(10.0 * (1.0 - math.exp(-k_hist * 0.5)), rel=1e-4)
+    assert drows[-1][2] == pytest.approx(
+        10.0 * (1.0 - math.exp(-k_hist * 0.5)), rel=1e-4
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -513,7 +519,7 @@ end actions
     b_mm = S + E + km_val
     c_mm = 0.5 * (b_mm - math.sqrt(b_mm * b_mm - 4.0 * S * E))
     expected_dQ = 2.0 * (3.0 * c_mm) + 0.5 * S * E
-    expected_dH = 2.0 * (3.0 * (S ** 2) / (4.0 ** 2 + S ** 2))
+    expected_dH = 2.0 * (3.0 * (S**2) / (4.0**2 + S**2))
     assert rhs[2] == pytest.approx(expected_dP, rel=1e-9)
     assert rhs[3] == pytest.approx(expected_dQ, rel=1e-9)
     assert rhs[4] == pytest.approx(expected_dH, rel=1e-9)
@@ -594,7 +600,9 @@ end actions
 # ---------------------------------------------------------------------------
 
 
-def test_r2_ode_10_save_reset_concentrations_preserves_session_and_time(tmp_path: Path) -> None:
+def test_r2_ode_10_save_reset_concentrations_preserves_session_and_time(
+    tmp_path: Path,
+) -> None:
     """R2-ODE-10: Named save/resetConcentrations preserves simulationSession and t_end."""
     bngl = tmp_path / "r2_save_reset.bngl"
     bngl.write_text(
@@ -646,7 +654,9 @@ end actions
 
 
 @pytest.mark.parametrize("method", ["euler", "rk4"])
-def test_r2_ode_11_explicit_solvers_hit_state_tfun_knots(tmp_path: Path, method: str) -> None:
+def test_r2_ode_11_explicit_solvers_hit_state_tfun_knots(
+    tmp_path: Path, method: str
+) -> None:
     """R2-ODE-11: Euler and RK4 localize state-dependent tfun step discontinuities."""
     tfun_file = tmp_path / "step_state.dat"
     tfun_file.write_text("0.0 1.0\n2.0 5.0\n10.0 5.0\n", encoding="utf-8")
@@ -690,7 +700,9 @@ end actions
 # ---------------------------------------------------------------------------
 
 
-def test_r2_act_01_parameter_scan_protocol_restores_compartment_volumes(tmp_path: Path) -> None:
+def test_r2_act_01_parameter_scan_protocol_restores_compartment_volumes(
+    tmp_path: Path,
+) -> None:
     """R2-ACT-01: parameter_scan(method=>'protocol') isolates setVolume across points & after scan."""
     bngl = tmp_path / "r2_act_01.bngl"
     bngl.write_text(
@@ -750,7 +762,11 @@ def test_r2_stoch_04_cross_solver_continue_from_pla_psa(
     tmp_path: Path, first_method: str, second_method: str
 ) -> None:
     """R2-STOCH-04: continue=>1 cleanly transitions from pla/psa into ode/ssa."""
-    extra_arg = 'pla_config=>"fEuler|pre-neg:sb|eps=0.1",' if first_method == "pla" else "poplevel=>10,"
+    extra_arg = (
+        'pla_config=>"fEuler|pre-neg:sb|eps=0.1",'
+        if first_method == "pla"
+        else "poplevel=>10,"
+    )
     bngl = tmp_path / f"r2_stoch_04_{first_method}_{second_method}.bngl"
     bngl.write_text(
         f"""begin model
@@ -933,9 +949,10 @@ end actions
     )
     proc = _run_bng_cpp(["--input-root", str(work_dir), str(bngl)], work_dir)
     assert proc.returncode != 0
-    assert "input-root" in (proc.stderr + proc.stdout).lower() or "outside" in (
-        proc.stderr + proc.stdout
-    ).lower()
+    assert (
+        "input-root" in (proc.stderr + proc.stdout).lower()
+        or "outside" in (proc.stderr + proc.stdout).lower()
+    )
 
 
 def test_r2_fuzz_01_batch_size_cap_rejects_oom_request(tmp_path: Path) -> None:
@@ -968,7 +985,9 @@ end actions
     with pytest.raises(ValueError, match="batch_size"):
         cpp.simulate_ssa(model, net, t_end=1.0, n_steps=2, batch_size=100000000)
     with pytest.raises(ValueError, match="batch_size"):
-        cpp.simulate_batch_ssa_cpu(model, net, batch_size=100000000, t_end=1.0, n_steps=2)
+        cpp.simulate_batch_ssa_cpu(
+            model, net, batch_size=100000000, t_end=1.0, n_steps=2
+        )
 
 
 # ---------------------------------------------------------------------------

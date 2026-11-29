@@ -93,7 +93,9 @@ simulate_ode({t_end=>0.5, n_steps=>1})
     assert math.isclose(rows[-1][a_idx], expected_a, rel_tol=1e-5, abs_tol=1e-5)
 
 
-def test_r1_core_02_bidirectional_and_factor_arrhenius_expansion(tmp_path: Path) -> None:
+def test_r1_core_02_bidirectional_and_factor_arrhenius_expansion(
+    tmp_path: Path,
+) -> None:
     bng_cpp = _find_bng_cpp()
     bngl = tmp_path / "arrhenius_bi.bngl"
     bngl.write_text(
@@ -143,10 +145,17 @@ simulate_ode({t_end=>0.2, n_steps=>2})
             parts = line.split()
             if len(parts) >= 3:
                 param_values.append(float(parts[2]))
-    assert sum(1 for v in param_values if math.isclose(v, math.exp(-1.5), rel_tol=1e-9)) >= 2
-    assert sum(1 for v in param_values if math.isclose(v, math.exp(-1.0), rel_tol=1e-9)) >= 1
+    assert (
+        sum(1 for v in param_values if math.isclose(v, math.exp(-1.5), rel_tol=1e-9))
+        >= 2
+    )
+    assert (
+        sum(1 for v in param_values if math.isclose(v, math.exp(-1.0), rel_tol=1e-9))
+        >= 1
+    )
     assert any(
-        "*R2Rate_1" in line and math.isclose(float(line.split()[3].split("*")[0]), 0.5, rel_tol=1e-9)
+        "*R2Rate_1" in line
+        and math.isclose(float(line.split()[3].split("*")[0]), 0.5, rel_tol=1e-9)
         for line in net_text.splitlines()
         if "#R2" in line
     )
@@ -209,7 +218,9 @@ generate_hybrid_model({suffix=>"hpp", overwrite=>1, actions=>["simulate_nf({t_en
     assert "b_val" in hpp_text
 
 
-def test_r1_core_04_incomplete_synthesized_products_rejected_and_deletemolecules_preserved() -> None:
+def test_r1_core_04_incomplete_synthesized_products_rejected_and_deletemolecules_preserved() -> (
+    None
+):
     incomplete_synth = """begin model
 begin molecule types
   A(b,c~0~1)

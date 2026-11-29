@@ -208,24 +208,32 @@ begin reaction rules
 end reaction rules
 end model
 """
-    ode_mm = _run_ode_final(mm_src, ["A_up", "A_uu"], t_end=0.8)
-    ens_mm = _run_nfcore_ensemble(mm_src, ["A_up", "A_uu"], t_end=0.8, n_runs=24)
-    _assert_close(ens_mm["A_up"][0], ens_mm["A_up"][1], ode_mm["A_up"])
-    _assert_close(ens_mm["A_uu"][0], ens_mm["A_uu"][1], ode_mm["A_uu"])
+    # Upstream NFsim contract: MM with multi-match complex MatchOnce fails closed.
+    mm_bngl = (
+        mm_src
+        + '\nsimulate({method=>"nfcore",t_end=>0.8,n_steps=>4,prefix=>"mm_direct",seed=>7})\n'
+    )
+    proc_mm = _run_bng_cpp(mm_bngl, tmp_path, filename="mm_direct.bngl")
+    assert proc_mm.returncode != 0
+    assert "Michaelis-Menten" in (proc_mm.stderr + proc_mm.stdout)
 
-    xml_bngl = mm_src + '\nsimulate({method=>"nfcore",t_end=>0.8,n_steps=>4,prefix=>"mm_xml",seed=>7})\n'
+    xml_bngl = (
+        mm_src
+        + '\nsimulate({method=>"nfcore",t_end=>0.8,n_steps=>4,prefix=>"mm_xml",seed=>7})\n'
+    )
     proc_xml = _run_bng_cpp(
         xml_bngl,
         tmp_path,
         filename="mm_xml.bngl",
         extra_env={"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1"},
     )
-    assert proc_xml.returncode == 0, proc_xml.stderr + proc_xml.stdout
-    gdat_xml = _parse_gdat(tmp_path / "mm_xml.gdat")
-    assert gdat_xml["A_up"][-1] > 10.0
+    assert proc_xml.returncode != 0
+    assert "Michaelis-Menten" in (proc_xml.stderr + proc_xml.stdout)
 
 
-def test_r2_nfcore_02_arrhenius_state_change_center_bond_constraints(tmp_path: Path) -> None:
+def test_r2_nfcore_02_arrhenius_state_change_center_bond_constraints(
+    tmp_path: Path,
+) -> None:
     """R2-NFCORE-02: Arrhenius state-change preserves requireEmpty/requireBound on center site."""
     src = """
 begin model
@@ -261,7 +269,8 @@ end model
     assert ens["A_p_bound"][0] == 0.0
 
     proc_xml = _run_bng_cpp(
-        src + '\nsimulate({method=>"nfcore",t_end=>0.5,n_steps=>2,prefix=>"arr_center_xml",seed=>3})\n',
+        src
+        + '\nsimulate({method=>"nfcore",t_end=>0.5,n_steps=>2,prefix=>"arr_center_xml",seed=>3})\n',
         tmp_path,
         filename="arr_center_xml.bngl",
         extra_env={"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1"},
@@ -337,7 +346,9 @@ end model
         assert gdat["A_p"][-1] > 200.0
 
 
-def test_r2_nfcore_04_dor_matchonce_and_dor2_reactant_count_dirty(tmp_path: Path) -> None:
+def test_r2_nfcore_04_dor_matchonce_and_dor2_reactant_count_dirty(
+    tmp_path: Path,
+) -> None:
     """R2-NFCORE-04: DORRxnClass honors MatchOnce; DOR2RxnClass refreshes reactantCountDirty."""
     dor_src = """
 begin model
@@ -463,7 +474,8 @@ end model
     assert float(res_direct["observables"]["MolDimer"][-1]) == 7.0
 
     proc_xml = _run_bng_cpp(
-        src + '\nsimulate({method=>"nfcore",t_end=>0.1,n_steps=>1,prefix=>"cu_xml",seed=>1})\n',
+        src
+        + '\nsimulate({method=>"nfcore",t_end=>0.1,n_steps=>1,prefix=>"cu_xml",seed=>1})\n',
         tmp_path,
         filename="cu_xml.bngl",
         extra_env={"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1"},
@@ -475,7 +487,9 @@ end model
     assert gdat["MolDimer"][-1] == 7.0
 
 
-def test_r2_nfcore_06_composite_tfun_local_obs_and_two_arg_local(tmp_path: Path) -> None:
+def test_r2_nfcore_06_composite_tfun_local_obs_and_two_arg_local(
+    tmp_path: Path,
+) -> None:
     """R2-NFCORE-06: CompositeFunction + local tfun(..., obs(x)) and 2-arg local functions."""
     tfun_src = """
 begin model
@@ -499,15 +513,15 @@ begin reaction rules
 end reaction rules
 end model
 """
-    expected_tfun = (
-        100.0 * (1.0 - math.exp(-0.2 * (4.0 + 1.5)))
-        + 100.0 * (1.0 - math.exp(-0.2 * (0.5 + 0.5)))
+    expected_tfun = 100.0 * (1.0 - math.exp(-0.2 * (4.0 + 1.5))) + 100.0 * (
+        1.0 - math.exp(-0.2 * (0.5 + 0.5))
     )
     ens_tfun = _run_nfcore_ensemble(tfun_src, ["A_p"], t_end=0.2, n_runs=24)
     _assert_close(ens_tfun["A_p"][0], ens_tfun["A_p"][1], expected_tfun)
 
     proc_tfun_xml = _run_bng_cpp(
-        tfun_src + '\nsimulate({method=>"nfcore",t_end=>0.2,n_steps=>2,prefix=>"tfun_xml",seed=>5})\n',
+        tfun_src
+        + '\nsimulate({method=>"nfcore",t_end=>0.2,n_steps=>2,prefix=>"tfun_xml",seed=>5})\n',
         tmp_path,
         filename="tfun_xml.bngl",
         extra_env={"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1"},
@@ -544,7 +558,8 @@ end model
     _assert_close(ens_two["B_p"][0], ens_two["B_p"][1], ode_two["B_p"])
 
     proc_two_xml = _run_bng_cpp(
-        two_arg_src + '\nsimulate({method=>"nfcore",t_end=>0.2,n_steps=>2,prefix=>"two_xml",seed=>9})\n',
+        two_arg_src
+        + '\nsimulate({method=>"nfcore",t_end=>0.2,n_steps=>2,prefix=>"two_xml",seed=>9})\n',
         tmp_path,
         filename="two_xml.bngl",
         extra_env={"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1"},
@@ -575,11 +590,17 @@ end model
 """
     with pytest.raises(Exception):
         cpp.simulate_nf(
-            cpp.parse_string(split_src), t_end=0.1, n_steps=1, seed=1, require_direct=True
+            cpp.parse_string(split_src),
+            t_end=0.1,
+            n_steps=1,
+            seed=1,
+            require_direct=True,
         )
 
 
-def test_r2_nfcore_07_xml_arrhenius_wildcard_compartment_fail_closed(tmp_path: Path) -> None:
+def test_r2_nfcore_07_xml_arrhenius_wildcard_compartment_fail_closed(
+    tmp_path: Path,
+) -> None:
     """R2-NFCORE-07: XML Arrhenius binding rejects wildcard compartment on non-uniform sizes."""
     src = """
 begin model

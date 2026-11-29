@@ -274,7 +274,7 @@ end reaction rules
 end model
 """
     expected_hill_mo = _rule_level_dimer_ap(
-        lambda tot: 5000.0 * (tot ** 2) / (5000.0 ** 2 + tot ** 2)
+        lambda tot: 5000.0 * (tot**2) / (5000.0**2 + tot**2)
     )
     ens_hill_mo = _run_nfcore_ensemble(src_hill_mo, ["A_p"], t_end=0.2, n_runs=24)
     _assert_close(*ens_hill_mo["A_p"], expected_hill_mo)
@@ -411,7 +411,8 @@ end model
 
     # Also test XML fallback path for both models.
     proc_xml = _run_bng_cpp(
-        src_nested + '\nsimulate({method=>"nfcore",t_end=>1,n_steps=>2,prefix=>"nested_xml",seed=>1})\n',
+        src_nested
+        + '\nsimulate({method=>"nfcore",t_end=>1,n_steps=>2,prefix=>"nested_xml",seed=>1})\n',
         tmp_path,
         filename="nested_xml.bngl",
         extra_env={"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1"},
@@ -479,7 +480,8 @@ end model
     _assert_close(*ens_inside["B_p"], ode_inside["B_p"])
 
     proc_xml = _run_bng_cpp(
-        src_inside + '\nsimulate({method=>"nfcore",t_end=>0.5,n_steps=>2,prefix=>"dor_xml",seed=>1})\n',
+        src_inside
+        + '\nsimulate({method=>"nfcore",t_end=>0.5,n_steps=>2,prefix=>"dor_xml",seed=>1})\n',
         tmp_path,
         filename="dor_xml.bngl",
         extra_env={"BNG_NFSIM_FORCE_XML": "1", "BNG_NFSIM_ALLOW_XML_FALLBACK": "1"},
@@ -559,7 +561,9 @@ end model
 
     src_mm = src_sat.replace("Sat(k0,K)", "MM(k0,K)")
     model_mm = cpp.parse_string(src_mm)
-    res_mm = cpp.simulate_nf(model_mm, t_end=0.2, n_steps=4, seed=1, require_direct=True)
+    res_mm = cpp.simulate_nf(
+        model_mm, t_end=0.2, n_steps=4, seed=1, require_direct=True
+    )
     assert res_mm["observables"]["AB"][-1] > 0.0
 
 
@@ -629,10 +633,14 @@ simulate({method=>"nfcore",param=>"-rnf repro24.rnf",prefix=>"rnf24",seed=>1})
     assert proc_xml.returncode == 0, proc_xml.stderr + proc_xml.stdout
     gdat = _parse_gdat(tmp_path / "rnf24.gdat")
     # At t=0.5, rate is ~20/s -> ~10 A_p; after set k0 100; update, rate is ~200/s -> ~110 A_p.
-    assert gdat["A_p"][-1] > 70.0, f"Sat bng3Expression did not update under XML RNF: {gdat['A_p']}"
+    assert (
+        gdat["A_p"][-1] > 70.0
+    ), f"Sat bng3Expression did not update under XML RNF: {gdat['A_p']}"
 
     src_hill_rnf = src_rnf.replace("Sat(2*k0, K+1)", "Hill(2*k0, K+1, 2)")
-    src_hill_rnf = src_hill_rnf.replace("repro24", "repro24_hill").replace("rnf24", "rnf24_hill")
+    src_hill_rnf = src_hill_rnf.replace("repro24", "repro24_hill").replace(
+        "rnf24", "rnf24_hill"
+    )
     (tmp_path / "repro24_hill.rnf").write_text(
         "begin\n  sim 0.5 2\n  set k0 100.0\n  update\n  sim 0.5 2\nend\n",
         encoding="utf-8",
@@ -645,7 +653,9 @@ simulate({method=>"nfcore",param=>"-rnf repro24.rnf",prefix=>"rnf24",seed=>1})
     )
     assert proc_hill.returncode == 0, proc_hill.stderr + proc_hill.stdout
     gdat_hill = _parse_gdat(tmp_path / "rnf24_hill.gdat")
-    assert gdat_hill["A_p"][-1] > 70.0, f"Hill bng3Expression did not update under XML RNF: {gdat_hill['A_p']}"
+    assert (
+        gdat_hill["A_p"][-1] > 70.0
+    ), f"Hill bng3Expression did not update under XML RNF: {gdat_hill['A_p']}"
 
     src_neg = """
 begin model

@@ -70,7 +70,9 @@ def _read_table(path: Path) -> tuple[list[str], list[list[float]]]:
 # ---------------------------------------------------------------------------
 
 
-def test_r1_ode_01_conjunctive_strict_trigger_derivative_at_tstart(tmp_path: Path) -> None:
+def test_r1_ode_01_conjunctive_strict_trigger_derivative_at_tstart(
+    tmp_path: Path,
+) -> None:
     """R1-ODE-01: Conjunctive strict trigger (t > 0 && A_obs > 10) at tStart=0.
 
     Even though A_obs - 10 == 0 with positive derivative +1 at tStart=0,
@@ -165,7 +167,9 @@ end actions
     assert rows[-1][2] == pytest.approx(1.0)
 
 
-def test_r1_ode_03_ida_initially_zero_strict_trigger_with_zero_derivative(tmp_path: Path) -> None:
+def test_r1_ode_03_ida_initially_zero_strict_trigger_with_zero_derivative(
+    tmp_path: Path,
+) -> None:
     """R1-ODE-03: IDA must handle strict triggers with diff==0 and deriv==0 at tStart."""
     bngl = tmp_path / "r1_ode_03.bngl"
     bngl.write_text(
@@ -276,7 +280,9 @@ end actions
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mid_action", ["parameter_scan", "LinearParameterSensitivity", "bifurcate"])
+@pytest.mark.parametrize(
+    "mid_action", ["parameter_scan", "LinearParameterSensitivity", "bifurcate"]
+)
 def test_r1_ode_06_scans_and_sensitivity_preserve_simulation_session(
     tmp_path: Path, mid_action: str
 ) -> None:
@@ -288,7 +294,7 @@ def test_r1_ode_06_scans_and_sensitivity_preserve_simulation_session(
         )
     elif mid_action == "LinearParameterSensitivity":
         action_call = (
-            'LinearParameterSensitivity({t_end=>1, n_steps=>2, bump=>5, '
+            "LinearParameterSensitivity({t_end=>1, n_steps=>2, bump=>5, "
             'init_equil=>0, re_equil=>0, prefix=>"mid"})'
         )
     else:
@@ -671,10 +677,14 @@ end actions
     net = cpp.generate_network(model)
     py_res = cpp.simulate_ssa(model, net, t_end=1.0, n_steps=2, seed=1)
     assert "functions" in py_res
-    assert np.asarray(py_res["functions"]["fk"], dtype=float) == pytest.approx([1.0, 5.0, 5.0])
+    assert np.asarray(py_res["functions"]["fk"], dtype=float) == pytest.approx(
+        [1.0, 5.0, 5.0]
+    )
 
 
-def test_r1_ode_13_ssa_output_step_interval_no_spurious_event_rows(tmp_path: Path) -> None:
+def test_r1_ode_13_ssa_output_step_interval_no_spurious_event_rows(
+    tmp_path: Path,
+) -> None:
     """R1-ODE-13: output_step_interval>0 must not emit extra rows on event wakeups."""
     bngl = tmp_path / "r1_ode_13.bngl"
     bngl.write_text(
@@ -738,7 +748,9 @@ end actions
 # ---------------------------------------------------------------------------
 
 
-def test_r1_corpus_04_stiff_sparse_ode_converges_via_dense_fallback(tmp_path: Path) -> None:
+def test_r1_corpus_04_stiff_sparse_ode_converges_via_dense_fallback(
+    tmp_path: Path,
+) -> None:
     """R1-CORPUS-04: Stiff Robertson model with sparse=>1 must converge cleanly."""
     bngl = tmp_path / "r1_corpus_04.bngl"
     bngl.write_text(
@@ -878,7 +890,9 @@ end actions
 # ---------------------------------------------------------------------------
 
 
-def test_r1_nfcore_01_compartmentalized_seed_overrides_in_nfcore(tmp_path: Path) -> None:
+def test_r1_nfcore_01_compartmentalized_seed_overrides_in_nfcore(
+    tmp_path: Path,
+) -> None:
     """R1-NFCORE-01: After ODE + resetConcentrations(), NFcore preserves compartmentalized seed counts."""
     bngl = tmp_path / "r1_nfcore_01.bngl"
     bngl.write_text(
@@ -1070,7 +1084,9 @@ end actions
     )
     proc_default_blocked = _run_bng_cpp([str(bngl_tfun_ok)], model_dir)
     assert proc_default_blocked.returncode != 0
-    proc_allowed = _run_bng_cpp(["--allow-external-reads", str(bngl_tfun_ok)], model_dir)
+    proc_allowed = _run_bng_cpp(
+        ["--allow-external-reads", str(bngl_tfun_ok)], model_dir
+    )
     assert proc_allowed.returncode == 0, proc_allowed.stderr + proc_allowed.stdout
 
     # Local malformed tfun / rnf must never echo raw secret lines in errors.
@@ -1133,7 +1149,9 @@ end actions
     assert "RNF_SECRET_LINE_ABC" not in (proc_rnf.stderr + proc_rnf.stdout)
 
 
-def test_r1_sec_03_outdir_preserves_source_dir_for_relative_inputs(tmp_path: Path) -> None:
+def test_r1_sec_03_outdir_preserves_source_dir_for_relative_inputs(
+    tmp_path: Path,
+) -> None:
     """R1-SEC-03 & R1-IO-11: --outdir and --parallel resolve relative companion files from source dir."""
     src_dir = tmp_path / "src_model"
     out_dir = tmp_path / "out_dir"

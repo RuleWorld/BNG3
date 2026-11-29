@@ -44,7 +44,9 @@ def _require_bng_cpp() -> Path:
     pytest.fail(f"bng_cpp not found under {REPO_ROOT / 'build'}")
 
 
-def _run_cli(tmp_path: Path, name: str, source: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    tmp_path: Path, name: str, source: str, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     bng_cpp = _require_bng_cpp()
     bngl = tmp_path / name
     bngl.write_text(source, encoding="utf-8")
@@ -116,13 +118,17 @@ end model
     assert len(fdefs) == 1
     bvars = [
         (bvar.text or "").strip()
-        for bvar in fdefs[0].findall(".//{http://www.w3.org/1998/Math/MathML}bvar/{http://www.w3.org/1998/Math/MathML}ci")
+        for bvar in fdefs[0].findall(
+            ".//{http://www.w3.org/1998/Math/MathML}bvar/{http://www.w3.org/1998/Math/MathML}ci"
+        )
     ]
     assert bvars == ["x", "k"]
 
     kl_cis = [
         (ci.text or "").strip()
-        for ci in root.findall(".//m:reaction/m:kineticLaw//{http://www.w3.org/1998/Math/MathML}ci", ns)
+        for ci in root.findall(
+            ".//m:reaction/m:kineticLaw//{http://www.w3.org/1998/Math/MathML}ci", ns
+        )
     ]
     assert "f_rate" in kl_cis
     assert "Ap" in kl_cis
@@ -159,8 +165,13 @@ end model
 
     root = ET.fromstring(xml)
     ns = {"c": "http://www.sbml.org/sbml/level3/version1/core"}
-    param_ids = [p.attrib["id"] for p in root.findall(".//c:listOfParameters/c:parameter", ns)]
-    rule_vars = [r.attrib["variable"] for r in root.findall(".//c:listOfRules/c:assignmentRule", ns)]
+    param_ids = [
+        p.attrib["id"] for p in root.findall(".//c:listOfParameters/c:parameter", ns)
+    ]
+    rule_vars = [
+        r.attrib["variable"]
+        for r in root.findall(".//c:listOfRules/c:assignmentRule", ns)
+    ]
     assert len(param_ids) >= 1
     assert len(param_ids) == len(set(param_ids))
     assert "C1" not in param_ids
@@ -208,7 +219,12 @@ end actions
     proc = _run_cli(tmp_path, "comp_sat.bngl", bngl)
     assert proc.returncode == 0, proc.stderr
 
-    for fname in ("comp_sat_pyode.py", "comp_sat_cvode.h", "comp_sat.m", "comp_sat_mex.c"):
+    for fname in (
+        "comp_sat_pyode.py",
+        "comp_sat_cvode.h",
+        "comp_sat.m",
+        "comp_sat_mex.c",
+    ):
         text = (tmp_path / fname).read_text(encoding="utf-8")
         assert "Sat(" not in text, fname
         assert "MM(" not in text, fname
@@ -240,7 +256,7 @@ end actions
 
     expected_a = rk4(lambda a: -(2.0 * 0.5 * a / (5.0 + a)), 10.0, 5.0)
     expected_b = rk4(lambda b: -(2.0 * 0.3 * b / (4.0 + b)), 8.0, 5.0)
-    expected_c = rk4(lambda c: -(2.0 * c + 0.5 * (c ** 2) / (5.0 ** 2 + c ** 2)), 6.0, 5.0)
+    expected_c = rk4(lambda c: -(2.0 * c + 0.5 * (c**2) / (5.0**2 + c**2)), 6.0, 5.0)
 
     assert float(obs_out[-1, 0]) == pytest.approx(expected_a, rel=1e-4, abs=1e-5)
     assert float(obs_out[-1, 1]) == pytest.approx(expected_b, rel=1e-4, abs=1e-5)
@@ -423,7 +439,9 @@ begin actions
 end actions
 """
     for action in ("writeMDL({})", "writeSSC({})"):
-        proc_tr = _run_cli(tmp_path, f"tr_{action[:8]}.bngl", tr_bngl.replace("__ACTION__", action))
+        proc_tr = _run_cli(
+            tmp_path, f"tr_{action[:8]}.bngl", tr_bngl.replace("__ACTION__", action)
+        )
         assert proc_tr.returncode != 0
         assert "TotalRate" in (proc_tr.stderr + proc_tr.stdout)
 
@@ -450,7 +468,9 @@ begin actions
 end actions
 """
     for action in ("writeMDL({})", "writeSSC({})"):
-        proc_obs = _run_cli(tmp_path, f"obs_{action[:8]}.bngl", obs_bngl.replace("__ACTION__", action))
+        proc_obs = _run_cli(
+            tmp_path, f"obs_{action[:8]}.bngl", obs_bngl.replace("__ACTION__", action)
+        )
         assert proc_obs.returncode != 0
         assert "observable" in (proc_obs.stderr + proc_obs.stdout).lower()
 
@@ -558,7 +578,9 @@ end actions
     np.testing.assert_allclose(bv_rt["AB"], bv_orig["AB"], rtol=1e-9, atol=1e-6)
 
 
-def test_r1_io_09_sbml_reader_no_double_compartment_scaling_with_parameter_units(tmp_path: Path):
+def test_r1_io_09_sbml_reader_no_double_compartment_scaling_with_parameter_units(
+    tmp_path: Path,
+):
     bngl = """setOption("NumberPerQuantityUnit", 6.022e23)
 begin model
 begin units
@@ -700,7 +722,9 @@ def test_r1_io_13_sbml_reader_strips_power_reactant_factors(tmp_path: Path):
     cdat_rows = np.loadtxt(
         [
             line
-            for line in (tmp_path / "pow2_sim.cdat").read_text(encoding="utf-8").splitlines()
+            for line in (tmp_path / "pow2_sim.cdat")
+            .read_text(encoding="utf-8")
+            .splitlines()
             if line.strip() and not line.startswith("#")
         ],
         ndmin=2,
@@ -709,7 +733,9 @@ def test_r1_io_13_sbml_reader_strips_power_reactant_factors(tmp_path: Path):
     np.testing.assert_allclose(cdat_rows[:, 2], rr_res[:, 2], rtol=1e-4, atol=1e-5)
 
 
-def test_r1_core_01_02_05_netwriter_arrhenius_prefactor_and_dynamic_energy(tmp_path: Path):
+def test_r1_core_01_02_05_netwriter_arrhenius_prefactor_and_dynamic_energy(
+    tmp_path: Path,
+):
     # 1. Compound prefactor * Arrhenius with energy patterns
     pref_bngl = """begin model
 begin parameters
@@ -820,12 +846,18 @@ end actions
     assert proc_dyn_rt.returncode == 0, proc_dyn_rt.stderr
 
     # Must match static -2.0 energy pattern identically
-    static_bngl = dyn_bngl.replace("-2.0 + 0.0*time", "-2.0").replace("dyn_arr", "dyn_static")
+    static_bngl = dyn_bngl.replace("-2.0 + 0.0*time", "-2.0").replace(
+        "dyn_arr", "dyn_static"
+    )
     proc_stat = _run_cli(tmp_path, "dyn_static.bngl", static_bngl)
     assert proc_stat.returncode == 0, proc_stat.stderr
     static_ab = _read_gdat(tmp_path / "dyn_static.gdat")["AB"]
-    np.testing.assert_allclose(_read_gdat(tmp_path / "dyn_arr.gdat")["AB"], static_ab, rtol=1e-9, atol=1e-9)
-    np.testing.assert_allclose(_read_gdat(tmp_path / "dyn_rt.gdat")["AB"], static_ab, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(
+        _read_gdat(tmp_path / "dyn_arr.gdat")["AB"], static_ab, rtol=1e-9, atol=1e-9
+    )
+    np.testing.assert_allclose(
+        _read_gdat(tmp_path / "dyn_rt.gdat")["AB"], static_ab, rtol=1e-9, atol=1e-9
+    )
 
 
 def test_r1_nfcore_04_xml_writer_aliases_global_obs_in_local_composite_and_tfun_args():
@@ -859,16 +891,26 @@ end model
     xml = cpp.io.write_xml_string(model)
     root = ET.fromstring(xml)
     ns = {"x": "http://www.sbml.org/sbml/level3"}
-    funcs = {fn.attrib["id"]: fn for fn in root.findall(".//x:ListOfFunctions/x:Function", ns)}
+    funcs = {
+        fn.attrib["id"]: fn
+        for fn in root.findall(".//x:ListOfFunctions/x:Function", ns)
+    }
     assert "h" in funcs
-    h_refs = {ref.attrib["name"]: ref.attrib["type"] for ref in funcs["h"].findall("./x:ListOfReferences/x:Reference", ns)}
+    h_refs = {
+        ref.attrib["name"]: ref.attrib["type"]
+        for ref in funcs["h"].findall("./x:ListOfReferences/x:Reference", ns)
+    }
     # B_tot must be aliased through a zero-arg GlobalFunction, not referenced directly as Observable
     assert "B_tot" not in h_refs
-    alias_names = [name for name, typ in h_refs.items() if typ == "Function" and name != "g"]
+    alias_names = [
+        name for name, typ in h_refs.items() if typ == "Function" and name != "g"
+    ]
     assert len(alias_names) == 1
     alias_id = alias_names[0]
     assert alias_id in funcs
-    assert (funcs[alias_id].findtext("x:Expression", namespaces=ns) or "").strip() == "B_tot"
+    assert (
+        funcs[alias_id].findtext("x:Expression", namespaces=ns) or ""
+    ).strip() == "B_tot"
     assert alias_id in (funcs["h"].findtext("x:Expression", namespaces=ns) or "")
 
     # Also verify XmlWriter preserves scoped observable args in tfun ctrName
@@ -894,7 +936,8 @@ end model
     tfun_xml = cpp.io.write_xml_string(cpp.parse_string(bngl_tfun))
     tfun_root = ET.fromstring(tfun_xml)
     f_loc = next(
-        fn for fn in tfun_root.findall(".//x:ListOfFunctions/x:Function", ns)
+        fn
+        for fn in tfun_root.findall(".//x:ListOfFunctions/x:Function", ns)
         if fn.attrib.get("id") == "f_loc"
     )
     assert f_loc.attrib.get("ctrName") == "B_obs(x)"
