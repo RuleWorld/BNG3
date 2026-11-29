@@ -12,7 +12,6 @@ import roadrunner
 import bionetgen
 from bionetgen import _bionetgen_cpp as _cpp
 from bionetgen.bngir import semantic_equal
-from bionetgen.jax_ode import simulate_jax_ode
 
 MML_NS = "http://www.w3.org/1998/Math/MathML"
 TIME_CSYMBOL = (
@@ -527,6 +526,9 @@ end model"""
 
 
 def test_r3_api_02_jax_ode_compound_and_function_special_rate_laws() -> None:
+    pytest.importorskip("jax")
+    from bionetgen.jax_ode import simulate_jax_ode
+
     for rate_expr in (
         "k1 * Sat(1.0, 2.0)",
         "2.0 * MM(1.0, 2.0)",

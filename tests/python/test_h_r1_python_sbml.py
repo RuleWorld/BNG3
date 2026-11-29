@@ -703,7 +703,7 @@ simulate({method=>"ode",t_end=>5,n_steps=>20})
 
 
 def test_r1_api_03_jax_ode_after_jax_import(tmp_path: Path) -> None:
-    import jax  # noqa: F401
+    pytest.importorskip("jax")
     from bionetgen.jax_ode import simulate_jax_ode
 
     p = tmp_path / "decay.bngl"
