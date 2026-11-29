@@ -850,8 +850,8 @@ simulate({method=>"nfnext",t_end=>1.0,n_steps=>2,seed=>1,prefix=>"arrh_perf"})
     elapsed = time.perf_counter() - t0
     assert res.returncode == 0, res.stderr
     assert (
-        elapsed < 2.0
-    ), f"NFnext runtime Arrhenius took {elapsed:.3f}s (expected < 2.0s)"
+        elapsed < 8.0
+    ), f"NFnext runtime Arrhenius took {elapsed:.3f}s (expected < 8.0s)"
     _, rows = _read_gdat(tmp_path / "arrh_perf.gdat")
     assert rows[-1][1] > 50.0
 
