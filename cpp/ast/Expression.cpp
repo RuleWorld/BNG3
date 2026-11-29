@@ -281,7 +281,7 @@ std::size_t countExpressionNodesCapped(const Expression& expression,
 
 bool isSpecialFunction(const std::string& name) {
     return name == "time" || name == "t" || name == "TFUN" ||
-           name == "tfun" || name == "_pi" || name == "_e";
+           name == "tfun" || name == "_pi" || name == "_PI" || name == "_e";
 }
 
 Expression substituteIdentifiers(
@@ -1029,7 +1029,7 @@ double Expression::evaluateWithFunctions(
             return indexVal;
         }
         // Constants
-        if (text_ == "_pi") { requireArity(text_, children_, 0); return M_PI; }
+        if (text_ == "_pi" || text_ == "_PI") { requireArity(text_, children_, 0); return M_PI; }
         if (text_ == "_e") { requireArity(text_, children_, 0); return M_E; }
 
         // Names this platform deliberately does not accept as built-ins must

@@ -66,7 +66,7 @@ std::string builtinName(BuiltinFunction function) {
     case BuiltinFunction::Max: return "max";
     case BuiltinFunction::Min: return "min";
     case BuiltinFunction::MRatio: return "mratio";
-    case BuiltinFunction::Pi: return "_PI";
+    case BuiltinFunction::Pi: return "_pi";
     case BuiltinFunction::Rint: return "rint";
     case BuiltinFunction::Sign: return "sign";
     case BuiltinFunction::Sin: return "sin";
