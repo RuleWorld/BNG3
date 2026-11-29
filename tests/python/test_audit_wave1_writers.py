@@ -171,8 +171,10 @@ end model
         ), f"Missing expected pair ({exp_kf}, {exp_kr}) for dG={dg} in {observed_pairs}"
 
 
-def test_net_writer_dynamic_energy_pattern_fails_closed(tmp_path: Path) -> None:
-    """ETH-04: non-numeric / observable-dependent energy pattern must error, not silently return 0."""
+def test_net_writer_dynamic_energy_pattern_emits_dynamic_rate_functions(
+    tmp_path: Path,
+) -> None:
+    """ETH-04: observable-dependent energy pattern emits dynamic Arrhenius functions, never 0."""
     bngl = """begin model
 begin parameters
     phi 0.5
@@ -197,8 +199,12 @@ end model
 """
     model = cpp.parse_string(bngl)
     net = cpp.generate_network(model)
-    with pytest.raises(RuntimeError):
-        cpp.io.write_net(model, net, str(tmp_path / "dyn_energy.net"))
+    net_path = tmp_path / "dyn_energy.net"
+    cpp.io.write_net(model, net, str(net_path))
+    net_text = net_path.read_text(encoding="utf-8")
+    assert "begin functions" in net_text
+    assert "exp(-(Ea0 + (phi * A0)))" in net_text
+    assert "exp(-(Ea0 + ((1 - phi) * -A0)))" in net_text
 
 
 def test_net_writer_symmetric_energy_patterns_divide_by_automorphisms(

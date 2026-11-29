@@ -1172,10 +1172,11 @@ int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 	}
 
 	// contextCountsPerComplex counts a reactant the rule never transforms once
-	// per complex, and nonlinear rate laws count MatchOnce / whole-species
+	// per complex, and nonlinear Sat/Hill rate laws count MatchOnce / whole-species
 	// deletion reactants once per complex without thinning in fire().
 	if (countsOncePerComplex(reactantIndex)) {
-		if (reactantIndex < permutationSiblings.size() &&
+		if (nonlinearCountsOncePerComplex(reactantIndex) &&
+				reactantIndex < permutationSiblings.size() &&
 				!permutationSiblings[reactantIndex].empty()) {
 			return countUnionDistinctComplexes(reactantIndex);
 		}
@@ -1203,7 +1204,7 @@ void BasicRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 		for(unsigned int i=0; i<n_reactants; i++) {
 			if ( isPopulationType[i] ) {
 				reactantLists[i]->pickRandomFromPopulation(mappingSet[i], rng);
-			} else if (countsOncePerComplex(i)) {
+			} else if (nonlinearCountsOncePerComplex(i)) {
 				pickRandomPerComplex(reactantLists[i], mappingSet[i], rng);
 			} else {
 				reactantLists[i]->pickRandom(mappingSet[i], rng);
@@ -1233,7 +1234,7 @@ void BasicRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 		for(unsigned int i=0; i<n_reactants; i++) {
 			if ( isPopulationType[i] ) {
 				reactantLists[i]->pickRandomFromPopulation(mappingSet[i], rng);
-			} else if (countsOncePerComplex(i)) {
+			} else if (nonlinearCountsOncePerComplex(i)) {
 				pickRandomPerComplex(reactantLists[i], mappingSet[i], rng);
 			} else {
 				reactantLists[i]->pickRandom(mappingSet[i], rng);
@@ -1313,7 +1314,7 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 	{
 		if ( isPopulationType[i] ) {
 			reactantLists[i]->pickRandomFromPopulation(mappingSet[i], rng);
-		} else if (countsOncePerComplex(i)) {
+		} else if (nonlinearCountsOncePerComplex(i)) {
 			pickRandomPerComplex(reactantLists[i], mappingSet[i], rng);
 		} else {
 			reactantLists[i]->pickRandom(mappingSet[i], rng);

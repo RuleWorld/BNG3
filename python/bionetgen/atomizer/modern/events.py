@@ -3222,7 +3222,9 @@ def _native_continuous_expression(
                 has_state = True
                 node.args = [self.visit(argument) for argument in node.args]
                 return node
-            allowed = {"abs", "floor"} if allow_nonroot_calls else set()
+            allowed = (
+                {"abs", "floor"} if (allow_nonroot_calls or _visited is None) else set()
+            )
             if func_id not in allowed:
                 raise ValueError("unsupported continuous trigger function")
             node.args = [self.visit(argument) for argument in node.args]
@@ -5191,9 +5193,10 @@ def _lower_native_event(
     if trigger is None:
         disj_parsed = parse_disjunctive_trigger_ast(event.trigger, trigger_context)
         if disj_parsed is None:
-            pure_time_triggers = _pure_time_trigger_crossings(
-                event, trigger_context, delay_seconds
-            )
+            if not trigger_context.scheduled_events_present:
+                pure_time_triggers = _pure_time_trigger_crossings(
+                    event, trigger_context, delay_seconds
+                )
             if not pure_time_triggers:
                 return None
             trigger = pure_time_triggers[0][0]
@@ -5422,7 +5425,7 @@ def _lower_native_event(
             value = _native_fold_term_text(expression, context)
             if value is not None and math.isfinite(value):
                 assignments.append((parameter, _format_number(value)))
-            else:
+            elif str(getattr(event, "id", "") or "").startswith("__distrib_ia_"):
                 unit_target = NativeStateTarget(
                     observable=parameter, amount_factor=1.0, compartment=""
                 )
@@ -5432,6 +5435,8 @@ def _lower_native_event(
                 if rendered_param is None:
                     return None
                 assignments.append((parameter, rendered_param))
+            else:
+                return None
         else:
             value = _native_value_expression(expression, target, context)
             if value is None:

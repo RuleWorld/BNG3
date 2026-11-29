@@ -636,7 +636,8 @@ void DORRxnClass::collectReactantComplexKeys(unsigned int reactantIndex, vector<
 int DORRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 {
 	if (countsOncePerComplex(reactantIndex)) {
-		if (reactantIndex < permutationSiblings.size() &&
+		if (nonlinearCountsOncePerComplex(reactantIndex) &&
+				reactantIndex < permutationSiblings.size() &&
 				!permutationSiblings[reactantIndex].empty()) {
 			return countUnionDistinctComplexes(reactantIndex);
 		}
@@ -891,7 +892,7 @@ void DORRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 			if(i!=(unsigned)DORreactantIndex) {
 				if ( isPopulationType[i] ) {
 					reactantLists[i]->pickRandomFromPopulation(mappingSet[i], system->getMappingRNG());
-				} else if ( countsOncePerComplex(i) ) {
+				} else if ( nonlinearCountsOncePerComplex(i) ) {
 					pickRandomPerComplex(reactantLists[i], mappingSet[i], system->getMappingRNG());
 				} else {
 					reactantLists[i]->pickRandom(mappingSet[i], system->getMappingRNG());
@@ -988,7 +989,7 @@ void DORRxnClass::pickMappingSets(double randNumber) const
 		if(i!=(unsigned)DORreactantIndex) {
 			if ( isPopulationType[i] ) {
 				reactantLists[i]->pickRandomFromPopulation(mappingSet[i], system->getMappingRNG());
-			} else if ( countsOncePerComplex(i) ) {
+			} else if ( nonlinearCountsOncePerComplex(i) ) {
 				pickRandomPerComplex(reactantLists[i], mappingSet[i], system->getMappingRNG());
 			} else {
 				reactantLists[i]->pickRandom(mappingSet[i], system->getMappingRNG());
@@ -2540,7 +2541,8 @@ void DOR2RxnClass::collectReactantComplexKeys(unsigned int reactantIndex, vector
 int DOR2RxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 {
 	if (countsOncePerComplex(reactantIndex)) {
-		if (reactantIndex < permutationSiblings.size() &&
+		if (nonlinearCountsOncePerComplex(reactantIndex) &&
+				reactantIndex < permutationSiblings.size() &&
 				!permutationSiblings[reactantIndex].empty()) {
 			return countUnionDistinctComplexes(reactantIndex);
 		}
@@ -2817,7 +2819,7 @@ void DOR2RxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 			if( i!=(unsigned)DORreactantIndex1 && i!=(unsigned)DORreactantIndex2) {
 				if ( isPopulationType[i] ) {
 					reactantLists[i]->pickRandomFromPopulation(mappingSet[i], system->getMappingRNG());
-				} else if ( countsOncePerComplex(i) ) {
+				} else if ( nonlinearCountsOncePerComplex(i) ) {
 					pickRandomPerComplex(reactantLists[i], mappingSet[i], system->getMappingRNG());
 				} else {
 					reactantLists[i]->pickRandom(mappingSet[i], system->getMappingRNG());
@@ -2916,7 +2918,7 @@ void DOR2RxnClass::pickMappingSets(double randNumber) const
 		if( i!=(unsigned)DORreactantIndex1 && i!=(unsigned)DORreactantIndex2) {
 			if ( isPopulationType[i] ) {
 				reactantLists[i]->pickRandomFromPopulation(mappingSet[i], system->getMappingRNG());
-			} else if ( countsOncePerComplex(i) ) {
+			} else if ( nonlinearCountsOncePerComplex(i) ) {
 				pickRandomPerComplex(reactantLists[i], mappingSet[i], system->getMappingRNG());
 			} else {
 				reactantLists[i]->pickRandom(mappingSet[i], system->getMappingRNG());

@@ -626,8 +626,8 @@ def test_dynamic_priority_native_events_match_libroadrunner(tmp_path):
     assert sim.observables["Z_amt"][-1] == pytest.approx(rres[-1, 1], abs=1e-6)
 
 
-def test_dynamic_disjunction_trigger_stays_fail_closed():
-    """True dynamic disjunction or(A, B) cannot be split naively and stays refused."""
+def test_dynamic_disjunction_trigger_lowers_with_gate_semantics(tmp_path):
+    """Dynamic disjunction or(A, B) lowers via gate/leaf latches and matches RoadRunner."""
     xml = """<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
   <model id="disjunction_refused">
@@ -667,8 +667,14 @@ def test_dynamic_disjunction_trigger_stays_fail_closed():
 </sbml>"""
     result, _ = _atomize(xml)
     assert result.success, result.error
-    assert "begin bng3_events version 1" not in result.bngl
-    assert "# Events NOT simulated" in result.bngl
+    assert "begin bng3_events version 1" in result.bngl
+    assert "# Events NOT simulated" not in result.bngl
+
+    _, sim = _load_and_simulate(tmp_path, xml, t_end=2.0, n_steps=20)
+    rr = roadrunner.RoadRunner(xml)
+    rres = rr.simulate(0, 2.0, 21, ["time", "S1", "S2"])
+    assert sim.observables["S1_amt"][-1] == pytest.approx(rres[-1, 1], abs=1e-4)
+    assert sim.observables["S2_amt"][-1] == pytest.approx(rres[-1, 2], abs=1e-4)
 
 
 # ---------------------------------------------------------------------------

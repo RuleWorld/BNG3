@@ -90,6 +90,10 @@ namespace NFcore
 			// reactant compartment conversion is stored there.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
 			virtual bool isNonlinearRateLaw() const { return true; }
+			virtual bool usesPerComplexCountForNonlinearThinning(unsigned int r) const {
+				return cf != 0 && cf->getNumOfReactantCounts() > static_cast<int>(r) &&
+					r < n_reactants && matchOncePerReactant[r];
+			}
 			virtual bool propensityDependsOnlyOnMembership() const {
 				if (hasPopulationReactant() || requiresFilteredReactantCounts() || hasPerComplexCount()) return false;
 				return (gf != 0 && gf->isRuntimeInvariant()) ||
@@ -154,7 +158,7 @@ namespace NFcore
 			virtual void resetBaseRateFromSystemParamter();
 
 			virtual bool isNonlinearRateLaw() const { return true; }
-			virtual bool usesPerComplexCountForNonlinearThinning() const { return true; }
+			virtual bool usesPerComplexCountForNonlinearThinning(unsigned int) const { return true; }
 			virtual double update_a();
 			// Sat's update_a() already multiplies volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
@@ -179,7 +183,7 @@ namespace NFcore
 			virtual void resetBaseRateFromSystemParamter();
 
 			virtual bool isNonlinearRateLaw() const { return true; }
-			virtual bool usesPerComplexCountForNonlinearThinning() const { return true; }
+			virtual bool usesPerComplexCountForNonlinearThinning(unsigned int) const { return true; }
 			virtual double update_a();
 			// Hill's update_a() already multiplies volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }

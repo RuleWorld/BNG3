@@ -3841,7 +3841,7 @@ void executeActionsWithState(ast::Model& model,
         } else {
             refreshModelSeedAmounts(*network);
         }
-        if (!genPath.empty()) {
+        if (!genPath.empty() && !model.getEventFormatVersion()) {
             const auto outputPath = resolveConfinedOutputPath(
                 genPath, defaultModelPrefix(model, genPath) + ".net", "generate_network");
             io::NetWriter::write(outputPath, model, *network);
@@ -5503,10 +5503,16 @@ void executeActionsWithState(ast::Model& model,
                 model.setModelName(basenameArg);
             }
 
-            // Determine file type
+            // Determine file type: readFile permits explicit absolute paths
+            // (used by CLI round-trip drivers) while still confining relative
+            // paths and symlinks within the model directory.
+            const InputReadPolicy readFilePolicy{
+                state.inputReadPolicy.allowExternalReads,
+                /*confineExternalAbsolute=*/false,
+            };
             const auto path = resolveConfinedInputPath(
                 state.inputRootBaseDir, inputSourcePath, filepath,
-                "readFile", state.inputReadPolicy);
+                "readFile", readFilePolicy);
 
             const auto extension = lowercase(path.extension().string());
             if (extension == ".net") {
@@ -5754,7 +5760,9 @@ void executeActionsWithState(ast::Model& model,
                 // that network when the following generate_network action is
                 // explicitly requested with overwrite=1; regenerating from the
                 // action-only model would silently discard the imported graph.
-                writeCurrentNetwork(writerOptions);
+                if (!model.getEventFormatVersion()) {
+                    writeCurrentNetwork(writerOptions);
+                }
                 continue;
             }
             // An empty source path stops generate() from writing <stem>.net on
@@ -5775,7 +5783,9 @@ void executeActionsWithState(ast::Model& model,
                     activeNumericOverrides.resize(network->species.size(), false);
                 }
             }
-            writeCurrentNetwork(writerOptions);  // Triggers NetWriter::buildDerivedRateParams
+            if (!model.getEventFormatVersion()) {
+                writeCurrentNetwork(writerOptions);  // Triggers NetWriter::buildDerivedRateParams
+            }
             continue;
         }
 

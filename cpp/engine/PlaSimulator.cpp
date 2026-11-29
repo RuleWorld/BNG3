@@ -720,11 +720,6 @@ double PlaSimulator::computePropensity(const CompiledReaction& rxn, const std::v
             std::count(rxn.reactantIndices.begin(),
                        rxn.reactantIndices.begin() + static_cast<std::ptrdiff_t>(i),
                        idx));
-        if (idx >= fixedSpecies_.size() || !fixedSpecies_[idx]) {
-            if (state[idx] < offset + 1.0) {
-                return 0.0;
-            }
-        }
         prop *= std::max(0.0, state[idx] - offset);
     }
 
@@ -1027,12 +1022,6 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     std::count(rxn.reactantIndices.begin(),
                                rxn.reactantIndices.begin() + static_cast<std::ptrdiff_t>(i),
                                idx));
-                if (idx >= fixedSpecies_.size() || !fixedSpecies_[idx]) {
-                    if (currentState[idx] < offset + 1.0) {
-                        prop = 0.0;
-                        break;
-                    }
-                }
                 prop *= std::max(0.0, currentState[idx] - offset);
             }
             aOut[r] = std::max(0.0, prop);
@@ -1060,9 +1049,23 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
 
     auto applySingleReaction = [&](std::vector<double>& st, std::size_t rxnIdx) {
         if (rxnIdx >= compiledRxns_.size()) return;
+        double extent = 1.0;
+        for (const auto& [idx, coeff] : compiledRxns_[rxnIdx].stoich) {
+            if (!fixedSpecies_[idx] && coeff < 0) {
+                const double avail = std::max(0.0, st[idx]);
+                const double need = static_cast<double>(-coeff);
+                if (avail < need) {
+                    extent = std::min(extent, avail / need);
+                }
+            }
+        }
+        if (extent <= 0.0) return;
         for (const auto& [idx, coeff] : compiledRxns_[rxnIdx].stoich) {
             if (!fixedSpecies_[idx]) {
-                st[idx] += static_cast<double>(coeff);
+                st[idx] += static_cast<double>(coeff) * extent;
+                if (st[idx] < 0.0 && st[idx] > -1e-12) {
+                    st[idx] = 0.0;
+                }
             }
         }
     };

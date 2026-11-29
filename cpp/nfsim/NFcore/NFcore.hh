@@ -2653,7 +2653,7 @@ namespace NFcore
 			virtual int getDORreactantPosition2() const { throw std::runtime_error("Trying to get DOR reactant Position2 from a reaction that is not of type DOR2!"); };
 
 			virtual bool isNonlinearRateLaw() const { return false; }
-			virtual bool usesPerComplexCountForNonlinearThinning() const { return false; }
+			virtual bool usesPerComplexCountForNonlinearThinning(unsigned int r) const { (void)r; return false; }
 			virtual bool requiresFilteredReactantCounts() const;
 			void applySymmetryFactor(double factor);
 
@@ -2834,7 +2834,7 @@ namespace NFcore
 			}
 			bool hasSiblingComplexCounts() const {
 				for (unsigned int r = 0; r < n_reactants; ++r) {
-					if (countsOncePerComplex(r) && r < permutationSiblings.size() &&
+					if (nonlinearCountsOncePerComplex(r) && r < permutationSiblings.size() &&
 							!permutationSiblings[r].empty()) {
 						return true;
 					}
@@ -3037,6 +3037,15 @@ namespace NFcore
 			 * rule that permute only that reactant; see setPermutationSiblings(). */
 			vector < vector <ReactionClass *> > permutationSiblings;
 
+			/* Whether reactant r uses per-complex counting specifically because
+			 * a nonlinear Sat/Hill or reactant_N()-dependent MatchOnce rate law
+			 * cannot thin MatchOnce / whole-species deletion in fire(). */
+			bool nonlinearCountsOncePerComplex(unsigned int r) const {
+				if (isPopulationType == 0 || r >= n_reactants || isPopulationType[r]) return false;
+				return usesPerComplexCountForNonlinearThinning(r) && !totalRateFlag &&
+						(matchOncePerReactant[r] || deletesWholeComplex[r]);
+			}
+
 			/* Whether reactant r is counted once per distinct complex without
 			 * thinning in fire(): pure context reactants, or MatchOnce /
 			 * whole-species-deletion reactants of Sat/Hill rate laws (MM fails
@@ -3044,9 +3053,7 @@ namespace NFcore
 			 * linear/functional/DOR rate laws thin in fire()). */
 			bool countsOncePerComplex(unsigned int r) const {
 				if (isPopulationType == 0 || r >= n_reactants || isPopulationType[r]) return false;
-				if (contextCountsPerComplex[r]) return true;
-				return usesPerComplexCountForNonlinearThinning() && !totalRateFlag &&
-						(matchOncePerReactant[r] || deletesWholeComplex[r]);
+				return contextCountsPerComplex[r] || nonlinearCountsOncePerComplex(r);
 			}
 			int countSelfDistinctComplexes(unsigned int reactantIndex) const;
 			int countUnionDistinctComplexes(unsigned int reactantIndex) const;

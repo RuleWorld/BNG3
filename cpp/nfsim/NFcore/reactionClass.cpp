@@ -405,7 +405,7 @@ double ReactionClass::siblingComplexScaleFactor(int skipReactant1, int skipReact
 	double scale = 1.0;
 	for (unsigned int r = 0; r < n_reactants; ++r) {
 		if (static_cast<int>(r) == skipReactant1 || static_cast<int>(r) == skipReactant2) continue;
-		if (countsOncePerComplex(r) && r < permutationSiblings.size() &&
+		if (nonlinearCountsOncePerComplex(r) && r < permutationSiblings.size() &&
 				!permutationSiblings[r].empty()) {
 			const int unionCount = countUnionDistinctComplexes(r);
 			if (unionCount <= 0) return 0.0;
@@ -422,7 +422,7 @@ bool ReactionClass::isReactionConnected(ReactionClass * rxn) {
 	if (rxn->hasSiblingComplexCounts()) {
 		const auto &siblings = rxn->getPermutationSiblings();
 		for (unsigned int k = 0; k < rxn->getNumOfReactants(); ++k) {
-			if (!rxn->countsOncePerComplex(k) || k >= siblings.size()) continue;
+			if (!rxn->nonlinearCountsOncePerComplex(k) || k >= siblings.size()) continue;
 			for (ReactionClass *sib : siblings[k]) {
 				if (sib != nullptr && isReactionConnectedDirect(sib)) return true;
 			}
@@ -907,7 +907,7 @@ string ReactionClass::fire(double random_A_number, bool track) {
 	// numbers it drew before.
 	if (!this->totalRateFlag) {
 		for (unsigned int k=0; k<n_reactants; k++) {
-			if (countsOncePerComplex(k)) {
+			if (nonlinearCountsOncePerComplex(k)) {
 				if (k < permutationSiblings.size() && !permutationSiblings[k].empty()) {
 					Molecule *picked = mappingSet[k]->get(0)->getMolecule();
 					int matchingSiblings = 1;
@@ -922,6 +922,7 @@ string ReactionClass::fire(double random_A_number, bool track) {
 				}
 				continue;
 			}
+			if (countsOncePerComplex(k)) continue;
 			if (!thinsToOncePerComplex(k)) continue;
 			Molecule *picked = mappingSet[k]->get(0)->getMolecule();
 			int matches = countMatchesInComplex(k, picked);
