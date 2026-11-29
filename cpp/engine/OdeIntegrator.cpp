@@ -4651,6 +4651,8 @@ void OdeIntegrator::validateEventRootSurface() {
                  value.kind() == ast::ExpressionKind::ObservableRef) &&
                 (isClockSymbol(value.name()) || observableIndex_.count(value.name()))) ||
                (value.kind() == ast::ExpressionKind::Function &&
+                value.args().empty() && isClockSymbol(value.name())) ||
+               (value.kind() == ast::ExpressionKind::Function &&
                 value.name() == "delay" && value.args().size() == 2);
     };
     enum class RootTerm { Static, Dynamic, Unsupported };

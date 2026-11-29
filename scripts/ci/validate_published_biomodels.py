@@ -2890,7 +2890,9 @@ def _validate_mode(
                 "native SBML reader reaction count differs from written SBML: "
                 f"{native['reaction_count']} != {written_reaction_count}"
             )
-        if not any(rule.type == "rate" for rule in source_model.rules):
+        if not any(rule.type == "rate" for rule in source_model.rules) and not any(
+            rule.type == "rate" for rule in roundtrip_model.rules
+        ):
             if native["reaction_count"] != network.num_reactions:
                 raise RuntimeError(
                     "native SBML reader reaction count differs from writer network: "

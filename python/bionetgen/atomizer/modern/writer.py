@@ -3158,11 +3158,68 @@ def _bngl_reactant_symmetry_factorial(
     if r <= 1:
         return 1
     struct = (reactant_structures or {}).get(species_id)
-    if struct is None or len(struct.molecules) != 1 or not product_structures:
+    if struct is None or not struct.molecules or not product_structures:
         preserved = min(r, int(round(product_counts.get(species_id, 0))))
         return _factorial(preserved) * _factorial(r - preserved)
-    mol_name = struct.molecules[0].name
-    # Collect product molecule destinations matching mol_name, preserving exact
+
+    def _mol_sig(mol: Molecule) -> tuple:
+        return (mol.name, tuple(sorted(c.name for c in mol.components)))
+
+    if len(struct.molecules) > 1:
+        preserved = min(r, int(round(product_counts.get(species_id, 0))))
+        rem = r - preserved
+        if rem <= 1:
+            return _factorial(preserved)
+        # Collect remaining product molecule slots by (molecule name, sorted component names)
+        # to mirror ReactionRule::initialize()'s greedy molecule mapping.
+        slots_by_sig: Dict[tuple, List[tuple]] = {}
+        for pid, raw_p_count in product_counts.items():
+            p_count = int(round(raw_p_count))
+            if pid == species_id:
+                p_count = max(0, p_count - preserved)
+            p_struct = product_structures.get(pid)
+            if p_count <= 0 or p_struct is None:
+                continue
+            p_str = p_struct.str2()
+            is_single = len(p_struct.molecules) == 1
+            aut = 1 if is_single else _species_automorphism_count(p_struct)
+            sig_counts: Dict[tuple, int] = {}
+            for pm in p_struct.molecules:
+                sig = _mol_sig(pm)
+                sig_counts[sig] = sig_counts.get(sig, 0) + 1
+            for copy_idx in range(p_count):
+                sig_seen: Dict[tuple, int] = {}
+                for pm in p_struct.molecules:
+                    sig = _mol_sig(pm)
+                    k = sig_counts[sig]
+                    slot_idx = sig_seen.get(sig, 0)
+                    sig_seen[sig] = slot_idx + 1
+                    if is_single:
+                        key = ("single", p_str)
+                    elif k > 1 and (aut % _factorial(k) == 0):
+                        key = ("complex", p_str, copy_idx)
+                    else:
+                        key = ("complex", p_str, copy_idx, slot_idx)
+                    slots_by_sig.setdefault(sig, []).append(key)
+        copy_dests: Dict[tuple, int] = OrderedDict()
+        react_sigs = [_mol_sig(m) for m in struct.molecules]
+        for _ in range(rem):
+            dest = []
+            for sig in react_sigs:
+                bucket = slots_by_sig.get(sig)
+                if bucket:
+                    dest.append(bucket.pop(0))
+                else:
+                    dest.append(None)
+            dest_key = tuple(dest)
+            copy_dests[dest_key] = copy_dests.get(dest_key, 0) + 1
+        sym = _factorial(preserved)
+        for cnt in copy_dests.values():
+            sym *= _factorial(cnt)
+        return sym
+
+    mol_sig = _mol_sig(struct.molecules[0])
+    # Collect product molecule destinations matching mol_sig, preserving exact
     # self-matches first so unchanged species keep their identity pairing.
     destinations: Dict[tuple, int] = OrderedDict()
     ordered_pids = list(product_counts.keys())
@@ -3176,7 +3233,7 @@ def _bngl_reactant_symmetry_factorial(
         p_struct = product_structures.get(pid)
         if p_count <= 0 or p_struct is None:
             continue
-        mols_of_type = [m for m in p_struct.molecules if m.name == mol_name]
+        mols_of_type = [m for m in p_struct.molecules if _mol_sig(m) == mol_sig]
         if not mols_of_type:
             continue
         if len(p_struct.molecules) == 1:

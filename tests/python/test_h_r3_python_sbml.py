@@ -657,3 +657,146 @@ end model"""
         m.simulate_batch_ssa(
             t_end=5.0, n_steps=5, batch_size=4, base_seed=1, backend="metal"
         )
+
+
+def test_sbml_writer_omits_internal_piecewise_breakpoint_hints(tmp_path: Path) -> None:
+    """Synthetic __pw_bp_* events and __pw_discont parameter must not leak into exported SBML."""
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="pw_roundtrip">
+    <listOfCompartments><compartment id="c" spatialDimensions="3" size="1" constant="true"/></listOfCompartments>
+    <listOfSpecies>
+      <species id="X" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfRules>
+      <rateRule variable="X">
+        <math xmlns="{MML_NS}">
+          <piecewise>
+            <piece><cn>2</cn><apply><lt/><ci>X</ci><cn>3</cn></apply></piece>
+            <otherwise><cn>0.5</cn></otherwise>
+          </piecewise>
+        </math>
+      </rateRule>
+    </listOfRules>
+  </model>
+</sbml>"""
+    from bionetgen.atomizer.modern import sbml_to_bngl_flat
+
+    res = sbml_to_bngl_flat(xml)
+    assert "__pw_bp_" in res.bngl
+    model = _cpp.parse_string(res.bngl)
+    net = _cpp.generate_network(model)
+    out = tmp_path / "exported.xml"
+    _cpp.io.write_sbml(model, net, str(out))
+    exported = out.read_text(encoding="utf-8")
+    assert "__pw_bp_" not in exported
+    assert "__pw_discont" not in exported
+    # Round-tripping the exported SBML must not fail with duplicate __pw_bp_* IDs.
+    res_rt = sbml_to_bngl_flat(exported)
+    model_rt = _cpp.parse_string(res_rt.bngl)
+    net_rt = _cpp.generate_network(model_rt)
+    assert net_rt.num_species == net.num_species
+
+
+def test_multi_molecule_homodimer_symmetry_matches_netgen() -> None:
+    """Atomized 2*(A.B) -> A must not double-scale when only one reactant copy maps to product."""
+    from bionetgen.atomizer.modern.structures import Component, Molecule, Species
+    from bionetgen.atomizer.modern.writer import _bngl_reactant_symmetry_factorial
+
+    ab = Species()
+    m_a = Molecule("M_A")
+    m_a.add_component(Component("b1", bonds=["1"]))
+    m_b = Molecule("M_B")
+    m_b.add_component(Component("b1", bonds=["1"]))
+    ab.add_molecule(m_a)
+    ab.add_molecule(m_b)
+
+    a_only = Species()
+    m_a_prod = Molecule("M_A")
+    m_a_prod.add_component(Component("b1"))
+    a_only.add_molecule(m_a_prod)
+
+    # 2*(A.B) -> 1*A: one copy maps M_A to product, second copy is wholly deleted -> sym = 1.
+    sym_asym = _bngl_reactant_symmetry_factorial(
+        "AB", 2, {"A": 1}, {"AB": ab}, {"A": a_only}
+    )
+    assert sym_asym == 1
+
+    # 2*(A.B) -> 0: both copies wholly deleted -> sym = 2! = 2.
+    sym_del = _bngl_reactant_symmetry_factorial("AB", 2, {}, {"AB": ab}, {"A": a_only})
+    assert sym_del == 2
+
+
+def test_native_event_clock_call_observable_ref_and_point_equality_refusal(
+    tmp_path: Path,
+) -> None:
+    """Verify time() & ObservableRef in expanded triggers succeed while point-equality triggers fail closed."""
+    # (a) Assignment rule calling time() inside an event trigger.
+    b_val, r_val = _sim_and_compare_rr(
+        tmp_path,
+        "assign_time_clock",
+        f"""
+        <listOfParameters>
+          <parameter id="t0" value="0" constant="true"/>
+          <parameter id="t1" value="1.5" constant="true"/>
+          <parameter id="timevalue" value="0" constant="false"/>
+          <parameter id="cnt" value="0" constant="false"/>
+        </listOfParameters>
+        <listOfRules>
+          <assignmentRule variable="timevalue"><math xmlns="{MML_NS}"><apply><plus/>{TIME_CSYMBOL}<ci>t0</ci></apply></math></assignmentRule>
+        </listOfRules>
+        <listOfEvents>
+          <event id="ev1" useValuesFromTriggerTime="true">
+            <trigger initialValue="true" persistent="true">
+              <math xmlns="{MML_NS}"><apply><geq/><ci>timevalue</ci><ci>t1</ci></apply></math>
+            </trigger>
+            <listOfEventAssignments><eventAssignment variable="cnt"><math xmlns="{MML_NS}"><apply><plus/><ci>cnt</ci><cn>5</cn></apply></math></eventAssignment></listOfEventAssignments>
+          </event>
+        </listOfEvents>""",
+        t_end=3.0,
+        n_steps=30,
+    )
+    assert math.isclose(b_val, 5.0, abs_tol=1e-9)
+    assert math.isclose(r_val, 5.0, abs_tol=1e-9)
+
+    # (b) Point-equality disjunction must fail closed as untranslated rather than truncating.
+    from bionetgen.atomizer.modern import sbml_to_bngl_flat
+
+    xml_eq = f"""<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="point_eq">
+    <listOfParameters><parameter id="u" value="0" constant="false"/></listOfParameters>
+    <listOfEvents>
+      <event id="ev_eq" useValuesFromTriggerTime="true">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="{MML_NS}">
+            <apply><or/>
+              <apply><eq/>{TIME_CSYMBOL}<cn>3</cn></apply>
+              <apply><eq/>{TIME_CSYMBOL}<cn>15</cn></apply>
+            </apply>
+          </math>
+        </trigger>
+        <listOfEventAssignments><eventAssignment variable="u"><math xmlns="{MML_NS}"><apply><plus/><ci>u</ci><cn>1</cn></apply></math></eventAssignment></listOfEventAssignments>
+      </event>
+    </listOfEvents>
+  </model>
+</sbml>"""
+    res_eq = sbml_to_bngl_flat(xml_eq)
+    assert "begin bng3_events" not in res_eq.bngl
+    assert "untranslated" in res_eq.bngl
+
+
+def test_levenshtein_prefix_suffix_stripping_exact_and_fast() -> None:
+    """Long names differing in a short interior/suffix marker must compute exact edit distance quickly."""
+    import time
+    from bionetgen.atomizer.modern.core import levenshtein
+
+    prefix = "A_very_long_complex_name_" * 40
+    suffix = "_tail_component" * 20
+    s1 = prefix + "s101" + suffix
+    s2 = prefix + "s107" + suffix
+    t0 = time.perf_counter()
+    assert levenshtein(s1, s2) == 1
+    assert levenshtein("kitten", "sitting") == 3
+    assert levenshtein("abc", "") == 3
+    assert (time.perf_counter() - t0) < 0.2

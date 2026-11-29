@@ -315,6 +315,7 @@ private:
         std::string productCompartment;       // compartment on the product pattern molecule
         std::size_t reactantPatternIndex;
         std::size_t reactantMoleculeIndex;
+        bool fromSpeciesPrefix = false;       // true when inherited from @COMP: species prefix
     };
     std::vector<MoleculeCompartmentTransport> moleculeCompartmentTransports_;
 

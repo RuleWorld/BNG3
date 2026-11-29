@@ -2196,27 +2196,80 @@ void ReactionRule::initialize() {
         hasMoleculeTypeMismatch_ = hasUnmatchedReactant && hasUnmatchedProduct;
     }
 
+    // Determine 1-to-1 reactant-pattern -> product-pattern species-level
+    // compartment transport targets (Perl RxnRule.pm:2354-2355 mapPattR).
+    patternCache_->speciesTransportTarget.assign(reactantPatterns_.size(), std::nullopt);
+    for (std::size_t rpi = 0; rpi < reactantPatterns_.size(); ++rpi) {
+        const std::size_t rMolCount = reactantInfo[rpi].molecules.size();
+        if (rMolCount == 0) continue;
+        std::set<std::size_t> mappedProductPatterns;
+        std::size_t mappedReactantMols = 0;
+        for (const auto& [pRef, rRef] : moleculeMappings_) {
+            if (rRef.patternIndex == rpi) {
+                mappedProductPatterns.insert(pRef.patternIndex);
+                ++mappedReactantMols;
+            }
+        }
+        if (mappedReactantMols != rMolCount || mappedProductPatterns.size() != 1) continue;
+        const std::size_t ppi = *mappedProductPatterns.begin();
+        const std::size_t pMolCount = productInfo[ppi].molecules.size();
+        if (pMolCount != rMolCount) continue;
+        std::size_t mappedProductMolsFromRpi = 0;
+        for (const auto& [pRef, rRef] : moleculeMappings_) {
+            if (pRef.patternIndex == ppi && rRef.patternIndex == rpi) {
+                ++mappedProductMolsFromRpi;
+            }
+        }
+        if (mappedProductMolsFromRpi != pMolCount) continue;
+        const auto& compR = reactantPatterns_[rpi].getCompartment();
+        const auto& compP = productPatterns_[ppi].getCompartment();
+        if (reactantPatterns_[rpi].isCompartmentPrefix() &&
+            productPatterns_[ppi].isCompartmentPrefix() &&
+            !compR.empty() && !compP.empty() && compR != compP) {
+            patternCache_->speciesTransportTarget[rpi] = ppi;
+        }
+    }
+
     // Build per-molecule compartment transport table: for each product molecule that
-    // has an explicit compartment annotation AND maps to a reactant molecule, record
-    // the mapping so buildReaction can apply it.  This handles bond-forming rules like
-    // R(l)@PM + L(r)@EC <-> R(l!1)@PM.L(r!1)@PM where L moves from EC to PM.
+    // has an explicit compartment annotation (or inherits a species-level @COMP:
+    // prefix when species-level 1-to-1 transport does not apply) AND maps to a
+    // reactant molecule, record the mapping so buildReaction can apply it.
     moleculeCompartmentTransports_.clear();
     for (std::size_t i = 0; i < productMolecules.size(); ++i) {
         if (!productToReactant[i].has_value()) continue;
         const auto& pRef = productMolecules[i].base;
         const auto& pMol = productInfo[pRef.patternIndex].molecules[pRef.moleculeIndex];
-        const std::string pComp = pMol.node->get_compartment();
-        if (pComp.empty()) continue;
         const auto& rRef = reactantMolecules[*productToReactant[i]].base;
         const auto& rMol = reactantInfo[rRef.patternIndex].molecules[rRef.moleculeIndex];
-        const std::string rComp = rMol.node->get_compartment();
+        std::string pComp = pMol.node->get_compartment();
+        std::string rComp = rMol.node->get_compartment();
+        bool fromSpeciesPrefix = false;
+        if (pComp.empty()) {
+            const bool handledBySpeciesTransport =
+                rRef.patternIndex < patternCache_->speciesTransportTarget.size() &&
+                patternCache_->speciesTransportTarget[rRef.patternIndex].has_value();
+            if (!handledBySpeciesTransport &&
+                pRef.patternIndex < productPatterns_.size() &&
+                productPatterns_[pRef.patternIndex].isCompartmentPrefix() &&
+                !productPatterns_[pRef.patternIndex].getCompartment().empty()) {
+                pComp = productPatterns_[pRef.patternIndex].getCompartment();
+                fromSpeciesPrefix = true;
+                if (rComp.empty() &&
+                    rRef.patternIndex < reactantPatterns_.size() &&
+                    reactantPatterns_[rRef.patternIndex].isCompartmentPrefix()) {
+                    rComp = reactantPatterns_[rRef.patternIndex].getCompartment();
+                }
+            }
+        }
+        if (pComp.empty()) continue;
         // Only record if compartments differ (actual transport) or if the reactant
         // molecule has no compartment but the product does (assignment).
         if (rComp != pComp) {
             moleculeCompartmentTransports_.push_back(MoleculeCompartmentTransport{
                 pRef.patternIndex, pRef.moleculeIndex,
                 pComp,
-                rRef.patternIndex, rRef.moleculeIndex});
+                rRef.patternIndex, rRef.moleculeIndex,
+                fromSpeciesPrefix});
             reactionCenter_[rRef.patternIndex].push_back(
                 ReactionCenterRef{rRef.patternIndex, rRef.moleculeIndex, false, 0});
         }
@@ -2526,40 +2579,6 @@ void ReactionRule::initialize() {
             return std::tie(lhs.patternIndex, lhs.moleculeIndex, lhs.isComponent, lhs.componentIndex) ==
                    std::tie(rhs.patternIndex, rhs.moleculeIndex, rhs.isComponent, rhs.componentIndex);
         }), refs.end());
-    }
-
-    // Determine 1-to-1 reactant-pattern -> product-pattern species-level
-    // compartment transport targets (Perl RxnRule.pm:2354-2355 mapPattR).
-    patternCache_->speciesTransportTarget.assign(reactantPatterns_.size(), std::nullopt);
-    for (std::size_t rpi = 0; rpi < reactantPatterns_.size(); ++rpi) {
-        const std::size_t rMolCount = reactantInfo[rpi].molecules.size();
-        if (rMolCount == 0) continue;
-        std::set<std::size_t> mappedProductPatterns;
-        std::size_t mappedReactantMols = 0;
-        for (const auto& [pRef, rRef] : moleculeMappings_) {
-            if (rRef.patternIndex == rpi) {
-                mappedProductPatterns.insert(pRef.patternIndex);
-                ++mappedReactantMols;
-            }
-        }
-        if (mappedReactantMols != rMolCount || mappedProductPatterns.size() != 1) continue;
-        const std::size_t ppi = *mappedProductPatterns.begin();
-        const std::size_t pMolCount = productInfo[ppi].molecules.size();
-        if (pMolCount != rMolCount) continue;
-        std::size_t mappedProductMolsFromRpi = 0;
-        for (const auto& [pRef, rRef] : moleculeMappings_) {
-            if (pRef.patternIndex == ppi && rRef.patternIndex == rpi) {
-                ++mappedProductMolsFromRpi;
-            }
-        }
-        if (mappedProductMolsFromRpi != pMolCount) continue;
-        const auto& compR = reactantPatterns_[rpi].getCompartment();
-        const auto& compP = productPatterns_[ppi].getCompartment();
-        if (reactantPatterns_[rpi].isCompartmentPrefix() &&
-            productPatterns_[ppi].isCompartmentPrefix() &&
-            !compR.empty() && !compP.empty() && compR != compP) {
-            patternCache_->speciesTransportTarget[rpi] = ppi;
-        }
     }
 
     std::vector<bool> wholeSpeciesDeleted(reactantPatterns_.size(), false);
@@ -3538,17 +3557,56 @@ bool ReactionRule::buildReaction(
                     break;
                 }
             }
-            bool hasBondOperation = !crossBonds_.empty() || !newMoleculeBonds_.empty();
+            const auto effectivePatternComp = [&](
+                const std::vector<SpeciesGraph>& patterns,
+                const std::vector<PatternInfo>& infos,
+                const ComponentRef& ref) -> std::string {
+                if (ref.patternIndex < infos.size() &&
+                    ref.moleculeIndex < infos[ref.patternIndex].molecules.size()) {
+                    const auto& molComp =
+                        infos[ref.patternIndex].molecules[ref.moleculeIndex].node->get_compartment();
+                    if (!molComp.empty()) return molComp;
+                }
+                if (ref.patternIndex < patterns.size()) {
+                    return patterns[ref.patternIndex].getCompartment();
+                }
+                return {};
+            };
+            bool hasCrossCompartmentBond = false;
             for (const auto& operation : operations_) {
                 if (operation.type == TransformOp::Type::AddBond ||
                     operation.type == TransformOp::Type::DeleteBond) {
-                    hasBondOperation = true;
-                    break;
+                    const auto c1 = effectivePatternComp(reactantPatterns_, reactantInfo, operation.source);
+                    const auto c2 = effectivePatternComp(reactantPatterns_, reactantInfo, operation.partner);
+                    if (c1.empty() || c2.empty() || c1 != c2) {
+                        hasCrossCompartmentBond = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasCrossCompartmentBond) {
+                for (const auto& cb : crossBonds_) {
+                    const auto c1 = effectivePatternComp(reactantPatterns_, reactantInfo, cb.reactantComponent);
+                    const auto c2 = effectivePatternComp(productPatterns_, productInfo, cb.productComponent);
+                    if (c1.empty() || c2.empty() || c1 != c2) {
+                        hasCrossCompartmentBond = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasCrossCompartmentBond) {
+                for (const auto& nmb : newMoleculeBonds_) {
+                    const auto c1 = effectivePatternComp(productPatterns_, productInfo, nmb.productComponent1);
+                    const auto c2 = effectivePatternComp(productPatterns_, productInfo, nmb.productComponent2);
+                    if (c1.empty() || c2.empty() || c1 != c2) {
+                        hasCrossCompartmentBond = true;
+                        break;
+                    }
                 }
             }
             bool hasCrossVolumeTransport = !moleculeCompartmentTransports_.empty();
             if (!hasCrossVolumeTransport) {
-                for (const auto& [rRef, pRef] : moleculeMappings_) {
+                for (const auto& [pRef, rRef] : moleculeMappings_) {
                     if (rRef.patternIndex < reactantPatterns_.size() &&
                         pRef.patternIndex < productPatterns_.size()) {
                         const auto& rComp = reactantPatterns_[rRef.patternIndex].getCompartment();
@@ -3560,9 +3618,11 @@ bool ReactionRule::buildReaction(
                     }
                 }
             }
+            const bool hasAbsoluteOrTotalRate =
+                absoluteFlux_ || hasModifier(modifiers_, "totalrate");
             const bool allowedPopulationCrossVolume =
-                allExplicit3DVolumes && !hasBondOperation &&
-                !hasCrossVolumeTransport &&
+                allExplicit3DVolumes && !hasCrossCompartmentBond &&
+                (!hasCrossVolumeTransport || hasAbsoluteOrTotalRate) &&
                 allPatternsExplicitlyCompartmented;
             if (!allowedPopulationCrossVolume) {
                 return false;
@@ -4068,6 +4128,15 @@ bool ReactionRule::buildReaction(
             auto cloneIt = cloneMaps[rpi].find(targetMolNode);
             if (cloneIt == cloneMaps[rpi].end()) continue;
             const std::string originalComp = effectiveAggComp(cloneIt->second);
+            if (mct.fromSpeciesPrefix && !originalComp.empty()) {
+                const auto origDimIt = g_compartmentDimensions.find(originalComp);
+                const auto prodDimIt = g_compartmentDimensions.find(mct.productCompartment);
+                if (origDimIt != g_compartmentDimensions.end() &&
+                    prodDimIt != g_compartmentDimensions.end() &&
+                    origDimIt->second != prodDimIt->second) {
+                    continue;
+                }
+            }
             cloneIt->second->set_compartment(mct.productCompartment);
             moleculeTransported[cloneIt->second] =
                 TransportedMolecule{originalComp, mct.productCompartment};

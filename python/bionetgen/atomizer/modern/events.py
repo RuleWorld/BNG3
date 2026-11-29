@@ -5023,6 +5023,17 @@ def _pure_time_trigger_crossings(
     else:
         return None
 
+    # Point-equality impulses (eq/neq) and discontinuous modulo/piecewise
+    # triggers cannot be faithfully lowered by grid-sampled rising edges:
+    # measure-zero impulses depend on grid alignment and periodic schedules
+    # can fire beyond the sampling horizon.
+    if re.search(
+        r"\b(?:eq|neq|floor|ceil|mod|rem|if|piecewise)\s*\(",
+        expanded,
+        re.IGNORECASE,
+    ):
+        return None
+
     # Verify every non-function identifier in the expanded trigger is time or static.
     check_text = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\(", "(", expanded)
     for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", check_text):

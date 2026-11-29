@@ -202,6 +202,23 @@ def _log_dependency_cycle(message: str) -> None:
 def levenshtein(left: str, right: str) -> int:
     if left == right:
         return 0
+    # Strip identical prefix and suffix: exact identity lev(p+x+s, p+y+s) == lev(x, y)
+    # that avoids O(N^2) DP on long names differing only in a short marker.
+    start = 0
+    min_len = min(len(left), len(right))
+    while start < min_len and left[start] == right[start]:
+        start += 1
+    left_end = len(left)
+    right_end = len(right)
+    while (
+        left_end > start
+        and right_end > start
+        and left[left_end - 1] == right[right_end - 1]
+    ):
+        left_end -= 1
+        right_end -= 1
+    left = left[start:left_end]
+    right = right[start:right_end]
     if not left:
         return len(right)
     if not right:

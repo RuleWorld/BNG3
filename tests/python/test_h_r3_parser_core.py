@@ -593,3 +593,45 @@ end model
     assert by_rule["R2"] == pytest.approx(0.25, rel=1e-12)
     expected_hi = 1.0 / (float(math.factorial(20)) * float(math.factorial(15)))
     assert by_rule["R1"] == pytest.approx(expected_hi, rel=1e-12)
+
+
+def test_cross_volume_totalrate_and_species_prefix_replacement_rules() -> None:
+    """Verify cross-volume 3D rules with shifted indices, intra-compartment bonds, and replacement transport."""
+    import bionetgen._bionetgen_cpp as cpp
+
+    bngl = """begin model
+begin parameters
+  k 0.5
+end parameters
+begin compartments
+  C1 3 1.0
+  C2 3 1.0
+end compartments
+begin molecule types
+  X()
+  Y()
+  Z()
+  A(b)
+  B(a)
+  C(a)
+end molecule types
+begin seed species
+  @C1:X() 10
+  @C1:Y() 10
+  @C2:Z() 10
+  @C1:A(b!1).B(a!1) 10
+  @C2:A(b) 10
+end seed species
+begin reaction rules
+  shifted_idx: @C1:X() + @C1:Y() + @C2:Z() -> @C1:X() + @C1:X() + @C1:Y() + @C2:Z() k TotalRate
+  intra_bond: @C1:X() + @C2:A(b) -> @C1:Y() + @C2:A(b!1).C(a!1) k TotalRate
+  totalrate_transport: @C1:X() + @C2:Z() -> @C2:X() + @C2:Z() k TotalRate
+  prefix_replace: @C1:A(b!1).B(a!1) -> @C2:A(b!1).C(a!1) k TotalRate
+end reaction rules
+end model
+"""
+    model = cpp.parse_string(bngl)
+    net = cpp.generate_network(model, max_iter=2)
+    assert net.num_reactions == 4
+    assert "@C2::A(b!1).C(a!1)" in net.species_names
+    assert "@C2::X()" in net.species_names

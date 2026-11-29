@@ -99,6 +99,31 @@ bool isInternalFunction(const std::string& name) {
            name.rfind("__rate_rule_neg__", 0) == 0;
 }
 
+bool isInternalPiecewiseBreakpointEvent(const ast::Event& event) {
+    return event.id.rfind("__pw_bp_", 0) == 0;
+}
+
+bool isInternalPiecewiseDiscontParameter(const std::string& name, const ast::Model& model) {
+    static constexpr std::string_view prefix = "__pw_discont";
+    if (name.rfind(prefix, 0) != 0) return false;
+    for (std::size_t i = prefix.size(); i < name.size(); ++i) {
+        if (name[i] != '_') return false;
+    }
+    bool assignedByInternal = false;
+    for (const auto& event : model.getEvents()) {
+        for (const auto& assignment : event.assignments) {
+            if (assignment.target == name) {
+                if (isInternalPiecewiseBreakpointEvent(event)) {
+                    assignedByInternal = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    return assignedByInternal;
+}
+
 bool isDistribFunction(const std::string& name) {
     static constexpr std::string_view functions[] = {
         "distrib_bernoulli", "distrib_binomial", "distrib_cauchy",
@@ -133,6 +158,7 @@ bool modelUsesDistrib(const ast::Model& model) {
         if (expressionUsesDistrib(function.getExpression())) return true;
     }
     for (const auto& event : model.getEvents()) {
+        if (isInternalPiecewiseBreakpointEvent(event)) continue;
         if (expressionUsesDistrib(event.trigger) ||
             (event.delay && expressionUsesDistrib(*event.delay)) ||
             (event.priority && expressionUsesDistrib(*event.priority))) {
@@ -386,6 +412,7 @@ SbmlWriter::SymbolIds SbmlWriter::computeSymbolIds(
     // species are deliberately named S1, S2, ...; preserve parameter names
     // but allocate a stable parameter_* ID when one collides.
     for (const auto& parameter : model.getParameters().all()) {
+        if (isInternalPiecewiseDiscontParameter(parameter.getName(), model)) continue;
         const auto id = allocate(parameter.getName(), "param_");
         result.parameters.emplace(parameter.getName(), id);
         result.parameters.emplace(makeValidSBMLId(parameter.getName()), id);
@@ -421,6 +448,7 @@ SbmlWriter::SymbolIds SbmlWriter::computeSymbolIds(
         }
     }
     for (const auto& event : model.getEvents()) {
+        if (isInternalPiecewiseBreakpointEvent(event)) continue;
         const auto id = allocate(event.id, "event_");
         result.events.emplace(event.id, id);
     }
@@ -624,7 +652,15 @@ std::string SbmlWriter::writeParameters(
     const compile::CompiledModel& compiled) {
     std::ostringstream sbml;
     sbml << std::setprecision(17);
-    bool hasParameters = !model.getParameters().all().empty() || !groups.empty();
+    bool hasParameters = !groups.empty();
+    if (!hasParameters) {
+        for (const auto& param : model.getParameters().all()) {
+            if (!isInternalPiecewiseDiscontParameter(param.getName(), model)) {
+                hasParameters = true;
+                break;
+            }
+        }
+    }
     if (!hasParameters) {
         for (const auto& func : model.getFunctions()) {
             if (func.getArgs().empty() && !isInternalFunction(func.getName()) &&
@@ -640,6 +676,7 @@ std::string SbmlWriter::writeParameters(
 
     std::unordered_set<std::string> eventParameters;
     for (const auto& event : model.getEvents()) {
+        if (isInternalPiecewiseBreakpointEvent(event)) continue;
         for (const auto& assignment : event.assignments) {
             eventParameters.insert(assignment.target);
         }
@@ -647,6 +684,7 @@ std::string SbmlWriter::writeParameters(
     if (!eventParameters.empty()) {
         const ast::ModelFunctionEvaluator evaluator(model);
         for (const auto& param : model.getParameters().all()) {
+            if (isInternalPiecewiseDiscontParameter(param.getName(), model)) continue;
             if (eventParameters.count(param.getName()) != 0) continue;
             const auto dependencies = evaluator.expandFunctions(
                 param.getExpression()).getDependencies();
@@ -664,6 +702,7 @@ std::string SbmlWriter::writeParameters(
     // An event can update a model parameter, so that parameter cannot be
     // declared constant in the consuming SBML document.
     for (const auto& param : model.getParameters().all()) {
+        if (isInternalPiecewiseDiscontParameter(param.getName(), model)) continue;
         const auto idIt = symbolIds.parameters.find(param.getName());
         const auto id = idIt == symbolIds.parameters.end()
             ? makeValidSBMLId(param.getName()) : idIt->second;
@@ -908,8 +947,15 @@ std::string SbmlWriter::writeEvents(
     const engine::GeneratedNetwork* network,
     int level,
     double startTime) {
-    const auto& events = model.getEvents();
-    if (events.empty()) return {};
+    const auto& allEvents = model.getEvents();
+    std::vector<const ast::Event*> exportedEvents;
+    exportedEvents.reserve(allEvents.size());
+    for (const auto& event : allEvents) {
+        if (!isInternalPiecewiseBreakpointEvent(event)) {
+            exportedEvents.push_back(&event);
+        }
+    }
+    if (exportedEvents.empty()) return {};
 
     // Match the native event runtime: an observable names its single network
     // species; a model parameter keeps its allocated SBML parameter ID.
@@ -1004,7 +1050,8 @@ std::string SbmlWriter::writeEvents(
     std::ostringstream sbml;
     sbml << std::setprecision(17);
     sbml << "    <listOfEvents>\n";
-    for (const auto& event : events) {
+    for (const auto* eventPtr : exportedEvents) {
+        const auto& event = *eventPtr;
         const auto idIt = symbolIds.events.find(event.id);
         const auto id = idIt == symbolIds.events.end()
             ? makeValidSBMLId(event.id) : idIt->second;

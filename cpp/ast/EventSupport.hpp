@@ -54,6 +54,13 @@ inline void validateNativeEventSubset(const Model& model) {
             (expression.name() == "time" || expression.name() == "t")) {
             return true;
         }
+        if (expression.kind() == ExpressionKind::ObservableRef &&
+            expression.args().empty()) {
+            for (const auto& observable : model.getObservables()) {
+                if (observable.getName() == expression.name()) return true;
+            }
+            return false;
+        }
         if (expression.kind() != ExpressionKind::Identifier) return false;
         if (expression.name() == "time") return true;
         for (const auto& observable : model.getObservables()) {
@@ -133,6 +140,13 @@ inline void validateNativeEventSubset(const Model& model) {
         if (expression.kind() == ExpressionKind::Number) {
             if (!std::isfinite(expression.numberValue())) fail("nonfinite event expression");
             return;
+        }
+        if (expression.kind() == ExpressionKind::ObservableRef &&
+            expression.args().empty()) {
+            for (const auto& observable : model.getObservables()) {
+                if (observable.getName() == expression.name()) return;
+            }
+            fail("unknown or unsupported event observable " + expression.name());
         }
         if (expression.kind() == ExpressionKind::Identifier) {
             const auto& name = expression.name();
@@ -247,6 +261,12 @@ inline void validateNativeEventSubset(const Model& model) {
                  (expression.kind() == ExpressionKind::Function && expression.args().empty())) &&
                 (expression.name() == "time" || expression.name() == "t")) {
                 dynamic = true;
+            }
+            if (expression.kind() == ExpressionKind::ObservableRef &&
+                expression.args().empty()) {
+                for (const auto& observable : model.getObservables()) {
+                    if (observable.getName() == expression.name()) dynamic = true;
+                }
             }
             if (expression.kind() == ExpressionKind::Identifier) {
                 for (const auto& observable : model.getObservables()) {
