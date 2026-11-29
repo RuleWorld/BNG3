@@ -88,6 +88,12 @@ def _libsbml_errors(xml_text: str) -> list[tuple[int, str]]:
 def _simulate_roadrunner(
     xml_text: str, t_end: float, n_steps: int, selections: list[str]
 ) -> dict[str, np.ndarray]:
+    if "xmlns:multi=" in xml_text:
+        doc = libsbml.readSBMLFromString(xml_text)
+        doc.disablePackage(
+            "http://www.sbml.org/sbml/level3/version1/multi/version1", "multi"
+        )
+        xml_text = libsbml.writeSBMLToString(doc)
     rr = roadrunner.RoadRunner(xml_text)
     rr.integrator.setValue("relative_tolerance", 1e-10)
     rr.integrator.setValue("absolute_tolerance", 1e-12)
