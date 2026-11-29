@@ -547,3 +547,49 @@ simulate({method=>"ode",t_end=>1.0,n_steps=>2,suffix=>"after_block"})
     )
     h2, r2 = _read_table(tmp_path / "mixed_actions_after_block.gdat")
     assert r2[-1][h2.index("A_obs")] == pytest.approx(10.0 * math.exp(-3.0), rel=1e-4)
+
+
+def test_high_stoichiometry_rule_symmetry_factors_without_factorial_blowup():
+    """Connected-component wreath-product symmetry avoids k! enumeration and OOM."""
+    import time
+    import bionetgen._bionetgen_cpp as cpp
+
+    lhs_hi = " + ".join(["A()"] * 20 + ["B()"] * 15)
+    rhs_hi = " + ".join(["C()"] * 20 + ["D()"] * 15)
+    bngl = f"""begin model
+begin parameters
+  k1 1.0
+  k2 2.0
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+  D()
+  E(b)
+  Cat()
+end molecule types
+begin seed species
+  A() 25
+  B() 20
+  C() 0
+  D() 0
+  E(b) 10
+  Cat() 5
+end seed species
+begin reaction rules
+  high_stoich: {lhs_hi} -> {rhs_hi} k1
+  cat_dimer: Cat() + Cat() + E(b) + E(b) -> Cat() + Cat() + E(b!1).E(b!1) k2
+end reaction rules
+end model
+"""
+    t0 = time.perf_counter()
+    model = cpp.parse_string(bngl)
+    net = cpp.generate_network(model, max_iter=2)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5.0, f"Rule symmetry computation regressed: {elapsed:.2f}s"
+    assert net.num_reactions == 2
+    by_rule = dict(zip(net.reaction_rules, net.reaction_factors))
+    assert by_rule["R2"] == pytest.approx(0.25, rel=1e-12)
+    expected_hi = 1.0 / (float(math.factorial(20)) * float(math.factorial(15)))
+    assert by_rule["R1"] == pytest.approx(expected_hi, rel=1e-12)

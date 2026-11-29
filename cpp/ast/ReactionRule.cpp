@@ -1254,9 +1254,9 @@ double computeRuleSymmetryFactor(
         }
     }
 
-    const auto factorial = [](std::size_t n) -> std::size_t {
-        std::size_t f = 1;
-        for (std::size_t k = 2; k <= n; ++k) f *= k;
+    const auto factorialDouble = [](std::size_t n) -> double {
+        double f = 1.0;
+        for (std::size_t k = 2; k <= n; ++k) f *= static_cast<double>(k);
         return f;
     };
 
@@ -1264,7 +1264,7 @@ double computeRuleSymmetryFactor(
     // exact-isomorphism classes (respecting compartments) and divide by prod(c!).
     if (nP == 0) {
         std::vector<bool> visited(nR, false);
-        std::size_t divisor = 1;
+        double divisor = 1.0;
         for (std::size_t i = 0; i < nR; ++i) {
             if (visited[i]) continue;
             std::size_t groupSize = 1;
@@ -1275,9 +1275,9 @@ double computeRuleSymmetryFactor(
                     ++groupSize;
                 }
             }
-            divisor *= factorial(groupSize);
+            divisor *= factorialDouble(groupSize);
         }
-        return 1.0 / static_cast<double>(divisor);
+        return 1.0 / divisor;
     }
 
     // Build reactant <-> product molecule and component maps.
@@ -1296,7 +1296,7 @@ double computeRuleSymmetryFactor(
         reactCompToProd[rRef] = pRef;
     }
 
-    // Precompute product signatures and product explicit bond multiset.
+    // Precompute product signatures and per-product-pattern explicit bond multisets.
     std::vector<std::vector<ExactMolSig>> prodMolSigs(nP);
     std::vector<std::vector<std::vector<ExactCompSig>>> prodCompSigs(nP);
     for (std::size_t pi = 0; pi < nP; ++pi) {
@@ -1314,233 +1314,378 @@ double computeRuleSymmetryFactor(
     }
 
     std::map<BondPair, std::size_t> productBondCounts;
+    std::vector<std::vector<std::pair<BondPair, std::size_t>>> productPatternBonds(nP);
     for (std::size_t pi = 0; pi < nP; ++pi) {
+        std::map<BondPair, std::size_t> localBonds;
         for (std::size_t mi = 0; mi < productInfo[pi].molecules.size(); ++mi) {
             const auto& mol = productInfo[pi].molecules[mi];
             for (std::size_t ci = 0; ci < mol.components.size(); ++ci) {
                 const ReactionRule::ComponentRef src{pi, mi, ci};
                 for (const auto& partner : mol.components[ci].partners) {
                     if (src < partner || src == partner) {
-                        ++productBondCounts[canonicalBondPair(src, partner)];
+                        const auto bp = canonicalBondPair(src, partner);
+                        ++productBondCounts[bp];
+                        ++localBonds[bp];
                     }
                 }
+            }
+        }
+        productPatternBonds[pi].assign(localBonds.begin(), localBonds.end());
+    }
+
+    // Factor RuleGroup and Stab(RxnCntr) exactly as a wreath product over
+    // connected rule components (reactant patterns sharing a product pattern).
+    // High-stoichiometry metabolic rules (e.g., 25 identical molecules) produce
+    // singleton components whose k! permutations are counted analytically
+    // instead of being enumerated into memory.
+    std::vector<std::size_t> ufParent(nR);
+    for (std::size_t i = 0; i < nR; ++i) ufParent[i] = i;
+    const auto ufFind = [&](std::size_t x) {
+        while (ufParent[x] != x) {
+            ufParent[x] = ufParent[ufParent[x]];
+            x = ufParent[x];
+        }
+        return x;
+    };
+    const auto ufUnion = [&](std::size_t a, std::size_t b) {
+        a = ufFind(a);
+        b = ufFind(b);
+        if (a != b) ufParent[b] = a;
+    };
+
+    std::vector<std::vector<std::size_t>> prodToReactPats(nP);
+    for (const auto& [pRef, rRef] : moleculeMappings) {
+        if (pRef.patternIndex < nP && rRef.patternIndex < nR) {
+            prodToReactPats[pRef.patternIndex].push_back(rRef.patternIndex);
+        }
+    }
+    for (std::size_t ppi = 0; ppi < nP; ++ppi) {
+        auto& rpats = prodToReactPats[ppi];
+        std::sort(rpats.begin(), rpats.end());
+        rpats.erase(std::unique(rpats.begin(), rpats.end()), rpats.end());
+        for (std::size_t k = 1; k < rpats.size(); ++k) {
+            ufUnion(rpats[0], rpats[k]);
+        }
+    }
+
+    struct RuleComponent {
+        std::vector<std::size_t> reactPats;
+        std::vector<std::size_t> prodPats;
+        bool hasUnmappedProdMol = false;
+        bool hasCenter = false;
+    };
+    std::map<std::size_t, RuleComponent> compByRoot;
+    for (std::size_t rpi = 0; rpi < nR; ++rpi) {
+        auto& comp = compByRoot[ufFind(rpi)];
+        comp.reactPats.push_back(rpi);
+        const bool hasRxnCenter = (rpi < reactionCenter.size() && !reactionCenter[rpi].empty());
+        const bool hasTransport = (rpi < speciesTransportTarget.size() && speciesTransportTarget[rpi].has_value());
+        const bool hasWholeDel = (rpi < wholeSpeciesDeleted.size() && wholeSpeciesDeleted[rpi]);
+        if (hasRxnCenter || hasTransport || hasWholeDel) {
+            comp.hasCenter = true;
+        }
+    }
+    for (std::size_t ppi = 0; ppi < nP; ++ppi) {
+        if (prodToReactPats[ppi].empty()) continue;
+        auto& comp = compByRoot[ufFind(prodToReactPats[ppi][0])];
+        comp.prodPats.push_back(ppi);
+        for (std::size_t mi = 0; mi < productInfo[ppi].molecules.size(); ++mi) {
+            if (prodMolToReact.count({ppi, mi}) == 0) {
+                comp.hasUnmappedProdMol = true;
             }
         }
     }
 
-    std::size_t ruleGroupSize = 0;
-    std::size_t stabRxnCntrSize = 0;
-    std::set<std::vector<std::size_t>> ruleGroupPatternPerms;
+    std::vector<RuleComponent> components;
+    components.reserve(compByRoot.size());
+    for (auto& [root, comp] : compByRoot) {
+        (void)root;
+        components.push_back(std::move(comp));
+    }
 
-    std::vector<std::size_t> perm(nR, 0);
-    std::vector<bool> permUsed(nR, false);
-    std::vector<const PatternIsoMap*> chosenIsos(nR, nullptr);
+    struct ComponentIsoStats {
+        std::size_t autCount = 0;
+        std::size_t stabCount = 0;
+        std::size_t patPermCount = 0;
+    };
 
-    const auto evaluateAutomorphism = [&]() {
-        const auto mapReactMol = [&](const MolKey& r) -> MolKey {
-            const std::size_t p2 = perm[r.first];
-            const std::size_t m2 = chosenIsos[r.first]->molMap[r.second];
-            return {p2, m2};
-        };
-        const auto mapReactComp = [&](const ReactionRule::ComponentRef& r) -> ReactionRule::ComponentRef {
-            const std::size_t p2 = perm[r.patternIndex];
-            const std::size_t m2 = chosenIsos[r.patternIndex]->molMap[r.moleculeIndex];
-            const std::size_t c2 = chosenIsos[r.patternIndex]->compMap[r.moleculeIndex][r.componentIndex];
-            return {p2, m2, c2};
-        };
+    const auto inspectComponentPair = [&](const RuleComponent& src,
+                                          const RuleComponent& dst,
+                                          bool selfCheck,
+                                          bool stopOnFirst) -> ComponentIsoStats {
+        ComponentIsoStats stats;
+        const std::size_t mR = src.reactPats.size();
+        const std::size_t mP = src.prodPats.size();
+        if (mR != dst.reactPats.size() || mP != dst.prodPats.size()) {
+            return stats;
+        }
+        if (!selfCheck && (src.hasUnmappedProdMol || dst.hasUnmappedProdMol)) {
+            return stats;
+        }
 
-        // 1. Preserve surviving vs deleted molecules and components.
-        for (std::size_t pi = 0; pi < nR; ++pi) {
-            for (std::size_t mi = 0; mi < reactantInfo[pi].molecules.size(); ++mi) {
-                const MolKey rMol{pi, mi};
-                const MolKey rMolImg = mapReactMol(rMol);
-                if ((reactMolToProd.count(rMol) != 0) != (reactMolToProd.count(rMolImg) != 0)) {
-                    return;
-                }
-                for (std::size_t ci = 0; ci < reactantInfo[pi].molecules[mi].components.size(); ++ci) {
-                    const ReactionRule::ComponentRef rComp{pi, mi, ci};
-                    const ReactionRule::ComponentRef rCompImg = mapReactComp(rComp);
-                    if ((reactCompToProd.count(rComp) != 0) != (reactCompToProd.count(rCompImg) != 0)) {
+        std::vector<std::size_t> localPerm(mR, 0);
+        std::vector<bool> localUsed(mR, false);
+        std::vector<const PatternIsoMap*> localIsos(mR, nullptr);
+        std::vector<std::size_t> globalPerm(nR, 0);
+        std::vector<const PatternIsoMap*> globalIsos(nR, nullptr);
+        std::set<std::vector<std::size_t>> localPatPerms;
+        bool done = false;
+
+        const auto evalLocal = [&]() {
+            const auto mapReactMol = [&](const MolKey& r) -> MolKey {
+                const std::size_t p2 = globalPerm[r.first];
+                const std::size_t m2 = globalIsos[r.first]->molMap[r.second];
+                return {p2, m2};
+            };
+            const auto mapReactComp = [&](const ReactionRule::ComponentRef& r) -> ReactionRule::ComponentRef {
+                const std::size_t p2 = globalPerm[r.patternIndex];
+                const std::size_t m2 = globalIsos[r.patternIndex]->molMap[r.moleculeIndex];
+                const std::size_t c2 = globalIsos[r.patternIndex]->compMap[r.moleculeIndex][r.componentIndex];
+                return {p2, m2, c2};
+            };
+
+            // 1. Preserve surviving vs deleted molecules and components.
+            for (const std::size_t pi : src.reactPats) {
+                for (std::size_t mi = 0; mi < reactantInfo[pi].molecules.size(); ++mi) {
+                    const MolKey rMol{pi, mi};
+                    const MolKey rMolImg = mapReactMol(rMol);
+                    if ((reactMolToProd.count(rMol) != 0) != (reactMolToProd.count(rMolImg) != 0)) {
                         return;
                     }
+                    for (std::size_t ci = 0; ci < reactantInfo[pi].molecules[mi].components.size(); ++ci) {
+                        const ReactionRule::ComponentRef rComp{pi, mi, ci};
+                        const ReactionRule::ComponentRef rCompImg = mapReactComp(rComp);
+                        if ((reactCompToProd.count(rComp) != 0) != (reactCompToProd.count(rCompImg) != 0)) {
+                            return;
+                        }
+                    }
                 }
             }
-        }
 
-        // 2. Construct induced product molecule permutation (Map.pm:get_induced_permutation).
-        std::map<MolKey, MolKey> betaMol;
-        std::set<MolKey> betaMolImages;
-        std::vector<std::optional<std::size_t>> prodPatImage(nP);
-        std::vector<bool> prodPatImageUsed(nP, false);
-        for (std::size_t pi = 0; pi < nP; ++pi) {
-            for (std::size_t mi = 0; mi < productInfo[pi].molecules.size(); ++mi) {
-                const MolKey pMol{pi, mi};
-                MolKey img = pMol;
-                const auto invIt = prodMolToReact.find(pMol);
-                if (invIt != prodMolToReact.end()) {
-                    const auto fwdIt = reactMolToProd.find(mapReactMol(invIt->second));
-                    if (fwdIt == reactMolToProd.end()) return;
-                    img = fwdIt->second;
-                }
-                if (!betaMolImages.insert(img).second) return;
-                if (!(prodMolSigs[pMol.first][pMol.second] == prodMolSigs[img.first][img.second])) {
-                    return;
-                }
-                if (!prodPatImage[pi].has_value()) {
-                    if (prodPatImageUsed[img.first]) return;
-                    if (productPatterns[pi].getCompartment() != productPatterns[img.first].getCompartment() ||
-                        productPatterns[pi].isCompartmentPrefix() != productPatterns[img.first].isCompartmentPrefix() ||
-                        productInfo[pi].molecules.size() != productInfo[img.first].molecules.size()) {
+            // 2. Construct induced product molecule mapping between src.prodPats and dst.prodPats.
+            std::map<MolKey, MolKey> betaMol;
+            std::set<MolKey> betaMolImages;
+            std::map<std::size_t, std::size_t> prodPatImage;
+            std::set<std::size_t> prodPatImageUsed;
+            for (const std::size_t pi : src.prodPats) {
+                for (std::size_t mi = 0; mi < productInfo[pi].molecules.size(); ++mi) {
+                    const MolKey pMol{pi, mi};
+                    MolKey img = pMol;
+                    const auto invIt = prodMolToReact.find(pMol);
+                    if (invIt != prodMolToReact.end()) {
+                        const auto fwdIt = reactMolToProd.find(mapReactMol(invIt->second));
+                        if (fwdIt == reactMolToProd.end()) return;
+                        img = fwdIt->second;
+                    }
+                    if (!betaMolImages.insert(img).second) return;
+                    if (!(prodMolSigs[pMol.first][pMol.second] == prodMolSigs[img.first][img.second])) {
                         return;
                     }
-                    prodPatImage[pi] = img.first;
-                    prodPatImageUsed[img.first] = true;
-                } else if (*prodPatImage[pi] != img.first) {
-                    return;
+                    const auto patIt = prodPatImage.find(pi);
+                    if (patIt == prodPatImage.end()) {
+                        if (!prodPatImageUsed.insert(img.first).second) return;
+                        if (productPatterns[pi].getCompartment() != productPatterns[img.first].getCompartment() ||
+                            productPatterns[pi].isCompartmentPrefix() != productPatterns[img.first].isCompartmentPrefix() ||
+                            productInfo[pi].molecules.size() != productInfo[img.first].molecules.size()) {
+                            return;
+                        }
+                        prodPatImage[pi] = img.first;
+                    } else if (patIt->second != img.first) {
+                        return;
+                    }
+                    betaMol[pMol] = img;
                 }
-                betaMol[pMol] = img;
             }
-        }
 
-        // 3. Construct induced product component permutation.
-        std::map<ReactionRule::ComponentRef, ReactionRule::ComponentRef> betaComp;
-        std::set<ReactionRule::ComponentRef> betaCompImages;
-        std::vector<ReactionRule::ComponentRef> productOnlyComps;
-        for (std::size_t pi = 0; pi < nP; ++pi) {
-            for (std::size_t mi = 0; mi < productInfo[pi].molecules.size(); ++mi) {
-                const MolKey pMol{pi, mi};
-                const MolKey pMolImg = betaMol.at(pMol);
-                const bool isNewMol = (prodMolToReact.count(pMol) == 0);
-                for (std::size_t ci = 0; ci < productInfo[pi].molecules[mi].components.size(); ++ci) {
-                    const ReactionRule::ComponentRef pComp{pi, mi, ci};
-                    const auto invIt = componentMappings.find(pComp);
-                    if (invIt != componentMappings.end()) {
-                        const auto fwdIt = reactCompToProd.find(mapReactComp(invIt->second));
-                        if (fwdIt == reactCompToProd.end()) return;
-                        const auto& img = fwdIt->second;
-                        if (img.patternIndex != pMolImg.first || img.moleculeIndex != pMolImg.second) {
-                            return;
+            // 3. Construct induced product component mapping.
+            std::map<ReactionRule::ComponentRef, ReactionRule::ComponentRef> betaComp;
+            std::set<ReactionRule::ComponentRef> betaCompImages;
+            std::vector<ReactionRule::ComponentRef> productOnlyComps;
+            for (const std::size_t pi : src.prodPats) {
+                for (std::size_t mi = 0; mi < productInfo[pi].molecules.size(); ++mi) {
+                    const MolKey pMol{pi, mi};
+                    const MolKey pMolImg = betaMol.at(pMol);
+                    const bool isNewMol = (prodMolToReact.count(pMol) == 0);
+                    for (std::size_t ci = 0; ci < productInfo[pi].molecules[mi].components.size(); ++ci) {
+                        const ReactionRule::ComponentRef pComp{pi, mi, ci};
+                        const auto invIt = componentMappings.find(pComp);
+                        if (invIt != componentMappings.end()) {
+                            const auto fwdIt = reactCompToProd.find(mapReactComp(invIt->second));
+                            if (fwdIt == reactCompToProd.end()) return;
+                            const auto& img = fwdIt->second;
+                            if (img.patternIndex != pMolImg.first || img.moleculeIndex != pMolImg.second) {
+                                return;
+                            }
+                            if (!betaCompImages.insert(img).second) return;
+                            if (!(prodCompSigs[pi][mi][ci] ==
+                                  prodCompSigs[img.patternIndex][img.moleculeIndex][img.componentIndex])) {
+                                return;
+                            }
+                            betaComp[pComp] = img;
+                        } else if (isNewMol) {
+                            if (!betaCompImages.insert(pComp).second) return;
+                            betaComp[pComp] = pComp;
+                        } else {
+                            productOnlyComps.push_back(pComp);
                         }
-                        if (!betaCompImages.insert(img).second) return;
-                        if (!(prodCompSigs[pi][mi][ci] ==
-                              prodCompSigs[img.patternIndex][img.moleculeIndex][img.componentIndex])) {
-                            return;
-                        }
-                        betaComp[pComp] = img;
-                    } else if (isNewMol) {
-                        if (!betaCompImages.insert(pComp).second) return;
-                        betaComp[pComp] = pComp;
-                    } else {
-                        productOnlyComps.push_back(pComp);
                     }
                 }
             }
-        }
-        // Resolve product-only components on mapped molecules (unmentioned in reactant).
-        for (const auto& pComp : productOnlyComps) {
-            const MolKey pMolImg = betaMol.at({pComp.patternIndex, pComp.moleculeIndex});
-            const auto& sig = prodCompSigs[pComp.patternIndex][pComp.moleculeIndex][pComp.componentIndex];
-            bool matched = false;
-            const auto& targetMol = productInfo[pMolImg.first].molecules[pMolImg.second];
-            for (std::size_t ci = 0; ci < targetMol.components.size(); ++ci) {
-                const ReactionRule::ComponentRef cand{pMolImg.first, pMolImg.second, ci};
-                if (betaCompImages.count(cand) != 0) continue;
-                if (!(sig == prodCompSigs[pMolImg.first][pMolImg.second][ci])) continue;
-                betaCompImages.insert(cand);
-                betaComp[pComp] = cand;
-                matched = true;
-                break;
-            }
-            if (!matched) return;
-        }
-
-        // 4. Verify product explicit bonds are preserved with identical multiplicities.
-        for (const auto& [bond, count] : productBondCounts) {
-            const auto img1 = betaComp.at(bond.first);
-            const auto img2 = betaComp.at(bond.second);
-            const auto found = productBondCounts.find(canonicalBondPair(img1, img2));
-            if (found == productBondCounts.end() || found->second != count) {
-                return;
-            }
-        }
-
-        // Valid element of RuleGroup!
-        ++ruleGroupSize;
-        ruleGroupPatternPerms.insert(perm);
-
-        // Check membership in Stab(RxnCntr).
-        bool fixesCenter = true;
-        for (std::size_t pi = 0; pi < nR && fixesCenter; ++pi) {
-            const bool isWholeDel = (pi < wholeSpeciesDeleted.size() && wholeSpeciesDeleted[pi]);
-            if ((pi < speciesTransportTarget.size() && speciesTransportTarget[pi].has_value()) ||
-                isWholeDel) {
-                if (perm[pi] != pi) {
-                    fixesCenter = false;
+            for (const auto& pComp : productOnlyComps) {
+                const MolKey pMolImg = betaMol.at({pComp.patternIndex, pComp.moleculeIndex});
+                const auto& sig = prodCompSigs[pComp.patternIndex][pComp.moleculeIndex][pComp.componentIndex];
+                bool matched = false;
+                const auto& targetMol = productInfo[pMolImg.first].molecules[pMolImg.second];
+                for (std::size_t ci = 0; ci < targetMol.components.size(); ++ci) {
+                    const ReactionRule::ComponentRef cand{pMolImg.first, pMolImg.second, ci};
+                    if (betaCompImages.count(cand) != 0) continue;
+                    if (!(sig == prodCompSigs[pMolImg.first][pMolImg.second][ci])) continue;
+                    betaCompImages.insert(cand);
+                    betaComp[pComp] = cand;
+                    matched = true;
                     break;
                 }
-                if (isWholeDel) {
-                    // findEmbeddingsForSpecies collapses whole-species deletion
-                    // to at most one embedding per species, so intra-pattern
-                    // automorphisms are already deduplicated.
-                    continue;
-                }
+                if (!matched) return;
             }
-            if (pi < reactionCenter.size()) {
-                for (const auto& ref : reactionCenter[pi]) {
-                    if (ref.isComponent) {
-                        const ReactionRule::ComponentRef orig{pi, ref.moleculeIndex, ref.componentIndex};
-                        if (!(mapReactComp(orig) == orig)) {
-                            fixesCenter = false;
-                            break;
-                        }
-                    } else {
-                        const MolKey orig{pi, ref.moleculeIndex};
-                        if (mapReactMol(orig) != orig) {
-                            fixesCenter = false;
-                            break;
-                        }
+
+            // 4. Verify explicit bonds within src.prodPats are preserved with identical multiplicities.
+            for (const std::size_t pi : src.prodPats) {
+                for (const auto& [bond, count] : productPatternBonds[pi]) {
+                    const auto img1 = betaComp.at(bond.first);
+                    const auto img2 = betaComp.at(bond.second);
+                    const auto found = productBondCounts.find(canonicalBondPair(img1, img2));
+                    if (found == productBondCounts.end() || found->second != count) {
+                        return;
                     }
                 }
             }
-        }
-        if (fixesCenter) {
-            ++stabRxnCntrSize;
-        }
+
+            // Valid component isomorphism!
+            ++stats.autCount;
+            if (stopOnFirst) {
+                done = true;
+                return;
+            }
+            if (matchOnce) {
+                localPatPerms.insert(localPerm);
+            }
+            if (selfCheck) {
+                bool fixesCenter = true;
+                for (const std::size_t pi : src.reactPats) {
+                    const bool isWholeDel = (pi < wholeSpeciesDeleted.size() && wholeSpeciesDeleted[pi]);
+                    if ((pi < speciesTransportTarget.size() && speciesTransportTarget[pi].has_value()) ||
+                        isWholeDel) {
+                        if (globalPerm[pi] != pi) {
+                            fixesCenter = false;
+                            break;
+                        }
+                        if (isWholeDel) {
+                            continue;
+                        }
+                    }
+                    if (pi < reactionCenter.size()) {
+                        for (const auto& ref : reactionCenter[pi]) {
+                            if (ref.isComponent) {
+                                const ReactionRule::ComponentRef orig{pi, ref.moleculeIndex, ref.componentIndex};
+                                if (!(mapReactComp(orig) == orig)) {
+                                    fixesCenter = false;
+                                    break;
+                                }
+                            } else {
+                                const MolKey orig{pi, ref.moleculeIndex};
+                                if (mapReactMol(orig) != orig) {
+                                    fixesCenter = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!fixesCenter) break;
+                }
+                if (fixesCenter) {
+                    ++stats.stabCount;
+                }
+            }
+        };
+
+        std::function<void(std::size_t)> chooseIsos = [&](std::size_t idx) {
+            if (done) return;
+            if (idx == mR) {
+                evalLocal();
+                return;
+            }
+            const std::size_t srcPat = src.reactPats[idx];
+            const std::size_t dstPat = localPerm[idx];
+            for (const auto& iso : isoMaps[srcPat][dstPat]) {
+                localIsos[idx] = &iso;
+                globalIsos[srcPat] = &iso;
+                chooseIsos(idx + 1);
+                if (done) return;
+            }
+        };
+
+        std::function<void(std::size_t)> choosePatternPerm = [&](std::size_t idx) {
+            if (done) return;
+            if (idx == mR) {
+                chooseIsos(0);
+                return;
+            }
+            const std::size_t srcPat = src.reactPats[idx];
+            for (std::size_t j = 0; j < mR; ++j) {
+                if (localUsed[j]) continue;
+                const std::size_t dstPat = dst.reactPats[j];
+                if (isoMaps[srcPat][dstPat].empty()) continue;
+                localUsed[j] = true;
+                localPerm[idx] = dstPat;
+                globalPerm[srcPat] = dstPat;
+                choosePatternPerm(idx + 1);
+                localUsed[j] = false;
+                if (done) return;
+            }
+        };
+
+        choosePatternPerm(0);
+        stats.patPermCount = localPatPerms.size();
+        return stats;
     };
 
-    std::function<void(std::size_t)> chooseIsos = [&](std::size_t patIdx) {
-        if (patIdx == nR) {
-            evaluateAutomorphism();
-            return;
+    // Partition components into exact rule-isomorphism classes and multiply
+    // wreath-product contributions analytically.
+    const std::size_t nComp = components.size();
+    std::vector<bool> compVisited(nComp, false);
+    double orbitSize = 1.0;
+    double patternSym = 1.0;
+    for (std::size_t i = 0; i < nComp; ++i) {
+        if (compVisited[i]) continue;
+        compVisited[i] = true;
+        std::size_t classSize = 1;
+        for (std::size_t j = i + 1; j < nComp; ++j) {
+            if (compVisited[j]) continue;
+            const auto pairStats = inspectComponentPair(
+                components[i], components[j], /*selfCheck=*/false, /*stopOnFirst=*/true);
+            if (pairStats.autCount > 0) {
+                compVisited[j] = true;
+                ++classSize;
+            }
         }
-        for (const auto& iso : isoMaps[patIdx][perm[patIdx]]) {
-            chosenIsos[patIdx] = &iso;
-            chooseIsos(patIdx + 1);
+        const auto selfStats = inspectComponentPair(
+            components[i], components[i], /*selfCheck=*/true, /*stopOnFirst=*/false);
+        const double classFactorial = factorialDouble(classSize);
+        if (matchOnce) {
+            const double localPatSym = static_cast<double>(std::max<std::size_t>(1, selfStats.patPermCount));
+            patternSym *= classFactorial * std::pow(localPatSym, static_cast<double>(classSize));
+        } else if (components[i].hasCenter) {
+            const double localOrbit = (selfStats.autCount > 0 && selfStats.stabCount > 0)
+                ? (static_cast<double>(selfStats.autCount) / static_cast<double>(selfStats.stabCount))
+                : 1.0;
+            orbitSize *= classFactorial * std::pow(localOrbit, static_cast<double>(classSize));
         }
-    };
-
-    std::function<void(std::size_t)> choosePatternPerm = [&](std::size_t patIdx) {
-        if (patIdx == nR) {
-            chooseIsos(0);
-            return;
-        }
-        for (std::size_t target = 0; target < nR; ++target) {
-            if (permUsed[target]) continue;
-            if (isoMaps[patIdx][target].empty()) continue;
-            permUsed[target] = true;
-            perm[patIdx] = target;
-            choosePatternPerm(patIdx + 1);
-            permUsed[target] = false;
-        }
-    };
-
-    choosePatternPerm(0);
+    }
 
     if (matchOnce) {
         // MatchOnce suppresses intra-pattern multiplicity (at most 1 embedding
         // per species per pattern), leaving only inter-pattern symmetries.
-        const std::size_t patternSym = std::max<std::size_t>(1, ruleGroupPatternPerms.size());
-        return 1.0 / static_cast<double>(patternSym);
+        return 1.0 / std::max(1.0, patternSym);
     }
 
     // Pure-context reactant patterns: no reaction center, no species-level
@@ -1554,7 +1699,7 @@ double computeRuleSymmetryFactor(
             pureContextPatterns.push_back(pi);
         }
     }
-    std::size_t crgPermutations = 1;
+    double crgPermutations = 1.0;
     std::vector<bool> ctxVisited(pureContextPatterns.size(), false);
     for (std::size_t a = 0; a < pureContextPatterns.size(); ++a) {
         if (ctxVisited[a]) continue;
@@ -1567,13 +1712,10 @@ double computeRuleSymmetryFactor(
                 ++groupSize;
             }
         }
-        crgPermutations *= factorial(groupSize);
+        crgPermutations *= factorialDouble(groupSize);
     }
 
-    const double orbitSize = (ruleGroupSize > 0 && stabRxnCntrSize > 0)
-        ? (static_cast<double>(ruleGroupSize) / static_cast<double>(stabRxnCntrSize))
-        : 1.0;
-    return 1.0 / (orbitSize * static_cast<double>(crgPermutations));
+    return 1.0 / (orbitSize * crgPermutations);
 }
 
 // Check if two compartments are compatible for a bond between them.
