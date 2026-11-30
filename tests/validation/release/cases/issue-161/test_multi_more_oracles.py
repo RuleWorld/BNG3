@@ -230,7 +230,9 @@ CASES = {
         seeds=[("A()", 2)],
         rules=[("make", "0", "@cell:A()", "k"), ("decay", "@cell:A()", "0", "d")],
         species={"A": 2},
-        kinetics=[({}, {"A": 1}, "<ci>k</ci>"), ({"A": 1}, {}, _mul("d", "A"))],
+        # BNGL zero-order synthesis in a compartment scales extent flux by the
+        # product compartment volume V (canonical BNG2 Rxn.pm:200-217).
+        kinetics=[({}, {"A": 1}, _mul("cell", "k")), ({"A": 1}, {}, _mul("d", "A"))],
         multi_ids={"S1": "A"},
     ),
 }

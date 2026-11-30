@@ -468,8 +468,8 @@ simulate({method=>"ode",t_end=>2,n_steps=>10})
     )
 
 
-def test_r3_io_06_multi_zero_order_compartment_contract(tmp_path: Path):
-    """R3-IO-06: SbmlMultiWriter preserves the Issue #161 unscaled zero-order synthesis kineticLaw."""
+def test_r3_io_06_multi_zero_order_compartment_volume(tmp_path: Path):
+    """R3-IO-06: SbmlMultiWriter multiplies zero-order synthesis kineticLaw by product compartment volume."""
     bngl = """begin model
 begin parameters
   k_syn 1.5
@@ -492,14 +492,24 @@ end reaction rules
 end model
 generate_network({overwrite=>1})
 writeSBMLMulti()
+simulate({method=>"ode",t_end=>5,n_steps=>10})
 """
     proc = _run_cli(tmp_path, "zcomp.bngl", bngl)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     multi_path = tmp_path / "zcomp_sbml_multi.xml"
     multi_xml = multi_path.read_text(encoding="utf-8")
     assert _libsbml_errors(multi_xml) == []
+    assert "<ci>EC</ci>" in multi_xml
     assert "<ci> k_syn </ci>" in multi_xml
-    assert "<apply><times/>" not in multi_xml
+
+    bng_obs = _read_table(tmp_path / "zcomp.gdat")
+    assert abs(float(bng_obs["A_obs"][-1]) - 16.0) < 1e-6
+    rt_res = bionetgen.from_sbml(multi_path.as_posix()).simulate(
+        method="ode", t_end=5.0, n_steps=10
+    )
+    assert np.allclose(
+        rt_res.observables["A_obs"], bng_obs["A_obs"], rtol=1e-4, atol=1e-6
+    )
 
 
 def test_r3_io_07_multi_non_ground_species_obs_fail_closed(tmp_path: Path):
