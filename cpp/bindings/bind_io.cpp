@@ -64,11 +64,13 @@ void bind_io(py::module_& m) {
                             const std::string& path,
                             const std::string& source_metadata,
                             double start_time,
-                            int level) {
+                            int level,
+                            const std::vector<std::pair<std::string, std::string>>& algebraic_rules) {
         SbmlWriter::Options options;
         options.sourceMetadata = source_metadata;
         options.startTime = start_time;
         options.level = level;
+        options.algebraicRules = algebraic_rules;
         std::string content = SbmlWriter::write(model, &network, options);
         std::ofstream out(path);
         if (!out) throw std::runtime_error("Cannot open file: " + path);
@@ -77,6 +79,7 @@ void bind_io(py::module_& m) {
        py::arg("source_metadata") = "",
        py::arg("start_time") = 0.0,
        py::arg("level") = 3,
+       py::arg("algebraic_rules") = std::vector<std::pair<std::string, std::string>>{},
        "Write model to SBML format");
 
     io.def("read_sbml", [](const std::string& path, bool atomize) {

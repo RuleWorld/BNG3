@@ -2,6 +2,8 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 #include "ast/Model.hpp"
 #include "engine/NetworkGenerator.hpp"
@@ -45,6 +47,9 @@ public:
         // notes/CVTerms/package declarations survive the executable export
         // without being interpreted as kinetic state.
         std::string sourceMetadata;
+        // Optional (target_observable, residual_expression) algebraic DAE
+        // constraints attached to the model (e.g. from SBML algebraicRule).
+        std::vector<std::pair<std::string, std::string>> algebraicRules;
     };
 
     static std::string write(
@@ -62,6 +67,7 @@ private:
     friend class SbmlMultiWriter;
 
     struct SymbolIds {
+        std::unordered_map<std::string, std::string> compartments;
         std::unordered_map<std::string, std::string> parameters;
         std::unordered_map<std::string, std::string> functions;
         std::unordered_map<std::string, std::string> observables;
@@ -95,26 +101,30 @@ private:
     static SymbolIds computeSymbolIds(
         const ast::Model& model,
         const engine::GeneratedNetwork* network,
-        const std::vector<ObservableGroup>& groups);
+        const std::vector<ObservableGroup>& groups,
+        const std::unordered_set<std::string>& algebraicResidualFunctions = {});
 
     static std::string writeSourceMetadata(const std::string& payload);
     static std::string writeCompartments(
         const ast::Model& model, const engine::GeneratedNetwork* network,
-        const compile::CompiledModel& compiled, int level);
+        const SymbolIds& symbolIds, const compile::CompiledModel& compiled, int level);
     static std::string writeParameters(
         const ast::Model& model,
         const std::vector<ObservableGroup>& groups,
         const SymbolIds& symbolIds,
-        const compile::CompiledModel& compiled);
+        const compile::CompiledModel& compiled,
+        const std::unordered_set<std::string>& algebraicResidualFunctions = {});
     static std::string writeSpecies(
         const ast::Model& model, const engine::GeneratedNetwork* network,
-        const compile::CompiledModel& compiled, int level);
+        const SymbolIds& symbolIds, const compile::CompiledModel& compiled, int level);
     static std::string writeInitialAssignments(const ast::Model& model);
     static std::string writeAssignmentRules(
         const ast::Model& model,
         const std::vector<ObservableGroup>& groups,
         const SymbolIds& symbolIds,
-        const engine::GeneratedNetwork* network);
+        const engine::GeneratedNetwork* network,
+        const std::vector<std::pair<std::string, std::string>>& algebraicRules = {},
+        const std::unordered_set<std::string>& algebraicResidualFunctions = {});
     static std::string writeReactions(
         const engine::GeneratedNetwork& network,
         const ast::Model& model,

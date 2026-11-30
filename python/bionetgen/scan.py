@@ -267,6 +267,12 @@ def _simulate_serial(
     model: BioNetGenModel, updates: Mapping[str, float], sim_kwargs: dict[str, Any]
 ) -> SimResult:
     original_network = getattr(model, "_network", None)
+    original_continuation_network = getattr(model, "_continuation_network", None)
+    original_network_from_continuation = getattr(
+        model, "_network_from_continuation", False
+    )
+    original_simulation_has_run = getattr(model, "_simulation_has_run", False)
+    original_nf_continuation = getattr(model, "_nf_continuation", None)
     original_overrides = dict(getattr(model, "_parameter_overrides", {}))
     cpp_model = getattr(model, "_model", None)
     snapshot = (
@@ -279,6 +285,13 @@ def _simulate_serial(
         for name in updates:
             original_values[name] = model.get_parameter(name).value
     try:
+        # Detach any active/pending continuation session so the isolated scan
+        # point cannot mutate or clear the caller's trajectory state.
+        model._network = None
+        model._continuation_network = None
+        model._network_from_continuation = False
+        model._simulation_has_run = False
+        model._nf_continuation = None
         for name, value in updates.items():
             model.set_parameter(name, float(value))
         model._network = None
@@ -292,6 +305,10 @@ def _simulate_serial(
                     model.set_parameter(name, float(original_value))
         model._parameter_overrides = original_overrides
         model._network = original_network
+        model._continuation_network = original_continuation_network
+        model._network_from_continuation = original_network_from_continuation
+        model._simulation_has_run = original_simulation_has_run
+        model._nf_continuation = original_nf_continuation
 
 
 @dataclass

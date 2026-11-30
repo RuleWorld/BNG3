@@ -185,13 +185,24 @@ def simulate(
             ]
             reactant_mask[r, :count] = True
 
-    j_delta_V = jnp.asarray(delta_V)
+    pop_dtype = jnp.int64 if jax.config.jax_enable_x64 else jnp.int32
+    pop_max = jnp.asarray(np.iinfo(np.dtype(pop_dtype)).max, dtype=pop_dtype)
+    raw_initial = np.asarray(flat["initial_species"])
+    if np.any(raw_initial < 0):
+        raise ValueError("JAX SSA requires non-negative initial species populations")
+    if np.any(raw_initial > int(np.iinfo(np.dtype(pop_dtype)).max)):
+        raise OverflowError(
+            f"JAX SSA initial species population exceeds {np.dtype(pop_dtype).name} range; "
+            "reduce population scale or enable jax_enable_x64"
+        )
+
+    j_delta_V = jnp.asarray(delta_V, dtype=pop_dtype)
     j_obs_W = jnp.asarray(obs_W, dtype=float_dtype)
     j_rate_constants = jnp.asarray(flat["rate_constants"], dtype=float_dtype)
     j_padded_reactants = jnp.asarray(padded_reactants)
     j_padded_offsets = jnp.asarray(padded_offsets, dtype=float_dtype)
     j_reactant_mask = jnp.asarray(reactant_mask)
-    j_initial_species = jnp.asarray(flat["initial_species"], dtype=jnp.int32)
+    j_initial_species = jnp.asarray(raw_initial, dtype=pop_dtype)
     time_grid = np.linspace(0.0, final_time, n_steps + 1)
     j_time_grid = jnp.asarray(time_grid, dtype=float_dtype)
 
@@ -210,6 +221,7 @@ def simulate(
                 jnp.uint32(0),
                 jnp.broadcast_to(init_obs, (n_steps + 1, G)),
                 jnp.bool_(False),
+                jnp.bool_(False),
             )
         obs_history = jnp.zeros((n_steps + 1, G), dtype=float_dtype).at[0].set(init_obs)
         rxn_indices = jnp.arange(R, dtype=jnp.int32)
@@ -222,17 +234,23 @@ def simulate(
             obs_history,
             jnp.int32(1),
             jnp.bool_(False),
+            jnp.bool_(False),
         )
 
         def cond_fun(val):
-            t, y, key, events, obs, next_idx, overflowed = val
-            not_done = (t < final_time) & (next_idx <= n_steps) & (~overflowed)
+            t, y, key, events, obs, next_idx, prop_overflowed, pop_overflowed = val
+            not_done = (
+                (t < final_time)
+                & (next_idx <= n_steps)
+                & (~prop_overflowed)
+                & (~pop_overflowed)
+            )
             if max_steps > 0:
                 not_done = not_done & (events < max_steps)
             return not_done
 
         def body_fun(val):
-            t, y, key, events, obs, next_idx, overflowed = val
+            t, y, key, events, obs, next_idx, prop_overflowed, pop_overflowed = val
             props = compute_propensities(y)
             cum = jnp.cumsum(props)
             a0 = cum[-1]
@@ -268,12 +286,30 @@ def simulate(
             reach_grid = (grid_t <= t_event) & (grid_t <= final_time)
 
             def step_overflow():
-                return (t, y, key, events, obs, next_idx, jnp.bool_(True))
+                return (
+                    t,
+                    y,
+                    key,
+                    events,
+                    obs,
+                    next_idx,
+                    jnp.bool_(True),
+                    pop_overflowed,
+                )
 
             def step_grid():
                 curr_obs = y.astype(float_dtype) @ j_obs_W
                 new_obs = obs.at[next_idx].set(curr_obs)
-                return (grid_t, y, key, events, new_obs, next_idx + 1, overflowed)
+                return (
+                    grid_t,
+                    y,
+                    key,
+                    events,
+                    new_obs,
+                    next_idx + 1,
+                    prop_overflowed,
+                    pop_overflowed,
+                )
 
             def step_event():
                 target = u2 * a0
@@ -288,9 +324,25 @@ def simulate(
                 )
                 can_fire = (last_pos >= 0) & (~is_overflow)
                 safe_idx = jnp.maximum(r_idx, jnp.int32(0))
-                new_y = jnp.where(can_fire, y + j_delta_V[safe_idx], y)
-                new_events = jnp.where(can_fire, events + 1, events)
-                return (t_event, new_y, key, new_events, obs, next_idx, overflowed)
+                delta = j_delta_V[safe_idx]
+                will_overflow = can_fire & jnp.any(
+                    ((delta > 0) & (y > (pop_max - delta)))
+                    | ((delta < 0) & (y < -delta))
+                )
+                apply_event = can_fire & (~will_overflow)
+                new_y = jnp.where(apply_event, y + delta, y)
+                new_events = jnp.where(apply_event, events + 1, events)
+                new_t = jnp.where(will_overflow, t, t_event)
+                return (
+                    new_t,
+                    new_y,
+                    key,
+                    new_events,
+                    obs,
+                    next_idx,
+                    prop_overflowed,
+                    pop_overflowed | will_overflow,
+                )
 
             return lax.cond(
                 is_overflow,
@@ -305,7 +357,8 @@ def simulate(
             final_events,
             final_obs,
             final_idx,
-            final_overflow,
+            final_prop_overflow,
+            final_pop_overflow,
         ) = lax.while_loop(cond_fun, body_fun, init_val)
 
         def fill_remaining(val):
@@ -321,7 +374,13 @@ def simulate(
             fill_cond, fill_remaining, (final_idx, final_obs)
         )
 
-        return final_y, final_events, completed_obs, final_overflow
+        return (
+            final_y,
+            final_events,
+            completed_obs,
+            final_prop_overflow,
+            final_pop_overflow,
+        )
 
     master_key = jax.random.PRNGKey(base_seed)
     keys = jax.random.split(master_key, batch_size)
@@ -329,11 +388,22 @@ def simulate(
     t_sim_start = _time.perf_counter()
     with _execution_device_context():
         vmapped_sim = jax.jit(jax.vmap(simulate_one))
-        final_y_batch, events_batch, obs_batch, overflow_batch = vmapped_sim(keys)
+        (
+            final_y_batch,
+            events_batch,
+            obs_batch,
+            prop_overflow_batch,
+            pop_overflow_batch,
+        ) = vmapped_sim(keys)
         final_y_batch.block_until_ready()
     t_sim_end = _time.perf_counter()
 
-    if bool(jnp.any(overflow_batch)):
+    if bool(jnp.any(pop_overflow_batch)):
+        raise OverflowError(
+            "JAX SSA species population overflowed integer precision "
+            f"({np.dtype(pop_dtype).name}); reduce population scale or enable jax_enable_x64"
+        )
+    if bool(jnp.any(prop_overflow_batch)):
         raise ValueError(
             "JAX SSA propensity overflowed floating-point precision; "
             "reduce rate scale or enable jax_enable_x64"

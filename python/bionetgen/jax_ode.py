@@ -350,13 +350,26 @@ def _eval_expr(
         elif builtin == "log2":
             return jnp.log2(args[0])
         elif builtin == "max":
-            return jnp.maximum(args[0], args[1])
+            if not args:
+                raise ValueError("Function 'max' expects at least one argument")
+            acc = args[0]
+            for arg in args[1:]:
+                acc = jnp.maximum(acc, arg)
+            return acc
         elif builtin == "min":
-            return jnp.minimum(args[0], args[1])
+            if not args:
+                raise ValueError("Function 'min' expects at least one argument")
+            acc = args[0]
+            for arg in args[1:]:
+                acc = jnp.minimum(acc, arg)
+            return acc
         elif builtin == "pi":
             return jnp.asarray(math.pi, dtype=dtype)
         elif builtin == "rint":
-            return jnp.round(args[0])
+            if len(args) != 1:
+                raise ValueError(f"Function 'rint' expects 1 argument, got {len(args)}")
+            # Match canonical BNG2 / C++ Expression.cpp round-half-up semantics: floor(x + 0.5).
+            return jnp.floor(args[0] + jnp.asarray(0.5, dtype=dtype))
         elif builtin == "sign":
             return jnp.sign(args[0])
         elif builtin == "sin":
@@ -867,10 +880,16 @@ def _eval_text_expr_jax(
                 return jnp.cos(args[0])
             if fname == "tan" and len(args) == 1:
                 return jnp.tan(args[0])
-            if fname == "min" and len(args) == 2:
-                return jnp.minimum(args[0], args[1])
-            if fname == "max" and len(args) == 2:
-                return jnp.maximum(args[0], args[1])
+            if fname == "min" and len(args) >= 1:
+                acc = args[0]
+                for arg in args[1:]:
+                    acc = jnp.minimum(acc, arg)
+                return acc
+            if fname == "max" and len(args) >= 1:
+                acc = args[0]
+                for arg in args[1:]:
+                    acc = jnp.maximum(acc, arg)
+                return acc
         raise ValueError(
             f"Unsupported construct in compartment volume expression {expr_text!r}"
         )

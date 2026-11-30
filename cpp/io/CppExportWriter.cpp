@@ -475,16 +475,24 @@ using namespace std;
 
     funcsOut << "/* Calculate expressions */\n";
     funcsOut << "void\n";
-    funcsOut << "calc_expressions ( N_Vector expressions, double * parameters )\n";
+    funcsOut << "calc_expressions ( N_Vector expressions, double * parameters, double t = 0.0 )\n";
     funcsOut << "{\n";
+    bool hasTimeDependentParams = false;
+    std::ostringstream timeExprOut;
     {
         const auto& allParams = model.getParameters().all();
+        std::vector<ast::Expression> expandedParams;
+        expandedParams.reserve(nParams);
+        for (std::size_t i = 0; i < nParams; ++i) {
+            expandedParams.push_back(inlineModelFunctions(
+                allParams[i].getExpression(), model.getFunctions(), paramIndex, obsIndex));
+        }
         std::vector<int> state(nParams, 0);
         std::vector<std::size_t> order;
         std::function<void(std::size_t)> visit = [&](std::size_t idx) {
             if (state[idx] != 0) return;
             state[idx] = 1;
-            for (const auto& dep : allParams[idx].getExpression().getDependencies()) {
+            for (const auto& dep : expandedParams[idx].getDependencies()) {
                 auto it = paramIndex.find(dep);
                 if (it != paramIndex.end()) visit(it->second);
             }
@@ -493,9 +501,10 @@ using namespace std;
         };
         for (std::size_t i = 0; i < nParams; ++i) visit(i);
         for (const std::size_t i : order) {
-            const auto& expr = allParams[i].getExpression();
-            const auto deps = expr.getDependencies();
-            bool allKnown = !deps.empty();
+            const auto& expandedParam = expandedParams[i];
+            const auto deps = expandedParam.getDependencies();
+            const bool isTimeDep = model.getParameters().isTimeDependent(paramNames[i]);
+            bool allKnown = !deps.empty() || isTimeDep;
             for (const auto& dep : deps) {
                 if (paramIndex.find(dep) == paramIndex.end()) {
                     allKnown = false;
@@ -503,10 +512,14 @@ using namespace std;
                 }
             }
             if (allKnown) {
-                const auto expandedParam = inlineModelFunctions(
-                    expr, model.getFunctions(), paramIndex, obsIndex);
-                funcsOut << "    NV_Ith_S(expressions," << i << ") = "
-                         << renderExprToCVode(expandedParam, paramIndex, obsIndex, helpers) << ";";
+                const std::string rendered =
+                    renderExprToCVode(expandedParam, paramIndex, obsIndex, helpers);
+                funcsOut << "    NV_Ith_S(expressions," << i << ") = " << rendered << ";";
+                if (isTimeDep) {
+                    hasTimeDependentParams = true;
+                    timeExprOut << "    NV_Ith_S(expressions," << i << ") = " << rendered
+                                << ";   /* " << sanitizeCBlockComment(paramNames[i]) << " */\n";
+                }
             } else {
                 funcsOut << "    NV_Ith_S(expressions," << i << ") = parameters[" << i << "];";
             }
@@ -514,6 +527,14 @@ using namespace std;
         }
     }
     funcsOut << "}\n\n";
+    if (hasTimeDependentParams) {
+        funcsOut << "/* Update time-dependent expressions */\n";
+        funcsOut << "void\n";
+        funcsOut << "calc_time_expressions ( N_Vector expressions, double t )\n";
+        funcsOut << "{\n";
+        funcsOut << timeExprOut.str();
+        funcsOut << "}\n\n";
+    }
 
     // ===== calc_observables =====
     funcsOut << "/* Calculate observables */\n";
@@ -735,6 +756,11 @@ using namespace std;
     out << "    observables = temp_data[1];\n";
     out << "    ratelaws    = temp_data[2];\n";
     out << "\n";
+    if (hasTimeDependentParams) {
+        out << "    /* update time-dependent expressions */\n";
+        out << "    calc_time_expressions( expressions, time );\n";
+        out << "\n";
+    }
     out << "    /* calculate observables */\n";
     out << "    calc_observables( observables, species, expressions );\n";
     out << "\n";
@@ -931,8 +957,8 @@ using namespace std;
     out << "    temp_data[1] = observables;\n";
     out << "    temp_data[2] = ratelaws;\n";
     out << "\n";
-    out << "    /* calculate expressions (expressions are constant, so only do this once!) */\n";
-    out << "    calc_expressions( expressions, ptr_parameters );\n";
+    out << "    /* calculate initial expressions */\n";
+    out << "    calc_expressions( expressions, ptr_parameters, timepoints[0] );\n";
     out << "\n";
     out << "    /* SOLVE model equations! */\n";
     out << "\n";

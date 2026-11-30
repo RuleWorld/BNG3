@@ -153,7 +153,7 @@ def sensitivity_analysis(
         backend=backend,
     )
 
-    baseline = model.simulate(**sim_kwargs)
+    baseline = _simulate_serial(model, {}, sim_kwargs)
     baseline_values = _final_values(baseline, observable_names)
     matrix = np.zeros((len(parameter_names), len(observable_names)), dtype=float)
 

@@ -2329,6 +2329,7 @@ class BioNetGenModel:
             self._network,
             path,
             source_metadata=self._source_metadata,
+            algebraic_rules=self._algebraic_rules,
         )
         if preserve_packages and self._source_metadata:
             from bionetgen.atomizer.modern.metadata import (

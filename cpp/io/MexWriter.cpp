@@ -428,16 +428,24 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
     std::ostringstream funcsOut;
 
     funcsOut << "/* Calculate expressions */\n";
-    funcsOut << "static void calc_expressions(double *expressions, const double *parameters)\n";
+    funcsOut << "static void calc_expressions(double *expressions, const double *parameters, double t)\n";
     funcsOut << "{\n";
+    bool hasTimeDependentParams = false;
+    std::ostringstream timeExprOut;
     {
         const auto& allParams = model.getParameters().all();
+        std::vector<ast::Expression> expandedParams;
+        expandedParams.reserve(nParams);
+        for (std::size_t i = 0; i < nParams; ++i) {
+            expandedParams.push_back(inlineModelFunctions(
+                allParams[i].getExpression(), model.getFunctions(), paramIndex, obsIndex));
+        }
         std::vector<int> state(nParams, 0);
         std::vector<std::size_t> order;
         std::function<void(std::size_t)> visit = [&](std::size_t idx) {
             if (state[idx] != 0) return;
             state[idx] = 1;
-            for (const auto& dep : allParams[idx].getExpression().getDependencies()) {
+            for (const auto& dep : expandedParams[idx].getDependencies()) {
                 auto it = paramIndex.find(dep);
                 if (it != paramIndex.end()) visit(it->second);
             }
@@ -446,9 +454,10 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
         };
         for (std::size_t i = 0; i < nParams; ++i) visit(i);
         for (const std::size_t i : order) {
-            const auto& expr = allParams[i].getExpression();
-            const auto deps = expr.getDependencies();
-            bool allKnown = !deps.empty();
+            const auto& expandedParam = expandedParams[i];
+            const auto deps = expandedParam.getDependencies();
+            const bool isTimeDep = model.getParameters().isTimeDependent(paramNames[i]);
+            bool allKnown = !deps.empty() || isTimeDep;
             for (const auto& dep : deps) {
                 if (paramIndex.find(dep) == paramIndex.end()) {
                     allKnown = false;
@@ -456,10 +465,14 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
                 }
             }
             if (allKnown) {
-                const auto expandedParam = inlineModelFunctions(
-                    expr, model.getFunctions(), paramIndex, obsIndex);
-                funcsOut << "    expressions[" << i << "] = "
-                         << renderExprToC(expandedParam, paramIndex, obsIndex, helpers) << ";";
+                const std::string rendered =
+                    renderExprToC(expandedParam, paramIndex, obsIndex, helpers);
+                funcsOut << "    expressions[" << i << "] = " << rendered << ";";
+                if (isTimeDep) {
+                    hasTimeDependentParams = true;
+                    timeExprOut << "    expressions[" << i << "] = " << rendered
+                                << ";   /* " << sanitizeCBlockComment(paramNames[i]) << " */\n";
+                }
             } else {
                 funcsOut << "    expressions[" << i << "] = parameters[" << i << "];";
             }
@@ -467,6 +480,13 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
         }
     }
     funcsOut << "}\n\n";
+    if (hasTimeDependentParams) {
+        funcsOut << "/* Update time-dependent expressions */\n";
+        funcsOut << "static void calc_time_expressions(double *expressions, double t)\n";
+        funcsOut << "{\n";
+        funcsOut << timeExprOut.str();
+        funcsOut << "}\n\n";
+    }
 
     // ===== calc_observables =====
     funcsOut << "/* Calculate observables */\n";
@@ -675,11 +695,23 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
     out << "                               const double *expressions)\n";
     out << "{\n";
     out << "    double observables[N_OBSERVABLES > 0 ? N_OBSERVABLES : 1];\n";
-    out << "    double ratelaws[N_RATELAWS > 0 ? N_RATELAWS : 1];\n\n";
-    out << "    /* calculate observables */\n";
-    out << "    calc_observables(observables, species, expressions);\n\n";
-    out << "    /* calculate ratelaws */\n";
-    out << "    calc_ratelaws(ratelaws, species, expressions, observables, t);\n\n";
+    out << "    double ratelaws[N_RATELAWS > 0 ? N_RATELAWS : 1];\n";
+    if (hasTimeDependentParams) {
+        out << "    double local_expressions[N_EXPRESSIONS > 0 ? N_EXPRESSIONS : 1];\n";
+        out << "    int expr_i;\n";
+        out << "    for (expr_i = 0; expr_i < N_EXPRESSIONS; expr_i++) local_expressions[expr_i] = expressions[expr_i];\n";
+        out << "    calc_time_expressions(local_expressions, t);\n\n";
+        out << "    /* calculate observables */\n";
+        out << "    calc_observables(observables, species, local_expressions);\n\n";
+        out << "    /* calculate ratelaws */\n";
+        out << "    calc_ratelaws(ratelaws, species, local_expressions, observables, t);\n\n";
+    } else {
+        out << "\n";
+        out << "    /* calculate observables */\n";
+        out << "    calc_observables(observables, species, expressions);\n\n";
+        out << "    /* calculate ratelaws */\n";
+        out << "    calc_ratelaws(ratelaws, species, expressions, observables, t);\n\n";
+    }
     out << "    /* calculate derivatives */\n";
 
     for (std::size_t i = 0; i < nSpecies; ++i) {
@@ -834,8 +866,8 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
     out << "    }\n\n";
 
     // Initialize
-    out << "    /* Calculate expressions (constant, do once) */\n";
-    out << "    calc_expressions(expressions, parameters);\n\n";
+    out << "    /* Calculate initial expressions */\n";
+    out << "    calc_expressions(expressions, parameters, timepoints[0]);\n\n";
 
     out << "    /* Copy initial conditions */\n";
     out << "    y = (double *)mxMalloc(N_SPECIES * sizeof(double));\n";

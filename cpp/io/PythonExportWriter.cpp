@@ -408,17 +408,23 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     PythonExportHelpers helpers;
     std::ostringstream pyFuncs;
 
-    pyFuncs << "def calc_expressions(parameters):\n";
-    pyFuncs << "    \"\"\"Calculate expressions from parameters.\"\"\"\n";
+    pyFuncs << "def calc_expressions(parameters, t=0.0):\n";
+    pyFuncs << "    \"\"\"Calculate expressions from parameters (and simulation time t).\"\"\"\n";
     pyFuncs << "    expressions = np.zeros(" << nParams << ")\n";
     {
         const auto& allParams = model.getParameters().all();
+        std::vector<ast::Expression> expandedParams;
+        expandedParams.reserve(nParams);
+        for (std::size_t i = 0; i < nParams; ++i) {
+            expandedParams.push_back(inlineModelFunctions(
+                allParams[i].getExpression(), model.getFunctions(), paramIndex, obsIndex));
+        }
         std::vector<int> state(nParams, 0);
         std::vector<std::size_t> order;
         std::function<void(std::size_t)> visit = [&](std::size_t idx) {
             if (state[idx] != 0) return;
             state[idx] = 1;
-            for (const auto& dep : allParams[idx].getExpression().getDependencies()) {
+            for (const auto& dep : expandedParams[idx].getDependencies()) {
                 auto it = paramIndex.find(dep);
                 if (it != paramIndex.end()) visit(it->second);
             }
@@ -427,9 +433,10 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         };
         for (std::size_t i = 0; i < nParams; ++i) visit(i);
         for (const std::size_t i : order) {
-            const auto& expr = allParams[i].getExpression();
-            const auto deps = expr.getDependencies();
-            bool allKnown = !deps.empty();
+            const auto& expandedParam = expandedParams[i];
+            const auto deps = expandedParam.getDependencies();
+            const bool isTimeDep = model.getParameters().isTimeDependent(paramNames[i]);
+            bool allKnown = !deps.empty() || isTimeDep;
             for (const auto& dep : deps) {
                 if (paramIndex.find(dep) == paramIndex.end()) {
                     allKnown = false;
@@ -437,8 +444,6 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
                 }
             }
             if (allKnown) {
-                const auto expandedParam = inlineModelFunctions(
-                    expr, model.getFunctions(), paramIndex, obsIndex);
                 pyFuncs << "    expressions[" << i << "] = "
                         << renderExprToPython(expandedParam, paramIndex, obsIndex, helpers);
             } else {
@@ -708,16 +713,19 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         }
         py << "    ], dtype=float)\n\n";
 
-        py << "def dydt_dde(t, species, history_fn, expressions, lags, active_lags):\n";
+        py << "def dydt_dde(t, species, history_fn, parameters, lags, active_lags):\n";
         py << "    \"\"\"DDE right-hand side: species derivatives with constant reaction delays.\"\"\"\n";
+        py << "    expressions = calc_expressions(parameters, t)\n";
         py << "    observables = calc_observables(species, expressions)\n";
         py << "    ratelaws = calc_ratelaws(species, expressions, observables, t)\n";
         py << "    delayed_ratelaws = []\n";
         py << "    for lag, is_active in zip(lags, active_lags):\n";
         py << "        if is_active:\n";
-        py << "            y_del = history_fn(t - lag)\n";
-        py << "            obs_del = calc_observables(y_del, expressions)\n";
-        py << "            delayed_ratelaws.append(calc_ratelaws(y_del, expressions, obs_del, t - lag))\n";
+        py << "            t_del = t - lag\n";
+        py << "            expr_del = calc_expressions(parameters, t_del)\n";
+        py << "            y_del = history_fn(t_del)\n";
+        py << "            obs_del = calc_observables(y_del, expr_del)\n";
+        py << "            delayed_ratelaws.append(calc_ratelaws(y_del, expr_del, obs_del, t_del))\n";
         py << "        else:\n";
         py << "            delayed_ratelaws.append(np.zeros(N_REACTIONS))\n";
         py << "\n";
@@ -818,7 +826,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "            seg_mid = 0.5 * (seg_a + seg_b)\n";
         py << "            active_lags = [seg_mid >= t0 + float(lag) for lag in lags]\n";
         py << "            sol = solve_ivp(\n";
-        py << "                lambda t, y, _al=active_lags: dydt_dde(t, y, history_fn, expressions, lags, _al),\n";
+        py << "                lambda t, y, _al=active_lags: dydt_dde(t, y, history_fn, parameters, lags, _al),\n";
         py << "                (seg_a, seg_b),\n";
         py << "                y_curr,\n";
         py << "                method='RK45',\n";
@@ -842,7 +850,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         // ===== dydt =====
         py << "def dydt(species, t, parameters):\n";
         py << "    \"\"\"ODE right-hand side: species derivatives.\"\"\"\n";
-        py << "    expressions = calc_expressions(parameters)\n";
+        py << "    expressions = calc_expressions(parameters, t)\n";
         py << "    observables = calc_observables(species, expressions)\n";
         py << "    ratelaws = calc_ratelaws(species, expressions, observables, t)\n";
         py << "\n";

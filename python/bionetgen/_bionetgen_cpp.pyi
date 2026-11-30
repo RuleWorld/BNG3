@@ -688,6 +688,7 @@ class io:
         source_metadata: str = "",
         start_time: float = 0.0,
         level: int = 3,
+        algebraic_rules: List[Tuple[str, str]] = [],
     ) -> None:
         """Write model to SBML format."""
         ...

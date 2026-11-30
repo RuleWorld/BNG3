@@ -19,6 +19,7 @@
 #include <antlr4-runtime.h>
 #include "generated/BNGLexer.h"
 #include "generated/BNGParser.h"
+#include "parser/BNGAstVisitor.hpp"
 #include "parser/PatternGraphBuilder.hpp"
 #include "core/Ullmann.hpp"
 #include "engine/NetworkGenerator.hpp"
@@ -99,21 +100,115 @@ bool isInternalFunction(const std::string& name) {
            name.rfind("__rate_rule_neg__", 0) == 0;
 }
 
-bool isInternalPiecewiseBreakpointEvent(const ast::Event& event) {
-    return event.id.rfind("__pw_bp_", 0) == 0;
-}
-
-bool isInternalPiecewiseDiscontParameter(const std::string& name, const ast::Model& model) {
+bool isInternalPiecewiseDiscontName(const std::string& name) {
     static constexpr std::string_view prefix = "__pw_discont";
     if (name.rfind(prefix, 0) != 0) return false;
     for (std::size_t i = prefix.size(); i < name.size(); ++i) {
         if (name[i] != '_') return false;
     }
+    return true;
+}
+
+bool isInternalPiecewiseBreakpointName(const std::string& id) {
+    static constexpr std::string_view prefix = "__pw_bp_";
+    if (id.rfind(prefix, 0) != 0 || id.size() <= prefix.size()) return false;
+    const std::string_view rest = std::string_view(id).substr(prefix.size());
+    const auto allDigits = [](std::string_view sv) {
+        return !sv.empty() && std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+        });
+    };
+    if (allDigits(rest)) return true;
+    if (rest.rfind("s_", 0) == 0) {
+        const std::string_view tail = rest.substr(2);
+        if (tail.size() > 3 &&
+            (tail.substr(tail.size() - 3) == "_hi" ||
+             tail.substr(tail.size() - 3) == "_lo")) {
+            return allDigits(tail.substr(0, tail.size() - 3));
+        }
+    }
+    return false;
+}
+
+bool expressionReferencesIdentifier(const ast::Expression& expr, const std::string& name) {
+    if ((expr.kind() == ast::ExpressionKind::Identifier ||
+         expr.kind() == ast::ExpressionKind::Function ||
+         expr.kind() == ast::ExpressionKind::ObservableRef) &&
+        expr.name() == name) {
+        return true;
+    }
+    for (const auto& arg : expr.args()) {
+        if (expressionReferencesIdentifier(arg, name)) return true;
+    }
+    return false;
+}
+
+bool parameterIsReferencedInModel(const std::string& name, const ast::Model& model) {
+    for (const auto& param : model.getParameters().all()) {
+        if (param.getName() == name) continue;
+        if (expressionReferencesIdentifier(param.getExpression(), name)) return true;
+    }
+    for (const auto& comp : model.getCompartments()) {
+        if (comp.getVolumeExpression().has_value() &&
+            expressionReferencesIdentifier(*comp.getVolumeExpression(), name)) {
+            return true;
+        }
+    }
+    for (const auto& seed : model.getSeedSpecies()) {
+        if (expressionReferencesIdentifier(seed.getAmount(), name)) return true;
+    }
+    for (const auto& func : model.getFunctions()) {
+        if (expressionReferencesIdentifier(func.getExpression(), name)) return true;
+    }
+    for (const auto& rule : model.getReactionRules()) {
+        for (const auto& rate : rule.getRates()) {
+            if (expressionReferencesIdentifier(rate, name)) return true;
+        }
+        if (rule.getDelayExpression().has_value() &&
+            expressionReferencesIdentifier(*rule.getDelayExpression(), name)) {
+            return true;
+        }
+    }
+    for (const auto& event : model.getEvents()) {
+        if (expressionReferencesIdentifier(event.trigger, name)) return true;
+        if (event.delay.has_value() && expressionReferencesIdentifier(*event.delay, name)) {
+            return true;
+        }
+        if (event.priority.has_value() && expressionReferencesIdentifier(*event.priority, name)) {
+            return true;
+        }
+        for (const auto& assignment : event.assignments) {
+            if (expressionReferencesIdentifier(assignment.value, name)) return true;
+        }
+    }
+    return false;
+}
+
+// Synthetic piecewise-discontinuity hints emitted by the SBML atomizer only
+// assign a constant number to an unreferenced __pw_discont* sink parameter.
+// User-authored events (even with a __pw_bp_ prefix) assign observable/model
+// state or referenced parameters and must never be dropped.
+bool isInternalPiecewiseBreakpointEvent(const ast::Event& event, const ast::Model& model) {
+    if (!isInternalPiecewiseBreakpointName(event.id)) return false;
+    if (!event.initialValue || !event.persistent || !event.useValuesFromTriggerTime) return false;
+    if (event.delay.has_value() || event.priority.has_value()) return false;
+    if (event.assignments.size() != 1) return false;
+    const auto& assignment = event.assignments.front();
+    if (!isInternalPiecewiseDiscontName(assignment.target)) return false;
+    if (assignment.value.kind() != ast::ExpressionKind::Number) return false;
+    if (!model.getParameters().contains(assignment.target)) return false;
+    if (parameterIsReferencedInModel(assignment.target, model)) return false;
+    return true;
+}
+
+bool isInternalPiecewiseDiscontParameter(const std::string& name, const ast::Model& model) {
+    if (!isInternalPiecewiseDiscontName(name)) return false;
+    if (parameterIsReferencedInModel(name, model)) return false;
     bool assignedByInternal = false;
     for (const auto& event : model.getEvents()) {
         for (const auto& assignment : event.assignments) {
             if (assignment.target == name) {
-                if (isInternalPiecewiseBreakpointEvent(event)) {
+                if (isInternalPiecewiseBreakpointEvent(event, model)) {
                     assignedByInternal = true;
                 } else {
                     return false;
@@ -122,6 +217,29 @@ bool isInternalPiecewiseDiscontParameter(const std::string& name, const ast::Mod
         }
     }
     return assignedByInternal;
+}
+
+std::unordered_set<std::string> collectAlgebraicResidualFunctions(
+    const ast::Model& model,
+    const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
+    std::unordered_set<std::string> residualFns;
+    for (const auto& [target, residualText] : algebraicRules) {
+        (void)target;
+        const auto parsed = parser::parseExpression(residualText);
+        if ((parsed.kind() == ast::ExpressionKind::Function ||
+             parsed.kind() == ast::ExpressionKind::ObservableRef ||
+             parsed.kind() == ast::ExpressionKind::Identifier) &&
+            parsed.args().empty() &&
+            parsed.name().rfind("__algebraic_residual_", 0) == 0) {
+            for (const auto& func : model.getFunctions()) {
+                if (func.getName() == parsed.name() && func.getArgs().empty()) {
+                    residualFns.insert(func.getName());
+                    break;
+                }
+            }
+        }
+    }
+    return residualFns;
 }
 
 bool isDistribFunction(const std::string& name) {
@@ -158,7 +276,7 @@ bool modelUsesDistrib(const ast::Model& model) {
         if (expressionUsesDistrib(function.getExpression())) return true;
     }
     for (const auto& event : model.getEvents()) {
-        if (isInternalPiecewiseBreakpointEvent(event)) continue;
+        if (isInternalPiecewiseBreakpointEvent(event, model)) continue;
         if (expressionUsesDistrib(event.trigger) ||
             (event.delay && expressionUsesDistrib(*event.delay)) ||
             (event.priority && expressionUsesDistrib(*event.priority))) {
@@ -380,18 +498,25 @@ std::string SbmlWriter::makeValidSBMLId(const std::string& text) {
 SbmlWriter::SymbolIds SbmlWriter::computeSymbolIds(
     const ast::Model& model,
     const engine::GeneratedNetwork* network,
-    const std::vector<ObservableGroup>& groups) {
+    const std::vector<ObservableGroup>& groups,
+    const std::unordered_set<std::string>& algebraicResidualFunctions) {
     SymbolIds result;
     std::unordered_set<std::string> used;
-    if (network) {
-        for (std::size_t i = 0; i < network->species.size(); ++i) {
-            used.insert("S" + std::to_string(i + 1));
+    const std::size_t speciesCount =
+        network ? network->species.size() : model.getSeedSpecies().size();
+    for (std::size_t i = 0; i < speciesCount; ++i) {
+        used.insert("S" + std::to_string(i + 1));
+    }
+    used.insert("time");
+    bool hasDefaultCompartment = false;
+    for (const auto& compartment : model.getCompartments()) {
+        if (makeValidSBMLId(compartment.getName()) == "default") {
+            hasDefaultCompartment = true;
+            break;
         }
     }
-    used.insert("default");
-    used.insert("time");
-    for (const auto& compartment : model.getCompartments()) {
-        used.insert(makeValidSBMLId(compartment.getName()));
+    if (!hasDefaultCompartment) {
+        used.insert("default");
     }
 
     const auto allocate = [&](const std::string& source, const std::string& prefix) {
@@ -408,6 +533,15 @@ SbmlWriter::SymbolIds SbmlWriter::computeSymbolIds(
         return candidate;
     };
 
+    // Compartments share SBML's single model-wide identifier namespace with
+    // generated S1..SN species IDs; allocate a collision-free comp_* ID when
+    // a compartment name collides (e.g. a compartment named S1).
+    for (const auto& compartment : model.getCompartments()) {
+        const auto id = allocate(compartment.getName(), "comp_");
+        result.compartments.emplace(compartment.getName(), id);
+        result.compartments.emplace(makeValidSBMLId(compartment.getName()), id);
+    }
+
     // SBML has one identifier namespace for species and parameters.  Network
     // species are deliberately named S1, S2, ...; preserve parameter names
     // but allocate a stable parameter_* ID when one collides.
@@ -423,6 +557,7 @@ SbmlWriter::SymbolIds SbmlWriter::computeSymbolIds(
                 function.getName(), function.getArgs().size());
         }
         if (function.getArgs().empty() && !isInternalFunction(function.getName()) &&
+            algebraicResidualFunctions.count(function.getName()) == 0 &&
             !expressionContainsImplicitSaturatingMacro(function.getExpression(), model)) {
             const auto id = allocate(function.getName(), "func_");
             result.functions.emplace(function.getName(), id);
@@ -448,7 +583,7 @@ SbmlWriter::SymbolIds SbmlWriter::computeSymbolIds(
         }
     }
     for (const auto& event : model.getEvents()) {
-        if (isInternalPiecewiseBreakpointEvent(event)) continue;
+        if (isInternalPiecewiseBreakpointEvent(event, model)) continue;
         const auto id = allocate(event.id, "event_");
         result.events.emplace(event.id, id);
     }
@@ -509,11 +644,14 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     sbml << std::setprecision(17);
 
     // Compute observable groups (needs network for species matching)
+    const auto algebraicResidualFunctions =
+        collectAlgebraicResidualFunctions(model, options.algebraicRules);
     std::vector<ObservableGroup> groups;
     if (network && options.networksExport) {
         groups = computeObservableGroups(model, *network);
     }
-    const auto symbolIds = computeSymbolIds(model, network, groups);
+    const auto symbolIds = computeSymbolIds(
+        model, network, groups, algebraicResidualFunctions);
 
     // SBML header: current SBML core version by default (L3V2).
     sbml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
@@ -540,22 +678,30 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     sbml << sbml_units::writeUnitDefinitions(compiled, options.level);
 
     // Compartments
-    sbml << writeCompartments(model, network, compiled, options.level);
+    sbml << writeCompartments(model, network, symbolIds, compiled, options.level);
 
     // Species
-    sbml << writeSpecies(model, network, compiled, options.level);
+    sbml << writeSpecies(model, network, symbolIds, compiled, options.level);
 
     // Keep parameters after species and rules before reactions.  This order
     // is accepted by both SBML L2 and L3 and keeps generated documents stable.
-    sbml << writeParameters(model, groups, symbolIds, compiled);
+    sbml << writeParameters(model, groups, symbolIds, compiled, algebraicResidualFunctions);
 
-    // Assignment rules (observables + global functions + dynamic compartments)
+    // Assignment, rate, and algebraic rules
     const bool hasDynamicCompartment = std::any_of(
         model.getCompartments().begin(), model.getCompartments().end(),
         [&](const auto& comp) { return NetWriter::isDynamicCompartment(comp, model); });
-    if ((network && options.networksExport) || hasDynamicCompartment) {
+    const bool hasTimeDependentParam = std::any_of(
+        model.getParameters().all().begin(), model.getParameters().all().end(),
+        [&](const auto& param) {
+            return !isInternalPiecewiseDiscontParameter(param.getName(), model) &&
+                   model.getParameters().isTimeDependent(param.getName());
+        });
+    if ((network && options.networksExport) || hasDynamicCompartment ||
+        hasTimeDependentParam || !options.algebraicRules.empty()) {
         sbml << writeAssignmentRules(
-            model, groups, symbolIds, options.networksExport ? network : nullptr);
+            model, groups, symbolIds, options.networksExport ? network : nullptr,
+            options.algebraicRules, algebraicResidualFunctions);
     }
 
     // Reactions
@@ -588,9 +734,17 @@ std::string SbmlWriter::writeSourceMetadata(const std::string& payload) {
 
 std::string SbmlWriter::writeCompartments(
     const ast::Model& model, const engine::GeneratedNetwork* network,
-    const compile::CompiledModel& compiled, int level) {
+    const SymbolIds& symbolIds, const compile::CompiledModel& compiled, int level) {
     std::ostringstream sbml;
     sbml << std::setprecision(17);
+
+    const auto compartmentId = [&](const std::string& name) -> std::string {
+        if (const auto it = symbolIds.compartments.find(name);
+            it != symbolIds.compartments.end()) {
+            return it->second;
+        }
+        return makeValidSBMLId(name);
+    };
 
     bool needsDefault = model.getCompartments().empty();
     if (network) {
@@ -606,7 +760,7 @@ std::string SbmlWriter::writeCompartments(
     sbml << "    <listOfCompartments>\n";
     bool defaultDeclared = false;
     for (const auto& comp : model.getCompartments()) {
-        defaultDeclared = defaultDeclared || makeValidSBMLId(comp.getName()) == "default";
+        defaultDeclared = defaultDeclared || compartmentId(comp.getName()) == "default";
     }
     // writeSpecies assigns unlocated species to this unit-volume compartment,
     // including generated species that are absent from the seed list.
@@ -615,7 +769,7 @@ std::string SbmlWriter::writeCompartments(
     }
     for (const auto& comp : model.getCompartments()) {
         const bool dynamicComp = NetWriter::isDynamicCompartment(comp, model);
-        sbml << "      <compartment id=\"" << makeValidSBMLId(comp.getName())
+        sbml << "      <compartment id=\"" << compartmentId(comp.getName())
              << "\" name=\"" << escapeXml(comp.getName())
              << "\" spatialDimensions=\"" << comp.getDimension()
              << "\" size=\"" << comp.getVolume()
@@ -623,7 +777,7 @@ std::string SbmlWriter::writeCompartments(
              << sbml_units::attribute(compiled, comp.getUnitName());
 
         if (!comp.getParent().empty() && level < 3) {
-            sbml << " outside=\"" << makeValidSBMLId(comp.getParent()) << "\"";
+            sbml << " outside=\"" << compartmentId(comp.getParent()) << "\"";
         }
 
         if (!comp.getParent().empty() && level >= 3) {
@@ -634,7 +788,7 @@ std::string SbmlWriter::writeCompartments(
             sbml << ">\n"
                  << "        <annotation><bng:outside "
                     "xmlns:bng=\"https://bionetgen.org/sbml\">"
-                 << escapeXml(makeValidSBMLId(comp.getParent()))
+                 << escapeXml(compartmentId(comp.getParent()))
                  << "</bng:outside></annotation>\n"
                  << "      </compartment>\n";
         } else {
@@ -649,7 +803,8 @@ std::string SbmlWriter::writeParameters(
     const ast::Model& model,
     const std::vector<ObservableGroup>& groups,
     const SymbolIds& symbolIds,
-    const compile::CompiledModel& compiled) {
+    const compile::CompiledModel& compiled,
+    const std::unordered_set<std::string>& algebraicResidualFunctions) {
     std::ostringstream sbml;
     sbml << std::setprecision(17);
     bool hasParameters = !groups.empty();
@@ -664,6 +819,7 @@ std::string SbmlWriter::writeParameters(
     if (!hasParameters) {
         for (const auto& func : model.getFunctions()) {
             if (func.getArgs().empty() && !isInternalFunction(func.getName()) &&
+                algebraicResidualFunctions.count(func.getName()) == 0 &&
                 !expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
                 hasParameters = true;
                 break;
@@ -676,7 +832,7 @@ std::string SbmlWriter::writeParameters(
 
     std::unordered_set<std::string> eventParameters;
     for (const auto& event : model.getEvents()) {
-        if (isInternalPiecewiseBreakpointEvent(event)) continue;
+        if (isInternalPiecewiseBreakpointEvent(event, model)) continue;
         for (const auto& assignment : event.assignments) {
             eventParameters.insert(assignment.target);
         }
@@ -699,18 +855,20 @@ std::string SbmlWriter::writeParameters(
         }
     }
 
-    // An event can update a model parameter, so that parameter cannot be
-    // declared constant in the consuming SBML document.
+    // An event or clock expression can update a model parameter, so that
+    // parameter cannot be declared constant in the consuming SBML document.
     for (const auto& param : model.getParameters().all()) {
         if (isInternalPiecewiseDiscontParameter(param.getName(), model)) continue;
         const auto idIt = symbolIds.parameters.find(param.getName());
         const auto id = idIt == symbolIds.parameters.end()
             ? makeValidSBMLId(param.getName()) : idIt->second;
+        const bool isTimeDependent = model.getParameters().isTimeDependent(param.getName());
         sbml << "      <parameter id=\"" << id
              << "\" name=\"" << escapeXml(param.getName())
              << "\" value=\"" << param.getValue()
              << "\" constant=\""
-             << (eventParameters.count(param.getName()) == 0 ? "true" : "false")
+             << ((eventParameters.count(param.getName()) == 0 && !isTimeDependent)
+                     ? "true" : "false")
              << "\""
              << sbml_units::attribute(compiled, param.getUnitName()) << "/>\n";
     }
@@ -725,6 +883,7 @@ std::string SbmlWriter::writeParameters(
     // Global functions (no args) as non-constant parameters
     for (const auto& func : model.getFunctions()) {
         if (func.getArgs().empty() && !isInternalFunction(func.getName()) &&
+            algebraicResidualFunctions.count(func.getName()) == 0 &&
             !expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
             const auto idIt = symbolIds.functions.find(func.getName());
             const auto id = idIt == symbolIds.functions.end()
@@ -741,11 +900,20 @@ std::string SbmlWriter::writeParameters(
 
 std::string SbmlWriter::writeSpecies(
     const ast::Model& model, const engine::GeneratedNetwork* network,
-    const compile::CompiledModel& compiled, int level) {
+    const SymbolIds& symbolIds, const compile::CompiledModel& compiled, int level) {
     std::ostringstream sbml;
     sbml << std::setprecision(17);
     const std::size_t speciesCount = network ? network->species.size() : model.getSeedSpecies().size();
     if (speciesCount == 0) return {};
+
+    const auto compartmentId = [&](const std::string& name) -> std::string {
+        if (name.empty()) return "default";
+        if (const auto it = symbolIds.compartments.find(name);
+            it != symbolIds.compartments.end()) {
+            return it->second;
+        }
+        return makeValidSBMLId(name);
+    };
 
     sbml << "    <listOfSpecies>\n";
 
@@ -753,12 +921,11 @@ std::string SbmlWriter::writeSpecies(
         for (std::size_t i = 0; i < network->species.size(); ++i) {
             const auto& species = network->species.get(i);
             std::string speciesId = "S" + std::to_string(i + 1);
-            std::string compartmentId = species.getCompartment().empty()
-                ? "default" : makeValidSBMLId(species.getCompartment());
+            std::string compId = compartmentId(species.getCompartment());
 
             sbml << "      <species id=\"" << speciesId
                  << "\" name=\"" << escapeXml(species.getSpeciesGraph().toString())
-                 << "\" compartment=\"" << compartmentId
+                 << "\" compartment=\"" << compId
                  << "\" initialAmount=\"" << species.getAmount()
                  << "\" hasOnlySubstanceUnits=\"true\""
                  // Unit-aware generated networks are lowered to item counts;
@@ -780,8 +947,7 @@ std::string SbmlWriter::writeSpecies(
         for (std::size_t i = 0; i < model.getSeedSpecies().size(); ++i) {
             const auto& seed = model.getSeedSpecies()[i];
             std::string speciesId = "S" + std::to_string(i + 1);
-            std::string compartmentId = seed.getCompartment().empty()
-                ? "default" : makeValidSBMLId(seed.getCompartment());
+            std::string compId = compartmentId(seed.getCompartment());
 
             auto amountValue = seed.getAmount().evaluate([&](const std::string& name) {
                 return model.getParameters().evaluate(name);
@@ -795,7 +961,7 @@ std::string SbmlWriter::writeSpecies(
 
             sbml << "      <species id=\"" << speciesId
                  << "\" name=\"" << escapeXml(seed.getPattern())
-                 << "\" compartment=\"" << compartmentId
+                 << "\" compartment=\"" << compId
                  << "\" initialAmount=\"" << amountValue
                  << "\" hasOnlySubstanceUnits=\"true\""
                  << (sbml_units::enabled(compiled)
@@ -820,11 +986,21 @@ std::string SbmlWriter::writeAssignmentRules(
     const ast::Model& model,
     const std::vector<ObservableGroup>& groups,
     const SymbolIds& symbolIds,
-    const engine::GeneratedNetwork* network) {
+    const engine::GeneratedNetwork* network,
+    const std::vector<std::pair<std::string, std::string>>& algebraicRules,
+    const std::unordered_set<std::string>& algebraicResidualFunctions) {
     std::ostringstream sbml;
     sbml << std::setprecision(17);
 
-    bool hasRules = !groups.empty();
+    const auto compartmentId = [&](const std::string& name) -> std::string {
+        if (const auto it = symbolIds.compartments.find(name);
+            it != symbolIds.compartments.end()) {
+            return it->second;
+        }
+        return makeValidSBMLId(name);
+    };
+
+    bool hasRules = !groups.empty() || !algebraicRules.empty();
     if (!hasRules) {
         for (const auto& comp : model.getCompartments()) {
             if (NetWriter::isDynamicCompartment(comp, model) &&
@@ -834,11 +1010,31 @@ std::string SbmlWriter::writeAssignmentRules(
             }
         }
     }
-    for (const auto& func : model.getFunctions()) {
-        if (func.getArgs().empty() && !isInternalFunction(func.getName()) &&
-            !expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
-            hasRules = true;
-            break;
+    if (!hasRules) {
+        for (const auto& param : model.getParameters().all()) {
+            if (!isInternalPiecewiseDiscontParameter(param.getName(), model) &&
+                model.getParameters().isTimeDependent(param.getName())) {
+                hasRules = true;
+                break;
+            }
+        }
+    }
+    if (!hasRules) {
+        for (const auto& func : model.getFunctions()) {
+            if (func.getArgs().empty() && !isInternalFunction(func.getName()) &&
+                algebraicResidualFunctions.count(func.getName()) == 0 &&
+                !expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
+                hasRules = true;
+                break;
+            }
+        }
+    }
+    if (!hasRules && network != nullptr) {
+        for (const auto& rxn : network->reactions.all()) {
+            if (exportedRateRule(model, rxn).has_value()) {
+                hasRules = true;
+                break;
+            }
         }
     }
     if (!hasRules) return {};
@@ -851,9 +1047,25 @@ std::string SbmlWriter::writeAssignmentRules(
             !comp.getVolumeExpression().has_value()) {
             continue;
         }
-        sbml << "      <assignmentRule variable=\"" << makeValidSBMLId(comp.getName()) << "\">\n";
+        sbml << "      <assignmentRule variable=\"" << compartmentId(comp.getName()) << "\">\n";
         sbml << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
         sbml << exprToMathML(*comp.getVolumeExpression(), "          ", symbolIds);
+        sbml << "        </math>\n";
+        sbml << "      </assignmentRule>\n";
+    }
+
+    // Time-dependent parameter assignment rules
+    for (const auto& param : model.getParameters().all()) {
+        if (isInternalPiecewiseDiscontParameter(param.getName(), model) ||
+            !model.getParameters().isTimeDependent(param.getName())) {
+            continue;
+        }
+        const auto idIt = symbolIds.parameters.find(param.getName());
+        const auto id = idIt == symbolIds.parameters.end()
+            ? makeValidSBMLId(param.getName()) : idIt->second;
+        sbml << "      <assignmentRule variable=\"" << id << "\">\n";
+        sbml << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
+        sbml << exprToMathML(param.getExpression(), "          ", symbolIds);
         sbml << "        </math>\n";
         sbml << "      </assignmentRule>\n";
     }
@@ -903,6 +1115,7 @@ std::string SbmlWriter::writeAssignmentRules(
     // Global function assignment rules (functions with no arguments)
     for (const auto& func : model.getFunctions()) {
         if (!func.getArgs().empty() || isInternalFunction(func.getName()) ||
+            algebraicResidualFunctions.count(func.getName()) != 0 ||
             expressionContainsImplicitSaturatingMacro(func.getExpression(), model)) {
             continue;
         }
@@ -936,6 +1149,24 @@ std::string SbmlWriter::writeAssignmentRules(
         }
     }
 
+    // Preserve SBML algebraic rules (DAE constraints) directly in <listOfRules>.
+    // Expand residual helper functions and resolve single-species observables
+    // to their species IDs so both independent SBML consumers and BNG3
+    // round-trip re-import see the algebraic variables directly.
+    if (!algebraicRules.empty()) {
+        const ast::ModelFunctionEvaluator evaluator(model);
+        for (const auto& [target, residualText] : algebraicRules) {
+            (void)target;
+            const auto parsed = parser::parseExpression(residualText);
+            const auto expanded = evaluator.expandFunctions(parsed);
+            sbml << "      <algebraicRule>\n";
+            sbml << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
+            sbml << exprToMathML(expanded, "          ", symbolIds, /*preferSpecies=*/true);
+            sbml << "        </math>\n";
+            sbml << "      </algebraicRule>\n";
+        }
+    }
+
     sbml << "    </listOfRules>\n";
     return sbml.str();
 }
@@ -951,7 +1182,7 @@ std::string SbmlWriter::writeEvents(
     std::vector<const ast::Event*> exportedEvents;
     exportedEvents.reserve(allEvents.size());
     for (const auto& event : allEvents) {
-        if (!isInternalPiecewiseBreakpointEvent(event)) {
+        if (!isInternalPiecewiseBreakpointEvent(event, model)) {
             exportedEvents.push_back(&event);
         }
     }
@@ -1302,10 +1533,20 @@ std::vector<SbmlWriter::ObservableGroup> SbmlWriter::computeObservableGroups(
         // MathML and cannot also be an assignment-rule variable.
         usedIds.insert("time");
         // Compartments share SBML's single model-wide identifier namespace
-        // with the variables targeted by assignment rules; an observable
-        // whose BNGL name matches a compartment needs a distinct rule ID.
+        // with the variables targeted by assignment rules; reserve both the
+        // raw and collision-disambiguated compartment IDs so an observable
+        // cannot collide with them.
         for (const auto& compartment : model.getCompartments()) {
-            usedIds.insert(makeValidSBMLId(compartment.getName()));
+            const std::string base = makeValidSBMLId(compartment.getName());
+            std::string compId = base;
+            if (usedIds.count(compId) != 0) {
+                compId = "comp_" + base;
+                std::size_t suffix = 2;
+                while (usedIds.count(compId) != 0) {
+                    compId = "comp_" + base + "_" + std::to_string(suffix++);
+                }
+            }
+            usedIds.insert(compId);
         }
         for (const auto& parameter : model.getParameters().all()) {
             usedIds.insert(makeValidSBMLId(parameter.getName()));
@@ -1433,6 +1674,9 @@ std::string SbmlWriter::exprToMathML(
                     id = symbolIds.observableSpecies.at(node.name());
                 } else if (const auto it = symbolIds.observables.find(node.name());
                            it != symbolIds.observables.end()) {
+                    id = it->second;
+                } else if (const auto it = symbolIds.compartments.find(node.name());
+                           it != symbolIds.compartments.end()) {
                     id = it->second;
                 }
                 out << ind << "<ci> " << escapeXml(id) << " </ci>\n";
@@ -1816,7 +2060,10 @@ std::string SbmlWriter::exprToMathML(
                 // Reference to zero-argument model-defined function or observable
                 std::string id = funcName;
                 if (node.kind() == ast::ExpressionKind::ObservableRef) {
-                    if (const auto it = symbolIds.observables.find(funcName);
+                    if (preferSpecies &&
+                        symbolIds.observableSpecies.count(funcName) != 0) {
+                        id = symbolIds.observableSpecies.at(funcName);
+                    } else if (const auto it = symbolIds.observables.find(funcName);
                         it != symbolIds.observables.end()) {
                         id = it->second;
                     } else if (const auto it = symbolIds.functions.find(funcName);
@@ -1826,11 +2073,17 @@ std::string SbmlWriter::exprToMathML(
                 } else if (const auto it = symbolIds.functions.find(funcName);
                            it != symbolIds.functions.end()) {
                     id = it->second;
+                } else if (preferSpecies &&
+                           symbolIds.observableSpecies.count(funcName) != 0) {
+                    id = symbolIds.observableSpecies.at(funcName);
                 } else if (const auto it = symbolIds.observables.find(funcName);
                            it != symbolIds.observables.end()) {
                     id = it->second;
                 } else if (const auto it = symbolIds.parameters.find(funcName);
                            it != symbolIds.parameters.end()) {
+                    id = it->second;
+                } else if (const auto it = symbolIds.compartments.find(funcName);
+                           it != symbolIds.compartments.end()) {
                     id = it->second;
                 }
                 out << ind << "<ci> " << escapeXml(id) << " </ci>\n";

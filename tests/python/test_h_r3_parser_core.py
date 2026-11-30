@@ -590,9 +590,9 @@ end model
     assert elapsed < 5.0, f"Rule symmetry computation regressed: {elapsed:.2f}s"
     assert net.num_reactions == 2
     by_rule = dict(zip(net.reaction_rules, net.reaction_factors))
-    assert by_rule["R2"] == pytest.approx(0.25, rel=1e-12)
+    assert by_rule["R2"] == pytest.approx(0.25, rel=1e-12, abs=0.0)
     expected_hi = 1.0 / (float(math.factorial(20)) * float(math.factorial(15)))
-    assert by_rule["R1"] == pytest.approx(expected_hi, rel=1e-12)
+    assert by_rule["R1"] == pytest.approx(expected_hi, rel=1e-12, abs=0.0)
 
 
 def test_cross_volume_totalrate_and_species_prefix_replacement_rules() -> None:

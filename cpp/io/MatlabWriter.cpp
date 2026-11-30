@@ -502,17 +502,26 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
 
     // ===== Nested function: calc_expressions =====
     m << "%% Calculate expressions from parameters\n";
-    m << "function expressions = calc_expressions(parameters)\n";
+    m << "function expressions = calc_expressions(parameters, t)\n";
+    m << "    if nargin < 2\n";
+    m << "        t = 0;\n";
+    m << "    end\n";
     m << "    expressions = zeros(" << paramNames.size() << ", 1);\n";
     {
         const auto& allParams = model.getParameters().all();
+        std::vector<ast::Expression> expandedParams;
+        expandedParams.reserve(paramNames.size());
+        for (std::size_t i = 0; i < paramNames.size(); ++i) {
+            expandedParams.push_back(inlineModelFunctions(
+                allParams[i].getExpression(), model.getFunctions(), paramIndex, obsIndex));
+        }
         // Topological order so derived parameters evaluate after their dependencies
         std::vector<int> state(paramNames.size(), 0);
         std::vector<std::size_t> order;
         std::function<void(std::size_t)> visit = [&](std::size_t idx) {
             if (state[idx] != 0) return;
             state[idx] = 1;
-            for (const auto& dep : allParams[idx].getExpression().getDependencies()) {
+            for (const auto& dep : expandedParams[idx].getDependencies()) {
                 auto it = paramIndex.find(dep);
                 if (it != paramIndex.end()) visit(it->second);
             }
@@ -521,9 +530,10 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
         };
         for (std::size_t i = 0; i < paramNames.size(); ++i) visit(i);
         for (const std::size_t i : order) {
-            const auto& expr = allParams[i].getExpression();
-            const auto deps = expr.getDependencies();
-            bool allKnown = !deps.empty();
+            const auto& expandedParam = expandedParams[i];
+            const auto deps = expandedParam.getDependencies();
+            const bool isTimeDep = model.getParameters().isTimeDependent(paramNames[i]);
+            bool allKnown = !deps.empty() || isTimeDep;
             for (const auto& dep : deps) {
                 if (paramIndex.find(dep) == paramIndex.end()) {
                     allKnown = false;
@@ -531,8 +541,6 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
                 }
             }
             if (allKnown) {
-                const auto expandedParam = inlineModelFunctions(
-                    expr, model.getFunctions(), paramIndex, obsIndex);
                 m << "    expressions(" << (i + 1) << ") = "
                   << renderExprToMatlab(expandedParam, paramIndex, obsIndex)
                   << "; % " << sanitizeMatlabComment(paramNames[i]) << "\n";
@@ -705,15 +713,17 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
         // ===== Nested function: calc_species_deriv_dde =====
         m << "%% Species derivative function with constant reaction delays\n";
         m << "function Dspecies = calc_species_deriv_dde(t, species, Z, parameters, t0, lags)\n";
-        m << "    expressions = calc_expressions(parameters);\n";
+        m << "    expressions = calc_expressions(parameters, t);\n";
         m << "    observables = calc_observables(species, parameters);\n";
         m << "    ratelaws = calc_ratelaws(species, expressions, observables, t);\n";
         m << "    delayed_ratelaws = zeros(" << nRxns << ", " << lagExprs.size() << ");\n";
         m << "    for lag_i = 1:" << lagExprs.size() << "\n";
         m << "        if (t >= t0 + lags(lag_i))\n";
+        m << "            t_del = t - lags(lag_i);\n";
+        m << "            expr_del = calc_expressions(parameters, t_del);\n";
         m << "            y_del = Z(:, lag_i);\n";
         m << "            obs_del = calc_observables(y_del, parameters);\n";
-        m << "            delayed_ratelaws(:, lag_i) = calc_ratelaws(y_del, expressions, obs_del, t - lags(lag_i));\n";
+        m << "            delayed_ratelaws(:, lag_i) = calc_ratelaws(y_del, expr_del, obs_del, t_del);\n";
         m << "        end\n";
         m << "    end\n\n";
         m << "    Dspecies = zeros(" << nSpecies << ", 1);\n\n";
@@ -762,7 +772,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
         // ===== Nested function: calc_species_deriv =====
         m << "%% Species derivative function\n";
         m << "function Dspecies = calc_species_deriv(t, species, parameters)\n";
-        m << "    expressions = calc_expressions(parameters);\n";
+        m << "    expressions = calc_expressions(parameters, t);\n";
         m << "    observables = calc_observables(species, parameters);\n";
         m << "    ratelaws = calc_ratelaws(species, expressions, observables, t);\n\n";
         m << "    Dspecies = zeros(" << nSpecies << ", 1);\n\n";

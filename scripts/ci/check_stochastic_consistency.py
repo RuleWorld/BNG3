@@ -1035,13 +1035,19 @@ def _compare_trace(
     resolution = (
         DEGENERATE_RESOLUTION_K / batch_size * np.maximum(1.0, np.abs(reference))
     )
+    non_finite = (
+        (~np.isfinite(mean))
+        | (~np.isfinite(sd))
+        | (~np.isfinite(reference))
+        | (sd < 0.0)
+    )
     band = (
         k_sigma * standard_error
         + tolerance
         + representation
         + np.where(standard_error > 0.0, 0.0, resolution)
     )
-    violation = np.abs(deviation) > band
+    violation = non_finite | (np.abs(deviation) > band)
     # A point whose ensemble mean is of the order of its own standard error is
     # dominated by a handful of rare trajectories; the pointwise standard
     # deviation is then not a reliable estimate of the spread (a sample of one
@@ -1051,9 +1057,17 @@ def _compare_trace(
     reliable = (standard_error <= 0.0) | (
         standard_error <= UNRELIABLE_RELATIVE_SE * np.abs(mean)
     )
-    decisive = violation & reliable
+    decisive = non_finite | (violation & reliable)
     with np.errstate(divide="ignore", invalid="ignore"):
-        z = np.where(standard_error > 0.0, deviation / standard_error, 0.0)
+        z = np.where(
+            non_finite,
+            np.inf,
+            np.where(
+                standard_error > 0.0,
+                deviation / standard_error,
+                np.where(violation, np.inf, 0.0),
+            ),
+        )
     return {
         "points": int(mean.size),
         "violations": int(violation.sum()),
@@ -1811,27 +1825,77 @@ def _gpu_cpu_agreement(
     worst = ""
     worst_gap = 0.0
     worst_gap_observable = ""
+    has_invalid = False
     for name in gpu["observable_names"]:
         gpu_mean = np.asarray(gpu["observable_means"][name], dtype=float)
         cpu_mean = np.asarray(cpu["observable_means"][name], dtype=float)
         gpu_sd = np.asarray(gpu["observable_stds"][name], dtype=float)
         cpu_sd = np.asarray(cpu["observable_stds"][name], dtype=float)
-        pooled = np.sqrt((gpu_sd**2 + cpu_sd**2) / batch)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            z = np.where(pooled > 0.0, (gpu_mean - cpu_mean) / pooled, 0.0)
-        if z.size and float(np.max(np.abs(z))) > max_abs_z:
-            max_abs_z = float(np.max(np.abs(z)))
+        if not (
+            gpu_mean.shape == cpu_mean.shape == gpu_sd.shape == cpu_sd.shape
+        ):
+            return {
+                "id": case_id,
+                "status": "error",
+                "reason": (
+                    f"the GPU and CPU runs disagree on trace length for observable {name!r}"
+                ),
+            }
+        non_finite = (
+            (~np.isfinite(gpu_mean))
+            | (~np.isfinite(cpu_mean))
+            | (~np.isfinite(gpu_sd))
+            | (~np.isfinite(cpu_sd))
+            | (gpu_sd < 0.0)
+            | (cpu_sd < 0.0)
+        )
+        if np.any(non_finite):
+            has_invalid = True
+            max_abs_z = math.inf
             worst = name
+            worst_gap = math.inf
+            worst_gap_observable = name
+            continue
+        pooled = np.sqrt((gpu_sd**2 + cpu_sd**2) / batch)
+        diff = np.abs(gpu_mean - cpu_mean)
+        # When both ensembles report zero variance (e.g. deterministic or
+        # collapsed traces), the means must still agree within float32
+        # representation precision; contradictory traces fail with z = inf.
+        rep_tol = FLOAT32_EPS * np.maximum(
+            1.0, np.maximum(np.abs(gpu_mean), np.abs(cpu_mean))
+        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = np.where(
+                pooled > 0.0,
+                diff / pooled,
+                np.where(diff <= rep_tol, 0.0, np.inf),
+            )
+        if z.size:
+            obs_max_z = float(np.max(np.abs(z)))
+            if not math.isfinite(obs_max_z) or obs_max_z > max_abs_z:
+                max_abs_z = obs_max_z
+                worst = name
         # The raw gap between the two ensemble means, in units of the pooled
         # ensemble standard deviation, at the last time point.
         if gpu_sd.size:
             scale = float(np.sqrt(gpu_sd[-1] ** 2 + cpu_sd[-1] ** 2))
             gap = abs(float(gpu_mean[-1]) - float(cpu_mean[-1]))
-            if scale > 0 and gap / scale > worst_gap:
-                worst_gap = gap / scale
+            if scale > 0.0:
+                rel_gap = gap / scale
+            elif gap <= float(rep_tol[-1]):
+                rel_gap = 0.0
+            else:
+                rel_gap = math.inf
+            if not math.isfinite(rel_gap) or rel_gap > worst_gap:
+                worst_gap = rel_gap
                 worst_gap_observable = name
     gpu_sim = float(gpu.get("sim_time_ms", 0.0))
     cpu_sim = float(cpu.get("sim_time_ms", 0.0))
+    passed = (
+        not has_invalid
+        and math.isfinite(max_abs_z)
+        and max_abs_z <= options.parity_z_limit
+    )
     return {
         "id": case_id,
         "status": "ok",
@@ -1843,7 +1907,7 @@ def _gpu_cpu_agreement(
         "final_mean_gap_in_sd": worst_gap,
         "final_mean_gap_observable": worst_gap_observable,
         "z_limit": options.parity_z_limit,
-        "passed": max_abs_z <= options.parity_z_limit,
+        "passed": passed,
         "gpu_sim_time_ms": gpu_sim,
         "cpu_sim_time_ms": cpu_sim,
         "gpu_total_wall_time_ms": float(gpu.get("total_wall_time_ms", 0.0)),
