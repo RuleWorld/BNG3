@@ -13,7 +13,6 @@ import pytest
 
 import bionetgen
 
-
 BASE_BNGL = """begin model
 begin parameters
   k 1
@@ -141,7 +140,9 @@ def test_sbml_export_preserves_coupled_and_concentration_algebraic_rules(
     total = 4.5
     expected_x = (total + math.sqrt(total * total - 4.0)) / 2.0
     expected_y = 1.0 / expected_x
-    assert coupled_native.observables["x_amt"][-1] == pytest.approx(expected_x, abs=1e-6)
+    assert coupled_native.observables["x_amt"][-1] == pytest.approx(
+        expected_x, abs=1e-6
+    )
     assert coupled_re.observables["x_amt"][-1] == pytest.approx(expected_x, abs=1e-6)
     assert coupled_re.observables["y_amt"][-1] == pytest.approx(expected_y, abs=1e-6)
 
@@ -552,15 +553,19 @@ def test_gpu_cpu_parity_comparator_rejects_zero_variance_mismatch_and_nan(
     cpu_trace = trace(10.0, 0.0)
     cpp = bionetgen._bionetgen_cpp
 
-    with patch.object(gate, "_run_gpu_batch", return_value=trace(10.0, 0.0)), patch.object(
-        gate, "_run_cpu_batch", return_value=cpu_trace
+    with (
+        patch.object(gate, "_run_gpu_batch", return_value=trace(10.0, 0.0)),
+        patch.object(gate, "_run_cpu_batch", return_value=cpu_trace),
     ):
-        same = gate._gpu_cpu_agreement({"path": str(xml_path), "id": "00001"}, cpp, opts)
+        same = gate._gpu_cpu_agreement(
+            {"path": str(xml_path), "id": "00001"}, cpp, opts
+        )
     assert same["passed"] is True
     assert same["max_abs_z"] == 0.0
 
-    with patch.object(gate, "_run_gpu_batch", return_value=trace(80.0, 0.0)), patch.object(
-        gate, "_run_cpu_batch", return_value=cpu_trace
+    with (
+        patch.object(gate, "_run_gpu_batch", return_value=trace(80.0, 0.0)),
+        patch.object(gate, "_run_cpu_batch", return_value=cpu_trace),
     ):
         wrong_frozen = gate._gpu_cpu_agreement(
             {"path": str(xml_path), "id": "00001"}, cpp, opts
@@ -568,17 +573,19 @@ def test_gpu_cpu_parity_comparator_rejects_zero_variance_mismatch_and_nan(
     assert wrong_frozen["passed"] is False
     assert math.isinf(wrong_frozen["max_abs_z"])
 
-    with patch.object(
-        gate, "_run_gpu_batch", return_value=trace(float("nan"), 0.0)
-    ), patch.object(gate, "_run_cpu_batch", return_value=cpu_trace):
+    with (
+        patch.object(gate, "_run_gpu_batch", return_value=trace(float("nan"), 0.0)),
+        patch.object(gate, "_run_cpu_batch", return_value=cpu_trace),
+    ):
         nan_res = gate._gpu_cpu_agreement(
             {"path": str(xml_path), "id": "00001"}, cpp, opts
         )
     assert nan_res["passed"] is False
     assert math.isinf(nan_res["max_abs_z"])
 
-    with patch.object(gate, "_run_gpu_batch", return_value=trace(80.0, 1.0)), patch.object(
-        gate, "_run_cpu_batch", return_value=cpu_trace
+    with (
+        patch.object(gate, "_run_gpu_batch", return_value=trace(80.0, 1.0)),
+        patch.object(gate, "_run_cpu_batch", return_value=cpu_trace),
     ):
         finite_var = gate._gpu_cpu_agreement(
             {"path": str(xml_path), "id": "00001"}, cpp, opts

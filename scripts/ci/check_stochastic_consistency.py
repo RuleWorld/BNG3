@@ -1831,9 +1831,7 @@ def _gpu_cpu_agreement(
         cpu_mean = np.asarray(cpu["observable_means"][name], dtype=float)
         gpu_sd = np.asarray(gpu["observable_stds"][name], dtype=float)
         cpu_sd = np.asarray(cpu["observable_stds"][name], dtype=float)
-        if not (
-            gpu_mean.shape == cpu_mean.shape == gpu_sd.shape == cpu_sd.shape
-        ):
+        if not (gpu_mean.shape == cpu_mean.shape == gpu_sd.shape == cpu_sd.shape):
             return {
                 "id": case_id,
                 "status": "error",
