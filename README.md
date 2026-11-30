@@ -2,12 +2,13 @@
 
 [![CI](https://github.com/RuleWorld/BNG3/actions/workflows/ci.yml/badge.svg)](https://github.com/RuleWorld/BNG3/actions/workflows/ci.yml)
 [![Cross-tool parity](https://github.com/RuleWorld/BNG3/actions/workflows/parity.yml/badge.svg)](https://github.com/RuleWorld/BNG3/actions/workflows/parity.yml)
+[![PyPI](https://img.shields.io/pypi/v/bionetgen?include_prereleases&label=PyPI)](https://pypi.org/project/bionetgen/3.0.0a1/)
 [![Pre-release](https://img.shields.io/github/v/release/RuleWorld/BNG3?include_prereleases&label=pre-release)](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **BioNetGen 3 (BNG3)** is a unified, Python-first C++ platform for rule-based modeling and simulation of biochemical reaction systems. It is built for systems biologists, computational modelers, and tool developers who write models in the BioNetGen Language (BNGL) or import kinetic models from SBML and want in-process network generation, ODE/SSA/PLA/PSA simulation, network-free simulation, parameter scans, sensitivity analysis, and model export without requiring Perl.
 
-> **Maturity & distribution status:** The latest published release is the **`v3.0.0a1` alpha pre-release** on [GitHub Releases](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1) (commit `8482215c`). BNG3 is **not yet published on PyPI**: running `pip install bionetgen` today resolves to legacy PyBioNetGen `0.8.7`. See [Installation](#installation) below for verified BNG3 install commands.
+> **Maturity & distribution status:** The latest published release is the **`3.0.0a1` alpha pre-release**, available on [PyPI](https://pypi.org/project/bionetgen/3.0.0a1/) and [GitHub Releases](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1). Because `3.0.0a1` is a pre-release, plain `pip install bionetgen` still resolves to legacy PyBioNetGen `0.8.7`; install BNG3 from PyPI with `pip install --pre "bionetgen>=3.0.0a1"` (or pin `bionetgen<3` to stay on PyBioNetGen explicitly). See [Installation](#installation) below.
 
 ## How BNG3 Relates to BNG2, PyBioNetGen, and NFsim
 
@@ -21,38 +22,30 @@ BioNetGen 3 consolidates three historically separate RuleWorld projects into one
 
 Choose the route that matches your workflow. Python `3.9`–`3.14` is supported for pre-built wheels; the default installation requires no Perl and no compiler.
 
-### 1. Pre-built Python wheel (`v3.0.0a1` pre-release — recommended)
+### 1. Install from PyPI (`3.0.0a1` pre-release — recommended)
 
-Download or install the matching wheel directly from the [`v3.0.0a1` GitHub Release](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1). Pre-built wheels are published for CPython **3.9, 3.10, 3.11, 3.12, 3.13, and 3.14** on:
+Install the latest BNG3 pre-release directly from [PyPI](https://pypi.org/project/bionetgen/3.0.0a1/):
+
+```bash
+python -m pip install --pre "bionetgen>=3.0.0a1"
+bionetgen --version
+```
+
+Pre-built wheels are published on PyPI (and mirrored on the [`v3.0.0a1` GitHub Release](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1)) for CPython **3.9, 3.10, 3.11, 3.12, 3.13, and 3.14** on:
 
 | Platform | Wheel tag |
 | --- | --- |
 | Linux (x86_64, glibc >= 2.28) | `manylinux_2_27_x86_64.manylinux_2_28_x86_64` |
+| Linux (aarch64, glibc >= 2.28) | `manylinux_2_26_aarch64.manylinux_2_28_aarch64` |
 | macOS Apple Silicon (11.0+) | `macosx_11_0_arm64` |
 | macOS Intel (11.0+) | `macosx_11_0_x86_64` |
 | Windows (64-bit) | `win_amd64` |
 
-*(Linux `aarch64` wheels and CLI archives are added on post-`v3.0.0a1` `main` for the next release; `v3.0.0a1` itself covers the 4 targets above. `musllinux` and 32-bit platforms require building from source.)*
+*(`musllinux` and 32-bit platforms fall back to the `bionetgen-3.0.0a1.tar.gz` source distribution on PyPI, which requires a C++17 compiler and CMake.)*
 
-Example for Python 3.12 on Linux x86_64 (replace `cp312-cp312` and the platform tag to match your interpreter):
+> **Staying on PyBioNetGen vs. installing BNG3:** Because `3.0.0a1` is a pre-release, `pip install bionetgen` without `--pre` continues to install legacy PyBioNetGen `0.8.7`. Use `pip install --pre "bionetgen>=3.0.0a1"` (or `pip install bionetgen==3.0.0a1`) to install BNG3, and pin `bionetgen<3` to stay on PyBioNetGen explicitly.
 
-```bash
-python -m pip install \
-  https://github.com/RuleWorld/BNG3/releases/download/v3.0.0a1/bionetgen-3.0.0a1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-bionetgen --version
-```
-
-Example for Python 3.12 on macOS Apple Silicon:
-
-```bash
-python -m pip install \
-  https://github.com/RuleWorld/BNG3/releases/download/v3.0.0a1/bionetgen-3.0.0a1-cp312-cp312-macosx_11_0_arm64.whl
-bionetgen --version
-```
-
-> **Staying on PyBioNetGen vs. PyPI availability:** `pip install bionetgen` from PyPI currently installs legacy PyBioNetGen `0.8.7` (not BNG3). Pin `bionetgen<3` to stay on PyBioNetGen explicitly. Once BNG3 wheels are published to PyPI, pre-releases will be installable via `pip install --pre "bionetgen>=3.0.0a1"`.
-
-**Optional extras** (append `[extra]` when installing from a local wheel path or source checkout, e.g. `pip install "bionetgen[plotting] @ <wheel-url>"`):
+**Optional extras** (e.g. `python -m pip install --pre "bionetgen[plotting]>=3.0.0a1"` or `python -m pip install --pre "bionetgen[full]>=3.0.0a1"`):
 
 - `plotting` — `pandas` and `matplotlib` for `result.to_dataframe()`, `result.plot()`, and `bionetgen plot`
 - `notebook` — `ipykernel` and `matplotlib` for running templates created by `bionetgen notebook`
@@ -62,7 +55,7 @@ bionetgen --version
 
 ### 2. Standalone C++ CLI binaries (`v3.0.0a1` — no Python required)
 
-Pre-built archives containing `bng_cpp` and `NFsim` are attached to the [`v3.0.0a1` GitHub Release](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1) for `linux-x86_64`, `macos-arm64`, `macos-x86_64`, and `windows-x86_64`:
+Pre-built archives containing `bng_cpp` and `NFsim` are attached to the [`v3.0.0a1` GitHub Release](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1) for `linux-x86_64`, `linux-aarch64`, `macos-arm64`, `macos-x86_64`, and `windows-x86_64`:
 
 ```bash
 curl -LO https://github.com/RuleWorld/BNG3/releases/download/v3.0.0a1/bionetgen-macos-arm64.tar.gz
