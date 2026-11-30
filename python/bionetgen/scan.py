@@ -128,7 +128,7 @@ def _serialize_model_for_worker(model: BioNetGenModel) -> dict[str, Any]:
         }
     return {
         "kind": "bngl",
-        "bngl": model.to_bngl(),
+        "bngl": model._serialize_bngl_for_worker(),
         "source_path": model.source_path,
         "source_metadata": getattr(model, "_source_metadata", ""),
         "algebraic_rules": list(getattr(model, "_algebraic_rules", [])),

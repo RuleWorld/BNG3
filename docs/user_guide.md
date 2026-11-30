@@ -6,7 +6,7 @@ For support boundaries see the [Capability Guide](capabilities.md) (and traceabl
 
 ## 1. Install
 
-> **Important:** The latest published BNG3 release is the **`v3.0.0a1`** pre-release on [GitHub Releases](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1). Running `pip install bionetgen` from PyPI currently installs legacy PyBioNetGen `0.8.7`, not BNG3.
+> **Important:** The latest published BNG3 release is the **`3.0.0a1`** alpha pre-release on [PyPI](https://pypi.org/project/bionetgen/3.0.0a1/) and [GitHub Releases (`v3.0.0a1`)](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1). Because `3.0.0a1` is a pre-release, plain `pip install bionetgen` still resolves to legacy PyBioNetGen `0.8.7`; use `pip install --pre "bionetgen>=3.0.0a1"` to install BNG3 from PyPI.
 
 Follow the verified platform wheel, standalone CLI archive, or source-checkout instructions in [README.md#installation](../README.md#installation). Confirm you have BNG3 active with:
 

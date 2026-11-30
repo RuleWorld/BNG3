@@ -3,6 +3,7 @@
 #include "EnergyExportGuard.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <numeric>
 #include <sstream>
@@ -11,6 +12,7 @@
 #include <tuple>
 #include <utility>
 
+#include "ast/ModelFunctionEvaluator.hpp"
 #include "compile/CompiledModel.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
@@ -19,6 +21,7 @@
 #include "io/NetWriter.hpp"
 #include "compile/TotalRate.hpp"
 #include "compile/Pattern.hpp"
+#include "parser/BNGAstVisitor.hpp"
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -159,6 +162,48 @@ MultiMassActionVolume multiMassActionVolume(const bng::ast::Model& model,
             "SBML-Multi mass-action volume references an undeclared compartment");
     }
     return {common, -static_cast<int>(activeReactants - 1)};
+}
+
+std::unordered_set<std::string> collectMultiAlgebraicResidualFunctions(
+    const bng::ast::Model& model,
+    const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
+    std::unordered_set<std::string> residualFns;
+    for (const auto& [target, residualText] : algebraicRules) {
+        (void)target;
+        const auto parsed = bng::parser::parseExpression(residualText);
+        if ((parsed.kind() == bng::ast::ExpressionKind::Function ||
+             parsed.kind() == bng::ast::ExpressionKind::ObservableRef ||
+             parsed.kind() == bng::ast::ExpressionKind::Identifier) &&
+            parsed.args().empty() &&
+            parsed.name().rfind("__algebraic_residual_", 0) == 0) {
+            for (const auto& func : model.getFunctions()) {
+                if (func.getName() == parsed.name() && func.getArgs().empty()) {
+                    residualFns.insert(func.getName());
+                    break;
+                }
+            }
+        }
+    }
+    return residualFns;
+}
+
+double resolveMultiNumberPerQuantityUnit(const bng::ast::Model& model) {
+    const auto it = model.getOptions().find("NumberPerQuantityUnit");
+    if (it == model.getOptions().end()) return 1.0;
+    std::string raw = it->second;
+    if (raw.size() >= 2 &&
+        ((raw.front() == '"' && raw.back() == '"') ||
+         (raw.front() == '\'' && raw.back() == '\''))) {
+        raw = raw.substr(1, raw.size() - 2);
+    }
+    try {
+        const double value = std::stod(raw);
+        if (std::isfinite(value) && value > 0.0) {
+            return value;
+        }
+    } catch (...) {
+    }
+    return 1.0;
 }
 
 std::string multiObservableSpeciesId(std::size_t observable, std::size_t pattern) {
@@ -1309,13 +1354,13 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
     sbml << writeCompartments(model, compiled);
 
     // Parameters
-    sbml << writeParameters(model, compiled);
+    sbml << writeParameters(model, compiled, options.algebraicRules);
 
     // Seed species with multi:speciesType references
     sbml << writeSeedSpecies(model, compiled);
 
-    // Observable projections as Core assignment rules
-    sbml << writeObservableRules(model);
+    // Observable projections as Core assignment rules (plus algebraic rules)
+    sbml << writeObservableRules(model, options.algebraicRules);
 
     // Reaction rules with pattern matching
     sbml << writeReactionRules(model);
@@ -1671,10 +1716,14 @@ std::string SbmlMultiWriter::writeSpeciesTypes(const ast::Model& model) {
 }
 
 std::string SbmlMultiWriter::writeParameters(
-    const ast::Model& model, const compile::CompiledModel& compiled) {
+    const ast::Model& model, const compile::CompiledModel& compiled,
+    const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
+    const auto algebraicResidualFns =
+        collectMultiAlgebraicResidualFunctions(model, algebraicRules);
     bool hasZeroArgFunctions = false;
     for (const auto& func : model.getFunctions()) {
         if (func.getArgs().empty() &&
+            algebraicResidualFns.count(func.getName()) == 0 &&
             !expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             hasZeroArgFunctions = true;
             break;
@@ -1713,6 +1762,7 @@ std::string SbmlMultiWriter::writeParameters(
     // assignmentRules (matching SbmlWriter).
     for (const auto& func : model.getFunctions()) {
         if (!func.getArgs().empty() ||
+            algebraicResidualFns.count(func.getName()) != 0 ||
             expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             continue;
         }
@@ -1886,10 +1936,15 @@ std::string SbmlMultiWriter::writeSeedSpecies(
     return sbml.str();
 }
 
-std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
+std::string SbmlMultiWriter::writeObservableRules(
+    const ast::Model& model,
+    const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
+    const auto algebraicResidualFns =
+        collectMultiAlgebraicResidualFunctions(model, algebraicRules);
     bool hasZeroArgFunctions = false;
     for (const auto& func : model.getFunctions()) {
         if (func.getArgs().empty() &&
+            algebraicResidualFns.count(func.getName()) == 0 &&
             !expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             hasZeroArgFunctions = true;
             break;
@@ -1907,7 +1962,8 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
             return model.getParameters().isTimeDependent(param.getName());
         });
     if (model.getObservables().empty() && !hasZeroArgFunctions &&
-        !hasDynamicCompartment && !hasTimeDependentParam) {
+        !hasDynamicCompartment && !hasTimeDependentParam &&
+        algebraicRules.empty()) {
         return {};
     }
     auto symbols = computeMultiSymbolIds(model);
@@ -1980,6 +2036,7 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
     }
     for (const auto& func : model.getFunctions()) {
         if (!func.getArgs().empty() ||
+            algebraicResidualFns.count(func.getName()) != 0 ||
             expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             continue;
         }
@@ -1992,6 +2049,28 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
              << SbmlWriter::exprToMathML(expr, "          ", symbols)
              << "        </math>\n"
              << "      </assignmentRule>\n";
+    }
+    if (!algebraicRules.empty()) {
+        auto algSymbols = symbols;
+        for (std::size_t index = 0; index < model.getObservables().size(); ++index) {
+            const auto& terms = species.terms[index];
+            if (terms.size() == 1 && terms.front().weight == 1) {
+                algSymbols.observableSpecies[model.getObservables()[index].getName()] =
+                    terms.front().speciesId;
+            }
+        }
+        const ast::ModelFunctionEvaluator evaluator(model);
+        for (const auto& [target, residualText] : algebraicRules) {
+            (void)target;
+            const auto parsed = bng::parser::parseExpression(residualText);
+            const auto expanded = evaluator.expandFunctions(parsed);
+            const auto expr = rewriteMultiExprCalls(expanded, extraGlobals, false);
+            sbml << "      <algebraicRule>\n"
+                 << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n"
+                 << SbmlWriter::exprToMathML(expr, "          ", algSymbols, /*preferSpecies=*/true)
+                 << "        </math>\n"
+                 << "      </algebraicRule>\n";
+        }
     }
     sbml << "    </listOfRules>\n";
     return sbml.str();
@@ -2109,6 +2188,24 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
             }();
             const bool multiplyVolume = !volumeId.empty() && volume.exponent > 0;
             const bool divideVolume = !volumeId.empty() && volume.exponent < 0;
+            const double npq = resolveMultiNumberPerQuantityUnit(model);
+            const auto emitVolumeDivisor = [&](int divExp) {
+                if (npq != 1.0) {
+                    if (divExp == 1) {
+                        sbml << "              <apply><times/><cn> " << std::setprecision(17)
+                             << npq << " </cn><ci>" << volumeId << "</ci></apply>\n";
+                    } else {
+                        sbml << "              <apply><power/><apply><times/><cn> "
+                             << std::setprecision(17) << npq << " </cn><ci>" << volumeId
+                             << "</ci></apply><cn>" << divExp << "</cn></apply>\n";
+                    }
+                } else if (divExp == 1) {
+                    sbml << "              <ci>" << volumeId << "</ci>\n";
+                } else {
+                    sbml << "              <apply><power/><ci>" << volumeId
+                         << "</ci><cn>" << divExp << "</cn></apply>\n";
+                }
+            };
             const auto& rawRuleRate = rule.getRates()[rateIndex];
             if (!absolute && expressionContainsAnySaturatingMacroMulti(rawRuleRate, model)) {
                 std::vector<std::size_t> dummyReactants(reactantIds.size());
@@ -2147,13 +2244,7 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
                     sbml << "            </apply>\n";
                 }
                 if (divideVolume) {
-                    const int divExp = -volume.exponent;
-                    if (divExp == 1) {
-                        sbml << "              <ci>" << volumeId << "</ci>\n";
-                    } else {
-                        sbml << "              <apply><power/><ci>" << volumeId
-                             << "</ci><cn>" << divExp << "</cn></apply>\n";
-                    }
+                    emitVolumeDivisor(-volume.exponent);
                     sbml << "            </apply>\n";
                 }
             } else {
@@ -2181,13 +2272,7 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
                     sbml << "            </apply>\n";
                 }
                 if (divideVolume) {
-                    const int divExp = -volume.exponent;
-                    if (divExp == 1) {
-                        sbml << "              <ci>" << volumeId << "</ci>\n";
-                    } else {
-                        sbml << "              <apply><power/><ci>" << volumeId
-                             << "</ci><cn>" << divExp << "</cn></apply>\n";
-                    }
+                    emitVolumeDivisor(-volume.exponent);
                     sbml << "            </apply>\n";
                 }
             }

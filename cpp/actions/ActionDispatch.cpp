@@ -7465,6 +7465,22 @@ void executeActionsWithState(ast::Model& model,
             if (!atolText4.empty()) pyOpts.atol = parseScalarValue(atolText4, model);
             const auto rtolText4 = readArgument(action, "rtol", "");
             if (!rtolText4.empty()) pyOpts.rtol = parseScalarValue(rtolText4, model);
+            const auto maxStepText4 = readArgument(action, "max_step", "");
+            if (!maxStepText4.empty()) {
+                pyOpts.maxStep = parseScalarValue(maxStepText4, model);
+                if (!std::isfinite(pyOpts.maxStep) || pyOpts.maxStep < 0.0) {
+                    throw std::runtime_error("writeCPYfile: max_step must be finite and non-negative");
+                }
+            }
+            const auto maxNumStepsText4 = readArgument(action, "max_num_steps", "");
+            if (!maxNumStepsText4.empty()) {
+                pyOpts.maxNumSteps = parseBoundedInt<int>(
+                    maxNumStepsText4, model, 0, std::numeric_limits<int>::max(), "max_num_steps");
+            }
+            const auto stiffText4 = lowercase(stripQuotes(readArgument(action, "stiff", "")));
+            if (!stiffText4.empty()) {
+                pyOpts.stiff = !(stiffText4 == "0" || stiffText4 == "false" || stiffText4 == "off");
+            }
 
             auto outName = stripQuotes(readArgument(action, "prefix", defaultModelPrefix(model, sourcePath)));
             if (outName.empty()) outName = defaultModelPrefix(model, sourcePath);

@@ -338,7 +338,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     // ===== Imports =====
     py << "import math\n";
     py << "import numpy as np\n";
-    if (hasDelayedRxns) {
+    if (hasDelayedRxns || !opts.stiff) {
         py << "from scipy.integrate import solve_ivp\n";
     } else {
         py << "from scipy.integrate import odeint\n";
@@ -453,6 +453,80 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         }
     }
     pyFuncs << "    return expressions\n\n";
+
+    // ===== calc_species_init =====
+    // Recompute parameter-dependent seed species initial populations when the
+    // caller supplies custom parameters without an explicit species_init vector.
+    pyFuncs << "def calc_species_init(expressions):\n";
+    pyFuncs << "    \"\"\"Calculate initial species populations from expressions.\"\"\"\n";
+    pyFuncs << "    y0 = default_y0.copy()\n";
+    {
+        const compile::CompiledModel compiledModel(model);
+        for (std::size_t i = 0; i < nSpecies; ++i) {
+            const auto& sp = network.species.get(i);
+            const auto speciesLabel = sp.getSpeciesGraph().canonicalLabel();
+            std::vector<std::string> renderedTerms;
+            double matchedNormalizedSum = 0.0;
+            bool hasParamDep = false;
+            bool allRenderable = true;
+            for (std::size_t sIdx = 0; sIdx < model.getSeedSpecies().size(); ++sIdx) {
+                const auto& seed = model.getSeedSpecies()[sIdx];
+                if (seed.getCanonicalLabel() == speciesLabel &&
+                    seed.isConstant() == sp.isConstant() &&
+                    seed.getCompartment() == sp.getCompartment() &&
+                    sp.getSpeciesGraph().graphIsomorphicTo(seed.getGraph())) {
+                    try {
+                        const auto& compiledSeed = compiledModel.seeds().at(sIdx);
+                        const double normalized = engine::NetworkGenerator::normalizeSeedAmount(
+                            compiledModel, compiledSeed);
+                        matchedNormalizedSum += normalized;
+                        const auto expanded = inlineModelFunctions(
+                            seed.getAmount(), model.getFunctions(), paramIndex, obsIndex);
+                        const auto deps = expanded.getDependencies();
+                        bool depsKnown = true;
+                        for (const auto& dep : deps) {
+                            if (paramIndex.find(dep) == paramIndex.end()) {
+                                depsKnown = false;
+                                break;
+                            }
+                        }
+                        if (!depsKnown) {
+                            allRenderable = false;
+                            break;
+                        }
+                        if (!deps.empty()) {
+                            hasParamDep = true;
+                        }
+                        std::string term = renderExprToPython(expanded, paramIndex, obsIndex, helpers);
+                        if (compiledSeed.evaluatedAmount.has_value() &&
+                            std::abs(*compiledSeed.evaluatedAmount) > 0.0 &&
+                            std::abs(normalized - *compiledSeed.evaluatedAmount) >
+                                1e-12 * std::max(1.0, std::abs(normalized))) {
+                            const double unitScale = normalized / *compiledSeed.evaluatedAmount;
+                            std::ostringstream scaleSs;
+                            scaleSs << std::setprecision(17) << unitScale;
+                            term = "(" + term + " * " + scaleSs.str() + ")";
+                        }
+                        renderedTerms.push_back(std::move(term));
+                    } catch (const std::exception&) {
+                        allRenderable = false;
+                        break;
+                    }
+                }
+            }
+            if (allRenderable && hasParamDep && !renderedTerms.empty() &&
+                std::abs(sp.getAmount() - matchedNormalizedSum) <=
+                    1e-12 * std::max(1.0, std::abs(sp.getAmount()))) {
+                pyFuncs << "    y0[" << i << "] = ";
+                for (std::size_t tIdx = 0; tIdx < renderedTerms.size(); ++tIdx) {
+                    if (tIdx > 0) pyFuncs << " + ";
+                    pyFuncs << renderedTerms[tIdx];
+                }
+                pyFuncs << "  # " << sanitizePyComment(sp.getSpeciesGraph().toString()) << "\n";
+            }
+        }
+    }
+    pyFuncs << "    return y0\n\n";
 
     // ===== calc_observables =====
     pyFuncs << "def calc_observables(species, expressions):\n";
@@ -797,15 +871,15 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    if timepoints is None:\n";
         py << "        timepoints = np.linspace(" << opts.tStart << ", " << opts.tEnd << ", " << (opts.nSteps + 1) << ")\n";
         py << "    timepoints = np.asarray(timepoints, dtype=float)\n";
-        py << "    if species_init is None:\n";
-        py << "        species_init = default_y0.copy()\n";
-        py << "    else:\n";
-        py << "        species_init = np.asarray(species_init, dtype=float).copy()\n";
         py << "    if parameters is None:\n";
         py << "        parameters = default_parameters.copy()\n";
         py << "    else:\n";
-        py << "        parameters = np.asarray(parameters, dtype=float).copy()\n\n";
-        py << "    expressions = calc_expressions(parameters)\n";
+        py << "        parameters = np.asarray(parameters, dtype=float).copy()\n";
+        py << "    expressions = calc_expressions(parameters, float(timepoints[0]))\n";
+        py << "    if species_init is None:\n";
+        py << "        species_init = calc_species_init(expressions)\n";
+        py << "    else:\n";
+        py << "        species_init = np.asarray(species_init, dtype=float).copy()\n\n";
         py << "    lags = calc_lags(expressions)\n";
         py << "    if not np.all(np.isfinite(lags)) or np.any(lags < 0.0):\n";
         py << "        raise ValueError('Delayed reaction times must be finite and nonnegative')\n\n";
@@ -833,6 +907,9 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "                dense_output=True,\n";
         py << "                atol=" << std::scientific << opts.atol << ",\n";
         py << "                rtol=" << opts.rtol << ",\n";
+        if (opts.maxStep > 0.0) {
+            py << "                max_step=" << opts.maxStep << ",\n";
+        }
         py << std::defaultfloat;
         py << "            )\n";
         py << "            if not sol.success:\n";
@@ -907,20 +984,53 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    \"\"\"Run ODE simulation and return (timepoints, species_out, observables_out).\"\"\"\n";
         py << "    if timepoints is None:\n";
         py << "        timepoints = np.linspace(" << opts.tStart << ", " << opts.tEnd << ", " << (opts.nSteps + 1) << ")\n";
-        py << "    if species_init is None:\n";
-        py << "        species_init = default_y0.copy()\n";
+        py << "    timepoints = np.asarray(timepoints, dtype=float)\n";
         py << "    if parameters is None:\n";
         py << "        parameters = default_parameters.copy()\n";
+        py << "    else:\n";
+        py << "        parameters = np.asarray(parameters, dtype=float).copy()\n";
+        py << "    if species_init is None:\n";
+        py << "        species_init = calc_species_init(calc_expressions(parameters, float(timepoints[0])))\n";
+        py << "    else:\n";
+        py << "        species_init = np.asarray(species_init, dtype=float).copy()\n";
         py << "\n";
         py << "    # Integrate ODEs\n";
-        py << "    species_out = odeint(dydt, species_init, timepoints, args=(parameters,),\n";
-        py << "                        atol=" << std::scientific << opts.atol << ", rtol=" << opts.rtol << ")\n";
-        py << std::defaultfloat;
+        if (!opts.stiff) {
+            py << "    sol = solve_ivp(\n";
+            py << "        lambda t, y: dydt(y, t, parameters),\n";
+            py << "        (float(timepoints[0]), float(timepoints[-1])),\n";
+            py << "        species_init,\n";
+            py << "        method='RK45',\n";
+            py << "        t_eval=timepoints,\n";
+            py << "        atol=" << std::scientific << opts.atol << ",\n";
+            py << "        rtol=" << opts.rtol << ",\n";
+            if (opts.maxStep > 0.0) {
+                py << "        max_step=" << opts.maxStep << ",\n";
+            }
+            py << std::defaultfloat;
+            py << "    )\n";
+            py << "    if not sol.success:\n";
+            py << "        raise RuntimeError(f'ODE integration failed: {sol.message}')\n";
+            py << "    species_out = sol.y.T\n";
+        } else {
+            py << "    species_out, infodict = odeint(dydt, species_init, timepoints, args=(parameters,),\n";
+            py << "                        atol=" << std::scientific << opts.atol << ", rtol=" << opts.rtol;
+            if (opts.maxStep > 0.0) {
+                py << ", hmax=" << opts.maxStep;
+            }
+            if (opts.maxNumSteps > 0) {
+                py << ", mxstep=" << opts.maxNumSteps;
+            }
+            py << ", full_output=True)\n";
+            py << std::defaultfloat;
+            py << "    if infodict.get('message', '') != 'Integration successful.':\n";
+            py << "        raise RuntimeError(f\"ODE integration failed: {infodict.get('message', 'unknown error')}\")\n";
+        }
         py << "\n";
         py << "    # Calculate observables at each timepoint\n";
-        py << "    expressions = calc_expressions(parameters)\n";
         py << "    observables_out = np.zeros((len(timepoints), N_OBSERVABLES))\n";
         py << "    for i in range(len(timepoints)):\n";
+        py << "        expressions = calc_expressions(parameters, float(timepoints[i]))\n";
         py << "        observables_out[i, :] = calc_observables(species_out[i, :], expressions)\n";
         py << "\n";
         py << "    return timepoints, species_out, observables_out\n\n";

@@ -174,6 +174,83 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
         data["compartment_dims"] = {}
         data["compartment_nominal_volumes"] = {}
         data["compartment_npq"] = None
+
+    # Compute nominal unit/compartment conversion scales for each seed so
+    # parameter-overridden initial states preserve typed-unit and
+    # NumberPerQuantityUnit normalization (and differentiate wrt dynamic
+    # compartment volumes when a concentration seed lives in a volume).
+    seed_pairs = data.get("seed_species_indices") or []
+    seeds = snapshot.get("seeds", [])
+    seed_unit_scales: list[float] = [1.0] * len(seeds)
+    seed_volume_comps: list[str] = [""] * len(seeds)
+    if seed_pairs and seeds:
+        n_groups = len(data.get("group_names", []))
+        group_names = list(data.get("group_names", []))
+        obs_name_to_idx = {name: i for i, name in enumerate(group_names)}
+        obs_id_to_idx = {
+            obs["id"]: obs_name_to_idx[obs["name"]]
+            for obs in snapshot.get("observables", [])
+            if "id" in obs and "name" in obs and obs["name"] in obs_name_to_idx
+        }
+        functions_by_id = {
+            f["id"]: f for f in snapshot.get("functions", []) if "id" in f
+        }
+        nom_params = _resolve_params_jax(
+            snapshot,
+            None,
+            jnp.float64 if jax.config.jax_enable_x64 else jnp.float32,
+            n_groups=n_groups,
+            obs_id_to_idx=obs_id_to_idx,
+            obs_name_to_idx=obs_name_to_idx,
+        )
+        nom_dtype = nom_params.dtype
+        zero_t = jnp.asarray(0.0, dtype=nom_dtype)
+        empty_obs = jnp.zeros((n_groups,), dtype=nom_dtype)
+        raw_by_seed: dict[int, float] = {}
+        by_species: dict[int, list[int]] = {}
+        for seed_idx, sp_idx in seed_pairs:
+            if seed_idx < len(seeds):
+                amt_expr = seeds[seed_idx].get("amount")
+                raw_val = (
+                    float(
+                        _eval_expr(
+                            amt_expr,
+                            zero_t,
+                            nom_params,
+                            empty_obs,
+                            functions_by_id,
+                            obs_id_to_idx,
+                            obs_name_to_idx,
+                            nom_dtype,
+                        )
+                    )
+                    if amt_expr is not None
+                    else 0.0
+                )
+                raw_by_seed[seed_idx] = raw_val
+                by_species.setdefault(sp_idx, []).append(seed_idx)
+        native_init = np.asarray(data["initial_state"], dtype=np.float64)
+        for sp_idx, s_indices in by_species.items():
+            if sp_idx >= native_init.shape[0]:
+                continue
+            raw_sum = sum(raw_by_seed.get(si, 0.0) for si in s_indices)
+            nat_val = float(native_init[sp_idx])
+            if raw_sum != 0.0 and abs(nat_val - raw_sum) > 1e-6 * max(
+                1.0, abs(nat_val)
+            ):
+                scale = nat_val / raw_sum
+                for si in s_indices:
+                    seed_unit_scales[si] = scale
+                    comp = str(seeds[si].get("compartment", "") or "")
+                    decl_unit = str(
+                        seeds[si].get("declared_unit") or seeds[si].get("unit") or ""
+                    )
+                    if comp and (
+                        "/" in decl_unit or "^-" in decl_unit or decl_unit.endswith("M")
+                    ):
+                        seed_volume_comps[si] = comp
+    data["seed_unit_scales"] = seed_unit_scales
+    data["seed_volume_compartments"] = seed_volume_comps
     return data
 
 
@@ -1023,6 +1100,16 @@ def _eval_initial_state_from_params(
     functions_by_id = {f["id"]: f for f in snapshot.get("functions", []) if "id" in f}
     seeds = snapshot.get("seeds", [])
     seed_pairs = data.get("seed_species_indices") or []
+    seed_unit_scales = data.get("seed_unit_scales") or []
+    seed_volume_comps = data.get("seed_volume_compartments") or []
+    comp_vol_exprs: Dict[str, str] = data.get("compartment_volume_expressions") or {}
+    comp_nom_vols: Dict[str, float] = data.get("compartment_nominal_volumes") or {}
+    param_vals_by_name: Dict[str, Any] = {}
+    if comp_vol_exprs and any(seed_volume_comps):
+        for i, p in enumerate(snapshot.get("parameters", [])):
+            pid = int(p.get("id", i))
+            if pid < params_jax.shape[0]:
+                param_vals_by_name[p["name"]] = params_jax[pid]
     zero_time = jnp.asarray(0.0, dtype=dtype)
     empty_obs = jnp.zeros((n_groups,), dtype=dtype)
     totals: list[Any] = [jnp.asarray(0.0, dtype=dtype) for _ in range(n_species)]
@@ -1043,6 +1130,30 @@ def _eval_initial_state_from_params(
                     ),
                     dtype=dtype,
                 )
+                unit_scale = (
+                    seed_unit_scales[seed_idx]
+                    if seed_idx < len(seed_unit_scales)
+                    else 1.0
+                )
+                if unit_scale != 1.0:
+                    val = val * jnp.asarray(unit_scale, dtype=dtype)
+                vcomp = (
+                    seed_volume_comps[seed_idx]
+                    if seed_idx < len(seed_volume_comps)
+                    else ""
+                )
+                if (
+                    vcomp
+                    and vcomp in comp_vol_exprs
+                    and vcomp in comp_nom_vols
+                    and comp_nom_vols[vcomp] != 0.0
+                ):
+                    v_curr = _eval_text_expr_jax(
+                        comp_vol_exprs[vcomp], param_vals_by_name, dtype
+                    )
+                    val = val * (
+                        v_curr / jnp.asarray(comp_nom_vols[vcomp], dtype=dtype)
+                    )
                 totals[sp_idx] = totals[sp_idx] + val
     return jnp.stack(totals)
 

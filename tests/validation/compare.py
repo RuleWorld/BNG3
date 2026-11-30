@@ -108,7 +108,7 @@ _SAFE_NAMES = {
     "asinh": math.asinh,
     "acosh": math.acosh,
     "atanh": math.atanh,
-    "rint": round,
+    "rint": lambda x: float(math.floor(x + 0.5)),
     "floor": math.floor,
     "ceil": math.ceil,
     "abs": abs,
@@ -354,7 +354,7 @@ def _safe_arith(expr: str) -> float:
         "asinh": math.asinh,
         "acosh": math.acosh,
         "atanh": math.atanh,
-        "rint": round,
+        "rint": lambda x: float(math.floor(x + 0.5)),
         "floor": math.floor,
         "ceil": math.ceil,
         "abs": abs,
@@ -2186,10 +2186,11 @@ def compare_stochastic(
                     ),
                 )
 
-    rmean, rse, rcols, rt = _ensemble_stats(ref_runs)
-    tmean, tse, tcols, tt = _ensemble_stats(test_runs)
+    rmean, rse, rcols, rt, rerr = _ensemble_stats(ref_runs)
+    tmean, tse, tcols, tt, terr = _ensemble_stats(test_runs)
     if rmean is None or tmean is None:
-        return EnsembleDiff(False, 0, 0, np.inf, "", note="empty ensemble")
+        err_note = rerr or terr or "empty ensemble"
+        return EnsembleDiff(False, 0, 0, np.inf, "", note=err_note)
 
     note = _column_mismatch_note(rcols, tcols, columns)
     if note:
@@ -2238,11 +2239,13 @@ def compare_stochastic(
 
 def _ensemble_stats(runs: list[tuple[np.ndarray, list[str]]]):
     if not runs:
-        return None, None, None, None
+        return None, None, None, None, "empty ensemble"
     first_data, first_cols = runs[0]
     if first_data.ndim != 2 or first_data.shape[1] != len(first_cols):
-        return None, None, None, None
+        return None, None, None, None, "invalid trajectory shape"
     cols = list(first_cols)
+    time_col = cols.index("time") if "time" in cols else 0
+    time = first_data[:, time_col]
     for data, run_cols in runs:
         if (
             data.ndim != 2
@@ -2250,8 +2253,10 @@ def _ensemble_stats(runs: list[tuple[np.ndarray, list[str]]]):
             or list(run_cols) != cols
             or not np.all(np.isfinite(data))
         ):
-            return None, None, None, None
-    time = first_data[:, cols.index("time")] if "time" in cols else first_data[:, 0]
+            return None, None, None, None, "incompatible trajectory shape or columns"
+        run_time = data[:, time_col]
+        if not np.allclose(run_time, time, rtol=1e-9, atol=1e-12):
+            return None, None, None, None, "inconsistent time grid within ensemble"
     stack = np.stack([r[0] for r in runs], axis=0)  # (n_runs, n_t, n_col)
     mean = stack.mean(axis=0)
     se = (
@@ -2259,7 +2264,7 @@ def _ensemble_stats(runs: list[tuple[np.ndarray, list[str]]]):
         if stack.shape[0] > 1
         else np.zeros_like(mean)
     )
-    return mean, se, cols, time
+    return mean, se, cols, time, ""
 
 
 # --------------------------------------------------------------------------- #

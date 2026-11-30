@@ -26,7 +26,7 @@ end model""")
     return model, cpp.generate_network(model)
 
 
-@pytest.mark.parametrize("rate", [1e50, 1e-50])
+@pytest.mark.parametrize("rate", [1e50, 1e-50, 1e-39, 1.401298464324817e-45])
 def test_flatten_rejects_rate_overflow_and_underflow(rate):
     model, network = _model_and_network(rate=rate)
     with pytest.raises(RuntimeError, match="rate constant.*float32 range"):
@@ -34,7 +34,7 @@ def test_flatten_rejects_rate_overflow_and_underflow(rate):
 
 
 @pytest.mark.parametrize(
-    "rate", [0.0, 0.2, 3.4028234663852886e38, 1.401298464324817e-45]
+    "rate", [0.0, 0.2, 3.4028234663852886e38, float(np.finfo(np.float32).tiny)]
 )
 def test_flatten_keeps_representable_float32_rates(rate):
     model, network = _model_and_network(rate=rate)

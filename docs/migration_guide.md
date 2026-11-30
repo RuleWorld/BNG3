@@ -20,8 +20,8 @@ All pins are recorded in [`provenance/upstreams.lock.yml`](../provenance/upstrea
 
 BNG3 and PyBioNetGen share the Python distribution name `bionetgen`:
 
-- **Stay on PyBioNetGen in an existing environment:** pin `pip install "bionetgen<3"`. Today on PyPI, `pip install bionetgen` still resolves to legacy PyBioNetGen `0.8.7` because `v3.0.0a1` is currently distributed via GitHub Releases rather than PyPI.
-- **Install BNG3 `v3.0.0a1` in a separate environment:** install the matching pre-built wheel from [GitHub Releases (`v3.0.0a1`)](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1), download the standalone CLI archive (`bng_cpp` + `NFsim`), or run `python -m pip install .` from a BNG3 checkout. See [README.md#installation](../README.md#installation) for exact platform wheel URLs.
+- **Stay on PyBioNetGen in an existing environment:** pin `pip install "bionetgen<3"`. Plain `pip install bionetgen` without `--pre` still resolves to legacy PyBioNetGen `0.8.7` because `3.0.0a1` is published as a PyPI pre-release.
+- **Install BNG3 `3.0.0a1` in a separate environment:** run `python -m pip install --pre "bionetgen>=3.0.0a1"` from [PyPI](https://pypi.org/project/bionetgen/3.0.0a1/), install a matching wheel or standalone CLI archive (`bng_cpp` + `NFsim`) from [GitHub Releases (`v3.0.0a1`)](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1), or run `python -m pip install .` from a BNG3 checkout. See [README.md#installation](../README.md#installation) for details.
 - **Verify which package is active:** run `bionetgen --version` (`3.0.0a1` for BNG3 vs. `0.8.x` for PyBioNetGen).
 
 | Backend | Selection and qualification |

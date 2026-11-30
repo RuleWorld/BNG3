@@ -84,17 +84,9 @@ void validateInitialSpeciesPopulations(const GeneratedNetwork& network) {
     }
 }
 
-int32_t recordFinalSpeciesPopulation(double value, bool allowContinuousEventRange) {
+int32_t recordFinalSpeciesPopulation(double value, bool /*allowContinuousEventRange*/) {
     const double rounded = std::round(value);
-    if (!allowContinuousEventRange) {
-        return checkedPopulation(rounded);
-    }
-    if (!std::isfinite(rounded)) {
-        throw std::runtime_error("Batch SSA: non-finite final state value");
-    }
-    constexpr double kMin = static_cast<double>(std::numeric_limits<int32_t>::min());
-    constexpr double kMax = static_cast<double>(std::numeric_limits<int32_t>::max());
-    return static_cast<int32_t>(std::clamp(rounded, kMin, kMax));
+    return checkedPopulation(rounded);
 }
 
 uint64_t resolveBatchBaseSeed(uint64_t baseSeed) {
@@ -856,7 +848,8 @@ struct BatchVmCompiler {
 
 FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
     const ast::Model& model,
-    const GeneratedNetwork& network
+    const GeneratedNetwork& network,
+    bool requireNormalFloat32Rates
 ) {
     compile::requireNoNativeEvents(model, "batch SSA/JAX flattening");
     requireNoDelayedSemantics(model, network, "batch SSA/JAX flattening");
@@ -920,6 +913,7 @@ FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
 
     // Reaction arrays
     flat.rateConstants.resize(flat.numReactions, 0.0f);
+    flat.rateConstantsF64.resize(flat.numReactions, 0.0);
     flat.reactionFlags.resize(flat.numReactions, 0u);
     flat.rxnVmOffsets.resize(flat.numReactions, 0u);
     flat.rxnVmLens.resize(flat.numReactions, 0u);
@@ -986,18 +980,22 @@ FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
                     "); failing closed.");
             }
 
-            if (rxn.rateConstant > std::numeric_limits<float>::max()) {
-                throw std::runtime_error(
-                    "Batch SSA: rate constant for reaction " + std::to_string(r)
-                    + " is outside float32 range");
+            if (requireNormalFloat32Rates) {
+                if (rxn.rateConstant > std::numeric_limits<float>::max()) {
+                    throw std::runtime_error(
+                        "Batch SSA: rate constant for reaction " + std::to_string(r)
+                        + " is outside normal float32 range");
+                }
+                if (rxn.rateConstant > 0.0 &&
+                    rxn.rateConstant < static_cast<double>(std::numeric_limits<float>::min())) {
+                    throw std::runtime_error(
+                        "Batch SSA: rate constant for reaction " + std::to_string(r)
+                        + " is subnormal or outside normal float32 range "
+                        "(GPU/XLA float32 kernels flush subnormals to zero)");
+                }
             }
-            const float storedRate = static_cast<float>(rxn.rateConstant);
-            if (rxn.rateConstant > 0.0 && storedRate == 0.0f) {
-                throw std::runtime_error(
-                    "Batch SSA: rate constant for reaction " + std::to_string(r)
-                    + " is outside float32 range");
-            }
-            flat.rateConstants[r] = storedRate;
+            flat.rateConstantsF64[r] = rxn.rateConstant;
+            flat.rateConstants[r] = static_cast<float>(rxn.rateConstant);
         }
         flat.reactionFlags[r] = flags;
 

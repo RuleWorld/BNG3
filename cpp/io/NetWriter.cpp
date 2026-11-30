@@ -3695,7 +3695,8 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
         if (derivedParamNames.count(parameter.getName()) > 0) {
             continue;
         }
-        if (!writerOpts.evaluateExpressions) {
+        const bool isTimeDep = model.getParameters().isTimeDependent(parameter.getName());
+        if (!writerOpts.evaluateExpressions || isTimeDep) {
             out << "    " << parameterIndex++ << " " << parameter.getName() << " "
                 << formatNetExpression(parameter.getExpression(), model)
                 << parameterCommentSuffix(parameter.getName()) << '\n';
