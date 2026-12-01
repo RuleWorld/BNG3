@@ -9,6 +9,7 @@
           "bionetgen.core.tools.cli"
         ],
         "tests": [
+          "tests.python.test_audit_r3_py",
           "tests.python.test_audit_wave1_writers",
           "tests.python.test_audit_wave3_bngir_api",
           "tests.python.test_bionetgen",

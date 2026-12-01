@@ -676,6 +676,16 @@ def atomize(
     ):
         options["atomizer_backend"] = "legacy"
 
+    if output_path is None:
+        output_path = output_file
+
+    if output_path is None:
+        output = Path(source).with_suffix(".bngl")
+    else:
+        output = Path(output_path)
+        if output.exists() and output.is_dir():
+            output = output / (Path(source).stem + ".bngl")
+
     try:
         if write_scts:
             from bionetgen.sbml import atomize_sbml_with_sct
@@ -683,10 +693,9 @@ def atomize(
             text, sct_tables = atomize_sbml_with_sct(
                 source, atomize=atomize, annotation=annotation, quiet_mode=quiet_mode
             )
+            output.parent.mkdir(parents=True, exist_ok=True)
             stem = Path(input_path or input_file or source).stem
-            sct_path = (
-                Path(output_path or output_file or source).parent
-            ) / f"{stem}_scts.json"
+            sct_path = output.parent / f"{stem}_scts.json"
             sct_path.write_text(
                 json.dumps(sct_tables, indent=2) + "\n", encoding="utf-8"
             )
@@ -711,15 +720,6 @@ def atomize(
             text = sbml_to_bngl(source, atomize=atomize, **options)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
-    if output_path is None:
-        output_path = output_file
-
-    if output_path is None:
-        output = Path(source).with_suffix(".bngl")
-    else:
-        output = Path(output_path)
-        if output.exists() and output.is_dir():
-            output = output / (Path(source).stem + ".bngl")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(text, encoding="utf-8")
     click.echo(f"BNGL written to {output}")

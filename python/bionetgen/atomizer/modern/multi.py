@@ -4843,16 +4843,59 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
                 and len(products) == 2
                 and all(reference_stoichiometry(item) == 1 for item in products)
             )
+
+            def leaf_species_types(tid: str) -> Tuple[str, ...]:
+                seen_stack: Set[str] = set()
+                leaves: List[str] = []
+
+                def collect(curr: str) -> None:
+                    if curr in seen_stack or curr not in types:
+                        return
+                    st_obj = types[curr]
+                    if st_obj.is_binding_site:
+                        return
+                    non_bs = [
+                        inst
+                        for inst in st_obj.instances
+                        if inst.type_id in types
+                        and not types[inst.type_id].is_binding_site
+                    ]
+                    if not non_bs:
+                        leaves.append(curr)
+                        return
+                    seen_stack.add(curr)
+                    for inst in non_bs:
+                        collect(inst.type_id)
+                    seen_stack.remove(curr)
+
+                collect(tid)
+                return tuple(sorted(leaves))
+
+            reactant_one_type = (
+                species_type_by_species.get(_attribute(reactants[0], "species"))
+                if len(reactants) == 1
+                else None
+            )
+            product_one_type = (
+                species_type_by_species.get(_attribute(products[0], "species"))
+                if len(products) == 1
+                else None
+            )
             one_to_one_shape = (
                 len(reactants) == 1
                 and reactant_count == 1
                 and len(products) == 1
                 and product_count == 1
-                and bool(
-                    species_type_by_species.get(_attribute(reactants[0], "species"))
+                and bool(reactant_one_type)
+                and bool(product_one_type)
+                and (
+                    reactant_one_type == product_one_type
+                    or (
+                        bool(leaf_species_types(reactant_one_type))
+                        and leaf_species_types(reactant_one_type)
+                        == leaf_species_types(product_one_type)
+                    )
                 )
-                and species_type_by_species.get(_attribute(reactants[0], "species"))
-                == species_type_by_species.get(_attribute(products[0], "species"))
             )
             if association_shape:
                 if not all(

@@ -5412,8 +5412,12 @@ bool NFinput::initReactionRules(
 }
 
 namespace {
-int computeXmlPatternAutomorphisms(TiXmlElement *pListOfMols, TiXmlElement *pListOfBonds) {
-	if (!pListOfMols) return 1;
+int computeXmlPatternAutomorphisms(TiXmlElement *pListOfMols, TiXmlElement *pListOfBonds,
+		int *rootStabilizerOut = nullptr) {
+	if (!pListOfMols) {
+		if (rootStabilizerOut != nullptr) *rootStabilizerOut = 1;
+		return 1;
+	}
 	struct XmlCompNode {
 		string id;
 		string name;
@@ -5452,7 +5456,10 @@ int computeXmlPatternAutomorphisms(TiXmlElement *pListOfMols, TiXmlElement *pLis
 		mols.push_back(std::move(node));
 	}
 	const int nMols = static_cast<int>(mols.size());
-	if (nMols == 0) return 1;
+	if (nMols == 0) {
+		if (rootStabilizerOut != nullptr) *rootStabilizerOut = 1;
+		return 1;
+	}
 
 	vector<vector<vector<pair<int, int>>>> adj(nMols);
 	for (int i = 0; i < nMols; ++i) adj[i].resize(mols[i].comps.size());
@@ -5480,6 +5487,7 @@ int computeXmlPatternAutomorphisms(TiXmlElement *pListOfMols, TiXmlElement *pLis
 	}
 
 	int count = 0;
+	int rootStabCount = 0;
 	std::function<void(int, int)> dfsComp;
 	std::function<void(int)> dfsMol;
 
@@ -5519,6 +5527,7 @@ int computeXmlPatternAutomorphisms(TiXmlElement *pListOfMols, TiXmlElement *pLis
 	dfsMol = [&](int mIdx) {
 		if (mIdx == nMols) {
 			++count;
+			if (molMap[0] == 0) ++rootStabCount;
 			return;
 		}
 		const auto &srcM = mols[mIdx];
@@ -5538,6 +5547,9 @@ int computeXmlPatternAutomorphisms(TiXmlElement *pListOfMols, TiXmlElement *pLis
 	};
 
 	dfsMol(0);
+	if (rootStabilizerOut != nullptr) {
+		*rootStabilizerOut = rootStabCount > 0 ? rootStabCount : 1;
+	}
 	return count > 0 ? count : 1;
 }
 } // namespace
@@ -5555,7 +5567,8 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		int &suggestedTraversalLimit,
 		vector <int> *termGroupIds,
 		vector <int> *templateAutomorphisms,
-		vector <Compartment *> *termSpeciesCompartments) {
+		vector <Compartment *> *termSpeciesCompartments,
+		vector <int> *templateRootStabilizerAuts) {
 
 
 	TiXmlElement *pListOfPatterns = pObs->FirstChildElement("ListOfPatterns");
@@ -5626,6 +5639,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		}
 		if(pListOfMols) {
 			int patternAut = 1;
+			int patternRootStabAut = 1;
 			if (const char *autAttr = pPattern->Attribute("automorphisms")) {
 				try {
 					patternAut = NFutil::convertToInt(autAttr);
@@ -5638,8 +5652,11 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 					cerr << "Invalid 'automorphisms' value (" << patternAut << ") for observable pattern: " << patternName << endl;
 					return false;
 				}
+				if (obsType == Observable::MOLECULES) {
+					computeXmlPatternAutomorphisms(pListOfMols, pPattern->FirstChildElement("ListOfBonds"), &patternRootStabAut);
+				}
 			} else if (obsType == Observable::MOLECULES) {
-				patternAut = computeXmlPatternAutomorphisms(pListOfMols, pPattern->FirstChildElement("ListOfBonds"));
+				patternAut = computeXmlPatternAutomorphisms(pListOfMols, pPattern->FirstChildElement("ListOfBonds"), &patternRootStabAut);
 			}
 
 			// Expand equivalent-site permutations for Molecules observables and
@@ -5671,6 +5688,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 					stochQuantity.push_back(quantity);
 					if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
 					if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
+					if (templateRootStabilizerAuts != nullptr) templateRootStabilizerAuts->push_back(patternRootStabAut);
 					if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(effectiveSpeciesCompartment);
 					if(verbose && !relation.empty()) {
 						cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
@@ -5692,6 +5710,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 				stochQuantity.push_back(quantity);
 				if (termGroupIds != nullptr) termGroupIds->push_back(patternIdx);
 				if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
+				if (templateRootStabilizerAuts != nullptr) templateRootStabilizerAuts->push_back(patternRootStabAut);
 				if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(effectiveSpeciesCompartment);
 				if(verbose && !relation.empty()) {
 					cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
@@ -5767,8 +5786,9 @@ bool NFinput::initObservables(
 				vector <int> stochQuantity;
 				vector <int> termGroupIds;
 				vector <int> templateAutomorphisms;
+				vector <int> templateRootStabilizerAuts;
 				vector <Compartment *> termSpeciesCompartments;
-				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds,&templateAutomorphisms,&termSpeciesCompartments)) {return false;}
+				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds,&templateAutomorphisms,&termSpeciesCompartments,&templateRootStabilizerAuts)) {return false;}
 
 				//Check if there are stoichiometric constraints
 				bool hasStoichiometricConstraints = false;
@@ -5796,6 +5816,7 @@ bool NFinput::initObservables(
 				if (countUnique) {
 					mo->setCountUnique(true);
 					mo->setTemplateAutomorphisms(templateAutomorphisms);
+					mo->setTemplateRootStabilizerAuts(templateRootStabilizerAuts);
 				}
 
 				//Add the observable to each molecule type that will have to check in with this observable

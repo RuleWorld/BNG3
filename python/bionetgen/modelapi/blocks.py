@@ -308,9 +308,9 @@ class CompartmentBlock(ModelBlock):
                     changed = True
                     self.items[name] = value
                 elif isinstance(value, str):
-                    if self.items[name]["name"] != value:
+                    if self.items[name]["size"] != value:
                         changed = True
-                        self.items[name]["name"] = value
+                        self.items[name]["size"] = value
                 else:
                     try:
                         value = float(value)
@@ -325,7 +325,8 @@ class CompartmentBlock(ModelBlock):
                         )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:

@@ -78,7 +78,11 @@ bool RxnList::add(Rxn reaction) {
     auto sortedProducts = reaction.getProducts();
     std::sort(sortedReactants.begin(), sortedReactants.end());
     std::sort(sortedProducts.begin(), sortedProducts.end());
-    if (!sortedReactants.empty() && sortedReactants == sortedProducts) return false;
+    const bool isConsumingDelayed =
+        reaction.getDelayExpression().has_value() && !reaction.isNonConsuming();
+    if (!sortedReactants.empty() && sortedReactants == sortedProducts && !isConsumingDelayed) {
+        return false;
+    }
     const auto signature = reactionSignature(reaction);
     const auto existing = indexBySignature_.find(signature);
     if (existing != indexBySignature_.end()) {

@@ -64,6 +64,12 @@ def execute_native(
         if options is None:
             raise ValueError("single-simulation execution requires options")
         command.append(str(result_file))
+    existing_gdats: dict[Path, int] = {}
+    for gdat in Path(output).glob("*.gdat"):
+        try:
+            existing_gdats[gdat.resolve()] = gdat.stat().st_mtime_ns
+        except OSError:
+            pass
     try:
         completed = subprocess.run(
             command,
@@ -78,7 +84,10 @@ def execute_native(
     except subprocess.TimeoutExpired as exc:
         for gdat in Path(output).glob("*.gdat"):
             try:
-                gdat.unlink()
+                resolved = gdat.resolve()
+                prior_mtime = existing_gdats.get(resolved)
+                if prior_mtime is None or gdat.stat().st_mtime_ns != prior_mtime:
+                    gdat.unlink()
             except OSError:
                 pass
         partial = exc.stdout or ""

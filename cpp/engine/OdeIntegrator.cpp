@@ -541,7 +541,7 @@ OdeIntegrator::OdeIntegrator(const ast::Model& model, const GeneratedNetwork& ne
                 if (dynamic) {
                     native.dynamicPriority = std::move(priority);
                 } else {
-                    const double value = priority.evaluate([&](const std::string& name) {
+                    const double value = expandedPriority.evaluate([&](const std::string& name) {
                         return model_.getParameters().evaluate(name, 0.0);
                     }, 0.0);
                     if (!std::isfinite(value)) {
@@ -5637,7 +5637,6 @@ double OdeIntegrator::nextSsaTimeTriggerTime(
     const std::vector<double>* continuousRates,
     const std::vector<bool>* continuousSpecies) const {
     double earliest = std::numeric_limits<double>::infinity();
-    const double eps = 1e-15 * std::max(1.0, std::abs(time));
     const double endpointRoundingTol =
         64.0 * std::numeric_limits<double>::epsilon() *
         std::max(1.0, std::abs(tLimit));
@@ -5675,7 +5674,7 @@ double OdeIntegrator::nextSsaTimeTriggerTime(
             }
             const double dt = -diff0 / diff1;
             const double crossTime = time + dt;
-            if (dt > eps && crossTime <= tLimit + endpointRoundingTol) {
+            if (dt > 0.0 && crossTime <= tLimit + endpointRoundingTol) {
                 candidates.push_back(crossTime);
             }
         }
@@ -5695,20 +5694,22 @@ double OdeIntegrator::nextSsaTimeTriggerTime(
                 const bool prevHeld = triggerHeld[index];
                 return holdsAt != prevHeld || holdsAfter != prevHeld;
             };
-            if (crossesAt(crossTime)) {
+            if (crossTime > time && crossesAt(crossTime)) {
                 earliest = crossTime;
                 break;
             }
-            // Guard against 1-ULP under-rounding in state + drift * dt at an
-            // analytical root (e.g. non-dyadic periods like 0.1 or 0.3).
-            if (hasDrift) {
-                const double nudged = std::nextafter(
-                    crossTime, std::numeric_limits<double>::infinity());
-                if (nudged > time && nudged <= tLimit + endpointRoundingTol &&
-                    nudged < earliest && crossesAt(nudged)) {
-                    earliest = nudged;
-                    break;
-                }
+            // Guard against 1-ULP under-rounding at an analytical root
+            // (e.g. non-dyadic arithmetic such as 3.0 * time >= 0.9,
+            // time / 0.1 >= 3.0, or state + drift * dt). Without continuous
+            // drift, callers clamp wakeups to tLimit before re-evaluating
+            // time-only triggers, so only accept a nudged wakeup <= tLimit.
+            const double nudged = std::nextafter(
+                crossTime, std::numeric_limits<double>::infinity());
+            const double nudgedLimit = hasDrift ? (tLimit + endpointRoundingTol) : tLimit;
+            if (nudged > time && nudged <= nudgedLimit &&
+                nudged < earliest && crossesAt(nudged)) {
+                earliest = nudged;
+                break;
             }
         }
     }

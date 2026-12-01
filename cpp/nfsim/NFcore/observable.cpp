@@ -376,6 +376,7 @@ Observable * MoleculesObservable::clone() {
 		cloned->setTermGroupIds(termGroupIds);
 		cloned->setCountUnique(countUnique);
 		cloned->setTemplateAutomorphisms(templateAutomorphisms);
+		cloned->setTemplateRootStabilizerAuts(templateRootStabilizerAuts);
 		cloned->setTermSpeciesCompartments(termSpeciesCompartments);
 		return cloned;
 	}
@@ -384,6 +385,7 @@ Observable * MoleculesObservable::clone() {
 	cloned->setTermGroupIds(termGroupIds);
 	cloned->setCountUnique(countUnique);
 	cloned->setTemplateAutomorphisms(templateAutomorphisms);
+	cloned->setTemplateRootStabilizerAuts(templateRootStabilizerAuts);
 	cloned->setTermSpeciesCompartments(termSpeciesCompartments);
 	return cloned;
 }
@@ -450,7 +452,14 @@ int MoleculesObservable::isObservable(Molecule *m) const
 				groupMatches += m->getPopulation();
 			}
 		}
-		const int aut = (templateAutomorphisms[t] > 0) ? templateAutomorphisms[t] : 1;
+		// When matching anchored at a single molecule m (mol 0 -> m), only the
+		// stabilizer subgroup {g in Aut(P) : g(0) == 0} multiplies the match
+		// count on m (Orbit-Stabilizer theorem).
+		const bool hasRootStabAuts =
+			(static_cast<int>(templateRootStabilizerAuts.size()) == n_templates);
+		const int aut = hasRootStabAuts
+			? ((templateRootStabilizerAuts[t] > 0) ? templateRootStabilizerAuts[t] : 1)
+			: ((templateAutomorphisms[t] > 0) ? templateAutomorphisms[t] : 1);
 		if (aut > 1) {
 			if (groupMatches % aut != 0) {
 				throw std::runtime_error(

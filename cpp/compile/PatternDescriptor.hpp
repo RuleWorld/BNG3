@@ -81,6 +81,7 @@ struct PatternMoleculeDescriptor {
     PatternMoleculeOccurrenceId occurrence;
     std::string moleculeType;
     std::string compartment;
+    std::string label;
     std::vector<PatternSiteDescriptor> sites;
     std::optional<MoleculeTypeId> moleculeTypeId;
     std::optional<CompartmentId> compartmentId;

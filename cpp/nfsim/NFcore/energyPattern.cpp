@@ -139,6 +139,37 @@ bool isEnergyPattern1HopAcyclicForCenter(
     return true;
 }
 
+bool isEnergyPatternBondConnected(const EnergyPatternInfo &ep) {
+    const std::size_t n = ep.molecules.size();
+    if (n <= 1) return true;
+    std::vector<std::vector<int>> adj(n);
+    for (const auto &bond : ep.bonds) {
+        if (bond.mol1 < 0 || bond.mol2 < 0 ||
+            static_cast<std::size_t>(bond.mol1) >= n ||
+            static_cast<std::size_t>(bond.mol2) >= n) {
+            continue;
+        }
+        adj[static_cast<std::size_t>(bond.mol1)].push_back(bond.mol2);
+        adj[static_cast<std::size_t>(bond.mol2)].push_back(bond.mol1);
+    }
+    std::vector<bool> visited(n, false);
+    std::vector<int> stack{0};
+    visited[0] = true;
+    std::size_t seen = 1;
+    while (!stack.empty()) {
+        const int u = stack.back();
+        stack.pop_back();
+        for (int v : adj[static_cast<std::size_t>(u)]) {
+            if (!visited[static_cast<std::size_t>(v)]) {
+                visited[static_cast<std::size_t>(v)] = true;
+                ++seen;
+                stack.push_back(v);
+            }
+        }
+    }
+    return seen == n;
+}
+
 void requireEnergyPattern1HopAcyclicForCenter(
     const EnergyPatternInfo &ep,
     const std::set<int> &centerMols,
@@ -491,6 +522,12 @@ bng::compile::energy::EnergyDeltaPlan EnergyFunction::compileBindingDeltaPlan(
     using bng::compile::energy::EnergyTerm;
 
     if (molType1 == molType2) return EnergyDeltaPlan::materializedFallback();
+
+    for (const auto &ep : patterns) {
+        if (!isEnergyPatternBondConnected(ep)) {
+            return EnergyDeltaPlan::materializedFallback();
+        }
+    }
 
     const vector<int> relevant = findRelevantPatternsForBinding(
         molType1, bindSite1, molType2, bindSite2);
@@ -966,6 +1003,15 @@ vector<ExpandedRuleInfo> EnergyFunction::expandBindingRule(
         cout << "  " << rxnName << ": transition-state barrier B=" << barrier
              << ", reservoir work W=" << drivingWork
              << " (k_fwd/k_rev = exp(-(dG-W)/RT))" << endl;
+    }
+
+    for (const auto &ep : patterns) {
+        if (!isEnergyPatternBondConnected(ep)) {
+            throw std::runtime_error(
+                "NFcore energy rule expansion cannot represent energy pattern '" +
+                ep.id + "' (disconnected multi-molecule energy pattern on binding/unbinding); "
+                "use method=>'nfnext' or network generation");
+        }
     }
 
     vector<int> relevant = findRelevantPatternsForBinding(

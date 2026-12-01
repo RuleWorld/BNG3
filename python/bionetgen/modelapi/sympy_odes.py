@@ -59,6 +59,8 @@ def _export_modern_sympy_odes(
     else:
         model = load(model_or_path)
 
+    model._require_no_algebraic_rules("SymPy ODE export")
+
     try:
         from bionetgen import _bionetgen_cpp as cpp
     except ImportError as exc:  # pragma: no cover - guarded by package setup

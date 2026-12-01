@@ -1414,7 +1414,7 @@ double computeWithinPatternSymmetry(
         std::vector<std::vector<int>> keys;
         keys.reserve(actions.size());
         for (const auto& a : actions) {
-            std::vector<int> k{static_cast<int>(a.kind), static_cast<int>(a.molecule_type)};
+            std::vector<int> k{static_cast<int>(a.kind)};
             if (a.kind == ActionKind::Bind || a.kind == ActionKind::Unbind) {
                 std::pair<std::uint32_t, std::uint16_t> e1{mapNode(a.target_node), mapSite(a.target_node, a.site)};
                 std::pair<std::uint32_t, std::uint16_t> e2{mapNode(a.partner_node), mapSite(a.partner_node, a.partner_site)};
@@ -1424,6 +1424,7 @@ double computeWithinPatternSymmetry(
                 k.push_back(static_cast<int>(e2.first));
                 k.push_back(static_cast<int>(e2.second));
             } else {
+                k.push_back(static_cast<int>(a.molecule_type));
                 k.push_back(static_cast<int>(mapNode(a.target_node)));
                 k.push_back(static_cast<int>(mapSite(a.target_node, a.site)));
                 k.push_back(static_cast<int>(a.value));
@@ -1845,8 +1846,7 @@ std::vector<int> actionSymmetryKey(
         }
         return n;
     };
-    std::vector<int> key{static_cast<int>(action.kind),
-                         static_cast<int>(action.molecule_type)};
+    std::vector<int> key{static_cast<int>(action.kind)};
     if (action.kind == ActionKind::Bind || action.kind == ActionKind::Unbind) {
         std::array<std::pair<std::uint32_t, std::uint16_t>, 2> endpoints{{
             {node(action.target_node), action.site},
@@ -1858,6 +1858,7 @@ std::vector<int> actionSymmetryKey(
             key.push_back(static_cast<int>(endpoint.second));
         }
     } else {
+        key.push_back(static_cast<int>(action.molecule_type));
         key.push_back(static_cast<int>(node(action.target_node)));
         key.push_back(static_cast<int>(action.site));
         key.push_back(static_cast<int>(action.value));
@@ -3173,6 +3174,34 @@ void addDirection(const bng::compile::CompiledRule& rule,
                         }
                     }
                 } else if (mols.size() == 2) {
+                    // Any disconnected 2-molecule energy pattern (e.g. A().B() or C().D())
+                    // depends on complex membership changed by arbitrary binding/unbinding
+                    // rules and must be evaluated via exact runtime deltaG.
+                    std::unordered_set<std::uint64_t> mol0ExactGroups;
+                    for (const auto& s : mols[0].sites) {
+                        for (const auto& b : patternBonds(s)) {
+                            if (b.kind == bng::compile::BondConstraintKind::Exact &&
+                                b.group.value != 0) {
+                                mol0ExactGroups.insert(b.group.value);
+                            }
+                        }
+                    }
+                    bool hasInterMolBond = false;
+                    for (const auto& s : mols[1].sites) {
+                        for (const auto& b : patternBonds(s)) {
+                            if (b.kind == bng::compile::BondConstraintKind::Exact &&
+                                b.group.value != 0 &&
+                                mol0ExactGroups.count(b.group.value) != 0) {
+                                hasInterMolBond = true;
+                                break;
+                            }
+                        }
+                        if (hasInterMolBond) break;
+                    }
+                    if (!hasInterMolBond) {
+                        useRuntimeArrhenius = true;
+                        break;
+                    }
                     for (const auto& m : mols) {
                         if (!m.moleculeTypeId) continue;
                         if (m.moleculeTypeId->value() == molTypeA || m.moleculeTypeId->value() == molTypeB) {
@@ -5334,7 +5363,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 if (srcComp == dstComp) continue;
                 transportRoots.push_back(pid);
                 std::unordered_map<CompartmentId, CompartmentId> compMap;
-                if (srcComp < model.compartments.size() && dstComp < model.compartments.size() &&
+                if (rule.species_level_transport &&
+                    srcComp < model.compartments.size() && dstComp < model.compartments.size() &&
                     model.compartments[srcComp].dimensions == 2 &&
                     model.compartments[dstComp].dimensions == 2) {
                     compMap = buildSurfaceTransportMap(srcComp, dstComp);
@@ -5592,7 +5622,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 const auto targetComp = targetState.compartment(p);
                 if (targetComp == sourceComp) continue;
                 std::unordered_map<CompartmentId, CompartmentId> compMap;
-                if (sourceComp < model.compartments.size() &&
+                if (rule.species_level_transport &&
+                    sourceComp < model.compartments.size() &&
                     targetComp < model.compartments.size() &&
                     model.compartments[sourceComp].dimensions == 2 &&
                     model.compartments[targetComp].dimensions == 2) {

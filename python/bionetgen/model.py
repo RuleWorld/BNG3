@@ -200,13 +200,14 @@ class BioNetGenModel:
                 volume_scales = None
             if volume_scales is None:
                 comp_dim = {c.name: int(c.dimension) for c in self.compartments}
-                comp_vol = {c.name: float(c.volume) for c in self.compartments}
+                raw_comp_vol = {c.name: float(c.volume) for c in self.compartments}
+                comp_vol = dict(raw_comp_vol)
                 npq_opt = getattr(self._model, "options", {}).get(
                     "NumberPerQuantityUnit"
                 )
                 if npq_opt is not None:
                     npq = float(npq_opt)
-                    comp_vol = {k: v * npq for k, v in comp_vol.items()}
+                    comp_vol = {k: v * npq for k, v in raw_comp_vol.items()}
                 species_comp: list[Optional[str]] = []
                 for sname in network.species_names:
                     m_pre = re.match(r"^\$?@([A-Za-z_][A-Za-z0-9_]*)::?", sname.strip())
@@ -247,9 +248,9 @@ class BioNetGenModel:
                         if (
                             p_comps
                             and all(c and c == p_comps[0] for c in p_comps)
-                            and p_comps[0] in comp_vol
+                            and p_comps[0] in raw_comp_vol
                         ):
-                            scale = comp_vol[p_comps[0]]
+                            scale = raw_comp_vol[p_comps[0]]
                     computed_scales.append(scale)
                 volume_scales = computed_scales
 
@@ -822,22 +823,41 @@ class BioNetGenModel:
         lines = text[span[0] : span[1]].split("\n")
         matches = []
         target = name_or_label.strip()
+        target_label = target.rstrip(":").strip()
+        native_rules = list(getattr(self._model, "reaction_rules", []) or [])
+        rule_idx = 0
         for index, line in enumerate(lines):
             stripped = line.split("#", 1)[0].strip()
             if not stripped:
                 continue
+            native_name = (
+                str(getattr(native_rules[rule_idx], "rule_name", "") or "")
+                if rule_idx < len(native_rules)
+                else ""
+            )
+            rule_idx += 1
             match = re.match(
                 r"^(?:(\d+)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$", stripped
             )
             if match:
                 lbl = match.group(2)
                 rule_body = match.group(3).strip()
-                if lbl == target or stripped == target or rule_body == target:
+                if (
+                    lbl == target
+                    or (target_label and lbl == target_label)
+                    or stripped == target
+                    or rule_body == target
+                    or (native_name and native_name == target)
+                ):
                     matches.append(index)
                     continue
             parts = stripped.split(None, 1)
             body = parts[1] if parts[0].isdigit() and len(parts) > 1 else stripped
-            if body == target or stripped == target:
+            if (
+                body == target
+                or stripped == target
+                or (native_name and native_name == target)
+            ):
                 matches.append(index)
         return span, matches
 
@@ -1348,11 +1368,10 @@ class BioNetGenModel:
         if name is not None:
             if not self._IDENTIFIER.match(str(name)):
                 raise ValueError(f"invalid function name {name!r}")
-            if not (
-                text_def.startswith(f"{name}(")
-                or text_def.startswith(f"{name} =")
-                or text_def.startswith(f"{name} ")
-            ):
+            has_header = bool(
+                re.match(rf"^{re.escape(name)}\s*(?:\([^)]*\))?\s*=", text_def)
+            )
+            if not has_header:
                 line = f"{name}() = {text_def}"
             else:
                 line = text_def
