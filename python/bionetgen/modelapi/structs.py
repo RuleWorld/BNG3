@@ -213,11 +213,11 @@ class MoleculeType(ModelObj):
         can also handle multiple component states
     """
 
-    def __init__(self, name, components, population=False):
+    def __init__(self, name, components):
         super().__init__()
         self.name = name
         self.molecule = Molecule(name=name, components=components)
-        self.population = bool(population)
+        self.population = False
 
     def gen_string(self) -> str:
         if self.population:

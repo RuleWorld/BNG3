@@ -474,8 +474,8 @@ class MoleculeTypeBlock(ModelBlock):
         else:
             self.__dict__[name] = value
 
-    def add_molecule_type(self, name, components, population=False) -> None:
-        mt = MoleculeType(name=name, components=components, population=population)
+    def add_molecule_type(self, name, components) -> None:
+        mt = MoleculeType(name=name, components=components)
         self.add_item((name, mt))
 
 
