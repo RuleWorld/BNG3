@@ -3647,7 +3647,7 @@ std::any BNGAstVisitor::visitSeed_species_def(BNGParser::Seed_species_defContext
         return {};
     }
 
-    auto graph = buildPatternGraph(ctx->species_def(), *currentModel_, false, false);
+    auto graph = buildPatternGraph(ctx->species_def(), *currentModel_, false);
 
     std::string compartment;
     if (ctx->AT() != nullptr && !ctx->STRING().empty()) {

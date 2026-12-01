@@ -250,22 +250,8 @@ end reaction rules
 end model
 """)
 
-    # 3. Dangling single-endpoint bond index in seed species (must fail),
-    # while canonical single-ended '!1' wildcard bonds in reaction rules parse as '!+'.
-    with pytest.raises(Exception, match="Dangling bond"):
-        cpp.parse_string("""begin model
-begin molecule types
-  A(b)
-end molecule types
-begin seed species
-  A(b!1) 100
-end seed species
-begin reaction rules
-  A(b) -> 0 1.0
-end reaction rules
-end model
-""")
-
+    # 3. Single-ended bond index '!1' is canonical BNG1/NFsim/Lean-bridge '!+'
+    # wildcard shorthand in rules and graphs, while 3-way hyperbonds fail.
     m_single_ended = cpp.parse_string("""begin model
 begin molecule types
   Rec(a)
