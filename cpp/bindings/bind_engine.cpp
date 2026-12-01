@@ -474,14 +474,34 @@ py::dict metrics_to_dict(const BatchSsaMetrics& m) {
     if (!m.finalSpecies.empty() && m.batchSize > 0) {
         size_t B = m.batchSize;
         size_t S = m.finalSpecies.size() / B;
-        py::array_t<int32_t> f_spec({B, S});
-        auto sb = f_spec.mutable_unchecked<2>();
-        for (size_t b = 0; b < B; ++b) {
-            for (size_t s = 0; s < S; ++s) {
-                sb(b, s) = m.finalSpecies[b * S + s];
+        bool hasFractional = false;
+        if (m.finalSpeciesDouble.size() == m.finalSpecies.size()) {
+            for (double v : m.finalSpeciesDouble) {
+                if (std::isfinite(v) && std::trunc(v) != v) {
+                    hasFractional = true;
+                    break;
+                }
             }
         }
-        d["final_species"] = f_spec;
+        if (hasFractional) {
+            py::array_t<double> f_spec({B, S});
+            auto sb = f_spec.mutable_unchecked<2>();
+            for (size_t b = 0; b < B; ++b) {
+                for (size_t s = 0; s < S; ++s) {
+                    sb(b, s) = m.finalSpeciesDouble[b * S + s];
+                }
+            }
+            d["final_species"] = f_spec;
+        } else {
+            py::array_t<int32_t> f_spec({B, S});
+            auto sb = f_spec.mutable_unchecked<2>();
+            for (size_t b = 0; b < B; ++b) {
+                for (size_t s = 0; s < S; ++s) {
+                    sb(b, s) = m.finalSpecies[b * S + s];
+                }
+            }
+            d["final_species"] = f_spec;
+        }
     }
 
     py::array_t<uint32_t> ev_counts(m.trajectoryEventCounts.size());
