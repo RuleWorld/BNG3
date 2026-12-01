@@ -610,6 +610,27 @@ SbmlWriter::SymbolIds SbmlWriter::computeSymbolIds(
     return result;
 }
 
+std::unordered_set<std::string> SbmlWriter::collectAlgebraicResidualFunctionNames(
+    const ast::Model& model,
+    const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
+    return collectAlgebraicResidualFunctions(model, algebraicRules);
+}
+
+std::vector<ast::Expression> SbmlWriter::expandAlgebraicResiduals(
+    const ast::Model& model,
+    const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
+    std::vector<ast::Expression> expanded;
+    expanded.reserve(algebraicRules.size());
+    if (algebraicRules.empty()) return expanded;
+    const ast::ModelFunctionEvaluator evaluator(model);
+    for (const auto& [target, residualText] : algebraicRules) {
+        (void)target;
+        const auto parsed = parser::parseExpression(residualText);
+        expanded.push_back(evaluator.expandFunctions(parsed));
+    }
+    return expanded;
+}
+
 std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNetwork* network) {
     Options options;
     return write(model, network, options);

@@ -12,7 +12,6 @@
 #include <tuple>
 #include <utility>
 
-#include "ast/ModelFunctionEvaluator.hpp"
 #include "compile/CompiledModel.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
@@ -21,7 +20,6 @@
 #include "io/NetWriter.hpp"
 #include "compile/TotalRate.hpp"
 #include "compile/Pattern.hpp"
-#include "parser/BNGAstVisitor.hpp"
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -162,29 +160,6 @@ MultiMassActionVolume multiMassActionVolume(const bng::ast::Model& model,
             "SBML-Multi mass-action volume references an undeclared compartment");
     }
     return {common, -static_cast<int>(activeReactants - 1)};
-}
-
-std::unordered_set<std::string> collectMultiAlgebraicResidualFunctions(
-    const bng::ast::Model& model,
-    const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
-    std::unordered_set<std::string> residualFns;
-    for (const auto& [target, residualText] : algebraicRules) {
-        (void)target;
-        const auto parsed = bng::parser::parseExpression(residualText);
-        if ((parsed.kind() == bng::ast::ExpressionKind::Function ||
-             parsed.kind() == bng::ast::ExpressionKind::ObservableRef ||
-             parsed.kind() == bng::ast::ExpressionKind::Identifier) &&
-            parsed.args().empty() &&
-            parsed.name().rfind("__algebraic_residual_", 0) == 0) {
-            for (const auto& func : model.getFunctions()) {
-                if (func.getName() == parsed.name() && func.getArgs().empty()) {
-                    residualFns.insert(func.getName());
-                    break;
-                }
-            }
-        }
-    }
-    return residualFns;
 }
 
 double resolveMultiNumberPerQuantityUnit(const bng::ast::Model& model) {
@@ -1719,7 +1694,7 @@ std::string SbmlMultiWriter::writeParameters(
     const ast::Model& model, const compile::CompiledModel& compiled,
     const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
     const auto algebraicResidualFns =
-        collectMultiAlgebraicResidualFunctions(model, algebraicRules);
+        SbmlWriter::collectAlgebraicResidualFunctionNames(model, algebraicRules);
     bool hasZeroArgFunctions = false;
     for (const auto& func : model.getFunctions()) {
         if (func.getArgs().empty() &&
@@ -1940,7 +1915,7 @@ std::string SbmlMultiWriter::writeObservableRules(
     const ast::Model& model,
     const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
     const auto algebraicResidualFns =
-        collectMultiAlgebraicResidualFunctions(model, algebraicRules);
+        SbmlWriter::collectAlgebraicResidualFunctionNames(model, algebraicRules);
     bool hasZeroArgFunctions = false;
     for (const auto& func : model.getFunctions()) {
         if (func.getArgs().empty() &&
@@ -2059,11 +2034,8 @@ std::string SbmlMultiWriter::writeObservableRules(
                     terms.front().speciesId;
             }
         }
-        const ast::ModelFunctionEvaluator evaluator(model);
-        for (const auto& [target, residualText] : algebraicRules) {
-            (void)target;
-            const auto parsed = bng::parser::parseExpression(residualText);
-            const auto expanded = evaluator.expandFunctions(parsed);
+        for (const auto& expanded :
+             SbmlWriter::expandAlgebraicResiduals(model, algebraicRules)) {
             const auto expr = rewriteMultiExprCalls(expanded, extraGlobals, false);
             sbml << "      <algebraicRule>\n"
                  << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n"
