@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -14,21 +15,25 @@ from bionetgen import _bionetgen_cpp as cpp
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _find_bng_cpp() -> Path | None:
+def _find_bng_cpp() -> Path:
     env_path = os.environ.get("BNG_CPP")
     candidates = []
     if env_path:
         candidates.append(Path(env_path))
     candidates.extend(
         [
-            REPO_ROOT / "build" / "cpp" / "bng_cpp",
             REPO_ROOT / "build" / "cpp" / "bng_cpp.exe",
+            REPO_ROOT / "build" / "cpp" / "bng_cpp",
+            REPO_ROOT / "build" / "bng_cpp.exe",
+            REPO_ROOT / "build" / "bng_cpp",
         ]
     )
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    return None
+    found = shutil.which("bng_cpp")
+    assert found is not None, "bng_cpp CLI binary not found"
+    return Path(found)
 
 
 # ---------------------------------------------------------------------------
@@ -224,8 +229,6 @@ end model
 def test_eng_new_3_gpu_vms_reject_nan_in_min_max(expr: str) -> None:
     """Batch SSA GPU and NFnext GPU VMs must reject NaN operands in min()/max()."""
     backend = cpp.default_gpu_backend()
-    if backend not in ("metal", "cuda"):
-        pytest.skip("No GPU backend available")
 
     bngl = f"""\
 begin model
@@ -252,6 +255,13 @@ end model
     model = cpp.parse_string(bngl)
     net = cpp.generate_network(model)
 
+    if backend not in ("metal", "cuda"):
+        with pytest.raises(RuntimeError):
+            cpp.simulate_batch_ssa_gpu(
+                model, net, t_end=0.5, n_steps=5, batch_size=32, base_seed=42
+            )
+        return
+
     with pytest.raises(RuntimeError, match="invalid|non-finite"):
         cpp.simulate_batch_ssa_gpu(
             model, net, t_end=0.5, n_steps=5, batch_size=32, base_seed=42
@@ -266,8 +276,6 @@ end model
 def test_eng_new_3_gpu_vms_allow_finite_min_max() -> None:
     """Finite min()/max() expressions continue to run accurately on GPU VMs."""
     backend = cpp.default_gpu_backend()
-    if backend not in ("metal", "cuda"):
-        pytest.skip("No GPU backend available")
 
     bngl = """\
 begin model
@@ -293,6 +301,12 @@ end model
 """
     model = cpp.parse_string(bngl)
     net = cpp.generate_network(model)
+    if backend not in ("metal", "cuda"):
+        with pytest.raises(RuntimeError):
+            cpp.simulate_batch_ssa_gpu(
+                model, net, t_end=0.5, n_steps=5, batch_size=64, base_seed=42
+            )
+        return
     r_batch = cpp.simulate_batch_ssa_gpu(
         model, net, t_end=0.5, n_steps=5, batch_size=64, base_seed=42
     )
@@ -312,8 +326,6 @@ def test_eng_new_4_console_load_updates_source_path(tmp_path: Path) -> None:
     """Loading a model in --console must update sourcePath so output prefixes
     and model-relative TFUN files resolve against the loaded model."""
     bng_cpp = _find_bng_cpp()
-    if bng_cpp is None:
-        pytest.skip("bng_cpp binary not found")
 
     model_dir = tmp_path / "model_dir"
     run_dir = tmp_path / "run_dir"
@@ -391,8 +403,6 @@ def test_eng_new_4_console_load_switches_output_prefix_from_initial_model(
     """Loading modelB after starting console with modelA must write modelB outputs,
     not overwrite modelA outputs."""
     bng_cpp = _find_bng_cpp()
-    if bng_cpp is None:
-        pytest.skip("bng_cpp binary not found")
 
     model_a = tmp_path / "modelA.bngl"
     model_b = tmp_path / "modelB.bngl"

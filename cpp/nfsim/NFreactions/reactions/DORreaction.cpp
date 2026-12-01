@@ -16,7 +16,7 @@ namespace {
 void validateDorRateFactor(const string &rxnName, double value) {
 	if (!std::isfinite(value) || value < 0.0) {
 		throw std::domain_error(
-			"NFsim local-function reaction '" + rxnName +
+			"NFsim local function reaction '" + rxnName +
 			"' produced a negative or non-finite propensity factor (here " +
 			std::to_string(value) +
 			"); reaction propensities must be finite and non-negative");

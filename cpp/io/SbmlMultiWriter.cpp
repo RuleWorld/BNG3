@@ -1132,14 +1132,14 @@ void rejectUnsupportedMultiRuleFeatures(const bng::ast::Model& model) {
         for (const auto& pattern : rule.getReactants()) {
             if (pattern.find('%') != std::string::npos) {
                 throw std::invalid_argument(
-                    "SBML-Multi cannot represent BNGL local-function scope labels "
+                    "SBML-Multi cannot represent BNGL local function scope labels "
                     "in reaction rule pattern '" + pattern + "'");
             }
         }
         for (const auto& pattern : rule.getProducts()) {
             if (pattern.find('%') != std::string::npos) {
                 throw std::invalid_argument(
-                    "SBML-Multi cannot represent BNGL local-function scope labels "
+                    "SBML-Multi cannot represent BNGL local function scope labels "
                     "in reaction rule pattern '" + pattern + "'");
             }
         }

@@ -154,7 +154,7 @@ BNGcore::PatternGraph buildPatternGraph(
         }
 
         // Extract molecule-level correspondence tag (e.g., A(x)%1 or A%1(x)).
-        // Leading %x: / %x:: scope prefixes belong to species-level local-function
+        // Leading %x: / %x:: scope prefixes belong to species-level local function
         // scopes and must not be duplicated onto molecule nodes.
         if (!moleculePattern->molecule_tag().empty()) {
             auto* tagCtx = moleculePattern->molecule_tag().front();
