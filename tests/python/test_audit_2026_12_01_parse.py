@@ -250,8 +250,8 @@ end reaction rules
 end model
 """)
 
-    # 3. Single-ended bond index '!1' is canonical BNG1/NFsim/Lean-bridge '!+'
-    # wildcard shorthand in rules and graphs, while 3-way hyperbonds fail.
+    # 3. Single-ended bond index '!1' (canonical BNG1/NFsim/Lean-bridge '!+'
+    # shorthand) and multi-site bond groups (BNGIR v0.2 bond_groups) remain accepted.
     m_single_ended = cpp.parse_string("""begin model
 begin molecule types
   Rec(a)
@@ -268,22 +268,21 @@ end model
 """)
     assert len(m_single_ended.reaction_rules) == 1
 
-    # 4. 3-way hyperbond
-    with pytest.raises(Exception, match="Hyperbond"):
-        cpp.parse_string("""begin model
+    m_bond_group = cpp.parse_string("""begin model
 begin molecule types
-  A(b)
-  B(a)
-  C(a)
+  A(b, c)
+  B(b)
 end molecule types
 begin seed species
-  A(b) 100
+  A(b, c) 100
+  B(b) 50
 end seed species
 begin reaction rules
-  A(b!1).B(a!1).C(a!1) -> 0 1.0 DeleteMolecules
+  A(b, c) + B(b) -> A(b!1, c!1).B(b!1) 1.0
 end reaction rules
 end model
 """)
+    assert len(m_bond_group.reaction_rules) == 1
 
     # 5. Model without `begin molecule types` still infers components cleanly
     inferred = cpp.parse_string("""begin model

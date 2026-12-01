@@ -103,11 +103,9 @@ const bng::ast::MoleculeType& ensureInferredMoleculeType(BNGParser::Molecule_pat
 BNGcore::PatternGraph buildPatternGraph(
     BNGParser::Species_defContext* ctx,
     ast::Model& model,
-    bool treatUnspecifiedBondAsWildcard,
-    bool allowSingleEndedBonds) {
+    bool treatUnspecifiedBondAsWildcard) {
     BNGcore::PatternGraph graph;
     std::unordered_map<std::string, BNGcore::Node*> bondNodesById;
-    std::vector<std::string> bondIdOrder;
 
     // Collect per-molecule compartments from the species_def level. These are
     // sparse direct children: molecules without suffix compartments do not
@@ -202,7 +200,6 @@ BNGcore::PatternGraph buildPatternGraph(
                             bondNode = graph.add_node(bondNodeValue);
                             bondNode->set_state(BNGcore::BOUND_STATE);
                             bondNodesById[bondId] = bondNode;
-                            bondIdOrder.push_back(bondId);
                         }
                         graph.add_edge(componentNode, bondNode);
                         handledBond = true;
@@ -251,21 +248,6 @@ BNGcore::PatternGraph buildPatternGraph(
                     componentNode->set_label_tag(unmangleKeywordIdent(tag));
                 }
             }
-        }
-    }
-
-    for (const auto& bondId : bondIdOrder) {
-        const auto* bondNode = bondNodesById.at(bondId);
-        const auto endpoints = bondNode->in_degree();
-        if (!allowSingleEndedBonds && endpoints < 2) {
-            throw std::runtime_error(
-                "Dangling bond '!" + bondId +
-                "' in pattern: every explicit bond index must connect two binding sites");
-        }
-        if (endpoints > 2) {
-            throw std::runtime_error(
-                "Hyperbond '!" + bondId + "' connects " + std::to_string(endpoints) +
-                " binding sites in pattern: explicit bond indices must connect exactly two binding sites");
         }
     }
 
