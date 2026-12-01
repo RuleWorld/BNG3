@@ -86,6 +86,13 @@ public:
         return expr;
     }
 
+    std::pair<ast::Expression, std::string> parseWithRemainder() {
+        ast::Expression expr = parseExpr(0);
+        skipWs();
+        std::string remainder = trim(text_.substr(pos_));
+        return {std::move(expr), std::move(remainder)};
+    }
+
 private:
     static constexpr int kMaxDepth = 256;
     const std::string& text_;
@@ -511,9 +518,8 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
                 compName = dimTok;
                 dimTok = nextToken();
             }
-            const std::string volTok = nextToken();
-            const std::string parentTok = nextToken();
-            if (compName.empty() || dimTok.empty() || volTok.empty()) {
+            const std::string rest = trim(rawComp.substr(pos));
+            if (compName.empty() || dimTok.empty() || rest.empty()) {
                 throw std::runtime_error("Invalid compartment format in .net file: " + rawComp);
             }
             std::size_t dimConsumed = 0;
@@ -522,7 +528,20 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
                 throw std::runtime_error(
                     "Invalid compartment dimension '" + dimTok + "' in .net file: " + rawComp);
             }
-            const ast::Expression volExpr = parseNetParameterExpression(volTok);
+            // Parse the full volume expression (which may contain whitespace
+            // such as "2 * V0" or "(a + b) * V0") and treat any single trailing
+            // identifier token as the optional parent compartment name.
+            auto [volExpr, parentTok] = SimpleNetExprParser(rest).parseWithRemainder();
+            if (!parentTok.empty()) {
+                const bool validParent = std::all_of(
+                    parentTok.begin(), parentTok.end(), [](unsigned char ch) {
+                        return std::isalnum(ch) != 0 || ch == '_';
+                    });
+                if (!validParent) {
+                    throw std::runtime_error(
+                        "Invalid compartment parent '" + parentTok + "' in .net file: " + rawComp);
+                }
+            }
             const double volVal = volExpr.evaluate([&](const std::string& dep) {
                 const auto it = result.parameters.find(dep);
                 if (it == result.parameters.end()) {

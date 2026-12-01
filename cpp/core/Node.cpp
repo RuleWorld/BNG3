@@ -10,6 +10,43 @@
 #include <iterator>
 using namespace BNGcore;
 
+namespace {
+
+int compareNodeTypesStrict(const NodeType& a, const NodeType& b) {
+    if (a.get_type_name() != b.get_type_name()) {
+        return a.get_type_name() < b.get_type_name() ? -1 : 1;
+    }
+    // Distinguish molecule vs component types that share a name (for example a
+    // molecule named X and a component named X on another molecule). A proper
+    // subtype of ENTITY_NODE_TYPE or LINK_NODE_TYPE always has a non-null parent.
+    const bool aHasParent = (!(a == ENTITY_NODE_TYPE) && a < ENTITY_NODE_TYPE) ||
+                            (!(a == LINK_NODE_TYPE) && a < LINK_NODE_TYPE);
+    const bool bHasParent = (!(b == ENTITY_NODE_TYPE) && b < ENTITY_NODE_TYPE) ||
+                            (!(b == LINK_NODE_TYPE) && b < LINK_NODE_TYPE);
+    if (aHasParent != bHasParent) {
+        return aHasParent ? 1 : -1;
+    }
+    if (aHasParent && bHasParent) {
+        const auto& aParent = a.get_parent_type().get_type_name();
+        const auto& bParent = b.get_parent_type().get_type_name();
+        if (aParent != bParent) {
+            return aParent < bParent ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+int compareStatesStrict(const State& a, const State& b) {
+    // Use State::less (which compares exact state values without wildcard
+    // matching) rather than State::operator== (where "?" matches everything
+    // and breaks strict weak ordering transitivity).
+    if (a.less(b)) return -1;
+    if (b.less(a)) return 1;
+    return 0;
+}
+
+} // namespace
+
 
 //////////
 // NODE //
@@ -164,17 +201,15 @@ Node::operator< ( const Node & node2 ) const
 bool
 Node::less ( const Node * node1, const Node * node2 )
 {
-    if ( node1->get_type() == node2->get_type() )
-    {
-        if ( node1->get_state() == node2->get_state() )
-            // different state and type
-            return ( node1->index < node2->index );
+    const int typeCmp = compareNodeTypesStrict( node1->get_type(), node2->get_type() );
+    if ( typeCmp != 0 )
+        return ( typeCmp < 0 );
 
-        else // different state, same type
-            return ( node1->get_state().less(node2->get_state()) );
-    }
-    else // different type
-        return ( node1->get_type().less( node2->get_type() ) );
+    const int stateCmp = compareStatesStrict( node1->get_state(), node2->get_state() );
+    if ( stateCmp != 0 )
+        return ( stateCmp < 0 );
+
+    return ( node1->index < node2->index );
 }
 
 
@@ -295,7 +330,15 @@ Node::get_BNG2_string ( link_index_t & link_index, int & next_bond ) const
 
     if ( get_type() < LINK_NODE_TYPE )
     {   // handle a link node
-        if ( get_state() == BOUND_STATE &&
+        if ( get_state().is_wildcard() ||
+             get_state().get_BNG2_string() == "!" + WILDCARD_STRING )
+        {
+            // A pattern's "any bond state" (!?). Must be checked BEFORE
+            // get_state() == BOUND_STATE because LabelState::operator==
+            // treats "?" as equal to every state.
+            s += "!?";
+        }
+        else if ( get_state() == BOUND_STATE &&
              std::distance( edges_in_begin(), edges_in_end() ) < 2 )
         {
             // A bound link with no partner site is a pattern's "bound to
@@ -319,11 +362,6 @@ Node::get_BNG2_string ( link_index_t & link_index, int & next_bond ) const
                 s += "!";
                 s += std::to_string(it->second);
             }
-        }
-        else if ( get_state().get_BNG2_string() == "!" + WILDCARD_STRING )
-        {
-            // A pattern's "any bond state" (!?).
-            s += "!?";
         }
     }
     else
@@ -357,12 +395,14 @@ Node::get_BNG2_string ( link_index_t & link_index, int & next_bond ) const
         node_order = std::vector<Node*>( edges_out_begin(), edges_out_end() );
         std::sort ( node_order.begin(), node_order.end(),
             [&link_index]( const Node* a, const Node* b ) -> bool {
-                // Compare type
-                if ( !(a->get_type() == b->get_type()) )
-                    return a->get_type().less( b->get_type() );
-                // Compare state
-                if ( !(a->get_state() == b->get_state()) )
-                    return a->get_state().less( b->get_state() );
+                // Compare type (strict weak ordering)
+                const int typeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
+                if ( typeCmp != 0 )
+                    return typeCmp < 0;
+                // Compare state (strict weak ordering; never wildcard operator==)
+                const int stateCmp = compareStatesStrict( a->get_state(), b->get_state() );
+                if ( stateCmp != 0 )
+                    return stateCmp < 0;
                 // For entity-type children (components): sort by bond count descending
                 if ( a->get_type() < ENTITY_NODE_TYPE )
                 {
@@ -371,7 +411,9 @@ Node::get_BNG2_string ( link_index_t & link_index, int & next_bond ) const
                     int a_min_bond = INT_MAX, b_min_bond = INT_MAX;
                     for ( auto it = a->edges_out_begin(); it != a->edges_out_end(); ++it )
                     {
-                        if ( (*it)->get_type() < LINK_NODE_TYPE && (*it)->get_state() == BOUND_STATE )
+                        if ( (*it)->get_type() < LINK_NODE_TYPE &&
+                             !(*it)->get_state().is_wildcard() &&
+                             (*it)->get_state() == BOUND_STATE )
                         {
                             ++a_bonds;
                             auto bi = link_index.find(*it);
@@ -381,7 +423,9 @@ Node::get_BNG2_string ( link_index_t & link_index, int & next_bond ) const
                     }
                     for ( auto it = b->edges_out_begin(); it != b->edges_out_end(); ++it )
                     {
-                        if ( (*it)->get_type() < LINK_NODE_TYPE && (*it)->get_state() == BOUND_STATE )
+                        if ( (*it)->get_type() < LINK_NODE_TYPE &&
+                             !(*it)->get_state().is_wildcard() &&
+                             (*it)->get_state() == BOUND_STATE )
                         {
                             ++b_bonds;
                             auto bi = link_index.find(*it);

@@ -211,6 +211,9 @@ std::string renderExprToC(
             for (std::size_t i = 1; i < rendered.size(); ++i) acc += " + " + rendered[i];
             return acc + ") / " + std::to_string(rendered.size()) + ".0)";
         }
+        if (lowerName == "factorial" && rendered.size() == 1) {
+            return "tgamma((" + rendered[0] + ") + 1.0)";
+        }
         std::string cName = name;
         if (name == "ceiling") cName = "ceil";
         std::ostringstream call;
@@ -533,11 +536,23 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
             compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
             absoluteFlux;
         double statFactor = totalRate ? 1.0 : rxn.getFactor();
+        std::optional<ast::Expression> dynUnitExpr;
         if (!totalRate && !absoluteFlux) {
-            if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
-                unitFactor.has_value()) {
-                statFactor *= *unitFactor;
+            dynUnitExpr = NetWriter::dynamicUnitConversionExpression(rxn, model, network);
+            if (!dynUnitExpr.has_value()) {
+                if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
+                    unitFactor.has_value()) {
+                    statFactor *= *unitFactor;
+                }
             }
+        }
+        std::string dynUnitRef;
+        if (dynUnitExpr.has_value()) {
+            const auto expandedUnit = ast::partialEvaluate(
+                inlineModelFunctions(*dynUnitExpr, model.getFunctions(), paramIndex, obsIndex),
+                model.getFunctions());
+            dynUnitRef = wrapIfNeeded(
+                renderExprToC(expandedUnit, paramIndex, obsIndex, helpers));
         }
 
         bool consumedReactants = false;
@@ -578,6 +593,7 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
                 const std::string rateRef = renderExprToC(expanded, paramIndex, obsIndex, helpers);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -602,6 +618,7 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
                 std::string rateRef = convertRateToC(cleanRate, paramNames);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -610,6 +627,10 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
                     funcsOut << safeRef;
                 }
             }
+        }
+
+        if (!dynUnitRef.empty()) {
+            funcsOut << "*" << dynUnitRef;
         }
 
         // Multiply by reactant concentrations (unless absoluteFlux or special rate law already includes them)

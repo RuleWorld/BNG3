@@ -71,8 +71,12 @@ def decimal_conversion_factor(terms: Iterable[Any]) -> Optional[Decimal]:
 
     factor = Decimal(1)
     for term in terms:
-        scale = int(_term_value(term, "scale", 1, 0.0))
-        exponent = int(_term_value(term, "exponent", 2, 1.0))
+        scale_val = _term_value(term, "scale", 1, 0.0)
+        exponent_val = _term_value(term, "exponent", 2, 1.0)
+        if not scale_val.is_integer() or not exponent_val.is_integer():
+            return None
+        scale = int(scale_val)
+        exponent = int(exponent_val)
         multiplier = _term_value(term, "multiplier", 3, 1.0)
         if multiplier < 0:
             return None
@@ -468,6 +472,13 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
                 )
             )
 
+    def _coordinate_factor(symbol: str) -> float:
+        if not symbol:
+            return 1.0
+        if symbol in coordinate_factors:
+            return coordinate_factors[symbol]
+        return coordinate_factors.get(standardize_name(symbol), 1.0)
+
     reaction_rate_factors: Dict[str, float] = {}
     for reaction_id, reaction in model.reactions.items():
         participants: Dict[str, float] = {}
@@ -495,8 +506,8 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
             conversion_factor_id = (
                 getattr(species, "conversion_factor", None) or model.conversion_factor
             )
-            conversion_factor_scale = coordinate_factors.get(
-                str(conversion_factor_id), 1.0
+            conversion_factor_scale = _coordinate_factor(
+                str(conversion_factor_id or "")
             )
             participants[species_id] = (
                 species_amount_factors.get(species_id, 1.0) / conversion_factor_scale
@@ -546,18 +557,15 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
 
     for rule in model.rules:
         # A source symbol that collides with a BNGL lexer keyword is renamed
-        # (e.g. "abs" -> "abs_id") in the parameter map but the rule keeps its
-        # source identifier. Look up the factor under both spellings so the
-        # rule's result coordinate is scaled consistently with the kinetic
-        # laws that reference the renamed symbol.
-        result_factor = coordinate_factors.get(
-            str(rule.variable),
-            coordinate_factors.get(standardize_name(str(rule.variable)), 1.0),
-        )
+        # (e.g. "abs" -> "abs_id") in the parameter map but rules, initial
+        # assignments, and event assignments keep the source identifier. Look
+        # up the factor under both spellings so result coordinates are scaled
+        # consistently with the kinetic laws that reference the renamed symbol.
+        result_factor = _coordinate_factor(str(rule.variable))
         rewrite_owner(rule, "math", result_factor if rule.type != "algebraic" else 1.0)
     for assignment in model.initial_assignments:
         symbol = str(assignment.symbol)
-        result_factor = coordinate_factors.get(symbol, 1.0)
+        result_factor = _coordinate_factor(symbol)
         rewrite_owner(assignment, "math", result_factor)
     for event in model.events:
         rewrite_owner(event, "trigger", 1.0)
@@ -567,7 +575,7 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
             rewrite_owner(
                 assignment,
                 "math",
-                coordinate_factors.get(str(assignment.variable), 1.0),
+                _coordinate_factor(str(assignment.variable)),
             )
 
     if warnings:

@@ -126,6 +126,7 @@ def _eval_snapshot_expr_f64(
     node: Any,
     param_vals: Dict[int, float],
     functions_by_id: Dict[int, Any],
+    locals_dict: Optional[Dict[str, float]] = None,
 ) -> float:
     """Evaluate a compiled snapshot expression tree in plain Python float64."""
     if not isinstance(node, dict):
@@ -133,35 +134,138 @@ def _eval_snapshot_expr_f64(
     kind = node.get("kind")
     if kind == "number":
         return float(node["value"])
+    if kind == "time_ref":
+        return 0.0
     if kind == "parameter_ref":
         return float(param_vals[int(node["symbol"]["index"])])
+    if kind == "local_ref":
+        name = node.get("name")
+        if locals_dict is not None and name in locals_dict:
+            return float(locals_dict[name])
+        raise ValueError(f"unbound local_ref {name!r}")
     if kind == "unary":
-        val = _eval_snapshot_expr_f64(node["arguments"][0], param_vals, functions_by_id)
+        val = _eval_snapshot_expr_f64(
+            node["arguments"][0], param_vals, functions_by_id, locals_dict
+        )
         op = node.get("operator")
-        if op == "-":
+        if op in ("-", "negate"):
             return -val
-        if op == "+":
-            return val
+        if op in ("+", "plus"):
+            return +val
+        if op == "not":
+            return 0.0 if val != 0.0 else 1.0
         raise ValueError(f"unsupported unary op {op!r}")
     if kind == "binary":
         args = node["arguments"]
-        lhs = _eval_snapshot_expr_f64(args[0], param_vals, functions_by_id)
-        rhs = _eval_snapshot_expr_f64(args[1], param_vals, functions_by_id)
+        lhs = _eval_snapshot_expr_f64(args[0], param_vals, functions_by_id, locals_dict)
+        rhs = _eval_snapshot_expr_f64(args[1], param_vals, functions_by_id, locals_dict)
         op = node.get("operator")
-        if op == "+":
+        if op in ("+", "add"):
             return lhs + rhs
-        if op == "-":
+        if op in ("-", "subtract"):
             return lhs - rhs
-        if op == "*":
+        if op in ("*", "multiply"):
             return lhs * rhs
-        if op == "/":
+        if op in ("/", "divide"):
             return lhs / rhs
-        if op in ("^", "**"):
+        if op in ("^", "**", "power"):
             return lhs**rhs
+        if op == "less":
+            return 1.0 if lhs < rhs else 0.0
+        if op == "less_equal":
+            return 1.0 if lhs <= rhs else 0.0
+        if op == "greater":
+            return 1.0 if lhs > rhs else 0.0
+        if op == "greater_equal":
+            return 1.0 if lhs >= rhs else 0.0
+        if op == "equal":
+            return 1.0 if lhs == rhs else 0.0
+        if op == "not_equal":
+            return 1.0 if lhs != rhs else 0.0
+        if op == "and":
+            return 1.0 if (lhs != 0.0 and rhs != 0.0) else 0.0
+        if op == "or":
+            return 1.0 if (lhs != 0.0 or rhs != 0.0) else 0.0
         raise ValueError(f"unsupported binary op {op!r}")
+    if kind == "builtin_call":
+        builtin = node.get("builtin")
+        args = [
+            _eval_snapshot_expr_f64(arg, param_vals, functions_by_id, locals_dict)
+            for arg in node.get("arguments", [])
+        ]
+        if builtin == "time":
+            return 0.0
+        if builtin == "abs":
+            return abs(args[0])
+        if builtin == "acos":
+            return math.acos(args[0])
+        if builtin == "acosh":
+            return math.acosh(args[0])
+        if builtin == "asin":
+            return math.asin(args[0])
+        if builtin == "asinh":
+            return math.asinh(args[0])
+        if builtin == "atan":
+            return math.atan(args[0])
+        if builtin == "atanh":
+            return math.atanh(args[0])
+        if builtin == "ceil":
+            return float(math.ceil(args[0]))
+        if builtin == "cos":
+            return math.cos(args[0])
+        if builtin == "cosh":
+            return math.cosh(args[0])
+        if builtin == "e":
+            return math.e
+        if builtin == "exp":
+            return math.exp(args[0])
+        if builtin == "floor":
+            return float(math.floor(args[0]))
+        if builtin == "if":
+            return args[1] if args[0] != 0.0 else args[2]
+        if builtin == "ln":
+            return math.log(args[0])
+        if builtin == "log10":
+            return math.log10(args[0])
+        if builtin == "log2":
+            return math.log2(args[0])
+        if builtin == "max":
+            return max(args)
+        if builtin == "min":
+            return min(args)
+        if builtin == "pi":
+            return math.pi
+        if builtin == "rint":
+            return float(math.floor(args[0] + 0.5))
+        if builtin == "sign":
+            return 1.0 if args[0] > 0.0 else (-1.0 if args[0] < 0.0 else 0.0)
+        if builtin == "sin":
+            return math.sin(args[0])
+        if builtin == "sinh":
+            return math.sinh(args[0])
+        if builtin == "sqrt":
+            return math.sqrt(args[0])
+        if builtin == "tan":
+            return math.tan(args[0])
+        if builtin == "tanh":
+            return math.tanh(args[0])
+        raise ValueError(f"unsupported snapshot builtin {builtin!r}")
     if kind == "function_ref":
         fn = functions_by_id[int(node["symbol"]["index"])]
-        return _eval_snapshot_expr_f64(fn["expression"], param_vals, functions_by_id)
+        call_args = [
+            _eval_snapshot_expr_f64(arg, param_vals, functions_by_id, locals_dict)
+            for arg in node.get("arguments", [])
+        ]
+        fn_param_names = fn.get("arguments", [])
+        if call_args and fn_param_names:
+            new_locals = dict(locals_dict) if locals_dict else {}
+            for p_name, p_val in zip(fn_param_names, call_args):
+                new_locals[p_name] = p_val
+        else:
+            new_locals = locals_dict
+        return _eval_snapshot_expr_f64(
+            fn["expression"], param_vals, functions_by_id, new_locals
+        )
     raise ValueError(f"unsupported snapshot expr kind {kind!r}")
 
 
@@ -382,6 +486,33 @@ def _has_special_rate_law_expr(
     return False
 
 
+def _safe_div_jax(num: Any, denom: Any, dtype: Any) -> Any:
+    """Divide num by denom, returning 0.0 where denom == 0.0 without NaN gradients."""
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    nonzero = denom != zero
+    safe_denom = jnp.where(nonzero, denom, one)
+    return jnp.where(nonzero, num / safe_denom, zero)
+
+
+def _eval_mm_tight_binding(kcat: Any, Km: Any, St: Any, Et: Any, dtype: Any) -> Any:
+    """Evaluate tight-binding Michaelis-Menten rate kcat * C smoothly for all Km >= 0."""
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    two = jnp.asarray(2.0, dtype=dtype)
+    four = jnp.asarray(4.0, dtype=dtype)
+    b = St - Km - Et
+    disc = b * b + four * St * Km
+    pos_disc = disc > zero
+    safe_disc = jnp.where(pos_disc, disc, one)
+    q = jnp.where(pos_disc, jnp.sqrt(safe_disc), zero)
+    denom = St + Et + Km + q
+    pos_denom = denom > zero
+    safe_denom = jnp.where(pos_denom, denom, one)
+    bound = jnp.where(pos_denom, (two * St * Et) / safe_denom, zero)
+    return kcat * bound
+
+
 def _eval_expr(
     node: Dict[str, Any],
     time: Any,
@@ -491,13 +622,10 @@ def _eval_expr(
         elif builtin in ("michaelis_menten", "mm"):
             if len(args) == 4:
                 kcat, Km, St, Et = args[0], args[1], args[2], args[3]
-                b = St - Km - Et
-                q = jnp.sqrt(b * b + 4.0 * St * Km)
-                S = jnp.where(b >= 0.0, 0.5 * (b + q), 2.0 * St * Km / (q - b))
-                return jnp.where(Km + S != 0.0, (kcat * Et * S) / (Km + S), 0.0)
+                return _eval_mm_tight_binding(kcat, Km, St, Et, dtype)
             elif len(args) == 3:
                 Vmax, Km, S = args[0], args[1], args[2]
-                val = jnp.where(Km + S != 0.0, (Vmax * S) / (Km + S), 0.0)
+                val = _safe_div_jax(Vmax * S, Km + S, dtype)
                 if rxn_reactant_vals is not None and len(rxn_reactant_vals) > 1:
                     for extra_r in rxn_reactant_vals[1:]:
                         val = val * extra_r
@@ -509,12 +637,9 @@ def _eval_expr(
                     Et = rxn_reactant_vals[1]
                     for extra_enzyme in rxn_reactant_vals[2:]:
                         Et = Et + extra_enzyme
-                    b = St - Km - Et
-                    q = jnp.sqrt(b * b + 4.0 * St * Km)
-                    S = jnp.where(b >= 0.0, 0.5 * (b + q), 2.0 * St * Km / (q - b))
-                    return jnp.where(Km + S != 0.0, (kcat * Et * S) / (Km + S), 0.0)
+                    return _eval_mm_tight_binding(kcat, Km, St, Et, dtype)
                 S = rxn_reactant_vals[0]
-                return jnp.where(Km + S != 0.0, (kcat * S) / (Km + S), 0.0)
+                return _safe_div_jax(kcat * S, Km + S, dtype)
             else:
                 raise ValueError(
                     "michaelis_menten requires at least 2 arguments with substrate"
@@ -525,7 +650,7 @@ def _eval_expr(
                 safe_S = jnp.where(S > 0.0, S, jnp.ones_like(S))
                 Sn = safe_S**n
                 Khn = Kh**n
-                raw = jnp.where(Khn + Sn != 0.0, (Vmax * Sn) / (Khn + Sn), 0.0)
+                raw = _safe_div_jax(Vmax * Sn, Khn + Sn, dtype)
                 return jnp.where(S > 0.0, raw, 0.0)
             elif len(args) in (2, 3) and rxn_reactant_vals:
                 Vmax = args[0]
@@ -535,7 +660,7 @@ def _eval_expr(
                 safe_S = jnp.where(S > 0.0, S, jnp.ones_like(S))
                 Sn = safe_S**n
                 Khn = Kh**n
-                raw = jnp.where(Khn + Sn != 0.0, (Vmax * Sn) / (Khn + Sn), 0.0)
+                raw = _safe_div_jax(Vmax * Sn, Khn + Sn, dtype)
                 smooth = jnp.where(n <= 0.0, S / (S + 1e-9), 1.0)
                 val = jnp.where(S > 0.0, smooth * raw, 0.0)
                 for extra_r in rxn_reactant_vals[1:]:
@@ -551,7 +676,7 @@ def _eval_expr(
             elif len(args) == 2 and rxn_reactant_vals:
                 k_val, Km = args[0], args[1]
                 S = rxn_reactant_vals[0]
-                val = jnp.where(Km + S != 0.0, (k_val * S) / (Km + S), 0.0)
+                val = _safe_div_jax(k_val * S, Km + S, dtype)
                 for extra_r in rxn_reactant_vals[1:]:
                     val = val * extra_r
                 return val
@@ -563,18 +688,15 @@ def _eval_expr(
                 ):
                     n_denom = min(len(args) - 1, len(rxn_reactant_vals))
                     S0 = rxn_reactant_vals[0]
-                    val = jnp.where(
-                        args[1] + S0 != 0.0, (args[0] * S0) / (args[1] + S0), 0.0
-                    )
+                    val = _safe_div_jax(args[0] * S0, args[1] + S0, dtype)
                     for ri in range(1, n_denom):
                         Si = rxn_reactant_vals[ri]
-                        denom = args[ri + 1] + Si
-                        val = val * jnp.where(denom != 0.0, Si / denom, 0.0)
+                        val = val * _safe_div_jax(Si, args[ri + 1] + Si, dtype)
                     for ri in range(n_denom, len(rxn_reactant_vals)):
                         val = val * rxn_reactant_vals[ri]
                     return val
                 Vmax, Km, S = args[0], args[1], args[2]
-                return jnp.where(Km + S != 0.0, (Vmax * S) / (Km + S), 0.0)
+                return _safe_div_jax(Vmax * S, Km + S, dtype)
             else:
                 raise ValueError(
                     "saturation requires at least 2 arguments (with reactant) or 3 arguments"

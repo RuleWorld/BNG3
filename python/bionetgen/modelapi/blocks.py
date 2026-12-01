@@ -605,21 +605,23 @@ class RuleBlock(ModelBlock):
         delete_list = []
         for item_key in self.items:
             rxn_obj = self.items[item_key]
+            candidates = []
+            if item_key.startswith("_reverse__"):
+                candidates.append(item_key[len("_reverse__") :])
             if item_key.startswith("_reverse_"):
-                # this is the reverse of another reaction
-                reverse_of = item_key.replace("_reverse_", "")
-                # ensure we have the original
-                if reverse_of in self.items:
-                    # make bidirectional and add rate law
-                    r1 = self.items[reverse_of].rate_constants[0]
-                    r2 = rxn_obj.rate_constants[0]
-                    if r1.startswith("Arrhenius"):
-                        self.items[reverse_of].set_rate_constants([r1])
-                        self.items[reverse_of].bidirectional = True
-                    else:
-                        self.items[reverse_of].set_rate_constants((r1, r2))
-                    # mark reverse for deletion
-                    delete_list.append(item_key)
+                candidates.append(item_key[len("_reverse_") :])
+            reverse_of = next((cand for cand in candidates if cand in self.items), None)
+            if reverse_of is not None:
+                # this is the reverse of another reaction; make bidirectional and add rate law
+                r1 = self.items[reverse_of].rate_constants[0]
+                r2 = rxn_obj.rate_constants[0]
+                if r1.startswith("Arrhenius"):
+                    self.items[reverse_of].set_rate_constants([r1])
+                    self.items[reverse_of].bidirectional = True
+                else:
+                    self.items[reverse_of].set_rate_constants((r1, r2))
+                # mark reverse for deletion
+                delete_list.append(item_key)
         # delete items marked for deletion
         for del_item in delete_list:
             self.items.pop(del_item)

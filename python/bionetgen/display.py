@@ -215,7 +215,7 @@ def _heatmap_svg(
     for row_index in range(rows):
         for col_index in range(cols):
             x_pos = margin_left + col_index * cell_width
-            y_pos = margin_top + row_index * cell_height
+            y_pos = margin_top + (rows - 1 - row_index) * cell_height
             parts.append(
                 f'<rect x="{x_pos:.2f}" y="{y_pos:.2f}" width="{cell_width + 0.5:.2f}" height="{cell_height + 0.5:.2f}" fill="{color(values[row_index, col_index])}" />'
             )

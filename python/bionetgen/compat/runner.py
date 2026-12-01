@@ -359,11 +359,13 @@ def run(
         "ode",
         "ssa",
         "nf",
+        "nfcore",
+        "nfnext",
         "pla",
         "psa",
     }:
         raise ValueError(
-            f"unsupported method {method!r}; use ode, ssa, nf, pla, or psa"
+            f"unsupported method {method!r}; use ode, ssa, nf, nfcore, nfnext, pla, or psa"
         )
     normalized_backend = None
     if backend is not None:

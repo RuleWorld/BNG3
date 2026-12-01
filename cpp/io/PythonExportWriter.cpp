@@ -239,6 +239,9 @@ std::string renderExprToPython(
         if (name == "avg" && !rendered.empty()) {
             return "(sum([" + joinArgs() + "]) / " + std::to_string(rendered.size()) + ".0)";
         }
+        if (lowerName == "factorial" && rendered.size() == 1) {
+            return "math.gamma((" + rendered[0] + ") + 1.0)";
+        }
         static const std::set<std::string> kMathFuncs = {
             "exp", "log10", "log2", "sqrt",
             "sin", "cos", "tan", "asin", "acos", "atan",
@@ -571,11 +574,23 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
             compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
             absoluteFlux;
         double statFactor = totalRate ? 1.0 : rxn.getFactor();
+        std::optional<ast::Expression> dynUnitExpr;
         if (!totalRate && !absoluteFlux) {
-            if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
-                unitFactor.has_value()) {
-                statFactor *= *unitFactor;
+            dynUnitExpr = NetWriter::dynamicUnitConversionExpression(rxn, model, network);
+            if (!dynUnitExpr.has_value()) {
+                if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
+                    unitFactor.has_value()) {
+                    statFactor *= *unitFactor;
+                }
             }
+        }
+        std::string dynUnitRef;
+        if (dynUnitExpr.has_value()) {
+            const auto expandedUnit = ast::partialEvaluate(
+                inlineModelFunctions(*dynUnitExpr, model.getFunctions(), paramIndex, obsIndex),
+                model.getFunctions());
+            dynUnitRef = wrapIfNeeded(
+                renderExprToPython(expandedUnit, paramIndex, obsIndex, helpers));
         }
 
         bool consumedReactants = false;
@@ -616,6 +631,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
                 const std::string rateRef = renderExprToPython(expanded, paramIndex, obsIndex, helpers);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -640,6 +656,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
                 std::string rateRef = convertRateToPython(cleanRate, paramNames);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -648,6 +665,10 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
                     pyFuncs << safeRef;
                 }
             }
+        }
+
+        if (!dynUnitRef.empty()) {
+            pyFuncs << "*" << dynUnitRef;
         }
 
         // Multiply by reactant concentrations (unless absoluteFlux or special rate law already includes them)

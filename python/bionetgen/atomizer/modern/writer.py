@@ -38,6 +38,7 @@ from .events import (
     expand_cosh_assignment_rule_events,
     expand_sinusoidal_assignment_rule_events,
     expand_static_parameter_event_system,
+    extract_periodic_trig_trigger,
     parse_disjunctive_trigger_ast,
     parse_time_threshold,
     synthesize_event_actions,
@@ -904,7 +905,9 @@ def _function_call_pattern(function: str):
 @lru_cache(maxsize=128)
 def _formal_pattern(names: Tuple[str, ...]):
     """Compile the argument replacer, retaining a bounded working set."""
-    return re.compile(rf"\b(?:{'|'.join(re.escape(name) for name in names)})\b")
+    return re.compile(
+        rf"\b(?:{'|'.join(re.escape(name) for name in names)})\b(?!\s*\()"
+    )
 
 
 def _replace_nested_function(expression: str, function: str, replacer) -> str:
@@ -1243,6 +1246,71 @@ def inline_sbml_functions(
     return _expand_calls_with_lookup(result, lookup, strict_arity=False, max_passes=20)
 
 
+def _reserved_model_names(model: SBMLModel) -> Set[str]:
+    """Return standardized SBML entity names declared by *model*.
+
+    Excludes round-trip observable mirror rules emitted by BNG3's SBML writer
+    (a non-species parameter ``<S>_amt`` whose assignment rule is literally
+    ``<S>_amt = <S>`` for a declared species ``<S>``).
+    """
+    species_std = {
+        standardize_name(str(sid)) for sid in (getattr(model, "species", None) or ())
+    }
+    mirror_amt_aliases: Set[str] = set()
+    for rule in getattr(model, "rules", None) or ():
+        if getattr(rule, "type", "") != "assignment":
+            continue
+        var = getattr(rule, "variable", None)
+        math_text = str(getattr(rule, "math", "") or "").strip()
+        if not var or not math_text:
+            continue
+        var_std = standardize_name(str(var))
+        math_std = standardize_name(math_text)
+        if (
+            var_std not in species_std
+            and math_std in species_std
+            and var_std == f"{math_std}_amt"
+        ):
+            mirror_amt_aliases.add(var_std)
+
+    names: Set[str] = set(species_std)
+    for pid in getattr(model, "parameters", None) or ():
+        std = standardize_name(str(pid))
+        if std not in mirror_amt_aliases:
+            names.add(std)
+    for cid in getattr(model, "compartments", None) or ():
+        names.add(standardize_name(str(cid)))
+    for fid in getattr(model, "function_definitions", None) or ():
+        names.add(standardize_name(str(fid)))
+    for rule in getattr(model, "rules", None) or ():
+        var = getattr(rule, "variable", None)
+        if var:
+            std = standardize_name(str(var))
+            if std not in mirror_amt_aliases:
+                names.add(std)
+    return names
+
+
+def _synthetic_amount_observable_name(identifier: str, reserved_names: Set[str]) -> str:
+    """Return a collision-free observable name for a synthetic state alias.
+
+    Uses ``<std>_amt`` whenever no SBML entity owns that identifier, and falls
+    back to ``__bng_amt_<std>`` (with numeric disambiguation if needed) so a
+    synthetic state observable can never shadow a user species, parameter,
+    compartment, or function.
+    """
+    std = standardize_name(str(identifier))
+    candidate = f"{std}_amt"
+    if candidate not in reserved_names:
+        return candidate
+    candidate = f"__bng_amt_{std}"
+    suffix = 2
+    while candidate in reserved_names:
+        candidate = f"__bng_amt_{std}_{suffix}"
+        suffix += 1
+    return candidate
+
+
 def bngl_function(
     rule: str,
     function_title: str = "",
@@ -1257,6 +1325,7 @@ def bngl_function(
     species_with_conc_functions: Optional[Set[str]] = None,
     sbml_to_bngl_id: Optional[Mapping[str, str]] = None,
     rate_rule_variables: Optional[Set[str]] = None,
+    reserved_amt_names: Optional[Set[str]] = None,
 ) -> str:
     """Translate a rate/function expression using the Playground contract."""
 
@@ -1270,6 +1339,13 @@ def bngl_function(
     species_with_conc_functions = species_with_conc_functions or set()
     sbml_to_bngl_id = sbml_to_bngl_id or {}
     rate_rule_variables = rate_rule_variables or set()
+    reserved_names: Set[str] = set(reserved_amt_names or ())
+    reserved_names.update(standardize_name(str(k)) for k in sbml_to_bngl_id)
+    if parameter_dict:
+        reserved_names.update(standardize_name(str(k)) for k in parameter_dict)
+    reserved_names.update(standardize_name(str(c)) for c in compartments)
+    reserved_names.update(standardize_name(str(v)) for v in assignment_rule_variables)
+    reserved_names.update(standardize_name(str(v)) for v in rate_rule_variables)
     assignment_aliases = {
         alias
         for variable in assignment_rule_variables
@@ -1298,7 +1374,7 @@ def bngl_function(
         if mapped is not None:
             observed_name = standardize_name(token)
             amt_name = observed_name + "_amt"
-            amt_collides = amt_name in sbml_to_bngl_id
+            amt_collides = amt_name in reserved_names
             if is_saturation and observed_name in species_with_conc_functions:
                 return observed_name if amt_collides else amt_name
             if observed_name in species_with_conc_functions:
@@ -1349,7 +1425,9 @@ def bngl_function(
             ):
                 replacement = standard
             elif variable in rate_rule_variables or standard in rate_rule_variables:
-                replacement = standard + "_amt"
+                replacement = _synthetic_amount_observable_name(
+                    standard, reserved_names
+                )
             elif standard in species_with_conc_functions:
                 replacement = "_c_" + standard + "()"
             else:
@@ -2397,6 +2475,7 @@ def _rewrite_mass_action_symbols(
     species_to_compartment: Mapping[str, str],
     compartments: Optional[Mapping[str, object]] = None,
     assignment_rule_variables: Iterable[str] = (),
+    protected_names: Optional[Set[str]] = None,
 ) -> str:
     result = str(expression or "")
     if not result:
@@ -2427,11 +2506,19 @@ def _rewrite_mass_action_symbols(
                     lambda m: conc_map.get(m.group(1).lower(), m.group(0)), result
                 )
             if has_amt:
+                protected_lower = {name.lower() for name in (protected_names or ())}
+                protected_lower.update(name.lower() for name in species_names)
                 amt_map: Dict[str, str] = {}
                 for name, _ in ordered:
-                    amt_map.setdefault(name.lower(), name)
+                    if f"{name}_amt".lower() not in protected_lower:
+                        amt_map.setdefault(name.lower(), name)
                 result = _MASS_ACTION_AMT_RE.sub(
-                    lambda m: amt_map.get(m.group(1).lower(), m.group(0)), result
+                    lambda m: (
+                        m.group(0)
+                        if m.group(0).lower() in protected_lower
+                        else amt_map.get(m.group(1).lower(), m.group(0))
+                    ),
+                    result,
                 )
     if "(" in result and assignment_rule_variables:
         var_set = {standardize_name(str(value)) for value in assignment_rule_variables}
@@ -2469,20 +2556,27 @@ def check_mass_action(
     """
 
     assignment_rule_variables = assignment_rule_variables or set()
+    protected_names = {standardize_name(str(k)) for k in parameter_dict}
     rate = _rewrite_mass_action_symbols(
-        rate_expression, species_to_compartment, compartments, assignment_rule_variables
+        rate_expression,
+        species_to_compartment,
+        compartments,
+        assignment_rule_variables,
+        protected_names=protected_names,
     )
     divisor = _rewrite_mass_action_symbols(
         divisor_expression,
         species_to_compartment,
         compartments,
         assignment_rule_variables,
+        protected_names=protected_names,
     )
     volume = _rewrite_mass_action_symbols(
         volume_expression,
         species_to_compartment,
         compartments,
         assignment_rule_variables,
+        protected_names=protected_names,
     )
     base: Dict[str, float] = {"__Avogadro__": 1.0}
     for parameter_id, parameter in parameter_dict.items():
@@ -2794,7 +2888,7 @@ def _current_compartment_size_expression(compartment_id: str, model: SBMLModel) 
     if any(
         rule.variable == compartment_id and rule.type == "rate" for rule in model.rules
     ):
-        return f"{name}_amt"
+        return _synthetic_amount_observable_name(name, _reserved_model_names(model))
     if any(
         rule.variable == compartment_id for rule in _assignment_rules_for_writer(model)
     ):
@@ -3439,6 +3533,8 @@ def _rate_for_reaction(
     classification_tokens = set(
         re.findall(r"[A-Za-z_][A-Za-z0-9_]*", classification_math)
     )
+    reserved_names = _reserved_model_names(model)
+    reserved_lower = {token.lower() for token in reserved_names}
     classification_tokens_lower = {token.lower() for token in classification_tokens}
     classification_calls_lower = {
         match.group(1).lower() for match in _CALL_SITE_RE.finditer(classification_math)
@@ -3447,10 +3543,13 @@ def _rate_for_reaction(
     def references_species_in_classification(species_id: str) -> bool:
         standardized = standardize_name(species_id)
         low = standardized.lower()
+        amt_low = f"{low}_amt"
         return (
             standardized in classification_tokens
             or f"_c_{low}" in classification_calls_lower
-            or f"{low}_amt" in classification_tokens_lower
+            or (
+                amt_low not in reserved_lower and amt_low in classification_tokens_lower
+            )
         )
 
     def references_species(expression: str, species_id: str) -> bool:
@@ -3460,7 +3559,8 @@ def _rate_for_reaction(
         if standardized in tokens:
             return True
         tokens_lower = {token.lower() for token in tokens}
-        if f"{low}_amt" in tokens_lower:
+        amt_low = f"{low}_amt"
+        if amt_low not in reserved_lower and amt_low in tokens_lower:
             return True
         return any(
             match.group(1).lower() == f"_c_{low}"
@@ -3478,7 +3578,13 @@ def _rate_for_reaction(
     )
     sp_keys = tuple(model.species.keys())
     sp_index = getattr(model, "_cached_species_ref_index", None)
-    if sp_index is None or sp_index[0] is not model.species or sp_index[1] != sp_keys:
+    if (
+        sp_index is None
+        or sp_index[0] is not model.species
+        or sp_index[1] != sp_keys
+        or len(sp_index) < 6
+        or sp_index[5] != reserved_lower
+    ):
         std_to_std: Dict[str, str] = {}
         amt_to_std: Dict[str, str] = {}
         conc_to_std: Dict[str, str] = {}
@@ -3486,9 +3592,17 @@ def _rate_for_reaction(
             std = standardize_name(species_id)
             low = std.lower()
             std_to_std[std] = std
-            amt_to_std[f"{low}_amt"] = std
+            if f"{low}_amt" not in reserved_lower:
+                amt_to_std[f"{low}_amt"] = std
             conc_to_std[f"_c_{low}"] = std
-        sp_index = (model.species, sp_keys, std_to_std, amt_to_std, conc_to_std)
+        sp_index = (
+            model.species,
+            sp_keys,
+            std_to_std,
+            amt_to_std,
+            conc_to_std,
+            reserved_lower,
+        )
         try:
             setattr(model, "_cached_species_ref_index", sp_index)
         except Exception:
@@ -3548,11 +3662,13 @@ def _rate_for_reaction(
         reaction.name or reaction.id,
         reactants,
         list(model.compartments),
+        parameter_dict=model.parameters,
         assignment_rule_variables=assignment_variables,
         observable_converted_rules=observable_converted_rules,
         species_with_conc_functions=concentration_names,
         sbml_to_bngl_id=species_map,
         rate_rule_variables=rate_rule_variables,
+        reserved_amt_names=reserved_names,
     )
     if (
         _ENABLE_MASS_ACTION_CHECK
@@ -3576,8 +3692,9 @@ def _rate_for_reaction(
         check_divisor_parts = []
         for species_id, stoichiometry in check_counts.items():
             name = standardize_name(species_id)
+            div_sym = name if f"{name}_amt" in reserved_names else f"{name}_amt"
             if stoichiometry == 1:
-                check_divisor_parts.append(f"{name}_amt")
+                check_divisor_parts.append(div_sym)
             else:
                 sym_div = _bngl_reactant_symmetry_factorial(
                     species_id,
@@ -3587,7 +3704,7 @@ def _rate_for_reaction(
                     product_structures,
                 )
                 check_divisor_parts.append(
-                    f"(({name}_amt^{_number(stoichiometry)})/" f"{_number(sym_div)})"
+                    f"(({div_sym}^{_number(stoichiometry)})/" f"{_number(sym_div)})"
                 )
         check_divisor = " * ".join(check_divisor_parts) or "1"
         check_compartment = _reaction_compartment_id(reaction, model)
@@ -3645,11 +3762,13 @@ def _rate_for_reaction(
             reaction.name or reaction.id,
             reactants,
             list(model.compartments),
+            parameter_dict=model.parameters,
             assignment_rule_variables=assignment_variables,
             observable_converted_rules=observable_converted_rules,
             species_with_conc_functions=concentration_names,
             sbml_to_bngl_id=species_map,
             rate_rule_variables=rate_rule_variables,
+            reserved_amt_names=reserved_names,
         )
         if functional and reactants and not requires_explicit_compartment_flux:
             stripped_func, did_strip_func = _strip_explicit_reactant_factors_checked(
@@ -3669,11 +3788,13 @@ def _rate_for_reaction(
         reaction.name or reaction.id,
         reactants,
         list(model.compartments),
+        parameter_dict=model.parameters,
         assignment_rule_variables=assignment_variables,
         observable_converted_rules=observable_converted_rules,
         species_with_conc_functions=concentration_names,
         sbml_to_bngl_id=species_map,
         rate_rule_variables=rate_rule_variables,
+        reserved_amt_names=reserved_names,
     )
 
     counts: "OrderedDict[str, float]" = OrderedDict()
@@ -3682,8 +3803,9 @@ def _rate_for_reaction(
     divisor_parts: List[str] = []
     for species_id, stoichiometry in counts.items():
         name = standardize_name(species_id)
+        div_sym = name if f"{name}_amt" in reserved_names else f"{name}_amt"
         if stoichiometry == 1:
-            divisor_parts.append(f"{name}_amt")
+            divisor_parts.append(div_sym)
         else:
             sym_div = _bngl_reactant_symmetry_factorial(
                 species_id,
@@ -3693,7 +3815,7 @@ def _rate_for_reaction(
                 product_structures,
             )
             divisor_parts.append(
-                f"(({name}_amt^{_number(stoichiometry)})/" f"{_number(sym_div)})"
+                f"(({div_sym}^{_number(stoichiometry)})/" f"{_number(sym_div)})"
             )
     divisor = " * ".join(divisor_parts) if divisor_parts else "1"
     rule_compartment = _reaction_compartment_id(reaction, model)
@@ -3796,11 +3918,13 @@ def _rate_for_reaction(
         reaction.name or reaction.id,
         reactants,
         list(model.compartments),
+        parameter_dict=model.parameters,
         assignment_rule_variables=assignment_variables,
         observable_converted_rules=observable_converted_rules,
         species_with_conc_functions=concentration_names,
         sbml_to_bngl_id=species_map,
         rate_rule_variables=rate_rule_variables,
+        reserved_amt_names=reserved_names,
     )
     if needs_post_strip_correction:
         corrected_rate = _apply_stripped_reactant_volume_correction(
@@ -4527,8 +4651,9 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
     nonnegative simulation horizon. Their entire queried history is the SBML
     initial state, even if the delayed state changes during the run.
     """
-    if not math.isfinite(t_end) or t_end < 0:
+    if math.isnan(t_end) or t_end < 0:
         return 0
+    horizon_bounded = math.isfinite(t_end)
     event_targets = {
         str(variable)
         for event in model.events
@@ -4540,6 +4665,12 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
         str(assignment.symbol)
         for assignment in model.initial_assignments
         if assignment.symbol
+    }
+    time_dependent_ia_targets = {
+        str(assignment.symbol)
+        for assignment in model.initial_assignments
+        if assignment.symbol
+        and re.search(r"\btime\b", str(assignment.math or ""), re.IGNORECASE)
     }
     delay_call = re.compile(r"\bdelay\s*\(", re.IGNORECASE)
 
@@ -4695,6 +4826,8 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
 
     def time_condition_over_horizon(expression: str) -> Optional[bool]:
         """Prove a simple affine-in-time comparison has one truth value."""
+        if not horizon_bounded:
+            return None
         try:
             condition = ast.parse(expression, mode="eval").body
         except (SyntaxError, ValueError):
@@ -4776,6 +4909,8 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
 
     def affine_time_bounds(expression: str) -> Optional[Tuple[Fraction, Fraction]]:
         """Bound a simple affine-in-time expression on ``[0, t_end]``."""
+        if not horizon_bounded:
+            return None
         try:
             root = ast.parse(expression, mode="eval").body
 
@@ -5074,6 +5209,61 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
             return f"if(time < {duration!r}, {history}, {initial!r})"
         return f"if(time < {duration!r}, {history}, ({target} - {displacement!r}))"
 
+    def pre_simulation_expression_history(expr: str, duration: float) -> Optional[str]:
+        """Return the exact pre-simulation history of *expr* at ``time - duration``.
+
+        Used when *expr* references ``time`` or a symbol with a time-dependent
+        ``initialAssignment`` (SBML L3V2 Core Sec. 3.4.8).
+        """
+        if re.search(r"\b(?:delay|rateOf)\s*\(", expr, re.IGNORECASE):
+            return None
+        for call in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", expr):
+            if call.group(1) in model.function_definitions:
+                return None
+
+        failed = False
+
+        def _replace_ident(match: re.Match) -> str:
+            nonlocal failed
+            tok = match.group(0)
+            if tok == "time":
+                return f"(time - {duration!r})"
+            if tok in {"pi", "exponentiale", "true", "false", "__Avogadro__"}:
+                return tok
+            if tok in time_dependent_ia_targets:
+                hist = pre_simulation_history(tok, duration)
+                if hist is None:
+                    failed = True
+                    return tok
+                return f"({hist})"
+            val = initial_value(tok)
+            if val is None or not math.isfinite(val):
+                failed = True
+                return tok
+            return repr(val)
+
+        rewritten = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\b(?!\s*\()", _replace_ident, expr)
+        if failed:
+            return None
+        return rewritten
+
+    def _expr_uses_time_dependent_pre_history(expr: str) -> bool:
+        if re.search(r"\btime\b", expr):
+            return True
+        if not time_dependent_ia_targets:
+            return False
+        for ident in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b(?!\s*\()", expr):
+            if ident in time_dependent_ia_targets:
+                return True
+        return False
+
+    unwrapped_delay_ia_symbols: Set[str] = set()
+
+    def _record_unwrapped_ia_symbols(expr: str) -> None:
+        for ident in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b(?!\s*\()", expr):
+            if ident in time_dependent_ia_targets:
+                unwrapped_delay_ia_symbols.add(ident)
+
     def fold_bounded_delays(
         expression: str, *, lower_affine_state_history: bool = True
     ) -> Tuple[str, int]:
@@ -5105,7 +5295,7 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
                 return expression, 0
             delayed_expression = arguments[0].strip()
             state_match = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", delayed_expression)
-            if duration is None:
+            if duration is None and horizon_bounded:
                 # A dynamic lag can still be folded when its affine range is
                 # valid for the full run and its shifted read stays inside a
                 # horizon where the delayed expression is already proven
@@ -5150,13 +5340,14 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
                         if before is not None and after is not None:
                             replacement = (
                                 before
-                                if event_time > t_end
+                                if horizon_bounded and event_time > t_end
                                 else f"if(time < {event_time!r}, {before}, {after})"
                             )
                             replacements.append((match.start(), call_end, replacement))
                             position = call_end
                             continue
             if duration is None or not math.isfinite(duration) or duration < 0:
+                _record_unwrapped_ia_symbols(delayed_expression)
                 return expression, 0
             if duration == 0:
                 replacements.append((match.start(), call_end, delayed_expression))
@@ -5174,10 +5365,23 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
                         replacements.append((match.start(), call_end, replacement))
                         position = call_end
                         continue
-            if duration < t_end:
-                return expression, 0
-            value = initial_expression(delayed_expression)
-            if value is None or not math.isfinite(value):
+            if (not horizon_bounded) or duration < t_end:
+                if (
+                    lower_affine_state_history
+                    and _expr_uses_time_dependent_pre_history(delayed_expression)
+                ):
+                    pre_hist = pre_simulation_expression_history(
+                        delayed_expression, duration
+                    )
+                    if pre_hist is not None:
+                        replacement = (
+                            f"if(time < {duration!r}, ({pre_hist}), "
+                            f"delay({delayed_expression}, {duration!r}))"
+                        )
+                        replacements.append((match.start(), call_end, replacement))
+                        position = call_end
+                        continue
+                _record_unwrapped_ia_symbols(delayed_expression)
                 return expression, 0
             # The delayed state is read as a whole id: a raw ``A-B`` is one
             # symbol, not the two tokens a formula tokenizer produces, and the
@@ -5195,6 +5399,21 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
             ):
                 # At the single t=0 history boundary, an explicit false
                 # trigger initialization may cause an immediate assignment.
+                _record_unwrapped_ia_symbols(delayed_expression)
+                return expression, 0
+            if _expr_uses_time_dependent_pre_history(delayed_expression):
+                pre_hist = pre_simulation_expression_history(
+                    delayed_expression, duration
+                )
+                if pre_hist is None:
+                    _record_unwrapped_ia_symbols(delayed_expression)
+                    return expression, 0
+                replacements.append((match.start(), call_end, f"({pre_hist})"))
+                position = call_end
+                continue
+            value = initial_expression(delayed_expression)
+            if value is None or not math.isfinite(value):
+                _record_unwrapped_ia_symbols(delayed_expression)
                 return expression, 0
             replacements.append((match.start(), call_end, repr(value)))
             position = call_end
@@ -5285,6 +5504,8 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
         expression = str(getattr(assignment, "math", "") or "")
         if not symbol or symbol in model.species:
             continue
+        if symbol in unwrapped_delay_ia_symbols:
+            continue
         if not re.search(r"\btime\b", expression):
             continue
         if any(rule.variable == symbol for rule in model.rules):
@@ -5302,12 +5523,16 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
 
     if not lowered:
         return 0
+    horizon_note = (
+        f"for simulation horizon t <= {t_end:g}."
+        if horizon_bounded
+        else "for all simulation times t >= 0."
+    )
     _record_import_warning(
         model,
         "SBML delay calls with zero duration, bounded initial history, "
         "provable affine-state history, or a constant value over a bounded "
-        "dynamic-delay interval were lowered exactly for simulation "
-        f"horizon t <= {t_end:g}.",
+        f"dynamic-delay interval were lowered exactly {horizon_note}",
         category="delay",
         severity="info",
     )
@@ -5624,11 +5849,13 @@ def _reaction_rate_expression(
             reaction_id,
             [],
             list(model.compartments),
+            parameter_dict=model.parameters,
             assignment_rule_variables=assignment_rule_variables,
             observable_converted_rules=observable_converted_rules,
             species_with_conc_functions=species_with_conc_functions,
             sbml_to_bngl_id=sbml_to_bngl_id,
             rate_rule_variables=rate_rule_variables or set(),
+            reserved_amt_names=_reserved_model_names(model),
         )
     except (TypeError, ValueError, re.error):
         return None
@@ -5870,7 +6097,9 @@ def _conversion_factor_for_species(species_id: str, model: SBMLModel) -> Optiona
         and standardize_name(str(rule.variable)) == factor_std
     }
     if "rate" in rule_types:
-        return f"{factor_std}_amt"
+        return _synthetic_amount_observable_name(
+            factor_std, _reserved_model_names(model)
+        )
     if "assignment" in rule_types:
         return f"{factor_std}()"
     modified_by_event = any(
@@ -6705,6 +6934,7 @@ def write_observables(
     observable_map: Dict[str, str] = OrderedDict()
     used = set()
     species_assignment_targets = set(_lowerable_species_assignment_rules(model))
+    reserved_names = _reserved_model_names(model)
     primary_species_names = {
         standardize_name(sp_id)
         for sp_id in model.species
@@ -6751,9 +6981,13 @@ def write_observables(
         # Keep both amount and concentration-facing observable names.  The
         # amount alias is used by saturation laws; the plain name remains the
         # historical/public observable used by callers.  Skip the synthetic
-        # ``<name>_amt`` alias when another species already owns that name.
+        # ``<name>_amt`` alias when any SBML entity already owns that name.
         amt_name = f"{name}_amt"
-        if amt_name not in primary_species_names and amt_name not in used:
+        if (
+            amt_name not in primary_species_names
+            and amt_name not in reserved_names
+            and amt_name not in used
+        ):
             used.add(amt_name)
             lines.append(f"Species {amt_name} {pattern} # {species_id} amount")
         lines.append(f"Species {name} {pattern} # {species_id}")
@@ -6965,7 +7199,9 @@ def write_observables(
         # ``Species`` projection and as a generated ``Molecules`` projection;
         # leaving both declarations makes the BNGL model invalid because
         # observable names must be unique.
-        names_to_replace = {name, f"{name}_amt"}
+        names_to_replace = {name}
+        if f"{name}_amt" not in reserved_names:
+            names_to_replace.add(f"{name}_amt")
         lines = [
             line
             for line in lines
@@ -6977,7 +7213,11 @@ def write_observables(
         ]
         pattern_string = " ".join(expanded)
         lines.append(f"{obs_kind} {name} {pattern_string}")
-        if not name.endswith("_amt") and f"{name}_amt" not in primary_species_names:
+        if (
+            not name.endswith("_amt")
+            and f"{name}_amt" not in primary_species_names
+            and f"{name}_amt" not in reserved_names
+        ):
             lines.append(f"{obs_kind} {name}_amt {pattern_string}")
     return lines, observable_map
 
@@ -7136,10 +7376,11 @@ def _map_compartment_references(
         standardize_name(str(compartment_id))
         for compartment_id in (assignment_rule_compartments or set())
     }
+    reserved_names = _reserved_model_names(model)
     for compartment_id in model.compartments:
         name = standardize_name(str(compartment_id))
         if name in rate_ruled:
-            replacement = f"{name}_amt"
+            replacement = _synthetic_amount_observable_name(name, reserved_names)
         elif name in assignment_ruled:
             replacement = f"{name}()"
         else:
@@ -7373,11 +7614,13 @@ def _rewrite_assignment_rule_references(
     expression: str,
     assignment_rule_variables: Iterable[str],
     rate_rule_variables: Optional[Set[str]] = None,
+    reserved_amt_names: Optional[Set[str]] = None,
 ) -> str:
     """Emit assignment functions and rate-rule state observables correctly."""
 
     result = expression
     rate_rule_variables = rate_rule_variables or set()
+    reserved_names = reserved_amt_names or set()
     rate_aliases = {
         alias
         for variable in rate_rule_variables
@@ -7385,9 +7628,10 @@ def _rewrite_assignment_rule_references(
     }
     rate_names = sorted(rate_aliases, key=lambda name: (-len(name), name))
     for name in rate_names:
+        replacement = _synthetic_amount_observable_name(name, reserved_names)
         result = re.sub(
             rf"\b{re.escape(name)}\b(?:\s*\(\s*\))?",
-            f"{standardize_name(name)}_amt",
+            replacement,
             result,
         )
     # ``assignment_rule_variables`` holds raw rule variables, straight from the
@@ -7626,6 +7870,7 @@ def write_functions(
         if species.compartment and standardize_name(species_id) in concentration_names
     }
 
+    reserved_names = _reserved_model_names(model)
     # SBML species are amount-valued in the BNGL observable block.  The
     # concentration helper mirrors the Playground writer and is required for
     # rational/nonlinear kinetic laws in compartments with volume != 1.
@@ -7646,7 +7891,7 @@ def write_functions(
         else:
             compartment_name = standardize_name(species.compartment)
             compartment_volume = (
-                f"{compartment_name}_amt"
+                _synthetic_amount_observable_name(compartment_name, reserved_names)
                 if compartment_name in rate_ruled_compartments
                 else (
                     f"{compartment_name}()"
@@ -7724,10 +7969,12 @@ def write_functions(
             variable,
             [],
             list(model.compartments),
+            parameter_dict=model.parameters,
             assignment_rule_variables=assignment_rule_variables,
             species_with_conc_functions=concentration_names,
             sbml_to_bngl_id=species_map,
             rate_rule_variables=rate_rule_variables,
+            reserved_amt_names=reserved_names,
         )
         body = _map_compartment_references(
             convert_math_expression(body),
@@ -7761,10 +8008,12 @@ def write_functions(
                 algebraic_residual_name(index),
                 [],
                 list(model.compartments),
+                parameter_dict=model.parameters,
                 assignment_rule_variables=assignment_rule_variables,
                 species_with_conc_functions=concentration_names,
                 sbml_to_bngl_id=species_map,
                 rate_rule_variables=rate_rule_variables,
+                reserved_amt_names=reserved_names,
             )
             body = _map_compartment_references(
                 convert_math_expression(body),
@@ -7833,6 +8082,7 @@ def write_functions(
             body,
             assignment_rule_variables,
             rate_rule_variables=rate_rule_variables,
+            reserved_amt_names=reserved_names,
         )
         body = _rewrite_zero_argument_calls(body, zero_argument_functions)
         lines.append(f"{rule_name}() = {body}")
@@ -7859,11 +8109,13 @@ def write_functions(
             rule.variable,
             [],
             list(model.compartments),
+            parameter_dict=model.parameters,
             assignment_rule_variables=assignment_rule_variables,
             observable_converted_rules=skip_assignment_rules,
             species_with_conc_functions=concentration_names,
             sbml_to_bngl_id=species_map,
             rate_rule_variables=rate_rule_variables,
+            reserved_amt_names=reserved_names,
         )
         name = standardize_name(rule.variable)
         species = model.species.get(rule.variable)
@@ -7884,16 +8136,19 @@ def write_functions(
                         "an assignment-rule-driven compartment size is unsupported"
                     )
                 if compartment_name in rate_ruled_compartments:
+                    comp_obs = _synthetic_amount_observable_name(
+                        compartment_name, reserved_names
+                    )
                     body = (
-                        f"({body}) * {compartment_name}_amt + "
+                        f"({body}) * {comp_obs} + "
                         f"_c_{name}() * {RATE_RULE_META_PREFIX}{compartment_name}()"
                     )
                 else:
                     # A compartment whose size only changes at discrete events has
                     # zero continuous derivative between events. Event actions
-                    # update the compartment size and rescale concentration-valued
-                    # species amounts at event boundaries as needed, so dN/dt =
-                    # V(t)*dC/dt is the correct continuous amount-rate form.
+                    # update the compartment size, while species amounts remain
+                    # conserved across discrete volume jumps, so dN/dt = V(t)*dC/dt
+                    # is the exact continuous amount-rate form.
                     body = f"({body}) * __compartment_{compartment_name}__"
         lines.append(f"{RATE_RULE_META_PREFIX}{name}() = {body}")
         lines.append(
@@ -7928,9 +8183,13 @@ def write_functions(
             for compartment_id in model.compartments
         )
         declared.update(observable_species)
-        declared.update(f"{name}_amt" for name in observable_species)
         declared.update(
-            f"{standardize_name(variable)}_amt"
+            f"{name}_amt"
+            for name in observable_species
+            if f"{name}_amt" not in reserved_names
+        )
+        declared.update(
+            _synthetic_amount_observable_name(variable, reserved_names)
             for variable in synthetic_rate_rule_variables
         )
         declared.add("__Avogadro__")
@@ -8489,16 +8748,19 @@ def _try_factor_elementary_multi_rate(
     remaining = list(factors)
     extra_scalar = 1.0
     extra_divisors: List[str] = []
+    reserved_names = _reserved_model_names(model)
     for sp_id, stoich in counts.items():
         std = standardize_name(sp_id)
         sp = model.species.get(sp_id)
-        amt_name = f"{std}_amt"
+        amt_name = f"{std}_amt" if f"{std}_amt" not in reserved_names else None
         conc_call = f"_c_{std}"
         matched = 0
         next_remaining: List[ast.AST] = []
         for fac in remaining:
             if matched < stoich:
-                if isinstance(fac, ast.Name) and fac.id in {amt_name, std}:
+                if isinstance(fac, ast.Name) and (
+                    fac.id == std or (amt_name is not None and fac.id == amt_name)
+                ):
                     matched += 1
                     continue
                 if (
@@ -8517,7 +8779,10 @@ def _try_factor_elementary_multi_rate(
                     isinstance(fac, ast.BinOp)
                     and isinstance(fac.op, ast.Div)
                     and isinstance(fac.left, ast.Name)
-                    and fac.left.id in {amt_name, std}
+                    and (
+                        fac.left.id == std
+                        or (amt_name is not None and fac.left.id == amt_name)
+                    )
                 ):
                     matched += 1
                     extra_divisors.append(ast.unparse(fac.right))
@@ -8534,10 +8799,10 @@ def _try_factor_elementary_multi_rate(
     residual = " * ".join(f"({p})" for p in residual_parts) if residual_parts else "1"
     for sp_id in counts:
         std = standardize_name(sp_id)
-        if re.search(
-            rf"\b(?:{re.escape(std)}_amt|_c_{re.escape(std)}|{re.escape(std)})\b",
-            residual,
-        ):
+        patterns = [f"_c_{re.escape(std)}", re.escape(std)]
+        if f"{std}_amt" not in reserved_names:
+            patterns.append(f"{re.escape(std)}_amt")
+        if re.search(rf"\b(?:{'|'.join(patterns)})\b", residual):
             return None
     if extra_scalar != 1.0:
         residual = f"({_number(extra_scalar)}) * ({residual})"
@@ -10751,6 +11016,8 @@ def generate_bngl(
                 if warning.get("category") != "algebraicRule"
             ]
     promoted_event_parameters = set(_promoted_event_parameters or ())
+    horizon_specified = math.isfinite(float(t_end))
+    effective_t_end = float(t_end) if horizon_specified else 10.0
     _lower_bounded_event_state_delays(model, float(t_end))
     lowerable_species_assignment_rules = _lowerable_species_assignment_rules(model)
     algebraic_reaction_species = set(lowerable_species_assignment_rules) & {
@@ -11276,6 +11543,12 @@ def generate_bngl(
     if seed_lines:
         sections.append(_section("seed species", seed_lines))
     observable_lines, observable_map = write_observables(model, sct, species_to_pattern)
+    reserved_model_names = _reserved_model_names(model)
+    emitted_species_observables = {
+        parts[1]
+        for line in observable_lines
+        if len(parts := line.split()) >= 2 and parts[0] in {"Species", "Molecules"}
+    }
     observable_rule_variables = {
         rule.variable
         for rule in model.rules
@@ -11290,13 +11563,20 @@ def generate_bngl(
         pattern = species_to_pattern.get(variable)
         if pattern:
             visible_name = standardize_name(variable)
-            observable_lines.append(f"Species {visible_name}_amt {pattern}")
-            if variable in promoted_event_parameters:
+            amt_obs = _synthetic_amount_observable_name(variable, reserved_model_names)
+            observable_lines.append(f"Species {amt_obs} {pattern}")
+            if variable in promoted_event_parameters or (
+                amt_obs != f"{visible_name}_amt"
+                and visible_name not in emitted_species_observables
+                and variable not in model.species
+                and variable not in model.compartments
+            ):
                 # The source declares this symbol as a parameter, so official
                 # result files name it directly. Promotion turns it into a
                 # state; expose the original name alongside the amount alias
                 # so the generated model keeps the source's result symbols.
                 observable_lines.append(f"Species {visible_name} {pattern}")
+                emitted_species_observables.add(visible_name)
     if observable_lines:
         sections.append(_section("observables", observable_lines))
     function_lines = write_functions(
@@ -11569,7 +11849,9 @@ def generate_bngl(
                     if compartment.spatial_dimensions == 0:
                         factor = 1.0
                     elif compartment_id in rate_ruled_compartment_ids:
-                        volume_observable = f"{standardize_name(compartment_id)}_amt"
+                        volume_observable = _synthetic_amount_observable_name(
+                            compartment_id, reserved_model_names
+                        )
                     elif (
                         len(
                             comp_assign_rules := [
@@ -11611,8 +11893,15 @@ def generate_bngl(
                         factor = float(size)
                     else:
                         return None
+                amt_candidate = f"{base}_amt"
+                species_observable = (
+                    amt_candidate
+                    if amt_candidate not in reserved_model_names
+                    and amt_candidate in emitted_species_observables
+                    else base
+                )
                 return NativeStateTarget(
-                    observable=f"{base}_amt",
+                    observable=species_observable,
                     amount_factor=factor,
                     compartment=compartment_id,
                     volume_observable=volume_observable,
@@ -11651,7 +11940,9 @@ def generate_bngl(
                     ):
                         return None
                 return NativeStateTarget(
-                    observable=f"{standardize_name(identifier)}_amt",
+                    observable=_synthetic_amount_observable_name(
+                        identifier, reserved_model_names
+                    ),
                     amount_factor=1.0,
                     compartment="",
                 )
@@ -13575,98 +13866,24 @@ def generate_bngl(
             new_volume: float,
             assigned_species_ids: set[str],
         ):
-            """Rescale concentration-species amounts on discrete volume change.
+            """Preserve species substance amounts on discrete volume events.
 
-            A concentration-valued species whose SBML value is defined by a rate
-            rule has continuous concentration across a volume-only event; BNGL
-            stores amounts, so the amount must be rescaled by V_new/V_old when
-            the compartment size changes at an event and the species is not
-            explicitly assigned. Reaction-driven species follow amount dynamics
-            and are not rescaled here.
+            Per SBML Level 3 Version 2 Core Sec. 4.6.5 / 4.12.5 and SBML Test
+            Suite semantic/01505, an event assignment that changes only a
+            compartment's size preserves every unassigned species' substance
+            amount (causing concentration ``amount / V`` to jump).  Both
+            ``from_sbml`` (native events) and libRoadRunner keep species amounts
+            continuous across discrete volume events, so scheduled actions must
+            not rescale amounts here.
             """
-            resolved_compartment = next(
-                (
-                    cid
-                    for cid in model.compartments
-                    if standardize_name(cid) == standardize_name(compartment_id)
-                ),
-                None,
+            del (
+                compartment_id,
+                event_context,
+                time,
+                new_volume,
+                assigned_species_ids,
             )
-            if resolved_compartment is None:
-                return ()
-            compartment = model.compartments[resolved_compartment]
-            if compartment.spatial_dimensions == 0:
-                return ()
-            old_volume = None
-            # Find a species in this compartment to query pre-event volume.
-            for sid, species in model.species.items():
-                if (
-                    species.compartment
-                    and standardize_name(species.compartment)
-                    == standardize_name(resolved_compartment)
-                    and not species.has_only_substance_units
-                ):
-                    old_volume = resolve_species_concentration_volume(
-                        sid, event_context, time
-                    )
-                    if old_volume is not None:
-                        break
-            if old_volume is None:
-                # Fallback: constant compartment size not otherwise controlled.
-                if not any(
-                    rule.variable == resolved_compartment for rule in model.rules
-                ) and not any(
-                    a.variable == resolved_compartment
-                    for e in model.events
-                    if e is not event_context
-                    for a in e.assignments
-                ):
-                    try:
-                        old_volume = float(compartment.size)
-                    except (TypeError, ValueError):
-                        old_volume = None
-            if (
-                old_volume is None
-                or not math.isfinite(old_volume)
-                or old_volume == 0
-                or not math.isfinite(new_volume)
-            ):
-                return ()
-            scale = float(new_volume) / float(old_volume)
-            if abs(scale - 1.0) <= 1e-15:
-                return ()
-
-            rescale_sets = []
-            for sid, species in model.species.items():
-                if not species.compartment:
-                    continue
-                if standardize_name(species.compartment) != standardize_name(
-                    resolved_compartment
-                ):
-                    continue
-                if species.has_only_substance_units:
-                    continue
-                if standardize_name(sid) in assigned_species_ids:
-                    continue
-                rate_ruled_species = any(
-                    rule.type == "rate"
-                    and rule.variable
-                    and standardize_name(rule.variable) == standardize_name(sid)
-                    for rule in model.rules
-                )
-                if not rate_ruled_species:
-                    continue
-                pattern = species_to_pattern.get(sid)
-                if not pattern:
-                    continue
-                conc_value = _resolve_event_time_value(sid, event_context, time)
-                if conc_value is None or not math.isfinite(conc_value):
-                    continue
-                new_amount = float(new_volume) * float(conc_value)
-                if not math.isfinite(new_amount):
-                    continue
-                rescale_sets.append(("conc", pattern, float(new_amount)))
-            return tuple(rescale_sets)
+            return ()
 
         def resolve_square_linear_event_rate(
             identifier: str, event_context: SBMLEvent
@@ -15006,7 +15223,7 @@ def generate_bngl(
         event_translation_events = expand_sinusoidal_assignment_rule_events(
             event_translation_events,
             model.rules,
-            t_end=float(t_end),
+            t_end=effective_t_end,
             resolve_constant=resolve_sinusoidal_constant,
             expand_functions=lambda expression: extend_function(
                 expression, {}, model.function_definitions
@@ -15020,7 +15237,7 @@ def generate_bngl(
         ):
             lowered_static_events = expand_static_parameter_event_system(
                 event_translation_events,
-                t_end=float(t_end),
+                t_end=effective_t_end,
                 parameter_ids=list(model.parameters),
                 resolve_initial=resolve_event_parameter,
                 affine_rate_parameters=affine_parameter_rates,
@@ -15489,8 +15706,9 @@ def generate_bngl(
                 )
                 else "ode"
             ),
-            base_t_end=float(t_end),
+            base_t_end=effective_t_end,
             base_steps=max(1, int(n_steps)),
+            horizon_specified=horizon_specified,
             resolve_initial_value=resolve_initial_event_value,
             resolve_rate_rule_expression_for_event=(
                 lambda identifier, _event: resolve_periodic_rate_rule_expression(
@@ -15740,7 +15958,35 @@ def generate_bngl(
                     event_result = EventTranslationResult(
                         None, 0, [], event_result.horizon_limited
                     )
-            if not native_event_block and _allow_event_parameter_promotion:
+            is_ode_method = str(event_context.method or "ode").lower() not in {
+                "ssa",
+                "stochastic",
+            }
+            trig_osc_specs: Dict[
+                Tuple[str, str], Tuple[str, str, float, float, str, float]
+            ] = {}
+            if is_ode_method and _allow_event_parameter_promotion:
+                for ev_idx, event in enumerate(event_translation_events):
+                    parsed_trig = extract_periodic_trig_trigger(
+                        getattr(event, "trigger", None), event_context
+                    )
+                    if parsed_trig is None:
+                        continue
+                    ev_key = (str(event.id or ""), str(event.trigger or ""))
+                    if ev_key in trig_osc_specs:
+                        continue
+                    fn_name, omega, phase, eff_op, threshold = parsed_trig
+                    trig_osc_specs[ev_key] = (
+                        f"__trig_osc_{ev_idx}",
+                        fn_name,
+                        omega,
+                        phase,
+                        eff_op,
+                        threshold,
+                    )
+            if (
+                not native_event_block or trig_osc_specs
+            ) and _allow_event_parameter_promotion:
 
                 def is_promotable_symbol(identifier: str) -> bool:
                     standardized = standardize_name(identifier)
@@ -15966,9 +16212,51 @@ def generate_bngl(
                     or_trigger_vars.append(gate_var)
                     or_trigger_vars.extend(leaf_vars)
 
-                if assigned_parameters or delayed_snapshot_vars or or_trigger_vars:
+                trig_osc_vars = [spec[0] for spec in trig_osc_specs.values()]
+                if (
+                    assigned_parameters
+                    or delayed_snapshot_vars
+                    or or_trigger_vars
+                    or trig_osc_vars
+                ):
                     promoted_model = copy.deepcopy(model)
                     promoted_model.import_warnings = import_warnings_before_generation
+                    for (ev_id, ev_trig), (
+                        osc_var,
+                        fn_name,
+                        omega,
+                        phase,
+                        eff_op,
+                        threshold,
+                    ) in trig_osc_specs.items():
+                        init_val = (
+                            math.sin(phase) + 2.0
+                            if fn_name == "sin"
+                            else math.cos(phase) + 2.0
+                        )
+                        rate_math = (
+                            f"({omega!r}) * cos(({omega!r}) * time + ({phase!r}))"
+                            if fn_name == "sin"
+                            else f"({-omega!r}) * sin(({omega!r}) * time + ({phase!r}))"
+                        )
+                        if osc_var not in promoted_model.parameters:
+                            promoted_model.parameters[osc_var] = SBMLParameter(
+                                id=osc_var,
+                                value=init_val,
+                                constant=False,
+                                value_set=True,
+                            )
+                        promoted_model.rules.append(
+                            SBMLRule(type="rate", variable=osc_var, math=rate_math)
+                        )
+                        for prom_ev in promoted_model.events:
+                            if (
+                                str(prom_ev.id or ""),
+                                str(prom_ev.trigger or ""),
+                            ) == (ev_id, ev_trig):
+                                prom_ev.trigger = (
+                                    f"{eff_op}({osc_var}, {threshold + 2.0!r})"
+                                )
                     for variable in sorted(assigned_parameters):
                         var_std = standardize_name(variable)
                         if (
@@ -16047,6 +16335,7 @@ def generate_bngl(
                             set(assigned_parameters)
                             | set(delayed_snapshot_vars)
                             | set(or_trigger_vars)
+                            | set(trig_osc_vars)
                         ),
                         _allow_event_parameter_promotion=False,
                         native_dae_runtime=native_dae_runtime,

@@ -60,18 +60,37 @@ class NetworkBlock:
         return key in self.items
 
     def __setattr__(self, name, value) -> None:
-        changed = False
-        if hasattr(self, "items") and name in self.items.keys():
+        if hasattr(self, "items") and name in self.items:
+            existing = self.items[name]
+            if isinstance(existing, NetworkParameter) and not isinstance(
+                value, NetworkParameter
+            ):
+                if isinstance(value, str):
+                    new_value = value
+                else:
+                    try:
+                        new_value = float(value)
+                    except (TypeError, ValueError):
+                        self.items[name] = value
+                        self.__dict__[name] = value
+                        return
+                existing.value = new_value
+                self._changes[name] = new_value
+                self.__dict__[name] = existing
+                return
             try:
                 new_value = float(value)
             except (TypeError, ValueError):
                 self.items[name] = value
+                self.__dict__[name] = value
             else:
-                changed = True
-                self.items[name] = new_value
-            if changed:
+                if hasattr(existing, "value"):
+                    existing.value = new_value
+                    self.__dict__[name] = existing
+                else:
+                    self.items[name] = new_value
+                    self.__dict__[name] = new_value
                 self._changes[name] = new_value
-                self.__dict__[name] = new_value
         else:
             self.__dict__[name] = value
 

@@ -668,11 +668,23 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
             compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
             absoluteFlux;
         double statFactor = totalRate ? 1.0 : rxn.getFactor();
+        std::optional<ast::Expression> dynUnitExpr;
         if (!totalRate && !absoluteFlux) {
-            if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
-                unitFactor.has_value()) {
-                statFactor *= *unitFactor;
+            dynUnitExpr = NetWriter::dynamicUnitConversionExpression(rxn, model, network);
+            if (!dynUnitExpr.has_value()) {
+                if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
+                    unitFactor.has_value()) {
+                    statFactor *= *unitFactor;
+                }
             }
+        }
+        std::string dynUnitRef;
+        if (dynUnitExpr.has_value()) {
+            const auto expandedUnit = ast::partialEvaluate(
+                inlineModelFunctions(*dynUnitExpr, model.getFunctions(), paramIndex, obsIndex),
+                model.getFunctions());
+            dynUnitRef = wrapIfNeeded(
+                renderExprToMatlab(expandedUnit, paramIndex, obsIndex));
         }
 
         bool consumedReactants = false;
@@ -713,6 +725,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
                 const std::string rateRef = renderExprToMatlab(expanded, paramIndex, obsIndex);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -737,6 +750,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
                 std::string rateRef = convertRateToMatlab(cleanRate, paramNames);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -745,6 +759,10 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
                     m << safeRef;
                 }
             }
+        }
+
+        if (!dynUnitRef.empty()) {
+            m << "*" << dynUnitRef;
         }
 
         // Multiply by reactant concentrations (unless absoluteFlux or special rate law already includes them)

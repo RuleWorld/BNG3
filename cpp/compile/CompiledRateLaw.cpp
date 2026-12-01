@@ -10,6 +10,7 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_set>
 
 #include "SymbolTable.hpp"
@@ -774,8 +775,24 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             }
             return 0.0;
         }
+        case BuiltinFunction::Hybrid:
+        case BuiltinFunction::DistribBernoulli:
+        case BuiltinFunction::DistribBinomial:
+        case BuiltinFunction::DistribCauchy:
+        case BuiltinFunction::DistribChisquare:
+        case BuiltinFunction::DistribExponential:
+        case BuiltinFunction::DistribGamma:
+        case BuiltinFunction::DistribLaplace:
+        case BuiltinFunction::DistribLognormal:
+        case BuiltinFunction::DistribNormal:
+        case BuiltinFunction::DistribPoisson:
+        case BuiltinFunction::DistribRayleigh:
+        case BuiltinFunction::DistribUniform:
+        case BuiltinFunction::Unknown:
         default:
-            return 0.0;
+            throw std::runtime_error(
+                "Unsupported function '" +
+                (!operation.empty() ? operation : source) + "' in expression");
         }
     }
 
@@ -925,11 +942,11 @@ double evaluateRateString(
     const std::string& rateStr,
     const std::function<double(const std::string&)>& resolver) {
     std::string s = rateStr;
-    const auto first = s.find_first_not_of(" \t");
+    const auto first = s.find_first_not_of(" \t\r\n");
     if (first != std::string::npos) s.erase(0, first);
     else s.clear();
     if (!s.empty()) {
-        const auto last = s.find_last_not_of(" \t");
+        const auto last = s.find_last_not_of(" \t\r\n");
         s.erase(last + 1);
     }
     if (s.empty()) return 0.0;
@@ -948,6 +965,44 @@ double evaluateRateString(
         }
         if (outermost) return evaluateRateString(s.substr(1, s.size() - 2), resolver);
     }
+    const auto isScientificExponentSign = [&](size_t idx) -> bool {
+        if (idx < 2 || idx + 1 >= s.size()) return false;
+        if (s[idx - 1] != 'e' && s[idx - 1] != 'E') return false;
+        if (!std::isdigit(static_cast<unsigned char>(s[idx + 1]))) return false;
+        size_t pos = idx - 1;
+        bool hasDigit = false;
+        bool hasDot = false;
+        while (pos > 0) {
+            const char prev = s[pos - 1];
+            if (std::isdigit(static_cast<unsigned char>(prev))) {
+                hasDigit = true;
+                --pos;
+            } else if (prev == '.' && !hasDot) {
+                hasDot = true;
+                --pos;
+            } else {
+                break;
+            }
+        }
+        if (!hasDigit) return false;
+        if (pos > 0) {
+            const unsigned char before = static_cast<unsigned char>(s[pos - 1]);
+            if (std::isalnum(before) || before == '_') return false;
+        }
+        return true;
+    };
+    const auto prevNonSpace = [&](size_t idx) -> char {
+        while (idx > 0) {
+            --idx;
+            if (!std::isspace(static_cast<unsigned char>(s[idx]))) return s[idx];
+        }
+        return '\0';
+    };
+    const auto isUnarySign = [&](size_t idx) -> bool {
+        const char prev = prevNonSpace(idx);
+        return prev == '\0' || prev == '+' || prev == '-' || prev == '*' ||
+               prev == '/' || prev == '^' || prev == '(' || prev == ',';
+    };
     int depth = 0;
     int lastAddSub = -1;
     int lastMulDiv = -1;
@@ -956,10 +1011,10 @@ double evaluateRateString(
         if (s[i] == '(') depth++;
         else if (s[i] == ')') depth--;
         else if (depth == 0) {
-            if (s[i] == '+' || (s[i] == '-' && i > 0 && s[i - 1] != '*' &&
-                                s[i - 1] != '/' && s[i - 1] != '+' && s[i - 1] != '-' &&
-                                s[i - 1] != '^')) {
-                lastAddSub = static_cast<int>(i);
+            if (s[i] == '+' || s[i] == '-') {
+                if (!isUnarySign(i) && !isScientificExponentSign(i)) {
+                    lastAddSub = static_cast<int>(i);
+                }
             } else if (s[i] == '*' || s[i] == '/') {
                 if (i + 1 < s.size() && s[i] == '*' && s[i + 1] == '*') {
                     lastPower = static_cast<int>(i);
@@ -989,6 +1044,7 @@ double evaluateRateString(
         return std::pow(l, r);
     }
     if (s.front() == '-') return -evaluateRateString(s.substr(1), resolver);
+    if (s.front() == '+') return evaluateRateString(s.substr(1), resolver);
 
     const auto openParen = s.find('(');
     if (openParen != std::string::npos && s.back() == ')') {

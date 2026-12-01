@@ -318,9 +318,25 @@ void ReactionClass::appendConnectedRxn(ReactionClass * rxn) {
 
 bool ReactionClass::requiresFilteredReactantCounts() const {
 	if (transformationSet == nullptr) return false;
-	const bool hasFilters = transformationSet->hasReactantFilters() ||
-	                        transformationSet->hasProductFilters();
-	return hasFilters && (isNonlinearRateLaw() || totalRateFlag);
+	if (!isNonlinearRateLaw() && !totalRateFlag) return false;
+	if (transformationSet->hasReactantFilters() ||
+	    transformationSet->hasProductFilters() ||
+	    transformationSet->hasMoveTransform()) {
+		return true;
+	}
+	// Nonlinear / TotalRate rules cannot rely on null-event rejection thinning
+	// in fire(): single-reactant rules can reject matches in checkMolecularity()
+	// (e.g. ring unbinding violating '+' product molecularity), and multi-reactant
+	// rules can reject colliding/same-complex pairs (e.g. homodimer A + A).
+	if (n_reactants == 1 &&
+	    (transformationSet->getComplexBookkeeping() ||
+	     transformationSet->hasTopologyChangingTransform())) {
+		return true;
+	}
+	if (n_reactants >= 2) {
+		return true;
+	}
+	return false;
 }
 
 void ReactionClass::applySymmetryFactor(double factor) {

@@ -1,6 +1,161 @@
+from collections import Counter
+
 from bionetgen.core.utils.logging import BNGLogger
 
 logger = BNGLogger()
+
+_BOND_WILDCARDS = frozenset({"+", "?"})
+
+
+def _component_concrete_bonds(comp):
+    return [str(b) for b in comp.bonds if str(b) not in _BOND_WILDCARDS]
+
+
+def _component_structural_key(comp):
+    wildcard_bonds = tuple(
+        sorted(str(b) for b in comp.bonds if str(b) in _BOND_WILDCARDS)
+    )
+    concrete_count = sum(1 for b in comp.bonds if str(b) not in _BOND_WILDCARDS)
+    return (
+        comp.name,
+        comp.label,
+        comp.state,
+        tuple(sorted(str(s) for s in comp.states)),
+        wildcard_bonds,
+        concrete_count,
+    )
+
+
+def _molecule_structural_key(mol):
+    return (
+        mol.name,
+        mol.compartment,
+        mol.label,
+        tuple(sorted(_component_structural_key(c) for c in mol.components)),
+    )
+
+
+def _match_bond_lists(bonds1, bonds2, bond_map, rev_bond_map):
+    if len(bonds1) != len(bonds2):
+        return
+    used = [False] * len(bonds2)
+
+    def backtrack(idx, bmap, rbmap):
+        if idx == len(bonds1):
+            yield bmap, rbmap
+            return
+        b1 = bonds1[idx]
+        seen_b2 = set()
+        for j, b2 in enumerate(bonds2):
+            if used[j] or b2 in seen_b2:
+                continue
+            if b1 in bmap:
+                if bmap[b1] != b2:
+                    continue
+                next_bmap, next_rbmap = bmap, rbmap
+            else:
+                if b2 in rbmap:
+                    continue
+                next_bmap = dict(bmap)
+                next_rbmap = dict(rbmap)
+                next_bmap[b1] = b2
+                next_rbmap[b2] = b1
+            seen_b2.add(b2)
+            used[j] = True
+            yield from backtrack(idx + 1, next_bmap, next_rbmap)
+            used[j] = False
+
+    yield from backtrack(0, bond_map, rev_bond_map)
+
+
+def _match_bonded_components(comps1, comps2, bond_map, rev_bond_map):
+    bonded1 = [
+        (c, _component_structural_key(c), _component_concrete_bonds(c)) for c in comps1
+    ]
+    bonded1 = [item for item in bonded1 if item[2]]
+    bonded2 = [
+        (c, _component_structural_key(c), _component_concrete_bonds(c)) for c in comps2
+    ]
+    bonded2 = [item for item in bonded2 if item[2]]
+    if len(bonded1) != len(bonded2):
+        return
+    used = [False] * len(bonded2)
+
+    def backtrack(idx, bmap, rbmap):
+        if idx == len(bonded1):
+            yield bmap, rbmap
+            return
+        _, key1, b1s = bonded1[idx]
+        for j, (_, key2, b2s) in enumerate(bonded2):
+            if used[j] or key1 != key2:
+                continue
+            used[j] = True
+            for next_bmap, next_rbmap in _match_bond_lists(b1s, b2s, bmap, rbmap):
+                yield from backtrack(idx + 1, next_bmap, next_rbmap)
+            used[j] = False
+
+    yield from backtrack(0, bond_map, rev_bond_map)
+
+
+def _patterns_structurally_equal(p1, p2) -> bool:
+    if len(p1.molecules) != len(p2.molecules):
+        return False
+    keys1 = [_molecule_structural_key(m) for m in p1.molecules]
+    keys2 = [_molecule_structural_key(m) for m in p2.molecules]
+    if Counter(keys1) != Counter(keys2):
+        return False
+
+    bonds1 = {
+        b
+        for m in p1.molecules
+        for c in m.components
+        for b in _component_concrete_bonds(c)
+    }
+    bonds2 = {
+        b
+        for m in p2.molecules
+        for c in m.components
+        for b in _component_concrete_bonds(c)
+    }
+    if len(bonds1) != len(bonds2):
+        return False
+    if not bonds1:
+        return True
+
+    bonded_mols1 = [
+        (m, k)
+        for m, k in zip(p1.molecules, keys1)
+        if any(_component_concrete_bonds(c) for c in m.components)
+    ]
+    bonded_mols2 = [
+        (m, k)
+        for m, k in zip(p2.molecules, keys2)
+        if any(_component_concrete_bonds(c) for c in m.components)
+    ]
+    if len(bonded_mols1) != len(bonded_mols2):
+        return False
+
+    key_counts = Counter(k for _, k in bonded_mols2)
+    bonded_mols1.sort(key=lambda item: key_counts[item[1]])
+    used = [False] * len(bonded_mols2)
+
+    def backtrack(idx, bmap, rbmap) -> bool:
+        if idx == len(bonded_mols1):
+            return True
+        m1, k1 = bonded_mols1[idx]
+        for j, (m2, k2) in enumerate(bonded_mols2):
+            if used[j] or k1 != k2:
+                continue
+            used[j] = True
+            for next_bmap, next_rbmap in _match_bonded_components(
+                m1.components, m2.components, bmap, rbmap
+            ):
+                if backtrack(idx + 1, next_bmap, next_rbmap):
+                    return True
+            used[j] = False
+        return False
+
+    return backtrack(0, {}, {})
 
 
 # All classes that deal with patterns
@@ -296,15 +451,6 @@ class Pattern:
                             other.canonical_label is not None
                         ):
                             return self.canonical_label == other.canonical_label
-                        # now we can check contents
-                        if len(self.molecules) != len(other.molecules):
-                            return False
-                        for molecule in self:
-                            if molecule not in other.molecules:
-                                logger.debug(
-                                    f"molecule doesn't match: {molecule}", loc=loc
-                                )
-                                return False
                         # isomorphism check if we have the certificate
                         if (self.canonical_certificate is not None) and (
                             other.canonical_certificate is not None
@@ -314,8 +460,8 @@ class Pattern:
                                 != other.canonical_certificate
                             ):
                                 return False
-                        # TODO: molecules match, check bonds
-                        # Bonds match, patterns are the same
+                        if not _patterns_structurally_equal(self, other):
+                            return False
                         logger.debug("patterns match!", loc=loc)
                         return True
         return False
@@ -451,13 +597,19 @@ class Molecule:
                     # we can check canonical labels
                     if self.canonical_label != other.canonical_label:
                         return False
-                # check components now
+                # check components now (preserving multiplicities)
                 if len(self.components) != len(other.components):
                     return False
+                remaining = list(other.components)
                 for component in self:
-                    if component not in other.components:
+                    match_idx = next(
+                        (i for i, cand in enumerate(remaining) if component == cand),
+                        None,
+                    )
+                    if match_idx is None:
                         logger.debug(f"component doesn't match: {component}", loc=loc)
                         return False
+                    remaining.pop(match_idx)
                 # everything matches
                 logger.debug("molecules match", loc=loc)
                 return True
@@ -630,7 +782,9 @@ class Component:
                     f"name and labels match: {other.name}, {other.label}", loc=loc
                 )
                 # check states
-                if len(other.states) == len(self.states):
+                if sorted(str(s) for s in other.states) == sorted(
+                    str(s) for s in self.states
+                ):
                     logger.debug(f"state lists match: {other.states}", loc=loc)
                     # check current state
                     if other.state == self.state:
@@ -641,16 +795,10 @@ class Component:
                             # we can check canonical labels
                             if self.canonical_label != other.canonical_label:
                                 return False
-                        # check bonds
-                        # TODO: try to decide if A(b!1).B(a!1) is the same
-                        # as A(b!2).B(a!2), if so, the bond check is much harder
-                        # for bond in self.bonds:
-                        #     if bond not in other.bonds:
-                        #         logger.debug(
-                        #             f"bonds don't match!: {other.bonds}", loc=loc
-                        #         )
-                        #         return False
-                        if len(self.bonds) == len(other.bonds):
+                        # check actual bond labels/wildcards
+                        if sorted(str(b) for b in self.bonds) == sorted(
+                            str(b) for b in other.bonds
+                        ):
                             logger.debug("components match", loc=loc)
                             return True
         return False

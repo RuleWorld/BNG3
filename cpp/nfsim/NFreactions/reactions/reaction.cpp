@@ -5,8 +5,11 @@
 #include "reaction.hh"
 
 #include <cmath>
+#include <functional>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 
@@ -55,6 +58,96 @@ namespace {
 		sort(complexScratch.begin(), complexScratch.end());
 		return static_cast<int>(unique(complexScratch.begin(), complexScratch.end()) -
 				complexScratch.begin());
+	}
+
+	// Collect reactant-filter-passing candidates for reactant slot r (optionally
+	// deduplicated to one representative per complex when perComplex is true).
+	void collectFilteredReactantList(
+		TransformationSet *ts, ReactantList *rl, unsigned int r,
+		bool perComplex, vector<MappingSet*> &out)
+	{
+		out.clear();
+		if (rl == nullptr || ts == nullptr) return;
+		const int sz = rl->size();
+		if (sz <= 0) return;
+		std::unordered_set<int> seenComplexes;
+		for (int i = 0; i < sz; ++i) {
+			MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+			if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+			Mapping *m0 = ms->get(0);
+			if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
+			Molecule *mol = m0->getMolecule();
+			if (!ts->checkReactantFilters(static_cast<int>(r), mol)) continue;
+			if (perComplex) {
+				if (!seenComplexes.insert(ReactionClass::complexIdentityKey(mol)).second) continue;
+			}
+			out.push_back(ms);
+		}
+	}
+
+	// O(N0 + N1) exact count of valid 2-reactant pairs excluding same-complex
+	// (when complex bookkeeping is active) or same-molecule collisions.
+	double countValidTwoReactantPairs(
+		TransformationSet *ts, ReactantList *rl0, ReactantList *rl1,
+		bool perComplex0, bool perComplex1)
+	{
+		if (ts == nullptr || rl0 == nullptr || rl1 == nullptr) return 0.0;
+		vector<MappingSet*> c0, c1;
+		collectFilteredReactantList(ts, rl0, 0, perComplex0, c0);
+		collectFilteredReactantList(ts, rl1, 1, perComplex1, c1);
+		if (c0.empty() || c1.empty()) return 0.0;
+
+		const bool byComplex = ts->getComplexBookkeeping();
+		std::unordered_map<int, std::size_t> keyCount0;
+		keyCount0.reserve(c0.size());
+		for (MappingSet *ms : c0) {
+			Molecule *mol = ms->get(0)->getMolecule();
+			const int key = byComplex ? ReactionClass::complexIdentityKey(mol) : mol->getUniqueID();
+			++keyCount0[key];
+		}
+		std::size_t invalid = 0;
+		for (MappingSet *ms : c1) {
+			Molecule *mol = ms->get(0)->getMolecule();
+			const int key = byComplex ? ReactionClass::complexIdentityKey(mol) : mol->getUniqueID();
+			auto it = keyCount0.find(key);
+			if (it != keyCount0.end()) invalid += it->second;
+		}
+		const std::size_t total = c0.size() * c1.size();
+		return total > invalid ? static_cast<double>(total - invalid) : 0.0;
+	}
+
+	// Return true iff at least one reactant tuple passes reactant filters,
+	// molecularity, and product/transport filters. O(1) fast path when a valid
+	// tuple exists early in the lists.
+	bool hasValidMultiReactantTuple(
+		TransformationSet *ts, ReactantList **reactantLists,
+		unsigned int nReactants, const bool *isPop, const int *identicalPopCorr)
+	{
+		if (ts == nullptr || reactantLists == nullptr || nReactants == 0) return false;
+		vector<vector<MappingSet*>> cands(nReactants);
+		for (unsigned int r = 0; r < nReactants; ++r) {
+			if (isPop[r]) {
+				const int pop = reactantLists[r]->getPopulation() - identicalPopCorr[r];
+				if (pop <= 0) return false;
+			}
+			collectFilteredReactantList(ts, reactantLists[r], r, false, cands[r]);
+			if (cands[r].empty()) return false;
+		}
+		const bool checkProd = ts->hasProductFilters() || ts->hasMoveTransform();
+		vector<MappingSet*> tuple(nReactants, nullptr);
+		std::function<bool(unsigned int)> search = [&](unsigned int r) -> bool {
+			if (r == nReactants) {
+				if (!ts->checkMolecularity(tuple.data())) return false;
+				if (checkProd && !ts->checkProductFilters(tuple.data())) return false;
+				return true;
+			}
+			for (MappingSet *ms : cands[r]) {
+				tuple[r] = ms;
+				if (search(r + 1)) return true;
+			}
+			return false;
+		};
+		return search(0);
 	}
 }
 
@@ -304,16 +397,19 @@ double FunctionalRxnClass::update_a() {
 	}
 	else
 	{
-		// Check that we have at least one set of reactants!
-		for(unsigned int i=0; i<n_reactants; i++) {
-			if(getCorrectedReactantCount(i)==0) {
-				a=0.0;
-				break;
-				//cout<<"Warning!  Function evaluates to positive rate for a reaction, but"<<endl;
-				//cout<<"one of the reactant lists is empty!"<<endl;
-				//this->printDetails();
-				//cf->printDetails(reactantTemplates[0]->getMoleculeType()->getSystem());
-				//exit(1);
+		// Check that we have at least one valid set of reactants!
+		if (n_reactants >= 2) {
+			if (!hasValidMultiReactantTuple(
+					transformationSet, reactantLists, n_reactants,
+					isPopulationType, identicalPopCountCorrection)) {
+				a = 0.0;
+			}
+		} else {
+			for(unsigned int i=0; i<n_reactants; i++) {
+				if(getCorrectedReactantCount(i)==0) {
+					a=0.0;
+					break;
+				}
 			}
 		}
 	}
@@ -458,6 +554,16 @@ double MMRxnClass::update_a()
 {
 	double S = (double)getCorrectedReactantCount(0);
 	double E = (double)getCorrectedReactantCount(1);
+	if (n_reactants == 2 && !isPopulationType[0] && !isPopulationType[1] && S > 0.0 && E > 0.0) {
+		const double validPairs = countValidTwoReactantPairs(
+			transformationSet, reactantLists[0], reactantLists[1],
+			countsOncePerComplex(0), countsOncePerComplex(1));
+		if (validPairs <= 0.0) {
+			a = 0.0;
+			return a;
+		}
+		E = validPairs / S;
+	}
 	const double b = S - Km - E;
 	// Solve the quadratic for free substrate without losing the small root
 	// when enzyme is in excess.  The direct ``b + sqrt(b*b + 4*Km*S)``
@@ -572,8 +678,26 @@ double SatRxnClass::update_a()
     // remaining reactants remain ordinary multiplicative factors.
     double rate = saturationConstants.front();
     const std::size_t denominatorCount = saturationConstants.size() - 1;
+    double pairAdjustedSecond = -1.0;
+    if (n_reactants == 2 && !isPopulationType[0] && !isPopulationType[1]) {
+        const double s0 = static_cast<double>(getCorrectedReactantCount(0));
+        if (s0 <= 0.0) {
+            a = 0.0;
+            return a;
+        }
+        const double validPairs = countValidTwoReactantPairs(
+            transformationSet, reactantLists[0], reactantLists[1],
+            countsOncePerComplex(0), countsOncePerComplex(1));
+        if (validPairs <= 0.0) {
+            a = 0.0;
+            return a;
+        }
+        pairAdjustedSecond = validPairs / s0;
+    }
     for (unsigned int i = 0; i < n_reactants; ++i) {
-        const double count = static_cast<double>(getCorrectedReactantCount(i));
+        const double count = (i == 1 && pairAdjustedSecond >= 0.0)
+            ? pairAdjustedSecond
+            : static_cast<double>(getCorrectedReactantCount(i));
         if (i < denominatorCount) {
             const double denominator = saturationConstants[i + 1] + count;
             if (denominator <= 0.0 || !std::isfinite(denominator)) {
@@ -678,8 +802,23 @@ double HillRxnClass::update_a()
     }
 
     a = vmax * substratePower / denominator;
-    for (unsigned int i = 1; i < n_reactants; ++i) {
-        a *= static_cast<double>(getCorrectedReactantCount(i));
+    if (n_reactants == 2 && !isPopulationType[0] && !isPopulationType[1]) {
+        if (substrate <= 0.0) {
+            a = 0.0;
+            return a;
+        }
+        const double validPairs = countValidTwoReactantPairs(
+            transformationSet, reactantLists[0], reactantLists[1],
+            countsOncePerComplex(0), countsOncePerComplex(1));
+        if (validPairs <= 0.0) {
+            a = 0.0;
+            return a;
+        }
+        a *= (validPairs / substrate);
+    } else {
+        for (unsigned int i = 1; i < n_reactants; ++i) {
+            a *= static_cast<double>(getCorrectedReactantCount(i));
+        }
     }
     // The statistical factor of identical reactants is a property of the
     // rule's reactants, not of the rate law's shape.  The reaction-center
@@ -1078,8 +1217,16 @@ double BasicRxnClass::update_a()
 	// Use the total rate law convention (macroscopic rate)
 	if(this->totalRateFlag) {
 		a=baseRate;
-		for(unsigned int i=0; i<n_reactants; i++)
-			if(getCorrectedReactantCount(i)==0) a=0.0;
+		if (n_reactants >= 2) {
+			if (!hasValidMultiReactantTuple(
+					transformationSet, reactantLists, n_reactants,
+					isPopulationType, identicalPopCountCorrection)) {
+				a = 0.0;
+			}
+		} else {
+			for(unsigned int i=0; i<n_reactants; i++)
+				if(getCorrectedReactantCount(i)==0) a=0.0;
+		}
 
 	// Use the standard microscopic rate
 	} else {
@@ -1107,6 +1254,7 @@ void BasicRxnClass::collectReactantComplexKeys(unsigned int reactantIndex, vecto
 	ReactantList *rl = reactantLists[reactantIndex];
 	const int sz = rl->size();
 	if (requiresFilteredReactantCounts()) {
+		const bool checkSingleMol = (n_reactants == 1 && (transformationSet->getComplexBookkeeping() || transformationSet->hasTopologyChangingTransform()));
 		const bool checkSingleProduct = (n_reactants == 1 && (transformationSet->hasProductFilters() || transformationSet->hasMoveTransform()));
 		for (int i = 0; i < sz; ++i) {
 			MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
@@ -1115,9 +1263,10 @@ void BasicRxnClass::collectReactantComplexKeys(unsigned int reactantIndex, vecto
 			if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
 			Molecule *mol = m0->getMolecule();
 			if (!transformationSet->checkReactantFilters(static_cast<int>(reactantIndex), mol)) continue;
-			if (checkSingleProduct) {
+			if (checkSingleMol || checkSingleProduct) {
 				MappingSet *single[1] = { ms };
-				if (!transformationSet->checkProductFilters(single)) continue;
+				if (checkSingleMol && !transformationSet->checkMolecularity(single)) continue;
+				if (checkSingleProduct && !transformationSet->checkProductFilters(single)) continue;
 			}
 			out.push_back(ReactionClass::complexIdentityKey(mol));
 		}
@@ -1150,6 +1299,7 @@ int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 		}
 		ReactantList *rl = reactantLists[reactantIndex];
 		const int sz = rl->size();
+		const bool checkSingleMol = (n_reactants == 1 && (transformationSet->getComplexBookkeeping() || transformationSet->hasTopologyChangingTransform()));
 		const bool checkSingleProduct = (n_reactants == 1 && (transformationSet->hasProductFilters() || transformationSet->hasMoveTransform()));
 		int validCount = 0;
 		for (int i = 0; i < sz; ++i) {
@@ -1159,9 +1309,10 @@ int BasicRxnClass::getCorrectedReactantCount(unsigned int reactantIndex) const
 			if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
 			Molecule *mol = m0->getMolecule();
 			if (!transformationSet->checkReactantFilters(static_cast<int>(reactantIndex), mol)) continue;
-			if (checkSingleProduct) {
+			if (checkSingleMol || checkSingleProduct) {
 				MappingSet *single[1] = { ms };
-				if (!transformationSet->checkProductFilters(single)) continue;
+				if (checkSingleMol && !transformationSet->checkMolecularity(single)) continue;
+				if (checkSingleProduct && !transformationSet->checkProductFilters(single)) continue;
 			}
 			validCount += isPopulationType[reactantIndex] ? mol->getPopulation() : 1;
 		}
@@ -1262,11 +1413,14 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 
     NfsimRNG& rng = system->getMappingRNG();
 	if (requiresFilteredReactantCounts()) {
+		const bool checkSingleMol = (n_reactants == 1 && (transformationSet->getComplexBookkeeping() || transformationSet->hasTopologyChangingTransform()));
 		const bool checkSingleProduct = (n_reactants == 1 && (transformationSet->hasProductFilters() || transformationSet->hasMoveTransform()));
+		vector<vector<MappingSet *>> validPerSlot(n_reactants);
+		vector<int> totalPopPerSlot(n_reactants, 0);
 		for (unsigned int i = 0; i < n_reactants; ++i) {
 			ReactantList *rl = reactantLists[i];
 			const int sz = rl->size();
-			vector<MappingSet *> valid;
+			auto &valid = validPerSlot[i];
 			int totalPop = 0;
 			for (int k = 0; k < sz; ++k) {
 				MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(k));
@@ -1275,38 +1429,106 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 				if (m0 == nullptr || m0->getMolecule() == nullptr) continue;
 				Molecule *mol = m0->getMolecule();
 				if (!transformationSet->checkReactantFilters(static_cast<int>(i), mol)) continue;
-				if (checkSingleProduct) {
+				if (checkSingleMol || checkSingleProduct) {
 					MappingSet *single[1] = { ms };
-					if (!transformationSet->checkProductFilters(single)) continue;
+					if (checkSingleMol && !transformationSet->checkMolecularity(single)) continue;
+					if (checkSingleProduct && !transformationSet->checkProductFilters(single)) continue;
 				}
 				valid.push_back(ms);
 				if (isPopulationType[i]) totalPop += mol->getPopulation();
 			}
-			if (valid.empty()) {
-				mappingSet[i] = nullptr;
-			} else if (isPopulationType[i] && totalPop > 0) {
-				int target = rng.random_int(0, totalPop);
+			totalPopPerSlot[i] = totalPop;
+		}
+		auto sampleSlot = [&](unsigned int i) -> MappingSet * {
+			const auto &valid = validPerSlot[i];
+			if (valid.empty()) return nullptr;
+			if (isPopulationType[i] && totalPopPerSlot[i] > 0) {
+				int target = rng.random_int(0, totalPopPerSlot[i]);
 				int acc = 0;
-				mappingSet[i] = valid.back();
+				MappingSet *chosen = valid.back();
 				for (MappingSet *cand : valid) {
 					acc += cand->get(0)->getMolecule()->getPopulation();
 					if (target < acc) {
-						mappingSet[i] = cand;
+						chosen = cand;
 						break;
 					}
 				}
-			} else if (countsOncePerComplex(i)) {
+				return chosen;
+			}
+			if (countsOncePerComplex(i)) {
 				complexMatchScratch.clear();
 				complexMatchScratch.reserve(valid.size());
 				for (MappingSet *cand : valid) {
 					complexMatchScratch.emplace_back(
 						ReactionClass::complexIdentityKey(cand->get(0)->getMolecule()), cand);
 				}
-				mappingSet[i] = selectGroupUniformly(complexMatchScratch, rng);
-			} else {
-				mappingSet[i] = valid[static_cast<size_t>(rng.random_int(0, static_cast<int>(valid.size())))];
+				return selectGroupUniformly(complexMatchScratch, rng);
+			}
+			return valid[static_cast<size_t>(rng.random_int(0, static_cast<int>(valid.size())))];
+		};
+
+		if (n_reactants <= 1) {
+			for (unsigned int i = 0; i < n_reactants; ++i) {
+				mappingSet[i] = sampleSlot(i);
+			}
+			return;
+		}
+
+		for (unsigned int i = 0; i < n_reactants; ++i) {
+			if (validPerSlot[i].empty()) {
+				for (unsigned int j = 0; j < n_reactants; ++j) mappingSet[j] = nullptr;
+				return;
 			}
 		}
+		const bool checkMultiProd = transformationSet->hasProductFilters() || transformationSet->hasMoveTransform();
+		constexpr int kMaxRejectionAttempts = 64;
+		for (int attempt = 0; attempt < kMaxRejectionAttempts; ++attempt) {
+			for (unsigned int i = 0; i < n_reactants; ++i) {
+				mappingSet[i] = sampleSlot(i);
+			}
+			if (transformationSet->checkMolecularity(mappingSet) &&
+			    (!checkMultiProd || transformationSet->checkProductFilters(mappingSet))) {
+				return;
+			}
+		}
+		// Exact fallback when rejection sampling did not hit a valid combination.
+		if (n_reactants == 2) {
+			vector<MappingSet *> reps0, reps1;
+			collectFilteredReactantList(transformationSet, reactantLists[0], 0, countsOncePerComplex(0), reps0);
+			collectFilteredReactantList(transformationSet, reactantLists[1], 1, countsOncePerComplex(1), reps1);
+			validPairsBuffer.clear();
+			for (int i = 0; i < static_cast<int>(reps0.size()); ++i) {
+				msPairBuffer[0] = reps0[static_cast<size_t>(i)];
+				for (int j = 0; j < static_cast<int>(reps1.size()); ++j) {
+					msPairBuffer[1] = reps1[static_cast<size_t>(j)];
+					if (transformationSet->checkMolecularity(msPairBuffer) &&
+					    (!checkMultiProd || transformationSet->checkProductFilters(msPairBuffer))) {
+						validPairsBuffer.emplace_back(i, j);
+					}
+				}
+			}
+			if (!validPairsBuffer.empty()) {
+				const int sel = rng.random_int(0, static_cast<int>(validPairsBuffer.size()));
+				mappingSet[0] = reps0[static_cast<size_t>(validPairsBuffer[static_cast<size_t>(sel)].first)];
+				mappingSet[1] = reps1[static_cast<size_t>(validPairsBuffer[static_cast<size_t>(sel)].second)];
+			}
+			return;
+		}
+		vector<MappingSet *> tuple(n_reactants, nullptr);
+		std::function<bool(unsigned int)> findValid = [&](unsigned int r) -> bool {
+			if (r == n_reactants) {
+				if (!transformationSet->checkMolecularity(tuple.data())) return false;
+				if (checkMultiProd && !transformationSet->checkProductFilters(tuple.data())) return false;
+				for (unsigned int i = 0; i < n_reactants; ++i) mappingSet[i] = tuple[i];
+				return true;
+			}
+			for (MappingSet *ms : validPerSlot[r]) {
+				tuple[r] = ms;
+				if (findValid(r + 1)) return true;
+			}
+			return false;
+		};
+		findValid(0);
 		return;
 	}
 

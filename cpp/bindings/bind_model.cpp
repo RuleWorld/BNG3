@@ -2,7 +2,10 @@
 #include <pybind11/stl.h>
 
 #include <cctype>
+#include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "ast/Model.hpp"
 #include "ast/Parameter.hpp"
@@ -58,6 +61,81 @@ std::string formatPatternWithScope(const SpeciesGraph& sg,
     return rendered;
 }
 
+// Owning value snapshots for move-only AST types (ReactionRule, BarrierPattern).
+// Returning copies prevents dangling raw pointers into Model's std::vector
+// storage when execute(readFile) or other mutations replace model contents.
+struct ReactionRuleSnapshot {
+    std::string label;
+    bool isBidirectional = false;
+    bool hasDelay = false;
+    std::optional<std::string> delayExpression;
+    bool isNonConsuming = false;
+    bool hasDrivingWork = false;
+    std::string drivingWork;
+    std::string ruleName;
+    std::vector<std::string> reactantPatterns;
+    std::vector<std::string> productPatterns;
+    std::vector<std::string> rates;
+    std::vector<std::string> modifiers;
+
+    static ReactionRuleSnapshot from(const ReactionRule& rr) {
+        ReactionRuleSnapshot snap;
+        snap.label = rr.getLabel();
+        snap.isBidirectional = rr.isBidirectional();
+        if (rr.getDelayExpression().has_value()) {
+            snap.hasDelay = true;
+            snap.delayExpression = rr.getDelayExpression()->toString();
+        }
+        snap.isNonConsuming = rr.isNonConsuming();
+        snap.hasDrivingWork = rr.hasDrivingWork();
+        snap.drivingWork = rr.drivingWorkExpression().toString();
+        snap.ruleName = rr.getRuleName();
+        {
+            const auto& patterns = rr.getReactantPatterns();
+            const auto& raw = rr.getReactants();
+            snap.reactantPatterns.reserve(patterns.size());
+            for (std::size_t i = 0; i < patterns.size(); ++i) {
+                snap.reactantPatterns.push_back(formatPatternWithScope(patterns[i], raw, i));
+            }
+        }
+        {
+            const auto& patterns = rr.getProductPatterns();
+            const auto& raw = rr.getProducts();
+            snap.productPatterns.reserve(patterns.size());
+            for (std::size_t i = 0; i < patterns.size(); ++i) {
+                snap.productPatterns.push_back(formatPatternWithScope(patterns[i], raw, i));
+            }
+        }
+        {
+            const auto& rateExprs = rr.getRates();
+            snap.rates.reserve(rateExprs.size());
+            for (const auto& expr : rateExprs) {
+                snap.rates.push_back(expr.toBnglString());
+            }
+        }
+        snap.modifiers = rr.getModifiers();
+        return snap;
+    }
+};
+
+struct BarrierPatternSnapshot {
+    std::string label;
+    std::string expression;
+    bool hasExpression = false;
+    ReactionRuleSnapshot transition;
+    std::string reprText;
+
+    static BarrierPatternSnapshot from(const BarrierPattern& bp) {
+        BarrierPatternSnapshot snap;
+        snap.label = bp.getLabel();
+        snap.expression = bp.expression().toString();
+        snap.hasExpression = bp.hasExpression();
+        snap.transition = ReactionRuleSnapshot::from(bp.transition());
+        snap.reprText = "<BarrierPattern " + bp.toString() + ">";
+        return snap;
+    }
+};
+
 } // anonymous namespace
 
 void bind_model(py::module_& m) {
@@ -96,8 +174,9 @@ void bind_model(py::module_& m) {
 
     py::class_<MoleculeType>(m, "MoleculeType")
         .def_property_readonly("name", &MoleculeType::getName)
-        .def_property_readonly("components", &MoleculeType::getComponents,
-                               py::return_value_policy::reference_internal)
+        .def_property_readonly("components", [](const MoleculeType& mt) {
+            return mt.getComponents();
+        })
         .def_property_readonly("is_population", &MoleculeType::isPopulation)
         .def("__repr__", [](const MoleculeType& mt) {
             return "<MoleculeType '" + mt.getName() + "'>";
@@ -108,8 +187,9 @@ void bind_model(py::module_& m) {
              py::arg("name"), py::arg("type"), py::arg("patterns"))
         .def_property_readonly("name", &Observable::getName)
         .def_property_readonly("type", &Observable::getType)
-        .def_property_readonly("patterns", &Observable::getPatterns,
-                               py::return_value_policy::reference_internal)
+        .def_property_readonly("patterns", [](const Observable& o) {
+            return o.getPatterns();
+        })
         .def("__repr__", [](const Observable& o) {
             return "<Observable '" + o.getName() + "' type='" + o.getType() + "'>";
         });
@@ -125,70 +205,39 @@ void bind_model(py::module_& m) {
             return "<SeedSpecies '" + ss.getPattern() + "'>";
         });
 
-    // Move-only: it owns a ReactionRule, so expose it by reference only.
-    py::class_<BarrierPattern>(m, "BarrierPattern")
-        .def_property_readonly("label", &BarrierPattern::getLabel)
-        .def_property_readonly("expression", [](const BarrierPattern& bp) {
-            return bp.expression().toString();
-        })
-        .def_property_readonly("has_expression", &BarrierPattern::hasExpression)
-        .def_property_readonly("transition",
-            py::overload_cast<>(&BarrierPattern::transition, py::const_),
-            py::return_value_policy::reference_internal)
-        .def("__repr__", [](const BarrierPattern& bp) {
-            return "<BarrierPattern " + bp.toString() + ">";
-        });
-
-    py::class_<ReactionRule>(m, "ReactionRule")
-        .def_property_readonly("label", &ReactionRule::getLabel)
-        .def_property_readonly("is_bidirectional", &ReactionRule::isBidirectional)
-        .def_property_readonly("has_delay", [](const ReactionRule& rule) {
-            return rule.getDelayExpression().has_value();
-        })
-        .def_property_readonly("delay_expression", [](const ReactionRule& rule) -> py::object {
-            if (rule.getDelayExpression().has_value()) {
-                return py::cast(rule.getDelayExpression()->toString());
+    py::class_<ReactionRuleSnapshot>(m, "ReactionRule")
+        .def_readonly("label", &ReactionRuleSnapshot::label)
+        .def_readonly("is_bidirectional", &ReactionRuleSnapshot::isBidirectional)
+        .def_readonly("has_delay", &ReactionRuleSnapshot::hasDelay)
+        .def_property_readonly("delay_expression", [](const ReactionRuleSnapshot& rule) -> py::object {
+            if (rule.delayExpression.has_value()) {
+                return py::cast(*rule.delayExpression);
             }
             return py::none();
         })
-        .def_property_readonly("is_non_consuming", &ReactionRule::isNonConsuming)
-        .def_property_readonly("has_driving_work", &ReactionRule::hasDrivingWork)
-        .def_property_readonly("driving_work", [](const ReactionRule& rr) {
-            return rr.drivingWorkExpression().toString();
-        })
-        .def_property_readonly("rule_name", &ReactionRule::getRuleName)
-        .def_property_readonly("reactant_patterns", [](const ReactionRule& rr) {
-            std::vector<std::string> result;
-            const auto& patterns = rr.getReactantPatterns();
-            const auto& raw = rr.getReactants();
-            result.reserve(patterns.size());
-            for (std::size_t i = 0; i < patterns.size(); ++i) {
-                result.push_back(formatPatternWithScope(patterns[i], raw, i));
-            }
-            return result;
-        })
-        .def_property_readonly("product_patterns", [](const ReactionRule& rr) {
-            std::vector<std::string> result;
-            const auto& patterns = rr.getProductPatterns();
-            const auto& raw = rr.getProducts();
-            result.reserve(patterns.size());
-            for (std::size_t i = 0; i < patterns.size(); ++i) {
-                result.push_back(formatPatternWithScope(patterns[i], raw, i));
-            }
-            return result;
-        })
-        .def_property_readonly("rates", [](const ReactionRule& rr) {
-            std::vector<std::string> result;
-            for (const auto& expr : rr.getRates()) {
-                result.push_back(expr.toBnglString());
-            }
-            return result;
-        })
-        .def_property_readonly("modifiers", &ReactionRule::getModifiers)
-        .def("__repr__", [](const ReactionRule& rr) {
-            std::string label = rr.getLabel();
+        .def_readonly("is_non_consuming", &ReactionRuleSnapshot::isNonConsuming)
+        .def_readonly("has_driving_work", &ReactionRuleSnapshot::hasDrivingWork)
+        .def_readonly("driving_work", &ReactionRuleSnapshot::drivingWork)
+        .def_readonly("rule_name", &ReactionRuleSnapshot::ruleName)
+        .def_readonly("reactant_patterns", &ReactionRuleSnapshot::reactantPatterns)
+        .def_readonly("product_patterns", &ReactionRuleSnapshot::productPatterns)
+        .def_readonly("rates", &ReactionRuleSnapshot::rates)
+        .def_readonly("modifiers", &ReactionRuleSnapshot::modifiers)
+        .def("__repr__", [](const ReactionRuleSnapshot& rr) {
+            std::string label = rr.label;
             if (label.empty()) label = "(unnamed)";
             return "<ReactionRule '" + label + "'>";
+        });
+
+    py::class_<BarrierPatternSnapshot>(m, "BarrierPattern")
+        .def_readonly("label", &BarrierPatternSnapshot::label)
+        .def_readonly("expression", &BarrierPatternSnapshot::expression)
+        .def_readonly("has_expression", &BarrierPatternSnapshot::hasExpression)
+        .def_property_readonly("transition", [](const BarrierPatternSnapshot& bp) {
+            return bp.transition;
+        })
+        .def("__repr__", [](const BarrierPatternSnapshot& bp) {
+            return bp.reprText;
         });
 
     py::class_<Function>(m, "Function")
@@ -249,18 +298,30 @@ void bind_model(py::module_& m) {
         .def_property_readonly("observables", [](const Model& m) {
             return m.getObservables();
         })
-        .def_property_readonly("reaction_rules",
-            py::overload_cast<>(&Model::getReactionRules, py::const_),
-            py::return_value_policy::reference_internal)
+        .def_property_readonly("reaction_rules", [](const Model& model) {
+            std::vector<ReactionRuleSnapshot> result;
+            const auto& rules = model.getReactionRules();
+            result.reserve(rules.size());
+            for (const auto& rule : rules) {
+                result.push_back(ReactionRuleSnapshot::from(rule));
+            }
+            return result;
+        })
         .def_property_readonly("functions", [](const Model& m) {
             return m.getFunctions();
         })
         .def_property_readonly("energy_patterns", [](const Model& m) {
             return m.getEnergyPatterns();
         })
-        .def_property_readonly("barrier_patterns",
-            py::overload_cast<>(&Model::getBarrierPatterns, py::const_),
-            py::return_value_policy::reference_internal)
+        .def_property_readonly("barrier_patterns", [](const Model& model) {
+            std::vector<BarrierPatternSnapshot> result;
+            const auto& patterns = model.getBarrierPatterns();
+            result.reserve(patterns.size());
+            for (const auto& bp : patterns) {
+                result.push_back(BarrierPatternSnapshot::from(bp));
+            }
+            return result;
+        })
         .def_property_readonly("population_maps", [](const Model& m) {
             return m.getPopulationMaps();
         })

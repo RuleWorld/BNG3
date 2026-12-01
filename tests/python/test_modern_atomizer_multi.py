@@ -1725,9 +1725,16 @@ def test_multi_rejects_same_binding_type_bonds_and_anonymous_reference_cycles():
     </multi:listOfSpeciesTypes>
   </model>
 </sbml>"""
-    rejected = parse_multi_package(same_type)
+    # SBML Multi v1.1 multi-20804 allows intramolecular bonds between two
+    # distinct speciesTypeInstances of the same bindingSiteSpeciesType (such as
+    # x1 and x2), while forbidding binding a site instance to itself (x1 -> x1).
+    distinct_same_type = parse_multi_package(same_type)
+    assert distinct_same_type.executable is True
+
+    self_bond = same_type.replace('multi:bindingSite2="x2"', 'multi:bindingSite2="x1"')
+    rejected = parse_multi_package(self_bond)
     assert rejected.executable is False
-    assert any("same type" in warning.message for warning in rejected.warnings)
+    assert any("self-referential" in warning.message for warning in rejected.warnings)
 
     cycle = """<sbml xmlns="http://www.sbml.org/sbml/level3/version1/core"
       xmlns:multi="http://www.sbml.org/sbml/level3/version1/multi/version1"
@@ -1803,14 +1810,12 @@ def test_multi_and_sublist_is_flattened_but_or_sublist_fails_closed():
     assert conjunction.executable is True
     assert conjunction.species_patterns["A0"] == "A(a~on,a,b~on)"
 
-    invalid_conjunction = parse_multi_package(
+    # SBML Multi v1.1 rule multi-21215 states occur > 1 requires relation="and";
+    # relation="and" with occur="1" is valid (0 errors in libSBML).
+    valid_conjunction_occur1 = parse_multi_package(
         make_xml("and").replace('multi:occur="2"', 'multi:occur="1"')
     )
-    assert invalid_conjunction.executable is False
-    assert any(
-        "relation=and is only valid" in warning.message
-        for warning in invalid_conjunction.warnings
-    )
+    assert valid_conjunction_occur1.executable is True
 
     disjunction = parse_multi_package(make_xml("or"))
     assert disjunction.executable is False

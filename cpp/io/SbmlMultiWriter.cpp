@@ -867,6 +867,9 @@ ExtraGlobalMap computeParameterizedFunctionExtraGlobals(const bng::ast::Model& m
     for (const auto& param : model.getParameters().all()) {
         knownGlobals.insert(param.getName());
     }
+    for (const auto& comp : model.getCompartments()) {
+        knownGlobals.insert(comp.getName());
+    }
     for (const auto& obs : model.getObservables()) {
         knownGlobals.insert(obs.getName());
     }

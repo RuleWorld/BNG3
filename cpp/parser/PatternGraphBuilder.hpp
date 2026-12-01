@@ -8,7 +8,8 @@ namespace bng::parser {
 BNGcore::PatternGraph buildPatternGraph(
 	BNGParser::Species_defContext* ctx,
 	ast::Model& model,
-	bool treatUnspecifiedBondAsWildcard = false);
+	bool treatUnspecifiedBondAsWildcard = false,
+	bool allowSingleEndedBonds = true);
 
 /// Convert a molecule pattern into the inferred type fragment it contributes.
 /// The parser prepass uses this to collect states before any pattern graph is

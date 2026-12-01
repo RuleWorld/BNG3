@@ -55,6 +55,21 @@ std::string trimCopy(const std::string& value) {
     return value.substr(first, last - first + 1);
 }
 
+class LexerErrorFlag final : public antlr4::BaseErrorListener {
+public:
+    void syntaxError(antlr4::Recognizer*, antlr4::Token*, std::size_t,
+                     std::size_t, const std::string&,
+                     std::exception_ptr) override {
+        ++errorCount_;
+    }
+
+    bool hadError() const noexcept { return errorCount_ != 0; }
+    std::size_t errorCount() const noexcept { return errorCount_; }
+
+private:
+    std::size_t errorCount_ = 0;
+};
+
 
 constexpr std::string_view kPopulationRateToken = "__bng3_poprate_";
 
@@ -1223,23 +1238,143 @@ std::string normalizeMixedTopLevelActions(const std::string& source) {
     return result;
 }
 
-int maximumIntegerState(const std::string& source) {
-    int maximum = -1;
-    for (std::size_t index = 0; index < source.size(); ++index) {
-        if (source[index] != '~') continue;
-        std::size_t number = index + 1;
-        if (number < source.size() && source[number] == '^') {
-            if (number + 1 >= source.size() || source[number + 1] != '[') continue;
-            number += 2;
+std::size_t findUnquotedComment(std::string_view line) {
+    char quote = '\0';
+    bool escaped = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (quote != '\0') {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = '\0';
+            }
+            continue;
         }
-        if (number >= source.size() ||
-            !std::isdigit(static_cast<unsigned char>(source[number]))) {
+        if (ch == '\'' || ch == '"') {
+            quote = ch;
+            continue;
+        }
+        if (ch == '#') {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+std::string stripLineComments(const std::string& source) {
+    std::string result;
+    result.reserve(source.size());
+    std::size_t lineStart = 0;
+    while (lineStart <= source.size()) {
+        const auto lineEnd = source.find('\n', lineStart);
+        const auto lineLen = lineEnd == std::string::npos
+                                 ? (source.size() - lineStart)
+                                 : (lineEnd - lineStart);
+        const std::string_view line(source.data() + lineStart, lineLen);
+        const auto commentPos = findUnquotedComment(line);
+        result.append(commentPos == std::string_view::npos ? line : line.substr(0, commentPos));
+        if (lineEnd == std::string::npos) break;
+        result.push_back('\n');
+        lineStart = lineEnd + 1;
+    }
+    return result;
+}
+
+std::map<std::pair<std::string, std::string>, int> parseDeclaredMaxIntegerStates(
+    const std::string& codeOnlySource) {
+    std::map<std::pair<std::string, std::string>, int> maxByComponent;
+    bool inMoleculeTypes = false;
+    std::size_t lineStart = 0;
+    while (lineStart <= codeOnlySource.size()) {
+        const auto lineEnd = codeOnlySource.find('\n', lineStart);
+        const auto lineLen = lineEnd == std::string::npos
+                                 ? (codeOnlySource.size() - lineStart)
+                                 : (lineEnd - lineStart);
+        const std::string line = trimCopy(codeOnlySource.substr(lineStart, lineLen));
+        const std::string header = toLower(line);
+        if (header == "begin molecule types") {
+            inMoleculeTypes = true;
+        } else if (header == "end molecule types") {
+            inMoleculeTypes = false;
+        } else if (inMoleculeTypes && !line.empty()) {
+            const auto openParen = line.find('(');
+            const auto closeParen = openParen != std::string::npos ? line.find(')', openParen + 1) : std::string::npos;
+            if (openParen != std::string::npos && closeParen != std::string::npos) {
+                const std::string molName = trimCopy(line.substr(0, openParen));
+                const std::string compList = line.substr(openParen + 1, closeParen - openParen - 1);
+                std::size_t pos = 0;
+                while (pos <= compList.size()) {
+                    const auto comma = compList.find(',', pos);
+                    const std::string entry = trimCopy(
+                        comma == std::string::npos
+                            ? compList.substr(pos)
+                            : compList.substr(pos, comma - pos));
+                    if (!entry.empty()) {
+                        const auto firstTilde = entry.find('~');
+                        if (firstTilde != std::string::npos) {
+                            const std::string compName = trimCopy(entry.substr(0, firstTilde));
+                            std::size_t stPos = firstTilde + 1;
+                            while (stPos <= entry.size()) {
+                                const auto nextTilde = entry.find('~', stPos);
+                                const std::string stateText = trimCopy(
+                                    nextTilde == std::string::npos
+                                        ? entry.substr(stPos)
+                                        : entry.substr(stPos, nextTilde - stPos));
+                                if (!stateText.empty() &&
+                                    std::all_of(stateText.begin(), stateText.end(), [](unsigned char c) {
+                                        return std::isdigit(c) != 0;
+                                    })) {
+                                    try {
+                                        std::size_t consumed = 0;
+                                        const int val = std::stoi(stateText, &consumed);
+                                        if (consumed == stateText.size()) {
+                                            auto key = std::make_pair(molName, compName);
+                                            auto it = maxByComponent.find(key);
+                                            if (it == maxByComponent.end() || val > it->second) {
+                                                maxByComponent[std::move(key)] = val;
+                                            }
+                                        }
+                                    } catch (const std::exception&) {
+                                    }
+                                }
+                                if (nextTilde == std::string::npos) break;
+                                stPos = nextTilde + 1;
+                            }
+                        }
+                    }
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            }
+        }
+        if (lineEnd == std::string::npos) break;
+        lineStart = lineEnd + 1;
+    }
+    return maxByComponent;
+}
+
+int maximumIntegerState(const std::string& codeOnlySource) {
+    int maximum = -1;
+    for (std::size_t index = 0; index < codeOnlySource.size(); ++index) {
+        if (codeOnlySource[index] != '~') continue;
+        std::size_t number = index + 1;
+        bool isBoundary = false;
+        if (number < codeOnlySource.size() && codeOnlySource[number] == '^') {
+            if (number + 1 >= codeOnlySource.size() || codeOnlySource[number + 1] != '[') continue;
+            number += 2;
+            isBoundary = true;
+        }
+        if (number >= codeOnlySource.size() ||
+            !std::isdigit(static_cast<unsigned char>(codeOnlySource[number]))) {
             continue;
         }
         int value = 0;
-        while (number < source.size() &&
-               std::isdigit(static_cast<unsigned char>(source[number]))) {
-            const int digit = source[number] - '0';
+        while (number < codeOnlySource.size() &&
+               std::isdigit(static_cast<unsigned char>(codeOnlySource[number]))) {
+            const int digit = codeOnlySource[number] - '0';
             if (value > (std::numeric_limits<int>::max() - digit) / 10) {
                 value = std::numeric_limits<int>::max();
                 break;
@@ -1247,36 +1382,104 @@ int maximumIntegerState(const std::string& source) {
             value = value * 10 + digit;
             ++number;
         }
+        // Ignore alphanumeric state names like ~2P or ~1e2 that merely start with digits.
+        if (!isBoundary && number < codeOnlySource.size() &&
+            (std::isalpha(static_cast<unsigned char>(codeOnlySource[number])) ||
+             codeOnlySource[number] == '_')) {
+            continue;
+        }
         maximum = std::max(maximum, value);
     }
     return maximum;
 }
 
+std::pair<std::string, std::string> extractTransitionTarget(
+    std::string_view code, std::size_t boundary) {
+    // Extract component name directly preceding `~^[`.
+    std::size_t compEnd = boundary;
+    while (compEnd > 0 && std::isspace(static_cast<unsigned char>(code[compEnd - 1]))) {
+        --compEnd;
+    }
+    std::size_t compStart = compEnd;
+    while (compStart > 0 &&
+           (std::isalnum(static_cast<unsigned char>(code[compStart - 1])) ||
+            code[compStart - 1] == '_')) {
+        --compStart;
+    }
+    const std::string compName(code.substr(compStart, compEnd - compStart));
+
+    // Find enclosing '(' for this component list, then extract molecule name.
+    int parenDepth = 0;
+    std::size_t openParen = std::string_view::npos;
+    for (std::size_t i = compStart; i > 0; --i) {
+        const char ch = code[i - 1];
+        if (ch == ')') {
+            ++parenDepth;
+        } else if (ch == '(') {
+            if (parenDepth == 0) {
+                openParen = i - 1;
+                break;
+            }
+            --parenDepth;
+        }
+    }
+    if (openParen == std::string_view::npos) {
+        return {{}, compName};
+    }
+
+    std::size_t cursor = openParen;
+    // Skip whitespace and any molecule suffix tags ($1, %1, @COMP) before '('.
+    while (cursor > 0) {
+        while (cursor > 0 && std::isspace(static_cast<unsigned char>(code[cursor - 1]))) {
+            --cursor;
+        }
+        std::size_t identEnd = cursor;
+        while (cursor > 0 &&
+               (std::isalnum(static_cast<unsigned char>(code[cursor - 1])) ||
+                code[cursor - 1] == '_')) {
+            --cursor;
+        }
+        if (cursor > 0 && (code[cursor - 1] == '$' || code[cursor - 1] == '%' || code[cursor - 1] == '@')) {
+            --cursor;
+            continue;
+        }
+        return {std::string(code.substr(cursor, identEnd - cursor)), compName};
+    }
+    return {{}, compName};
+}
+
 std::vector<std::string> expandIntegerStateTransition(
-    const std::string& line, int maximumState) {
-    const auto increment = line.find("~++");
-    const auto decrement = line.find("~--");
-    const bool isIncrement = increment != std::string::npos;
-    const bool isDecrement = decrement != std::string::npos;
+    const std::string& line,
+    int fallbackMaximumState,
+    const std::map<std::pair<std::string, std::string>, int>& declaredMax) {
+    const auto commentPos = findUnquotedComment(line);
+    const std::string_view code = commentPos == std::string_view::npos
+                                      ? std::string_view(line)
+                                      : std::string_view(line).substr(0, commentPos);
+
+    const auto increment = code.find("~++");
+    const auto decrement = code.find("~--");
+    const bool isIncrement = increment != std::string_view::npos;
+    const bool isDecrement = decrement != std::string_view::npos;
     if (isIncrement == isDecrement) return {line};
 
     const auto transition = isIncrement ? increment : decrement;
     const std::string transitionText = isIncrement ? "~++" : "~--";
-    if (line.find(transitionText, transition + 1) != std::string::npos) {
+    if (code.find(transitionText, transition + 1) != std::string_view::npos) {
         return {line};
     }
 
-    const auto boundary = line.rfind("~^[", transition);
-    if (boundary == std::string::npos ||
-        line.find("~^[", boundary + 1) != std::string::npos) {
+    const auto boundary = code.rfind("~^[", transition);
+    if (boundary == std::string_view::npos ||
+        code.find("~^[", boundary + 1) != std::string_view::npos) {
         return {line};
     }
-    const auto boundaryEnd = line.find(']', boundary + 3);
-    if (boundaryEnd == std::string::npos || boundaryEnd >= transition) {
+    const auto boundaryEnd = code.find(']', boundary + 3);
+    if (boundaryEnd == std::string_view::npos || boundaryEnd >= transition) {
         return {line};
     }
 
-    const auto boundText = line.substr(boundary + 3, boundaryEnd - boundary - 3);
+    const std::string boundText(code.substr(boundary + 3, boundaryEnd - boundary - 3));
     if (boundText.empty() ||
         !std::all_of(boundText.begin(), boundText.end(), [](unsigned char value) {
             return std::isdigit(value) != 0;
@@ -1293,8 +1496,19 @@ std::vector<std::string> expandIntegerStateTransition(
     }
     if (consumed != boundText.size()) return {line};
 
+    int effectiveMaximum = fallbackMaximumState;
+    if (isDecrement) {
+        const auto target = extractTransitionTarget(code, boundary);
+        if (!target.first.empty() && !target.second.empty()) {
+            const auto it = declaredMax.find(target);
+            if (it != declaredMax.end()) {
+                effectiveMaximum = it->second;
+            }
+        }
+    }
+
     const int firstState = isIncrement ? 0 : 1;
-    const int lastState = isIncrement ? bound - 1 : maximumState;
+    const int lastState = isIncrement ? bound - 1 : effectiveMaximum;
     if (lastState < firstState) return {line};
     constexpr int maxExpandedStates = 10000;
     if (lastState > firstState + maxExpandedStates - 1) return {line};
@@ -1315,7 +1529,12 @@ std::vector<std::string> expandIntegerStateTransition(
 }
 
 std::string normalizeIntegerStateTransitions(const std::string& source) {
-    const int maximumState = maximumIntegerState(source);
+    if (source.find("~++") == std::string::npos && source.find("~--") == std::string::npos) {
+        return source;
+    }
+    const std::string codeOnlySource = stripLineComments(source);
+    const auto declaredMax = parseDeclaredMaxIntegerStates(codeOnlySource);
+    const int fallbackMaximumState = maximumIntegerState(codeOnlySource);
     std::vector<std::string> output;
     const bool hadTrailingNewline = !source.empty() && source.back() == '\n';
 
@@ -1326,7 +1545,8 @@ std::string normalizeIntegerStateTransitions(const std::string& source) {
                                      ? source.size() - lineStart
                                      : lineEnd - lineStart;
         const auto line = source.substr(lineStart, lineLength);
-        const auto expanded = expandIntegerStateTransition(line, maximumState);
+        const auto expanded = expandIntegerStateTransition(
+            line, fallbackMaximumState, declaredMax);
         output.insert(output.end(), expanded.begin(), expanded.end());
         if (lineEnd == std::string::npos) break;
         lineStart = lineEnd + 1;
@@ -1408,6 +1628,7 @@ std::string normalizeUnitSyntax(const std::string& source) {
     bool insideCompartments = false;
     bool insideSeeds = false;
     std::size_t seedIndex = 0;
+    const bool sourceHasBrackets = source.find('[') != std::string::npos;
 
     std::size_t lineStart = 0;
     while (lineStart <= source.size()) {
@@ -1416,34 +1637,35 @@ std::string normalizeUnitSyntax(const std::string& source) {
                                     ? source.size() - lineStart
                                     : lineEnd - lineStart;
         std::string line = source.substr(lineStart, lineLength);
-        const auto trimmed = toLower(trimCopy(line));
+        const auto commentPos = findUnquotedComment(line);
+        const std::string codeOnly = trimCopy(
+            commentPos == std::string_view::npos ? line : line.substr(0, commentPos));
+        const std::string header = toLower(codeOnly);
 
-        if (trimmed == "begin units") {
+        if (header == "begin units") {
             insideUnits = true;
             output.push_back("# BNG3: unit declarations normalized before ANTLR");
-        } else if (trimmed == "end units") {
+        } else if (header == "end units") {
             insideUnits = false;
             output.push_back("# BNG3: end normalized unit declarations");
         } else if (insideUnits) {
-            const auto comment = line.find('#');
-            const auto code = trimCopy(line.substr(0, comment == std::string::npos ? line.size() : comment));
-            if (code.empty()) {
+            if (codeOnly.empty()) {
                 output.push_back(line);
-            } else if (code.compare(0, 4, "unit") == 0 &&
-                       (code.size() == 4 || std::isspace(static_cast<unsigned char>(code[4])))) {
-                const auto equals = code.find('=');
+            } else if (codeOnly.compare(0, 4, "unit") == 0 &&
+                       (codeOnly.size() == 4 || std::isspace(static_cast<unsigned char>(codeOnly[4])))) {
+                const auto equals = codeOnly.find('=');
                 if (equals == std::string::npos) {
                     throw std::runtime_error("unit definitions require 'unit name = expression'");
                 }
-                const auto left = trimCopy(code.substr(4, equals - 4));
-                const auto expression = trimCopy(code.substr(equals + 1));
+                const auto left = trimCopy(codeOnly.substr(4, equals - 4));
+                const auto expression = trimCopy(codeOnly.substr(equals + 1));
                 if (left.empty() || expression.empty()) {
                     throw std::runtime_error("unit definitions require a name and expression");
                 }
                 definitions.push_back(quoteSyntheticOption("__bng3_unit_define:" + left, expression));
                 output.push_back("# BNG3: unit definition normalized");
             } else {
-                std::istringstream words(code);
+                std::istringstream words(codeOnly);
                 std::string role;
                 words >> role;
                 std::string unit;
@@ -1461,45 +1683,131 @@ std::string normalizeUnitSyntax(const std::string& source) {
                 };
                 const auto canonicalRole = canonicalRoles.find(normalizedRole);
                 if (canonicalRole == canonicalRoles.end() || unit.empty()) {
-                    throw std::runtime_error("unknown or incomplete unit declaration '" + code + "'");
+                    throw std::runtime_error("unknown or incomplete unit declaration '" + codeOnly + "'");
                 }
                 defaults.push_back(quoteSyntheticOption(
                     "__bng3_unit_default:" + canonicalRole->second, unit));
                 output.push_back("# BNG3: unit default normalized");
             }
         } else {
-            if (trimmed == "begin parameters") insideParameters = true;
-            else if (trimmed == "end parameters") insideParameters = false;
-            else if (trimmed == "begin compartments") insideCompartments = true;
-            else if (trimmed == "end compartments") insideCompartments = false;
-            else if (trimmed == "begin seed species" || trimmed == "begin species") {
+            bool isBlockBoundary = false;
+            if (header == "begin parameters") {
+                insideParameters = true;
+                isBlockBoundary = true;
+            } else if (header == "end parameters") {
+                insideParameters = false;
+                isBlockBoundary = true;
+            } else if (header == "begin compartments") {
+                insideCompartments = true;
+                isBlockBoundary = true;
+            } else if (header == "end compartments") {
+                insideCompartments = false;
+                isBlockBoundary = true;
+            } else if (header == "begin seed species" || header == "begin species") {
                 insideSeeds = true;
-            } else if (trimmed == "end seed species" || trimmed == "end species") {
+                isBlockBoundary = true;
+            } else if (header == "end seed species" || header == "end species") {
                 insideSeeds = false;
+                isBlockBoundary = true;
             }
 
-            std::string unit;
-            if (insideParameters || insideCompartments || insideSeeds) {
-                if (removeTrailingUnitAnnotation(line, unit)) {
-                    const auto name = declarationName(line, insideParameters || insideCompartments);
-                    if (name.empty()) throw std::runtime_error("unit annotation has no declaration name");
-                    if (insideParameters) {
-                        annotations.push_back(quoteSyntheticOption(
-                            "__bng3_unit_parameter:" + name, unit));
-                    } else if (insideCompartments) {
-                        annotations.push_back(quoteSyntheticOption(
-                            "__bng3_unit_compartment:" + name, unit));
+            if (!isBlockBoundary && !codeOnly.empty()) {
+                if (insideParameters || insideCompartments) {
+                    std::string unit;
+                    if (removeTrailingUnitAnnotation(line, unit)) {
+                        const auto name = declarationName(line, true);
+                        if (name.empty()) throw std::runtime_error("unit annotation has no declaration name");
+                        if (insideParameters) {
+                            annotations.push_back(quoteSyntheticOption(
+                                "__bng3_unit_parameter:" + name, unit));
+                        } else {
+                            annotations.push_back(quoteSyntheticOption(
+                                "__bng3_unit_compartment:" + name, unit));
+                        }
+                    }
+                } else if (insideSeeds && sourceHasBrackets) {
+                    const std::string codePart =
+                        commentPos == std::string_view::npos ? line : line.substr(0, commentPos);
+                    std::string strippedCode = codePart;
+                    std::vector<std::pair<std::size_t, std::string>> lineUnits;
+                    std::size_t scan = 0;
+                    while (scan < codePart.size()) {
+                        const auto open = codePart.find('[', scan);
+                        if (open == std::string::npos) break;
+                        const auto close = codePart.find(']', open + 1);
+                        if (close == std::string::npos) break;
+                        const std::string unit = trimCopy(codePart.substr(open + 1, close - open - 1));
+                        if (unit.empty()) {
+                            throw std::runtime_error("empty physical-unit annotation");
+                        }
+                        lineUnits.emplace_back(open, unit);
+                        for (std::size_t idx = open; idx <= close; ++idx) {
+                            strippedCode[idx] = ' ';
+                        }
+                        scan = close + 1;
+                    }
+
+                    // Parse the stripped seed line with the real grammar so multiple
+                    // seed species definitions on a single line advance seedIndex
+                    // accurately and attach each [unit] to its preceding seed.
+                    static constexpr std::string_view kSeedProbePrefix = "begin seed species\n";
+                    const std::string probeSource =
+                        std::string(kSeedProbePrefix) + strippedCode + "\nend seed species\n";
+                    antlr4::ANTLRInputStream probeInput(probeSource);
+                    BNGLexer probeLexer(&probeInput);
+                    LexerErrorFlag probeLexerErrors;
+                    probeLexer.removeErrorListeners();
+                    probeLexer.addErrorListener(&probeLexerErrors);
+                    antlr4::CommonTokenStream probeTokens(&probeLexer);
+                    BNGParser probeParser(&probeTokens);
+                    probeParser.removeErrorListeners();
+                    auto* blockCtx = probeParser.seed_species_block();
+                    if (!probeLexerErrors.hadError() &&
+                        probeParser.getNumberOfSyntaxErrors() == 0 &&
+                        blockCtx != nullptr && !blockCtx->seed_species_def().empty()) {
+                        const auto defs = blockCtx->seed_species_def();
+                        for (const auto& [openPos, unitText] : lineUnits) {
+                            std::optional<std::size_t> matchedDef;
+                            for (std::size_t k = 0; k < defs.size(); ++k) {
+                                const auto* stopTok = defs[k]->getStop();
+                                if (stopTok != nullptr &&
+                                    stopTok->getStopIndex() >= kSeedProbePrefix.size() &&
+                                    (stopTok->getStopIndex() - kSeedProbePrefix.size()) < openPos) {
+                                    matchedDef = k;
+                                }
+                            }
+                            if (!matchedDef.has_value()) {
+                                throw std::runtime_error("unit annotation has no declaration name");
+                            }
+                            annotations.push_back(quoteSyntheticOption(
+                                "__bng3_unit_seed:" + std::to_string(seedIndex + *matchedDef),
+                                unitText));
+                        }
+                        seedIndex += defs.size();
+                        if (!lineUnits.empty()) {
+                            line = strippedCode +
+                                   (commentPos == std::string_view::npos
+                                        ? std::string()
+                                        : line.substr(commentPos));
+                        }
                     } else {
-                        annotations.push_back(quoteSyntheticOption(
-                            "__bng3_unit_seed:" + std::to_string(seedIndex), unit));
+                        if (!lineUnits.empty()) {
+                            const auto name = declarationName(strippedCode, false);
+                            if (name.empty()) {
+                                throw std::runtime_error("unit annotation has no declaration name");
+                            }
+                            annotations.push_back(quoteSyntheticOption(
+                                "__bng3_unit_seed:" + std::to_string(seedIndex),
+                                lineUnits.back().second));
+                            line = strippedCode +
+                                   (commentPos == std::string_view::npos
+                                        ? std::string()
+                                        : line.substr(commentPos));
+                        }
+                        ++seedIndex;
                     }
                 }
             }
-            const bool seedBoundary = trimmed == "begin seed species" ||
-                                      trimmed == "begin species" ||
-                                      trimmed == "end seed species" ||
-                                      trimmed == "end species";
-            if (insideSeeds && !seedBoundary && !trimmed.empty() && trimmed.front() != '#') ++seedIndex;
             output.push_back(std::move(line));
         }
 
@@ -1516,6 +1824,182 @@ std::string normalizeUnitSyntax(const std::string& source) {
         if (index + 1 < output.size() || (!source.empty() && source.back() == '\n')) normalized << '\n';
     }
     return normalized.str();
+}
+
+std::string spaceModuloInExpressionText(std::string_view text) {
+    if (text.find('%') == std::string_view::npos) {
+        return std::string(text);
+    }
+    std::string out;
+    out.reserve(text.size() + 8);
+    char quote = '\0';
+    bool escaped = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (quote != '\0') {
+            out.push_back(ch);
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
+        if (ch == '#') {
+            out.append(text.substr(i));
+            break;
+        }
+        if (ch == '\'' || ch == '"') {
+            quote = ch;
+            out.push_back(ch);
+            continue;
+        }
+        out.push_back(ch);
+        if (ch == '%' && i + 1 < text.size() &&
+            std::isalnum(static_cast<unsigned char>(text[i + 1]))) {
+            // Insert a space so BNGLexer emits MOD rather than MOLECULE_TAG_TOKEN.
+            out.push_back(' ');
+        }
+    }
+    return out;
+}
+
+std::string normalizeModuloInExpressionBlocks(const std::string& source) {
+    if (source.find('%') == std::string::npos) {
+        return source;
+    }
+    std::string result;
+    result.reserve(source.size() + 16);
+    bool inExprBlock = false;
+    std::size_t lineStart = 0;
+    while (lineStart <= source.size()) {
+        const auto lineEnd = source.find('\n', lineStart);
+        const auto lineLen = lineEnd == std::string::npos
+                                 ? (source.size() - lineStart)
+                                 : (lineEnd - lineStart);
+        const std::string_view rawLine(source.data() + lineStart, lineLen);
+        const auto commentPos = findUnquotedComment(rawLine);
+        const std::string header = toLower(trimCopy(std::string(
+            commentPos == std::string_view::npos ? rawLine : rawLine.substr(0, commentPos))));
+        if (header == "begin parameters" || header == "begin functions" ||
+            header.rfind("begin bng3_events", 0) == 0) {
+            inExprBlock = true;
+            result.append(rawLine);
+        } else if (header == "end parameters" || header == "end functions" ||
+                   header == "end bng3_events") {
+            inExprBlock = false;
+            result.append(rawLine);
+        } else if (inExprBlock) {
+            result.append(spaceModuloInExpressionText(rawLine));
+        } else {
+            result.append(rawLine);
+        }
+        if (lineEnd == std::string::npos) break;
+        result.push_back('\n');
+        lineStart = lineEnd + 1;
+    }
+    return result;
+}
+
+std::string normalizeExplicitUnboundBonds(const std::string& source) {
+    if (source.find("!-") == std::string::npos) {
+        return source;
+    }
+    std::string result;
+    result.reserve(source.size());
+    bool inPatternBlock = false;
+    std::size_t lineStart = 0;
+    while (lineStart <= source.size()) {
+        const auto lineEnd = source.find('\n', lineStart);
+        const auto lineLen = lineEnd == std::string::npos
+                                 ? (source.size() - lineStart)
+                                 : (lineEnd - lineStart);
+        const std::string_view rawLine(source.data() + lineStart, lineLen);
+        const auto commentPos = findUnquotedComment(rawLine);
+        const std::string header = toLower(trimCopy(std::string(
+            commentPos == std::string_view::npos ? rawLine : rawLine.substr(0, commentPos))));
+        const bool isBeginPattern =
+            header == "begin seed species" || header == "begin species" ||
+            header == "begin observables" || header == "begin reaction rules" ||
+            header == "begin reaction_rules" || header == "begin reactions" ||
+            header == "begin energy patterns" || header == "begin barrier patterns" ||
+            header == "begin population maps";
+        const bool isEndPattern =
+            header == "end seed species" || header == "end species" ||
+            header == "end observables" || header == "end reaction rules" ||
+            header == "end reaction_rules" || header == "end reactions" ||
+            header == "end energy patterns" || header == "end barrier patterns" ||
+            header == "end population maps";
+
+        if (isBeginPattern) {
+            inPatternBlock = true;
+            result.append(rawLine);
+        } else if (isEndPattern) {
+            inPatternBlock = false;
+            result.append(rawLine);
+        } else if (inPatternBlock && rawLine.find("!-") != std::string_view::npos) {
+            const std::size_t codeEnd =
+                commentPos == std::string_view::npos ? rawLine.size() : commentPos;
+            char quote = '\0';
+            bool escaped = false;
+            int parenDepth = 0;
+            for (std::size_t i = 0; i < codeEnd; ++i) {
+                const char ch = rawLine[i];
+                if (quote != '\0') {
+                    result.push_back(ch);
+                    if (escaped) escaped = false;
+                    else if (ch == '\\') escaped = true;
+                    else if (ch == quote) quote = '\0';
+                    continue;
+                }
+                if (ch == '\'' || ch == '"') {
+                    quote = ch;
+                    result.push_back(ch);
+                    continue;
+                }
+                if (ch == '(') {
+                    ++parenDepth;
+                    result.push_back(ch);
+                    continue;
+                }
+                if (ch == ')') {
+                    if (parenDepth > 0) --parenDepth;
+                    result.push_back(ch);
+                    continue;
+                }
+                if (parenDepth > 0 && ch == '!' && i + 1 < codeEnd && rawLine[i + 1] == '-') {
+                    const bool validPrev =
+                        i > 0 &&
+                        (std::isalnum(static_cast<unsigned char>(rawLine[i - 1])) ||
+                         rawLine[i - 1] == '_' || rawLine[i - 1] == '?');
+                    const bool validNext =
+                        (i + 2 >= codeEnd) ||
+                        rawLine[i + 2] == ',' || rawLine[i + 2] == ')' ||
+                        rawLine[i + 2] == '~' || rawLine[i + 2] == '%' ||
+                        rawLine[i + 2] == '!' ||
+                        std::isspace(static_cast<unsigned char>(rawLine[i + 2]));
+                    if (validPrev && validNext) {
+                        // In BNGL component patterns, `!-` denotes an explicitly
+                        // unbound site, which is equivalent to omitting the bond spec.
+                        ++i; // Skip both '!' and '-'
+                        continue;
+                    }
+                }
+                result.push_back(ch);
+            }
+            if (codeEnd < rawLine.size()) {
+                result.append(rawLine.substr(codeEnd));
+            }
+        } else {
+            result.append(rawLine);
+        }
+        if (lineEnd == std::string::npos) break;
+        result.push_back('\n');
+        lineStart = lineEnd + 1;
+    }
+    return result;
 }
 
 bool isIdentifierStart(char value) {
@@ -1951,13 +2435,6 @@ struct DeclaredUserCallablesGuard {
     }
 };
 
-double evaluateExpression(const ast::Expression& expression, ast::ParameterList& parameters) {
-    parameters.evaluateAll();
-    return expression.evaluate([&](const std::string& dependency) {
-        return parameters.evaluate(dependency);
-    });
-}
-
 std::vector<std::string> collectParamNames(BNGParser::Param_listContext* ctx) {
     std::vector<std::string> names;
     if (ctx == nullptr) {
@@ -2048,6 +2525,61 @@ ast::Expression buildLeftAssociativeExpression(
         expr = ast::Expression::binary(op, std::move(expr), buildChild(children[opIndex]));
     }
     return expr;
+}
+
+// BNGParser.g4 parses relational (<, <=, >, >=) and equality (==, !=, ~=)
+// operators in a single flat tier. Fold relational operators tighter than
+// equality operators here so expressions like `0 == 1 < 0` group as
+// `0 == (1 < 0)` without requiring ANTLR grammar regeneration.
+template <typename ContextT, typename ChildT>
+ast::Expression buildEqualityWithRelationalPrecedence(
+    ContextT* ctx,
+    const std::function<ast::Expression(ChildT*)>& buildChild) {
+
+    auto children = ctx->template getRuleContexts<ChildT>();
+    if (children.empty()) {
+        throw std::runtime_error("Empty binary expression");
+    }
+    const std::size_t opCount = children.size() - 1;
+    if (opCount > kMaxExpressionChainDepth ||
+        g_expressionTotalDepth + opCount > kMaxExpressionChainDepth) {
+        throw std::runtime_error(
+            "Maximum expression nesting depth (" +
+            std::to_string(kMaxExpressionChainDepth) + ") exceeded");
+    }
+    struct ChainDepthGuard {
+        std::size_t delta;
+        explicit ChainDepthGuard(std::size_t d) : delta(d) {
+            g_expressionTotalDepth += delta;
+        }
+        ~ChainDepthGuard() {
+            g_expressionTotalDepth -= delta;
+        }
+    } chainGuard(opCount);
+
+    std::vector<ast::Expression> eqOperands;
+    std::vector<std::string> eqOps;
+    ast::Expression current = buildChild(children.front());
+    for (std::size_t childIndex = 1, opIndex = 1;
+         childIndex < ctx->children.size();
+         childIndex += 2, ++opIndex) {
+        const std::string op = ctx->children[childIndex]->getText();
+        ast::Expression rhs = buildChild(children[opIndex]);
+        if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+            current = ast::Expression::binary(op, std::move(current), std::move(rhs));
+        } else {
+            eqOperands.push_back(std::move(current));
+            eqOps.push_back(op);
+            current = std::move(rhs);
+        }
+    }
+    eqOperands.push_back(std::move(current));
+
+    ast::Expression result = std::move(eqOperands.front());
+    for (std::size_t i = 0; i < eqOps.size(); ++i) {
+        result = ast::Expression::binary(eqOps[i], std::move(result), std::move(eqOperands[i + 1]));
+    }
+    return result;
 }
 
 ast::Expression buildExpression(BNGParser::ExpressionContext* ctx);
@@ -2321,7 +2853,7 @@ ast::Expression buildAdditive(BNGParser::Additive_exprContext* ctx) {
 }
 
 ast::Expression buildEquality(BNGParser::Equality_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Equality_exprContext, BNGParser::Relational_exprContext>(
+    return buildEqualityWithRelationalPrecedence<BNGParser::Equality_exprContext, BNGParser::Relational_exprContext>(
         ctx, [](auto* child) { return buildAdditive(child->additive_expr()); });
 }
 
@@ -2392,7 +2924,7 @@ ast::Expression buildRateLawAdd(BNGParser::Rate_law_add_exprContext* ctx) {
 }
 
 ast::Expression buildRateLawEq(BNGParser::Rate_law_eq_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Rate_law_eq_exprContext, BNGParser::Rate_law_add_exprContext>(
+    return buildEqualityWithRelationalPrecedence<BNGParser::Rate_law_eq_exprContext, BNGParser::Rate_law_add_exprContext>(
         ctx, [](auto* child) { return buildRateLawAdd(child); });
 }
 
@@ -2430,23 +2962,10 @@ ast::Action buildActionFromArgs(const std::string& name, BNGParser::Action_argsC
     return action;
 }
 
-class LexerErrorFlag final : public antlr4::BaseErrorListener {
-public:
-    void syntaxError(antlr4::Recognizer*, antlr4::Token*, std::size_t,
-                     std::size_t, const std::string&,
-                     std::exception_ptr) override {
-        hadError_ = true;
-    }
-
-    bool hadError() const noexcept { return hadError_; }
-
-private:
-    bool hadError_ = false;
-};
-
 ast::Expression parseExpressionImpl(const std::string& exprText) {
-    const std::string normalizedExpr = normalizeExpressionKeywords(
-        normalizeTfunSyntax(normalizeTrailingCommasInLists(exprText)));
+    const std::string normalizedExpr = spaceModuloInExpressionText(
+        normalizeExpressionKeywords(
+            normalizeTfunSyntax(normalizeTrailingCommasInLists(exprText))));
     validateNestingDepth(normalizedExpr);
     antlr4::ANTLRInputStream input(normalizedExpr);
     BNGLexer lexer(&input);
@@ -2626,6 +3145,126 @@ std::string joinLineContinuations(const std::string& source) {
 
 } // namespace
 
+namespace {
+
+thread_local const std::vector<ast::Compartment>* g_predeclaredCompartments = nullptr;
+
+struct PredeclaredCompartmentsGuard {
+    const std::vector<ast::Compartment>* previous;
+    explicit PredeclaredCompartmentsGuard(const std::vector<ast::Compartment>& compartments)
+        : previous(g_predeclaredCompartments) {
+        g_predeclaredCompartments = &compartments;
+    }
+    ~PredeclaredCompartmentsGuard() {
+        g_predeclaredCompartments = previous;
+    }
+};
+
+struct CompartmentHeader {
+    std::string name;
+    std::string parent;
+    int dimension = 3;
+};
+
+std::optional<CompartmentHeader> extractCompartmentHeader(
+    BNGParser::Compartment_defContext* ctx, bool strictValidation) {
+    if (ctx == nullptr || ctx->INT() == nullptr || ctx->expression() == nullptr) {
+        return std::nullopt;
+    }
+    const auto names = ctx->STRING();
+    const std::size_t nameOffset = (ctx->COLON() != nullptr) ? 1u : 0u;
+    if (names.size() <= nameOffset) {
+        return std::nullopt;
+    }
+    const std::string compName = unmangleKeywordIdent(names[nameOffset]->getText());
+    const std::string parentName =
+        names.size() > nameOffset + 1
+            ? unmangleKeywordIdent(names[nameOffset + 1]->getText())
+            : std::string {};
+    const std::string dimText = ctx->INT()->getText();
+    long long dimension = -1;
+    try {
+        std::size_t consumed = 0;
+        dimension = std::stoll(dimText, &consumed);
+        if (consumed != dimText.size()) {
+            dimension = -1;
+        }
+    } catch (const std::exception&) {
+        dimension = -1;
+    }
+    if (dimension < 0 || dimension > static_cast<long long>(std::numeric_limits<int>::max())) {
+        if (strictValidation) {
+            throw std::runtime_error(
+                "Invalid spatial dimension '" + dimText + "' for compartment '" +
+                compName + "': must be a finite non-negative integer");
+        }
+        return std::nullopt;
+    }
+    if (!parentName.empty() && parentName == compName) {
+        if (strictValidation) {
+            throw std::runtime_error(
+                "Cyclic compartment parent hierarchy: compartment '" + compName +
+                "' cannot be its own parent");
+        }
+        return std::nullopt;
+    }
+    return CompartmentHeader{compName, parentName, static_cast<int>(dimension)};
+}
+
+void validateReactionDelays(const ast::Model& model) {
+    const auto& parameters = model.getParameters();
+    const auto isStaticDelayFunction = [](std::string_view name) {
+        return ast::builtins::isSharedEvaluable(name) ||
+               name == "log" || name == "factorial" || name == "mratio" ||
+               name == "ceiling" || name == "round" || name == "pow" ||
+               name == "_pi" || name == "_PI" || name == "_e";
+    };
+    const auto isStaticParameterExpression = [&](const auto& self,
+                                                 const ast::Expression& expression) -> bool {
+        using K = ast::ExpressionKind;
+        if (expression.kind() == K::Number) return true;
+        if (expression.kind() == K::Identifier) {
+            return parameters.contains(expression.name());
+        }
+        if (expression.kind() == K::Unary || expression.kind() == K::Binary) {
+            return std::all_of(expression.args().begin(), expression.args().end(),
+                [&](const auto& child) { return self(self, child); });
+        }
+        if (expression.kind() == K::Function) {
+            return isStaticDelayFunction(expression.name()) &&
+                std::all_of(expression.args().begin(), expression.args().end(),
+                    [&](const auto& child) { return self(self, child); });
+        }
+        return false;
+    };
+
+    for (const auto& rule : model.getReactionRules()) {
+        const auto& delayExpression = rule.getDelayExpression();
+        if (!delayExpression) continue;
+
+        const auto delayDependencies = delayExpression->getDependencies();
+        if (std::any_of(delayDependencies.begin(), delayDependencies.end(),
+                        [&](const std::string& name) {
+                            return name == "time" || (name == "t" && !parameters.contains("t"));
+                        })) {
+            throw std::runtime_error("Reaction delay must be constant during a run and cannot depend on time");
+        }
+        if (!isStaticParameterExpression(isStaticParameterExpression, *delayExpression)) {
+            throw std::runtime_error("Reaction delay must be a parameter expression (no state, observable, or delayed-function dependencies)");
+        }
+        if (parameters.expressionIsTimeDependent(*delayExpression)) {
+            throw std::runtime_error("Reaction delay must be constant during a run and cannot depend on time");
+        }
+        const double delay = delayExpression->evaluate(
+            [&](const std::string& name) { return parameters.evaluate(name); });
+        if (!std::isfinite(delay) || delay < 0.0) {
+            throw std::runtime_error("Reaction delay must evaluate to a finite nonnegative value");
+        }
+    }
+}
+
+} // namespace
+
 std::string normalizeBNGLSource(const std::string& sourceText) {
     auto normalized = normalizeCommentedSimulateContinuations(sourceText);
     normalized = joinLineContinuations(normalized);
@@ -2640,9 +3279,11 @@ std::string normalizeBNGLSource(const std::string& sourceText) {
     normalized = normalizeLegacyActionNames(normalized);
     normalized = normalizeEmptyHybridActionList(normalized);
     normalized = normalizeIntegerStateTransitions(normalized);
+    normalized = normalizeExplicitUnboundBonds(normalized);
     normalized = normalizeLooseActionsInsideModel(normalized);
     normalized = normalizeMixedTopLevelActions(normalized);
     normalized = normalizeKeywordIdentifiersAndFunctions(normalized);
+    normalized = normalizeModuloInExpressionBlocks(normalized);
     normalized = normalizeUnitSyntax(normalized);
     // Runs last so that `begin barrier patterns` has already survived legacy
     // header canonicalization, and so the synthetic setOption lines it emits
@@ -2676,7 +3317,20 @@ std::any BNGAstVisitor::visitProg(BNGParser::ProgContext* ctx) {
             }
         }
     }
+    std::vector<ast::Compartment> predeclaredCompartments;
+    {
+        std::vector<BNGParser::Compartment_defContext*> compartmentDefs;
+        collectParseContexts(ctx, compartmentDefs);
+        predeclaredCompartments.reserve(compartmentDefs.size());
+        for (auto* compDef : compartmentDefs) {
+            if (const auto header = extractCompartmentHeader(compDef, false)) {
+                predeclaredCompartments.emplace_back(
+                    header->name, 1.0, header->dimension, header->parent);
+            }
+        }
+    }
     DeclaredUserCallablesGuard callablesGuard(declaredUserCallables);
+    PredeclaredCompartmentsGuard compartmentsGuard(predeclaredCompartments);
     predeclareMoleculeTypes(ctx);
     visitChildren(ctx);
     // Reject invalid same-dimension 2D-inside-2D compartment nesting.
@@ -2699,6 +3353,28 @@ std::any BNGAstVisitor::visitProg(BNGParser::ProgContext* ctx) {
         }
     }
     currentModel_->refreshParameterDependentCompartments();
+    for (auto& compartment : currentModel_->getCompartments()) {
+        if (!std::isfinite(compartment.getVolume())) {
+            throw std::runtime_error(
+                "Compartment '" + compartment.getName() + "' volume must be finite");
+        }
+        if (!compartment.hasUnit() && compartment.getVolumeExpression().has_value()) {
+            const auto& expr = *compartment.getVolumeExpression();
+            if (expr.kind() == ast::ExpressionKind::Identifier &&
+                currentModel_->getParameters().contains(expr.name()) &&
+                currentModel_->getParameters().get(expr.name()).hasUnit()) {
+                const auto& unitName =
+                    currentModel_->getParameters().get(expr.name()).getUnitName();
+                const auto parsed = currentModel_->getUnitSystem().parse(unitName);
+                if (!parsed) {
+                    throw std::runtime_error(
+                        "unknown compartment unit '" + unitName + "': " + parsed.error);
+                }
+                compartment.setUnit(*parsed.unit, unitName);
+            }
+        }
+    }
+    validateReactionDelays(*currentModel_);
     currentModel_->validateAbsoluteFluxRuleMetadata();
     return {};
 }
@@ -2746,7 +3422,7 @@ std::any BNGAstVisitor::visitEvent_def(BNGParser::Event_defContext* ctx) {
     }
     ast::Event event;
     event.id = stripQuotes(ctx->quoted_string()->getText());
-    event.trigger = parseExpression(ctx->expression()->getText());
+    event.trigger = buildExpression(ctx->expression());
 
     const auto bools = ctx->boolean_literal();
     event.initialValue = bools.at(0)->TRUE() != nullptr;
@@ -2754,15 +3430,15 @@ std::any BNGAstVisitor::visitEvent_def(BNGParser::Event_defContext* ctx) {
     event.useValuesFromTriggerTime = bools.at(2)->TRUE() != nullptr;
 
     if (hasDelay) {
-        event.delay = parseExpression(ctx->event_delay()->expression()->getText());
+        event.delay = buildExpression(ctx->event_delay()->expression());
     }
     if (hasPriority) {
-        event.priority = parseExpression(ctx->event_priority()->expression()->getText());
+        event.priority = buildExpression(ctx->event_priority()->expression());
     }
     for (auto* assignment : assignments) {
         event.assignments.push_back(
             {unmangleKeywordIdent(assignment->param_name()->getText()),
-             parseExpression(assignment->expression()->getText())});
+             buildExpression(assignment->expression())});
     }
     currentModel_->addEvent(std::move(event));
     return {};
@@ -2891,47 +3567,22 @@ std::any BNGAstVisitor::visitFunction_def(BNGParser::Function_defContext* ctx) {
 }
 
 std::any BNGAstVisitor::visitCompartment_def(BNGParser::Compartment_defContext* ctx) {
-    const auto names = ctx->STRING();
-    if (names.empty() || ctx->INT() == nullptr || ctx->expression() == nullptr) {
+    const auto header = extractCompartmentHeader(ctx, true);
+    if (!header.has_value()) {
         return {};
     }
-
-    const std::string compName = unmangleKeywordIdent(names.front()->getText());
-    const std::string parentName =
-        names.size() > 1 ? unmangleKeywordIdent(names.back()->getText()) : std::string {};
-    const std::string dimText = ctx->INT()->getText();
-    long long dimension = -1;
-    try {
-        std::size_t consumed = 0;
-        dimension = std::stoll(dimText, &consumed);
-        if (consumed != dimText.size()) {
-            dimension = -1;
-        }
-    } catch (const std::exception&) {
-        dimension = -1;
-    }
-    if (dimension < 0 || dimension > static_cast<long long>(std::numeric_limits<int>::max())) {
-        throw std::runtime_error(
-            "Invalid spatial dimension '" + dimText + "' for compartment '" +
-            compName + "': must be a finite non-negative integer");
-    }
-    if (!parentName.empty() && parentName == compName) {
-        throw std::runtime_error(
-            "Cyclic compartment parent hierarchy: compartment '" + compName +
-            "' cannot be its own parent");
-    }
+    const std::string& compName = header->name;
+    const std::string& parentName = header->parent;
 
     const auto expr = buildExpression(ctx->expression());
-    const double volume = evaluateExpression(expr, currentModel_->getParameters());
-    if (!std::isfinite(volume)) {
-        throw std::runtime_error(
-            "Compartment '" + compName + "' volume must be finite");
-    }
-
+    // Volume evaluation and parameter-unit inheritance are deferred to
+    // visitProg() after all parameter blocks have been visited so block order
+    // (e.g. `begin compartments` before `begin parameters`) never causes
+    // spurious "Unknown parameter" errors.
     currentModel_->addCompartment(ast::Compartment(
         compName,
-        volume,
-        static_cast<int>(dimension),
+        1.0,
+        header->dimension,
         parentName));
     {
         std::map<std::string, std::string> parentOf;
@@ -2955,23 +3606,10 @@ std::any BNGAstVisitor::visitCompartment_def(BNGParser::Compartment_defContext* 
     }
     auto& compartment = currentModel_->getCompartments().back();
     compartment.setVolumeExpression(expr);
-    compartment.setVolumeTimeDependent(
-        currentModel_->getParameters().expressionIsTimeDependent(expr));
-    std::string inferredUnitName;
     if (const auto* unitName = currentModel_->findCompartmentUnit(compartment.getName())) {
-        inferredUnitName = *unitName;
-    } else if (expr.kind() == ast::ExpressionKind::Identifier &&
-               currentModel_->getParameters().contains(expr.name()) &&
-               currentModel_->getParameters().get(expr.name()).hasUnit()) {
-        // `cyto 3 Vcell` inherits Vcell's unit in the common SBML spelling.
-        // This is metadata propagation only; the numeric compartment size is
-        // still evaluated exactly as before.
-        inferredUnitName = currentModel_->getParameters().get(expr.name()).getUnitName();
-    }
-    if (!inferredUnitName.empty()) {
-        const auto parsed = currentModel_->getUnitSystem().parse(inferredUnitName);
-        if (!parsed) throw std::runtime_error("unknown compartment unit '" + inferredUnitName + "': " + parsed.error);
-        compartment.setUnit(*parsed.unit, inferredUnitName);
+        const auto parsed = currentModel_->getUnitSystem().parse(*unitName);
+        if (!parsed) throw std::runtime_error("unknown compartment unit '" + *unitName + "': " + parsed.error);
+        compartment.setUnit(*parsed.unit, *unitName);
     }
     return {};
 }
@@ -3019,7 +3657,11 @@ std::any BNGAstVisitor::visitSeed_species_def(BNGParser::Seed_species_defContext
     }
     if (compartment.empty()) {
         ast::SpeciesGraph tempGraph(graph);
-        compartment = tempGraph.inferCompartment(currentModel_->getCompartments());
+        const auto& compartmentsForInference =
+            (g_predeclaredCompartments != nullptr && !g_predeclaredCompartments->empty())
+                ? *g_predeclaredCompartments
+                : currentModel_->getCompartments();
+        compartment = tempGraph.inferCompartment(compartmentsForInference);
     }
     if (compartment.empty()) {
         compartment = unmangleKeywordIdent(extractTrailingCompartment(ctx->species_def()));
@@ -3070,7 +3712,9 @@ std::any BNGAstVisitor::visitObservable_def(BNGParser::Observable_defContext* ct
     }
 
     const std::string name = unmangleKeywordIdent(ctx->observable_name()->getText());
-    const std::string type = ctx->observable_type() != nullptr ? ctx->observable_type()->getText() : "Molecules";
+    const std::string type = ctx->observable_type() != nullptr
+        ? unmangleKeywordIdent(ctx->observable_type()->getText())
+        : "Molecules";
     if (toLower(type) == "concentration") {
         // BNG2 refuses this type ("Observable type is not valid") and so must
         // we: BNG3 never applies the compartment volume to an observable, so
@@ -3148,53 +3792,8 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
     if (nonConsuming && !delayExpression) {
         throw std::runtime_error("NonConsuming is valid only with delay=<expr>");
     }
-    if (delayExpression) {
-        const auto& parameters = currentModel_->getParameters();
-        const auto delayDependencies = delayExpression->getDependencies();
-        if (std::any_of(delayDependencies.begin(), delayDependencies.end(),
-                        [&](const std::string& name) {
-                            return name == "time" || (name == "t" && !parameters.contains("t"));
-                        })) {
-            throw std::runtime_error("Reaction delay must be constant during a run and cannot depend on time");
-        }
-        const auto isStaticParameterExpression = [&](const auto& self,
-                                                       const ast::Expression& expression) -> bool {
-            using K = ast::ExpressionKind;
-            if (expression.kind() == K::Number) return true;
-            if (expression.kind() == K::Identifier) {
-                return parameters.contains(expression.name());
-            }
-            if (expression.kind() == K::Unary || expression.kind() == K::Binary) {
-                return std::all_of(expression.args().begin(), expression.args().end(),
-                    [&](const auto& child) { return self(self, child); });
-            }
-            if (expression.kind() == K::Function) {
-                static const std::unordered_set<std::string> staticFunctions = {
-                    "exp", "ln", "log", "log2", "log10", "sqrt", "abs",
-                    "sin", "cos", "tan", "asin", "acos", "atan", "sinh",
-                    "cosh", "tanh", "asinh", "acosh", "atanh", "min", "max"};
-                return staticFunctions.count(expression.name()) != 0 &&
-                    std::all_of(expression.args().begin(), expression.args().end(),
-                        [&](const auto& child) { return self(self, child); });
-            }
-            return false;
-        };
-        if (!isStaticParameterExpression(isStaticParameterExpression, *delayExpression)) {
-            throw std::runtime_error("Reaction delay must be a parameter expression (no state, observable, or delayed-function dependencies)");
-        }
-        for (const auto& dependency : delayDependencies) {
-            if (parameters.expressionIsTimeDependent(ast::Expression::identifier(dependency))) {
-                throw std::runtime_error("Reaction delay must be constant during a run and cannot depend on time");
-            }
-        }
-        const double delay = delayExpression->evaluate(
-            [&](const std::string& name) { return parameters.evaluate(name); });
-        if (!std::isfinite(delay) || delay < 0.0) {
-            throw std::runtime_error("Reaction delay must evaluate to a finite nonnegative value");
-        }
-        if (bidirectional) {
-            throw std::runtime_error("Delayed reversible rules are unsupported; write two unidirectional rules");
-        }
+    if (delayExpression && bidirectional) {
+        throw std::runtime_error("Delayed reversible rules are unsupported; write two unidirectional rules");
     }
 
     // Check if any molecule in reactant/product patterns has a scope prefix (%x::)
@@ -3232,7 +3831,7 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
             std::vector<ast::SpeciesGraph> patterns;
             patterns.reserve(ctx->reactant_patterns()->species_def().size());
             for (auto* species : ctx->reactant_patterns()->species_def()) {
-                auto sg = ast::SpeciesGraph(buildPatternGraph(species, *currentModel_, false));
+                auto sg = ast::SpeciesGraph(buildPatternGraph(species, *currentModel_, false, false));
                 sg.setCompartment(extractSpeciesCompartment(species));
                 sg.setCompartmentIsPrefix(isSpeciesCompartmentPrefix(species));
                 patterns.emplace_back(sg);
@@ -3243,7 +3842,7 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
             std::vector<ast::SpeciesGraph> patterns;
             patterns.reserve(ctx->product_patterns()->species_def().size());
             for (auto* species : ctx->product_patterns()->species_def()) {
-                auto sg = ast::SpeciesGraph(buildPatternGraph(species, *currentModel_, false));
+                auto sg = ast::SpeciesGraph(buildPatternGraph(species, *currentModel_, false, false));
                 sg.setCompartment(extractSpeciesCompartment(species));
                 sg.setCompartmentIsPrefix(isSpeciesCompartmentPrefix(species));
                 patterns.emplace_back(sg);
@@ -3524,15 +4123,18 @@ std::unique_ptr<ast::Model> parseModelSource(const std::string& sourceText,
     timer.lap("normalize");
     antlr4::ANTLRInputStream input(normalized);
     BNGLexer lexer(&input);
+    LexerErrorFlag lexerErrors;
+    lexer.addErrorListener(&lexerErrors);
     antlr4::CommonTokenStream tokens(&lexer);
     if (timingEnabled()) tokens.fill();
     timer.lap("antlr_lex_only");
     BNGParser parser(&tokens);
     auto* tree = parser.prog();
     timer.lap("antlr_parse_only");
-    if (parser.getNumberOfSyntaxErrors() != 0) {
-        throw BNGSyntaxError(
-            static_cast<std::size_t>(parser.getNumberOfSyntaxErrors()), sourceName);
+    const std::size_t totalSyntaxErrors =
+        lexerErrors.errorCount() + static_cast<std::size_t>(parser.getNumberOfSyntaxErrors());
+    if (totalSyntaxErrors != 0) {
+        throw BNGSyntaxError(totalSyntaxErrors, sourceName);
     }
 
     BNGAstVisitor visitor;

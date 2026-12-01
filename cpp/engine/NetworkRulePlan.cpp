@@ -203,7 +203,7 @@ std::size_t evaluateRuntimeObservableCount(
     std::size_t count = 0;
     for (const auto& pattern : observable.patterns) {
         const std::size_t raw = (observable.scopeKind == compile::LocalScopeKind::Species)
-            ? core::countPatternMatches(pattern.getGraph(), graph)
+            ? core::countPatternMatches(pattern, graph)
             : core::countPatternMatchesForScopedMolecule(pattern, graph, scopedMolecule);
         if (observable.isSpeciesObservable) {
             if (raw > 0) {

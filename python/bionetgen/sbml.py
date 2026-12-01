@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,6 +20,8 @@ def _native_algebraic_rules(model) -> list[tuple[str, str]]:
     if not algebraic:
         return []
     from bionetgen.atomizer.modern.writer import (
+        _reserved_model_names,
+        _synthetic_amount_observable_name,
         algebraic_residual_name,
         native_algebraic_targets,
         standardize_name,
@@ -28,10 +31,11 @@ def _native_algebraic_rules(model) -> list[tuple[str, str]]:
         targets = native_algebraic_targets(model)
     except ValueError as exc:
         raise BioNetGenError(str(exc)) from exc
+    reserved = _reserved_model_names(model)
     return [
         (
             (
-                f"{standardize_name(target)}_amt"
+                _synthetic_amount_observable_name(target, reserved)
                 if target not in model.species
                 else standardize_name(target)
             ),
@@ -224,10 +228,17 @@ def from_sbml(sbml_path: str, atomize: bool = False, **options) -> BioNetGenMode
     if backend in {"modern", "playground"}:
         from bionetgen.atomizer.modern import source_metadata_payload
 
+        translate_options = {
+            **options,
+            "native_dae_runtime": True,
+            "_defer_lossy_check": True,
+        }
+        if "t_end" not in options and "tEnd" not in options:
+            translate_options["t_end"] = math.inf
         bngl_text, parsed_model = _translate_modern_with_model(
             sbml_path,
             atomize,
-            {**options, "native_dae_runtime": True, "_defer_lossy_check": True},
+            translate_options,
         )
         algebraic_rules = _native_algebraic_rules(parsed_model)
         algebraic_rules.extend(

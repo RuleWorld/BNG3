@@ -88,7 +88,7 @@ def _float(value: Any, default: float = 0.0) -> float:
         return default
 
 
-def _declared_value(value: Any) -> float:
+def _declared_value(value: Any, default: float = 0.0) -> float:
     """Return a declared attribute value, keeping a non-finite declaration.
 
     SBML's ``double`` type admits ``INF``, ``-INF`` and ``NaN`` (SBML Level 3
@@ -97,10 +97,12 @@ def _declared_value(value: Any) -> float:
     its source before BNGL generation.
     """
 
+    if value is None:
+        return default
     try:
         return float(value)
     except (TypeError, ValueError):
-        return 0
+        return default
 
 
 def _bool(value: Any, default: bool = False) -> bool:
@@ -1568,7 +1570,7 @@ def _evaluate_static_arithmetic(
                 argument,
                 symbols,
                 functions,
-                (*function_stack, function_key),
+                function_stack,
             )
             for argument in arguments
         ]
@@ -2017,12 +2019,15 @@ def _expand_rate_of_from_simple_reactions(model: SBMLModel) -> bool:
         ) or (getattr(model, "conversion_factor", None) or None)
         if factor_id is None:
             return True, ""
-        parameter = model.parameters.get(factor_id)
+        raw_factor_id = str(factor_id)
+        parameter = model.parameters.get(raw_factor_id)
+        if parameter is None:
+            parameter = model.parameters.get(standardize_name(raw_factor_id))
         if parameter is None:
             return False, ""
         if (
             getattr(parameter, "constant", True)
-            and standardize_name(str(factor_id)) not in initial_assignment_targets
+            and standardize_name(raw_factor_id) not in initial_assignment_targets
         ):
             try:
                 value = float(parameter.value)
@@ -2031,7 +2036,7 @@ def _expand_rate_of_from_simple_reactions(model: SBMLModel) -> bool:
             if not math.isfinite(value):
                 return False, ""
             return True, format(value, ".15g")
-        return True, str(factor_id)
+        return True, str(parameter.id)
 
     terms: Dict[str, List[str]] = {}
     unsafe: set[str] = set()
@@ -2508,9 +2513,7 @@ def _lower_simple_algebraic_parameters(model: SBMLModel) -> None:
                 body = clone_ast(body_template) if body_template is not None else None
                 if body is not None:
                     arguments = {
-                        standardize_name(str(name)): inline_user_functions(
-                            value, (*stack, function_key)
-                        )
+                        standardize_name(str(name)): inline_user_functions(value, stack)
                         for name, value in zip(function.arguments, node.args)
                     }
 
@@ -4168,15 +4171,55 @@ class SBMLParser:
         )
         # SBML formulas resolve exact SId references in the model-wide symbol
         # namespace. A parameter's human-readable name must not shadow an
-        # exact species or compartment ID (for example, parameter
-        # ``Infected_0`` named ``Infected`` alongside species ``Infected``).
-        # Remove only the conflicting non-parameter alias; the exact
-        # parameter ID remains available when it is referenced explicitly.
-        parameter_ids = set(parameters)
-        for symbol_id in [*species, *compartments]:
+        # exact species, compartment, function, reaction, or speciesReference
+        # ID (for example, parameter ``Infected_0`` named ``Infected``
+        # alongside species ``Infected``). Remove only the conflicting
+        # non-parameter alias; exact parameter IDs remain available when
+        # referenced explicitly.
+        raw_parameter_ids = {
+            str(_attribute(item, "id", "") or "")
+            for item in SBMLParser._xml_items(model, "listOfParameters", "parameter")
+            if _attribute(item, "id")
+        }
+        function_ids = [
+            str(_attribute(item, "id", "") or "")
+            for item in SBMLParser._xml_items(
+                model, "listOfFunctionDefinitions", "functionDefinition"
+            )
+            if _attribute(item, "id")
+        ]
+        reaction_ids: List[str] = []
+        species_reference_ids: List[str] = []
+        reaction_parent = _first_child(model, "listOfReactions")
+        if reaction_parent is not None:
+            for rxn in list(reaction_parent):
+                if _local_name(rxn.tag) not in {"reaction", "intraSpeciesReaction"}:
+                    continue
+                rxn_id = str(_attribute(rxn, "id", "") or "")
+                if rxn_id:
+                    reaction_ids.append(rxn_id)
+                for ref_list_name in ("listOfReactants", "listOfProducts"):
+                    ref_parent = _first_child(rxn, ref_list_name)
+                    if ref_parent is None:
+                        continue
+                    for ref in _children(ref_parent, "speciesReference"):
+                        ref_id = str(_attribute(ref, "id", "") or "")
+                        if ref_id:
+                            species_reference_ids.append(ref_id)
+        exact_parameter_ids = set(parameters) | raw_parameter_ids
+        non_parameter_entity_ids = [
+            *species,
+            *compartments,
+            *function_ids,
+            *reaction_ids,
+            *species_reference_ids,
+        ]
+        for symbol_id in non_parameter_entity_ids:
             for alias in {str(symbol_id), standardize_name(str(symbol_id))}:
-                if alias not in parameter_ids:
+                if alias not in exact_parameter_ids:
                     parameter_aliases.pop(alias, None)
+        protected_entity_ids = set(non_parameter_entity_ids) | exact_parameter_ids
+        non_param_protected_ids = set(non_parameter_entity_ids)
         math_warnings: List[Dict[str, Any]] = []
         level = _attribute(root, "level")
         try:
@@ -4189,7 +4232,11 @@ class SBMLParser:
         except (TypeError, ValueError):
             version_value = None
         reactions = SBMLParser._parse_xml_reactions(
-            model, parameter_aliases, math_warnings
+            model,
+            parameter_aliases,
+            math_warnings,
+            protected_entity_ids=protected_entity_ids,
+            non_param_protected_ids=non_param_protected_ids,
         )
         rules = SBMLParser._parse_xml_rules(
             model,
@@ -4941,21 +4988,30 @@ class SBMLParser:
     def _fold_static_stoichiometry(model: SBMLModel) -> None:
         """Resolve species-reference stoichiometry that is static for the run."""
 
-        controlled = {str(rule.variable) for rule in model.rules if rule.variable}
-        controlled.update(
-            str(assignment.variable)
-            for event in model.events
-            for assignment in event.assignments
-            if getattr(assignment, "variable", None)
-        )
-        controlled.update(
-            str(assignment.symbol)
-            for assignment in model.initial_assignments
-            if assignment.symbol
-        )
+        controlled: Set[str] = set()
+        for rule in model.rules:
+            if rule.variable:
+                var = str(rule.variable)
+                controlled.add(var)
+                controlled.add(standardize_name(var))
+        for event in model.events:
+            for assignment in event.assignments:
+                if getattr(assignment, "variable", None):
+                    var = str(assignment.variable)
+                    controlled.add(var)
+                    controlled.add(standardize_name(var))
+        for assignment in model.initial_assignments:
+            if assignment.symbol:
+                sym = str(assignment.symbol)
+                controlled.add(sym)
+                controlled.add(standardize_name(sym))
         symbols: Dict[str, float] = {}
         for parameter_id, parameter in model.parameters.items():
-            if not parameter.constant or parameter_id in controlled:
+            if (
+                not parameter.constant
+                or str(parameter_id) in controlled
+                or standardize_name(str(parameter_id)) in controlled
+            ):
                 continue
             value = parameter.value
             if not math.isfinite(value):
@@ -4963,7 +5019,11 @@ class SBMLParser:
             symbols[str(parameter_id)] = value
             symbols[standardize_name(str(parameter_id))] = value
         for compartment_id, compartment in model.compartments.items():
-            if not compartment.constant or compartment_id in controlled:
+            if (
+                not compartment.constant
+                or str(compartment_id) in controlled
+                or standardize_name(str(compartment_id)) in controlled
+            ):
                 continue
             value = compartment.size
             if not math.isfinite(value):
@@ -4975,17 +5035,19 @@ class SBMLParser:
         # stoichiometry by an initial/assignment rule instead of by
         # stoichiometryMath. Resolve only numerically static rules; rate rules,
         # event assignments, and state-dependent expressions remain variable.
-        dynamic_targets = {
-            str(rule.variable)
-            for rule in model.rules
-            if rule.variable and rule.type == "rate"
-        }
-        event_targets = {
-            str(assignment.variable)
-            for event in model.events
-            for assignment in event.assignments
-            if getattr(assignment, "variable", None)
-        }
+        dynamic_targets: Set[str] = set()
+        for rule in model.rules:
+            if rule.variable and rule.type == "rate":
+                var = str(rule.variable)
+                dynamic_targets.add(var)
+                dynamic_targets.add(standardize_name(var))
+        event_targets: Set[str] = set()
+        for event in model.events:
+            for assignment in event.assignments:
+                if getattr(assignment, "variable", None):
+                    var = str(assignment.variable)
+                    event_targets.add(var)
+                    event_targets.add(standardize_name(var))
         controlled_targets = controlled | event_targets
         static_symbols = dict(symbols)
         reference_ids: set[str] = set()
@@ -5790,13 +5852,26 @@ class SBMLParser:
         live BNGL function instead makes the parameter track a dynamic species
         and changes the trajectory.  Fold the t=0 value when it is computable.
         """
-        rules = [
-            rule
-            for rule in model.rules
-            if getattr(rule, "type", "") == "assignment"
-            and str(getattr(rule, "variable", "")) in model.parameters
-            and model.parameters[str(rule.variable)].constant
-        ]
+
+        def _resolve_parameter_key(symbol: str) -> Optional[str]:
+            if not symbol:
+                return None
+            if symbol in model.parameters:
+                return symbol
+            if symbol in model.species or symbol in model.compartments:
+                return None
+            standardized = standardize_name(symbol)
+            if standardized in model.parameters:
+                return standardized
+            return None
+
+        rules: List[tuple[Any, str]] = []
+        for rule in model.rules:
+            if getattr(rule, "type", "") != "assignment":
+                continue
+            param_key = _resolve_parameter_key(str(getattr(rule, "variable", "") or ""))
+            if param_key is not None and model.parameters[param_key].constant:
+                rules.append((rule, param_key))
         if not rules:
             return
 
@@ -5808,14 +5883,16 @@ class SBMLParser:
                 ar_counts[norm] = ar_counts.get(norm, 0) + 1
 
         folded: List[object] = []
-        for rule in rules:
+        for rule, param_key in rules:
             variable = str(rule.variable)
             if ar_counts.get(standardize_name(variable), 0) != 1:
                 continue
             value = symbols.get(variable)
+            if value is None:
+                value = symbols.get(param_key)
             if value is None or not math.isfinite(value):
                 continue
-            parameter = model.parameters[variable]
+            parameter = model.parameters[param_key]
             parameter.value = value
             parameter.value_set = True
             folded.append(rule)
@@ -5841,13 +5918,16 @@ class SBMLParser:
         delayed_history_symbols = set(delayed_history_symbols or ())
 
         species_ids = set(model.species)
+        compartment_ids = set(model.compartments)
         rule_targets = {str(rule.variable) for rule in model.rules if rule.variable}
+        rule_targets_norm = {standardize_name(target) for target in rule_targets}
         event_targets = {
             str(assignment.variable)
             for event in model.events
             for assignment in event.assignments
             if getattr(assignment, "variable", None)
         }
+        event_targets_norm = {standardize_name(target) for target in event_targets}
         ia_counts: Dict[str, int] = {}
         for assignment in model.initial_assignments:
             symbol = str(getattr(assignment, "symbol", "") or "")
@@ -5855,18 +5935,27 @@ class SBMLParser:
                 norm = standardize_name(symbol)
                 ia_counts[norm] = ia_counts.get(norm, 0) + 1
 
-        pending = [
-            assignment
-            for assignment in model.initial_assignments
-            if str(getattr(assignment, "symbol", "") or "") in model.parameters
-            and str(getattr(assignment, "symbol", "") or "") not in species_ids
-            and str(getattr(assignment, "symbol", "") or "") not in rule_targets
-            and str(getattr(assignment, "symbol", "") or "") not in event_targets
-            and ia_counts.get(
-                standardize_name(str(getattr(assignment, "symbol", "") or "")), 0
+        pending: List[tuple[Any, str]] = []
+        for assignment in model.initial_assignments:
+            symbol = str(getattr(assignment, "symbol", "") or "")
+            if not symbol or symbol in species_ids or symbol in compartment_ids:
+                continue
+            norm = standardize_name(symbol)
+            param_key = (
+                symbol
+                if symbol in model.parameters
+                else (norm if norm in model.parameters else None)
             )
-            == 1
-        ]
+            if (
+                param_key is None
+                or symbol in rule_targets
+                or norm in rule_targets_norm
+                or symbol in event_targets
+                or norm in event_targets_norm
+                or ia_counts.get(norm, 0) != 1
+            ):
+                continue
+            pending.append((assignment, param_key))
         if not pending:
             return
 
@@ -5888,18 +5977,20 @@ class SBMLParser:
 
         folded: List[Any] = []
         retained: List[Any] = []
-        for assignment in pending:
+        for assignment, param_key in pending:
             expression = str(getattr(assignment, "math", "") or "")
             if not expression:
                 continue
             symbol = str(assignment.symbol)
-            parameter = model.parameters[symbol]
+            parameter = model.parameters[param_key]
             eval_symbols = (
                 full_t0
                 if (parameter.constant or bool(dynamic_species_keys))
                 else base_t0
             )
             value = eval_symbols.get(symbol)
+            if value is None:
+                value = eval_symbols.get(param_key)
             if value is None or not math.isfinite(value):
                 continue
             parameter.value = value
@@ -5965,8 +6056,12 @@ class SBMLParser:
             result[item_id] = SBMLCompartment(
                 id=item_id,
                 name=str(_attribute(item, "name", item_id) or item_id),
-                spatial_dimensions=_float(_attribute(item, "spatialDimensions"), 3),
-                size=_float(_attribute(item, "size", _attribute(item, "volume")), 1),
+                spatial_dimensions=_declared_value(
+                    _attribute(item, "spatialDimensions"), 3
+                ),
+                size=_declared_value(
+                    _attribute(item, "size", _attribute(item, "volume")), 1
+                ),
                 units=str(_attribute(item, "units", "") or ""),
                 constant=_bool(_attribute(item, "constant"), True),
                 outside=(str(_attribute(item, "outside", "") or "") or None),
@@ -6025,10 +6120,10 @@ class SBMLParser:
                 id=item_id,
                 name=str(_attribute(item, "name", item_id) or item_id),
                 compartment=str(_attribute(item, "compartment", "") or ""),
-                initial_concentration=_float(
+                initial_concentration=_declared_value(
                     _attribute(item, "initialConcentration"), 0
                 ),
-                initial_amount=_float(_attribute(item, "initialAmount"), 0),
+                initial_amount=_declared_value(_attribute(item, "initialAmount"), 0),
                 substance_units=str(_attribute(item, "substanceUnits", "") or ""),
                 has_only_substance_units=_bool(
                     _attribute(item, "hasOnlySubstanceUnits"), False
@@ -6126,7 +6221,9 @@ class SBMLParser:
         species = str(_attribute(item, "species", "") or "")
         stoichiometry_set = _attribute(item, "stoichiometry") is not None
         stoichiometry = (
-            _float(_attribute(item, "stoichiometry"), 1) if stoichiometry_set else 1
+            _declared_value(_attribute(item, "stoichiometry"), 1)
+            if stoichiometry_set
+            else 1
         )
         denominator = _float(_attribute(item, "denominator"), 0)
         if denominator not in {0, 1}:
@@ -6175,7 +6272,10 @@ class SBMLParser:
 
     @staticmethod
     def _parse_xml_kinetic_law(
-        item: Any, parameter_aliases: Optional[Dict[str, str]] = None
+        item: Any,
+        parameter_aliases: Optional[Dict[str, str]] = None,
+        protected_entity_ids: Optional[Set[str]] = None,
+        non_param_protected_ids: Optional[Set[str]] = None,
     ) -> Optional[SBMLKineticLaw]:
         if item is None:
             return None
@@ -6205,7 +6305,7 @@ class SBMLParser:
                 parameter = SBMLParameter(
                     id=local_id,
                     name=str(_attribute(local, "name", local_id) or local_id),
-                    value=_float(_attribute(local, "value"), 0),
+                    value=_declared_value(_attribute(local, "value"), 0),
                     units=str(_attribute(local, "units", "") or ""),
                     scope="local",
                     **_source_metadata(local),
@@ -6219,6 +6319,18 @@ class SBMLParser:
             # it a local id that is another local id's standardized form
             # (``k-1`` and ``k_1``) leaves the second parameter unreachable.
             SBMLParser._reassert_raw_id_aliases(local_aliases, raw_local_ids)
+            has_mathml = _first_child(item, "math") is not None
+            ids_to_protect = (
+                protected_entity_ids
+                if has_mathml or non_param_protected_ids is None
+                else non_param_protected_ids
+            )
+            if ids_to_protect:
+                own_local_ids = set(raw_local_ids) | set(raw_local_ids.values())
+                for symbol_id in ids_to_protect:
+                    for alias in {str(symbol_id), standardize_name(str(symbol_id))}:
+                        if alias not in own_local_ids:
+                            local_aliases.pop(alias, None)
         else:
             local_aliases = {}
         return SBMLKineticLaw(
@@ -6238,6 +6350,8 @@ class SBMLParser:
         model: Any,
         parameter_aliases: Optional[Dict[str, str]] = None,
         warnings: Optional[List[Dict[str, Any]]] = None,
+        protected_entity_ids: Optional[Set[str]] = None,
+        non_param_protected_ids: Optional[Set[str]] = None,
     ) -> Dict[str, SBMLReaction]:
         result: Dict[str, SBMLReaction] = OrderedDict()
         reaction_parent = _first_child(model, "listOfReactions")
@@ -6259,7 +6373,10 @@ class SBMLParser:
             product_parent = _first_child(item, "listOfProducts")
             modifier_parent = _first_child(item, "listOfModifiers")
             kinetic_law = SBMLParser._parse_xml_kinetic_law(
-                _first_child(item, "kineticLaw"), parameter_aliases
+                _first_child(item, "kineticLaw"),
+                parameter_aliases,
+                protected_entity_ids=protected_entity_ids,
+                non_param_protected_ids=non_param_protected_ids,
             )
             # A reaction whose kinetic law carries no MathML has no rate in the
             # source model.  Record it so the substituted fallback rate is

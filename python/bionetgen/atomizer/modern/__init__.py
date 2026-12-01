@@ -329,14 +329,24 @@ class Atomizer:
             amount = float(species.initial_amount)
         except (TypeError, ValueError):
             amount = float("nan")
-        if math.isfinite(amount) and amount > 0:
+        amount_set = (
+            species.initial_amount_set
+            if species.initial_amount_set is not None
+            else (math.isfinite(amount) and amount != 0)
+        )
+        if amount_set and math.isfinite(amount) and amount != 0:
             return str(int(amount)) if amount.is_integer() else format(amount, ".15g")
 
         try:
             concentration = float(species.initial_concentration)
         except (TypeError, ValueError):
             concentration = float("nan")
-        if math.isfinite(concentration) and concentration > 0:
+        concentration_set = (
+            species.initial_concentration_set
+            if species.initial_concentration_set is not None
+            else (math.isfinite(concentration) and concentration != 0)
+        )
+        if concentration_set and math.isfinite(concentration) and concentration != 0:
             compartment = standardizeName(species.compartment or "Compartment")
             value = (
                 str(int(concentration))
@@ -356,7 +366,6 @@ class Atomizer:
         sorted_species = []
         weights = []
         molecule_types: Dict[str, Molecule] = OrderedDict()
-        seed_species = []
         used_molecule_names = set()
 
         def unique_molecule_name(base: str, index: int) -> str:
@@ -393,23 +402,17 @@ class Atomizer:
             sorted_species.append(species_id)
             weights.append((species_id, 0))
             molecule_types.setdefault(molecule_name, Molecule(molecule_name))
-            seed_species.append(
-                SeedSpeciesEntry(
-                    species=structure.copy(),
-                    concentration=Atomizer._initial_amount_expression(source_species),
-                    compartment=source_species.compartment,
-                    sbml_id=species_id,
-                )
-            )
 
+        sct = SpeciesCompositionTable(
+            entries=entries,
+            dependencies=dependencies,
+            reverse_dependencies=reverse_dependencies,
+            sorted_species=sorted_species,
+            weights=weights,
+        )
+        seed_species = get_seed_species(sct, model)
         return (
-            SpeciesCompositionTable(
-                entries=entries,
-                dependencies=dependencies,
-                reverse_dependencies=reverse_dependencies,
-                sorted_species=sorted_species,
-                weights=weights,
-            ),
+            sct,
             list(molecule_types.values()),
             seed_species,
         )

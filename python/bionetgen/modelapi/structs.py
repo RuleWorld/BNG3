@@ -171,15 +171,15 @@ class Observable(ModelObj):
         for this observable
     """
 
-    def __init__(self, name, otype, patterns=[]):
+    def __init__(self, name, otype, patterns=None):
         super().__init__()
         self.name = name
         self.type = otype
+        self.patterns = [] if patterns is None else patterns
         if self.type == "Species":
-            for pat in patterns:
+            for pat in self.patterns:
                 if pat.MatchOnce:
                     pat.MatchOnce = False
-        self.patterns = patterns
 
     def gen_string(self) -> str:
         s = "{} {} ".format(self.type, self.name)
@@ -239,9 +239,9 @@ class Species(ModelObj):
         starting value of the seed species
     """
 
-    def __init__(self, pattern=Pattern(), count=0):
+    def __init__(self, pattern=None, count=0):
         super().__init__()
-        self.pattern = pattern
+        self.pattern = Pattern() if pattern is None else pattern
         self.count = count
         self.name = str(self.pattern)
 
@@ -388,21 +388,21 @@ class Rule(ModelObj):
     def __init__(
         self,
         name,
-        reactants=[],
-        products=[],
+        reactants=None,
+        products=None,
         rate_constants=(),
-        rule_mod=RuleMod(),
-        operations=[],
+        rule_mod=None,
+        operations=None,
     ) -> None:
         super().__init__()
         self.name = name
-        self.reactants = reactants
-        self.products = products
+        self.reactants = [] if reactants is None else reactants
+        self.products = [] if products is None else products
         if rule_mod is None:
             self.rule_mod = RuleMod()
         else:
             self.rule_mod = rule_mod
-        self.operations = operations
+        self.operations = [] if operations is None else operations
         self.set_rate_constants(rate_constants)
 
     def set_rate_constants(self, rate_cts):

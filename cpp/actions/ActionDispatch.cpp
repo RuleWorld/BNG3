@@ -409,6 +409,41 @@ std::vector<std::size_t> parseNetSpeciesIndices(const std::string& text,
 }
 
 void addNetCompartments(const io::NetReader::ParseResult& netData, ast::Model& model) {
+    if (!netData.parsedCompartments.empty()) {
+        for (const auto& parsed : netData.parsedCompartments) {
+            double volume = parsed.getVolume();
+            std::optional<ast::Expression> volExpr = parsed.getVolumeExpression();
+            if (volExpr.has_value()) {
+                try {
+                    volume = volExpr->evaluate([&](const std::string& paramName) {
+                        return model.getParameters().evaluate(paramName);
+                    });
+                } catch (...) {
+                    volume = parsed.getVolume();
+                }
+            }
+            bool updated = false;
+            for (auto& existing : model.getCompartments()) {
+                if (existing.getName() == parsed.getName()) {
+                    existing.setVolume(volume);
+                    if (volExpr.has_value()) {
+                        existing.setVolumeExpression(*volExpr);
+                    }
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                ast::Compartment comp(
+                    parsed.getName(), volume, parsed.getDimension(), parsed.getParent());
+                if (volExpr.has_value()) {
+                    comp.setVolumeExpression(*volExpr);
+                }
+                model.addCompartment(std::move(comp));
+            }
+        }
+        return;
+    }
     for (const auto& rawLine : netData.compartments) {
         std::string line = rawLine;
         const auto hashPos = line.find('#');

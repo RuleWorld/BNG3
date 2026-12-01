@@ -3,6 +3,7 @@
 - **Audited commit**: `ede8c8f2` (`origin/main` / source-identical `756a40fb`)
 - **Methodology**: Single-round, 8-way parallel adversarial audit across non-overlapping subsystems of `RuleWorld/BNG3`. Every auditor worked strictly from source code and independent runtime verification against `build/cpp/_bionetgen_cpp`, `build/cpp/bng_cpp`, `libsbml 5.21.1`, `roadrunner 2.10.0`, `jax 0.11.2`, exact analytical solutions, conservation laws, and cross-engine parity (ODE / SSA / PLA / PSA / NFsim / NFnext / Metal GPU / JAX). Prior audit reports (`tasks/audits/`), `CHANGELOG.md`, and `docs/CURRENT_PROGRESS.md` were excluded from auditor context to prevent anchoring or duplication bias.
 - **Triage & Independent Verification**: All findings were reviewed for deduplication, cross-domain interactions, and alignment with `docs/DECISIONS.md` and existing tests; critical/high findings were independently re-executed by the coordinator (catching one nuanced BNG2.pl precedence convention in `PARSE-1` and cross-linking it with `NetWriter` and `SbmlReader`).
+- **Resolution Status**: **81 of 83 findings fully FIXED** and **2 findings PARTIALLY FIXED** (`PARSE-1` and `PARSE-12`, where the remaining sub-parts require regenerating `cpp/parser/generated/` with ANTLR 4.13.2 CLI, which is not installed locally: chained unary `--2`/`!!1`, stoichiometric qualifiers on non-empty observable patterns `A(x~p)==1`, and Fortran-float-colliding state names `~1e2`). Every fix is covered by dedicated regression suites in `tests/python/test_audit_2026_12_01_*.py`.
 
 ## Executive Summary
 

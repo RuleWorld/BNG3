@@ -29,6 +29,16 @@ namespace bng::engine {
 
 namespace {
 
+bool isResultFunction(const std::string& name) {
+    return !name.empty() && name.front() != '_' &&
+           name.rfind("__assign_rule__", 0) != 0 &&
+           name.rfind("__rate_rule_in_", 0) != 0 &&
+           name.rfind("__rate_rule_out_", 0) != 0 &&
+           name.rfind("__rate_rule__", 0) != 0 &&
+           name.rfind("__rate_rule_pos__", 0) != 0 &&
+           name.rfind("__rate_rule_neg__", 0) != 0;
+}
+
 double evaluateRateString(const std::string& rateStr,
                           const std::function<double(const std::string&)>& resolve) {
     return bng::compile::evaluateRateString(rateStr, resolve);
@@ -949,6 +959,18 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         }
     }
 
+    std::vector<std::optional<ast::Expression>> resultFunctions;
+    for (const auto& fn : model_.getFunctions()) {
+        if (fn.getArgs().empty() && isResultFunction(fn.getName())) {
+            try {
+                resultFunctions.push_back(materializePlaTfunExpression(
+                    fnEval.expandFunctions(fn.getExpression()), sourceDir_));
+            } catch (const std::exception&) {
+                resultFunctions.push_back(std::nullopt);
+            }
+        }
+    }
+
     bool hasFunctional = false;
     for (const auto& crxn : compiledRxns_) {
         if (crxn.usesObservables) {
@@ -959,7 +981,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
 
     std::unordered_map<std::string, std::size_t> obsNameToIndex;
     std::vector<double> currentObs(compiledGroups_.size(), 0.0);
-    if (hasFunctional || stopIfExpr.has_value()) {
+    if (hasFunctional || stopIfExpr.has_value() || !resultFunctions.empty()) {
         obsNameToIndex.reserve(compiledGroups_.size());
         for (std::size_t g = 0; g < compiledGroups_.size(); ++g) {
             obsNameToIndex.emplace(compiledGroups_[g].name, g);
@@ -976,6 +998,29 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             return currentObs[obsIt->second];
         }
         return model_.getParameters().evaluate(name);
+    };
+
+    auto populateResultFunctions = [&](OdeResult& out) {
+        out.functions.resize(out.timePoints.size());
+        if (resultFunctions.empty()) return;
+        for (std::size_t step = 0; step < out.timePoints.size(); ++step) {
+            currentObs = out.observables[step];
+            evalTime = out.timePoints[step];
+            auto& fnValues = out.functions[step];
+            fnValues.clear();
+            fnValues.reserve(resultFunctions.size());
+            for (const auto& fnExpr : resultFunctions) {
+                if (!fnExpr.has_value()) {
+                    fnValues.push_back(0.0);
+                    continue;
+                }
+                try {
+                    fnValues.push_back(fnEval.evaluate(*fnExpr, dynResolver, evalTime));
+                } catch (const std::exception&) {
+                    fnValues.push_back(0.0);
+                }
+            }
+        }
     };
 
     auto stopConditionMet = [&](double checkTime, const std::vector<double>& currentState) -> bool {
@@ -1388,6 +1433,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         result.concentrations.push_back(state);
         updateObservables(state, obsValues);
         result.observables.push_back(obsValues);
+        populateResultFunctions(result);
         return result;
     }
 
@@ -1651,6 +1697,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         }
     }
 
+    populateResultFunctions(result);
     return result;
 }
 

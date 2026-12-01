@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
-#include <stdexcept>
+#include <map>
+#include <numeric>
 #include <set>
+#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 
@@ -214,7 +216,26 @@ std::vector<CompiledLocalScope> collectLocalScopes(
                                PatternSide side) {
     for (std::size_t patternIndex = 0; patternIndex < patterns.size(); ++patternIndex) {
         const auto& pattern = patterns[patternIndex];
-        std::size_t leadingPatternStart = pattern.find_first_not_of(" \t\r\n");
+        const std::size_t leadingPatternStart = pattern.find_first_not_of(" \t\r\n");
+        std::size_t leadingScopeStart = leadingPatternStart;
+        if (leadingScopeStart != std::string::npos && pattern[leadingScopeStart] == '@') {
+            std::size_t compEnd = leadingScopeStart + 1;
+            while (compEnd < pattern.size() &&
+                   (std::isalnum(static_cast<unsigned char>(pattern[compEnd])) ||
+                    pattern[compEnd] == '_')) {
+                ++compEnd;
+            }
+            if (compEnd > leadingScopeStart + 1 && compEnd < pattern.size() &&
+                pattern[compEnd] == ':') {
+                ++compEnd;
+                if (compEnd < pattern.size() && pattern[compEnd] == ':') ++compEnd;
+                while (compEnd < pattern.size() &&
+                       (pattern[compEnd] == ' ' || pattern[compEnd] == '\t')) {
+                    ++compEnd;
+                }
+                leadingScopeStart = compEnd;
+            }
+        }
         std::size_t moleculeIndex = 0;
         int depth = 0;
         for (std::size_t cursor = 0; cursor < pattern.size(); ++cursor) {
@@ -237,8 +258,8 @@ std::vector<CompiledLocalScope> collectLocalScopes(
                     pattern[end] == '_')) ++end;
             const std::string name = pattern.substr(begin, end - begin);
             const bool leadingSingleColonScope =
-                cursor == leadingPatternStart && end < pattern.size() &&
-                pattern[end] == ':';
+                (cursor == leadingPatternStart || cursor == leadingScopeStart) &&
+                end < pattern.size() && pattern[end] == ':';
             const bool speciesScope = pattern.compare(end, 2, "::") == 0 ||
                                       leadingSingleColonScope;
             // Named component labels live inside a molecule's component list;
@@ -479,6 +500,30 @@ public:
             }
         }
 
+        for (const auto& filter : compiled.forward_.filters) {
+            if (!filter.products) {
+                if (filter.patternIndex >= compiled.forward_.reactantPatterns.size()) {
+                    addRuleDiagnostic(
+                        diagnostics, rule.getRuleName(),
+                        "reactant filter pattern index " +
+                            std::to_string(filter.patternIndex + 1) +
+                            " is out of range (rule has " +
+                            std::to_string(compiled.forward_.reactantPatterns.size()) +
+                            " reactant pattern(s))");
+                }
+            } else {
+                if (filter.patternIndex >= compiled.forward_.productPatterns.size()) {
+                    addRuleDiagnostic(
+                        diagnostics, rule.getRuleName(),
+                        "product filter pattern index " +
+                            std::to_string(filter.patternIndex + 1) +
+                            " is out of range (rule has " +
+                            std::to_string(compiled.forward_.productPatterns.size()) +
+                            " product pattern(s))");
+                }
+            }
+        }
+
         for (std::size_t index = 0; index < rule.getReactantPatterns().size(); ++index) {
             if (rule.deletesWholeReactantPattern(index))
                 compiled.forward_.wholeSpeciesDeletions.push_back(index);
@@ -539,10 +584,13 @@ public:
 
         // Preserve resolved product->reactant identity maps. These mappings are
         // part of rule semantics and should not be rediscovered by each backend.
+        compiled.moleculeMappings_.reserve(rule.getMoleculeMappings().size());
+        compiled.forward_.moleculeMappings.reserve(rule.getMoleculeMappings().size());
         for (const auto& [product, reactant] : rule.getMoleculeMappings()) {
-            compiled.moleculeMappings_.push_back({
-                moleculeRef(product, PatternSide::Product),
-                moleculeRef(reactant, PatternSide::Reactant)});
+            const auto prodRef = moleculeRef(product, PatternSide::Product);
+            const auto reacRef = moleculeRef(reactant, PatternSide::Reactant);
+            compiled.moleculeMappings_.push_back({prodRef, reacRef});
+            compiled.forward_.moleculeMappings.push_back({prodRef, reacRef});
         }
         for (const auto& [product, reactant] : rule.getComponentMappings()) {
             compiled.componentMappings_.push_back({
@@ -664,6 +712,14 @@ public:
             reverse.reactantPatterns = compiled.forward_.productPatterns;
             reverse.productPatterns = compiled.forward_.reactantPatterns;
             reverse.filters = reversedFilters(compiled.forward_.filters);
+            reverse.moleculeMappings.reserve(compiled.moleculeMappings_.size());
+            for (const auto& [fwdProd, fwdReac] : compiled.moleculeMappings_) {
+                reverse.moleculeMappings.push_back({
+                    PatternMoleculeRef{PatternSide::Product, fwdReac.patternIndex,
+                                       fwdReac.moleculeIndex},
+                    PatternMoleculeRef{PatternSide::Reactant, fwdProd.patternIndex,
+                                       fwdProd.moleculeIndex}});
+            }
             // Compile reverse scopes from the source products first so tags
             // shared across both sides bind to reverse reactants. Then flip
             // side labels into the reverse direction's coordinate system.
@@ -728,11 +784,18 @@ public:
                     inverse.source = *source;
                     inverse.newState = sourceState(compiled.forward_.reactantPatterns,
                                                    forwardMutation.source);
+                    if (inverse.newState.empty() || inverse.newState == "?") {
+                        reverse.transformationsComplete = false;
+                        addRuleDiagnostic(
+                            diagnostics, rule.getRuleName(),
+                            "bidirectional rule has ambiguous reverse state change: "
+                            "reactant site has wildcard or unspecified state");
+                        continue;
+                    }
                     if (const auto* site = referencedSite(reverse.reactantPatterns,
                                                           inverse.source)) {
                         inverse.newStateId = resolveStateId(*site, inverse.newState, model);
                     }
-                    if (inverse.newState.empty()) reverse.transformationsComplete = false;
                     break;
                 }
                 case MutationKind::AddMolecule:
@@ -804,6 +867,653 @@ CompiledRule CompiledRule::compile(const ast::ReactionRule& rule,
                                    const SymbolTable& symbols,
                                    std::vector<Diagnostic>* diagnostics) {
     return detail::RuleCompiler::run(rule, &model, &symbols, diagnostics);
+}
+
+namespace {
+
+std::string effectivePatternCompartment(const Pattern& pat,
+                                        const PatternMoleculeDescriptor& mol) {
+    return !mol.compartment.empty() ? mol.compartment : pat.compartment();
+}
+
+std::vector<PatternBondDescriptor> normalizedSiteBonds(
+    const PatternSiteDescriptor& site) {
+    if (!site.bondConstraints.empty()) return site.bondConstraints;
+    return {{site.bondConstraint, site.bondKind, site.bondGroup}};
+}
+
+BondConstraintKind normalizedBondKind(BondConstraintKind kind) {
+    return kind == BondConstraintKind::Unspecified
+        ? BondConstraintKind::Unbound
+        : kind;
+}
+
+std::pair<std::vector<BondConstraintKind>, std::size_t> siteBondSignature(
+    const PatternSiteDescriptor& site) {
+    std::vector<BondConstraintKind> nonExact;
+    std::size_t exactCount = 0;
+    for (const auto& bond : normalizedSiteBonds(site)) {
+        const auto kind = normalizedBondKind(bond.kind);
+        if (kind == BondConstraintKind::Exact) {
+            ++exactCount;
+        } else {
+            nonExact.push_back(kind);
+        }
+    }
+    std::sort(nonExact.begin(), nonExact.end());
+    return {std::move(nonExact), exactCount};
+}
+
+bool sitesIsomorphismCompatible(const PatternSiteDescriptor& a,
+                                const PatternSiteDescriptor& b) {
+    return a.componentName == b.componentName &&
+           a.stateConstraint == b.stateConstraint &&
+           a.label == b.label &&
+           siteBondSignature(a) == siteBondSignature(b);
+}
+
+using BondEndpoint = std::pair<std::size_t, std::size_t>;
+using BondTopology = std::vector<std::vector<BondEndpoint>>;
+
+BondTopology patternExactBondTopology(const Pattern& pat) {
+    std::map<std::size_t, std::vector<BondEndpoint>> groups;
+    const auto& mols = pat.molecules();
+    for (std::size_t mi = 0; mi < mols.size(); ++mi) {
+        for (std::size_t si = 0; si < mols[mi].sites.size(); ++si) {
+            for (const auto& bond : normalizedSiteBonds(mols[mi].sites[si])) {
+                if (normalizedBondKind(bond.kind) == BondConstraintKind::Exact) {
+                    groups[bond.group.value].emplace_back(mi, si);
+                }
+            }
+        }
+    }
+    BondTopology topo;
+    topo.reserve(groups.size());
+    for (auto& [groupId, endpoints] : groups) {
+        (void)groupId;
+        std::sort(endpoints.begin(), endpoints.end());
+        topo.push_back(std::move(endpoints));
+    }
+    std::sort(topo.begin(), topo.end());
+    return topo;
+}
+
+struct PatternIso {
+    std::vector<std::size_t> molMap;
+    std::vector<std::vector<std::size_t>> siteMap;
+};
+
+PatternIso identityPatternIso(const Pattern& pat) {
+    PatternIso iso;
+    const auto& mols = pat.molecules();
+    iso.molMap.resize(mols.size());
+    std::iota(iso.molMap.begin(), iso.molMap.end(), 0);
+    iso.siteMap.resize(mols.size());
+    for (std::size_t mi = 0; mi < mols.size(); ++mi) {
+        iso.siteMap[mi].resize(mols[mi].sites.size());
+        std::iota(iso.siteMap[mi].begin(), iso.siteMap[mi].end(), 0);
+    }
+    return iso;
+}
+
+std::vector<PatternIso> enumeratePatternIsomorphisms(const Pattern& a,
+                                                     const Pattern& b,
+                                                     std::size_t maxIsos) {
+    std::vector<PatternIso> results;
+    const auto& ma = a.molecules();
+    const auto& mb = b.molecules();
+    const std::size_t mCount = ma.size();
+    if (mCount != mb.size()) return results;
+    if (mCount > 1) {
+        if (a.compartmentIsPrefix() != b.compartmentIsPrefix()) return results;
+        if (a.compartmentIsPrefix() && a.compartment() != b.compartment()) {
+            return results;
+        }
+    }
+
+    const auto topoA = patternExactBondTopology(a);
+    const auto topoB = patternExactBondTopology(b);
+    if (topoA.size() != topoB.size()) return results;
+
+    std::vector<std::size_t> molMap(mCount, 0);
+    std::vector<bool> usedMol(mCount, false);
+    std::vector<std::vector<std::size_t>> siteMap(mCount);
+
+    const auto checkExactBonds = [&]() -> bool {
+        if (topoA.empty()) return true;
+        BondTopology mapped;
+        mapped.reserve(topoA.size());
+        for (const auto& group : topoA) {
+            std::vector<BondEndpoint> mappedGroup;
+            mappedGroup.reserve(group.size());
+            for (const auto& [mi, si] : group) {
+                mappedGroup.emplace_back(molMap[mi], siteMap[mi][si]);
+            }
+            std::sort(mappedGroup.begin(), mappedGroup.end());
+            mapped.push_back(std::move(mappedGroup));
+        }
+        std::sort(mapped.begin(), mapped.end());
+        return mapped == topoB;
+    };
+
+    const auto searchSites = [&](const auto& selfSites,
+                                 std::size_t mi,
+                                 std::size_t si,
+                                 std::vector<bool>& usedSite,
+                                 const auto& nextMol) -> void {
+        if (results.size() >= maxIsos) return;
+        const auto& sitesA = ma[mi].sites;
+        const auto& sitesB = mb[molMap[mi]].sites;
+        if (si == sitesA.size()) {
+            nextMol();
+            return;
+        }
+        for (std::size_t sj = 0; sj < sitesB.size(); ++sj) {
+            if (usedSite[sj]) continue;
+            if (!sitesIsomorphismCompatible(sitesA[si], sitesB[sj])) continue;
+            usedSite[sj] = true;
+            siteMap[mi][si] = sj;
+            selfSites(selfSites, mi, si + 1, usedSite, nextMol);
+            usedSite[sj] = false;
+            if (results.size() >= maxIsos) return;
+        }
+    };
+
+    const auto searchMols = [&](const auto& selfMols, std::size_t mi) -> void {
+        if (results.size() >= maxIsos) return;
+        if (mi == mCount) {
+            if (checkExactBonds()) {
+                results.push_back(PatternIso{molMap, siteMap});
+            }
+            return;
+        }
+        const auto& molA = ma[mi];
+        const std::string compA = effectivePatternCompartment(a, molA);
+        for (std::size_t mj = 0; mj < mCount; ++mj) {
+            if (usedMol[mj]) continue;
+            const auto& molB = mb[mj];
+            if (molA.moleculeType != molB.moleculeType ||
+                molA.sites.size() != molB.sites.size() ||
+                compA != effectivePatternCompartment(b, molB)) {
+                continue;
+            }
+            usedMol[mj] = true;
+            molMap[mi] = mj;
+            siteMap[mi].assign(molA.sites.size(), 0);
+            std::vector<bool> usedSite(molB.sites.size(), false);
+            searchSites(searchSites, mi, 0, usedSite, [&]() {
+                selfMols(selfMols, mi + 1);
+            });
+            usedMol[mj] = false;
+            if (results.size() >= maxIsos) return;
+        }
+    };
+
+    searchMols(searchMols, 0);
+    return results;
+}
+
+bool arePatternsIsomorphic(const Pattern& a, const Pattern& b) {
+    return !enumeratePatternIsomorphisms(a, b, 1).empty();
+}
+
+bool filterPatternListsMatch(const std::vector<Pattern>& a,
+                             const std::vector<Pattern>& b) {
+    if (a.size() != b.size()) return false;
+    std::vector<bool> matched(b.size(), false);
+    for (const auto& pa : a) {
+        bool found = false;
+        for (std::size_t j = 0; j < b.size(); ++j) {
+            if (matched[j]) continue;
+            if (pa == b[j] || arePatternsIsomorphic(pa, b[j])) {
+                matched[j] = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+double CompiledRuleDirection::wholeReactantPermutationFactor() const noexcept {
+    try {
+        const std::size_t n = reactantPatterns.size();
+        if (n < 2 || n > 8 || !transformationsComplete) return 1.0;
+
+        // An added molecule that shares a product pattern with surviving
+        // reactant molecules may bond asymmetrically to one specific reactant
+        // via new-molecule bonds. A product pattern consisting purely of newly
+        // added molecules is disjoint from all reactants and preserves symmetry.
+        std::vector<std::set<std::size_t>> addedInProduct(productPatterns.size());
+        for (const auto& mutation : mutations) {
+            if (mutation.kind == MutationKind::AddMolecule &&
+                mutation.molecule.side == PatternSide::Product &&
+                mutation.molecule.patternIndex < productPatterns.size()) {
+                addedInProduct[mutation.molecule.patternIndex].insert(
+                    mutation.molecule.moleculeIndex);
+            }
+        }
+        for (std::size_t pIdx = 0; pIdx < productPatterns.size(); ++pIdx) {
+            const std::size_t addedCount = addedInProduct[pIdx].size();
+            if (addedCount > 0 &&
+                addedCount < productPatterns[pIdx].molecules().size()) {
+                return 1.0;
+            }
+        }
+
+        std::vector<bool> wholeDeleted(n, false);
+        for (const std::size_t idx : wholeSpeciesDeletions) {
+            if (idx < n) wholeDeleted[idx] = true;
+        }
+        const auto isReactantMolDeleted = [&](std::size_t pi, std::size_t mi) -> bool {
+            if (wholeDeleted[pi]) return true;
+            return std::any_of(mutations.begin(), mutations.end(), [&](const auto& m) {
+                return m.kind == MutationKind::DeleteMolecule &&
+                       m.molecule.side == PatternSide::Reactant &&
+                       m.molecule.patternIndex == pi &&
+                       m.molecule.moleculeIndex == mi;
+            });
+        };
+
+        bool hasSurvivingReactant = false;
+        for (std::size_t pi = 0; pi < n && !hasSurvivingReactant; ++pi) {
+            for (std::size_t mi = 0; mi < reactantPatterns[pi].molecules().size(); ++mi) {
+                if (!isReactantMolDeleted(pi, mi)) {
+                    hasSurvivingReactant = true;
+                    break;
+                }
+            }
+        }
+
+        using MolKey = std::pair<std::size_t, std::size_t>;
+        std::map<MolKey, MolKey> reactantToProduct;
+        std::vector<std::vector<MolKey>> productSurvivingReactants(
+            productPatterns.size());
+        for (const auto& [prodRef, reacRef] : moleculeMappings) {
+            if (prodRef.side == PatternSide::Product &&
+                reacRef.side == PatternSide::Reactant &&
+                prodRef.patternIndex < productPatterns.size() &&
+                prodRef.moleculeIndex <
+                    productPatterns[prodRef.patternIndex].molecules().size() &&
+                reacRef.patternIndex < n &&
+                reacRef.moleculeIndex <
+                    reactantPatterns[reacRef.patternIndex].molecules().size()) {
+                const MolKey rk{reacRef.patternIndex, reacRef.moleculeIndex};
+                const MolKey pk{prodRef.patternIndex, prodRef.moleculeIndex};
+                reactantToProduct[rk] = pk;
+                productSurvivingReactants[prodRef.patternIndex].push_back(rk);
+            }
+        }
+
+        bool allSurvivingMapped =
+            !hasSurvivingReactant || productPatterns.empty() ||
+            !reactantToProduct.empty();
+        if (allSurvivingMapped && hasSurvivingReactant && !productPatterns.empty()) {
+            for (std::size_t pi = 0; pi < n && allSurvivingMapped; ++pi) {
+                for (std::size_t mi = 0; mi < reactantPatterns[pi].molecules().size(); ++mi) {
+                    if (!isReactantMolDeleted(pi, mi) &&
+                        reactantToProduct.find(MolKey{pi, mi}) ==
+                            reactantToProduct.end()) {
+                        allSurvivingMapped = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const bool hasProductFilters = std::any_of(
+            filters.begin(), filters.end(), [](const auto& f) { return f.products; });
+        if (!allSurvivingMapped) {
+            if (hasProductFilters && productPatterns.size() > 1) return 1.0;
+            // Conservative compartment fallback when provenance mappings are absent.
+            std::vector<std::pair<std::string, std::string>> survivingReactants;
+            std::vector<std::pair<std::string, std::string>> nonAddedProducts;
+            bool anyCompartment = false;
+            for (std::size_t pi = 0; pi < n; ++pi) {
+                const auto& pat = reactantPatterns[pi];
+                if (!pat.compartment().empty()) anyCompartment = true;
+                for (std::size_t mi = 0; mi < pat.molecules().size(); ++mi) {
+                    const auto& mol = pat.molecules()[mi];
+                    if (!mol.compartment.empty()) anyCompartment = true;
+                    if (!isReactantMolDeleted(pi, mi)) {
+                        survivingReactants.emplace_back(
+                            mol.moleculeType, effectivePatternCompartment(pat, mol));
+                    }
+                }
+            }
+            for (std::size_t pi = 0; pi < productPatterns.size(); ++pi) {
+                const auto& pat = productPatterns[pi];
+                if (!pat.compartment().empty()) anyCompartment = true;
+                for (std::size_t mi = 0; mi < pat.molecules().size(); ++mi) {
+                    const auto& mol = pat.molecules()[mi];
+                    if (!mol.compartment.empty()) anyCompartment = true;
+                    if (addedInProduct[pi].count(mi) == 0) {
+                        nonAddedProducts.emplace_back(
+                            mol.moleculeType, effectivePatternCompartment(pat, mol));
+                    }
+                }
+            }
+            if (anyCompartment) {
+                std::sort(survivingReactants.begin(), survivingReactants.end());
+                std::sort(nonAddedProducts.begin(), nonAddedProducts.end());
+                if (survivingReactants != nonAddedProducts) return 1.0;
+            }
+        }
+
+        using CompSig = std::pair<std::string, std::string>;
+        std::vector<std::vector<std::optional<CompSig>>> targetComp(n);
+        if (allSurvivingMapped && !productPatterns.empty()) {
+            for (std::size_t pi = 0; pi < n; ++pi) {
+                const std::size_t mc = reactantPatterns[pi].molecules().size();
+                targetComp[pi].resize(mc);
+                for (std::size_t mi = 0; mi < mc; ++mi) {
+                    const auto it = reactantToProduct.find(MolKey{pi, mi});
+                    if (it != reactantToProduct.end()) {
+                        const auto [pPatIdx, pMolIdx] = it->second;
+                        const auto& pPat = productPatterns[pPatIdx];
+                        const auto& pMol = pPat.molecules()[pMolIdx];
+                        const std::string speciesComp =
+                            (pPat.molecules().size() > 1 && pPat.compartmentIsPrefix())
+                                ? pPat.compartment()
+                                : std::string{};
+                        targetComp[pi][mi] = CompSig{
+                            effectivePatternCompartment(pPat, pMol), speciesComp};
+                    }
+                }
+            }
+        }
+
+        // Any reactant pattern bound to a scoped function is pinned.
+        std::vector<bool> pinned(n, false);
+        for (const auto& scope : localScopes) {
+            if (scope.side == PatternSide::Reactant && scope.patternIndex < n) {
+                pinned[scope.patternIndex] = true;
+            }
+        }
+
+        // Group isomorphic, unpinned reactant patterns into equivalence classes.
+        std::vector<std::vector<std::size_t>> classes;
+        std::vector<bool> assigned(n, false);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (assigned[i] || pinned[i]) continue;
+            std::vector<std::size_t> group = {i};
+            assigned[i] = true;
+            for (std::size_t j = i + 1; j < n; ++j) {
+                if (!assigned[j] && !pinned[j] &&
+                    wholeDeleted[i] == wholeDeleted[j] &&
+                    arePatternsIsomorphic(reactantPatterns[i], reactantPatterns[j])) {
+                    group.push_back(j);
+                    assigned[j] = true;
+                }
+            }
+            if (group.size() > 1) {
+                classes.push_back(std::move(group));
+            }
+        }
+        if (classes.empty()) return 1.0;
+
+        constexpr std::size_t kMaxIsosPerPair = 64;
+        std::vector<PatternIso> identities;
+        identities.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            identities.push_back(identityPatternIso(reactantPatterns[i]));
+        }
+        std::map<std::pair<std::size_t, std::size_t>, std::vector<PatternIso>> isosTable;
+        for (const auto& group : classes) {
+            for (const std::size_t a : group) {
+                for (const std::size_t b : group) {
+                    if (a == b) continue;
+                    isosTable[{a, b}] = enumeratePatternIsomorphisms(
+                        reactantPatterns[a], reactantPatterns[b], kMaxIsosPerPair);
+                }
+            }
+        }
+
+        struct CanonicalMutation {
+            MutationKind kind = MutationKind::ChangeState;
+            PatternSiteRef a;
+            PatternSiteRef b;
+            PatternMoleculeRef mol;
+            std::string newState;
+
+            bool operator==(const CanonicalMutation& other) const noexcept {
+                return kind == other.kind && a == other.a && b == other.b &&
+                       mol == other.mol && newState == other.newState;
+            }
+            bool operator<(const CanonicalMutation& other) const noexcept {
+                if (kind != other.kind) return kind < other.kind;
+                if (!(a == other.a)) return a < other.a;
+                if (!(b == other.b)) return b < other.b;
+                if (mol.side != other.mol.side) return mol.side < other.mol.side;
+                if (mol.patternIndex != other.mol.patternIndex) {
+                    return mol.patternIndex < other.mol.patternIndex;
+                }
+                if (mol.moleculeIndex != other.mol.moleculeIndex) {
+                    return mol.moleculeIndex < other.mol.moleculeIndex;
+                }
+                return newState < other.newState;
+            }
+        };
+
+        const auto canonicalizeMutations =
+            [&](const std::vector<std::size_t>& perm,
+                const std::vector<const PatternIso*>& phi) {
+                const auto mapSite = [&](PatternSiteRef ref) {
+                    if (ref.side == PatternSide::Reactant && ref.patternIndex < n) {
+                        const std::size_t p = ref.patternIndex;
+                        const std::size_t m = ref.moleculeIndex;
+                        const std::size_t s = ref.siteIndex;
+                        const auto& iso = *phi[p];
+                        if (m < iso.molMap.size() && m < iso.siteMap.size() &&
+                            s < iso.siteMap[m].size()) {
+                            ref.patternIndex = perm[p];
+                            ref.moleculeIndex = iso.molMap[m];
+                            ref.siteIndex = iso.siteMap[m][s];
+                        }
+                    }
+                    return ref;
+                };
+                const auto mapMol = [&](PatternMoleculeRef ref) {
+                    if (ref.side == PatternSide::Reactant && ref.patternIndex < n) {
+                        const std::size_t p = ref.patternIndex;
+                        const std::size_t m = ref.moleculeIndex;
+                        const auto& iso = *phi[p];
+                        if (m < iso.molMap.size()) {
+                            ref.patternIndex = perm[p];
+                            ref.moleculeIndex = iso.molMap[m];
+                        }
+                    }
+                    return ref;
+                };
+                std::vector<CanonicalMutation> out;
+                out.reserve(mutations.size());
+                for (const auto& m : mutations) {
+                    CanonicalMutation cm;
+                    cm.kind = m.kind;
+                    switch (m.kind) {
+                    case MutationKind::AddBond:
+                    case MutationKind::DeleteBond: {
+                        auto sa = mapSite(m.source);
+                        auto sb = mapSite(m.partner);
+                        if (sb < sa) std::swap(sa, sb);
+                        cm.a = sa;
+                        cm.b = sb;
+                        break;
+                    }
+                    case MutationKind::ChangeState:
+                        cm.a = mapSite(m.source);
+                        cm.newState = m.newState;
+                        break;
+                    case MutationKind::DeleteMolecule:
+                        cm.mol = mapMol(m.molecule);
+                        break;
+                    case MutationKind::AddMolecule:
+                        cm.mol = m.molecule;
+                        break;
+                    }
+                    out.push_back(std::move(cm));
+                }
+                std::sort(out.begin(), out.end());
+                return out;
+            };
+
+        const auto filtersInvariant =
+            [&](const std::vector<std::size_t>& perm,
+                const std::vector<std::size_t>& permProd) -> bool {
+                if (filters.empty()) return true;
+                std::vector<bool> matched(filters.size(), false);
+                for (const auto& f : filters) {
+                    std::size_t mappedIndex = f.patternIndex;
+                    if (f.products) {
+                        if (f.patternIndex < permProd.size()) {
+                            mappedIndex = permProd[f.patternIndex];
+                        }
+                    } else if (f.patternIndex < n) {
+                        mappedIndex = perm[f.patternIndex];
+                    }
+                    bool found = false;
+                    for (std::size_t j = 0; j < filters.size(); ++j) {
+                        if (matched[j]) continue;
+                        const auto& g = filters[j];
+                        if (g.include == f.include && g.products == f.products &&
+                            g.patternIndex == mappedIndex &&
+                            filterPatternListsMatch(f.patterns, g.patterns)) {
+                            matched[j] = true;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) return false;
+                }
+                return true;
+            };
+
+        std::vector<std::size_t> identity(n);
+        std::iota(identity.begin(), identity.end(), 0);
+        std::vector<const PatternIso*> idPhi(n);
+        for (std::size_t i = 0; i < n; ++i) idPhi[i] = &identities[i];
+        const auto baseMutations = canonicalizeMutations(identity, idPhi);
+
+        const auto validateAssignment =
+            [&](const std::vector<std::size_t>& perm,
+                const std::vector<const PatternIso*>& phi) -> bool {
+                if (allSurvivingMapped && !productPatterns.empty()) {
+                    for (std::size_t pi = 0; pi < n; ++pi) {
+                        if (perm[pi] == pi) continue;
+                        const auto& iso = *phi[pi];
+                        const std::size_t mc = reactantPatterns[pi].molecules().size();
+                        for (std::size_t mi = 0; mi < mc; ++mi) {
+                            if (targetComp[pi][mi] !=
+                                targetComp[perm[pi]][iso.molMap[mi]]) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+
+                std::vector<std::size_t> permProd(productPatterns.size());
+                std::iota(permProd.begin(), permProd.end(), 0);
+                if (productPatterns.size() > 1 && allSurvivingMapped) {
+                    const std::size_t m = productPatterns.size();
+                    std::vector<bool> usedProd(m, false);
+                    for (std::size_t p = 0; p < m; ++p) {
+                        if (productSurvivingReactants[p].empty()) {
+                            permProd[p] = p;
+                            usedProd[p] = true;
+                        }
+                    }
+                    for (std::size_t p = 0; p < m; ++p) {
+                        if (productSurvivingReactants[p].empty()) continue;
+                        std::optional<std::size_t> destP;
+                        for (const auto& [rPat, rMol] : productSurvivingReactants[p]) {
+                            const MolKey mappedKey{
+                                perm[rPat], phi[rPat]->molMap[rMol]};
+                            const auto it = reactantToProduct.find(mappedKey);
+                            if (it == reactantToProduct.end()) return false;
+                            const std::size_t targetP = it->second.first;
+                            if (!destP.has_value()) {
+                                destP = targetP;
+                            } else if (*destP != targetP) {
+                                return false;
+                            }
+                        }
+                        if (!destP.has_value() || *destP >= m || usedProd[*destP]) {
+                            return false;
+                        }
+                        permProd[p] = *destP;
+                        usedProd[*destP] = true;
+                    }
+                }
+
+                for (const auto& scope : localScopes) {
+                    if (scope.side == PatternSide::Product &&
+                        scope.patternIndex < permProd.size() &&
+                        permProd[scope.patternIndex] != scope.patternIndex) {
+                        return false;
+                    }
+                }
+
+                if (!filtersInvariant(perm, permProd)) return false;
+                return canonicalizeMutations(perm, phi) == baseMutations;
+            };
+
+        const auto permIsAutomorphism =
+            [&](const std::vector<std::size_t>& perm) -> bool {
+                std::vector<std::size_t> moved;
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (perm[i] != i) moved.push_back(i);
+                }
+                if (moved.empty()) return true;
+                std::vector<const PatternIso*> phi = idPhi;
+                const auto searchPhi =
+                    [&](const auto& self, std::size_t idx) -> bool {
+                        if (idx == moved.size()) {
+                            return validateAssignment(perm, phi);
+                        }
+                        const std::size_t r = moved[idx];
+                        const auto it = isosTable.find({r, perm[r]});
+                        if (it == isosTable.end() || it->second.empty()) {
+                            return false;
+                        }
+                        for (const auto& candidate : it->second) {
+                            phi[r] = &candidate;
+                            if (self(self, idx + 1)) return true;
+                        }
+                        phi[r] = &identities[r];
+                        return false;
+                    };
+                return searchPhi(searchPhi, 0);
+            };
+
+        std::size_t automorphisms = 0;
+        std::vector<std::size_t> perm = identity;
+        const auto search = [&](const auto& self, std::size_t classIdx) -> void {
+            if (classIdx == classes.size()) {
+                if (permIsAutomorphism(perm)) {
+                    ++automorphisms;
+                }
+                return;
+            }
+            const auto& group = classes[classIdx];
+            auto target = group;
+            do {
+                for (std::size_t k = 0; k < group.size(); ++k) {
+                    perm[group[k]] = target[k];
+                }
+                self(self, classIdx + 1);
+            } while (std::next_permutation(target.begin(), target.end()));
+            for (const std::size_t idx : group) {
+                perm[idx] = idx;
+            }
+        };
+        search(search, 0);
+        return automorphisms > 1 ? (1.0 / static_cast<double>(automorphisms)) : 1.0;
+    } catch (...) {
+        return 1.0;
+    }
 }
 
 } // namespace bng::compile

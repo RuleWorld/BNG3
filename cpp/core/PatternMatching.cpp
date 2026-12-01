@@ -158,23 +158,30 @@ std::size_t countPatternMatches(const BNGcore::PatternGraph& pattern,
 
 std::size_t countPatternMatches(const ast::SpeciesGraph& patternSpecies,
                                 const BNGcore::PatternGraph& target) {
+    if (patternSpecies.isCompartmentPrefix() &&
+        !patternSpecies.getCompartment().empty()) {
+        const auto& requiredComp = patternSpecies.getCompartment();
+        bool anyTargetMatchesComp = false;
+        for (auto it = target.begin(); it != target.end(); ++it) {
+            if (isMoleculeNode(**it) && (*it)->get_compartment() == requiredComp) {
+                anyTargetMatchesComp = true;
+                break;
+            }
+        }
+        if (!anyTargetMatchesComp) {
+            return 0;
+        }
+    }
     return countPatternMatches(patternSpecies.getGraph(), target);
 }
 
-std::size_t countPatternMatchesForScopedMolecule(
-    const ast::SpeciesGraph& patternSpecies,
-    const ast::SpeciesGraph& species,
-    const BNGcore::Node* scopedMolecule) {
-    return countPatternMatchesForScopedMolecule(
-        patternSpecies, species.getGraph(), scopedMolecule);
-}
+namespace {
 
-std::size_t countPatternMatchesForScopedMolecule(
-    const ast::SpeciesGraph& patternSpecies,
+std::size_t countPatternMatchesForScopedMoleculeImpl(
+    const BNGcore::PatternGraph& pattern,
     const BNGcore::PatternGraph& target,
     const BNGcore::Node* scopedMolecule) {
     if (scopedMolecule == nullptr) return 0;
-    const auto& pattern = patternSpecies.getGraph();
     if (pattern.empty() || target.empty()) return 0;
 
     BNGcore::Node* firstPatternMolecule = nullptr;
@@ -211,6 +218,43 @@ std::size_t countPatternMatchesForScopedMolecule(
         uniqueEmbeddings.insert(std::move(key));
     }
     return uniqueEmbeddings.size();
+}
+
+} // namespace
+
+std::size_t countPatternMatchesForScopedMolecule(
+    const ast::SpeciesGraph& patternSpecies,
+    const ast::SpeciesGraph& species,
+    const BNGcore::Node* scopedMolecule) {
+    if (patternSpecies.isCompartmentPrefix() &&
+        !patternSpecies.getCompartment().empty() &&
+        species.getCompartment() != patternSpecies.getCompartment()) {
+        return 0;
+    }
+    return countPatternMatchesForScopedMoleculeImpl(
+        patternSpecies.getGraph(), species.getGraph(), scopedMolecule);
+}
+
+std::size_t countPatternMatchesForScopedMolecule(
+    const ast::SpeciesGraph& patternSpecies,
+    const BNGcore::PatternGraph& target,
+    const BNGcore::Node* scopedMolecule) {
+    if (patternSpecies.isCompartmentPrefix() &&
+        !patternSpecies.getCompartment().empty()) {
+        const auto& requiredComp = patternSpecies.getCompartment();
+        bool anyTargetMatchesComp = false;
+        for (auto it = target.begin(); it != target.end(); ++it) {
+            if (isMoleculeNode(**it) && (*it)->get_compartment() == requiredComp) {
+                anyTargetMatchesComp = true;
+                break;
+            }
+        }
+        if (!anyTargetMatchesComp) {
+            return 0;
+        }
+    }
+    return countPatternMatchesForScopedMoleculeImpl(
+        patternSpecies.getGraph(), target, scopedMolecule);
 }
 
 } // namespace bng::core

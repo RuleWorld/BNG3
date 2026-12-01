@@ -1,5 +1,9 @@
+#include <algorithm>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 #include "observable.hh"
 #include "compartment.hh"
 #include "../NFfunction/NFfunction.hh"
@@ -21,6 +25,214 @@ Compartment *complexSpeciesCompartment(const list<Molecule *> &members)
 		if (first == nullptr) first = c;
 	}
 	return first;
+}
+
+bool matchesNodeLocalConstraints(
+	TemplateMolecule *tm,
+	const TemplateMolecule::RootLocalConstraints &lc,
+	Molecule *mol)
+{
+	if (tm == nullptr || mol == nullptr || !mol->isAlive()) return false;
+	if (mol->getMoleculeType() != tm->getMoleculeType()) return false;
+	if (!lc.compartment.empty()) {
+		Compartment *c = mol->getCompartment();
+		if (c == nullptr || c->getId() != lc.compartment) return false;
+	}
+	for (int compIdx : lc.empty) {
+		if (mol->isBindingSiteBonded(compIdx)) return false;
+	}
+	for (int compIdx : lc.occupied) {
+		if (!mol->isBindingSiteBonded(compIdx)) return false;
+	}
+	for (const auto &st : lc.states) {
+		if (mol->getComponentState(st.first) != st.second) return false;
+	}
+	for (const auto &ex : lc.exclusions) {
+		if (mol->getComponentState(ex.first) == ex.second) return false;
+	}
+	if (!lc.symmetric.empty()) {
+		MoleculeType *mt = mol->getMoleculeType();
+		vector<int> usedSites;
+		usedSites.reserve(lc.symmetric.size());
+		std::function<bool(size_t)> matchSym = [&](size_t idx) -> bool {
+			if (idx == lc.symmetric.size()) return true;
+			const auto &sym = lc.symmetric[idx];
+			int *eqComps = nullptr;
+			int nEq = 0;
+			mt->getEquivalencyClass(eqComps, nEq, sym.component_name);
+			for (int i = 0; i < nEq; ++i) {
+				const int cIdx = eqComps[i];
+				if (std::find(usedSites.begin(), usedSites.end(), cIdx) != usedSites.end()) continue;
+				if (sym.bond_state == TemplateMolecule::EMPTY && mol->isBindingSiteBonded(cIdx)) continue;
+				if (sym.bond_state == TemplateMolecule::OCCUPIED && !mol->isBindingSiteBonded(cIdx)) continue;
+				if (sym.state_constraint != TemplateMolecule::NO_CONSTRAINT &&
+				    mol->getComponentState(cIdx) != sym.state_constraint) continue;
+				usedSites.push_back(cIdx);
+				if (matchSym(idx + 1)) return true;
+				usedSites.pop_back();
+			}
+			return false;
+		};
+		if (!matchSym(0)) return false;
+	}
+	return true;
+}
+
+int countTemplateMatchesRootedAt(
+	TemplateMolecule *rootTm,
+	Molecule *rootMol,
+	const list<Molecule *> *knownComplexMembers = nullptr)
+{
+	if (rootTm == nullptr || rootMol == nullptr || !rootMol->isAlive()) return 0;
+	if (rootMol->getMoleculeType() != rootTm->getMoleculeType()) return 0;
+
+	// Fast path for single-molecule or strictly bonded templates with no connectedTo edges.
+	auto matchSingleBoolean = [&]() -> int {
+		bool usedCompiledSimple = false;
+		bool matched = rootTm->matchesCompiledSimple(rootMol, usedCompiledSimple);
+		if (!usedCompiledSimple) matched = rootTm->compare(rootMol);
+		return matched ? 1 : 0;
+	};
+	if (rootTm->getN_connectedTo() == 0 &&
+	    rootTm->getBondConstraintCount() == 0 &&
+	    rootTm->getN_symCompBonds() == 0) {
+		return matchSingleBoolean();
+	}
+
+	vector<TemplateMolecule *> allTms;
+	TemplateMolecule::traverse(rootTm, allTms, TemplateMolecule::FIND_ALL);
+	bool anyConnectedTo = false;
+	for (TemplateMolecule *tm : allTms) {
+		if (tm != nullptr && tm->getN_connectedTo() > 0) {
+			anyConnectedTo = true;
+			break;
+		}
+	}
+	if (!anyConnectedTo) {
+		return matchSingleBoolean();
+	}
+
+	struct BondedComponent {
+		vector<TemplateMolecule *> tms;
+		vector<TemplateMolecule::RootLocalConstraints> lcs;
+		unordered_map<TemplateMolecule *, size_t> indexOf;
+	};
+	vector<BondedComponent> components;
+	unordered_set<TemplateMolecule *> visitedTms;
+	auto addComponentFrom = [&](TemplateMolecule *seed) -> bool {
+		BondedComponent comp;
+		TemplateMolecule::traverse(seed, comp.tms, TemplateMolecule::SKIP_CONNECTED_TO);
+		comp.lcs.resize(comp.tms.size());
+		for (size_t i = 0; i < comp.tms.size(); ++i) {
+			TemplateMolecule *tm = comp.tms[i];
+			visitedTms.insert(tm);
+			comp.indexOf[tm] = i;
+			if (!tm->collectRootLocalConstraints(comp.lcs[i])) return false;
+			for (const auto &sym : comp.lcs[i].symmetric) {
+				if (sym.partner != nullptr) return false;
+			}
+		}
+		components.push_back(std::move(comp));
+		return true;
+	};
+	if (!addComponentFrom(rootTm)) return matchSingleBoolean();
+	for (TemplateMolecule *tm : allTms) {
+		if (tm == nullptr || visitedTms.count(tm) != 0) continue;
+		if (!addComponentFrom(tm)) return matchSingleBoolean();
+	}
+	if (components.size() <= 1) return matchSingleBoolean();
+
+	auto matchComponent = [&](const BondedComponent &comp,
+	                          Molecule *startMol,
+	                          const unordered_set<Molecule *> &globallyUsed,
+	                          vector<Molecule *> &assigned) -> bool {
+		assigned.assign(comp.tms.size(), nullptr);
+		if (startMol == nullptr || !startMol->isAlive() || globallyUsed.count(startMol) != 0) {
+			return false;
+		}
+		if (!matchesNodeLocalConstraints(comp.tms[0], comp.lcs[0], startMol)) return false;
+		assigned[0] = startMol;
+		if (comp.tms.size() == 1 && comp.lcs[0].bonds.empty()) return true;
+
+		unordered_set<Molecule *> localUsed;
+		localUsed.insert(startMol);
+		vector<size_t> queue{0};
+		for (size_t head = 0; head < queue.size(); ++head) {
+			const size_t u = queue[head];
+			Molecule *mu = assigned[u];
+			for (const auto &bond : comp.lcs[u].bonds) {
+				if (!mu->isBindingSiteBonded(bond.component)) return false;
+				Molecule *mv = mu->getBondedMolecule(bond.component);
+				const int partnerSite = mu->getBondedMoleculeBindingSiteIndex(bond.component);
+				if (mv == nullptr || !mv->isAlive()) return false;
+				if (!bond.partner_component_symmetric && bond.partner_component >= 0 &&
+				    partnerSite != bond.partner_component) {
+					return false;
+				}
+				if (bond.partner_component_symmetric && !bond.partner_component_name.empty()) {
+					int *eqComps = nullptr;
+					int nEq = 0;
+					mv->getMoleculeType()->getEquivalencyClass(eqComps, nEq, bond.partner_component_name);
+					bool inClass = false;
+					for (int ei = 0; ei < nEq; ++ei) {
+						if (eqComps[ei] == partnerSite) { inClass = true; break; }
+					}
+					if (!inClass) return false;
+				}
+				auto vit = comp.indexOf.find(bond.partner);
+				if (vit == comp.indexOf.end()) return false;
+				const size_t v = vit->second;
+				if (assigned[v] != nullptr) {
+					if (assigned[v] != mv) return false;
+				} else {
+					if (globallyUsed.count(mv) != 0 || localUsed.count(mv) != 0) return false;
+					if (!matchesNodeLocalConstraints(comp.tms[v], comp.lcs[v], mv)) return false;
+					assigned[v] = mv;
+					localUsed.insert(mv);
+					queue.push_back(v);
+				}
+			}
+		}
+		return true;
+	};
+
+	unordered_set<Molecule *> used;
+	vector<Molecule *> assigned0;
+	if (!matchComponent(components[0], rootMol, used, assigned0)) return 0;
+	for (Molecule *m : assigned0) used.insert(m);
+
+	list<Molecule *> localComplexMols;
+	const list<Molecule *> *complexMolsPtr = knownComplexMembers;
+	if (complexMolsPtr == nullptr) {
+		System *sys = rootMol->getMoleculeType()->getSystem();
+		if (sys != nullptr && sys->isUsingComplex() && rootMol->getComplex() != nullptr) {
+			complexMolsPtr = &(rootMol->getComplex()->complexMembers);
+		} else {
+			rootMol->traverseBondedNeighborhood(localComplexMols, ReactionClass::NO_LIMIT);
+			complexMolsPtr = &localComplexMols;
+		}
+	}
+
+	int totalEmbeddings = 0;
+	std::function<void(size_t)> dfs = [&](size_t compIdx) {
+		if (compIdx == components.size()) {
+			++totalEmbeddings;
+			return;
+		}
+		const auto &comp = components[compIdx];
+		MoleculeType *targetType = comp.tms[0]->getMoleculeType();
+		vector<Molecule *> assigned;
+		for (Molecule *cand : *complexMolsPtr) {
+			if (cand == nullptr || !cand->isAlive() || used.count(cand) != 0) continue;
+			if (cand->getMoleculeType() != targetType) continue;
+			if (!matchComponent(comp, cand, used, assigned)) continue;
+			for (Molecule *m : assigned) used.insert(m);
+			dfs(compIdx + 1);
+			for (Molecule *m : assigned) used.erase(m);
+		}
+	};
+	dfs(1);
+	return totalEmbeddings;
 }
 
 } // namespace
@@ -416,12 +628,9 @@ int MoleculesObservable::isObservable(Molecule *m) const
 				spComp != termSpeciesCompartments[t]) {
 				continue;
 			}
-			bool usedCompiledSimple = false;
-			bool matched = templateMolecules[t]->matchesCompiledSimple(
-					m, usedCompiledSimple);
-			if (!usedCompiledSimple) matched = templateMolecules[t]->compare(m);
-			if (matched) {
-				matches += m->getPopulation();
+			const int count = countTemplateMatchesRootedAt(templateMolecules[t], m);
+			if (count > 0) {
+				matches += count * m->getPopulation();
 			}
 		}
 		return matches;
@@ -443,11 +652,9 @@ int MoleculesObservable::isObservable(Molecule *m) const
 
 		int groupMatches = 0;
 		for (int k = t; k < end; ++k) {
-			bool usedCompiledSimple = false;
-			bool matched = templateMolecules[k]->matchesCompiledSimple(m, usedCompiledSimple);
-			if (!usedCompiledSimple) matched = templateMolecules[k]->compare(m);
-			if (matched) {
-				groupMatches += m->getPopulation();
+			const int count = countTemplateMatchesRootedAt(templateMolecules[k], m);
+			if (count > 0) {
+				groupMatches += count * m->getPopulation();
 			}
 		}
 		const int aut = (templateAutomorphisms[t] > 0) ? templateAutomorphisms[t] : 1;
@@ -510,12 +717,10 @@ int MoleculesObservable::isObservableMembers(const list<Molecule *> &members) co
 		int popMatches = 0;
 		for (int k = t; k < end; ++k) {
 			for (auto molIter = members.begin(); molIter != members.end(); ++molIter) {
-				bool usedCompiledSimple = false;
-				bool matched = templateMolecules[k]->matchesCompiledSimple(*molIter, usedCompiledSimple);
-				if (!usedCompiledSimple) matched = templateMolecules[k]->compare(*molIter);
-				if (matched) {
-					rawMatches++;
-					popMatches += (*molIter)->getPopulation();
+				const int count = countTemplateMatchesRootedAt(templateMolecules[k], *molIter, &members);
+				if (count > 0) {
+					rawMatches += count;
+					popMatches += count * (*molIter)->getPopulation();
 				}
 			}
 		}
