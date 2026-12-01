@@ -2442,6 +2442,492 @@ def _rewrite_mass_action_symbols(
     return result
 
 
+def _ast_is_number(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(
+        node.value, (int, float)
+    ) and not isinstance(node.value, bool)
+
+
+def _ast_is_const(node: ast.AST, target: float) -> bool:
+    return _ast_is_number(node) and node.value == target
+
+
+def _ast_num(value: object) -> ast.Constant:
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
+        return ast.Constant(value=int(value))
+    return ast.Constant(value=value)
+
+
+def _ast_neg(node: ast.expr) -> ast.expr:
+    if _ast_is_number(node):
+        return _ast_num(-node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return node.operand
+    return ast.UnaryOp(op=ast.USub(), operand=node)
+
+
+def _ast_add(left: ast.expr, right: ast.expr) -> ast.expr:
+    if _ast_is_const(left, 0):
+        return right
+    if _ast_is_const(right, 0):
+        return left
+    if _ast_is_number(left) and _ast_is_number(right):
+        return _ast_num(left.value + right.value)
+    if isinstance(right, ast.UnaryOp) and isinstance(right.op, ast.USub):
+        return ast.BinOp(left=left, op=ast.Sub(), right=right.operand)
+    return ast.BinOp(left=left, op=ast.Add(), right=right)
+
+
+def _ast_mul(left: ast.expr, right: ast.expr) -> ast.expr:
+    if _ast_is_const(left, 0) or _ast_is_const(right, 0):
+        return ast.Constant(value=0)
+    if _ast_is_const(left, 1):
+        return right
+    if _ast_is_const(right, 1):
+        return left
+    if _ast_is_const(left, -1):
+        return _ast_neg(right)
+    if _ast_is_const(right, -1):
+        return _ast_neg(left)
+    if _ast_is_number(left) and _ast_is_number(right):
+        return _ast_num(left.value * right.value)
+    return ast.BinOp(left=left, op=ast.Mult(), right=right)
+
+
+def _ast_div(left: ast.expr, right: ast.expr) -> ast.expr:
+    if _ast_is_const(left, 0):
+        return ast.Constant(value=0)
+    if _ast_is_const(right, 1):
+        return left
+    if _ast_is_const(right, -1):
+        return _ast_neg(left)
+    return ast.BinOp(left=left, op=ast.Div(), right=right)
+
+
+def _ast_pow(base: ast.expr, exp: ast.expr) -> ast.expr:
+    if _ast_is_const(exp, 1):
+        return base
+    if _ast_is_const(exp, 0):
+        return ast.Constant(value=1)
+    return ast.BinOp(left=base, op=ast.Pow(), right=exp)
+
+
+def _ast_literal_int(node: ast.AST) -> Optional[int]:
+    """Return an exact integer only for a pure literal numeric expression."""
+
+    def eval_literal(current: ast.AST) -> Optional[float]:
+        if _ast_is_number(current):
+            return float(current.value)
+        if isinstance(current, ast.UnaryOp):
+            operand = eval_literal(current.operand)
+            if operand is None:
+                return None
+            if isinstance(current.op, ast.UAdd):
+                return operand
+            if isinstance(current.op, ast.USub):
+                return -operand
+            return None
+        if isinstance(current, ast.BinOp):
+            left = eval_literal(current.left)
+            right = eval_literal(current.right)
+            if left is None or right is None:
+                return None
+            if isinstance(current.op, ast.Add):
+                return left + right
+            if isinstance(current.op, ast.Sub):
+                return left - right
+            if isinstance(current.op, ast.Mult):
+                return left * right
+            if isinstance(current.op, ast.Div):
+                return None if right == 0 else left / right
+            if isinstance(current.op, ast.Pow):
+                if abs(right) > 20:
+                    return None
+                return left**right
+            return None
+        return None
+
+    value = eval_literal(node)
+    if value is None or not math.isfinite(value) or not value.is_integer():
+        return None
+    return int(value)
+
+
+def _scale_ast_by_volume(
+    expr: ast.expr, vol_exp: int, vol_name: Optional[str]
+) -> ast.expr:
+    if vol_exp == 0 or not vol_name:
+        return expr
+    vol_node: ast.expr = ast.Name(id=vol_name, ctx=ast.Load())
+    if vol_exp != 1:
+        vol_node = _ast_pow(vol_node, ast.Constant(value=vol_exp))
+    return _ast_mul(expr, vol_node)
+
+
+def _poly_add_term(
+    target: Dict[Tuple[Tuple[str, int], ...], Tuple[ast.expr, int]],
+    monomial: Tuple[Tuple[str, int], ...],
+    coeff: ast.expr,
+    vol_exp: int,
+    rxn_vol_name: Optional[str],
+) -> None:
+    if _ast_is_const(coeff, 0):
+        return
+    existing = target.get(monomial)
+    if existing is None:
+        target[monomial] = (coeff, vol_exp)
+        return
+    prev_coeff, prev_vol = existing
+    if prev_vol == vol_exp:
+        combined = _ast_add(prev_coeff, coeff)
+        common_vol = prev_vol
+    else:
+        common_vol = min(prev_vol, vol_exp)
+        scaled_prev = _scale_ast_by_volume(
+            prev_coeff, prev_vol - common_vol, rxn_vol_name
+        )
+        scaled_new = _scale_ast_by_volume(coeff, vol_exp - common_vol, rxn_vol_name)
+        combined = _ast_add(scaled_prev, scaled_new)
+    if _ast_is_const(combined, 0):
+        target.pop(monomial, None)
+    else:
+        target[monomial] = (combined, common_vol)
+
+
+def _poly_mul(
+    left: Dict[Tuple[Tuple[str, int], ...], Tuple[ast.expr, int]],
+    right: Dict[Tuple[Tuple[str, int], ...], Tuple[ast.expr, int]],
+    rxn_vol_name: Optional[str],
+    max_terms: int = 64,
+) -> Optional[Dict[Tuple[Tuple[str, int], ...], Tuple[ast.expr, int]]]:
+    if not left or not right:
+        return {}
+    if len(left) * len(right) > max_terms:
+        return None
+    result: Dict[Tuple[Tuple[str, int], ...], Tuple[ast.expr, int]] = {}
+    for m_left, (c_left, v_left) in left.items():
+        for m_right, (c_right, v_right) in right.items():
+            if not m_left:
+                merged = m_right
+            elif not m_right:
+                merged = m_left
+            else:
+                counts: Dict[str, int] = dict(m_left)
+                for var, exp in m_right:
+                    counts[var] = counts.get(var, 0) + exp
+                merged = tuple(sorted(counts.items()))
+            _poly_add_term(
+                result,
+                merged,
+                _ast_mul(c_left, c_right),
+                v_left + v_right,
+                rxn_vol_name,
+            )
+            if len(result) > max_terms:
+                return None
+    return result
+
+
+def _parse_expr_to_poly(
+    expression: str,
+    *,
+    state_vars: Set[str],
+    amt_token_to_var: Mapping[str, str] = (),  # type: ignore[assignment]
+    conc_call_to_var_comp: Mapping[str, Tuple[str, str]] = (),  # type: ignore[assignment]
+    rxn_comp_id: str = "",
+    rxn_vol_name: Optional[str] = None,
+    max_terms: int = 64,
+) -> Optional[Dict[Tuple[Tuple[str, int], ...], Tuple[ast.expr, int]]]:
+    """Expand an arithmetic expression into an exact polynomial over state variables.
+
+    Returns a mapping ``monomial -> (coeff_ast, rxn_vol_exp)`` representing
+    ``sum(coeff_ast * rxn_vol**rxn_vol_exp * prod(var**exp))``.  Returns ``None``
+    whenever the expression is not algebraically a polynomial in ``state_vars``
+    (for example rational denominators depending on species, transcendental
+    functions of species, or non-integer/symbolic exponents of species).
+    """
+
+    normalized = str(expression or "").replace("^", "**")
+    if not normalized.strip():
+        return None
+    try:
+        tree = ast.parse(normalized, mode="eval").body
+    except SyntaxError:
+        return None
+
+    amt_map = dict(amt_token_to_var) if amt_token_to_var else {}
+    conc_map = dict(conc_call_to_var_comp) if conc_call_to_var_comp else {}
+
+    def contains_state(node: ast.AST) -> bool:
+        for child in ast.walk(node):
+            if isinstance(child, ast.Name):
+                if child.id in state_vars or child.id in amt_map:
+                    return True
+            elif isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                fname = child.func.id
+                if fname.lower() in conc_map or fname in state_vars:
+                    return True
+        return False
+
+    def walk(
+        node: ast.AST,
+    ) -> Optional[Dict[Tuple[Tuple[str, int], ...], Tuple[ast.expr, int]]]:
+        if _ast_is_number(node):
+            if node.value == 0:
+                return {}
+            return {(): (node, 0)}  # type: ignore[dict-item]
+        if isinstance(node, ast.Name):
+            if rxn_vol_name and node.id == rxn_vol_name:
+                return {(): (ast.Constant(value=1), 1)}
+            if node.id in amt_map:
+                return {((amt_map[node.id], 1),): (ast.Constant(value=1), 0)}
+            if node.id in state_vars:
+                return {((node.id, 1),): (ast.Constant(value=1), 0)}
+            return {(): (node, 0)}
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and not node.keywords:
+                fname = node.func.id
+                if not node.args and fname.lower() in conc_map:
+                    var, comp_id = conc_map[fname.lower()]
+                    if (
+                        comp_id
+                        and rxn_comp_id
+                        and comp_id == rxn_comp_id
+                        and rxn_vol_name
+                    ):
+                        return {((var, 1),): (ast.Constant(value=1), -1)}
+                    if comp_id:
+                        comp_vol = ast.Name(
+                            id=f"__compartment_{standardize_name(comp_id)}__",
+                            ctx=ast.Load(),
+                        )
+                        return {
+                            ((var, 1),): (
+                                ast.BinOp(
+                                    left=ast.Constant(value=1),
+                                    op=ast.Div(),
+                                    right=comp_vol,
+                                ),
+                                0,
+                            )
+                        }
+                    return {((var, 1),): (ast.Constant(value=1), 0)}
+                if fname == "pow" and len(node.args) == 2:
+                    return walk_pow(node.args[0], node.args[1], node)
+                if not node.args and fname in state_vars:
+                    return {((fname, 1),): (ast.Constant(value=1), 0)}
+            if contains_state(node):
+                return None
+            return {(): (node, 0)}
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.UAdd):
+                return walk(node.operand)
+            if isinstance(node.op, ast.USub):
+                sub = walk(node.operand)
+                if sub is None:
+                    return None
+                return {m: (_ast_neg(c), v) for m, (c, v) in sub.items()}
+            return None if contains_state(node) else {(): (node, 0)}
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                left = walk(node.left)
+                right = walk(node.right)
+                if left is None or right is None:
+                    return None
+                result: Dict[Tuple[Tuple[str, int], ...], Tuple[ast.expr, int]] = dict(
+                    left
+                )
+                is_sub = isinstance(node.op, ast.Sub)
+                for m, (c, v) in right.items():
+                    _poly_add_term(
+                        result,
+                        m,
+                        _ast_neg(c) if is_sub else c,
+                        v,
+                        rxn_vol_name,
+                    )
+                    if len(result) > max_terms:
+                        return None
+                return result
+            if isinstance(node.op, ast.Mult):
+                left = walk(node.left)
+                right = walk(node.right)
+                if left is None or right is None:
+                    return None
+                return _poly_mul(left, right, rxn_vol_name, max_terms=max_terms)
+            if isinstance(node.op, ast.Div):
+                left = walk(node.left)
+                right = walk(node.right)
+                if left is None or right is None or len(right) != 1:
+                    return None
+                m_right, (c_right, v_right) = next(iter(right.items()))
+                if m_right != ():
+                    return None
+                return {
+                    m: (_ast_div(c_left, c_right), v_left - v_right)
+                    for m, (c_left, v_left) in left.items()
+                }
+            if isinstance(node.op, ast.Pow):
+                return walk_pow(node.left, node.right, node)
+            return None
+        return None
+
+    def walk_pow(
+        base_node: ast.expr, exp_node: ast.expr, orig_node: ast.expr
+    ) -> Optional[Dict[Tuple[Tuple[str, int], ...], Tuple[ast.expr, int]]]:
+        p_base = walk(base_node)
+        p_exp = walk(exp_node)
+        if p_base is None or p_exp is None:
+            return None
+        if any(m != () for m in p_exp):
+            return None
+        base_has_state = any(m != () for m in p_base)
+        if not base_has_state:
+            int_exp = _ast_literal_int(exp_node)
+            if int_exp is not None and len(p_base) == 1 and () in p_base:
+                c_base, v_base = p_base[()]
+                if _ast_is_const(c_base, 1):
+                    return {(): (ast.Constant(value=1), v_base * int_exp)}
+                if v_base != 0:
+                    return {(): (_ast_pow(c_base, exp_node), v_base * int_exp)}
+            return {(): (orig_node, 0)}
+        int_exp = _ast_literal_int(exp_node)
+        if int_exp is None or int_exp < 0 or int_exp > 6:
+            return None
+        if int_exp == 0:
+            return {(): (ast.Constant(value=1), 0)}
+        acc = p_base
+        for _ in range(int_exp - 1):
+            acc = _poly_mul(acc, p_base, rxn_vol_name, max_terms=max_terms)  # type: ignore[assignment]
+            if acc is None:
+                return None
+        return acc
+
+    return walk(tree)
+
+
+def _extract_symbolic_mass_action_rate(
+    converted_full: str,
+    reaction: SBMLReaction,
+    model: SBMLModel,
+    reactants: Sequence[str],
+    *,
+    species_map: Mapping[str, str],
+    product_counts: Mapping[str, int],
+    reactant_structures: Optional[Mapping[str, Species]],
+    product_structures: Optional[Mapping[str, Species]],
+    assignment_rule_variables: Set[str],
+) -> Tuple[Optional[str], bool]:
+    """Symbolically classify and factor an elementary SBML mass-action law.
+
+    Returns ``(rate_expr, is_negative_mass_action)``.
+    - ``(rate_expr, False)`` when ``converted_full`` is algebraically equivalent
+      to a non-negative elementary mass-action law over ``reactants``, preserving
+      symbolic parameters and exact compartment-volume scaling.
+    - ``(None, True)`` when ``converted_full`` is algebraically a mass-action
+      monomial over ``reactants`` whose coefficient evaluates negative at source
+      parameter defaults (the caller must preserve the complete signed flux as
+      ``TotalRate`` rather than stripping reactant factors).
+    - ``(None, False)`` when elementary equivalence cannot be established.
+    """
+
+    if not reactants:
+        return None, False
+    if any(species_id not in model.species for species_id in reactants):
+        return None, False
+
+    reactant_comp_ids = {
+        model.species[species_id].compartment
+        for species_id in reactants
+        if model.species[species_id].compartment
+    }
+    if len(reactant_comp_ids) > 1:
+        return None, False
+
+    rxn_comp_id = _reaction_compartment_id(reaction, model)
+    rxn_vol_name = (
+        f"__compartment_{standardize_name(rxn_comp_id)}__" if rxn_comp_id else None
+    )
+
+    state_vars: Set[str] = set()
+    amt_token_to_var: Dict[str, str] = {}
+    conc_call_to_var_comp: Dict[str, Tuple[str, str]] = {}
+    for species_id, species in model.species.items():
+        std = standardize_name(species_id)
+        var = f"__sp_{std}"
+        state_vars.add(var)
+        amt_name = f"{std}_amt"
+        amt_token = std if amt_name in species_map else amt_name
+        amt_token_to_var[amt_token] = var
+        conc_call_to_var_comp[f"_c_{std.lower()}"] = (
+            var,
+            str(getattr(species, "compartment", "") or ""),
+        )
+        if species_id in assignment_rule_variables or std in assignment_rule_variables:
+            state_vars.add(std)
+
+    poly = _parse_expr_to_poly(
+        converted_full,
+        state_vars=state_vars,
+        amt_token_to_var=amt_token_to_var,
+        conc_call_to_var_comp=conc_call_to_var_comp,
+        rxn_comp_id=rxn_comp_id,
+        rxn_vol_name=rxn_vol_name,
+    )
+    if poly is None:
+        return None, False
+
+    counts: "OrderedDict[str, int]" = OrderedDict()
+    for species_id in reactants:
+        counts[species_id] = counts.get(species_id, 0) + 1
+    target_counts: Dict[str, int] = {}
+    sym_factor = 1
+    for species_id, stoichiometry in counts.items():
+        var = f"__sp_{standardize_name(species_id)}"
+        target_counts[var] = target_counts.get(var, 0) + stoichiometry
+        if stoichiometry > 1:
+            sym_factor *= _bngl_reactant_symmetry_factorial(
+                species_id,
+                stoichiometry,
+                product_counts,
+                reactant_structures,
+                product_structures,
+            )
+    target_monomial = tuple(sorted(target_counts.items()))
+
+    if not poly:
+        return "0", False
+    if len(poly) != 1 or target_monomial not in poly:
+        return None, False
+
+    coeff_ast, vol_exp = poly[target_monomial]
+    if sym_factor != 1:
+        coeff_ast = _ast_mul(ast.Constant(value=sym_factor), coeff_ast)
+    net_vol_exp = (vol_exp + (len(reactants) - 1)) if rxn_vol_name else 0
+
+    coeff_expr = ast.unparse(coeff_ast)
+    eval_context: Dict[str, float] = {"__Avogadro__": 1.0}
+    for parameter_id, parameter in model.parameters.items():
+        if parameter_id in assignment_rule_variables:
+            continue
+        value = _numeric_parameter_value(parameter)
+        eval_context[str(parameter_id)] = value
+        eval_context[standardize_name(str(parameter_id))] = value
+    for compartment_id, compartment in model.compartments.items():
+        size = _numeric_parameter_value(getattr(compartment, "size", compartment))
+        name = standardize_name(str(compartment_id))
+        eval_context[f"__compartment_{name}__"] = size
+        eval_context[name] = size
+
+    numeric_coeff = _safe_numeric_expression(coeff_expr, eval_context)
+    if numeric_coeff is not None and numeric_coeff < 0:
+        return None, True
+
+    if net_vol_exp == 0 or not rxn_vol_name:
+        return coeff_expr, False
+    return f"({coeff_expr}) * ({rxn_vol_name})**{net_vol_exp}", False
+
+
 def check_mass_action(
     rate_expression: str,
     divisor_expression: str,
@@ -2452,20 +2938,15 @@ def check_mass_action(
     assignment_rule_variables: Optional[Set[str]] = None,
     reaction_order: Optional[int] = None,
 ) -> Optional[float]:
-    """Numerically check whether a processed rate is a constant mass-action law.
+    """Algebraically check whether a processed rate is a constant mass-action law.
 
-    This follows the pinned Playground writer's source contract: normalize amount
-    and concentration operands, evaluate the rate times the appropriate power of
-    volume divided by the stoichiometric divisor at several positive points, and
-    accept only a finite low-variance result.  ``reaction_order`` is the number
-    of concentration-valued reactant operands to normalize; it defaults to one
-    for compatibility with the public helper's historical first-order contract.
-
-    The probe gives every species and every assignment-rule variable a distinct
-    value, so that a law which is not mass-action does not look constant.  The
-    symbols are probed in the canonical order of their own spelling, and the
-    constant this function reports is therefore a function of the source model
-    alone: it does not depend on the interpreter's hash seed.
+    Normalizes amount and concentration operands, expands the rate and
+    stoichiometric divisor as exact polynomials in all species and
+    assignment-rule variables, and accepts only an exact monomial match whose
+    quotient is algebraically free of every state variable.  ``reaction_order``
+    is the number of concentration-valued reactant operands to normalize; it
+    defaults to one for compatibility with the public helper's historical
+    first-order contract.
     """
 
     assignment_rule_variables = assignment_rule_variables or set()
@@ -2495,63 +2976,28 @@ def check_mass_action(
         base[f"__compartment_{name}__"] = size
         base[name] = size
 
-    # The probe's sample points are a device: what matters is that every
-    # probed symbol gets a distinct value, so that a law which is not
-    # mass-action does not look constant.  Which symbol gets which sample
-    # point is a *choice*, and it has to be a choice the source model makes
-    # for itself: the symbols are therefore probed in the canonical order of
-    # their own spelling.  The previous order sorted the symbols by name
-    # length only, so equally long names were left in the iteration order of a
-    # set -- and a set's iteration order depends on the interpreter's hash
-    # seed.  The folded constant, and with it the emitted BNGL, changed from
-    # one run to the next.
-    species_names = sorted(
-        {standardize_name(str(species_id)) for species_id in species_to_compartment}
-    )
-    assignment_names = sorted(
-        {standardize_name(str(value)) for value in assignment_rule_variables}
-    )
-    # BNGL's deterministic mass-action rule uses molecule amounts as state
-    # variables, while SBML concentration laws use C = amount / V.  For an
-    # n-th order law, recover the BNGL rate constant with V**n, not a single
-    # volume factor.  The old one-factor probe was correct only for first
-    # order reactions and made tiny-volume bimolecular models numerically
-    # explosive after SBML round-trip.
+    state_vars = {
+        standardize_name(str(species_id)) for species_id in species_to_compartment
+    } | {standardize_name(str(value)) for value in assignment_rule_variables}
+
     volume_power = max(0, int(reaction_order if reaction_order is not None else 1))
     volume_factor = f"({volume})**{volume_power}" if volume_power else "1"
-    samples = ((1.25, 3.5), (2.5, 11.0), (7.0, 29.0))
-    values: List[float] = []
-    for index, (volume_value, species_start) in enumerate(samples):
-        context = dict(base)
-        context["V"] = volume_value
-        for offset, name in enumerate(species_names):
-            context[name] = species_start + (offset + 1) * (index + 1)
-        for offset, name in enumerate(assignment_names):
-            context[name] = 2.0 + offset + index * 0.5
-        value = _safe_numeric_expression(
-            f"({rate}) * ({volume_factor}) / ({divisor})", context
-        )
-        if value is None:
-            return None
-        values.append(value)
 
-    mean = sum(values) / len(values)
-    variance = sum((value - mean) ** 2 for value in values) / len(values)
-    # Do not use an absolute-magnitude cutoff here.  A valid SBML flux can be
-    # much smaller than 1e-12 in the source numeric scale.  Treating such a
-    # value as exactly zero can erase a state-dependent law (including a
-    # negative flux) before the nonlinear-rate path has a chance to preserve
-    # it.  Exact zero still passes naturally because its variance and
-    # coefficient of variation are both zero.
-    coefficient_of_variation = math.sqrt(variance) / (abs(mean) + 1e-60)
-    if coefficient_of_variation >= 1e-4:
+    p_rate = _parse_expr_to_poly(rate, state_vars=state_vars)
+    p_divisor = _parse_expr_to_poly(divisor, state_vars=state_vars)
+    if p_rate is None or p_divisor is None or len(p_divisor) != 1:
         return None
-    if coefficient_of_variation < 1e-12:
-        # The samples agree to well below the noise of the evaluation, so the
-        # constant is exact and only the probe's own rounding remains.  Report
-        # the clean value so the emitted model does not carry that noise.
-        return float(format(mean, ".15g"))
-    return mean
+    m_div, (c_div, _) = next(iter(p_divisor.items()))
+    if not p_rate:
+        return 0.0
+    if len(p_rate) != 1 or m_div not in p_rate:
+        return None
+    c_rate, _ = p_rate[m_div]
+    quotient_expr = f"({ast.unparse(c_rate)}) * ({volume_factor}) / ({ast.unparse(c_div)})"
+    value = _safe_numeric_expression(quotient_expr, base)
+    if value is None:
+        return None
+    return float(format(value, ".15g"))
 
 
 def _prepared_kinetic_math(
@@ -3388,12 +3834,6 @@ def _rate_for_reaction(
             if species_id in product_counts
         }
 
-    # Undo amount/V normalization only for concentration-valued operands.
-    # Amount-valued SBML species already use the native population scale.
-    concentration_order = sum(
-        not model.species[species_id].has_only_substance_units
-        for species_id in reactants
-    )
     # A law that names its compartment states its own volume dependence, and
     # the shape of that dependence decides how the volume correction has to
     # account for it.
@@ -3432,7 +3872,6 @@ def _rate_for_reaction(
             reaction_compartment=reaction.compartment,
         )
     )
-    preserved_compartment_flux = compartment_stripped_math != math
     reactant_names = {standardize_name(species_id) for species_id in reactants}
 
     classification_math = compartment_stripped_math
@@ -3538,13 +3977,13 @@ def _rate_for_reaction(
     if not nonlinear:
         math = compartment_stripped_math
 
-    # Algebraically nonlinear-looking SBML syntax can still be an elementary
-    # mass-action law (the stochastic suite deliberately exercises this with
-    # nested divisions).  Test that normalized form before retaining a dynamic
-    # amount-dependent rate, otherwise the engine multiplies by the reactant
-    # count a second time.
-    converted_for_check = bngl_function(
-        convert_math_expression(math, protected=protected),
+    # Algebraically verify whether the complete SBML flux is equivalent to an
+    # elementary mass-action law over ``reactants``.  Preserving the symbolic
+    # coefficient keeps parameters live for edits, parameter scans, and
+    # sensitivity analysis, while rejecting non-elementary laws (such as weak
+    # higher-order terms) regardless of numerical scale.
+    converted_full = bngl_function(
+        convert_math_expression(original_math, protected=protected),
         reaction.name or reaction.id,
         reactants,
         list(model.compartments),
@@ -3556,83 +3995,37 @@ def _rate_for_reaction(
     )
     if (
         _ENABLE_MASS_ACTION_CHECK
+        and not complete_flux
+        and bool(reactants)
         and not functional
         and not has_saturation
-        # A rational law is not a mass-action law: the probe's fixed sample
-        # values can make a saturating denominator look like a constant when
-        # the model's own concentrations are near the half-saturation value.
-        and "/" not in converted_for_check
+        and not multi_sum_rate
         and not has_nonreactant_species
-        and not (preserved_compartment_flux and nonlinear)
+        and not has_missing_reactant
         and not requires_explicit_compartment_flux
         and len(model.reactions) < _MASS_ACTION_SKIP_MIN_REACTIONS
-        and len(converted_for_check) < _MASS_ACTION_SKIP_EXPR_LEN
-        and not re.search(r"\btime\s*\(", converted_for_check)
-        and not references_event_parameter(converted_for_check)
+        and len(converted_full) < _MASS_ACTION_SKIP_EXPR_LEN
+        and not re.search(r"\btime\s*\(", converted_full)
+        and not references_event_parameter(converted_full)
     ):
-        check_counts: "OrderedDict[str, float]" = OrderedDict()
-        for species_id in reactants:
-            check_counts[species_id] = check_counts.get(species_id, 0) + 1
-        check_divisor_parts = []
-        for species_id, stoichiometry in check_counts.items():
-            name = standardize_name(species_id)
-            if stoichiometry == 1:
-                check_divisor_parts.append(f"{name}_amt")
-            else:
-                sym_div = _bngl_reactant_symmetry_factorial(
-                    species_id,
-                    stoichiometry,
-                    product_counts,
-                    reactant_structures,
-                    product_structures,
-                )
-                check_divisor_parts.append(
-                    f"(({name}_amt^{_number(stoichiometry)})/" f"{_number(sym_div)})"
-                )
-        check_divisor = " * ".join(check_divisor_parts) or "1"
-        check_compartment = _reaction_compartment_id(reaction, model)
-        check_volume = (
-            f"__compartment_{standardize_name(check_compartment)}__"
-            if check_compartment and check_counts
-            else "1"
-        )
-        check_parameter_values = {
-            parameter_id: getattr(parameter, "value", parameter)
-            for parameter_id, parameter in model.parameters.items()
-        }
-        mass_action_constant = check_mass_action(
-            converted_for_check,
-            check_divisor,
-            check_volume,
-            check_parameter_values,
-            model.compartments,
-            {
-                species_id: getattr(model.species.get(species_id), "compartment", "")
-                for species_id in model.species
-            },
-            assignment_variables,
-            reaction_order=concentration_order,
+        symbolic_rate, is_negative_mass_action = _extract_symbolic_mass_action_rate(
+            converted_full,
+            reaction,
+            model,
+            reactants,
+            species_map=species_map,
+            product_counts=product_counts,
+            reactant_structures=reactant_structures,
+            product_structures=product_structures,
+            assignment_rule_variables=assignment_variables,
         )
         # A negative mass-action coefficient cannot be emitted as a BNGL rate.
-        # Folding a state-dependent negative SBML flux (for example -n*S) by
-        # dividing out the reactant gives a *negative constant*, and reversing
-        # the reaction with its magnitude turns the law into a constant source
-        # that loses the species dependence. Keep the complete flux instead:
-        # a TotalRate rule with a negative value is exactly the SBML signed
-        # flux, which BNG3 evaluates correctly (negative consumption =
-        # production).
-        if mass_action_constant is not None and mass_action_constant >= 0:
-            return apply_conversion(
-                _volume_scaled_mass_action_constant(
-                    mass_action_constant,
-                    reaction,
-                    model,
-                    reactants,
-                    complete_flux=complete_flux,
-                    compartment_factor_shape=compartment_factor_shape,
-                    law_references_other_compartment=(law_references_other_compartment),
-                )
-            )
+        # Keep the complete signed flux as TotalRate rather than stripping
+        # reactant factors and turning a state-dependent flux into a constant.
+        if is_negative_mass_action:
+            return apply_conversion(converted_full)
+        if symbolic_rate is not None:
+            return apply_conversion(symbolic_rate)
 
     # The Playground writer keeps nonlinear laws intact and maps their species
     # operands to concentration functions (or amount observables for Sat/MM/
@@ -3664,84 +4057,6 @@ def _rate_for_reaction(
         return apply_conversion(converted_function)
 
     converted = convert_math_expression(math, protected=protected)
-    converted_rate = bngl_function(
-        converted,
-        reaction.name or reaction.id,
-        reactants,
-        list(model.compartments),
-        assignment_rule_variables=assignment_variables,
-        observable_converted_rules=observable_converted_rules,
-        species_with_conc_functions=concentration_names,
-        sbml_to_bngl_id=species_map,
-        rate_rule_variables=rate_rule_variables,
-    )
-
-    counts: "OrderedDict[str, float]" = OrderedDict()
-    for species_id in reactants:
-        counts[species_id] = counts.get(species_id, 0) + 1
-    divisor_parts: List[str] = []
-    for species_id, stoichiometry in counts.items():
-        name = standardize_name(species_id)
-        if stoichiometry == 1:
-            divisor_parts.append(f"{name}_amt")
-        else:
-            sym_div = _bngl_reactant_symmetry_factorial(
-                species_id,
-                stoichiometry,
-                product_counts,
-                reactant_structures,
-                product_structures,
-            )
-            divisor_parts.append(
-                f"(({name}_amt^{_number(stoichiometry)})/" f"{_number(sym_div)})"
-            )
-    divisor = " * ".join(divisor_parts) if divisor_parts else "1"
-    rule_compartment = _reaction_compartment_id(reaction, model)
-    volume = (
-        f"__compartment_{standardize_name(rule_compartment)}__"
-        if rule_compartment and counts
-        else "1"
-    )
-    parameter_values = {
-        parameter_id: getattr(parameter, "value", parameter)
-        for parameter_id, parameter in model.parameters.items()
-    }
-    if (
-        _ENABLE_MASS_ACTION_CHECK
-        and not functional
-        and len(model.reactions) < _MASS_ACTION_SKIP_MIN_REACTIONS
-        and len(converted_rate) < _MASS_ACTION_SKIP_EXPR_LEN
-        and not re.search(r"\btime\s*\(", converted_rate)
-        and not references_event_parameter(converted_rate)
-    ):
-        mass_action_constant = check_mass_action(
-            converted_rate,
-            divisor,
-            volume,
-            parameter_values,
-            model.compartments,
-            {
-                species_id: getattr(model.species.get(species_id), "compartment", "")
-                for species_id in model.species
-            },
-            assignment_variables,
-            reaction_order=concentration_order,
-        )
-        # See the first mass-action guard: a negative coefficient must keep
-        # the complete signed flux rather than being folded and reverse-
-        # lowered into a state-independent source.
-        if mass_action_constant is not None and mass_action_constant >= 0:
-            return apply_conversion(
-                _volume_scaled_mass_action_constant(
-                    mass_action_constant,
-                    reaction,
-                    model,
-                    reactants,
-                    complete_flux=complete_flux,
-                    compartment_factor_shape=compartment_factor_shape,
-                    law_references_other_compartment=(law_references_other_compartment),
-                )
-            )
 
     stripped_candidate, did_strip_converted = _strip_mass_action_factors_checked(
         converted, reactants

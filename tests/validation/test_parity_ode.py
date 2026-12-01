@@ -57,6 +57,7 @@ def test_ode_parity(model_name, bng_cpp, work_dir):
         test_cols,
         rtol=1e-6,
         columns=compare.COLUMNS_INTERSECT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, f"ODE mismatch [{model_name}] (ref={ref_src}): {diff.summary()}"
 
@@ -156,6 +157,7 @@ end actions
         rtol=1e-6,
         atol=1e-12,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "pruned reachable trajectory differs from locked BNG2 despite the "
@@ -196,6 +198,7 @@ def test_python_api_ode_parity(
         rtol=1e-6,
         atol=1e-9,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert (
         diff.ok
@@ -245,6 +248,7 @@ def test_action_explicit_ode_tolerances_override_bng2_compatible_default(
         rtol=1e-10,
         atol=1e-12,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "action path did not preserve explicit tight rtol/atol against the direct API: "
@@ -279,6 +283,7 @@ def test_python_api_ode_defaults_remain_independent_of_action_defaults(api):
         rtol=0.0,
         atol=0.0,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "direct Python API defaults changed from rtol=1e-8/atol=1e-12: "

@@ -146,8 +146,8 @@ def test_concentration_valued_rate_law_carries_the_compartment_volume():
     assert result.success, result.error
     birth = _rate_law(result.bngl, "Birth:")
     death = _rate_law(result.bngl, "Death:")
-    assert "(0.1) * (__compartment_Cell__)**-1" in birth, birth
-    assert "(0.11) * (__compartment_Cell__)**-1" in death, death
+    assert "(Lambda) * (__compartment_Cell__)**-1" in birth, birth
+    assert "(Mu) * (__compartment_Cell__)**-1" in death, death
 
 
 def test_concentration_valued_rate_law_reproduces_the_official_reference():
@@ -237,7 +237,7 @@ def test_concentration_valued_rate_law_ensemble_mean_matches_the_reference():
             "<apply><times/><ci>k1</ci><ci>S1</ci></apply>",
             _species("S1", 1, True) + _species("P", 0, True),
             '<speciesReference species="S1" stoichiometry="1" constant="true"/>',
-            "1",
+            " k1",
         ),
         # A concentration-valued unimolecular law needs ``V**-1``: ``a = 0``.
         (
@@ -246,7 +246,7 @@ def test_concentration_valued_rate_law_ensemble_mean_matches_the_reference():
             "<apply><times/><ci>k1</ci><ci>S1</ci></apply>",
             _species("S1", 1, False) + _species("P", 0, False),
             '<speciesReference species="S1" stoichiometry="1" constant="true"/>',
-            "(1) * (__compartment_C__)**-1",
+            "(k1) * (__compartment_C__)**-1",
         ),
         # Two amount-valued factors need ``V**(2-1)``: ``a = 2``.
         (
@@ -258,7 +258,7 @@ def test_concentration_valued_rate_law_ensemble_mean_matches_the_reference():
                 '<speciesReference species="S1" stoichiometry="1" constant="true"/>'
                 '<speciesReference species="S2" stoichiometry="1" constant="true"/>'
             ),
-            "(1) * (__compartment_C__)**1",
+            "(k1) * (__compartment_C__)**1",
         ),
         # Two concentration-valued factors need ``V**(0-1)``: ``a = 0``.
         (
@@ -272,7 +272,7 @@ def test_concentration_valued_rate_law_ensemble_mean_matches_the_reference():
                 '<speciesReference species="S1" stoichiometry="1" constant="true"/>'
                 '<speciesReference species="S2" stoichiometry="1" constant="true"/>'
             ),
-            "(1) * (__compartment_C__)**-1",
+            "(k1) * (__compartment_C__)**-1",
         ),
         # One amount-valued and one concentration-valued factor need ``V**0``.
         (
@@ -284,7 +284,7 @@ def test_concentration_valued_rate_law_ensemble_mean_matches_the_reference():
                 '<speciesReference species="S1" stoichiometry="1" constant="true"/>'
                 '<speciesReference species="S2" stoichiometry="1" constant="true"/>'
             ),
-            "1",
+            " k1",
         ),
         # A law that multiplies by the compartment states the opposite volume
         # dependence of one that divides by it: one more power of ``V``.
@@ -297,7 +297,7 @@ def test_concentration_valued_rate_law_ensemble_mean_matches_the_reference():
                 '<speciesReference species="S1" stoichiometry="1" constant="true"/>'
                 '<speciesReference species="S2" stoichiometry="1" constant="true"/>'
             ),
-            "(1) * (__compartment_C__)**2",
+            "(k1) * (__compartment_C__)**2",
         ),
         # A law that divides by the compartment carries the ``1/V`` the
         # amount-based reading needs: one fewer power of ``V``.
@@ -314,7 +314,7 @@ def test_concentration_valued_rate_law_ensemble_mean_matches_the_reference():
                 '<speciesReference species="S1" stoichiometry="1" constant="true"/>'
                 '<speciesReference species="S2" stoichiometry="1" constant="true"/>'
             ),
-            "1",
+            " k1",
         ),
     ],
 )
@@ -483,8 +483,8 @@ def test_concentration_law_and_concentration_action_each_use_the_volume_once():
     birth = _rate_law(result.bngl, "Birth:")
     death = _rate_law(result.bngl, "Death:")
     # The rate law carries the volume once, as a divisor.
-    assert "(0.1) * (__compartment_Cell__)**-1" in birth, birth
-    assert "(0.11) * (__compartment_Cell__)**-1" in death, death
+    assert "(Lambda) * (__compartment_Cell__)**-1" in birth, birth
+    assert "(Mu) * (__compartment_Cell__)**-1" in death, death
 
     # The action reaches the species' amount: the assigned concentration 50 in
     # a size-2 compartment is the amount 100.
