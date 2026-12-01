@@ -13,8 +13,9 @@ Covers:
 from __future__ import annotations
 
 from argparse import Namespace
-from contextlib import chdir
+from contextlib import contextmanager
 import math
+import os
 from pathlib import Path
 import sys
 from unittest.mock import patch
@@ -24,6 +25,16 @@ import pytest
 
 import bionetgen as bng
 from bionetgen.model import BioNetGenModel, _cpp
+
+
+@contextmanager
+def chdir(path: Path):
+    prev = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(prev)
 
 
 def _section(name: str, contents: str) -> str:
