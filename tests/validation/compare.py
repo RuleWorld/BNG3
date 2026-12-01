@@ -2239,10 +2239,10 @@ def compare_stochastic(
 
 def _ensemble_stats(runs: list[tuple[np.ndarray, list[str]]]):
     if not runs:
-        return None, None, None, None, "empty ensemble"
+        return None, None, None, None, ""
     first_data, first_cols = runs[0]
     if first_data.ndim != 2 or first_data.shape[1] != len(first_cols):
-        return None, None, None, None, "invalid trajectory shape"
+        return None, None, None, None, ""
     cols = list(first_cols)
     time_col = cols.index("time") if "time" in cols else 0
     time = first_data[:, time_col]
@@ -2253,7 +2253,7 @@ def _ensemble_stats(runs: list[tuple[np.ndarray, list[str]]]):
             or list(run_cols) != cols
             or not np.all(np.isfinite(data))
         ):
-            return None, None, None, None, "incompatible trajectory shape or columns"
+            return None, None, None, None, ""
         run_time = data[:, time_col]
         if not np.allclose(run_time, time, rtol=1e-9, atol=1e-12):
             return None, None, None, None, "inconsistent time grid within ensemble"

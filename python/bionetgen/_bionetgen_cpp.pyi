@@ -761,7 +761,7 @@ class viz:
     def write_sbml_multi(
         model: Model,
         path: Optional[str] = None,
-        algebraic_rules: Sequence[Tuple[str, str]] = ...,
+        algebraic_rules: List[Tuple[str, str]] = ...,
     ) -> str:
         """Write an SBML Multi document and return the serialized content."""
         ...
