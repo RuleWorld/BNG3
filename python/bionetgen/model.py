@@ -546,6 +546,13 @@ class BioNetGenModel:
                 "use to_bngir(version='0.2') to preserve the structural model"
             )
 
+    def _require_no_algebraic_rules(self, operation: str) -> None:
+        if getattr(self, "_algebraic_rules", None):
+            raise ValueError(
+                f"{operation} does not preserve SBML algebraic rules; "
+                "use write_sbml() or sbml_multi() instead"
+            )
+
     @property
     def source_path(self) -> Optional[str]:
         return self._source_path
@@ -904,14 +911,52 @@ class BioNetGenModel:
                     matches.append(index)
         return span, matches
 
+    _CANONICAL_ACTION_NAMES = {
+        "setparameter": "setParameter",
+        "setconcentration": "setConcentration",
+        "addconcentration": "addConcentration",
+        "saveconcentrations": "saveConcentrations",
+        "resetconcentrations": "resetConcentrations",
+        "saveparameters": "saveParameters",
+        "resetparameters": "resetParameters",
+        "setvolume": "setVolume",
+        "writexml": "writeXML",
+        "writesbml": "writeSBML",
+        "writesbmlmulti": "writeSBMLMulti",
+        "writemodel": "writeModel",
+        "writenetwork": "writeNetwork",
+        "writefile": "writeFile",
+        "writemfile": "writeMfile",
+        "writemexfile": "writeMexfile",
+        "writecppfile": "writeCPPfile",
+        "writecpyfile": "writeCPYfile",
+        "writelatex": "writeLatex",
+        "writemdl": "writeMDL",
+        "writessc": "writeSSC",
+        "writessccfg": "writeSSCcfg",
+        "readfile": "readFile",
+        "linearparametersensitivity": "LinearParameterSensitivity",
+    }
+
     @staticmethod
     def _format_action_bngl(action) -> str:
-        name = str(action.name)
+        raw_name = str(action.name)
+        lower_name = raw_name.lower()
+        name = BioNetGenModel._CANONICAL_ACTION_NAMES.get(lower_name, raw_name)
         args = dict(getattr(action, "arguments", {}) or {})
-        if name in {"setconcentration", "addconcentration", "setparameter"} and (
-            "target" in args and "value" in args
-        ):
-            target = str(args["target"]).replace("\\", "\\\\").replace('"', '\\"')
+        if lower_name in {
+            "setconcentration",
+            "addconcentration",
+            "setparameter",
+            "setvolume",
+        } and ("target" in args and "value" in args):
+            raw_target = str(args["target"])
+            if len(raw_target) >= 2 and (
+                (raw_target[0] == '"' and raw_target[-1] == '"')
+                or (raw_target[0] == "'" and raw_target[-1] == "'")
+            ):
+                raw_target = raw_target[1:-1]
+            target = raw_target.replace("\\", "\\\\").replace('"', '\\"')
             return f'{name}("{target}", {args["value"]})'
         if not args:
             return f"{name}()"
@@ -932,7 +977,10 @@ class BioNetGenModel:
         if model_name and not re.search(r"(?im)^[ \t]*setModelName\s*\(", text):
             escaped = str(model_name).replace("\\", "\\\\").replace('"', '\\"')
             text = f'setModelName("{escaped}")\n' + text
-        if protocol_actions:
+        if (
+            protocol_actions
+            and BioNetGenModel._block_line("protocol", "begin").search(text) is None
+        ):
             proto_lines = "\n".join(
                 "  " + BioNetGenModel._format_action_bngl(act)
                 for act in protocol_actions
@@ -2262,15 +2310,18 @@ class BioNetGenModel:
 
     def write_xml(self, path: str) -> None:
         self._require_export_supported("BNG-XML export")
+        self._require_no_algebraic_rules("BNG-XML export")
         _cpp.io.write_xml(self._model, path)
 
     def to_xml(self) -> str:
         """Serialize the model to an in-memory BNG-XML string."""
         self._require_export_supported("BNG-XML export")
+        self._require_no_algebraic_rules("BNG-XML export")
         return _cpp.io.write_xml_string(self._model)
 
     def write_bngl(self, path: str) -> None:
         self._require_export_supported("BNGL export")
+        self._require_no_algebraic_rules("BNGL export")
         _cpp.io.write_bngl(self._model, path)
 
     def save(self, path: str) -> None:
@@ -2281,9 +2332,24 @@ class BioNetGenModel:
         """Write the model to a BNGL file (PyBioNetGen-style alias)."""
         self.write_bngl(path)
 
+    def _serialize_bngl_for_worker(self) -> str:
+        """Serialize BNGL text including model name and actions for parallel workers."""
+        self._require_export_supported("BNGL export")
+        text = _cpp.io.write_bngl_string(self._model)
+        saved_name = str(getattr(self._model, "model_name", "") or "")
+        saved_actions = list(getattr(self._model, "actions", []) or [])
+        saved_protocol = list(getattr(self._model, "protocol_actions", []) or [])
+        return self._inject_preserved_directives(
+            text,
+            model_name=saved_name,
+            actions=saved_actions,
+            protocol_actions=saved_protocol,
+        )
+
     def to_bngl(self) -> str:
         """Serialize the model to an in-memory BNGL string."""
         self._require_export_supported("BNGL export")
+        self._require_no_algebraic_rules("BNGL export")
         text = _cpp.io.write_bngl_string(self._model)
         saved_name = str(getattr(self._model, "model_name", "") or "")
         if saved_name and not re.search(r"(?im)^[ \t]*setModelName\s*\(", text):
@@ -2303,6 +2369,7 @@ class BioNetGenModel:
 
     def write_net(self, path: str) -> None:
         self._require_export_supported("NET export")
+        self._require_no_algebraic_rules("NET export")
         if self._network is None:
             self.generate_network()
         _cpp.io.write_net(self._model, self._network, path)
@@ -2346,12 +2413,14 @@ class BioNetGenModel:
 
     def write_matlab(self, path: str) -> None:
         self._require_export_supported("MATLAB export")
+        self._require_no_algebraic_rules("MATLAB export")
         if self._network is None:
             self.generate_network()
         _cpp.io.write_matlab(self._model, self._network, path)
 
     def write_latex(self, path: str) -> None:
         self._require_export_supported("LaTeX export")
+        self._require_no_algebraic_rules("LaTeX export")
         if self._network is None:
             self.generate_network()
         _cpp.io.write_latex(self._model, self._network, path)

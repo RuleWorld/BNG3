@@ -33,6 +33,9 @@ public:
         std::size_t nSteps = 20;
         double atol = 1e-6;
         double rtol = 1e-8;
+        double maxStep = 0.0;
+        int maxNumSteps = 0;
+        bool stiff = true;
     };
 
     static std::string write(

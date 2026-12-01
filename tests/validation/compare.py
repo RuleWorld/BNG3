@@ -108,7 +108,7 @@ _SAFE_NAMES = {
     "asinh": math.asinh,
     "acosh": math.acosh,
     "atanh": math.atanh,
-    "rint": round,
+    "rint": lambda x: float(math.floor(x + 0.5)),
     "floor": math.floor,
     "ceil": math.ceil,
     "abs": abs,
@@ -354,7 +354,7 @@ def _safe_arith(expr: str) -> float:
         "asinh": math.asinh,
         "acosh": math.acosh,
         "atanh": math.atanh,
-        "rint": round,
+        "rint": lambda x: float(math.floor(x + 0.5)),
         "floor": math.floor,
         "ceil": math.ceil,
         "abs": abs,
@@ -2186,6 +2186,26 @@ def compare_stochastic(
                     ),
                 )
 
+        first_data, first_cols = runs[0]
+        time_col = first_cols.index("time") if "time" in first_cols else 0
+        first_time = first_data[:, time_col]
+        for index, (data, run_cols) in enumerate(runs[1:], start=1):
+            if data.shape == first_data.shape and list(run_cols) == list(first_cols):
+                if not np.allclose(
+                    data[:, time_col], first_time, rtol=1e-9, atol=1e-12
+                ):
+                    return EnsembleDiff(
+                        False,
+                        0,
+                        0,
+                        np.inf,
+                        "",
+                        note=(
+                            f"inconsistent time grid within {side} ensemble "
+                            f"(run {index + 1})"
+                        ),
+                    )
+
     rmean, rse, rcols, rt = _ensemble_stats(ref_runs)
     tmean, tse, tcols, tt = _ensemble_stats(test_runs)
     if rmean is None or tmean is None:
@@ -2243,15 +2263,17 @@ def _ensemble_stats(runs: list[tuple[np.ndarray, list[str]]]):
     if first_data.ndim != 2 or first_data.shape[1] != len(first_cols):
         return None, None, None, None
     cols = list(first_cols)
+    time_col = cols.index("time") if "time" in cols else 0
+    time = first_data[:, time_col]
     for data, run_cols in runs:
         if (
             data.ndim != 2
             or data.shape != first_data.shape
             or list(run_cols) != cols
             or not np.all(np.isfinite(data))
+            or not np.allclose(data[:, time_col], time, rtol=1e-9, atol=1e-12)
         ):
             return None, None, None, None
-    time = first_data[:, cols.index("time")] if "time" in cols else first_data[:, 0]
     stack = np.stack([r[0] for r in runs], axis=0)  # (n_runs, n_t, n_col)
     mean = stack.mean(axis=0)
     se = (

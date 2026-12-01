@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 #include "ast/Model.hpp"
 #include "io/SbmlWriter.hpp"
@@ -38,6 +39,7 @@ public:
         int level = 3;
         int version = 1;
         int multiVersion = 1;
+        std::vector<std::pair<std::string, std::string>> algebraicRules;
     };
 
     static std::string write(const ast::Model& model);
@@ -54,9 +56,12 @@ private:
     static std::string writeSeedSpecies(
         const ast::Model& model, const compile::CompiledModel& compiled);
     static std::string writeReactionRules(const ast::Model& model);
-    static std::string writeObservableRules(const ast::Model& model);
+    static std::string writeObservableRules(
+        const ast::Model& model,
+        const std::vector<std::pair<std::string, std::string>>& algebraicRules = {});
     static std::string writeParameters(
-        const ast::Model& model, const compile::CompiledModel& compiled);
+        const ast::Model& model, const compile::CompiledModel& compiled,
+        const std::vector<std::pair<std::string, std::string>>& algebraicRules = {});
 };
 
 } // namespace bng::io

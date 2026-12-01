@@ -127,6 +127,7 @@ struct FlattenedReactionNetwork {
 
     std::vector<int32_t> initialSpecies;
     std::vector<float> rateConstants;
+    std::vector<double> rateConstantsF64;
     std::vector<uint8_t> reactionFlags;
     std::vector<uint32_t> rxnVmOffsets;
     std::vector<uint32_t> rxnVmLens;
@@ -155,7 +156,8 @@ struct FlattenedReactionNetwork {
     // (time-varying/TFUN rates, events, delays, non-finite constants, unsupported ops).
     static FlattenedReactionNetwork fromModelAndNetwork(
         const ast::Model& model,
-        const GeneratedNetwork& network
+        const GeneratedNetwork& network,
+        bool requireNormalFloat32Rates = true
     );
 };
 

@@ -66,6 +66,13 @@ public:
 private:
     friend class SbmlMultiWriter;
 
+    static std::unordered_set<std::string> collectAlgebraicResidualFunctionNames(
+        const ast::Model& model,
+        const std::vector<std::pair<std::string, std::string>>& algebraicRules);
+    static std::vector<ast::Expression> expandAlgebraicResiduals(
+        const ast::Model& model,
+        const std::vector<std::pair<std::string, std::string>>& algebraicRules);
+
     struct SymbolIds {
         std::unordered_map<std::string, std::string> compartments;
         std::unordered_map<std::string, std::string> parameters;

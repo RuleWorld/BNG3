@@ -323,14 +323,14 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
 
     // Default input handling
     m << "%% Default parameters, initial conditions, and calculation handlers\n";
-    m << "if (nargin < 1)\n";
+    m << "if (nargin < 1) || isempty(timepoints)\n";
     m << "    timepoints = linspace(" << opts.tStart << ", " << opts.tEnd << ", " << (opts.nSteps + 1) << ")';\n";
     m << "end\n";
-    m << "if (nargin < 2)\n";
-    m << "    species_init = getInitialSpecies();\n";
-    m << "end\n";
-    m << "if (nargin < 3)\n";
+    m << "if (nargin < 3) || isempty(parameters)\n";
     m << "    parameters = getDefaultParameters();\n";
+    m << "end\n";
+    m << "if (nargin < 2) || isempty(species_init)\n";
+    m << "    species_init = getInitialSpecies(calc_expressions(parameters, timepoints(1)));\n";
     m << "end\n";
     m << "if (nargin < 4)\n";
     m << "    suppress_plot = 0;\n";
@@ -491,12 +491,79 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
 
     // ===== Nested function: getInitialSpecies =====
     m << "%% Default initial species concentrations\n";
-    m << "function y0 = getInitialSpecies()\n";
+    m << "function y0 = getInitialSpecies(expressions)\n";
+    m << "    if nargin < 1\n";
+    m << "        expressions = calc_expressions(getDefaultParameters(), 0);\n";
+    m << "    end\n";
     m << "    y0 = zeros(" << nSpecies << ", 1);\n";
-    for (std::size_t i = 0; i < nSpecies; ++i) {
-        const auto& sp = network.species.get(i);
-        m << "    y0(" << (i + 1) << ") = " << sp.getAmount()
-          << "; % " << sp.getSpeciesGraph().toString() << "\n";
+    {
+        const compile::CompiledModel compiledModel(model);
+        for (std::size_t i = 0; i < nSpecies; ++i) {
+            const auto& sp = network.species.get(i);
+            const auto speciesLabel = sp.getSpeciesGraph().canonicalLabel();
+            std::vector<std::string> renderedTerms;
+            double matchedNormalizedSum = 0.0;
+            bool hasParamDep = false;
+            bool allRenderable = true;
+            for (std::size_t sIdx = 0; sIdx < model.getSeedSpecies().size(); ++sIdx) {
+                const auto& seed = model.getSeedSpecies()[sIdx];
+                if (seed.getCanonicalLabel() == speciesLabel &&
+                    seed.isConstant() == sp.isConstant() &&
+                    seed.getCompartment() == sp.getCompartment() &&
+                    sp.getSpeciesGraph().graphIsomorphicTo(seed.getGraph())) {
+                    try {
+                        const auto& compiledSeed = compiledModel.seeds().at(sIdx);
+                        const double normalized = engine::NetworkGenerator::normalizeSeedAmount(
+                            compiledModel, compiledSeed);
+                        matchedNormalizedSum += normalized;
+                        const auto expanded = inlineModelFunctions(
+                            seed.getAmount(), model.getFunctions(), paramIndex, obsIndex);
+                        const auto deps = expanded.getDependencies();
+                        bool depsKnown = true;
+                        for (const auto& dep : deps) {
+                            if (paramIndex.find(dep) == paramIndex.end()) {
+                                depsKnown = false;
+                                break;
+                            }
+                        }
+                        if (!depsKnown) {
+                            allRenderable = false;
+                            break;
+                        }
+                        if (!deps.empty()) {
+                            hasParamDep = true;
+                        }
+                        std::string term = renderExprToMatlab(expanded, paramIndex, obsIndex);
+                        if (compiledSeed.evaluatedAmount.has_value() &&
+                            std::abs(*compiledSeed.evaluatedAmount) > 0.0 &&
+                            std::abs(normalized - *compiledSeed.evaluatedAmount) >
+                                1e-12 * std::max(1.0, std::abs(normalized))) {
+                            const double unitScale = normalized / *compiledSeed.evaluatedAmount;
+                            std::ostringstream scaleSs;
+                            scaleSs << std::setprecision(17) << unitScale;
+                            term = "(" + term + " * " + scaleSs.str() + ")";
+                        }
+                        renderedTerms.push_back(std::move(term));
+                    } catch (const std::exception&) {
+                        allRenderable = false;
+                        break;
+                    }
+                }
+            }
+            if (allRenderable && hasParamDep && !renderedTerms.empty() &&
+                std::abs(sp.getAmount() - matchedNormalizedSum) <=
+                    1e-12 * std::max(1.0, std::abs(sp.getAmount()))) {
+                m << "    y0(" << (i + 1) << ") = ";
+                for (std::size_t tIdx = 0; tIdx < renderedTerms.size(); ++tIdx) {
+                    if (tIdx > 0) m << " + ";
+                    m << renderedTerms[tIdx];
+                }
+                m << "; % " << sanitizeMatlabComment(sp.getSpeciesGraph().toString()) << "\n";
+            } else {
+                m << "    y0(" << (i + 1) << ") = " << sp.getAmount()
+                  << "; % " << sanitizeMatlabComment(sp.getSpeciesGraph().toString()) << "\n";
+            }
+        }
     }
     m << "end\n\n";
 

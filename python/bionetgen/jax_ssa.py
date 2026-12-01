@@ -112,7 +112,11 @@ def simulate(
     if network is None:
         network = cpp.generate_network(native_model)
 
-    flat = cpp.jax_ssa_flatten(native_model, network)
+    use_x64 = bool(jax.config.jax_enable_x64)
+    try:
+        flat = cpp.jax_ssa_flatten(native_model, network, float64=use_x64)
+    except TypeError:
+        flat = cpp.jax_ssa_flatten(native_model, network)
 
     try:
         final_time = float(t_end)
@@ -159,6 +163,23 @@ def simulate(
             delta_V[r, prod_species[i]] += 1
 
     float_dtype = jnp.asarray(0.0).dtype
+    float_limits = np.finfo(np.dtype(float_dtype))
+    raw_rates = np.asarray(flat["rate_constants"], dtype=np.float64)
+    if np.any(~np.isfinite(raw_rates)) or np.any(raw_rates < 0.0):
+        raise ValueError("JAX SSA requires finite non-negative rate constants")
+    if np.any(raw_rates > float_limits.max) or np.any(
+        (raw_rates > 0.0) & (raw_rates < float_limits.tiny)
+    ):
+        raise OverflowError(
+            f"JAX SSA rate constant lies outside {np.dtype(float_dtype).name} "
+            "normal range (subnormals may be flushed to zero by XLA); "
+            "rescale time/rate units or enable jax_enable_x64"
+        )
+    if final_time > float_limits.max or final_time < float_limits.tiny:
+        raise OverflowError(
+            f"JAX SSA t_end lies outside {np.dtype(float_dtype).name} normal range; "
+            "rescale time units or enable jax_enable_x64"
+        )
     obs_W = np.zeros((S, G), dtype=np.float64)
     obs_offsets = flat["obs_offsets"]
     obs_species = flat["obs_species"]
