@@ -2443,9 +2443,11 @@ def _rewrite_mass_action_symbols(
 
 
 def _ast_is_number(node: ast.AST) -> bool:
-    return isinstance(node, ast.Constant) and isinstance(
-        node.value, (int, float)
-    ) and not isinstance(node.value, bool)
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+    )
 
 
 def _ast_is_const(node: ast.AST, target: float) -> bool:
@@ -2942,7 +2944,7 @@ def check_mass_action(
 
     Normalizes amount and concentration operands, expands the rate and
     stoichiometric divisor as exact polynomials in all species and
-    assignment-rule variables, and accepts only an exact monomial match whose
+    assignment rule variables, and accepts only an exact monomial match whose
     quotient is algebraically free of every state variable.  ``reaction_order``
     is the number of concentration-valued reactant operands to normalize; it
     defaults to one for compatibility with the public helper's historical
@@ -2993,7 +2995,9 @@ def check_mass_action(
     if len(p_rate) != 1 or m_div not in p_rate:
         return None
     c_rate, _ = p_rate[m_div]
-    quotient_expr = f"({ast.unparse(c_rate)}) * ({volume_factor}) / ({ast.unparse(c_div)})"
+    quotient_expr = (
+        f"({ast.unparse(c_rate)}) * ({volume_factor}) / ({ast.unparse(c_div)})"
+    )
     value = _safe_numeric_expression(quotient_expr, base)
     if value is None:
         return None

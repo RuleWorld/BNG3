@@ -190,8 +190,12 @@ def test_python_api_ode_parity(
         atol=solver_atol,
         sparse=sparse,
     )
+    # Restrict reference to the requested single-phase horizon [0, t_end]
+    # (for example, michment appends a second continuation phase [10.2..20],
+    # which test_ode_parity above already verifies on the full grid).
+    ref_phase = ref_data[ref_data[:, 0] <= t_end + 1e-12]
     diff = compare.compare_trajectories(
-        ref_data,
+        ref_phase,
         ref_cols,
         test.data,
         test.columns,

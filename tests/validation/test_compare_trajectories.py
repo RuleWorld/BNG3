@@ -249,7 +249,12 @@ def test_distinct_capitalized_time_observable_is_checked_and_reorderable():
         reordered_data = first[:, order]
         reordered_cols = [cols[i] for i in order]
         assert compare_trajectories(
-            first, cols, reordered_data, reordered_cols, columns=COLUMNS_EXACT, times=TIMES_EXACT
+            first,
+            cols,
+            reordered_data,
+            reordered_cols,
+            columns=COLUMNS_EXACT,
+            times=TIMES_EXACT,
         ).ok
         assert compare_stochastic(
             [(first, cols)] * 2,

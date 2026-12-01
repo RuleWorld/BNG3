@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import os
 import runpy
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -120,7 +121,9 @@ def test_imported_sbml_elementary_law_preserves_scan_and_sensitivity(tmp_path: P
 
     model = bionetgen.from_sbml(str(sbml_path))
     ks = np.array([0.5, 1.0, 2.0])
-    scanned = model.parameter_scan(parameter="k", values=ks, t_end=1.0, n_steps=4).final("Y")
+    scanned = model.parameter_scan(
+        parameter="k", values=ks, t_end=1.0, n_steps=4
+    ).final("Y")
     expected_scan = -6.0 * np.expm1(-ks / 3.0)
     np.testing.assert_allclose(scanned, expected_scan, rtol=2e-5, atol=1e-9)
 
@@ -186,7 +189,9 @@ def test_imported_sbml_parameter_edit_matches_roadrunner_across_laws(
 
     model = bionetgen.from_sbml(str(sbml_path))
     model.set_parameter("k", 0.5)
-    actual = float(model.simulate(method="ode", t_end=1.0, n_steps=4).observables["Y"][-1])
+    actual = float(
+        model.simulate(method="ode", t_end=1.0, n_steps=4).observables["Y"][-1]
+    )
     assert actual == pytest.approx(oracle, rel=1e-4, abs=1e-7), label
 
 
@@ -196,12 +201,17 @@ def _find_bng_cli() -> Path:
         return Path(env_cli)
     repo_root = Path(__file__).resolve().parents[2]
     for candidate in (
+        repo_root / "build" / "cpp" / "bng_cpp.exe",
         repo_root / "build" / "cpp" / "bng_cpp",
         repo_root / "build" / "cpp" / "Release" / "bng_cpp.exe",
+        repo_root / "build" / "bng_cpp.exe",
+        repo_root / "build" / "bng_cpp",
     ):
         if candidate.is_file():
             return candidate
-    pytest.skip("native bng_cpp binary not found")
+    found = shutil.which("bng_cpp")
+    assert found is not None, "native bng_cpp binary not found"
+    return Path(found)
 
 
 @pytest.mark.parametrize("other_seed", [0, 0.125])

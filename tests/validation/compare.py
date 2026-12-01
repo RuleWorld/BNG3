@@ -2030,7 +2030,9 @@ def _column_mismatch_note(ref_cols: list[str], test_cols: list[str], mode: str) 
 
 def _validate_time_mode(mode: str) -> None:
     if mode not in TIME_MODES:
-        raise ValueError(f"unknown time mode {mode!r}; expected one of {list(TIME_MODES)}")
+        raise ValueError(
+            f"unknown time mode {mode!r}; expected one of {list(TIME_MODES)}"
+        )
 
 
 def _time_grid_note(
@@ -2436,7 +2438,10 @@ def check_sbml(path: str | Path) -> tuple[bool | None, str]:
         ok, msg = check_xml_wellformed(path)
         if not ok:
             return False, f"{msg} (libsbml absent)"
-        return None, f"SBML consistency validation unavailable (libsbml absent; XML {msg})"
+        return (
+            None,
+            f"SBML consistency validation unavailable (libsbml absent; XML {msg})",
+        )
     doc = libsbml.readSBML(str(path))
     if doc.getNumErrors(libsbml.LIBSBML_SEV_FATAL) == 0:
         doc.checkConsistency()
