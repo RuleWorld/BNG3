@@ -4005,7 +4005,6 @@ def _rate_for_reaction(
         and not has_saturation
         and not multi_sum_rate
         and not has_nonreactant_species
-        and not has_missing_reactant
         and not requires_explicit_compartment_flux
         and len(model.reactions) < _MASS_ACTION_SKIP_MIN_REACTIONS
         and len(converted_full) < _MASS_ACTION_SKIP_EXPR_LEN
