@@ -250,10 +250,6 @@ end model"""
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    not _usable_metal_backend(),
-    reason="Metal GPU backend is not available on this host",
-)
 def test_eng2_nfnext_metal_graph_never_fires_zero_propensity_rule() -> None:
     model = cpp.parse_string("""begin model
 begin parameters
@@ -276,6 +272,17 @@ begin reaction rules
   A(b) + B(a) -> A(b!1).B(a!1) k1
 end reaction rules
 end model""")
+    if not _usable_metal_backend():
+        with pytest.raises(RuntimeError):
+            cpp.simulate_nfnext_gpu(
+                model,
+                [0.0, 1e38],
+                batch_size=16,
+                seed=42,
+                backend="metal",
+                mode="graph",
+            )
+        return
     res = cpp.simulate_nfnext_gpu(
         model, [0.0, 1e38], batch_size=256, seed=42, backend="metal", mode="graph"
     )
@@ -283,10 +290,6 @@ end model""")
     assert int(np.sum(ap_final > 0.0)) == 0
 
 
-@pytest.mark.skipif(
-    not _usable_metal_backend(),
-    reason="Metal GPU backend is not available on this host",
-)
 def test_eng2_nfnext_metal_unary_never_fires_zero_propensity_rule() -> None:
     model = cpp.parse_string("""begin model
 begin parameters
@@ -308,6 +311,17 @@ begin reaction rules
   A(s~u) -> A(s~q) k1
 end reaction rules
 end model""")
+    if not _usable_metal_backend():
+        with pytest.raises(RuntimeError):
+            cpp.simulate_nfnext_gpu(
+                model,
+                [0.0, float(2.0**120)],
+                batch_size=16,
+                seed=42,
+                backend="metal",
+                mode="unary",
+            )
+        return
     res = cpp.simulate_nfnext_gpu(
         model,
         [0.0, float(2.0**120)],
@@ -325,10 +339,6 @@ end model""")
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    sys.platform != "darwin" or not _usable_metal_backend(),
-    reason="macOS Metal GPU backend is required for ENG-3 memory check",
-)
 def test_eng3_metal_repeated_runs_keep_bounded_memory() -> None:
     graph_model = cpp.parse_string("""begin model
 begin parameters
@@ -351,6 +361,13 @@ begin reaction rules
   A(b) + B(a) -> A(b!1).B(a!1) k
 end reaction rules
 end model""")
+    if sys.platform != "darwin" or not _usable_metal_backend():
+        if not _usable_metal_backend():
+            with pytest.raises(RuntimeError):
+                cpp.simulate_nfnext_gpu(
+                    graph_model, [0.0, 0.2], batch_size=16, seed=1, backend="metal"
+                )
+        return
     ssa_model = cpp.parse_string("""begin model
 begin parameters
   k 1.0

@@ -250,20 +250,37 @@ end reaction rules
 end model
 """)
 
-    # 3. Dangling single-endpoint bond index
+    # 3. Dangling single-endpoint bond index in seed species (must fail),
+    # while canonical single-ended '!1' wildcard bonds in reaction rules parse as '!+'.
     with pytest.raises(Exception, match="Dangling bond"):
         cpp.parse_string("""begin model
 begin molecule types
   A(b)
 end molecule types
 begin seed species
-  A(b) 100
+  A(b!1) 100
 end seed species
 begin reaction rules
-  A(b!1) -> 0 1.0 DeleteMolecules
+  A(b) -> 0 1.0
 end reaction rules
 end model
 """)
+
+    m_single_ended = cpp.parse_string("""begin model
+begin molecule types
+  Rec(a)
+  Lig(l, l)
+end molecule types
+begin seed species
+  Rec(a) 10
+  Lig(l, l) 10
+end seed species
+begin reaction rules
+  Rec(a) + Lig(l,l!1) <-> Rec(a!2).Lig(l!2,l!1) 1.0, 1.0
+end reaction rules
+end model
+""")
+    assert len(m_single_ended.reaction_rules) == 1
 
     # 4. 3-way hyperbond
     with pytest.raises(Exception, match="Hyperbond"):

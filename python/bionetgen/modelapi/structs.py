@@ -171,11 +171,15 @@ class Observable(ModelObj):
         for this observable
     """
 
-    def __init__(self, name, otype, patterns=None):
+    _DEFAULT_PATTERNS: list = []
+
+    def __init__(self, name, otype, patterns=_DEFAULT_PATTERNS):
         super().__init__()
         self.name = name
         self.type = otype
-        self.patterns = [] if patterns is None else patterns
+        self.patterns = (
+            [] if (patterns is None or patterns is self._DEFAULT_PATTERNS) else patterns
+        )
         if self.type == "Species":
             for pat in self.patterns:
                 if pat.MatchOnce:
@@ -239,9 +243,15 @@ class Species(ModelObj):
         starting value of the seed species
     """
 
-    def __init__(self, pattern=None, count=0):
+    _DEFAULT_PATTERN = Pattern()
+
+    def __init__(self, pattern=_DEFAULT_PATTERN, count=0):
         super().__init__()
-        self.pattern = Pattern() if pattern is None else pattern
+        self.pattern = (
+            Pattern()
+            if (pattern is None or pattern is self._DEFAULT_PATTERN)
+            else pattern
+        )
         self.count = count
         self.name = str(self.pattern)
 
@@ -385,24 +395,39 @@ class Rule(ModelObj):
         on one side of a rule definition
     """
 
+    _DEFAULT_REACTANTS: list = []
+    _DEFAULT_PRODUCTS: list = []
+    _DEFAULT_RULE_MOD = RuleMod()
+    _DEFAULT_OPERATIONS: list = []
+
     def __init__(
         self,
         name,
-        reactants=None,
-        products=None,
+        reactants=_DEFAULT_REACTANTS,
+        products=_DEFAULT_PRODUCTS,
         rate_constants=(),
-        rule_mod=None,
-        operations=None,
+        rule_mod=_DEFAULT_RULE_MOD,
+        operations=_DEFAULT_OPERATIONS,
     ) -> None:
         super().__init__()
         self.name = name
-        self.reactants = [] if reactants is None else reactants
-        self.products = [] if products is None else products
-        if rule_mod is None:
+        self.reactants = (
+            []
+            if (reactants is None or reactants is self._DEFAULT_REACTANTS)
+            else reactants
+        )
+        self.products = (
+            [] if (products is None or products is self._DEFAULT_PRODUCTS) else products
+        )
+        if rule_mod is None or rule_mod is self._DEFAULT_RULE_MOD:
             self.rule_mod = RuleMod()
         else:
             self.rule_mod = rule_mod
-        self.operations = [] if operations is None else operations
+        self.operations = (
+            []
+            if (operations is None or operations is self._DEFAULT_OPERATIONS)
+            else operations
+        )
         self.set_rate_constants(rate_constants)
 
     def set_rate_constants(self, rate_cts):

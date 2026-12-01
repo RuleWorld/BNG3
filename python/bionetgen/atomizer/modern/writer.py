@@ -5328,7 +5328,7 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
             if duration is None and state_match and lower_affine_state_history:
                 lag_schedule = single_fixed_event_lag(arguments[1])
                 if lag_schedule is not None:
-                    event_time, before_duration, after_duration = lag_schedule
+                    trigger_time, before_duration, after_duration = lag_schedule
                     trajectory = affine_trajectory(state_match.group(0))
                     if trajectory is not None:
                         before = affine_delayed_value(
@@ -5340,8 +5340,8 @@ def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float) -> int:
                         if before is not None and after is not None:
                             replacement = (
                                 before
-                                if horizon_bounded and event_time > t_end
-                                else f"if(time < {event_time!r}, {before}, {after})"
+                                if horizon_bounded and trigger_time > t_end
+                                else f"if(time < {trigger_time!r}, {before}, {after})"
                             )
                             replacements.append((match.start(), call_end, replacement))
                             position = call_end

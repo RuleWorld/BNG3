@@ -329,8 +329,9 @@ bool ReactionClass::requiresFilteredReactantCounts() const {
 	// (e.g. ring unbinding violating '+' product molecularity), and multi-reactant
 	// rules can reject colliding/same-complex pairs (e.g. homodimer A + A).
 	if (n_reactants == 1 &&
-	    (transformationSet->getComplexBookkeeping() ||
-	     transformationSet->hasTopologyChangingTransform())) {
+	    transformationSet->getComplexBookkeeping() &&
+	    (transformationSet->getProductsCannotForm() ||
+	     transformationSet->hasProductSideChecks())) {
 		return true;
 	}
 	if (n_reactants >= 2) {

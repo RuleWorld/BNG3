@@ -1361,11 +1361,11 @@ int maximumIntegerState(const std::string& codeOnlySource) {
     for (std::size_t index = 0; index < codeOnlySource.size(); ++index) {
         if (codeOnlySource[index] != '~') continue;
         std::size_t number = index + 1;
-        bool isBoundary = false;
+        bool isBoundRange = false;
         if (number < codeOnlySource.size() && codeOnlySource[number] == '^') {
             if (number + 1 >= codeOnlySource.size() || codeOnlySource[number + 1] != '[') continue;
             number += 2;
-            isBoundary = true;
+            isBoundRange = true;
         }
         if (number >= codeOnlySource.size() ||
             !std::isdigit(static_cast<unsigned char>(codeOnlySource[number]))) {
@@ -1383,7 +1383,7 @@ int maximumIntegerState(const std::string& codeOnlySource) {
             ++number;
         }
         // Ignore alphanumeric state names like ~2P or ~1e2 that merely start with digits.
-        if (!isBoundary && number < codeOnlySource.size() &&
+        if (!isBoundRange && number < codeOnlySource.size() &&
             (std::isalpha(static_cast<unsigned char>(codeOnlySource[number])) ||
              codeOnlySource[number] == '_')) {
             continue;
@@ -1394,9 +1394,9 @@ int maximumIntegerState(const std::string& codeOnlySource) {
 }
 
 std::pair<std::string, std::string> extractTransitionTarget(
-    std::string_view code, std::size_t boundary) {
+    std::string_view code, std::size_t boundPos) {
     // Extract component name directly preceding `~^[`.
-    std::size_t compEnd = boundary;
+    std::size_t compEnd = boundPos;
     while (compEnd > 0 && std::isspace(static_cast<unsigned char>(code[compEnd - 1]))) {
         --compEnd;
     }
@@ -1469,17 +1469,17 @@ std::vector<std::string> expandIntegerStateTransition(
         return {line};
     }
 
-    const auto boundary = code.rfind("~^[", transition);
-    if (boundary == std::string_view::npos ||
-        code.find("~^[", boundary + 1) != std::string_view::npos) {
+    const auto boundPos = code.rfind("~^[", transition);
+    if (boundPos == std::string_view::npos ||
+        code.find("~^[", boundPos + 1) != std::string_view::npos) {
         return {line};
     }
-    const auto boundaryEnd = code.find(']', boundary + 3);
-    if (boundaryEnd == std::string_view::npos || boundaryEnd >= transition) {
+    const auto boundEnd = code.find(']', boundPos + 3);
+    if (boundEnd == std::string_view::npos || boundEnd >= transition) {
         return {line};
     }
 
-    const std::string boundText(code.substr(boundary + 3, boundaryEnd - boundary - 3));
+    const std::string boundText(code.substr(boundPos + 3, boundEnd - boundPos - 3));
     if (boundText.empty() ||
         !std::all_of(boundText.begin(), boundText.end(), [](unsigned char value) {
             return std::isdigit(value) != 0;
@@ -1498,7 +1498,7 @@ std::vector<std::string> expandIntegerStateTransition(
 
     int effectiveMaximum = fallbackMaximumState;
     if (isDecrement) {
-        const auto target = extractTransitionTarget(code, boundary);
+        const auto target = extractTransitionTarget(code, boundPos);
         if (!target.first.empty() && !target.second.empty()) {
             const auto it = declaredMax.find(target);
             if (it != declaredMax.end()) {
@@ -1517,7 +1517,7 @@ std::vector<std::string> expandIntegerStateTransition(
     expanded.reserve(static_cast<std::size_t>(lastState - firstState + 1));
     for (int state = firstState; state <= lastState; ++state) {
         auto replacement = line;
-        replacement.replace(boundary, boundaryEnd - boundary + 1,
+        replacement.replace(boundPos, boundEnd - boundPos + 1,
                             "~" + std::to_string(state));
         const auto replacementTransition = replacement.find(transitionText);
         if (replacementTransition == std::string::npos) return {line};
@@ -1690,28 +1690,28 @@ std::string normalizeUnitSyntax(const std::string& source) {
                 output.push_back("# BNG3: unit default normalized");
             }
         } else {
-            bool isBlockBoundary = false;
+            bool isBlockDelimiter = false;
             if (header == "begin parameters") {
                 insideParameters = true;
-                isBlockBoundary = true;
+                isBlockDelimiter = true;
             } else if (header == "end parameters") {
                 insideParameters = false;
-                isBlockBoundary = true;
+                isBlockDelimiter = true;
             } else if (header == "begin compartments") {
                 insideCompartments = true;
-                isBlockBoundary = true;
+                isBlockDelimiter = true;
             } else if (header == "end compartments") {
                 insideCompartments = false;
-                isBlockBoundary = true;
+                isBlockDelimiter = true;
             } else if (header == "begin seed species" || header == "begin species") {
                 insideSeeds = true;
-                isBlockBoundary = true;
+                isBlockDelimiter = true;
             } else if (header == "end seed species" || header == "end species") {
                 insideSeeds = false;
-                isBlockBoundary = true;
+                isBlockDelimiter = true;
             }
 
-            if (!isBlockBoundary && !codeOnly.empty()) {
+            if (!isBlockDelimiter && !codeOnly.empty()) {
                 if (insideParameters || insideCompartments) {
                     std::string unit;
                     if (removeTrailingUnitAnnotation(line, unit)) {
@@ -3647,7 +3647,7 @@ std::any BNGAstVisitor::visitSeed_species_def(BNGParser::Seed_species_defContext
         return {};
     }
 
-    auto graph = buildPatternGraph(ctx->species_def(), *currentModel_, false);
+    auto graph = buildPatternGraph(ctx->species_def(), *currentModel_, false, false);
 
     std::string compartment;
     if (ctx->AT() != nullptr && !ctx->STRING().empty()) {
@@ -3831,7 +3831,7 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
             std::vector<ast::SpeciesGraph> patterns;
             patterns.reserve(ctx->reactant_patterns()->species_def().size());
             for (auto* species : ctx->reactant_patterns()->species_def()) {
-                auto sg = ast::SpeciesGraph(buildPatternGraph(species, *currentModel_, false, false));
+                auto sg = ast::SpeciesGraph(buildPatternGraph(species, *currentModel_, false));
                 sg.setCompartment(extractSpeciesCompartment(species));
                 sg.setCompartmentIsPrefix(isSpeciesCompartmentPrefix(species));
                 patterns.emplace_back(sg);
@@ -3842,7 +3842,7 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
             std::vector<ast::SpeciesGraph> patterns;
             patterns.reserve(ctx->product_patterns()->species_def().size());
             for (auto* species : ctx->product_patterns()->species_def()) {
-                auto sg = ast::SpeciesGraph(buildPatternGraph(species, *currentModel_, false, false));
+                auto sg = ast::SpeciesGraph(buildPatternGraph(species, *currentModel_, false));
                 sg.setCompartment(extractSpeciesCompartment(species));
                 sg.setCompartmentIsPrefix(isSpeciesCompartmentPrefix(species));
                 patterns.emplace_back(sg);
