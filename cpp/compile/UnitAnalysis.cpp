@@ -131,6 +131,10 @@ public:
                                   "compartment size must have " + expectedKind + " dimensions");
             }
         }
+        const auto isValidSeedQuantityDimension = [](const units::Dimension& dimension) {
+            return dimension.substance == 1 && dimension.time == 0 &&
+                   dimension.length <= 0 && dimension.length >= -3;
+        };
         for (const auto& seed : model_.getSeedSpecies()) {
             const auto inferred = expressionUnit(seed.getAmount(), seed.getPattern());
             if (seed.hasUnit()) {
@@ -138,6 +142,10 @@ public:
                 if (dimension.substance == 0) {
                     addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
                                       "seed species quantity must have substance dimensions");
+                } else if (!isValidSeedQuantityDimension(dimension)) {
+                    addUnitDiagnostic(
+                        result_.diagnostics, Severity::Error, seed.getPattern(),
+                        "seed species quantity must have substance amount or concentration dimensions");
                 } else if (inferred.unit.has_value() && inferred.hasKnownOperand) {
                     const auto conversion = units::conversionFactor(
                         *inferred.unit, *seed.getUnit(), context_);
@@ -149,9 +157,14 @@ public:
                     }
                 }
             } else if (inferred.unit.has_value() && inferred.hasKnownOperand) {
-                if (inferred.unit->dimension.substance == 0) {
+                const auto& dimension = inferred.unit->dimension;
+                if (dimension.substance == 0) {
                     addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
                                       "seed species quantity must have substance dimensions");
+                } else if (!isValidSeedQuantityDimension(dimension)) {
+                    addUnitDiagnostic(
+                        result_.diagnostics, Severity::Error, seed.getPattern(),
+                        "seed species quantity must have substance amount or concentration dimensions");
                 } else {
                     result_.inferredExpressions[seed.getAmount().toString()] = *inferred.unit;
                 }

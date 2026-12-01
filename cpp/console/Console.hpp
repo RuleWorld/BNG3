@@ -46,7 +46,7 @@ private:
 
     static bool handleCommand(const std::string& line,
                               std::unique_ptr<ast::Model>& model,
-                              const std::filesystem::path& sourcePath, bool verbose);
+                              std::filesystem::path& sourcePath, bool verbose);
 };
 
 } // namespace bng::console

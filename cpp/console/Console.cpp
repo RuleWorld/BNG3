@@ -121,7 +121,7 @@ void Console::showObservables(const ast::Model& model) {
 
 bool Console::handleCommand(const std::string& line,
                             std::unique_ptr<ast::Model>& model,
-                            const std::filesystem::path& sourcePath, bool verbose) {
+                            std::filesystem::path& sourcePath, bool verbose) {
     const std::string trimmed = trim(line);
     if (trimmed.empty()) return true;
 
@@ -163,6 +163,7 @@ bool Console::handleCommand(const std::string& line,
             auto loaded = parser::parseModelFromFile(filePath);
             if (loaded) {
                 model = std::move(loaded);
+                sourcePath = filePath;
                 std::cout << "Model loaded from " << filePath << "\n";
                 std::cout << "  parameters=" << model->getParameters().size()
                           << ", molecule_types=" << model->getMoleculeTypes().size()
@@ -204,6 +205,7 @@ bool Console::handleCommand(const std::string& line,
 
 void Console::run(std::unique_ptr<ast::Model> model,
                   const std::filesystem::path& sourcePath, bool verbose) {
+    std::filesystem::path currentSourcePath = sourcePath;
     std::cout << "BioNetGen C++ Interactive Console\n";
     std::cout << "Type 'help' for available commands, 'quit' to exit.\n\n";
 
@@ -224,7 +226,7 @@ void Console::run(std::unique_ptr<ast::Model> model,
             std::cout << "\n";
             break;
         }
-        if (!handleCommand(line, model, sourcePath, verbose)) {
+        if (!handleCommand(line, model, currentSourcePath, verbose)) {
             break;
         }
     }

@@ -47,6 +47,7 @@ BNGcore::PatternGraph lowerPattern(const Pattern& pattern,
         BNGcore::Node moleculeValue(ensureMolecule(molecule));
         auto* moleculeNode = graph.add_node(moleculeValue);
         if (!molecule.compartment.empty()) moleculeNode->set_compartment(molecule.compartment);
+        if (!molecule.label.empty()) moleculeNode->set_label_tag(molecule.label);
 
         for (const auto& site : molecule.sites) {
             BNGcore::Node componentValue(ensureComponent(molecule, site));

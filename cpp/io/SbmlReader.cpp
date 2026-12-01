@@ -287,15 +287,32 @@ std::string mathExpression(
         }
         return elementText(element);
     }
-    if (tag == "ci" || tag == "csymbol") {
+    if (tag == "ci") {
         const auto text = elementText(element);
-        if (tag == "ci" && idSubstitutions != nullptr) {
+        if (idSubstitutions != nullptr) {
             if (const auto found = idSubstitutions->find(text);
                 found != idSubstitutions->end()) {
                 return found->second;
             }
         }
         return text;
+    }
+    if (tag == "csymbol") {
+        // SBML Level 3 Core Sec. 3.4.6 defines value-bearing csymbols via
+        // definitionURL; the element text is purely decorative and may be
+        // empty or collide with a model parameter or species ID.
+        const std::string definitionUrl = attribute(element, "definitionURL");
+        const std::string text = elementText(element);
+        if (definitionUrl == "http://www.sbml.org/sbml/symbols/time" ||
+            (definitionUrl.empty() && text == "time")) {
+            return "time";
+        }
+        if (definitionUrl == "http://www.sbml.org/sbml/symbols/avogadro") {
+            return "6.02214179e23";
+        }
+        throw std::runtime_error(
+            "unsupported MathML csymbol: " +
+            (!definitionUrl.empty() ? definitionUrl : text));
     }
     if (tag == "pi") {
         return "3.1415926535897932";

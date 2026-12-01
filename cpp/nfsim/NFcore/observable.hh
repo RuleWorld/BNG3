@@ -112,6 +112,8 @@ namespace NFcore
 			bool isCountUnique() const { return countUnique; }
 			void setTemplateAutomorphisms(const vector<int> &auts) { templateAutomorphisms = auts; }
 			const vector<int>& getTemplateAutomorphisms() const { return templateAutomorphisms; }
+			void setTemplateRootStabilizerAuts(const vector<int> &auts) { templateRootStabilizerAuts = auts; }
+			const vector<int>& getTemplateRootStabilizerAuts() const { return templateRootStabilizerAuts; }
 			void setTermSpeciesCompartments(const vector<Compartment *> &comps) { termSpeciesCompartments = comps; }
 			const vector<Compartment *>& getTermSpeciesCompartments() const { return termSpeciesCompartments; }
 			bool hasSpeciesCompartmentConstraints() const;
@@ -172,6 +174,7 @@ namespace NFcore
 			vector <int> termGroupIds;
 			bool countUnique = false;
 			vector <int> templateAutomorphisms;
+			vector <int> templateRootStabilizerAuts;
 			vector <Compartment *> termSpeciesCompartments;
 
 			void notifyLocalFunctions();

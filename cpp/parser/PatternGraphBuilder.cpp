@@ -153,6 +153,22 @@ BNGcore::PatternGraph buildPatternGraph(
             moleculeNode->set_compartment(molComp);
         }
 
+        // Extract molecule-level correspondence tag (e.g., A(x)%1 or A%1(x)).
+        // Leading %x: / %x:: scope prefixes belong to species-level local-function
+        // scopes and must not be duplicated onto molecule nodes.
+        if (!moleculePattern->molecule_tag().empty()) {
+            auto* tagCtx = moleculePattern->molecule_tag().front();
+            if (tagCtx != nullptr) {
+                std::string tag = tagCtx->getText();
+                if (!tag.empty() && tag[0] == '%') {
+                    tag = tag.substr(1);
+                }
+                if (!tag.empty()) {
+                    moleculeNode->set_label_tag(unmangleKeywordIdent(tag));
+                }
+            }
+        }
+
         if (auto* componentList = moleculePattern->component_pattern_list()) {
             for (auto* componentPattern : componentList->component_pattern()) {
                 const auto componentName = componentPatternName(componentPattern);

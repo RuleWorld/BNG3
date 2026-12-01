@@ -213,12 +213,15 @@ class MoleculeType(ModelObj):
         can also handle multiple component states
     """
 
-    def __init__(self, name, components):
+    def __init__(self, name, components, population=False):
         super().__init__()
         self.name = name
         self.molecule = Molecule(name=name, components=components)
+        self.population = bool(population)
 
     def gen_string(self) -> str:
+        if self.population:
+            return "{} population".format(self.molecule)
         return str(self.molecule)
 
 
@@ -418,13 +421,23 @@ class Rule(ModelObj):
     def gen_string(self):
         arrow = "<->" if self.bidirectional else "->"
         rates_str = ",".join(str(r) for r in self.rate_constants)
+        suffix_parts = []
+        delay_expr = getattr(self, "_delay_expression", None)
+        if delay_expr:
+            suffix_parts.append(f"delay={delay_expr}")
+        if getattr(self, "_is_non_consuming", False):
+            suffix_parts.append("NonConsuming")
+        mod_str = str(self.rule_mod)
+        if mod_str:
+            suffix_parts.append(mod_str)
+        suffix = " ".join(suffix_parts)
         return "{}: {} {} {} {} {}".format(
             self.name,
             self.side_string(self.reactants),
             arrow,
             self.side_string(self.products),
             rates_str,
-            str(self.rule_mod),
+            suffix,
         )
 
     def side_string(self, patterns):

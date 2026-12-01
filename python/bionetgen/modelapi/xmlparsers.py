@@ -487,7 +487,8 @@ class MoleculeTypeBlockXML(XMLObj):
                         else:
                             comp_obj.states.append(al_states["@id"])
                     components.append(comp_obj)
-        block.add_molecule_type(name, components)
+        population = str(xml.get("@population", "0")) == "1"
+        block.add_molecule_type(name, components, population=population)
 
 
 class FunctionBlockXML(XMLObj):
