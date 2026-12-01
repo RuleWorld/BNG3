@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
-import _bionetgen_cpp as cpp
+from bionetgen import _bionetgen_cpp as cpp
 import numpy as np
 import pytest
 

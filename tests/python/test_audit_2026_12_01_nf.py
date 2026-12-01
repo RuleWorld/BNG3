@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-import _bionetgen_cpp as cpp
+from bionetgen import _bionetgen_cpp as cpp
 
 
 def _ode_final(bngl: str, obs: str, t_end: float) -> float:
