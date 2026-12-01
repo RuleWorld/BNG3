@@ -335,9 +335,7 @@ def _expr_contains_time_ref(
             ):
                 return True
     for arg in node.get("arguments", []):
-        if _expr_contains_time_ref(
-            arg, functions, parameters, _seen_fns, _seen_params
-        ):
+        if _expr_contains_time_ref(arg, functions, parameters, _seen_fns, _seen_params):
             return True
     return False
 
@@ -347,12 +345,8 @@ def _model_is_time_dependent(data: Dict[str, Any]) -> bool:
     if np.any(np.asarray(data.get("time_dependent_rates", []), dtype=bool)):
         return True
     snapshot = data.get("snapshot") or {}
-    functions = {
-        int(f["id"]): f for f in snapshot.get("functions", []) if "id" in f
-    }
-    parameters = {
-        int(p["id"]): p for p in snapshot.get("parameters", []) if "id" in p
-    }
+    functions = {int(f["id"]): f for f in snapshot.get("functions", []) if "id" in f}
+    parameters = {int(p["id"]): p for p in snapshot.get("parameters", []) if "id" in p}
     for rule in snapshot.get("rules", []):
         for direction_key in ("forward", "reverse"):
             direction = rule.get(direction_key)

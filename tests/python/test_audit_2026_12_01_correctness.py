@@ -49,7 +49,9 @@ def _bngl(
         ("functions", functions),
         ("reaction rules", rules),
     ]
-    return "begin model\n" + "".join(_section(*block) for block in blocks) + "end model\n"
+    return (
+        "begin model\n" + "".join(_section(*block) for block in blocks) + "end model\n"
+    )
 
 
 def _load_inline(**kw) -> BioNetGenModel:
@@ -241,8 +243,12 @@ class TestTfunBngirPortability:
             (consumer / "step.dat").write_text("0 5\n1 5\n", encoding="utf-8")
             restored = bng.from_bngir(doc)
             res = restored.simulate(backend="native", t_end=1, n_steps=4)
-            np.testing.assert_allclose(res.observables["Aobs"][2], expected_mid, rtol=2e-6)
-            np.testing.assert_allclose(res.observables["Aobs"][-1], expected_end, rtol=2e-6)
+            np.testing.assert_allclose(
+                res.observables["Aobs"][2], expected_mid, rtol=2e-6
+            )
+            np.testing.assert_allclose(
+                res.observables["Aobs"][-1], expected_end, rtol=2e-6
+            )
 
     def test_missing_source_tfun_fails_at_export_even_if_cwd_has_same_name(
         self, tmp_path: Path
@@ -285,9 +291,7 @@ class TestJaxOdeClockPrecision:
                 seeds="A() 0",
                 rules="0 -> A() (time-origin)",
             )
-            return simulate_jax_ode(
-                model, t_start=origin, t_end=origin + 1, n_steps=4
-            )
+            return simulate_jax_ode(model, t_start=origin, t_end=origin + 1, n_steps=4)
 
         origin = 2**24
         with jax.enable_x64():
@@ -321,9 +325,7 @@ class TestJaxOdeClockPrecision:
         offsets = np.linspace(0.0, 1.0, 5)
         model = _load_inline(parameters="k 1", seeds="A() 0", rules="0 -> A() k")
         with jax.enable_x64(False):
-            res = simulate_jax_ode(
-                model, t_start=origin, t_end=origin + 1, n_steps=4
-            )
+            res = simulate_jax_ode(model, t_start=origin, t_end=origin + 1, n_steps=4)
         np.testing.assert_array_equal(res["time"], origin + offsets)
         np.testing.assert_allclose(res["concentrations"][:, 0], offsets, rtol=1e-6)
 

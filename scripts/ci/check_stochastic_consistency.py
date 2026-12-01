@@ -1657,13 +1657,10 @@ def _sweep_case(
             "observable length mismatch for: "
             + ", ".join(sorted(shape_mismatch_variables))
         )
-    if (
-        not coverage_issues
-        and (
-            len(compared_variables) != len(mapped)
-            or official_points == 0
-            or official_points < expected_points
-        )
+    if not coverage_issues and (
+        len(compared_variables) != len(mapped)
+        or official_points == 0
+        or official_points < expected_points
     ):
         coverage_issues.append(
             f"executed {official_points}/{expected_points} comparison points across "

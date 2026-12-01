@@ -4605,7 +4605,9 @@ def _parse_tfun_file_knots_strict(
     """
     raw = str(file_path or "").strip()
     if not raw:
-        raise ValueError("BNGIR v0.2 cannot serialize table_function with empty file path")
+        raise ValueError(
+            "BNGIR v0.2 cannot serialize table_function with empty file path"
+        )
     candidate = _resolve_tfun_file_path(
         raw, source_path, allow_cwd_when_no_source=allow_cwd_when_no_source
     )
@@ -5803,9 +5805,7 @@ def _poly_exp_scale(a: _PolyExp, factor: Fraction) -> _PolyExp:
 
 
 def _rational_from_const(value: Fraction) -> _RationalExpr:
-    return _RationalExpr(
-        _poly_const(value), _poly_const(Fraction(1)), frozenset()
-    )
+    return _RationalExpr(_poly_const(value), _poly_const(Fraction(1)), frozenset())
 
 
 def _rational_mul(a: _RationalExpr, b: _RationalExpr) -> _RationalExpr:
@@ -5920,14 +5920,14 @@ def _exact_parameter_tables(
     event_targets: set[str] = set()
     for ev in getattr(model._model, "events", []):
         for assign in getattr(ev, "assignments", []):
-            target = getattr(assign, "variable", None) or getattr(assign, "target", None)
+            target = getattr(assign, "variable", None) or getattr(
+                assign, "target", None
+            )
             if target:
                 event_targets.add(str(target))
 
     exact_static: dict[str, Fraction] = {}
-    remaining = [
-        p for p in model._model.parameters if p.name not in event_targets
-    ]
+    remaining = [p for p in model._model.parameters if p.name not in event_targets]
     changed = True
     while changed:
         changed = False
@@ -5944,7 +5944,9 @@ def _exact_parameter_tables(
                 changed = True
         remaining = next_remaining
 
-    dynamic_markers = set(clock_names) | set(obs_names) | {"tfun", "TFUN"} | event_targets
+    dynamic_markers = (
+        set(clock_names) | set(obs_names) | {"tfun", "TFUN"} | event_targets
+    )
     all_static: dict[str, Fraction] = dict(exact_static)
     dynamic_param_exprs: dict[str, str] = {}
     combined_lookup = {**zero_arg_fn_bodies, **param_exprs}

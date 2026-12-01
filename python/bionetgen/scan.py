@@ -382,10 +382,7 @@ class ScanResult:
         returns ``np.nan`` for trajectories whose recorded grid does not cover ``t``.
         """
         return np.asarray(
-            [
-                _interp_within_support(result, t, observable)
-                for result in self.results
-            ],
+            [_interp_within_support(result, t, observable) for result in self.results],
             dtype=float,
         )
 
@@ -476,10 +473,7 @@ class ScanResult2D:
         """
         return np.asarray(
             [
-                [
-                    _interp_within_support(result, t, observable)
-                    for result in row
-                ]
+                [_interp_within_support(result, t, observable) for result in row]
                 for row in self.results
             ],
             dtype=float,
