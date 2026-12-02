@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
@@ -604,10 +605,17 @@ begin reaction rules
 end reaction rules
 end model
 """
-    model = cpp.parse_string(bngl)
-    with pytest.raises(RuntimeError, match="ambiguous reverse state change"):
+    # The parser rejects this reverse wildcard state change before either
+    # engine can see it; if a model is still built, both engines must refuse.
+    reject = "ambiguous reverse state change|cannot transform defined state"
+    try:
+        model = cpp.parse_string(bngl)
+    except RuntimeError as exc:
+        assert re.search(reject, str(exc)), str(exc)
+        return
+    with pytest.raises(RuntimeError, match=reject):
         cpp.generate_network(model)
-    with pytest.raises(RuntimeError, match="ambiguous reverse state change"):
+    with pytest.raises(RuntimeError, match=reject):
         cpp.simulate_nf(model, t_end=1.0, n_steps=5, seed=1)
 
 
