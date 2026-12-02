@@ -219,9 +219,15 @@ struct TrajectoryContext {
             } else if (op == 14u) {
                 stack[top - 1u] = fabs(stack[top - 1u]);
             } else if (op == 15u) {
-                float b = stack[--top]; stack[top - 1u] = min(stack[top - 1u], b);
+                float b = stack[--top];
+                float a = stack[top - 1u];
+                if (!isfinite(a) || !isfinite(b)) { ok = false; return 0.0f; }
+                stack[top - 1u] = min(a, b);
             } else if (op == 16u) {
-                float b = stack[--top]; stack[top - 1u] = max(stack[top - 1u], b);
+                float b = stack[--top];
+                float a = stack[top - 1u];
+                if (!isfinite(a) || !isfinite(b)) { ok = false; return 0.0f; }
+                stack[top - 1u] = max(a, b);
             } else if (op == 17u) {
                 float b = stack[--top]; stack[top - 1u] = (stack[top - 1u] < b) ? 1.0f : 0.0f;
             } else if (op == 18u) {

@@ -478,35 +478,127 @@ bool embeddingEqual(const Embedding& a, const Embedding& b) { return a == b; }
 std::vector<Embedding> canonicalizeForPattern(const PatternIR& pattern,
                                                const std::vector<Embedding>& embeddings) {
     if (pattern.interchangeable.empty()) return embeddings;
+    const std::size_t nNodes = pattern.nodes.size();
+
+    // Group interchangeable node slots that span the same set of connected
+    // pattern components into coupled copy-tuples, so swapping duplicate
+    // multi-molecule reactant patterns permutes whole complexes together
+    // instead of sorting individual molecule slots independently across complexes.
+    std::vector<std::size_t> parent(nNodes);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto findRoot = [&](std::size_t x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+    auto unite = [&](std::size_t a, std::size_t b) {
+        if (a >= nNodes || b >= nNodes) return;
+        const std::size_t ra = findRoot(a);
+        const std::size_t rb = findRoot(b);
+        if (ra != rb) parent[rb] = ra;
+    };
+    for (const auto& bond : pattern.bonds) {
+        unite(bond.first, bond.second);
+    }
+    for (const auto& conn : pattern.connected_to) {
+        unite(conn.first, conn.second);
+    }
+    for (const auto& mol : pattern.molecularity) {
+        if (mol.kind == MolecularityKind::SameComplex) {
+            unite(mol.left, mol.right);
+        }
+    }
+
+    struct CoupledBundle {
+        // tuples[copyIdx] lists the pattern nodes belonging to copy `copyIdx`,
+        // in matched slot order across all copies.
+        std::vector<std::vector<std::size_t>> tuples;
+    };
+    std::vector<CoupledBundle> bundles;
+    std::map<std::vector<std::size_t>, std::size_t> compKeyToBundle;
+    for (const auto& group : pattern.interchangeable) {
+        if (group.size() <= 1) continue;
+        std::vector<std::pair<std::size_t, std::size_t>> compNodes;
+        compNodes.reserve(group.size());
+        std::set<std::size_t> distinctComps;
+        for (const auto node : group) {
+            const std::size_t root = node < nNodes ? findRoot(node) : nNodes;
+            compNodes.emplace_back(root, node);
+            distinctComps.insert(root);
+        }
+        if (distinctComps.size() == group.size()) {
+            std::sort(compNodes.begin(), compNodes.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::vector<std::size_t> compKey;
+            compKey.reserve(compNodes.size());
+            for (const auto& cn : compNodes) compKey.push_back(cn.first);
+            auto [it, inserted] = compKeyToBundle.emplace(compKey, bundles.size());
+            if (inserted) {
+                CoupledBundle b;
+                b.tuples.resize(compNodes.size());
+                bundles.push_back(std::move(b));
+            }
+            auto& bundle = bundles[it->second];
+            for (std::size_t r = 0; r < compNodes.size(); ++r) {
+                bundle.tuples[r].push_back(compNodes[r].second);
+            }
+        } else {
+            CoupledBundle b;
+            b.tuples.reserve(group.size());
+            for (const auto node : group) {
+                b.tuples.push_back({node});
+            }
+            bundles.push_back(std::move(b));
+        }
+    }
+
+    struct Entry {
+        ParticleId particle;
+        TypeId type;
+        std::vector<std::uint16_t> site_map;
+    };
+
     std::vector<Embedding> canonical;
     canonical.reserve(embeddings.size());
     for (const auto& original : embeddings) {
         Embedding embedding = original;
         const bool hasMaps = embedding.hasSiteMaps();
-        for (const auto& group : pattern.interchangeable) {
-            struct Entry {
-                ParticleId particle;
-                TypeId type;
-                std::vector<std::uint16_t> site_map;
-            };
-            std::vector<Entry> values;
-            values.reserve(group.size());
-            for (const auto node : group) {
-                Entry e;
-                e.particle = embedding.particle(node);
-                e.type = embedding.typeSignature()[node];
-                if (hasMaps && node < embedding.siteMaps().size()) {
-                    e.site_map = embedding.siteMaps()[node];
+        for (const auto& bundle : bundles) {
+            const std::size_t k = bundle.tuples.size();
+            std::vector<std::vector<Entry>> copyTuples(k);
+            for (std::size_t r = 0; r < k; ++r) {
+                copyTuples[r].reserve(bundle.tuples[r].size());
+                for (const auto node : bundle.tuples[r]) {
+                    Entry e;
+                    e.particle = embedding.particle(node);
+                    e.type = embedding.typeSignature()[node];
+                    if (hasMaps && node < embedding.siteMaps().size()) {
+                        e.site_map = embedding.siteMaps()[node];
+                    }
+                    copyTuples[r].push_back(std::move(e));
                 }
-                values.push_back(std::move(e));
             }
-            std::sort(values.begin(), values.end(), [](const Entry& left, const Entry& right) {
-                if (!(left.particle == right.particle)) return idLess(left.particle, right.particle);
-                return left.site_map < right.site_map;
-            });
-            for (std::size_t i = 0; i < group.size(); ++i) {
-                embedding.setNode(group[i], values[i].particle, values[i].type);
-                if (hasMaps) embedding.setSiteMap(group[i], std::move(values[i].site_map));
+            std::sort(copyTuples.begin(), copyTuples.end(),
+                      [](const std::vector<Entry>& left, const std::vector<Entry>& right) {
+                          const std::size_t len = std::min(left.size(), right.size());
+                          for (std::size_t i = 0; i < len; ++i) {
+                              if (!(left[i].particle == right[i].particle)) {
+                                  return idLess(left[i].particle, right[i].particle);
+                              }
+                              if (left[i].site_map != right[i].site_map) {
+                                  return left[i].site_map < right[i].site_map;
+                              }
+                          }
+                          return left.size() < right.size();
+                      });
+            for (std::size_t r = 0; r < k; ++r) {
+                for (std::size_t j = 0; j < bundle.tuples[r].size(); ++j) {
+                    const auto node = bundle.tuples[r][j];
+                    embedding.setNode(node, copyTuples[r][j].particle, copyTuples[r][j].type);
+                    if (hasMaps) embedding.setSiteMap(node, std::move(copyTuples[r][j].site_map));
+                }
             }
         }
         canonical.push_back(std::move(embedding));

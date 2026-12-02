@@ -69,9 +69,9 @@ class BNGPatternReader:
         """
         Defines specific parsers for BNG components
         """
-        # bng names are alpha numericals and _1
-        self.parsers.base_name = pp.Word(pp.alphas, pp.alphanums + "_")
-        # components have optional states and bonds
+        # bng names are alpha numericals and _ (including leading _)
+        self.parsers.base_name = pp.Word(pp.alphas + "_", pp.alphanums + "_")
+        # components have optional states and bonds (multiple allowed)
         self.parsers.state = pp.Combine(
             pp.Literal("~") + (self.parsers.base_name | pp.Word(pp.nums))
         ) | pp.Literal("~?")
@@ -79,11 +79,12 @@ class BNGPatternReader:
             (pp.Literal("!") + pp.Word(pp.nums))
             | (pp.Literal("!?"))
             | (pp.Literal("!+"))
+            | (pp.Literal("!-"))
         )
         self.parsers.component = (
             self.parsers.base_name
-            + pp.Optional(self.parsers.state)
-            + pp.Optional(self.parsers.bond)
+            + pp.Optional(pp.Combine(pp.OneOrMore(self.parsers.state)))
+            + pp.Optional(pp.Combine(pp.OneOrMore(self.parsers.bond)))
         )
         component_parser = pp.Combine(self.parsers.component)
         # components are separated by commas

@@ -163,13 +163,17 @@ void fillDoubleFields(BatchSsaMetrics& m) {
     // grid for backends that expose finalSpecies alone.
     if (m.meanSpecies.empty() && !m.finalSpecies.empty() && m.batchSize > 0) {
         const std::size_t S = m.finalSpecies.size() / m.batchSize;
+        const bool useDoubleFinal = m.finalSpeciesDouble.size() == m.finalSpecies.size();
         // We only have final-state species — build a single time-point vector.
         m.meanSpecies.assign(1, std::vector<double>(S, 0.0));
         m.stdSpecies.assign(1, std::vector<double>(S, 0.0));
         std::vector<RunningMoments> moments(S);
         for (std::size_t b = 0; b < m.batchSize; ++b)
             for (std::size_t s = 0; s < S; ++s) {
-                moments[s].add(static_cast<double>(m.finalSpecies[b * S + s]));
+                const double val = useDoubleFinal
+                    ? m.finalSpeciesDouble[b * S + s]
+                    : static_cast<double>(m.finalSpecies[b * S + s]);
+                moments[s].add(val);
             }
         for (std::size_t s = 0; s < S; ++s) {
             m.meanSpecies[0][s] = moments[s].average();
@@ -1079,6 +1083,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     }
     metrics.trajectoryEventCounts.resize(options.batchSize, 0);
     metrics.finalSpecies.resize(options.batchSize * numSpecies, 0);
+    metrics.finalSpeciesDouble.resize(options.batchSize * numSpecies, 0.0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
     constexpr std::size_t kMomentTileSize = 64;
@@ -1123,6 +1128,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
                 for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
                     metrics.finalSpecies[b * numSpecies + s] =
                         recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
+                    metrics.finalSpeciesDouble[b * numSpecies + s] = finalConc[s];
                 }
             }
 
@@ -1227,6 +1233,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     }
     metrics.trajectoryEventCounts.resize(options.batchSize, 0);
     metrics.finalSpecies.resize(options.batchSize * numSpecies, 0);
+    metrics.finalSpeciesDouble.resize(options.batchSize * numSpecies, 0.0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
     auto tStartSim = std::chrono::high_resolution_clock::now();
@@ -1281,6 +1288,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
                         for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
                             metrics.finalSpecies[b * numSpecies + s] =
                                 recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
+                            metrics.finalSpeciesDouble[b * numSpecies + s] = finalConc[s];
                         }
                     }
 

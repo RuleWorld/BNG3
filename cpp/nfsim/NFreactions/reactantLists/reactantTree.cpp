@@ -450,6 +450,10 @@ void ReactantTree::removeMappingSet(unsigned int mappingSetId)
 
 void ReactantTree::pickReactantFromValue(MappingSet *&ms, double value, double baseRate)
 {
+	if (n_mappingSets == 0) {
+		ms = nullptr;
+		return;
+	}
 
 	//First a quick check to make sure we are in bounds (commented out unless we
 	//suspect an error here and need to debug)
@@ -490,10 +494,16 @@ void ReactantTree::pickReactantFromValue(MappingSet *&ms, double value, double b
 
 	//Now we should have the value of cn that gives our molecule, so return it
 	unsigned int msTreeArrayPosition = cn - firstMappingTreeIndex;
-
+	if (maxElementCount <= 0 ||
+	    msTreeArrayPosition >= static_cast<unsigned int>(maxElementCount) ||
+	    reverseMsTreePositionMap[msTreeArrayPosition] < 0) {
+		throw std::runtime_error(
+			"ReactantTree::pickReactantFromValue selected an unassigned leaf "
+			"(corrupted or negative rate factors)");
+	}
 
 	//Given the position in the tree, retrieve the mappingSetId
-	unsigned int mappingSetId = reverseMsTreePositionMap[msTreeArrayPosition];
+	unsigned int mappingSetId = static_cast<unsigned int>(reverseMsTreePositionMap[msTreeArrayPosition]);
 
 
 	//Given the mappingSetId, we can get the position of the mappingSet in the list

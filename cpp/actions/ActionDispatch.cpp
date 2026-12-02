@@ -442,8 +442,63 @@ void addNetCompartments(const io::NetReader::ParseResult& netData, ast::Model& m
         } catch (...) {
             continue;
         }
-        const std::string& volText = tokens[offset + 2];
-        const std::string parent = (offset + 3 < tokens.size()) ? tokens[offset + 3] : "";
+        const auto isCompartmentIdentifier = [](const std::string& token) {
+            if (token.empty()) return false;
+            const unsigned char first = static_cast<unsigned char>(token.front());
+            if (!(std::isalpha(first) != 0 || first == '_')) return false;
+            if (!std::all_of(token.begin() + 1, token.end(), [](unsigned char ch) {
+                    return std::isalnum(ch) != 0 || ch == '_';
+                })) {
+                return false;
+            }
+            const auto lowered = lowercase(token);
+            return lowered != "and" && lowered != "or" &&
+                   lowered != "xor" && lowered != "not";
+        };
+        const auto endsWithExpressionOperator = [](const std::string& token) {
+            if (token.empty()) return false;
+            const char back = token.back();
+            if (back == '+' || back == '-' || back == '*' || back == '/' ||
+                back == '^' || back == '%' || back == ',' || back == '(' ||
+                back == '=' || back == '<' || back == '>' || back == '&' ||
+                back == '|' || back == '!' || back == '~') {
+                return true;
+            }
+            const auto lowered = lowercase(token);
+            return lowered == "and" || lowered == "or" ||
+                   lowered == "xor" || lowered == "not";
+        };
+
+        std::size_t volEnd = tokens.size();
+        std::string parent;
+        if (tokens.size() > offset + 3 && isCompartmentIdentifier(tokens.back())) {
+            int parenDepth = 0;
+            bool balanced = true;
+            for (std::size_t idx = offset + 2; idx + 1 < tokens.size(); ++idx) {
+                for (const char ch : tokens[idx]) {
+                    if (ch == '(') {
+                        ++parenDepth;
+                    } else if (ch == ')') {
+                        --parenDepth;
+                        if (parenDepth < 0) {
+                            balanced = false;
+                            break;
+                        }
+                    }
+                }
+                if (!balanced) break;
+            }
+            if (balanced && parenDepth == 0 &&
+                !endsWithExpressionOperator(tokens[tokens.size() - 2])) {
+                parent = tokens.back();
+                volEnd = tokens.size() - 1;
+            }
+        }
+        std::string volText;
+        for (std::size_t idx = offset + 2; idx < volEnd; ++idx) {
+            if (idx > offset + 2) volText.push_back(' ');
+            volText += tokens[idx];
+        }
         double volume = 1.0;
         std::optional<ast::Expression> volExpr;
         try {
@@ -3907,6 +3962,8 @@ void executeActionsWithState(ast::Model& model,
         loadedNetData.reset();
         loadedNetFromSbml = false;
         resetActiveConcentrationTracking(0);
+        lastSimulationState.clear();
+        lastSimulationEndTime.reset();
     };
 
     // Implicit generation and refresh must keep native events in memory.
@@ -4237,6 +4294,51 @@ void executeActionsWithState(ast::Model& model,
         nfStateModifiedByConcAction = false;
         nfnextTimeOffset = 0.0;
     };
+    const auto hasNetworkConcentrationOverrides = [&]() -> bool {
+        if (!network.has_value()) return false;
+        if (!activeConcExpressions.empty()) return true;
+        return std::any_of(activeNumericOverrides.begin(), activeNumericOverrides.end(),
+                           [](bool overridden) { return overridden; });
+    };
+    const auto networkToNfSeedEntries = [&](const engine::GeneratedNetwork& net) {
+        std::vector<NfSeedEntry> entries;
+        entries.reserve(net.species.size());
+        const auto seedCount = model.getSeedSpecies().size();
+        for (std::size_t i = 0; i < net.species.size(); ++i) {
+            const auto& sp = net.species.get(i);
+            const double amount = sp.getAmount();
+            if (i >= seedCount && amount == 0.0 && !sp.isConstant()) {
+                continue;
+            }
+            entries.push_back(NfSeedEntry{
+                sp.getSpeciesGraph().toString(),
+                sp.getCompartment(),
+                sp.isConstant(),
+                amount,
+                std::nullopt});
+        }
+        return entries;
+    };
+    const auto networkHasNonSeedPopulation = [&](const engine::GeneratedNetwork& net) -> bool {
+        std::vector<NfSeedEntry> astSeeds;
+        astSeeds.reserve(model.getSeedSpecies().size());
+        for (const auto& seed : model.getSeedSpecies()) {
+            astSeeds.push_back(NfSeedEntry{
+                seed.getPattern(), seed.getCompartment(), seed.isConstant(), 0.0, std::nullopt});
+        }
+        for (std::size_t i = 0; i < net.species.size(); ++i) {
+            const auto& sp = net.species.get(i);
+            if (sp.getAmount() == 0.0) continue;
+            std::string lookup = sp.getSpeciesGraph().toString();
+            if (!sp.getCompartment().empty() && lookup.find('@') == std::string::npos) {
+                lookup = "@" + sp.getCompartment() + ":" + lookup;
+            }
+            if (!findNfSeedIndex(astSeeds, lookup, model).has_value()) {
+                return true;
+            }
+        }
+        return false;
+    };
     const auto saveConcentrationsByLabel = [&](const std::string& label) {
         if (nfnextStage != nullptr || nfSpeciesState.has_value()) {
             SavedNfSnapshot nfSnap;
@@ -4499,6 +4601,10 @@ void executeActionsWithState(ast::Model& model,
         const ast::Model* effectiveModel = &model;
         if (!useDirectContinuation && nfSpeciesState.has_value()) {
             reseededModel = buildModelWithSeedSpecies(model, *nfSpeciesState);
+            effectiveModel = reseededModel.get();
+        } else if (!useDirectContinuation && hasNetworkConcentrationOverrides()) {
+            reseededModel = buildModelWithSeedSpecies(
+                model, networkToNfSeedEntries(*network));
             effectiveModel = reseededModel.get();
         }
         const bng::compile::CompiledModel compiled(*effectiveModel);
@@ -4770,21 +4876,30 @@ void executeActionsWithState(ast::Model& model,
             std::unique_ptr<ast::Model> reseededModel;
             ast::Model* effectiveNfModel = &model;
             NFinput::SeedAmountOverrides seedAmountOverrides;
+            const bool baseModelUsesUnits = bng::compile::featuresUsed(model).contains(
+                bng::compile::Feature::Units);
             if (nfSpeciesState.has_value()) {
                 reseededModel = buildModelWithSeedSpecies(model, *nfSpeciesState);
                 effectiveNfModel = reseededModel.get();
             } else if (network.has_value()) {
-                for (std::size_t index = 0; index < network->species.size(); ++index) {
-                    const auto& species = network->species.get(index);
-                    const auto pattern = species.getSpeciesGraph().toString();
-                    if (species.getCompartment().empty()) {
-                        seedAmountOverrides[pattern] = species.getAmount();
-                    } else {
-                        const auto& compartment = species.getCompartment();
-                        seedAmountOverrides["@" + compartment + "::" + pattern] =
-                            species.getAmount();
-                        seedAmountOverrides["@" + compartment + ":" + pattern] =
-                            species.getAmount();
+                if (!baseModelUsesUnits && hasNetworkConcentrationOverrides() &&
+                    networkHasNonSeedPopulation(*network)) {
+                    reseededModel = buildModelWithSeedSpecies(
+                        model, networkToNfSeedEntries(*network));
+                    effectiveNfModel = reseededModel.get();
+                } else {
+                    for (std::size_t index = 0; index < network->species.size(); ++index) {
+                        const auto& species = network->species.get(index);
+                        const auto pattern = species.getSpeciesGraph().toString();
+                        if (species.getCompartment().empty()) {
+                            seedAmountOverrides[pattern] = species.getAmount();
+                        } else {
+                            const auto& compartment = species.getCompartment();
+                            seedAmountOverrides["@" + compartment + "::" + pattern] =
+                                species.getAmount();
+                            seedAmountOverrides["@" + compartment + ":" + pattern] =
+                                species.getAmount();
+                        }
                     }
                 }
             }
@@ -5106,8 +5221,15 @@ void executeActionsWithState(ast::Model& model,
                     (*nfSpeciesState)[*idx].amount = value;
                     (*nfSpeciesState)[*idx].symbolicAmount = symbolicExpr;
                 } else {
-                    (*nfSpeciesState)[*idx].amount += value;
-                    (*nfSpeciesState)[*idx].symbolicAmount.reset();
+                    auto& entry = (*nfSpeciesState)[*idx];
+                    if (entry.symbolicAmount.has_value()) {
+                        entry.amount = entry.symbolicAmount->evaluate(
+                            [&model](const std::string& name) {
+                                return model.getParameters().evaluate(name);
+                            });
+                        entry.symbolicAmount.reset();
+                    }
+                    entry.amount += value;
                 }
             } else {
                 // Only accept an unseen species in NF mode when every molecule
@@ -5282,12 +5404,25 @@ void executeActionsWithState(ast::Model& model,
                     actualAction.arguments["prefix"] = prefixOverride->string();
                     actualAction.arguments.erase("suffix");
                 }
-                if (hybridStage != nullptr &&
-                    actualAction.arguments.find("continue") == actualAction.arguments.end() &&
+                const auto stageMethod = resolveSimulationMethod(actualAction);
+                const auto stageEngine = lowercase(stripQuotes(trim(readArgument(
+                    actualAction, "engine", readArgument(actualAction, "backend", "")))));
+                const bool explicitNfcoreStage =
+                    protoName == "simulate_nf" || stageMethod == "nfcore" ||
+                    stageEngine == "nfcore" || stageEngine == "nfsim";
+                if (actualAction.arguments.find("continue") == actualAction.arguments.end() &&
                     actualAction.arguments.find("t_start") == actualAction.arguments.end()) {
-                    if (const auto impliedEnd = impliedProtocolEnd(actualAction);
-                        impliedEnd.has_value() && *impliedEnd > hybridStage->getCurrentTime()) {
-                        actualAction.arguments["continue"] = "1";
+                    if (hybridStage != nullptr) {
+                        if (const auto impliedEnd = impliedProtocolEnd(actualAction);
+                            impliedEnd.has_value() && *impliedEnd > hybridStage->getCurrentTime()) {
+                            actualAction.arguments["continue"] = "1";
+                        }
+                    } else if (!explicitNfcoreStage && nfnextStage != nullptr &&
+                               lastSimulationEndTime.has_value()) {
+                        if (const auto impliedEnd = impliedProtocolEnd(actualAction);
+                            impliedEnd.has_value() && *impliedEnd > *lastSimulationEndTime) {
+                            actualAction.arguments["continue"] = "1";
+                        }
                     }
                 }
                 runNfSimulation(actualAction);
@@ -5530,6 +5665,8 @@ void executeActionsWithState(ast::Model& model,
                 loadedNetData = std::move(parseResult);
                 loadedNetFromSbml = false;
                 resetActiveConcentrationTracking(network->species.size());
+                lastSimulationState.clear();
+                lastSimulationEndTime.reset();
 
                 if (verbose) {
                     std::cerr << "[bng_cpp] Read .net file: " << path << "\n";
@@ -5643,6 +5780,8 @@ void executeActionsWithState(ast::Model& model,
                 loadedNetData = std::move(parseResult);
                 loadedNetFromSbml = true;
                 resetActiveConcentrationTracking(network->species.size());
+                lastSimulationState.clear();
+                lastSimulationEndTime.reset();
                 if (verbose) {
                     std::cerr << "[bng_cpp] Read flat SBML file: " << path << "\n";
                     std::cerr << "[bng_cpp]   Parameters: "
@@ -5701,6 +5840,8 @@ void executeActionsWithState(ast::Model& model,
             loadedNetData = std::move(parseResult);
             loadedNetFromSbml = false;
             resetActiveConcentrationTracking(network->species.size());
+            lastSimulationState.clear();
+            lastSimulationEndTime.reset();
             if (verbose) {
                 std::cerr << "[bng_cpp] include_network: " << incPath << "\n";
                 std::cerr << "[bng_cpp]   Parameters: " << loadedNetData->parameters.size() << "\n";
@@ -5735,6 +5876,8 @@ void executeActionsWithState(ast::Model& model,
                         loadedNetData = std::move(parseResult);
                         loadedNetFromSbml = false;
                         resetActiveConcentrationTracking(network->species.size());
+                        lastSimulationState.clear();
+                        lastSimulationEndTime.reset();
 
                         if (verbose) {
                             std::cerr << "[bng_cpp] Loaded existing .net file (overwrite=0): " << netPath << "\n";
@@ -6169,6 +6312,9 @@ void executeActionsWithState(ast::Model& model,
                 if (resetConcentrations) {
                     model.getCompartments() = originalCompartments;
                 }
+                for (const auto& parameter : originalParameters) {
+                    replaceParameter(parameter);
+                }
                 replaceParameter(ast::Parameter(
                     parameterName, ast::Expression::number(scanValues[index])));
                 evaluateParametersAndRefresh();
@@ -6214,6 +6360,10 @@ void executeActionsWithState(ast::Model& model,
                         nfAction.arguments["method"] = method;
                     } else {
                         nfAction.name = "simulate_nf";
+                    }
+                    if (!resetConcentrations &&
+                        nfAction.arguments.find("get_final_state") == nfAction.arguments.end()) {
+                        nfAction.arguments["get_final_state"] = "1";
                     }
                     nfAction.arguments["prefix"] = localPrefix.string();
                     nfAction.arguments.erase("suffix");
@@ -7091,7 +7241,7 @@ void executeActionsWithState(ast::Model& model,
                         readArgument(action, "level", "2"), model,
                         1, std::numeric_limits<int>::max(), "level");
                     options.version = parseBoundedInt<int>(
-                        readArgument(action, "version", "3"), model,
+                        readArgument(action, "version", options.level == 3 ? "2" : "3"), model,
                         1, std::numeric_limits<int>::max(), "version");
                     options.networksExport = true;
                     options.startTime = parseScalarValue(

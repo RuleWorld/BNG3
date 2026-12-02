@@ -1,3 +1,4 @@
+#include "compile/Capabilities.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/TotalRate.hpp"
 #include "XmlWriter.hpp"
@@ -1219,6 +1220,70 @@ std::string expressionForXml(const ast::Expression& expression) {
     return {};
 }
 
+ast::Expression expandTimeDependentParameters(
+    const ast::Expression& expression,
+    const ast::Model& model,
+    const std::set<std::string>& localNames,
+    std::set<std::string>& visiting) {
+    using ast::ExpressionKind;
+    switch (expression.kind()) {
+    case ExpressionKind::Number:
+        return expression;
+    case ExpressionKind::Identifier: {
+        const auto& name = expression.name();
+        if (localNames.count(name) == 0 &&
+            model.getParameters().contains(name) &&
+            model.getParameters().isTimeDependent(name)) {
+            if (!visiting.insert(name).second) {
+                throw std::runtime_error(
+                    "dynamic rate references recursive time-dependent parameter '" +
+                    name + "'");
+            }
+            auto expanded = expandTimeDependentParameters(
+                model.getParameters().get(name).getExpression(),
+                model, localNames, visiting);
+            visiting.erase(name);
+            return expanded;
+        }
+        return expression;
+    }
+    case ExpressionKind::Unary:
+        return ast::Expression::unary(
+            expression.name(),
+            expandTimeDependentParameters(
+                expression.args().front(), model, localNames, visiting));
+    case ExpressionKind::Binary:
+        return ast::Expression::binary(
+            expression.name(),
+            expandTimeDependentParameters(
+                expression.args()[0], model, localNames, visiting),
+            expandTimeDependentParameters(
+                expression.args()[1], model, localNames, visiting));
+    case ExpressionKind::Function:
+    case ExpressionKind::ObservableRef: {
+        std::vector<ast::Expression> newArgs;
+        newArgs.reserve(expression.args().size());
+        for (const auto& arg : expression.args()) {
+            newArgs.push_back(
+                expandTimeDependentParameters(arg, model, localNames, visiting));
+        }
+        return expression.kind() == ExpressionKind::Function
+            ? ast::Expression::function(expression.name(), std::move(newArgs))
+            : ast::Expression::observableRef(expression.name(), std::move(newArgs));
+    }
+    case ExpressionKind::TableFunction: {
+        if (expression.args().empty()) return expression;
+        return ast::Expression::tableFunction(
+            expression.tableXValues(), expression.tableYValues(),
+            expression.tableFilePath(),
+            expandTimeDependentParameters(
+                expression.args().front(), model, localNames, visiting),
+            expression.tableMethod());
+    }
+    }
+    return expression;
+}
+
 bool expandDynamicRateExpression(
     const ast::Expression& expression,
     const ast::Model& model,
@@ -1290,6 +1355,22 @@ bool expandDynamicRateExpression(
         }
         const auto& name = expression.name();
         if (model.getParameters().contains(name)) {
+            if (model.getParameters().isTimeDependent(name)) {
+                const std::string paramGuard = "__param__:" + name;
+                if (!activeFunctions.insert(paramGuard).second) {
+                    diagnostic = "dynamic rate references recursive time-dependent parameter '" +
+                                 name + "'";
+                    return false;
+                }
+                std::string body;
+                const bool ok = expandDynamicRateExpression(
+                    model.getParameters().get(name).getExpression(), model,
+                    references, tableFunctions, activeFunctions, body, diagnostic);
+                activeFunctions.erase(paramGuard);
+                if (!ok) return false;
+                expanded = "(" + body + ")";
+                return true;
+            }
             addFunctionReference(references, name, "Constant");
             expanded = name;
             return true;
@@ -1457,6 +1538,11 @@ bool expandDynamicRateExpression(
         const auto counterName = counter.name();
         if (counter.kind() == ExpressionKind::Identifier &&
             model.getParameters().contains(counterName)) {
+            if (model.getParameters().isTimeDependent(counterName)) {
+                diagnostic = "TFUN counter cannot be a time-dependent parameter '" +
+                             counterName + "'";
+                return false;
+            }
             addFunctionReference(references, counterName, "Constant");
         } else if (counter.args().empty() && hasObservable(counterName)) {
             addFunctionReference(references, counterName, "Observable");
@@ -1514,26 +1600,38 @@ std::string lowercaseName(std::string value) {
     return value;
 }
 
-bool expressionUsesTimeReference(const ast::Expression& expression,
-                                 const ast::Model& model) {
-    if ((expression.kind() == ast::ExpressionKind::Identifier ||
-         (expression.kind() == ast::ExpressionKind::Function &&
-          expression.args().empty())) &&
-        isTimeSymbolReference(expression.name(), model)) {
+bool expressionHasDynamicDependency(const ast::Expression& expression,
+                                    const ast::Model& model) {
+    using ast::ExpressionKind;
+    if (expression.kind() == ExpressionKind::TableFunction) {
+        return true;
+    }
+    if (expression.kind() == ExpressionKind::Identifier) {
+        if (model.getParameters().contains(expression.name()) &&
+            model.getParameters().isTimeDependent(expression.name())) {
+            return true;
+        }
+        if (isTimeSymbolReference(expression.name(), model)) {
+            return true;
+        }
+    } else if (expression.kind() == ExpressionKind::Function &&
+               expression.args().empty() &&
+               isTimeSymbolReference(expression.name(), model)) {
         return true;
     }
     return std::any_of(expression.args().begin(), expression.args().end(),
                        [&](const auto& child) {
-                           return expressionUsesTimeReference(child, model);
+                           return expressionHasDynamicDependency(child, model);
                        });
 }
 
 bool expressionCanEvaluateStatically(const ast::Expression& expression,
                                       const ast::Model& model,
                                       double& value) {
-    if (expressionUsesTimeReference(expression, model)) return false;
+    if (expressionHasDynamicDependency(expression, model)) return false;
     for (const auto& dependency : expression.getDependencies()) {
         if (!model.getParameters().contains(dependency)) return false;
+        if (model.getParameters().isTimeDependent(dependency)) return false;
     }
     try {
         value = expression.evaluate([&](const std::string& name) {
@@ -1664,6 +1762,11 @@ std::string XmlWriter::write(const ast::Model& model, const engine::GeneratedNet
         engine::requireNoDelayedRuleSemantics(model, "BNG-XML export");
     }
     compile::requireNoNativeEvents(model, "BNG-XML export");
+    if (compile::featuresUsed(model).contains(compile::Feature::Units)) {
+        throw std::runtime_error(
+            "BNG-XML export cannot preserve physical unit annotations; "
+            "unit-aware models are unsupported by BNG-XML");
+    }
     std::ostringstream xml;
 
     xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
@@ -1731,9 +1834,17 @@ std::string XmlWriter::writeParameters(const ast::Model& model) {
     xml << "    <ListOfParameters>\n";
 
     for (const auto& param : model.getParameters().all()) {
+        double value = param.getValue();
+        if (model.getParameters().isTimeDependent(param.getName())) {
+            try {
+                value = model.getParameters().evaluate(param.getName(), 0.0);
+            } catch (...) {
+                value = param.getValue();
+            }
+        }
         xml << "      <Parameter id=\"" << escapeXml(param.getName())
             << "\" type=\"Constant\""
-            << " value=\"" << param.getValue()
+            << " value=\"" << value
             << "\" expr=\"" << escapeXml(param.getExpression().toString()) << "\"/>\n";
     }
 
@@ -2123,6 +2234,12 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
                     double staticValue = 0.0;
                     const bool staticallyEvaluable =
                         expressionCanEvaluateStatically(argument, model, staticValue);
+                    if (!staticallyEvaluable) {
+                        throw std::runtime_error(
+                            "BNG-XML export cannot represent non-static " + type +
+                            " rate law argument '" + argument.toString() +
+                            "' in rule '" + diagnosticRuleName + "'");
+                    }
                     const bool numericConstant =
                         argument.kind() != ast::ExpressionKind::Identifier &&
                         staticallyEvaluable;
@@ -2873,6 +2990,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         std::vector<ast::Expression> tableFunctions;
         const std::set<std::string> localNames(
             generated.arguments.begin(), generated.arguments.end());
+        ast::Expression expandedLocalExpr = expression;
         if (generated.arguments.empty()) {
             if (!expandDynamicRateExpression(
                     expression, model, generated.references, tableFunctions,
@@ -2880,13 +2998,16 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
                 throw std::runtime_error(diagnostic);
             }
         } else {
-            collectTableFunctions(expression, tableFunctions);
+            std::set<std::string> visitingParams;
+            expandedLocalExpr = expandTimeDependentParameters(
+                expression, model, localNames, visitingParams);
+            collectTableFunctions(expandedLocalExpr, tableFunctions);
             for (const auto& argument : generated.arguments) {
                 addFunctionReference(generated.references, argument, "Local");
             }
             collectFunctionReferences(
-                expression, model, localNames, generated.references);
-            generated.expandedExpression = expressionForXml(expression);
+                expandedLocalExpr, model, localNames, generated.references);
+            generated.expandedExpression = expressionForXml(expandedLocalExpr);
         }
         if (tableFunctions.size() > 1) {
             throw std::runtime_error(
@@ -2907,7 +3028,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
                     if (referenceType == "Observable") globalObs.insert(referenceName);
                 }
             } else {
-                collectGlobalObservables(expression, localNames, globalObs, collectGlobalObservables);
+                collectGlobalObservables(expandedLocalExpr, localNames, globalObs, collectGlobalObservables);
             }
             std::size_t aliasIndex = 1;
             for (const auto& obsName : globalObs) {
@@ -2979,20 +3100,23 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
                 throw std::runtime_error(diagnostic);
             }
         } else {
-            collectTableFunctions(func.getExpression(), tableFunctions);
             const std::set<std::string> localNames(func.getArgs().begin(), func.getArgs().end());
+            std::set<std::string> visitingParams;
+            const ast::Expression expandedFuncExpr = expandTimeDependentParameters(
+                func.getExpression(), model, localNames, visitingParams);
+            collectTableFunctions(expandedFuncExpr, tableFunctions);
             for (const auto& argument : func.getArgs()) {
                 addFunctionReference(references, argument, "Local");
             }
-            collectFunctionReferences(func.getExpression(), model, localNames, references);
-            functionExpression = expressionForXml(func.getExpression());
+            collectFunctionReferences(expandedFuncExpr, model, localNames, references);
+            functionExpression = expressionForXml(expandedFuncExpr);
             const bool hasModelFunctionRef = std::any_of(
                 references.begin(), references.end(),
                 [](const auto& ref) { return ref.second == "Function"; });
             if (hasModelFunctionRef) {
                 std::set<std::string> globalObs;
                 collectGlobalObservables(
-                    func.getExpression(), localNames, globalObs, collectGlobalObservables);
+                    expandedFuncExpr, localNames, globalObs, collectGlobalObservables);
                 std::size_t aliasIndex = 1;
                 for (const auto& obsName : globalObs) {
                     const std::string aliasBase =

@@ -418,7 +418,6 @@ end model"""
     for rule_text in (
         "@PM:R() -> @EM:R() 1.0 MoveConnected",
         "@PM:R() -> @EM:R() 1.0",
-        "R()@PM -> R()@EM 1.0 MoveConnected",
     ):
         cpu = _run_cpu_ensemble(
             template.format(rule=rule_text),
@@ -432,15 +431,31 @@ end model"""
         assert cpu["A_CP"][0] == 50.0
         assert cpu["Illegal"][0] == 0.0
 
-    # Without MoveConnected or prefix, R()@PM -> R()@EM must not strand L@EC onto R@EM.
-    cpu_no_mc = _run_cpu_ensemble(
-        template.format(rule="R()@PM -> R()@EM 1.0"),
-        ["R_EM", "Illegal"],
-        2.0,
-        n_runs=10,
-        seed_base=7550,
-    )
-    assert cpu_no_mc["Illegal"][0] == 0.0
+    # Molecule-level 2D->2D transport (with or without MoveConnected) only moves
+    # PM cargo and must not perform species-level EC->EN endocytosis or strand L@EC onto R@EM
+    # (matching canonical BNG2 RxnRule.pm, ODE, SSA, and NFcore).
+    for mol_rule_text in (
+        "R()@PM -> R()@EM 1.0 MoveConnected",
+        "R()@PM -> R()@EM 1.0",
+    ):
+        ode_mol = _run_ode_final(
+            template.format(rule=mol_rule_text),
+            ["R_EM", "L_EN", "Illegal"],
+            2.0,
+        )
+        assert ode_mol["R_EM"] == 0.0
+        assert ode_mol["L_EN"] == 0.0
+        assert ode_mol["Illegal"] == 0.0
+        cpu_mol = _run_cpu_ensemble(
+            template.format(rule=mol_rule_text),
+            ["R_EM", "L_EN", "Illegal"],
+            2.0,
+            n_runs=10,
+            seed_base=7550,
+        )
+        assert cpu_mol["R_EM"][0] == 0.0
+        assert cpu_mol["L_EN"][0] == 0.0
+        assert cpu_mol["Illegal"][0] == 0.0
 
 
 def test_l3_06_08_population_action_with_species_level_transport():

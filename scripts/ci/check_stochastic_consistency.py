@@ -1382,8 +1382,10 @@ def _sweep_case(
         parameter_values,
         standardize_name,
     )
-    record["reference"]["variables_compared"] = sorted(mapped)
+    record["reference"]["variables_mapped"] = sorted(mapped)
+    record["reference"]["variables_compared"] = []
     record["reference"]["variables_skipped"] = sorted(skipped_variables)
+    record["reference"]["expected_points"] = len(mapped) * int(times.size)
     if not mapped:
         record.update(
             status="not_comparable",
@@ -1512,9 +1514,13 @@ def _sweep_case(
     #              published reference (a deterministic-versus-deterministic
     #              comparison).  Together the three say which of the two
     #              readings is the odd one out.
-    means = result["observable_means"]
-    stds = result["observable_stds"]
+    means = result.get("observable_means") or {}
+    stds = result.get("observable_stds") or {}
     comparisons: dict[str, Any] = {}
+    compared_variables: list[str] = []
+    missing_mean_variables: list[str] = []
+    missing_std_variables: list[str] = []
+    shape_mismatch_variables: list[str] = []
     official_violations = 0
     official_decisive = 0
     official_points = 0
@@ -1534,7 +1540,13 @@ def _sweep_case(
     for variable, mapping in sorted(mapped.items()):
         observable = mapping["observable"]
         scale = float(mapping["scale"])
-        if observable not in means:
+        has_mean = observable in means
+        has_std = observable in stds
+        if not has_mean:
+            missing_mean_variables.append(variable)
+        if not has_std:
+            missing_std_variables.append(variable)
+        if not has_mean or not has_std:
             continue
         mean = np.asarray(means[observable], dtype=float) * scale
         sd = np.asarray(stds[observable], dtype=float) * scale
@@ -1546,6 +1558,9 @@ def _sweep_case(
             reference_values = np.asarray(reference["means"][variable], dtype=float)
             absolute = 0.0
             relative = 0.0
+        if mean.shape != reference_values.shape or sd.shape != reference_values.shape:
+            shape_mismatch_variables.append(variable)
+            continue
         outcome = _compare_trace(
             mean,
             sd,
@@ -1591,6 +1606,7 @@ def _sweep_case(
             cvode_official_decisive += against_reference["decisive_violations"]
             cvode_official_points += against_reference["points"]
         comparisons[variable] = outcome
+        compared_variables.append(variable)
 
         if case["category"] == "stochastic" and variable in reference["stds"]:
             sd_outcome = _compare_standard_deviations(
@@ -1601,10 +1617,18 @@ def _sweep_case(
             )
             outcome["published_standard_deviation"] = sd_outcome
 
+    expected_points = len(mapped) * int(times.size)
+    record["reference"]["variables_compared"] = sorted(compared_variables)
     record["comparison"] = {
         "reference_kind": reference_kind,
         "reference_independent": reference_independent,
         "k_sigma": options.k_sigma,
+        "variables_mapped": sorted(mapped),
+        "variables_compared": sorted(compared_variables),
+        "missing_mean_variables": sorted(missing_mean_variables),
+        "missing_std_variables": sorted(missing_std_variables),
+        "shape_mismatch_variables": sorted(shape_mismatch_variables),
+        "expected_points": expected_points,
         "points": official_points,
         "violations": official_violations,
         "decisive_violations": official_decisive,
@@ -1618,6 +1642,37 @@ def _sweep_case(
         "cvode_vs_official_decisive_violations": cvode_official_decisive,
         "variables": comparisons,
     }
+
+    coverage_issues: list[str] = []
+    if missing_mean_variables:
+        coverage_issues.append(
+            "missing observable_means for: " + ", ".join(sorted(missing_mean_variables))
+        )
+    if missing_std_variables:
+        coverage_issues.append(
+            "missing observable_stds for: " + ", ".join(sorted(missing_std_variables))
+        )
+    if shape_mismatch_variables:
+        coverage_issues.append(
+            "observable length mismatch for: "
+            + ", ".join(sorted(shape_mismatch_variables))
+        )
+    if not coverage_issues and (
+        len(compared_variables) != len(mapped)
+        or official_points == 0
+        or official_points < expected_points
+    ):
+        coverage_issues.append(
+            f"executed {official_points}/{expected_points} comparison points across "
+            f"{len(compared_variables)}/{len(mapped)} mapped variables"
+        )
+    if coverage_issues:
+        record.update(
+            status="error",
+            reason="incomplete stochastic comparison coverage: "
+            + "; ".join(coverage_issues),
+        )
+        return record
 
     findings: list[str] = []
     if cvode_official_decisive:
