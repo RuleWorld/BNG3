@@ -143,14 +143,25 @@ class bngmodel:
         if not model_path or not isinstance(model_path, (str, os.PathLike)):
             return
         path_str = os.fspath(model_path)
-        if not os.path.isfile(path_str) or path_str.lower().endswith(".xml"):
+        is_file = os.path.isfile(path_str)
+        if is_file and path_str.lower().endswith(".xml"):
+            return
+        is_inline_bngl = (
+            not is_file
+            and isinstance(model_path, str)
+            and not path_str.lstrip().startswith("<")
+            and ("begin model" in path_str or "\n" in path_str)
+        )
+        if not is_file and not is_inline_bngl:
             return
         try:
             from bionetgen.model import _cpp
 
             if _cpp is None:
                 return
-            cpp_model = _cpp.parse_file(path_str)
+            cpp_model = (
+                _cpp.parse_file(path_str) if is_file else _cpp.parse_string(path_str)
+            )
         except Exception:
             return
         cpp_rules = list(getattr(cpp_model, "reaction_rules", []))

@@ -2326,10 +2326,11 @@ def _written_molecule_name(name: str) -> str:
     """Return the molecule name as the BNGL writer will emit it."""
     import re
 
-    value = name.replace("-", "_")
-    if "(" not in value and not value.startswith("M_"):
-        value = re.sub(r"^([A-Za-z_][A-Za-z0-9_]*)", r"M_\1", value)
-    return value
+    head, sep, tail = name.partition("(")
+    head = head.replace("-", "_")
+    if not head.startswith("M_"):
+        head = re.sub(r"^([A-Za-z_][A-Za-z0-9_]*)", r"M_\1", head)
+    return f"{head}{sep}{tail}" if sep else head
 
 
 def disambiguate_colliding_species(
@@ -2405,6 +2406,39 @@ def disambiguate_colliding_species(
                 # type names or the writer emits a duplicate declaration.
                 molecule.name = f"{molecule.name}__{standardize_name(species_id)}"
             count += 1
+
+    # Also disambiguate distinct raw molecule type names that map to the same
+    # written BNGL molecule name even when their component signatures or
+    # compartments differ (e.g. atomized "C(phosphorylation~0~P)" alongside
+    # unrelated species "M_C()", both of which serialize as molecule type M_C).
+    written_to_raw: Dict[str, List[str]] = OrderedDict()
+    for entry in sct.entries.values():
+        for molecule in entry.structure.molecules:
+            written = _written_molecule_name(molecule.name)
+            raw_list = written_to_raw.setdefault(written, [])
+            if molecule.name not in raw_list:
+                raw_list.append(molecule.name)
+    used_written = set(written_to_raw)
+    rename_map: Dict[str, str] = {}
+    for raw_names in written_to_raw.values():
+        if len(raw_names) < 2:
+            continue
+        for raw_name in raw_names[1:]:
+            base = f"{raw_name}__{standardize_name(raw_name)}"
+            candidate = base
+            suffix = 2
+            while _written_molecule_name(candidate) in used_written:
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            used_written.add(_written_molecule_name(candidate))
+            rename_map[raw_name] = candidate
+    if rename_map:
+        for entry in sct.entries.values():
+            for molecule in entry.structure.molecules:
+                new_name = rename_map.get(molecule.name)
+                if new_name is not None:
+                    molecule.name = new_name
+                    count += 1
     return count
 
 

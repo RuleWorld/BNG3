@@ -406,6 +406,21 @@ UnitParseResult UnitSystem::parse(std::string_view expression) const {
 
 UnitParseResult UnitSystem::define(std::string id, std::string expression) {
     if (id.empty()) return {std::nullopt, "unit name cannot be empty"};
+    const auto isValidIdent = [](std::string_view name) {
+        if (name.empty()) return false;
+        const unsigned char first = static_cast<unsigned char>(name.front());
+        if (!(std::isalpha(first) || name.front() == '_')) return false;
+        for (std::size_t i = 1; i < name.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(name[i]);
+            if (!(std::isalnum(ch) || name[i] == '_')) return false;
+        }
+        return true;
+    };
+    if (!isValidIdent(id)) {
+        return {std::nullopt,
+                "invalid unit name '" + id +
+                    "' (must be an identifier matching [A-Za-z_][A-Za-z0-9_]*)"};
+    }
     if (find(id) != nullptr) return {std::nullopt, "unit '" + id + "' is already defined"};
     auto parsed = parse(expression);
     if (!parsed) return parsed;

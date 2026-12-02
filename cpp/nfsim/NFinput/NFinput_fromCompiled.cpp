@@ -1039,11 +1039,11 @@ bool addMoleculeTypesFromCompiled(const bng::compile::CompiledModel& model,
 
 namespace {
 
-std::size_t countPatternDescriptorAutomorphisms(
+std::pair<std::size_t, std::size_t> countPatternDescriptorAutomorphisms(
     const bng::compile::PatternDescriptor& pattern) {
     const auto& mols = pattern.molecules();
     const std::size_t nMols = mols.size();
-    if (nMols == 0) return 0;
+    if (nMols == 0) return {0, 0};
 
     // Build per-(mol, site) bond partner lists from exact bond groups.
     struct SitePos {
@@ -1113,6 +1113,7 @@ std::size_t countPatternDescriptorAutomorphisms(
     }
 
     std::size_t count = 0;
+    std::size_t rootStabCount = 0;
 
     std::function<void(std::size_t, std::size_t)> searchSites =
         [&](std::size_t m, std::size_t s) {
@@ -1122,6 +1123,7 @@ std::size_t countPatternDescriptorAutomorphisms(
             }
             if (m == nMols) {
                 ++count;
+                if (molPerm[0] == 0) ++rootStabCount;
                 return;
             }
             const std::size_t tm = molPerm[m];
@@ -1174,7 +1176,7 @@ std::size_t countPatternDescriptorAutomorphisms(
     };
 
     searchMols(0);
-    return count;
+    return {count, rootStabCount};
 }
 
 } // namespace
@@ -1210,6 +1212,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
         std::vector<int> quantities;
         std::vector<int> termGroupIds;
         std::vector<int> templateAutomorphisms;
+        std::vector<int> templateRootStabilizerAuts;
         std::vector<NFcore::Compartment*> termSpeciesCompartments;
         for (std::size_t termIdx = 0; termIdx < observable.terms.size(); ++termIdx) {
             const auto& term = observable.terms[termIdx];
@@ -1238,14 +1241,16 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 }
             }
             int termAut = 1;
+            int termRootStabAut = 1;
             if (moleculesObservable && moleculesCountUnique) {
-                const std::size_t aut = countPatternDescriptorAutomorphisms(term.pattern);
+                const auto [aut, rootStabAut] = countPatternDescriptorAutomorphisms(term.pattern);
                 if (aut == 0) {
                     throw std::runtime_error(
                         "observable '" + observable.name +
                         "': pattern automorphism count cannot be established for CountUnique");
                 }
                 termAut = static_cast<int>(aut);
+                termRootStabAut = static_cast<int>(rootStabAut > 0 ? rootStabAut : 1);
             }
 
             std::set<std::pair<std::size_t, std::size_t>> symmetricSites;
@@ -1308,6 +1313,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                     quantities.push_back(term.quantity);
                     termGroupIds.push_back(static_cast<int>(termIdx));
                     templateAutomorphisms.push_back(termAut);
+                    templateRootStabilizerAuts.push_back(termRootStabAut);
                     termSpeciesCompartments.push_back(speciesCompartment);
                 }
             } else {
@@ -1325,6 +1331,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
                 quantities.push_back(term.quantity);
                 termGroupIds.push_back(static_cast<int>(termIdx));
                 templateAutomorphisms.push_back(termAut);
+                templateRootStabilizerAuts.push_back(termRootStabAut);
                 termSpeciesCompartments.push_back(speciesCompartment);
             }
             if (hasDisjointSets || !term.relation.empty()) system->setUsingComplex(true);
@@ -1345,6 +1352,7 @@ bool addObservablesFromCompiled(const bng::compile::CompiledModel& model,
             if (moleculesCountUnique) {
                 created->setCountUnique(true);
                 created->setTemplateAutomorphisms(templateAutomorphisms);
+                created->setTemplateRootStabilizerAuts(templateRootStabilizerAuts);
             }
             if (created->usesComplexTracking()) {
                 system->setUsingComplex(true);

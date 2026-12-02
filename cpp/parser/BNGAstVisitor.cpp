@@ -70,6 +70,12 @@ private:
     std::size_t errorCount_ = 0;
 };
 
+std::string normalizedBlockHeader(std::string_view line) {
+    const auto comment = line.find('#');
+    return toLower(trimCopy(std::string(
+        comment == std::string_view::npos ? line : line.substr(0, comment))));
+}
+
 
 constexpr std::string_view kPopulationRateToken = "__bng3_poprate_";
 
@@ -115,7 +121,7 @@ std::string normalizePopulationMapRates(const std::string& source) {
         const auto lineEnd = source.find('\n', lineStart);
         const auto len = lineEnd == std::string::npos ? source.size() - lineStart : lineEnd - lineStart;
         std::string line = source.substr(lineStart, len);
-        const std::string header = toLower(trimCopy(line));
+        const std::string header = normalizedBlockHeader(line);
         if (header == "begin population maps") inside = true;
         else if (header == "end population maps") inside = false;
         else if (inside) {
@@ -168,13 +174,16 @@ std::string normalizePopulationTypesBlock(const std::string& source) {
         const auto length = lineEnd == std::string::npos ? source.size() - lineStart
                                                          : lineEnd - lineStart;
         std::string line = source.substr(lineStart, length);
-        const auto header = toLower(trimCopy(line));
+        const auto header = normalizedBlockHeader(line);
+        const auto headerComment = line.find('#');
+        const std::string headerSuffix =
+            headerComment == std::string::npos ? std::string() : " " + line.substr(headerComment);
         if (header == "begin population types") {
             inside = true;
-            line = "begin molecule types";
+            line = "begin molecule types" + headerSuffix;
         } else if (header == "end population types") {
             inside = false;
-            line = "end molecule types";
+            line = "end molecule types" + headerSuffix;
         } else if (inside) {
             const auto comment = line.find('#');
             const auto codeEnd = comment == std::string::npos ? line.size() : comment;
@@ -207,7 +216,7 @@ std::string normalizeFixedSeedCompartmentMarkers(const std::string& source) {
         const auto length = lineEnd == std::string::npos ? source.size() - lineStart
                                                          : lineEnd - lineStart;
         std::string line = source.substr(lineStart, length);
-        const auto header = toLower(trimCopy(line));
+        const auto header = normalizedBlockHeader(line);
         if (header == "begin seed species" || header == "begin species") {
             insideSeedSpecies = true;
         } else if (header == "end seed species" || header == "end species") {
@@ -884,7 +893,7 @@ std::string normalizeEmptyReactantFunctionDeclarations(const std::string& source
                                     ? source.size() - lineStart
                                     : lineEnd - lineStart;
         const auto line = source.substr(lineStart, lineLength);
-        const auto normalizedHeader = toLower(trimCopy(line));
+        const auto normalizedHeader = normalizedBlockHeader(line);
         if (normalizedHeader == "begin functions") {
             insideFunctions = true;
             result.append(line);
@@ -1049,14 +1058,14 @@ std::string normalizeEmptyHybridActionList(const std::string& source) {
 }
 
 bool isLooseActionLine(const std::string& line) {
-    static constexpr std::array<std::string_view, 28> actionNames = {
+    static constexpr std::array<std::string_view, 29> actionNames = {
         "generate_network", "generatenetwork", "simulate", "simulate_ode",
         "simulate_ssa", "simulate_nf", "simulate_pla", "simulate_ps", "simulate_psa",
         "simulate_rm", "simulate_protocol", "writefile", "writexml",
         "writesbml", "writesbmlmulti", "writenetwork", "writemodel",
         "writemfile", "writemexfile", "writecppfile", "writecpyfile",
         "writelatex", "writemdl", "writessc", "writessccfg",
-        "setconcentration", "addconcentration", "setparameter"};
+        "setconcentration", "addconcentration", "setparameter", "setvolume"};
 
     auto trimmed = trimCopy(line);
     if (trimmed.empty() || trimmed.front() == '#') return false;
@@ -2118,9 +2127,16 @@ bool isWholeArray(const std::string& value) {
     return false;
 }
 
-std::string normalizeTfunSyntax(const std::string& source);
+constexpr std::size_t kMaxTfunNormalizeDepth = 256;
 
-std::string normalizeFunctionProductCall(const std::string& body) {
+std::string normalizeTfunSyntaxImpl(const std::string& source, std::size_t depth);
+
+std::string normalizeFunctionProductCall(const std::string& body, std::size_t depth) {
+    if (depth > kMaxTfunNormalizeDepth) {
+        throw std::runtime_error(
+            "Maximum expression nesting depth (" +
+            std::to_string(kMaxTfunNormalizeDepth) + ") exceeded");
+    }
     const auto parts = splitTopLevel(body);
     if (parts.size() != 2) {
         throw std::runtime_error("FunctionProduct requires exactly two operands");
@@ -2138,13 +2154,13 @@ std::string normalizeFunctionProductCall(const std::string& body) {
         const bool quoted = operand.size() >= 2 &&
                             ((operand.front() == '\'' && operand.back() == '\'') ||
                              (operand.front() == '"' && operand.back() == '"'));
-        result << normalizeTfunSyntax(quoted ? stripQuotes(operand) : operand);
+        result << normalizeTfunSyntaxImpl(quoted ? stripQuotes(operand) : operand, depth + 1);
     }
     result << ")";
     return result.str();
 }
 
-std::string normalizeTfunArray(const std::string& source, int marker) {
+std::string normalizeTfunArray(const std::string& source, int marker, std::size_t depth) {
     const auto trimmed = trimCopy(source);
     if (!isWholeArray(trimmed)) return {};
     const auto body = trimmed.substr(1, trimmed.size() - 2);
@@ -2154,7 +2170,7 @@ std::string normalizeTfunArray(const std::string& source, int marker) {
     if (!(values.size() == 1 && values.front().empty())) {
         for (const auto& value : values) {
             if (value.empty()) throw std::runtime_error("TFUN array contains an empty value");
-            result << "," << normalizeTfunSyntax(value);
+            result << "," << normalizeTfunSyntaxImpl(value, depth + 1);
         }
     }
     result << ")";
@@ -2180,7 +2196,12 @@ bool isMethodOption(const std::string& source, std::string& method) {
     return true;
 }
 
-std::string normalizeTfunCall(const std::string& body) {
+std::string normalizeTfunCall(const std::string& body, std::size_t depth) {
+    if (depth > kMaxTfunNormalizeDepth) {
+        throw std::runtime_error(
+            "Maximum expression nesting depth (" +
+            std::to_string(kMaxTfunNormalizeDepth) + ") exceeded");
+    }
     const auto rawParts = splitTopLevel(body);
     std::vector<std::string> parts;
     std::string method = "linear";
@@ -2211,9 +2232,9 @@ std::string normalizeTfunCall(const std::string& body) {
         if (parts.size() != 3) {
             throw std::runtime_error("inline TFUN requires x data, y data, and a counter");
         }
-        result << "TFUN(" << normalizeTfunArray(parts[0], 0) << ","
-               << normalizeTfunArray(parts[1], 1) << ","
-               << normalizeTfunSyntax(parts[2]);
+        result << "TFUN(" << normalizeTfunArray(parts[0], 0, depth + 1) << ","
+               << normalizeTfunArray(parts[1], 1, depth + 1) << ","
+               << normalizeTfunSyntaxImpl(parts[2], depth + 1);
     } else {
         std::string file;
         std::string counter;
@@ -2231,14 +2252,19 @@ std::string normalizeTfunCall(const std::string& body) {
         if (parts.size() > (isQuoted(parts.front()) ? 2u : 2u)) {
             throw std::runtime_error("TFUN has too many non-option arguments");
         }
-        result << "TFUN(" << fileMarker(file) << "," << normalizeTfunSyntax(counter);
+        result << "TFUN(" << fileMarker(file) << "," << normalizeTfunSyntaxImpl(counter, depth + 1);
     }
     if (method != "linear") result << ",__bng_tfun_method_" << method << "__";
     result << ")";
     return result.str();
 }
 
-std::string normalizeTfunSyntax(const std::string& source) {
+std::string normalizeTfunSyntaxImpl(const std::string& source, std::size_t depth) {
+    if (depth > kMaxTfunNormalizeDepth) {
+        throw std::runtime_error(
+            "Maximum expression nesting depth (" +
+            std::to_string(kMaxTfunNormalizeDepth) + ") exceeded");
+    }
     std::string result;
     result.reserve(source.size());
     std::size_t index = 0;
@@ -2286,9 +2312,95 @@ std::string normalizeTfunSyntax(const std::string& source) {
             throw std::runtime_error("unbalanced rate-law function call");
         }
         result += lowerName == "tfun"
-                      ? normalizeTfunCall(source.substr(open + 1, close - open - 1))
-                      : normalizeFunctionProductCall(source.substr(open + 1, close - open - 1));
+                      ? normalizeTfunCall(source.substr(open + 1, close - open - 1), depth + 1)
+                      : normalizeFunctionProductCall(source.substr(open + 1, close - open - 1), depth + 1);
         index = close + 1;
+    }
+    return result;
+}
+
+std::string normalizeTfunSyntax(const std::string& source) {
+    return normalizeTfunSyntaxImpl(source, 0);
+}
+
+// Canonical BNG2 syntax and BnglWriter emit two-argument setVolume("comp", val),
+// while the checked-in generated parser places SETVOLUME in other_action_cmd
+// (which accepts a single action_args hash). Rewrite two-argument positional
+// calls to setVolume({target=>arg1,value=>arg2}) outside comments and quotes.
+std::string normalizeSetVolumeActions(const std::string& source) {
+    if (source.find("setVolume") == std::string::npos) {
+        return source;
+    }
+    std::string result;
+    result.reserve(source.size());
+    std::size_t index = 0;
+    while (index < source.size()) {
+        if (source[index] == '#') {
+            const auto end = source.find('\n', index);
+            result.append(source, index,
+                          end == std::string::npos ? source.size() - index : end - index);
+            if (end == std::string::npos) break;
+            index = end;
+            continue;
+        }
+        if (source[index] == '\'' || source[index] == '"') {
+            const char quote = source[index++];
+            result.push_back(quote);
+            bool escaped = false;
+            while (index < source.size()) {
+                const char current = source[index++];
+                result.push_back(current);
+                if (escaped) {
+                    escaped = false;
+                } else if (current == '\\') {
+                    escaped = true;
+                } else if (current == quote) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (!isIdentifierStart(source[index])) {
+            result.push_back(source[index++]);
+            continue;
+        }
+
+        const auto start = index++;
+        while (index < source.size() && isIdentifierPart(source[index])) ++index;
+        const auto name = source.substr(start, index - start);
+        if (name != "setVolume") {
+            result.append(name);
+            continue;
+        }
+        std::size_t open = index;
+        while (open < source.size() &&
+               (source[open] == ' ' || source[open] == '\t')) {
+            ++open;
+        }
+        if (open >= source.size() || source[open] != '(') {
+            result.append(name);
+            continue;
+        }
+        const auto close = findMatchingParen(source, open);
+        if (close == std::string::npos) {
+            result.append(name);
+            continue;
+        }
+        const auto body = source.substr(open + 1, close - open - 1);
+        const auto trimmedBody = trimCopy(body);
+        if (!trimmedBody.empty() && trimmedBody.front() != '{') {
+            const auto parts = splitTopLevel(body);
+            if (parts.size() == 2 && !parts[0].empty() && !parts[1].empty()) {
+                result += "setVolume({target=>";
+                result += parts[0];
+                result += ",value=>";
+                result += parts[1];
+                result += "})";
+                index = close + 1;
+                continue;
+            }
+        }
+        result.append(name);
     }
     return result;
 }
@@ -3277,6 +3389,7 @@ std::string normalizeBNGLSource(const std::string& sourceText) {
     normalized = normalizePopulationMapRates(normalized);
     normalized = normalizeEmptyReactantFunctionDeclarations(normalized);
     normalized = normalizeLegacyActionNames(normalized);
+    normalized = normalizeSetVolumeActions(normalized);
     normalized = normalizeEmptyHybridActionList(normalized);
     normalized = normalizeIntegerStateTransitions(normalized);
     normalized = normalizeExplicitUnboundBonds(normalized);
@@ -3743,6 +3856,20 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
     std::vector<ast::Expression> rates;
     std::vector<std::string> modifiers;
 
+    for (auto* intToken : ctx->reactant_patterns()->INT()) {
+        if (intToken != nullptr && intToken->getText() != "0") {
+            throw std::runtime_error(
+                "Invalid integer '" + intToken->getText() +
+                "' in reaction rule reactants: only '0' is allowed as the null species");
+        }
+    }
+    for (auto* intToken : ctx->product_patterns()->INT()) {
+        if (intToken != nullptr && intToken->getText() != "0") {
+            throw std::runtime_error(
+                "Invalid integer '" + intToken->getText() +
+                "' in reaction rule products: only '0' is allowed as the null species");
+        }
+    }
     for (auto* species : ctx->reactant_patterns()->species_def()) {
         reactants.push_back(stripKeywordIdentPrefix(species->getText()));
     }

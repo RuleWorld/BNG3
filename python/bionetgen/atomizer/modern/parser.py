@@ -4403,12 +4403,16 @@ class SBMLParser:
             package_counts=package_counts,
         )
         _lower_simple_algebraic_parameters(result)
+        multi = parse_multi_package(root)
+        result.multi_numeric_values = dict(multi.numeric_values)
+        result.multi_species_ref_observables = dict(multi.species_ref_observables)
+        result.multi_feature_count_specs = dict(multi.feature_count_specs)
         result.import_warnings.extend(SBMLParser._mathml_import_warnings(root))
+        SBMLParser._fold_static_stoichiometry(result)
+        _expand_rate_of(result)
         result.import_warnings.extend(apply_unit_scaling(result))
         result.import_warnings.extend(parameter_warnings)
         result.import_warnings.extend(math_warnings)
-        SBMLParser._fold_static_stoichiometry(result)
-        _expand_rate_of(result)
         fast_reactions = lower_fast_reactions(result)
         _lower_delays_of_static_expressions(result)
         SBMLParser._fold_static_species_assignments(result)
@@ -4870,7 +4874,6 @@ class SBMLParser:
                 'Unsupported model class: SBML "qual" qualitative/logical '
                 "model cannot be represented as a BNGL rule-based network."
             )
-        multi = parse_multi_package(root)
         result.import_warnings.extend(multi.warnings)
         result.multi_molecule_types = list(multi.bngl_molecule_types)
         result.multi_complex_patterns = [

@@ -1107,7 +1107,9 @@ bool Expression::checkLocalDependency(const std::set<std::string>& localNames) c
 
 std::set<std::string> Expression::getDependencies() const {
     std::set<std::string> deps;
-    if (kind_ == ExpressionKind::Identifier && text_ != "time" && text_ != "t") {
+    if ((kind_ == ExpressionKind::Identifier ||
+         kind_ == ExpressionKind::ObservableRef) &&
+        text_ != "time" && text_ != "t") {
         deps.insert(text_);
     }
     for (const auto& child : children_) {

@@ -1543,20 +1543,37 @@ def _resolve_constant_array_parameters(
                 continue
             expr = list(math_el)[0]
             shape = const_array_shapes[sym]
+
+            def _all_fractions(obj: Any) -> bool:
+                if isinstance(obj, Fraction):
+                    return True
+                if isinstance(obj, list):
+                    return all(_all_fractions(item) for item in obj)
+                return False
+
             if not dims and not indices:
                 try:
                     val = _eval_static_value(
                         expr, {}, const_scalars, const_arrays, func_defs
                     )
-                    if isinstance(val, list) and _check_rectangular_list(val) == shape:
+                    if (
+                        isinstance(val, list)
+                        and _check_rectangular_list(val) == shape
+                        and _all_fractions(val)
+                    ):
                         const_arrays[sym] = val
+                    else:
+                        const_arrays.pop(sym, None)
                 except ArraysFlatteningError:
                     const_arrays.pop(sym, None)
             else:
-                # Indexed initialAssignment on a constant arrayed parameter:
-                # populate element-by-element if all coordinates resolve statically.
+                # Indexed (full or partial slice) initialAssignment on a constant
+                # arrayed parameter: populate element/slice-by-slice if all
+                # coordinates and values resolve statically; otherwise invalidate
+                # any stale parameter value attribute so static selectors fail closed.
                 sym_indices = indices.get("symbol", [])
-                if len(sym_indices) == len(shape):
+                if 1 <= len(sym_indices) <= len(shape):
+                    remaining_shape = shape[len(sym_indices) :]
                     arr = const_arrays.get(sym)
                     if arr is None:
                         arr = _fill_nested(shape, None)
@@ -1584,13 +1601,22 @@ def _resolve_constant_array_parameters(
                             val = _eval_static_value(
                                 expr, dim_env, const_scalars, const_arrays, func_defs
                             )
-                            if not isinstance(val, Fraction):
-                                ok = False
-                                break
+                            if not remaining_shape:
+                                if not isinstance(val, Fraction):
+                                    ok = False
+                                    break
+                            else:
+                                if (
+                                    not isinstance(val, list)
+                                    or _check_rectangular_list(val) != remaining_shape
+                                    or not _all_fractions(val)
+                                ):
+                                    ok = False
+                                    break
                             cur = arr
                             for tc in target_coords[:-1]:
                                 cur = cur[tc]
-                            cur[target_coords[-1]] = val
+                            cur[target_coords[-1]] = copy.deepcopy(val)
                         except ArraysFlatteningError:
                             ok = False
                             break
@@ -1598,6 +1624,8 @@ def _resolve_constant_array_parameters(
                         const_arrays[sym] = arr
                     else:
                         const_arrays.pop(sym, None)
+                else:
+                    const_arrays.pop(sym, None)
 
         # Discard any partially-populated constant arrays (with None holes).
         def _has_none(obj: Any) -> bool:

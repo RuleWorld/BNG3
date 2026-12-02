@@ -255,6 +255,153 @@ private:
         return base;
     }
 
+    std::string parseQuotedString() {
+        skipWs();
+        if (pos_ >= text_.size() || (text_[pos_] != '\'' && text_[pos_] != '"')) {
+            throw std::runtime_error("Expected quoted string in TFUN expression: " + text_);
+        }
+        const char quote = text_[pos_++];
+        std::string value;
+        while (pos_ < text_.size() && text_[pos_] != quote) {
+            if (text_[pos_] == '\\' && pos_ + 1 < text_.size()) {
+                ++pos_;
+            }
+            value.push_back(text_[pos_++]);
+        }
+        if (pos_ >= text_.size() || text_[pos_] != quote) {
+            throw std::runtime_error("Unterminated string literal in TFUN expression: " + text_);
+        }
+        ++pos_;
+        return value;
+    }
+
+    std::vector<double> parseNumericList(int depth) {
+        if (depth > kMaxDepth) throw std::runtime_error("Expression depth limit exceeded");
+        if (!match("[")) {
+            throw std::runtime_error("Expected '[' in TFUN array: " + text_);
+        }
+        std::vector<double> values;
+        if (!match("]")) {
+            do {
+                const auto elem = parseExpr(depth + 1);
+                const double val = elem.evaluate([](const std::string& id) -> double {
+                    throw std::runtime_error(
+                        "TFUN array elements must be constant numeric values, got '" + id + "'");
+                });
+                if (!std::isfinite(val)) {
+                    throw std::runtime_error("TFUN arrays must contain finite numeric values");
+                }
+                values.push_back(val);
+            } while (match(","));
+            if (!match("]")) {
+                throw std::runtime_error("Missing ']' in TFUN array: " + text_);
+            }
+        }
+        return values;
+    }
+
+    bool tryParseMethodOption(std::string& methodOut) {
+        const std::size_t saved = pos_;
+        skipWs();
+        const std::size_t start = pos_;
+        while (pos_ < text_.size() &&
+               (std::isalnum(static_cast<unsigned char>(text_[pos_])) != 0 || text_[pos_] == '_')) {
+            ++pos_;
+        }
+        std::string key = text_.substr(start, pos_ - start);
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (key != "method" || !match("=>")) {
+            pos_ = saved;
+            return false;
+        }
+        skipWs();
+        std::string val;
+        if (pos_ < text_.size() && (text_[pos_] == '\'' || text_[pos_] == '"')) {
+            val = parseQuotedString();
+        } else {
+            const std::size_t vStart = pos_;
+            while (pos_ < text_.size() &&
+                   (std::isalnum(static_cast<unsigned char>(text_[pos_])) != 0 || text_[pos_] == '_')) {
+                ++pos_;
+            }
+            val = text_.substr(vStart, pos_ - vStart);
+        }
+        std::transform(val.begin(), val.end(), val.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (val != "linear" && val != "step") {
+            throw std::runtime_error("TFUN method must be linear or step");
+        }
+        methodOut = std::move(val);
+        return true;
+    }
+
+    ast::Expression parseTfunCall(int depth) {
+        if (depth > kMaxDepth) throw std::runtime_error("Expression depth limit exceeded");
+        std::vector<std::vector<double>> lists;
+        std::vector<std::string> files;
+        std::vector<ast::Expression> counters;
+        std::string method = "linear";
+
+        if (!match(")")) {
+            do {
+                skipWs();
+                if (pos_ >= text_.size()) {
+                    throw std::runtime_error("Unexpected end of TFUN arguments: " + text_);
+                }
+                std::string parsedMethod;
+                if (tryParseMethodOption(parsedMethod)) {
+                    method = std::move(parsedMethod);
+                } else if (text_[pos_] == '[') {
+                    lists.push_back(parseNumericList(depth + 1));
+                } else if (text_[pos_] == '\'' || text_[pos_] == '"') {
+                    files.push_back(parseQuotedString());
+                } else {
+                    counters.push_back(parseExpr(depth + 1));
+                }
+            } while (match(","));
+            if (!match(")")) {
+                throw std::runtime_error("Missing ')' after TFUN arguments: " + text_);
+            }
+        }
+
+        if (!lists.empty()) {
+            if (lists.size() != 2 || !files.empty() || counters.size() != 1) {
+                throw std::runtime_error(
+                    "inline TFUN requires x data, y data, and a counter: " + text_);
+            }
+            auto& xVals = lists[0];
+            auto& yVals = lists[1];
+            if (xVals.empty() || xVals.size() != yVals.size()) {
+                throw std::runtime_error("TFUN arrays must have equal, non-zero lengths");
+            }
+            for (std::size_t i = 1; i < xVals.size(); ++i) {
+                if (xVals[i] < xVals[i - 1]) {
+                    throw std::runtime_error("TFUN x-values must be monotonically non-decreasing");
+                }
+            }
+            return ast::Expression::tableFunction(
+                std::move(xVals), std::move(yVals), {}, std::move(counters.front()),
+                std::move(method));
+        }
+
+        if (files.size() == 1 && counters.size() <= 1) {
+            if (files.front().empty()) {
+                throw std::runtime_error("TFUN file path cannot be empty");
+            }
+            ast::Expression counter = counters.empty()
+                ? ast::Expression::identifier("time")
+                : std::move(counters.front());
+            return ast::Expression::tableFunction(
+                {}, {}, std::move(files.front()), std::move(counter), std::move(method));
+        }
+
+        throw std::runtime_error(
+            "TFUN requires inline numeric arrays or a quoted file path, plus a counter: " + text_);
+    }
+
     ast::Expression parsePrimary(int depth) {
         if (depth > kMaxDepth) throw std::runtime_error("Expression depth limit exceeded");
         skipWs();
@@ -288,6 +435,12 @@ private:
             }
             std::string ident = text_.substr(start, pos_ - start);
             if (match("(")) {
+                std::string lowerIdent = ident;
+                std::transform(lowerIdent.begin(), lowerIdent.end(), lowerIdent.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (lowerIdent == "tfun") {
+                    return parseTfunCall(depth + 1);
+                }
                 std::vector<ast::Expression> args;
                 if (!match(")")) {
                     do {
@@ -467,7 +620,9 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
             parsedParameters.evaluateAll();
             result.parameterAsts.reserve(parsedParameters.size());
             for (const auto& param : parsedParameters.all()) {
-                const double val = param.getValue();
+                const double val = parsedParameters.isTimeDependent(param.getName())
+                    ? parsedParameters.evaluate(param.getName(), 0.0)
+                    : param.getValue();
                 if (!std::isfinite(val)) {
                     throw std::runtime_error(
                         "Non-finite parameter value for '" + param.getName() + "'");

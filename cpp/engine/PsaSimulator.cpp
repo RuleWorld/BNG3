@@ -508,6 +508,32 @@ void PsaSimulator::compile() {
         obsNames.insert(obs.getName());
     }
 
+    for (const auto& comp : model_.getCompartments()) {
+        bool isDynamic = comp.isVolumeTimeDependent();
+        if (!isDynamic && comp.getVolumeExpression().has_value()) {
+            const auto& volExpr = *comp.getVolumeExpression();
+            if (expressionDependsOnTime(volExpr, model_, functionEvaluator_, tIsUserSymbol_)) {
+                isDynamic = true;
+            } else {
+                try {
+                    const auto expanded = functionEvaluator_.expandFunctions(volExpr);
+                    if (expressionUsesObservableImpl(expanded, obsNames)) {
+                        isDynamic = true;
+                    }
+                } catch (const std::exception&) {
+                    if (expressionUsesObservableImpl(volExpr, obsNames)) {
+                        isDynamic = true;
+                    }
+                }
+            }
+        }
+        if (isDynamic) {
+            throw std::runtime_error(
+                "PSA does not support dynamic (time- or state-dependent) compartment volumes ('" +
+                comp.getName() + "'); failing closed.");
+        }
+    }
+
     // Build per-reaction derived rate maps from NetWriter (scoped rates,
     // FunctionProduct, and Energy BNGL Arrhenius rates + barriers + reservoirs).
     std::unordered_map<std::size_t, std::pair<std::string, double>> perRxnDerivedRates;

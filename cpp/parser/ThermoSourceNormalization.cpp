@@ -27,16 +27,43 @@ std::string trimCopy(const std::string& value) {
 
 // Splits a physical line into its code part and its trailing comment part so
 // that neither block detection nor `driven_by` extraction ever inspects text
-// the lexer will discard.
+// the lexer will discard. Respects quoted strings so `#` inside a quoted rule
+// label (e.g. "rule#1": ...) is not mistaken for a comment delimiter.
 void splitComment(const std::string& line, std::string& code, std::string& comment) {
-    const auto hash = line.find('#');
-    if (hash == std::string::npos) {
-        code = line;
-        comment.clear();
-        return;
+    char quote = '\0';
+    bool escaped = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (quote != '\0') {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
+        if (ch == '\'' || ch == '"') {
+            quote = ch;
+        } else if (ch == '#') {
+            code = line.substr(0, i);
+            comment = line.substr(i);
+            return;
+        }
     }
-    code = line.substr(0, hash);
-    comment = line.substr(hash);
+    code = line;
+    comment.clear();
+}
+
+// Matches BNGLexer.g4 SEPARATOR_LINE ('===' '='*) and MINUS_SEPARATOR_LINE
+// ('---' '-'*), which the lexer skips without producing a rule.
+bool isSeparatorLine(const std::string& trimmed) {
+    if (trimmed.size() < 3) return false;
+    const char ch = trimmed.front();
+    if (ch != '=' && ch != '-') return false;
+    return std::all_of(trimmed.begin(), trimmed.end(),
+                       [ch](char value) { return value == ch; });
 }
 
 std::string quoteSyntheticOption(const std::string& key, const std::string& value) {
@@ -313,7 +340,7 @@ std::string normalizeThermodynamicSyntax(const std::string& source) {
         logical.physicalLines = consumed;
 
         const auto trimmedCode = trimCopy(logical.code);
-        const bool isDefinition = !trimmedCode.empty();
+        const bool isDefinition = !trimmedCode.empty() && !isSeparatorLine(trimmedCode);
 
         if (currentBlock == BlockKind::BarrierPatterns && isDefinition) {
             // Reject top-level rate-law commas: a barrier is symmetric, so a

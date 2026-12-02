@@ -12,6 +12,18 @@
 using namespace std;
 using namespace NFcore;
 
+namespace {
+void validateDorRateFactor(const string &rxnName, double value) {
+	if (!std::isfinite(value) || value < 0.0) {
+		throw std::domain_error(
+			"NFsim local function reaction '" + rxnName +
+			"' produced a negative or non-finite propensity factor (here " +
+			std::to_string(value) +
+			"); reaction propensities must be finite and non-negative");
+	}
+}
+} // namespace
+
 
 //should also accept list of local functions and list of PointerNames for each of the functions...
 DORRxnClass::DORRxnClass(
@@ -729,6 +741,7 @@ double DORRxnClass::evaluateLocalFunctions(MappingSet *ms)
 	endloop:
 	delete [] reactantCounts;
 	//cout<<"\t\t\t\t\t"<<"composite function value="<<value<<endl;
+	validateDorRateFactor(name, value);
 
 	return value;
 
@@ -2596,6 +2609,7 @@ double DOR2RxnClass::evaluateLocalFunctions1(MappingSet *ms)
 	//cout << "return value=" << value << endl;
 
 	delete [] reactantCounts;
+	validateDorRateFactor(name, value);
 	return value;
 }
 
@@ -2623,6 +2637,7 @@ double DOR2RxnClass::evaluateLocalFunctions2(MappingSet *ms)
 	//cout << "return value=" << value << endl;
 
 	delete [] reactantCounts;
+	validateDorRateFactor(name, value);
 	return value;
 }
 

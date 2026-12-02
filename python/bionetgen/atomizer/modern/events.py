@@ -5107,12 +5107,17 @@ def _shift_fall_comparison(
     start, end, op_sym = match_span
     left_part = fall_cond[:start].strip()
     right_part = fall_cond[end:].strip()
-    rhs_val = _native_fold_term_text(rhs_text, context)
-    eps = (
-        max(1e-8, 1e-11 * abs(rhs_val))
-        if rhs_val is not None and math.isfinite(rhs_val)
-        else 1e-8
-    )
+    # Compute hysteresis in the *emitted* (amount-scaled) RHS coordinate so
+    # cell-scale compartments (e.g. V = 1e-12) or nanomolar thresholds do not
+    # have an unscaled 1e-8 floor subtracted from a much smaller threshold.
+    scaled_rhs_val = _native_fold_term_text(right_part, context)
+    if scaled_rhs_val is None or not math.isfinite(scaled_rhs_val):
+        scaled_rhs_val = _native_fold_term_text(rhs_text, context)
+    if scaled_rhs_val is not None and math.isfinite(scaled_rhs_val):
+        mag = abs(scaled_rhs_val)
+        eps = max(1e-11 * mag, min(1e-8, 1e-6 * mag)) if mag > 0.0 else 1e-8
+    else:
+        eps = 1e-8
     eps_str = _format_number(eps)
     if op_sym in {"<", "<="}:
         return f"({left_part}) < ({right_part}) - {eps_str}"

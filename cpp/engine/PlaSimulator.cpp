@@ -470,6 +470,32 @@ void PlaSimulator::compile() {
         obsNames.insert(obs.getName());
     }
 
+    for (const auto& comp : model_.getCompartments()) {
+        bool isDynamic = comp.isVolumeTimeDependent();
+        if (!isDynamic && comp.getVolumeExpression().has_value()) {
+            const auto& volExpr = *comp.getVolumeExpression();
+            if (plaExprDependsOnTime(volExpr, model_, fnEval, tIsUserSymbol_)) {
+                isDynamic = true;
+            } else {
+                try {
+                    const auto expanded = fnEval.expandFunctions(volExpr);
+                    if (plaExprUsesObservableImpl(expanded, obsNames)) {
+                        isDynamic = true;
+                    }
+                } catch (const std::exception&) {
+                    if (plaExprUsesObservableImpl(volExpr, obsNames)) {
+                        isDynamic = true;
+                    }
+                }
+            }
+        }
+        if (isDynamic) {
+            throw std::runtime_error(
+                "PLA does not support dynamic (time- or state-dependent) compartment volumes ('" +
+                comp.getName() + "'); failing closed.");
+        }
+    }
+
     // Build per-reaction derived rate maps from NetWriter (Arrhenius, scoped
     // rates, FunctionProduct, barrier patterns, driven reservoirs).
     std::unordered_map<std::size_t, std::pair<std::string, double>> perRxnDerivedRates;

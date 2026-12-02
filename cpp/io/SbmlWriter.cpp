@@ -1226,7 +1226,18 @@ std::string SbmlWriter::writeEvents(
                     "SBML export cannot preserve an event assignment to the "
                     "aggregate observable '" + target + "'");
             }
-            return "S" + std::to_string(group.entries.front().first + 1);
+            const std::size_t speciesIdx = group.entries.front().first;
+            const bool isConstantSpecies = network
+                ? (speciesIdx < network->species.size() &&
+                   network->species.get(speciesIdx).isConstant())
+                : (speciesIdx < model.getSeedSpecies().size() &&
+                   model.getSeedSpecies()[speciesIdx].isConstant());
+            if (isConstantSpecies) {
+                throw std::runtime_error(
+                    "SBML export cannot preserve an event assignment to the "
+                    "constant species observable '" + target + "'");
+            }
+            return "S" + std::to_string(speciesIdx + 1);
         }
         if (model.getParameters().contains(target) &&
             !model.getParameters().isTimeDependent(target)) {

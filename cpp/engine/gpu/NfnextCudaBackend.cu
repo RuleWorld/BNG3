@@ -920,10 +920,16 @@ __device__ float evalVmCuda(
             stack[top - 1u] = fabsf(stack[top - 1u]);
         } else if (op == 15u) {
             if (top < 2u) { ok = false; return 0.0f; }
-            float b = stack[--top]; stack[top - 1u] = fminf(stack[top - 1u], b);
+            float b = stack[--top];
+            float a = stack[top - 1u];
+            if (!isfinite(a) || !isfinite(b)) { ok = false; return 0.0f; }
+            stack[top - 1u] = fminf(a, b);
         } else if (op == 16u) {
             if (top < 2u) { ok = false; return 0.0f; }
-            float b = stack[--top]; stack[top - 1u] = fmaxf(stack[top - 1u], b);
+            float b = stack[--top];
+            float a = stack[top - 1u];
+            if (!isfinite(a) || !isfinite(b)) { ok = false; return 0.0f; }
+            stack[top - 1u] = fmaxf(a, b);
         } else if (op == 17u) {
             if (top < 2u) { ok = false; return 0.0f; }
             float b = stack[--top]; stack[top - 1u] = (stack[top - 1u] < b) ? 1.0f : 0.0f;

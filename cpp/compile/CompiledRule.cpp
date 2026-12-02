@@ -641,70 +641,77 @@ public:
         // The legacy execution engine has a small class of product-only edits
         // that are not exposed through ReactionRule::getOperations(): setting a
         // state when the reactant site was unconstrained, or forcing an
-        // otherwise-unconstrained site free. Detect those cases here so strict
-        // compiled backends never assume the mutation program is complete.
-        for (const auto& [productRefRaw, reactantRefRaw] : compiled.componentMappings_) {
-            const PatternSiteRef productRef{PatternSide::Product,
-                                            productRefRaw.patternIndex,
-                                            productRefRaw.moleculeIndex,
-                                            productRefRaw.siteIndex};
-            const PatternSiteRef reactantRef{PatternSide::Reactant,
-                                             reactantRefRaw.patternIndex,
-                                             reactantRefRaw.moleculeIndex,
-                                             reactantRefRaw.siteIndex};
-            const auto* productSite = referencedSite(compiled.forward_.productPatterns,
-                                                     productRef);
-            const auto* reactantSite = referencedSite(compiled.forward_.reactantPatterns,
-                                                      reactantRef);
-            if (productSite == nullptr || reactantSite == nullptr) {
-                compiled.forward_.transformationsComplete = false;
-                continue;
-            }
-
-            const bool hasStateMutation = std::any_of(
-                compiled.forward_.mutations.begin(), compiled.forward_.mutations.end(),
-                [&](const auto& mutation) {
-                    return mutation.kind == MutationKind::ChangeState &&
-                           mutation.source == reactantRef;
-                });
-            if (productSite->stateConstraintResolved.kind == StateConstraintKind::Exact) {
-                const bool sameExactState =
-                    reactantSite->stateConstraintResolved.kind == StateConstraintKind::Exact &&
-                    reactantSite->stateConstraintResolved.exact ==
-                        productSite->stateConstraintResolved.exact;
-                if (!sameExactState && !hasStateMutation)
-                    compiled.forward_.transformationsComplete = false;
-            }
-
-            const bool productForcesFree = [&]() {
-                if (!productSite->bondConstraints.empty()) {
-                    return std::any_of(productSite->bondConstraints.begin(),
-                                       productSite->bondConstraints.end(),
-                                       [](const auto& bond) {
-                                           return bond.kind == BondConstraintKind::Unbound;
-                                       });
+        // otherwise-unconstrained site free. Detect those cases here for both
+        // directions so strict compiled backends never assume an incomplete
+        // mutation program is a valid no-op.
+        const auto checkProductOnlyEdits = [&](CompiledRuleDirection& direction,
+                                               bool reverseDirection) {
+            for (const auto& [productRefRaw, reactantRefRaw] : compiled.componentMappings_) {
+                const auto& dirProductRaw = reverseDirection ? reactantRefRaw : productRefRaw;
+                const auto& dirReactantRaw = reverseDirection ? productRefRaw : reactantRefRaw;
+                const PatternSiteRef productRef{PatternSide::Product,
+                                                dirProductRaw.patternIndex,
+                                                dirProductRaw.moleculeIndex,
+                                                dirProductRaw.siteIndex};
+                const PatternSiteRef reactantRef{PatternSide::Reactant,
+                                                 dirReactantRaw.patternIndex,
+                                                 dirReactantRaw.moleculeIndex,
+                                                 dirReactantRaw.siteIndex};
+                const auto* productSite = referencedSite(direction.productPatterns,
+                                                         productRef);
+                const auto* reactantSite = referencedSite(direction.reactantPatterns,
+                                                          reactantRef);
+                if (productSite == nullptr || reactantSite == nullptr) {
+                    direction.transformationsComplete = false;
+                    continue;
                 }
-                return productSite->bondKind == BondConstraintKind::Unbound;
-            }();
-            const bool reactantAlreadyFree = [&]() {
-                if (!reactantSite->bondConstraints.empty()) {
-                    return std::any_of(reactantSite->bondConstraints.begin(),
-                                       reactantSite->bondConstraints.end(),
-                                       [](const auto& bond) {
-                                           return bond.kind == BondConstraintKind::Unbound;
-                                       });
+
+                const bool hasStateMutation = std::any_of(
+                    direction.mutations.begin(), direction.mutations.end(),
+                    [&](const auto& mutation) {
+                        return mutation.kind == MutationKind::ChangeState &&
+                               mutation.source == reactantRef;
+                    });
+                if (productSite->stateConstraintResolved.kind == StateConstraintKind::Exact) {
+                    const bool sameExactState =
+                        reactantSite->stateConstraintResolved.kind == StateConstraintKind::Exact &&
+                        reactantSite->stateConstraintResolved.exact ==
+                            productSite->stateConstraintResolved.exact;
+                    if (!sameExactState && !hasStateMutation)
+                        direction.transformationsComplete = false;
                 }
-                return reactantSite->bondKind == BondConstraintKind::Unbound;
-            }();
-            const bool hasDeleteBondMutation = std::any_of(
-                compiled.forward_.mutations.begin(), compiled.forward_.mutations.end(),
-                [&](const auto& mutation) {
-                    return mutation.kind == MutationKind::DeleteBond &&
-                           (mutation.source == reactantRef || mutation.partner == reactantRef);
-                });
-            if (productForcesFree && !reactantAlreadyFree && !hasDeleteBondMutation)
-                compiled.forward_.transformationsComplete = false;
-        }
+
+                const bool productForcesFree = [&]() {
+                    if (!productSite->bondConstraints.empty()) {
+                        return std::any_of(productSite->bondConstraints.begin(),
+                                           productSite->bondConstraints.end(),
+                                           [](const auto& bond) {
+                                               return bond.kind == BondConstraintKind::Unbound;
+                                           });
+                    }
+                    return productSite->bondKind == BondConstraintKind::Unbound;
+                }();
+                const bool reactantAlreadyFree = [&]() {
+                    if (!reactantSite->bondConstraints.empty()) {
+                        return std::any_of(reactantSite->bondConstraints.begin(),
+                                           reactantSite->bondConstraints.end(),
+                                           [](const auto& bond) {
+                                               return bond.kind == BondConstraintKind::Unbound;
+                                           });
+                    }
+                    return reactantSite->bondKind == BondConstraintKind::Unbound;
+                }();
+                const bool hasDeleteBondMutation = std::any_of(
+                    direction.mutations.begin(), direction.mutations.end(),
+                    [&](const auto& mutation) {
+                        return mutation.kind == MutationKind::DeleteBond &&
+                               (mutation.source == reactantRef || mutation.partner == reactantRef);
+                    });
+                if (productForcesFree && !reactantAlreadyFree && !hasDeleteBondMutation)
+                    direction.transformationsComplete = false;
+            }
+        };
+        checkProductOnlyEdits(compiled.forward_, false);
         std::sort(compiled.affectedComponents_.begin(), compiled.affectedComponents_.end());
 
         if (compiled.bidirectional_) {
@@ -823,6 +830,7 @@ public:
                     reverse.transformationsComplete = false;
                 }
             }
+            checkProductOnlyEdits(reverse, true);
             // Reverse mutations are rebuilt in reverse coordinates. Resolve
             // their default whole-pattern deletion just as for the forward rule.
             if (std::none_of(compiled.modifiers_.begin(), compiled.modifiers_.end(),

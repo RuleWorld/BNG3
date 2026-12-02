@@ -403,6 +403,104 @@ def _as_jax_float(values: Any, name: str, dtype: Any) -> jax.Array:
     return jnp.asarray(values, dtype=dtype)
 
 
+def _expr_contains_time_ref(
+    node: Any,
+    functions: Dict[int, Any],
+    parameters: Dict[int, Any],
+    _seen_fns: frozenset[int] = frozenset(),
+    _seen_params: frozenset[int] = frozenset(),
+) -> bool:
+    """Check whether a resolved expression tree references the simulation clock."""
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("kind")
+    if kind == "time_ref":
+        return True
+    if kind == "function_ref":
+        fn_idx = node.get("symbol", {}).get("index")
+        if fn_idx in functions and fn_idx not in _seen_fns:
+            if _expr_contains_time_ref(
+                functions[fn_idx].get("expression", {}),
+                functions,
+                parameters,
+                _seen_fns | {fn_idx},
+                _seen_params,
+            ):
+                return True
+    elif kind == "parameter_ref":
+        param_idx = node.get("symbol", {}).get("index")
+        if param_idx in parameters and param_idx not in _seen_params:
+            if _expr_contains_time_ref(
+                parameters[param_idx].get("expression", {}),
+                functions,
+                parameters,
+                _seen_fns,
+                _seen_params | {param_idx},
+            ):
+                return True
+    for arg in node.get("arguments", []):
+        if _expr_contains_time_ref(arg, functions, parameters, _seen_fns, _seen_params):
+            return True
+    return False
+
+
+def _model_is_time_dependent(data: Dict[str, Any]) -> bool:
+    """Return True if the compiled JAX ODE RHS depends on absolute simulation time."""
+    if np.any(np.asarray(data.get("time_dependent_rates", []), dtype=bool)):
+        return True
+    snapshot = data.get("snapshot") or {}
+    functions = {int(f["id"]): f for f in snapshot.get("functions", []) if "id" in f}
+    parameters = {int(p["id"]): p for p in snapshot.get("parameters", []) if "id" in p}
+    for rule in snapshot.get("rules", []):
+        for direction_key in ("forward", "reverse"):
+            direction = rule.get(direction_key)
+            if isinstance(direction, dict):
+                rate_expr = direction.get("rate")
+                if rate_expr is not None and _expr_contains_time_ref(
+                    rate_expr, functions, parameters
+                ):
+                    return True
+    return False
+
+
+def _validate_rk4_clock_precision(
+    time_points: np.ndarray,
+    start_time: float,
+    final_time: float,
+    n_steps: int,
+    dtype: Any,
+) -> None:
+    """Reject time schedules whose RK4 grid, midpoint, or endpoint times collapse in dtype."""
+    np_dtype = np.dtype(dtype)
+    if not np.issubdtype(np_dtype, np.floating):
+        return
+    scalar = np_dtype.type
+    t_grid = np.asarray(time_points, dtype=np_dtype)
+    dt = scalar((final_time - start_time) / n_steps)
+    mid = scalar(dt * scalar(0.5))
+    t0 = t_grid[:-1]
+    t_mid = np.asarray(t0 + mid, dtype=np_dtype)
+    t1 = np.asarray(t0 + dt, dtype=np_dtype)
+    grid_collapsed = bool(np.any(t_grid[1:] <= t_grid[:-1]))
+    endpoint_collapsed = bool(np.any(t1 <= t0))
+    midpoint_collapsed = bool(np.any((t_mid <= t0) | (t_mid >= t1)))
+    if grid_collapsed or endpoint_collapsed or midpoint_collapsed:
+        reasons = []
+        if grid_collapsed:
+            reasons.append("grid points")
+        if midpoint_collapsed:
+            reasons.append("RK4 midpoint stages")
+        if endpoint_collapsed:
+            reasons.append("RK4 endpoint stages")
+        detail = ", ".join(reasons)
+        raise ValueError(
+            f"JAX {np_dtype} clock precision cannot resolve the requested time "
+            f"schedule [{start_time}, {final_time}] with n_steps={n_steps} "
+            f"(distinct {detail} collapse to identical values); "
+            f"enable jax_enable_x64=True or adjust the time schedule"
+        )
+
+
 def _expr_contains_observable(node: Any, functions: Dict[int, Any]) -> bool:
     """Check whether a resolved expression tree references observables."""
     if not isinstance(node, dict):
@@ -1709,6 +1807,10 @@ def simulate_jax_ode(
             (final_time - start_time) / n_steps, "time step", init_state.dtype
         )
         mid_dt = step_size * 0.5
+        if _model_is_time_dependent(data):
+            _validate_rk4_clock_precision(
+                time_points, start_time, final_time, n_steps, init_state.dtype
+            )
 
         def rk4_step(state, time):
             k1 = rhs(time, state)

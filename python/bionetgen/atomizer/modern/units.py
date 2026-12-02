@@ -21,6 +21,18 @@ from .types import SBMLModel, standardize_name
 # once.
 _SCALING_PRECISION = 60
 
+_MULTI_SUM_TOKEN = re.compile(r"__SBML_MULTI_SUM__([A-Za-z_][A-Za-z0-9_]*)__")
+_MULTI_SUMREF_TOKEN = re.compile(
+    r"__SBML_MULTI_SUMREF__([A-Za-z_][A-Za-z0-9_]*)__([A-Za-z_][A-Za-z0-9_]*)__"
+)
+_MULTI_NUMERIC_TOKEN = re.compile(r"__SBML_MULTI_NUMERIC__([A-Za-z_][A-Za-z0-9_]*)__")
+_MULTI_NUMREF_TOKEN = re.compile(
+    r"__SBML_MULTI_NUMREF__([A-Za-z_][A-Za-z0-9_]*)__([A-Za-z_][A-Za-z0-9_]*)__"
+)
+_MULTI_SREF_TOKEN = re.compile(
+    r"__SBML_MULTI_SREF__([A-Za-z_][A-Za-z0-9_]*)__([A-Za-z_][A-Za-z0-9_]*)__"
+)
+
 
 def _term_value(term: Any, key: str, index: int, default: float) -> float:
     if isinstance(term, Mapping):
@@ -526,6 +538,72 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
         reaction_rate_factors[str(reaction_id)] = rate_factor
         coordinate_factors[str(reaction_id)] = rate_factor
 
+    multi_numeric_values = getattr(model, "multi_numeric_values", None) or {}
+    multi_species_ref_observables = (
+        getattr(model, "multi_species_ref_observables", None) or {}
+    )
+    multi_feature_count_specs = getattr(model, "multi_feature_count_specs", None) or {}
+
+    def _sref_species_factor(ref_species_id: str, ref_comp_id: str) -> float:
+        sf = species_amount_factors.get(str(ref_species_id), 1.0)
+        sp_obj = model.species.get(str(ref_species_id))
+        if sp_obj is None or bool(getattr(sp_obj, "has_only_substance_units", False)):
+            return sf
+        comp_obj = model.compartments.get(str(ref_comp_id))
+        raw_dim = getattr(comp_obj, "spatial_dimensions", 3) if comp_obj else 3
+        dim = 3.0 if raw_dim is None else float(raw_dim)
+        if dim == 0:
+            return sf
+        vf = compartment_factors.get(str(ref_comp_id), 1.0)
+        return sf / (vf or 1.0)
+
+    def _multi_token_factors(
+        expression: str,
+        base_factors: Mapping[str, float],
+        reaction_id: str = "",
+    ) -> Dict[str, float]:
+        if "__SBML_MULTI_" not in expression:
+            return {}
+        extra: Dict[str, float] = {}
+        for match in _MULTI_SUM_TOKEN.finditer(expression):
+            sp_id = match.group(1)
+            extra[match.group(0)] = base_factors.get(sp_id, 1.0)
+        for match in _MULTI_SUMREF_TOKEN.finditer(expression):
+            sref_id, sp_id = match.group(1), match.group(2)
+            sref_entry = multi_species_ref_observables.get((reaction_id, sref_id))
+            if sref_entry is not None:
+                extra[match.group(0)] = _sref_species_factor(
+                    sref_entry[0], sref_entry[1]
+                )
+            else:
+                extra[match.group(0)] = base_factors.get(sp_id, 1.0)
+        for match in _MULTI_NUMERIC_TOKEN.finditer(expression):
+            val_id = match.group(1)
+            param_id = str(multi_numeric_values.get(val_id, "") or "")
+            if param_id:
+                extra[match.group(0)] = base_factors.get(
+                    param_id, base_factors.get(standardize_name(param_id), 1.0)
+                )
+        for match in _MULTI_NUMREF_TOKEN.finditer(expression):
+            val_id = match.group(2)
+            param_id = str(multi_numeric_values.get(val_id, "") or "")
+            if param_id:
+                extra[match.group(0)] = base_factors.get(
+                    param_id, base_factors.get(standardize_name(param_id), 1.0)
+                )
+        for match in _MULTI_SREF_TOKEN.finditer(expression):
+            sref_id, content = match.group(1), match.group(2)
+            if (reaction_id, sref_id, content) in multi_feature_count_specs:
+                continue
+            sref_entry = multi_species_ref_observables.get((reaction_id, sref_id))
+            if sref_entry is not None:
+                extra[match.group(0)] = _sref_species_factor(
+                    sref_entry[0], sref_entry[1]
+                )
+            elif content in base_factors:
+                extra[match.group(0)] = base_factors[content]
+        return extra
+
     for reaction_id, reaction in model.reactions.items():
         kinetic_law = getattr(reaction, "kinetic_law", None)
         if kinetic_law is None:
@@ -534,6 +612,7 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
         factors = dict(coordinate_factors)
         factors.update(local_coordinate_factors.get(str(reaction_id), {}))
         expression = _kinetic_law_math(kinetic_law)
+        factors.update(_multi_token_factors(expression, factors, str(reaction_id)))
         _set_kinetic_law_math(
             kinetic_law,
             _source_coordinate_expression(
@@ -544,12 +623,18 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
     def rewrite_owner(owner: Any, field: str, result_factor: float) -> None:
         expression = _expression_value(owner, field)
         if expression:
+            extra_factors = _multi_token_factors(expression, coordinate_factors)
+            factors = (
+                {**coordinate_factors, **extra_factors}
+                if extra_factors
+                else coordinate_factors
+            )
             _set_expression_value(
                 owner,
                 field,
                 _source_coordinate_expression(
                     expression,
-                    coordinate_factors,
+                    factors,
                     result_factor,
                     model.function_definitions,
                 ),

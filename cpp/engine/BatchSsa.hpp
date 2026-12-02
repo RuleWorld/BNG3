@@ -60,6 +60,9 @@ struct BatchSsaMetrics {
     std::vector<float> finalObservables;
     // Trajectory final species values: [batchSize * numSpecies]
     std::vector<int32_t> finalSpecies;
+    // Exact double-precision terminal species values for backends that admit
+    // fractional coordinates (e.g. fractional fixed species on CPU batch SSA).
+    std::vector<double> finalSpeciesDouble;
     // Per-trajectory event counts: [batchSize]
     std::vector<uint32_t> trajectoryEventCounts;
 

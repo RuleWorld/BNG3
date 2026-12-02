@@ -546,6 +546,12 @@ def _payload_v02(model: Any, provenance: Mapping[str, Any] | None) -> dict[str, 
                 else:
                     updated_comps.append(comp)
             model_snapshot["compartments"] = updated_comps
+    source_path = getattr(model, "source_path", None)
+    if not source_path:
+        native_source = getattr(native, "source_path", None)
+        if native_source and str(native_source) != "<string>":
+            source_path = str(native_source)
+    model_snapshot = _inline_tfun_files_strict(model_snapshot, source_path)
     result = {
         "format": FORMAT,
         "version": STRUCTURAL_VERSION,
@@ -4569,45 +4575,126 @@ def _strip_and_bind_local_suffix(expr: str) -> str:
     return body
 
 
-def _read_tfun_file_knots(
-    file_path: str, source_path: str | None
-) -> tuple[list[float], list[float]] | None:
-    """Load sorted (x, y) knots from a .tfun file relative to source_path."""
+def _resolve_tfun_file_path(
+    file_path: str, source_path: str | None, *, allow_cwd_when_no_source: bool = False
+) -> Path | None:
+    """Resolve a TFUN file path matching C++ runtime conventions without CWD shadowing."""
     raw = str(file_path or "").strip()
     if not raw:
         return None
     candidate = Path(raw)
-    if not candidate.is_absolute():
-        if not source_path:
-            return None
-        candidate = Path(source_path).parent / candidate
+    if candidate.is_absolute():
+        return candidate
+    if source_path and str(source_path) != "<string>":
+        sp = Path(source_path)
+        base_dir = sp if sp.is_dir() else sp.parent
+        return base_dir / candidate
+    if allow_cwd_when_no_source:
+        return candidate
+    return None
+
+
+def _parse_tfun_file_knots_strict(
+    file_path: str, source_path: str | None, *, allow_cwd_when_no_source: bool = False
+) -> tuple[list[float], list[float]]:
+    """Load sorted (x, y) knots from a TFUN file, raising ValueError on any error.
+
+    Follows the same parsing and monotonicity rules as ``cpp/io/TfunReader.hpp``:
+    strips ``#`` comments, skips blank lines, requires exactly 2 finite numeric
+    columns per row, monotonically non-decreasing x-values, and at least 1 row.
+    """
+    raw = str(file_path or "").strip()
+    if not raw:
+        raise ValueError(
+            "BNGIR v0.2 cannot serialize table_function with empty file path"
+        )
+    candidate = _resolve_tfun_file_path(
+        raw, source_path, allow_cwd_when_no_source=allow_cwd_when_no_source
+    )
+    if candidate is None:
+        raise ValueError(
+            f"BNGIR v0.2 cannot serialize relative file-backed tfun {raw!r}: "
+            "model has no source_path to resolve external table data"
+        )
     try:
         text = candidate.read_text(encoding="utf-8")
-    except OSError:
-        return None
+    except OSError as exc:
+        raise ValueError(
+            f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+            f"cannot read {candidate} ({exc})"
+        ) from exc
     xs: list[float] = []
     ys: list[float] = []
-    for line in text.splitlines():
+    for line_no, line in enumerate(text.splitlines(), start=1):
         clean = line.split("#", 1)[0].strip()
         if not clean:
             continue
         parts = clean.split()
         if len(parts) != 2:
-            return None
+            raise ValueError(
+                f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+                f"expected 2 numeric columns at line {line_no} of {candidate}"
+            )
         try:
             xv = float(parts[0])
             yv = float(parts[1])
-        except ValueError:
-            return None
+        except ValueError as exc:
+            raise ValueError(
+                f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+                f"invalid numeric token at line {line_no} of {candidate}"
+            ) from exc
         if not (math.isfinite(xv) and math.isfinite(yv)):
-            return None
+            raise ValueError(
+                f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+                f"non-finite value at line {line_no} of {candidate}"
+            )
         if xs and xv < xs[-1]:
-            return None
+            raise ValueError(
+                f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+                f"x-values must be monotonically non-decreasing at line {line_no} of {candidate}"
+            )
         xs.append(xv)
         ys.append(yv)
     if not xs:
-        return None
+        raise ValueError(
+            f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+            f"empty table in {candidate}"
+        )
     return xs, ys
+
+
+def _read_tfun_file_knots(
+    file_path: str, source_path: str | None
+) -> tuple[list[float], list[float]] | None:
+    """Load sorted (x, y) knots from a .tfun file relative to source_path."""
+    try:
+        return _parse_tfun_file_knots_strict(
+            file_path, source_path, allow_cwd_when_no_source=False
+        )
+    except ValueError:
+        return None
+
+
+def _inline_tfun_files_strict(node: Any, source_path: str | None) -> Any:
+    """Inline file-backed table_function nodes for self-contained BNGIR v0.2 export.
+
+    Raises ValueError if any referenced table file cannot be located or parsed.
+    """
+    if isinstance(node, list):
+        return [_inline_tfun_files_strict(item, source_path) for item in node]
+    if isinstance(node, Mapping):
+        out_dict = {
+            k: _inline_tfun_files_strict(v, source_path) for k, v in node.items()
+        }
+        if out_dict.get("kind") == "table_function" and out_dict.get("file"):
+            xs, ys = _parse_tfun_file_knots_strict(
+                str(out_dict["file"]), source_path, allow_cwd_when_no_source=True
+            )
+            out_dict["x"] = xs
+            out_dict["y"] = ys
+            out_dict["file"] = ""
+        return out_dict
+    return node
 
 
 def _resolve_tfun_files_in_doc(node: Any, source_path: str | None) -> tuple[Any, bool]:
@@ -4638,7 +4725,7 @@ def _resolve_tfun_files_in_doc(node: Any, source_path: str | None) -> tuple[Any,
                 xs, ys = knots
                 out_dict["x"] = xs
                 out_dict["y"] = ys
-                out_dict.pop("file", None)
+                out_dict["file"] = ""
             else:
                 unresolved = True
         return out_dict, unresolved
@@ -5717,21 +5804,58 @@ def _poly_exp_scale(a: _PolyExp, factor: Fraction) -> _PolyExp:
     return tuple((e, c * factor) for e, c in a)
 
 
+def _rational_from_const(value: Fraction) -> _RationalExpr:
+    return _RationalExpr(_poly_const(value), _poly_const(Fraction(1)), frozenset())
+
+
+def _rational_mul(a: _RationalExpr, b: _RationalExpr) -> _RationalExpr:
+    return _RationalExpr(
+        _poly_mul(a.num, b.num),
+        _poly_mul(a.den, b.den),
+        a.poles | b.poles,
+    )
+
+
+def _rational_div(a: _RationalExpr, b: _RationalExpr) -> _RationalExpr:
+    if _poly_is_zero(b.num):
+        raise ValueError("zero compartment volume")
+    extra_poles = set(a.poles | b.poles)
+    if not _poly_is_const(b.num):
+        sf = _poly_squarefree_pole(b.num)
+        if sf:
+            extra_poles.add(sf)
+    return _RationalExpr(
+        _poly_mul(a.num, b.den),
+        _poly_mul(a.den, b.num),
+        frozenset(extra_poles),
+    )
+
+
+def _hazard_as_rational(h: tuple[Any, ...]) -> _RationalExpr | None:
+    if h[0] == "rational":
+        return h[1]
+    c_val = _poly_exp_constant(h)
+    if c_val is not None:
+        return _rational_from_const(c_val)
+    return None
+
+
 def _hazard_add(h1: tuple[Any, ...], h2: tuple[Any, ...]) -> tuple[Any, ...] | None:
     if h1[0] == "poly_exp" and h2[0] == "poly_exp":
         return ("poly_exp", _poly_exp_add(h1[1], h2[1]))
     if h1[0] == "tfun" and h2[0] == "tfun" and h1[1] == h2[1]:
         s = h1[2] + h2[2]
         return ("poly_exp", ()) if s == 0 else ("tfun", h1[1], s)
-    if h1[0] == "rational" and h2[0] == "rational":
-        r1: _RationalExpr = h1[1]
-        r2: _RationalExpr = h2[1]
-        summed = _RationalExpr(
-            _poly_add(_poly_mul(r1.num, r2.den), _poly_mul(r2.num, r1.den)),
-            _poly_mul(r1.den, r2.den),
-            r1.poles | r2.poles,
-        )
-        return ("rational", summed)
+    if h1[0] == "rational" or h2[0] == "rational":
+        r1 = _hazard_as_rational(h1)
+        r2 = _hazard_as_rational(h2)
+        if r1 is not None and r2 is not None:
+            summed = _RationalExpr(
+                _poly_add(_poly_mul(r1.num, r2.den), _poly_mul(r2.num, r1.den)),
+                _poly_mul(r1.den, r2.den),
+                r1.poles | r2.poles,
+            )
+            return ("rational", summed)
     return None
 
 
@@ -5761,23 +5885,206 @@ def _hazard_scale(h: tuple[Any, ...], factor: Fraction) -> tuple[Any, ...]:
 
 def _hazard_key(h: tuple[Any, ...]) -> Any:
     if h[0] == "rational":
-        return ("rational", h[1].key())
+        r: _RationalExpr = h[1]
+        if _poly_is_const(r.num) and _poly_is_const(r.den) and not r.poles:
+            c_val = Fraction(0) if _poly_is_zero(r.num) else r.num[0][1] / r.den[0][1]
+            return ("poly_exp", ((Fraction(0), c_val),) if c_val != 0 else ())
+        return ("rational", r.key())
     return h
+
+
+def _exact_parameter_tables(
+    model: Any,
+) -> tuple[
+    dict[str, Fraction],
+    dict[str, Fraction],
+    dict[str, str],
+    dict[str, str],
+    frozenset[str],
+    frozenset[str],
+]:
+    """Separate provably static rational parameters from dynamic expressions.
+
+    Returns (exact_static_params, all_static_params, dynamic_param_exprs,
+    zero_arg_fn_bodies, obs_names, clock_names).
+    """
+    zero_arg_fn_bodies = {
+        f.name: f.expression.to_string() for f in model._model.functions if not f.args
+    }
+    obs_names = frozenset(o.name for o in model._model.observables)
+    param_exprs = {p.name: p.expression.to_string() for p in model._model.parameters}
+    fn_names = {f.name for f in model._model.functions}
+    user_symbols = set(param_exprs) | fn_names | set(obs_names)
+    clock_names = frozenset({"time"} if "t" in user_symbols else {"time", "t"})
+
+    event_targets: set[str] = set()
+    for ev in getattr(model._model, "events", []):
+        for assign in getattr(ev, "assignments", []):
+            target = getattr(assign, "variable", None) or getattr(
+                assign, "target", None
+            )
+            if target:
+                event_targets.add(str(target))
+
+    exact_static: dict[str, Fraction] = {}
+    remaining = [p for p in model._model.parameters if p.name not in event_targets]
+    changed = True
+    while changed:
+        changed = False
+        next_remaining = []
+        for p in remaining:
+            try:
+                val = _evaluate_model_expression_exact(
+                    param_exprs[p.name], exact_static, zero_arg_fn_bodies
+                )
+            except (ValueError, TypeError):
+                next_remaining.append(p)
+            else:
+                exact_static[p.name] = val
+                changed = True
+        remaining = next_remaining
+
+    dynamic_markers = (
+        set(clock_names) | set(obs_names) | {"tfun", "TFUN"} | event_targets
+    )
+    all_static: dict[str, Fraction] = dict(exact_static)
+    dynamic_param_exprs: dict[str, str] = {}
+    combined_lookup = {**zero_arg_fn_bodies, **param_exprs}
+    for p in model._model.parameters:
+        if p.name in exact_static:
+            continue
+        expr_str = param_exprs[p.name]
+        refs = _referenced_identifiers(expr_str, combined_lookup)
+        if p.name in event_targets or (refs & dynamic_markers):
+            dynamic_param_exprs[p.name] = expr_str
+        else:
+            all_static[p.name] = Fraction(str(p.value))
+
+    return (
+        exact_static,
+        all_static,
+        dynamic_param_exprs,
+        zero_arg_fn_bodies,
+        obs_names,
+        clock_names,
+    )
+
+
+def _compartment_volume_specs(
+    model: Any,
+    *,
+    obs_renaming: Mapping[str, str] | None = None,
+) -> dict[str, tuple[str, Any]]:
+    """Return canonical volume specs for each compartment in model.
+
+    Each entry is one of:
+      - ("const", Fraction)
+      - ("rational", _RationalExpr)
+      - ("expr", str)  (opaque dynamic/non-rational expression)
+    """
+    comp_vol_exprs = _compartment_volume_expressions(model._model)
+    preserved = getattr(model, "_compartment_volume_expressions", None)
+    if isinstance(preserved, Mapping):
+        for k, v in preserved.items():
+            comp_vol_exprs.setdefault(str(k), str(v))
+    (
+        exact_static,
+        _all_static,
+        dynamic_param_exprs,
+        zero_arg_fn_bodies,
+        obs_names,
+        clock_names,
+    ) = _exact_parameter_tables(model)
+
+    rename_map = dict(obs_renaming or {})
+    if "t" in clock_names:
+        rename_map["t"] = "time"
+    inline_fns = {**zero_arg_fn_bodies, **dynamic_param_exprs}
+
+    specs: dict[str, tuple[str, Any]] = {}
+    for c in model._model.compartments:
+        vol_expr = comp_vol_exprs.get(c.name)
+        if not vol_expr:
+            specs[c.name] = ("const", Fraction(str(float(c.volume))))
+            continue
+        try:
+            exact_val = _evaluate_model_expression_exact(
+                vol_expr, exact_static, zero_arg_fn_bodies
+            )
+            specs[c.name] = ("const", exact_val)
+            continue
+        except (ValueError, TypeError):
+            pass
+        rat = _parse_rational_expr(
+            vol_expr,
+            allowed_vars=clock_names | obs_names,
+            zero_arg_functions=inline_fns,
+            var_renaming=rename_map,
+            bound_values=exact_static,
+        )
+        if rat is not None:
+            if _poly_is_const(rat.num) and _poly_is_const(rat.den) and not rat.poles:
+                c_val = (
+                    Fraction(0)
+                    if _poly_is_zero(rat.num)
+                    else rat.num[0][1] / rat.den[0][1]
+                )
+                specs[c.name] = ("const", c_val)
+            else:
+                specs[c.name] = ("rational", rat)
+        else:
+            specs[c.name] = ("expr", vol_expr)
+    return specs
+
+
+def _rational_rate_counterexample(
+    rate_l: tuple[Any, ...],
+    rate_r: tuple[Any, ...],
+    init_obs: Mapping[str, Fraction] | None,
+    *,
+    allow_positive_time: bool,
+) -> dict[str, str] | None:
+    """Return an exact witness when two rational/constant hazards disagree."""
+    rat_l = _hazard_as_rational(rate_l)
+    rat_r = _hazard_as_rational(rate_r)
+    if rat_l is None or rat_r is None:
+        return None
+    req_vars = rat_l.variables() | rat_r.variables()
+    base_assignment: dict[str, Fraction] = dict(init_obs or {})
+    if not (req_vars - {"time"}) <= base_assignment.keys():
+        return None
+    time_points = (
+        (Fraction(0), Fraction(1), Fraction(2), Fraction(1, 2), Fraction(3))
+        if allow_positive_time
+        else (Fraction(0),)
+    )
+    for t in time_points:
+        assignment = {**base_assignment, "time": t}
+        l_val = rat_l.eval_at(assignment)
+        r_val = rat_r.eval_at(assignment)
+        if l_val != r_val:
+            return {
+                "time": str(t),
+                "left_rate": str(l_val),
+                "right_rate": str(r_val),
+            }
+    return None
 
 
 def _compartment_unit_conversion_exact(
     reactants: tuple[str, ...],
     products: tuple[str, ...],
-    compartments: Mapping[str, tuple[int, Fraction]],
+    compartments: Mapping[str, tuple[int, tuple[str, Any]]],
     is_total_rate: bool,
-) -> tuple[Fraction, bool]:
+) -> tuple[tuple[str, Any], bool]:
     """Compute exact BNG2/BNG3 compartment unit-conversion factor.
 
-    Returns (factor, scaled_by_volume) where scaled_by_volume is True when a
-    compartment volume non-trivially enters the propensity.
+    Returns (factor_spec, scaled_by_volume) where factor_spec is
+    ("const", Fraction) or ("rational", _RationalExpr) and scaled_by_volume is
+    True when a compartment volume non-trivially enters the propensity.
     """
     if is_total_rate or not compartments:
-        return Fraction(1), False
+        return ("const", Fraction(1)), False
 
     def species_comp(sp: str) -> str:
         g = _parse_graph_pattern(sp)
@@ -5791,13 +6098,13 @@ def _compartment_unit_conversion_exact(
         return ""
 
     if reactants:
-        rc: list[tuple[int, Fraction]] = []
+        rc: list[tuple[int, tuple[str, Any]]] = []
         for sp in reactants:
             cname = species_comp(sp)
             if cname in compartments:
                 rc.append(compartments[cname])
         if len(rc) <= 1:
-            return Fraction(1), False
+            return ("const", Fraction(1)), False
         # Anchor first 2D surface, else first 3D volume, else first reactant.
         anchor = None
         for idx, (dim, _) in enumerate(rc):
@@ -5811,27 +6118,51 @@ def _compartment_unit_conversion_exact(
                     break
         if anchor is None:
             anchor = 0
-        factor = Fraction(1)
-        for idx, (_, vol) in enumerate(rc):
-            if idx != anchor:
-                if vol == 0:
+        const_factor = Fraction(1)
+        rat_factor: _RationalExpr | None = None
+        for idx, (_, vol_spec) in enumerate(rc):
+            if idx == anchor:
+                continue
+            kind, val = vol_spec
+            if kind == "expr":
+                raise EqualityUndecided(
+                    "Dynamic non-rational compartment volume scaling requires a dedicated certificate",
+                    {"volume_expression": val},
+                )
+            if kind == "const":
+                if val == 0:
                     raise ValueError("zero compartment volume")
-                factor /= vol
-        return factor, True
+                if rat_factor is None:
+                    const_factor /= val
+                else:
+                    rat_factor = _rational_div(rat_factor, _rational_from_const(val))
+            elif kind == "rational":
+                if rat_factor is None:
+                    rat_factor = _rational_from_const(const_factor)
+                rat_factor = _rational_div(rat_factor, val)
+        if rat_factor is not None:
+            return ("rational", rat_factor), True
+        return ("const", const_factor), True
 
     if products:
         prod_comp: str | None = None
         for sp in products:
             cname = species_comp(sp)
             if not cname or cname not in compartments:
-                return Fraction(1), False
+                return ("const", Fraction(1)), False
             if prod_comp is None:
                 prod_comp = cname
             elif prod_comp != cname:
-                return Fraction(1), False
+                return ("const", Fraction(1)), False
         if prod_comp is not None:
-            return compartments[prod_comp][1], True
-    return Fraction(1), False
+            vol_spec = compartments[prod_comp][1]
+            if vol_spec[0] == "expr":
+                raise EqualityUndecided(
+                    "Dynamic non-rational compartment volume scaling requires a dedicated certificate",
+                    {"compartment": prod_comp, "volume_expression": vol_spec[1]},
+                )
+            return vol_spec, True
+    return ("const", Fraction(1)), False
 
 
 def _rename_reaction_center_key(
@@ -6014,11 +6345,18 @@ def _extract_jump_hazards(
     omitted.  Returns (jumps, init_counts, species_names, converged, pruned,
     any_volume_scaled).
     """
-    param_dict = {p.name: Fraction(str(p.value)) for p in model.parameters}
-    zero_arg_fn_bodies = {
-        f.name: f.expression.to_string() for f in model._model.functions if not f.args
-    }
-    obs_names = frozenset(o.name for o in model._model.observables)
+    (
+        _exact_static_params,
+        param_dict,
+        dynamic_param_exprs,
+        zero_arg_fn_bodies,
+        obs_names,
+        clock_names,
+    ) = _exact_parameter_tables(model)
+    inline_rational_fns = {**zero_arg_fn_bodies, **dynamic_param_exprs}
+    rational_var_renaming = dict(obs_renaming or {})
+    if "t" in clock_names:
+        rational_var_renaming["t"] = "time"
 
     # Index inline TFUN nullary functions from the v0.2 structural snapshot.
     tfun_fn_map: dict[
@@ -6137,8 +6475,9 @@ def _extract_jump_hazards(
                 barrier_by_center.get(center, Fraction(0)) + b_val
             )
 
-    compartments_map: dict[str, tuple[int, Fraction]] = {
-        c.name: (int(c.dimension), Fraction(str(float(c.volume))))
+    comp_vol_specs = _compartment_volume_specs(model, obs_renaming=obs_renaming)
+    compartments_map: dict[str, tuple[int, tuple[str, Any]]] = {
+        c.name: (int(c.dimension), comp_vol_specs[c.name])
         for c in model._model.compartments
     }
 
@@ -6205,9 +6544,9 @@ def _extract_jump_hazards(
         rate_law_str = _strip_and_bind_local_suffix(rate_laws[idx])
         factor = Fraction(str(factors[idx]))
 
-        vol_factor = Fraction(1)
+        vol_factor_spec: tuple[str, Any] = ("const", Fraction(1))
         if apply_volume_scaling:
-            vol_factor, was_scaled = _compartment_unit_conversion_exact(
+            vol_factor_spec, was_scaled = _compartment_unit_conversion_exact(
                 reactants, products, compartments_map, is_total_rate
             )
             if was_scaled:
@@ -6224,6 +6563,12 @@ def _extract_jump_hazards(
         hazard: tuple[Any, ...] | None = None
         work_key = directed_work
         if arr_args is not None:
+            if vol_factor_spec[0] != "const":
+                raise EqualityUndecided(
+                    "Combining dynamic compartment volume with Arrhenius rate is not certified",
+                    {"reactants": reactants, "products": products},
+                )
+            vol_factor = vol_factor_spec[1]
             phi_val = _evaluate_model_expression_exact(
                 arr_args[0], param_dict, zero_arg_fn_bodies
             )
@@ -6257,14 +6602,23 @@ def _extract_jump_hazards(
             if bare_fn in tfun_fn_map:
                 tfun_norm = tfun_fn_map[bare_fn]
                 if tfun_norm[1] == "const":
-                    c_val = tfun_norm[2][0][1] * factor * vol_factor
-                    hazard = (
-                        ("poly_exp", ((Fraction(0), c_val),))
-                        if c_val != 0
-                        else ("poly_exp", ())
-                    )
+                    c_val = tfun_norm[2][0][1] * factor
+                    if vol_factor_spec[0] == "const":
+                        scaled_c = c_val * vol_factor_spec[1]
+                        hazard = (
+                            ("poly_exp", ((Fraction(0), scaled_c),))
+                            if scaled_c != 0
+                            else ("poly_exp", ())
+                        )
+                    else:
+                        hazard = _hazard_scale(("rational", vol_factor_spec[1]), c_val)
                 else:
-                    hazard = ("tfun", tfun_norm, factor * vol_factor)
+                    if vol_factor_spec[0] != "const":
+                        raise EqualityUndecided(
+                            "Combining dynamic compartment volume with TFUN rate is not certified",
+                            {"reactants": reactants, "products": products},
+                        )
+                    hazard = ("tfun", tfun_norm, factor * vol_factor_spec[1])
             else:
                 try:
                     rate_val = (
@@ -6272,28 +6626,36 @@ def _extract_jump_hazards(
                             rate_law_str, param_dict, zero_arg_fn_bodies
                         )
                         * factor
-                        * vol_factor
                     )
-                    hazard = (
-                        ("poly_exp", ((Fraction(0), rate_val),))
-                        if rate_val != 0
-                        else ("poly_exp", ())
-                    )
-                except ValueError:
-                    # Try exact rational expression over observables, substituting
-                    # bound parameter values so differing parameter values are never conflated.
-                    if obs_names:
-                        rat = _parse_rational_expr(
-                            rate_law_str,
-                            allowed_vars=obs_names,
-                            zero_arg_functions=zero_arg_fn_bodies,
-                            var_renaming=obs_renaming,
-                            bound_values=param_dict,
+                    if vol_factor_spec[0] == "const":
+                        scaled_val = rate_val * vol_factor_spec[1]
+                        hazard = (
+                            ("poly_exp", ((Fraction(0), scaled_val),))
+                            if scaled_val != 0
+                            else ("poly_exp", ())
                         )
-                        if rat is not None:
+                    else:
+                        hazard = _hazard_scale(
+                            ("rational", vol_factor_spec[1]), rate_val
+                        )
+                except ValueError:
+                    # Try exact rational expression over observables/clock, substituting
+                    # bound parameter values so differing parameter values are never conflated.
+                    rat = _parse_rational_expr(
+                        rate_law_str,
+                        allowed_vars=obs_names | clock_names,
+                        zero_arg_functions=inline_rational_fns,
+                        var_renaming=rational_var_renaming,
+                        bound_values=param_dict,
+                    )
+                    if rat is not None:
+                        if vol_factor_spec[0] == "const":
                             hazard = _hazard_scale(
-                                ("rational", rat), factor * vol_factor
+                                ("rational", rat), factor * vol_factor_spec[1]
                             )
+                        else:
+                            combined_rat = _rational_mul(rat, vol_factor_spec[1])
+                            hazard = _hazard_scale(("rational", combined_rat), factor)
                     if hazard is None:
                         raise
 
@@ -6515,7 +6877,7 @@ def _initial_state_counterexample(
                     "left_rate": str(left_rate),
                     "right_rate": str(right_rate),
                 }
-            if left_rate[0] == "rational" and right_rate[0] == "rational":
+            if left_rate[0] == "rational" or right_rate[0] == "rational":
                 left_init_obs = _eval_initial_observables_exact(left_model, left_init)
                 right_init_obs = _eval_initial_observables_exact(
                     right_model, right_init
@@ -6524,14 +6886,22 @@ def _initial_state_counterexample(
                     left_init_obs is not None
                     and right_init_obs is not None
                     and left_init_obs == right_init_obs
+                    and left_init == right_init
                 ):
-                    l_val = left_rate[1].eval_at(left_init_obs)
-                    r_val = right_rate[1].eval_at(right_init_obs)
-                    if l_val != r_val:
+                    allow_pos_t = not (
+                        getattr(left_model._model, "events", None)
+                        or getattr(right_model._model, "events", None)
+                    )
+                    rat_w = _rational_rate_counterexample(
+                        left_rate,
+                        right_rate,
+                        left_init_obs,
+                        allow_positive_time=allow_pos_t,
+                    )
+                    if rat_w is not None:
                         return {
                             "jump": [list(key[0]), list(key[1])],
-                            "left_rate": str(l_val),
-                            "right_rate": str(r_val),
+                            **rat_w,
                         }
             tfun_w = _tfun_rate_counterexample(left_rate, right_rate)
             if tfun_w is not None:
@@ -6849,16 +7219,23 @@ def _normalized_metadata(model_doc: Mapping[str, Any]) -> dict[str, Any]:
     return raw
 
 
-def _normalized_compartments(model: Any) -> list[tuple[str, int, str, Fraction, str]]:
+def _normalized_compartments(
+    model: Any,
+) -> list[tuple[str, int, str, tuple[str, Any], str]]:
     """Order-independent canonical compartment descriptors."""
+    vol_specs = _compartment_volume_specs(model)
     out = []
     for c in model._model.compartments:
+        kind, val = vol_specs[c.name]
+        vol_key: tuple[str, Any] = (
+            ("rational", val.key()) if kind == "rational" else (kind, val)
+        )
         out.append(
             (
                 str(c.name),
                 int(c.dimension),
                 str(c.parent),
-                Fraction(str(float(c.volume))),
+                vol_key,
                 str(c.unit or ""),
             )
         )
@@ -7439,14 +7816,24 @@ def exact_process_equal(
                 ):
                     if rate_l[0] == "poly_exp" and rate_r[0] == "poly_exp":
                         return False
-                    if rate_l[0] == "rational" and rate_r[0] == "rational":
+                    if rate_l[0] == "rational" or rate_r[0] == "rational":
                         init_obs_r = _eval_initial_observables_exact(
                             right_model, init_r
                         )
                         if init_obs_r is not None and obs_ok:
-                            l_val = rate_l[1].eval_at(init_obs_r)
-                            r_val = rate_r[1].eval_at(init_obs_r)
-                            if l_val != r_val:
+                            allow_pos_t = not (
+                                getattr(left_model._model, "events", None)
+                                or getattr(right_model._model, "events", None)
+                            )
+                            if (
+                                _rational_rate_counterexample(
+                                    rate_l,
+                                    rate_r,
+                                    init_obs_r,
+                                    allow_positive_time=allow_pos_t,
+                                )
+                                is not None
+                            ):
                                 return False
                     if _tfun_rate_counterexample(rate_l, rate_r) is not None:
                         return False

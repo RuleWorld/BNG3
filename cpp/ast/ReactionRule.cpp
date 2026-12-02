@@ -192,6 +192,7 @@ struct ComponentInfo {
 struct MoleculeInfo {
     BNGcore::Node* node = nullptr;
     std::string name;
+    std::string label;  // molecule tag label (e.g., "1", "2" from %1, %2)
     std::vector<ComponentInfo> components;
 };
 
@@ -225,7 +226,7 @@ bool isComponentNode(const BNGcore::Node& node) {
 
 void clearComponentLabels(BNGcore::PatternGraph& graph) {
     for (auto node = graph.begin(); node != graph.end(); ++node) {
-        if (isComponentNode(**node)) {
+        if (!isBondNode(**node)) {
             (*node)->set_label_tag("");
         }
     }
@@ -260,6 +261,7 @@ PatternInfo describePattern(const SpeciesGraph& patternGraph, std::size_t patter
         MoleculeInfo molecule;
         molecule.node = *nodeIter;
         molecule.name = molecule.node->get_type().get_type_name();
+        molecule.label = molecule.node->get_label_tag();
 
         std::size_t componentIndex = 0;
         for (auto edge = molecule.node->edges_out_begin(); edge != molecule.node->edges_out_end(); ++edge) {
@@ -2109,20 +2111,49 @@ void ReactionRule::initialize() {
         return !molComp.empty() ? molComp : patterns[ref.base.patternIndex].getCompartment();
     };
 
+    std::vector<std::optional<std::size_t>> productToReactant(productMolecules.size());
+    std::vector<bool> reactantMatched(reactantMolecules.size(), false);
+
+    // Pass 0: match explicitly tagged molecules (%tag) first so user-specified
+    // molecule correspondence is honored regardless of list order.
+    std::map<std::string, std::vector<std::size_t>> taggedReactantsByLabel;
+    for (std::size_t i = 0; i < reactantMolecules.size(); ++i) {
+        const auto& rBase = reactantMolecules[i].base;
+        const auto& rLabel = reactantInfo[rBase.patternIndex].molecules[rBase.moleculeIndex].label;
+        if (!rLabel.empty()) {
+            taggedReactantsByLabel[rLabel].push_back(i);
+        }
+    }
+    for (std::size_t i = 0; i < productMolecules.size(); ++i) {
+        const auto& pBase = productMolecules[i].base;
+        const auto& pLabel = productInfo[pBase.patternIndex].molecules[pBase.moleculeIndex].label;
+        if (pLabel.empty()) continue;
+        auto it = taggedReactantsByLabel.find(pLabel);
+        if (it == taggedReactantsByLabel.end() || it->second.empty()) continue;
+        const std::string pKey = moleculeKey(productMolecules[i]);
+        for (auto cand = it->second.begin(); cand != it->second.end(); ++cand) {
+            if (!reactantMatched[*cand] && moleculeKey(reactantMolecules[*cand]) == pKey) {
+                productToReactant[i] = *cand;
+                reactantMatched[*cand] = true;
+                it->second.erase(cand);
+                break;
+            }
+        }
+    }
+
     std::map<std::pair<std::string, std::string>, std::vector<std::size_t>> unmatchedReactantsByKeyAndComp;
     for (std::size_t i = 0; i < reactantMolecules.size(); ++i) {
+        if (reactantMatched[i]) continue;
         const std::string key = moleculeKey(reactantMolecules[i]);
         const std::string comp = effectiveMolCompartment(reactantPatterns_, reactantInfo, reactantMolecules[i]);
         unmatchedReactantsByKeyAndComp[{key, comp}].push_back(i);
     }
 
-    std::vector<std::optional<std::size_t>> productToReactant(productMolecules.size());
-    std::vector<bool> reactantMatched(reactantMolecules.size(), false);
-
     // Pass 1: match by exact key (molecule name + sorted component names) AND
     // matching effective compartment so stationary catalysts stay paired with
     // themselves when products are reordered relative to reactants.
     for (std::size_t i = 0; i < productMolecules.size(); ++i) {
+        if (productToReactant[i].has_value()) continue;
         const std::string key = moleculeKey(productMolecules[i]);
         const std::string comp = effectiveMolCompartment(productPatterns_, productInfo, productMolecules[i]);
         auto& bucket = unmatchedReactantsByKeyAndComp[{key, comp}];
@@ -2377,12 +2408,14 @@ void ReactionRule::initialize() {
                             break;
                         }
                     }
-                    if (!productComponent.state.empty() || !hasRealBound) {
+                    const bool hasConcreteState =
+                        !productComponent.state.empty() && productComponent.state != "?";
+                    if (hasConcreteState || !hasRealBound) {
                         ProductOnlyStateChange posc;
                         posc.reactantPatternIndex = reactantMolRef.base.patternIndex;
                         posc.reactantMoleculeIndex = reactantMolRef.base.moleculeIndex;
                         posc.componentName = productComponent.name;
-                        posc.newState = productComponent.state;  // may be empty
+                        posc.newState = hasConcreteState ? productComponent.state : std::string();
                         posc.breakBond = !hasRealBound;  // product has no real bond → break existing
                         productOnlyStateChanges_.push_back(posc);
                         reactionCenter_[posc.reactantPatternIndex].push_back(
@@ -2403,6 +2436,19 @@ void ReactionRule::initialize() {
 
             if (!productComponent.state.empty() && !reactantComponent.state.empty() &&
                 productComponent.state != reactantComponent.state) {
+                if (productComponent.state == "?") {
+                    throw std::runtime_error(
+                        "Component '" + reactantComponent.name + "' in rule '" + ruleName_ +
+                        "' cannot transform defined state '~" + reactantComponent.state +
+                        "' to wildcard/unspecified state");
+                }
+                if (bidirectional_ && reactantComponent.state == "?") {
+                    throw std::runtime_error(
+                        "Component '" + reactantComponent.name +
+                        "' in reverse of bidirectional rule '" + ruleName_ +
+                        "' cannot transform defined state '~" + productComponent.state +
+                        "' to wildcard/unspecified state");
+                }
                 operations_.push_back(TransformOp {
                     TransformOp::Type::ChangeState,
                     reactantRef,
@@ -3146,6 +3192,7 @@ std::size_t ReactionRule::expandRule(
                         }
                     }
                 }
+                clearComponentLabels(productGraph);
                 if (!verifyBondTopology(productGraph)) {
                     return 0;
                 }
@@ -3820,7 +3867,7 @@ bool ReactionRule::buildReaction(
                 if ((*edge)->get_type().get_type_name() != posc.componentName) continue;
 
                 // Apply state change if requested
-                if (!posc.newState.empty()) {
+                if (!posc.newState.empty() && posc.newState != "?") {
                     const auto& stateType = (*edge)->get_type().get_state_type();
                     if (const auto* labelType = dynamic_cast<const BNGcore::LabelStateType*>(&stateType)) {
                         BNGcore::LabelState state(*labelType, posc.newState);

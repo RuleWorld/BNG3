@@ -1100,6 +1100,58 @@ bng::ast::Expression substituteMultiSpeciesRefs(
     return expr;
 }
 
+void rejectScopedObservableCalls(
+    const bng::ast::Expression& expr,
+    const std::unordered_set<std::string>& observableNames) {
+    using Kind = bng::ast::ExpressionKind;
+    if ((expr.kind() == Kind::Function || expr.kind() == Kind::ObservableRef) &&
+        !expr.args().empty() &&
+        observableNames.count(expr.name()) != 0) {
+        throw std::invalid_argument(
+            "SBML-Multi cannot represent BNGL local-scope observable reference '" +
+            expr.toString() + "'");
+    }
+    for (const auto& child : expr.args()) {
+        rejectScopedObservableCalls(child, observableNames);
+    }
+}
+
+void rejectUnsupportedMultiRuleFeatures(const bng::ast::Model& model) {
+    std::unordered_set<std::string> observableNames;
+    for (const auto& obs : model.getObservables()) {
+        observableNames.insert(obs.getName());
+    }
+    for (const auto& func : model.getFunctions()) {
+        rejectScopedObservableCalls(func.getExpression(), observableNames);
+    }
+    for (const auto& rule : model.getReactionRules()) {
+        for (const auto& modifier : rule.getModifiers()) {
+            if (!bng::compile::isTotalRateModifier(modifier)) {
+                throw std::invalid_argument(
+                    "SBML-Multi cannot represent BNGL reaction rule modifier '" +
+                    modifier + "'");
+            }
+        }
+        for (const auto& pattern : rule.getReactants()) {
+            if (pattern.find('%') != std::string::npos) {
+                throw std::invalid_argument(
+                    "SBML-Multi cannot represent BNGL local function scope labels "
+                    "in reaction rule pattern '" + pattern + "'");
+            }
+        }
+        for (const auto& pattern : rule.getProducts()) {
+            if (pattern.find('%') != std::string::npos) {
+                throw std::invalid_argument(
+                    "SBML-Multi cannot represent BNGL local function scope labels "
+                    "in reaction rule pattern '" + pattern + "'");
+            }
+        }
+        for (const auto& rate : rule.getRates()) {
+            rejectScopedObservableCalls(rate, observableNames);
+        }
+    }
+}
+
 } // namespace
 
 SbmlWriter::SymbolIds SbmlMultiWriter::computeMultiSymbolIds(const bng::ast::Model& model) {
@@ -1241,6 +1293,7 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
             "the writer emits authored rate expressions without converting them "
             "to the exported item/time basis");
     }
+    rejectUnsupportedMultiRuleFeatures(model);
     std::ostringstream sbml;
 
     // SBML L3V1 header with Multi package namespace

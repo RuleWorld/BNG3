@@ -118,7 +118,19 @@ void validateFunctionExpressions(
                             directConstraints);
             return;
         }
-        if (expression.kind == ExpressionKind::FunctionRef) return;
+        if (expression.kind == ExpressionKind::FunctionRef) {
+            // A bare LocalRef actual may be either a scope or a number
+            // depending on the callee's signature (resolved in inferCalls).
+            // Any non-LocalRef actual (such as `Ap(x)` or `x + 1`) is
+            // unambiguously a numeric expression whose subexpressions
+            // constrain caller formals independently of the callee.
+            for (const auto& argument : expression.arguments) {
+                if (argument.kind != ExpressionKind::LocalRef) {
+                    inferDirect(functionIndex, argument);
+                }
+            }
+            return;
+        }
         if (expression.kind == ExpressionKind::ObservableRef &&
             !expression.arguments.empty()) {
             for (const auto& argument : expression.arguments) {
@@ -240,6 +252,12 @@ void validateFunctionExpressions(
                                 if (!current.has_value()) current = *callerConstraint;
                             }
                         }
+                    } else {
+                        // Non-LocalRef actuals (e.g. `Ap(x)` or `h(x)`) are
+                        // numeric expressions even when the callee formal is
+                        // unused; recurse so nested calls and local
+                        // observables still constrain the caller's formals.
+                        inferCalls(functionIndex, actual);
                     }
                 }
                 return;
