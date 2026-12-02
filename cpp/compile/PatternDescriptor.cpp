@@ -290,10 +290,10 @@ BNGcore::PatternGraph Pattern::toPatternGraph(
         }
         BNGcore::Node moleculeValue(registry.ensureMoleculeType(*moleculeType));
         auto* moleculeNode = graph.add_node(moleculeValue);
-        const auto compartment = molecule.compartment.empty()
-            ? compartment_ : molecule.compartment;
-        if (!compartment.empty() && !compartmentIsPrefix_) {
-            moleculeNode->set_compartment(compartment);
+        if (!molecule.compartment.empty()) {
+            moleculeNode->set_compartment(molecule.compartment);
+        } else if (!compartment_.empty() && !compartmentIsPrefix_) {
+            moleculeNode->set_compartment(compartment_);
         }
         if (!molecule.label.empty()) {
             moleculeNode->set_label_tag(molecule.label);
@@ -329,6 +329,7 @@ BNGcore::PatternGraph Pattern::toPatternGraph(
                 bondNode->set_state(state);
                 graph.add_edge(componentNode, bondNode);
             };
+            if (!site.label.empty()) componentNode->set_label_tag(site.label);
             if (site.bondConstraints.empty()) {
                 if (treatUnspecifiedBondAsWildcard) {
                     BNGcore::BondState wildcard(
@@ -366,7 +367,6 @@ BNGcore::PatternGraph Pattern::toPatternGraph(
                         break;
                 }
             }
-            if (!site.label.empty()) componentNode->set_label_tag(site.label);
         }
     }
     return graph;

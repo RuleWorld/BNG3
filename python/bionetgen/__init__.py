@@ -24,7 +24,7 @@ else:
         run as _modern_run,
     )
 
-    _MODERN_METHODS = frozenset({"ode", "ssa", "nf", "pla", "psa"})
+    _MODERN_METHODS = frozenset({"ode", "ssa", "nf", "nfcore", "nfnext", "pla", "psa"})
 
     def gpu_backend_capabilities():
         """Report compiled GPU routes and whether their devices are available.
@@ -170,7 +170,7 @@ else:
         else:
             raise ValueError(
                 f"unsupported simulation method {method!r}; use "
-                "ode, ssa, nf, pla, or psa"
+                "ode, ssa, nf, nfcore, nfnext, pla, or psa"
             )
 
         if t_end is _RUN_ARGUMENT_MISSING:

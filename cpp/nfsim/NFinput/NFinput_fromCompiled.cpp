@@ -1596,7 +1596,12 @@ bool addSpeciesFromCompiledWithOverrides(
 
         if (population && !generated.front().front()->setPopulation(count)) return false;
         if (seed.constant) {
-            if (molecules.size() != 1 || population) return false;
+            if (molecules.size() != 1 || population || !bonds.empty()) {
+                if (verbose && !bonds.empty()) {
+                    std::cerr << "[nfsim/compiled] fixed seed species with bonds is not supported\n";
+                }
+                return false;
+            }
             NFcore::MoleculeType* fixedType = types.front();
             std::vector<int> fixedStates(static_cast<std::size_t>(fixedType->getNumOfComponents()));
             for (int c = 0; c < fixedType->getNumOfComponents(); ++c) {

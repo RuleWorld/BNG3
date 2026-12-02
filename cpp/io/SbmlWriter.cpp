@@ -566,17 +566,18 @@ SbmlWriter::SymbolIds SbmlWriter::computeSymbolIds(
     }
     for (const auto& group : groups) {
         // Observable-derived parameters share SBML's single model-wide
-        // identifier namespace with generated reactions. Reserve the id so
-        // reaction allocation below cannot emit R<n> with the same spelling
-        // (libSBML 10301, e.g. a source species named R5 in BIOMD0000000174).
-        used.insert(group.sbmlId);
-        result.observables.emplace(group.name, group.sbmlId);
-        result.observables.emplace(makeValidSBMLId(group.name), group.sbmlId);
+        // identifier namespace with compartments (including the fallback
+        // "default" compartment), parameters, functions, and reactions.
+        // Allocate through the unified table so observables cannot collide
+        // with "default", disambiguated param_*/func_*/comp_* IDs, or R<n>.
+        const auto id = allocate(group.name, "obs_");
+        result.observables[group.name] = id;
+        result.observables.emplace(makeValidSBMLId(group.name), id);
         if (group.entries.size() == 1 && group.entries.front().second == 1.0) {
             // The observable equals that species' amount, so an event may
             // name the species and a re-imported document keeps the event.
-            result.observableSpecies.emplace(
-                group.name, "S" + std::to_string(group.entries.front().first + 1));
+            result.observableSpecies[group.name] =
+                "S" + std::to_string(group.entries.front().first + 1);
             result.observableSpecies.emplace(
                 makeValidSBMLId(group.name),
                 "S" + std::to_string(group.entries.front().first + 1));
@@ -673,6 +674,12 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     }
     const auto symbolIds = computeSymbolIds(
         model, network, groups, algebraicResidualFunctions);
+    for (auto& group : groups) {
+        if (const auto it = symbolIds.observables.find(group.name);
+            it != symbolIds.observables.end()) {
+            group.sbmlId = it->second;
+        }
+    }
 
     // SBML header: current SBML core version by default (L3V2).
     sbml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
@@ -1556,47 +1563,10 @@ std::vector<SbmlWriter::ObservableGroup> SbmlWriter::computeObservableGroups(
         group.name = observable.getName();
         group.type = observable.getType();
 
+        // Initial SBML id; unified collision-free allocation across species,
+        // compartments (including "default"), parameters, functions, and
+        // observables happens in computeSymbolIds().
         group.sbmlId = makeValidSBMLId(group.name);
-        std::unordered_set<std::string> usedIds;
-        for (std::size_t i = 0; i < network.species.size(); ++i) {
-            usedIds.insert("S" + std::to_string(i + 1));
-        }
-        // SBML reserves the time symbol; it is represented as a csymbol in
-        // MathML and cannot also be an assignment-rule variable.
-        usedIds.insert("time");
-        // Compartments share SBML's single model-wide identifier namespace
-        // with the variables targeted by assignment rules; reserve both the
-        // raw and collision-disambiguated compartment IDs so an observable
-        // cannot collide with them.
-        for (const auto& compartment : model.getCompartments()) {
-            const std::string base = makeValidSBMLId(compartment.getName());
-            std::string compId = base;
-            if (usedIds.count(compId) != 0) {
-                compId = "comp_" + base;
-                std::size_t suffix = 2;
-                while (usedIds.count(compId) != 0) {
-                    compId = "comp_" + base + "_" + std::to_string(suffix++);
-                }
-            }
-            usedIds.insert(compId);
-        }
-        for (const auto& parameter : model.getParameters().all()) {
-            usedIds.insert(makeValidSBMLId(parameter.getName()));
-        }
-        for (const auto& function : model.getFunctions()) {
-            if (function.getArgs().empty() && !isInternalFunction(function.getName())) {
-                usedIds.insert(makeValidSBMLId(function.getName()));
-            }
-        }
-        for (const auto& prior : groups) {
-            usedIds.insert(prior.sbmlId);
-        }
-        if (usedIds.count(group.sbmlId) != 0) {
-            group.sbmlId = "obs_" + group.sbmlId;
-            while (usedIds.count(group.sbmlId) != 0) {
-                group.sbmlId += "_obs";
-            }
-        }
 
         if (const auto& indexedWeights = observable.getIndexedSpeciesWeights();
             indexedWeights.has_value()) {
@@ -1681,11 +1651,18 @@ std::string SbmlWriter::exprToMathML(
                 << node.numberValue() << " </cn>\n";
             break;
 
-        case ast::ExpressionKind::Identifier:
+        case ast::ExpressionKind::Identifier: {
+            const bool isClockTime =
+                node.name() == "time" ||
+                (node.name() == "TIME" &&
+                 symbolIds.parameters.count(node.name()) == 0 &&
+                 symbolIds.functions.count(node.name()) == 0 &&
+                 symbolIds.observables.count(node.name()) == 0 &&
+                 symbolIds.compartments.count(node.name()) == 0);
             if (node.name().rfind("__bng_sp_", 0) == 0) {
                 const auto spIdx = std::stoull(node.name().substr(9));
                 out << ind << "<ci> S" << (spIdx + 1) << " </ci>\n";
-            } else if (node.name() == "time") {
+            } else if (isClockTime) {
                 out << ind
                     << "<csymbol encoding=\"text\" "
                     << "definitionURL=\"http://www.sbml.org/sbml/symbols/time\">"
@@ -1714,6 +1691,7 @@ std::string SbmlWriter::exprToMathML(
                 out << ind << "<ci> " << escapeXml(id) << " </ci>\n";
             }
             break;
+        }
 
         case ast::ExpressionKind::Unary:
             if (node.name() == "-") {
@@ -1776,7 +1754,15 @@ std::string SbmlWriter::exprToMathML(
             std::string lowerName = funcName;
             std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (funcName == "time" && node.args().empty()) {
+            const bool isClockTimeCall =
+                node.args().empty() &&
+                (funcName == "time" ||
+                 (funcName == "TIME" &&
+                  symbolIds.parameters.count(funcName) == 0 &&
+                  symbolIds.functions.count(funcName) == 0 &&
+                  symbolIds.observables.count(funcName) == 0 &&
+                  symbolIds.compartments.count(funcName) == 0));
+            if (isClockTimeCall) {
                 out << ind
                     << "<csymbol encoding=\"text\" "
                     << "definitionURL=\"http://www.sbml.org/sbml/symbols/time\">"
@@ -2344,36 +2330,56 @@ std::string SbmlWriter::rateLawToMathML(
         return out.str();
     }
 
-    bool hasExpressionRate = rateExpr.has_value() &&
-        rateExpr->kind() != ast::ExpressionKind::Identifier;
+    const auto isClockTime = [&](const std::string& sym) {
+        if (sym == "time") return true;
+        if (sym == "TIME") {
+            return symbolIds.parameters.count(sym) == 0 &&
+                   symbolIds.functions.count(sym) == 0 &&
+                   symbolIds.observables.count(sym) == 0 &&
+                   symbolIds.compartments.count(sym) == 0;
+        }
+        return false;
+    };
+
+    const bool hasExpressionRate = effectiveRateExpr.has_value() &&
+        (effectiveRateExpr->kind() != ast::ExpressionKind::Identifier ||
+         isClockTime(effectiveRateExpr->name()) ||
+         symbolIds.observables.count(effectiveRateExpr->name()) != 0 ||
+         symbolIds.compartments.count(effectiveRateExpr->name()) != 0);
 
     if (hasExpressionRate) {
-        // Functional or compound rate law - emit the expression with reactant
-        // multiplication.  Model-defined functions and observables are emitted
-        // as references by exprToMathML and are declared by assignment rules.
-        out << indent << "<apply>\n";
-        out << indent << "  <times/>\n";
+        // Functional, clock-time, or compound rate law - emit the expression
+        // with reactant multiplication when needed. Model-defined functions and
+        // observables are emitted as references by exprToMathML and are declared
+        // by assignment rules.
+        const bool hasCombinedFactor = std::abs(combinedFactor - 1.0) > 1e-12;
+        const bool multiplyReactants = !absoluteFlux && !rxn.getReactants().empty();
+        if (!hasCombinedFactor && !dynUnitExpr.has_value() && !multiplyReactants) {
+            out << exprToMathML(*effectiveRateExpr, indent, symbolIds);
+        } else {
+            out << indent << "<apply>\n";
+            out << indent << "  <times/>\n";
 
-        if (std::abs(combinedFactor - 1.0) > 1e-12) {
-            out << indent << "  <cn> " << combinedFactor << " </cn>\n";
-        }
-        if (dynUnitExpr.has_value()) {
-            out << exprToMathML(*dynUnitExpr, indent + "  ", symbolIds);
-        }
-
-        // Function call in MathML - just reference the function name
-        out << exprToMathML(*rateExpr, indent + "  ", symbolIds);
-
-        // TotalRate expressions already contain the complete SBML flux.
-        // Ordinary BNGL rate expressions are coefficients and retain the
-        // mass-action reactant factors in the SBML kinetic law.
-        if (!absoluteFlux) {
-            for (const auto idx : rxn.getReactants()) {
-                out << indent << "  <ci> S" << (idx + 1) << " </ci>\n";
+            if (hasCombinedFactor) {
+                out << indent << "  <cn> " << combinedFactor << " </cn>\n";
             }
-        }
+            if (dynUnitExpr.has_value()) {
+                out << exprToMathML(*dynUnitExpr, indent + "  ", symbolIds);
+            }
 
-        out << indent << "</apply>\n";
+            out << exprToMathML(*effectiveRateExpr, indent + "  ", symbolIds);
+
+            // TotalRate expressions already contain the complete SBML flux.
+            // Ordinary BNGL rate expressions are coefficients and retain the
+            // mass-action reactant factors in the SBML kinetic law.
+            if (multiplyReactants) {
+                for (const auto idx : rxn.getReactants()) {
+                    out << indent << "  <ci> S" << (idx + 1) << " </ci>\n";
+                }
+            }
+
+            out << indent << "</apply>\n";
+        }
     } else {
         // Elementary mass-action rate law
         // Try to parse rate as number, or reference parameter
@@ -2408,6 +2414,11 @@ std::string SbmlWriter::rateLawToMathML(
             if (isNumeric) {
                 double combined = combinedFactor * rateVal;
                 out << indent << "<cn> " << combined << " </cn>\n";
+            } else if (isClockTime(cleanRate)) {
+                out << indent
+                    << "<csymbol encoding=\"text\" "
+                    << "definitionURL=\"http://www.sbml.org/sbml/symbols/time\">"
+                    << " time </csymbol>\n";
             } else {
                 std::string id = makeValidSBMLId(cleanRate);
                 if (const auto it = symbolIds.parameters.find(cleanRate);
@@ -2433,15 +2444,22 @@ std::string SbmlWriter::rateLawToMathML(
                 if (std::abs(combinedFactor - 1.0) > 1e-12) {
                     out << indent << "  <cn> " << combinedFactor << " </cn>\n";
                 }
-                std::string id = makeValidSBMLId(cleanRate);
-                if (const auto it = symbolIds.parameters.find(cleanRate);
-                    it != symbolIds.parameters.end()) {
-                    id = it->second;
-                } else if (const auto it = symbolIds.functions.find(cleanRate);
-                           it != symbolIds.functions.end()) {
-                    id = it->second;
+                if (isClockTime(cleanRate)) {
+                    out << indent
+                        << "  <csymbol encoding=\"text\" "
+                        << "definitionURL=\"http://www.sbml.org/sbml/symbols/time\">"
+                        << " time </csymbol>\n";
+                } else {
+                    std::string id = makeValidSBMLId(cleanRate);
+                    if (const auto it = symbolIds.parameters.find(cleanRate);
+                        it != symbolIds.parameters.end()) {
+                        id = it->second;
+                    } else if (const auto it = symbolIds.functions.find(cleanRate);
+                               it != symbolIds.functions.end()) {
+                        id = it->second;
+                    }
+                    out << indent << "  <ci> " << escapeXml(id) << " </ci>\n";
                 }
-                out << indent << "  <ci> " << escapeXml(id) << " </ci>\n";
             }
 
             // Ordinary BNGL rates are coefficients and need their reactant

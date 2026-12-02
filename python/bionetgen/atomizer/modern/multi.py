@@ -19,6 +19,8 @@ from .types import SBMLImportWarning, SBMLMultiComponentMap
 
 MULTI_V1_NAMESPACE = "http://www.sbml.org/sbml/level3/version1/multi/version1"
 CORE_V1_NAMESPACE = "http://www.sbml.org/sbml/level3/version1/core"
+CORE_V2_NAMESPACE = "http://www.sbml.org/sbml/level3/version2/core"
+CORE_NAMESPACES = frozenset({CORE_V1_NAMESPACE, CORE_V2_NAMESPACE})
 MATHML_NAMESPACE = "http://www.w3.org/1998/Math/MathML"
 _SID_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -51,19 +53,35 @@ def _bool(value: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes"}
 
 
-def _children(element: Any, name: str, namespace: Optional[str] = None) -> List[Any]:
+def _namespace_matches(
+    actual: str, expected: Optional[Union[str, Set[str], frozenset[str]]]
+) -> bool:
+    if expected is None:
+        return True
+    if isinstance(expected, str):
+        return actual == expected
+    return actual in expected
+
+
+def _children(
+    element: Any,
+    name: str,
+    namespace: Optional[Union[str, Set[str], frozenset[str]]] = None,
+) -> List[Any]:
     if element is None:
         return []
     return [
         child
         for child in list(element)
         if _local_name(child.tag) == name
-        and (namespace is None or _namespace(child.tag) == namespace)
+        and _namespace_matches(_namespace(child.tag), namespace)
     ]
 
 
 def _first_child(
-    element: Any, name: str, namespace: Optional[str] = None
+    element: Any,
+    name: str,
+    namespace: Optional[Union[str, Set[str], frozenset[str]]] = None,
 ) -> Optional[Any]:
     children = _children(element, name, namespace)
     return children[0] if children else None
@@ -1287,23 +1305,18 @@ def _attach_species_type_bonds(
                 )
             )
             continue
-        if (
-            endpoint1[0] is endpoint2[0]
-            and endpoint1[1].binding_site_type_id == endpoint2[1].binding_site_type_id
-        ):
+        if endpoint1[1] is endpoint2[1]:
             warnings.append(
                 _warning(
-                    f'Multi bond in speciesType "{type_id}" uses endpoints '
-                    "of the same type; a bond must "
-                    "connect different BindingSiteSpeciesType objects.",
+                    f'Multi bond in speciesType "{type_id}" connects a binding '
+                    "site instance to itself; a bond must connect two distinct "
+                    "binding-site instances.",
                     "dropped",
                 )
             )
             continue
-        if (
-            endpoint1[1] is endpoint2[1]
-            or _bonded_component(flat, endpoint1[1])
-            or _bonded_component(flat, endpoint2[1])
+        if _bonded_component(flat, endpoint1[1]) or _bonded_component(
+            flat, endpoint2[1]
         ):
             warnings.append(
                 _warning(
@@ -2726,7 +2739,7 @@ def _validate_multi_markup(
     metadata_nodes = {
         id(descendant)
         for element in root.iter()
-        if _namespace(element.tag) == CORE_V1_NAMESPACE
+        if _namespace(element.tag) in CORE_NAMESPACES
         and _local_name(element.tag) in _MULTI_METADATA_ELEMENTS
         for descendant in element.iter()
     }
@@ -2827,16 +2840,18 @@ def _validate_multi_markup(
                     "listOfReactions",
                     "speciesReference",
                 }
-                expected_parent_namespace = (
-                    CORE_V1_NAMESPACE
-                    if parent_local in core_parent_names
-                    else namespace
-                )
-                if parent_namespace != expected_parent_namespace:
+                if parent_local in core_parent_names:
+                    if parent_namespace not in CORE_NAMESPACES:
+                        mark(
+                            f'SBML Multi element "{local}" has parent '
+                            f'"{parent_local}" in namespace "{parent_namespace}"; '
+                            "expected SBML Level 3 Core namespace."
+                        )
+                elif parent_namespace != namespace:
                     mark(
                         f'SBML Multi element "{local}" has parent '
                         f'"{parent_local}" in namespace "{parent_namespace}"; '
-                        f'expected "{expected_parent_namespace}".'
+                        f'expected "{namespace}".'
                     )
             allowed = set(_MULTI_ELEMENT_ATTRIBUTES.get(local, set()))
             if local == "intraSpeciesReaction":
@@ -2862,21 +2877,22 @@ def _validate_multi_markup(
                             str(element.attrib[key]),
                             key_namespace,
                         )
-                elif key_namespace == CORE_V1_NAMESPACE:
+                elif key_namespace in CORE_NAMESPACES:
                     if key_local not in _MULTI_CORE_ATTRIBUTES:
                         mark(
                             f'Unexpected core attribute "{key_local}" on '
                             f"Multi {local}."
                         )
                 elif key_namespace == "":
-                    # Multi attributes on package-defined elements may be
-                    # unqualified or explicitly in the Multi namespace.
-                    # Attributes added to SBML Core/MathML elements are the
-                    # exception and are required to use the Multi namespace.
+                    # Multi attributes and inherited Core SBase attributes
+                    # (metaid, sboTerm) on package-defined elements may be
+                    # unqualified. Attributes added to SBML Core/MathML
+                    # elements are the exception and must use the Multi
+                    # namespace.
                     unqualified_allowed = (
                         _INTRA_REACTION_CORE_ATTRIBUTES
                         if local == "intraSpeciesReaction"
-                        else allowed
+                        else allowed | _MULTI_CORE_ATTRIBUTES
                     )
                     if key_local not in unqualified_allowed:
                         mark(
@@ -2920,7 +2936,7 @@ def _validate_multi_markup(
                     child_local = _local_name(child.tag)
                     child_namespace = _namespace(child.tag)
                     if (
-                        child_namespace == CORE_V1_NAMESPACE
+                        child_namespace in CORE_NAMESPACES
                         and child_local in _MULTI_METADATA_ELEMENTS
                     ):
                         continue
@@ -2930,7 +2946,7 @@ def _validate_multi_markup(
                             f'"{child_local}".'
                         )
                     elif child_local in _MULTI_CORE_CHILDREN:
-                        if child_namespace != CORE_V1_NAMESPACE:
+                        if child_namespace not in CORE_NAMESPACES:
                             mark(
                                 f'Core child "{child_local}" under Multi {local} '
                                 "must use the SBML Core namespace."
@@ -2980,7 +2996,7 @@ def _validate_multi_markup(
             if child_namespace in {
                 "",
                 namespace,
-                CORE_V1_NAMESPACE,
+                *CORE_NAMESPACES,
                 MATHML_NAMESPACE,
             }:
                 continue
@@ -3128,7 +3144,7 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
     core_model_ids = {
         _attribute(element, "id")
         for element in model.iter()
-        if _namespace(element.tag) in {"", CORE_V1_NAMESPACE}
+        if _namespace(element.tag) in {"", *CORE_NAMESPACES}
         and _attribute(element, "id")
     }
     # IntraSpeciesReaction is a Multi element derived from the core Reaction
@@ -4085,10 +4101,10 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
     species_parent = _first_child(model, "listOfSpecies")
     initial_assignment_symbols: set = set()
     initial_assignment_parent = _first_child(
-        model, "listOfInitialAssignments", CORE_V1_NAMESPACE
+        model, "listOfInitialAssignments", CORE_NAMESPACES
     )
     for assignment in _children(
-        initial_assignment_parent, "initialAssignment", CORE_V1_NAMESPACE
+        initial_assignment_parent, "initialAssignment", CORE_NAMESPACES
     ):
         symbol = _attribute(assignment, "symbol")
         if not symbol:
@@ -4277,16 +4293,7 @@ def _parse_multi_package_complete(document: Union[str, Any]) -> MultiParseResult
                         known_feature_types.get(feature_id, (0, set()))
                     ]
                 )
-                if sub_relation == "and" and not has_occur_gt_1:
-                    warnings.append(
-                        _warning(
-                            "SBML subListOfSpeciesFeatures relation=and is "
-                            "only valid when at least one referenced "
-                            "speciesFeatureType has occur>1.",
-                            "dropped",
-                        )
-                    )
-                elif sub_relation in {"or", "not"} and has_occur_gt_1:
+                if has_occur_gt_1 and sub_relation != "and":
                     warnings.append(
                         _warning(
                             f"SBML subListOfSpeciesFeatures relation={sub_relation} "

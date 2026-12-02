@@ -154,6 +154,11 @@ public:
                                           "declared seed unit '" + seed.getUnitName() +
                                           "' is incompatible with the inferred expression unit: " +
                                           conversion.error);
+                    } else if (std::abs(*conversion.factor - 1.0) > 1e-12) {
+                        addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
+                                          "declared seed unit '" + seed.getUnitName() +
+                                          "' has a different scale from the inferred expression unit '" +
+                                          units::formatUnit(*inferred.unit) + "'");
                     }
                 }
             } else if (inferred.unit.has_value() && inferred.hasKnownOperand) {
@@ -359,6 +364,16 @@ private:
             units::powerUnit(*second.unit, -1));
     }
 
+    std::optional<units::Unit> defaultTimeUnit() const {
+        std::string timeUnitName = "second";
+        const auto it = model_.getUnitDefaults().find("timeUnits");
+        if (it != model_.getUnitDefaults().end() && !it->second.empty()) {
+            timeUnitName = it->second;
+        }
+        const auto parsed = model_.getUnitSystem().parse(timeUnitName);
+        return parsed ? parsed.unit : std::optional<units::Unit>{};
+    }
+
     InferredUnit expressionUnit(const ast::Expression& expression, const std::string& entity) {
         using Kind = ast::ExpressionKind;
         if (expression.kind() == Kind::Number) {
@@ -373,8 +388,7 @@ private:
                 return result;
             }
             if (name == "time" || name == "TIME") {
-                const auto* selected = model_.getUnitSystem().find("second");
-                return {selected == nullptr ? std::optional<units::Unit>{} : *selected, true, false};
+                return {defaultTimeUnit(), true, false};
             }
             return {std::nullopt, false, true};
         }
@@ -386,7 +400,8 @@ private:
             const auto operand = expression.args().empty()
                                      ? InferredUnit {}
                                      : expressionUnit(expression.args().front(), entity);
-            if (expression.name() == "!" || expression.name() == "~") {
+            if (expression.name() == "!" || expression.name() == "~" ||
+                lower(expression.name()) == "not") {
                 auto dimensionless = model_.getUnitSystem().parse("dimensionless");
                 return {dimensionless.unit, operand.hasKnownOperand, operand.hasUnknownOperand};
             }
@@ -407,6 +422,13 @@ private:
         result.hasUnknownOperand = lhs.hasUnknownOperand || rhs.hasUnknownOperand;
         const auto op = expression.name();
         if (!lhs.unit.has_value() || !rhs.unit.has_value()) return result;
+
+        const auto lowerOp = lower(op);
+        if (op == "&&" || op == "||" || op == "^^" ||
+            lowerOp == "and" || lowerOp == "or" || lowerOp == "xor") {
+            result.unit = model_.getUnitSystem().parse("dimensionless").unit;
+            return result;
+        }
 
         if (op == "+" || op == "-" || op == "%" || op == "==" || op == "!=" || op == "~=" ||
             op == ">" || op == ">=" || op == "<" || op == "<=") {
@@ -516,6 +538,9 @@ private:
             result.hasUnknownOperand = result.hasUnknownOperand || argument.hasUnknownOperand;
         }
         const auto dimensionless = model_.getUnitSystem().parse("dimensionless").unit;
+        if (name == "time" && arguments.empty()) {
+            return {defaultTimeUnit(), true, false};
+        }
         if (name == "abs") {
             if (!arguments.empty()) result.unit = arguments.front().unit;
             return result;

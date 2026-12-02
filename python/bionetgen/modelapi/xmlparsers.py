@@ -136,7 +136,7 @@ class BondsXML:
                 if bond_partner_1 not in self.bonds_dict:
                     self.bonds_dict[bond_partner_1] = [ibond + 1]
                 else:
-                    self.bonds_dict[bond_partner_1].append([ibond + 1])
+                    self.bonds_dict[bond_partner_1].append(ibond + 1)
                 if bond_partner_2 not in self.bonds_dict:
                     self.bonds_dict[bond_partner_2] = [ibond + 1]
                 else:

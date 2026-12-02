@@ -2368,6 +2368,8 @@ def flatten_arrays_sbml(sbml_string: str) -> str:
                 if kinetic_law is not None:
                     local_shapes: Dict[str, Tuple[int, ...]] = {}
                     local_seen: Set[str] = set()
+                    rxn_const_scalars: Dict[str, Fraction] = dict(const_scalars)
+                    rxn_const_arrays: Dict[str, Any] = dict(const_arrays)
                     lp_list = _first_core_child(kinetic_law, "listOfLocalParameters")
                     if lp_list is not None:
                         if _element_array_children(lp_list, arrays_ns) != (None, None):
@@ -2386,6 +2388,26 @@ def flatten_arrays_sbml(sbml_string: str) -> str:
                             lp_id = str(lp.get("id", "") or "").strip()
                             if lp_id:
                                 local_shapes[lp_id] = lp_shape
+                                rxn_const_scalars.pop(lp_id, None)
+                                rxn_const_arrays.pop(lp_id, None)
+                                raw_lp_val = lp.get("value")
+                                if raw_lp_val is not None and str(raw_lp_val).strip():
+                                    try:
+                                        fval = float(str(raw_lp_val).strip())
+                                        if math.isfinite(fval):
+                                            lp_frac = Fraction(str(raw_lp_val).strip())
+                                            if not lp_shape:
+                                                rxn_const_scalars[lp_id] = lp_frac
+                                            else:
+                                                nested: Any = lp_frac
+                                                for dim_size in reversed(lp_shape):
+                                                    nested = [
+                                                        copy.deepcopy(nested)
+                                                        for _ in range(dim_size)
+                                                    ]
+                                                rxn_const_arrays[lp_id] = nested
+                                    except ValueError:
+                                        pass
                             for lp_coords, _lp_env in _iter_coords(
                                 lp_dims, rxn_env, budget
                             ):
@@ -2409,8 +2431,8 @@ def flatten_arrays_sbml(sbml_string: str) -> str:
                         arrays_ns,
                         symbol_shapes,
                         local_shapes,
-                        const_scalars,
-                        const_arrays,
+                        rxn_const_scalars,
+                        rxn_const_arrays,
                         func_defs,
                     )
 

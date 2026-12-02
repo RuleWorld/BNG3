@@ -1,6 +1,9 @@
 #include "ParameterList.hpp"
 
+#include "ExpressionBuiltins.hpp"
+
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -75,6 +78,13 @@ bool referencesIdentifier(const Expression& expression, const std::string& targe
     return false;
 }
 
+bool isPureMathBuiltin(std::string_view name) {
+    return builtins::isSharedEvaluable(name) ||
+           name == "factorial" || name == "mratio" ||
+           name == "ceiling" || name == "round" || name == "pow" ||
+           name == "_pi" || name == "_PI" || name == "_e";
+}
+
 } // namespace
 bool ParameterList::isTimeDependent(const std::string& name) const {
     const auto it = indexByName_.find(name);
@@ -99,7 +109,16 @@ bool ParameterList::expressionIsTimeDependent(const Expression& expression) cons
             visiting.erase(candidate.name());
             return dependent;
         }
-        case ExpressionKind::Function:
+        case ExpressionKind::Function: {
+            if (!isPureMathBuiltin(candidate.name())) {
+                // Non-pure / user / stochastic / delay call: cannot prove static.
+                return true;
+            }
+            for (const auto& child : candidate.args()) {
+                if (self(self, child)) return true;
+            }
+            return false;
+        }
         case ExpressionKind::ObservableRef:
         case ExpressionKind::TableFunction:
             // A non-clock call can still resolve to a user function or table

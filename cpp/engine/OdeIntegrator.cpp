@@ -1002,6 +1002,21 @@ void OdeIntegrator::correctAlgebraicState(std::vector<double>& state,
             }
         }
     };
+    const auto tryEvaluate = [&](const std::vector<double>& values,
+                                 std::vector<double>& result) -> bool {
+        try {
+            for (std::size_t row = 0; row < count; ++row) {
+                result[row] = evaluateExpressionWithHistory(
+                    algebraicResiduals_[row], time, values.data());
+                if (!std::isfinite(result[row])) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
     const auto norm = [](const std::vector<double>& values) {
         double value = 0.0;
         for (const double item : values) value = std::max(value, std::abs(item));
@@ -1014,16 +1029,69 @@ void OdeIntegrator::correctAlgebraicState(std::vector<double>& state,
         if (residualNorm <= tolerance) return;
         for (std::size_t column = 0; column < count; ++column) {
             const auto species = algebraicSpeciesIndices_[column];
-            const double h = epsilon * std::max(1.0, std::abs(state[species]));
-            perturbed[species] = state[species] + h;
+            const double baseValue = state[species];
+            const double absValue = std::abs(baseValue);
+            double h = (absValue > 0.0)
+                ? std::max(epsilon * absValue, std::numeric_limits<double>::min())
+                : epsilon;
             std::vector<double> plus(count);
-            evaluate(perturbed, plus);
-            perturbed[species] = state[species] - h;
             std::vector<double> minus(count);
-            evaluate(perturbed, minus);
-            perturbed[species] = state[species];
-            for (std::size_t row = 0; row < count; ++row) {
-                jacobian[row * count + column] = (plus[row] - minus[row]) / (2.0 * h);
+            const auto fillColumn = [&](double stepSize) -> bool {
+                perturbed[species] = baseValue + stepSize;
+                const bool plusOk = tryEvaluate(perturbed, plus);
+                perturbed[species] = baseValue - stepSize;
+                const bool minusOk = tryEvaluate(perturbed, minus);
+                perturbed[species] = baseValue;
+                if (plusOk && minusOk) {
+                    for (std::size_t row = 0; row < count; ++row) {
+                        jacobian[row * count + column] =
+                            (plus[row] - minus[row]) / (2.0 * stepSize);
+                    }
+                    return true;
+                }
+                if (plusOk) {
+                    for (std::size_t row = 0; row < count; ++row) {
+                        jacobian[row * count + column] =
+                            (plus[row] - residual[row]) / stepSize;
+                    }
+                    return true;
+                }
+                if (minusOk) {
+                    for (std::size_t row = 0; row < count; ++row) {
+                        jacobian[row * count + column] =
+                            (residual[row] - minus[row]) / stepSize;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            bool columnOk = fillColumn(h);
+            // If a small relative perturbation underflows against a larger
+            // residual, retry with an absolute step when finite.
+            if (columnOk && h < epsilon) {
+                double colMax = 0.0;
+                for (std::size_t row = 0; row < count; ++row) {
+                    colMax = std::max(colMax, std::abs(jacobian[row * count + column]));
+                }
+                if (colMax == 0.0) {
+                    std::vector<double> savedCol(count);
+                    for (std::size_t row = 0; row < count; ++row) {
+                        savedCol[row] = jacobian[row * count + column];
+                    }
+                    if (!fillColumn(epsilon)) {
+                        for (std::size_t row = 0; row < count; ++row) {
+                            jacobian[row * count + column] = savedCol[row];
+                        }
+                    }
+                }
+            }
+            for (int shrink = 0; !columnOk && shrink < 8; ++shrink) {
+                h *= 0.125;
+                if (!(h > 0.0)) break;
+                columnOk = fillColumn(h);
+            }
+            if (!columnOk) {
+                throw std::runtime_error("algebraic residual is not finite");
             }
         }
         std::vector<double> matrix = jacobian;
@@ -2372,7 +2440,20 @@ void OdeIntegrator::compile() {
                     if (startP != std::string::npos) cleaned = cleaned.substr(startP);
                     else cleaned.clear();
 
-                    if (!cleaned.empty() && cleaned.front() == '(' && cleaned.back() == ')') {
+                    auto isSingleWrappedParen = [](const std::string& s) {
+                        if (s.size() < 2 || s.front() != '(' || s.back() != ')') return false;
+                        int d = 0;
+                        for (std::size_t i = 0; i < s.size(); ++i) {
+                            if (s[i] == '(') ++d;
+                            else if (s[i] == ')') {
+                                --d;
+                                if (d == 0 && i + 1 < s.size()) return false;
+                            }
+                        }
+                        return d == 0;
+                    };
+
+                    if (isSingleWrappedParen(cleaned)) {
                         cleaned = cleaned.substr(1, cleaned.size() - 2);
                         // Split top-level commas respecting nested parentheses.
                         int depth = 0;
@@ -2394,10 +2475,22 @@ void OdeIntegrator::compile() {
                             }
                         }
                     } else {
-                        std::istringstream rlStream(cleaned);
-                        std::string tok;
-                        while (rlStream >> tok) {
-                            argExprs.push_back(parseArgToken(tok));
+                        // Split space-separated .net arguments at parenthesis depth 0 so
+                        // compound parenthesized args like "(k1 + k2) (K1 + K2)" stay intact.
+                        std::size_t pos = 0;
+                        const std::size_t len = cleaned.size();
+                        while (pos < len) {
+                            while (pos < len && std::isspace(static_cast<unsigned char>(cleaned[pos])) != 0) ++pos;
+                            if (pos >= len) break;
+                            const std::size_t start = pos;
+                            int depth = 0;
+                            while (pos < len) {
+                                if (cleaned[pos] == '(') ++depth;
+                                else if (cleaned[pos] == ')' && depth > 0) --depth;
+                                else if (depth == 0 && std::isspace(static_cast<unsigned char>(cleaned[pos])) != 0) break;
+                                ++pos;
+                            }
+                            argExprs.push_back(parseArgToken(cleaned.substr(start, pos - start)));
                         }
                     }
                 }
@@ -4297,7 +4390,8 @@ std::vector<double> OdeIntegrator::outputTimes(const OdeOptions& options) const 
     std::vector<double> times;
     times.reserve(options.nSteps + 1);
     for (std::size_t step = 0; step <= options.nSteps; ++step) {
-        times.push_back(options.tStart + step * dt);
+        times.push_back(step == options.nSteps ? options.tEnd
+                                               : options.tStart + step * dt);
     }
     return times;
 }
@@ -5767,22 +5861,39 @@ double OdeIntegrator::eventSideDerivative(const ast::Expression& expression,
         }
         if ((expression.name() == "**" || expression.name() == "^") &&
             expression.args().size() == 2) {
-            double exponent = 0.0;
-            if (rhs.kind() == ast::ExpressionKind::Number) {
-                exponent = rhs.numberValue();
-            } else if (rhs.kind() == ast::ExpressionKind::Unary && rhs.name() == "-" &&
-                       rhs.args().size() == 1 &&
-                       rhs.args()[0].kind() == ast::ExpressionKind::Number) {
-                exponent = -rhs.args()[0].numberValue();
-            } else {
-                return 0.0;
-            }
             const double lVal = eventValue(lhs, time, state);
-            return exponent * std::pow(lVal, exponent - 1.0) * left;
+            const double rVal = eventValue(rhs, time, state);
+            double derivative = 0.0;
+            if (left != 0.0 && rVal != 0.0) {
+                derivative += rVal * std::pow(lVal, rVal - 1.0) * left;
+            }
+            if (right != 0.0 && lVal > 0.0) {
+                derivative += std::pow(lVal, rVal) * std::log(lVal) * right;
+            }
+            return derivative;
         }
         return 0.0;
     }
     case ast::ExpressionKind::Function:
+        if (expression.args().empty() && isClockSymbol(expression.name())) {
+            return 1.0;
+        }
+        if (expression.name() == "pow" && expression.args().size() == 2) {
+            const auto& lhs = expression.args()[0];
+            const auto& rhs = expression.args()[1];
+            const double left = eventSideDerivative(lhs, time, state, derivatives);
+            const double right = eventSideDerivative(rhs, time, state, derivatives);
+            const double lVal = eventValue(lhs, time, state);
+            const double rVal = eventValue(rhs, time, state);
+            double derivative = 0.0;
+            if (left != 0.0 && rVal != 0.0) {
+                derivative += rVal * std::pow(lVal, rVal - 1.0) * left;
+            }
+            if (right != 0.0 && lVal > 0.0) {
+                derivative += std::pow(lVal, rVal) * std::log(lVal) * right;
+            }
+            return derivative;
+        }
         if (expression.name() == "abs" && expression.args().size() == 1) {
             const auto& argument = expression.args().front();
             const double value = eventValue(argument, time, state);
@@ -8690,11 +8801,25 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                                 }
                             }
                             if (conjunctionHolds) {
+                                bool alreadyFiredAtSameRoot = false;
+                                const double prevRoot = lastRootValues_[group];
+                                const double prevTol = 1e-9 * (1.0 + std::abs(prevRoot));
+                                if (prevRoot >= -prevTol) {
+                                    for (const auto evIdx : nativeEventGroups_[group].events) {
+                                        if (triggerRoseAt_[evIdx] >= opts.tStart &&
+                                            std::abs(t - triggerRoseAt_[evIdx]) <= 1e-9 * (1.0 + std::abs(t))) {
+                                            alreadyFiredAtSameRoot = true;
+                                            break;
+                                        }
+                                    }
+                                }
                                 if (group < zeroRootStrictGroups_.size()) {
                                     zeroRootStrictGroups_[group] = false;
                                 }
                                 risingGroups.insert(group);
-                                queueTriggeredGroup(group, t, state);
+                                if (!alreadyFiredAtSameRoot) {
+                                    queueTriggeredGroup(group, t, state);
+                                }
                             }
                         }
                         // Another group may have crossed in the same step:
@@ -8717,10 +8842,14 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             } else {
                                 // The group is at its root, where the sign of
                                 // the root function is the interpolation error.
-                                // Check every conjunct (handling && properly).
-                                crossed = triggerCrossedAtRoot(
-                                    nativeEventGroups_[other].trigger, t,
-                                    state.data(), derivatives, atEndOfHorizon);
+                                // Require the root to have been strictly below
+                                // threshold before this step so triggers that
+                                // already held or already fired cannot
+                                // spuriously fire on an unrelated root return.
+                                crossed = previous <= -tolerance &&
+                                    triggerCrossedAtRoot(
+                                        nativeEventGroups_[other].trigger, t,
+                                        state.data(), derivatives, atEndOfHorizon);
                             }
                             if (crossed) {
                                 if (other < zeroRootStrictGroups_.size()) {
@@ -9619,11 +9748,25 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                 }
                             }
                             if (conjunctionHolds) {
+                                bool alreadyFiredAtSameRoot = false;
+                                const double prevRoot = lastRootValues_[group];
+                                const double prevTol = 1e-9 * (1.0 + std::abs(prevRoot));
+                                if (prevRoot >= -prevTol) {
+                                    for (const auto evIdx : nativeEventGroups_[group].events) {
+                                        if (triggerRoseAt_[evIdx] >= opts.tStart &&
+                                            std::abs(time - triggerRoseAt_[evIdx]) <= 1e-9 * (1.0 + std::abs(time))) {
+                                            alreadyFiredAtSameRoot = true;
+                                            break;
+                                        }
+                                    }
+                                }
                                 if (group < zeroRootStrictGroups_.size()) {
                                     zeroRootStrictGroups_[group] = false;
                                 }
                                 risingGroups.insert(group);
-                                queueTriggeredGroup(group, time, state);
+                                if (!alreadyFiredAtSameRoot) {
+                                    queueTriggeredGroup(group, time, state);
+                                }
                             }
                         }
                         for (std::size_t group = 0;
@@ -9639,9 +9782,10 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             // instant is not reported as a second rising edge.
                             bool crossed = value > tolerance && previous <= -tolerance;
                             if (std::abs(value) <= tolerance) {
-                                crossed = triggerCrossedAtRoot(
-                                    nativeEventGroups_[group].trigger, time, state.data(),
-                                    derivatives, atEndOfHorizon);
+                                crossed = previous <= -tolerance &&
+                                    triggerCrossedAtRoot(
+                                        nativeEventGroups_[group].trigger, time, state.data(),
+                                        derivatives, atEndOfHorizon);
                             }
                             if (crossed) {
                                 if (group < zeroRootStrictGroups_.size()) {
@@ -10166,7 +10310,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             recordHistoryPoint(opts.tStart, tStartOutputState);
         }
         for (std::size_t index = 0; index < nativeEvents_.size(); ++index) {
-            if (queuedAtStart[index]) continue;
+            if (queuedAtStart[index] || triggerRoseAt_[index] >= opts.tStart) continue;
             const auto& event = nativeEvents_[index];
             const bool holdsRight =
                 opts.tEnd > opts.tStart &&

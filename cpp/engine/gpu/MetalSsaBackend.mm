@@ -614,28 +614,66 @@ struct RunningMoments {
     }
 };
 
+template <typename T>
+class ObjCOwned {
+public:
+    ObjCOwned() noexcept = default;
+    explicit ObjCOwned(T obj) noexcept : obj_(obj) {}
+    ~ObjCOwned() { reset(); }
+
+    ObjCOwned(const ObjCOwned&) = delete;
+    ObjCOwned& operator=(const ObjCOwned&) = delete;
+
+    ObjCOwned(ObjCOwned&& other) noexcept : obj_(other.obj_) {
+        other.obj_ = nil;
+    }
+    ObjCOwned& operator=(ObjCOwned&& other) noexcept {
+        if (this != &other) {
+            reset();
+            obj_ = other.obj_;
+            other.obj_ = nil;
+        }
+        return *this;
+    }
+
+    void reset(T obj = nil) noexcept {
+#if !__has_feature(objc_arc)
+        if (obj_ != nil) {
+            [obj_ release];
+        }
+#endif
+        obj_ = obj;
+    }
+
+    T get() const noexcept { return obj_; }
+    explicit operator bool() const noexcept { return obj_ != nil; }
+
+private:
+    T obj_ = nil;
+};
+
 struct MetalSimulatorImpl {
-    id<MTLDevice> device = nil;
-    id<MTLCommandQueue> commandQueue = nil;
-    id<MTLComputePipelineState> pipelineState = nil;
+    ObjCOwned<id<MTLDevice>> device;
+    ObjCOwned<id<MTLCommandQueue>> commandQueue;
+    ObjCOwned<id<MTLComputePipelineState>> pipelineState;
 
     // GPU buffers holding the network structure
-    id<MTLBuffer> bufRateConstants = nil;
-    id<MTLBuffer> bufReactionFlags = nil;
-    id<MTLBuffer> bufRxnVmOffsets = nil;
-    id<MTLBuffer> bufRxnVmLens = nil;
-    id<MTLBuffer> bufVmCode = nil;
-    id<MTLBuffer> bufReactantOffsets = nil;
-    id<MTLBuffer> bufReactantSpecies = nil;
-    id<MTLBuffer> bufReactantStoichOffsets = nil;
-    id<MTLBuffer> bufReactChangeOffsets = nil;
-    id<MTLBuffer> bufReactChangeSpecies = nil;
-    id<MTLBuffer> bufProdChangeOffsets = nil;
-    id<MTLBuffer> bufProdChangeSpecies = nil;
-    id<MTLBuffer> bufObsOffsets = nil;
-    id<MTLBuffer> bufObsSpecies = nil;
-    id<MTLBuffer> bufObsWeights = nil;
-    id<MTLBuffer> bufInitialSpecies = nil;
+    ObjCOwned<id<MTLBuffer>> bufRateConstants;
+    ObjCOwned<id<MTLBuffer>> bufReactionFlags;
+    ObjCOwned<id<MTLBuffer>> bufRxnVmOffsets;
+    ObjCOwned<id<MTLBuffer>> bufRxnVmLens;
+    ObjCOwned<id<MTLBuffer>> bufVmCode;
+    ObjCOwned<id<MTLBuffer>> bufReactantOffsets;
+    ObjCOwned<id<MTLBuffer>> bufReactantSpecies;
+    ObjCOwned<id<MTLBuffer>> bufReactantStoichOffsets;
+    ObjCOwned<id<MTLBuffer>> bufReactChangeOffsets;
+    ObjCOwned<id<MTLBuffer>> bufReactChangeSpecies;
+    ObjCOwned<id<MTLBuffer>> bufProdChangeOffsets;
+    ObjCOwned<id<MTLBuffer>> bufProdChangeSpecies;
+    ObjCOwned<id<MTLBuffer>> bufObsOffsets;
+    ObjCOwned<id<MTLBuffer>> bufObsSpecies;
+    ObjCOwned<id<MTLBuffer>> bufObsWeights;
+    ObjCOwned<id<MTLBuffer>> bufInitialSpecies;
 
     FlattenedReactionNetwork flatNet;
     double modelPrepTimeMs = 0.0;
@@ -644,55 +682,57 @@ struct MetalSimulatorImpl {
     explicit MetalSimulatorImpl(const FlattenedReactionNetwork& fn) : flatNet(fn) {
         const auto t0 = std::chrono::high_resolution_clock::now();
         @autoreleasepool {
-            device = MTLCreateSystemDefaultDevice();
+            device.reset(MTLCreateSystemDefaultDevice());
             if (!device) {
                 throw std::runtime_error("Metal backend: no Metal device available on this system.");
             }
-            commandQueue = [device newCommandQueue];
+            commandQueue.reset([device.get() newCommandQueue]);
             if (!commandQueue) {
                 throw std::runtime_error("Metal backend: failed to create command queue.");
             }
 
             NSError* error = nil;
             NSString* src = [NSString stringWithUTF8String:kMetalSsaShaderSource];
-            MTLCompileOptions* compileOpts = [[MTLCompileOptions alloc] init];
+            ObjCOwned<MTLCompileOptions*> compileOpts([[MTLCompileOptions alloc] init]);
 #if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
             if (@available(macOS 15.0, *)) {
-                compileOpts.mathMode = MTLMathModeSafe;
+                compileOpts.get().mathMode = MTLMathModeSafe;
             } else
 #endif
             {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                compileOpts.fastMathEnabled = NO;
+                compileOpts.get().fastMathEnabled = NO;
 #pragma clang diagnostic pop
             }
-            id<MTLLibrary> library = [device newLibraryWithSource:src options:compileOpts error:&error];
-#if !__has_feature(objc_arc)
-            [compileOpts release];
-#endif
+            ObjCOwned<id<MTLLibrary>> library(
+                [device.get() newLibraryWithSource:src options:compileOpts.get() error:&error]);
             if (!library) {
                 std::string errStr = error ? [[error localizedDescription] UTF8String] : "Unknown error";
                 throw std::runtime_error("Metal backend: shader compile error: " + errStr);
             }
 
-            id<MTLFunction> kernel = [library newFunctionWithName:@"metal_batch_direct_ssa"];
+            ObjCOwned<id<MTLFunction>> kernel(
+                [library.get() newFunctionWithName:@"metal_batch_direct_ssa"]);
             if (!kernel) {
                 throw std::runtime_error("Metal backend: kernel entry point 'metal_batch_direct_ssa' not found.");
             }
-            pipelineState = [device newComputePipelineStateWithFunction:kernel error:&error];
+            pipelineState.reset(
+                [device.get() newComputePipelineStateWithFunction:kernel.get() error:&error]);
             if (!pipelineState) {
                 std::string errStr = error ? [[error localizedDescription] UTF8String] : "Unknown error";
                 throw std::runtime_error("Metal backend: pipeline state error: " + errStr);
             }
 
-            auto makeBuf = [&](const void* data, std::size_t bytes) -> id<MTLBuffer> {
+            auto makeBuf = [&](const void* data, std::size_t bytes) -> ObjCOwned<id<MTLBuffer>> {
                 if (bytes == 0 || data == nullptr) {
                     staticMemoryBytes += sizeof(uint32_t);
-                    return [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+                    return ObjCOwned<id<MTLBuffer>>(
+                        [device.get() newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared]);
                 }
                 staticMemoryBytes += bytes;
-                return [device newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared];
+                return ObjCOwned<id<MTLBuffer>>(
+                    [device.get() newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared]);
             };
 
             std::vector<uint8_t> rxnFlags = flatNet.reactionFlags;
@@ -915,28 +955,28 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
     // Host -> Device Transfer
     const auto tStartH2D = std::chrono::high_resolution_clock::now();
 
-    id<MTLBuffer> bufParams = nil;
-    id<MTLBuffer> bufOutputTimes = nil;
-    id<MTLBuffer> bufStates = nil;
-    id<MTLBuffer> bufObservables = nil;
-    id<MTLBuffer> bufEventCounts = nil;
-    id<MTLBuffer> bufSpeciesHistory = nil;
-    id<MTLBuffer> bufErrorFlags = nil;
+    ObjCOwned<id<MTLBuffer>> bufParams;
+    ObjCOwned<id<MTLBuffer>> bufOutputTimes;
+    ObjCOwned<id<MTLBuffer>> bufStates;
+    ObjCOwned<id<MTLBuffer>> bufObservables;
+    ObjCOwned<id<MTLBuffer>> bufEventCounts;
+    ObjCOwned<id<MTLBuffer>> bufSpeciesHistory;
+    ObjCOwned<id<MTLBuffer>> bufErrorFlags;
 
     @autoreleasepool {
-        bufParams = [impl_->device newBufferWithBytes:&params length:sizeof(GpuSimParams) options:MTLResourceStorageModeShared];
-        bufOutputTimes = [impl_->device newBufferWithBytes:h_relOutputTimes.data() length:timesBytes options:MTLResourceStorageModeShared];
-        bufStates = [impl_->device newBufferWithLength:(stateBytes > 0 ? stateBytes : sizeof(int32_t)) options:MTLResourceStorageModeShared];
-        bufObservables = [impl_->device newBufferWithLength:(obsBytes > 0 ? obsBytes : sizeof(float)) options:MTLResourceStorageModeShared];
-        bufEventCounts = [impl_->device newBufferWithLength:eventBytes options:MTLResourceStorageModeShared];
-        bufSpeciesHistory = [impl_->device newBufferWithLength:(speciesBytes > 0 ? speciesBytes : sizeof(int32_t)) options:MTLResourceStorageModeShared];
-        bufErrorFlags = [impl_->device newBufferWithLength:errorBytes options:MTLResourceStorageModeShared];
+        bufParams.reset([impl_->device.get() newBufferWithBytes:&params length:sizeof(GpuSimParams) options:MTLResourceStorageModeShared]);
+        bufOutputTimes.reset([impl_->device.get() newBufferWithBytes:h_relOutputTimes.data() length:timesBytes options:MTLResourceStorageModeShared]);
+        bufStates.reset([impl_->device.get() newBufferWithLength:(stateBytes > 0 ? stateBytes : sizeof(int32_t)) options:MTLResourceStorageModeShared]);
+        bufObservables.reset([impl_->device.get() newBufferWithLength:(obsBytes > 0 ? obsBytes : sizeof(float)) options:MTLResourceStorageModeShared]);
+        bufEventCounts.reset([impl_->device.get() newBufferWithLength:eventBytes options:MTLResourceStorageModeShared]);
+        bufSpeciesHistory.reset([impl_->device.get() newBufferWithLength:(speciesBytes > 0 ? speciesBytes : sizeof(int32_t)) options:MTLResourceStorageModeShared]);
+        bufErrorFlags.reset([impl_->device.get() newBufferWithLength:errorBytes options:MTLResourceStorageModeShared]);
     }
     if (!bufParams || !bufOutputTimes || !bufStates || !bufObservables ||
         !bufEventCounts || !bufSpeciesHistory || !bufErrorFlags) {
         throw std::runtime_error("Metal backend: failed to allocate batch buffers");
     }
-    std::memset([bufErrorFlags contents], 0, errorBytes);
+    std::memset([bufErrorFlags.get() contents], 0, errorBytes);
 
     const auto tEndH2D = std::chrono::high_resolution_clock::now();
     metrics.hostToDeviceTransferMs =
@@ -946,7 +986,7 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
     const auto tStartSim = std::chrono::high_resolution_clock::now();
 
     @autoreleasepool {
-        id<MTLCommandBuffer> cmdBuf = [impl_->commandQueue commandBuffer];
+        id<MTLCommandBuffer> cmdBuf = [impl_->commandQueue.get() commandBuffer];
         if (!cmdBuf) {
             throw std::runtime_error("Metal backend: failed to create command buffer");
         }
@@ -955,33 +995,33 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
             throw std::runtime_error("Metal backend: failed to create compute encoder");
         }
 
-        [enc setComputePipelineState:impl_->pipelineState];
-        [enc setBuffer:bufParams offset:0 atIndex:0];
-        [enc setBuffer:impl_->bufRateConstants offset:0 atIndex:1];
-        [enc setBuffer:impl_->bufReactantOffsets offset:0 atIndex:2];
-        [enc setBuffer:impl_->bufReactantSpecies offset:0 atIndex:3];
-        [enc setBuffer:impl_->bufReactantStoichOffsets offset:0 atIndex:4];
-        [enc setBuffer:impl_->bufReactChangeOffsets offset:0 atIndex:5];
-        [enc setBuffer:impl_->bufReactChangeSpecies offset:0 atIndex:6];
-        [enc setBuffer:impl_->bufProdChangeOffsets offset:0 atIndex:7];
-        [enc setBuffer:impl_->bufProdChangeSpecies offset:0 atIndex:8];
-        [enc setBuffer:impl_->bufObsOffsets offset:0 atIndex:9];
-        [enc setBuffer:impl_->bufObsSpecies offset:0 atIndex:10];
-        [enc setBuffer:impl_->bufObsWeights offset:0 atIndex:11];
-        [enc setBuffer:bufOutputTimes offset:0 atIndex:12];
-        [enc setBuffer:impl_->bufInitialSpecies offset:0 atIndex:13];
-        [enc setBuffer:bufStates offset:0 atIndex:14];
-        [enc setBuffer:bufObservables offset:0 atIndex:15];
-        [enc setBuffer:bufEventCounts offset:0 atIndex:16];
-        [enc setBuffer:bufSpeciesHistory offset:0 atIndex:17];
-        [enc setBuffer:impl_->bufReactionFlags offset:0 atIndex:18];
-        [enc setBuffer:impl_->bufRxnVmOffsets offset:0 atIndex:19];
-        [enc setBuffer:impl_->bufRxnVmLens offset:0 atIndex:20];
-        [enc setBuffer:impl_->bufVmCode offset:0 atIndex:21];
-        [enc setBuffer:bufErrorFlags offset:0 atIndex:22];
+        [enc setComputePipelineState:impl_->pipelineState.get()];
+        [enc setBuffer:bufParams.get() offset:0 atIndex:0];
+        [enc setBuffer:impl_->bufRateConstants.get() offset:0 atIndex:1];
+        [enc setBuffer:impl_->bufReactantOffsets.get() offset:0 atIndex:2];
+        [enc setBuffer:impl_->bufReactantSpecies.get() offset:0 atIndex:3];
+        [enc setBuffer:impl_->bufReactantStoichOffsets.get() offset:0 atIndex:4];
+        [enc setBuffer:impl_->bufReactChangeOffsets.get() offset:0 atIndex:5];
+        [enc setBuffer:impl_->bufReactChangeSpecies.get() offset:0 atIndex:6];
+        [enc setBuffer:impl_->bufProdChangeOffsets.get() offset:0 atIndex:7];
+        [enc setBuffer:impl_->bufProdChangeSpecies.get() offset:0 atIndex:8];
+        [enc setBuffer:impl_->bufObsOffsets.get() offset:0 atIndex:9];
+        [enc setBuffer:impl_->bufObsSpecies.get() offset:0 atIndex:10];
+        [enc setBuffer:impl_->bufObsWeights.get() offset:0 atIndex:11];
+        [enc setBuffer:bufOutputTimes.get() offset:0 atIndex:12];
+        [enc setBuffer:impl_->bufInitialSpecies.get() offset:0 atIndex:13];
+        [enc setBuffer:bufStates.get() offset:0 atIndex:14];
+        [enc setBuffer:bufObservables.get() offset:0 atIndex:15];
+        [enc setBuffer:bufEventCounts.get() offset:0 atIndex:16];
+        [enc setBuffer:bufSpeciesHistory.get() offset:0 atIndex:17];
+        [enc setBuffer:impl_->bufReactionFlags.get() offset:0 atIndex:18];
+        [enc setBuffer:impl_->bufRxnVmOffsets.get() offset:0 atIndex:19];
+        [enc setBuffer:impl_->bufRxnVmLens.get() offset:0 atIndex:20];
+        [enc setBuffer:impl_->bufVmCode.get() offset:0 atIndex:21];
+        [enc setBuffer:bufErrorFlags.get() offset:0 atIndex:22];
 
         MTLSize gridSize = MTLSizeMake(batchSize, 1, 1);
-        const NSUInteger maxThreads = impl_->pipelineState.maxTotalThreadsPerThreadgroup;
+        const NSUInteger maxThreads = impl_->pipelineState.get().maxTotalThreadsPerThreadgroup;
         const NSUInteger threadGroupSize = (maxThreads < 64) ? maxThreads : 64;
         MTLSize tgSize = MTLSizeMake(threadGroupSize, 1, 1);
 
@@ -996,7 +1036,7 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
                 : "unknown command buffer error";
             throw std::runtime_error("Metal backend: command execution failed: " + detail);
         }
-        const auto* errFlags = static_cast<const uint32_t*>([bufErrorFlags contents]);
+        const auto* errFlags = static_cast<const uint32_t*>([bufErrorFlags.get() contents]);
         for (uint32_t b = 0; b < batchSize; ++b) {
             if (errFlags[b] == 4u) {
                 throw std::runtime_error(
@@ -1030,17 +1070,17 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
     const auto tStartD2H = std::chrono::high_resolution_clock::now();
 
     metrics.trajectoryEventCounts.resize(batchSize);
-    std::memcpy(metrics.trajectoryEventCounts.data(), [bufEventCounts contents], eventBytes);
+    std::memcpy(metrics.trajectoryEventCounts.data(), [bufEventCounts.get() contents], eventBytes);
 
     if (stateBytes > 0) {
         metrics.finalSpecies.resize(static_cast<std::size_t>(batchSize) * numSpecies);
-        std::memcpy(metrics.finalSpecies.data(), [bufStates contents], stateBytes);
+        std::memcpy(metrics.finalSpecies.data(), [bufStates.get() contents], stateBytes);
     }
 
     std::vector<float> allObs;
     if (obsBytes > 0) {
         allObs.resize(static_cast<std::size_t>(batchSize) * numPoints * numObs);
-        std::memcpy(allObs.data(), [bufObservables contents], obsBytes);
+        std::memcpy(allObs.data(), [bufObservables.get() contents], obsBytes);
         metrics.finalObservables.resize(static_cast<std::size_t>(batchSize) * numObs, 0.0f);
         for (uint32_t b = 0; b < batchSize; ++b) {
             for (uint32_t g = 0; g < numObs; ++g) {
@@ -1080,7 +1120,7 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
     std::vector<int32_t> allSpecies;
     if (speciesBytes > 0) {
         allSpecies.resize(speciesBytes / sizeof(int32_t));
-        std::memcpy(allSpecies.data(), [bufSpeciesHistory contents], speciesBytes);
+        std::memcpy(allSpecies.data(), [bufSpeciesHistory.get() contents], speciesBytes);
         metrics.meanSpecies.assign(numPoints, std::vector<double>(numSpecies, 0.0));
         metrics.stdSpecies.assign(numPoints, std::vector<double>(numSpecies, 0.0));
         for (uint32_t step = 0; step < numPoints; ++step) {
@@ -1157,11 +1197,11 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
 GpuBackendProbe probeMetalBackend() {
     GpuBackendProbe probe;
     @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        ObjCOwned<id<MTLDevice>> dev(MTLCreateSystemDefaultDevice());
         if (!dev) {
             probe.failure = "no Metal device available on this system";
         } else {
-            probe.device = [[dev name] UTF8String];
+            probe.device = [[dev.get() name] UTF8String];
         }
     }
     return probe;

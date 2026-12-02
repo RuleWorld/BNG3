@@ -167,14 +167,21 @@ __device__ void scheduleForState(
     const float target = rng.nextFloat01() * total;
     const float wait = -logf(waitDraw) / total;
     float cumulative = 0.0f;
-    std::int32_t destination = transitionDestinations[end - 1u];
+    std::int32_t destination = -1;
+    std::int32_t lastPositive = -1;
+    bool found = false;
     for (std::uint32_t i = begin; i < end; ++i) {
-        cumulative += transitionRates[i];
+        const float rate = transitionRates[i];
+        if (!(rate > 0.0f)) continue;
+        lastPositive = transitionDestinations[i];
+        cumulative += rate;
         if (cumulative >= target) {
             destination = transitionDestinations[i];
+            found = true;
             break;
         }
     }
+    if (!found) destination = lastPositive;
     nextTimes[index] = now + wait;
     nextDestinations[index] = destination;
     rngStates[index] = rng.state;
@@ -1113,11 +1120,17 @@ __global__ void nfnextGraphBatchKernel(
 
             const float pick = rng.nextFloat01() * total;
             float cum = 0.0f;
-            std::uint32_t selectedRule = params.numRules - 1u;
+            std::uint32_t selectedRule = params.numRules;
+            std::uint32_t lastPositive = params.numRules;
             for (std::uint32_t r = 0; r < params.numRules; ++r) {
-                cum += ruleProps[r];
+                const float prop = ruleProps[r];
+                if (!(prop > 0.0f)) continue;
+                lastPositive = r;
+                cum += prop;
                 if (cum >= pick) { selectedRule = r; break; }
             }
+            if (selectedRule == params.numRules) selectedRule = lastPositive;
+            if (selectedRule >= params.numRules) continue;
             const GpuGraphRule rule = rules[selectedRule];
             const GpuMatchListDef ml0 = matchLists[rule.matchList0];
             const std::uint32_t c0 = mlCounts[trajectory * params.numMatchLists + rule.matchList0];

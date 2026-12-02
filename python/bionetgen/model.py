@@ -186,73 +186,73 @@ class BioNetGenModel:
         rule_names = getattr(network, "reaction_rules", None)
 
         volume_scales: Optional[list[float]] = None
-        if self.compartments:
-            try:
-                flat = _cpp.jax_ode_flatten(
-                    self._model, network, list(self._algebraic_rules or [])
-                )
-                raw_scales = flat.get("volume_scales")
-                if raw_scales is not None and len(raw_scales) == len(
-                    network.reaction_strings
-                ):
-                    volume_scales = [float(v) for v in raw_scales]
-            except Exception:
-                volume_scales = None
-            if volume_scales is None:
-                comp_dim = {c.name: int(c.dimension) for c in self.compartments}
-                raw_comp_vol = {c.name: float(c.volume) for c in self.compartments}
-                comp_vol = dict(raw_comp_vol)
-                npq_opt = getattr(self._model, "options", {}).get(
-                    "NumberPerQuantityUnit"
-                )
-                if npq_opt is not None:
-                    npq = float(npq_opt)
-                    comp_vol = {k: v * npq for k, v in raw_comp_vol.items()}
-                species_comp: list[Optional[str]] = []
-                for sname in network.species_names:
-                    m_pre = re.match(r"^\$?@([A-Za-z_][A-Za-z0-9_]*)::?", sname.strip())
-                    if m_pre:
-                        species_comp.append(m_pre.group(1))
-                        continue
-                    m_suf = re.search(r"@([A-Za-z_][A-Za-z0-9_]*)$", sname.strip())
-                    species_comp.append(m_suf.group(1) if m_suf else None)
-                computed_scales: list[float] = []
-                for reactants, products in network.reaction_participants:
-                    scale = 1.0
-                    if reactants:
-                        r_geoms = []
-                        for idx in reactants:
-                            cname = (
-                                species_comp[idx] if idx < len(species_comp) else None
-                            )
-                            if cname and cname in comp_dim:
-                                r_geoms.append((comp_dim[cname], comp_vol[cname]))
-                        if len(r_geoms) > 1:
+        effective_stat_factors: Optional[list[float]] = None
+        try:
+            flat = _cpp.jax_ode_flatten(
+                self._model, network, list(self._algebraic_rules or [])
+            )
+            raw_eff = flat.get("effective_stat_factors")
+            if raw_eff is not None and len(raw_eff) == len(network.reaction_strings):
+                effective_stat_factors = [float(v) for v in raw_eff]
+            raw_scales = flat.get("volume_scales")
+            if raw_scales is not None and len(raw_scales) == len(
+                network.reaction_strings
+            ):
+                volume_scales = [float(v) for v in raw_scales]
+        except Exception:
+            volume_scales = None
+            effective_stat_factors = None
+        if self.compartments and volume_scales is None:
+            comp_dim = {c.name: int(c.dimension) for c in self.compartments}
+            raw_comp_vol = {c.name: float(c.volume) for c in self.compartments}
+            comp_vol = dict(raw_comp_vol)
+            npq_opt = getattr(self._model, "options", {}).get("NumberPerQuantityUnit")
+            if npq_opt is not None:
+                npq = float(npq_opt)
+                comp_vol = {k: v * npq for k, v in raw_comp_vol.items()}
+            species_comp: list[Optional[str]] = []
+            for sname in network.species_names:
+                m_pre = re.match(r"^\$?@([A-Za-z_][A-Za-z0-9_]*)::?", sname.strip())
+                if m_pre:
+                    species_comp.append(m_pre.group(1))
+                    continue
+                m_suf = re.search(r"@([A-Za-z_][A-Za-z0-9_]*)$", sname.strip())
+                species_comp.append(m_suf.group(1) if m_suf else None)
+            computed_scales: list[float] = []
+            for reactants, products in network.reaction_participants:
+                scale = 1.0
+                if reactants:
+                    r_geoms = []
+                    for idx in reactants:
+                        cname = species_comp[idx] if idx < len(species_comp) else None
+                        if cname and cname in comp_dim:
+                            r_geoms.append((comp_dim[cname], comp_vol[cname]))
+                    if len(r_geoms) > 1:
+                        anchor = next(
+                            (i for i, (d, _) in enumerate(r_geoms) if d == 2),
+                            None,
+                        )
+                        if anchor is None:
                             anchor = next(
-                                (i for i, (d, _) in enumerate(r_geoms) if d == 2),
-                                None,
+                                (i for i, (d, _) in enumerate(r_geoms) if d == 3),
+                                0,
                             )
-                            if anchor is None:
-                                anchor = next(
-                                    (i for i, (d, _) in enumerate(r_geoms) if d == 3),
-                                    0,
-                                )
-                            for i, (_, vol) in enumerate(r_geoms):
-                                if i != anchor and vol > 0.0:
-                                    scale /= vol
-                    elif products:
-                        p_comps = [
-                            species_comp[idx] if idx < len(species_comp) else None
-                            for idx in products
-                        ]
-                        if (
-                            p_comps
-                            and all(c and c == p_comps[0] for c in p_comps)
-                            and p_comps[0] in raw_comp_vol
-                        ):
-                            scale = raw_comp_vol[p_comps[0]]
-                    computed_scales.append(scale)
-                volume_scales = computed_scales
+                        for i, (_, vol) in enumerate(r_geoms):
+                            if i != anchor and vol > 0.0:
+                                scale /= vol
+                elif products:
+                    p_comps = [
+                        species_comp[idx] if idx < len(species_comp) else None
+                        for idx in products
+                    ]
+                    if (
+                        p_comps
+                        and all(c and c == p_comps[0] for c in p_comps)
+                        and p_comps[0] in raw_comp_vol
+                    ):
+                        scale = raw_comp_vol[p_comps[0]]
+                computed_scales.append(scale)
+            volume_scales = computed_scales
 
         model_params = {p.name: p for p in self.parameters}
         model_functions = {f.name: f for f in self.functions}
@@ -378,7 +378,6 @@ class BioNetGenModel:
                 if volume_scales is not None and index < len(volume_scales)
                 else 1.0
             )
-            factor = float(raw_factor) * float(vol_scale)
             raw_rname = (
                 rule_names[index]
                 if rule_names is not None and index < len(rule_names)
@@ -403,6 +402,14 @@ class BioNetGenModel:
                 referenced_observables,
                 uses_time,
             )
+            if effective_stat_factors is not None and index < len(
+                effective_stat_factors
+            ):
+                factor = float(effective_stat_factors[index])
+            elif rl_type == "total_rate":
+                factor = 1.0
+            else:
+                factor = float(raw_factor) * float(vol_scale)
             rate_law = CRNRateLaw(
                 type=rl_type,
                 expression=expr,
@@ -711,12 +718,23 @@ class BioNetGenModel:
         parts = stripped.split(None, 1)
         token = parts[0]
         rest = parts[1] if len(parts) > 1 else ""
-        constant = token.startswith("$")
-        token = token[1:] if constant else token
+        constant = False
+        if token.startswith("$"):
+            constant = True
+            token = token[1:]
         compartment = None
         match = re.match(r"^@([A-Za-z_][A-Za-z0-9_]*)::?(.*)$", token)
         if match:
             compartment, token = match.group(1), match.group(2)
+        if token.startswith("$"):
+            constant = True
+            token = token[1:]
+        if "." not in token:
+            suffix = re.match(r"^([^@]+)@([A-Za-z_][A-Za-z0-9_]*)$", token)
+            if suffix:
+                token = suffix.group(1)
+                if compartment is None:
+                    compartment = suffix.group(2)
         return constant, compartment, token, rest
 
     @staticmethod
@@ -731,14 +749,28 @@ class BioNetGenModel:
                 raise ValueError(
                     f"pattern compartment {pat_comp!r} conflicts with compartment {compartment!r}"
                 )
-            return pat_body, pat_comp
+            text, compartment = pat_body, pat_comp
+        if "." not in text:
+            suffix = re.match(r"^([^@]+)@([A-Za-z_][A-Za-z0-9_]*)$", text)
+            if suffix:
+                pat_body, pat_comp = suffix.group(1), suffix.group(2)
+                if compartment is not None and compartment != pat_comp:
+                    raise ValueError(
+                        f"pattern compartment {pat_comp!r} conflicts with compartment {compartment!r}"
+                    )
+                text, compartment = pat_body, pat_comp
         return text, compartment
 
     def _seed_line_indices(self, text: str, pattern: str, compartment):
         span = self._block_body(text, "seed species")
         if span is None:
             return span, []
-        wanted, compartment = self._split_pattern_compartment(pattern, compartment)
+        pat_clean = re.sub(r"\s+", "", str(pattern))
+        if pat_clean.startswith("$"):
+            pat_clean = pat_clean[1:]
+        wanted, compartment = self._split_pattern_compartment(pat_clean, compartment)
+        if wanted.startswith("$"):
+            wanted = wanted[1:]
         lines = text[span[0] : span[1]].split("\n")
         matches = []
         for index, line in enumerate(lines):

@@ -208,6 +208,9 @@ std::string renderExprToCVode(
             for (std::size_t i = 1; i < rendered.size(); ++i) acc += " + " + rendered[i];
             return acc + ") / " + std::to_string(rendered.size()) + ".0)";
         }
+        if (lowerName == "factorial" && rendered.size() == 1) {
+            return "tgamma((" + rendered[0] + ") + 1.0)";
+        }
         std::string cName = name;
         if (name == "ceiling") cName = "ceil";
         std::ostringstream call;
@@ -583,11 +586,23 @@ using namespace std;
             compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
             absoluteFlux;
         double statFactor = totalRate ? 1.0 : rxn.getFactor();
+        std::optional<ast::Expression> dynUnitExpr;
         if (!totalRate && !absoluteFlux) {
-            if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
-                unitFactor.has_value()) {
-                statFactor *= *unitFactor;
+            dynUnitExpr = NetWriter::dynamicUnitConversionExpression(rxn, model, network);
+            if (!dynUnitExpr.has_value()) {
+                if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
+                    unitFactor.has_value()) {
+                    statFactor *= *unitFactor;
+                }
             }
+        }
+        std::string dynUnitRef;
+        if (dynUnitExpr.has_value()) {
+            const auto expandedUnit = ast::partialEvaluate(
+                inlineModelFunctions(*dynUnitExpr, model.getFunctions(), paramIndex, obsIndex),
+                model.getFunctions());
+            dynUnitRef = wrapIfNeeded(
+                renderExprToCVode(expandedUnit, paramIndex, obsIndex, helpers));
         }
 
         bool consumedReactants = false;
@@ -628,6 +643,7 @@ using namespace std;
                 const std::string rateRef = renderExprToCVode(expanded, paramIndex, obsIndex, helpers);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -652,6 +668,7 @@ using namespace std;
                 std::string rateRef = convertRateToCVode(cleanRate, paramNames);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -660,6 +677,10 @@ using namespace std;
                     funcsOut << safeRef;
                 }
             }
+        }
+
+        if (!dynUnitRef.empty()) {
+            funcsOut << "*" << dynUnitRef;
         }
 
         // Multiply by reactant concentrations (unless absoluteFlux or special rate law already includes them)
@@ -828,7 +849,7 @@ using namespace std;
     out << " *   opt == 2 means function allocates memory so check if returned\n";
     out << " *            NULL pointer\n";
     out << " */\n";
-    out << "int check_flag(void *flagvalue, char *funcname, int opt)\n";
+    out << "int check_flag(void *flagvalue, const char *funcname, int opt)\n";
     out << "{\n";
     out << "    int *errflag;\n";
     out << "\n";
@@ -845,7 +866,7 @@ using namespace std;
     out << "        errflag = (int *) flagvalue;\n";
     out << "        if (*errflag < 0)\n";
     out << "        {\n";
-    out << "            cout << \"\\nSUNDIALS_ERROR: \" << funcname << \"() failed with flag = \" << errflag << endl;\n";
+    out << "            cout << \"\\nSUNDIALS_ERROR: \" << funcname << \"() failed with flag = \" << *errflag << endl;\n";
     out << "            return(1);\n";
     out << "        }\n";
     out << "    }\n";
@@ -920,15 +941,15 @@ using namespace std;
 
     out << "    /* make sure timepoints has correct dimensions */\n";
     out << "    if ( (timepoints.size() < 2) )\n";
-    out << "    {  cout << \"TIMEPOINTS must be a vector with 2 or more elements.\" <<endl;  }\n";
+    out << "    {  cout << \"TIMEPOINTS must be a vector with 2 or more elements.\" << endl;  return Result {1, {}, {}};  }\n";
     out << "\n";
     out << "    /* make sure species_init has correct dimensions */\n";
     out << "    if ( (species_init.size() != __N_SPECIES__) )\n";
-    out << "    {  cout << \"SPECIES_INIT must be a vector with " << nSpecies << " elements.\" << endl;  }\n";
+    out << "    {  cout << \"SPECIES_INIT must be a vector with " << nSpecies << " elements.\" << endl;  return Result {1, {}, {}};  }\n";
     out << "\n";
     out << "    /* make sure params has correct dimensions */\n";
     out << "    if ( (parameters.size() != __N_PARAMETERS__) )\n";
-    out << "    {  cout << \"PARAMS must be a column vector with " << nParams << " elements.\" << endl;  }\n";
+    out << "    {  cout << \"PARAMS must be a column vector with " << nParams << " elements.\" << endl;  return Result {1, {}, {}};  }\n";
     out << "\n";
     out << "    /* get number of timepoints */\n";
     out << "    n_timepoints = timepoints.size();\n";

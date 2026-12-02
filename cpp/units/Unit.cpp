@@ -148,9 +148,12 @@ public:
     }
 
 private:
+    static constexpr std::size_t kMaxDepth = 256;
+
     std::string_view source_;
     const UnitSystem& system_;
     std::size_t position_ = 0;
+    std::size_t depth_ = 0;
     std::string error_;
     bool composed_ = false;
 
@@ -238,6 +241,17 @@ private:
     }
 
     std::optional<Unit> parseFactor() {
+        if (depth_ >= kMaxDepth) {
+            fail("maximum unit expression nesting depth (" +
+                 std::to_string(kMaxDepth) + ") exceeded");
+            return std::nullopt;
+        }
+        ++depth_;
+        struct DepthGuard {
+            std::size_t& depth;
+            ~DepthGuard() { --depth; }
+        } depthGuard{depth_};
+
         skipSpace();
         Unit result;
         if (peek() == '(') {

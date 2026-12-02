@@ -3077,165 +3077,401 @@ bool sitesSymmetricForIntraBond(const CompiledRuleDirection& direction,
            siteA->bondKind == siteB->bondKind;
 }
 
-bool isSymmetricTwoMoleculeUnbinding(const CompiledRuleDirection& direction,
-                                     const bng::compile::MutationSignature& mutation) {
-    if (mutation.kind != MutationKind::DeleteBond) return false;
-    if (direction.reactantPatterns.size() != 1) return false;
-    const auto& pattern = direction.reactantPatterns.front();
-    const auto& mols = pattern.molecules();
-    const std::size_t nMols = mols.size();
-    if (nMols < 2) return false;
-    if (mutation.source.side != PatternSide::Reactant ||
-        mutation.partner.side != PatternSide::Reactant ||
-        mutation.source.patternIndex != 0 || mutation.partner.patternIndex != 0 ||
-        mutation.source.moleculeIndex == mutation.partner.moleculeIndex ||
-        mutation.source.moleculeIndex >= nMols ||
-        mutation.partner.moleculeIndex >= nMols) {
-        return false;
-    }
+double withinPatternSymmetryFactor(
+    const CompiledModel& model,
+    const CompiledRule& rule,
+    const CompiledRuleDirection& direction,
+    const MoleculeMap& moleculeMappings,
+    const SiteMap& siteMappings,
+    const std::set<PatternSiteRef>& reactionCenter,
+    const std::optional<std::pair<PatternSiteRef, PatternSiteRef>>& symmetricIntraBond,
+    bool symmetricExpanded) {
+    if (hasModifier(rule, ModifierKind::MatchOnce)) return 1.0;
 
-    const std::size_t mA = mutation.source.moleculeIndex;
-    const std::size_t sA = mutation.source.siteIndex;
-    const std::size_t mB = mutation.partner.moleculeIndex;
-    const std::size_t sB = mutation.partner.siteIndex;
-    if (sA >= mols[mA].sites.size() || sB >= mols[mB].sites.size()) return false;
-
-    // Collect any ChangeState mutations per (mol, site) so the swap automorphism
-    // must preserve reaction-center state edits too.
-    std::map<std::pair<std::size_t, std::size_t>, std::string> stateEdits;
+    // Collect product bonds involving newly created molecules so any existing
+    // reactant site bonded to an added product molecule is distinguished.
+    std::set<PatternMoleculeRef, MoleculeRefLess> addedProductMols;
     for (const auto& mut : direction.mutations) {
-        if (mut.kind == MutationKind::ChangeState &&
-            mut.source.side == PatternSide::Reactant &&
-            mut.source.patternIndex == 0) {
-            stateEdits[{mut.source.moleculeIndex, mut.source.siteIndex}] = mut.newState;
+        if (mut.kind == MutationKind::AddMolecule &&
+            mut.molecule.side == PatternSide::Product) {
+            addedProductMols.insert(mut.molecule);
+        }
+    }
+    std::map<PatternSiteRef, std::vector<PatternSiteRef>> addedBondTargets;
+    if (!addedProductMols.empty()) {
+        for (const auto& [group, endpoints] :
+             patternBondGroups(direction.productPatterns, PatternSide::Product)) {
+            (void)group;
+            if (endpoints.size() != 2) continue;
+            const bool aAdded = addedProductMols.count(PatternMoleculeRef{
+                PatternSide::Product, endpoints[0].ref.patternIndex, endpoints[0].ref.moleculeIndex}) != 0;
+            const bool bAdded = addedProductMols.count(PatternMoleculeRef{
+                PatternSide::Product, endpoints[1].ref.patternIndex, endpoints[1].ref.moleculeIndex}) != 0;
+            if (aAdded == bAdded) continue;
+            const auto& existingProd = aAdded ? endpoints[1].ref : endpoints[0].ref;
+            const auto& addedProd = aAdded ? endpoints[0].ref : endpoints[1].ref;
+            const auto sit = siteMappings.find(existingProd);
+            if (sit != siteMappings.end() && sit->second.side == PatternSide::Reactant) {
+                addedBondTargets[sit->second].push_back(addedProd);
+            }
+        }
+        for (auto& [_, targets] : addedBondTargets) {
+            std::sort(targets.begin(), targets.end());
         }
     }
 
-    // Build exact bond adjacency across the reactant pattern graph.
-    struct SitePos { std::size_t mol = 0; std::size_t site = 0; };
-    std::map<std::uint64_t, std::vector<SitePos>> bondGroups;
-    for (std::size_t m = 0; m < nMols; ++m) {
-        for (std::size_t s = 0; s < mols[m].sites.size(); ++s) {
-            const auto& site = mols[m].sites[s];
-            if (!site.bondConstraints.empty()) {
-                for (const auto& bc : site.bondConstraints) {
-                    if (bc.kind == BondConstraintKind::Exact && bc.group.value != 0) {
-                        bondGroups[bc.group.value].push_back({m, s});
+    // Invert moleculeMappings (Product -> Reactant) to Reactant -> Product.
+    std::map<PatternMoleculeRef, PatternMoleculeRef, MoleculeRefLess> reactantToProduct;
+    for (const auto& [prodRef, reactRef] : moleculeMappings) {
+        reactantToProduct[reactRef] = prodRef;
+    }
+
+    // Precompute product-filter signatures per product pattern index so
+    // asymmetric product filters prevent swapping molecules mapped to
+    // differently filtered product patterns.
+    std::map<std::size_t, std::vector<std::tuple<bool, std::size_t, std::string>>> prodFilterSigs;
+    for (const auto& f : direction.filters) {
+        if (!f.products) continue;
+        std::string patKey;
+        for (const auto& sp : f.sourcePatterns) {
+            patKey += sp;
+            patKey.push_back(';');
+        }
+        prodFilterSigs[f.patternIndex].emplace_back(f.include, f.patternIndex, std::move(patKey));
+    }
+    for (auto& [_, sig] : prodFilterSigs) std::sort(sig.begin(), sig.end());
+
+    const auto isWholeSpeciesDeleted = [&](std::size_t patIdx) {
+        if (direction.productPatterns.empty() && direction.mutations.empty()) {
+            return !hasModifier(rule, ModifierKind::DeleteMolecules);
+        }
+        return std::find(direction.wholeSpeciesDeletions.begin(),
+                         direction.wholeSpeciesDeletions.end(), patIdx) !=
+               direction.wholeSpeciesDeletions.end();
+    };
+
+    double factor = 1.0;
+    for (std::size_t p = 0; p < direction.reactantPatterns.size(); ++p) {
+        if (isWholeSpeciesDeleted(p)) continue;
+        const auto& pattern = direction.reactantPatterns[p];
+        const auto& mols = pattern.molecules();
+        const std::size_t nMols = mols.size();
+        if (nMols == 0 || nMols > 12) continue;
+        if (nMols == 1 && !symmetricExpanded) continue;
+
+        struct SitePos { std::size_t mol = 0; std::size_t site = 0; };
+        using EdgeTarget = std::pair<std::size_t, std::size_t>;
+
+        // Per-molecule invariants: deletion, move destination, local scope tags, product filters.
+        std::vector<bool> molDeleted(nMols, false);
+        std::vector<std::string> molMoveDest(nMols);
+        std::vector<std::vector<std::string>> molScopes(nMols);
+        std::vector<std::vector<std::tuple<bool, std::size_t, std::string>>> molProdFilters(nMols);
+        bool patternHasActivity = false;
+
+        for (std::size_t m = 0; m < nMols; ++m) {
+            const PatternMoleculeRef rRef{PatternSide::Reactant, p, m};
+            const auto pit = reactantToProduct.find(rRef);
+            if (pit != reactantToProduct.end()) {
+                const auto* prodMol = referencedMolecule(direction, pit->second);
+                const auto* prodPat = referencedPattern(direction, PatternSide::Product, pit->second.patternIndex);
+                if (prodMol != nullptr && prodPat != nullptr) {
+                    const auto dst = compartmentName(model, *prodPat, *prodMol);
+                    const auto src = compartmentName(model, pattern, mols[m]);
+                    if (!dst.empty() && dst != src) {
+                        molMoveDest[m] = dst;
+                        patternHasActivity = true;
                     }
                 }
-            } else if (site.bondKind == BondConstraintKind::Exact && site.bondGroup.value != 0) {
-                bondGroups[site.bondGroup.value].push_back({m, s});
+                const auto pfit = prodFilterSigs.find(pit->second.patternIndex);
+                if (pfit != prodFilterSigs.end()) {
+                    molProdFilters[m] = pfit->second;
+                }
             }
         }
-    }
-    std::vector<std::vector<std::vector<SitePos>>> adj(nMols);
-    for (std::size_t m = 0; m < nMols; ++m) adj[m].resize(mols[m].sites.size());
-    for (const auto& [group, endpoints] : bondGroups) {
-        (void)group;
-        if (endpoints.size() == 2) {
-            adj[endpoints[0].mol][endpoints[0].site].push_back(endpoints[1]);
-            adj[endpoints[1].mol][endpoints[1].site].push_back(endpoints[0]);
-        }
-    }
-
-    auto molCompatible = [&](std::size_t u, std::size_t v) {
-        const auto& mu = mols[u];
-        const auto& mv = mols[v];
-        return mu.moleculeTypeId == mv.moleculeTypeId &&
-               mu.moleculeType == mv.moleculeType &&
-               mu.compartment == mv.compartment &&
-               mu.compartmentId == mv.compartmentId &&
-               mu.sites.size() == mv.sites.size();
-    };
-    auto siteEdit = [&](std::size_t m, std::size_t s) -> std::string {
-        auto it = stateEdits.find({m, s});
-        return it == stateEdits.end() ? std::string() : it->second;
-    };
-    auto siteCompatible = [&](std::size_t mu, std::size_t su, std::size_t mv, std::size_t sv) {
-        const auto& a = mols[mu].sites[su];
-        const auto& b = mols[mv].sites[sv];
-        return a.componentName == b.componentName &&
-               a.stateConstraint == b.stateConstraint &&
-               a.bondKind == b.bondKind &&
-               adj[mu][su].size() == adj[mv][sv].size() &&
-               siteEdit(mu, su) == siteEdit(mv, sv);
-    };
-
-    if (!molCompatible(mA, mB) || !siteCompatible(mA, sA, mB, sB)) return false;
-
-    std::vector<std::size_t> molPerm(nMols, nMols);
-    std::vector<bool> molUsed(nMols, false);
-    std::vector<std::vector<std::size_t>> sitePerm(nMols);
-    std::vector<std::vector<bool>> siteUsed(nMols);
-    for (std::size_t m = 0; m < nMols; ++m) {
-        sitePerm[m].assign(mols[m].sites.size(), mols[m].sites.size());
-        siteUsed[m].assign(mols[m].sites.size(), false);
-    }
-
-    // Fix the swap of the deleted bond endpoints: (mA, sA) <-> (mB, sB).
-    molPerm[mA] = mB;
-    molPerm[mB] = mA;
-    molUsed[mA] = true;
-    molUsed[mB] = true;
-
-    std::function<bool(std::size_t, std::size_t)> searchSites =
-        [&](std::size_t m, std::size_t s) -> bool {
-            while (m < nMols && s >= mols[m].sites.size()) {
-                ++m;
-                s = 0;
+        for (const auto& scope : direction.localScopes) {
+            if (scope.side == PatternSide::Reactant && scope.patternIndex == p) {
+                patternHasActivity = true;
+                if (scope.moleculeOccurrence.has_value() && *scope.moleculeOccurrence < nMols) {
+                    molScopes[*scope.moleculeOccurrence].push_back(scope.name);
+                }
             }
-            if (m == nMols) return true;
-            const std::size_t tm = molPerm[m];
-            const std::size_t nSites = mols[m].sites.size();
-            for (std::size_t ts = 0; ts < nSites; ++ts) {
-                if (m == mA && s == sA && ts != sB) continue;
-                if (m == mB && s == sB && ts != sA) continue;
-                if (siteUsed[tm][ts]) continue;
-                if (!siteCompatible(m, s, tm, ts)) continue;
+        }
+        for (auto& sc : molScopes) std::sort(sc.begin(), sc.end());
 
-                bool bondsOk = true;
-                for (const auto& nb : adj[m][s]) {
-                    if (nb.mol < m || (nb.mol == m && nb.site < s)) {
-                        const std::size_t mappedNbMol = molPerm[nb.mol];
-                        const std::size_t mappedNbSite = sitePerm[nb.mol][nb.site];
-                        const auto& targetAdj = adj[tm][ts];
-                        const bool found = std::any_of(
-                            targetAdj.begin(), targetAdj.end(),
-                            [&](const SitePos& p) {
-                                return p.mol == mappedNbMol && p.site == mappedNbSite;
-                            });
-                        if (!found) {
-                            bondsOk = false;
-                            break;
+        // Per-site invariants: ChangeState, external bond partners, product bonds to added molecules.
+        std::map<EdgeTarget, std::string> stateEdits;
+        std::map<EdgeTarget, std::vector<std::tuple<int, std::size_t, std::size_t, std::size_t>>> extBondMuts;
+        std::vector<std::vector<std::vector<SitePos>>> addBondAdj(nMols);
+        std::vector<std::vector<std::vector<SitePos>>> delBondAdj(nMols);
+        for (std::size_t m = 0; m < nMols; ++m) {
+            addBondAdj[m].resize(mols[m].sites.size());
+            delBondAdj[m].resize(mols[m].sites.size());
+        }
+        for (const auto& mut : direction.mutations) {
+            if (mut.kind == MutationKind::DeleteMolecule &&
+                mut.molecule.side == PatternSide::Reactant &&
+                mut.molecule.patternIndex == p &&
+                mut.molecule.moleculeIndex < nMols) {
+                molDeleted[mut.molecule.moleculeIndex] = true;
+                patternHasActivity = true;
+            } else if (mut.kind == MutationKind::ChangeState &&
+                       mut.source.side == PatternSide::Reactant &&
+                       mut.source.patternIndex == p &&
+                       mut.source.moleculeIndex < nMols) {
+                stateEdits[{mut.source.moleculeIndex, mut.source.siteIndex}] = mut.newState;
+                patternHasActivity = true;
+            } else if (mut.kind == MutationKind::AddBond || mut.kind == MutationKind::DeleteBond) {
+                const bool srcIn = mut.source.side == PatternSide::Reactant &&
+                                   mut.source.patternIndex == p &&
+                                   mut.source.moleculeIndex < nMols;
+                const bool dstIn = mut.partner.side == PatternSide::Reactant &&
+                                   mut.partner.patternIndex == p &&
+                                   mut.partner.moleculeIndex < nMols;
+                if (srcIn && dstIn) {
+                    patternHasActivity = true;
+                    auto& mutAdj = (mut.kind == MutationKind::AddBond) ? addBondAdj : delBondAdj;
+                    if (mut.source.siteIndex < mutAdj[mut.source.moleculeIndex].size() &&
+                        mut.partner.siteIndex < mutAdj[mut.partner.moleculeIndex].size()) {
+                        mutAdj[mut.source.moleculeIndex][mut.source.siteIndex].push_back(
+                            {mut.partner.moleculeIndex, mut.partner.siteIndex});
+                        mutAdj[mut.partner.moleculeIndex][mut.partner.siteIndex].push_back(
+                            {mut.source.moleculeIndex, mut.source.siteIndex});
+                    }
+                } else if (srcIn) {
+                    patternHasActivity = true;
+                    extBondMuts[{mut.source.moleculeIndex, mut.source.siteIndex}].emplace_back(
+                        static_cast<int>(mut.kind), mut.partner.patternIndex,
+                        mut.partner.moleculeIndex, mut.partner.siteIndex);
+                } else if (dstIn) {
+                    patternHasActivity = true;
+                    extBondMuts[{mut.partner.moleculeIndex, mut.partner.siteIndex}].emplace_back(
+                        static_cast<int>(mut.kind), mut.source.patternIndex,
+                        mut.source.moleculeIndex, mut.source.siteIndex);
+                }
+            }
+        }
+        for (const auto& [ref, _] : addedBondTargets) {
+            if (ref.patternIndex == p) patternHasActivity = true;
+        }
+        // Pure-context reactant patterns are counted once per complex (contextCountsPerComplex).
+        if (!patternHasActivity) continue;
+        for (auto& [_, v] : extBondMuts) std::sort(v.begin(), v.end());
+
+        // Build exact existing bond adjacency within pattern p.
+        std::map<std::uint64_t, std::vector<SitePos>> bondGroups;
+        for (std::size_t m = 0; m < nMols; ++m) {
+            for (std::size_t s = 0; s < mols[m].sites.size(); ++s) {
+                const auto& site = mols[m].sites[s];
+                if (!site.bondConstraints.empty()) {
+                    for (const auto& bc : site.bondConstraints) {
+                        if (bc.kind == BondConstraintKind::Exact && bc.group.value != 0) {
+                            bondGroups[bc.group.value].push_back({m, s});
+                        }
+                    }
+                } else if (site.bondKind == BondConstraintKind::Exact && site.bondGroup.value != 0) {
+                    bondGroups[site.bondGroup.value].push_back({m, s});
+                }
+            }
+        }
+        std::vector<std::vector<std::vector<SitePos>>> adj(nMols);
+        for (std::size_t m = 0; m < nMols; ++m) adj[m].resize(mols[m].sites.size());
+        for (const auto& [group, endpoints] : bondGroups) {
+            (void)group;
+            if (endpoints.size() == 2) {
+                adj[endpoints[0].mol][endpoints[0].site].push_back(endpoints[1]);
+                adj[endpoints[1].mol][endpoints[1].site].push_back(endpoints[0]);
+            }
+        }
+
+        // Find connected component roots (matching lowerPatternToNFsim root selection).
+        std::vector<std::size_t> compRoots;
+        std::vector<bool> visited(nMols, false);
+        for (std::size_t m = 0; m < nMols; ++m) {
+            if (visited[m]) continue;
+            compRoots.push_back(m);
+            std::vector<std::size_t> q{m};
+            visited[m] = true;
+            for (std::size_t h = 0; h < q.size(); ++h) {
+                const std::size_t cur = q[h];
+                for (std::size_t s = 0; s < adj[cur].size(); ++s) {
+                    for (const auto& nb : adj[cur][s]) {
+                        if (!visited[nb.mol]) {
+                            visited[nb.mol] = true;
+                            q.push_back(nb.mol);
                         }
                     }
                 }
-                if (!bondsOk) continue;
-
-                siteUsed[tm][ts] = true;
-                sitePerm[m][s] = ts;
-                if (searchSites(m, s + 1)) return true;
-                sitePerm[m][s] = nSites;
-                siteUsed[tm][ts] = false;
             }
-            return false;
+        }
+
+        // Collect reaction-center sites within pattern p (needed when symmetricExpanded).
+        std::vector<EdgeTarget> localRcSites;
+        const bool hasIntraBond =
+            symmetricExpanded && symmetricIntraBond.has_value() &&
+            symmetricIntraBond->first.side == PatternSide::Reactant &&
+            symmetricIntraBond->first.patternIndex == p;
+        if (symmetricExpanded) {
+            for (const auto& ref : reactionCenter) {
+                if (ref.side == PatternSide::Reactant && ref.patternIndex == p) {
+                    if (hasIntraBond &&
+                        (ref == symmetricIntraBond->first || ref == symmetricIntraBond->second)) {
+                        continue;
+                    }
+                    localRcSites.emplace_back(ref.moleculeIndex, ref.siteIndex);
+                }
+            }
+        }
+
+        auto molCompatible = [&](std::size_t u, std::size_t v) -> bool {
+            const auto& mu = mols[u];
+            const auto& mv = mols[v];
+            return mu.moleculeTypeId == mv.moleculeTypeId &&
+                   mu.moleculeType == mv.moleculeType &&
+                   mu.compartment == mv.compartment &&
+                   mu.compartmentId == mv.compartmentId &&
+                   mu.sites.size() == mv.sites.size() &&
+                   molDeleted[u] == molDeleted[v] &&
+                   molMoveDest[u] == molMoveDest[v] &&
+                   molScopes[u] == molScopes[v] &&
+                   molProdFilters[u] == molProdFilters[v];
+        };
+        auto siteEdit = [&](std::size_t m, std::size_t s) -> std::string {
+            auto it = stateEdits.find({m, s});
+            return it == stateEdits.end() ? std::string() : it->second;
+        };
+        auto siteExtMuts = [&](std::size_t m, std::size_t s) {
+            auto it = extBondMuts.find({m, s});
+            static const std::vector<std::tuple<int, std::size_t, std::size_t, std::size_t>> empty;
+            return it == extBondMuts.end() ? empty : it->second;
+        };
+        auto siteAddedTargets = [&](std::size_t m, std::size_t s) {
+            auto it = addedBondTargets.find(PatternSiteRef{PatternSide::Reactant, p, m, s});
+            static const std::vector<PatternSiteRef> empty;
+            return it == addedBondTargets.end() ? empty : it->second;
+        };
+        auto siteCompatible = [&](std::size_t mu, std::size_t su, std::size_t mv, std::size_t sv) -> bool {
+            const auto& a = mols[mu].sites[su];
+            const auto& b = mols[mv].sites[sv];
+            return a.componentName == b.componentName &&
+                   a.stateConstraint == b.stateConstraint &&
+                   a.bondKind == b.bondKind &&
+                   adj[mu][su].size() == adj[mv][sv].size() &&
+                   addBondAdj[mu][su].size() == addBondAdj[mv][sv].size() &&
+                   delBondAdj[mu][su].size() == delBondAdj[mv][sv].size() &&
+                   siteEdit(mu, su) == siteEdit(mv, sv) &&
+                   siteExtMuts(mu, su) == siteExtMuts(mv, sv) &&
+                   siteAddedTargets(mu, su) == siteAddedTargets(mv, sv);
         };
 
-    std::function<bool(std::size_t)> searchMols = [&](std::size_t m) -> bool {
-        while (m < nMols && molPerm[m] != nMols) ++m;
-        if (m == nMols) return searchSites(0, 0);
-        for (std::size_t tm = 0; tm < nMols; ++tm) {
-            if (molUsed[tm] || !molCompatible(m, tm)) continue;
-            molUsed[tm] = true;
-            molPerm[m] = tm;
-            if (searchMols(m + 1)) return true;
-            molPerm[m] = nMols;
-            molUsed[tm] = false;
-        }
-        return false;
-    };
+        auto checkEdgeList = [&](const std::vector<std::vector<std::vector<SitePos>>>& edgeAdj,
+                                 const std::vector<std::size_t>& molPerm,
+                                 const std::vector<std::vector<std::size_t>>& sitePerm,
+                                 std::size_t m, std::size_t s, std::size_t tm, std::size_t ts) -> bool {
+            for (const auto& nb : edgeAdj[m][s]) {
+                if (nb.mol < m || (nb.mol == m && nb.site < s)) {
+                    const std::size_t mappedNbMol = molPerm[nb.mol];
+                    const std::size_t mappedNbSite = sitePerm[nb.mol][nb.site];
+                    const auto& targetAdj = edgeAdj[tm][ts];
+                    const bool found = std::any_of(
+                        targetAdj.begin(), targetAdj.end(),
+                        [&](const SitePos& pos) {
+                            return pos.mol == mappedNbMol && pos.site == mappedNbSite;
+                        });
+                    if (!found) return false;
+                }
+            }
+            return true;
+        };
 
-    return searchMols(0);
+        std::vector<std::size_t> molPerm(nMols, nMols);
+        std::vector<bool> molUsed(nMols, false);
+        std::vector<std::vector<std::size_t>> sitePerm(nMols);
+        std::vector<std::vector<bool>> siteUsed(nMols);
+        for (std::size_t m = 0; m < nMols; ++m) {
+            sitePerm[m].assign(mols[m].sites.size(), mols[m].sites.size());
+            siteUsed[m].assign(mols[m].sites.size(), false);
+        }
+
+        std::set<std::vector<std::size_t>> distinctSigs;
+        constexpr std::size_t kMaxAutomorphisms = 4096;
+        std::size_t totalAutsVisited = 0;
+
+        std::function<void(std::size_t, std::size_t)> searchSites =
+            [&](std::size_t m, std::size_t s) {
+                if (totalAutsVisited >= kMaxAutomorphisms) return;
+                while (m < nMols && s >= mols[m].sites.size()) {
+                    ++m;
+                    s = 0;
+                }
+                if (m == nMols) {
+                    ++totalAutsVisited;
+                    std::vector<std::size_t> sig;
+                    sig.reserve(compRoots.size() + 2 * localRcSites.size() + (hasIntraBond ? 4 : 0));
+                    for (const std::size_t root : compRoots) {
+                        sig.push_back(molPerm[root]);
+                    }
+                    if (symmetricExpanded) {
+                        if (hasIntraBond) {
+                            const auto& refA = symmetricIntraBond->first;
+                            const auto& refB = symmetricIntraBond->second;
+                            EdgeTarget imgA{molPerm[refA.moleculeIndex], sitePerm[refA.moleculeIndex][refA.siteIndex]};
+                            EdgeTarget imgB{molPerm[refB.moleculeIndex], sitePerm[refB.moleculeIndex][refB.siteIndex]};
+                            if (imgB < imgA) std::swap(imgA, imgB);
+                            sig.push_back(imgA.first);
+                            sig.push_back(imgA.second);
+                            sig.push_back(imgB.first);
+                            sig.push_back(imgB.second);
+                        }
+                        for (const auto& [rm, rs] : localRcSites) {
+                            sig.push_back(molPerm[rm]);
+                            sig.push_back(sitePerm[rm][rs]);
+                        }
+                    }
+                    distinctSigs.insert(std::move(sig));
+                    return;
+                }
+                const std::size_t tm = molPerm[m];
+                const std::size_t nSites = mols[m].sites.size();
+                for (std::size_t ts = 0; ts < nSites; ++ts) {
+                    if (siteUsed[tm][ts]) continue;
+                    if (!siteCompatible(m, s, tm, ts)) continue;
+                    if (!checkEdgeList(adj, molPerm, sitePerm, m, s, tm, ts)) continue;
+                    if (!checkEdgeList(addBondAdj, molPerm, sitePerm, m, s, tm, ts)) continue;
+                    if (!checkEdgeList(delBondAdj, molPerm, sitePerm, m, s, tm, ts)) continue;
+
+                    siteUsed[tm][ts] = true;
+                    sitePerm[m][s] = ts;
+                    searchSites(m, s + 1);
+                    sitePerm[m][s] = nSites;
+                    siteUsed[tm][ts] = false;
+                    if (totalAutsVisited >= kMaxAutomorphisms) return;
+                }
+            };
+
+        std::function<void(std::size_t)> searchMols = [&](std::size_t m) {
+            if (totalAutsVisited >= kMaxAutomorphisms) return;
+            if (m == nMols) {
+                searchSites(0, 0);
+                return;
+            }
+            for (std::size_t tm = 0; tm < nMols; ++tm) {
+                if (molUsed[tm] || !molCompatible(m, tm)) continue;
+                molUsed[tm] = true;
+                molPerm[m] = tm;
+                searchMols(m + 1);
+                molPerm[m] = nMols;
+                molUsed[tm] = false;
+                if (totalAutsVisited >= kMaxAutomorphisms) return;
+            }
+        };
+
+        searchMols(0);
+        if (distinctSigs.size() > 1) {
+            factor /= static_cast<double>(distinctSigs.size());
+        }
+    }
+    return factor;
 }
 
 bool buildExpandedCompiledReactants(
@@ -3429,15 +3665,14 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
         return SymmetricCompiledExpansionResult::Error;
     }
 
-    // Compute exact reaction-center symmetry factor across the permutation orbit
-    // (L2-07-01: bivalent/multivalent homodimer binding & homodimer unbinding).
+    // Compute exact reaction-center symmetry factor across cross-reactant and
+    // within-pattern automorphisms (L2-07-01, NF-3).
     double orbitSymmetryFactor = 1.0;
     if (!hasModifier(rule, ModifierKind::TotalRate)) {
         orbitSymmetryFactor *= direction.wholeReactantPermutationFactor();
-        if (singleBondMutation != nullptr &&
-            isSymmetricTwoMoleculeUnbinding(direction, *singleBondMutation)) {
-            orbitSymmetryFactor *= 0.5;
-        }
+        orbitSymmetryFactor *= withinPatternSymmetryFactor(
+            model, rule, direction, moleculeMappings, siteMappings,
+            reactionCenter, symmetricIntraBond, /*symmetricExpanded=*/true);
     }
 
     const std::map<PatternMoleculeRef, std::size_t, MoleculeRefLess> emptyAdded;
@@ -3516,9 +3751,17 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             auto* destination = resolveCompartment(system, destinationName, diagnostic);
             if (destination == nullptr) { delete transformations; return false; }
             NFcore::TemplateMolecule* target = nullptr;
+            const bool speciesLevelMove =
+                productPattern->compartmentIsPrefix() &&
+                reactantPattern->compartmentIsPrefix() &&
+                !productPattern->compartment().empty() &&
+                !reactantPattern->compartment().empty() &&
+                productPattern->compartment() != reactantPattern->compartment() &&
+                productMolecule->compartment.empty();
+            const bool moveConnected =
+                hasModifier(rule, ModifierKind::MoveConnected) || speciesLevelMove;
             if (!templateForRef(reactantRef, templates, target, diagnostic) ||
-                !transformations->addMoveTransform(
-                    target, destination, hasModifier(rule, ModifierKind::MoveConnected))) {
+                !transformations->addMoveTransform(target, destination, moveConnected)) {
                 if (diagnostic.empty()) diagnostic = "could not lower compartment transport";
                 delete transformations;
                 return false;
@@ -3797,15 +4040,24 @@ bool lowerDirection(const CompiledModel& model,
                                 : new NFcore::TransformationSet(roots, addTemplates);
     transformations->setComplexBookkeeping(blockSameComplexBinding || hasDisjointSets);
     transformations->setNumProductPatterns(static_cast<unsigned int>(direction.productPatterns.size()));
-    const double permutationFactor = !hasModifier(rule, ModifierKind::TotalRate)
-        ? direction.wholeReactantPermutationFactor() : 1.0;
-    if (permutationFactor != 1.0) transformations->setSymmetryFactor(permutationFactor);
     for (auto* creator : creators)
         if (!transformations->addAddMolecule(creator)) { delete transformations; return false; }
 
     MoleculeMap moleculeMappings;
     SiteMap siteMappings;
     directionMappings(rule, reverse, moleculeMappings, siteMappings);
+
+    if (!hasModifier(rule, ModifierKind::TotalRate)) {
+        static const std::set<PatternSiteRef> emptyRc;
+        const double totalSymmetryFactor =
+            direction.wholeReactantPermutationFactor() *
+            withinPatternSymmetryFactor(
+                model, rule, direction, moleculeMappings, siteMappings,
+                emptyRc, std::nullopt, /*symmetricExpanded=*/false);
+        if (totalSymmetryFactor != 1.0) {
+            transformations->setSymmetryFactor(totalSymmetryFactor);
+        }
+    }
 
     if (!addFilters(direction, system, *transformations, roots, templates,
                     moleculeMappings, added, hasDisjointSets,
@@ -3842,9 +4094,17 @@ bool lowerDirection(const CompiledModel& model,
         auto* destination = resolveCompartment(system, destinationName, diagnostic);
         if (destination == nullptr) { delete transformations; return false; }
         NFcore::TemplateMolecule* target = nullptr;
+        const bool speciesLevelMove =
+            productPattern->compartmentIsPrefix() &&
+            reactantPattern->compartmentIsPrefix() &&
+            !productPattern->compartment().empty() &&
+            !reactantPattern->compartment().empty() &&
+            productPattern->compartment() != reactantPattern->compartment() &&
+            productMolecule->compartment.empty();
+        const bool moveConnected =
+            hasModifier(rule, ModifierKind::MoveConnected) || speciesLevelMove;
         if (!templateForRef(reactantRef, templates, target, diagnostic) ||
-            !transformations->addMoveTransform(
-                target, destination, hasModifier(rule, ModifierKind::MoveConnected))) {
+            !transformations->addMoveTransform(target, destination, moveConnected)) {
             if (diagnostic.empty()) diagnostic = "could not lower compartment transport";
             delete transformations; return false;
         }
@@ -3922,7 +4182,23 @@ bool lowerDirection(const CompiledModel& model,
                              existingTemplate, existingName, diagnostic)) {
             delete transformations; return false;
         }
-        existingTemplate->addEmptyComponent(existingName);
+        const auto* existingSite = referencedSite(direction, mapping->second);
+        const bool existingAlreadyBoundInReactant = [&]() {
+            if (existingSite == nullptr) return false;
+            if (!existingSite->bondConstraints.empty()) {
+                return std::any_of(existingSite->bondConstraints.begin(),
+                                   existingSite->bondConstraints.end(),
+                                   [](const auto& bond) {
+                                       return bond.kind == BondConstraintKind::Exact ||
+                                              bond.kind == BondConstraintKind::Bound;
+                                   });
+            }
+            return existingSite->bondKind == BondConstraintKind::Exact ||
+                   existingSite->bondKind == BondConstraintKind::Bound;
+        }();
+        if (!existingAlreadyBoundInReactant) {
+            existingTemplate->addEmptyComponent(existingName);
+        }
         if (!transformations->addNewMoleculeBindingTransform(
                 existingTemplate, existingName,
                 addedSite->second.first, addedSite->second.second)) {

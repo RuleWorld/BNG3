@@ -49,10 +49,10 @@ class BNGNetworkParser:
             for iline in range(pblock[0] + 1, pblock[1]):
                 m = re.match(r"([^#]*)(#.*)?", self.network_lines[iline])
                 if m and m.group(1).strip() != "":
-                    splt = m.group(1).split()
+                    splt = m.group(1).strip().split(None, 2)
                     pid = splt[0]
                     pname = splt[1]
-                    pvalue = splt[2]
+                    pvalue = splt[2].strip()
                     comment = m.group(2)
                     param_block.add_parameter(pid, pname, pvalue, comment=comment)
             network_obj.add_block(param_block)
@@ -65,7 +65,7 @@ class BNGNetworkParser:
                     continue
                 line_text = m.group(1) or ""
                 if line_text.strip() != "":
-                    splt = line_text.split()
+                    splt = line_text.strip().split(None, 2)
                     if len(splt) < 3:
                         msg = (
                             f"Malformed species line at {self.path}:{iline + 1}; "
@@ -78,7 +78,7 @@ class BNGNetworkParser:
                         raise BNGParseError(self.path, message=f": {msg}")
                     sid = splt[0]
                     name = splt[1]
-                    count = splt[2]
+                    count = splt[2].strip()
                     spec_block.add_species(sid, name, count)
             network_obj.add_block(spec_block)
 
@@ -87,11 +87,11 @@ class BNGNetworkParser:
             for iline in range(rblock[0] + 1, rblock[1]):
                 m = re.match(r"([^#]*)(#.*)?", self.network_lines[iline])
                 if m and m.group(1).strip() != "":
-                    splt = m.group(1).split()
+                    splt = m.group(1).strip().split(None, 3)
                     rid = splt[0]
                     reactants = splt[1].split(",") if len(splt) > 1 else []
                     products = splt[2].split(",") if len(splt) > 2 else []
-                    rate_constant = splt[3] if len(splt) > 3 else None
+                    rate_constant = splt[3].strip() if len(splt) > 3 else None
                     comment = m.group(2)
                     rxns_block.add_reaction(
                         rid,

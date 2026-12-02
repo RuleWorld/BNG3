@@ -97,14 +97,21 @@ void scheduleForState(
     const float target = rng.next_float01() * total;
     const float wait = -log(waitDraw) / total;
     float cumulative = 0.0f;
-    int destination = transitionDestinations[end - 1];
+    int destination = -1;
+    int lastPositive = -1;
+    bool found = false;
     for (uint i = begin; i < end; ++i) {
-        cumulative += transitionRates[i];
+        const float rate = transitionRates[i];
+        if (!(rate > 0.0f)) continue;
+        lastPositive = transitionDestinations[i];
+        cumulative += rate;
         if (cumulative >= target) {
             destination = transitionDestinations[i];
+            found = true;
             break;
         }
     }
+    if (!found) destination = lastPositive;
     nextTimes[index] = now + wait;
     nextDestinations[index] = destination;
     rngStates[index] = rng.state;
@@ -204,12 +211,68 @@ std::size_t checkedBytes(std::size_t count, std::size_t itemSize) {
     return count * itemSize;
 }
 
-id<MTLBuffer> makeBuffer(id<MTLDevice> device, const void* data,
-                         std::size_t bytes) {
+template <typename T>
+class ObjCOwned {
+public:
+    ObjCOwned() noexcept = default;
+    explicit ObjCOwned(T obj) noexcept : obj_(obj) {}
+    ~ObjCOwned() { reset(); }
+
+    ObjCOwned(const ObjCOwned&) = delete;
+    ObjCOwned& operator=(const ObjCOwned&) = delete;
+
+    ObjCOwned(ObjCOwned&& other) noexcept : obj_(other.obj_) {
+        other.obj_ = nil;
+    }
+    ObjCOwned& operator=(ObjCOwned&& other) noexcept {
+        if (this != &other) {
+            reset();
+            obj_ = other.obj_;
+            other.obj_ = nil;
+        }
+        return *this;
+    }
+
+    void reset(T obj = nil) noexcept {
+#if !__has_feature(objc_arc)
+        if (obj_ != nil) {
+            [obj_ release];
+        }
+#endif
+        obj_ = obj;
+    }
+
+    T get() const noexcept { return obj_; }
+    explicit operator bool() const noexcept { return obj_ != nil; }
+
+private:
+    T obj_ = nil;
+};
+
+ObjCOwned<MTLCompileOptions*> makeSafeCompileOptions() {
+    ObjCOwned<MTLCompileOptions*> compileOpts([[MTLCompileOptions alloc] init]);
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+    if (@available(macOS 15.0, *)) {
+        compileOpts.get().mathMode = MTLMathModeSafe;
+    } else
+#endif
+    {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        compileOpts.get().fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+    return compileOpts;
+}
+
+ObjCOwned<id<MTLBuffer>> makeBuffer(id<MTLDevice> device, const void* data,
+                                    std::size_t bytes) {
     const std::size_t allocated = bytes == 0 ? sizeof(std::uint32_t) : bytes;
     if (bytes == 0 || data == nullptr)
-        return [device newBufferWithLength:allocated options:MTLResourceStorageModeShared];
-    return [device newBufferWithBytes:data length:allocated options:MTLResourceStorageModeShared];
+        return ObjCOwned<id<MTLBuffer>>(
+            [device newBufferWithLength:allocated options:MTLResourceStorageModeShared]);
+    return ObjCOwned<id<MTLBuffer>>(
+        [device newBufferWithBytes:data length:allocated options:MTLResourceStorageModeShared]);
 }
 
 } // namespace
@@ -254,80 +317,85 @@ NfnextMetalOutput simulateNfnextUnaryStateMetal(
     params.baseSeed = request.seed;
 
     @autoreleasepool {
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        ObjCOwned<id<MTLDevice>> device(MTLCreateSystemDefaultDevice());
         if (!device) throw std::runtime_error("NFnext Metal backend: no Metal device available");
-        id<MTLCommandQueue> queue = [device newCommandQueue];
+        ObjCOwned<id<MTLCommandQueue>> queue([device.get() newCommandQueue]);
         if (!queue) throw std::runtime_error("NFnext Metal backend: failed to create command queue");
 
         NSError* error = nil;
         NSString* source = [NSString stringWithUTF8String:kNfnextUnaryStateShader];
-        id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+        ObjCOwned<MTLCompileOptions*> compileOpts = makeSafeCompileOptions();
+        ObjCOwned<id<MTLLibrary>> library(
+            [device.get() newLibraryWithSource:source options:compileOpts.get() error:&error]);
         if (!library) {
             const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown shader compiler error";
             throw std::runtime_error("NFnext Metal backend: shader compile failed: " + detail);
         }
-        id<MTLFunction> function = [library newFunctionWithName:@"nfnext_unary_state_batch"];
+        ObjCOwned<id<MTLFunction>> function(
+            [library.get() newFunctionWithName:@"nfnext_unary_state_batch"]);
         if (!function) throw std::runtime_error("NFnext Metal backend: kernel entry point is missing");
-        id<MTLComputePipelineState> pipeline =
-            [device newComputePipelineStateWithFunction:function error:&error];
+        ObjCOwned<id<MTLComputePipelineState>> pipeline(
+            [device.get() newComputePipelineStateWithFunction:function.get() error:&error]);
         if (!pipeline) {
             const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown pipeline error";
             throw std::runtime_error("NFnext Metal backend: pipeline creation failed: " + detail);
         }
 
-        id<MTLBuffer> paramsBuffer = makeBuffer(device, &params, sizeof(params));
-        id<MTLBuffer> offsetsBuffer = makeBuffer(device, plan.transitionOffsets.data(),
-                                                  checkedBytes(plan.transitionOffsets.size(), sizeof(std::uint32_t)));
-        id<MTLBuffer> destinationsBuffer = makeBuffer(device, plan.transitionDestinations.data(),
-                                                       checkedBytes(plan.transitionDestinations.size(), sizeof(std::int32_t)));
-        id<MTLBuffer> ratesBuffer = makeBuffer(device, plan.transitionRates.data(),
-                                                checkedBytes(plan.transitionRates.size(), sizeof(float)));
-        id<MTLBuffer> initialBuffer = makeBuffer(device, plan.initialStates.data(), stateBytes / request.batchSize);
-        id<MTLBuffer> observableStatesBuffer = makeBuffer(device, plan.observableStates.data(),
-                                                           checkedBytes(plan.observableStates.size(), sizeof(std::int32_t)));
-        id<MTLBuffer> timesBuffer = makeBuffer(device, sampleTimes.data(), timeBytes);
-        id<MTLBuffer> statesBuffer = makeBuffer(device, nullptr, stateBytes);
-        id<MTLBuffer> outputBuffer = makeBuffer(device, nullptr, outputBytes);
-        id<MTLBuffer> eventsBuffer = makeBuffer(device, nullptr, eventBytes);
-        id<MTLBuffer> flagsBuffer = makeBuffer(device, nullptr, flagBytes);
-        id<MTLBuffer> nextTimesBuffer = makeBuffer(
-            device, nullptr, checkedBytes(particleSlots, sizeof(float)));
-        id<MTLBuffer> nextDestinationsBuffer = makeBuffer(
-            device, nullptr, checkedBytes(particleSlots, sizeof(std::int32_t)));
-        id<MTLBuffer> rngStatesBuffer = makeBuffer(
-            device, nullptr, checkedBytes(particleSlots, sizeof(std::uint64_t)));
-        id<MTLBuffer> rngIncrementsBuffer = makeBuffer(
-            device, nullptr, checkedBytes(particleSlots, sizeof(std::uint64_t)));
+        auto paramsBuffer = makeBuffer(device.get(), &params, sizeof(params));
+        auto offsetsBuffer = makeBuffer(device.get(), plan.transitionOffsets.data(),
+                                        checkedBytes(plan.transitionOffsets.size(), sizeof(std::uint32_t)));
+        auto destinationsBuffer = makeBuffer(device.get(), plan.transitionDestinations.data(),
+                                             checkedBytes(plan.transitionDestinations.size(), sizeof(std::int32_t)));
+        auto ratesBuffer = makeBuffer(device.get(), plan.transitionRates.data(),
+                                      checkedBytes(plan.transitionRates.size(), sizeof(float)));
+        auto initialBuffer = makeBuffer(device.get(), plan.initialStates.data(), stateBytes / request.batchSize);
+        auto observableStatesBuffer = makeBuffer(device.get(), plan.observableStates.data(),
+                                                 checkedBytes(plan.observableStates.size(), sizeof(std::int32_t)));
+        auto timesBuffer = makeBuffer(device.get(), sampleTimes.data(), timeBytes);
+        auto statesBuffer = makeBuffer(device.get(), nullptr, stateBytes);
+        auto outputBuffer = makeBuffer(device.get(), nullptr, outputBytes);
+        auto eventsBuffer = makeBuffer(device.get(), nullptr, eventBytes);
+        auto flagsBuffer = makeBuffer(device.get(), nullptr, flagBytes);
+        auto nextTimesBuffer = makeBuffer(
+            device.get(), nullptr, checkedBytes(particleSlots, sizeof(float)));
+        auto nextDestinationsBuffer = makeBuffer(
+            device.get(), nullptr, checkedBytes(particleSlots, sizeof(std::int32_t)));
+        auto rngStatesBuffer = makeBuffer(
+            device.get(), nullptr, checkedBytes(particleSlots, sizeof(std::uint64_t)));
+        auto rngIncrementsBuffer = makeBuffer(
+            device.get(), nullptr, checkedBytes(particleSlots, sizeof(std::uint64_t)));
         if (!paramsBuffer || !offsetsBuffer || !destinationsBuffer || !ratesBuffer ||
             !initialBuffer || !observableStatesBuffer || !timesBuffer || !statesBuffer ||
             !outputBuffer || !eventsBuffer || !flagsBuffer || !nextTimesBuffer ||
             !nextDestinationsBuffer || !rngStatesBuffer || !rngIncrementsBuffer) {
             throw std::runtime_error("NFnext Metal backend: failed to allocate device buffers");
         }
-        std::memset([flagsBuffer contents], 0, flagBytes);
+        std::memset([flagsBuffer.get() contents], 0, flagBytes);
         const auto setupEnd = std::chrono::steady_clock::now();
 
         const auto dispatchStart = std::chrono::steady_clock::now();
-        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLCommandBuffer> command = [queue.get() commandBuffer];
+        if (!command) throw std::runtime_error("NFnext Metal backend: failed to create command buffer");
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:paramsBuffer offset:0 atIndex:0];
-        [encoder setBuffer:offsetsBuffer offset:0 atIndex:1];
-        [encoder setBuffer:destinationsBuffer offset:0 atIndex:2];
-        [encoder setBuffer:ratesBuffer offset:0 atIndex:3];
-        [encoder setBuffer:initialBuffer offset:0 atIndex:4];
-        [encoder setBuffer:observableStatesBuffer offset:0 atIndex:5];
-        [encoder setBuffer:timesBuffer offset:0 atIndex:6];
-        [encoder setBuffer:statesBuffer offset:0 atIndex:7];
-        [encoder setBuffer:outputBuffer offset:0 atIndex:8];
-        [encoder setBuffer:eventsBuffer offset:0 atIndex:9];
-        [encoder setBuffer:flagsBuffer offset:0 atIndex:10];
-        [encoder setBuffer:nextTimesBuffer offset:0 atIndex:11];
-        [encoder setBuffer:nextDestinationsBuffer offset:0 atIndex:12];
-        [encoder setBuffer:rngStatesBuffer offset:0 atIndex:13];
-        [encoder setBuffer:rngIncrementsBuffer offset:0 atIndex:14];
+        if (!encoder) throw std::runtime_error("NFnext Metal backend: failed to create compute encoder");
+        [encoder setComputePipelineState:pipeline.get()];
+        [encoder setBuffer:paramsBuffer.get() offset:0 atIndex:0];
+        [encoder setBuffer:offsetsBuffer.get() offset:0 atIndex:1];
+        [encoder setBuffer:destinationsBuffer.get() offset:0 atIndex:2];
+        [encoder setBuffer:ratesBuffer.get() offset:0 atIndex:3];
+        [encoder setBuffer:initialBuffer.get() offset:0 atIndex:4];
+        [encoder setBuffer:observableStatesBuffer.get() offset:0 atIndex:5];
+        [encoder setBuffer:timesBuffer.get() offset:0 atIndex:6];
+        [encoder setBuffer:statesBuffer.get() offset:0 atIndex:7];
+        [encoder setBuffer:outputBuffer.get() offset:0 atIndex:8];
+        [encoder setBuffer:eventsBuffer.get() offset:0 atIndex:9];
+        [encoder setBuffer:flagsBuffer.get() offset:0 atIndex:10];
+        [encoder setBuffer:nextTimesBuffer.get() offset:0 atIndex:11];
+        [encoder setBuffer:nextDestinationsBuffer.get() offset:0 atIndex:12];
+        [encoder setBuffer:rngStatesBuffer.get() offset:0 atIndex:13];
+        [encoder setBuffer:rngIncrementsBuffer.get() offset:0 atIndex:14];
         const MTLSize grid = MTLSizeMake(batchSize, 1, 1);
-        const NSUInteger groupWidth = std::min<NSUInteger>(64, pipeline.maxTotalThreadsPerThreadgroup);
+        const NSUInteger groupWidth = std::min<NSUInteger>(64, pipeline.get().maxTotalThreadsPerThreadgroup);
         [encoder dispatchThreads:grid threadsPerThreadgroup:MTLSizeMake(groupWidth, 1, 1)];
         [encoder endEncoding];
         [command commit];
@@ -338,7 +406,7 @@ NfnextMetalOutput simulateNfnextUnaryStateMetal(
             throw std::runtime_error("NFnext Metal backend: command failed: " + detail);
         }
 
-        const auto* flags = static_cast<const std::uint32_t*>([flagsBuffer contents]);
+        const auto* flags = static_cast<const std::uint32_t*>([flagsBuffer.get() contents]);
         for (std::size_t trajectory = 0; trajectory < request.batchSize; ++trajectory) {
             if (flags[trajectory] != 0)
                 throw std::runtime_error("NFnext Metal backend: max_events exceeded in trajectory " +
@@ -346,12 +414,12 @@ NfnextMetalOutput simulateNfnextUnaryStateMetal(
         }
 
         NfnextMetalOutput output;
-        output.device = [[device name] UTF8String];
+        output.device = [[device.get() name] UTF8String];
         output.observables.resize(outputValues);
         if (outputBytes != 0)
-            std::memcpy(output.observables.data(), [outputBuffer contents], outputBytes);
+            std::memcpy(output.observables.data(), [outputBuffer.get() contents], outputBytes);
         output.eventCounts.resize(request.batchSize);
-        std::memcpy(output.eventCounts.data(), [eventsBuffer contents], eventBytes);
+        std::memcpy(output.eventCounts.data(), [eventsBuffer.get() contents], eventBytes);
         output.dispatchWaitTimeMs = std::chrono::duration<double, std::milli>(
             dispatchEnd - dispatchStart).count();
         output.setupTimeMs = std::chrono::duration<double, std::milli>(
@@ -1180,11 +1248,17 @@ kernel void nfnext_graph_batch(
 
             const float pick = rng.next_float01() * total;
             float cum = 0.0f;
-            uint selectedRule = params.numRules - 1u;
+            uint selectedRule = params.numRules;
+            uint lastPositive = params.numRules;
             for (uint r = 0; r < params.numRules; ++r) {
-                cum += ruleProps[r];
+                const float prop = ruleProps[r];
+                if (!(prop > 0.0f)) continue;
+                lastPositive = r;
+                cum += prop;
                 if (cum >= pick) { selectedRule = r; break; }
             }
+            if (selectedRule == params.numRules) selectedRule = lastPositive;
+            if (selectedRule >= params.numRules) continue;
             const GpuGraphRule rule = rules[selectedRule];
             const GpuMatchListDef ml0 = matchLists[rule.matchList0];
             const uint c0 = mlCounts[trajectory * params.numMatchLists + rule.matchList0];
@@ -1574,22 +1648,25 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
     params.baseSeed = request.seed;
 
     @autoreleasepool {
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        ObjCOwned<id<MTLDevice>> device(MTLCreateSystemDefaultDevice());
         if (!device) throw std::runtime_error("NFnext Metal graph backend: no Metal device available");
-        id<MTLCommandQueue> queue = [device newCommandQueue];
+        ObjCOwned<id<MTLCommandQueue>> queue([device.get() newCommandQueue]);
         if (!queue) throw std::runtime_error("NFnext Metal graph backend: failed to create command queue");
 
         NSError* error = nil;
         NSString* source = [NSString stringWithUTF8String:kNfnextGraphShader];
-        id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+        ObjCOwned<MTLCompileOptions*> compileOpts = makeSafeCompileOptions();
+        ObjCOwned<id<MTLLibrary>> library(
+            [device.get() newLibraryWithSource:source options:compileOpts.get() error:&error]);
         if (!library) {
             const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown shader error";
             throw std::runtime_error("NFnext Metal graph backend: shader compile failed: " + detail);
         }
-        id<MTLFunction> function = [library newFunctionWithName:@"nfnext_graph_batch"];
+        ObjCOwned<id<MTLFunction>> function(
+            [library.get() newFunctionWithName:@"nfnext_graph_batch"]);
         if (!function) throw std::runtime_error("NFnext Metal graph backend: kernel entry point missing");
-        id<MTLComputePipelineState> pipeline =
-            [device newComputePipelineStateWithFunction:function error:&error];
+        ObjCOwned<id<MTLComputePipelineState>> pipeline(
+            [device.get() newComputePipelineStateWithFunction:function.get() error:&error]);
         if (!pipeline) {
             const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown pipeline error";
             throw std::runtime_error("NFnext Metal graph backend: pipeline creation failed: " + detail);
@@ -1599,63 +1676,60 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
         const auto eventBytes = checkedBytes(request.batchSize, sizeof(std::uint64_t));
         const auto outputBytes = checkedBytes(outputValues, sizeof(float));
 
-        id<MTLBuffer> b0 = makeBuffer(device, &params, sizeof(params));
-        id<MTLBuffer> b1 = makeBuffer(device, plan.typeOffsets.data(), checkedBytes(plan.typeOffsets.size(), sizeof(std::uint32_t)));
-        id<MTLBuffer> b2 = makeBuffer(device, plan.typeCapacities.data(), checkedBytes(plan.typeCapacities.size(), sizeof(std::uint32_t)));
-        id<MTLBuffer> b3 = makeBuffer(device, plan.typeSiteCounts.data(), checkedBytes(plan.typeSiteCounts.size(), sizeof(std::uint32_t)));
-        id<MTLBuffer> b4 = makeBuffer(device, plan.initAlive.data(), checkedBytes(plan.initAlive.size(), sizeof(std::int8_t)));
-        id<MTLBuffer> b5 = makeBuffer(device, plan.initMolType.data(), checkedBytes(plan.initMolType.size(), sizeof(std::int32_t)));
-        id<MTLBuffer> b6 = makeBuffer(device, plan.initSiteState.data(), checkedBytes(plan.initSiteState.size(), sizeof(std::int32_t)));
-        id<MTLBuffer> b7 = makeBuffer(device, plan.initSiteBondMol.data(), checkedBytes(plan.initSiteBondMol.size(), sizeof(std::int32_t)));
-        id<MTLBuffer> b8 = makeBuffer(device, plan.initSiteBondSite.data(), checkedBytes(plan.initSiteBondSite.size(), sizeof(std::int32_t)));
-        id<MTLBuffer> b9 = makeBuffer(device, plan.constraints.data(), checkedBytes(plan.constraints.size(), sizeof(GpuSiteConstraint)));
-        id<MTLBuffer> b10 = makeBuffer(device, plan.matchLists.data(), checkedBytes(plan.matchLists.size(), sizeof(GpuMatchListDef)));
-        id<MTLBuffer> b11 = makeBuffer(device, plan.actions.data(), checkedBytes(plan.actions.size(), sizeof(GpuRuleAction)));
-        id<MTLBuffer> b12 = makeBuffer(device, plan.rules.data(), checkedBytes(plan.rules.size(), sizeof(GpuGraphRule)));
-        id<MTLBuffer> b13 = makeBuffer(device, plan.vmCode.data(), checkedBytes(plan.vmCode.size(), sizeof(GpuVmInstr)));
-        id<MTLBuffer> b14 = makeBuffer(device, plan.obsNodes.data(), checkedBytes(plan.obsNodes.size(), sizeof(GpuObsPatternNode)));
-        id<MTLBuffer> b15 = makeBuffer(device, plan.obsBonds.data(), checkedBytes(plan.obsBonds.size(), sizeof(GpuObsPatternBond)));
-        id<MTLBuffer> b16 = makeBuffer(device, plan.obsTerms.data(), checkedBytes(plan.obsTerms.size(), sizeof(GpuObsTermDef)));
-        id<MTLBuffer> b17 = makeBuffer(device, plan.observables.data(), checkedBytes(plan.observables.size(), sizeof(GpuObsDef)));
-        id<MTLBuffer> b18 = makeBuffer(device, sampleTimes.data(), checkedBytes(sampleTimes.size(), sizeof(float)));
-        id<MTLBuffer> b19 = makeBuffer(device, nullptr, checkedBytes(totalParticleSlots, sizeof(std::int8_t)));
-        id<MTLBuffer> b20 = makeBuffer(device, nullptr, checkedBytes(totalParticleSlots, sizeof(std::int32_t)));
-        id<MTLBuffer> b21 = makeBuffer(device, nullptr, checkedBytes(totalSiteSlots, sizeof(std::int32_t)));
-        id<MTLBuffer> b22 = makeBuffer(device, nullptr, checkedBytes(totalSiteSlots, sizeof(std::int32_t)));
-        id<MTLBuffer> b23 = makeBuffer(device, nullptr, checkedBytes(totalSiteSlots, sizeof(std::int32_t)));
-        id<MTLBuffer> b24 = makeBuffer(device, nullptr, checkedBytes(totalMlSlots, sizeof(std::int32_t)));
-        id<MTLBuffer> b25 = makeBuffer(device, nullptr, checkedBytes(totalMlSlots, sizeof(std::int32_t)));
-        id<MTLBuffer> b26 = makeBuffer(device, nullptr, checkedBytes(totalMlCounts, sizeof(std::uint32_t)));
-        id<MTLBuffer> b27 = makeBuffer(device, nullptr, outputBytes);
-        id<MTLBuffer> b28 = makeBuffer(device, nullptr, eventBytes);
-        id<MTLBuffer> b29 = makeBuffer(device, nullptr, flagBytes);
-        id<MTLBuffer> b30 = makeBuffer(device, plan.ruleFilters.data(), checkedBytes(plan.ruleFilters.size(), sizeof(GpuRuleFilter)));
-
-        id<MTLBuffer> allBuffers[31] = {
-            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9,
-            b10, b11, b12, b13, b14, b15, b16, b17, b18, b19,
-            b20, b21, b22, b23, b24, b25, b26, b27, b28, b29,
-            b30
+        ObjCOwned<id<MTLBuffer>> allBuffers[31] = {
+            makeBuffer(device.get(), &params, sizeof(params)),
+            makeBuffer(device.get(), plan.typeOffsets.data(), checkedBytes(plan.typeOffsets.size(), sizeof(std::uint32_t))),
+            makeBuffer(device.get(), plan.typeCapacities.data(), checkedBytes(plan.typeCapacities.size(), sizeof(std::uint32_t))),
+            makeBuffer(device.get(), plan.typeSiteCounts.data(), checkedBytes(plan.typeSiteCounts.size(), sizeof(std::uint32_t))),
+            makeBuffer(device.get(), plan.initAlive.data(), checkedBytes(plan.initAlive.size(), sizeof(std::int8_t))),
+            makeBuffer(device.get(), plan.initMolType.data(), checkedBytes(plan.initMolType.size(), sizeof(std::int32_t))),
+            makeBuffer(device.get(), plan.initSiteState.data(), checkedBytes(plan.initSiteState.size(), sizeof(std::int32_t))),
+            makeBuffer(device.get(), plan.initSiteBondMol.data(), checkedBytes(plan.initSiteBondMol.size(), sizeof(std::int32_t))),
+            makeBuffer(device.get(), plan.initSiteBondSite.data(), checkedBytes(plan.initSiteBondSite.size(), sizeof(std::int32_t))),
+            makeBuffer(device.get(), plan.constraints.data(), checkedBytes(plan.constraints.size(), sizeof(GpuSiteConstraint))),
+            makeBuffer(device.get(), plan.matchLists.data(), checkedBytes(plan.matchLists.size(), sizeof(GpuMatchListDef))),
+            makeBuffer(device.get(), plan.actions.data(), checkedBytes(plan.actions.size(), sizeof(GpuRuleAction))),
+            makeBuffer(device.get(), plan.rules.data(), checkedBytes(plan.rules.size(), sizeof(GpuGraphRule))),
+            makeBuffer(device.get(), plan.vmCode.data(), checkedBytes(plan.vmCode.size(), sizeof(GpuVmInstr))),
+            makeBuffer(device.get(), plan.obsNodes.data(), checkedBytes(plan.obsNodes.size(), sizeof(GpuObsPatternNode))),
+            makeBuffer(device.get(), plan.obsBonds.data(), checkedBytes(plan.obsBonds.size(), sizeof(GpuObsPatternBond))),
+            makeBuffer(device.get(), plan.obsTerms.data(), checkedBytes(plan.obsTerms.size(), sizeof(GpuObsTermDef))),
+            makeBuffer(device.get(), plan.observables.data(), checkedBytes(plan.observables.size(), sizeof(GpuObsDef))),
+            makeBuffer(device.get(), sampleTimes.data(), checkedBytes(sampleTimes.size(), sizeof(float))),
+            makeBuffer(device.get(), nullptr, checkedBytes(totalParticleSlots, sizeof(std::int8_t))),
+            makeBuffer(device.get(), nullptr, checkedBytes(totalParticleSlots, sizeof(std::int32_t))),
+            makeBuffer(device.get(), nullptr, checkedBytes(totalSiteSlots, sizeof(std::int32_t))),
+            makeBuffer(device.get(), nullptr, checkedBytes(totalSiteSlots, sizeof(std::int32_t))),
+            makeBuffer(device.get(), nullptr, checkedBytes(totalSiteSlots, sizeof(std::int32_t))),
+            makeBuffer(device.get(), nullptr, checkedBytes(totalMlSlots, sizeof(std::int32_t))),
+            makeBuffer(device.get(), nullptr, checkedBytes(totalMlSlots, sizeof(std::int32_t))),
+            makeBuffer(device.get(), nullptr, checkedBytes(totalMlCounts, sizeof(std::uint32_t))),
+            makeBuffer(device.get(), nullptr, outputBytes),
+            makeBuffer(device.get(), nullptr, eventBytes),
+            makeBuffer(device.get(), nullptr, flagBytes),
+            makeBuffer(device.get(), plan.ruleFilters.data(), checkedBytes(plan.ruleFilters.size(), sizeof(GpuRuleFilter))),
         };
         std::size_t totalBytes = 0;
         for (int i = 0; i < 31; ++i) {
             if (!allBuffers[i]) {
                 throw std::runtime_error("NFnext Metal graph backend: failed to allocate device buffer " + std::to_string(i));
             }
-            totalBytes += [allBuffers[i] length];
+            totalBytes += [allBuffers[i].get() length];
         }
-        std::memset([b29 contents], 0, flagBytes);
+        std::memset([allBuffers[29].get() contents], 0, flagBytes);
         const auto setupEnd = std::chrono::steady_clock::now();
 
         const auto dispatchStart = std::chrono::steady_clock::now();
-        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLCommandBuffer> command = [queue.get() commandBuffer];
+        if (!command) throw std::runtime_error("NFnext Metal graph backend: failed to create command buffer");
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        [encoder setComputePipelineState:pipeline];
+        if (!encoder) throw std::runtime_error("NFnext Metal graph backend: failed to create compute encoder");
+        [encoder setComputePipelineState:pipeline.get()];
         for (NSUInteger i = 0; i < 31; ++i) {
-            [encoder setBuffer:allBuffers[i] offset:0 atIndex:i];
+            [encoder setBuffer:allBuffers[i].get() offset:0 atIndex:i];
         }
         const MTLSize grid = MTLSizeMake(batchSize, 1, 1);
-        const NSUInteger groupWidth = std::min<NSUInteger>(64, pipeline.maxTotalThreadsPerThreadgroup);
+        const NSUInteger groupWidth = std::min<NSUInteger>(64, pipeline.get().maxTotalThreadsPerThreadgroup);
         [encoder dispatchThreads:grid threadsPerThreadgroup:MTLSizeMake(groupWidth, 1, 1)];
         [encoder endEncoding];
         [command commit];
@@ -1666,7 +1740,7 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
             throw std::runtime_error("NFnext Metal graph backend: command failed: " + detail);
         }
 
-        const auto* flags = static_cast<const std::uint32_t*>([b29 contents]);
+        const auto* flags = static_cast<const std::uint32_t*>([allBuffers[29].get() contents]);
         for (std::size_t t = 0; t < request.batchSize; ++t) {
             if (flags[t] == 1u)
                 throw std::runtime_error("NFnext Metal graph backend: max_events exceeded in trajectory " + std::to_string(t));
@@ -1679,11 +1753,11 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
         }
 
         NfnextDeviceOutput output;
-        output.device = [[device name] UTF8String];
+        output.device = [[device.get() name] UTF8String];
         output.observables.resize(outputValues);
-        if (outputBytes != 0) std::memcpy(output.observables.data(), [b27 contents], outputBytes);
+        if (outputBytes != 0) std::memcpy(output.observables.data(), [allBuffers[27].get() contents], outputBytes);
         output.eventCounts.resize(request.batchSize);
-        std::memcpy(output.eventCounts.data(), [b28 contents], eventBytes);
+        std::memcpy(output.eventCounts.data(), [allBuffers[28].get() contents], eventBytes);
         output.dispatchWaitTimeMs = std::chrono::duration<double, std::milli>(dispatchEnd - dispatchStart).count();
         output.setupTimeMs = std::chrono::duration<double, std::milli>(setupEnd - wallStart).count();
         output.deviceMemoryBytes = totalBytes;

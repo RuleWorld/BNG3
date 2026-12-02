@@ -41,6 +41,52 @@ Compartment *selectReactionCompartment(MappingSet **mappingSets,
 	if (!surfaces.empty()) return surfaces.front();
 	return volumes.empty() ? NULL : volumes.front();
 }
+
+// Build cBNGL 2D-to-2D surface-transport compartment remapping (endocytosis,
+// exocytosis, and sibling organelle transport). Returns empty map if srcSurf
+// and dstSurf are not valid 2D membranes separated by a volume compartment.
+std::unordered_map<Compartment *, Compartment *> buildSurfaceTransportMap(
+		System *sys, Compartment *srcSurf, Compartment *dstSurf)
+{
+	std::unordered_map<Compartment *, Compartment *> compMap;
+	if (sys == nullptr || srcSurf == nullptr || dstSurf == nullptr) return compMap;
+	if (srcSurf->getSpatialDimensions() != 2 || dstSurf->getSpatialDimensions() != 2) return compMap;
+
+	auto getOutside = [](Compartment *c) -> Compartment * {
+		return c != nullptr ? c->getParent() : nullptr;
+	};
+	auto getInside = [&](Compartment *c) -> Compartment * {
+		if (c == nullptr) return nullptr;
+		for (const auto &entry : sys->getCompartments()) {
+			Compartment *cand = entry.second;
+			if (cand != nullptr && cand->getParent() == c) {
+				return cand;
+			}
+		}
+		return nullptr;
+	};
+
+	Compartment *outR = getOutside(srcSurf);
+	Compartment *inR = getInside(srcSurf);
+	Compartment *outP = getOutside(dstSurf);
+	Compartment *inP = getInside(dstSurf);
+
+	int cytosis = 0;
+	if (outR != nullptr && outP != nullptr && outR == outP && inR != nullptr && inP != nullptr) {
+		cytosis = -1; // sibling organelles sharing outer volume
+	} else if (outP != nullptr && getOutside(outP) == srcSurf && inP != nullptr && outR != nullptr) {
+		cytosis = 1;  // endocytosis (e.g. PM -> EM across CP)
+	} else if (outR != nullptr && getOutside(outR) == dstSurf && inR != nullptr && outP != nullptr) {
+		cytosis = 1;  // exocytosis (e.g. EM -> PM across CP)
+	}
+	if (cytosis == 0) return compMap;
+
+	compMap[srcSurf] = dstSurf;
+	if (cytosis == 1) std::swap(outP, inP);
+	if (outR != nullptr && outP != nullptr) compMap[outR] = outP;
+	if (inR != nullptr && inP != nullptr) compMap[inR] = inP;
+	return compMap;
+}
 }
 
 namespace {
@@ -891,9 +937,70 @@ string TransformationSet::transform(MappingSet **mappingSets, bool tracking)
 		}
 	}
 	for (const auto &entry : deferredMoves) {
-		MappingSet *ms = mappingSets[entry.first];
-		transformations[entry.first].at(entry.second)->apply(
-				ms->get(entry.second), mappingSets, logstr);
+		const unsigned int r = entry.first;
+		const unsigned int t = entry.second;
+		MappingSet *ms = mappingSets[r];
+		auto *mv = static_cast<MoveTransformation *>(transformations[r].at(t));
+		Mapping *mapObj = ms->get(t);
+		Molecule *primaryMol = mapObj != nullptr ? mapObj->getMolecule() : nullptr;
+		Compartment *dstComp = mv->getNewCompartment();
+		bool handledSurface = false;
+		if (primaryMol != nullptr && mv->isMoveConnected() &&
+		    dstComp != nullptr && dstComp->getSpatialDimensions() == 2) {
+			list<Molecule *> members;
+			Molecule::breadthFirstSearch(members, primaryMol, 1000000);
+			Compartment *srcSurf = primaryMol->getCompartment();
+			if (srcSurf == nullptr || srcSurf->getSpatialDimensions() != 2) {
+				srcSurf = nullptr;
+				for (Molecule *cm : members) {
+					if (cm != nullptr && cm->getCompartment() != nullptr &&
+					    cm->getCompartment()->getSpatialDimensions() == 2) {
+						srcSurf = cm->getCompartment();
+						break;
+					}
+				}
+			}
+			System *sys = primaryMol->getMoleculeType()->getSystem();
+			auto compMap = buildSurfaceTransportMap(sys, srcSurf, dstComp);
+			if (!compMap.empty()) {
+				std::unordered_set<Molecule *> excludedMols;
+				int rIdx = mv->getReactantIndex();
+				if (rIdx < 0 && r < n_reactants) rIdx = static_cast<int>(r);
+				if (rIdx >= 0 && static_cast<unsigned int>(rIdx) < n_reactants &&
+				    mappingSets != nullptr && mappingSets[rIdx] != nullptr) {
+					for (int exIdx : mv->getExcludedMappingIndices()) {
+						if (exIdx >= 0 &&
+						    static_cast<unsigned int>(exIdx) < mappingSets[rIdx]->getNumOfMappings()) {
+							Mapping *exMp = mappingSets[rIdx]->get(static_cast<unsigned int>(exIdx));
+							if (exMp != nullptr && exMp->getMolecule() != nullptr) {
+								excludedMols.insert(exMp->getMolecule());
+							}
+						}
+					}
+				}
+				for (Molecule *cm : members) {
+					if (cm == nullptr) continue;
+					if (cm != primaryMol && excludedMols.count(cm) != 0) continue;
+					auto itMap = compMap.find(cm->getCompartment());
+					if (itMap != compMap.end() && itMap->second != cm->getCompartment()) {
+						cm->setCompartment(itMap->second);
+					}
+				}
+				if (sys != nullptr && sys->isUsingComplex() &&
+				    primaryMol->getComplexID() >= 0 && primaryMol->getComplex() != nullptr) {
+					primaryMol->getComplex()->unsetCanonical();
+				}
+				if (!logstr.empty()) {
+					logstr += " [\"Move\","
+						+ to_string(primaryMol->getUniqueID())
+						+ ",\"" + dstComp->getId() + "\"],\n";
+				}
+				handledSurface = true;
+			}
+		}
+		if (!handledSurface) {
+			mv->apply(mapObj, mappingSets, logstr);
+		}
 	}
 	for (const auto &entry : deferredBindings) {
 		MappingSet *ms = mappingSets[entry.first];
@@ -2002,53 +2109,91 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 		Molecule *s1 = std::get<2>(entry);
 		auto *mv = static_cast<MoveTransformation *>(transformations[r][t]);
 		Compartment *srcComp = s1->getCompartment();
+		Compartment *dstComp = mv->getNewCompartment();
 		movedShadows.emplace_back(s1, srcComp);
-		if (mv->isMoveConnected() && srcComp != mv->getNewCompartment()) {
-			std::unordered_set<Molecule *> excludedShadows;
-			int rIdx = mv->getReactantIndex();
-			if (rIdx < 0 && r < n_reactants) {
-				rIdx = static_cast<int>(r);
-			}
-			if (rIdx >= 0 && static_cast<unsigned int>(rIdx) < n_reactants &&
-			    mappingSets != nullptr && mappingSets[rIdx] != nullptr) {
-				for (int exIdx : mv->getExcludedMappingIndices()) {
-					if (exIdx >= 0 &&
-					    static_cast<unsigned int>(exIdx) < mappingSets[rIdx]->getNumOfMappings()) {
-						Mapping *exMp = mappingSets[rIdx]->get(static_cast<unsigned int>(exIdx));
-						if (exMp != nullptr && exMp->getMolecule() != nullptr) {
-							auto it = origToIdx.find(exMp->getMolecule());
-							if (it != origToIdx.end()) {
-								excludedShadows.insert(shadowMols[it->second].get());
-							}
+		if (!mv->isMoveConnected()) {
+			s1->setShadowCompartment(dstComp);
+			continue;
+		}
+		std::unordered_set<Molecule *> excludedShadows;
+		int rIdx = mv->getReactantIndex();
+		if (rIdx < 0 && r < n_reactants) {
+			rIdx = static_cast<int>(r);
+		}
+		if (rIdx >= 0 && static_cast<unsigned int>(rIdx) < n_reactants &&
+		    mappingSets != nullptr && mappingSets[rIdx] != nullptr) {
+			for (int exIdx : mv->getExcludedMappingIndices()) {
+				if (exIdx >= 0 &&
+				    static_cast<unsigned int>(exIdx) < mappingSets[rIdx]->getNumOfMappings()) {
+					Mapping *exMp = mappingSets[rIdx]->get(static_cast<unsigned int>(exIdx));
+					if (exMp != nullptr && exMp->getMolecule() != nullptr) {
+						auto it = origToIdx.find(exMp->getMolecule());
+						if (it != origToIdx.end()) {
+							excludedShadows.insert(shadowMols[it->second].get());
 						}
 					}
 				}
 			}
-			// Bounded BFS matching MoveTransformation::apply: do not cross
-			// explicit reactant molecules or compartment boundaries.
-			std::queue<Molecule *> bfsQ;
-			std::unordered_set<Molecule *> bfsVis;
-			bfsQ.push(s1);
-			bfsVis.insert(s1);
-			s1->setShadowCompartment(mv->getNewCompartment());
-			while (!bfsQ.empty()) {
-				Molecule *curr = bfsQ.front();
-				bfsQ.pop();
-				const int nComps = curr->getMoleculeType()->getNumOfComponents();
-				for (int c = 0; c < nComps; ++c) {
-					if (!curr->isBindingSiteBonded(c)) continue;
-					Molecule *partner = curr->getBondedMolecule(c);
-					if (partner == nullptr || !partner->isAlive()) continue;
-					if (!bfsVis.insert(partner).second) continue;
-					if (excludedShadows.count(partner) != 0) continue;
-					if (partner->getCompartment() != srcComp) continue;
-					movedShadows.emplace_back(partner, partner->getCompartment());
-					partner->setShadowCompartment(mv->getNewCompartment());
-					bfsQ.push(partner);
+		}
+		// Surface transport (MoveConnected onto a 2D compartment): mirror the
+		// whole-complex compartment remapping performed in transform().
+		if (dstComp != nullptr && dstComp->getSpatialDimensions() == 2) {
+			list<Molecule *> connected;
+			s1->traverseBondedNeighborhood(connected, ReactionClass::NO_LIMIT);
+			Compartment *srcSurf = srcComp;
+			if (srcSurf == nullptr || srcSurf->getSpatialDimensions() != 2) {
+				srcSurf = nullptr;
+				for (Molecule *cm : connected) {
+					if (cm != nullptr && cm->getCompartment() != nullptr &&
+					    cm->getCompartment()->getSpatialDimensions() == 2) {
+						srcSurf = cm->getCompartment();
+						break;
+					}
 				}
 			}
-		} else {
-			s1->setShadowCompartment(mv->getNewCompartment());
+			System *sys = s1->getMoleculeType() != nullptr
+				? s1->getMoleculeType()->getSystem()
+				: nullptr;
+			auto compMap = buildSurfaceTransportMap(sys, srcSurf, dstComp);
+			if (!compMap.empty()) {
+				for (Molecule *cm : connected) {
+					if (cm == nullptr) continue;
+					if (cm != s1 && excludedShadows.count(cm) != 0) continue;
+					auto itMap = compMap.find(cm->getCompartment());
+					if (itMap != compMap.end() && itMap->second != cm->getCompartment()) {
+						if (cm != s1) movedShadows.emplace_back(cm, cm->getCompartment());
+						cm->setShadowCompartment(itMap->second);
+					}
+				}
+				continue;
+			}
+		}
+		if (srcComp == dstComp) {
+			s1->setShadowCompartment(dstComp);
+			continue;
+		}
+		// Bounded BFS matching MoveTransformation::apply: do not cross
+		// explicit reactant molecules or compartment boundaries.
+		std::queue<Molecule *> bfsQ;
+		std::unordered_set<Molecule *> bfsVis;
+		bfsQ.push(s1);
+		bfsVis.insert(s1);
+		s1->setShadowCompartment(dstComp);
+		while (!bfsQ.empty()) {
+			Molecule *curr = bfsQ.front();
+			bfsQ.pop();
+			const int nComps = curr->getMoleculeType()->getNumOfComponents();
+			for (int c = 0; c < nComps; ++c) {
+				if (!curr->isBindingSiteBonded(c)) continue;
+				Molecule *partner = curr->getBondedMolecule(c);
+				if (partner == nullptr || !partner->isAlive()) continue;
+				if (!bfsVis.insert(partner).second) continue;
+				if (excludedShadows.count(partner) != 0) continue;
+				if (partner->getCompartment() != srcComp) continue;
+				movedShadows.emplace_back(partner, partner->getCompartment());
+				partner->setShadowCompartment(dstComp);
+				bfsQ.push(partner);
+			}
 		}
 	}
 	for (const auto &entry : deferredShadowBindings) {

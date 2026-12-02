@@ -108,6 +108,8 @@ def lower_fast_reactions(model: SBMLModel) -> Dict[str, FastReactionOutcome]:
         for component in _fast_reaction_components(fast):
             if len(component) < 2:
                 continue
+            if any(_reaction_id_is_referenced(model, rxn.id) for rxn in component):
+                continue
             coupled_outcomes = _reduce_coupled_linear_fast_component(model, component)
             if coupled_outcomes is not None:
                 for rxn_id, outcome in coupled_outcomes.items():
@@ -187,6 +189,61 @@ def _reaction_species_ids(reaction: SBMLReaction) -> Tuple[str, ...]:
     )
 
 
+def _reaction_id_is_referenced(model: SBMLModel, reaction_id: str) -> bool:
+    """Return True when *reaction_id* appears as a symbol in model math."""
+    rid = str(reaction_id or "").strip()
+    if not rid:
+        return False
+    pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(rid)}(?![A-Za-z0-9_])(?!\s*\()")
+    for rule in model.rules:
+        if rule.math and pattern.search(str(rule.math)):
+            return True
+    for assignment in model.initial_assignments:
+        if assignment.math and pattern.search(str(assignment.math)):
+            return True
+    for event in model.events:
+        for expr in (event.trigger, event.delay, event.priority):
+            if expr and pattern.search(str(expr)):
+                return True
+        for assign in event.assignments:
+            expr = (
+                assign.get("math", "")
+                if isinstance(assign, Mapping)
+                else getattr(assign, "math", "")
+            )
+            if expr and pattern.search(str(expr)):
+                return True
+    for fn in model.function_definitions.values():
+        args = {str(arg) for arg in (getattr(fn, "arguments", None) or ())}
+        if rid in args:
+            continue
+        expr = str(getattr(fn, "math", "") or "")
+        if expr and pattern.search(expr):
+            return True
+    for other in model.reactions.values():
+        if other.id == rid:
+            continue
+        law = other.kinetic_law
+        local_params = (
+            law.get("localParameters", [])
+            if isinstance(law, Mapping)
+            else getattr(law, "local_parameters", [])
+        ) or ()
+        local_ids = {
+            str(p.get("id", "") if isinstance(p, Mapping) else getattr(p, "id", ""))
+            for p in local_params
+        }
+        if rid not in local_ids:
+            math_text = _kinetic_law_math(other)
+            if math_text and pattern.search(math_text):
+                return True
+        for ref in (*other.reactants, *other.products):
+            smath = str(getattr(ref, "stoichiometry_math", "") or "")
+            if smath and pattern.search(smath):
+                return True
+    return False
+
+
 def _reduce_fast_reaction(
     model: SBMLModel,
     reaction: SBMLReaction,
@@ -197,6 +254,10 @@ def _reduce_fast_reaction(
     def refuse(reason: str) -> FastReactionOutcome:
         return FastReactionOutcome(reaction.id, False, reason=reason)
 
+    if _reaction_id_is_referenced(model, reaction.id):
+        return refuse(
+            f'fast reaction "{reaction.id}" is referenced by id in a model expression'
+        )
     if reaction.multi_intra_species:
         return refuse("the fast reaction is an intra-species reaction")
     reactants = [
@@ -1534,6 +1595,20 @@ def _reduce_to_completion(
     produced_amount = _species_amount(model, produced_species)
     if consumed_amount is None or produced_amount is None:
         return refuse("the fast reaction's species have no usable initial amount")
+    for factor_sid in term.species_ids:
+        if factor_sid == consumed:
+            continue
+        factor_species = model.species.get(factor_sid)
+        factor_amount = (
+            _species_amount(model, factor_species)
+            if factor_species is not None
+            else None
+        )
+        if factor_amount is None or factor_amount <= 0:
+            return refuse(
+                f'the fast reaction\'s rate vanishes because species "{factor_sid}" '
+                "starts at zero"
+            )
     # The reaction's extent follows from the consumed species' amount and its
     # own conversion factor, and the produced species' amount follows from the
     # extent and *its* conversion factor (SBML Level 3 Version 2 Core,
@@ -1663,7 +1738,7 @@ def _reduce_to_balance(
     for species in (pinned_species, other_species):
         if species.constant:
             return refuse(f'species "{species.id}" is constant')
-        if species.conversion_factor:
+        if species.conversion_factor or getattr(model, "conversion_factor", None):
             return refuse(f'species "{species.id}" declares a conversion factor')
         if not (species.initial_amount_set or species.initial_concentration_set):
             return refuse(f'species "{species.id}" has no initial value')
@@ -1742,12 +1817,30 @@ def _reduce_to_balance(
     substance_units = pinned_species.has_only_substance_units
 
     # The slow reactions' contribution to the fast subsystem's conserved
-    # combination, scaled by the balance's stiffness.
+    # combination, scaled by the balance's stiffness.  ``stiffness / volume``
+    # is the Jacobian eigenvalue dv/d(extent) along the fast reaction coordinate;
+    # pseudo steady state requires a strictly attracting equilibrium (< 0).
     stiffness = pinned_coefficient * pinned_signed - other_coefficient * other_signed
     if stiffness == 0:
         return refuse(
             "the fast reaction's balance does not constrain the slow dynamics"
         )
+    if stiffness > 0:
+        return refuse(
+            "the fast reaction's algebraic balance is unstable (repelling eigenvalue)"
+        )
+    for other in model.reactions.values():
+        if other.id == reaction.id:
+            continue
+        for reference in (*other.reactants, *other.products):
+            if (
+                reference.species in {pinned_id, other_id}
+                and reference.variable_stoichiometry
+            ):
+                return refuse(
+                    f'slow reaction "{other.id}" has variable stoichiometry for '
+                    f'"{reference.species}"'
+                )
     terms_expression = _slow_invariant_expression(
         model,
         reaction,
@@ -1840,6 +1933,12 @@ def _slow_invariant_expression(
     for other in model.reactions.values():
         if other.id == reaction.id:
             continue
+        for reference in (*other.reactants, *other.products):
+            if (
+                reference.species in {pinned_id, other_id}
+                and reference.variable_stoichiometry
+            ):
+                return None
         pinned_coefficient = _signed_stoichiometry(other, pinned_id)
         other_coefficient = _signed_stoichiometry(other, other_id)
         weight = pinned_signed * other_coefficient - other_signed * pinned_coefficient

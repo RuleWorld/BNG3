@@ -2127,7 +2127,22 @@ void System::replenishFixedSpecies() {
 				for (int c = 0; c < nComps && c < static_cast<int>(spec.componentStates.size()); ++c) {
 					fresh->setComponentState(c, spec.componentStates[static_cast<size_t>(c)]);
 				}
+				if (isUsingComplex()) {
+					Complex *complex = fresh->getComplex();
+					if (complex != nullptr) {
+						complex->unsetCanonical();
+					}
+				}
 				mt->addMoleculeToRunningSystem(fresh);
+				if (onTheFlyObservables && isUsingComplex() && !speciesObservables.empty()) {
+					Complex *complex = fresh->getComplex();
+					if (complex != nullptr && complex->isAlive()) {
+						for (Observable *obs : speciesObservables) {
+							int m = obs->isObservable(complex);
+							if (m > 0) obs->add(m);
+						}
+					}
+				}
 				updated = true;
 				current++;
 			}
@@ -2138,6 +2153,15 @@ void System::replenishFixedSpecies() {
 				for (int j = mt->getMoleculeCount() - 1; j >= 0; j--) {
 					Molecule *excess = mt->getMolecule(j);
 					if (matchesSpec(excess)) {
+						if (onTheFlyObservables && isUsingComplex() && !speciesObservables.empty()) {
+							Complex *complex = excess->getComplex();
+							if (complex != nullptr && complex->isAlive()) {
+								for (Observable *obs : speciesObservables) {
+									int m = obs->isObservable(complex);
+									if (m > 0) obs->subtract(m);
+								}
+							}
+						}
 						mt->removeMoleculeFromRunningSystem(excess);
 						removed = true;
 						updated = true;

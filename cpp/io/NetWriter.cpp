@@ -4166,7 +4166,24 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
                 const auto canonIt = builtinCanonicalName.find(rateExpr->name());
                 out << (canonIt != builtinCanonicalName.end() ? canonIt->second : rateExpr->name());
                 for (const auto& arg : rateExpr->args()) {
-                    out << " " << formatNetExpression(arg, model);
+                    const std::string rendered = formatNetExpression(arg, model);
+                    std::string compacted;
+                    compacted.reserve(rendered.size());
+                    bool inQuote = false;
+                    char quoteChar = '\0';
+                    for (char ch : rendered) {
+                        if (!inQuote && (ch == '"' || ch == '\'')) {
+                            inQuote = true;
+                            quoteChar = ch;
+                            compacted.push_back(ch);
+                        } else if (inQuote) {
+                            compacted.push_back(ch);
+                            if (ch == quoteChar) inQuote = false;
+                        } else if (std::isspace(static_cast<unsigned char>(ch)) == 0) {
+                            compacted.push_back(ch);
+                        }
+                    }
+                    out << " " << compacted;
                 }
             } else if (rateExpr.has_value() &&
                        (rateExpr->kind() == ast::ExpressionKind::Function ||
@@ -4581,8 +4598,10 @@ ast::Expression lowerCompoundSaturatingMacros(
         "Unsupported compound rate expression containing implicit-reactant Sat/MM/Hill");
 }
 
-bool expressionUsesUnsupportedParticleRateFeature(
-    const ast::Expression& expr, const ast::Model& model) {
+bool expressionUsesUnsupportedParticleRateFeatureImpl(
+    const ast::Expression& expr,
+    const ast::Model& model,
+    std::unordered_set<std::string>& visitedParams) {
     using Kind = ast::ExpressionKind;
     if (expr.kind() == Kind::TableFunction) return true;
     if (expr.kind() == Kind::Identifier || expr.kind() == Kind::Function ||
@@ -4598,16 +4617,39 @@ bool expressionUsesUnsupportedParticleRateFeature(
             expr.args().empty()) {
             return true;
         }
-        if (!model.getParameters().contains(name)) {
+        if (expr.args().empty() && model.getParameters().contains(name)) {
+            if (model.getParameters().isTimeDependent(name)) return true;
+            if (visitedParams.insert(name).second) {
+                const auto& param = model.getParameters().get(name);
+                if (expressionUsesUnsupportedParticleRateFeatureImpl(
+                        param.getExpression(), model, visitedParams)) {
+                    return true;
+                }
+                const auto expandedParam = ast::partialEvaluate(
+                    param.getExpression(), model.getFunctions());
+                if (expressionUsesUnsupportedParticleRateFeatureImpl(
+                        expandedParam, model, visitedParams)) {
+                    return true;
+                }
+            }
+        } else if (!model.getParameters().contains(name)) {
             for (const auto& obs : model.getObservables()) {
                 if (obs.getName() == name) return true;
             }
         }
     }
     for (const auto& child : expr.args()) {
-        if (expressionUsesUnsupportedParticleRateFeature(child, model)) return true;
+        if (expressionUsesUnsupportedParticleRateFeatureImpl(child, model, visitedParams)) {
+            return true;
+        }
     }
     return false;
+}
+
+bool expressionUsesUnsupportedParticleRateFeature(
+    const ast::Expression& expr, const ast::Model& model) {
+    std::unordered_set<std::string> visitedParams;
+    return expressionUsesUnsupportedParticleRateFeatureImpl(expr, model, visitedParams);
 }
 
 } // namespace
@@ -4734,16 +4776,48 @@ std::optional<ast::Expression> parseRateLawExpression(
     }
 
     // Support .net space-separated special rate laws: "Sat k1 k2", "MM kcat Km", "Hill Vmax Kh n"
+    // Split arguments on whitespace only at parenthesis depth 0 so compound arguments
+    // like "Sat k1 (K1 + K2)" or "Sat (k1 + k2) K1" stay intact.
     std::string lower = toLowerAscii(trimmed);
     for (const char* kw : {"sat", "mm", "hill"}) {
         const std::size_t kwLen = std::char_traits<char>::length(kw);
         if (lower.rfind(kw, 0) == 0 && trimmed.size() > kwLen &&
             std::isspace(static_cast<unsigned char>(trimmed[kwLen])) != 0) {
-            std::istringstream iss(trimmed.substr(kwLen));
-            std::string tok;
+            const std::string rest = trimmed.substr(kwLen);
             std::vector<std::string> toks;
-            while (iss >> tok) toks.push_back(tok);
-            if (!toks.empty() && toks.front().front() != '(') {
+            std::size_t pos = 0;
+            const std::size_t n = rest.size();
+            while (pos < n) {
+                while (pos < n && std::isspace(static_cast<unsigned char>(rest[pos])) != 0) {
+                    ++pos;
+                }
+                if (pos >= n) break;
+                const std::size_t start = pos;
+                int depth = 0;
+                bool inQuote = false;
+                char quoteChar = '\0';
+                while (pos < n) {
+                    const char ch = rest[pos];
+                    if (!inQuote && (ch == '"' || ch == '\'')) {
+                        inQuote = true;
+                        quoteChar = ch;
+                    } else if (inQuote) {
+                        if (ch == quoteChar) inQuote = false;
+                    } else if (ch == '(') {
+                        ++depth;
+                    } else if (ch == ')') {
+                        if (depth > 0) --depth;
+                    } else if (depth == 0 && std::isspace(static_cast<unsigned char>(ch)) != 0) {
+                        break;
+                    }
+                    ++pos;
+                }
+                toks.push_back(rest.substr(start, pos - start));
+            }
+            const bool alreadyParenthesizedCall =
+                toks.size() == 1 && !toks.front().empty() &&
+                toks.front().front() == '(' && toks.front().back() == ')';
+            if (!toks.empty() && !alreadyParenthesizedCall) {
                 std::ostringstream norm;
                 norm << trimmed.substr(0, kwLen) << "(";
                 for (std::size_t i = 0; i < toks.size(); ++i) {
@@ -4801,6 +4875,11 @@ ParticleReactionSpec lowerParticleReaction(
     if (rateLaw.find("|local:") != std::string::npos) {
         throw std::runtime_error(
             formatName + " export does not support local functional rate laws");
+    }
+
+    if (NetWriter::dynamicUnitConversionExpression(rxn, model, network).has_value()) {
+        throw std::runtime_error(
+            formatName + " export does not support dynamic compartment volumes");
     }
 
     double statFactor = rxn.getFactor();

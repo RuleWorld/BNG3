@@ -685,13 +685,20 @@ double LocalFunction::evaluateOn(Complex *c) {
 //type-II values (and the DOR rate factors derived from them) follow the
 //observable instead of going stale (ruleworld/nfsim#104).
 void LocalFunction::refreshTypeIIValues() {
-	for(int i=0; i<n_typeIImolecules; i++) {
-		MoleculeType *mt = typeII_mol[i];
-		if(mt==0) continue;
-		for(int m=0; m<mt->getMoleculeCount(); m++) {
+	if (p == NULL || system == NULL) return;
+	std::set<int> refreshedComplexes;
+	for (MoleculeType *mt : typeI_mol) {
+		if (mt == 0) continue;
+		for (int m = 0; m < mt->getMoleculeCount(); m++) {
 			Molecule *mol = mt->getMolecule(m);
-			if(mol!=0 && mol->isAlive()) {
+			if (mol == 0 || !mol->isAlive()) continue;
+			if (isEverEvaluatedOnSpeciesScope && system->isUsingComplex()) {
+				const int complexId = mol->getComplexID();
+				if (complexId >= 0 && !refreshedComplexes.insert(complexId).second) continue;
 				this->evaluateOn(mol, LocalFunction::SPECIES);
+			} else {
+				this->evaluateOn(mol, isEverEvaluatedOnSpeciesScope ?
+					LocalFunction::SPECIES : LocalFunction::MOLECULE);
 			}
 		}
 	}

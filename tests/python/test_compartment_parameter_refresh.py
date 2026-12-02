@@ -12,6 +12,7 @@ def _volume_model(vbase="1", vcell="2 * Vbase", *, actions=""):
   begin parameters
     Vbase = {vbase} [fL]
     Vcell = {vcell} [fL]
+    Vrate = 0.1 [fL/second]
     k = 1e-9 [M/second]
   end parameters
   begin compartments
@@ -256,7 +257,7 @@ def test_setvolume_action_overrides_dynamic_expression_for_later_parameter_updat
     source.write_text(
         _volume_model(
             vbase="1",
-            vcell="Vbase + 0.1 * time()",
+            vcell="Vbase + Vrate * time()",
             actions=actions,
         )
     )

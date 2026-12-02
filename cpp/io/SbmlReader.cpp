@@ -470,7 +470,7 @@ std::string mathExpression(
         return args.size() > 1 ? parenthesized(join(args, "+")) : join(args, "+");
     }
     if (op == "times") {
-        return join(args, "*");
+        return args.size() > 1 ? parenthesized(join(args, "*")) : join(args, "*");
     }
     if (op == "divide" && args.size() == 2) {
         return parenthesized(args[0] + "/" + args[1]);
@@ -601,15 +601,24 @@ bool trySplitPowerFactor(const std::string& candidate,
     }
 }
 
+void flattenMultiplicativeFactors(
+    const std::string& expr, std::vector<std::string>& out) {
+    const auto trimmed = trim(expr);
+    const auto unwrapped = stripOuterParens(trimmed);
+    const auto parts = splitTopLevel(unwrapped, '*');
+    if (parts.size() > 1) {
+        for (const auto& part : parts) {
+            flattenMultiplicativeFactors(part, out);
+        }
+    } else if (!trimmed.empty()) {
+        out.push_back(trimmed);
+    }
+}
+
 std::string stripReactantFactors(
     const std::string& expression, const std::vector<std::string>& reactants) {
-    std::string unwrapped = stripOuterParens(expression);
-    auto factors = splitTopLevel(unwrapped, '*');
-    while (factors.size() == 1) {
-        const auto inner = stripOuterParens(factors[0]);
-        if (inner == trim(factors[0])) break;
-        factors = splitTopLevel(inner, '*');
-    }
+    std::vector<std::string> factors;
+    flattenMultiplicativeFactors(expression, factors);
     std::map<std::string, std::size_t> required;
     for (const auto& reactant : reactants) {
         ++required[reactant];

@@ -11,6 +11,37 @@
 #include <set>
 using namespace BNGcore;
 
+namespace {
+
+int compareNodeTypesStrict(const NodeType& a, const NodeType& b) {
+    if (a.get_type_name() != b.get_type_name()) {
+        return a.get_type_name() < b.get_type_name() ? -1 : 1;
+    }
+    const bool aHasParent = (!(a == ENTITY_NODE_TYPE) && a < ENTITY_NODE_TYPE) ||
+                            (!(a == LINK_NODE_TYPE) && a < LINK_NODE_TYPE);
+    const bool bHasParent = (!(b == ENTITY_NODE_TYPE) && b < ENTITY_NODE_TYPE) ||
+                            (!(b == LINK_NODE_TYPE) && b < LINK_NODE_TYPE);
+    if (aHasParent != bHasParent) {
+        return aHasParent ? 1 : -1;
+    }
+    if (aHasParent && bHasParent) {
+        const auto& aParent = a.get_parent_type().get_type_name();
+        const auto& bParent = b.get_parent_type().get_type_name();
+        if (aParent != bParent) {
+            return aParent < bParent ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+int compareStatesStrict(const State& a, const State& b) {
+    if (a.less(b)) return -1;
+    if (b.less(a)) return 1;
+    return 0;
+}
+
+} // namespace
+
 
 // Constructor
 PatternGraph::PatternGraph ( )
@@ -341,7 +372,9 @@ PatternGraph::get_BNG2_string ( ) const
     auto countBonds = []( const Node* comp ) -> int {
         int bonds = 0;
         for ( auto it = comp->edges_out_begin(); it != comp->edges_out_end(); ++it )
-            if ( (*it)->get_type() < LINK_NODE_TYPE && (*it)->get_state() == BOUND_STATE )
+            if ( (*it)->get_type() < LINK_NODE_TYPE &&
+                 !(*it)->get_state().is_wildcard() &&
+                 (*it)->get_state() == BOUND_STATE )
                 ++bonds;
         return bonds;
     };
@@ -355,10 +388,12 @@ PatternGraph::get_BNG2_string ( ) const
         // Sort by: name, state, bond count (desc), index
         std::sort( comps.begin(), comps.end(),
             [&countBonds]( const Node* a, const Node* b ) -> bool {
-                if ( !(a->get_type() == b->get_type()) )
-                    return a->get_type().less( b->get_type() );
-                if ( !(a->get_state() == b->get_state()) )
-                    return a->get_state().less( b->get_state() );
+                const int typeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
+                if ( typeCmp != 0 )
+                    return typeCmp < 0;
+                const int stateCmp = compareStatesStrict( a->get_state(), b->get_state() );
+                if ( stateCmp != 0 )
+                    return stateCmp < 0;
                 int ab = countBonds(a), bb = countBonds(b);
                 if ( ab != bb ) return ab > bb;
                 return a->get_index() < b->get_index();
@@ -369,8 +404,9 @@ PatternGraph::get_BNG2_string ( ) const
     std::sort( root_molecules.begin(), root_molecules.end(),
         [&getSortedComponents, &countBonds]( const Node* a, const Node* b ) -> bool {
             // 1. Molecule name (lexical)
-            if ( !(a->get_type() == b->get_type()) )
-                return a->get_type().less( b->get_type() );
+            const int molTypeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
+            if ( molTypeCmp != 0 )
+                return molTypeCmp < 0;
             // 2. Number of component children
             auto ac = getSortedComponents(a);
             auto bc = getSortedComponents(b);
@@ -380,11 +416,13 @@ PatternGraph::get_BNG2_string ( ) const
             for ( std::size_t i = 0; i < ac.size(); ++i )
             {
                 // Name
-                if ( !(ac[i]->get_type() == bc[i]->get_type()) )
-                    return ac[i]->get_type().less( bc[i]->get_type() );
+                const int compTypeCmp = compareNodeTypesStrict( ac[i]->get_type(), bc[i]->get_type() );
+                if ( compTypeCmp != 0 )
+                    return compTypeCmp < 0;
                 // State
-                if ( !(ac[i]->get_state() == bc[i]->get_state()) )
-                    return ac[i]->get_state().less( bc[i]->get_state() );
+                const int compStateCmp = compareStatesStrict( ac[i]->get_state(), bc[i]->get_state() );
+                if ( compStateCmp != 0 )
+                    return compStateCmp < 0;
                 // Bond count (descending — more bonds first)
                 int ab = countBonds(ac[i]), bb = countBonds(bc[i]);
                 if ( ab != bb ) return ab > bb;
@@ -461,7 +499,9 @@ PatternGraph::get_BNG2_string ( std::vector<std::string>& moleculeCompartments )
     auto countBonds = []( const Node* comp ) -> int {
         int bonds = 0;
         for ( auto it = comp->edges_out_begin(); it != comp->edges_out_end(); ++it )
-            if ( (*it)->get_type() < LINK_NODE_TYPE && (*it)->get_state() == BOUND_STATE )
+            if ( (*it)->get_type() < LINK_NODE_TYPE &&
+                 !(*it)->get_state().is_wildcard() &&
+                 (*it)->get_state() == BOUND_STATE )
                 ++bonds;
         return bonds;
     };
@@ -473,10 +513,12 @@ PatternGraph::get_BNG2_string ( std::vector<std::string>& moleculeCompartments )
                 comps.push_back( *it );
         std::sort( comps.begin(), comps.end(),
             [&countBonds]( const Node* a, const Node* b ) -> bool {
-                if ( !(a->get_type() == b->get_type()) )
-                    return a->get_type().less( b->get_type() );
-                if ( !(a->get_state() == b->get_state()) )
-                    return a->get_state().less( b->get_state() );
+                const int typeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
+                if ( typeCmp != 0 )
+                    return typeCmp < 0;
+                const int stateCmp = compareStatesStrict( a->get_state(), b->get_state() );
+                if ( stateCmp != 0 )
+                    return stateCmp < 0;
                 int ab = countBonds(a), bb = countBonds(b);
                 if ( ab != bb ) return ab > bb;
                 return a->get_index() < b->get_index();
@@ -486,18 +528,21 @@ PatternGraph::get_BNG2_string ( std::vector<std::string>& moleculeCompartments )
 
     std::sort( root_molecules.begin(), root_molecules.end(),
         [&getSortedComponents, &countBonds]( const Node* a, const Node* b ) -> bool {
-            if ( !(a->get_type() == b->get_type()) )
-                return a->get_type().less( b->get_type() );
+            const int molTypeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
+            if ( molTypeCmp != 0 )
+                return molTypeCmp < 0;
             auto ac = getSortedComponents(a);
             auto bc = getSortedComponents(b);
             if ( ac.size() != bc.size() )
                 return ac.size() < bc.size();
             for ( std::size_t i = 0; i < ac.size(); ++i )
             {
-                if ( !(ac[i]->get_type() == bc[i]->get_type()) )
-                    return ac[i]->get_type().less( bc[i]->get_type() );
-                if ( !(ac[i]->get_state() == bc[i]->get_state()) )
-                    return ac[i]->get_state().less( bc[i]->get_state() );
+                const int compTypeCmp = compareNodeTypesStrict( ac[i]->get_type(), bc[i]->get_type() );
+                if ( compTypeCmp != 0 )
+                    return compTypeCmp < 0;
+                const int compStateCmp = compareStatesStrict( ac[i]->get_state(), bc[i]->get_state() );
+                if ( compStateCmp != 0 )
+                    return compStateCmp < 0;
                 int ab = countBonds(ac[i]), bb = countBonds(bc[i]);
                 if ( ab != bb ) return ab > bb;
             }
@@ -918,32 +963,41 @@ PatternGraph::computeFingerprint ( ) const
                   bondIter != comp->edges_out_end(); ++bondIter )
             {
                 Node* bond = *bondIter;
-                if ( bond->get_state() == BOUND_STATE )
+                if ( bond->get_state().is_wildcard() ||
+                     bond->get_state().get_BNG2_string() == "!" + WILDCARD_STRING )
                 {
-                    // Find partner component (other in-edge of bond node)
-                    for ( node_const_iter_t partnerIter = bond->edges_in_begin();
-                          partnerIter != bond->edges_in_end(); ++partnerIter )
+                    // Wildcard bond (!?): must be checked before BOUND_STATE
+                    // because LabelState::operator== treats "?" as matching all states.
+                    sig += "!?";
+                }
+                else if ( bond->get_state() == BOUND_STATE )
+                {
+                    if ( bond->in_degree() < 2 )
                     {
-                        Node* partner = *partnerIter;
-                        if ( partner == comp ) continue;
-                        // Get partner's parent molecule (in-edge of partner component)
-                        for ( node_const_iter_t pmIter = partner->edges_in_begin();
-                              pmIter != partner->edges_in_end(); ++pmIter )
+                        sig += "!+";
+                    }
+                    else
+                    {
+                        // Find partner component (other in-edge of bond node)
+                        for ( node_const_iter_t partnerIter = bond->edges_in_begin();
+                              partnerIter != bond->edges_in_end(); ++partnerIter )
                         {
-                            sig += "!" + (*pmIter)->get_type().get_type_name()
-                                 + "." + partner->get_type().get_type_name();
-                            break;
+                            Node* partner = *partnerIter;
+                            if ( partner == comp ) continue;
+                            // Get partner's parent molecule (in-edge of partner component)
+                            for ( node_const_iter_t pmIter = partner->edges_in_begin();
+                                  pmIter != partner->edges_in_end(); ++pmIter )
+                            {
+                                sig += "!" + (*pmIter)->get_type().get_type_name()
+                                     + "." + partner->get_type().get_type_name();
+                                break;
+                            }
                         }
                     }
                 }
                 else if ( bond->get_state() == UNBOUND_STATE )
                 {
                     // Explicitly unbound — no suffix needed (default)
-                }
-                // Wildcard bonds in patterns: mark them
-                else
-                {
-                    sig += "!?";
                 }
             }
 

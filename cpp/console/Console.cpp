@@ -29,6 +29,11 @@ std::string lowercase(std::string s) {
     return s;
 }
 
+struct ActionClearGuard {
+    ast::Model& model;
+    ~ActionClearGuard() { model.getActions().clear(); }
+};
+
 } // namespace
 
 void Console::printHelp() {
@@ -162,6 +167,7 @@ bool Console::handleCommand(const std::string& line,
         try {
             auto loaded = parser::parseModelFromFile(filePath);
             if (loaded) {
+                loaded->getActions().clear();
                 model = std::move(loaded);
                 sourcePath = filePath;
                 std::cout << "Model loaded from " << filePath << "\n";
@@ -186,13 +192,14 @@ bool Console::handleCommand(const std::string& line,
         const std::string wrappedBngl = "begin actions\n" + trimmed + "\n" + "end actions\n";
         auto tempModel = parser::parseModel(wrappedBngl);
         if (tempModel && !tempModel->getActions().empty()) {
-            // Transfer actions to the real model temporarily
+            // Isolate this console command from any pre-existing file actions
+            // and always clear the queue even if execution throws.
+            model->getActions().clear();
+            ActionClearGuard clearGuard{*model};
             for (auto& act : tempModel->getActions()) {
                 model->addAction(std::move(act));
             }
             actions::ActionDispatch::execute(*model, sourcePath, verbose);
-            // Actions are consumed during execute, so just clear them
-            model->getActions().clear();
         } else {
             std::cerr << "ERROR: Could not parse command: " << trimmed << "\n";
         }
@@ -205,6 +212,9 @@ bool Console::handleCommand(const std::string& line,
 
 void Console::run(std::unique_ptr<ast::Model> model,
                   const std::filesystem::path& sourcePath, bool verbose) {
+    if (model) {
+        model->getActions().clear();
+    }
     std::filesystem::path currentSourcePath = sourcePath;
     std::cout << "BioNetGen C++ Interactive Console\n";
     std::cout << "Type 'help' for available commands, 'quit' to exit.\n\n";
