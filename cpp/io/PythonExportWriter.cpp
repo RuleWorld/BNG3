@@ -366,7 +366,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    " << std::setprecision(17) << paramValues[i] << ",";
         py << "  # " << sanitizePyComment(paramNames[i]) << "\n";
     }
-    py << "])\n\n";
+    py << "], dtype=float)\n\n";
 
     // ===== Species names and initial conditions =====
     py << "# Species names\n";
@@ -384,7 +384,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    " << std::setprecision(17) << sp.getAmount() << ",";
         py << "  # " << sanitizePyComment(sp.getSpeciesGraph().toString()) << "\n";
     }
-    py << "])\n\n";
+    py << "], dtype=float)\n\n";
 
     // ===== Observable names =====
     py << "# Observable names\n";
@@ -459,7 +459,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     // caller supplies custom parameters without an explicit species_init vector.
     pyFuncs << "def calc_species_init(expressions):\n";
     pyFuncs << "    \"\"\"Calculate initial species populations from expressions.\"\"\"\n";
-    pyFuncs << "    y0 = default_y0.copy()\n";
+    pyFuncs << "    y0 = np.array(default_y0, dtype=float, copy=True)\n";
     {
         const compile::CompiledModel compiledModel(model);
         for (std::size_t i = 0; i < nSpecies; ++i) {

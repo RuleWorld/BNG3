@@ -1950,6 +1950,9 @@ class TrajDiff:
     max_rel_col: str
     l2_rel_err: float
     note: str = ""
+    n_shared_times: int = 0
+    n_ref_times: int = 0
+    n_test_times: int = 0
 
     def summary(self) -> str:
         s = (
@@ -1963,9 +1966,34 @@ COLUMNS_INTERSECT = "intersect"
 COLUMNS_EXACT = "exact"
 COLUMN_MODES = (COLUMNS_INTERSECT, COLUMNS_EXACT)
 
+TIMES_INTERSECT = "intersect"
+TIMES_EXACT = "exact"
+TIME_MODES = (TIMES_INTERSECT, TIMES_EXACT)
+
+
+def _time_column_index(columns: list[str]) -> int:
+    """Identify the designated clock column consistently across comparators.
+
+    Prefer an exact ``"time"`` column so a distinct case-sensitive observable
+    such as ``"Time"`` is never silently discarded as a second clock. Fall back
+    to a unique case-insensitive ``"time"`` column when lowercase ``"time"`` is
+    absent, and finally to column 0.
+    """
+    if "time" in columns:
+        return columns.index("time")
+    lower_matches = [
+        index for index, column in enumerate(columns) if column.lower() == "time"
+    ]
+    if len(lower_matches) == 1:
+        return lower_matches[0]
+    return 0
+
 
 def _observable_columns(columns: list[str]) -> list[str]:
-    return [column for column in columns if column.lower() != "time"]
+    if not columns:
+        return []
+    time_idx = _time_column_index(columns)
+    return [column for index, column in enumerate(columns) if index != time_idx]
 
 
 def _duplicate_columns(columns: list[str]) -> list[str]:
@@ -2000,6 +2028,48 @@ def _column_mismatch_note(ref_cols: list[str], test_cols: list[str], mode: str) 
     return ""
 
 
+def _validate_time_mode(mode: str) -> None:
+    if mode not in TIME_MODES:
+        raise ValueError(
+            f"unknown time mode {mode!r}; expected one of {list(TIME_MODES)}"
+        )
+
+
+def _time_grid_note(
+    rt: np.ndarray, tt: np.ndarray, n_shared: int, mode: str
+) -> tuple[bool, str]:
+    """Check time-grid coverage according to ``mode``.
+
+    Returns ``(ok, note)``. Under ``exact``, every reference and test time point
+    must match one-to-one (preserving start, schedule, and endpoint). Under
+    ``intersect``, at least two shared points are required and any partial-grid
+    coverage is surfaced explicitly in ``note``.
+    """
+    n_ref = len(rt)
+    n_test = len(tt)
+    if mode == TIMES_EXACT:
+        if n_ref < 2 or n_test < 2 or n_ref != n_test or n_shared != n_ref:
+            ref_span = f"[{rt[0]:g}..{rt[-1]:g}]" if n_ref else "[]"
+            test_span = f"[{tt[0]:g}..{tt[-1]:g}]" if n_test else "[]"
+            return (
+                False,
+                f"time grids differ: matched {n_shared} shared points "
+                f"(ref={n_ref} {ref_span}, test={n_test} {test_span})",
+            )
+        return True, ""
+    if n_shared < 2:
+        return (
+            False,
+            f"insufficient shared time points (ref={n_ref}, test={n_test})",
+        )
+    if n_shared < n_ref or n_shared < n_test:
+        return (
+            True,
+            f"partial time grid: {n_shared}/{n_ref} ref, {n_shared}/{n_test} test",
+        )
+    return True, ""
+
+
 def compare_trajectories(
     ref: np.ndarray,
     ref_cols: list[str],
@@ -2009,10 +2079,13 @@ def compare_trajectories(
     rtol: float = 1e-6,
     atol: float = 1e-12,
     columns: str = COLUMNS_INTERSECT,
+    times: str = TIMES_INTERSECT,
 ) -> TrajDiff:
     """Compare two trajectories on their shared or exactly matching columns.
 
-    Aligns on the common time grid (intersection of time points, exact match).
+    Aligns on the time grid according to ``times``: ``intersect`` compares
+    shared time points (reporting partial coverage when grids differ);
+    ``exact`` requires a full one-to-one schedule match including the endpoint.
     Relative error uses max(|ref|, atol) in the denominator so near-zero
     observables don't blow up the metric. ``intersect`` compares only shared
     observable names; ``exact`` first requires equal observable-name sets.
@@ -2020,6 +2093,7 @@ def compare_trajectories(
     modes reject duplicate column names because those values cannot be aligned
     unambiguously.
     """
+    _validate_time_mode(times)
     for side, data, names in (("ref", ref, ref_cols), ("test", test, test_cols)):
         if data.ndim != 2 or data.shape[1] != len(names):
             return TrajDiff(
@@ -2042,18 +2116,22 @@ def compare_trajectories(
     if not common:
         return TrajDiff(False, np.inf, "", np.inf, "no shared observable columns")
 
-    rt = ref[:, ref_cols.index("time")] if "time" in ref_cols else ref[:, 0]
-    tt = test[:, test_cols.index("time")] if "time" in test_cols else test[:, 0]
+    rt = ref[:, _time_column_index(ref_cols)]
+    tt = test[:, _time_column_index(test_cols)]
 
-    # Align on shared time points (tolerant match).
+    # Align on shared time points (symmetric tolerant match).
     ridx, tidx = _align_times(rt, tt)
-    if len(ridx) < 2:
+    time_ok, time_note = _time_grid_note(rt, tt, len(ridx), times)
+    if not time_ok:
         return TrajDiff(
             False,
             np.inf,
             "",
             np.inf,
-            f"insufficient shared time points (ref={len(rt)}, test={len(tt)})",
+            time_note,
+            n_shared_times=len(ridx),
+            n_ref_times=len(rt),
+            n_test_times=len(tt),
         )
 
     worst = 0.0
@@ -2076,17 +2154,37 @@ def compare_trajectories(
 
     l2 = float(np.sqrt(sq_sum / max(n, 1)))
     ok = worst <= rtol
-    return TrajDiff(ok=ok, max_rel_err=worst, max_rel_col=worst_col, l2_rel_err=l2)
+    return TrajDiff(
+        ok=ok,
+        max_rel_err=worst,
+        max_rel_col=worst_col,
+        l2_rel_err=l2,
+        note=time_note,
+        n_shared_times=len(ridx),
+        n_ref_times=len(rt),
+        n_test_times=len(tt),
+    )
+
+
+def _time_tolerance(ta: float, tb: float, tol: float) -> float:
+    return tol + tol * max(abs(float(ta)), abs(float(tb)))
 
 
 def _align_times(a: np.ndarray, b: np.ndarray, tol: float = 1e-9):
-    """Return index arrays into a and b for time points present in both."""
+    """Return one-to-one index arrays into a and b for time points present in both."""
     ai, bi = [], []
     j = 0
+    n_b = len(b)
     for i, ta in enumerate(a):
-        while j < len(b) and b[j] < ta - tol:
+        while j < n_b and b[j] < ta - _time_tolerance(ta, b[j], tol):
             j += 1
-        if j < len(b) and abs(b[j] - ta) <= tol + tol * abs(ta):
+        if j < n_b and abs(b[j] - ta) <= _time_tolerance(ta, b[j], tol):
+            while (
+                j + 1 < n_b
+                and abs(b[j + 1] - ta) <= _time_tolerance(ta, b[j + 1], tol)
+                and abs(b[j + 1] - ta) < abs(b[j] - ta)
+            ):
+                j += 1
             ai.append(i)
             bi.append(j)
             j += 1
@@ -2106,6 +2204,9 @@ class EnsembleDiff:
     worst_z: float
     worst_col: str
     note: str = ""
+    n_shared_times: int = 0
+    n_ref_times: int = 0
+    n_test_times: int = 0
 
     def summary(self) -> str:
         summary = (
@@ -2124,6 +2225,7 @@ def compare_stochastic(
     min_ref_runs: int = 2,
     min_test_runs: int = 2,
     columns: str = COLUMNS_INTERSECT,
+    times: str = TIMES_INTERSECT,
 ) -> EnsembleDiff:
     """Distributional comparison of two stochastic ensembles.
 
@@ -2131,13 +2233,17 @@ def compare_stochastic(
     independent ensemble means using the pooled standard error
     sqrt(SE(ref)^2 + SE(test)^2). Pass if the fraction of violating points is
     <= max_violation_frac (allows for the few tail points expected at 3 sigma
-    over many checks). ``intersect`` compares shared observable names;
-    ``exact`` requires equal observable-name sets. Duplicate names always fail.
+    over many checks). ``columns='intersect'`` compares shared observable names;
+    ``columns='exact'`` requires equal observable-name sets. ``times='intersect'``
+    compares shared time points (reporting partial coverage when grids differ);
+    ``times='exact'`` requires a full one-to-one schedule match. Duplicate names
+    always fail.
     """
     if columns not in COLUMN_MODES:
         raise ValueError(
             f"unknown column mode {columns!r}; expected one of {list(COLUMN_MODES)}"
         )
+    _validate_time_mode(times)
 
     if len(ref_runs) < min_ref_runs or len(test_runs) < min_test_runs:
         return EnsembleDiff(
@@ -2187,7 +2293,7 @@ def compare_stochastic(
                 )
 
         first_data, first_cols = runs[0]
-        time_col = first_cols.index("time") if "time" in first_cols else 0
+        time_col = _time_column_index(first_cols)
         first_time = first_data[:, time_col]
         for index, (data, run_cols) in enumerate(runs[1:], start=1):
             if data.shape == first_data.shape and list(run_cols) == list(first_cols):
@@ -2221,9 +2327,22 @@ def compare_stochastic(
         common = ref_observables
     else:
         common = [c for c in ref_observables if c in test_observables]
-    ridx, tidx = _align_times(rt, tt)
-    if not common or len(ridx) < 2:
+    if not common:
         return EnsembleDiff(False, 0, 0, np.inf, "", note="no shared trajectory")
+    ridx, tidx = _align_times(rt, tt)
+    time_ok, time_note = _time_grid_note(rt, tt, len(ridx), times)
+    if not time_ok:
+        return EnsembleDiff(
+            False,
+            0,
+            0,
+            np.inf,
+            "",
+            note="no shared trajectory" if times == TIMES_INTERSECT else time_note,
+            n_shared_times=len(ridx),
+            n_ref_times=len(rt),
+            n_test_times=len(tt),
+        )
 
     violations = 0
     checked = 0
@@ -2253,6 +2372,10 @@ def compare_stochastic(
         n_points_checked=checked,
         worst_z=worst_z,
         worst_col=worst_col,
+        note=time_note,
+        n_shared_times=len(ridx),
+        n_ref_times=len(rt),
+        n_test_times=len(tt),
     )
 
 
@@ -2263,7 +2386,7 @@ def _ensemble_stats(runs: list[tuple[np.ndarray, list[str]]]):
     if first_data.ndim != 2 or first_data.shape[1] != len(first_cols):
         return None, None, None, None
     cols = list(first_cols)
-    time_col = cols.index("time") if "time" in cols else 0
+    time_col = _time_column_index(cols)
     time = first_data[:, time_col]
     for data, run_cols in runs:
         if (
@@ -2299,23 +2422,46 @@ def check_xml_wellformed(path: str | Path) -> tuple[bool, str]:
         return False, f"XML parse error: {e}"
 
 
-def check_sbml(path: str | Path) -> tuple[bool, str]:
-    """Validate SBML with libsbml if available, else fall back to well-formed."""
+def check_sbml(path: str | Path) -> tuple[bool | None, str]:
+    """Validate SBML syntax and semantic consistency with libsbml.
+
+    Returns ``(True, message)`` when libsbml reports no errors (severity >=
+    ``LIBSBML_SEV_ERROR``) across parsing and ``checkConsistency()``,
+    ``(False, message)`` when parsing or consistency validation finds an error
+    (or when XML is malformed), and ``(None, message)`` when ``libsbml`` is
+    unavailable so callers can distinguish unavailable semantic validation from
+    a passing SBML check.
+    """
     try:
         import libsbml  # type: ignore
     except ImportError:
         ok, msg = check_xml_wellformed(path)
-        return ok, f"{msg} (libsbml absent; well-formedness only)"
+        if not ok:
+            return False, f"{msg} (libsbml absent)"
+        return (
+            None,
+            f"SBML consistency validation unavailable (libsbml absent; XML {msg})",
+        )
     doc = libsbml.readSBML(str(path))
-    n_err = doc.getNumErrors()
-    serious = sum(
-        1
-        for i in range(n_err)
+    if doc.getNumErrors(libsbml.LIBSBML_SEV_FATAL) == 0:
+        doc.checkConsistency()
+    n_diag = doc.getNumErrors()
+    serious = [
+        doc.getError(i)
+        for i in range(n_diag)
         if doc.getError(i).getSeverity() >= libsbml.LIBSBML_SEV_ERROR
-    )
+    ]
     if serious:
-        return False, f"{serious} SBML error(s); first: {doc.getError(0).getMessage()}"
-    return True, f"valid SBML ({n_err} non-fatal notices)"
+        first = serious[0]
+        return (
+            False,
+            f"{len(serious)} SBML error(s); first [{first.getErrorId()}]: "
+            f"{first.getMessage().strip()}",
+        )
+    if doc.getModel() is None:
+        return False, "SBML document contains no model"
+    notices = n_diag - len(serious)
+    return True, f"valid SBML ({notices} non-fatal notices)"
 
 
 def qualify_binomial_marginal(runs, column, *, population, probability, label):

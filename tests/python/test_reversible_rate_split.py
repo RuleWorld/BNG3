@@ -166,12 +166,12 @@ def test_a_hyphenated_species_emits_the_same_rate_rule_as_its_standardized_spell
 
 
 def test_a_source_species_referenced_by_an_id_run_is_not_read_as_parameter_only():
-    # The lowered law is the numeric coefficient ``0.3``; the source law says
+    # The lowered law keeps the symbolic coefficient ``k2``; the source law says
     # the coefficient multiplies the species, so BNGL must supply the reactant
     # factor itself rather than being told the flux is complete.
     rules = _reaction_rules(_decay_model("A-B", "k2*(%s)"))
 
-    assert rules == "R2: @cell:M_A_B() -> 0 0.3"
+    assert rules == "R2: @cell:M_A_B() -> 0 k2"
 
 
 def test_a_hyphenated_species_keeps_its_reactant_factor_in_a_saturating_law():
