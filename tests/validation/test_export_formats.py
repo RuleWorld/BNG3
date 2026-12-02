@@ -110,6 +110,8 @@ def test_xml_wellformed(model_name, api, work_dir):
 def test_sbml_valid(model_name, api, work_dir):
     out = runner.export(model_name, "sbml", work_dir / f"{model_name}.xml")
     ok, msg = compare.check_sbml(out)
+    if ok is None:
+        require_oracle(False, f"SBML validation unavailable [{model_name}]: {msg}")
     assert ok, f"SBML invalid [{model_name}]: {msg}"
 
 
@@ -311,6 +313,7 @@ end actions
         rtol=1e-10,
         atol=1e-12,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         f"{load_action} changed compartment-scaled imported NET dynamics: "
@@ -461,6 +464,7 @@ generate_network({overwrite=>1})
         rtol=1e-6,
         atol=1e-9,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "Network3 trajectory disagrees with analytic A -> B solution: "
@@ -568,6 +572,7 @@ generate_network({overwrite=>1})
         rtol=1e-6,
         atol=1e-9,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "Network3 trajectory disagrees with analytic A -> B solution: "
