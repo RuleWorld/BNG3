@@ -162,3 +162,49 @@ end model
     m_code = (tmp_path / "multi_delay.m").read_text(encoding="utf-8")
     assert "dde23(" in m_code
     assert "delayed_ratelaws = zeros(3, 2)" in m_code
+
+
+@pytest.mark.parametrize("default_tau", [0.0, 0.5])
+def test_python_export_delay_override_crossing_zero(tmp_path: Path, default_tau: float):
+    """Exported Python DDE preserves exact kinetics when delay overrides cross zero."""
+    source = f"""begin model
+begin parameters
+  tau {default_tau}
+  k 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() -> B() k delay=tau
+end reaction rules
+end model
+begin actions
+  generate_network({{overwrite=>1}})
+  writeCPYfile({{t_end=>1,n_steps=>4,atol=>1e-12,rtol=>1e-10}})
+end actions
+"""
+    bngl_path = tmp_path / f"delay_{default_tau}.bngl"
+    bngl_path.write_text(source, encoding="utf-8")
+    bionetgen.load(str(bngl_path)).execute()
+
+    py_code = (tmp_path / f"delay_{default_tau}_pyode.py").read_text(encoding="utf-8")
+    ns = _exec_exported_python(py_code)
+    times = np.linspace(0.0, 1.0, 5)
+    tau_idx = ns["param_names"].index("tau")
+    b_idx = ns["observable_names"].index("B_obs")
+
+    for tau in (0.0, 0.5, 0.75):
+        params = ns["default_parameters"].copy()
+        params[tau_idx] = tau
+        _, _, obs = ns["simulate"](times, parameters=params)
+        expected = 10.0 * (-np.expm1(-0.5 * np.maximum(times - tau, 0.0)))
+        np.testing.assert_allclose(obs[:, b_idx], expected, atol=1e-7, rtol=1e-7)

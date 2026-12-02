@@ -1,4 +1,5 @@
 #include "compile/CompiledModel.hpp"
+#include "compile/LegacyAstLowering.hpp"
 #include "compile/TotalRate.hpp"
 #include "PythonExportWriter.hpp"
 
@@ -295,8 +296,20 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
 
 std::string PythonExportWriter::write(const ast::Model& model, const engine::GeneratedNetwork& network, const Options& opts) {
     const auto rxnDelays = engine::collectConstantReactionDelays(model, network, "Python export");
+    std::vector<bool> rxnHasDelaySlot(network.reactions.size(), false);
+    for (std::size_t r = 0; r < network.reactions.size(); ++r) {
+        if (rxnDelays[r] > 0.0) {
+            rxnHasDelaySlot[r] = true;
+        } else if (network.reactions.all()[r].getDelayExpression()) {
+            const auto expandedDelay = ast::partialEvaluate(
+                *network.reactions.all()[r].getDelayExpression(), model.getFunctions());
+            if (!expandedDelay.getDependencies().empty()) {
+                rxnHasDelaySlot[r] = true;
+            }
+        }
+    }
     const bool hasDelayedRxns = std::any_of(
-        rxnDelays.begin(), rxnDelays.end(), [](double d) { return d > 0.0; });
+        rxnHasDelaySlot.begin(), rxnHasDelaySlot.end(), [](bool v) { return v; });
     requireNoEnergySemantics(model, "Python export");
     compile::requireNoNativeEvents(model, "Python export");
     std::ostringstream py;
@@ -465,6 +478,30 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     pyFuncs << "    y0 = np.array(default_y0, dtype=float, copy=True)\n";
     {
         const compile::CompiledModel compiledModel(model);
+        std::shared_ptr<compile::BNGcoreLoweringContext> ownedLoweringContext;
+        compile::BNGcoreLoweringContext* loweringContextPtr = network.loweringContext.get();
+        if (!loweringContextPtr) {
+            ownedLoweringContext = std::make_shared<compile::BNGcoreLoweringContext>(compiledModel);
+            loweringContextPtr = ownedLoweringContext.get();
+        }
+        std::vector<ast::SpeciesGraph> normalizedSeedGraphs;
+        std::vector<std::string> normalizedSeedLabels;
+        normalizedSeedGraphs.reserve(compiledModel.seeds().size());
+        normalizedSeedLabels.reserve(compiledModel.seeds().size());
+        for (const auto& compiledSeed : compiledModel.seeds()) {
+            auto seedGraph = compile::lowerPatternToSpeciesGraph(
+                compiledSeed.pattern, *loweringContextPtr);
+            if (!compiledSeed.compartment.empty()) {
+                for (auto it = seedGraph.getGraph().begin(); it != seedGraph.getGraph().end(); ++it) {
+                    if ((*it)->in_degree() == 0 && (*it)->get_compartment().empty()) {
+                        (*it)->set_compartment(compiledSeed.compartment);
+                    }
+                }
+            }
+            normalizedSeedLabels.push_back(seedGraph.canonicalLabel());
+            normalizedSeedGraphs.push_back(std::move(seedGraph));
+        }
+
         for (std::size_t i = 0; i < nSpecies; ++i) {
             const auto& sp = network.species.get(i);
             const auto speciesLabel = sp.getSpeciesGraph().canonicalLabel();
@@ -474,12 +511,13 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
             bool allRenderable = true;
             for (std::size_t sIdx = 0; sIdx < model.getSeedSpecies().size(); ++sIdx) {
                 const auto& seed = model.getSeedSpecies()[sIdx];
-                if (seed.getCanonicalLabel() == speciesLabel &&
-                    seed.isConstant() == sp.isConstant() &&
-                    seed.getCompartment() == sp.getCompartment() &&
-                    sp.getSpeciesGraph().graphIsomorphicTo(seed.getGraph())) {
+                const auto& compiledSeed = compiledModel.seeds().at(sIdx);
+                if (normalizedSeedLabels[sIdx] == speciesLabel &&
+                    compiledSeed.constant == sp.isConstant() &&
+                    compiledSeed.compartment == sp.getCompartment() &&
+                    sp.getSpeciesGraph().graphIsomorphicTo(
+                        normalizedSeedGraphs[sIdx].getGraph())) {
                     try {
-                        const auto& compiledSeed = compiledModel.seeds().at(sIdx);
                         const double normalized = engine::NetworkGenerator::normalizeSeedAmount(
                             compiledModel, compiledSeed);
                         matchedNormalizedSum += normalized;
@@ -501,14 +539,58 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
                             hasParamDep = true;
                         }
                         std::string term = renderExprToPython(expanded, paramIndex, obsIndex, helpers);
-                        if (compiledSeed.evaluatedAmount.has_value() &&
-                            std::abs(*compiledSeed.evaluatedAmount) > 0.0 &&
-                            std::abs(normalized - *compiledSeed.evaluatedAmount) >
-                                1e-12 * std::max(1.0, std::abs(normalized))) {
-                            const double unitScale = normalized / *compiledSeed.evaluatedAmount;
-                            std::ostringstream scaleSs;
-                            scaleSs << std::setprecision(17) << unitScale;
-                            term = "(" + term + " * " + scaleSs.str() + ")";
+                        if (compiledSeed.declaredUnit.has_value()) {
+                            auto unitSeed = compiledSeed;
+                            unitSeed.evaluatedAmount = 1.0;
+                            const double unitScale = engine::NetworkGenerator::normalizeSeedAmount(
+                                compiledModel, unitSeed);
+                            std::string scaleExpr;
+                            const auto& unit = *compiledSeed.declaredUnit;
+                            if (unit.dimension.length < 0 && unit.dimension.length >= -3 &&
+                                unit.dimension.substance == 1 && unit.dimension.time == 0 &&
+                                compiledSeed.compartmentId.has_value()) {
+                                const auto compIdx = compiledSeed.compartmentId->value();
+                                const auto& comp = compiledModel.compartments()[compIdx];
+                                if (comp.volume != 0.0 && compIdx < model.getCompartments().size()) {
+                                    const auto& astComp = model.getCompartments()[compIdx];
+                                    if (astComp.getVolumeExpression().has_value()) {
+                                        const auto expandedVol = inlineModelFunctions(
+                                            *astComp.getVolumeExpression(),
+                                            model.getFunctions(),
+                                            paramIndex,
+                                            obsIndex);
+                                        const auto volDeps = expandedVol.getDependencies();
+                                        bool volDepsKnown = true;
+                                        for (const auto& dep : volDeps) {
+                                            if (paramIndex.find(dep) == paramIndex.end()) {
+                                                volDepsKnown = false;
+                                                break;
+                                            }
+                                        }
+                                        if (volDepsKnown && !volDeps.empty()) {
+                                            hasParamDep = true;
+                                            const double perUnitVol = unitScale / comp.volume;
+                                            const std::string volPy = renderExprToPython(
+                                                expandedVol, paramIndex, obsIndex, helpers);
+                                            if (std::abs(perUnitVol - 1.0) > 1e-12) {
+                                                std::ostringstream perVolSs;
+                                                perVolSs << std::setprecision(17) << perUnitVol;
+                                                scaleExpr = "(" + volPy + " * " + perVolSs.str() + ")";
+                                            } else {
+                                                scaleExpr = "(" + volPy + ")";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (scaleExpr.empty() && std::abs(unitScale - 1.0) > 1e-12) {
+                                std::ostringstream scaleSs;
+                                scaleSs << std::setprecision(17) << unitScale;
+                                scaleExpr = scaleSs.str();
+                            }
+                            if (!scaleExpr.empty()) {
+                                term = "(" + term + " * " + scaleExpr + ")";
+                            }
                         }
                         renderedTerms.push_back(std::move(term));
                     } catch (const std::exception&) {
@@ -755,7 +837,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         std::vector<int> rxnLagIdx(nRxns, -1);
         std::map<std::string, int> lagExprMap;
         for (std::size_t r = 0; r < nRxns; ++r) {
-            if (rxnDelays[r] > 0.0) {
+            if (rxnHasDelaySlot[r]) {
                 const auto& rxn = network.reactions.all()[r];
                 std::string exprPy;
                 if (rxn.getDelayExpression()) {
@@ -816,11 +898,14 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    delayed_ratelaws = []\n";
         py << "    for lag, is_active in zip(lags, active_lags):\n";
         py << "        if is_active:\n";
-        py << "            t_del = t - lag\n";
-        py << "            expr_del = calc_expressions(parameters, t_del)\n";
-        py << "            y_del = history_fn(t_del)\n";
-        py << "            obs_del = calc_observables(y_del, expr_del)\n";
-        py << "            delayed_ratelaws.append(calc_ratelaws(y_del, expr_del, obs_del, t_del))\n";
+        py << "            if lag <= 0.0:\n";
+        py << "                delayed_ratelaws.append(ratelaws)\n";
+        py << "            else:\n";
+        py << "                t_del = t - lag\n";
+        py << "                expr_del = calc_expressions(parameters, t_del)\n";
+        py << "                y_del = history_fn(t_del)\n";
+        py << "                obs_del = calc_observables(y_del, expr_del)\n";
+        py << "                delayed_ratelaws.append(calc_ratelaws(y_del, expr_del, obs_del, t_del))\n";
         py << "        else:\n";
         py << "            delayed_ratelaws.append(np.zeros(N_REACTIONS))\n";
         py << "\n";

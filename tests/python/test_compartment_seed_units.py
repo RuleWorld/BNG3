@@ -338,3 +338,67 @@ def test_unit_conversion_fails_closed_outside_three_dimensions(tmp_path, dim):
         _cpp.simulate_ssa(model, net, t_end=1.0, n_steps=2, seed=SEED)
     message = str(exc.value)
     assert "three-dimensional" in message, message
+
+
+@pytest.mark.parametrize("form", ["suffix", "prefix"])
+@pytest.mark.parametrize("default_a0,override_a0", [(0.0, 1.0), (1.0, 2.0)])
+def test_python_export_unit_aware_seed_overrides(
+    tmp_path, form, default_a0, override_a0
+):
+    """Exported Python ODE applies unit/compartment scaling for zero defaults and prefix syntax."""
+    import runpy
+    import bionetgen
+
+    a_spec = "A()@c1" if form == "suffix" else "@c1:A()"
+    b_spec = "B()@c1" if form == "suffix" else "@c1:B()"
+    source = f"""setOption("NumberPerQuantityUnit", 1000.0)
+begin model
+begin units
+  substanceUnits = molecule
+  volumeUnits = L
+  timeUnits = s
+end units
+begin parameters
+  V1 2.0 [L]
+  A0 {default_a0} [M]
+  k 1.0 [1/s]
+end parameters
+begin compartments
+  c1 3 V1
+end compartments
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  {a_spec} 2*A0 [M]
+  {b_spec} 1
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  {b_spec} -> {a_spec} k
+end reaction rules
+end model
+begin actions
+  generate_network({{overwrite=>1}})
+  writeCPYfile({{t_end=>1,n_steps=>2}})
+end actions
+"""
+    bngl_path = tmp_path / f"seed_{form}_{default_a0}.bngl"
+    bngl_path.write_text(source, encoding="utf-8")
+    bionetgen.load(str(bngl_path)).execute()
+
+    exported = runpy.run_path(str(tmp_path / f"seed_{form}_{default_a0}_pyode.py"))
+    params = exported["default_parameters"].copy()
+    params[exported["param_names"].index("A0")] = override_a0
+    _, _, obs = exported["simulate"](parameters=params)
+    actual = float(obs[0, exported["observable_names"].index("A_obs")])
+    assert actual == pytest.approx(4000.0 * override_a0, rel=1e-12, abs=1e-9)
+
+    params_vol = params.copy()
+    params_vol[exported["param_names"].index("V1")] = 3.0
+    _, _, obs_vol = exported["simulate"](parameters=params_vol)
+    actual_vol = float(obs_vol[0, exported["observable_names"].index("A_obs")])
+    assert actual_vol == pytest.approx(6000.0 * override_a0, rel=1e-12, abs=1e-9)
