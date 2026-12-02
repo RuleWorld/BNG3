@@ -26,7 +26,6 @@ from __future__ import annotations
 import gc
 import os
 from pathlib import Path
-import resource
 import subprocess
 import sys
 
@@ -368,6 +367,8 @@ end model""")
                     graph_model, [0.0, 0.2], batch_size=16, seed=1, backend="metal"
                 )
         return
+    import resource
+
     ssa_model = cpp.parse_string("""begin model
 begin parameters
   k 1.0
