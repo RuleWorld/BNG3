@@ -767,7 +767,9 @@ def test_absolute_flux_option_distinguished_in_exact_and_tolerant_rate_compare(
     from tests.validation.contracts import network_contracts, strict_network
 
     def _write(name: str, rate: str, *, absolute: bool) -> Path:
-        prefix = 'setOption("BNG3AbsoluteFluxReactionIndices","1")\n' if absolute else ""
+        prefix = (
+            'setOption("BNG3AbsoluteFluxReactionIndices","1")\n' if absolute else ""
+        )
         p = tmp_path / f"{name}.net"
         p.write_text(
             prefix
@@ -795,7 +797,9 @@ def test_absolute_flux_option_distinguished_in_exact_and_tolerant_rate_compare(
 
     # Both marked absolute-flux within tolerance pass tolerant comparison.
     rows_ok = network_contracts(abs_net, abs_near, numeric_rate_rtol=1e-8)
-    assert next(r["status"] for r in rows_ok if r["check"] == "reaction-rates") == "PASS"
+    assert (
+        next(r["status"] for r in rows_ok if r["check"] == "reaction-rates") == "PASS"
+    )
 
 
 @pytest.mark.parametrize("law", ["Sat 1 4 7", "MM 1 4", "Hill 1 4 2"])

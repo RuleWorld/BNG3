@@ -1064,7 +1064,9 @@ def _dynamic_param_order(
     if not param_defs:
         return []
     param_by_id = {int(p.get("id", i)): p for i, p in enumerate(param_defs)}
-    param_name_to_idx = {p["name"]: int(p.get("id", i)) for i, p in enumerate(param_defs)}
+    param_name_to_idx = {
+        p["name"]: int(p.get("id", i)) for i, p in enumerate(param_defs)
+    }
     functions_by_id = {f["id"]: f for f in snapshot.get("functions", []) if "id" in f}
 
     overridden_ids: set[int] = set()
@@ -1574,8 +1576,7 @@ def _compile_dynamic_rhs(
     dynamic_param_order = _dynamic_param_order(snapshot, custom_parameters)
     dynamic_param_set = set(dynamic_param_order)
     param_by_id = {
-        int(p.get("id", i)): p
-        for i, p in enumerate(snapshot.get("parameters", []))
+        int(p.get("id", i)): p for i, p in enumerate(snapshot.get("parameters", []))
     }
 
     rules_by_name = {r["name"]: r for r in snapshot.get("rules", []) if "name" in r}
