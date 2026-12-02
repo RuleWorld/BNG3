@@ -302,6 +302,7 @@ bool modelUsesDistrib(const ast::Model& model) {
 }
 
 struct ExportedRateRule {
+    std::string target;
     std::size_t state;
     const ast::Function* function;
 };
@@ -338,7 +339,46 @@ std::optional<ExportedRateRule> exportedRateRule(
     if (function == model.getFunctions().end()) return std::nullopt;
     const auto state = rxn.getProducts().empty()
         ? rxn.getReactants().front() : rxn.getProducts().front();
-    return ExportedRateRule{state, &*function};
+    return ExportedRateRule{std::move(target), state, &*function};
+}
+
+// Map each compartment whose size is driven by a lowered SBML rate/algebraic
+// rule to the synthetic network species index carrying its changing volume.
+std::unordered_map<std::string, std::size_t> rateRuledCompartmentStates(
+    const ast::Model& model,
+    const engine::GeneratedNetwork* network) {
+    std::unordered_map<std::string, std::size_t> result;
+    if (network == nullptr) return result;
+    std::unordered_set<std::string> compNames;
+    for (const auto& comp : model.getCompartments()) {
+        compNames.insert(comp.getName());
+    }
+    if (compNames.empty()) return result;
+
+    static constexpr std::string_view marker = "__rate_rule_state__";
+    for (std::size_t i = 0; i < network->species.size(); ++i) {
+        const auto speciesStr =
+            network->species.get(i).getSpeciesGraph().toString();
+        const auto pos = speciesStr.find(marker);
+        if (pos == std::string::npos) continue;
+        // Require a clean molecule prefix (start of string, "M_", or ':' after "@comp:").
+        const bool validPrefix =
+            pos == 0 ||
+            speciesStr[pos - 1] == ':' ||
+            (pos >= 2 && speciesStr[pos - 2] == 'M' && speciesStr[pos - 1] == '_' &&
+             (pos == 2 || speciesStr[pos - 3] == ':'));
+        if (!validPrefix) continue;
+        const auto nameStart = pos + marker.size();
+        const auto parenPos = speciesStr.find("()", nameStart);
+        if (parenPos == std::string::npos) continue;
+        // Ensure this is a single synthetic molecule (no '.' complex separator).
+        if (speciesStr.find('.', nameStart) != std::string::npos) continue;
+        const auto target = speciesStr.substr(nameStart, parenPos - nameStart);
+        if (compNames.count(target) > 0) {
+            result.emplace(target, i);
+        }
+    }
+    return result;
 }
 
 // The origin rule name of a network reaction is the name of the reaction
@@ -795,8 +835,10 @@ std::string SbmlWriter::writeCompartments(
     if (needsDefault && !defaultDeclared) {
         sbml << "      <compartment id=\"default\" spatialDimensions=\"3\" size=\"1\" constant=\"true\"/>\n";
     }
+    const auto rateRuledComps = rateRuledCompartmentStates(model, network);
     for (const auto& comp : model.getCompartments()) {
-        const bool dynamicComp = NetWriter::isDynamicCompartment(comp, model);
+        const bool dynamicComp = NetWriter::isDynamicCompartment(comp, model) ||
+                                 rateRuledComps.count(comp.getName()) > 0;
         sbml << "      <compartment id=\"" << compartmentId(comp.getName())
              << "\" name=\"" << escapeXml(comp.getName())
              << "\" spatialDimensions=\"" << comp.getDimension()
@@ -1065,21 +1107,31 @@ std::string SbmlWriter::writeAssignmentRules(
             }
         }
     }
+    const auto rateRuledComps = rateRuledCompartmentStates(model, network);
+    if (!hasRules && !rateRuledComps.empty()) {
+        hasRules = true;
+    }
     if (!hasRules) return {};
 
     sbml << "    <listOfRules>\n";
 
     // Time-/state-varying compartment volume assignment rules
     for (const auto& comp : model.getCompartments()) {
-        if (!NetWriter::isDynamicCompartment(comp, model) ||
-            !comp.getVolumeExpression().has_value()) {
-            continue;
+        if (NetWriter::isDynamicCompartment(comp, model) &&
+            comp.getVolumeExpression().has_value()) {
+            sbml << "      <assignmentRule variable=\"" << compartmentId(comp.getName()) << "\">\n";
+            sbml << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
+            sbml << exprToMathML(*comp.getVolumeExpression(), "          ", symbolIds);
+            sbml << "        </math>\n";
+            sbml << "      </assignmentRule>\n";
+        } else if (const auto stateIt = rateRuledComps.find(comp.getName());
+                   stateIt != rateRuledComps.end()) {
+            sbml << "      <assignmentRule variable=\"" << compartmentId(comp.getName()) << "\">\n";
+            sbml << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
+            sbml << "          <ci> S" << (stateIt->second + 1) << " </ci>\n";
+            sbml << "        </math>\n";
+            sbml << "      </assignmentRule>\n";
         }
-        sbml << "      <assignmentRule variable=\"" << compartmentId(comp.getName()) << "\">\n";
-        sbml << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
-        sbml << exprToMathML(*comp.getVolumeExpression(), "          ", symbolIds);
-        sbml << "        </math>\n";
-        sbml << "      </assignmentRule>\n";
     }
 
     // Time-dependent parameter assignment rules

@@ -72,6 +72,8 @@ class Network:
     # zero-argument observable as ``CheYp()`` while others use ``CheYp``.
     rate_observables: set[str] = field(default_factory=set)
     initial_amounts: dict[int, str] = field(default_factory=dict)
+    # 0-based indices into _raw for reactions marked with BNG3AbsoluteFluxReactionIndices.
+    absolute_flux_reactions: set[int] = field(default_factory=set)
 
     @property
     def n_species(self) -> int:
@@ -1293,12 +1295,17 @@ def parse_net(path: str | Path, *, rate_mode: str = "value") -> Network | None:
     species: dict[int, str] = {}
     initial_amounts: dict[int, str] = {}
     raw_reactions: list[tuple[list[int], list[int], str]] = []
+    raw_reaction_indices: list[int] = []
+    absolute_flux_indices: set[int] = set()
     rate_defs: dict[str, str] = {}
     rate_functions: set[str] = set()
     groups: dict[int, tuple[str, dict[int, float]]] = {}
     section = None
     has_species_block = False
     has_reactions_block = False
+    abs_flux_opt_re = re.compile(
+        r'^setOption\s*\(\s*"BNG3AbsoluteFluxReactionIndices"\s*,\s*"([^"]*)"\s*\)$'
+    )
 
     for line in path.read_text().splitlines():
         if "#" in line:
@@ -1306,6 +1313,14 @@ def parse_net(path: str | Path, *, rate_mode: str = "value") -> Network | None:
         stripped = line.strip()
         if not stripped:
             continue
+        if section is None:
+            abs_match = abs_flux_opt_re.match(stripped)
+            if abs_match:
+                for raw_tok in abs_match.group(1).split(","):
+                    tok = raw_tok.strip()
+                    if tok.isdigit() and int(tok) > 0:
+                        absolute_flux_indices.add(int(tok))
+                continue
         if stripped.startswith("begin "):
             section = stripped[len("begin ") :].strip()
             has_species_block |= section == "species"
@@ -1335,11 +1350,13 @@ def parse_net(path: str | Path, *, rate_mode: str = "value") -> Network | None:
             if len(parts) < 4:
                 continue
             try:
+                row_idx = int(parts[0])
                 reactants = [int(x) for x in parts[1].split(",") if x and x != "0"]
                 products = [int(x) for x in parts[2].split(",") if x and x != "0"]
             except ValueError:
                 continue
             rate = " ".join(parts[3:])
+            raw_reaction_indices.append(row_idx)
             raw_reactions.append((reactants, products, rate))
 
         elif section in ("parameters", "functions"):
@@ -1414,6 +1431,11 @@ def parse_net(path: str | Path, *, rate_mode: str = "value") -> Network | None:
         rate_functions=rate_functions,
         rate_observables={name for name, _entries in groups.values()},
         initial_amounts=initial_amounts,
+        absolute_flux_reactions={
+            pos
+            for pos, row_idx in enumerate(raw_reaction_indices)
+            if row_idx in absolute_flux_indices
+        },
     )
     _rekey(net, rate_mode)
     return net
@@ -1635,6 +1657,12 @@ def _species_index_mapping(
     return {ref_index: test_index for test_index, ref_index in matched_test.items()}
 
 
+def _is_positional_rate_law(rate: str) -> bool:
+    """Return True if a .net rate law assigns distinct roles by reactant position."""
+    fields = _norm(rate).split()
+    return len(fields) >= 3 and fields[0] in {"Sat", "MM", "Hill"}
+
+
 def _reaction_view(
     net: Network,
     species_identity: dict[int, tuple[str, int]],
@@ -1645,16 +1673,21 @@ def _reaction_view(
 
     counter: Counter = Counter()
     payload: dict[tuple, tuple[tuple[str, ...], tuple[str, ...], str]] = {}
-    for reactants, products, rate in net._raw:
-        reactant_ids = tuple(
-            sorted(
-                species_identity.get(index, ("missing", index)) for index in reactants
-            )
+    for rxn_idx, (reactants, products, rate) in enumerate(net._raw):
+        ordered_reactant_ids = tuple(
+            species_identity.get(index, ("missing", index)) for index in reactants
         )
+        reactant_ids = tuple(sorted(ordered_reactant_ids))
         product_ids = tuple(
             sorted(
                 species_identity.get(index, ("missing", index)) for index in products
             )
+        )
+        is_abs = rxn_idx in net.absolute_flux_reactions
+        positional_reactants = (
+            ordered_reactant_ids
+            if compare_rates and len(reactants) >= 2 and _is_positional_rate_law(rate)
+            else ()
         )
         rate_key = (
             _resolve_rate(
@@ -1668,22 +1701,33 @@ def _reaction_view(
             else ""
         )
         key = (
-            (reactant_ids, product_ids, rate_key)
+            (reactant_ids, product_ids, rate_key, is_abs, positional_reactants)
             if compare_rates
             else (reactant_ids, product_ids)
         )
         counter[key] += 1
         try:
-            reactant_names = tuple(
-                sorted(net.species_by_index[index] for index in reactants)
-            )
+            if positional_reactants:
+                reactant_names = tuple(
+                    net.species_by_index[index] for index in reactants
+                )
+            else:
+                reactant_names = tuple(
+                    sorted(net.species_by_index[index] for index in reactants)
+                )
             product_names = tuple(
                 sorted(net.species_by_index[index] for index in products)
             )
         except KeyError:
-            reactant_names = tuple(sorted(f"?{index}" for index in reactants))
+            if positional_reactants:
+                reactant_names = tuple(f"?{index}" for index in reactants)
+            else:
+                reactant_names = tuple(sorted(f"?{index}" for index in reactants))
             product_names = tuple(sorted(f"?{index}" for index in products))
-        payload[key] = (reactant_names, product_names, rate_key)
+        display_rate = (
+            f"absolute_flux:{rate_key}" if (compare_rates and is_abs) else rate_key
+        )
+        payload[key] = (reactant_names, product_names, display_rate)
     return counter, payload
 
 

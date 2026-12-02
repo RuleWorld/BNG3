@@ -455,7 +455,12 @@ def _model_is_time_dependent(data: Dict[str, Any]) -> bool:
         for direction_key in ("forward", "reverse"):
             direction = rule.get(direction_key)
             if isinstance(direction, dict):
-                rate_expr = direction.get("rate")
+                rate_obj = direction.get("rate")
+                rate_expr = (
+                    rate_obj.get("expression")
+                    if isinstance(rate_obj, dict) and "expression" in rate_obj
+                    else rate_obj
+                )
                 if rate_expr is not None and _expr_contains_time_ref(
                     rate_expr, functions, parameters
                 ):
@@ -1048,6 +1053,68 @@ def _compile_mass_action_rhs(
     return rhs
 
 
+def _dynamic_param_order(
+    snapshot: Dict[str, Any],
+    custom_parameters: Optional[Any],
+) -> list[int]:
+    """Return topologically ordered parameter IDs that must be evaluated at each RHS time."""
+    if custom_parameters is not None and not isinstance(custom_parameters, dict):
+        return []
+    param_defs = snapshot.get("parameters", [])
+    if not param_defs:
+        return []
+    param_by_id = {int(p.get("id", i)): p for i, p in enumerate(param_defs)}
+    param_name_to_idx = {p["name"]: int(p.get("id", i)) for i, p in enumerate(param_defs)}
+    functions_by_id = {f["id"]: f for f in snapshot.get("functions", []) if "id" in f}
+
+    overridden_ids: set[int] = set()
+    if isinstance(custom_parameters, dict):
+        for k in custom_parameters:
+            if isinstance(k, int) and not isinstance(k, bool) and k in param_by_id:
+                overridden_ids.add(k)
+            elif isinstance(k, str) and k in param_name_to_idx:
+                overridden_ids.add(param_name_to_idx[k])
+
+    direct_deps: Dict[int, set[int]] = {}
+    for pid, pdef in param_by_id.items():
+        if pid in overridden_ids:
+            direct_deps[pid] = set()
+        else:
+            direct_deps[pid] = _expr_param_deps(pdef.get("expression"), functions_by_id)
+
+    topo_order: list[int] = []
+    visit_state: Dict[int, int] = {}
+
+    def _dfs(pid: int) -> None:
+        if visit_state.get(pid, 0) != 0:
+            return
+        visit_state[pid] = 1
+        for dep in direct_deps.get(pid, ()):
+            if dep in param_by_id:
+                _dfs(dep)
+        visit_state[pid] = 2
+        topo_order.append(pid)
+
+    for pid in sorted(param_by_id):
+        _dfs(pid)
+
+    dynamic_ids: set[int] = set()
+    for pid in topo_order:
+        if pid in overridden_ids:
+            continue
+        expr = param_by_id[pid].get("expression")
+        if expr is None:
+            continue
+        if (
+            _expr_contains_time_ref(expr, functions_by_id, {})
+            or _expr_contains_observable(expr, functions_by_id)
+            or any(dep in dynamic_ids for dep in direct_deps.get(pid, ()))
+        ):
+            dynamic_ids.add(pid)
+
+    return [pid for pid in topo_order if pid in dynamic_ids]
+
+
 def _resolve_params_jax(
     snapshot: Dict[str, Any],
     custom_parameters: Optional[Any],
@@ -1504,6 +1571,12 @@ def _compile_dynamic_rhs(
         obs_id_to_idx=obs_id_to_idx,
         obs_name_to_idx=obs_name_to_idx,
     )
+    dynamic_param_order = _dynamic_param_order(snapshot, custom_parameters)
+    dynamic_param_set = set(dynamic_param_order)
+    param_by_id = {
+        int(p.get("id", i)): p
+        for i, p in enumerate(snapshot.get("parameters", []))
+    }
 
     rules_by_name = {r["name"]: r for r in snapshot.get("rules", []) if "name" in r}
     label_counts: Dict[str, int] = {}
@@ -1639,6 +1712,15 @@ def _compile_dynamic_rhs(
         else jnp.zeros((0,), dtype=initial_state.dtype)
     )
 
+    rxn_uses_dynamic_param = [
+        bool(
+            rxn_exprs[i] is not None
+            and dynamic_param_set
+            and (_expr_param_deps(rxn_exprs[i], functions_by_id) & dynamic_param_set)
+        )
+        for i in range(n_reactions)
+    ]
+
     _rhs_jit = (
         functools.partial(jit, device=_execution_device())
         if _execution_device() is not None
@@ -1662,11 +1744,36 @@ def _compile_dynamic_rhs(
         else:
             obs_values = jnp.zeros((0,), dtype=state.dtype)
 
+        if dynamic_param_order:
+            eval_params: Any = [
+                params_jax[p_idx] for p_idx in range(params_jax.shape[0])
+            ]
+            for pid in dynamic_param_order:
+                p_expr = param_by_id[pid].get("expression")
+                if p_expr is not None:
+                    eval_params[pid] = jnp.asarray(
+                        _eval_expr(
+                            p_expr,
+                            time,
+                            eval_params,
+                            obs_values,
+                            functions_by_id,
+                            obs_id_to_idx,
+                            obs_name_to_idx,
+                            state.dtype,
+                        ),
+                        dtype=state.dtype,
+                    )
+        else:
+            eval_params = params_jax
+
         rate_list = []
         for i in range(n_reactions):
-            if (is_dynamic[i] or custom_parameters is not None) and rxn_exprs[
-                i
-            ] is not None:
+            if (
+                is_dynamic[i]
+                or rxn_uses_dynamic_param[i]
+                or custom_parameters is not None
+            ) and rxn_exprs[i] is not None:
                 r_vals = (
                     [state[sp_i] for sp_i in rxn_reactant_indices[i]]
                     if _has_special_rate_law_expr(rxn_exprs[i], functions_by_id)
@@ -1675,7 +1782,7 @@ def _compile_dynamic_rhs(
                 rate_val = stat_factors_jax[i] * _eval_expr(
                     rxn_exprs[i],
                     time,
-                    params_jax,
+                    eval_params,
                     obs_values,
                     functions_by_id,
                     obs_id_to_idx,
@@ -1714,7 +1821,14 @@ def _compile_rhs_from_data(
 ) -> Callable:
     functional = np.asarray(data.get("functional_rates", []), dtype=bool)
     time_dependent = np.asarray(data.get("time_dependent_rates", []), dtype=bool)
-    if np.any(functional) or np.any(time_dependent) or custom_parameters is not None:
+    snapshot = data.get("snapshot") or {}
+    has_dynamic_params = bool(_dynamic_param_order(snapshot, custom_parameters))
+    if (
+        np.any(functional)
+        or np.any(time_dependent)
+        or custom_parameters is not None
+        or has_dynamic_params
+    ):
         return _compile_dynamic_rhs(
             data,
             custom_rate_constants=custom_rate_constants,
