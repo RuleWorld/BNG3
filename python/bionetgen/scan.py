@@ -311,6 +311,49 @@ def _simulate_serial(
         model._nf_continuation = original_nf_continuation
 
 
+def _interp_within_support(result: SimResult, t: float, observable: str) -> float:
+    """Interpolate observable at time ``t`` within ``result.time`` support.
+
+    Returns ``np.nan`` when ``t`` lies outside ``[result.time[0], result.time[-1]]``
+    (or when ``result.time`` is empty) rather than silently extending endpoint values.
+    """
+    obs_values = np.asarray(result.observables[observable], dtype=float)
+    times = np.asarray(result.time, dtype=float)
+    query = float(t)
+    if times.size == 0 or not np.isfinite(query):
+        return float("nan")
+    if query < times[0] or query > times[-1]:
+        return float("nan")
+    return float(np.interp(query, times, obs_values, left=np.nan, right=np.nan))
+
+
+def _validate_dataframe_column_names(
+    axis_names: list[str], observable_names: list[str]
+) -> None:
+    """Reject column name collisions between scan axes, ``time``, and observables."""
+    seen: dict[str, str] = {}
+    for axis in axis_names:
+        if axis in seen:
+            raise ValueError(
+                f"Column name collision in to_dataframe(): scan axis {axis!r} "
+                f"duplicates {seen[axis]}"
+            )
+        if axis == "time":
+            raise ValueError(
+                "Column name collision in to_dataframe(): scan axis 'time' "
+                "conflicts with the 'time' column"
+            )
+        seen[axis] = "scan axis"
+    seen["time"] = "time column"
+    for observable in observable_names:
+        if observable in seen:
+            raise ValueError(
+                f"Column name collision in to_dataframe(): observable {observable!r} "
+                f"conflicts with {seen[observable]} {observable!r}"
+            )
+        seen[observable] = "observable"
+
+
 @dataclass
 class ScanResult:
     parameter_name: str
@@ -333,11 +376,13 @@ class ScanResult:
         )
 
     def at_time(self, t: float, observable: str) -> np.ndarray:
+        """Interpolate ``observable`` at time ``t`` for each scan trajectory.
+
+        Uses each trajectory's recorded time support ``[time[0], time[-1]]``;
+        returns ``np.nan`` for trajectories whose recorded grid does not cover ``t``.
+        """
         return np.asarray(
-            [
-                np.interp(float(t), result.time, result.observables[observable])
-                for result in self.results
-            ],
+            [_interp_within_support(result, t, observable) for result in self.results],
             dtype=float,
         )
 
@@ -346,6 +391,8 @@ class ScanResult:
 
         if not self.results:
             return pd.DataFrame()
+
+        _validate_dataframe_column_names([self.parameter_name], self.observable_names)
 
         # ⚡ Bolt: Vectorize dataframe creation to avoid O(N^2) overhead
         # Pre-compute column arrays using np.concatenate instead of building frames in loops
@@ -419,12 +466,14 @@ class ScanResult2D:
         )
 
     def at_time(self, t: float, observable: str) -> np.ndarray:
+        """Interpolate ``observable`` at time ``t`` across the 2D scan grid.
+
+        Uses each trajectory's recorded time support ``[time[0], time[-1]]``;
+        returns ``np.nan`` for trajectories whose recorded grid does not cover ``t``.
+        """
         return np.asarray(
             [
-                [
-                    np.interp(float(t), result.time, result.observables[observable])
-                    for result in row
-                ]
+                [_interp_within_support(result, t, observable) for result in row]
                 for row in self.results
             ],
             dtype=float,
@@ -435,6 +484,10 @@ class ScanResult2D:
 
         if not self.results or not self.results[0]:
             return pd.DataFrame()
+
+        _validate_dataframe_column_names(
+            [self.parameter1_name, self.parameter2_name], self.observable_names
+        )
 
         # ⚡ Bolt: Vectorize dataframe creation to avoid O(N^2) overhead
         # Pre-compute column arrays using np.concatenate instead of building frames in loops
