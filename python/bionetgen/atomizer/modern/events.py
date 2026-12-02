@@ -5281,6 +5281,275 @@ def extract_periodic_trig_trigger(
     return (fn, omega, phase, eff_op, threshold)
 
 
+_Interval = Tuple[float, float]
+
+
+def _interval_ok(value: _Interval) -> Optional[_Interval]:
+    lo, hi = value
+    if math.isnan(lo) or math.isnan(hi) or lo > hi:
+        return None
+    return value
+
+
+class _TimeTailIntervalParser:
+    """Conservatively bound a pure-time expression over ``time`` in ``[T, inf)``.
+
+    Mirrors the ``_NumericParser`` grammar but evaluates each subexpression to
+    a closed interval enclosing every value it takes for ``time >= 0``.  Only
+    operations with a sound, simple enclosure are supported; anything else
+    yields ``None`` (unknown).  Boolean results are ``(0, 0)``, ``(1, 1)`` or
+    ``(0, 1)`` (undetermined).
+    """
+
+    def __init__(
+        self, tokens: Sequence[str], resolve: Callable[[str], Optional[_Interval]]
+    ) -> None:
+        self.tokens = list(tokens)
+        self.resolve = resolve
+        self.position = 0
+
+    def peek(self) -> Optional[str]:
+        return self.tokens[self.position] if self.position < len(self.tokens) else None
+
+    def take(self) -> Optional[str]:
+        token = self.peek()
+        if token is not None:
+            self.position += 1
+        return token
+
+    def parse(self) -> Optional[_Interval]:
+        value = self.parse_expression()
+        if value is None or self.position != len(self.tokens):
+            return None
+        return value
+
+    @staticmethod
+    def add(a: _Interval, b: _Interval) -> Optional[_Interval]:
+        return _interval_ok((a[0] + b[0], a[1] + b[1]))
+
+    @staticmethod
+    def neg(a: _Interval) -> _Interval:
+        return (-a[1], -a[0])
+
+    @staticmethod
+    def mul(a: _Interval, b: _Interval) -> Optional[_Interval]:
+        products = [x * y for x in a for y in b]
+        if any(math.isnan(p) for p in products):
+            return None
+        return (min(products), max(products))
+
+    @classmethod
+    def div(cls, a: _Interval, b: _Interval) -> Optional[_Interval]:
+        if b[0] <= 0.0 <= b[1]:
+            return None
+        return cls.mul(a, (1.0 / b[1], 1.0 / b[0]))
+
+    @staticmethod
+    def monotone(
+        func: Callable[[float], float], a: _Interval, lower_open: float
+    ) -> Optional[_Interval]:
+        if a[0] <= lower_open:
+            return None
+        values = []
+        for x in a:
+            try:
+                values.append(func(x))
+            except OverflowError:
+                values.append(math.inf)
+            except ValueError:
+                return None
+        return _interval_ok((values[0], values[1]))
+
+    @staticmethod
+    def compare(op: str, a: _Interval, b: _Interval) -> _Interval:
+        if op in {"gt", "geq"}:
+            a, b = b, a
+            op = "lt" if op == "gt" else "leq"
+        # Now decide ``a < b`` or ``a <= b``.
+        strict = op == "lt"
+        if (a[1] < b[0]) if strict else (a[1] <= b[0]):
+            return (1.0, 1.0)
+        if (a[0] >= b[1]) if strict else (a[0] > b[1]):
+            return (0.0, 0.0)
+        return (0.0, 1.0)
+
+    def parse_expression(self) -> Optional[_Interval]:
+        left = self.parse_term()
+        while left is not None and self.peek() in {"+", "-"}:
+            operator = self.take()
+            right = self.parse_term()
+            if right is None:
+                return None
+            left = self.add(left, right if operator == "+" else self.neg(right))
+        return left
+
+    def parse_term(self) -> Optional[_Interval]:
+        left = self.parse_factor()
+        while left is not None and self.peek() in {"*", "/"}:
+            operator = self.take()
+            right = self.parse_factor()
+            if right is None:
+                return None
+            left = self.mul(left, right) if operator == "*" else self.div(left, right)
+        return left
+
+    def parse_factor(self) -> Optional[_Interval]:
+        base = self.parse_unary()
+        if base is None or self.peek() != "^":
+            return base
+        self.take()
+        exponent = self.parse_factor()
+        return None if exponent is None else self.power(base, exponent)
+
+    @staticmethod
+    def power(base: _Interval, exponent: _Interval) -> Optional[_Interval]:
+        # Only a fixed non-negative exponent over a non-negative base, where
+        # ``x ** e`` is monotone non-decreasing.
+        if exponent[0] != exponent[1] or exponent[0] < 0 or base[0] < 0:
+            return None
+        e = exponent[0]
+        values = []
+        for x in base:
+            try:
+                values.append(x**e)
+            except OverflowError:
+                values.append(math.inf)
+        return _interval_ok((values[0], values[1]))
+
+    def parse_unary(self) -> Optional[_Interval]:
+        if self.peek() == "+":
+            self.take()
+            return self.parse_unary()
+        if self.peek() == "-":
+            self.take()
+            value = self.parse_unary()
+            return self.neg(value) if value is not None else None
+        return self.parse_primary()
+
+    def parse_primary(self) -> Optional[_Interval]:
+        token = self.peek()
+        if token is None:
+            return None
+        if token == "(":
+            self.take()
+            value = self.parse_expression()
+            if value is None or self.take() != ")":
+                return None
+            return value
+        if re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", token):
+            self.take()
+            value = float(token)
+            return (value, value) if math.isfinite(value) else None
+        if not _SBML_ID_TOKEN.fullmatch(token):
+            return None
+        is_call = (
+            self.position + 1 < len(self.tokens)
+            and self.tokens[self.position + 1] == "("
+        )
+        self.take()
+        if not is_call:
+            return self.resolve(token)
+        name = token.lower()
+        self.take()  # opening parenthesis
+        arguments: List[_Interval] = []
+        if self.peek() != ")":
+            while True:
+                argument = self.parse_expression()
+                if argument is None:
+                    return None
+                arguments.append(argument)
+                if self.peek() != ",":
+                    break
+                self.take()
+        if self.take() != ")":
+            return None
+        return self.call(name, arguments)
+
+    def call(self, name: str, args: List[_Interval]) -> Optional[_Interval]:
+        order = _COMPARISON_ALIASES.get(name)
+        if order is not None and len(args) == 2:
+            return self.compare(order, args[0], args[1])
+        if name in {"and", "or"} and args:
+            if any(arg not in {(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)} for arg in args):
+                return None
+            if name == "and":
+                if any(arg == (0.0, 0.0) for arg in args):
+                    return (0.0, 0.0)
+                return (1.0, 1.0) if all(a == (1.0, 1.0) for a in args) else (0.0, 1.0)
+            if any(arg == (1.0, 1.0) for arg in args):
+                return (1.0, 1.0)
+            return (0.0, 0.0) if all(a == (0.0, 0.0) for a in args) else (0.0, 1.0)
+        if name == "not" and len(args) == 1 and args[0] in {(0.0, 0.0), (1.0, 1.0)}:
+            return (1.0 - args[0][0], 1.0 - args[0][0])
+        if name == "plus" and args:
+            total: Optional[_Interval] = (0.0, 0.0)
+            for arg in args:
+                total = self.add(total, arg) if total is not None else None
+            return total
+        if name == "times" and args:
+            product: Optional[_Interval] = (1.0, 1.0)
+            for arg in args:
+                product = self.mul(product, arg) if product is not None else None
+            return product
+        if name == "minus" and len(args) == 1:
+            return self.neg(args[0])
+        if name == "minus" and len(args) == 2:
+            return self.add(args[0], self.neg(args[1]))
+        if name == "divide" and len(args) == 2:
+            return self.div(args[0], args[1])
+        if name in {"pow", "power"} and len(args) == 2:
+            return self.power(args[0], args[1])
+        if name == "exp" and len(args) == 1:
+            return self.monotone(math.exp, args[0], -math.inf)
+        if name == "ln" and len(args) == 1:
+            return self.monotone(math.log, args[0], 0.0)
+        if name == "sqrt" and len(args) == 1 and args[0][0] >= 0:
+            return self.monotone(math.sqrt, args[0], -math.inf)
+        if name == "abs" and len(args) == 1:
+            lo, hi = args[0]
+            if lo >= 0:
+                return (lo, hi)
+            if hi <= 0:
+                return (-hi, -lo)
+            return (0.0, max(-lo, hi))
+        return None
+
+
+def _pure_time_trigger_truth_on_tail(
+    expanded: str,
+    is_time: Callable[[str], bool],
+    resolve_constant: Callable[[str], Optional[float]],
+    time_lower: float,
+) -> Optional[bool]:
+    """Return the trigger's truth if it is constant for every ``time >= time_lower``.
+
+    ``True``/``False`` only when interval enclosure proves the value over all
+    of ``[time_lower, inf)``; ``None`` when the trigger may change there or
+    cannot be bounded.
+    """
+
+    tokens = _tokenize(expanded)
+    if not tokens:
+        return None
+
+    def resolve(identifier: str) -> Optional[_Interval]:
+        if is_time(identifier):
+            return (float(time_lower), math.inf)
+        value = resolve_constant(identifier)
+        if value is None or not math.isfinite(value):
+            return None
+        return (value, value)
+
+    bounds = _TimeTailIntervalParser(tokens, resolve).parse()
+    if bounds is None:
+        return None
+    if bounds == (0.0, 0.0):
+        return False
+    if bounds[0] > 0.0 or bounds[1] < 0.0:
+        return True
+    return None
+
+
 def _pure_time_trigger_crossings(
     event: SBMLEvent,
     context: EventTranslationContext,
@@ -5294,8 +5563,6 @@ def _pure_time_trigger_crossings(
     expanded trigger depends solely on ``time`` and compile-time constants, or
     ``None`` when the trigger is state-dependent or cannot be evaluated.
     """
-    if not getattr(context, "horizon_specified", True):
-        return None
     raw_trigger = str(event.trigger or "").strip()
     if not raw_trigger:
         return None
@@ -5412,6 +5679,30 @@ def _pure_time_trigger_crossings(
             if not falling_edges or abs(t_fall - falling_edges[-1][0]) > 1e-12:
                 falling_edges.append((t_fall, bool(v_fall)))
         prev_t, prev_v = cur_t, cur_v
+
+    if not getattr(context, "horizon_specified", True):
+        # No simulation horizon was given, so the grid above only covers a
+        # default window.  Its edges are complete -- and independent of any
+        # horizon -- only if the trigger provably keeps its final value for
+        # every later time; otherwise leave the event untranslated rather
+        # than bake in a horizon the source never stated.
+        def resolve_constant(identifier: str) -> Optional[float]:
+            if identifier == "pi":
+                return math.pi
+            if identifier == "exponentiale":
+                return math.e
+            if context.is_compile_time_constant(identifier):
+                return context.resolve_param(identifier)
+            return context.resolve_constant(identifier)
+
+        tail = _pure_time_trigger_truth_on_tail(
+            expanded,
+            lambda identifier: _is_sbml_time_symbol(identifier, context),
+            resolve_constant,
+            horizon,
+        )
+        if tail is None or tail != prev_v:
+            return None
 
     if event.trigger_persistent is False and delay_is_dynamic:
         windowed: List[Tuple[str, bool, float]] = []
