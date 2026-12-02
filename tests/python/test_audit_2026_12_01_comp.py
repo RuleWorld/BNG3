@@ -379,9 +379,13 @@ begin reaction rules
 end reaction rules
 end model
 """
-    model = cpp.parse_string(bngl)
+    # A barrier whose product side assigns a state the reactant side leaves
+    # unspecified is already ill-formed as a reversible transformation, so it
+    # may be rejected at parse time; otherwise network generation rejects it.
+    match = f"{match}|cannot transform defined state"
     with mock.patch.dict(os.environ, {"BNG_NFSIM_GENERAL_ENERGY": "1"}):
         with pytest.raises(RuntimeError, match=match):
+            model = cpp.parse_string(bngl)
             cpp.generate_network(model)
 
 
