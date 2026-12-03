@@ -7940,13 +7940,13 @@ struct IdaUserData {
         // equality. This also provides a right-sided consistent derivative
         // when restarting at a strict inequality. Step a few ulps into the
         // interval to allow for rounding in compound affine comparisons.
-        const auto interior = [&](double boundary, double opposite, double sign) {
+        const auto interior = [&](double knotTime, double opposite, double sign) {
             const double delta = std::min(
                 32.0 * std::numeric_limits<double>::epsilon() *
-                    std::max(1.0, std::abs(boundary)),
-                std::abs(opposite - boundary) / 4.0);
-            const double shifted = boundary + sign * delta;
-            return shifted == boundary ? std::nextafter(boundary, opposite) : shifted;
+                    std::max(1.0, std::abs(knotTime)),
+                std::abs(opposite - knotTime) / 4.0);
+            const double shifted = knotTime + sign * delta;
+            return shifted == knotTime ? std::nextafter(knotTime, opposite) : shifted;
         };
         if (time <= clockLeft) return interior(clockLeft, clockRight, 1.0);
         if (time >= clockRight) return interior(clockRight, clockLeft, -1.0);
