@@ -344,3 +344,92 @@ def test_jax_ode_continuation_with_rate_parameter_intervention():
     np.testing.assert_allclose(
         res2["concentrations"][:, 0], a_phase2_expected, rtol=1e-5, atol=1e-5
     )
+
+
+@pytest.mark.parametrize(
+    "inactive,active_slope",
+    [("ln(k)", 0.5), ("1/k", -0.25), ("sqrt(k)", 0.5 / np.sqrt(2))],
+)
+def test_conditional_rate_masks_inactive_singular_gradients(inactive, active_slope):
+    model = _model(
+        "0 -> A() f()",
+        seeds="A() 0",
+        rate="0",
+        extra=f"begin functions\nf() = if(k>1,{inactive},2+k)\nend functions",
+    )
+    jnp = jax.numpy
+
+    def endpoint(k):
+        result = jax_ode.simulate_jax_ode(
+            model,
+            t_end=1,
+            n_steps=8,
+            parameters=jnp.atleast_1d(k),
+            return_jax=True,
+        )
+        return result["concentrations"][-1, 0]
+
+    value, grad = jax.value_and_grad(endpoint)(0.0)
+    assert float(value) == pytest.approx(2.0)
+    assert float(grad) == pytest.approx(1.0)
+    assert float(jax.jvp(endpoint, (0.0,), (1.0,))[1]) == pytest.approx(1.0)
+    for k, expected in [(0.0, 1.0), (2.0, active_slope)]:
+        assert float(jax.jit(jax.grad(endpoint))(k)) == pytest.approx(expected)
+    batched_grad = jax.grad(lambda ks: jax.vmap(endpoint)(ks).sum())
+    np.testing.assert_allclose(
+        batched_grad(jnp.array([0.0, 2.0])), [1, active_slope], rtol=1e-6
+    )
+
+
+def test_conditional_rate_normalizes_boolean_and_numeric_branch_types():
+    model = _model("0 -> A() if(k, k>0, 2)", seeds="A() 0", rate="1")
+    rhs = jax_ode.compile_rhs(model)
+    np.testing.assert_array_equal(rhs(0.0, jax.numpy.array([0.0])), [1.0])
+
+
+@pytest.mark.parametrize("override", ["parameters", "rate_constants"])
+@pytest.mark.parametrize("values", [[0.2], [0.2, 0.9, 1], [[0.2, 0.9]], 0.2])
+def test_jax_ode_checks_override_vector_shape(override, values):
+    model = cpp.parse_string("""begin model
+begin parameters
+kx 0.1
+ky 0.9
+end parameters
+begin molecule types
+A()
+B()
+end molecule types
+begin seed species
+A() 1
+B() 1
+end seed species
+begin reaction rules
+A() -> 0 kx
+B() -> 0 ky
+end reaction rules
+end model
+""")
+    rhs = jax_ode.compile_rhs(model, parameters={"kx": 0.2})
+    np.testing.assert_allclose(rhs(0.0, jax.numpy.ones(2)), [-0.2, -0.9])
+    with pytest.raises(ValueError, match=rf"{override} must have shape"):
+        jax_ode.compile_rhs(model, **{override: values})
+
+
+@pytest.mark.parametrize("rule", ["A() -> B() k", "A() -> B() k*(1+time())"])
+def test_jax_ode_checks_concrete_rate_override_dtype(rule):
+    model = _model(rule, seeds="A() 1e30\nB() 0")
+    n = np.finfo(np.asarray(jax.numpy.asarray(0.0)).dtype)
+    for nonrepresentable in (float(n.tiny) / 100, np.inf, np.nan):
+        with pytest.raises(ValueError, match="rate_constants"):
+            jax_ode.compile_rhs(model, rate_constants=[nonrepresentable])
+
+
+def test_jax_ode_checks_concrete_parameter_and_initial_state_override_dtype():
+    model = _model("A() -> B() k")
+    for parameters in ({"k": np.inf}, [np.inf]):
+        with pytest.raises(ValueError, match="finite parameter"):
+            jax_ode.compile_rhs(model, parameters=parameters)
+    with pytest.raises(ValueError, match="finite initial_state"):
+        jax_ode.simulate_jax_ode(model, t_end=1, initial_state=[20.0, np.inf])
+    with pytest.raises(ValueError, match="initial_state must have shape"):
+        jax_ode.simulate_jax_ode(model, t_end=1, initial_state=[20.0])

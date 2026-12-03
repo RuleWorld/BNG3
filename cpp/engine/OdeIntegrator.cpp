@@ -418,12 +418,12 @@ OdeIntegrator::OdeIntegrator(const ast::Model& model, const GeneratedNetwork& ne
         if (reaction.getRateExpression()) {
             const auto expanded = functionEvaluator_.expandFunctions(
                 *reaction.getRateExpression());
-            scanExpressionDelaysAndTfun(expanded);
+            scanExpressionDelaysAndTfun(expanded, true);
         } else {
             try {
                 const auto parsed = parser::parseExpression(reaction.getRateLaw());
                 const auto expanded = functionEvaluator_.expandFunctions(parsed);
-                scanExpressionDelaysAndTfun(expanded);
+                scanExpressionDelaysAndTfun(expanded, true);
             } catch (...) {
                 if (containsDelayCall(reaction.getRateLaw())) throw;
             }
@@ -433,11 +433,11 @@ OdeIntegrator::OdeIntegrator(const ast::Model& model, const GeneratedNetwork& ne
         if (function.getArgs().empty()) {
             const auto expanded = functionEvaluator_.expandFunctions(
                 function.getExpression());
-            scanExpressionDelaysAndTfun(expanded);
+            scanExpressionDelaysAndTfun(expanded, true);
         }
     }
     for (const auto& parameter : model_.getParameters().all()) {
-        scanExpressionDelaysAndTfun(parameter.getExpression());
+        scanExpressionDelaysAndTfun(parameter.getExpression(), true);
     }
     ast::validateNativeEventSubset(model_);
     if (model_.getEventFormatVersion()) {
@@ -595,9 +595,22 @@ OdeIntegrator::OdeIntegrator(const ast::Model& model, const GeneratedNetwork& ne
     validateEventRootSurface();
 }
 
-void OdeIntegrator::scanExpressionDelaysAndTfun(const ast::Expression& root) {
+void OdeIntegrator::scanExpressionDelaysAndTfun(const ast::Expression& root,
+                                                bool scanClockComparisons) {
     std::function<void(const ast::Expression&)> visit;
     visit = [&](const ast::Expression& expression) {
+        // An adaptive solver can step across a pulse without observing either
+        // edge. Keep comparison surfaces in the expression tree instead of
+        // freezing numeric thresholds when SBML happens to be imported.
+        if (scanClockComparisons && expression.kind() == ast::ExpressionKind::Binary &&
+            expression.args().size() == 2) {
+            const auto& op = expression.name();
+            if ((op == "<" || op == "<=" || op == ">" || op == ">=") &&
+                expressionDependsOnClock(expression)) {
+                clockComparisonSurfaces_.push_back(ast::Expression::binary(
+                    "-", expression.args()[0], expression.args()[1]));
+            }
+        }
         if (expression.kind() == ast::ExpressionKind::TableFunction) {
             if (!expression.tableFilePath().empty() &&
                 !tfunRegistry_.has(expression.tableFileKey())) {
@@ -1224,9 +1237,88 @@ bool OdeIntegrator::resolveTfunEntry(const std::string& tfunName, double value, 
     return false;
 }
 
+std::optional<double> OdeIntegrator::affineClockCrossing(
+    const ast::Expression& surface) const {
+    // Prove a(t) = intercept + slope * t using only the clock and static
+    // quantities. State, event-mutated symbols and nonlinear clock terms
+    // cannot use a precomputed calendar.
+    using Affine = std::pair<double, double>;
+    std::unordered_set<std::string> visiting;
+    std::function<std::optional<Affine>(const ast::Expression&)> eval;
+    eval = [&](const ast::Expression& expr) -> std::optional<Affine> {
+        using Kind = ast::ExpressionKind;
+        const auto& op = expr.name();
+        if (expr.kind() == Kind::Number) return Affine{expr.numberValue(), 0.0};
+        if (expr.kind() == Kind::Identifier || expr.kind() == Kind::ObservableRef) {
+            if (isClockSymbol(op)) return Affine{0.0, 1.0};
+            if (observableIndex_.count(op) || eventDependentParameterNames_.count(op) ||
+                !model_.getParameters().contains(op)) return std::nullopt;
+            if (model_.getParameters().isTimeDependent(op)) {
+                if (!visiting.insert(op).second) return std::nullopt;
+                const auto expanded = functionEvaluator_.expandFunctions(
+                    model_.getParameters().get(op).getExpression());
+                const auto result = eval(expanded);
+                visiting.erase(op);
+                return result;
+            }
+            return Affine{model_.getParameters().evaluate(op), 0.0};
+        }
+        if (expr.kind() == Kind::Function && expr.args().empty() && isClockSymbol(op)) {
+            return Affine{0.0, 1.0};
+        }
+        if (expr.kind() == Kind::Unary && expr.args().size() == 1 &&
+            (op == "+" || op == "-")) {
+            const auto arg = eval(expr.args().front());
+            if (!arg || op == "+") return arg;
+            return Affine{-arg->first, -arg->second};
+        }
+        if (expr.kind() != Kind::Binary || expr.args().size() != 2 ||
+            (op != "+" && op != "-" && op != "*" && op != "/")) {
+            return std::nullopt;
+        }
+        const auto lhs = eval(expr.args()[0]);
+        const auto rhs = eval(expr.args()[1]);
+        if (!lhs || !rhs) return std::nullopt;
+        const auto [a, b] = *lhs;
+        const auto [c, d] = *rhs;
+        if (op == "+") return Affine{a + c, b + d};
+        if (op == "-") return Affine{a - c, b - d};
+        if (op == "*" && (b == 0.0 || d == 0.0)) {
+            return Affine{a * c, a * d + b * c};
+        }
+        if (op == "/" && d == 0.0 && c != 0.0) return Affine{a / c, b / c};
+        return std::nullopt;
+    };
+
+    try {
+        const auto affine = eval(surface);
+        if (affine && std::isfinite(affine->first) && std::isfinite(affine->second) &&
+            affine->second != 0.0) {
+            const double knot = -affine->first / affine->second;
+            if (std::isfinite(knot)) return knot;
+        }
+    } catch (const std::runtime_error&) {
+        // A non-evaluable expression may belong to an inactive branch.
+        // Do not turn step-knot discovery into eager evaluation of the RHS.
+    }
+    return std::nullopt;
+}
+
+std::vector<double> OdeIntegrator::collectAffineClockKnots() const {
+    std::vector<double> knots;
+    knots.reserve(clockComparisonSurfaces_.size());
+    for (const auto& surface : clockComparisonSurfaces_) {
+        if (const auto knot = affineClockCrossing(surface)) knots.push_back(*knot);
+    }
+    std::sort(knots.begin(), knots.end());
+    knots.erase(std::unique(knots.begin(), knots.end()), knots.end());
+    return knots;
+}
+
 std::vector<double> OdeIntegrator::collectStepKnots(double tStart, double tEnd) const {
     std::vector<double> knots;
-    knots.reserve(tfunInlineStepKnots_.size() + tfunFileStepKnots_.size());
+    knots.reserve(tfunInlineStepKnots_.size() + tfunFileStepKnots_.size() +
+                  clockComparisonSurfaces_.size());
     const auto addKnots = [&](const std::vector<double>& src) {
         for (double x : src) {
             if (std::isfinite(x) && x > tStart && x < tEnd) {
@@ -1234,6 +1326,7 @@ std::vector<double> OdeIntegrator::collectStepKnots(double tStart, double tEnd) 
             }
         }
     };
+    addKnots(collectAffineClockKnots());
     addKnots(tfunInlineStepKnots_);
     if (!timeIndexedTfunKeys_.empty()) {
         for (const auto& [name, xs] : tfunFileStepKnotsByName_) {
@@ -7838,14 +7931,35 @@ static int cvodeCallbackWrapper(sunrealtype t, N_Vector y, N_Vector ydot, void* 
 struct IdaUserData {
     OdeIntegrator* self = nullptr;
     double timeOffset = 0.0;
+    double clockLeft = -std::numeric_limits<double>::infinity();
+    double clockRight = std::numeric_limits<double>::infinity();
+
+    double residualTime(double time) const {
+        // At a scheduled RHS discontinuity, IDA must see the branch for the
+        // current integration segment, not the branch selected by exact
+        // equality. This also provides a right-sided consistent derivative
+        // when restarting at a strict inequality. Step a few ulps into the
+        // interval to allow for rounding in compound affine comparisons.
+        const auto interior = [&](double knotTime, double opposite, double sign) {
+            const double delta = std::min(
+                32.0 * std::numeric_limits<double>::epsilon() *
+                    std::max(1.0, std::abs(knotTime)),
+                std::abs(opposite - knotTime) / 4.0);
+            const double shifted = knotTime + sign * delta;
+            return shifted == knotTime ? std::nextafter(knotTime, opposite) : shifted;
+        };
+        if (time <= clockLeft) return interior(clockLeft, clockRight, 1.0);
+        if (time >= clockRight) return interior(clockRight, clockLeft, -1.0);
+        return time;
+    }
 };
 
 static int idaResidualWrapper(sunrealtype t, N_Vector y, N_Vector ydot,
                               N_Vector residual, void* user_data) {
     auto* data = static_cast<IdaUserData*>(user_data);
     return data->self->idaResidual(
-        data->timeOffset + static_cast<double>(t), NV_DATA_S(y), NV_DATA_S(ydot),
-        NV_DATA_S(residual));
+        data->residualTime(data->timeOffset + static_cast<double>(t)),
+        NV_DATA_S(y), NV_DATA_S(ydot), NV_DATA_S(residual));
 }
 
 static int idaEventRootWrapper(sunrealtype time, N_Vector state, N_Vector,
@@ -8410,9 +8524,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         recordHistoryPoint(t, state);
     }
 
-    // Collect step-discontinuity knot times from any time-indexed
-    // tfun(..., method=>"step") within (tStart, tEnd) so CVODE never steps
-    // over narrow step pulses.
+    // Split at scheduled rate discontinuities (TFUN knots and static affine
+    // clock comparisons) so CVODE never steps across a whole narrow pulse.
     const std::vector<double> stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
     std::size_t nextStepKnotIdx = 0;
     const double stepKnotTol =
@@ -8564,7 +8677,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                     }
                     if (reachedStepKnot && t < opts.tEnd) {
                         if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
-                            throw std::runtime_error("tfun step knot CVodeReInit failed");
+                            throw std::runtime_error("scheduled step knot CVodeReInit failed");
                         }
                         if (activeSimulationSession_ && recordsHistory()) {
                             auto& discontinuities =
@@ -8950,7 +9063,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                     }
                     if (reachedStepKnot && t < opts.tEnd) {
                         if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
-                            throw std::runtime_error("tfun step knot CVodeReInit failed");
+                            throw std::runtime_error("scheduled step knot CVodeReInit failed");
                         }
                         if (activeSimulationSession_ && recordsHistory()) {
                             auto& discontinuities =
@@ -9230,10 +9343,18 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         times.insert(times.begin(), opts.tStart);
     }
     recordHistoryPoint(opts.tStart, initialState);
-    std::vector<double> initialRhs(nSpecies_);
-    derivs(opts.tStart, initialState.data(), initialRhs.data());
     const double idaTimeOffset = opts.tStart;
     IdaUserData idaUserData{this, idaTimeOffset};
+    const auto clockKnots = collectAffineClockKnots();
+    const auto setClockWindow = [&](double time) {
+        const auto next = std::upper_bound(clockKnots.begin(), clockKnots.end(), time);
+        const double inf = std::numeric_limits<double>::infinity();
+        idaUserData.clockLeft = next == clockKnots.begin() ? -inf : *std::prev(next);
+        idaUserData.clockRight = next == clockKnots.end() ? inf : *next;
+    };
+    setClockWindow(opts.tStart);
+    std::vector<double> initialRhs(nSpecies_);
+    derivs(idaUserData.residualTime(opts.tStart), initialState.data(), initialRhs.data());
     const double span = std::abs(opts.tEnd - opts.tStart);
     const double derivSpan = (span > 0.0) ? span : 1.0;
     const double icDelta = (span > 0.0)
@@ -9254,6 +9375,10 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
     if (SUNContext_Create(SUN_COMM_NULL, &session.sunctx) != 0) {
         throw std::runtime_error("IDA DAE solver could not create SUNDIALS context");
     }
+    const auto reinitialize = [&](double time) {
+        setClockWindow(time);
+        return IDAReInit(session.ida_mem, time - idaTimeOffset, session.y, session.ydot);
+    };
     const auto count = static_cast<sunindextype>(nSpecies_);
     session.y = N_VNew_Serial(count, session.sunctx);
     session.ydot = N_VNew_Serial(count, session.sunctx);
@@ -9420,8 +9545,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
             for (std::size_t i = 0; i < nSpecies_; ++i) {
                 NV_Ith_S(session.y, i) = consistentState[i] / cvodeStateScale_[i];
             }
-            if (IDAReInit(session.ida_mem, 0.0, session.y,
-                          session.ydot) != IDA_SUCCESS ||
+            if (reinitialize(opts.tStart) != IDA_SUCCESS ||
                 IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                 throw std::runtime_error("DAE strict initial event reinitialization failed");
             }
@@ -9485,8 +9609,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         std::max(1.0, std::abs(time));
                     if (atStateTfunKnot && time > opts.tStart && time < opts.tEnd &&
                         time > lastStateTfunReinitTime + reinitTol) {
-                        if (IDAReInit(session.ida_mem, time - idaTimeOffset, session.y,
-                                      session.ydot) != IDA_SUCCESS ||
+                        if (reinitialize(time) != IDA_SUCCESS ||
                             IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                             throw std::runtime_error("DAE tfun state knot reinitialization failed");
                         }
@@ -9534,8 +9657,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         for (std::size_t i = 0; i < nSpecies_; ++i) {
                             NV_Ith_S(session.y, i) = dueState[i] / cvodeStateScale_[i];
                         }
-                        if (IDAReInit(session.ida_mem, time - idaTimeOffset, session.y,
-                                      session.ydot) != IDA_SUCCESS ||
+                        if (reinitialize(time) != IDA_SUCCESS ||
                             IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                             throw std::runtime_error("DAE event reinitialization failed");
                         }
@@ -9562,10 +9684,9 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         reachedStepKnot = true;
                     }
                     if (reachedStepKnot && time < opts.tEnd) {
-                        if (IDAReInit(session.ida_mem, time - idaTimeOffset, session.y,
-                                      session.ydot) != IDA_SUCCESS ||
+                        if (reinitialize(time) != IDA_SUCCESS ||
                             IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
-                            throw std::runtime_error("DAE tfun step knot reinitialization failed");
+                            throw std::runtime_error("DAE scheduled step knot reinitialization failed");
                         }
                         const double icTarget = (time - idaTimeOffset) + icDelta;
                         if (IDACalcIC(session.ida_mem, IDA_YA_YDP_INIT, icTarget) !=
@@ -9573,7 +9694,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             IDAGetConsistentIC(session.ida_mem, session.y,
                                                session.ydot) != IDA_SUCCESS) {
                             throw std::runtime_error(
-                                "DAE tfun step knot left inconsistent algebraic state");
+                                "DAE scheduled step knot left inconsistent algebraic state");
                         }
                     }
                     if (time >= outputTime - closeTol) break;
@@ -9593,7 +9714,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                     }
                     if (target < outputTime - stepTol ||
                         nextStepKnotIdx < stepKnots.size() ||
-                        (!nativeEvents_.empty() && target >= opts.tEnd - stepTol)) {
+                        ((!nativeEvents_.empty() || idaUserData.clockRight <= opts.tEnd) &&
+                         target >= opts.tEnd - stepTol)) {
                         double stopAt = target;
                         if (!(target < outputTime - stepTol) &&
                             nextStepKnotIdx < stepKnots.size()) {
@@ -9801,8 +9923,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                 NV_Ith_S(session.y, i) = state[i] / cvodeStateScale_[i];
                             }
                             recordHistoryJump(time, state);
-                            if (IDAReInit(session.ida_mem, time - idaTimeOffset, session.y,
-                                          session.ydot) != IDA_SUCCESS ||
+                            if (reinitialize(time) != IDA_SUCCESS ||
                                 IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                                 throw std::runtime_error("DAE event reinitialization failed");
                             }
@@ -9843,8 +9964,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             std::max(1.0, std::abs(time));
                         if (!didReinit && time < opts.tEnd &&
                             time > lastStateTfunReinitTime + reinitTol) {
-                            if (IDAReInit(session.ida_mem, time - idaTimeOffset, session.y,
-                                          session.ydot) != IDA_SUCCESS ||
+                            if (reinitialize(time) != IDA_SUCCESS ||
                                 IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                                 throw std::runtime_error("DAE tfun state knot reinitialization failed");
                             }
@@ -9885,8 +10005,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         NV_Ith_S(session.y, i) = dueState[i] / cvodeStateScale_[i];
                     }
                     recordHistoryJump(time, dueState);
-                    if (IDAReInit(session.ida_mem, time - idaTimeOffset, session.y,
-                                  session.ydot) != IDA_SUCCESS ||
+                    if (reinitialize(time) != IDA_SUCCESS ||
                         IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                         throw std::runtime_error("DAE event reinitialization failed");
                     }
@@ -9912,10 +10031,9 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                     reachedStepKnot = true;
                 }
                 if (reachedStepKnot && time < opts.tEnd) {
-                    if (IDAReInit(session.ida_mem, time - idaTimeOffset, session.y,
-                                  session.ydot) != IDA_SUCCESS ||
+                    if (reinitialize(time) != IDA_SUCCESS ||
                         IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
-                        throw std::runtime_error("DAE tfun step knot reinitialization failed");
+                        throw std::runtime_error("DAE scheduled step knot reinitialization failed");
                     }
                     const double icTarget = (time - idaTimeOffset) + icDelta;
                     if (IDACalcIC(session.ida_mem, IDA_YA_YDP_INIT, icTarget) !=
@@ -9923,7 +10041,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         IDAGetConsistentIC(session.ida_mem, session.y,
                                            session.ydot) != IDA_SUCCESS) {
                         throw std::runtime_error(
-                            "DAE tfun step knot left inconsistent algebraic state");
+                            "DAE scheduled step knot left inconsistent algebraic state");
                     }
                 }
                 if (time < target - stepTol) continue;

@@ -250,6 +250,7 @@ private:
     std::vector<double> tfunFileStepKnots_;                        // knot times of file-backed tfuns
     std::unordered_map<std::string, std::vector<double>> tfunFileStepKnotsByName_;
     std::unordered_set<std::string> timeIndexedTfunKeys_;
+    std::vector<ast::Expression> clockComparisonSurfaces_;
     mutable std::exception_ptr solverCallbackException_;
     struct StateTfunStepSpec {
         ast::Expression counter;
@@ -490,7 +491,10 @@ private:
         return name == "time" || (name == "t" && !tIsUserSymbol_);
     }
     bool resolveTfunEntry(const std::string& tfunName, double value, double& out) const;
-    void scanExpressionDelaysAndTfun(const ast::Expression& root);
+    void scanExpressionDelaysAndTfun(const ast::Expression& root,
+                                     bool scanClockComparisons = false);
+    std::optional<double> affineClockCrossing(const ast::Expression& surface) const;
+    std::vector<double> collectAffineClockKnots() const;
     bool expressionDependsOnClock(const ast::Expression& expression) const;
     void buildStateTfunKnotRoots();
     double capTargetForStateTfun(double t, double target,
