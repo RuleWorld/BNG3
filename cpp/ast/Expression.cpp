@@ -985,10 +985,7 @@ double Expression::evaluateWithFunctions(
             const double Kh = evalArg(1);
             const double n = evalArg(2);
             const double S = evalArg(3);
-            if (S <= 0.0) return 0.0;
-            const double Sn = std::pow(S, n);
-            const double den = std::pow(Kh, n) + Sn;
-            return (den != 0.0) ? (Vmax * Sn / den) : 0.0;
+            return builtins::evaluateHillRate(Vmax, Kh, n, S);
         }
         // Arrhenius(phi, Ea0) -> exp(-Ea0) in dimensionless RT units (dG = 0)
         if (text_ == "Arrhenius" || text_ == "arrhenius") {

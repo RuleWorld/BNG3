@@ -836,15 +836,45 @@ double HillRxnClass::update_a()
     // BNG2's Hill(Vmax,Kh,n) law saturates the first reactant and leaves
     // additional reactants as ordinary multiplicative factors.
     const double substrate = static_cast<double>(getCorrectedReactantCount(0));
-    const double substratePower = std::pow(substrate, exponent);
-    const double thresholdPower = std::pow(kh, exponent);
-    const double denominator = thresholdPower + substratePower;
-    if (denominator <= 0.0 || !std::isfinite(denominator)) {
+    if (substrate <= 0.0 || !std::isfinite(substrate)) {
         a = 0.0;
         return a;
     }
-
-    a = vmax * substratePower / denominator;
+    if (kh > 0.0) {
+        if (exponent == 0.0) {
+            a = 0.5 * vmax;
+        } else {
+            const double logRatio = exponent * (std::log(substrate) - std::log(kh));
+            if (std::isnan(logRatio)) {
+                a = 0.0;
+                return a;
+            }
+            if (logRatio >= 0.0) {
+                a = vmax / (1.0 + std::exp(-logRatio));
+            } else {
+                const double e = std::exp(logRatio);
+                a = vmax * (e / (1.0 + e));
+            }
+        }
+    } else if (kh == 0.0) {
+        if (exponent > 0.0) {
+            a = vmax;
+        } else if (exponent == 0.0) {
+            a = 0.5 * vmax;
+        } else {
+            a = 0.0;
+            return a;
+        }
+    } else {
+        const double substratePower = std::pow(substrate, exponent);
+        const double thresholdPower = std::pow(kh, exponent);
+        const double denominator = thresholdPower + substratePower;
+        if (denominator <= 0.0 || !std::isfinite(denominator)) {
+            a = 0.0;
+            return a;
+        }
+        a = vmax * substratePower / denominator;
+    }
     if (n_reactants == 2 && !isPopulationType[0] && !isPopulationType[1]) {
         if (substrate <= 0.0) {
             a = 0.0;

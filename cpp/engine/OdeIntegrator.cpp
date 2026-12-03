@@ -4,6 +4,7 @@
 #include "OdeIntegrator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstring>
@@ -1237,82 +1238,420 @@ bool OdeIntegrator::resolveTfunEntry(const std::string& tfunName, double value, 
     return false;
 }
 
-std::optional<double> OdeIntegrator::affineClockCrossing(
-    const ast::Expression& surface) const {
-    // Prove a(t) = intercept + slope * t using only the clock and static
-    // quantities. State, event-mutated symbols and nonlinear clock terms
-    // cannot use a precomputed calendar.
-    using Affine = std::pair<double, double>;
+bool OdeIntegrator::solveClockComparisonCrossings(
+    const ast::Expression& surface, double tMin, double tMax,
+    std::vector<double>& outKnots) const {
+    // Solve pure-clock comparison surfaces a(t) = 0 using current event
+    // parameter values. Handles degree <= 2 polynomials in t and invertible
+    // elementary compositions (powers, exp/log, sqrt, abs, and periodic trig
+    // of affine clock expressions). Surfaces referencing dynamic species or
+    // uninvertible nonlinear combinations return false so CVODE/IDA can monitor
+    // them via rootfinding instead of silently skipping them.
+    using Poly2 = std::array<double, 3>;  // c0 + c1*t + c2*t^2
+    const std::unordered_map<std::string, double> emptyEventValues;
+    const auto& currentEventValues = activeSimulationSession_
+        ? activeSimulationSession_->eventParameterValues
+        : emptyEventValues;
+
+    auto currentParamValue = [&](const std::string& name) -> double {
+        if (eventDependentParameterNames_.count(name) > 0) {
+            return evaluateParameterWithEventState(name, 0.0, currentEventValues);
+        }
+        return model_.getParameters().evaluate(name);
+    };
+
     std::unordered_set<std::string> visiting;
-    std::function<std::optional<Affine>(const ast::Expression&)> eval;
-    eval = [&](const ast::Expression& expr) -> std::optional<Affine> {
+    std::function<std::optional<double>(const ast::Expression&)> evalConstant;
+    evalConstant = [&](const ast::Expression& expr) -> std::optional<double> {
         using Kind = ast::ExpressionKind;
         const auto& op = expr.name();
-        if (expr.kind() == Kind::Number) return Affine{expr.numberValue(), 0.0};
+        if (expr.kind() == Kind::Number) return expr.numberValue();
         if (expr.kind() == Kind::Identifier || expr.kind() == Kind::ObservableRef) {
-            if (isClockSymbol(op)) return Affine{0.0, 1.0};
-            if (observableIndex_.count(op) || eventDependentParameterNames_.count(op) ||
-                !model_.getParameters().contains(op)) return std::nullopt;
+            if (isClockSymbol(op) || observableIndex_.count(op) ||
+                !model_.getParameters().contains(op)) {
+                return std::nullopt;
+            }
             if (model_.getParameters().isTimeDependent(op)) {
                 if (!visiting.insert(op).second) return std::nullopt;
                 const auto expanded = functionEvaluator_.expandFunctions(
                     model_.getParameters().get(op).getExpression());
-                const auto result = eval(expanded);
+                const auto val = evalConstant(expanded);
                 visiting.erase(op);
-                return result;
+                return val;
             }
-            return Affine{model_.getParameters().evaluate(op), 0.0};
+            const double val = currentParamValue(op);
+            return std::isfinite(val) ? std::optional<double>(val) : std::nullopt;
         }
-        if (expr.kind() == Kind::Function && expr.args().empty() && isClockSymbol(op)) {
-            return Affine{0.0, 1.0};
-        }
-        if (expr.kind() == Kind::Unary && expr.args().size() == 1 &&
-            (op == "+" || op == "-")) {
-            const auto arg = eval(expr.args().front());
-            if (!arg || op == "+") return arg;
-            return Affine{-arg->first, -arg->second};
-        }
-        if (expr.kind() != Kind::Binary || expr.args().size() != 2 ||
-            (op != "+" && op != "-" && op != "*" && op != "/")) {
+        if (expr.kind() == Kind::Unary && expr.args().size() == 1) {
+            const auto arg = evalConstant(expr.args().front());
+            if (!arg) return std::nullopt;
+            if (op == "+") return *arg;
+            if (op == "-") return -*arg;
             return std::nullopt;
         }
-        const auto lhs = eval(expr.args()[0]);
-        const auto rhs = eval(expr.args()[1]);
-        if (!lhs || !rhs) return std::nullopt;
-        const auto [a, b] = *lhs;
-        const auto [c, d] = *rhs;
-        if (op == "+") return Affine{a + c, b + d};
-        if (op == "-") return Affine{a - c, b - d};
-        if (op == "*" && (b == 0.0 || d == 0.0)) {
-            return Affine{a * c, a * d + b * c};
+        if (expr.kind() == Kind::Binary && expr.args().size() == 2) {
+            const auto lhs = evalConstant(expr.args()[0]);
+            const auto rhs = evalConstant(expr.args()[1]);
+            if (!lhs || !rhs) return std::nullopt;
+            double v = std::numeric_limits<double>::quiet_NaN();
+            if (op == "+") v = *lhs + *rhs;
+            else if (op == "-") v = *lhs - *rhs;
+            else if (op == "*") v = *lhs * *rhs;
+            else if (op == "/" && *rhs != 0.0) v = *lhs / *rhs;
+            else if (op == "^") v = std::pow(*lhs, *rhs);
+            return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
         }
-        if (op == "/" && d == 0.0 && c != 0.0) return Affine{a / c, b / c};
+        if (expr.kind() == Kind::Function) {
+            if (expr.args().empty() && isClockSymbol(op)) return std::nullopt;
+            if (op == "delay" || op == "rateOf" || op == "tfun" || op == "TFUN") {
+                return std::nullopt;
+            }
+            std::vector<double> evaluatedArgs;
+            evaluatedArgs.reserve(expr.args().size());
+            for (const auto& a : expr.args()) {
+                const auto v = evalConstant(a);
+                if (!v) return std::nullopt;
+                evaluatedArgs.push_back(*v);
+            }
+            if (evaluatedArgs.size() == 1) {
+                const double x = evaluatedArgs[0];
+                double v = std::numeric_limits<double>::quiet_NaN();
+                if (op == "abs") v = std::abs(x);
+                else if (op == "sqrt" && x >= 0.0) v = std::sqrt(x);
+                else if (op == "exp") v = std::exp(x);
+                else if ((op == "ln" || op == "log") && x > 0.0) v = std::log(x);
+                else if (op == "log10" && x > 0.0) v = std::log10(x);
+                else if (op == "log2" && x > 0.0) v = std::log2(x);
+                else if (op == "sin") v = std::sin(x);
+                else if (op == "cos") v = std::cos(x);
+                else if (op == "tan") v = std::tan(x);
+                else if (op == "floor") v = std::floor(x);
+                else if (op == "ceil" || op == "ceiling") v = std::ceil(x);
+                return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
+            }
+            if (evaluatedArgs.size() == 2) {
+                double v = std::numeric_limits<double>::quiet_NaN();
+                if (op == "pow") v = std::pow(evaluatedArgs[0], evaluatedArgs[1]);
+                else if (op == "min") v = std::min(evaluatedArgs[0], evaluatedArgs[1]);
+                else if (op == "max") v = std::max(evaluatedArgs[0], evaluatedArgs[1]);
+                return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
+            }
+        }
         return std::nullopt;
     };
 
+    auto polyDeg = [](const Poly2& p) -> int {
+        if (p[2] != 0.0) return 2;
+        if (p[1] != 0.0) return 1;
+        return 0;
+    };
+
+    std::function<std::optional<Poly2>(const ast::Expression&)> evalPoly2;
+    evalPoly2 = [&](const ast::Expression& expr) -> std::optional<Poly2> {
+        using Kind = ast::ExpressionKind;
+        const auto& op = expr.name();
+        if (expr.kind() == Kind::Number) return Poly2{expr.numberValue(), 0.0, 0.0};
+        if (expr.kind() == Kind::Identifier || expr.kind() == Kind::ObservableRef) {
+            if (isClockSymbol(op)) return Poly2{0.0, 1.0, 0.0};
+            if (observableIndex_.count(op) || !model_.getParameters().contains(op)) {
+                return std::nullopt;
+            }
+            if (model_.getParameters().isTimeDependent(op)) {
+                if (!visiting.insert(op).second) return std::nullopt;
+                const auto expanded = functionEvaluator_.expandFunctions(
+                    model_.getParameters().get(op).getExpression());
+                const auto result = evalPoly2(expanded);
+                visiting.erase(op);
+                return result;
+            }
+            const double val = currentParamValue(op);
+            return std::isfinite(val) ? std::optional<Poly2>(Poly2{val, 0.0, 0.0})
+                                      : std::nullopt;
+        }
+        if (expr.kind() == Kind::Function && expr.args().empty() && isClockSymbol(op)) {
+            return Poly2{0.0, 1.0, 0.0};
+        }
+        if (const auto c = evalConstant(expr)) {
+            return Poly2{*c, 0.0, 0.0};
+        }
+        if (expr.kind() == Kind::Unary && expr.args().size() == 1 &&
+            (op == "+" || op == "-")) {
+            const auto arg = evalPoly2(expr.args().front());
+            if (!arg || op == "+") return arg;
+            return Poly2{-arg->at(0), -arg->at(1), -arg->at(2)};
+        }
+        if (expr.kind() != Kind::Binary || expr.args().size() != 2) {
+            return std::nullopt;
+        }
+        const auto lhs = evalPoly2(expr.args()[0]);
+        const auto rhs = evalPoly2(expr.args()[1]);
+        if (!lhs || !rhs) return std::nullopt;
+        if (op == "+") {
+            return Poly2{lhs->at(0) + rhs->at(0),
+                         lhs->at(1) + rhs->at(1),
+                         lhs->at(2) + rhs->at(2)};
+        }
+        if (op == "-") {
+            return Poly2{lhs->at(0) - rhs->at(0),
+                         lhs->at(1) - rhs->at(1),
+                         lhs->at(2) - rhs->at(2)};
+        }
+        if (op == "*") {
+            if (polyDeg(*lhs) + polyDeg(*rhs) > 2) return std::nullopt;
+            return Poly2{
+                lhs->at(0) * rhs->at(0),
+                lhs->at(0) * rhs->at(1) + lhs->at(1) * rhs->at(0),
+                lhs->at(0) * rhs->at(2) + lhs->at(1) * rhs->at(1) +
+                    lhs->at(2) * rhs->at(0)};
+        }
+        if (op == "/" && polyDeg(*rhs) == 0 && rhs->at(0) != 0.0) {
+            return Poly2{lhs->at(0) / rhs->at(0),
+                         lhs->at(1) / rhs->at(0),
+                         lhs->at(2) / rhs->at(0)};
+        }
+        if (op == "^" && polyDeg(*rhs) == 0) {
+            const double p = rhs->at(0);
+            if (p == 0.0) return Poly2{1.0, 0.0, 0.0};
+            if (p == 1.0) return lhs;
+            if (p == 2.0 && polyDeg(*lhs) <= 1) {
+                return Poly2{lhs->at(0) * lhs->at(0),
+                             2.0 * lhs->at(0) * lhs->at(1),
+                             lhs->at(1) * lhs->at(1)};
+            }
+        }
+        return std::nullopt;
+    };
+
+    std::vector<double> candidateKnots;
+    auto appendPolyRoots = [&](const Poly2& p) -> bool {
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) {
+            return false;
+        }
+        if (p[2] == 0.0) {
+            if (p[1] != 0.0) {
+                const double root = -p[0] / p[1];
+                if (std::isfinite(root)) candidateKnots.push_back(root);
+            }
+            return true;
+        }
+        const double disc = p[1] * p[1] - 4.0 * p[2] * p[0];
+        if (!std::isfinite(disc)) return false;
+        if (disc < 0.0) return true;
+        if (disc == 0.0) {
+            const double root = -0.5 * p[1] / p[2];
+            if (std::isfinite(root)) candidateKnots.push_back(root);
+            return true;
+        }
+        const double sqrtDisc = std::sqrt(disc);
+        const double q = -0.5 * (p[1] + std::copysign(sqrtDisc, p[1]));
+        if (q != 0.0) {
+            const double r1 = q / p[2];
+            const double r2 = p[0] / q;
+            if (std::isfinite(r1)) candidateKnots.push_back(r1);
+            if (std::isfinite(r2)) candidateKnots.push_back(r2);
+        } else {
+            const double r = std::sqrt(std::max(0.0, -p[0] / p[2]));
+            if (std::isfinite(r)) {
+                candidateKnots.push_back(-r);
+                candidateKnots.push_back(r);
+            }
+        }
+        return true;
+    };
+
+    std::function<bool(const ast::Expression&, double, int)> solveInverted;
+    solveInverted = [&](const ast::Expression& expr, double target, int depth) -> bool {
+        if (depth > 32 || !std::isfinite(target)) return false;
+        if (const auto poly = evalPoly2(expr)) {
+            Poly2 shifted = *poly;
+            shifted[0] -= target;
+            return appendPolyRoots(shifted);
+        }
+        using Kind = ast::ExpressionKind;
+        const auto& op = expr.name();
+        if ((expr.kind() == Kind::Identifier || expr.kind() == Kind::ObservableRef) &&
+            model_.getParameters().contains(op) &&
+            model_.getParameters().isTimeDependent(op)) {
+            if (!visiting.insert(op).second) return false;
+            const auto expanded = functionEvaluator_.expandFunctions(
+                model_.getParameters().get(op).getExpression());
+            const bool ok = solveInverted(expanded, target, depth + 1);
+            visiting.erase(op);
+            return ok;
+        }
+        if (expr.kind() == Kind::Unary && expr.args().size() == 1) {
+            if (op == "+") return solveInverted(expr.args().front(), target, depth + 1);
+            if (op == "-") return solveInverted(expr.args().front(), -target, depth + 1);
+            return false;
+        }
+        if (expr.kind() == Kind::Binary && expr.args().size() == 2) {
+            const auto lhsConst = evalConstant(expr.args()[0]);
+            const auto rhsConst = evalConstant(expr.args()[1]);
+            if (lhsConst && rhsConst) return true;
+            if (rhsConst) {
+                const double c = *rhsConst;
+                if (op == "+") return solveInverted(expr.args()[0], target - c, depth + 1);
+                if (op == "-") return solveInverted(expr.args()[0], target + c, depth + 1);
+                if (op == "*") {
+                    return c == 0.0 ? true : solveInverted(expr.args()[0], target / c, depth + 1);
+                }
+                if (op == "/") {
+                    return c == 0.0 ? false : solveInverted(expr.args()[0], target * c, depth + 1);
+                }
+                if (op == "^") {
+                    if (c == 0.0) return true;
+                    if (target == 0.0) {
+                        return c > 0.0 ? solveInverted(expr.args()[0], 0.0, depth + 1) : true;
+                    }
+                    const bool isInt = std::floor(c) == c && std::abs(c) < 1e15;
+                    const bool isEven = isInt && (static_cast<long long>(c) % 2 == 0);
+                    const bool isOdd = isInt && (static_cast<long long>(c) % 2 != 0);
+                    if (target > 0.0) {
+                        const double r = std::pow(target, 1.0 / c);
+                        if (!std::isfinite(r)) return false;
+                        bool ok = solveInverted(expr.args()[0], r, depth + 1);
+                        if (ok && isEven) {
+                            ok = solveInverted(expr.args()[0], -r, depth + 1);
+                        }
+                        return ok;
+                    }
+                    if (isOdd) {
+                        const double r = -std::pow(-target, 1.0 / c);
+                        return std::isfinite(r) && solveInverted(expr.args()[0], r, depth + 1);
+                    }
+                    return true;
+                }
+            }
+            if (lhsConst) {
+                const double c = *lhsConst;
+                if (op == "+") return solveInverted(expr.args()[1], target - c, depth + 1);
+                if (op == "-") return solveInverted(expr.args()[1], c - target, depth + 1);
+                if (op == "*") {
+                    return c == 0.0 ? true : solveInverted(expr.args()[1], target / c, depth + 1);
+                }
+                if (op == "/") {
+                    return target == 0.0 ? true
+                                         : solveInverted(expr.args()[1], c / target, depth + 1);
+                }
+                if (op == "^" && c > 0.0 && c != 1.0) {
+                    if (target <= 0.0) return true;
+                    return solveInverted(expr.args()[1], std::log(target) / std::log(c),
+                                         depth + 1);
+                }
+            }
+            return false;
+        }
+        if (expr.kind() == Kind::Function && expr.args().size() == 1) {
+            const auto& arg = expr.args().front();
+            if (op == "exp") {
+                return target <= 0.0 ? true : solveInverted(arg, std::log(target), depth + 1);
+            }
+            if (op == "ln" || op == "log") {
+                return solveInverted(arg, std::exp(target), depth + 1);
+            }
+            if (op == "log10") {
+                return solveInverted(arg, std::pow(10.0, target), depth + 1);
+            }
+            if (op == "log2") {
+                return solveInverted(arg, std::pow(2.0, target), depth + 1);
+            }
+            if (op == "sqrt") {
+                return target < 0.0 ? true : solveInverted(arg, target * target, depth + 1);
+            }
+            if (op == "abs") {
+                if (target < 0.0) return true;
+                if (target == 0.0) return solveInverted(arg, 0.0, depth + 1);
+                return solveInverted(arg, target, depth + 1) &&
+                       solveInverted(arg, -target, depth + 1);
+            }
+            if ((op == "sin" || op == "cos" || op == "tan") &&
+                std::isfinite(tMin) && std::isfinite(tMax)) {
+                const auto inner = evalPoly2(arg);
+                if (!inner || inner->at(2) != 0.0 || inner->at(1) == 0.0) return false;
+                if ((op == "sin" || op == "cos") && std::abs(target) > 1.0) return true;
+                const double a = inner->at(0);
+                const double b = inner->at(1);
+                constexpr double kPi = 3.14159265358979323846;
+                const double period = (op == "tan") ? kPi : (2.0 * kPi);
+                const double uLo = std::min(a + b * tMin, a + b * tMax);
+                const double uHi = std::max(a + b * tMin, a + b * tMax);
+                const double spanPeriods = (uHi - uLo) / period;
+                if (!std::isfinite(spanPeriods) || spanPeriods > 2048.0) return false;
+                std::vector<double> baseAngles;
+                if (op == "sin") {
+                    const double theta = std::asin(target);
+                    baseAngles.push_back(theta);
+                    baseAngles.push_back(kPi - theta);
+                } else if (op == "cos") {
+                    const double theta = std::acos(target);
+                    baseAngles.push_back(theta);
+                    baseAngles.push_back(-theta);
+                } else {
+                    baseAngles.push_back(std::atan(target));
+                }
+                for (double base : baseAngles) {
+                    const long long kStart =
+                        static_cast<long long>(std::floor((uLo - base) / period)) - 1;
+                    const long long kEnd =
+                        static_cast<long long>(std::ceil((uHi - base) / period)) + 1;
+                    for (long long k = kStart; k <= kEnd; ++k) {
+                        const double u = base + static_cast<double>(k) * period;
+                        const double tRoot = (u - a) / b;
+                        if (std::isfinite(tRoot) && tRoot >= tMin && tRoot <= tMax) {
+                            candidateKnots.push_back(tRoot);
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+
     try {
-        const auto affine = eval(surface);
-        if (affine && std::isfinite(affine->first) && std::isfinite(affine->second) &&
-            affine->second != 0.0) {
-            const double knot = -affine->first / affine->second;
-            if (std::isfinite(knot)) return knot;
+        if (solveInverted(surface, 0.0, 0)) {
+            outKnots.insert(outKnots.end(), candidateKnots.begin(), candidateKnots.end());
+            return true;
         }
     } catch (const std::runtime_error&) {
         // A non-evaluable expression may belong to an inactive branch.
         // Do not turn step-knot discovery into eager evaluation of the RHS.
     }
-    return std::nullopt;
+    return false;
 }
 
-std::vector<double> OdeIntegrator::collectAffineClockKnots() const {
+std::vector<double> OdeIntegrator::collectClockComparisonKnots(
+    double tMin, double tMax) const {
     std::vector<double> knots;
     knots.reserve(clockComparisonSurfaces_.size());
     for (const auto& surface : clockComparisonSurfaces_) {
-        if (const auto knot = affineClockCrossing(surface)) knots.push_back(*knot);
+        solveClockComparisonCrossings(surface, tMin, tMax, knots);
     }
+    if (knots.empty()) return knots;
     std::sort(knots.begin(), knots.end());
-    knots.erase(std::unique(knots.begin(), knots.end()), knots.end());
-    return knots;
+    std::vector<double> uniqueKnots;
+    uniqueKnots.reserve(knots.size());
+    for (double x : knots) {
+        if (!std::isfinite(x)) continue;
+        if (uniqueKnots.empty() ||
+            std::abs(x - uniqueKnots.back()) >
+                64.0 * std::numeric_limits<double>::epsilon() *
+                    std::max(1.0, std::abs(x))) {
+            uniqueKnots.push_back(x);
+        }
+    }
+    return uniqueKnots;
+}
+
+void OdeIntegrator::buildUnresolvedClockComparisonRoots(double tMin, double tMax) {
+    unresolvedClockComparisonRoots_.clear();
+    std::vector<double> scratch;
+    for (const auto& surface : clockComparisonSurfaces_) {
+        scratch.clear();
+        if (!solveClockComparisonCrossings(surface, tMin, tMax, scratch)) {
+            unresolvedClockComparisonRoots_.push_back(&surface);
+        }
+    }
 }
 
 std::vector<double> OdeIntegrator::collectStepKnots(double tStart, double tEnd) const {
@@ -1326,7 +1665,7 @@ std::vector<double> OdeIntegrator::collectStepKnots(double tStart, double tEnd) 
             }
         }
     };
-    addKnots(collectAffineClockKnots());
+    addKnots(collectClockComparisonKnots(tStart, tEnd));
     addKnots(tfunInlineStepKnots_);
     if (!timeIndexedTfunKeys_.empty()) {
         for (const auto& [name, xs] : tfunFileStepKnotsByName_) {
@@ -6356,6 +6695,17 @@ void OdeIntegrator::cvodeEventRoots(double time, const double* scaledState,
             evaluateExpressionWithHistory(knotRoot.counter, time, state.data()) -
             knotRoot.knot;
     }
+    const std::size_t clockOffset = offset + stateTfunKnotRoots_.size();
+    for (std::size_t k = 0; k < unresolvedClockComparisonRoots_.size(); ++k) {
+        double value = 0.0;
+        try {
+            value = evaluateExpressionWithHistory(
+                *unresolvedClockComparisonRoots_[k], time, state.data());
+        } catch (...) {
+            value = 0.0;
+        }
+        roots[clockOffset + k] = std::isfinite(value) ? value : 0.0;
+    }
 }
 
 double OdeIntegrator::cvodeEventRoot(double time, const double* scaledState) const {
@@ -8425,8 +8775,11 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     // Set user data
     CVodeSetUserData(cvode_mem, this);
     buildStateTfunKnotRoots();
+    buildUnresolvedClockComparisonRoots(opts.tStart, opts.tEnd);
     const std::size_t eventRootCount = nativeEventRoots_.size();
-    const std::size_t totalRootCount = eventRootCount + stateTfunKnotRoots_.size();
+    const std::size_t stateTfunRootEnd = eventRootCount + stateTfunKnotRoots_.size();
+    const std::size_t totalRootCount =
+        stateTfunRootEnd + unresolvedClockComparisonRoots_.size();
     if (totalRootCount > 0) {
         // One root per trigger conjunct plus one root per observable-indexed
         // step tfun knot. Monitor rising edges (+1) for persistent-only groups,
@@ -8524,10 +8877,15 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         recordHistoryPoint(t, state);
     }
 
-    // Split at scheduled rate discontinuities (TFUN knots and static affine
-    // clock comparisons) so CVODE never steps across a whole narrow pulse.
-    const std::vector<double> stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
+    // Split at scheduled rate discontinuities (TFUN knots and clock comparison
+    // knots, refreshed whenever an event mutates parameters) so CVODE never
+    // steps across a whole narrow pulse.
+    std::vector<double> stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
     std::size_t nextStepKnotIdx = 0;
+    auto refreshCvodeStepKnots = [&]() {
+        stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
+        nextStepKnotIdx = 0;
+    };
     const double stepKnotTol =
         64.0 * std::numeric_limits<double>::epsilon() *
         std::max(1.0, std::max(std::abs(opts.tStart), std::abs(opts.tEnd)));
@@ -8543,6 +8901,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     bool forcedZeroRootFirstStep = false;
     bool justHitStateTfunRoot = false;
     double lastStateTfunReinitTime = -std::numeric_limits<double>::infinity();
+    double lastClockSurfaceReinitTime = -std::numeric_limits<double>::infinity();
     constexpr double kZeroRootProbeTime = 1e-30;
     for (std::size_t step = 0; step < times.size(); ++step) {
         const double tOut = times[step];
@@ -8666,6 +9025,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             // The session releases the SUNDIALS handles.
                             throw std::runtime_error("bng3_events CVodeReInit failed");
                         }
+                        refreshCvodeStepKnots();
                         bypassTightClamp = false;
                         continue;
                     }
@@ -8805,9 +9165,16 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         else if (rootsFound[r] < 0) anyFallingRoot = true;
                     }
                     bool anyStateTfunRoot = false;
-                    for (std::size_t r = eventRootCount; r < totalRootCount; ++r) {
+                    for (std::size_t r = eventRootCount; r < stateTfunRootEnd; ++r) {
                         if (rootsFound[r] != 0) {
                             anyStateTfunRoot = true;
+                            break;
+                        }
+                    }
+                    bool anyClockSurfaceRoot = false;
+                    for (std::size_t r = stateTfunRootEnd; r < totalRootCount; ++r) {
+                        if (rootsFound[r] != 0) {
+                            anyClockSurfaceRoot = true;
                             break;
                         }
                     }
@@ -8986,6 +9353,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
                                 throw std::runtime_error("bng3_events CVodeReInit failed");
                             }
+                            refreshCvodeStepKnots();
                             didReinit = true;
                         }
                         // Refresh lastRootValues_ AFTER applyDueEvents so any
@@ -9004,7 +9372,29 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
                                 throw std::runtime_error("tfun state knot CVodeReInit failed");
                             }
+                            didReinit = true;
                             lastStateTfunReinitTime = t;
+                            if (activeSimulationSession_ && recordsHistory()) {
+                                auto& discontinuities =
+                                    activeSimulationSession_->discontinuities;
+                                if (discontinuities.empty() ||
+                                    std::abs(discontinuities.back() - t) > 1e-12) {
+                                    discontinuities.push_back(t);
+                                }
+                            }
+                        }
+                    }
+                    if (anyClockSurfaceRoot) {
+                        const double reinitTol =
+                            256.0 * std::numeric_limits<double>::epsilon() *
+                            std::max(1.0, std::abs(t));
+                        if (!didReinit && t < opts.tEnd &&
+                            t > lastClockSurfaceReinitTime + reinitTol) {
+                            if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
+                                throw std::runtime_error("clock surface CVodeReInit failed");
+                            }
+                            didReinit = true;
+                            lastClockSurfaceReinitTime = t;
                             if (activeSimulationSession_ && recordsHistory()) {
                                 auto& discontinuities =
                                     activeSimulationSession_->discontinuities;
@@ -9053,6 +9443,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             // The session releases the SUNDIALS handles.
                             throw std::runtime_error("bng3_events CVodeReInit failed");
                         }
+                        refreshCvodeStepKnots();
                         continue;
                     }
                     bool reachedStepKnot = false;
@@ -9343,18 +9734,6 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         times.insert(times.begin(), opts.tStart);
     }
     recordHistoryPoint(opts.tStart, initialState);
-    const double idaTimeOffset = opts.tStart;
-    IdaUserData idaUserData{this, idaTimeOffset};
-    const auto clockKnots = collectAffineClockKnots();
-    const auto setClockWindow = [&](double time) {
-        const auto next = std::upper_bound(clockKnots.begin(), clockKnots.end(), time);
-        const double inf = std::numeric_limits<double>::infinity();
-        idaUserData.clockLeft = next == clockKnots.begin() ? -inf : *std::prev(next);
-        idaUserData.clockRight = next == clockKnots.end() ? inf : *next;
-    };
-    setClockWindow(opts.tStart);
-    std::vector<double> initialRhs(nSpecies_);
-    derivs(idaUserData.residualTime(opts.tStart), initialState.data(), initialRhs.data());
     const double span = std::abs(opts.tEnd - opts.tStart);
     const double derivSpan = (span > 0.0) ? span : 1.0;
     const double icDelta = (span > 0.0)
@@ -9363,6 +9742,18 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
     const double stepScaleRef = (span > 0.0) ? span : 1.0;
     const double stepTol =
         64.0 * std::numeric_limits<double>::epsilon() * stepScaleRef;
+    const double idaTimeOffset = opts.tStart;
+    IdaUserData idaUserData{this, idaTimeOffset};
+    auto clockKnots = collectClockComparisonKnots(opts.tStart, opts.tEnd);
+    const auto setClockWindow = [&](double time) {
+        const auto next = std::upper_bound(clockKnots.begin(), clockKnots.end(), time + stepTol);
+        const double inf = std::numeric_limits<double>::infinity();
+        idaUserData.clockLeft = next == clockKnots.begin() ? -inf : *std::prev(next);
+        idaUserData.clockRight = next == clockKnots.end() ? inf : *next;
+    };
+    setClockWindow(opts.tStart);
+    std::vector<double> initialRhs(nSpecies_);
+    derivs(idaUserData.residualTime(opts.tStart), initialState.data(), initialRhs.data());
     double maxInitialState = 0.0;
     for (std::size_t i = 0; i < nSpecies_; ++i) {
         if (std::isfinite(initialState[i])) {
@@ -9441,9 +9832,12 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         throw std::runtime_error("IDA DAE solver linear system setup failed");
     }
     buildStateTfunKnotRoots();
+    buildUnresolvedClockComparisonRoots(opts.tStart, opts.tEnd);
     const std::size_t idaEventRootCount = nativeEventRoots_.size();
-    const std::size_t idaTotalRootCount =
+    const std::size_t idaStateTfunRootEnd =
         idaEventRootCount + stateTfunKnotRoots_.size();
+    const std::size_t idaTotalRootCount =
+        idaStateTfunRootEnd + unresolvedClockComparisonRoots_.size();
     if (idaTotalRootCount > 0) {
         const int rootCount = static_cast<int>(idaTotalRootCount);
         std::vector<int> rootDirections(idaTotalRootCount, 1);
@@ -9545,6 +9939,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
             for (std::size_t i = 0; i < nSpecies_; ++i) {
                 NV_Ith_S(session.y, i) = consistentState[i] / cvodeStateScale_[i];
             }
+            clockKnots = collectClockComparisonKnots(opts.tStart, opts.tEnd);
             if (reinitialize(opts.tStart) != IDA_SUCCESS ||
                 IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                 throw std::runtime_error("DAE strict initial event reinitialization failed");
@@ -9566,11 +9961,17 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         refreshLastRootValues(opts.tStart, consistentState);
     }
 
-    const std::vector<double> stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
+    std::vector<double> stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
     std::size_t nextStepKnotIdx = 0;
+    auto refreshIdaDiscontinuityKnots = [&]() {
+        clockKnots = collectClockComparisonKnots(opts.tStart, opts.tEnd);
+        stepKnots = collectStepKnots(opts.tStart, opts.tEnd);
+        nextStepKnotIdx = 0;
+    };
     bool forcedZeroRootFirstStep = false;
     bool justHitStateTfunRoot = false;
     double lastStateTfunReinitTime = -std::numeric_limits<double>::infinity();
+    double lastClockSurfaceReinitTime = -std::numeric_limits<double>::infinity();
     constexpr double kZeroRootProbeTime = 1e-30;
 
     OdeResult result;
@@ -9657,6 +10058,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         for (std::size_t i = 0; i < nSpecies_; ++i) {
                             NV_Ith_S(session.y, i) = dueState[i] / cvodeStateScale_[i];
                         }
+                        refreshIdaDiscontinuityKnots();
                         if (reinitialize(time) != IDA_SUCCESS ||
                             IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                             throw std::runtime_error("DAE event reinitialization failed");
@@ -9780,9 +10182,16 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         else if (rootsFound[r] < 0) anyFallingRoot = true;
                     }
                     bool anyStateTfunRoot = false;
-                    for (std::size_t r = idaEventRootCount; r < idaTotalRootCount; ++r) {
+                    for (std::size_t r = idaEventRootCount; r < idaStateTfunRootEnd; ++r) {
                         if (rootsFound[r] != 0) {
                             anyStateTfunRoot = true;
+                            break;
+                        }
+                    }
+                    bool anyClockSurfaceRoot = false;
+                    for (std::size_t r = idaStateTfunRootEnd; r < idaTotalRootCount; ++r) {
+                        if (rootsFound[r] != 0) {
+                            anyClockSurfaceRoot = true;
                             break;
                         }
                     }
@@ -9923,6 +10332,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                 NV_Ith_S(session.y, i) = state[i] / cvodeStateScale_[i];
                             }
                             recordHistoryJump(time, state);
+                            refreshIdaDiscontinuityKnots();
                             if (reinitialize(time) != IDA_SUCCESS ||
                                 IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                                 throw std::runtime_error("DAE event reinitialization failed");
@@ -9977,6 +10387,31 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                     "DAE tfun state knot left inconsistent algebraic state");
                             }
                             lastStateTfunReinitTime = time;
+                            didReinit = true;
+                        }
+                    }
+                    if (anyClockSurfaceRoot) {
+                        const double reinitTol =
+                            256.0 * std::numeric_limits<double>::epsilon() *
+                            std::max(1.0, std::abs(time));
+                        if (!didReinit && time < opts.tEnd &&
+                            time > lastClockSurfaceReinitTime + reinitTol) {
+                            clockKnots.push_back(time);
+                            std::sort(clockKnots.begin(), clockKnots.end());
+                            if (reinitialize(time) != IDA_SUCCESS ||
+                                IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
+                                throw std::runtime_error("DAE clock surface reinitialization failed");
+                            }
+                            const double icTargetLocal = (time - idaTimeOffset) + icDelta;
+                            if (IDACalcIC(session.ida_mem, IDA_YA_YDP_INIT, icTargetLocal) !=
+                                    IDA_SUCCESS ||
+                                IDAGetConsistentIC(session.ida_mem, session.y,
+                                                   session.ydot) != IDA_SUCCESS) {
+                                throw std::runtime_error(
+                                    "DAE clock surface left inconsistent algebraic state");
+                            }
+                            lastClockSurfaceReinitTime = time;
+                            didReinit = true;
                         }
                     }
                     if (time >= outputTime) break;
@@ -10005,6 +10440,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         NV_Ith_S(session.y, i) = dueState[i] / cvodeStateScale_[i];
                     }
                     recordHistoryJump(time, dueState);
+                    refreshIdaDiscontinuityKnots();
                     if (reinitialize(time) != IDA_SUCCESS ||
                         IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
                         throw std::runtime_error("DAE event reinitialization failed");
@@ -10311,7 +10747,12 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
     };
 
-    double t = opts.tStart;
+    const double tOrigin = opts.tStart;
+    const double horizon = opts.tEnd - tOrigin;
+    double tau = 0.0;
+    const auto absTime = [&](double localT) {
+        return localT >= horizon ? opts.tEnd : (tOrigin + localT);
+    };
     std::vector<double> continuousRates(hasContinuousRateRules ? nSpecies_ : 0, 0.0);
     const std::vector<double>* continuousRatesPtr =
         hasContinuousRateRules ? &continuousRates : nullptr;
@@ -10320,11 +10761,12 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     const auto recomputeContinuousRates = [&]() {
         if (!hasContinuousRateRules) return;
         std::fill(continuousRates.begin(), continuousRates.end(), 0.0);
+        const double tNow = absTime(tau);
         for (const std::size_t r : rateRuleRxnIndices) {
             const auto& rxn = compiledRxns_[r];
             const double rate =
                 (rxn.isFunctional && rxn.functionalRateExpr.has_value())
-                    ? eventValue(*rxn.functionalRateExpr, t, y.data())
+                    ? eventValue(*rxn.functionalRateExpr, tNow, y.data())
                     : rxn.rateConstant;
             const std::size_t prod = rxn.productIndices.front();
             if (!fixedSpecies_[prod]) {
@@ -10332,9 +10774,9 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             }
         }
     };
-    const auto advanceContinuous = [&](double targetTime) {
-        if (!hasContinuousRateRules || targetTime <= t) return;
-        const double dt = targetTime - t;
+    const auto advanceContinuous = [&](double targetLocal) {
+        if (!hasContinuousRateRules || targetLocal <= tau) return;
+        const double dt = targetLocal - tau;
         for (const std::size_t s : continuousSpeciesIndices) {
             if (!fixedSpecies_[s] && continuousRates[s] != 0.0) {
                 y[s] += continuousRates[s] * dt;
@@ -10484,20 +10926,37 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     std::size_t ssaStepCount = 0;  // track internal SSA steps for output_step_interval
     bool stoppedEarly = false;
 
-    const double timeSpan = std::abs(opts.tEnd - opts.tStart);
-    const double timeScaleRef = std::max(
-        timeSpan, std::max(std::abs(opts.tStart), std::abs(opts.tEnd)));
-    const double outputTimeTol =
-        64.0 * std::numeric_limits<double>::epsilon() *
-        (timeScaleRef > 0.0 ? timeScaleRef : 1.0);
+    // Express output samples in the local [0, horizon] coordinate so neither
+    // sample ordering nor deadline comparison is inflated by a large clock origin.
+    std::vector<double> localTimes(times.size());
+    if (!explicitTimes && !times.empty()) {
+        const std::size_t nIntervals = times.size() - 1;
+        for (std::size_t i = 0; i < times.size(); ++i) {
+            localTimes[i] = (i == nIntervals)
+                ? horizon
+                : (horizon * static_cast<double>(i) / static_cast<double>(nIntervals));
+        }
+    } else {
+        for (std::size_t i = 0; i < times.size(); ++i) {
+            localTimes[i] = times[i] - tOrigin;
+        }
+    }
 
-    const auto pushScheduledSample = [&](double sampleTime) {
+    const double sampleTimeTol =
+        64.0 * std::numeric_limits<double>::epsilon() * horizon;
+    const double eventDeadlineTol =
+        16.0 * std::numeric_limits<double>::epsilon() * horizon;
+    double lastRecordedLocalTime = -std::numeric_limits<double>::infinity();
+
+    const auto pushScheduledSample = [&](std::size_t sampleIdx) {
+        const double sampleTime = times[sampleIdx];
+        const double sampleLocal = localTimes[sampleIdx];
         result.timePoints.push_back(sampleTime);
-        if (!hasContinuousRateRules || sampleTime <= t) {
+        if (!hasContinuousRateRules || sampleLocal <= tau) {
             result.concentrations.push_back(y);
         } else {
             std::vector<double> sample = y;
-            const double dt = sampleTime - t;
+            const double dt = sampleLocal - tau;
             for (const std::size_t s : continuousSpeciesIndices) {
                 if (!fixedSpecies_[s] && continuousRates[s] != 0.0) {
                     sample[s] += continuousRates[s] * dt;
@@ -10506,30 +10965,32 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             result.concentrations.push_back(std::move(sample));
         }
         result.everPopulatedSpeciesCounts.push_back(everPopulatedCount());
+        lastRecordedLocalTime = sampleLocal;
     };
 
-    const auto appendScheduledBefore = [&](double until) {
+    const auto appendScheduledBefore = [&](double untilLocal) {
         while (nextOutputTime < times.size() &&
-               times[nextOutputTime] < until - outputTimeTol) {
-            pushScheduledSample(times[nextOutputTime]);
+               localTimes[nextOutputTime] < untilLocal - sampleTimeTol) {
+            pushScheduledSample(nextOutputTime);
             ++nextOutputTime;
         }
     };
 
-    const auto appendScheduledThrough = [&](double until) {
+    const auto appendScheduledThrough = [&](double untilLocal) {
         while (nextOutputTime < times.size() &&
-               times[nextOutputTime] <= until + outputTimeTol) {
-            pushScheduledSample(times[nextOutputTime]);
+               localTimes[nextOutputTime] <= untilLocal + sampleTimeTol) {
+            pushScheduledSample(nextOutputTime);
             ++nextOutputTime;
         }
     };
 
     const auto appendEventState = [&]() {
         if (result.timePoints.empty() ||
-            std::abs(result.timePoints.back() - t) > outputTimeTol) {
-            result.timePoints.push_back(t);
+            std::abs(tau - lastRecordedLocalTime) > sampleTimeTol) {
+            result.timePoints.push_back(absTime(tau));
             result.concentrations.push_back(y);
             result.everPopulatedSpeciesCounts.push_back(everPopulatedCount());
+            lastRecordedLocalTime = tau;
         } else {
             // An event may land exactly on an explicit output time.  The
             // sample at that instant represents the post-event state.
@@ -10611,7 +11072,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     auto recomputeAll = [&]() {
         if (hasFunctionalRates_) {
             evaluateFunctionalRateCoefficients(
-                t, y.data(), rateCoefficients.data(), scratch.groupValues, true,
+                absTime(tau), y.data(), rateCoefficients.data(), scratch.groupValues, true,
                 /*discreteReactantCounts=*/true);
         }
         totalPropensity = 0.0;
@@ -10672,7 +11133,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             // model, so refresh every functional coefficient after a state
             // change. Constant-rate reactions retain dependency-indexed work.
             evaluateFunctionalRateCoefficients(
-                t, y.data(), rateCoefficients.data(), scratch.groupValues, true,
+                absTime(tau), y.data(), rateCoefficients.data(), scratch.groupValues, true,
                 /*discreteReactantCounts=*/true);
             for (const auto r : functionalRxnIndices_) {
                 if (hasContinuousRateRules && compiledRxns_[r].isRateRuleChannel) continue;
@@ -10707,19 +11168,21 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
     };
 
-    // Record initial state
+    // Record initial state (only samples exactly at t_start receive startup state)
     if (opts.outputStepInterval == 0 || explicitTimes) {
         while (nextOutputTime < times.size() &&
-               times[nextOutputTime] <= opts.tStart + outputTimeTol) {
+               localTimes[nextOutputTime] <= 0.0) {
             result.timePoints.push_back(times[nextOutputTime]);
             result.concentrations.push_back(tStartOutputState);
             result.everPopulatedSpeciesCounts.push_back(tStartEverPopulated);
+            lastRecordedLocalTime = localTimes[nextOutputTime];
             ++nextOutputTime;
         }
     } else {
-        result.timePoints.push_back(t);
+        result.timePoints.push_back(opts.tStart);
         result.concentrations.push_back(tStartOutputState);
         result.everPopulatedSpeciesCounts.push_back(tStartEverPopulated);
+        lastRecordedLocalTime = 0.0;
     }
 
     // Initial-state checks use the rounded molecule-count state and run before
@@ -10728,11 +11191,11 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     stoppedEarly = stopAtInitial ||
         (opts.maxSimStepsSpecified && opts.maxSimSteps == 0);
 
-    // Main SSA loop
-    while (t <= opts.tEnd && !stoppedEarly) {
+    // Main SSA loop in local elapsed time tau in [0, horizon]
+    while (tau <= horizon && !stoppedEarly) {
         // Record scheduled output points as events advance the trajectory.
-        if (opts.outputStepInterval == 0 || explicitTimes) {
-            appendScheduledThrough(t);
+        if (tau > 0.0 && (opts.outputStepInterval == 0 || explicitTimes)) {
+            appendScheduledThrough(tau);
         }
 
         // Check if we've passed the end time
@@ -10740,26 +11203,43 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             stoppedEarly = true;
             break;
         }
-        double nextCompletion = std::numeric_limits<double>::infinity();
+        double nextPendingCompletionLocal = std::numeric_limits<double>::infinity();
         if (session) {
             for (const auto& pending : session->pendingCompletions) {
-                nextCompletion = std::min(nextCompletion, pending.time);
+                nextPendingCompletionLocal =
+                    std::min(nextPendingCompletionLocal, pending.localOffset(tOrigin));
             }
         }
+        double nextNativeEventLocal = std::numeric_limits<double>::infinity();
         for (const auto& pending : pendingEvents_) {
-            nextCompletion = std::min(nextCompletion, pending.executionTime);
+            nextNativeEventLocal =
+                std::min(nextNativeEventLocal, pending.executionTime - tOrigin);
         }
-        const double nextTimeTrigger = nativeEvents_.empty()
+        const double nextTimeTriggerAbs = nativeEvents_.empty()
             ? std::numeric_limits<double>::infinity()
-            : nextSsaTimeTriggerTime(t, opts.tEnd, y, triggerHeld,
+            : nextSsaTimeTriggerTime(absTime(tau), opts.tEnd, y, triggerHeld,
                                      continuousRatesPtr, continuousSpeciesPtr);
-        const double endpointRoundingTol = outputTimeTol;
-        const double nextWakeup = std::min(nextCompletion, nextTimeTrigger);
-        if (t >= opts.tEnd && nextWakeup > opts.tEnd + endpointRoundingTol) {
+        const double nextTimeTriggerLocal = std::isfinite(nextTimeTriggerAbs)
+            ? (nextTimeTriggerAbs - tOrigin)
+            : std::numeric_limits<double>::infinity();
+        // Delayed reaction completions use exact local deadlines (never released
+        // early past the segment horizon); native event clocks retain a narrow
+        // span-scaled rounding allowance at the segment endpoint.
+        double nextWakeupLocal = std::numeric_limits<double>::infinity();
+        if (nextPendingCompletionLocal <= horizon) {
+            nextWakeupLocal = std::min(nextWakeupLocal, nextPendingCompletionLocal);
+        }
+        if (nextNativeEventLocal <= horizon + eventDeadlineTol) {
+            nextWakeupLocal = std::min(nextWakeupLocal, nextNativeEventLocal);
+        }
+        if (nextTimeTriggerLocal <= horizon + eventDeadlineTol) {
+            nextWakeupLocal = std::min(nextWakeupLocal, nextTimeTriggerLocal);
+        }
+        if (tau >= horizon && !std::isfinite(nextWakeupLocal)) {
             break;
         }
-        double nextReaction = std::numeric_limits<double>::infinity();
-        if (t < opts.tEnd && totalPropensity > 0.0) {
+        double nextReactionLocal = std::numeric_limits<double>::infinity();
+        if (tau < horizon && totalPropensity > 0.0) {
             if (session) {
                 if (!session->ssaHazardInitialized) {
                     double r1 = uniform(rng);
@@ -10767,47 +11247,47 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                     session->ssaRemainingHazard = -std::log(r1);
                     session->ssaHazardInitialized = true;
                 }
-                nextReaction = t + session->ssaRemainingHazard / totalPropensity;
+                nextReactionLocal = tau + session->ssaRemainingHazard / totalPropensity;
             } else {
                 double r1 = uniform(rng);
                 while (r1 == 0.0 || r1 == 1.0) r1 = uniform(rng);
-                nextReaction = t - std::log(r1) / totalPropensity;
+                nextReactionLocal = tau - std::log(r1) / totalPropensity;
             }
         }
 
-        if (nextWakeup <= nextReaction &&
-            nextWakeup <= opts.tEnd + endpointRoundingTol) {
-            const double clampedWakeup = std::min(nextWakeup, opts.tEnd);
+        if (nextWakeupLocal <= nextReactionLocal && std::isfinite(nextWakeupLocal)) {
+            const double clampedWakeupLocal = std::min(nextWakeupLocal, horizon);
             if (session && totalPropensity > 0.0) {
                 session->ssaRemainingHazard = std::max(
                     0.0, session->ssaRemainingHazard -
-                             totalPropensity * (clampedWakeup - t));
+                             totalPropensity * std::max(0.0, clampedWakeupLocal - tau));
             }
             if (opts.outputStepInterval == 0 || explicitTimes) {
-                appendScheduledBefore(clampedWakeup);
+                appendScheduledBefore(clampedWakeupLocal);
             }
-            advanceContinuous(nextWakeup);
-            t = clampedWakeup;
+            advanceContinuous(clampedWakeupLocal);
+            tau = clampedWakeupLocal;
+            const double tNow = absTime(tau);
             std::vector<bool> heldBefore = triggerHeld;
-            // Fire any affine-in-time / continuous-clock triggers that cross at t.
+            // Fire any affine-in-time / continuous-clock triggers that cross at tNow.
             if (!nativeEvents_.empty()) {
                 for (std::size_t index = 0; index < nativeEvents_.size(); ++index) {
                     const auto& event = nativeEvents_[index];
-                    const bool holdsAt = triggerHolds(event.trigger, t, y.data());
+                    const bool holdsAt = triggerHolds(event.trigger, tNow, y.data());
                     const bool holdsRight =
-                        (t < opts.tEnd)
-                            ? triggerHoldsAtRightLimit(event.trigger, t, y.data(),
+                        (tau < horizon)
+                            ? triggerHoldsAtRightLimit(event.trigger, tNow, y.data(),
                                                        continuousRatesPtr,
                                                        continuousSpeciesPtr)
                             : holdsAt;
                     if (!heldBefore[index] && (holdsAt || holdsRight)) {
-                        queueEventAt(index, t);
+                        queueEventAt(index, tNow);
                         heldBefore[index] = true;
                     } else if (heldBefore[index] && !holdsAt && !holdsRight) {
                         heldBefore[index] = false;
                     }
                 }
-                pruneNonPersistentEvents(t, y, false, continuousRatesPtr,
+                pruneNonPersistentEvents(tNow, y, false, continuousRatesPtr,
                                          continuousSpeciesPtr);
             }
             bool reactionCompletionApplied = false;
@@ -10815,7 +11295,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             if (session) {
                 for (std::size_t i = 0;
                      i < session->pendingCompletions.size(); ++i) {
-                    if (std::abs(session->pendingCompletions[i].time - t) <= outputTimeTol) {
+                    if (session->pendingCompletions[i].localOffset(tOrigin) <= tau) {
                         completed.push_back(i);
                     }
                 }
@@ -10841,46 +11321,47 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                     static_cast<std::ptrdiff_t>(index));
             }
             if (reactionCompletionApplied && !nativeEvents_.empty()) {
-                pruneNonPersistentEvents(t, y, false, continuousRatesPtr,
+                pruneNonPersistentEvents(tNow, y, false, continuousRatesPtr,
                                          continuousSpeciesPtr);
-                retestTriggers(t, y, heldBefore);
+                retestTriggers(tNow, y, heldBefore);
             }
-            const bool eventApplied = applyEventsWithHistory(t);
+            const bool eventApplied = applyEventsWithHistory(tNow);
             if (reactionCompletionApplied || eventApplied) {
                 recomputeContinuousRates();
                 recomputeAll();
             }
-            syncTriggerHeldForAdvance(t);
+            syncTriggerHeldForAdvance(tNow);
             if (opts.outputStepInterval == 0 || explicitTimes) {
-                appendScheduledThrough(t);
+                appendScheduledThrough(tau);
             }
-            if (stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, t, y)) {
+            if (stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, tNow, y)) {
                 stoppedEarly = true;
             }
             continue;
         }
 
-        if (nextReaction > opts.tEnd) {
+        if (nextReactionLocal > horizon) {
             if (session && totalPropensity > 0.0) {
                 session->ssaRemainingHazard = std::max(
                     0.0, session->ssaRemainingHazard -
-                             totalPropensity * (opts.tEnd - t));
+                             totalPropensity * std::max(0.0, horizon - tau));
             }
             if (opts.outputStepInterval == 0 || explicitTimes) {
-                appendScheduledBefore(opts.tEnd);
+                appendScheduledBefore(horizon);
             }
-            advanceContinuous(opts.tEnd);
-            t = opts.tEnd;
+            advanceContinuous(horizon);
+            tau = horizon;
             break;
         }
 
-        const double eventTime = nextReaction;
+        const double eventLocal = nextReactionLocal;
         if (opts.outputStepInterval == 0 || explicitTimes) {
             // Scheduled samples before the event see the pre-event state.
-            appendScheduledBefore(eventTime);
+            appendScheduledBefore(eventLocal);
         }
-        advanceContinuous(eventTime);
-        t = eventTime;
+        advanceContinuous(eventLocal);
+        tau = eventLocal;
+        const double tNow = absTime(tau);
         if (session) {
             session->ssaHazardInitialized = false;
             session->ssaRemainingHazard = 0.0;
@@ -10972,7 +11453,8 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                 }
             }
             session->pendingCompletions.push_back({
-                t + rxn.delay, selectedRxn, session->nextCompletionOrder++});
+                tOrigin + (tau + rxn.delay), tOrigin, tau + rxn.delay,
+                selectedRxn, session->nextCompletionOrder++});
         } else {
             for (const auto idx : rxn.reactantIndices) {
                 if (fixedSpecies_[idx]) continue;
@@ -10987,13 +11469,13 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
 
         if (!nativeEvents_.empty()) {
-            pruneNonPersistentEvents(t, y, false, continuousRatesPtr,
+            pruneNonPersistentEvents(tNow, y, false, continuousRatesPtr,
                                      continuousSpeciesPtr);
-            retestTriggers(t, y, heldBefore);
+            retestTriggers(tNow, y, heldBefore);
         }
-        const bool eventApplied = applyEventsWithHistory(t);
+        const bool eventApplied = applyEventsWithHistory(tNow);
         recomputeContinuousRates();
-        syncTriggerHeldForAdvance(t);
+        syncTriggerHeldForAdvance(tNow);
 
         // Recompute propensities.  On a network with a dependency graph only
         // reactions that read a species whose amount this event changed can
@@ -11013,20 +11495,21 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         if (opts.outputStepInterval == 0 || explicitTimes) {
             // Include an explicit sample that coincides with the event using
             // the post-event state.
-            appendScheduledThrough(t);
+            appendScheduledThrough(tau);
         }
 
         // output_step_interval: record output every N internal SSA steps
         ++ssaStepCount;
         if (opts.outputStepInterval > 0 && !explicitTimes &&
             (ssaStepCount % opts.outputStepInterval) == 0) {
-            result.timePoints.push_back(t);
+            result.timePoints.push_back(tNow);
             result.concentrations.push_back(y);
             result.everPopulatedSpeciesCounts.push_back(everPopulatedCount());
+            lastRecordedLocalTime = tau;
         }
 
         if (stopIfExpr.has_value() &&
-            stopConditionMet(*stopIfExpr, t, y)) {
+            stopConditionMet(*stopIfExpr, tNow, y)) {
             stoppedEarly = true;
             break;
         }
@@ -11037,16 +11520,16 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         appendEventState();
     } else {
         if (!stoppedEarly) {
-            t = opts.tEnd;
+            tau = horizon;
         }
-        appendScheduledThrough(t);
+        appendScheduledThrough(tau);
         if (stoppedEarly) {
             appendEventState();
         }
     }
 
     if (!opts.isolatedTrajectory) {
-        recordHistoryPoint(t, y);
+        recordHistoryPoint(absTime(tau), y);
     }
 
     // Compute observables (and nullary functions) for each time point

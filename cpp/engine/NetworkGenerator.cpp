@@ -395,12 +395,17 @@ GeneratedNetwork NetworkGenerator::generateNative(std::size_t maxIter) {
         const double normalizedAmount = NetworkGenerator::normalizeSeedAmount(compiled, seed);
         const auto [existingIndex, inserted] = network.species.add(ast::Species(
             std::move(seedGraph), normalizedAmount, seed.constant, seedComp));
-        if (!inserted && network.species.get(existingIndex).isConstant() == seed.constant) {
+        if (!inserted) {
+            auto& existing = network.species.get(existingIndex);
+            if (existing.isConstant() != seed.constant) {
+                throw std::runtime_error(
+                    "conflicting fixed ($) and free seed species declarations for "
+                    "isomorphic species '" + seed.sourcePattern + "'");
+            }
             // Merge isomorphic seed species with matching constancy by
             // accumulating their initial amounts so mass is never silently
             // dropped (L3-03-08) while preserving Issue #142 / #167
             // species-identity deduplication and #272 constant-seed semantics.
-            auto& existing = network.species.get(existingIndex);
             existing.setAmount(existing.getAmount() + normalizedAmount);
         }
     }

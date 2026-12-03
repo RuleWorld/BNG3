@@ -724,10 +724,7 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
                 const double Kh = evalArg(1);
                 const double n = evalArg(2);
                 const double S = evalArg(3);
-                if (S <= 0.0) return 0.0;
-                const double Sn = std::pow(S, n);
-                const double den = std::pow(Kh, n) + Sn;
-                return (den != 0.0) ? (Vmax * Sn / den) : 0.0;
+                return ast::builtins::evaluateHillRate(Vmax, Kh, n, S);
             }
             return 0.0;
         }

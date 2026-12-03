@@ -590,17 +590,117 @@ struct BatchVmCompiler {
                 throw std::runtime_error("Batch SSA: Sat() requires 3 arguments; failing closed.");
             }
             case B::Hill: {
-                // Hill(Vmax, Kh, n, S):
-                // if S <= 0 -> 0; else den = Kh^n + S^n; (den != 0) ? Vmax * S^n / den : 0
+                // Hill(Vmax, Kh, n, S) -> Vmax * S^n / (Kh^n + S^n).
+                // For positive S and Kh, compute the bounded Hill fraction in
+                // log-space via sigmoid(n * (log(S) - log(Kh))) so S^n and Kh^n
+                // never underflow or overflow in float32/float64.
                 if (expr.arguments.size() >= 4) {
+                    const int32_t stackBefore = curStack;
                     compileExpr(expr.arguments[3]);
                     emitConst(0.0);
                     emitOp(kBatchVmLessEq, -1);
                     const uint32_t jzSPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
-                    const int32_t stackBefore = curStack;
                     emitConst(0.0);
                     const uint32_t jmpSNonPos = emitOp(kBatchVmJump, 0, 0u);
-                    out[baseOffset + jzSPos].index = static_cast<uint32_t>(out.size()) - baseOffset;
+
+                    out[baseOffset + jzSPos].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    compileExpr(expr.arguments[1]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzKhNotPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    // Kh > 0: if n == 0 -> 0.5 * Vmax
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmEqual, -1);
+                    const uint32_t jzNNotZero = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[0]);
+                    emitConst(0.5);
+                    emitOp(kBatchVmMul, -1);
+                    const uint32_t jmpNZeroDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    // Kh > 0, n != 0: u = n * (log(S) - log(Kh))
+                    out[baseOffset + jzNNotZero].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    auto emitLogRatio = [&]() {
+                        compileExpr(expr.arguments[2]);
+                        compileExpr(expr.arguments[3]);
+                        emitOp(kBatchVmLog, 0);
+                        compileExpr(expr.arguments[1]);
+                        emitOp(kBatchVmLog, 0);
+                        emitOp(kBatchVmSub, -1);
+                        emitOp(kBatchVmMul, -1);
+                    };
+                    emitLogRatio();
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreaterEq, -1);
+                    const uint32_t jzUNeg = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    // u >= 0: Vmax / (1 + exp(-u))
+                    compileExpr(expr.arguments[0]);
+                    emitConst(1.0);
+                    emitLogRatio();
+                    emitOp(kBatchVmNeg, 0);
+                    emitOp(kBatchVmExp, 0);
+                    emitOp(kBatchVmAdd, -1);
+                    emitOp(kBatchVmDiv, -1);
+                    const uint32_t jmpUPosDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    // u < 0: Vmax * exp(u) / (1 + exp(u))
+                    out[baseOffset + jzUNeg].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    compileExpr(expr.arguments[0]);
+                    emitLogRatio();
+                    emitOp(kBatchVmExp, 0);
+                    emitOp(kBatchVmMul, -1);
+                    emitConst(1.0);
+                    emitLogRatio();
+                    emitOp(kBatchVmExp, 0);
+                    emitOp(kBatchVmAdd, -1);
+                    emitOp(kBatchVmDiv, -1);
+                    const uint32_t jmpKhPosDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    // Kh <= 0: handle Kh == 0 boundary explicitly
+                    out[baseOffset + jzKhNotPos].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    compileExpr(expr.arguments[1]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmEqual, -1);
+                    const uint32_t jzKhNeg = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzKh0NNotPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[0]);
+                    const uint32_t jmpKh0NPosDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    out[baseOffset + jzKh0NNotPos].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmEqual, -1);
+                    const uint32_t jzKh0NNeg = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[0]);
+                    emitConst(0.5);
+                    emitOp(kBatchVmMul, -1);
+                    const uint32_t jmpKh0NZeroDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    out[baseOffset + jzKh0NNeg].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    emitConst(0.0);
+                    const uint32_t jmpKh0Done = emitOp(kBatchVmJump, 0, 0u);
+
+                    // Kh < 0 fallback: direct powers
+                    out[baseOffset + jzKhNeg].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
                     compileExpr(expr.arguments[1]);
                     compileExpr(expr.arguments[2]);
@@ -626,12 +726,21 @@ struct BatchVmCompiler {
                     emitOp(kBatchVmAdd, -1);
                     emitOp(kBatchVmDiv, -1);
                     const uint32_t jmpPc = emitOp(kBatchVmJump, 0, 0u);
-                    out[baseOffset + jzPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    out[baseOffset + jzPc].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
                     emitConst(0.0);
+
                     const uint32_t endPc = static_cast<uint32_t>(out.size()) - baseOffset;
                     out[baseOffset + jmpSNonPos].index = endPc;
+                    out[baseOffset + jmpNZeroDone].index = endPc;
+                    out[baseOffset + jmpUPosDone].index = endPc;
+                    out[baseOffset + jmpKhPosDone].index = endPc;
+                    out[baseOffset + jmpKh0NPosDone].index = endPc;
+                    out[baseOffset + jmpKh0NZeroDone].index = endPc;
+                    out[baseOffset + jmpKh0Done].index = endPc;
                     out[baseOffset + jmpPc].index = endPc;
+                    curStack = stackBefore + 1;
                     return;
                 }
                 throw std::runtime_error("Batch SSA: Hill() requires 4 arguments; failing closed.");
