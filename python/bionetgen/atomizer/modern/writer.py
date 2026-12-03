@@ -8667,12 +8667,12 @@ def _write_functions_impl(
             if species_id not in lowerable_species_assignment_rules
             for alias in (species_id, standardize_name(species_id))
         }
-        for variable in synthetic_rate_rule_variables:
-            # Synthetic rate-rule state species use the SBML variable as their
-            # lookup key, while their generated molecule pattern is carried by
-            # the observable/seed maps in generate_bngl().
-            species_map[variable] = variable
-            species_map[standardize_name(variable)] = variable
+    for variable in synthetic_rate_rule_variables:
+        # Synthetic rate-rule state species use the SBML variable as their
+        # lookup key, while their generated molecule pattern is carried by
+        # the observable/seed maps in generate_bngl().
+        species_map[variable] = variable
+        species_map[standardize_name(variable)] = variable
     lowerable_species_std = {
         standardize_name(variable) for variable in lowerable_species_assignment_rules
     }
