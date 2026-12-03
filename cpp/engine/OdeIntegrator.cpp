@@ -11265,7 +11265,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             if (opts.outputStepInterval == 0 || explicitTimes) {
                 appendScheduledBefore(clampedWakeupLocal);
             }
-            advanceContinuous(clampedWakeupLocal);
+            advanceContinuous(nextWakeupLocal);
             tau = clampedWakeupLocal;
             const double tNow = absTime(tau);
             std::vector<bool> heldBefore = triggerHeld;
