@@ -39,9 +39,8 @@ def _find_bng_cpp() -> Path:
         if candidate.is_file():
             return candidate
     found = shutil.which("bng_cpp")
-    if found is not None:
-        return Path(found)
-    pytest.skip("bng_cpp CLI executable not available in this test environment")
+    assert found is not None, "bng_cpp CLI executable not found"
+    return Path(found)
 
 
 # ---------------------------------------------------------------------------

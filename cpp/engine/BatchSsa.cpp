@@ -664,7 +664,7 @@ struct BatchVmCompiler {
                     emitOp(kBatchVmDiv, -1);
                     const uint32_t jmpKhPosDone = emitOp(kBatchVmJump, 0, 0u);
 
-                    // Kh <= 0: handle Kh == 0 boundary explicitly
+                    // Kh <= 0: handle Kh == 0 explicitly
                     out[baseOffset + jzKhNotPos].index =
                         static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
