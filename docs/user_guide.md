@@ -86,6 +86,14 @@ Update parameter values in place with `model.set_parameter("k_on", 0.05)` (which
 result = model.simulate(method="ode", t_end=10.0, n_steps=20)
 ```
 
+The native solver splits at time-indexed TFUN knots and at rate comparisons
+that are affine in the clock with static coefficients. For example, a rate
+guarded by `time() >= onset` and `time() < offset` uses the current parameter
+values to schedule both edges, even when both edges fall between output
+samples. This does not guarantee detection for arbitrary nonlinear,
+state-dependent, or very narrow smooth pulses; set `max_step` appropriately
+when no breakpoint can be determined.
+
 ### SSA (Finite-Network Stochastic)
 
 ```python
