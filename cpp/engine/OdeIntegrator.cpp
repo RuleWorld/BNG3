@@ -8569,7 +8569,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     const std::size_t totalRootCount = stateTfunRootEnd + hillSubstrateSpeciesRoots_.size();
     if (totalRootCount > 0) {
         // One root per trigger conjunct plus one root per observable-indexed
-        // step tfun knot and Hill substrate exhaustion boundary. Monitor rising
+        // step tfun knot and Hill substrate exhaustion zero crossing. Monitor rising
         // edges (+1) for persistent-only groups, BOTH edges (0) for
         // non-persistent events and state-driven tfun knots, and falling edges
         // (-1) for Hill substrate zero crossings.

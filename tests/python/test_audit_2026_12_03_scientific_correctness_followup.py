@@ -19,9 +19,7 @@ Covers:
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
-import subprocess
 
 import numpy as np
 import pytest
@@ -31,20 +29,14 @@ from bionetgen import _bionetgen_cpp as cpp
 from bionetgen.atomizer.modern.math_builtins import evaluate_math_builtin
 
 
-def _find_native_cli() -> Path | None:
-    env_cli = os.environ.get("BNG3_NATIVE_CLI")
-    if env_cli and Path(env_cli).is_file():
-        return Path(env_cli)
-    repo_root = Path(__file__).resolve().parents[2]
-    for candidate in (
-        repo_root / "build" / "bng_cpp",
-        repo_root / "build" / "cpp" / "bng_cpp",
-        repo_root / "build" / "Release" / "bng_cpp",
-        repo_root / "build" / "bng_cpp.exe",
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
+def _simulate_native_sbml(path: Path, t_end: float, n_steps: int) -> float:
+    driver = cpp.parse_string(
+        f'readFile({{file=>"{path.as_posix()}"}})\n'
+        f'simulate({{method=>"ode",t_end=>{t_end},n_steps=>{n_steps},prefix=>"native_out"}})\n'
+    )
+    cpp.execute(driver, str(path.parent / "run.bngl"))
+    cdat = np.loadtxt(path.parent / "native_out.cdat")
+    return float(cdat[-1, 1] if cdat.ndim == 2 else cdat[1])
 
 
 def _zero_order_model(rate: str) -> bionetgen.BioNetGenModel:
@@ -298,22 +290,7 @@ def test_fu02_sbml_rem_exact_imported_trajectories(
         res = bionetgen.from_sbml(str(path)).simulate(t_end=1.0, n_steps=1)
         actual = float(res.observables["X_amt"][-1])
     else:
-        cli = _find_native_cli()
-        if cli is None:
-            pytest.skip("Native bng_cpp CLI not built")
-        driver = tmp_path / "driver.bngl"
-        driver.write_text(
-            'readFile({file=>"rem.xml"})\nsimulate({method=>"ode",t_end=>1,n_steps=>1})\n',
-            encoding="utf-8",
-        )
-        subprocess.run(
-            [str(cli), driver.name],
-            cwd=tmp_path,
-            check=True,
-            capture_output=True,
-            timeout=15,
-        )
-        actual = float(np.loadtxt(tmp_path / "driver.cdat")[-1, 1])
+        actual = _simulate_native_sbml(path, t_end=1.0, n_steps=1)
     assert actual == pytest.approx(expected, rel=1e-6)
 
 
@@ -343,22 +320,7 @@ def test_fu02_sbml_quotient_exact_imported_trajectories(
         res = bionetgen.from_sbml(str(path)).simulate(t_end=1.0, n_steps=1)
         actual = float(res.observables["X_amt"][-1])
     else:
-        cli = _find_native_cli()
-        if cli is None:
-            pytest.skip("Native bng_cpp CLI not built")
-        driver = tmp_path / "driver.bngl"
-        driver.write_text(
-            'readFile({file=>"quotient.xml"})\nsimulate({method=>"ode",t_end=>1,n_steps=>1})\n',
-            encoding="utf-8",
-        )
-        subprocess.run(
-            [str(cli), driver.name],
-            cwd=tmp_path,
-            check=True,
-            capture_output=True,
-            timeout=15,
-        )
-        actual = float(np.loadtxt(tmp_path / "driver.cdat")[-1, 1])
+        actual = _simulate_native_sbml(path, t_end=1.0, n_steps=1)
     assert actual == pytest.approx(1.0, rel=1e-6)
 
 
@@ -415,24 +377,11 @@ def _run_sbml_piecewise(
         except (RuntimeError, ValueError, NotImplementedError) as exc:
             return False, None, str(exc)
         return True, float(res.observables["X_amt"][-1]), ""
-    cli = _find_native_cli()
-    if cli is None:
-        pytest.skip("Native bng_cpp CLI not built")
-    driver = tmp_path / "driver.bngl"
-    driver.write_text(
-        f'readFile({{file=>"piece.xml"}})\nsimulate({{method=>"ode",t_end=>{t_end},n_steps=>{n_steps}}})\n',
-        encoding="utf-8",
-    )
-    proc = subprocess.run(
-        [str(cli), driver.name],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    if proc.returncode != 0:
-        return False, None, proc.stdout + proc.stderr
-    return True, float(np.loadtxt(tmp_path / "driver.cdat")[-1, 1]), ""
+    try:
+        end = _simulate_native_sbml(path, t_end=t_end, n_steps=n_steps)
+    except (RuntimeError, ValueError, NotImplementedError) as exc:
+        return False, None, str(exc)
+    return True, end, ""
 
 
 @pytest.mark.parametrize("engine", ["modern", "native"])

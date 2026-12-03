@@ -210,7 +210,7 @@ def _quotient(values: Sequence[float]) -> float:
     # SBML Level 3 Version 2 Core Sec. 3.4.1 defines quotient as integer
     # division truncating toward zero (MathML / OpenMath integer1#quotient).
     # Use exact rational division so representable operands never cross an
-    # integer boundary due to intermediate floating-point rounding.
+    # integer threshold due to intermediate floating-point rounding.
     if len(values) != 2:
         raise ValueError("quotient expects 2 arguments")
     a, b = float(values[0]), float(values[1])

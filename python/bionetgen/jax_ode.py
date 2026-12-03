@@ -835,7 +835,7 @@ def _eval_expr(
             one = jnp.asarray(1.0, dtype=dtype)
             safe_b = jnp.where(b != zero, b, one)
             q = jnp.trunc(a / safe_b)
-            # Detect overshoot across integer boundary when a/b rounds up before trunc.
+            # Detect overshoot across an integer threshold when a/b rounds up before trunc.
             r_exact = jnp.fmod(a, safe_b)
             # Exact check: if a - q*b has opposite sign to a, adjust q toward zero by 1.
             rem_q = a - q * safe_b

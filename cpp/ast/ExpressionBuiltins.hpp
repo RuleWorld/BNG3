@@ -268,9 +268,9 @@ inline double evaluateMratio(double a, double b, double z) {
     return f;
 }
 
-/// Exact-boundary truncating quotient `trunc(a / b)` (SBML L3V2 Core §3.4.1 /
+/// Exact-threshold truncating quotient `trunc(a / b)` (SBML L3V2 Core §3.4.1 /
 /// MathML `<quotient/>`). Uses `std::fma(-q, b, a)` to detect and correct
-/// floating-point division that rounded upward across an integer boundary
+/// floating-point division that rounded upward across an integer threshold
 /// before truncation (for example `quotient(18000000000000002, 3) == 6e15`).
 inline double evaluateQuotient(double a, double b) {
     if (!std::isfinite(a) || std::isnan(b) || b == 0.0) {
