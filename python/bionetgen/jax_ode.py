@@ -403,6 +403,27 @@ def _as_jax_float(values: Any, name: str, dtype: Any) -> jax.Array:
     return jnp.asarray(values, dtype=dtype)
 
 
+def _as_jax_override(
+    values: Any, name: str, dtype: Any, expected_shape: tuple[int, ...]
+) -> jax.Array:
+    """Validate concrete overrides before casting; keep traced values differentiable."""
+    leaves = jax.tree_util.tree_leaves(values)
+    if any(isinstance(leaf, jax.core.Tracer) for leaf in leaves):
+        # Shape is static even under jit/grad. Traced numerical values are not;
+        # the caller must keep them in range when optimizing transformed code.
+        for leaf in leaves:
+            if not isinstance(leaf, jax.core.Tracer):
+                _as_jax_float(leaf, name, dtype)
+        array = jnp.asarray(values, dtype=dtype)
+    else:
+        array = _as_jax_float(values, name, dtype)
+    if array.shape != expected_shape:
+        raise ValueError(
+            f"{name} must have shape {expected_shape}; received {array.shape}"
+        )
+    return array
+
+
 def _expr_contains_time_ref(
     node: Any,
     functions: Dict[int, Any],
@@ -638,8 +659,10 @@ def _eval_expr(
         return time
     elif kind == "builtin_call":
         builtin = node.get("builtin")
-        args = [
-            _eval_expr(
+        arg_nodes = node.get("arguments", [])
+
+        def evaluate_arg(arg: Dict[str, Any]) -> Any:
+            return _eval_expr(
                 arg,
                 time,
                 params,
@@ -651,8 +674,18 @@ def _eval_expr(
                 locals_dict,
                 rxn_reactant_vals=rxn_reactant_vals,
             )
-            for arg in node.get("arguments", [])
-        ]
+
+        if builtin == "if":
+            # Eager select can backpropagate through an inactive singularity
+            # (for example log(0) or 1/0). BNGL conditionals are scalar and
+            # lazy; normalize both results to the BNGL numeric dtype.
+            predicate = evaluate_arg(arg_nodes[0]) != 0
+            return lax.cond(
+                predicate,
+                lambda: jnp.asarray(evaluate_arg(arg_nodes[1]), dtype=dtype),
+                lambda: jnp.asarray(evaluate_arg(arg_nodes[2]), dtype=dtype),
+            )
+        args = [evaluate_arg(arg) for arg in arg_nodes]
         if builtin == "time":
             return time
         elif builtin == "abs":
@@ -681,8 +714,6 @@ def _eval_expr(
             return jnp.exp(args[0])
         elif builtin == "floor":
             return jnp.floor(args[0])
-        elif builtin == "if":
-            return jnp.where(args[0], args[1], args[2])
         elif builtin == "ln":
             return jnp.log(args[0])
         elif builtin == "log10":
@@ -1006,7 +1037,9 @@ def _compile_mass_action_rhs(
                 change_stoichiometry.append(coefficient)
 
     if custom_rate_constants is not None:
-        rate_constants_jax = jnp.asarray(custom_rate_constants)
+        rate_constants_jax = _as_jax_override(
+            custom_rate_constants, "rate_constants", initial_state.dtype, (n_reactions,)
+        )
     else:
         rate_constants_jax = _as_jax_float(
             rate_constants, "mass-action rate constants", initial_state.dtype
@@ -1136,12 +1169,11 @@ def _resolve_params_jax(
         param_list = [p.get("constant_value", 0.0) for p in param_defs]
         return _as_jax_float(param_list, "parameters", dtype)
 
-    if not isinstance(custom_parameters, dict):
-        return jnp.asarray(custom_parameters, dtype=dtype)
-
     n_params = (
         max((int(p.get("id", i)) for i, p in enumerate(param_defs)), default=-1) + 1
     )
+    if not isinstance(custom_parameters, dict):
+        return _as_jax_override(custom_parameters, "parameters", dtype, (n_params,))
     param_by_id = {int(p.get("id", i)): p for i, p in enumerate(param_defs)}
     overridden_ids: Dict[int, Any] = {}
     for k, v in custom_parameters.items():
@@ -1191,7 +1223,12 @@ def _resolve_params_jax(
     empty_obs = jnp.zeros((n_groups,), dtype=dtype)
     for pid in topo_order:
         if pid in overridden_ids:
-            evaluated_params[pid] = jnp.asarray(overridden_ids[pid], dtype=dtype)
+            evaluated_params[pid] = _as_jax_override(
+                overridden_ids[pid],
+                f"parameter {param_by_id[pid]['name']!r}",
+                dtype,
+                (),
+            )
         elif pid in depends_on_override and param_by_id[pid].get("expression"):
             evaluated_params[pid] = jnp.asarray(
                 _eval_expr(
@@ -1532,7 +1569,9 @@ def _compile_dynamic_rhs(
                 change_stoichiometry.append(coefficient)
 
     if custom_rate_constants is not None:
-        rate_constants_jax = jnp.asarray(custom_rate_constants)
+        rate_constants_jax = _as_jax_override(
+            custom_rate_constants, "rate_constants", initial_state.dtype, (n_reactions,)
+        )
     else:
         rate_constants_jax = _as_jax_float(
             rate_constants, "mass-action rate constants", initial_state.dtype
@@ -1847,7 +1886,11 @@ def compile_rhs(
 
     Supports static mass-action, dynamic time-dependent, and observable-dependent functional rate laws.
     The configured JAX floating dtype is used (normally float32); coefficients
-    and initial amounts outside its normal finite range are rejected.
+    and initial amounts outside its normal finite range are rejected when
+    concrete. Under JAX transformations, callers must keep traced overrides
+    in range; override shapes are always validated. A positional parameters
+    array must supply all compiled parameters; use a dict for partial overrides.
+    A rate_constants array must supply one coefficient per generated reaction.
     """
     _check_jax()
     with _execution_device_context():
@@ -1874,7 +1917,8 @@ def simulate_jax_ode(
     The returned ``time`` and ``concentrations`` arrays use the same keys and
     axis order as :func:`bionetgen._bionetgen_cpp.simulate_ode`.
     This fixed-step solver has no adaptive error control. It uses the configured
-    JAX floating dtype and rejects inputs outside its normal finite range.
+    JAX floating dtype and rejects concrete inputs outside its normal finite
+    range. Callers must keep traced overrides in range.
     """
     _check_jax()
     if method != "rk4":
@@ -1911,7 +1955,12 @@ def simulate_jax_ode(
         )
         float_dtype = jnp.asarray(0.0).dtype
         if initial_state is not None:
-            init_state = jnp.asarray(initial_state, dtype=float_dtype)
+            init_state = _as_jax_override(
+                initial_state,
+                "initial_state",
+                float_dtype,
+                np.shape(data["initial_state"]),
+            )
         elif parameters is not None and data.get("seed_species_indices") is not None:
             init_state = _eval_initial_state_from_params(data, parameters, float_dtype)
         else:
