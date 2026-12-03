@@ -89,6 +89,9 @@ const char* builtinName(BuiltinFunction builtin) {
     case BuiltinFunction::Min: return "min";
     case BuiltinFunction::MRatio: return "mratio";
     case BuiltinFunction::Pi: return "pi";
+    case BuiltinFunction::PiecewiseUndefined: return "piecewise_undefined";
+    case BuiltinFunction::Quotient: return "quotient";
+    case BuiltinFunction::Rem: return "rem";
     case BuiltinFunction::Rint: return "rint";
     case BuiltinFunction::Sign: return "sign";
     case BuiltinFunction::Sin: return "sin";

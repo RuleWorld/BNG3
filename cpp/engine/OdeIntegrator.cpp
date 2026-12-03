@@ -2409,6 +2409,82 @@ void OdeIntegrator::compile() {
             }
         }
 
+        const auto registerHillSubstrateRoots = [&](const ast::Expression& sRef) -> std::optional<std::size_t> {
+            const auto addRootSpecies = [&](std::size_t sp) {
+                if (sp >= nSpecies_ || fixedSpecies_[sp]) return;
+                if (std::find(hillSubstrateSpeciesRoots_.begin(),
+                              hillSubstrateSpeciesRoots_.end(),
+                              sp) == hillSubstrateSpeciesRoots_.end()) {
+                    hillSubstrateSpeciesRoots_.push_back(sp);
+                }
+            };
+            std::optional<std::size_t> directSubstrateSpecies;
+            if (sRef.kind() == ast::ExpressionKind::Identifier) {
+                constexpr std::string_view kPrefix = "__substrate_";
+                const std::string& name = sRef.name();
+                if (name.rfind(kPrefix, 0) == 0) {
+                    const std::size_t endPos = name.find('_', kPrefix.size());
+                    try {
+                        const std::size_t sp = std::stoull(
+                            name.substr(kPrefix.size(),
+                                        endPos == std::string::npos
+                                            ? std::string::npos
+                                            : endPos - kPrefix.size()));
+                        if (sp < nSpecies_ && !fixedSpecies_[sp]) {
+                            directSubstrateSpecies = sp;
+                            addRootSpecies(sp);
+                        }
+                    } catch (...) {
+                    }
+                }
+            }
+            for (const std::size_t sp : crxn.reactantIndices) {
+                const auto rCount = std::count(
+                    crxn.reactantIndices.begin(), crxn.reactantIndices.end(), sp);
+                const auto pCount = std::count(
+                    crxn.productIndices.begin(), crxn.productIndices.end(), sp);
+                if (rCount > pCount) {
+                    addRootSpecies(sp);
+                }
+            }
+            return directSubstrateSpecies;
+        };
+        const auto buildHillExpr = [&](const ast::Expression& vmaxExpr,
+                                       const ast::Expression& khExpr,
+                                       const ast::Expression& nExpr,
+                                       const ast::Expression& sRef) {
+            const auto directSp = registerHillSubstrateRoots(sRef);
+            auto rawHill = ast::Expression::function(
+                "Hill", {vmaxExpr, khExpr, nExpr, sRef});
+            if (directSp.has_value()) {
+                // Keep exact Hill(Vmax, Kh, n, S) for all S > 0, and extend
+                // continuously across S = 0 only while the substrate is active
+                // during CVODE/IDA trial steps so BDF Newton does not oscillate
+                // before root localization latches __hill_active_N to 0 at S = 0.
+                auto activeRef = ast::Expression::identifier(
+                    "__hill_active_" + std::to_string(*directSp));
+                auto limitAtZero = ast::Expression::function(
+                    "if", {ast::Expression::binary("<", nExpr, ast::Expression::number(0.0)),
+                           vmaxExpr,
+                           ast::Expression::function(
+                               "if", {ast::Expression::binary("==", nExpr, ast::Expression::number(0.0)),
+                                      ast::Expression::binary("*", ast::Expression::number(0.5), vmaxExpr),
+                                      ast::Expression::number(0.0)})});
+                auto smoothAtRoot = ast::Expression::function(
+                    "if", {ast::Expression::binary(">", sRef, ast::Expression::number(0.0)),
+                           std::move(rawHill),
+                           std::move(limitAtZero)});
+                return ast::Expression::function(
+                    "if", {std::move(activeRef),
+                           std::move(smoothAtRoot),
+                           ast::Expression::number(0.0)});
+            }
+            return ast::Expression::function(
+                "if", {ast::Expression::binary(">", sRef, ast::Expression::number(0.0)),
+                       std::move(rawHill),
+                       ast::Expression::number(0.0)});
+        };
+
         // --- Detect Sat/MM/Hill rate law types ---
         // Format in .net: "Sat kcat Km" or "MM kcat Km" or "Hill Vmax Kh n"
         // Prefer the reaction's own parsed rateExpression when available so
@@ -2645,21 +2721,7 @@ void OdeIntegrator::compile() {
                         (argExprs.size() >= 3) ? argExprs[2] : ast::Expression::number(1.0);
                     const ast::Expression sRef =
                         (argExprs.size() >= 4) ? argExprs[3] : plainReactantRef(0);
-                    auto rawHill = ast::Expression::function(
-                        "Hill", {argExprs[0], argExprs[1], nExpr, sRef});
-                    // Guard S <= 0 -> 0.0 so Hill(Vmax, Kh, 0) never drives
-                    // substrate negative and fractional exponents never NaN.
-                    // For n <= 0, multiply by a smooth C^inf barrier S/(S+1e-9)
-                    // so CVODE integrates cleanly to S=0 without step discontinuity.
-                    auto smoothFactor = ast::Expression::function(
-                        "if", {ast::Expression::binary("<=", nExpr, ast::Expression::number(0.0)),
-                               ast::Expression::binary("/", sRef,
-                                   ast::Expression::binary("+", sRef, ast::Expression::number(1e-9))),
-                               ast::Expression::number(1.0)});
-                    baseExpr = ast::Expression::function(
-                        "if", {ast::Expression::binary(">", sRef, ast::Expression::number(0.0)),
-                               ast::Expression::binary("*", std::move(smoothFactor), std::move(rawHill)),
-                               ast::Expression::number(0.0)});
+                    baseExpr = buildHillExpr(argExprs[0], argExprs[1], nExpr, sRef);
                     for (std::size_t ri = 1; ri < crxn.reactantIndices.size(); ++ri) {
                         baseExpr = ast::Expression::binary(
                             "*", std::move(baseExpr), reactantReference(ri));
@@ -2866,17 +2928,8 @@ void OdeIntegrator::compile() {
                             const ast::Expression& nExpr =
                                 (argExprs.size() >= 3) ? argExprs[2] : ast::Expression::number(1.0);
                             const ast::Expression sRef = plainReactantRef(0);
-                            auto rawHill = ast::Expression::function(
-                                "Hill", {argExprs[0], argExprs[1], nExpr, sRef});
-                            auto smoothFactor = ast::Expression::function(
-                                "if", {ast::Expression::binary("<=", nExpr, ast::Expression::number(0.0)),
-                                       ast::Expression::binary("/", sRef,
-                                           ast::Expression::binary("+", sRef, ast::Expression::number(1e-9))),
-                                       ast::Expression::number(1.0)});
-                            ast::Expression res = ast::Expression::function(
-                                "if", {ast::Expression::binary(">", sRef, ast::Expression::number(0.0)),
-                                       ast::Expression::binary("*", std::move(smoothFactor), std::move(rawHill)),
-                                       ast::Expression::number(0.0)});
+                            ast::Expression res = buildHillExpr(
+                                argExprs[0], argExprs[1], nExpr, sRef);
                             for (std::size_t ri = 1; ri < crxn.reactantIndices.size(); ++ri) {
                                 res = ast::Expression::binary(
                                     "*", std::move(res), reactantReference(ri));
@@ -3262,10 +3315,30 @@ void OdeIntegrator::compile() {
     functionalRxnIndices_.clear();
     delayedRxnIndices_.clear();
     hasTimeDependentReactionRate_ = false;
+    hasPiecewiseUndefined_ = false;
+    const auto containsPiecewiseUndefined = [&](const auto& self,
+                                                const ast::Expression& expr) -> bool {
+        if (expr.kind() == ast::ExpressionKind::Function &&
+            expr.name() == "piecewise_undefined") {
+            return true;
+        }
+        for (const auto& child : expr.args()) {
+            if (self(self, child)) return true;
+        }
+        return false;
+    };
     for (std::size_t i = 0; i < compiledRxns_.size(); ++i) {
         const auto& reaction = compiledRxns_[i];
         if (reaction.isTimeDependent) {
             hasTimeDependentReactionRate_ = true;
+        }
+        if (!hasPiecewiseUndefined_ && reaction.functionalRateExpr &&
+            containsPiecewiseUndefined(containsPiecewiseUndefined, *reaction.functionalRateExpr)) {
+            hasPiecewiseUndefined_ = true;
+        }
+        if (!hasPiecewiseUndefined_ && reaction.sourceRateExpr &&
+            containsPiecewiseUndefined(containsPiecewiseUndefined, *reaction.sourceRateExpr)) {
+            hasPiecewiseUndefined_ = true;
         }
         if (reaction.delay > 0.0) {
             delayedRxnIndices_.push_back(i);
@@ -3274,6 +3347,22 @@ void OdeIntegrator::compile() {
             functionalRxnIndices_.push_back(i);
         } else {
             constantRxnIndices_.push_back(i);
+        }
+    }
+    if (!hasPiecewiseUndefined_) {
+        for (const auto& fn : model_.getFunctions()) {
+            if (containsPiecewiseUndefined(containsPiecewiseUndefined, fn.getExpression())) {
+                hasPiecewiseUndefined_ = true;
+                break;
+            }
+        }
+    }
+    if (!hasPiecewiseUndefined_) {
+        for (const auto& res : algebraicResiduals_) {
+            if (containsPiecewiseUndefined(containsPiecewiseUndefined, res)) {
+                hasPiecewiseUndefined_ = true;
+                break;
+            }
         }
     }
 
@@ -3684,6 +3773,18 @@ void OdeIntegrator::evaluateFunctionalRateCoefficients(
         // paths resolve it that way (canonical BioNetGen's discrete branch);
         // the deterministic path resolves it to the plain population
         // (canonical BioNetGen's continuous branch).
+        if (name.rfind("__hill_active_", 0) == 0) {
+            try {
+                const std::size_t idx = static_cast<std::size_t>(std::stoul(name.substr(14)));
+                if (idx < nSpecies_) {
+                    if (hillExhaustionModeActive_ && idx < hillSubstrateExhausted_.size()) {
+                        return hillSubstrateExhausted_[idx] ? 0.0 : 1.0;
+                    }
+                    return (y[idx] > 0.0) ? 1.0 : 0.0;
+                }
+            } catch (...) {}
+            return 0.0;
+        }
         if (name.rfind("__substrate_", 0) == 0) {
             const std::string rest = name.substr(12);
             const std::size_t marker = rest.find("_off");
@@ -4196,6 +4297,18 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
         const auto& currentGroupValues = *presetGroupValues;
         const auto resolver = [&](const std::string& name) -> double {
             if (isClockSymbol(name)) return currentTime;
+            if (name.rfind("__hill_active_", 0) == 0) {
+                try {
+                    const std::size_t idx = static_cast<std::size_t>(std::stoul(name.substr(14)));
+                    if (idx < nSpecies_) {
+                        if (hillExhaustionModeActive_ && idx < hillSubstrateExhausted_.size()) {
+                            return hillSubstrateExhausted_[idx] ? 0.0 : 1.0;
+                        }
+                        return (currentState[idx] > 0.0) ? 1.0 : 0.0;
+                    }
+                } catch (...) {}
+                return 0.0;
+            }
             if (name.rfind("__substrate_", 0) == 0) {
                 const std::string rest = name.substr(12);
                 const auto marker = rest.find("_off");
@@ -5405,6 +5518,14 @@ bool OdeIntegrator::expressionDependsOnSpeciesSet(
                         }
                     } catch (...) {}
                 }
+                if (name.rfind("__hill_active_", 0) == 0) {
+                    try {
+                        const std::size_t idx = std::stoul(name.substr(14));
+                        if (idx < speciesMask.size() && speciesMask[idx]) {
+                            return true;
+                        }
+                    } catch (...) {}
+                }
             }
             return std::any_of(node.args().begin(), node.args().end(), walks);
         };
@@ -6355,6 +6476,10 @@ void OdeIntegrator::cvodeEventRoots(double time, const double* scaledState,
         roots[offset + k] =
             evaluateExpressionWithHistory(knotRoot.counter, time, state.data()) -
             knotRoot.knot;
+    }
+    const std::size_t hillOffset = offset + stateTfunKnotRoots_.size();
+    for (std::size_t k = 0; k < hillSubstrateSpeciesRoots_.size(); ++k) {
+        roots[hillOffset + k] = scaledState[hillSubstrateSpeciesRoots_[k]];
     }
 }
 
@@ -7957,9 +8082,14 @@ struct IdaUserData {
 static int idaResidualWrapper(sunrealtype t, N_Vector y, N_Vector ydot,
                               N_Vector residual, void* user_data) {
     auto* data = static_cast<IdaUserData*>(user_data);
-    return data->self->idaResidual(
-        data->residualTime(data->timeOffset + static_cast<double>(t)),
-        NV_DATA_S(y), NV_DATA_S(ydot), NV_DATA_S(residual));
+    try {
+        return data->self->idaResidual(
+            data->residualTime(data->timeOffset + static_cast<double>(t)),
+            NV_DATA_S(y), NV_DATA_S(ydot), NV_DATA_S(residual));
+    } catch (...) {
+        data->self->captureSolverCallbackException(std::current_exception());
+        return -1;
+    }
 }
 
 static int idaEventRootWrapper(sunrealtype time, N_Vector state, N_Vector,
@@ -8425,13 +8555,24 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     // Set user data
     CVodeSetUserData(cvode_mem, this);
     buildStateTfunKnotRoots();
+    hillSubstrateExhausted_.assign(nSpecies_, false);
+    for (const std::size_t sp : hillSubstrateSpeciesRoots_) {
+        hillSubstrateExhausted_[sp] = (initialState[sp] <= 0.0);
+    }
+    struct HillExhaustionModeGuard {
+        bool& active;
+        HillExhaustionModeGuard(bool& flag, bool enable) : active(flag) { active = enable; }
+        ~HillExhaustionModeGuard() { active = false; }
+    } hillModeGuard(hillExhaustionModeActive_, !hillSubstrateSpeciesRoots_.empty());
     const std::size_t eventRootCount = nativeEventRoots_.size();
-    const std::size_t totalRootCount = eventRootCount + stateTfunKnotRoots_.size();
+    const std::size_t stateTfunRootEnd = eventRootCount + stateTfunKnotRoots_.size();
+    const std::size_t totalRootCount = stateTfunRootEnd + hillSubstrateSpeciesRoots_.size();
     if (totalRootCount > 0) {
         // One root per trigger conjunct plus one root per observable-indexed
-        // step tfun knot. Monitor rising edges (+1) for persistent-only groups,
-        // and BOTH rising and falling edges (0) when any event in the group has
-        // persistent == false (SBML L3V2 §4.12.2) or for state-driven tfun knots.
+        // step tfun knot and Hill substrate exhaustion boundary. Monitor rising
+        // edges (+1) for persistent-only groups, BOTH edges (0) for
+        // non-persistent events and state-driven tfun knots, and falling edges
+        // (-1) for Hill substrate zero crossings.
         const auto roots = static_cast<int>(totalRootCount);
         if (CVodeRootInit(cvode_mem, roots, cvodeEventRootWrapper) != CV_SUCCESS) {
             throw std::runtime_error("bng3_events CVodeRootInit failed");
@@ -8446,8 +8587,11 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                 }
             }
         }
-        for (std::size_t r = eventRootCount; r < totalRootCount; ++r) {
+        for (std::size_t r = eventRootCount; r < stateTfunRootEnd; ++r) {
             directions[r] = 0;
+        }
+        for (std::size_t r = stateTfunRootEnd; r < totalRootCount; ++r) {
+            directions[r] = -1;
         }
         CVodeSetRootDirection(cvode_mem, directions.data());
     }
@@ -8543,6 +8687,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     bool forcedZeroRootFirstStep = false;
     bool justHitStateTfunRoot = false;
     double lastStateTfunReinitTime = -std::numeric_limits<double>::infinity();
+    double lastHillExhaustionReinitTime = -std::numeric_limits<double>::infinity();
     constexpr double kZeroRootProbeTime = 1e-30;
     for (std::size_t step = 0; step < times.size(); ++step) {
         const double tOut = times[step];
@@ -8713,17 +8858,21 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                     }
                     if (target < tOut - stepKnotTol || recordsHistory() ||
                         nextStepKnotIdx < stepKnots.size() ||
+                        hasPiecewiseUndefined_ ||
                         (!nativeEvents_.empty() && target >= opts.tEnd - stepKnotTol)) {
                         // CV_NORMAL may step past a returned output/root time.
                         // Never allow CVODE to step internally past a pending
                         // stop target, an upcoming tfun step discontinuity, or
-                        // the closed horizon [tStart, tEnd] when events exist.
-                        double stopAt = target;
-                        if (!(target < tOut - stepKnotTol || recordsHistory()) &&
-                            nextStepKnotIdx < stepKnots.size()) {
-                            stopAt = stepKnots[nextStepKnotIdx];
+                        // the closed horizon [tStart, tEnd] when events or
+                        // partial piecewise expressions exist.
+                        double stopAt = hasPiecewiseUndefined_ ? opts.tEnd : target;
+                        if (target < tOut - stepKnotTol || recordsHistory()) {
+                            stopAt = std::min(stopAt, target);
+                        } else if (nextStepKnotIdx < stepKnots.size()) {
+                            stopAt = std::min(stopAt, stepKnots[nextStepKnotIdx]);
                         }
-                        if (!nativeEvents_.empty() && stopAt > opts.tEnd) {
+                        if ((!nativeEvents_.empty() || hasPiecewiseUndefined_) &&
+                            stopAt > opts.tEnd) {
                             stopAt = opts.tEnd;
                         }
                         if (stopAt > internalTime &&
@@ -8805,10 +8954,22 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         else if (rootsFound[r] < 0) anyFallingRoot = true;
                     }
                     bool anyStateTfunRoot = false;
-                    for (std::size_t r = eventRootCount; r < totalRootCount; ++r) {
+                    for (std::size_t r = eventRootCount; r < stateTfunRootEnd; ++r) {
                         if (rootsFound[r] != 0) {
                             anyStateTfunRoot = true;
                             break;
+                        }
+                    }
+                    bool anyHillExhaustionRoot = false;
+                    for (std::size_t r = stateTfunRootEnd; r < totalRootCount; ++r) {
+                        if (rootsFound[r] < 0) {
+                            const std::size_t sp =
+                                hillSubstrateSpeciesRoots_[r - stateTfunRootEnd];
+                            NV_Ith_S(y, sp) = 0.0;
+                            if (sp < hillSubstrateExhausted_.size()) {
+                                hillSubstrateExhausted_[sp] = true;
+                            }
+                            anyHillExhaustionRoot = true;
                         }
                     }
                     bool didReinit = false;
@@ -9004,7 +9165,29 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
                                 throw std::runtime_error("tfun state knot CVodeReInit failed");
                             }
+                            didReinit = true;
                             lastStateTfunReinitTime = t;
+                            if (activeSimulationSession_ && recordsHistory()) {
+                                auto& discontinuities =
+                                    activeSimulationSession_->discontinuities;
+                                if (discontinuities.empty() ||
+                                    std::abs(discontinuities.back() - t) > 1e-12) {
+                                    discontinuities.push_back(t);
+                                }
+                            }
+                        }
+                    }
+                    if (anyHillExhaustionRoot) {
+                        const double reinitTol =
+                            256.0 * std::numeric_limits<double>::epsilon() *
+                            std::max(1.0, std::abs(t));
+                        if (!didReinit && t < opts.tEnd &&
+                            t > lastHillExhaustionReinitTime + reinitTol) {
+                            if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
+                                throw std::runtime_error("Hill exhaustion CVodeReInit failed");
+                            }
+                            didReinit = true;
+                            lastHillExhaustionReinitTime = t;
                             if (activeSimulationSession_ && recordsHistory()) {
                                 auto& discontinuities =
                                     activeSimulationSession_->discontinuities;
@@ -9024,6 +9207,25 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                     std::vector<double> dueState(nSpecies_);
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
                         dueState[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];
+                    }
+                    if (hillExhaustionModeActive_) {
+                        bool hillModeChanged = false;
+                        for (const std::size_t sp : hillSubstrateSpeciesRoots_) {
+                            if (!hillSubstrateExhausted_[sp] && NV_Ith_S(y, sp) <= 0.0) {
+                                NV_Ith_S(y, sp) = 0.0;
+                                dueState[sp] = 0.0;
+                                hillSubstrateExhausted_[sp] = true;
+                                hillModeChanged = true;
+                            } else if (hillSubstrateExhausted_[sp] && NV_Ith_S(y, sp) > 0.0) {
+                                hillSubstrateExhausted_[sp] = false;
+                                hillModeChanged = true;
+                            }
+                        }
+                        if (hillModeChanged && t < opts.tEnd) {
+                            if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
+                                throw std::runtime_error("Hill mode switch CVodeReInit failed");
+                            }
+                        }
                     }
                     recordHistoryPoint(t, dueState);
                     std::vector<double> dueRates(nSpecies_);
@@ -9441,9 +9643,20 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         throw std::runtime_error("IDA DAE solver linear system setup failed");
     }
     buildStateTfunKnotRoots();
+    hillSubstrateExhausted_.assign(nSpecies_, false);
+    for (const std::size_t sp : hillSubstrateSpeciesRoots_) {
+        hillSubstrateExhausted_[sp] = (initialState[sp] <= 0.0);
+    }
+    struct IdaHillExhaustionModeGuard {
+        bool& active;
+        IdaHillExhaustionModeGuard(bool& flag, bool enable) : active(flag) { active = enable; }
+        ~IdaHillExhaustionModeGuard() { active = false; }
+    } idaHillModeGuard(hillExhaustionModeActive_, !hillSubstrateSpeciesRoots_.empty());
     const std::size_t idaEventRootCount = nativeEventRoots_.size();
-    const std::size_t idaTotalRootCount =
+    const std::size_t idaStateTfunRootEnd =
         idaEventRootCount + stateTfunKnotRoots_.size();
+    const std::size_t idaTotalRootCount =
+        idaStateTfunRootEnd + hillSubstrateSpeciesRoots_.size();
     if (idaTotalRootCount > 0) {
         const int rootCount = static_cast<int>(idaTotalRootCount);
         std::vector<int> rootDirections(idaTotalRootCount, 1);
@@ -9456,8 +9669,11 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                 }
             }
         }
-        for (std::size_t r = idaEventRootCount; r < idaTotalRootCount; ++r) {
+        for (std::size_t r = idaEventRootCount; r < idaStateTfunRootEnd; ++r) {
             rootDirections[r] = 0;
+        }
+        for (std::size_t r = idaStateTfunRootEnd; r < idaTotalRootCount; ++r) {
+            rootDirections[r] = -1;
         }
         if (IDARootInit(session.ida_mem, rootCount, idaEventRootWrapper) != IDA_SUCCESS ||
             IDASetRootDirection(session.ida_mem, rootDirections.data()) != IDA_SUCCESS) {
@@ -9571,6 +9787,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
     bool forcedZeroRootFirstStep = false;
     bool justHitStateTfunRoot = false;
     double lastStateTfunReinitTime = -std::numeric_limits<double>::infinity();
+    double lastHillExhaustionReinitTime = -std::numeric_limits<double>::infinity();
     constexpr double kZeroRootProbeTime = 1e-30;
 
     OdeResult result;
@@ -9780,10 +9997,22 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         else if (rootsFound[r] < 0) anyFallingRoot = true;
                     }
                     bool anyStateTfunRoot = false;
-                    for (std::size_t r = idaEventRootCount; r < idaTotalRootCount; ++r) {
+                    for (std::size_t r = idaEventRootCount; r < idaStateTfunRootEnd; ++r) {
                         if (rootsFound[r] != 0) {
                             anyStateTfunRoot = true;
                             break;
+                        }
+                    }
+                    bool anyHillExhaustionRoot = false;
+                    for (std::size_t r = idaStateTfunRootEnd; r < idaTotalRootCount; ++r) {
+                        if (rootsFound[r] < 0) {
+                            const std::size_t sp =
+                                hillSubstrateSpeciesRoots_[r - idaStateTfunRootEnd];
+                            NV_Ith_S(session.y, sp) = 0.0;
+                            if (sp < hillSubstrateExhausted_.size()) {
+                                hillSubstrateExhausted_[sp] = true;
+                            }
+                            anyHillExhaustionRoot = true;
                         }
                     }
                     bool didReinit = false;
@@ -9977,6 +10206,30 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                     "DAE tfun state knot left inconsistent algebraic state");
                             }
                             lastStateTfunReinitTime = time;
+                            didReinit = true;
+                        }
+                    }
+                    if (anyHillExhaustionRoot) {
+                        const double reinitTol =
+                            256.0 * std::numeric_limits<double>::epsilon() *
+                            std::max(1.0, std::abs(time));
+                        if (!didReinit && time < opts.tEnd &&
+                            time > lastHillExhaustionReinitTime + reinitTol) {
+                            if (reinitialize(time) != IDA_SUCCESS ||
+                                IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
+                                throw std::runtime_error(
+                                    "DAE Hill exhaustion root reinitialization failed");
+                            }
+                            const double icTargetLocal = (time - idaTimeOffset) + icDelta;
+                            if (IDACalcIC(session.ida_mem, IDA_YA_YDP_INIT, icTargetLocal) !=
+                                    IDA_SUCCESS ||
+                                IDAGetConsistentIC(session.ida_mem, session.y,
+                                                   session.ydot) != IDA_SUCCESS) {
+                                throw std::runtime_error(
+                                    "DAE Hill exhaustion root left inconsistent algebraic state");
+                            }
+                            lastHillExhaustionReinitTime = time;
+                            didReinit = true;
                         }
                     }
                     if (time >= outputTime) break;

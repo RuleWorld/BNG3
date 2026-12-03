@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "ast/ExpressionBuiltins.hpp"
 #include "parser/BNGAstVisitor.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/CompiledRateLaw.hpp"
@@ -1194,19 +1195,7 @@ double computeScaledTypedPropensity(
     } else if (rateLawKindInt == 2) {
         // Michaelis-Menten: MM(kcat, Km), MM(Vmax, Km, S), or MM(kcat, Km, St, Et)
         auto evalSelfConsistentMM = [](double kcat, double km, double st, double et) -> double {
-            if (st <= 0.0 || et <= 0.0) return 0.0;
-            if (km == 0.0) {
-                return kcat * std::min(st, et);
-            }
-            const double b = st - km - et;
-            const double disc = b * b + 4.0 * st * km;
-            if (disc < 0.0) return 0.0;
-            const double q = std::sqrt(disc);
-            const double sFree = (b >= 0.0)
-                ? (0.5 * (b + q))
-                : ((q - b) > 0.0 ? (2.0 * st * km / (q - b)) : 0.0);
-            const double denom = km + sFree;
-            return (denom > 0.0) ? (kcat * et * sFree / denom) : 0.0;
+            return ast::builtins::evaluateMichaelisMenten4(kcat, km, st, et);
         };
         if (args.size() >= 4) {
             // Gate on availability of every non-constant reactant so mass is conserved.
@@ -1232,9 +1221,8 @@ double computeScaledTypedPropensity(
             const double km = args[1];
             const double sVal = args[2];
             if (sVal <= 0.0) return 0.0;
-            const double denom = km + sVal;
-            if (km != 0.0 && denom == 0.0) return 0.0;
-            double rate = statFactor * ((km == 0.0) ? vmax : (vmax * sVal / denom));
+            double rate = statFactor * (
+                (km == 0.0) ? vmax : ast::builtins::evaluateSaturation(vmax, km, sVal));
             for (std::size_t i = 1; i < nReactants; ++i) {
                 const double n = reactantOffsets[i];
                 rate *= std::max(0.0, state[reactants[i]] - scaling * n);

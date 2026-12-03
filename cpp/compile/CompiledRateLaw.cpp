@@ -82,6 +82,9 @@ BuiltinFunction builtinFunction(const std::string& rawName) {
     if (name == "min") return BuiltinFunction::Min;
     if (name == "mratio") return BuiltinFunction::MRatio;
     if (name == "pi" || name == "_pi") return BuiltinFunction::Pi;
+    if (name == "piecewise_undefined") return BuiltinFunction::PiecewiseUndefined;
+    if (name == "quotient") return BuiltinFunction::Quotient;
+    if (name == "rem") return BuiltinFunction::Rem;
     if (name == "rint") return BuiltinFunction::Rint;
     if (name == "sign") return BuiltinFunction::Sign;
     if (name == "sin") return BuiltinFunction::Sin;
@@ -187,6 +190,7 @@ ResolvedExpression resolveExpression(const ast::Expression& expression,
             return resolved;
         }
         if (expression.name().rfind("__substrate_", 0) == 0 ||
+            expression.name().rfind("__hill_active_", 0) == 0 ||
             (expression.name().rfind("__tfun_", 0) == 0 && expression.name().size() > 9 &&
              expression.name().substr(expression.name().size() - 2) == "__")) {
             resolved.kind = ResolvedExpressionKind::LocalRef;
@@ -371,7 +375,8 @@ void collectDependencies(const ResolvedExpression& expression,
         break;
     case ResolvedExpressionKind::LocalRef:
         dependencies.local = true;
-        if (expression.localName.rfind("__substrate_", 0) == 0) {
+        if (expression.localName.rfind("__substrate_", 0) == 0 ||
+            expression.localName.rfind("__hill_active_", 0) == 0) {
             dependencies.reactantCount = true;
         } else if (expression.localName.rfind("__tfun_", 0) == 0) {
             dependencies.tableFunction = true;
@@ -647,6 +652,12 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
                 evalArg(0), evalArg(1), evalArg(2));
         case BuiltinFunction::Pi:
             return 3.141592653589793238462643383279502884;
+        case BuiltinFunction::PiecewiseUndefined:
+            throw std::runtime_error(bng::ast::builtins::kPiecewiseUndefinedMessage);
+        case BuiltinFunction::Quotient:
+            return bng::ast::builtins::evaluateQuotient(evalArg(0), evalArg(1));
+        case BuiltinFunction::Rem:
+            return bng::ast::builtins::evaluateRemainder(evalArg(0), evalArg(1));
         case BuiltinFunction::Rint:
             return std::floor(evalArg(0) + 0.5);
         case BuiltinFunction::Sign: {
@@ -682,10 +693,8 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             return evalArg(0);
         case BuiltinFunction::Saturation: {
             if (arguments.size() >= 3) {
-                const double k0 = evalArg(0);
-                const double K = evalArg(1);
-                const double S = evalArg(2);
-                return (K + S != 0.0) ? (k0 * S / (K + S)) : 0.0;
+                return bng::ast::builtins::evaluateSaturation(
+                    evalArg(0), evalArg(1), evalArg(2));
             }
             if (arguments.size() == 2) {
                 return evalArg(0);
@@ -694,18 +703,8 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         }
         case BuiltinFunction::MichaelisMenten: {
             if (arguments.size() == 4) {
-                const double kcat = evalArg(0);
-                const double Km = evalArg(1);
-                const double St = evalArg(2);
-                const double Et = evalArg(3);
-                if (Km == 0.0) {
-                    return (St > 0.0 && Et > 0.0) ? (kcat * std::min(St, Et)) : 0.0;
-                }
-                const double b = St - Km - Et;
-                const double q = std::sqrt(b * b + 4.0 * St * Km);
-                const double S = (b >= 0.0) ? 0.5 * (b + q)
-                                            : 2.0 * St * Km / (q - b);
-                return (Km + S != 0.0) ? (kcat * Et * S / (Km + S)) : 0.0;
+                return bng::ast::builtins::evaluateMichaelisMenten4(
+                    evalArg(0), evalArg(1), evalArg(2), evalArg(3));
             }
             if (arguments.size() >= 3) {
                 const double Vmax = evalArg(0);
@@ -714,7 +713,7 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
                 if (Km == 0.0) {
                     return (S > 0.0) ? Vmax : 0.0;
                 }
-                return (Km + S != 0.0) ? (Vmax * S / (Km + S)) : 0.0;
+                return bng::ast::builtins::evaluateSaturation(Vmax, Km, S);
             }
             return 0.0;
         }

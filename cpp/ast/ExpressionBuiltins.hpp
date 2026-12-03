@@ -96,7 +96,7 @@ struct Builtin {
 };
 
 /// The table. Keep alphabetical; keep it the only list.
-inline constexpr std::array<Builtin, 39> kBuiltins{{
+inline constexpr std::array<Builtin, 42> kBuiltins{{
     {"abs",   1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
     {"acos",  1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
     {"acosh", 1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
@@ -136,6 +136,13 @@ inline constexpr std::array<Builtin, 39> kBuiltins{{
     {"log2",  1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
     {"max",   kVariadic, Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
     {"min",   kVariadic, Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
+    // Sentinel for SBML MathML <piecewise> without an <otherwise> branch.
+    // Evaluated lazily by `if(...)`; raises an explicit domain error only when
+    // no <piece> condition matches.
+    {"piecewise_undefined", 0, Oracle::Bng3Extension, NfsimBackend::ExprTkShim, true},
+    // SBML L3V2 Core §3.4.1 / MathML truncating integer quotient and remainder.
+    {"quotient", 2,      Oracle::Bng3Extension, NfsimBackend::ExprTkShim,   true},
+    {"rem",   2,         Oracle::Bng3Extension, NfsimBackend::ExprTkShim,   true},
     // round-half-up, floor(x + 0.5); see Expression.cpp and the shim.
     {"rint",  1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkShim,   true},
     {"sign",  1,         Oracle::Bng3Extension, NfsimBackend::ExprTkShim,   true},
@@ -260,5 +267,138 @@ inline double evaluateMratio(double a, double b, double z) {
 
     return f;
 }
+
+/// Exact-boundary truncating quotient `trunc(a / b)` (SBML L3V2 Core §3.4.1 /
+/// MathML `<quotient/>`). Uses `std::fma(-q, b, a)` to detect and correct
+/// floating-point division that rounded upward across an integer boundary
+/// before truncation (for example `quotient(18000000000000002, 3) == 6e15`).
+inline double evaluateQuotient(double a, double b) {
+    if (!std::isfinite(a) || std::isnan(b) || b == 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (std::isinf(b) || a == 0.0) {
+        return 0.0;
+    }
+    const double qRaw = a / b;
+    if (!std::isfinite(qRaw)) {
+        return qRaw;
+    }
+    double q = std::trunc(qRaw);
+    const double res = std::fma(-q, b, a);
+    if ((a > 0.0 && res < 0.0) || (a < 0.0 && res > 0.0)) {
+        const double step = (q > 0.0) ? -1.0 : 1.0;
+        const double adjusted = q + step;
+        q = (adjusted == q) ? std::nextafter(q, 0.0) : adjusted;
+    }
+    return (q == 0.0) ? 0.0 : q;
+}
+
+/// Exact IEEE-754 truncating remainder `fmod(a, b)` (SBML L3V2 Core §3.4.1 /
+/// MathML `<rem/>`).
+inline double evaluateRemainder(double a, double b) {
+    if (!std::isfinite(a) || !std::isfinite(b) || b == 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return std::fmod(a, b);
+}
+
+/// Multiply three finite values in `(min * max) * mid` magnitude order so
+/// intermediate overflow or underflow cannot occur when the final product is
+/// representable.
+inline double safeMultiply3(double a, double b, double c) {
+    double t0 = a;
+    double t1 = b;
+    double t2 = c;
+    if (std::abs(t0) > std::abs(t1)) std::swap(t0, t1);
+    if (std::abs(t1) > std::abs(t2)) std::swap(t1, t2);
+    if (std::abs(t0) > std::abs(t1)) std::swap(t0, t1);
+    return (t0 * t2) * t1;
+}
+
+/// Overflow- and underflow-safe saturation rate `Vmax * S / (Km + S)`.
+inline double evaluateSaturation(double Vmax, double Km, double S) {
+    if (std::isnan(Vmax) || std::isnan(Km) || std::isnan(S)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const double absK = std::abs(Km);
+    const double absS = std::abs(S);
+    const double scale = std::max(absK, absS);
+    if (scale == 0.0) {
+        return 0.0;
+    }
+    if (absS >= absK) {
+        const double sHat = std::copysign(1.0, S);
+        const double kHat = Km / scale;
+        const double denom = kHat + sHat;
+        return (denom != 0.0) ? (Vmax * (sHat / denom)) : 0.0;
+    }
+    const double kHat = std::copysign(1.0, Km);
+    const double sHat = S / scale;
+    const double denom = kHat + sHat;
+    if (denom == 0.0) {
+        return 0.0;
+    }
+    if (scale <= 1.0) {
+        if (std::abs(Vmax) > 1.0) {
+            return ((Vmax * S) / scale) / denom;
+        }
+        return (Vmax * sHat) / denom;
+    }
+    if (std::abs(Vmax) >= absS) {
+        return ((Vmax / scale) * S) / denom;
+    }
+    return (Vmax * sHat) / denom;
+}
+
+/// Scale-invariant self-consistent 4-argument Michaelis-Menten rate
+/// `MM(kcat, Km, St, Et) = kcat * C`, where `C` is the equilibrium bound
+/// complex satisfying `(St - C) * (Et - C) = Km * C`.
+inline double evaluateMichaelisMenten4(double kcat, double Km, double St, double Et) {
+    if (std::isnan(kcat) || std::isnan(Km) || std::isnan(St) || std::isnan(Et)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (St <= 0.0 || Et <= 0.0) {
+        return 0.0;
+    }
+    if (Km == 0.0) {
+        return kcat * std::min(St, Et);
+    }
+    if (Km < 0.0) {
+        const double b = St - Km - Et;
+        const double disc = b * b + 4.0 * St * Km;
+        if (disc < 0.0) return 0.0;
+        const double q = std::sqrt(disc);
+        const double S = (b >= 0.0)
+            ? (0.5 * (b + q))
+            : ((q - b) != 0.0 ? (2.0 * St * Km / (q - b)) : 0.0);
+        return (Km + S != 0.0) ? (kcat * Et * S / (Km + S)) : 0.0;
+    }
+    const double M = std::max({Km, St, Et});
+    if (M == 0.0) {
+        return 0.0;
+    }
+    const double kHat = Km / M;
+    const double sHat = St / M;
+    const double eHat = Et / M;
+    const double bHat = sHat - kHat - eHat;
+    const double disc = bHat * bHat + 4.0 * sHat * kHat;
+    const double qHat = (disc > 0.0) ? std::sqrt(disc) : 0.0;
+    const double sigma = sHat + eHat + kHat + qHat;
+    if (sigma == 0.0) {
+        return 0.0;
+    }
+    const double lo = std::min(St, Et);
+    const double hi = std::max(St, Et);
+    if (hi == M) {
+        return (2.0 / sigma) * (kcat * lo);
+    }
+    if (Km <= 1.0 || std::abs(kcat) < hi) {
+        return (2.0 / sigma) * safeMultiply3(kcat, lo, hi / Km);
+    }
+    return (2.0 / sigma) * safeMultiply3(kcat / Km, lo, hi);
+}
+
+inline constexpr const char* kPiecewiseUndefinedMessage =
+    "SBML piecewise expression is undefined: no branch condition matched and no otherwise branch was provided";
 
 } // namespace bng::ast::builtins

@@ -1,4 +1,5 @@
 #include "io/NetWriter.hpp"
+#include "ast/ExpressionBuiltins.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -413,6 +414,18 @@ private:
         if (lower == "sign") {
             requireArity(1);
             return args[0] > 0.0 ? 1.0 : (args[0] < 0.0 ? -1.0 : 0.0);
+        }
+        if (lower == "quotient") {
+            requireArity(2);
+            return ast::builtins::evaluateQuotient(args[0], args[1]);
+        }
+        if (lower == "rem") {
+            requireArity(2);
+            return ast::builtins::evaluateRemainder(args[0], args[1]);
+        }
+        if (lower == "piecewise_undefined") {
+            requireArity(0);
+            return std::numeric_limits<double>::quiet_NaN();
         }
         if (lower == "if") {
             requireArity(3);
@@ -4503,14 +4516,9 @@ std::optional<ast::Expression> expandSingleSaturatingMacro(
         const auto sExpr = (args.size() >= 4) ? args[3] : makeSpeciesRef(reactants[0]);
         auto rawHill = ast::Expression::function(
             "Hill", {args[0], args[1], nExpr, sExpr});
-        auto smoothFactor = ast::Expression::function(
-            "if", {ast::Expression::binary("<=", nExpr, ast::Expression::number(0.0)),
-                   ast::Expression::binary("/", sExpr,
-                       ast::Expression::binary("+", sExpr, ast::Expression::number(1e-9))),
-                   ast::Expression::number(1.0)});
         ast::Expression res = ast::Expression::function(
             "if", {ast::Expression::binary(">", sExpr, ast::Expression::number(0.0)),
-                   ast::Expression::binary("*", std::move(smoothFactor), std::move(rawHill)),
+                   std::move(rawHill),
                    ast::Expression::number(0.0)});
         for (std::size_t ri = 1; ri < reactants.size(); ++ri) {
             res = ast::Expression::binary("*", std::move(res), makeSpeciesRef(reactants[ri]));

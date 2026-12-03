@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+from fractions import Fraction
 import functools
 import math
 import operator
@@ -186,12 +187,30 @@ def _eval_snapshot_expr_f64(
             return 1.0 if (lhs != 0.0 and rhs != 0.0) else 0.0
         if op == "or":
             return 1.0 if (lhs != 0.0 or rhs != 0.0) else 0.0
+        if op == "modulo":
+            if rhs == 0.0:
+                return math.nan
+            return math.fmod(lhs, rhs)
         raise ValueError(f"unsupported binary op {op!r}")
     if kind == "builtin_call":
         builtin = node.get("builtin")
+        arg_nodes = node.get("arguments", [])
+        if builtin == "if":
+            cond = _eval_snapshot_expr_f64(
+                arg_nodes[0], param_vals, functions_by_id, locals_dict
+            )
+            branch = arg_nodes[1] if cond != 0.0 else arg_nodes[2]
+            return _eval_snapshot_expr_f64(
+                branch, param_vals, functions_by_id, locals_dict
+            )
+        if builtin == "piecewise_undefined":
+            raise RuntimeError(
+                "SBML piecewise expression is undefined: no branch condition "
+                "matched and no otherwise branch was provided"
+            )
         args = [
             _eval_snapshot_expr_f64(arg, param_vals, functions_by_id, locals_dict)
-            for arg in node.get("arguments", [])
+            for arg in arg_nodes
         ]
         if builtin == "time":
             return 0.0
@@ -235,6 +254,18 @@ def _eval_snapshot_expr_f64(
             return min(args)
         if builtin == "pi":
             return math.pi
+        if builtin == "quotient":
+            a, b = args[0], args[1]
+            if not math.isfinite(a) or math.isnan(b) or b == 0.0:
+                return math.nan
+            if math.isinf(b) or a == 0.0:
+                return 0.0
+            return float(math.trunc(Fraction(a) / Fraction(b)))
+        if builtin == "rem":
+            a, b = args[0], args[1]
+            if not (math.isfinite(a) and math.isfinite(b)) or b == 0.0:
+                return math.nan
+            return math.fmod(a, b)
         if builtin == "rint":
             return float(math.floor(args[0] + 0.5))
         if builtin == "sign":
@@ -619,22 +650,82 @@ def _safe_div_jax(num: Any, denom: Any, dtype: Any) -> Any:
     return jnp.where(nonzero, num / safe_denom, zero)
 
 
+def _safe_mul3_jax(a: Any, b: Any, c: Any) -> Any:
+    """Multiply three values in ``(min * max) * mid`` magnitude order without overflow/underflow."""
+    t0, t1, t2 = a, b, c
+    swap01 = lax.stop_gradient(jnp.abs(t0) > jnp.abs(t1))
+    t0, t1 = jnp.where(swap01, t1, t0), jnp.where(swap01, t0, t1)
+    swap12 = lax.stop_gradient(jnp.abs(t1) > jnp.abs(t2))
+    t1, t2 = jnp.where(swap12, t2, t1), jnp.where(swap12, t1, t2)
+    swap01 = lax.stop_gradient(jnp.abs(t0) > jnp.abs(t1))
+    t0, t1 = jnp.where(swap01, t1, t0), jnp.where(swap01, t0, t1)
+    return (t0 * t2) * t1
+
+
+def _eval_sat_jax(Vmax: Any, Km: Any, S: Any, dtype: Any) -> Any:
+    """Evaluate saturation rate ``Vmax * S / (Km + S)`` without intermediate underflow/overflow."""
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    abs_k = jnp.abs(Km)
+    abs_s = jnp.abs(S)
+    scale = lax.stop_gradient(jnp.maximum(abs_k, abs_s))
+    pos_scale = scale > zero
+    safe_scale = jnp.where(pos_scale, scale, one)
+    k_hat = Km / safe_scale
+    s_hat = S / safe_scale
+    denom = k_hat + s_hat
+    nonzero = pos_scale & (denom != zero)
+    safe_denom = jnp.where(nonzero, denom, one)
+    s_dom = lax.stop_gradient(abs_s >= abs_k)
+    use_vm_s = lax.stop_gradient((~s_dom) & (scale <= one) & (jnp.abs(Vmax) > one))
+    use_vm_div = lax.stop_gradient((~s_dom) & (scale > one) & (jnp.abs(Vmax) >= abs_s))
+    res = lax.cond(
+        s_dom,
+        lambda: Vmax * (s_hat / safe_denom),
+        lambda: lax.cond(
+            use_vm_s,
+            lambda: ((Vmax * S) / safe_scale) / safe_denom,
+            lambda: lax.cond(
+                use_vm_div,
+                lambda: ((Vmax / safe_scale) * S) / safe_denom,
+                lambda: (Vmax * s_hat) / safe_denom,
+            ),
+        ),
+    )
+    return jnp.where(nonzero, res, zero)
+
+
 def _eval_mm_tight_binding(kcat: Any, Km: Any, St: Any, Et: Any, dtype: Any) -> Any:
-    """Evaluate tight-binding Michaelis-Menten rate kcat * C smoothly for all Km >= 0."""
+    """Evaluate tight-binding Michaelis-Menten rate ``kcat * C`` scale-invariantly."""
     zero = jnp.asarray(0.0, dtype=dtype)
     one = jnp.asarray(1.0, dtype=dtype)
     two = jnp.asarray(2.0, dtype=dtype)
     four = jnp.asarray(4.0, dtype=dtype)
-    b = St - Km - Et
-    disc = b * b + four * St * Km
+    active = (St > zero) & (Et > zero)
+    M = lax.stop_gradient(jnp.maximum(jnp.maximum(Km, St), Et))
+    pos_M = active & (M > zero)
+    safe_M = jnp.where(pos_M, M, one)
+    k_hat = Km / safe_M
+    s_hat = St / safe_M
+    e_hat = Et / safe_M
+    b_hat = s_hat - k_hat - e_hat
+    disc = b_hat * b_hat + four * s_hat * k_hat
     pos_disc = disc > zero
     safe_disc = jnp.where(pos_disc, disc, one)
-    q = jnp.where(pos_disc, jnp.sqrt(safe_disc), zero)
-    denom = St + Et + Km + q
-    pos_denom = denom > zero
-    safe_denom = jnp.where(pos_denom, denom, one)
-    bound = jnp.where(pos_denom, (two * St * Et) / safe_denom, zero)
-    return kcat * bound
+    q_hat = jnp.where(pos_disc, jnp.sqrt(safe_disc), zero)
+    sigma = s_hat + e_hat + k_hat + q_hat
+    pos_sigma = pos_M & (sigma > zero)
+    safe_sigma = jnp.where(pos_sigma, sigma, one)
+    lo_is_st = lax.stop_gradient(St <= Et)
+    lo = jnp.where(lo_is_st, St, Et)
+    hi = jnp.where(lo_is_st, Et, St)
+    use_hi_div = lax.stop_gradient((safe_M <= one) | (jnp.abs(kcat) < hi))
+    scaled_prod = lax.cond(
+        use_hi_div,
+        lambda: _safe_mul3_jax(kcat, lo, hi / safe_M),
+        lambda: _safe_mul3_jax(kcat / safe_M, lo, hi),
+    )
+    return jnp.where(pos_sigma, (two / safe_sigma) * scaled_prod, zero)
 
 
 def _eval_expr(
@@ -736,6 +827,30 @@ def _eval_expr(
             return acc
         elif builtin == "pi":
             return jnp.asarray(math.pi, dtype=dtype)
+        elif builtin == "piecewise_undefined":
+            return jnp.asarray(jnp.nan, dtype=dtype)
+        elif builtin == "quotient":
+            a, b = args[0], args[1]
+            zero = jnp.asarray(0.0, dtype=dtype)
+            one = jnp.asarray(1.0, dtype=dtype)
+            safe_b = jnp.where(b != zero, b, one)
+            q = jnp.trunc(a / safe_b)
+            # Detect overshoot across integer boundary when a/b rounds up before trunc.
+            r_exact = jnp.fmod(a, safe_b)
+            # Exact check: if a - q*b has opposite sign to a, adjust q toward zero by 1.
+            rem_q = a - q * safe_b
+            overshot = ((a > zero) & (rem_q < zero)) | ((a < zero) & (rem_q > zero))
+            q_adj = jnp.where(overshot, q + jnp.where(q > zero, -one, one), q)
+            # Preserve exact NaN on zero divisor.
+            return jnp.where(
+                b != zero,
+                jnp.where(
+                    jnp.isfinite(r_exact), q_adj, jnp.asarray(jnp.nan, dtype=dtype)
+                ),
+                jnp.asarray(jnp.nan, dtype=dtype),
+            )
+        elif builtin == "rem":
+            return jnp.fmod(args[0], args[1])
         elif builtin == "rint":
             if len(args) != 1:
                 raise ValueError(f"Function 'rint' expects 1 argument, got {len(args)}")
@@ -759,7 +874,12 @@ def _eval_expr(
                 return _eval_mm_tight_binding(kcat, Km, St, Et, dtype)
             elif len(args) == 3:
                 Vmax, Km, S = args[0], args[1], args[2]
-                val = _safe_div_jax(Vmax * S, Km + S, dtype)
+                zero = jnp.asarray(0.0, dtype=dtype)
+                val = jnp.where(
+                    Km == zero,
+                    jnp.where(S > zero, Vmax, zero),
+                    _eval_sat_jax(Vmax, Km, S, dtype),
+                )
                 if rxn_reactant_vals is not None and len(rxn_reactant_vals) > 1:
                     for extra_r in rxn_reactant_vals[1:]:
                         val = val * extra_r
@@ -773,7 +893,7 @@ def _eval_expr(
                         Et = Et + extra_enzyme
                     return _eval_mm_tight_binding(kcat, Km, St, Et, dtype)
                 S = rxn_reactant_vals[0]
-                return _safe_div_jax(kcat * S, Km + S, dtype)
+                return _eval_sat_jax(kcat, Km, S, dtype)
             else:
                 raise ValueError(
                     "michaelis_menten requires at least 2 arguments with substrate"
@@ -795,8 +915,7 @@ def _eval_expr(
                 Sn = safe_S**n
                 Khn = Kh**n
                 raw = _safe_div_jax(Vmax * Sn, Khn + Sn, dtype)
-                smooth = jnp.where(n <= 0.0, S / (S + 1e-9), 1.0)
-                val = jnp.where(S > 0.0, smooth * raw, 0.0)
+                val = jnp.where(S > 0.0, raw, 0.0)
                 for extra_r in rxn_reactant_vals[1:]:
                     val = val * extra_r
                 return val
@@ -810,7 +929,7 @@ def _eval_expr(
             elif len(args) == 2 and rxn_reactant_vals:
                 k_val, Km = args[0], args[1]
                 S = rxn_reactant_vals[0]
-                val = _safe_div_jax(k_val * S, Km + S, dtype)
+                val = _eval_sat_jax(k_val, Km, S, dtype)
                 for extra_r in rxn_reactant_vals[1:]:
                     val = val * extra_r
                 return val
@@ -822,15 +941,17 @@ def _eval_expr(
                 ):
                     n_denom = min(len(args) - 1, len(rxn_reactant_vals))
                     S0 = rxn_reactant_vals[0]
-                    val = _safe_div_jax(args[0] * S0, args[1] + S0, dtype)
+                    val = _eval_sat_jax(args[0], args[1], S0, dtype)
                     for ri in range(1, n_denom):
                         Si = rxn_reactant_vals[ri]
-                        val = val * _safe_div_jax(Si, args[ri + 1] + Si, dtype)
+                        val = val * _eval_sat_jax(
+                            jnp.asarray(1.0, dtype=dtype), args[ri + 1], Si, dtype
+                        )
                     for ri in range(n_denom, len(rxn_reactant_vals)):
                         val = val * rxn_reactant_vals[ri]
                     return val
                 Vmax, Km, S = args[0], args[1], args[2]
-                return _safe_div_jax(Vmax * S, Km + S, dtype)
+                return _eval_sat_jax(Vmax, Km, S, dtype)
             else:
                 raise ValueError(
                     "saturation requires at least 2 arguments (with reactant) or 3 arguments"
@@ -955,6 +1076,8 @@ def _eval_expr(
             return left * right
         elif op == "divide":
             return left / right
+        elif op == "modulo":
+            return jnp.fmod(left, right)
         elif op == "power":
             return left**right
         elif op == "less":

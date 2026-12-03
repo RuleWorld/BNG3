@@ -269,6 +269,10 @@ private:
     };
     std::vector<StateTfunKnotRoot> stateTfunKnotRoots_;
     std::vector<StateTfunSortedKnots> stateTfunSortedKnots_;
+    std::vector<std::size_t> hillSubstrateSpeciesRoots_;
+    std::vector<bool> hillSubstrateExhausted_;
+    bool hillExhaustionModeActive_ = false;
+    bool hasPiecewiseUndefined_ = false;
     const std::vector<double>* interventionPreState_ = nullptr;    // pre-intervention state on continue=>1
     const std::unordered_map<std::string, double>* interventionPreParameters_ = nullptr;
     std::vector<std::size_t> constantRxnIndices_;              // Fallback indices for small networks
