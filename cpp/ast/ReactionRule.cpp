@@ -2964,7 +2964,7 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
                     auto* target = mapIter->mapf(*pn);
                     if (target) {
                         const std::string fp = hooks->localRateFingerprint(
-                            patternIndex, moleculeIndex, target, targetGraph);
+                            patternIndex, moleculeIndex, target, candidateGraph);
                         if (!fp.empty()) sigBase += "|obs:" + fp;
           }
           ++moleculeIndex;
@@ -3207,7 +3207,7 @@ std::size_t ReactionRule::expandRule(
                 RateCandidateContext candidate;
                 candidate.productSpeciesGraphs.reserve(productGraphs.size());
                 for (const auto& productGraph : productGraphs) {
-                    candidate.productSpeciesGraphs.push_back(&productGraph.getGraph());
+                    candidate.productSpeciesGraphs.push_back(&productGraph);
                 }
                 candidate.productPatternIndices = productPatternIndices;
                 if (hooks->rejectZeroRate(candidate)) return 0;
@@ -3516,7 +3516,7 @@ bool ReactionRule::buildReaction(
              ++patternIndex) {
             const auto& speciesGraph =
                 speciesList.get(matchSet[patternIndex].speciesIndex)
-                    .getSpeciesGraph().getGraph();
+                    .getSpeciesGraph();
             candidate.speciesGraphs.push_back(&speciesGraph);
             candidate.mappedMolecules.emplace_back();
             auto& mappedMolecules = candidate.mappedMolecules.back();
@@ -4665,7 +4665,7 @@ bool ReactionRule::buildReaction(
         if (hooks != nullptr && hooks->rejectZeroRate) {
             candidate.productSpeciesGraphs.reserve(productGraphs.size());
             for (const auto& productGraph : productGraphs) {
-                candidate.productSpeciesGraphs.push_back(&productGraph.getGraph());
+                candidate.productSpeciesGraphs.push_back(&productGraph);
             }
             candidate.productPatternIndices = productPatternIndices;
             if (hooks->rejectZeroRate(candidate)) return false;
@@ -4734,7 +4734,7 @@ bool ReactionRule::buildReaction(
              patternIndex < reactantPatterns_.size() && patternIndex < matchSet.size();
              ++patternIndex) {
             const auto& speciesGraph =
-                speciesList.get(matchSet[patternIndex].speciesIndex).getSpeciesGraph().getGraph();
+                speciesList.get(matchSet[patternIndex].speciesIndex).getSpeciesGraph();
             std::size_t moleculeIndex = 0;
             for (auto pn = reactantPatterns_[patternIndex].getGraph().begin();
                  pn != reactantPatterns_[patternIndex].getGraph().end(); ++pn) {

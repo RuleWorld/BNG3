@@ -52,6 +52,7 @@ const std::string& Species::getCompartment() const {
 
 void Species::setCompartment(std::string compartment) {
     compartment_ = std::move(compartment);
+    graph_.setCompartment(compartment_);
 }
 
 std::string Species::canonicalName() const {

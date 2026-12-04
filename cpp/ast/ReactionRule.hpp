@@ -36,7 +36,7 @@ public:
         std::function<bool(std::size_t, const SpeciesGraph&)> reactantFilter;
         std::function<bool(const std::vector<SpeciesGraph>&)> productFilter;
         std::function<std::string(
-            std::size_t, std::size_t, const BNGcore::Node*, const BNGcore::PatternGraph&)>
+            std::size_t, std::size_t, const BNGcore::Node*, const SpeciesGraph&)>
             localRateFingerprint;
     std::function<std::string(std::size_t, std::size_t, const BNGcore::Node *,
                               const BNGcore::PatternGraph &)>

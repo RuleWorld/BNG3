@@ -1181,9 +1181,17 @@ double computeScaledTypedPropensity(
                 const double x = state[reactants[i]];
                 const double n = reactantOffsets[i];
                 const double eff = std::max(0.0, x - scaling * n);
-                const double denom = args[i + 1] + x;
-                if (denom == 0.0 || eff <= 0.0) return 0.0;
-                rate *= eff / denom;
+                if (eff <= 0.0) return 0.0;
+                if (n == 0.0) {
+                    if (args[i + 1] == 0.0) continue;
+                    rate = ast::builtins::evaluateSaturation(rate, args[i + 1], eff);
+                } else {
+                    const double scale = std::max(std::abs(args[i + 1]), std::abs(x));
+                    if (scale == 0.0) return 0.0;
+                    const double denomHat = (args[i + 1] / scale) + (x / scale);
+                    if (denomHat == 0.0) return 0.0;
+                    rate = (rate / scale) * (eff / denomHat);
+                }
             }
             for (std::size_t i = nDenom; i < nReactants; ++i) {
                 const double x = state[reactants[i]];
@@ -1248,9 +1256,9 @@ double computeScaledTypedPropensity(
             const double km = args[1];
             const double st = state[reactants[0]];
             if (st <= 0.0) return 0.0;
-            const double denom = km + st;
-            if (km != 0.0 && denom <= 0.0) return 0.0;
-            unscaled = statFactor * ((km == 0.0) ? kcat : (kcat * st / denom));
+            if (km < 0.0 && st <= -km) return 0.0;
+            unscaled = statFactor * (
+                (km == 0.0) ? kcat : ast::builtins::evaluateSaturation(kcat, km, st));
         }
     } else if (rateLawKindInt == 3) {
         // Hill: Hill(Vmax, Kh, n) or Hill(Vmax, Kh, n, S)
@@ -1286,7 +1294,10 @@ double computeScaledTypedPropensity(
     }
 
     const double scaled = unscaled / scaling;
-    return (std::isfinite(scaled) && scaled > 0.0) ? scaled : 0.0;
+    if (!std::isfinite(scaled)) {
+        throw std::runtime_error("PSA produced a non-finite typed reaction propensity");
+    }
+    return (scaled > 0.0) ? scaled : 0.0;
 }
 
 } // anonymous namespace
