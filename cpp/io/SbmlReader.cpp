@@ -327,7 +327,7 @@ std::string mathExpression(
         return "0";
     }
     if (tag == "piecewise") {
-        std::string result = "0";
+        std::string result = "piecewise_undefined()";
         std::vector<std::pair<std::string, std::string>> pieces;
         for (auto* part = element->FirstChildElement(); part != nullptr;
              part = part->NextSiblingElement()) {
@@ -526,6 +526,9 @@ std::string mathExpression(
             return args.front();
         }
         return parenthesized(join(args, found->second));
+    }
+    if (op == "quotient" && args.size() == 2) {
+        return "quotient(" + args[0] + "," + args[1] + ")";
     }
     if (op == "not" && args.size() == 1) {
         return "!" + parenthesized(args.front());

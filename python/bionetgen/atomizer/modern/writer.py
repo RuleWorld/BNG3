@@ -56,7 +56,11 @@ from .rate_rule_constants import (
 )
 from .structures import Molecule, Species, read_from_string
 from .helpers import logger
-from .math_builtins import MATH_BUILTINS, format_number as _number
+from .math_builtins import (
+    MATH_BUILTINS,
+    evaluate_math_builtin,
+    format_number as _number,
+)
 from .metadata import metadata_payload
 from .types import (
     BNGL_LEXER_KEYWORDS,
@@ -900,8 +904,6 @@ def convert_math_expression(
         "add": "+",
         "plus": "+",
         "divide": "/",
-        "remainder": "%",
-        "rem": "%",
     }.items():
         result = _replace_nested_function(
             result,
@@ -1104,8 +1106,8 @@ def _piecewise_expression(args: List[str]) -> str:
     if len(args) == 1:
         return args[0]
     if len(args) == 2:
-        return f"if({args[1]}, {args[0]}, 0)"
-    otherwise = args[-1] if len(args) % 2 else "0"
+        return f"if({args[1]}, {args[0]}, piecewise_undefined())"
+    otherwise = args[-1] if len(args) % 2 else "piecewise_undefined()"
     start = len(args) - 3 if len(args) % 2 else len(args) - 2
     result = otherwise
     for index in range(start, -1, -2):
@@ -2615,6 +2617,12 @@ def _safe_numeric_expression(
     except SyntaxError:
         return None
 
+    def _eval_required_builtin(name: str, a: float, b: float) -> float:
+        value = evaluate_math_builtin(name, [a, b])
+        if value is None:
+            raise ValueError(f"undefined {name}({a}, {b})")
+        return value
+
     functions = {
         "abs": abs,
         "acos": math.acos,
@@ -2631,6 +2639,8 @@ def _safe_numeric_expression(
         "max": max,
         "min": min,
         "pow": pow,
+        "quotient": lambda a, b: _eval_required_builtin("quotient", a, b),
+        "rem": lambda a, b: _eval_required_builtin("rem", a, b),
         "rint": round,
         "sin": math.sin,
         "sinh": math.sinh,
@@ -2668,6 +2678,10 @@ def _safe_numeric_expression(
                 return left * right
             if isinstance(node.op, ast.Div):
                 return left / right
+            if isinstance(node.op, ast.Mod):
+                if right == 0.0:
+                    raise ZeroDivisionError("modulo by zero")
+                return math.fmod(left, right)
             if isinstance(node.op, ast.Pow):
                 return left**right
             raise ValueError(type(node.op).__name__)
@@ -6553,8 +6567,11 @@ _BNGL_BUILTIN_FUNCTIONS = frozenset(
         "mm",
         "mratio",
         "piecewise",
+        "piecewise_undefined",
         "pow",
         "power",
+        "quotient",
+        "rem",
         "rint",
         "sat",
         "sin",
@@ -8042,6 +8059,9 @@ def _inline_constant_function_calls(
         "max",
         "rint",
         "piecewise",
+        "piecewise_undefined",
+        "quotient",
+        "rem",
         "and",
         "or",
         "not",

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Callable, Dict, Optional, Sequence, Tuple
 
 
@@ -208,13 +209,29 @@ def _lower_abs(arguments: Sequence[str]) -> str:
 def _quotient(values: Sequence[float]) -> float:
     # SBML Level 3 Version 2 Core Sec. 3.4.1 defines quotient as integer
     # division truncating toward zero (MathML / OpenMath integer1#quotient).
-    return float(math.trunc(values[0] / values[1]))
+    # Use exact rational division so representable operands never cross an
+    # integer threshold due to intermediate floating-point rounding.
+    if len(values) != 2:
+        raise ValueError("quotient expects 2 arguments")
+    a, b = float(values[0]), float(values[1])
+    if not math.isfinite(a) or math.isnan(b) or b == 0.0:
+        return math.nan
+    if math.isinf(b) or a == 0.0:
+        return 0.0
+    exact_q = math.trunc(Fraction(a) / Fraction(b))
+    return float(exact_q)
 
 
 def _remainder(values: Sequence[float]) -> float:
     # SBML Level 3 Version 2 Core Sec. 3.4.1 defines rem as the truncating
     # remainder ``a - b * trunc(a / b)`` (same sign as dividend ``a``).
-    return values[0] - values[1] * math.trunc(values[0] / values[1])
+    # ``math.fmod`` is IEEE-754 exact for finite operands with nonzero divisor.
+    if len(values) != 2:
+        raise ValueError("rem expects 2 arguments")
+    a, b = float(values[0]), float(values[1])
+    if not (math.isfinite(a) and math.isfinite(b)) or b == 0.0:
+        return math.nan
+    return math.fmod(a, b)
 
 
 def _native(name: str, function: Callable[[float], float], *mathml: str) -> MathBuiltin:
@@ -421,30 +438,19 @@ MATH_BUILTINS: "Tuple[MathBuiltin, ...]" = (
     MathBuiltin(
         "quotient",
         ("quotient",),
-        lambda arguments: (
-            f"if((({arguments[0]}) / ({arguments[1]})) >= 0, "
-            f"floor(({arguments[0]}) / ({arguments[1]})), "
-            f"ceil(({arguments[0]}) / ({arguments[1]})))"
-            if len(arguments) >= 2
-            else ""
-        ),
+        _call("quotient"),
         None,
         _quotient,
     ),
     MathBuiltin(
         # SBML Level 3 Version 2 Core defines ``rem`` as truncating remainder
-        # ``a - b * trunc(a / b)`` (same sign as dividend ``a``).
+        # ``a - b * trunc(a / b)`` (same sign as dividend ``a``), evaluated via
+        # BNGL's native ``rem(a, b)`` builtin (IEEE-754 ``fmod``) without
+        # floating-point cancellation or grammar collisions with ``%`` labels.
         "rem",
-        ("rem",),
-        lambda arguments: (
-            f"(({arguments[0]}) - ({arguments[1]}) * "
-            f"if((({arguments[0]}) / ({arguments[1]})) >= 0, "
-            f"floor(({arguments[0]}) / ({arguments[1]})), "
-            f"ceil(({arguments[0]}) / ({arguments[1]}))))"
-            if len(arguments) >= 2
-            else ""
-        ),
-        None,
+        ("rem", "remainder"),
+        _call("rem"),
+        _call("rem"),
         _remainder,
     ),
     MathBuiltin(

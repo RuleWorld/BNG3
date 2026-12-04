@@ -1970,6 +1970,7 @@ std::string SbmlWriter::exprToMathML(
                 funcName == "asinh" || funcName == "acosh" || funcName == "atanh" ||
                 funcName == "abs" || funcName == "sqrt" || funcName == "floor" ||
                 funcName == "ceil" || funcName == "ceiling" ||
+                funcName == "quotient" || funcName == "rem" ||
                 funcName == "factorial" || funcName == "min" || funcName == "max") {
                 if (funcName == "min" || funcName == "max") {
                     const auto& args = node.args();
@@ -2019,6 +2020,10 @@ std::string SbmlWriter::exprToMathML(
                     out << ind << "  <ceiling/>\n";
                 } else if (funcName == "factorial") {
                     out << ind << "  <factorial/>\n";
+                } else if (funcName == "quotient") {
+                    out << ind << "  <quotient/>\n";
+                } else if (funcName == "rem") {
+                    out << ind << "  <rem/>\n";
                 } else {
                     const auto sbmlFunctionName = [&]() -> const char* {
                         if (funcName == "asin") return "arcsin";

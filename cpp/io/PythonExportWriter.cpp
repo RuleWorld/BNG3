@@ -96,6 +96,8 @@ std::string wrapIfNeeded(const std::string& s) {
 struct PythonExportHelpers {
     bool needMratio = false;
     bool needTfun = false;
+    bool needHill = false;
+    std::vector<std::size_t> hillSubstrateSpecies;
 };
 
 std::string renderExprToPython(
@@ -175,6 +177,38 @@ std::string renderExprToPython(
             }
             if (name == "time") return "t";
         }
+        if (name == "if" && expr.args().size() == 3) {
+            const auto& cond = expr.args()[0];
+            const auto& thenExpr = expr.args()[1];
+            const auto& elseExpr = expr.args()[2];
+            if (cond.kind() == Kind::Binary && cond.name() == ">" &&
+                cond.args().size() == 2 &&
+                cond.args()[0].kind() == Kind::Identifier &&
+                cond.args()[0].name().rfind("__bng_sp_", 0) == 0 &&
+                cond.args()[1].kind() == Kind::Number &&
+                cond.args()[1].numberValue() == 0.0 &&
+                elseExpr.kind() == Kind::Number &&
+                elseExpr.numberValue() == 0.0 &&
+                (thenExpr.kind() == Kind::Function || thenExpr.kind() == Kind::ObservableRef) &&
+                toLowerAscii(thenExpr.name()) == "hill" &&
+                thenExpr.args().size() == 4 &&
+                thenExpr.args()[3].kind() == Kind::Identifier &&
+                thenExpr.args()[3].name() == cond.args()[0].name()) {
+                const std::string spStr = cond.args()[0].name().substr(9);
+                const std::size_t spIdx = static_cast<std::size_t>(std::stoul(spStr));
+                if (std::find(helpers.hillSubstrateSpecies.begin(),
+                              helpers.hillSubstrateSpecies.end(),
+                              spIdx) == helpers.hillSubstrateSpecies.end()) {
+                    helpers.hillSubstrateSpecies.push_back(spIdx);
+                }
+                helpers.needHill = true;
+                const auto vmax = renderExprToPython(thenExpr.args()[0], paramIndex, obsIndex, helpers);
+                const auto kh = renderExprToPython(thenExpr.args()[1], paramIndex, obsIndex, helpers);
+                const auto n = renderExprToPython(thenExpr.args()[2], paramIndex, obsIndex, helpers);
+                const auto s = renderExprToPython(thenExpr.args()[3], paramIndex, obsIndex, helpers);
+                return "_bng_hill(" + vmax + ", " + kh + ", " + n + ", " + s + ", " + spStr + ")";
+            }
+        }
         std::vector<std::string> rendered;
         rendered.reserve(expr.args().size());
         for (const auto& a : expr.args()) {
@@ -193,11 +227,12 @@ std::string renderExprToPython(
                    ")) + math.sqrt((((" + st + ") - (" + km + ") - (" + et + ")) ** 2.0) + 4.0 * (" + st + ") * (" + km + "))))";
         }
         if (lowerName == "hill" && rendered.size() == 4) {
+            helpers.needHill = true;
             const auto& vmax = rendered[0];
             const auto& kh = rendered[1];
             const auto& n = rendered[2];
             const auto& s = rendered[3];
-            return "((" + vmax + ") * ((" + s + ") ** (" + n + ")) / (((" + kh + ") ** (" + n + ")) + ((" + s + ") ** (" + n + "))))";
+            return "_bng_hill(" + vmax + ", " + kh + ", " + n + ", " + s + ")";
         }
         if (lowerName == "mratio" && rendered.size() == 3) {
             helpers.needMratio = true;
@@ -764,6 +799,50 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     }
     pyFuncs << "    return ratelaws\n\n";
 
+    if (helpers.needHill) {
+        if (!hasDelayedRxns && opts.stiff && !helpers.hillSubstrateSpecies.empty()) {
+            py << "from scipy.integrate import solve_ivp\n\n";
+        }
+        py << "_HILL_SUBSTRATE_SPECIES = (";
+        for (std::size_t i = 0; i < helpers.hillSubstrateSpecies.size(); ++i) {
+            py << helpers.hillSubstrateSpecies[i] << ",";
+        }
+        py << ")\n"
+           << "_hill_mode_active = False\n"
+           << "_hill_exhausted = set()\n\n"
+           << "def _bng_hill(vmax, kh, n, s, sp_idx=-1):\n"
+           << "    if math.isnan(vmax) or math.isnan(kh) or math.isnan(n) or math.isnan(s):\n"
+           << "        return float('nan')\n"
+           << "    if sp_idx >= 0 and _hill_mode_active:\n"
+           << "        if sp_idx in _hill_exhausted:\n"
+           << "            return 0.0\n"
+           << "        if s <= 0.0:\n"
+           << "            if n < 0.0:\n"
+           << "                return vmax\n"
+           << "            if n == 0.0:\n"
+           << "                return 0.5 * vmax\n"
+           << "            return 0.0\n"
+           << "    elif s <= 0.0:\n"
+           << "        return 0.0\n"
+           << "    if kh > 0.0:\n"
+           << "        if n == 0.0:\n"
+           << "            return 0.5 * vmax\n"
+           << "        u = n * (math.log(s) - math.log(kh))\n"
+           << "        if u >= 0.0:\n"
+           << "            return vmax / (1.0 + math.exp(-u))\n"
+           << "        e = math.exp(u)\n"
+           << "        return vmax * (e / (1.0 + e))\n"
+           << "    if kh == 0.0:\n"
+           << "        if n > 0.0:\n"
+           << "            return vmax\n"
+           << "        if n == 0.0:\n"
+           << "            return 0.5 * vmax\n"
+           << "        return 0.0\n"
+           << "    sn = s ** n\n"
+           << "    den = (kh ** n) + sn\n"
+           << "    return (vmax * sn / den) if den != 0.0 else 0.0\n\n";
+    }
+
     if (helpers.needMratio) {
         py << "def _bng_mratio(a, b, z):\n"
            << "    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(z)):\n"
@@ -1101,7 +1180,78 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "        species_init = np.asarray(species_init, dtype=float).copy()\n";
         py << "\n";
         py << "    # Integrate ODEs\n";
-        if (!opts.stiff) {
+        if (!helpers.hillSubstrateSpecies.empty()) {
+            const std::string ivpMethod = opts.stiff ? "BDF" : "RK45";
+            py << "    global _hill_mode_active, _hill_exhausted\n";
+            py << "    species_out = np.zeros((len(timepoints), N_SPECIES))\n";
+            py << "    if len(timepoints) > 0:\n";
+            py << "        species_out[0, :] = species_init\n";
+            py << "    t_curr = float(timepoints[0]) if len(timepoints) > 0 else 0.0\n";
+            py << "    y_curr = species_init.copy()\n";
+            py << "    _hill_exhausted = {sp for sp in _HILL_SUBSTRATE_SPECIES if y_curr[sp] <= 0.0}\n";
+            py << "    _hill_mode_active = True\n";
+            py << "    try:\n";
+            py << "        idx = 1\n";
+            py << "        n_times = len(timepoints)\n";
+            py << "        t_end_seg = float(timepoints[-1]) if n_times > 0 else t_curr\n";
+            py << "        while idx < n_times:\n";
+            py << "            active_events = []\n";
+            py << "            active_sp = []\n";
+            py << "            for sp in _HILL_SUBSTRATE_SPECIES:\n";
+            py << "                if sp not in _hill_exhausted:\n";
+            py << "                    def _ev(t, y, _sp=sp):\n";
+            py << "                        return y[_sp]\n";
+            py << "                    _ev.terminal = True\n";
+            py << "                    _ev.direction = -1\n";
+            py << "                    active_events.append(_ev)\n";
+            py << "                    active_sp.append(sp)\n";
+            py << "            sol = solve_ivp(\n";
+            py << "                lambda t, y: dydt(y, t, parameters),\n";
+            py << "                (t_curr, t_end_seg),\n";
+            py << "                y_curr,\n";
+            py << "                method='" << ivpMethod << "',\n";
+            py << "                t_eval=timepoints[idx:],\n";
+            py << "                events=active_events if active_events else None,\n";
+            py << "                atol=" << std::scientific << opts.atol << ",\n";
+            py << "                rtol=" << opts.rtol << ",\n";
+            if (opts.maxStep > 0.0) {
+                py << "                max_step=" << opts.maxStep << ",\n";
+            }
+            py << std::defaultfloat;
+            py << "            )\n";
+            py << "            if not sol.success:\n";
+            py << "                raise RuntimeError(f'ODE integration failed: {sol.message}')\n";
+            py << "            n_got = sol.y.shape[1]\n";
+            py << "            if n_got > 0:\n";
+            py << "                species_out[idx:idx + n_got, :] = sol.y.T\n";
+            py << "                idx += n_got\n";
+            py << "            if sol.status == 1 and idx < n_times:\n";
+            py << "                t_ev = None\n";
+            py << "                y_ev = None\n";
+            py << "                for ev_i, sp in enumerate(active_sp):\n";
+            py << "                    if len(sol.t_events[ev_i]) > 0:\n";
+            py << "                        t_cand = float(sol.t_events[ev_i][0])\n";
+            py << "                        if t_ev is None or t_cand < t_ev:\n";
+            py << "                            t_ev = t_cand\n";
+            py << "                            y_ev = sol.y_events[ev_i][0].copy()\n";
+            py << "                if t_ev is None or y_ev is None:\n";
+            py << "                    raise RuntimeError('ODE integration failed: unexpected terminal event')\n";
+            py << "                ev_tol = 1e-12 * max(1.0, abs(t_ev))\n";
+            py << "                for ev_i, sp in enumerate(active_sp):\n";
+            py << "                    if (len(sol.t_events[ev_i]) > 0 and abs(float(sol.t_events[ev_i][0]) - t_ev) <= ev_tol) or y_ev[sp] <= 0.0:\n";
+            py << "                        y_ev[sp] = 0.0\n";
+            py << "                        _hill_exhausted.add(sp)\n";
+            py << "                t_curr = t_ev\n";
+            py << "                y_curr = y_ev\n";
+            py << "                while idx < n_times and float(timepoints[idx]) <= t_curr:\n";
+            py << "                    species_out[idx, :] = y_curr\n";
+            py << "                    idx += 1\n";
+            py << "            else:\n";
+            py << "                break\n";
+            py << "    finally:\n";
+            py << "        _hill_mode_active = False\n";
+            py << "        _hill_exhausted = set()\n";
+        } else if (!opts.stiff) {
             py << "    sol = solve_ivp(\n";
             py << "        lambda t, y: dydt(y, t, parameters),\n";
             py << "        (float(timepoints[0]), float(timepoints[-1])),\n";

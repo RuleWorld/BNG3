@@ -251,6 +251,9 @@ const char* builtinText(bng::compile::BuiltinFunction op) {
     case Fn::Log10: return "log10"; case Fn::Log2: return "log2";
     case Fn::Max: return "max"; case Fn::Min: return "min";
     case Fn::MRatio: return "mratio"; case Fn::Pi: return "pi";
+    case Fn::PiecewiseUndefined: return "piecewise_undefined";
+    case Fn::Quotient: return "quotient";
+    case Fn::Rem: return "rem";
     case Fn::Rint: return "rint"; case Fn::Sign: return "sign"; case Fn::Sin: return "sin";
     case Fn::Sinh: return "sinh"; case Fn::Sqrt: return "sqrt";
     case Fn::Sum: return "sum"; case Fn::Tan: return "tan";
@@ -700,6 +703,16 @@ struct LiveCompiledExprNode {
             case Fn::Cosh: return args.size() == 1 ? std::cosh(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Exp: return args.size() == 1 ? std::exp(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Floor: return args.size() == 1 ? std::floor(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::PiecewiseUndefined:
+                throw std::runtime_error(bng::compile::piecewiseUndefinedMessage());
+            case Fn::Quotient:
+                return args.size() == 2
+                    ? bng::compile::evaluateQuotient(args[0], args[1])
+                    : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Rem:
+                return args.size() == 2
+                    ? bng::compile::evaluateRemainder(args[0], args[1])
+                    : std::numeric_limits<double>::quiet_NaN();
             case Fn::Ln: return args.size() == 1 ? std::log(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Log10: return args.size() == 1 ? std::log10(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Log2: return args.size() == 1 ? std::log2(args[0]) : std::numeric_limits<double>::quiet_NaN();

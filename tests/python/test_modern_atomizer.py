@@ -1438,7 +1438,7 @@ def test_playground_math_rewrites_match_writer_contract():
     assert convert_math_expression("abs(x)") == "if(x>=0,x,-(x))"
     assert (
         convert_math_expression("piecewise(v1, c1, v2, c2)")
-        == "if(c1, v1, if(c2, v2, 0))"
+        == "if(c1, v1, if(c2, v2, piecewise_undefined()))"
     )
     assert convert_math_expression("gt(a, b)") == "(a > b)"
     assert convert_math_expression("pi * exponentiale * true * false") == (
@@ -1942,7 +1942,7 @@ def test_playground_bngl_function_maps_species_compartments_and_saturation_rates
     )
     assert (
         bngl_function("piecewise(v1, c1, v2, c2)", "rxn", [])
-        == "if(c1, v1, if(c2, v2, 0))"
+        == "if(c1, v1, if(c2, v2, piecewise_undefined()))"
     )
 
 

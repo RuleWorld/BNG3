@@ -10,6 +10,7 @@
 #include "CompiledModel.hpp"
 #include "CompiledRateLaw.hpp"
 #include "ast/Expression.hpp"
+#include "ast/ExpressionBuiltins.hpp"
 #include "ast/Model.hpp"
 #include "energy/DrivenEnergy.hpp"
 
@@ -238,6 +239,10 @@ std::optional<double> evaluateStaticRateExpression(
             case BuiltinFunction::Ceil: out = std::ceil(args[0]); break;
             default: return std::nullopt;
             }
+        } else if (*expression.builtin == BuiltinFunction::Quotient && args.size() == 2) {
+            out = ast::builtins::evaluateQuotient(args[0], args[1]);
+        } else if (*expression.builtin == BuiltinFunction::Rem && args.size() == 2) {
+            out = ast::builtins::evaluateRemainder(args[0], args[1]);
         } else if (*expression.builtin == BuiltinFunction::Min && !args.empty()) {
             out = *std::min_element(args.begin(), args.end());
         } else if (*expression.builtin == BuiltinFunction::Max && !args.empty()) {

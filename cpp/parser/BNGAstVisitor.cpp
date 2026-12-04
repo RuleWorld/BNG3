@@ -576,7 +576,7 @@ bool isBuiltinFunctionCallKeyword(const std::string& lowerIdent) {
         "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh",
         "atanh", "rint", "min", "max", "sum", "avg", "if", "sat", "mm",
         "hill", "arrhenius", "time", "t_start", "t_end", "mratio", "tfun",
-        "functionproduct", "delay", "_pi", "_e"
+        "functionproduct", "delay", "_pi", "_e", "quotient", "rem", "piecewise_undefined"
     };
     return kBuiltins.find(lowerIdent) != kBuiltins.end();
 }

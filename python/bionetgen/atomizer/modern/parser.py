@@ -1141,7 +1141,7 @@ def _mathml_to_formula(element: Optional[Any], parenthesize: bool = False) -> st
         )
     if tag == "piecewise":
         branches: List[tuple[str, str]] = []
-        fallback = "0"
+        fallback = "piecewise_undefined()"
         for part in children:
             part_tag = _local_name(part.tag)
             part_children = [
@@ -2751,7 +2751,6 @@ def _lower_simple_algebraic_parameters(model: SBMLModel) -> None:
                 "multiply": ast.Mult,
                 "times": ast.Mult,
                 "divide": ast.Div,
-                "quotient": ast.Div,
             }.get(node.func.id.lower())
             if operator_type is not None and len(node.args) == 2:
                 return linear(
@@ -2911,8 +2910,11 @@ def _lower_delays_of_static_expressions(model: SBMLModel) -> None:
         "min",
         "not",
         "or",
+        "piecewise_undefined",
         "pow",
         "power",
+        "quotient",
+        "rem",
         "root",
         "sec",
         "sin",

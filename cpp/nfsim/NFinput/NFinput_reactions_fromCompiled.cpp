@@ -222,6 +222,18 @@ std::optional<double> evaluateBuiltin(const CompiledModel& model,
     case Fn::Cosh: return unary([](double x) { return std::cosh(x); });
     case Fn::Exp: return unary([](double x) { return std::exp(x); });
     case Fn::Floor: return unary([](double x) { return std::floor(x); });
+    case Fn::Quotient:
+        if (args.size() != 2) return std::nullopt;
+        {
+            const double value = bng::compile::evaluateQuotient(args[0], args[1]);
+            return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
+        }
+    case Fn::Rem:
+        if (args.size() != 2) return std::nullopt;
+        {
+            const double value = bng::compile::evaluateRemainder(args[0], args[1]);
+            return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
+        }
     case Fn::Ln: return unary([](double x) { return std::log(x); });
     case Fn::Log10: return unary([](double x) { return std::log10(x); });
     case Fn::Log2: return unary([](double x) { return std::log2(x); });
@@ -1028,6 +1040,9 @@ bool renderExpression(const CompiledModel& model,
         case Fn::If: name="if"; break; case Fn::Ln: name="ln"; break;
         case Fn::Log10: name="log10"; break; case Fn::Log2: name="log2"; break;
         case Fn::Max: name="max"; break; case Fn::Min: name="min"; break;
+        case Fn::PiecewiseUndefined: name="piecewise_undefined"; break;
+        case Fn::Quotient: name="quotient"; break;
+        case Fn::Rem: name="rem"; break;
         case Fn::Rint: name="rint"; break; case Fn::Sin: name="sin"; break;
         case Fn::Sinh: name="sinh"; break; case Fn::Sqrt: name="sqrt"; break;
         case Fn::Sum: name="sum"; break; case Fn::Tan: name="tan"; break;

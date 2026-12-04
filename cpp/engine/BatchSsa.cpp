@@ -351,6 +351,17 @@ struct BatchVmCompiler {
                 emitOp(kBatchVmSpeciesCount, +1, sIdx, offset);
                 return;
             }
+            if (expr.localName.rfind("__hill_active_", 0) == 0) {
+                try {
+                    const unsigned long parsedIdx = std::stoul(expr.localName.substr(14));
+                    if (parsedIdx < numSpecies) {
+                        emitOp(kBatchVmSpeciesCount, +1, static_cast<uint32_t>(parsedIdx), 0.0f);
+                        emitConst(0.0);
+                        emitOp(kBatchVmGreater, -1);
+                        return;
+                    }
+                } catch (...) {}
+            }
             throw std::runtime_error(
                 "Batch SSA: unsupported local reference '" + expr.localName +
                 "' in functional rate of reaction " + std::to_string(reactionIndex) +
@@ -575,11 +586,11 @@ struct BatchVmCompiler {
                     const int32_t stackBefore = curStack;
                     compileExpr(expr.arguments[0]);
                     compileExpr(expr.arguments[2]);
-                    emitOp(kBatchVmMul, -1);
                     compileExpr(expr.arguments[1]);
                     compileExpr(expr.arguments[2]);
                     emitOp(kBatchVmAdd, -1);
                     emitOp(kBatchVmDiv, -1);
+                    emitOp(kBatchVmMul, -1);
                     const uint32_t jmpPc = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
@@ -774,11 +785,11 @@ struct BatchVmCompiler {
                     const int32_t stackBefore = curStack;
                     compileExpr(expr.arguments[0]);
                     compileExpr(expr.arguments[2]);
-                    emitOp(kBatchVmMul, -1);
                     compileExpr(expr.arguments[1]);
                     compileExpr(expr.arguments[2]);
                     emitOp(kBatchVmAdd, -1);
                     emitOp(kBatchVmDiv, -1);
+                    emitOp(kBatchVmMul, -1);
                     const uint32_t jmpPc = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;

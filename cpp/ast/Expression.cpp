@@ -933,40 +933,29 @@ double Expression::evaluateWithFunctions(
             requireArity(text_, children_, 3);
             return builtins::evaluateMratio(evalArg(0), evalArg(1), evalArg(2));
         }
+        if (text_ == "quotient") {
+            requireArity(text_, children_, 2);
+            return builtins::evaluateQuotient(evalArg(0), evalArg(1));
+        }
+        if (text_ == "rem") {
+            requireArity(text_, children_, 2);
+            return builtins::evaluateRemainder(evalArg(0), evalArg(1));
+        }
+        if (text_ == "piecewise_undefined") {
+            requireArity(text_, children_, 0);
+            throw std::runtime_error(builtins::kPiecewiseUndefinedMessage);
+        }
         // Rate law functions: Sat/MM/Hill/Arrhenius/FunctionProduct
         // Sat(Vmax, Km, S) -> Vmax * S / (Km + S)
         if (text_ == "Sat" || text_ == "sat") {
             requireArity(text_, children_, 3);
-            const double Vmax = evalArg(0);
-            const double Km = evalArg(1);
-            const double S = evalArg(2);
-            return (Km + S != 0.0) ? (Vmax * S / (Km + S)) : 0.0;
+            return builtins::evaluateSaturation(evalArg(0), evalArg(1), evalArg(2));
         }
         // MM(kcat, Km, St, Et) -> self-consistent Michaelis-Menten (BNG2 parity)
-        // The free substrate is the positive root of
-        //     S^2 + (Km + Et - St)*S - St*Km = 0,
-        // i.e. the exact binding equilibrium S*E = Km*C with C = St - S and
-        // E = Et - C.  With b = St - Km - Et that root is 0.5*(b + q), where
-        // q = sqrt(b*b + 4*St*Km).  When Et >> St + Km, b < 0 and |b| >> q, so
-        // b + q cancels catastrophically and the positive root collapses to 0,
-        // which silently zeroes the entire rate law.  BNG2
-        // (Network3/src/util/misc.cpp, Util::mm_free_substrate) switches to the
-        // algebraically identical 2*St*Km/(q - b) in exactly that case; both
-        // branches are kept so the two implementations agree.
         if (text_ == "MM" || text_ == "mm") {
             if (children_.size() == 4) {
-                const double kcat = evalArg(0);
-                const double Km   = evalArg(1);
-                const double St   = evalArg(2);  // total substrate
-                const double Et   = evalArg(3);  // total enzyme
-                if (Km == 0.0) {
-                    return (St > 0.0 && Et > 0.0) ? (kcat * std::min(St, Et)) : 0.0;
-                }
-                const double b = St - Km - Et;
-                const double q = std::sqrt(b * b + 4.0 * St * Km);
-                const double S = (b >= 0.0) ? 0.5 * (b + q)
-                                             : 2.0 * St * Km / (q - b);
-                return (Km + S != 0.0) ? (kcat * Et * S / (Km + S)) : 0.0;
+                return builtins::evaluateMichaelisMenten4(
+                    evalArg(0), evalArg(1), evalArg(2), evalArg(3));
             }
             // Fallback for 3-arg form (legacy): Vmax * S / (Km + S)
             requireArity(text_, children_, 3);
@@ -976,7 +965,7 @@ double Expression::evaluateWithFunctions(
             if (Km == 0.0) {
                 return (S > 0.0) ? Vmax : 0.0;
             }
-            return (Km + S != 0.0) ? (Vmax * S / (Km + S)) : 0.0;
+            return builtins::evaluateSaturation(Vmax, Km, S);
         }
         // Hill(Vmax, Kh, n, S) -> Vmax * S^n / (Kh^n + S^n)
         if (text_ == "Hill" || text_ == "hill") {

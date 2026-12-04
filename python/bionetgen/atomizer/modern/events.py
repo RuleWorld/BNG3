@@ -1053,7 +1053,9 @@ class _NumericParser:
                                 return None
                             if condition != 0:
                                 return arguments[index]
-                        return arguments[-1] if len(arguments) % 2 else 0.0
+                        return arguments[-1] if len(arguments) % 2 else None
+                    if function_name == "piecewise_undefined":
+                        return None
                     if function_name == "and" and arguments:
                         if any(value == 0 for value in arguments):
                             return 0.0
@@ -3284,6 +3286,9 @@ _NATIVE_VALUE_KEYWORD_CALLS = {
 _NATIVE_VALUE_CALLS = {
     "abs",
     "floor",
+    "piecewise_undefined",
+    "quotient",
+    "rem",
     "sqrt",
     "ln",
     "root",
@@ -5576,7 +5581,7 @@ def _pure_time_trigger_crossings(
     # measure-zero impulses depend on grid alignment and periodic schedules
     # can fire beyond the sampling horizon.
     if re.search(
-        r"\b(?:eq|neq|floor|ceil|mod|rem|if|piecewise)\s*\(",
+        r"\b(?:eq|neq|floor|ceil|mod|rem|quotient|if|piecewise)\s*\(",
         expanded,
         re.IGNORECASE,
     ):
