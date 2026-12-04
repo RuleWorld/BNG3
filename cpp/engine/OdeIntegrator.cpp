@@ -1353,12 +1353,26 @@ bool OdeIntegrator::solveClockComparisonCrossings(
         }
         return 0;
     };
-    auto evalPolyAt = [](const Poly& p, double x) -> double {
-        double acc = 0.0;
-        for (std::size_t i = p.size(); i-- > 0;) {
-            acc = acc * x + p[i];
+    auto twoSum = [](double a, double b) -> std::pair<double, double> {
+        const double s = a + b;
+        const double bb = s - a;
+        const double e = (a - (s - bb)) + (b - bb);
+        return {s, e};
+    };
+    auto evalPolyAt = [&](const Poly& p, double x) -> double {
+        // Compensated Horner (double-double accuracy via std::fma + TwoSum)
+        // prevents cancellation chatter when isolating closely spaced roots
+        // of expanded higher-degree polynomials across platforms.
+        double s = p.back();
+        double c = 0.0;
+        for (std::size_t i = p.size() - 1; i-- > 0;) {
+            const double prod = s * x;
+            const double pi = std::fma(s, x, -prod);
+            const auto [sum, sigma] = twoSum(prod, p[i]);
+            s = sum;
+            c = c * x + (pi + sigma);
         }
-        return acc;
+        return s + c;
     };
     auto evalPolyAbsBound = [](const Poly& p, double x) -> double {
         const double ax = std::abs(x);
@@ -1483,62 +1497,10 @@ bool OdeIntegrator::solveClockComparisonCrossings(
     };
 
     std::vector<double> candidateKnots;
-    const auto evalClockExprAt = [&](const ast::Expression& expr,
-                                     double tVal) -> std::optional<double> {
-        try {
-            const auto resolver = [&](const std::string& name) -> double {
-                if (isClockSymbol(name)) return tVal;
-                return currentParamValue(name);
-            };
-            const double val = functionEvaluator_.evaluate(expr, resolver, tVal);
-            return std::isfinite(val) ? std::optional<double>(val) : std::nullopt;
-        } catch (...) {
-            return std::nullopt;
-        }
-    };
-    const auto polishClockRoot = [&](const ast::Expression& expr, double targetVal,
-                                     double root, double bracketLo,
-                                     double bracketHi) -> double {
-        const double delta = std::min(
-            0.25 * (bracketHi - bracketLo),
-            1e-9 * std::max(1.0, std::abs(root)));
-        if (!(delta > 0.0)) return root;
-        double left = std::max(bracketLo, root - delta);
-        double right = std::min(bracketHi, root + delta);
-        if (!(left < right)) return root;
-        const auto flOpt = evalClockExprAt(expr, left);
-        const auto frOpt = evalClockExprAt(expr, right);
-        if (!flOpt || !frOpt) return root;
-        double fLeft = *flOpt - targetVal;
-        double fRight = *frOpt - targetVal;
-        if (!((fLeft < 0.0 && fRight > 0.0) || (fLeft > 0.0 && fRight < 0.0))) {
-            return root;
-        }
-        for (int iter = 0; iter < 80; ++iter) {
-            const double mid = left + 0.5 * (right - left);
-            if (mid <= left || mid >= right) break;
-            const auto fmOpt = evalClockExprAt(expr, mid);
-            if (!fmOpt) return root;
-            const double fMid = *fmOpt - targetVal;
-            if (fMid == 0.0) {
-                return mid;
-            }
-            if ((fLeft < 0.0 && fMid < 0.0) || (fLeft > 0.0 && fMid > 0.0)) {
-                left = mid;
-                fLeft = fMid;
-            } else {
-                right = mid;
-            }
-        }
-        return left + 0.5 * (right - left);
-    };
-    std::function<bool(const Poly&, double, double, std::vector<double>&,
-                       const ast::Expression*, double)>
+    std::function<bool(const Poly&, double, double, std::vector<double>&)>
         findPolyRoots;
     findPolyRoots = [&](const Poly& rawPoly, double lo, double hi,
-                        std::vector<double>& roots,
-                        const ast::Expression* polishExpr,
-                        double polishTarget) -> bool {
+                        std::vector<double>& roots) -> bool {
         Poly p = rawPoly;
         trimPoly(p);
         double maxAbs = 0.0;
@@ -1594,7 +1556,7 @@ bool OdeIntegrator::solveClockComparisonCrossings(
                 p[static_cast<std::size_t>(i)] * static_cast<double>(i);
         }
         std::vector<double> critical;
-        if (!findPolyRoots(dp, lo, hi, critical, nullptr, 0.0)) return false;
+        if (!findPolyRoots(dp, lo, hi, critical)) return false;
         std::sort(critical.begin(), critical.end());
         std::vector<double> pts;
         pts.reserve(critical.size() + 2);
@@ -1639,11 +1601,7 @@ bool OdeIntegrator::solveClockComparisonCrossings(
                         right = mid;
                     }
                 }
-                double root = left + 0.5 * (right - left);
-                if (polishExpr != nullptr) {
-                    root = polishClockRoot(*polishExpr, polishTarget, root, a, b);
-                }
-                roots.push_back(root);
+                roots.push_back(left + 0.5 * (right - left));
             }
         }
         return true;
@@ -1682,7 +1640,7 @@ bool OdeIntegrator::solveClockComparisonCrossings(
         if (const auto poly = evalPoly(expr)) {
             Poly shifted = *poly;
             shifted[0] -= target;
-            return findPolyRoots(shifted, tMin, tMax, candidateKnots, &expr, target);
+            return findPolyRoots(shifted, tMin, tMax, candidateKnots);
         }
         if ((expr.kind() == Kind::Identifier || expr.kind() == Kind::ObservableRef) &&
             model_.getParameters().contains(op) &&
@@ -8752,21 +8710,27 @@ struct IdaUserData {
     double clockRight = std::numeric_limits<double>::infinity();
 
     double residualTime(double time) const {
-        // At a scheduled RHS discontinuity, IDA must see the branch for the
-        // current integration segment, not the branch selected by exact
-        // equality. This also provides a right-sided consistent derivative
-        // when restarting at a strict inequality. Step a few ulps into the
-        // interval to allow for rounding in compound affine comparisons.
+        // At or within floating-point cancellation chatter of a scheduled RHS
+        // discontinuity, IDA must see the branch for the current integration
+        // segment rather than a sign-chattering ULP near the knot. This also
+        // provides a right-sided consistent derivative when restarting at a
+        // strict inequality.
         const auto interior = [&](double knotTime, double opposite, double sign) {
             const double delta = std::min(
-                32.0 * std::numeric_limits<double>::epsilon() *
+                2048.0 * std::numeric_limits<double>::epsilon() *
                     std::max(1.0, std::abs(knotTime)),
                 std::abs(opposite - knotTime) / 4.0);
             const double shifted = knotTime + sign * delta;
             return shifted == knotTime ? std::nextafter(knotTime, opposite) : shifted;
         };
-        if (time <= clockLeft) return interior(clockLeft, clockRight, 1.0);
-        if (time >= clockRight) return interior(clockRight, clockLeft, -1.0);
+        if (std::isfinite(clockLeft)) {
+            const double leftInterior = interior(clockLeft, clockRight, 1.0);
+            if (time <= leftInterior) return leftInterior;
+        }
+        if (std::isfinite(clockRight)) {
+            const double rightInterior = interior(clockRight, clockLeft, -1.0);
+            if (time >= rightInterior) return rightInterior;
+        }
         return time;
     }
 };
