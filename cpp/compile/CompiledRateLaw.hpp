@@ -291,4 +291,10 @@ double evaluateRateString(
     const std::string& rateStr,
     const std::function<double(const std::string&)>& resolver);
 
+// Compiled-layer scalar builtin helpers shared with compiled backends (e.g.
+// NFinput_fromCompiled) so those backends do not need direct AST includes.
+double evaluateQuotient(double a, double b);
+double evaluateRemainder(double a, double b);
+const char* piecewiseUndefinedMessage() noexcept;
+
 } // namespace bng::compile

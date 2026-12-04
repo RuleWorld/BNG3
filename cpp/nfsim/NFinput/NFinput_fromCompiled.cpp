@@ -1,6 +1,5 @@
 #include "NFinput_fromCompiled.hh"
 
-#include "ast/ExpressionBuiltins.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/energy/DrivenEnergy.hpp"
 #include "units/Unit.hpp"
@@ -705,14 +704,14 @@ struct LiveCompiledExprNode {
             case Fn::Exp: return args.size() == 1 ? std::exp(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Floor: return args.size() == 1 ? std::floor(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::PiecewiseUndefined:
-                throw std::runtime_error(bng::ast::builtins::kPiecewiseUndefinedMessage);
+                throw std::runtime_error(bng::compile::piecewiseUndefinedMessage());
             case Fn::Quotient:
                 return args.size() == 2
-                    ? bng::ast::builtins::evaluateQuotient(args[0], args[1])
+                    ? bng::compile::evaluateQuotient(args[0], args[1])
                     : std::numeric_limits<double>::quiet_NaN();
             case Fn::Rem:
                 return args.size() == 2
-                    ? bng::ast::builtins::evaluateRemainder(args[0], args[1])
+                    ? bng::compile::evaluateRemainder(args[0], args[1])
                     : std::numeric_limits<double>::quiet_NaN();
             case Fn::Ln: return args.size() == 1 ? std::log(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Log10: return args.size() == 1 ? std::log10(args[0]) : std::numeric_limits<double>::quiet_NaN();

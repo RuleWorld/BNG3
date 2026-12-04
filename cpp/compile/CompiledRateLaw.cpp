@@ -1072,4 +1072,16 @@ double evaluateRateString(
     return resolver ? resolver(s) : 0.0;
 }
 
+double evaluateQuotient(double a, double b) {
+    return ast::builtins::evaluateQuotient(a, b);
+}
+
+double evaluateRemainder(double a, double b) {
+    return ast::builtins::evaluateRemainder(a, b);
+}
+
+const char* piecewiseUndefinedMessage() noexcept {
+    return ast::builtins::kPiecewiseUndefinedMessage;
+}
+
 } // namespace bng::compile

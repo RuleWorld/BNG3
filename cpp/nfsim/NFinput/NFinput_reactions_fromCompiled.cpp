@@ -1,6 +1,5 @@
 #include "NFinput_fromCompiled.hh"
 
-#include "ast/ExpressionBuiltins.hpp"
 #include "compile/Capabilities.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/energy/DrivenEnergy.hpp"
@@ -226,13 +225,13 @@ std::optional<double> evaluateBuiltin(const CompiledModel& model,
     case Fn::Quotient:
         if (args.size() != 2) return std::nullopt;
         {
-            const double value = bng::ast::builtins::evaluateQuotient(args[0], args[1]);
+            const double value = bng::compile::evaluateQuotient(args[0], args[1]);
             return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
         }
     case Fn::Rem:
         if (args.size() != 2) return std::nullopt;
         {
-            const double value = bng::ast::builtins::evaluateRemainder(args[0], args[1]);
+            const double value = bng::compile::evaluateRemainder(args[0], args[1]);
             return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
         }
     case Fn::Ln: return unary([](double x) { return std::log(x); });
