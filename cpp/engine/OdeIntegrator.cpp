@@ -9229,9 +9229,9 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         // partial piecewise expressions exist.
                         double stopAt = hasPiecewiseUndefined_ ? opts.tEnd : target;
                         if (target < tOut - stepKnotTol || recordsHistory()) {
-                            stopAt = std::min(stopAt, target);
+                            stopAt = target;
                         } else if (nextStepKnotIdx < stepKnots.size()) {
-                            stopAt = std::min(stopAt, stepKnots[nextStepKnotIdx]);
+                            stopAt = stepKnots[nextStepKnotIdx];
                         }
                         if ((!nativeEvents_.empty() || hasPiecewiseUndefined_) &&
                             stopAt > opts.tEnd) {
