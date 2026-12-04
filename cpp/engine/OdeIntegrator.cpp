@@ -1242,12 +1242,15 @@ bool OdeIntegrator::solveClockComparisonCrossings(
     const ast::Expression& surface, double tMin, double tMax,
     std::vector<double>& outKnots) const {
     // Solve pure-clock comparison surfaces a(t) = 0 using current event
-    // parameter values. Handles degree <= 2 polynomials in t and invertible
-    // elementary compositions (powers, exp/log, sqrt, abs, and periodic trig
-    // of affine clock expressions). Surfaces referencing dynamic species or
-    // uninvertible nonlinear combinations return false so CVODE/IDA can monitor
-    // them via rootfinding instead of silently skipping them.
-    using Poly2 = std::array<double, 3>;  // c0 + c1*t + c2*t^2
+    // parameter values. Handles factored products/quotients, polynomials in t
+    // (through degree 16 via exact degree <= 2 formulas and Rolle's-theorem
+    // recursive root isolation), and invertible elementary compositions
+    // (powers, exp/log, sqrt, abs, and periodic trig of affine clock
+    // expressions). Surfaces referencing dynamic species or uninvertible
+    // nonlinear combinations return false so CVODE/IDA can monitor them via
+    // rootfinding instead of silently skipping them.
+    using Poly = std::vector<double>;  // c0 + c1*t + c2*t^2 + ...
+    constexpr int kMaxPolyDegree = 16;
     const std::unordered_map<std::string, double> emptyEventValues;
     const auto& currentEventValues = activeSimulationSession_
         ? activeSimulationSession_->eventParameterValues
@@ -1340,19 +1343,56 @@ bool OdeIntegrator::solveClockComparisonCrossings(
         return std::nullopt;
     };
 
-    auto polyDeg = [](const Poly2& p) -> int {
-        if (p[2] != 0.0) return 2;
-        if (p[1] != 0.0) return 1;
+    auto trimPoly = [](Poly& p) {
+        while (p.size() > 1 && p.back() == 0.0) p.pop_back();
+        if (p.empty()) p.push_back(0.0);
+    };
+    auto polyDeg = [](const Poly& p) -> int {
+        for (int i = static_cast<int>(p.size()) - 1; i > 0; --i) {
+            if (p[static_cast<std::size_t>(i)] != 0.0) return i;
+        }
         return 0;
     };
+    auto evalPolyAt = [](const Poly& p, double x) -> double {
+        double acc = 0.0;
+        for (std::size_t i = p.size(); i-- > 0;) {
+            acc = acc * x + p[i];
+        }
+        return acc;
+    };
+    auto evalPolyAbsBound = [](const Poly& p, double x) -> double {
+        const double ax = std::abs(x);
+        double acc = 0.0;
+        for (std::size_t i = p.size(); i-- > 0;) {
+            acc = acc * ax + std::abs(p[i]);
+        }
+        return acc;
+    };
+    auto mulPoly = [&](const Poly& a, const Poly& b) -> std::optional<Poly> {
+        const int da = polyDeg(a);
+        const int db = polyDeg(b);
+        if (da + db > kMaxPolyDegree) return std::nullopt;
+        Poly out(static_cast<std::size_t>(da + db + 1), 0.0);
+        for (int i = 0; i <= da; ++i) {
+            for (int j = 0; j <= db; ++j) {
+                out[static_cast<std::size_t>(i + j)] +=
+                    a[static_cast<std::size_t>(i)] * b[static_cast<std::size_t>(j)];
+            }
+        }
+        trimPoly(out);
+        for (double c : out) {
+            if (!std::isfinite(c)) return std::nullopt;
+        }
+        return out;
+    };
 
-    std::function<std::optional<Poly2>(const ast::Expression&)> evalPoly2;
-    evalPoly2 = [&](const ast::Expression& expr) -> std::optional<Poly2> {
+    std::function<std::optional<Poly>(const ast::Expression&)> evalPoly;
+    evalPoly = [&](const ast::Expression& expr) -> std::optional<Poly> {
         using Kind = ast::ExpressionKind;
         const auto& op = expr.name();
-        if (expr.kind() == Kind::Number) return Poly2{expr.numberValue(), 0.0, 0.0};
+        if (expr.kind() == Kind::Number) return Poly{expr.numberValue()};
         if (expr.kind() == Kind::Identifier || expr.kind() == Kind::ObservableRef) {
-            if (isClockSymbol(op)) return Poly2{0.0, 1.0, 0.0};
+            if (isClockSymbol(op)) return Poly{0.0, 1.0};
             if (observableIndex_.count(op) || !model_.getParameters().contains(op)) {
                 return std::nullopt;
             }
@@ -1360,100 +1400,250 @@ bool OdeIntegrator::solveClockComparisonCrossings(
                 if (!visiting.insert(op).second) return std::nullopt;
                 const auto expanded = functionEvaluator_.expandFunctions(
                     model_.getParameters().get(op).getExpression());
-                const auto result = evalPoly2(expanded);
+                const auto result = evalPoly(expanded);
                 visiting.erase(op);
                 return result;
             }
             const double val = currentParamValue(op);
-            return std::isfinite(val) ? std::optional<Poly2>(Poly2{val, 0.0, 0.0})
+            return std::isfinite(val) ? std::optional<Poly>(Poly{val})
                                       : std::nullopt;
         }
         if (expr.kind() == Kind::Function && expr.args().empty() && isClockSymbol(op)) {
-            return Poly2{0.0, 1.0, 0.0};
+            return Poly{0.0, 1.0};
         }
         if (const auto c = evalConstant(expr)) {
-            return Poly2{*c, 0.0, 0.0};
+            return Poly{*c};
         }
         if (expr.kind() == Kind::Unary && expr.args().size() == 1 &&
             (op == "+" || op == "-")) {
-            const auto arg = evalPoly2(expr.args().front());
+            auto arg = evalPoly(expr.args().front());
             if (!arg || op == "+") return arg;
-            return Poly2{-arg->at(0), -arg->at(1), -arg->at(2)};
+            for (double& coeff : *arg) coeff = -coeff;
+            return arg;
         }
         if (expr.kind() != Kind::Binary || expr.args().size() != 2) {
             return std::nullopt;
         }
-        const auto lhs = evalPoly2(expr.args()[0]);
-        const auto rhs = evalPoly2(expr.args()[1]);
+        const auto lhs = evalPoly(expr.args()[0]);
+        const auto rhs = evalPoly(expr.args()[1]);
         if (!lhs || !rhs) return std::nullopt;
-        if (op == "+") {
-            return Poly2{lhs->at(0) + rhs->at(0),
-                         lhs->at(1) + rhs->at(1),
-                         lhs->at(2) + rhs->at(2)};
-        }
-        if (op == "-") {
-            return Poly2{lhs->at(0) - rhs->at(0),
-                         lhs->at(1) - rhs->at(1),
-                         lhs->at(2) - rhs->at(2)};
+        if (op == "+" || op == "-") {
+            const std::size_t n = std::max(lhs->size(), rhs->size());
+            Poly out(n, 0.0);
+            for (std::size_t i = 0; i < n; ++i) {
+                const double lv = i < lhs->size() ? (*lhs)[i] : 0.0;
+                const double rv = i < rhs->size() ? (*rhs)[i] : 0.0;
+                out[i] = (op == "+") ? (lv + rv) : (lv - rv);
+                if (!std::isfinite(out[i])) return std::nullopt;
+            }
+            trimPoly(out);
+            return out;
         }
         if (op == "*") {
-            if (polyDeg(*lhs) + polyDeg(*rhs) > 2) return std::nullopt;
-            return Poly2{
-                lhs->at(0) * rhs->at(0),
-                lhs->at(0) * rhs->at(1) + lhs->at(1) * rhs->at(0),
-                lhs->at(0) * rhs->at(2) + lhs->at(1) * rhs->at(1) +
-                    lhs->at(2) * rhs->at(0)};
+            return mulPoly(*lhs, *rhs);
         }
         if (op == "/" && polyDeg(*rhs) == 0 && rhs->at(0) != 0.0) {
-            return Poly2{lhs->at(0) / rhs->at(0),
-                         lhs->at(1) / rhs->at(0),
-                         lhs->at(2) / rhs->at(0)};
+            Poly out = *lhs;
+            const double denom = rhs->at(0);
+            for (double& coeff : out) {
+                coeff /= denom;
+                if (!std::isfinite(coeff)) return std::nullopt;
+            }
+            trimPoly(out);
+            return out;
         }
         if (op == "^" && polyDeg(*rhs) == 0) {
             const double p = rhs->at(0);
-            if (p == 0.0) return Poly2{1.0, 0.0, 0.0};
+            if (p == 0.0) return Poly{1.0};
             if (p == 1.0) return lhs;
-            if (p == 2.0 && polyDeg(*lhs) <= 1) {
-                return Poly2{lhs->at(0) * lhs->at(0),
-                             2.0 * lhs->at(0) * lhs->at(1),
-                             lhs->at(1) * lhs->at(1)};
+            if (p > 1.0 && std::floor(p) == p && p <= static_cast<double>(kMaxPolyDegree)) {
+                const int exp = static_cast<int>(p);
+                const int d = polyDeg(*lhs);
+                if (d * exp > kMaxPolyDegree) return std::nullopt;
+                Poly acc{1.0};
+                Poly base = *lhs;
+                int e = exp;
+                while (e > 0) {
+                    if (e & 1) {
+                        auto next = mulPoly(acc, base);
+                        if (!next) return std::nullopt;
+                        acc = std::move(*next);
+                    }
+                    e >>= 1;
+                    if (e > 0) {
+                        auto next = mulPoly(base, base);
+                        if (!next) return std::nullopt;
+                        base = std::move(*next);
+                    }
+                }
+                return acc;
             }
         }
         return std::nullopt;
     };
 
     std::vector<double> candidateKnots;
-    auto appendPolyRoots = [&](const Poly2& p) -> bool {
-        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) {
-            return false;
+    const auto evalClockExprAt = [&](const ast::Expression& expr,
+                                     double tVal) -> std::optional<double> {
+        try {
+            const auto resolver = [&](const std::string& name) -> double {
+                if (isClockSymbol(name)) return tVal;
+                return currentParamValue(name);
+            };
+            const double val = functionEvaluator_.evaluate(expr, resolver, tVal);
+            return std::isfinite(val) ? std::optional<double>(val) : std::nullopt;
+        } catch (...) {
+            return std::nullopt;
         }
-        if (p[2] == 0.0) {
-            if (p[1] != 0.0) {
-                const double root = -p[0] / p[1];
-                if (std::isfinite(root)) candidateKnots.push_back(root);
+    };
+    const auto polishClockRoot = [&](const ast::Expression& expr, double targetVal,
+                                     double root, double bracketLo,
+                                     double bracketHi) -> double {
+        const double delta = std::min(
+            0.25 * (bracketHi - bracketLo),
+            1e-9 * std::max(1.0, std::abs(root)));
+        if (!(delta > 0.0)) return root;
+        double left = std::max(bracketLo, root - delta);
+        double right = std::min(bracketHi, root + delta);
+        if (!(left < right)) return root;
+        const auto flOpt = evalClockExprAt(expr, left);
+        const auto frOpt = evalClockExprAt(expr, right);
+        if (!flOpt || !frOpt) return root;
+        double fLeft = *flOpt - targetVal;
+        double fRight = *frOpt - targetVal;
+        if (!((fLeft < 0.0 && fRight > 0.0) || (fLeft > 0.0 && fRight < 0.0))) {
+            return root;
+        }
+        for (int iter = 0; iter < 80; ++iter) {
+            const double mid = left + 0.5 * (right - left);
+            if (mid <= left || mid >= right) break;
+            const auto fmOpt = evalClockExprAt(expr, mid);
+            if (!fmOpt) return root;
+            const double fMid = *fmOpt - targetVal;
+            if (fMid == 0.0) {
+                return mid;
+            }
+            if ((fLeft < 0.0 && fMid < 0.0) || (fLeft > 0.0 && fMid > 0.0)) {
+                left = mid;
+                fLeft = fMid;
+            } else {
+                right = mid;
+            }
+        }
+        return left + 0.5 * (right - left);
+    };
+    std::function<bool(const Poly&, double, double, std::vector<double>&,
+                       const ast::Expression*, double)>
+        findPolyRoots;
+    findPolyRoots = [&](const Poly& rawPoly, double lo, double hi,
+                        std::vector<double>& roots,
+                        const ast::Expression* polishExpr,
+                        double polishTarget) -> bool {
+        Poly p = rawPoly;
+        trimPoly(p);
+        double maxAbs = 0.0;
+        for (double c : p) {
+            if (!std::isfinite(c)) return false;
+            maxAbs = std::max(maxAbs, std::abs(c));
+        }
+        if (maxAbs == 0.0) return true;
+        for (double& c : p) c /= maxAbs;
+        trimPoly(p);
+        const int deg = polyDeg(p);
+        if (deg == 0) return true;
+        const bool hasFiniteBounds = std::isfinite(lo) && std::isfinite(hi);
+        const auto inRange = [&](double r) -> bool {
+            if (!std::isfinite(r)) return false;
+            return !hasFiniteBounds || (r >= lo && r <= hi);
+        };
+        if (deg == 1) {
+            const double root = -p[0] / p[1];
+            if (inRange(root)) roots.push_back(root);
+            return true;
+        }
+        if (deg == 2) {
+            const double disc = p[1] * p[1] - 4.0 * p[2] * p[0];
+            if (!std::isfinite(disc)) return false;
+            if (disc < 0.0) return true;
+            if (disc == 0.0) {
+                const double root = -0.5 * p[1] / p[2];
+                if (inRange(root)) roots.push_back(root);
+                return true;
+            }
+            const double sqrtDisc = std::sqrt(disc);
+            const double q = -0.5 * (p[1] + std::copysign(sqrtDisc, p[1]));
+            if (q != 0.0) {
+                const double r1 = q / p[2];
+                const double r2 = p[0] / q;
+                if (inRange(r1)) roots.push_back(r1);
+                if (inRange(r2)) roots.push_back(r2);
+            } else {
+                const double r = std::sqrt(std::max(0.0, -p[0] / p[2]));
+                if (inRange(-r)) roots.push_back(-r);
+                if (inRange(r)) roots.push_back(r);
             }
             return true;
         }
-        const double disc = p[1] * p[1] - 4.0 * p[2] * p[0];
-        if (!std::isfinite(disc)) return false;
-        if (disc < 0.0) return true;
-        if (disc == 0.0) {
-            const double root = -0.5 * p[1] / p[2];
-            if (std::isfinite(root)) candidateKnots.push_back(root);
-            return true;
+        // Degree >= 3: isolate all real roots in [lo, hi] via Rolle's theorem.
+        // Between any two roots of p lies a root of p', so p is strictly
+        // monotonic on every subinterval between consecutive critical points.
+        if (!hasFiniteBounds || !(lo < hi)) return false;
+        Poly dp(static_cast<std::size_t>(deg), 0.0);
+        for (int i = 1; i <= deg; ++i) {
+            dp[static_cast<std::size_t>(i - 1)] =
+                p[static_cast<std::size_t>(i)] * static_cast<double>(i);
         }
-        const double sqrtDisc = std::sqrt(disc);
-        const double q = -0.5 * (p[1] + std::copysign(sqrtDisc, p[1]));
-        if (q != 0.0) {
-            const double r1 = q / p[2];
-            const double r2 = p[0] / q;
-            if (std::isfinite(r1)) candidateKnots.push_back(r1);
-            if (std::isfinite(r2)) candidateKnots.push_back(r2);
-        } else {
-            const double r = std::sqrt(std::max(0.0, -p[0] / p[2]));
-            if (std::isfinite(r)) {
-                candidateKnots.push_back(-r);
-                candidateKnots.push_back(r);
+        std::vector<double> critical;
+        if (!findPolyRoots(dp, lo, hi, critical, nullptr, 0.0)) return false;
+        std::sort(critical.begin(), critical.end());
+        std::vector<double> pts;
+        pts.reserve(critical.size() + 2);
+        pts.push_back(lo);
+        for (double c : critical) {
+            if (c > pts.back() && c < hi) pts.push_back(c);
+        }
+        pts.push_back(hi);
+        for (std::size_t i = 0; i + 1 < pts.size(); ++i) {
+            double a = pts[i];
+            double b = pts[i + 1];
+            double fa = evalPolyAt(p, a);
+            double fb = evalPolyAt(p, b);
+            if (!std::isfinite(fa) || !std::isfinite(fb)) return false;
+            const double tolA =
+                64.0 * std::numeric_limits<double>::epsilon() * evalPolyAbsBound(p, a);
+            const double tolB =
+                64.0 * std::numeric_limits<double>::epsilon() * evalPolyAbsBound(p, b);
+            if (std::abs(fa) <= tolA) {
+                roots.push_back(a);
+            }
+            if (i + 2 == pts.size() && std::abs(fb) <= tolB) {
+                roots.push_back(b);
+            }
+            if ((fa < 0.0 && fb > 0.0) || (fa > 0.0 && fb < 0.0)) {
+                double left = a;
+                double right = b;
+                double fLeft = fa;
+                for (int iter = 0; iter < 80; ++iter) {
+                    const double mid = left + 0.5 * (right - left);
+                    if (mid <= left || mid >= right) break;
+                    const double fMid = evalPolyAt(p, mid);
+                    if (!std::isfinite(fMid)) return false;
+                    if (fMid == 0.0) {
+                        left = right = mid;
+                        break;
+                    }
+                    if ((fLeft < 0.0 && fMid < 0.0) || (fLeft > 0.0 && fMid > 0.0)) {
+                        left = mid;
+                        fLeft = fMid;
+                    } else {
+                        right = mid;
+                    }
+                }
+                double root = left + 0.5 * (right - left);
+                if (polishExpr != nullptr) {
+                    root = polishClockRoot(*polishExpr, polishTarget, root, a, b);
+                }
+                roots.push_back(root);
             }
         }
         return true;
@@ -1462,13 +1652,38 @@ bool OdeIntegrator::solveClockComparisonCrossings(
     std::function<bool(const ast::Expression&, double, int)> solveInverted;
     solveInverted = [&](const ast::Expression& expr, double target, int depth) -> bool {
         if (depth > 32 || !std::isfinite(target)) return false;
-        if (const auto poly = evalPoly2(expr)) {
-            Poly2 shifted = *poly;
-            shifted[0] -= target;
-            return appendPolyRoots(shifted);
-        }
         using Kind = ast::ExpressionKind;
         const auto& op = expr.name();
+        // Preserve exact factor roots before polynomial expansion:
+        // f(t) * g(t) = 0 <=> f(t) = 0 or g(t) = 0, and f(t) / g(t) = 0
+        // can change sign at zeros of f or poles of g.
+        if (expr.kind() == Kind::Binary && expr.args().size() == 2) {
+            if (op == "-" || op == "+") {
+                if (const auto rhsConst = evalConstant(expr.args()[1]);
+                    rhsConst && *rhsConst == 0.0) {
+                    return solveInverted(expr.args()[0], target, depth + 1);
+                }
+                if (op == "+") {
+                    if (const auto lhsConst = evalConstant(expr.args()[0]);
+                        lhsConst && *lhsConst == 0.0) {
+                        return solveInverted(expr.args()[1], target, depth + 1);
+                    }
+                }
+            }
+            if (target == 0.0 && (op == "*" || op == "/")) {
+                const std::size_t savedSize = candidateKnots.size();
+                if (solveInverted(expr.args()[0], 0.0, depth + 1) &&
+                    solveInverted(expr.args()[1], 0.0, depth + 1)) {
+                    return true;
+                }
+                candidateKnots.resize(savedSize);
+            }
+        }
+        if (const auto poly = evalPoly(expr)) {
+            Poly shifted = *poly;
+            shifted[0] -= target;
+            return findPolyRoots(shifted, tMin, tMax, candidateKnots, &expr, target);
+        }
         if ((expr.kind() == Kind::Identifier || expr.kind() == Kind::ObservableRef) &&
             model_.getParameters().contains(op) &&
             model_.getParameters().isTimeDependent(op)) {
@@ -1566,8 +1781,8 @@ bool OdeIntegrator::solveClockComparisonCrossings(
             }
             if ((op == "sin" || op == "cos" || op == "tan") &&
                 std::isfinite(tMin) && std::isfinite(tMax)) {
-                const auto inner = evalPoly2(arg);
-                if (!inner || inner->at(2) != 0.0 || inner->at(1) == 0.0) return false;
+                const auto inner = evalPoly(arg);
+                if (!inner || polyDeg(*inner) != 1 || inner->at(1) == 0.0) return false;
                 if ((op == "sin" || op == "cos") && std::abs(target) > 1.0) return true;
                 const double a = inner->at(0);
                 const double b = inner->at(1);
@@ -1636,7 +1851,7 @@ std::vector<double> OdeIntegrator::collectClockComparisonKnots(
         if (uniqueKnots.empty() ||
             std::abs(x - uniqueKnots.back()) >
                 64.0 * std::numeric_limits<double>::epsilon() *
-                    std::max(1.0, std::abs(x))) {
+                    std::max(std::abs(x), std::abs(uniqueKnots.back()))) {
             uniqueKnots.push_back(x);
         }
     }
@@ -1684,7 +1899,7 @@ std::vector<double> OdeIntegrator::collectStepKnots(double tStart, double tEnd) 
         if (uniqueKnots.empty() ||
             std::abs(x - uniqueKnots.back()) >
                 64.0 * std::numeric_limits<double>::epsilon() *
-                    std::max(1.0, std::abs(x))) {
+                    std::max(std::abs(x), std::abs(uniqueKnots.back()))) {
             uniqueKnots.push_back(x);
         }
     }
@@ -4489,7 +4704,7 @@ std::vector<double> OdeIntegrator::historyStateAt(
         });
     if (right == history.begin()) return right->state;
     const auto left = std::prev(right);
-    if (std::abs(time - left->time) <= 1e-14) return left->state;
+    if (time <= left->time) return left->state;
     if (right == history.end()) return left->state;
     const double width = right->time - left->time;
     if (!(width > 0.0)) return right->state;
@@ -4588,7 +4803,10 @@ std::unordered_map<std::string, double> OdeIntegrator::historyParametersAt(
     if (!session || session->history.empty()) return {};
     const auto& history = session->history;
     if (time <= history.front().time) return history.front().parameters;
-    if (time > history.back().time + 1e-14) {
+    const double backTol =
+        64.0 * std::numeric_limits<double>::epsilon() *
+        std::max(std::abs(time), std::abs(history.back().time));
+    if (time > history.back().time + backTol) {
         std::unordered_map<std::string, double> current;
         static const std::unordered_map<std::string, double> noEventValues;
         const auto& eventValues = activeSimulationSession_
@@ -4605,7 +4823,7 @@ std::unordered_map<std::string, double> OdeIntegrator::historyParametersAt(
     if (right == history.end()) return history.back().parameters;
     if (right == history.begin()) return right->parameters;
     const auto left = std::prev(right);
-    if (std::abs(time - left->time) <= 1e-14 ||
+    if (time <= left->time ||
         !(right->time > left->time)) return left->parameters;
     const double fraction = (time - left->time) / (right->time - left->time);
     auto values = left->parameters;
@@ -4775,8 +4993,10 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
         };
         const ast::Expression::DelayedEvaluator delayed =
             [&](const ast::Expression& delayedExpression, double delayedTime) {
-                // SBML L3V2 Core Sec. 3.4.6: for t - tau <= t0, delay(x, tau)
-                // returns x evaluated at initial time t0 (not negative time).
+                // SBML L3V2 Core Sec. 3.4.6-3.4.8: for t - tau <= t0, state
+                // and historical parameter lookup clamps to the initial t0
+                // boundary, while the expression's own clock symbol evaluates
+                // at the requested historical time t - tau.
                 const double clampedTime = std::max(historyStart, delayedTime);
                 std::vector<double> delayedState;
                 // When tau is smaller than CVODE's current step h, clampedTime
@@ -4802,7 +5022,7 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
                         if (history.size() >= 2) {
                             t0 = history[history.size() - 2].time;
                             h0 = t1 - t0;
-                            if (h0 > 1e-14 && h1 > 1e-14 &&
+                            if (h0 > 0.0 && h1 > 0.0 && (t2 - t0) > 0.0 &&
                                 h1 / h0 <= 10.0 && h0 / h1 <= 10.0) {
                                 useCubic = true;
                             }
@@ -4847,7 +5067,7 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
                     delayedState = historyStateAt(clampedTime, session);
                 }
                 const auto delayedParameters = historyParametersAt(clampedTime, session);
-                return evaluateAt(delayedExpression, clampedTime,
+                return evaluateAt(delayedExpression, delayedTime,
                                   delayedState.data(), delayedParameters, false,
                                   nullptr);
             };
@@ -4869,7 +5089,7 @@ void OdeIntegrator::recordHistoryPoint(double time,
     populateHistoryParameters(time, state, session->eventParameterValues,
                               point.parameters);
     if (!session->history.empty() &&
-        std::abs(session->history.back().time - time) <= 1e-14) {
+        !(time > session->history.back().time)) {
         session->history.back() = std::move(point);
     } else {
         session->history.push_back(std::move(point));
@@ -4888,14 +5108,15 @@ void OdeIntegrator::recordHistoryJump(double time,
     point.derivative = std::move(derivative);
     populateHistoryParameters(time, state, session->eventParameterValues,
                               point.parameters);
-    if (!session->history.empty() &&
-        std::abs(session->history.back().time - time) <= 1e-14) {
-        session->history.push_back(std::move(point));
-    } else {
-        session->history.push_back(std::move(point));
-    }
+    session->history.push_back(std::move(point));
+    const double discTol =
+        64.0 * std::numeric_limits<double>::epsilon() *
+        std::max(std::abs(time),
+                 session->discontinuities.empty()
+                     ? 0.0
+                     : std::abs(session->discontinuities.back()));
     if (session->discontinuities.empty() ||
-        std::abs(session->discontinuities.back() - time) > 1e-14) {
+        std::abs(session->discontinuities.back() - time) > discTol) {
         session->discontinuities.push_back(time);
     }
 }
@@ -6233,10 +6454,13 @@ bool OdeIntegrator::triggerHoldsAtRightLimitWithDerivatives(
             continue;
         }
         const double val = eventRootValue(*conjunct, time, state);
-        const double tol = 1e-12 * (1.0 + std::abs(val));
+        const double deriv = eventRootDerivative(*conjunct, time, state, derivatives);
+        const double scale = eventRootScale(*conjunct, time, state);
+        const double tol = std::max(
+            1e-9 * scale,
+            1e-9 * std::abs(deriv) * std::max(1.0, std::abs(time)));
         if (val > tol) continue;
         if (val < -tol) return false;
-        const double deriv = eventRootDerivative(*conjunct, time, state, derivatives);
         const bool strict = (conjunct->name() == "<" || conjunct->name() == ">");
         if (strict ? !(deriv > 0.0) : !(deriv >= 0.0)) return false;
     }
@@ -6563,6 +6787,21 @@ double OdeIntegrator::eventRootValue(const ast::Expression& trigger, double time
     return smallest;
 }
 
+double OdeIntegrator::eventRootScale(const ast::Expression& conjunct,
+                                     double time,
+                                     const double* state) const {
+    const auto clock = periodicClockTriggers_.find(&conjunct);
+    if (clock != periodicClockTriggers_.end()) {
+        return std::abs(time) + std::abs(periodicEventClocks_[clock->second].next);
+    }
+    const auto& arguments = conjunct.args();
+    if (arguments.size() == 2 && conjunct.name() != "==") {
+        return std::abs(eventValue(arguments[0], time, state)) +
+               std::abs(eventValue(arguments[1], time, state));
+    }
+    return 1.0;
+}
+
 OdeIntegrator::TriggerSurface OdeIntegrator::triggerSurface(
     const ast::Expression& trigger, double time, const double* state,
     const std::vector<double>& derivatives) const {
@@ -6813,13 +7052,16 @@ bool OdeIntegrator::applyDueEvents(
             if (!triggerHolds(nativeEvents_[index].trigger, instant, state.data())) {
                 const double rootAfter =
                     eventRootValue(nativeEvents_[index].trigger, instant, state.data());
-                const double rootTol = 1e-9 * (1.0 + std::abs(rootAfter));
+                double activeScale = 0.0;
+                for (const auto* conjunct : triggerConjuncts(nativeEvents_[index].trigger)) {
+                    activeScale = std::max(
+                        activeScale, eventRootScale(*conjunct, instant, state.data()));
+                }
+                const double moveTol =
+                    1e-12 * std::max(activeScale, std::abs(rootBefore[index]));
                 const bool droppedFromTrue = exactHeldBefore[index];
-                const bool clearlyNegative = rootAfter < -rootTol;
-                const bool movedDown =
-                    rootAfter < rootBefore[index] -
-                                    1e-12 * (1.0 + std::abs(rootBefore[index]));
-                if (droppedFromTrue || clearlyNegative || movedDown) {
+                const bool movedDown = rootAfter < rootBefore[index] - moveTol;
+                if (droppedFromTrue || movedDown) {
                     triggerRoseAt_[index] = -std::numeric_limits<double>::infinity();
                 }
             }
@@ -8349,12 +8591,6 @@ OdeResult OdeIntegrator::integrateBatchSSA(const OdeOptions& opts) {
     const std::size_t T = refTimes.size();
     const std::size_t S = nSpecies_;
     const std::size_t G = compiledGroups_.size();
-    const double gridScaleRef = std::max(
-        std::abs(opts.tEnd - opts.tStart),
-        std::max(std::abs(opts.tStart), std::abs(opts.tEnd)));
-    const double gridTol =
-        64.0 * std::numeric_limits<double>::epsilon() *
-        (gridScaleRef > 0.0 ? gridScaleRef : 1.0);
 
     // Numerically stable centered Welford + Chan parallel merge accumulators.
     std::vector<std::vector<RunningMoments>> specMoments(
@@ -8394,14 +8630,29 @@ OdeResult OdeIntegrator::integrateBatchSSA(const OdeOptions& opts) {
                 OdeResult r = localInt.integrate(trajOpts);
                 locEvents += r.eventCount;
                 if (r.timePoints.empty()) continue;
-                // Map piecewise-constant trajectory samples onto refTimes:
-                // if max_sim_steps stops a trajectory early, hold its frozen
-                // final state through tEnd instead of zeroing remaining slots.
+                // Aggregate by exact sample identity when the trajectory shares
+                // the requested output grid (holding its final state if
+                // max_sim_steps or stop_if ended it early). For trajectories
+                // with custom output_step_interval timestamps, use a strictly
+                // causal mapping (never pulling future states backward).
+                bool alignedPrefix = r.timePoints.size() <= T;
+                if (alignedPrefix) {
+                    for (std::size_t k = 0; k < r.timePoints.size(); ++k) {
+                        if (r.timePoints[k] != refTimes[k]) {
+                            alignedPrefix = false;
+                            break;
+                        }
+                    }
+                }
                 std::size_t sampleIdx = 0;
                 for (std::size_t t = 0; t < T; ++t) {
-                    while (sampleIdx + 1 < r.timePoints.size() &&
-                           r.timePoints[sampleIdx + 1] <= refTimes[t] + gridTol) {
-                        ++sampleIdx;
+                    if (alignedPrefix) {
+                        sampleIdx = std::min(t, r.timePoints.size() - 1);
+                    } else {
+                        while (sampleIdx + 1 < r.timePoints.size() &&
+                               r.timePoints[sampleIdx + 1] <= refTimes[t]) {
+                            ++sampleIdx;
+                        }
                     }
                     const auto& conc = r.concentrations[sampleIdx];
                     const auto& obs = r.observables[sampleIdx];
@@ -8671,6 +8922,44 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                 nativeEventGroups_[g].trigger, atTime, atState.data());
         }
     };
+    const double horizonSpan = std::abs(opts.tEnd - opts.tStart);
+    const double rootRelTol = std::max(
+        1000.0 * std::numeric_limits<double>::epsilon(),
+        std::min(1e-9, 10.0 * opts.rtol));
+    const auto conjunctRootTol = [&](const ast::Expression& conjunct,
+                                     double atTime,
+                                     const double* atState,
+                                     const std::vector<double>& derivatives) -> double {
+        const double timeScale = std::max(horizonSpan, std::abs(atTime));
+        const double rootTimeTol = rootRelTol * (timeScale > 0.0 ? timeScale : 1.0);
+        const double cderiv = eventRootDerivative(conjunct, atTime, atState, derivatives);
+        const double operandScale = eventRootScale(conjunct, atTime, atState);
+        return std::max(std::abs(cderiv) * rootTimeTol, rootRelTol * operandScale);
+    };
+    const auto triggerRootTol = [&](const ast::Expression& trigger,
+                                    double atTime,
+                                    const double* atState,
+                                    const std::vector<double>& derivatives,
+                                    double* outActiveScale = nullptr,
+                                    double* outActiveDeriv = nullptr) -> double {
+        const auto conjuncts = triggerConjuncts(trigger);
+        double smallest = std::numeric_limits<double>::infinity();
+        const ast::Expression* active = conjuncts.front();
+        for (const auto* conjunct : conjuncts) {
+            const double v = eventRootValue(*conjunct, atTime, atState);
+            if (v < smallest) {
+                smallest = v;
+                active = conjunct;
+            }
+        }
+        const double timeScale = std::max(horizonSpan, std::abs(atTime));
+        const double rootTimeTol = rootRelTol * (timeScale > 0.0 ? timeScale : 1.0);
+        const double deriv = eventRootDerivative(*active, atTime, atState, derivatives);
+        const double scale = eventRootScale(*active, atTime, atState);
+        if (outActiveScale) *outActiveScale = scale;
+        if (outActiveDeriv) *outActiveDeriv = deriv;
+        return std::max(std::abs(deriv) * rootTimeTol, rootRelTol * scale);
+    };
     const auto triggerCrossedAtRoot = [&](const ast::Expression& trigger,
                                           double atTime,
                                           const double* atState,
@@ -8683,7 +8972,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                 continue;
             }
             const double cval = eventRootValue(*conjunct, atTime, atState);
-            const double ctol = 1e-9 * (1.0 + std::abs(cval));
+            const double ctol = conjunctRootTol(*conjunct, atTime, atState, derivatives);
             if (cval < -ctol) return false;
             if (std::abs(cval) <= ctol) {
                 if (atEndOfHorizon &&
@@ -8698,7 +8987,6 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         }
         return hasRisingConjunct;
     };
-    const double horizonSpan = std::abs(opts.tEnd - opts.tStart);
     const double endEps = std::min(
         1e-3 * horizonSpan,
         256.0 * std::numeric_limits<double>::epsilon() *
@@ -8765,7 +9053,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     }
     if (!opts.continueSimulation || !activeSimulationSession_ ||
         activeSimulationSession_->history.empty() ||
-        std::abs(activeSimulationSession_->history.back().time - opts.tStart) > 1e-14) {
+        activeSimulationSession_->history.back().time < opts.tStart) {
         recordHistoryPoint(opts.tStart, tStartOutputState);
     }
     std::unordered_map<std::string, double> tStartOutputParameters;
@@ -9106,13 +9394,26 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
 
     double t = opts.tStart;
     if (!activeSimulationSession_ || activeSimulationSession_->history.empty() ||
-        std::abs(activeSimulationSession_->history.back().time - t) > 1e-14) {
+        activeSimulationSession_->history.back().time < t) {
         std::vector<double> state(nSpecies_);
         for (std::size_t i = 0; i < nSpecies_; ++i) {
             state[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];
         }
         recordHistoryPoint(t, state);
     }
+
+    const auto recordCvodeDiscontinuity = [&](double atTime) {
+        if (!activeSimulationSession_ || !recordsHistory()) return;
+        auto& discontinuities = activeSimulationSession_->discontinuities;
+        const double discTol =
+            64.0 * std::numeric_limits<double>::epsilon() *
+            std::max(std::abs(atTime),
+                     discontinuities.empty() ? 0.0 : std::abs(discontinuities.back()));
+        if (discontinuities.empty() ||
+            std::abs(discontinuities.back() - atTime) > discTol) {
+            discontinuities.push_back(atTime);
+        }
+    };
 
     // Split at scheduled rate discontinuities (TFUN knots and clock comparison
     // knots, refreshed whenever an event mutates parameters) so CVODE never
@@ -9125,7 +9426,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     };
     const double stepKnotTol =
         64.0 * std::numeric_limits<double>::epsilon() *
-        std::max(1.0, std::max(std::abs(opts.tStart), std::abs(opts.tEnd)));
+        std::max(std::abs(opts.tStart), std::abs(opts.tEnd));
 
     // A strict trigger that starts with root exactly zero needs a right-limit
     // probe: CVODE cannot localize a crossing out of a root that starts at
@@ -9165,27 +9466,32 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                 for (const auto& pending : pendingEvents_) {
                     if (pending.executionTime < target) target = pending.executionTime;
                 }
-                const double bpTol = std::max(
-                    1e-13,
-                    256.0 * std::numeric_limits<double>::epsilon() *
-                        std::max(1.0, std::abs(t)));
                 for (const double delay : historyDelays_) {
                     const double historyStart = activeSimulationSession_
                         ? activeSimulationSession_->startTime : opts.tStart;
                     const double elapsed = std::max(0.0, t - historyStart);
                     const double interval = std::floor(elapsed / delay) + 1.0;
                     const double breakpoint = historyStart + interval * delay;
-                    if (breakpoint > t + bpTol && breakpoint < target) {
+                    const double delayTol =
+                        256.0 * std::numeric_limits<double>::epsilon() *
+                        std::max({std::abs(t), std::abs(breakpoint), delay});
+                    if (breakpoint > t + delayTol && breakpoint < target) {
                         target = breakpoint;
                     }
                     if (activeSimulationSession_) {
                         for (const double discontinuity :
                              activeSimulationSession_->discontinuities) {
-                            if (discontinuity > t + bpTol) continue;
+                            const double discSpanTol =
+                                256.0 * std::numeric_limits<double>::epsilon() *
+                                std::max({std::abs(t), std::abs(discontinuity), delay});
+                            if (discontinuity > t + discSpanTol) continue;
                             const double lagged =
                                 std::floor((t - discontinuity) / delay) + 1.0;
                             const double propagated = discontinuity + lagged * delay;
-                            if (propagated > t + bpTol && propagated < target) {
+                            const double propTol =
+                                256.0 * std::numeric_limits<double>::epsilon() *
+                                std::max({std::abs(t), std::abs(propagated), delay});
+                            if (propagated > t + propTol && propagated < target) {
                                 target = propagated;
                             }
                         }
@@ -9277,14 +9583,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
                             throw std::runtime_error("scheduled step knot CVodeReInit failed");
                         }
-                        if (activeSimulationSession_ && recordsHistory()) {
-                            auto& discontinuities =
-                                activeSimulationSession_->discontinuities;
-                            if (discontinuities.empty() ||
-                                std::abs(discontinuities.back() - t) > 1e-12) {
-                                discontinuities.push_back(t);
-                            }
-                        }
+                        recordCvodeDiscontinuity(t);
                     }
                     if (t >= tOut - closeTol) {
                         break;
@@ -9524,7 +9823,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                                     continue;
                                 }
                                 const double value = eventRootValue(*conjunct, t, state.data());
-                                const double tolerance = 1e-9 * (1.0 + std::abs(value));
+                                const double tolerance =
+                                    conjunctRootTol(*conjunct, t, state.data(), derivatives);
                                 if (atEndOfHorizon &&
                                     (conjunct->name() == "<" || conjunct->name() == ">") &&
                                     value <= tolerance) {
@@ -9542,11 +9842,17 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             if (conjunctionHolds) {
                                 bool alreadyFiredAtSameRoot = false;
                                 const double prevRoot = lastRootValues_[group];
-                                const double prevTol = 1e-9 * (1.0 + std::abs(prevRoot));
+                                const double timeScale = std::max(horizonSpan, std::abs(t));
+                                const double rootTimeTol =
+                                    rootRelTol * (timeScale > 0.0 ? timeScale : 1.0);
+                                const double prevTol = std::max(
+                                    triggerRootTol(nativeEventGroups_[group].trigger, t,
+                                                   state.data(), derivatives),
+                                    rootRelTol * std::abs(prevRoot));
                                 if (prevRoot >= -prevTol) {
                                     for (const auto evIdx : nativeEventGroups_[group].events) {
                                         if (triggerRoseAt_[evIdx] >= opts.tStart &&
-                                            std::abs(t - triggerRoseAt_[evIdx]) <= 1e-9 * (1.0 + std::abs(t))) {
+                                            std::abs(t - triggerRoseAt_[evIdx]) <= rootTimeTol) {
                                             alreadyFiredAtSameRoot = true;
                                             break;
                                         }
@@ -9571,24 +9877,50 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             const double value = eventRootValue(
                                 nativeEventGroups_[other].trigger, t, state.data());
                             const double previous = lastRootValues_[other];
-                            const double tolerance =
-                                1e-9 * (1.0 + std::abs(previous));
+                            double activeScale = 0.0;
+                            double activeDeriv = 0.0;
+                            const double baseTol = triggerRootTol(
+                                nativeEventGroups_[other].trigger, t, state.data(),
+                                derivatives, &activeScale, &activeDeriv);
+                            const double timeScale = std::max(horizonSpan, std::abs(t));
+                            const double rootTimeTol =
+                                rootRelTol * (timeScale > 0.0 ? timeScale : 1.0);
+                            const double valueTol =
+                                std::max(baseTol, rootRelTol * std::abs(previous));
+                            const double prevTol = std::max(
+                                rootRelTol * std::abs(previous),
+                                1000.0 * std::numeric_limits<double>::epsilon() *
+                                    std::max(activeScale,
+                                             std::abs(activeDeriv) *
+                                                 (timeScale > 0.0 ? timeScale : 1.0)));
+                            bool alreadyFiredAtSameRoot = false;
+                            if (previous >= -valueTol) {
+                                for (const auto evIdx : nativeEventGroups_[other].events) {
+                                    if (triggerRoseAt_[evIdx] >= opts.tStart &&
+                                        std::abs(t - triggerRoseAt_[evIdx]) <= rootTimeTol) {
+                                        alreadyFiredAtSameRoot = true;
+                                        break;
+                                    }
+                                }
+                            }
                             bool crossed = false;
-                            if (value > tolerance) {
-                                crossed = previous <= -tolerance;
-                            } else if (value < -tolerance) {
-                                crossed = false;
-                            } else {
-                                // The group is at its root, where the sign of
-                                // the root function is the interpolation error.
-                                // Require the root to have been strictly below
-                                // threshold before this step so triggers that
-                                // already held or already fired cannot
-                                // spuriously fire on an unrelated root return.
-                                crossed = previous <= -tolerance &&
-                                    triggerCrossedAtRoot(
-                                        nativeEventGroups_[other].trigger, t,
-                                        state.data(), derivatives, atEndOfHorizon);
+                            if (!alreadyFiredAtSameRoot) {
+                                if (value > valueTol) {
+                                    crossed = previous <= -prevTol;
+                                } else if (value < -valueTol) {
+                                    crossed = false;
+                                } else {
+                                    // The group is at its root, where the sign of
+                                    // the root function is the interpolation error.
+                                    // Require the root to have been strictly below
+                                    // threshold before this step so triggers that
+                                    // already held or already fired cannot
+                                    // spuriously fire on an unrelated root return.
+                                    crossed = previous <= -prevTol &&
+                                        triggerCrossedAtRoot(
+                                            nativeEventGroups_[other].trigger, t,
+                                            state.data(), derivatives, atEndOfHorizon);
+                                }
                             }
                             if (crossed) {
                                 if (other < zeroRootStrictGroups_.size()) {
@@ -9633,14 +9965,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             }
                             didReinit = true;
                             lastStateTfunReinitTime = t;
-                            if (activeSimulationSession_ && recordsHistory()) {
-                                auto& discontinuities =
-                                    activeSimulationSession_->discontinuities;
-                                if (discontinuities.empty() ||
-                                    std::abs(discontinuities.back() - t) > 1e-12) {
-                                    discontinuities.push_back(t);
-                                }
-                            }
+                            recordCvodeDiscontinuity(t);
                         }
                     }
                     if (anyClockSurfaceRoot) {
@@ -9654,14 +9979,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             }
                             didReinit = true;
                             lastClockSurfaceReinitTime = t;
-                            if (activeSimulationSession_ && recordsHistory()) {
-                                auto& discontinuities =
-                                    activeSimulationSession_->discontinuities;
-                                if (discontinuities.empty() ||
-                                    std::abs(discontinuities.back() - t) > 1e-12) {
-                                    discontinuities.push_back(t);
-                                }
-                            }
+                            recordCvodeDiscontinuity(t);
                         }
                     }
                     if (anyHillExhaustionRoot) {
@@ -9675,14 +9993,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             }
                             didReinit = true;
                             lastHillExhaustionReinitTime = t;
-                            if (activeSimulationSession_ && recordsHistory()) {
-                                auto& discontinuities =
-                                    activeSimulationSession_->discontinuities;
-                                if (discontinuities.empty() ||
-                                    std::abs(discontinuities.back() - t) > 1e-12) {
-                                    discontinuities.push_back(t);
-                                }
-                            }
+                            recordCvodeDiscontinuity(t);
                         }
                     }
                     if (t >= tOut) break;
@@ -9755,29 +10066,19 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
                             throw std::runtime_error("scheduled step knot CVodeReInit failed");
                         }
-                        if (activeSimulationSession_ && recordsHistory()) {
-                            auto& discontinuities =
-                                activeSimulationSession_->discontinuities;
-                            if (discontinuities.empty() ||
-                                std::abs(discontinuities.back() - t) > 1e-12) {
-                                discontinuities.push_back(t);
-                            }
-                        }
+                        recordCvodeDiscontinuity(t);
                     }
-                    const double timeTolerance = periodicEventClocks_.empty() ? 1e-12 : 0.0;
-                    if (t < target - timeTolerance) continue;
-                    if (target < tOut - timeTolerance) {
+                    const double targetTol = periodicEventClocks_.empty() ? closeTol : 0.0;
+                    if (t < target - targetTol) continue;
+                    const double outTol = periodicEventClocks_.empty()
+                        ? (256.0 * std::numeric_limits<double>::epsilon() *
+                           std::max(std::abs(target), std::abs(tOut)))
+                        : 0.0;
+                    if (target < tOut - outTol) {
                         // A method-of-steps kink (including a sum-generated
                         // breakpoint) becomes a source discontinuity for each
                         // other delay in the model.
-                        if (activeSimulationSession_ && recordsHistory()) {
-                            auto& discontinuities =
-                                activeSimulationSession_->discontinuities;
-                            if (discontinuities.empty() ||
-                                std::abs(discontinuities.back() - t) > 1e-12) {
-                                discontinuities.push_back(t);
-                            }
-                        }
+                        recordCvodeDiscontinuity(t);
                         continue;
                     }
                     break;
@@ -9945,6 +10246,44 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
             idaContinuousSpecies[index] = true;
         }
     }
+    const double horizonSpan = std::abs(opts.tEnd - opts.tStart);
+    const double rootRelTol = std::max(
+        1000.0 * std::numeric_limits<double>::epsilon(),
+        std::min(1e-9, 10.0 * opts.rtol));
+    const auto conjunctRootTol = [&](const ast::Expression& conjunct,
+                                     double atTime,
+                                     const double* atState,
+                                     const std::vector<double>& derivatives) -> double {
+        const double timeScale = std::max(horizonSpan, std::abs(atTime));
+        const double rootTimeTol = rootRelTol * (timeScale > 0.0 ? timeScale : 1.0);
+        const double cderiv = eventRootDerivative(conjunct, atTime, atState, derivatives);
+        const double operandScale = eventRootScale(conjunct, atTime, atState);
+        return std::max(std::abs(cderiv) * rootTimeTol, rootRelTol * operandScale);
+    };
+    const auto triggerRootTol = [&](const ast::Expression& trigger,
+                                    double atTime,
+                                    const double* atState,
+                                    const std::vector<double>& derivatives,
+                                    double* outActiveScale = nullptr,
+                                    double* outActiveDeriv = nullptr) -> double {
+        const auto conjuncts = triggerConjuncts(trigger);
+        double smallest = std::numeric_limits<double>::infinity();
+        const ast::Expression* active = conjuncts.front();
+        for (const auto* conjunct : conjuncts) {
+            const double v = eventRootValue(*conjunct, atTime, atState);
+            if (v < smallest) {
+                smallest = v;
+                active = conjunct;
+            }
+        }
+        const double timeScale = std::max(horizonSpan, std::abs(atTime));
+        const double rootTimeTol = rootRelTol * (timeScale > 0.0 ? timeScale : 1.0);
+        const double deriv = eventRootDerivative(*active, atTime, atState, derivatives);
+        const double scale = eventRootScale(*active, atTime, atState);
+        if (outActiveScale) *outActiveScale = scale;
+        if (outActiveDeriv) *outActiveDeriv = deriv;
+        return std::max(std::abs(deriv) * rootTimeTol, rootRelTol * scale);
+    };
     const auto triggerCrossedAtRoot = [&](const ast::Expression& trigger,
                                           double atTime,
                                           const double* atState,
@@ -9957,7 +10296,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                 continue;
             }
             const double cval = eventRootValue(*conjunct, atTime, atState);
-            const double ctol = 1e-9 * (1.0 + std::abs(cval));
+            const double ctol = conjunctRootTol(*conjunct, atTime, atState, derivatives);
             if (cval < -ctol) return false;
             if (std::abs(cval) <= ctol) {
                 if (atEndOfHorizon &&
@@ -9972,7 +10311,6 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         }
         return hasRisingConjunct;
     };
-    const double horizonSpan = std::abs(opts.tEnd - opts.tStart);
     const double endEps = std::min(
         1e-3 * horizonSpan,
         256.0 * std::numeric_limits<double>::epsilon() *
@@ -10593,7 +10931,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                                 }
                                 const double value = eventRootValue(
                                     *conjunct, time, state.data());
-                                const double tolerance = 1e-9 * (1.0 + std::abs(value));
+                                const double tolerance =
+                                    conjunctRootTol(*conjunct, time, state.data(), derivatives);
                                 if (atEndOfHorizon &&
                                     (conjunct->name() == "<" || conjunct->name() == ">") &&
                                     value <= tolerance) {
@@ -10611,11 +10950,17 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             if (conjunctionHolds) {
                                 bool alreadyFiredAtSameRoot = false;
                                 const double prevRoot = lastRootValues_[group];
-                                const double prevTol = 1e-9 * (1.0 + std::abs(prevRoot));
+                                const double timeScale = std::max(horizonSpan, std::abs(time));
+                                const double rootTimeTol =
+                                    rootRelTol * (timeScale > 0.0 ? timeScale : 1.0);
+                                const double prevTol = std::max(
+                                    triggerRootTol(nativeEventGroups_[group].trigger, time,
+                                                   state.data(), derivatives),
+                                    rootRelTol * std::abs(prevRoot));
                                 if (prevRoot >= -prevTol) {
                                     for (const auto evIdx : nativeEventGroups_[group].events) {
                                         if (triggerRoseAt_[evIdx] >= opts.tStart &&
-                                            std::abs(time - triggerRoseAt_[evIdx]) <= 1e-9 * (1.0 + std::abs(time))) {
+                                            std::abs(time - triggerRoseAt_[evIdx]) <= rootTimeTol) {
                                             alreadyFiredAtSameRoot = true;
                                             break;
                                         }
@@ -10636,17 +10981,48 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             const double value = eventRootValue(
                                 nativeEventGroups_[group].trigger, time, state.data());
                             const double previous = lastRootValues_[group];
-                            const double tolerance = 1e-9 * (1.0 + std::abs(previous));
+                            double activeScale = 0.0;
+                            double activeDeriv = 0.0;
+                            const double baseTol = triggerRootTol(
+                                nativeEventGroups_[group].trigger, time, state.data(),
+                                derivatives, &activeScale, &activeDeriv);
+                            const double timeScale = std::max(horizonSpan, std::abs(time));
+                            const double rootTimeTol =
+                                rootRelTol * (timeScale > 0.0 ? timeScale : 1.0);
+                            const double valueTol =
+                                std::max(baseTol, rootRelTol * std::abs(previous));
+                            const double prevTol = std::max(
+                                rootRelTol * std::abs(previous),
+                                1000.0 * std::numeric_limits<double>::epsilon() *
+                                    std::max(activeScale,
+                                             std::abs(activeDeriv) *
+                                                 (timeScale > 0.0 ? timeScale : 1.0)));
+                            bool alreadyFiredAtSameRoot = false;
+                            if (previous >= -valueTol) {
+                                for (const auto evIdx : nativeEventGroups_[group].events) {
+                                    if (triggerRoseAt_[evIdx] >= opts.tStart &&
+                                        std::abs(time - triggerRoseAt_[evIdx]) <= rootTimeTol) {
+                                        alreadyFiredAtSameRoot = true;
+                                        break;
+                                    }
+                                }
+                            }
                             // Root localization can leave `previous` a tiny negative
                             // interpolation artifact. Require it negative beyond the
-                            // same tolerance as `value` so a later, unrelated event
+                            // scale-invariant tolerance so a later, unrelated event
                             // instant is not reported as a second rising edge.
-                            bool crossed = value > tolerance && previous <= -tolerance;
-                            if (std::abs(value) <= tolerance) {
-                                crossed = previous <= -tolerance &&
-                                    triggerCrossedAtRoot(
-                                        nativeEventGroups_[group].trigger, time, state.data(),
-                                        derivatives, atEndOfHorizon);
+                            bool crossed = false;
+                            if (!alreadyFiredAtSameRoot) {
+                                if (value > valueTol) {
+                                    crossed = previous <= -prevTol;
+                                } else if (value < -valueTol) {
+                                    crossed = false;
+                                } else {
+                                    crossed = previous <= -prevTol &&
+                                        triggerCrossedAtRoot(
+                                            nativeEventGroups_[group].trigger, time, state.data(),
+                                            derivatives, atEndOfHorizon);
+                                }
                             }
                             if (crossed) {
                                 if (group < zeroRootStrictGroups_.size()) {
@@ -11261,6 +11637,33 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         tStartEverPopulated = everPopulatedCount();
         if (!opts.isolatedTrajectory) {
             recordHistoryPoint(opts.tStart, tStartOutputState);
+        }
+        // A strict trigger that was false at the closed endpoint of the
+        // previous stage (e.g. `time > 1` resumed at `t_start = 1`) becomes
+        // true immediately at the right limit `t_start+` once the horizon
+        // advances. Queue any such unhandled rising edge before marking
+        // `triggerHeld` from the right limit.
+        if (opts.tEnd > opts.tStart) {
+            for (std::size_t index = 0; index < nativeEvents_.size(); ++index) {
+                if (triggerRoseAt_[index] >= opts.tStart) continue;
+                const auto& event = nativeEvents_[index];
+                const bool holdsAtStart =
+                    triggerHolds(event.trigger, opts.tStart, y.data());
+                const bool holdsRight = triggerHoldsAtRightLimit(
+                    event.trigger, opts.tStart, y.data(), continuousRatesPtr,
+                    continuousSpeciesPtr);
+                if (!holdsAtStart && holdsRight) {
+                    queueEventAt(index, opts.tStart);
+                }
+            }
+            if (applyDueEvents(opts.tStart, y, continuousRatesPtr,
+                               continuousSpeciesPtr)) {
+                markCurrentPopulations();
+                recomputeContinuousRates();
+                if (!opts.isolatedTrajectory) {
+                    recordHistoryJump(opts.tStart, y);
+                }
+            }
         }
         syncTriggerHeldForAdvance(opts.tStart);
     }

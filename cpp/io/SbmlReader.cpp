@@ -9,6 +9,7 @@
 #include <map>
 #include <limits>
 #include <optional>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -2074,13 +2075,70 @@ NetReader::ParseResult SbmlReader::parse(
                 }
             }
             int functionIndex = 1;
+            struct PendingAssignmentRule {
+                const TiXmlElement* element = nullptr;
+                std::string variable;
+                std::vector<std::string> identifiers;
+            };
+            std::vector<PendingAssignmentRule> pendingRules;
+            std::unordered_map<std::string, std::size_t> ruleIndexByVar;
             for (auto* rule = rules->FirstChildElement("assignmentRule");
                  rule != nullptr;
                  rule = rule->NextSiblingElement("assignmentRule")) {
+                PendingAssignmentRule entry;
+                entry.element = rule;
+                entry.variable = attribute(rule, "variable", "group");
+                collectIdentifiers(rule->FirstChildElement("math"), entry.identifiers);
+                const std::size_t idx = pendingRules.size();
+                if (!entry.variable.empty()) {
+                    ruleIndexByVar.emplace(entry.variable, idx);
+                }
+                pendingRules.push_back(std::move(entry));
+            }
+            // Lower assignment rules in dependency order (dependencies before
+            // dependents, breaking ties by original XML order) so
+            // concentration-scaled linear species substitutions in
+            // linearRuleSubs are populated before any dependent rule consumes
+            // them, regardless of XML declaration order.
+            std::vector<std::vector<std::size_t>> dependents(pendingRules.size());
+            std::vector<std::size_t> inDegree(pendingRules.size(), 0);
+            for (std::size_t i = 0; i < pendingRules.size(); ++i) {
+                std::unordered_set<std::size_t> seenDeps;
+                for (const auto& ident : pendingRules[i].identifiers) {
+                    if (ident == pendingRules[i].variable) continue;
+                    const auto depIt = ruleIndexByVar.find(ident);
+                    if (depIt == ruleIndexByVar.end() || depIt->second == i) continue;
+                    if (seenDeps.insert(depIt->second).second) {
+                        dependents[depIt->second].push_back(i);
+                        ++inDegree[i];
+                    }
+                }
+            }
+            std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> ready;
+            for (std::size_t i = 0; i < pendingRules.size(); ++i) {
+                if (inDegree[i] == 0) ready.push(i);
+            }
+            std::vector<std::size_t> orderedRuleIndices;
+            orderedRuleIndices.reserve(pendingRules.size());
+            std::vector<bool> scheduled(pendingRules.size(), false);
+            while (!ready.empty()) {
+                const std::size_t u = ready.top();
+                ready.pop();
+                orderedRuleIndices.push_back(u);
+                scheduled[u] = true;
+                for (const std::size_t v : dependents[u]) {
+                    if (--inDegree[v] == 0) ready.push(v);
+                }
+            }
+            for (std::size_t i = 0; i < pendingRules.size(); ++i) {
+                if (!scheduled[i]) orderedRuleIndices.push_back(i);
+            }
+
+            for (const std::size_t ruleIdx : orderedRuleIndices) {
+                const auto* rule = pendingRules[ruleIdx].element;
                 const auto* ruleMath = rule->FirstChildElement("math");
-                std::vector<std::string> identifiers;
-                collectIdentifiers(ruleMath, identifiers);
-                const auto variable = attribute(rule, "variable", "group");
+                const auto& identifiers = pendingRules[ruleIdx].identifiers;
+                const auto& variable = pendingRules[ruleIdx].variable;
                 const auto emittedVariable = emitId(variable);
                 const bool referencesAssignmentRuleSpecies =
                     assignmentRuleSpecies.count(variable) != 0 ||
@@ -2158,6 +2216,7 @@ NetReader::ParseResult SbmlReader::parse(
                 }
                 for (const auto& [compId, compSize] : result.compartmentSizes) {
                     if (speciesIndices.find(compId) == speciesIndices.end() &&
+                        assignmentRuleVariables.count(compId) == 0 &&
                         result.parameters.find(emitId(compId)) == result.parameters.end()) {
                         std::ostringstream cs;
                         cs << std::setprecision(17) << compSize;

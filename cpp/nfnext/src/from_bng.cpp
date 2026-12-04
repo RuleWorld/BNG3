@@ -6816,14 +6816,18 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
     };
 
     const auto layout = RngLayout::exactSSA();
-    double time = request.start_time;
-    double next_time = std::numeric_limits<double>::infinity();
+    // Track reaction waiting times and sample comparisons in elapsed
+    // coordinates relative to request.start_time so large clock origins
+    // cannot round a future waiting time down onto an earlier sample.
+    double elapsed = 0.0;
+    double next_elapsed = std::numeric_limits<double>::infinity();
     std::size_t selected_rule = 0;
     Embedding selected_match;
     bool selected_population_rule = false;
     bool selected_mixed_lumped_rule = false;
     bool pending = false;
     for (const double sample : request.sample_times) {
+        const double sample_elapsed = sample - request.start_time;
         for (;;) {
             if (!pending) reconcilePopulationThresholds();
             if (!pending) {
@@ -7733,8 +7737,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     }
                 }
                 if (!std::isfinite(total)) refuse("nonfinite total propensity");
-                next_time = total > 0.0
-                    ? time + rng.exponential(layout.word(RngPurpose::WaitingTime, output.event_count), total)
+                next_elapsed = total > 0.0
+                    ? elapsed + rng.exponential(layout.word(RngPurpose::WaitingTime, output.event_count), total)
                     : std::numeric_limits<double>::infinity();
                 if (total > 0.0) {
                     // PERF-01 / NFN-14b: O(R) reaction selection with O(1) uniform match pick
@@ -7797,10 +7801,10 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 }
                 pending = true;
             }
-            if (next_time > sample) break;
+            if (next_elapsed > sample_elapsed) break;
             if (output.event_count >= request.max_events) refuse("event budget exhausted");
-            if (!(next_time > time)) refuse("event clock cannot advance");
-            time = next_time;
+            if (!(next_elapsed > elapsed)) refuse("event clock cannot advance");
+            elapsed = next_elapsed;
 
             const auto& rule = model.expanded_rules[selected_rule];
             if (selected_population_rule) {

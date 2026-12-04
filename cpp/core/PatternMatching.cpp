@@ -159,6 +159,16 @@ std::size_t countPatternMatches(const BNGcore::PatternGraph& pattern,
 }
 
 std::size_t countPatternMatches(const ast::SpeciesGraph& patternSpecies,
+                                const ast::SpeciesGraph& targetSpecies) {
+    if (patternSpecies.isCompartmentPrefix() &&
+        !patternSpecies.getCompartment().empty() &&
+        targetSpecies.getCompartment() != patternSpecies.getCompartment()) {
+        return 0;
+    }
+    return countPatternMatches(patternSpecies.getGraph(), targetSpecies.getGraph());
+}
+
+std::size_t countPatternMatches(const ast::SpeciesGraph& patternSpecies,
                                 const BNGcore::PatternGraph& target) {
     if (patternSpecies.isCompartmentPrefix() &&
         !patternSpecies.getCompartment().empty()) {

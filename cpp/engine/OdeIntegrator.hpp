@@ -350,6 +350,10 @@ private:
     // function is the smallest of the conjunct root functions.
     double eventRootValue(const ast::Expression& trigger, double time,
                           const double* state) const;
+    // Scale-homogeneous magnitude (|lhs| + |rhs|) of a single comparison
+    // conjunct for scale-invariant root tolerances.
+    double eventRootScale(const ast::Expression& conjunct, double time,
+                          const double* state) const;
     // The conjuncts of a trigger; a single inequality is one conjunct.
     static std::vector<const ast::Expression*> triggerConjuncts(
         const ast::Expression& trigger);

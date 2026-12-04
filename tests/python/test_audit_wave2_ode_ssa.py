@@ -546,6 +546,8 @@ simulate({method=>"ode", t_end=>2, n_steps=>4, print_functions=>1})
 
 
 def test_sbml03_delay_clamps_time_to_initial_time():
+    """SBML L3V2 Core §§3.4.6-3.4.8 / SSTS 00937: state history clamps to t0
+    while explicit clock symbols inside delay(expr, tau) evaluate at t - tau."""
     src = """begin model
 begin molecule types
   A()
@@ -564,7 +566,7 @@ begin observables
 end observables
 begin functions
   f_time() = 2 + time
-  conc_a() = A_obs / (1 + time)
+  conc_a() = A_obs / (2 + time)
   r_b() = delay(f_time(), 1.0)
   r_c() = delay(conc_a(), 1.0)
 end functions
@@ -575,14 +577,15 @@ end reaction rules
 end model
 """
     res = _parse_and_sim(src, t_end=3.0, n_steps=30, rtol=1e-9, atol=1e-11)
-    # delay(2 + time, 1) = 2 on [0, 1], 1 + t on [1, 3]
-    # B(1) = 2.0, B(2) = 2 + 2.5 = 4.5, B(3) = 2 + 6.0 = 8.0
-    assert res.observables["B_obs"][10] == pytest.approx(2.0, rel=1e-5)
-    assert res.observables["B_obs"][20] == pytest.approx(4.5, rel=1e-5)
-    assert res.observables["B_obs"][-1] == pytest.approx(8.0, rel=1e-5)
-    # delay(10 / (1 + time), 1) = 10 on [0, 1], 10/t on [1, 3] => C(3) = 10 + 10*ln(3)
+    # delay(2 + time, 1) = 2 + (t - 1) = 1 + t on [0, 3]:
+    # B(1) = 1.5, B(2) = 4.0, B(3) = 7.5 (matches SSTS 00937 / L2-04-06).
+    assert res.observables["B_obs"][10] == pytest.approx(1.5, rel=1e-5)
+    assert res.observables["B_obs"][20] == pytest.approx(4.0, rel=1e-5)
+    assert res.observables["B_obs"][-1] == pytest.approx(7.5, rel=1e-5)
+    # A_obs is held at its initial amount 10 while time shifts to t - 1:
+    # delay(10 / (2 + time), 1) = 10 / (1 + t) => C(3) = 10 * ln(4).
     assert res.observables["C_obs"][-1] == pytest.approx(
-        10.0 + 10.0 * math.log(3.0), rel=1e-4
+        10.0 * math.log(4.0), rel=1e-4
     )
 
 

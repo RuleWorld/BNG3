@@ -200,14 +200,14 @@ struct RuntimeObservable {
 
 std::size_t evaluateRuntimeObservableCount(
     const RuntimeObservable& observable,
-    const BNGcore::PatternGraph& graph,
+    const ast::SpeciesGraph& species,
     const BNGcore::Node* scopedMolecule) {
     std::size_t count = 0;
     for (std::size_t idx = 0; idx < observable.patterns.size(); ++idx) {
         const auto& pattern = observable.patterns[idx];
         const std::size_t raw = (observable.scopeKind == compile::LocalScopeKind::Species)
-            ? core::countPatternMatches(pattern, graph)
-            : core::countPatternMatchesForScopedMolecule(pattern, graph, scopedMolecule);
+            ? core::countPatternMatches(pattern, species)
+            : core::countPatternMatchesForScopedMolecule(pattern, species, scopedMolecule);
         if (observable.isSpeciesObservable) {
             if (raw > 0) {
                 ++count;
@@ -474,10 +474,10 @@ std::optional<double> evaluateLocalObservable(
             continue;
         }
         foundProduct = true;
-        const auto* productGraph = candidate.productSpeciesGraphs[productIndex];
+        const auto* productSpecies = candidate.productSpeciesGraphs[productIndex];
         if (scope->kind == compile::LocalScopeKind::Molecule) {
             BNGcore::UllmannSGIso matcher(
-                observable->scopePattern->getGraph(), *productGraph);
+                observable->scopePattern->getGraph(), productSpecies->getGraph());
             BNGcore::List<BNGcore::Map> maps;
             matcher.find_maps(maps);
             if (maps.begin() == maps.end()) return std::nullopt;
@@ -490,7 +490,7 @@ std::optional<double> evaluateLocalObservable(
                     const_cast<BNGcore::Node*>(scopePatternMolecule));
                 if (scopedMolecule == nullptr) return std::nullopt;
                 const std::size_t mappedCount = evaluateRuntimeObservableCount(
-                    *observable, *productGraph, scopedMolecule);
+                    *observable, *productSpecies, scopedMolecule);
                 if (commonMappedCount.has_value() &&
                     *commonMappedCount != mappedCount) {
                     return std::nullopt;
@@ -501,7 +501,7 @@ std::optional<double> evaluateLocalObservable(
             count += *commonMappedCount;
             continue;
         }
-        count += evaluateRuntimeObservableCount(*observable, *productGraph, nullptr);
+        count += evaluateRuntimeObservableCount(*observable, *productSpecies, nullptr);
     }
     if (!foundProduct) return std::nullopt;
     return static_cast<double>(count);
@@ -1441,7 +1441,7 @@ struct NetworkRulePlan::Impl {
                 std::size_t patternIndex,
                 std::size_t moleculeIndex,
                 const BNGcore::Node* scopedMolecule,
-                const BNGcore::PatternGraph& speciesGraph) {
+                const ast::SpeciesGraph& speciesGraph) {
                 std::ostringstream out;
                 for (const auto& observable : localObservables) {
                     if (observable.side != compile::PatternSide::Reactant)
@@ -1537,11 +1537,12 @@ struct NetworkRulePlan::Impl {
                     continue;
                   }
                   foundScopeProduct = true;
-                  const auto &productGraph = products[productIndex].getGraph();
+                  const auto &productSpecies = products[productIndex];
+                  const auto &productGraph = productSpecies.getGraph();
                   if (observable.scopeKind ==
                       compile::LocalScopeKind::Species) {
                     count += evaluateRuntimeObservableCount(
-                        observable, productGraph, nullptr);
+                        observable, productSpecies, nullptr);
                     continue;
                   }
 
@@ -1556,7 +1557,7 @@ struct NetworkRulePlan::Impl {
                   if (scopedMolecule == nullptr)
                     continue;
                   count += evaluateRuntimeObservableCount(
-                      observable, productGraph, scopedMolecule);
+                      observable, productSpecies, scopedMolecule);
                 }
                 if (!foundScopeProduct) {
                   throw std::runtime_error(
@@ -1652,7 +1653,7 @@ struct NetworkRulePlan::Impl {
             if (productFilter && !productFilter(productGraph)) continue;
             if (hooks.rejectZeroRate) {
                 ast::RateCandidateContext candidate;
-                candidate.productSpeciesGraphs.push_back(&productGraph.getGraph());
+                candidate.productSpeciesGraphs.push_back(&productGraph);
                 candidate.productPatternIndices.push_back(0);
                 if (hooks.rejectZeroRate(candidate)) continue;
             }
@@ -1712,7 +1713,7 @@ struct NetworkRulePlan::Impl {
 
             if (hooks.rejectZeroRate) {
                 ast::RateCandidateContext candidate;
-                candidate.speciesGraphs.push_back(&sourceGraph.getGraph());
+                candidate.speciesGraphs.push_back(&sourceGraph);
                 if (hooks.rejectZeroRate(candidate)) continue;
             }
 
@@ -1767,8 +1768,8 @@ struct NetworkRulePlan::Impl {
 
                 if (hooks.rejectZeroRate) {
                     ast::RateCandidateContext candidate;
-                    candidate.speciesGraphs.push_back(&graphA);
-                    candidate.speciesGraphs.push_back(&graphB);
+                    candidate.speciesGraphs.push_back(&species.get(i).getSpeciesGraph());
+                    candidate.speciesGraphs.push_back(&species.get(j).getSpeciesGraph());
                     if (hooks.rejectZeroRate(candidate)) continue;
                 }
 
@@ -1890,7 +1891,7 @@ struct NetworkRulePlan::Impl {
 
             if (hooks.rejectZeroRate) {
                 ast::RateCandidateContext candidate;
-                candidate.speciesGraphs.push_back(&sourceGraph);
+                candidate.speciesGraphs.push_back(&species.get(i).getSpeciesGraph());
                 if (hooks.rejectZeroRate(candidate)) continue;
             }
 
@@ -2071,7 +2072,7 @@ std::size_t NetworkRulePlan::expand(
             ast::RateCandidateContext candidate;
             candidate.productSpeciesGraphs.reserve(productGraphs.size());
             for (const auto& product : productGraphs) {
-                candidate.productSpeciesGraphs.push_back(&product.getGraph());
+                candidate.productSpeciesGraphs.push_back(&product);
             }
             for (std::size_t index = 0; index < productGraphs.size(); ++index) {
                 candidate.productPatternIndices.push_back(index);
