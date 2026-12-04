@@ -251,6 +251,7 @@ private:
     std::unordered_map<std::string, std::vector<double>> tfunFileStepKnotsByName_;
     std::unordered_set<std::string> timeIndexedTfunKeys_;
     std::vector<ast::Expression> clockComparisonSurfaces_;
+    std::vector<const ast::Expression*> unresolvedClockComparisonRoots_;
     mutable std::exception_ptr solverCallbackException_;
     struct StateTfunStepSpec {
         ast::Expression counter;
@@ -497,8 +498,11 @@ private:
     bool resolveTfunEntry(const std::string& tfunName, double value, double& out) const;
     void scanExpressionDelaysAndTfun(const ast::Expression& root,
                                      bool scanClockComparisons = false);
-    std::optional<double> affineClockCrossing(const ast::Expression& surface) const;
-    std::vector<double> collectAffineClockKnots() const;
+    bool solveClockComparisonCrossings(const ast::Expression& surface,
+                                       double tMin, double tMax,
+                                       std::vector<double>& outKnots) const;
+    std::vector<double> collectClockComparisonKnots(double tMin, double tMax) const;
+    void buildUnresolvedClockComparisonRoots(double tMin, double tMax);
     bool expressionDependsOnClock(const ast::Expression& expression) const;
     void buildStateTfunKnotRoots();
     double capTargetForStateTfun(double t, double target,

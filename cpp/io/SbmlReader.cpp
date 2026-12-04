@@ -482,13 +482,49 @@ std::string mathExpression(
         return args.size() == 1 ? "-" + args[0]
                                 : parenthesized(join(args, "-"));
     }
-    const std::map<std::string, std::string> binaryOperators = {
-        {"rem", "%"}, {"eq", "=="}, {"neq", "!="}, {"gt", ">"},
-        {"geq", ">="}, {"lt", "<"}, {"leq", "<="}, {"and", "&&"},
-        {"or", "||"}, {"xor", "^^"},
+    const std::map<std::string, std::string> strictBinaryOperators = {
+        {"rem", "%"}, {"neq", "!="},
     };
-    if (const auto found = binaryOperators.find(op);
-        found != binaryOperators.end() && args.size() >= 2) {
+    if (const auto found = strictBinaryOperators.find(op);
+        found != strictBinaryOperators.end()) {
+        if (args.size() != 2) {
+            throw std::runtime_error(
+                "MathML operator '" + op + "' requires exactly 2 arguments");
+        }
+        return parenthesized(args[0] + found->second + args[1]);
+    }
+    // SBML L3 Core / MathML n-ary relations are conjunctions of successive pairs:
+    // gt(a, b, c) == ((a > b) && (b > c)), not C-style chained (a > b) > c.
+    const std::map<std::string, std::string> naryRelationalOperators = {
+        {"eq", "=="}, {"gt", ">"}, {"geq", ">="}, {"lt", "<"}, {"leq", "<="},
+    };
+    if (const auto found = naryRelationalOperators.find(op);
+        found != naryRelationalOperators.end()) {
+        if (args.size() < 2) {
+            throw std::runtime_error(
+                "MathML relational operator '" + op + "' requires at least 2 arguments");
+        }
+        if (args.size() == 2) {
+            return parenthesized(args[0] + found->second + args[1]);
+        }
+        std::vector<std::string> pairs;
+        pairs.reserve(args.size() - 1);
+        for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+            pairs.push_back(parenthesized(args[i] + found->second + args[i + 1]));
+        }
+        return parenthesized(join(pairs, "&&"));
+    }
+    const std::map<std::string, std::string> naryLogicalOperators = {
+        {"and", "&&"}, {"or", "||"}, {"xor", "^^"},
+    };
+    if (const auto found = naryLogicalOperators.find(op);
+        found != naryLogicalOperators.end()) {
+        if (args.empty()) {
+            return op == "and" ? "1" : "0";
+        }
+        if (args.size() == 1) {
+            return args.front();
+        }
         return parenthesized(join(args, found->second));
     }
     if (op == "quotient" && args.size() == 2) {

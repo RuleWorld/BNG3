@@ -1269,14 +1269,15 @@ double computeScaledTypedPropensity(
         const double kh = args[1];
         const double nExp = (args.size() >= 3) ? args[2] : 1.0;
         const double sVal = hasExplicitSubstrate ? args[3] : state[reactants[0]];
-        if (!std::isfinite(sVal) || sVal <= 0.0) return 0.0;
-        const double sn = std::pow(sVal, nExp);
-        const double kn = std::pow(kh, nExp);
-        const double denom = kn + sn;
-        if (!std::isfinite(sn) || !std::isfinite(kn) || !std::isfinite(denom) || denom <= 0.0) {
+        if (!std::isfinite(sVal) || sVal <= 0.0 ||
+            !std::isfinite(vmax) || !std::isfinite(kh) || !std::isfinite(nExp)) {
             return 0.0;
         }
-        double rate = statFactor * vmax * sn / denom;
+        const double hillRate = ast::builtins::evaluateHillRate(vmax, kh, nExp, sVal);
+        if (!std::isfinite(hillRate)) {
+            return 0.0;
+        }
+        double rate = statFactor * hillRate;
         for (std::size_t i = 1; i < nReactants; ++i) {
             const double n = reactantOffsets[i];
             rate *= std::max(0.0, state[reactants[i]] - scaling * n);

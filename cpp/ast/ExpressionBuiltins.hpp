@@ -401,4 +401,30 @@ inline double evaluateMichaelisMenten4(double kcat, double Km, double St, double
 inline constexpr const char* kPiecewiseUndefinedMessage =
     "SBML piecewise expression is undefined: no branch condition matched and no otherwise branch was provided";
 
+/// Evaluate Hill(Vmax, Kh, n, S) = Vmax * S^n / (Kh^n + S^n) without intermediate
+/// underflow or overflow of S^n and Kh^n for positive S and Kh.
+inline double evaluateHillRate(double vmax, double kh, double n, double s) {
+    if (s <= 0.0) return 0.0;
+    if (std::isnan(vmax) || std::isnan(kh) || std::isnan(n) || std::isnan(s)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (kh > 0.0) {
+        if (n == 0.0) return 0.5 * vmax;
+        const double logRatio = n * (std::log(s) - std::log(kh));
+        if (std::isnan(logRatio)) return logRatio;
+        if (logRatio >= 0.0) {
+            return vmax / (1.0 + std::exp(-logRatio));
+        }
+        const double e = std::exp(logRatio);
+        return vmax * (e / (1.0 + e));
+    }
+    if (kh == 0.0) {
+        if (n > 0.0) return vmax;
+        if (n == 0.0) return 0.5 * vmax;
+        return 0.0;
+    }
+    const double sn = std::pow(s, n);
+    const double den = std::pow(kh, n) + sn;
+    return (den != 0.0) ? (vmax * sn / den) : 0.0;
+}
 } // namespace bng::ast::builtins
