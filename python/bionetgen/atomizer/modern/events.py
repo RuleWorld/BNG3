@@ -1120,7 +1120,9 @@ class _NumericParser:
                     elif function_name in {"pow", "power"} and len(arguments) == 2:
                         value = arguments[0] ** arguments[1]
                     elif function_name == "root" and len(arguments) == 2:
-                        value = arguments[1] ** (1 / arguments[0])
+                        from .math_builtins import evaluate_real_root
+
+                        value = evaluate_real_root(arguments[0], arguments[1])
                     elif function_name == "sec" and len(arguments) == 1:
                         value = 1 / math.cos(arguments[0])
                     elif function_name == "csc" and len(arguments) == 1:

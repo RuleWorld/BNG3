@@ -960,8 +960,26 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
     const std::vector<double> targetTimes = plaOutputTimes(opts);
     const double tStart = opts.tStart;
     const double tEnd = opts.tEnd;
-    const double minTauFloor = 1e-15 * std::max(1.0, std::abs(tEnd - tStart));
-    const double maxPostTau = std::max(std::abs(tEnd - tStart), 1.0);
+    const double totalSpan = tEnd - tStart;
+    std::vector<double> targetElapsed;
+    targetElapsed.reserve(targetTimes.size());
+    if (!opts.sampleTimes.empty()) {
+        for (const double sampleTime : targetTimes) {
+            targetElapsed.push_back(sampleTime - tStart);
+        }
+    } else if (totalSpan == 0.0) {
+        targetElapsed.push_back(0.0);
+    } else {
+        for (std::size_t step = 0; step <= opts.nSteps; ++step) {
+            targetElapsed.push_back(
+                step == opts.nSteps
+                    ? totalSpan
+                    : totalSpan * (static_cast<double>(step) /
+                                   static_cast<double>(opts.nSteps)));
+        }
+    }
+    const double minTauFloor = 1e-15 * std::max(1.0, std::abs(totalSpan));
+    const double maxPostTau = std::max(std::abs(totalSpan), 1.0);
     const bool useEpsPostcheck =
         config.checkType == PlaConfig::CheckType::PreEps ||
         config.checkType == PlaConfig::CheckType::PostEps;
@@ -1448,14 +1466,17 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
     std::vector<double> firings(compiledRxns_.size(), 0.0);
     std::vector<bool> alreadyES(compiledRxns_.size(), false);
 
-    double t = tStart;
+    // Advance the simulation clock in elapsed coordinates relative to tStart
+    // so large absolute clock origins (e.g. t_start = 1e16) never lose
+    // floating-point resolution on waiting times, leaps, or output intervals.
+    double elapsed = 0.0;
     bool systemInactive = false;
     bool hitStopCondition = false;
     double postTau = 0.0;
     bool hasPostTau = false;
 
-    if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
-        result.timePoints.push_back(t);
+    if (stopIfExpr.has_value() && stopConditionMet(tStart, state)) {
+        result.timePoints.push_back(tStart);
         result.concentrations.push_back(state);
         updateObservables(state, obsValues);
         result.observables.push_back(obsValues);
@@ -1465,8 +1486,9 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
 
     for (std::size_t outIdx = 0; outIdx < targetTimes.size(); ++outIdx) {
         const double nextOutputTime = targetTimes[outIdx];
+        const double nextOutputElapsed = targetElapsed[outIdx];
 
-        while (!systemInactive && !hitStopCondition && t < nextOutputTime) {
+        while (!systemInactive && !hitStopCondition && elapsed < nextOutputElapsed) {
             computeStepPropensities(state, a);
 
             const double a0 = computeTotalPropensity(a);
@@ -1475,11 +1497,11 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             }
             if (a0 <= 0.0) {
                 systemInactive = true;
-                t = tEnd;
+                elapsed = totalSpan;
                 break;
             }
 
-            const double maxTau = nextOutputTime - t;
+            const double maxTau = nextOutputElapsed - elapsed;
             double trialTau = 0.0;
             if (config.fixedTau > 0.0) {
                 trialTau = config.fixedTau;
@@ -1490,7 +1512,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             }
             if (!std::isfinite(trialTau) || trialTau <= 0.0) {
                 systemInactive = true;
-                t = tEnd;
+                elapsed = totalSpan;
                 break;
             }
 
@@ -1512,12 +1534,12 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     ? stepExactSsa(state, a, a0, maxTau, dtTaken)
                     : stepExactMnrm(state, a, maxTau, dtTaken);
                 if (!fired) {
-                    t = nextOutputTime;
+                    elapsed = nextOutputElapsed;
                     break;
                 }
-                t += dtTaken;
+                elapsed += dtTaken;
                 hasPostTau = false;
-                if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
+                if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
                     hitStopCondition = true;
                     break;
                 }
@@ -1574,9 +1596,9 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                         }
                     }
                     applySingleReaction(state, esRxn);
-                    t += tau;
+                    elapsed += tau;
                     hasPostTau = false;
-                    if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
+                    if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
                         hitStopCondition = true;
                         break;
                     }
@@ -1587,7 +1609,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                         consumeNoFiringInterval(r, a[r] * maxTau);
                     }
                 }
-                t = nextOutputTime;
+                elapsed = nextOutputElapsed;
                 break;
             }
 
@@ -1657,12 +1679,12 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     ? stepExactSsa(state, a, a0, maxTau, dtTaken)
                     : stepExactMnrm(state, a, maxTau, dtTaken);
                 if (!fired) {
-                    t = nextOutputTime;
+                    elapsed = nextOutputElapsed;
                     break;
                 }
-                t += dtTaken;
+                elapsed += dtTaken;
                 hasPostTau = false;
-                if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
+                if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
                     hitStopCondition = true;
                     break;
                 }
@@ -1701,14 +1723,14 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             }
 
             clampNegatives(state);
-            t += tau;
-            if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
+            elapsed += tau;
+            if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
                 hitStopCondition = true;
                 break;
             }
         }
 
-        const double recordTime = hitStopCondition ? t : nextOutputTime;
+        const double recordTime = hitStopCondition ? (tStart + elapsed) : nextOutputTime;
         result.timePoints.push_back(recordTime);
         result.concentrations.push_back(state);
         updateObservables(state, obsValues);

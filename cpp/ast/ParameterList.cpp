@@ -2,6 +2,7 @@
 
 #include "ExpressionBuiltins.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -18,6 +19,9 @@ void ParameterList::add(Parameter parameter) {
     const auto existing = indexByName_.find(name);
     if (existing != indexByName_.end()) {
         parameters_[existing->second] = std::move(parameter);
+        if (existing->second < versions_.size()) {
+            ++versions_[existing->second];
+        }
         if (existing->second < valuesStale_.size()) {
             valuesStale_[existing->second] = true;
         }
@@ -26,6 +30,7 @@ void ParameterList::add(Parameter parameter) {
 
     indexByName_[name] = parameters_.size();
     parameters_.push_back(std::move(parameter));
+    versions_.push_back(1);
     timeDependent_.push_back(kUnknown);
     valuesStale_.push_back(true);
 }
@@ -199,6 +204,24 @@ const Parameter& ParameterList::get(const std::string& name) const {
         throw std::runtime_error("Unknown parameter '" + name + "'");
     }
     return parameters_[iter->second];
+}
+
+std::uint64_t ParameterList::version(const std::string& name) const {
+    const auto iter = indexByName_.find(name);
+    if (iter == indexByName_.end() || iter->second >= versions_.size()) {
+        return 0;
+    }
+    return versions_[iter->second];
+}
+
+void ParameterList::bumpVersionsAtLeast(const ParameterList& baseline) {
+    if (versions_.size() < parameters_.size()) {
+        versions_.resize(parameters_.size(), 1);
+    }
+    for (std::size_t i = 0; i < parameters_.size(); ++i) {
+        const std::uint64_t baseVer = baseline.version(parameters_[i].getName());
+        versions_[i] = std::max(versions_[i], baseVer) + 1;
+    }
 }
 
 const std::vector<Parameter>& ParameterList::all() const {

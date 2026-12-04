@@ -14,6 +14,8 @@ public:
     void add(Parameter parameter);
     bool contains(const std::string& name) const;
     const Parameter& get(const std::string& name) const;
+    std::uint64_t version(const std::string& name) const;
+    void bumpVersionsAtLeast(const ParameterList& baseline);
     const std::vector<Parameter>& all() const;
     std::vector<Parameter>& all();
     std::size_t size() const;
@@ -59,6 +61,7 @@ private:
     mutable std::vector<bool> valuesStale_;
 
     mutable std::vector<Parameter> parameters_;
+    std::vector<std::uint64_t> versions_;
     std::unordered_map<std::string, std::size_t> indexByName_;
 };
 
