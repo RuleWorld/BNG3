@@ -2267,7 +2267,7 @@ NetReader::ParseResult SbmlReader::parse(
                 }
                 if (fixedSpeciesIds.count(rSp) != 0 || fixedSpeciesIds.count(pSp) != 0 ||
                     assignmentRuleSpecies.count(rSp) != 0 || assignmentRuleSpecies.count(pSp) != 0) {
-                    failFast("boundary, constant, or rule-assigned fast species");
+                    failFast("fixed or rule-assigned fast species");
                 }
                 if (speciesToFastPair.count(rSp) != 0 || speciesToFastPair.count(pSp) != 0) {
                     failFast("coupled multi-reaction fast subsystem");
