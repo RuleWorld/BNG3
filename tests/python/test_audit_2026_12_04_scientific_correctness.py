@@ -212,16 +212,22 @@ def _write_assignment_order_sbml(
 
 
 @pytest.mark.parametrize("order", ["dependency-first", "dependency-last"])
-def test_d04_01_native_sbml_assignment_rule_order_concentration(tmp_path: Path, order: str):
+def test_d04_01_native_sbml_assignment_rule_order_concentration(
+    tmp_path: Path, order: str
+):
     rules = [
         ("q", "<ci>A</ci>"),
         ("r", "<apply><plus/><ci>q</ci><cn>1</cn></apply>"),
     ]
     if order == "dependency-last":
         rules.reverse()
-    source = _write_assignment_order_sbml(tmp_path / "model.xml", rules, compartment_size=4.0)
+    source = _write_assignment_order_sbml(
+        tmp_path / "model.xml", rules, compartment_size=4.0
+    )
     cdat = _native_sbml_cdat(source, t_end=1.0, n_steps=4)
-    np.testing.assert_allclose(cdat[:, -1], np.linspace(0.0, 4.0, 5), rtol=1e-8, atol=1e-11)
+    np.testing.assert_allclose(
+        cdat[:, -1], np.linspace(0.0, 4.0, 5), rtol=1e-8, atol=1e-11
+    )
 
 
 def test_d04_01_native_sbml_multi_hop_reversed_assignment_chain(tmp_path: Path):
@@ -234,7 +240,9 @@ def test_d04_01_native_sbml_multi_hop_reversed_assignment_chain(tmp_path: Path):
         tmp_path / "chain.xml", rules, compartment_size=4.0, flux_var="s"
     )
     cdat = _native_sbml_cdat(source, t_end=1.0, n_steps=4)
-    np.testing.assert_allclose(cdat[:, -1], np.linspace(0.0, 6.0, 5), rtol=1e-8, atol=1e-11)
+    np.testing.assert_allclose(
+        cdat[:, -1], np.linspace(0.0, 6.0, 5), rtol=1e-8, atol=1e-11
+    )
 
 
 def test_d04_01_native_sbml_unit_volume_and_substance_controls(tmp_path: Path):
@@ -379,11 +387,14 @@ def test_d04_03_dde_time_rescaling_and_short_delay_history(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("multiplier_str,threshold_str", [
-    ("1", "0.731"),
-    ("1e15", "731e12"),
-    ("1e-15", "731e-18"),
-])
+@pytest.mark.parametrize(
+    "multiplier_str,threshold_str",
+    [
+        ("1", "0.731"),
+        ("1e15", "731e12"),
+        ("1e-15", "731e-18"),
+    ],
+)
 @pytest.mark.parametrize("steps", [1, 4])
 @pytest.mark.parametrize("dae", [False, True])
 @pytest.mark.parametrize("swap_priority", [False, True])
@@ -423,9 +434,7 @@ def test_d04_04_distinct_close_events_preserve_chronological_order():
     # Clock event fires at 0.731 (priority 1); state event fires genuinely later
     # at 0.731001 (priority 2). Chronological order must put clock first -> Y=4.
     events = _event("clock", "time >= 0.731", "Y = 2*Y + 1", priority=1)
-    events += _event(
-        "state", "1e15*X >= 731001e9", "Y = 3*Y + 1", priority=2
-    )
+    events += _event("state", "1e15*X >= 731001e9", "Y = 3*Y + 1", priority=2)
     source = _bngl(
         "A()\nB()",
         "A() 0\nB() 0",
@@ -470,7 +479,9 @@ def test_d04_05_polynomial_and_factored_clock_pulse(method: str, guard: str):
 # ---------------------------------------------------------------------------
 
 
-def _write_delay_sbml(path: Path, kinetic_law_math: str, *, include_a: bool = False) -> Path:
+def _write_delay_sbml(
+    path: Path, kinetic_law_math: str, *, include_a: bool = False
+) -> Path:
     extra_species = (
         '<species id="A" compartment="V" initialAmount="2" '
         'hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>'
@@ -624,7 +635,9 @@ def test_d04_08_nfnext_ensemble_matches_shifted_origin_and_exponential_law():
     base_counts = np.zeros(len(offsets))
     shift_counts = np.zeros(len(offsets))
     for seed in range(1, n_runs + 1):
-        b = cpp.simulate_nfnext(model, sample_times=offsets, seed=seed)["observables"]["P"]
+        b = cpp.simulate_nfnext(model, sample_times=offsets, seed=seed)["observables"][
+            "P"
+        ]
         s = cpp.simulate_nfnext(
             model,
             t_start=1e16,
@@ -665,9 +678,9 @@ def test_d04_09_single_substrate_mm_poisson_births(method: str, constant: str):
     simulate = cpp.simulate_ssa if method == "ssa" else cpp.simulate_psa
     totals = [
         float(
-            simulate(model, network, t_end=1.0, n_steps=1, seed=seed)["observables"]["X"][
-                -1
-            ]
+            simulate(model, network, t_end=1.0, n_steps=1, seed=seed)["observables"][
+                "X"
+            ][-1]
         )
         for seed in range(12001, 12129)
     ]

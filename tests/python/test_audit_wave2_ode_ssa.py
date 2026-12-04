@@ -584,9 +584,7 @@ end model
     assert res.observables["B_obs"][-1] == pytest.approx(7.5, rel=1e-5)
     # A_obs is held at its initial amount 10 while time shifts to t - 1:
     # delay(10 / (2 + time), 1) = 10 / (1 + t) => C(3) = 10 * ln(4).
-    assert res.observables["C_obs"][-1] == pytest.approx(
-        10.0 * math.log(4.0), rel=1e-4
-    )
+    assert res.observables["C_obs"][-1] == pytest.approx(10.0 * math.log(4.0), rel=1e-4)
 
 
 def test_ode12_small_dynamic_delay_interpolates_accurately():

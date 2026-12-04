@@ -4995,7 +4995,7 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
             [&](const ast::Expression& delayedExpression, double delayedTime) {
                 // SBML L3V2 Core Sec. 3.4.6-3.4.8: for t - tau <= t0, state
                 // and historical parameter lookup clamps to the initial t0
-                // boundary, while the expression's own clock symbol evaluates
+                // limit, while the expression's own clock symbol evaluates
                 // at the requested historical time t - tau.
                 const double clampedTime = std::max(historyStart, delayedTime);
                 std::vector<double> delayedState;
