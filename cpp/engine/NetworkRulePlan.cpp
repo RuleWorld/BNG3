@@ -185,6 +185,7 @@ struct RuntimeObservable {
     std::size_t observableIndex = 0;
     bool isSpeciesObservable = false;
     bool speciesCountUnique = false;
+    bool moleculesCountUnique = false;
     std::string localScopeName;
   compile::PatternSide side = compile::PatternSide::Reactant;
   std::size_t patternIndex = 0;
@@ -193,6 +194,7 @@ struct RuntimeObservable {
     std::optional<std::size_t> inputPatternIndex;
   std::optional<std::size_t> inputMoleculeOccurrence;
   std::vector<ast::SpeciesGraph> patterns;
+  std::vector<std::size_t> patternAutomorphisms;
   std::optional<ast::SpeciesGraph> scopePattern;
 };
 
@@ -201,7 +203,8 @@ std::size_t evaluateRuntimeObservableCount(
     const BNGcore::PatternGraph& graph,
     const BNGcore::Node* scopedMolecule) {
     std::size_t count = 0;
-    for (const auto& pattern : observable.patterns) {
+    for (std::size_t idx = 0; idx < observable.patterns.size(); ++idx) {
+        const auto& pattern = observable.patterns[idx];
         const std::size_t raw = (observable.scopeKind == compile::LocalScopeKind::Species)
             ? core::countPatternMatches(pattern, graph)
             : core::countPatternMatchesForScopedMolecule(pattern, graph, scopedMolecule);
@@ -210,6 +213,17 @@ std::size_t evaluateRuntimeObservableCount(
                 ++count;
                 if (observable.speciesCountUnique) break;
             }
+        } else if (observable.moleculesCountUnique &&
+                   observable.scopeKind == compile::LocalScopeKind::Species) {
+            const std::size_t automorphisms = observable.patternAutomorphisms[idx];
+            if (raw % automorphisms != 0) {
+                throw std::runtime_error(
+                    "observable '" + observable.name + "': match count " +
+                    std::to_string(raw) + " is not divisible by the pattern's "
+                    "automorphism count " + std::to_string(automorphisms) +
+                    "; CountUnique cannot produce an exact value");
+            }
+            count += raw / automorphisms;
         } else {
             count += raw;
         }
@@ -260,9 +274,18 @@ std::vector<RuntimeObservable> lowerLocalObservableDependencies(
         runtime.name = observable->name;
         runtime.observableIndex = key.observableIndex;
         runtime.isSpeciesObservable = (observable->kind == compile::ObservableKind::Species);
-        const auto spOpt = model.metadata().options.find("SpeciesObservables");
-        runtime.speciesCountUnique =
-            (spOpt != model.metadata().options.end() && spOpt->second == "CountUnique");
+        const auto readCountUnique = [&model](const std::string& optionKey) {
+            const auto found = model.metadata().options.find(optionKey);
+            if (found == model.metadata().options.end() || found->second == "CountAll") {
+                return false;
+            }
+            if (found->second == "CountUnique") return true;
+            throw std::runtime_error(
+                "unsupported " + optionKey + " value '" + found->second +
+                "' (expected 'CountUnique' or 'CountAll')");
+        };
+        runtime.speciesCountUnique = readCountUnique("SpeciesObservables");
+        runtime.moleculesCountUnique = readCountUnique("MoleculesObservables");
         runtime.localScopeName = key.localScopeName;
     runtime.side = key.side;
     runtime.patternIndex = key.patternIndex;
@@ -297,6 +320,7 @@ std::vector<RuntimeObservable> lowerLocalObservableDependencies(
           direction.productPatterns[key.patternIndex], context);
     }
     runtime.patterns.reserve(observable->terms.size());
+    runtime.patternAutomorphisms.reserve(observable->terms.size());
         for (const auto& term : observable->terms) {
             // Local functions evaluate ordinary pattern counts. Stoichiometric
             // comparison terms (R==2, R>=3, ...) require separate boolean/count
@@ -308,8 +332,20 @@ std::vector<RuntimeObservable> lowerLocalObservableDependencies(
                     "', which is not yet representable by the compiled network "
                     "local-rate fingerprint");
             }
-            runtime.patterns.push_back(
-                compile::lowerPatternToSpeciesGraph(term.pattern, context));
+            auto lowered = compile::lowerPatternToSpeciesGraph(term.pattern, context);
+            std::size_t automorphisms = 1;
+            if (!runtime.isSpeciesObservable && runtime.moleculesCountUnique &&
+                runtime.scopeKind == compile::LocalScopeKind::Species) {
+                automorphisms = core::countExactPatternAutomorphisms(lowered.getGraph());
+                if (automorphisms == 0) {
+                    throw std::runtime_error(
+                        "observable '" + observable->name +
+                        "': pattern has no self-embedding, so its automorphism "
+                        "count cannot be established for CountUnique");
+                }
+            }
+            runtime.patterns.push_back(std::move(lowered));
+            runtime.patternAutomorphisms.push_back(automorphisms);
         }
         result.push_back(std::move(runtime));
     }

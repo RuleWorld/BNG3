@@ -1214,7 +1214,18 @@ begin seed species
 end seed species
 )");
 
-    engine::NetworkGenerator generator(*model);
+    auto seedModel = parser::parseModel(R"(
+begin parameters
+    dynamicAmount 1
+end parameters
+begin molecule types
+    S(c~R)
+end molecule types
+begin seed species
+    S(c~R) dynamicAmount
+end seed species
+)");
+    engine::NetworkGenerator generator(*seedModel);
     auto network = generator.generateNative();
     REQUIRE(network.species.size() == 1);
     auto constantGraph = network.species.get(0).getSpeciesGraph();

@@ -779,22 +779,40 @@ def _eval_expr(
                     "michaelis_menten requires at least 2 arguments with substrate"
                 )
         elif builtin in ("hill", "Hill"):
-            if len(args) >= 4:
-                Vmax, Kh, n, S = args[0], args[1], args[2], args[3]
-                safe_S = jnp.where(S > 0.0, S, jnp.ones_like(S))
+
+            def _eval_hill(Vmax, Kh, n, S):
+                zero = jnp.asarray(0.0, dtype=dtype)
+                half = jnp.asarray(0.5, dtype=dtype)
+                one = jnp.asarray(1.0, dtype=dtype)
+                s_pos = S > zero
+                kh_pos = Kh > zero
+                kh_zero = Kh == zero
+                safe_S = jnp.where(s_pos, S, one)
+                safe_Kh = jnp.where(kh_pos, Kh, one)
+                log_ratio = n * (jnp.log(safe_S) - jnp.log(safe_Kh))
+                pos_kh_val = jnp.where(
+                    n == zero, half * Vmax, Vmax * jax.nn.sigmoid(log_ratio)
+                )
+                zero_kh_val = jnp.where(
+                    n > zero, Vmax, jnp.where(n == zero, half * Vmax, zero)
+                )
+                safe_neg_Kh = jnp.where(Kh < zero, Kh, one)
                 Sn = safe_S**n
-                Khn = Kh**n
-                raw = _safe_div_jax(Vmax * Sn, Khn + Sn, dtype)
-                return jnp.where(S > 0.0, raw, 0.0)
+                Khn = safe_neg_Kh**n
+                neg_kh_val = _safe_div_jax(Vmax * Sn, Khn + Sn, dtype)
+                val = jnp.where(
+                    kh_pos, pos_kh_val, jnp.where(kh_zero, zero_kh_val, neg_kh_val)
+                )
+                return jnp.where(s_pos, val, zero)
+
+            if len(args) >= 4:
+                return _eval_hill(args[0], args[1], args[2], args[3])
             elif len(args) in (2, 3) and rxn_reactant_vals:
                 Vmax = args[0]
                 Kh = args[1]
                 n = args[2] if len(args) >= 3 else jnp.asarray(1.0, dtype=dtype)
                 S = rxn_reactant_vals[0]
-                safe_S = jnp.where(S > 0.0, S, jnp.ones_like(S))
-                Sn = safe_S**n
-                Khn = Kh**n
-                raw = _safe_div_jax(Vmax * Sn, Khn + Sn, dtype)
+                raw = _eval_hill(Vmax, Kh, n, S)
                 smooth = jnp.where(n <= 0.0, S / (S + 1e-9), 1.0)
                 val = jnp.where(S > 0.0, smooth * raw, 0.0)
                 for extra_r in rxn_reactant_vals[1:]:

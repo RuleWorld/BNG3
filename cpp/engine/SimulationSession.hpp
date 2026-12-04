@@ -23,8 +23,16 @@ struct SimulationSession {
 
     struct PendingCompletion {
         double time = 0.0;
+        double origin = 0.0;
+        double offset = 0.0;
         std::size_t reaction = 0;
         std::uint64_t order = 0;
+
+        // Return completion time relative to `segmentOrigin` without losing
+        // waiting-time precision when the clock origin is large.
+        double localOffset(double segmentOrigin) const {
+            return (origin - segmentOrigin) + offset;
+        }
     };
 
     struct PendingNativeEvent {
