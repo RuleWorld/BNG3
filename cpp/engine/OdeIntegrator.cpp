@@ -3745,6 +3745,32 @@ void OdeIntegrator::compileGroups() {
     };
     const bool moleculesCountUnique = readCountUnique("MoleculesObservables");
     const bool speciesCountUnique = readCountUnique("SpeciesObservables");
+    std::unordered_set<std::string> populationTypeNames;
+    for (const auto& mt : model_.getMoleculeTypes()) {
+        if (mt.isPopulation()) {
+            populationTypeNames.insert(mt.getName());
+        }
+    }
+    const auto graphHasPopulationMolecule = [&](const BNGcore::PatternGraph& g) -> bool {
+        if (populationTypeNames.empty()) return false;
+        const auto& bondTypeName = BNGcore::BOND_NODE_TYPE.get_type_name();
+        for (auto it = g.begin(); it != g.end(); ++it) {
+            const auto& node = **it;
+            if (node.get_type().get_type_name() == bondTypeName) continue;
+            bool isComp = false;
+            for (auto edge = node.edges_in_begin(); edge != node.edges_in_end(); ++edge) {
+                if ((*edge)->get_type().get_type_name() != bondTypeName) {
+                    isComp = true;
+                    break;
+                }
+            }
+            if (isComp) continue;
+            if (populationTypeNames.count(node.get_type().get_type_name()) > 0) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     struct CachedObservablePattern {
         BNGcore::PatternGraph graph;
@@ -3753,6 +3779,7 @@ void OdeIntegrator::compileGroups() {
         bool hasMoleculeCompartment = false;
         bool isCompartmentPrefix = false;
         std::size_t automorphisms = 0;  // 0 = not computed yet
+        bool targetsPopulation = false;
     };
     struct ParsedPatternInfo {
         CachedObservablePattern* cached;
@@ -3883,9 +3910,10 @@ void OdeIntegrator::compileGroups() {
                             }
                         }
                     }
+                    const bool targetsPopulation = graphHasPopulationMolecule(graph);
                     cacheIt = parsedObservableCache.emplace(
                         cleanPattern,
-                        CachedObservablePattern {std::move(graph), std::move(compartment), std::move(surfaceComp), hasMolComp, isCompPrefix, 0})
+                        CachedObservablePattern {std::move(graph), std::move(compartment), std::move(surfaceComp), hasMolComp, isCompPrefix, 0, targetsPopulation})
                                   .first;
                 }
 
@@ -3914,9 +3942,16 @@ void OdeIntegrator::compileGroups() {
         // Match each pattern against all species
         for (std::size_t speciesIndex = 0; speciesIndex < network_.species.size(); ++speciesIndex) {
             std::size_t weight = 0;
+            const auto& targetGraph = network_.species.get(speciesIndex).getSpeciesGraph().getGraph();
+            const bool speciesIsPopulation =
+                observable.getType() == "Species" &&
+                graphHasPopulationMolecule(targetGraph);
 
             for (const auto& parsedPattern : parsedPatterns) {
                 const auto& cached = *parsedPattern.cached;
+                if (speciesIsPopulation && !cached.targetsPopulation) {
+                    continue;
+                }
                 const auto& pattern = cached.graph;
 
                 // Compartment matching strategy:
@@ -3941,7 +3976,6 @@ void OdeIntegrator::compileGroups() {
                 // Count matches using the shared BNGL pattern matcher (enforcing
                 // node states, structural roles, per-molecule compartments, and
                 // exact bond-cardinality semantics for !1 vs !+ vs !?).
-                const auto& targetGraph = network_.species.get(speciesIndex).getSpeciesGraph().getGraph();
                 const std::size_t matchCount = compartmentMatches
                     ? bng::core::countPatternMatches(pattern, targetGraph)
                     : 0;
@@ -6213,7 +6247,7 @@ void OdeIntegrator::pruneNonPersistentEvents(
     double time, const std::vector<double>& state, bool rightLimit,
     const std::vector<double>* continuousRates,
     const std::vector<bool>* continuousSpecies) {
-    const double timeTolerance = periodicEventClocks_.empty() ? 1e-12 : 0.0;
+    constexpr double timeTolerance = 0.0;
     pendingEvents_.erase(
         std::remove_if(
             pendingEvents_.begin(), pendingEvents_.end(),
@@ -6245,7 +6279,7 @@ void OdeIntegrator::pruneNonPersistentAtRightLimit(
     double time, const std::vector<double>& state,
     const std::vector<double>& derivatives) {
     if (pendingEvents_.empty()) return;
-    const double timeTolerance = periodicEventClocks_.empty() ? 1e-12 : 0.0;
+    constexpr double timeTolerance = 0.0;
     pendingEvents_.erase(
         std::remove_if(
             pendingEvents_.begin(), pendingEvents_.end(),
@@ -6644,9 +6678,11 @@ bool OdeIntegrator::applyDueEvents(
     const std::vector<bool>* continuousSpecies,
     double algebraicTolerance) {
     bool applied = false;
-    // Calendar crossings and zero-delay cascades share exact represented
-    // instants. They need no solver-root localization tolerance.
-    const double timeTolerance = periodicEventClocks_.empty() ? 1e-12 : 0.0;
+    // Preserve represented calendar deadlines and use priority only within a
+    // single execution instant. Root localization applies its own tolerance
+    // before scheduling; collapsing distinct deadlines here can fire a delayed
+    // event early or invert priority ordering.
+    constexpr double timeTolerance = 0.0;
     const double resolvedAlgebraicTol =
         algebraicTolerance > 0.0 ? algebraicTolerance : 1e-12;
     constexpr std::size_t kMaxSameInstantEventCascades = 10000;
@@ -6924,9 +6960,13 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
                     "continue_simulation requires reaction delays to remain constant");
             }
         }
-        // If the caller mutated a model parameter via set_parameter() between
-        // segments, drop the stale event override so the new model value takes
-        // effect instead of being shadowed by prior eventParameterValues.
+        // If the caller mutated a model parameter via set_parameter() /
+        // setParameter() / resetParameters() between segments, drop the stale
+        // event override so the new model value takes effect instead of being
+        // shadowed by prior eventParameterValues. Use explicit parameter edit
+        // versions and exact value comparison rather than an absolute 1e-12
+        // gate so small finite edits and edits restoring the original value
+        // are never silently discarded.
         for (const auto& assignedName : eventAssignedParameterNames_) {
             const auto evIt = working.eventParameterValues.find(assignedName);
             const std::string baselineKey = std::string(kParamBaselinePrefix) + assignedName;
@@ -6937,32 +6977,50 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
                 }
                 continue;
             }
-            if (baseIt != working.eventParameterValues.end() &&
-                model_.getParameters().contains(assignedName)) {
-                try {
-                    const double currentModelVal =
-                        model_.getParameters().evaluate(assignedName, options.tStart);
-                    const bool changed =
-                        std::isnan(currentModelVal) != std::isnan(baseIt->second) ||
-                        std::abs(currentModelVal - baseIt->second) > 1e-12;
-                    if (changed) {
-                        working.eventParameterValues.erase(evIt);
+            if (model_.getParameters().contains(assignedName)) {
+                bool changed = false;
+                const auto verIt = working.parameterVersions.find(assignedName);
+                const std::uint64_t currentVersion =
+                    model_.getParameters().version(assignedName);
+                if (verIt != working.parameterVersions.end() &&
+                    currentVersion != verIt->second) {
+                    changed = true;
+                }
+                if (!changed && baseIt != working.eventParameterValues.end()) {
+                    try {
+                        const double currentModelVal =
+                            model_.getParameters().evaluate(assignedName, options.tStart);
+                        changed =
+                            std::isnan(currentModelVal) != std::isnan(baseIt->second) ||
+                            currentModelVal != baseIt->second;
+                    } catch (...) {}
+                }
+                if (changed) {
+                    working.eventParameterValues.erase(evIt);
+                    if (baseIt != working.eventParameterValues.end()) {
                         working.eventParameterValues.erase(baseIt);
-                        hasParameterIntervention = true;
                     }
-                } catch (...) {}
+                    hasParameterIntervention = true;
+                }
             }
         }
         if (!working.history.empty()) {
             const auto& previousParameters = working.history.back().parameters;
             for (const auto& parameter : model_.getParameters().all()) {
+                const auto verIt = working.parameterVersions.find(parameter.getName());
+                if (verIt != working.parameterVersions.end() &&
+                    model_.getParameters().version(parameter.getName()) != verIt->second) {
+                    hasParameterIntervention = true;
+                    break;
+                }
                 try {
                     const double current = evaluateParameterWithEventState(
                         parameter.getName(), options.tStart,
                         working.eventParameterValues);
                     const auto previous = previousParameters.find(parameter.getName());
                     if (previous != previousParameters.end() &&
-                        std::abs(previous->second - current) > 1e-12) {
+                        (std::isnan(previous->second) != std::isnan(current) ||
+                         previous->second != current)) {
                         hasParameterIntervention = true;
                         break;
                     }
@@ -6979,7 +7037,8 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
                                 comp, options.tStart, working.state.data(),
                                 working.eventParameterValues);
                         } catch (...) {}
-                        if (std::abs(previous->second - currentVol) > 1e-12) {
+                        if (std::isnan(previous->second) != std::isnan(currentVol) ||
+                            previous->second != currentVol) {
                             hasParameterIntervention = true;
                             break;
                         }
@@ -6988,27 +7047,49 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
             }
         }
         std::vector<double> networkState(nSpecies_);
+        std::vector<bool> speciesExplicitlyChanged(nSpecies_, false);
+        bool anySpeciesExplicitlyChanged = false;
         bool networkDiffers = false;
         bool networkIsOriginal = working.initialState.size() == nSpecies_;
-        bool networkWasExplicitlyChanged = false;
         for (std::size_t i = 0; i < nSpecies_; ++i) {
             networkState[i] = network_.species.get(i).getAmount();
+            const bool versionChanged =
+                working.networkAmountVersions.size() == nSpecies_ &&
+                network_.species.get(i).getAmountVersion() !=
+                    working.networkAmountVersions[i];
+            speciesExplicitlyChanged[i] = versionChanged;
+            anySpeciesExplicitlyChanged = anySpeciesExplicitlyChanged || versionChanged;
             networkDiffers = networkDiffers ||
-                std::abs(networkState[i] - working.state[i]) > 1e-12;
+                (std::isnan(networkState[i]) != std::isnan(working.state[i]) ||
+                 networkState[i] != working.state[i]);
             networkIsOriginal = networkIsOriginal &&
-                std::abs(networkState[i] - working.initialState[i]) <= 1e-12;
-            networkWasExplicitlyChanged = networkWasExplicitlyChanged ||
-                (working.networkAmountVersions.size() == nSpecies_ &&
-                 network_.species.get(i).getAmountVersion() !=
-                     working.networkAmountVersions[i]);
+                !(std::isnan(networkState[i]) != std::isnan(working.initialState[i]) ||
+                  networkState[i] != working.initialState[i]);
         }
-        if (networkDiffers &&
-            (networkWasExplicitlyChanged || !networkIsOriginal)) {
+        if (anySpeciesExplicitlyChanged) {
+            std::vector<double> mergedState = working.state;
+            bool stateChanged = false;
+            for (std::size_t i = 0; i < nSpecies_; ++i) {
+                if (!speciesExplicitlyChanged[i]) continue;
+                if (std::isnan(networkState[i]) != std::isnan(mergedState[i]) ||
+                    networkState[i] != mergedState[i]) {
+                    stateChanged = true;
+                }
+                mergedState[i] = networkState[i];
+            }
+            if (stateChanged) {
+                hasNetworkIntervention = true;
+                stateBeforeIntervention = working.state;
+                stateAfterIntervention = mergedState;
+                working.state = std::move(mergedState);
+            }
+        } else if (networkDiffers && !networkIsOriginal) {
             hasNetworkIntervention = true;
             stateBeforeIntervention = working.state;
             stateAfterIntervention = networkState;
-            working.state = networkState;
-        } else if (hasParameterIntervention) {
+            working.state = std::move(networkState);
+        }
+        if (!hasNetworkIntervention && hasParameterIntervention) {
             stateBeforeIntervention = working.state;
         }
         if ((hasNetworkIntervention || hasParameterIntervention) &&
@@ -7042,6 +7123,11 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
             working.initialState[i] = working.state[i];
             working.networkAmountVersions[i] =
                 network_.species.get(i).getAmountVersion();
+        }
+        working.parameterVersions.clear();
+        for (const auto& parameter : model_.getParameters().all()) {
+            working.parameterVersions[parameter.getName()] =
+                model_.getParameters().version(parameter.getName());
         }
     }
     activeSimulationSession_ = &working;
@@ -7110,6 +7196,11 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
         for (std::size_t i = 0; i < nSpecies_; ++i) {
             working.networkAmountVersions[i] =
                 network_.species.get(i).getAmountVersion();
+        }
+        working.parameterVersions.clear();
+        for (const auto& parameter : model_.getParameters().all()) {
+            working.parameterVersions[parameter.getName()] =
+                model_.getParameters().version(parameter.getName());
         }
         working.initialized = true;
         network_.replaceSimulationSession(std::move(working));
@@ -7260,7 +7351,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                 while (true) {
                     double nextPending = std::numeric_limits<double>::infinity();
                     for (const auto& pending : pendingEvents_) {
-                        if (pending.executionTime <= targetTime + timeTol) {
+                        if (pending.executionTime <= targetTime) {
                             nextPending = std::min(nextPending, pending.executionTime);
                         }
                     }
@@ -7306,7 +7397,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                     if (currentTime >= targetTime - timeTol) {
                         bool moreDue = false;
                         for (const auto& pending : pendingEvents_) {
-                            if (pending.executionTime <= targetTime + timeTol) {
+                            if (pending.executionTime <= targetTime) {
                                 moreDue = true;
                                 break;
                             }
@@ -9261,6 +9352,11 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         (recordsHistory() && target > internalTime) ? CV_ONE_STEP
                                                                     : CV_NORMAL);
                     rethrowSolverCallbackException();
+                    if ((flag == CV_TSTOP_RETURN ||
+                         (flag == CV_SUCCESS && !recordsHistory())) &&
+                        std::abs(t - target) <= closeTol && t < target) {
+                        t = target;
+                    }
                 }
                 bypassTightClamp = false;
                 justHitStateTfunRoot = false;
@@ -10359,6 +10455,10 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                 const int flag = IDASolve(session.ida_mem, target - idaTimeOffset, &idaTau,
                                           session.y, session.ydot, IDA_NORMAL);
                 time = idaTimeOffset + idaTau;
+                if ((flag == IDA_TSTOP_RETURN || flag == IDA_SUCCESS) &&
+                    std::abs(time - target) <= closeTol && time < target) {
+                    time = target;
+                }
                 rethrowSolverCallbackException();
                 justHitStateTfunRoot = false;
                 if (flag == IDA_SUCCESS || flag == IDA_ROOT_RETURN ||
@@ -11465,8 +11565,10 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
         double nextNativeEventLocal = std::numeric_limits<double>::infinity();
         for (const auto& pending : pendingEvents_) {
-            nextNativeEventLocal =
-                std::min(nextNativeEventLocal, pending.executionTime - tOrigin);
+            if (pending.executionTime <= opts.tEnd) {
+                nextNativeEventLocal =
+                    std::min(nextNativeEventLocal, pending.executionTime - tOrigin);
+            }
         }
         const double nextTimeTriggerAbs = nativeEvents_.empty()
             ? std::numeric_limits<double>::infinity()

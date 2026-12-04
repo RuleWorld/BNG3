@@ -390,7 +390,9 @@ void bind_model(py::module_& m) {
             return model.getParameters();
         })
         .def("restore_parameters", [](Model& model, const ParameterList& snapshot) {
-            model.updateParameters(snapshot);
+            auto restored = snapshot;
+            restored.bumpVersionsAtLeast(model.getParameters());
+            model.updateParameters(std::move(restored));
         }, py::arg("parameters"))
         .def("get_parameter", [](const Model& m, const std::string& name) {
             return m.getParameters().get(name);

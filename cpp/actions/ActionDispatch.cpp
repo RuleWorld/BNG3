@@ -6291,10 +6291,7 @@ void executeActionsWithState(ast::Model& model,
             const auto originalNfSpeciesState = nfSpeciesState;
             const bool originalNfModified = nfStateModifiedByConcAction;
             const double originalNfTimeOffset = nfnextTimeOffset;
-            std::vector<ast::Parameter> originalParameters;
-            for (const auto& parameter : model.getParameters().all()) {
-                originalParameters.push_back(parameter);
-            }
+            const ast::ParameterList originalParameterList = model.getParameters();
             const auto savedConcentrationsBeforeScan = savedConcentrations;
             const auto savedNfConcentrationsBeforeScan = savedNfConcentrations;
             const auto savedParametersBeforeScan = savedParameters;
@@ -6317,16 +6314,20 @@ void executeActionsWithState(ast::Model& model,
 
             const auto restoreScanContext = [&]() {
                 model.getCompartments() = originalCompartments;
-                for (const auto& parameter : originalParameters) {
-                    replaceParameter(parameter);
-                }
+                stagedParameters = originalParameterList;
                 evaluateParametersAndRefresh();
                 if (network.has_value()) {
                     refreshNetworkForParameterChange({}, /*preserveCurrentAmounts=*/false);
                     applyConcentrationSnapshot(
                         *network, scanInitialSnapshot, /*reevaluateSeedsIfNotRegenerated=*/false);
                     if (originalSession.has_value()) {
-                        network->replaceSimulationSession(*originalSession);
+                        auto restoredSession = *originalSession;
+                        restoredSession.networkAmountVersions.resize(network->species.size());
+                        for (std::size_t i = 0; i < network->species.size(); ++i) {
+                            restoredSession.networkAmountVersions[i] =
+                                network->species.get(i).getAmountVersion();
+                        }
+                        network->replaceSimulationSession(std::move(restoredSession));
                     } else {
                         network->resetSimulationSession();
                     }
@@ -6347,7 +6348,7 @@ void executeActionsWithState(ast::Model& model,
                 if (resetConcentrations) {
                     model.getCompartments() = originalCompartments;
                 }
-                for (const auto& parameter : originalParameters) {
+                for (const auto& parameter : originalParameterList.all()) {
                     replaceParameter(parameter);
                 }
                 replaceParameter(ast::Parameter(
@@ -6634,7 +6635,8 @@ void executeActionsWithState(ast::Model& model,
             const auto originalSession = network->snapshotSimulationSession();
             const auto originalLastState = lastSimulationState;
             const auto originalLastEndTime = lastSimulationEndTime;
-            const std::vector<ast::Parameter> originalParameters = model.getParameters().all();
+            const ast::ParameterList originalParameterList = model.getParameters();
+            const std::vector<ast::Parameter> originalParameters = originalParameterList.all();
 
             // Save initial species concentrations (including symbolic overrides)
             const auto initialConcSnapshot = captureConcentrationSnapshot();
@@ -6783,15 +6785,21 @@ void executeActionsWithState(ast::Model& model,
                 }
             }
 
-            // Restore all original parameter ASTs and refresh network
-            for (const auto& orig : originalParameters) {
-                replaceParameter(orig);
-            }
+            // Restore all original parameter ASTs (with pre-action edit versions) and refresh network
+            stagedParameters = originalParameterList;
             evaluateParametersAndRefresh();
             refreshNetworkForParameterChange({}, /*preserveCurrentAmounts=*/false);
             applyConcentrationSnapshot(
                 *network, initialConcSnapshot, /*reevaluateSeedsIfNotRegenerated=*/false);
-            network->replaceSimulationSession(originalSession);
+            {
+                auto restoredSession = originalSession;
+                restoredSession.networkAmountVersions.resize(network->species.size());
+                for (std::size_t i = 0; i < network->species.size(); ++i) {
+                    restoredSession.networkAmountVersions[i] =
+                        network->species.get(i).getAmountVersion();
+                }
+                network->replaceSimulationSession(std::move(restoredSession));
+            }
             lastSimulationState = originalLastState;
             lastSimulationEndTime = originalLastEndTime;
 
@@ -6871,7 +6879,7 @@ void executeActionsWithState(ast::Model& model,
 
             // Save original parameters and initial concentrations for post-scan restoration
             const auto originalSession = network->snapshotSimulationSession();
-            const auto originalParameters = model.getParameters().all();
+            const ast::ParameterList originalParameterList = model.getParameters();
             const auto initialConcSnapshot = captureConcentrationSnapshot();
             const auto originalLastState = lastSimulationState;
             const auto originalLastEndTime = lastSimulationEndTime;
@@ -6925,15 +6933,21 @@ void executeActionsWithState(ast::Model& model,
                     resolveConfinedOutputPath(sourcePath, scanPrefix + ".gdat", "bifurcate").string());
             }
 
-            // Restore original parameters and initial concentrations
-            for (const auto& parameter : originalParameters) {
-                replaceParameter(parameter);
-            }
+            // Restore original parameters (with pre-action edit versions) and initial concentrations
+            stagedParameters = originalParameterList;
             evaluateParametersAndRefresh();
             refreshNetworkForParameterChange({}, /*preserveCurrentAmounts=*/false);
             applyConcentrationSnapshot(
                 *network, initialConcSnapshot, /*reevaluateSeedsIfNotRegenerated=*/false);
-            network->replaceSimulationSession(originalSession);
+            {
+                auto restoredSession = originalSession;
+                restoredSession.networkAmountVersions.resize(network->species.size());
+                for (std::size_t i = 0; i < network->species.size(); ++i) {
+                    restoredSession.networkAmountVersions[i] =
+                        network->species.get(i).getAmountVersion();
+                }
+                network->replaceSimulationSession(std::move(restoredSession));
+            }
             lastSimulationState = originalLastState;
             lastSimulationEndTime = originalLastEndTime;
 

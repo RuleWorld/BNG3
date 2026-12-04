@@ -5,12 +5,45 @@
 #include <stdexcept>
 
 namespace bng::engine {
+namespace {
+
+bool isBondNode(const BNGcore::Node& node) {
+    return node.get_type().get_type_name() == BNGcore::BOND_NODE_TYPE.get_type_name();
+}
+
+bool isComponentNode(const BNGcore::Node& node) {
+    if (isBondNode(node)) return false;
+    for (auto edge = node.edges_in_begin(); edge != node.edges_in_end(); ++edge) {
+        if (!isBondNode(**edge)) return true;
+    }
+    return false;
+}
+
+bool containsPopulationMolecule(
+    const BNGcore::PatternGraph& graph,
+    const std::unordered_set<std::string>& populationTypeNames) {
+    if (populationTypeNames.empty()) return false;
+    for (auto node = graph.begin(); node != graph.end(); ++node) {
+        if (isBondNode(**node) || isComponentNode(**node)) continue;
+        if (populationTypeNames.count((*node)->get_type().get_type_name()) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 ObservableProjection::ObservableProjection(const compile::CompiledModel& model)
     : loweringContext_(model) {
     for (const auto& compartment : model.compartments()) {
         if (compartment.id.valid() && model.compartment(compartment.id) != nullptr)
             compartmentIds_.emplace(compartment.name, compartment.id);
+    }
+    for (const auto& mt : model.moleculeTypes()) {
+        if (mt.population) {
+            populationTypeNames_.insert(mt.name);
+        }
     }
 
     // Counting modes. BNG2 restricts the value to CountUnique|CountAll and
@@ -75,8 +108,11 @@ ObservableProjection::ObservableProjection(const compile::CompiledModel& model)
                         "count cannot be established for CountUnique");
                 }
             }
+            const bool targetsPopulation =
+                containsPopulationMolecule(lowered, populationTypeNames_);
             observable.terms.push_back(Term{std::move(lowered), compartmentPrefix,
-                                            term.relation, term.quantity, automorphisms});
+                                            term.relation, term.quantity, automorphisms,
+                                            targetsPopulation});
         }
         observables_.push_back(std::move(observable));
     }
@@ -86,8 +122,19 @@ int ObservableProjection::weight(std::size_t observableIndex,
                                  const BNGcore::PatternGraph& species,
                                  std::string_view speciesCompartment) const {
     const auto& observable = observables_.at(observableIndex);
+    const bool speciesIsPopulation =
+        observable.kind == compile::ObservableKind::Species &&
+        containsPopulationMolecule(species, populationTypeNames_);
     int total = 0;
     for (const auto& term : observable.terms) {
+        // A population species is an opaque proxy for a physical particle
+        // species. Particle-only Species terms (such as A()==0 or A()==1)
+        // must not evaluate zero structural matches against the proxy graph or
+        // short-circuit CountUnique before population proxy terms added by
+        // hybrid generation.
+        if (speciesIsPopulation && !term.targetsPopulation) {
+            continue;
+        }
         bool compartmentMatches = true;
         if (term.compartmentPrefix.has_value()) {
             const auto candidate = compartmentIds_.find(speciesCompartment);

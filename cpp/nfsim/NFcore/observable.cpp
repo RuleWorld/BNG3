@@ -877,6 +877,13 @@ int SpeciesObservable::isObservableMembers(const list<Molecule *> &members) cons
 {
 	if (members.empty()) return 0;
 	const int pop = members.front()->getPopulation();
+	bool complexIsPopulation = false;
+	for (auto molIter = members.begin(); molIter != members.end(); ++molIter) {
+		if ((*molIter)->isPopulationType()) {
+			complexIsPopulation = true;
+			break;
+		}
+	}
 	const bool hasSpComps = hasSpeciesCompartmentConstraints();
 	Compartment *spComp = hasSpComps ? complexSpeciesCompartment(members) : nullptr;
 	const bool hasGroups = (static_cast<int>(termGroupIds.size()) == n_templates);
@@ -887,6 +894,21 @@ int SpeciesObservable::isObservableMembers(const list<Molecule *> &members) cons
 		const int g = groupOf(t);
 		int end = t + 1;
 		while (end < n_templates && groupOf(end) == g) ++end;
+		if (complexIsPopulation) {
+			bool termTargetsPopulation = false;
+			for (int k = t; k < end; ++k) {
+				if (templateMolecules[k]->getMoleculeType()->isPopulationType()) {
+					termTargetsPopulation = true;
+					break;
+				}
+			}
+			// Particle-only Species terms must not evaluate against or
+			// short-circuit CountUnique on population proxy complexes.
+			if (!termTargetsPopulation) {
+				t = end;
+				continue;
+			}
+		}
 		if (hasSpComps && t < static_cast<int>(termSpeciesCompartments.size()) &&
 			termSpeciesCompartments[t] != nullptr &&
 			spComp != termSpeciesCompartments[t]) {

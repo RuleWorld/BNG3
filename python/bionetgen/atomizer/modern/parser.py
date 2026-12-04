@@ -4222,6 +4222,25 @@ class SBMLParser:
                     parameter_aliases.pop(alias, None)
         protected_entity_ids = set(non_parameter_entity_ids) | exact_parameter_ids
         non_param_protected_ids = set(non_parameter_entity_ids)
+        renamed_time_species: Optional[str] = None
+        if "time" in species:
+            candidate = standardize_name("time")
+            suffix = 1
+            while candidate in protected_entity_ids:
+                candidate = f"time_id_{suffix}"
+                suffix += 1
+            renamed_time_species = candidate
+            remapped_species: Dict[str, SBMLSpecies] = OrderedDict()
+            for sp_key, sp_item in species.items():
+                if sp_key == "time":
+                    sp_item.id = candidate
+                    remapped_species[candidate] = sp_item
+                else:
+                    remapped_species[sp_key] = sp_item
+            species = remapped_species
+            parameter_aliases["time"] = candidate
+            protected_entity_ids.add(candidate)
+            non_param_protected_ids.add(candidate)
         math_warnings: List[Dict[str, Any]] = []
         level = _attribute(root, "level")
         try:
@@ -4267,6 +4286,28 @@ class SBMLParser:
             level=level_value,
             version=version_value,
         )
+        if renamed_time_species is not None:
+            for reaction in reactions.values():
+                for ref in reaction.reactants:
+                    if ref.species == "time":
+                        ref.species = renamed_time_species
+                for ref in reaction.products:
+                    if ref.species == "time":
+                        ref.species = renamed_time_species
+                reaction.modifiers = [
+                    renamed_time_species if mod == "time" else mod
+                    for mod in reaction.modifiers
+                ]
+            for rule in rules:
+                if rule.variable == "time":
+                    rule.variable = renamed_time_species
+            for event in events:
+                for assignment in event.assignments:
+                    if assignment.variable == "time":
+                        assignment.variable = renamed_time_species
+            for assignment in initial_assignments:
+                if assignment.symbol == "time":
+                    assignment.symbol = renamed_time_species
         species_by_compartment: Dict[str, List[str]] = OrderedDict()
         for species_id, item in species.items():
             species_by_compartment.setdefault(item.compartment, []).append(species_id)

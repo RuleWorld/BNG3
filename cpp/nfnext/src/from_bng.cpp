@@ -4906,9 +4906,6 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             if (bng::compile::observablePatternCountMatches(c, term.relation, term.quantity))
                                 value += 1.0;
                         }
-                        for (const auto& [_, popCnt] : population_counts) {
-                            value += static_cast<double>(popCnt);
-                        }
                     } else {
                         for (const auto& [_, c] : complex_counts) {
                             if (bng::compile::observablePatternCountMatches(c, term.relation, term.quantity))
@@ -4928,11 +4925,6 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             if (bng::compile::observablePatternCountMatches(c, term.relation, term.quantity))
                                 value += 1.0;
                             stoppedComplexes.insert(cid);
-                        }
-                        for (const auto& [loc, popCnt] : population_counts) {
-                            if (popCnt == 0 || stoppedPopLocations[loc]) continue;
-                            if (matchesZero) value += static_cast<double>(popCnt);
-                            stoppedPopLocations[loc] = true;
                         }
                     } else {
                         for (const auto& [cid, c] : complex_counts) {

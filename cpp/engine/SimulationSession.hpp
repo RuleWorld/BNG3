@@ -52,6 +52,7 @@ struct SimulationSession {
     std::vector<double> initialState;
     std::vector<double> state;
     std::vector<std::uint64_t> networkAmountVersions;
+    std::unordered_map<std::string, std::uint64_t> parameterVersions;
     std::vector<HistoryPoint> history;
     std::vector<double> reactionDelays;
     std::vector<double> discontinuities;
@@ -73,6 +74,7 @@ struct SimulationSession {
         initialState.clear();
         state.clear();
         networkAmountVersions.clear();
+        parameterVersions.clear();
         history.clear();
         reactionDelays.clear();
         discontinuities.clear();
