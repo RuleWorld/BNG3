@@ -268,10 +268,8 @@ inline double evaluateMratio(double a, double b, double z) {
     return f;
 }
 
-/// Exact-threshold truncating quotient `trunc(a / b)` (SBML L3V2 Core §3.4.1 /
-/// MathML `<quotient/>`). Uses `std::fma(-q, b, a)` to detect and correct
-/// floating-point division that rounded upward across an integer threshold
-/// before truncation (for example `quotient(18000000000000002, 3) == 6e15`).
+/// Round the exact truncating quotient to the output float (SBML L3V2 Core
+/// §3.4.1 / MathML `<quotient/>`), without truncating a rounded-up division.
 inline double evaluateQuotient(double a, double b) {
     if (!std::isfinite(a) || std::isnan(b) || b == 0.0) {
         return std::numeric_limits<double>::quiet_NaN();
@@ -279,18 +277,32 @@ inline double evaluateQuotient(double a, double b) {
     if (std::isinf(b) || a == 0.0) {
         return 0.0;
     }
-    const double qRaw = a / b;
-    if (!std::isfinite(qRaw)) {
-        return qRaw;
+    const double dividend = std::abs(a);
+    const double divisor = std::abs(b);
+    double q = std::trunc(dividend / divisor);
+    if (std::isfinite(q) && q != 0.0) {
+        constexpr int digits = std::numeric_limits<double>::digits;
+        if (q <= std::ldexp(1.0, digits)) {
+            // All integers in this range are representable. The only error
+            // is rounding up across an integer; the exact remainder modulo
+            // 2*b gives the parity of the true truncated quotient.
+            const bool odd = std::fmod(dividend, 2.0 * divisor) >= divisor;
+            if (odd != (std::fmod(q, 2.0) != 0.0)) q -= 1.0;
+        } else {
+            const int shift = std::ilogb(q) - (digits - 1);
+            const double step = std::ldexp(1.0, shift);
+            // A truncation of less than one can only change the rounding if
+            // it lands on the lower midpoint of an odd rounded result. Odd
+            // results have the same spacing to their predecessor. Reduce the
+            // dividend modulo two steps and test [midpoint, midpoint + b).
+            if (std::fmod(q / step, 2.0) != 0.0) {
+                const double stride = std::ldexp(divisor, shift);
+                const double offset = std::fmod(dividend, 2.0 * stride) - 0.5 * stride;
+                if (offset >= 0.0 && offset < divisor) q -= step;
+            }
+        }
     }
-    double q = std::trunc(qRaw);
-    const double res = std::fma(-q, b, a);
-    if ((a > 0.0 && res < 0.0) || (a < 0.0 && res > 0.0)) {
-        const double step = (q > 0.0) ? -1.0 : 1.0;
-        const double adjusted = q + step;
-        q = (adjusted == q) ? std::nextafter(q, 0.0) : adjusted;
-    }
-    return (q == 0.0) ? 0.0 : q;
+    return (q == 0.0 || std::signbit(a) == std::signbit(b)) ? q : -q;
 }
 
 /// Exact IEEE-754 truncating remainder `fmod(a, b)` (SBML L3V2 Core §3.4.1 /

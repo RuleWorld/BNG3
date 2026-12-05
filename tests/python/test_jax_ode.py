@@ -156,6 +156,34 @@ def test_public_model_wrapper():
     np.testing.assert_allclose(rhs(0.0, jax.numpy.array([20.0, 0.0])), [-4.0, 4.0])
 
 
+@pytest.mark.parametrize(
+    ("enable_x64", "dividend", "divisor"),
+    [
+        (False, 134_213_656, 5),
+        (False, 134_213_648, 3),
+        (True, 72_057_594_037_927_616, 5),
+        (True, 72_057_594_037_917_968, 3),
+        (True, 72_057_594_037_917_968, -3),
+        (True, 18_000_000_000_000_002, 3),
+    ],
+)
+def test_runtime_quotient_rounds_exact_truncated_integer(enable_x64, dividend, divisor):
+    # Form the exact integer before casting to the runtime precision. A
+    # runtime-fed observable keeps quotient out of the constant evaluator.
+    dtype = np.float64 if enable_x64 else np.float32
+    truncated = dividend // abs(divisor) * (1 if divisor > 0 else -1)
+    expected = float(dtype(truncated))
+    extra = (
+        "begin observables\nMolecules count A()\nend observables\n"
+        f"begin functions\nf() 8 + (quotient(count,{divisor}) - ({expected:.0f}))"
+        "\nend functions"
+    )
+    with jax.enable_x64(enable_x64):
+        rhs = jax_ode.compile_rhs(_model("0 -> B() f()", extra=extra))
+        state = jax.numpy.asarray([dividend, 0], dtype=dtype)
+        np.testing.assert_array_equal(jax.jit(rhs)(0.0, state), [0.0, 8.0])
+
+
 def test_jax_ode_functional_rates_supported():
     rule = "A() -> B() f()"
     extra = "begin observables\nMolecules count A()\nend observables\nbegin functions\nf() k*count\nend functions"

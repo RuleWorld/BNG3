@@ -692,6 +692,12 @@ TEST_CASE("quotient, rem, piecewise_undefined, Sat, and MM4 preserve exact bound
     CHECK(evaluate("quotient(-18000000000000002, 3)") == -6000000000000000.0);
     CHECK(evaluate("quotient(18000000000000002, -3)") == -6000000000000000.0);
     CHECK(evaluate("quotient(18000000000000004, 3)") == 6000000000000001.0);
+    // Above 2^53, the exact truncated integer can be a midpoint. Ties
+    // must round to even, whether that is above or below the midpoint.
+    CHECK(evaluate("quotient(72057594037927616, 5)") == 14411518807585524.0);
+    CHECK(evaluate("quotient(72057594037917968, 3)") == 24019198012639320.0);
+    CHECK(evaluate("quotient(-72057594037917968, 3)") == -24019198012639320.0);
+    CHECK(evaluate("quotient(72057594037927616, -5)") == -14411518807585524.0);
     CHECK(evaluate("quotient(-7.5, 2)") == -3.0);
     CHECK(evaluate("quotient(7.5, -2)") == -3.0);
     CHECK(std::isnan(evaluate("quotient(5, 0)")));

@@ -833,21 +833,31 @@ def _eval_expr(
             a, b = args[0], args[1]
             zero = jnp.asarray(0.0, dtype=dtype)
             one = jnp.asarray(1.0, dtype=dtype)
-            safe_b = jnp.where(b != zero, b, one)
-            q = jnp.trunc(a / safe_b)
-            # Detect overshoot across an integer threshold when a/b rounds up before trunc.
-            r_exact = jnp.fmod(a, safe_b)
-            # Exact check: if a - q*b has opposite sign to a, adjust q toward zero by 1.
-            rem_q = a - q * safe_b
-            overshot = ((a > zero) & (rem_q < zero)) | ((a < zero) & (rem_q > zero))
-            q_adj = jnp.where(overshot, q + jnp.where(q > zero, -one, one), q)
-            # Preserve exact NaN on zero divisor.
+            two = jnp.asarray(2.0, dtype=dtype)
+            dividend = jnp.abs(a)
+            divisor = jnp.where(b != zero, jnp.abs(b), one)
+            q = jnp.trunc(dividend / divisor)
+            digits = jnp.finfo(dtype).nmant + 1
+            small = q <= jnp.asarray(2**digits, dtype=dtype)
+            _, exponent = jnp.frexp(q)
+            shift = jnp.where(small | ~jnp.isfinite(q), 0, exponent - digits)
+            step = jnp.ldexp(one, shift)
+            stride = jnp.ldexp(divisor, shift)
+            residue = jnp.fmod(dividend, two * stride)
+            odd = jnp.fmod(q / step, two) != zero
+            # Below the precision limit the exact quotient's parity detects
+            # an integer overshoot. Above it, only an odd rounded result can
+            # fall to its even predecessor when truncation lands on a tie.
+            offset = residue - stride / two
+            correct = jnp.where(
+                small,
+                odd != (residue >= divisor),
+                odd & (offset >= zero) & (offset < divisor),
+            )
+            magnitude = jnp.where(jnp.isfinite(q) & correct, q - step, q)
+            signed = jnp.where(jnp.signbit(a) != jnp.signbit(b), -magnitude, magnitude)
             return jnp.where(
-                b != zero,
-                jnp.where(
-                    jnp.isfinite(r_exact), q_adj, jnp.asarray(jnp.nan, dtype=dtype)
-                ),
-                jnp.asarray(jnp.nan, dtype=dtype),
+                jnp.isfinite(a) & (b != zero), signed, jnp.asarray(jnp.nan, dtype=dtype)
             )
         elif builtin == "rem":
             return jnp.fmod(args[0], args[1])
