@@ -2295,6 +2295,7 @@ NetReader::ParseResult SbmlReader::parse(
             }
         }
 
+        const auto* reactionList = firstChildLocal(model, "listOfReactions");
         std::unordered_set<std::string> assignmentRuleSpecies;
         std::unordered_set<std::string> assignmentRuleVariables;
         std::unordered_set<std::string> usedInReactionsOrRules;
@@ -2306,6 +2307,13 @@ NetReader::ParseResult SbmlReader::parse(
                 const auto var = attribute(rule, "variable");
                 if (!var.empty()) {
                     if (result.compartmentSizes.find(var) != result.compartmentSizes.end()) {
+                        std::size_t reactionCount = 0;
+                        for (const auto* reaction = firstChildLocal(reactionList, "reaction");
+                             reaction != nullptr;
+                             reaction = nextSiblingLocal(reaction, "reaction")) {
+                            ++reactionCount;
+                        }
+                        result.sbmlDocumentStructure = {result.species.size(), reactionCount};
                         throw std::runtime_error(
                             "SBML assignmentRule targeting compartment '" + var +
                             "' is not supported by native SbmlReader; "
@@ -2327,7 +2335,6 @@ NetReader::ParseResult SbmlReader::parse(
                 }
             }
         }
-        const auto* reactionList = firstChildLocal(model, "listOfReactions");
         if (reactionList != nullptr) {
             for (const auto* reaction = firstChildLocal(reactionList, "reaction");
                  reaction != nullptr;

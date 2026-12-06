@@ -106,6 +106,12 @@ void bind_io(py::module_& m) {
         value["reaction_count"] = result.reactions.size();
         value["absolute_flux_reaction_count"] =
             result.absoluteFluxReactionIndices.size();
+        if (const auto& structure = result.sbmlDocumentStructure) {
+            py::dict document;
+            document["species_count"] = structure->speciesCount;
+            document["reaction_count"] = structure->reactionCount;
+            value["document_structure"] = std::move(document);
+        }
         return value;
     }, py::arg("path"), py::arg("atomize") = false,
        "Read flattened SBML and return native parser status and network counts");

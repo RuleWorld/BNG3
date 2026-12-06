@@ -2,6 +2,7 @@
 
 #include <string>
 #include <filesystem>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -63,6 +64,13 @@ public:
         bool hasEvents = false;
         bool hasInitialAssignments = false;
         bool hasFunctionDefinitions = false;
+        // A compartment assignment can prevent native lowering even after the
+        // XML species and reaction declarations have been read.
+        struct SbmlDocumentStructure {
+            std::size_t speciesCount;
+            std::size_t reactionCount;
+        };
+        std::optional<SbmlDocumentStructure> sbmlDocumentStructure;
     };
 
     /**

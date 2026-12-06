@@ -345,20 +345,20 @@ def test_a12_05_native_sbml_reader_dynamic_compartment_assignment_rule(
         </math>
       </assignmentRule>
     </listOfRules>
+    <listOfReactions>
+      <reaction id="loss" reversible="false">
+        <listOfReactants><speciesReference species="A" constant="true"/></listOfReactants>
+        <kineticLaw><math xmlns="http://www.w3.org/1998/Math/MathML"><ci>A</ci></math></kineticLaw>
+      </reaction>
+    </listOfReactions>
   </model>
 </sbml>"""
     xml_path = tmp_path / "dyn_comp.xml"
     xml_path.write_text(sbml, encoding="utf-8")
     res = cpp.io.read_sbml(str(xml_path), True)
-    # Must not silently freeze c=1.0 with success=True and zero diagnostics.
-    assert (
-        (not res.get("success", False))
-        or bool(res.get("error", ""))
-        or any(
-            "compartment" in w.lower() or "assignment" in w.lower()
-            for w in res.get("warnings", [])
-        )
-    )
+    assert not res["success"]
+    assert "assignmentRule targeting compartment 'c'" in res["error"]
+    assert res["document_structure"] == {"species_count": 1, "reaction_count": 1}
 
 
 def test_a17_02_net_code_injection_blocked_in_python_exporter(tmp_path: Path) -> None:
