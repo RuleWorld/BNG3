@@ -1279,7 +1279,7 @@ vector<ExpandedRuleInfo> EnergyFunction::expandStateChangeRule(
     double phi,
     const string &molType, const string &comp,
     const string &stateFrom, const string &stateTo,
-    double drivingWork
+    double drivingWork, bool centerIsUnbound
 ) const {
     vector<ExpandedRuleInfo> expanded;
 
@@ -1320,6 +1320,16 @@ vector<ExpandedRuleInfo> EnergyFunction::expandStateChangeRule(
                 emb.patternIndex = pi;
                 emb.sign = sign;
                 extractMoleculeContextConditions(ep, mi, 0, ci, -1, true, true, emb.rawConditions);
+
+                if (centerIsUnbound) {
+                    // The reactant template already enforces this constraint.
+                    auto& conditions = emb.rawConditions;
+                    conditions.erase(std::remove_if(conditions.begin(), conditions.end(),
+                        [](const ContextCondition& condition) {
+                            return condition.isCenterSite &&
+                                condition.kind == ContextCondition::Kind::Unbound;
+                        }), conditions.end());
+                }
 
                 std::vector<ConditionKey> sig;
                 for (const auto &cond : emb.rawConditions) sig.push_back(makeConditionKey(cond));

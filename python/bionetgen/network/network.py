@@ -142,9 +142,7 @@ class Network:
         if block is not None:
             if not isinstance(block, NetworkFunctionBlock):
                 err_msg = "The given block is not a NetworkFunctionBlock"
-                logger.error(
-                    err_msg, loc=f"{__file__} : Network.add_functions_block()"
-                )
+                logger.error(err_msg, loc=f"{__file__} : Network.add_functions_block()")
                 raise BNGModelError(self, message=err_msg)
             self.functions = block
             if "functions" not in self.active_blocks:

@@ -2006,9 +2006,9 @@ class BioNetGenModel:
                 # DECISIONS.md item 4: after full network-free corpus parity,
                 # method="nf" defaults to NFnext. NFcore remains explicitly
                 # selectable via method="nfcore".
-                zero_duration_grid = (
-                    not normalized_sample_times and float(t_end) == float(t_start)
-                )
+                zero_duration_grid = not normalized_sample_times and float(
+                    t_end
+                ) == float(t_start)
                 times = normalized_sample_times
                 if zero_duration_grid:
                     times = [float(t_start)]
@@ -2056,7 +2056,9 @@ class BioNetGenModel:
                         expected_zero_len, float(t_start), dtype=float
                     )
                     raw["observables"] = {
-                        name: np.repeat(np.asarray(values, dtype=float), expected_zero_len)
+                        name: np.repeat(
+                            np.asarray(values, dtype=float), expected_zero_len
+                        )
                         for name, values in raw["observables"].items()
                     }
                     if "functions" in raw and isinstance(raw["functions"], dict):

@@ -371,9 +371,7 @@ class CompartmentBlockXML(XMLObj):
             cname = xml["@id"]
             dim = xml["@spatialDimensions"]
             raw_size = (
-                xml.get("@sizeParameter")
-                or xml.get("@sizeExpression")
-                or xml["@size"]
+                xml.get("@sizeParameter") or xml.get("@sizeExpression") or xml["@size"]
             )
             size = re.sub(r"\s+", "", str(raw_size))
             outside = None

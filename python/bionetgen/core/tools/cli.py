@@ -122,7 +122,9 @@ class BNGCLI:
         safe_name = os.path.basename(normalized)
         if not safe_name or safe_name in {".", ".."}:
             safe_name = "model"
-        fname = safe_name if safe_name.lower().endswith(".bngl") else safe_name + ".bngl"
+        fname = (
+            safe_name if safe_name.lower().endswith(".bngl") else safe_name + ".bngl"
+        )
         output_root = Path(self.output).resolve()
         write_to = (output_root / fname).resolve()
         if not write_to.is_relative_to(output_root):

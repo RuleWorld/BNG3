@@ -92,7 +92,9 @@ class BNGResult:
         return s
 
     def __getitem__(self, key):
-        source = self.gdats if self.gdats else (self.cdats if self.cdats else self.scans)
+        source = (
+            self.gdats if self.gdats else (self.cdats if self.cdats else self.scans)
+        )
         if isinstance(key, int):
             k = list(source.keys())[key]
             it = source[k]

@@ -3308,7 +3308,9 @@ def _lower_continuous_minmax_ast(
         sum_ab = ast.BinOp(left=a, op=ast.Add(), right=b)
         diff_ab = ast.Call(
             func=ast.Name(id="abs", ctx=ast.Load()),
-            args=[ast.BinOp(left=copy.deepcopy(a), op=ast.Sub(), right=copy.deepcopy(b))],
+            args=[
+                ast.BinOp(left=copy.deepcopy(a), op=ast.Sub(), right=copy.deepcopy(b))
+            ],
             keywords=[],
         )
         combined = ast.BinOp(

@@ -1371,9 +1371,13 @@ def _eval_expr(
         elif op == "not_equal":
             return jnp.asarray(left != right, dtype=dtype)
         elif op == "and":
-            return jnp.asarray(_is_truthy_jax(left) & _is_truthy_jax(right), dtype=dtype)
+            return jnp.asarray(
+                _is_truthy_jax(left) & _is_truthy_jax(right), dtype=dtype
+            )
         elif op == "or":
-            return jnp.asarray(_is_truthy_jax(left) | _is_truthy_jax(right), dtype=dtype)
+            return jnp.asarray(
+                _is_truthy_jax(left) | _is_truthy_jax(right), dtype=dtype
+            )
         else:
             raise NotImplementedError(
                 f"JAX ODE does not support binary operator '{op}'"
@@ -1452,7 +1456,9 @@ def _eval_compound_implicit_rate(
     if kind == "function_ref":
         idx = node["symbol"]["index"]
         if idx not in functions:
-            raise NotImplementedError(f"Function index {idx} not found in model functions")
+            raise NotImplementedError(
+                f"Function index {idx} not found in model functions"
+            )
         fn = functions[idx]
         arg_nodes = node.get("arguments", [])
         fn_param_names = fn.get("arguments", [])

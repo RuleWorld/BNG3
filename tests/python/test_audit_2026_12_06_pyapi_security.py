@@ -30,7 +30,6 @@ from bionetgen.modelapi.sympy_odes import (
 from bionetgen.network.network import Network
 from bionetgen.sensitivity import SensitivityResult
 
-
 # ---------------------------------------------------------------------------
 # A17-01: Safe AST-validated SymPy expression parsing in sympy_odes.py
 # ---------------------------------------------------------------------------
@@ -150,7 +149,7 @@ def test_a17_04_bngir_from_bngir_blocks_action_injection():
     m = BioNetGenModel(_cpp.parse_string(base))
     ir = json.loads(bngir.to_bngir(m))
     ir["model"]["metadata"]["name"] = (
-        'm1")\nwriteFile({format=>\'bngl\',prefix=>\'bngir_injected\',overwrite=>1})\n'
+        "m1\")\nwriteFile({format=>'bngl',prefix=>'bngir_injected',overwrite=>1})\n"
         "setModelName('m2') #"
     )
     with pytest.raises(ValueError, match="newline|quote|Unexpected action"):
@@ -255,7 +254,9 @@ def test_a17_10_export_sympy_odes_confines_model_name(tmp_path):
     )
     m = BioNetGenModel(_cpp.parse_string(bngl))
     out_dir = tmp_path / "nested" / "sympy_out"
-    res = export_sympy_odes(m, out_dir=str(out_dir), mex_suffix="../bad", keep_files=True)
+    res = export_sympy_odes(
+        m, out_dir=str(out_dir), mex_suffix="../bad", keep_files=True
+    )
     written = Path(res.source_path).resolve()
     assert written.is_relative_to(out_dir.resolve())
     assert not (tmp_path / "nested" / "escaped_sympy_mex_mex.c").exists()
@@ -267,9 +268,7 @@ def test_a17_10_export_sympy_odes_confines_model_name(tmp_path):
 
 
 def test_a17_11_bngnotebook_prevents_code_and_json_injection_and_regex_crash(tmp_path):
-    tpl = (
-        Path(bionetgen.__file__).resolve().parent / "assets" / "bionetgen-temp.ipynb"
-    )
+    tpl = Path(bionetgen.__file__).resolve().parent / "assets" / "bionetgen-temp.ipynb"
     out1 = tmp_path / "nb_inject.ipynb"
     payload = 'model.bngl\\"); INJECTED_VAR = 1337 #'
     BNGNotebook(str(tpl), INPUT_ARG=payload).write(str(out1))
@@ -308,7 +307,9 @@ def test_a15_11_cli_notebook_handles_quotes_in_path(tmp_path):
     code_line = nb_data["cells"][2]["source"][0]
     tree = ast.parse(code_line)
     assert len(tree.body) == 1
-    assert tree.body[0].value.args[0].value == str(model_path.resolve()).replace("\\", "/")
+    assert tree.body[0].value.args[0].value == str(model_path.resolve()).replace(
+        "\\", "/"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +659,9 @@ def test_a15_04_and_a15_12_bngresult_single_row_cdat_and_dup_ext(tmp_path):
     # Duplicate extension substring only strips trailing suffix
     dup_dir = tmp_path / "dup_ext"
     dup_dir.mkdir()
-    (dup_dir / "model.gdat.run1.gdat").write_text("# time A\n0 1\n1 2\n", encoding="utf-8")
+    (dup_dir / "model.gdat.run1.gdat").write_text(
+        "# time A\n0 1\n1 2\n", encoding="utf-8"
+    )
     br_dup = BNGResult(path=str(dup_dir))
     assert list(br_dup.gnames.keys()) == ["model.gdat.run1"]
 
@@ -700,9 +703,13 @@ end model
 
     # delta >= 1.0 must be rejected
     with pytest.raises(ValueError, match="delta"):
-        bionetgen.sensitivity_analysis(m, parameters=["k1"], delta=1.5, t_end=1.0, n_steps=5)
+        bionetgen.sensitivity_analysis(
+            m, parameters=["k1"], delta=1.5, t_end=1.0, n_steps=5
+        )
     with pytest.raises(ValueError, match="delta"):
-        bionetgen.sensitivity_analysis(m, parameters=["k1"], delta=1.0, t_end=1.0, n_steps=5)
+        bionetgen.sensitivity_analysis(
+            m, parameters=["k1"], delta=1.0, t_end=1.0, n_steps=5
+        )
 
     # steady_state=True must not flip sign due to mismatched stopping times
     s_ss = bionetgen.sensitivity_analysis(
@@ -854,12 +861,16 @@ end model
     s2d = bionetgen.parameter_scan_2d(
         m, "k1", [0.1, 0.5], "A0", [10.0, 100.0], t_end=1.0, n_steps=5
     )
-    s2d.results[0][0].observables["A_tot"] = s2d.results[0][0].observables["A_tot"].copy()
+    s2d.results[0][0].observables["A_tot"] = (
+        s2d.results[0][0].observables["A_tot"].copy()
+    )
     s2d.results[0][0].observables["A_tot"][-1] = np.nan
     html_2d = s2d._repr_html_()
     assert "data:image/svg+xml;base64," in html_2d
 
-    s1d = bionetgen.parameter_scan(m, "k1", values=[0.1, 0.5, 1.0], t_end=1.0, n_steps=5)
+    s1d = bionetgen.parameter_scan(
+        m, "k1", values=[0.1, 0.5, 1.0], t_end=1.0, n_steps=5
+    )
     s1d.results[1].observables["A_tot"] = s1d.results[1].observables["A_tot"].copy()
     s1d.results[1].observables["A_tot"][-1] = np.nan
     html_1d = s1d._repr_html_()

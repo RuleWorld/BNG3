@@ -227,7 +227,9 @@ def simulate(
         pop_max = jnp.asarray(np.iinfo(np.dtype(pop_dtype)).max, dtype=pop_dtype)
         raw_initial = np.asarray(flat["initial_species"])
         if np.any(raw_initial < 0):
-            raise ValueError("JAX SSA requires non-negative initial species populations")
+            raise ValueError(
+                "JAX SSA requires non-negative initial species populations"
+            )
         if np.any(raw_initial > int(np.iinfo(np.dtype(pop_dtype)).max)):
             raise OverflowError(
                 f"JAX SSA initial species population exceeds {np.dtype(pop_dtype).name} range; "
@@ -278,7 +280,7 @@ def simulate(
             )
             rxn_indices = jnp.arange(R, dtype=jnp.int32)
 
-            # Track local elapsed time within each output interval [grid_{k-1}, grid_k]
+            # Track elapsed time within the current output interval.
             # using a compensated (TwoSum) double-float pair (t_hi, t_lo) so small waiting
             # times never stagnate (t + tau == t) at large absolute times in float32.
             init_val = (

@@ -1127,14 +1127,10 @@ def _reduce_coupled_linear_fast_component(
         if rxn.multi_intra_species:
             return None
         reactants = [
-            ref
-            for ref in rxn.reactants
-            if not is_ghost_empty_set(ref.species, model)
+            ref for ref in rxn.reactants if not is_ghost_empty_set(ref.species, model)
         ]
         products = [
-            ref
-            for ref in rxn.products
-            if not is_ghost_empty_set(ref.species, model)
+            ref for ref in rxn.products if not is_ghost_empty_set(ref.species, model)
         ]
         if len(reactants) != 1 or len(products) != 1:
             return None

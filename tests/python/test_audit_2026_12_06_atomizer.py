@@ -64,8 +64,7 @@ def test_a17_03_sbml_model_name_cannot_inject_bngl_actions(tmp_path: Path) -> No
     model = bionetgen.from_sbml(path.as_posix())
     assert model.name != "INJECTED_FROM_SBML"
     assert not any(
-        action.name.lower() in {"setmodelname", "writefile"}
-        for action in model.actions
+        action.name.lower() in {"setmodelname", "writefile"} for action in model.actions
     )
     res = model.simulate(method="ode", t_end=1.0, n_steps=10)
     assert math.isclose(
@@ -342,9 +341,7 @@ def test_a12_03_species_named_sin_calling_sin_of_sin(tmp_path: Path) -> None:
     path.write_text(sbml, encoding="utf-8")
     m = bionetgen.from_sbml(path.as_posix())
     res = m.simulate(method="ode", t_end=1.0, n_steps=10)
-    assert math.isclose(
-        float(res.observables["Out"][-1]), math.sin(0.5), rel_tol=1e-5
-    )
+    assert math.isclose(float(res.observables["Out"][-1]), math.sin(0.5), rel_tol=1e-5)
 
 
 def test_a13_06_param_display_name_and_unit_scaled_exp_do_not_clobber_exp_call(
@@ -477,7 +474,9 @@ def test_a12_04_algebraic_rule_boundary_condition_species(tmp_path: Path) -> Non
     res = m.simulate(method="ode", t_end=2.0, n_steps=20, atol=1e-10, rtol=1e-8)
     # V=2.5, A_conc(t) = 4*exp(-0.2*t), X_conc(t) = 2*exp(-0.1*t),
     # X_amt(2) = 2.5 * 2 * exp(-0.2) = 4.0936538, P(2) = integral_0^2 2*exp(-0.1*t) dt = 20*(1 - exp(-0.2)) = 3.6253849
-    assert math.isclose(float(res.observables["X"][-1]), 5.0 * math.exp(-0.2), rel_tol=1e-4)
+    assert math.isclose(
+        float(res.observables["X"][-1]), 5.0 * math.exp(-0.2), rel_tol=1e-4
+    )
     assert math.isclose(
         float(res.observables["P"][-1]), 20.0 * (1.0 - math.exp(-0.2)), rel_tol=1e-4
     )
@@ -540,7 +539,9 @@ def test_a13_01_large_flat_fast_path_disabled_for_sbml_multi(tmp_path: Path) -> 
   </model>
 </sbml>"""
     # Pad above the 5,000,000-character large flat fast path threshold.
-    padded = multi_xml.replace("</model>", "<!-- " + ("X" * 5_000_100) + " -->\n</model>")
+    padded = multi_xml.replace(
+        "</model>", "<!-- " + ("X" * 5_000_100) + " -->\n</model>"
+    )
     path = tmp_path / "big_multi.xml"
     path.write_text(padded, encoding="utf-8")
 
@@ -566,7 +567,9 @@ def test_a13_01_large_flat_fast_path_disabled_for_sbml_multi(tmp_path: Path) -> 
 
 def _tethered_intra_sbml(*, reversible_1to2: bool, comma_in_rate: bool = False) -> str:
     if reversible_1to2:
-        reactants = '<speciesReference species="AB_b_bound" stoichiometry="1" constant="true"/>'
+        reactants = (
+            '<speciesReference species="AB_b_bound" stoichiometry="1" constant="true"/>'
+        )
         products = (
             '<speciesReference species="A_b_free" stoichiometry="1" constant="true"/>'
             '<speciesReference species="B_b_free" stoichiometry="1" constant="true"/>'
@@ -582,7 +585,9 @@ def _tethered_intra_sbml(*, reversible_1to2: bool, comma_in_rate: bool = False) 
             '<speciesReference species="A_b_free" stoichiometry="1" constant="true"/>'
             '<speciesReference species="B_b_free" stoichiometry="1" constant="true"/>'
         )
-        products = '<speciesReference species="AB_b_bound" stoichiometry="1" constant="true"/>'
+        products = (
+            '<speciesReference species="AB_b_bound" stoichiometry="1" constant="true"/>'
+        )
         k_expr = (
             "<apply><min/><ci>k_close</ci><cn>1.0</cn></apply>"
             if comma_in_rate

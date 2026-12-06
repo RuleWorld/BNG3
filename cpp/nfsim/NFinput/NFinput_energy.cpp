@@ -1130,9 +1130,14 @@ bool createExpandedStateChangeReactions(
         return cName;
     };
 
+    const bool centerIsUnbound = std::any_of(
+        ruleContext.siteConstraints.begin(), ruleContext.siteConstraints.end(),
+        [&](const ArrheniusRuleSiteConstraint& site) {
+            return site.reactantIdx == 0 && site.compName == component && site.requireEmpty;
+        });
     vector<ExpandedRuleInfo> expanded = ef->expandStateChangeRule(
         rxnName, Ea0, phi_val, molType->getName(), energyStateComponent,
-        stateFrom, stateTo, drivingWork);
+        stateFrom, stateTo, drivingWork, centerIsUnbound);
 
     bool createdAny = false;
     for (const auto &rule : expanded) {

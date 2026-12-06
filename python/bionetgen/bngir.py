@@ -675,16 +675,12 @@ def _load_document_v01(document: str | Mapping[str, Any]) -> Mapping[str, Any]:
 def _quote_action_value(value: Any) -> str:
     text = str(value)
     if any(ch in text for ch in ("\n", "\r", "\x00")):
-        raise ValueError(
-            "BNGL string literal cannot contain newline or NUL characters"
-        )
+        raise ValueError("BNGL string literal cannot contain newline or NUL characters")
     if '"' not in text:
         return f'"{text}"'
     if "'" not in text:
         return f"'{text}'"
-    raise ValueError(
-        "BNGL string literal cannot contain both single and double quotes"
-    )
+    raise ValueError("BNGL string literal cannot contain both single and double quotes")
 
 
 _UNQUOTED_EXPR_FUNCS = frozenset(
@@ -6483,9 +6479,7 @@ def _parse_exact_unit(expr: str, unit_table: Mapping[str, _ExactUnit]) -> _Exact
     if text.startswith("/"):
         text = "1" + text
     # Normalize '60 second' style whitespace multiplication to '*'
-    norm = re.sub(
-        r"(\d(?:\.\d*)?(?:[eE][+-]?\d+)?)\s+([A-Za-z_])", r"\1*\2", text
-    )
+    norm = re.sub(r"(\d(?:\.\d*)?(?:[eE][+-]?\d+)?)\s+([A-Za-z_])", r"\1*\2", text)
     norm = norm.replace("^", "**")
     try:
         tree = ast.parse(norm, mode="eval").body
@@ -6596,18 +6590,14 @@ def _exact_unit_conversion_factor(
                 {},
             )
         if from_u.item + from_u.mole != to_u.item + to_u.mole:
-            raise EqualityUndecided(
-                "Unit conversion changes substance exponent", {}
-            )
+            raise EqualityUndecided("Unit conversion changes substance exponent", {})
         from_to_mole = (
             npq ** (-from_u.item)
             if -from_u.item >= 0
             else Fraction(1) / (npq**from_u.item)
         )
         to_to_mole = (
-            npq ** (-to_u.item)
-            if -to_u.item >= 0
-            else Fraction(1) / (npq**to_u.item)
+            npq ** (-to_u.item) if -to_u.item >= 0 else Fraction(1) / (npq**to_u.item)
         )
         return (from_u.factor * from_to_mole) / (to_u.factor * to_to_mole)
     return from_u.factor / to_u.factor

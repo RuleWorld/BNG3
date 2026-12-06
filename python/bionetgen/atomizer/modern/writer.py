@@ -10309,14 +10309,10 @@ def _handle_multi_component_map_permutation(
     """Detect and expand (or refuse) Multi component-map swaps that collapse to X -> X."""
 
     active_reactants = [
-        ref
-        for ref in reaction.reactants
-        if not is_ghost_empty_set(ref.species, model)
+        ref for ref in reaction.reactants if not is_ghost_empty_set(ref.species, model)
     ]
     active_products = [
-        ref
-        for ref in reaction.products
-        if not is_ghost_empty_set(ref.species, model)
+        ref for ref in reaction.products if not is_ghost_empty_set(ref.species, model)
     ]
     if not any(getattr(ref, "multi_component_maps", None) for ref in active_products):
         return None
@@ -10431,12 +10427,10 @@ def _handle_multi_component_map_permutation(
     mapped_prod = _multi_product_structure(model, prod_ref.species, reaction, prod_ref)
     if mapped_prod is None:
         mapped_prod = read_from_string(prod_pattern)
-    if len(src_struct.molecules) != len(mapped_prod.molecules) or set(
-        mol_map_1to1.keys()
-    ) != set(range(len(src_struct.molecules))) or set(
-        mol_map_1to1.values()
-    ) != set(
-        range(len(mapped_prod.molecules))
+    if (
+        len(src_struct.molecules) != len(mapped_prod.molecules)
+        or set(mol_map_1to1.keys()) != set(range(len(src_struct.molecules)))
+        or set(mol_map_1to1.values()) != set(range(len(mapped_prod.molecules)))
     ):
         return (
             "dropped",
@@ -17520,6 +17514,7 @@ def _generate_bngl_impl(
                     if getattr(assignment, "variable", None)
                     and is_promotable_symbol(str(assignment.variable))
                 }
+
                 # Also promote promotable symbols assigned by sibling events
                 # when a native event (or transitive cascading chain) reads
                 # them in its trigger, delay, priority, or assignments.
@@ -17533,7 +17528,9 @@ def _generate_bngl_impl(
                             exprs.append(getattr(assign, "math", ""))
                     for expr in exprs:
                         if expr:
-                            for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", str(expr)):
+                            for tok in re.findall(
+                                r"\b[A-Za-z_][A-Za-z0-9_]*\b", str(expr)
+                            ):
                                 refs.add(standardize_name(tok))
                     return refs
 
@@ -17989,7 +17986,9 @@ def _generate_bngl_impl(
                     f"#     trigger: {_sanitize_bngl_comment(event.trigger or '(none)')}\n"
                 )
                 if event.delay:
-                    notes.append(f"#     delay: {_sanitize_bngl_comment(event.delay)}\n")
+                    notes.append(
+                        f"#     delay: {_sanitize_bngl_comment(event.delay)}\n"
+                    )
                 if getattr(event, "priority", None):
                     notes.append(
                         f"#     priority: {_sanitize_bngl_comment(event.priority)}\n"

@@ -24,7 +24,6 @@ pytest.importorskip("jaxlib")
 from bionetgen import _bionetgen_cpp as cpp  # noqa: E402
 from bionetgen import jax_ode, jax_ssa  # noqa: E402
 
-
 # ---------------------------------------------------------------------------
 # A01-02: Relational & logical ops must return float dtype (1.0/0.0), not bool
 # ---------------------------------------------------------------------------
@@ -79,9 +78,7 @@ end model"""
         assert float(cpp_rhs[1]) == pytest.approx(expected_rhs_b, rel=1e-12, abs=1e-12)
         assert float(jax_rhs[1]) == pytest.approx(expected_rhs_b, rel=1e-12, abs=1e-12)
 
-        cpp_res = cpp.simulate_ode(
-            m, net, t_end=1.0, n_steps=1, atol=1e-12, rtol=1e-10
-        )
+        cpp_res = cpp.simulate_ode(m, net, t_end=1.0, n_steps=1, atol=1e-12, rtol=1e-10)
         jax_res = jax_ode.simulate_jax_ode(m, t_end=1.0, n_steps=200)
         assert float(cpp_res["concentrations"][-1, 1]) == pytest.approx(
             expected_b1, rel=1e-5, abs=1e-5
@@ -158,7 +155,11 @@ end model"""
         )
         assert (
             jax_ode._eval_snapshot_expr_f64(
-                {"kind": "binary", "operator": "and", "arguments": [nan_node, one_node]},
+                {
+                    "kind": "binary",
+                    "operator": "and",
+                    "arguments": [nan_node, one_node],
+                },
                 {},
                 {},
             )
@@ -166,7 +167,11 @@ end model"""
         )
         assert (
             jax_ode._eval_snapshot_expr_f64(
-                {"kind": "binary", "operator": "or", "arguments": [nan_node, zero_node]},
+                {
+                    "kind": "binary",
+                    "operator": "or",
+                    "arguments": [nan_node, zero_node],
+                },
                 {},
                 {},
             )
@@ -222,9 +227,9 @@ end model"""
             jax_ode.simulate_jax_ode(m, t_end=2.0, n_steps=200)["concentrations"][-1, 0]
         )
         jax_a_ov = float(
-            jax_ode.simulate_jax_ode(
-                m, t_end=2.0, n_steps=200, parameters={"k0": 0.5}
-            )["concentrations"][-1, 0]
+            jax_ode.simulate_jax_ode(m, t_end=2.0, n_steps=200, parameters={"k0": 0.5})[
+                "concentrations"
+            ][-1, 0]
         )
         assert cpp_a == pytest.approx(analytic, rel=1e-6)
         assert jax_a == pytest.approx(analytic, rel=1e-6)
@@ -527,7 +532,9 @@ end model"""
         gn = float(jax.grad(rhs_n)(dtype(n_val)))
         assert math.isfinite(gn)
 
-        g_vmap = np.asarray(jax.vmap(jax.grad(loss_v))(jnp.asarray([10.0, 12.0], dtype=dtype)))
+        g_vmap = np.asarray(
+            jax.vmap(jax.grad(loss_v))(jnp.asarray([10.0, 12.0], dtype=dtype))
+        )
         assert np.all(np.isfinite(g_vmap))
 
 
@@ -666,7 +673,9 @@ end model"""
         f_hn0 = lambda nv: jax_ode.simulate_jax_ode(
             m_hn0, 1.0, 100, parameters={"n": nv}, return_jax=True
         )["concentrations"][-1, 1]
-        fd_hn0 = (float(f_hn0(jnp.float64(1e-6))) - float(f_hn0(jnp.float64(-1e-6)))) / 2e-6
+        fd_hn0 = (
+            float(f_hn0(jnp.float64(1e-6))) - float(f_hn0(jnp.float64(-1e-6)))
+        ) / 2e-6
         assert float(jax.grad(f_hn0)(jnp.float64(0.0))) == pytest.approx(
             fd_hn0, rel=1e-5
         )
@@ -676,7 +685,8 @@ end model"""
 
         # Ensure d/dn at n = 1, S > 0 is still exact (not zeroed by n == 1 branch).
         fd_hn1 = (
-            float(f_hn0(jnp.float64(1.0 + 1e-6))) - float(f_hn0(jnp.float64(1.0 - 1e-6)))
+            float(f_hn0(jnp.float64(1.0 + 1e-6)))
+            - float(f_hn0(jnp.float64(1.0 - 1e-6)))
         ) / 2e-6
         assert float(jax.grad(f_hn0)(jnp.float64(1.0))) == pytest.approx(
             fd_hn1, rel=1e-5
@@ -922,9 +932,9 @@ end model"""
         )
         integral_32 = float(np.sum(r32["observable_means"]["OXY"])) * 500.0
         # Before the fix, float32 stagnation biased this down to ~12.0 (>5x error).
-        assert abs(integral_32 - analytic_integral) / analytic_integral < 0.35, (
-            f"float32 integral {integral_32:.2f} deviates from analytic {analytic_integral:.2f}"
-        )
+        assert (
+            abs(integral_32 - analytic_integral) / analytic_integral < 0.35
+        ), f"float32 integral {integral_32:.2f} deviates from analytic {analytic_integral:.2f}"
 
         # Also check single-interval n_steps=1 (no grid resets) in float32:
         # E[Z(1e6)] = 1 - exp(-1) = 0.632 (clock stagnation would trap trajectories in X/Y or slow exits).
@@ -933,9 +943,9 @@ end model"""
         )
         mean_z = float(r32_single["observable_means"]["OZ"][-1])
         expected_z = 1.0 - math.exp(-1.0)
-        assert abs(mean_z - expected_z) < 0.15, (
-            f"float32 n_steps=1 mean OZ={mean_z:.3f} vs expected {expected_z:.3f}"
-        )
+        assert (
+            abs(mean_z - expected_z) < 0.15
+        ), f"float32 n_steps=1 mean OZ={mean_z:.3f} vs expected {expected_z:.3f}"
 
 
 # ---------------------------------------------------------------------------

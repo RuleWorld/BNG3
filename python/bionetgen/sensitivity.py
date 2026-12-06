@@ -47,7 +47,13 @@ def _values_at_time(
         return _final_values(result, observable_names)
     return np.asarray(
         [
-            float(np.interp(target_time, times, np.asarray(result.observables[name], dtype=float)))
+            float(
+                np.interp(
+                    target_time,
+                    times,
+                    np.asarray(result.observables[name], dtype=float),
+                )
+            )
             for name in observable_names
         ],
         dtype=float,
@@ -97,16 +103,12 @@ def _aligned_triplet_values(
             plus_eval = (
                 plus_result
                 if math.isclose(t_plus, t_common, rel_tol=1e-12, abs_tol=1e-12)
-                else _simulate_serial(
-                    model, {parameter_name: plus_value}, eval_kwargs
-                )
+                else _simulate_serial(model, {parameter_name: plus_value}, eval_kwargs)
             )
             minus_eval = (
                 minus_result
                 if math.isclose(t_minus, t_common, rel_tol=1e-12, abs_tol=1e-12)
-                else _simulate_serial(
-                    model, {parameter_name: minus_value}, eval_kwargs
-                )
+                else _simulate_serial(model, {parameter_name: minus_value}, eval_kwargs)
             )
             return (
                 _final_values(base_eval, observable_names),
@@ -268,7 +270,6 @@ def sensitivity_analysis(
     )
 
     baseline = _simulate_serial(model, {}, sim_kwargs)
-    baseline_values = _final_values(baseline, observable_names)
     matrix = np.zeros((len(parameter_names), len(observable_names)), dtype=float)
 
     if parallel and parallel > 1:
@@ -332,9 +333,7 @@ def sensitivity_analysis(
             )
         plus_value = float(nominal) * (1.0 + delta)
         minus_value = float(nominal) * (1.0 - delta)
-        plus_result = _simulate_serial(
-            model, {parameter_name: plus_value}, sim_kwargs
-        )
+        plus_result = _simulate_serial(model, {parameter_name: plus_value}, sim_kwargs)
         minus_result = _simulate_serial(
             model, {parameter_name: minus_value}, sim_kwargs
         )

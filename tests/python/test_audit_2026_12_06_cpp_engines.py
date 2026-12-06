@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import math
+import os
 import subprocess
 from pathlib import Path
 
@@ -14,14 +15,25 @@ from bionetgen import _bionetgen_cpp as cpp
 
 
 def _bng_cpp_path() -> Path:
+    configured = os.environ.get("BNG_CPP")
+    if configured:
+        binary = Path(configured)
+        assert binary.is_file(), f"BNG_CPP does not point to a binary: {binary}"
+        return binary.resolve()
+
     repo_root = Path(__file__).resolve().parents[2]
-    for candidate in (
-        repo_root / "build" / "cpp" / "bng_cpp",
-        repo_root / "build" / "cpp" / "Release" / "bng_cpp",
+    for directory in (
+        Path(cpp.__file__).resolve().parent,
+        repo_root / "build" / "cpp",
+        repo_root / "build" / "cpp" / "Release",
     ):
-        if candidate.exists():
-            return candidate
-    pytest.skip("bng_cpp binary not built")
+        for name in ("bng_cpp", "bng_cpp.exe"):
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    pytest.fail(
+        "bng_cpp executable not found beside the extension, in build/cpp, or via BNG_CPP"
+    )
 
 
 def test_a01_01_nfnext_negative_constant_base_power() -> None:
@@ -236,7 +248,9 @@ end model"""
     assert float(rhs[2]) == pytest.approx(107.0, rel=1e-9)
 
 
-def test_a10_01_bifurcate_rejects_nf_method_instead_of_silent_ode(tmp_path: Path) -> None:
+def test_a10_01_bifurcate_rejects_nf_method_instead_of_silent_ode(
+    tmp_path: Path,
+) -> None:
     """A10-01: bifurcate({method=>'nf'}) must not silently fall through to CVODE ODE."""
     bngl = """begin model
 begin parameters
@@ -311,7 +325,9 @@ writeCPYfile()
     compile(code, str(py_files[0]), "exec")
 
 
-def test_a12_05_native_sbml_reader_dynamic_compartment_assignment_rule(tmp_path: Path) -> None:
+def test_a12_05_native_sbml_reader_dynamic_compartment_assignment_rule(
+    tmp_path: Path,
+) -> None:
     """A12-05: Native SbmlReader must not silently freeze assignmentRule compartment size."""
     sbml = """<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
@@ -335,9 +351,13 @@ def test_a12_05_native_sbml_reader_dynamic_compartment_assignment_rule(tmp_path:
     xml_path.write_text(sbml, encoding="utf-8")
     res = cpp.io.read_sbml(str(xml_path), True)
     # Must not silently freeze c=1.0 with success=True and zero diagnostics.
-    assert (not res.get("success", False)) or bool(res.get("error", "")) or any(
-        "compartment" in w.lower() or "assignment" in w.lower()
-        for w in res.get("warnings", [])
+    assert (
+        (not res.get("success", False))
+        or bool(res.get("error", ""))
+        or any(
+            "compartment" in w.lower() or "assignment" in w.lower()
+            for w in res.get("warnings", [])
+        )
     )
 
 
@@ -458,7 +478,9 @@ end model"""
         cpp.simulate_nf(m2, t_end=1.0, n_steps=5, seed=2, continuation=cap)
 
 
-def test_a19_bug_01_nfsim_complex_zero_allows_bimolecular_reactions(tmp_path: Path) -> None:
+def test_a19_bug_01_nfsim_complex_zero_allows_bimolecular_reactions(
+    tmp_path: Path,
+) -> None:
     """A19-BUG-01: simulate({method=>'nf', complex=>0}) must not block 100% of bimolecular rules."""
     bngl = """begin model
 begin parameters
