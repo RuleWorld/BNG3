@@ -701,6 +701,14 @@ CompiledModel::CompiledModel(const ast::Model& model)
         compiled.parentName = compartment.getParent();
         if (const auto& expression = compartment.getVolumeExpression();
             expression.has_value()) {
+            for (const auto& dep : expression->getDependencies()) {
+                if (symbols_.resolveParameter(dep).has_value() &&
+                    symbols_.resolveObservable(dep).has_value()) {
+                    addDiagnostic(diagnostics_, ValidationCategory::Symbols, dep,
+                                  "ambiguous reference to '" + dep +
+                                      "': parameter collides with observable of the same name");
+                }
+            }
             if (expression->kind() == ast::ExpressionKind::Identifier &&
                 model.getParameters().contains(expression->name())) {
                 compiled.volumeParameterName = expression->name();

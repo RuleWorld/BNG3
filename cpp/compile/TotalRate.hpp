@@ -57,17 +57,29 @@ OriginRule resolveOriginRule(const std::string& originRuleName);
 
 // Does the reaction originate from a rule carrying the TotalRate modifier?
 //
-// Reverse directions inherit the modifier.  TotalRate affects symmetry and
-// unit conversion; `isAbsoluteFluxReaction` separately identifies source
-// laws that already include reactant dependence.
+// Reverse directions inherit the modifier.  Per canonical BNG2.pl (Rxn.pm:70,
+// 100-217), authored BNGL TotalRate suppresses ONLY the reaction-centre
+// symmetry/statistical factor and MUST preserve compartment unit conversion
+// (V for 0th-order, 1/V for bimolecular, etc.).  `isAbsoluteFluxReaction`
+// separately identifies Atomizer-lowered SBML laws whose expressions already
+// include reactant dependence and compartment scaling.
 bool isTotalRateReaction(const ast::Model& model, const std::string& originRuleName);
 
 // Is this TotalRate reaction an Atomizer-lowered SBML absolute flux?  These
-// laws already contain their reactant dependence and must not get finite
-// network count factors applied a second time.
+// laws already contain their reactant dependence and compartment scaling, so
+// finite-network backends must not apply count factors or compartment unit
+// conversion a second time.
 bool isAbsoluteFluxReaction(const ast::Model& model,
                             const std::string& originRuleName);
 bool isAbsoluteFluxReaction(const ast::Model& model, const ast::Rxn& reaction);
+
+// Does this reaction suppress compartment unit conversion (1/V, V, ...)?
+// Only Atomizer-lowered absolute fluxes suppress compartment unit conversion;
+// authored BNGL TotalRate rules preserve it.
+bool suppressesCompartmentUnitConversion(const ast::Model& model,
+                                         const std::string& originRuleName);
+bool suppressesCompartmentUnitConversion(const ast::Model& model,
+                                         const ast::Rxn& reaction);
 
 // Serialize the current per-rule provenance list for BNGL and .net round trips.
 std::string absoluteFluxRuleNames(const ast::Model& model);

@@ -8,10 +8,16 @@
 #include "BNGcore.hpp"
 #include "Ullmann.hpp"
 #include "nausparse.h"  /* which includes nauty.h */
+#include <mutex>
 #include <set>
 using namespace BNGcore;
 
 namespace {
+
+// Nauty 2.4 stores working buffers and graph state in file-scope static globals
+// (g, canong, orbits, stats, defltwork, workperm, etc.). Serialize calls across
+// threads when independent models run under py::gil_scoped_release.
+std::mutex g_nautyMutex;
 
 int compareNodeTypesStrict(const NodeType& a, const NodeType& b) {
     if (a.get_type_name() != b.get_type_name()) {
@@ -786,7 +792,6 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
 
         // define m (see Nauty documentation)
         m = (nv + WORDSIZE - 1) / WORDSIZE;
-        nauty_check( WORDSIZE, m, nv, NAUTYVERSIONID );
 
         // allocate data structures for Nauty
         SG_DECL(sg);  SG_DECL(cg);
@@ -856,8 +861,12 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
         *  they have to be initialised as we did above.
         */
         //std::cout << "begin nauty" << std::endl;
-        nauty( (graph*)&sg, lab, ptn, NULL, orbits, &options, &stats,
-                      workspace, 10*m, m, nv, (graph*)&cg );
+        {
+            std::lock_guard<std::mutex> nautyLock( g_nautyMutex );
+            nauty_check( WORDSIZE, m, nv, NAUTYVERSIONID );
+            nauty( (graph*)&sg, lab, ptn, NULL, orbits, &options, &stats,
+                          workspace, 10*m, m, nv, (graph*)&cg );
+        }
         //std::cout << "end nauty" << std::endl;
 
         // Free Nauty data

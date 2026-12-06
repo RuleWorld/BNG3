@@ -9,6 +9,7 @@
 
 #include "CompiledModel.hpp"
 #include "CompiledRateLaw.hpp"
+#include "UnitAnalysis.hpp"
 #include "ast/Expression.hpp"
 #include "ast/ExpressionBuiltins.hpp"
 #include "ast/Model.hpp"
@@ -287,16 +288,9 @@ std::optional<std::string> nfSimPhysicalUnitBridgeRejection(
     if (const auto rejection = invalidTimeBasisRejection(model)) return rejection;
 
     units::ConversionContext baseContext;
-    if (const auto option = model.metadata().options.find("NumberPerQuantityUnit");
-        option != model.metadata().options.end()) {
-        try {
-            std::size_t consumed = 0;
-            const double value = std::stod(option->second, &consumed);
-            if (consumed == option->second.size() && std::isfinite(value) && value > 0.0)
-                baseContext.numberPerQuantityUnit = value;
-        } catch (...) {
-            // Conversion will fail closed if this bridge is needed.
-        }
+    if (const auto resolvedNpq = resolveNumberPerQuantityUnit(model);
+        resolvedNpq.has_value()) {
+        baseContext.numberPerQuantityUnit = *resolvedNpq;
     }
 
     const auto validStaticVolume = [&](CompartmentId id) {
@@ -704,10 +698,16 @@ CapabilityReport capabilitiesFor(const ast::Model& model, BackendKind backend,
         // A driving reservoir only has meaning for an Arrhenius rate law: it
         // shifts dG, and a plain rate constant has no dG to shift. Treating it
         // as a no-op would silently discard the user's thermodynamics.
-        for (const auto& rule : model.getReactionRules()) {
+        for (std::size_t idx = 0; idx < model.getReactionRules().size(); ++idx) {
+            const auto& rule = model.getReactionRules()[idx];
             if (!rule.hasDrivingWork()) continue;
-            const bool arrhenius =
+            bool arrhenius =
                 !rule.getRates().empty() && isArrheniusRateLaw(rule.getRates().front());
+            if (!arrhenius && semanticModel != nullptr && idx < semanticModel->rules().size()) {
+                const auto& compiledRule = semanticModel->rules()[idx];
+                arrhenius = compiledRule.forward().rateLaw.has_value() &&
+                            compiledRule.forward().rateLaw->kind == RateLawKind::ArrheniusEnergy;
+            }
             if (!arrhenius) {
                 addUnsupported(report, Feature::DrivenReservoirs,
                                backend == BackendKind::NFsim ? "NFsim" : "the network compiler",

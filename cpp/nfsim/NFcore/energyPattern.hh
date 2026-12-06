@@ -113,6 +113,7 @@ namespace NFcore {
         Kind        kind = Kind::Bond;
         std::string stateValue;   // for Kind::State: required internal state; for Kind::Compartment: required compartment
         std::vector<std::pair<std::string, std::string>> partnerStates; // for Kind::Bond: partner (comp, state)
+        std::vector<std::string> partnerEmptyComps; // for Kind::Bond: partner components that must be unbound
         std::string partnerCompartment; // for Kind::Bond: optional partner compartment constraint
     };
 
@@ -136,6 +137,7 @@ namespace NFcore {
             std::string partnerType;  // for Kind::Bond: specific partner molecule type (empty for wildcard !+)
             std::string partnerComp;  // for Kind::Bond: specific partner component
             std::vector<std::pair<std::string, std::string>> partnerStates; // for Kind::Bond: partner state constraints
+            std::vector<std::string> partnerEmptyComps; // for Kind::Bond: partner components that must be unbound
             std::string partnerCompartment; // for Kind::Bond: optional partner compartment constraint
         };
         std::vector<ContextConstraint> constraints;
@@ -280,6 +282,15 @@ namespace NFcore {
             double drivingWork = 0.0
         ) const;
 
+        /*
+         * Find energy patterns that overlap with a binding reaction center.
+         * Returns indices into the patterns vector.
+         */
+        std::vector<int> findRelevantPatternsForBinding(
+            const std::string &molType1, const std::string &bindSite1,
+            const std::string &molType2, const std::string &bindSite2
+        ) const;
+
     private:
         using BindingPatternKey =
             std::tuple<std::string, std::string, std::string, std::string>;
@@ -294,15 +305,6 @@ namespace NFcore {
         std::map<BindingPatternKey, std::vector<int>> bindingPatternIndex;
         std::map<StatePatternKey, std::vector<int>> siteBondPatternIndex;
         std::map<StatePatternKey, std::vector<int>> statePatternIndex;
-
-        /*
-         * Find energy patterns that overlap with a binding reaction center.
-         * Returns indices into the patterns vector.
-         */
-        std::vector<int> findRelevantPatternsForBinding(
-            const std::string &molType1, const std::string &bindSite1,
-            const std::string &molType2, const std::string &bindSite2
-        ) const;
 
         /*
          * Find energy patterns that overlap with a state-change reaction center.

@@ -12,16 +12,29 @@
 #ifndef NFSIM_RNG_H_
 #define NFSIM_RNG_H_
 
+#include <atomic>
 #include <cmath>
 #include <ctime>
+#include <random>
 
 namespace NFcore {
 
 class NfsimRNG {
 public:
     NfsimRNG() : p_(n_), init_(false) {
-        // Default: seed with 5489 (same as original MTRand default)
-        seed(5489UL);
+        // Default: entropy-seeded so consecutive unseeded runs differ
+        // (matching NFsim chooseSeed() / issue #124). Callers that need
+        // reproducibility call seed(explicitSeed) or construct NfsimRNG(s).
+        static std::atomic<unsigned long> counter{0};
+        unsigned long s = 0;
+        try {
+            std::random_device rd;
+            s = static_cast<unsigned long>(rd());
+        } catch (...) {
+            s = static_cast<unsigned long>(std::time(nullptr));
+        }
+        s ^= (counter.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b9UL);
+        seed((s % 2147483647UL) + 1UL);
     }
 
     explicit NfsimRNG(unsigned long s) : p_(n_), init_(false) {

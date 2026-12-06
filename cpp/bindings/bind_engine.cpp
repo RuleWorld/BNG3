@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -93,16 +94,24 @@ std::filesystem::path resolveTfunSourceDir(
 
 std::string resolveTfunPath(const std::string& rawPath,
                             const std::filesystem::path& baseDir) {
-    const std::filesystem::path p(rawPath);
-    if (p.is_absolute() || baseDir.empty()) {
-        return rawPath;
+    return bng::actions::resolveConfinedModelTfunPath(rawPath, baseDir).string();
+}
+
+unsigned int requireValidSeed(std::int64_t seed) {
+    if (seed < 0) {
+        throw std::invalid_argument("seed must be non-negative");
     }
-    const auto candidate = (baseDir / p).lexically_normal();
-    std::error_code ec;
-    if (std::filesystem::exists(candidate, ec) && !ec) {
-        return candidate.string();
+    if (seed > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        throw std::invalid_argument("seed exceeds maximum supported uint32 value");
     }
-    return rawPath;
+    return static_cast<unsigned int>(seed);
+}
+
+void requireFiniteTimeSpan(double t_start, double t_end) {
+    if (std::isfinite(t_start) && std::isfinite(t_end) &&
+        !std::isfinite(t_end - t_start)) {
+        throw std::invalid_argument("t_end - t_start must be finite");
+    }
 }
 
 std::size_t requireNonNegativeSteps(int n_steps) {
@@ -849,9 +858,10 @@ void bind_engine(py::module_& m) {
                              bool continue_simulation,
                              bool fresh_from_initial_state,
                              const std::vector<std::pair<std::string, std::string>>& algebraic_rules,
-                             int seed,
+                             std::int64_t seed,
                              const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
         if (const auto decision = bng::compile::positiveToleranceError(rtol)) {
             throw std::invalid_argument("rtol " + *decision);
         }
@@ -864,9 +874,7 @@ void bind_engine(py::module_& m) {
         if (!std::isfinite(max_step) || max_step < 0.0) {
             throw std::invalid_argument("max_step must be finite and non-negative");
         }
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        const unsigned int validatedSeed = requireValidSeed(seed);
         if (max_sim_steps > 0 || output_step_interval > 0) {
             throw std::runtime_error(
                 "max_sim_steps and output_step_interval are supported only "
@@ -883,7 +891,7 @@ void bind_engine(py::module_& m) {
         opts.rtol = rtol;
         opts.atol = atol;
         opts.method = method;
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.maxStep = max_step;
         opts.steadyState = steady_state;
         opts.steadyStateTol = steady_state_tol;
@@ -958,7 +966,7 @@ void bind_engine(py::module_& m) {
         "Run ODE simulation on a generated network");
 
     m.def("simulate_ssa", [](Model& model, GeneratedNetwork& network,
-                             double t_end, int n_steps, double t_start, int seed,
+                             double t_end, int n_steps, double t_start, std::int64_t seed,
                              const std::string& stop_if,
                              const std::vector<double>& sample_times,
                              std::size_t max_sim_steps,
@@ -970,15 +978,13 @@ void bind_engine(py::module_& m) {
                              bool fresh_from_initial_state,
                              const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
         validateBatchSize(batch_size);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        unsigned int effectiveSeed = requireValidSeed(seed);
         if (batch_size > 0 && output_step_interval > 0) {
             throw std::invalid_argument(
                 "output_step_interval is not supported in batch SSA mode (batch_size > 0)");
         }
-        unsigned int effectiveSeed = static_cast<unsigned int>(seed);
         if (batch_size > 0 && effectiveSeed == 0u) {
             std::random_device rd;
             effectiveSeed = rd();
@@ -1050,22 +1056,22 @@ void bind_engine(py::module_& m) {
 
     m.def("simulate_pla", [](Model& model, GeneratedNetwork& network,
                              double t_end, int n_steps, const std::string& config_str,
-                             double t_start, int seed,
+                             double t_start, std::int64_t seed,
                              const std::vector<double>& sample_times,
                              const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        requireFiniteTimeSpan(t_start, t_end);
+        const unsigned int validatedSeed = requireValidSeed(seed);
         const std::filesystem::path sourceDir =
             resolveTfunSourceDir(model, source_path);
+        bng::actions::validateConfinedModelTfunPaths(model, sourceDir);
         py::gil_scoped_release release;
 
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
         opts.nSteps = validatedSteps;
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.sampleTimes = sample_times;
 
         PlaConfig config;
@@ -1092,14 +1098,13 @@ void bind_engine(py::module_& m) {
 
     m.def("simulate_psa", [](Model& model, GeneratedNetwork& network,
                              double t_end, int n_steps, double poplevel,
-                             double t_start, int seed,
+                             double t_start, std::int64_t seed,
                              const std::vector<double>& sample_times,
                              py::object check_product_scale,
                              const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        requireFiniteTimeSpan(t_start, t_end);
+        const unsigned int validatedSeed = requireValidSeed(seed);
         if (!std::isfinite(poplevel) || poplevel < 0.0) {
             throw std::invalid_argument("poplevel must be finite and non-negative");
         }
@@ -1118,13 +1123,14 @@ void bind_engine(py::module_& m) {
         }
         const std::filesystem::path sourceDir =
             resolveTfunSourceDir(model, source_path);
+        bng::actions::validateConfinedModelTfunPaths(model, sourceDir);
         py::gil_scoped_release release;
 
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
         opts.nSteps = validatedSteps;
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.sampleTimes = sample_times;
 
         PsaSimulator simulator(model, network, sourceDir);
@@ -1179,6 +1185,9 @@ void bind_engine(py::module_& m) {
                                      std::size_t output_step_interval, bool sparse,
                                      double check_product_scale) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
+        bng::actions::validateConfinedModelTfunPaths(
+            model, resolveTfunSourceDir(model));
         if (const auto decision = bng::compile::positiveToleranceError(rtol)) {
             throw std::invalid_argument("rtol " + *decision);
         }
@@ -1223,21 +1232,22 @@ void bind_engine(py::module_& m) {
        py::arg("sparse") = false, py::arg("check_product_scale") = 0.0,
        "Run ODE via the BNGsim backend (fails closed if model not lowerable)");
     m.def("simulate_ssa_bngsim", [](Model& model, GeneratedNetwork& network,
-                                     double t_end, int n_steps, double t_start, int seed,
+                                     double t_end, int n_steps, double t_start, std::int64_t seed,
                                      const std::string& stop_if,
                                      const std::vector<double>& sample_times,
                                      std::size_t max_sim_steps,
                                      std::size_t output_step_interval) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        requireFiniteTimeSpan(t_start, t_end);
+        const unsigned int validatedSeed = requireValidSeed(seed);
+        bng::actions::validateConfinedModelTfunPaths(
+            model, resolveTfunSourceDir(model));
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
         opts.nSteps = validatedSteps;
         opts.method = "ssa";
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.stopIf = stop_if;
         opts.sampleTimes = sample_times;
         opts.maxSimSteps = max_sim_steps;
@@ -1256,15 +1266,16 @@ void bind_engine(py::module_& m) {
        "Run SSA via the BNGsim backend (fails closed if not lowerable or not wired)");
     m.def("simulate_psa_bngsim", [](Model& model, GeneratedNetwork& network,
                                      double t_end, int n_steps, double poplevel,
-                                     double t_start, int seed,
+                                     double t_start, std::int64_t seed,
                                      const std::string& stop_if,
                                      const std::vector<double>& sample_times,
                                      std::size_t max_sim_steps,
                                      std::size_t output_step_interval) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        requireFiniteTimeSpan(t_start, t_end);
+        const unsigned int validatedSeed = requireValidSeed(seed);
+        bng::actions::validateConfinedModelTfunPaths(
+            model, resolveTfunSourceDir(model));
         if (!std::isfinite(poplevel) || poplevel < 0.0) {
             throw std::invalid_argument("poplevel must be finite and non-negative");
         }
@@ -1273,7 +1284,7 @@ void bind_engine(py::module_& m) {
         opts.tEnd = t_end;
         opts.nSteps = validatedSteps;
         opts.method = "psa";
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.stopIf = stop_if;
         opts.sampleTimes = sample_times;
         opts.maxSimSteps = max_sim_steps;
@@ -1336,6 +1347,7 @@ void bind_engine(py::module_& m) {
                                        double t_start, uint64_t base_seed, unsigned int threads,
                                        std::size_t max_sim_steps) {
         (void)requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
         validateBatchSize(batch_size);
         py::gil_scoped_release release;
 
@@ -1381,6 +1393,7 @@ void bind_engine(py::module_& m) {
                                        std::size_t max_sim_steps,
                                        const std::string& backend) {
         (void)requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
         validateBatchSize(batch_size);
         py::gil_scoped_release release;
 

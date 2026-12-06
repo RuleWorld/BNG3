@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import glob
 import os
 import re
@@ -34,6 +36,146 @@ def _default_bng_path():
 
 
 def_bng_path = _default_bng_path()
+
+
+def _is_numeric_literal(text: str) -> bool:
+    try:
+        float(text)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _compact_bngl_expr(text: str) -> str:
+    return re.sub(r"\s+", "", str(text).strip())
+
+
+def _split_top_level_call_args(rate_text: str) -> list[str] | None:
+    text = str(rate_text).strip()
+    open_idx = text.find("(")
+    if open_idx < 0 or not text.endswith(")"):
+        return None
+    inner = text[open_idx + 1 : -1]
+    args: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(inner):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            args.append(inner[start:idx].strip())
+            start = idx + 1
+    args.append(inner[start:].strip())
+    return args
+
+
+def _preserve_symbolic_xml_expressions(xml_content: str, cpp_model) -> str:
+    """Restore symbolic seed amounts and rule rate expressions in BNG-XML.
+
+    ``cpp.io.write_xml_string`` evaluates seed amounts and compound elementary
+    rate expressions to numeric literals for NFsim compatibility. When loading
+    into ``bngmodel``, preserving the authored symbolic expressions ensures
+    subsequent ``bm.parameters[...]`` edits propagate cleanly.
+    """
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(xml_content)
+    except ET.ParseError:
+        return xml_content
+
+    if root.tag.startswith("{"):
+        ns = root.tag[1:].split("}", 1)[0]
+        ET.register_namespace("", ns)
+
+    def _local_tag(elem) -> str:
+        return elem.tag.rsplit("}", 1)[-1]
+
+    model_elem = None
+    for child in root:
+        if _local_tag(child) == "model":
+            model_elem = child
+            break
+    if model_elem is None:
+        return xml_content
+
+    modified = False
+
+    # 1. Preserve symbolic seed species concentration expressions.
+    seed_exprs: dict[str, str] = {}
+    for idx, seed in enumerate(getattr(cpp_model, "seed_species", []), start=1):
+        expr = seed.amount.to_string().strip()
+        if expr and not _is_numeric_literal(expr):
+            seed_exprs[f"S{idx}"] = _compact_bngl_expr(expr)
+
+    if seed_exprs:
+        for child in model_elem:
+            if _local_tag(child) == "ListOfSpecies":
+                for sp_elem in child:
+                    if _local_tag(sp_elem) == "Species":
+                        sid = sp_elem.get("id", "")
+                        if sid in seed_exprs:
+                            sp_elem.set("concentration", seed_exprs[sid])
+                            modified = True
+
+    # 2. Preserve symbolic rule rate expressions when XmlWriter flattened them.
+    rule_rates: dict[str, str] = {}
+    for idx, rule in enumerate(getattr(cpp_model, "reaction_rules", []), start=1):
+        rates = list(getattr(rule, "rates", []))
+        if rates:
+            rule_rates[f"RR{idx}"] = str(rates[0]).strip()
+        if getattr(rule, "is_bidirectional", False) and len(rates) > 1:
+            rule_rates[f"RR{idx}r"] = str(rates[1]).strip()
+
+    if rule_rates:
+        for child in model_elem:
+            if _local_tag(child) == "ListOfReactionRules":
+                for rr_elem in child:
+                    if _local_tag(rr_elem) != "ReactionRule":
+                        continue
+                    rr_id = rr_elem.get("id", "")
+                    raw_rate = rule_rates.get(rr_id)
+                    if not raw_rate or _is_numeric_literal(raw_rate):
+                        continue
+                    rate_law = None
+                    for sub in rr_elem:
+                        if _local_tag(sub) == "RateLaw":
+                            rate_law = sub
+                            break
+                    if rate_law is None:
+                        continue
+                    rate_type = rate_law.get("type", "")
+                    if rate_type == "Ele":
+                        rc_elems = [
+                            rc
+                            for sub in rate_law
+                            if _local_tag(sub) == "ListOfRateConstants"
+                            for rc in sub
+                            if _local_tag(rc) == "RateConstant"
+                        ]
+                        if len(rc_elems) == 1:
+                            rc_elems[0].set("value", _compact_bngl_expr(raw_rate))
+                            modified = True
+                    elif rate_type in {"MM", "Sat", "Hill", "Arrhenius"}:
+                        args = _split_top_level_call_args(raw_rate)
+                        rc_elems = [
+                            rc
+                            for sub in rate_law
+                            if _local_tag(sub) == "ListOfRateConstants"
+                            for rc in sub
+                            if _local_tag(rc) == "RateConstant"
+                        ]
+                        if args is not None and len(args) == len(rc_elems):
+                            for rc_elem, arg_expr in zip(rc_elems, args):
+                                if arg_expr and not _is_numeric_literal(arg_expr):
+                                    rc_elem.set("value", _compact_bngl_expr(arg_expr))
+                                    modified = True
+
+    if not modified:
+        return xml_content
+    return ET.tostring(root, encoding="unicode", xml_declaration=True)
 
 
 class BNGFile:
@@ -117,6 +259,7 @@ class BNGFile:
                         content = cpp.io.write_xml_string_structural(cpp_model)
                     else:
                         raise
+                content = _preserve_symbolic_xml_expressions(content, cpp_model)
                 try:
                     xml_file.seek(0)
                     xml_file.truncate(0)

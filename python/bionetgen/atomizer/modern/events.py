@@ -8,6 +8,7 @@ remains explicit because the BNGL action language has no trigger scheduler.
 from __future__ import annotations
 
 import ast
+import copy
 import math
 import re
 from collections.abc import Mapping
@@ -1137,6 +1138,10 @@ class _NumericParser:
                         value = 1 / math.sinh(arguments[0])
                     elif function_name == "coth" and len(arguments) == 1:
                         value = math.cosh(arguments[0]) / math.sinh(arguments[0])
+                    elif function_name == "min" and arguments:
+                        value = min(arguments)
+                    elif function_name == "max" and arguments:
+                        value = max(arguments)
                     else:
                         return None
                 except (ArithmeticError, OverflowError, TypeError, ValueError):
@@ -1212,8 +1217,8 @@ def _is_strict_time_trigger(trigger: str) -> bool:
     comparison = _match_comparison_call(value)
     if comparison is not None:
         operator, arguments_text = comparison
-        parts = [part.strip() for part in arguments_text.split(",")]
-        if len(parts) == 2:
+        parts = _split_arguments(arguments_text)
+        if parts is not None and len(parts) == 2:
             left, right = parts[0].strip().lower(), parts[1].strip().lower()
             if operator in {"gt", "lt"}:
                 return (operator == "gt" and left == "time") or (
@@ -3104,16 +3109,24 @@ def _native_static_text(
     expanded = context.expand_functions(str(expression or "").strip())
     if not expanded:
         return None
+    runs = list(_expression_id_runs(expanded))
+    if any(
+        context.resolve_native_state(run) is not None
+        or _is_sbml_time_symbol(run, context)
+        for run in runs
+    ):
+        return None
     replacements: dict[str, str] = {}
-    for run in _expression_id_runs(expanded):
-        if context.resolve_native_state(run) is not None:
-            return None
+    for run in runs:
         if context.is_compile_time_constant(run):
             continue
         constant_value = context.resolve_constant(run)
         if constant_value is not None and math.isfinite(constant_value):
             replacements[run] = _format_number(constant_value)
             continue
+        folded = _native_fold_term_text(expanded, context)
+        if folded is not None and math.isfinite(folded):
+            return _format_number(folded)
         return None
     if replacements:
         for run, literal in sorted(
@@ -3259,11 +3272,15 @@ def _native_continuous_expression(
                 node.args = [self.visit(argument) for argument in node.args]
                 return node
             allowed = (
-                {"abs", "floor"} if (allow_nonroot_calls or _visited is None) else set()
+                {"abs", "floor", "min", "max"}
+                if (allow_nonroot_calls or _visited is None)
+                else set()
             )
             if func_id not in allowed:
                 raise ValueError("unsupported continuous trigger function")
             node.args = [self.visit(argument) for argument in node.args]
+            if func_id in {"min", "max"}:
+                return _lower_continuous_minmax_ast(func_id, node.args, node)
             return node
 
     try:
@@ -3277,6 +3294,63 @@ def _native_continuous_expression(
     return rendered, has_state, has_time
 
 
+def _lower_continuous_minmax_ast(
+    func_id: str, args: Sequence[ast.AST], node: ast.AST
+) -> ast.AST:
+    """Lower n-ary ``min``/``max`` to continuous ``abs`` arithmetic for C++ events."""
+
+    if not args:
+        raise ValueError(f"{func_id} requires at least one argument")
+    result = args[0]
+    for argument in args[1:]:
+        a = copy.deepcopy(result)
+        b = copy.deepcopy(argument)
+        sum_ab = ast.BinOp(left=a, op=ast.Add(), right=b)
+        diff_ab = ast.Call(
+            func=ast.Name(id="abs", ctx=ast.Load()),
+            args=[ast.BinOp(left=copy.deepcopy(a), op=ast.Sub(), right=copy.deepcopy(b))],
+            keywords=[],
+        )
+        combined = ast.BinOp(
+            left=sum_ab,
+            op=ast.Sub() if func_id == "min" else ast.Add(),
+            right=diff_ab,
+        )
+        result = ast.copy_location(
+            ast.BinOp(left=ast.Constant(value=0.5), op=ast.Mult(), right=combined),
+            node,
+        )
+    return result
+
+
+def _lower_piecewise_minmax_ast(
+    func_id: str, args: Sequence[ast.AST], node: ast.AST
+) -> ast.AST:
+    """Lower n-ary ``min``/``max`` to nested ``if`` expressions for assignments."""
+
+    if not args:
+        raise ValueError(f"{func_id} requires at least one argument")
+    cmp_name = "leq" if func_id == "min" else "geq"
+    result = args[0]
+    for argument in args[1:]:
+        a = copy.deepcopy(result)
+        b = copy.deepcopy(argument)
+        cond = ast.Call(
+            func=ast.Name(id=cmp_name, ctx=ast.Load()),
+            args=[a, b],
+            keywords=[],
+        )
+        result = ast.copy_location(
+            ast.Call(
+                func=ast.Name(id="_bng_if_", ctx=ast.Load()),
+                args=[cond, copy.deepcopy(a), copy.deepcopy(b)],
+                keywords=[],
+            ),
+            node,
+        )
+    return result
+
+
 # SBML calls whose names are Python keywords, renamed while the value is
 # parsed as a Python expression.
 _NATIVE_VALUE_KEYWORD_CALLS = {
@@ -3288,6 +3362,8 @@ _NATIVE_VALUE_KEYWORD_CALLS = {
 _NATIVE_VALUE_CALLS = {
     "abs",
     "floor",
+    "min",
+    "max",
     "piecewise_undefined",
     "quotient",
     "rem",
@@ -3387,6 +3463,8 @@ def _native_piecewise_value_expression(
                 )
             if node.func.id == "root":
                 raise ValueError("unsupported native assignment function")
+            if node.func.id in {"min", "max"}:
+                return _lower_piecewise_minmax_ast(node.func.id, node.args, node)
             return node
 
     try:

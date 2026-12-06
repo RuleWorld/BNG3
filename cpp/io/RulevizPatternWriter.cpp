@@ -4,6 +4,25 @@
 
 namespace bng::io {
 
+namespace {
+std::string escapeGmlString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '"') {
+            out += "&quot;";
+        } else if (c == '&') {
+            out += "&amp;";
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+} // namespace
+
 RulevizPatternWriter::PatternGraph RulevizPatternWriter::build(const ast::Model& model) {
     PatternGraph graph;
     int nextId = 0;
@@ -69,9 +88,9 @@ std::string RulevizPatternWriter::toGML(const PatternGraph& graph) {
     for (const auto& node : graph.nodes) {
         gml << "  node [\n";
         gml << "    id " << node.id << "\n";
-        gml << "    label \"" << node.label << "\"\n";
-        gml << "    rule \"" << node.ruleLabel << "\"\n";
-        gml << "    side \"" << node.side << "\"\n";
+        gml << "    label \"" << escapeGmlString(node.label) << "\"\n";
+        gml << "    rule \"" << escapeGmlString(node.ruleLabel) << "\"\n";
+        gml << "    side \"" << escapeGmlString(node.side) << "\"\n";
         gml << "    graphics [\n";
         if (node.side == "reactant") {
             gml << "      type \"roundrectangle\"\n";
@@ -89,7 +108,7 @@ std::string RulevizPatternWriter::toGML(const PatternGraph& graph) {
         gml << "  edge [\n";
         gml << "    source " << edge.sourceId << "\n";
         gml << "    target " << edge.targetId << "\n";
-        gml << "    label \"" << edge.label << "\"\n";
+        gml << "    label \"" << escapeGmlString(edge.label) << "\"\n";
         gml << "    graphics [\n";
         gml << "      targetArrow \"standard\"\n";
         gml << "    ]\n";

@@ -81,7 +81,15 @@ std::string wrapIfNeeded(const std::string& s) {
 
 struct CppExportHelpers {
     bool needMratio = false;
+    bool needHill = false;
+    bool needSat = false;
+    bool needTruthy = false;
+    bool needQuotient = false;
+    bool needRem = false;
+    bool needArrhenius = false;
     std::vector<std::pair<std::vector<double>, std::vector<double>>> tfunTables;
+    std::filesystem::path modelSourcePath;
+    std::filesystem::path tfunBaseDir;
 };
 
 std::string renderExprToCVode(
@@ -107,10 +115,10 @@ std::string renderExprToCVode(
         if (auto it = obsIndex.find(name); it != obsIndex.end()) {
             return "NV_Ith_S(observables," + std::to_string(it->second) + ")";
         }
-        if (name == "time") return "t";
+        if (name == "time" || name == "t") return "t";
         if (name == "_pi" || name == "pi" || name == "_PI") return "M_PI";
         if (name == "_e" || name == "e") return "M_E";
-        return name;
+        throw std::runtime_error("C++ export: unresolved identifier '" + name + "'");
     }
     case Kind::Unary: {
         const auto arg = renderExprToCVode(expr.args().front(), paramIndex, obsIndex, helpers);
@@ -118,7 +126,8 @@ std::string renderExprToCVode(
             return "(" + expr.name() + "(" + arg + "))";
         }
         if (expr.name() == "!" || expr.name() == "~") {
-            return "((" + arg + ") == 0.0 ? 1.0 : 0.0)";
+            helpers.needTruthy = true;
+            return "(bng_truthy(" + arg + ") ? 0.0 : 1.0)";
         }
         return arg;
     }
@@ -133,10 +142,19 @@ std::string renderExprToCVode(
             return "fmod(" + lhs + ", " + rhs + ")";
         }
         if (op == "~=") {
-            return "(" + lhs + " != " + rhs + ")";
+            return "((" + lhs + ") != (" + rhs + ") ? 1.0 : 0.0)";
+        }
+        if (op == "&&") {
+            helpers.needTruthy = true;
+            return "((bng_truthy(" + lhs + ") && bng_truthy(" + rhs + ")) ? 1.0 : 0.0)";
+        }
+        if (op == "||") {
+            helpers.needTruthy = true;
+            return "((bng_truthy(" + lhs + ") || bng_truthy(" + rhs + ")) ? 1.0 : 0.0)";
         }
         if (op == "^^") {
-            return "(((" + lhs + ") != 0.0) != ((" + rhs + ") != 0.0) ? 1.0 : 0.0)";
+            helpers.needTruthy = true;
+            return "((bng_truthy(" + lhs + ") != bng_truthy(" + rhs + ")) ? 1.0 : 0.0)";
         }
         return "(" + lhs + " " + op + " " + rhs + ")";
     }
@@ -150,7 +168,11 @@ std::string renderExprToCVode(
             if (auto it = paramIndex.find(name); it != paramIndex.end()) {
                 return "NV_Ith_S(expressions," + std::to_string(it->second) + ")";
             }
-            if (name == "time") return "t";
+            if (name == "time" || name == "t") return "t";
+            const std::string lowerZero = toLowerAscii(name);
+            if (lowerZero == "_pi" || lowerZero == "pi") return "M_PI";
+            if (lowerZero == "_e" || lowerZero == "e") return "M_E";
+            if (lowerZero == "piecewise_undefined") return "NAN";
         }
         std::vector<std::string> rendered;
         rendered.reserve(expr.args().size());
@@ -159,7 +181,8 @@ std::string renderExprToCVode(
         }
         const std::string lowerName = toLowerAscii(name);
         if ((lowerName == "sat" || lowerName == "mm") && rendered.size() == 3) {
-            return "((" + rendered[0] + ") * (" + rendered[2] + ") / ((" + rendered[1] + ") + (" + rendered[2] + ")))";
+            helpers.needSat = true;
+            return "bng_sat(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
         if (lowerName == "mm" && rendered.size() == 4) {
             const auto& kcat = rendered[0];
@@ -170,40 +193,54 @@ std::string renderExprToCVode(
                    ")) + sqrt(pow((" + st + ") - (" + km + ") - (" + et + "), 2.0) + 4.0 * (" + st + ") * (" + km + "))))";
         }
         if (lowerName == "hill" && rendered.size() == 4) {
-            const auto& vmax = rendered[0];
-            const auto& kh = rendered[1];
-            const auto& n = rendered[2];
-            const auto& s = rendered[3];
-            return "((" + vmax + ") * pow(" + s + ", " + n + ") / (pow(" + kh + ", " + n + ") + pow(" + s + ", " + n + ")))";
+            helpers.needHill = true;
+            return "bng_hill(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ", " + rendered[3] + ")";
         }
         if (lowerName == "mratio" && rendered.size() == 3) {
             helpers.needMratio = true;
             return "bng_mratio(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
-        if (name == "if" && rendered.size() == 3) {
-            return "((" + rendered[0] + ") != 0.0 ? (" + rendered[1] + ") : (" + rendered[2] + "))";
+        if (lowerName == "quotient" && rendered.size() == 2) {
+            helpers.needQuotient = true;
+            return "bng_quotient(" + rendered[0] + ", " + rendered[1] + ")";
         }
-        if (name == "ln" && rendered.size() == 1) return "log(" + rendered[0] + ")";
-        if (name == "abs" && rendered.size() == 1) return "fabs(" + rendered[0] + ")";
-        if (name == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
-        if (name == "sign" && rendered.size() == 1) {
+        if (lowerName == "rem" && rendered.size() == 2) {
+            helpers.needRem = true;
+            return "bng_rem(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "arrhenius" && rendered.size() == 2) {
+            helpers.needArrhenius = true;
+            return "bng_arrhenius(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "functionproduct" && rendered.size() == 2) {
+            return "((" + rendered[0] + ") * (" + rendered[1] + "))";
+        }
+        if (lowerName == "if" && rendered.size() == 3) {
+            helpers.needTruthy = true;
+            return "(bng_truthy(" + rendered[0] + ") ? (" + rendered[1] + ") : (" + rendered[2] + "))";
+        }
+        if ((lowerName == "ln" || lowerName == "log") && rendered.size() == 1) return "log(" + rendered[0] + ")";
+        if (lowerName == "abs" && rendered.size() == 1) return "fabs(" + rendered[0] + ")";
+        if (lowerName == "ceiling" && rendered.size() == 1) return "ceil(" + rendered[0] + ")";
+        if (lowerName == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
+        if (lowerName == "sign" && rendered.size() == 1) {
             return "((" + rendered[0] + ") > 0.0 ? 1.0 : ((" + rendered[0] + ") < 0.0 ? -1.0 : 0.0))";
         }
-        if ((name == "min" || name == "max") && !rendered.empty()) {
-            const std::string fn = (name == "min") ? "fmin" : "fmax";
+        if ((lowerName == "min" || lowerName == "max") && !rendered.empty()) {
+            const std::string fn = (lowerName == "min") ? "fmin" : "fmax";
             std::string acc = rendered[0];
             for (std::size_t i = 1; i < rendered.size(); ++i) {
                 acc = fn + "(" + acc + ", " + rendered[i] + ")";
             }
             return acc;
         }
-        if (name == "sum") {
+        if (lowerName == "sum") {
             if (rendered.empty()) return "0.0";
             std::string acc = "(" + rendered[0];
             for (std::size_t i = 1; i < rendered.size(); ++i) acc += " + " + rendered[i];
             return acc + ")";
         }
-        if (name == "avg" && !rendered.empty()) {
+        if (lowerName == "avg" && !rendered.empty()) {
             std::string acc = "((" + rendered[0];
             for (std::size_t i = 1; i < rendered.size(); ++i) acc += " + " + rendered[i];
             return acc + ") / " + std::to_string(rendered.size()) + ".0)";
@@ -211,22 +248,25 @@ std::string renderExprToCVode(
         if (lowerName == "factorial" && rendered.size() == 1) {
             return "tgamma((" + rendered[0] + ") + 1.0)";
         }
-        std::string cName = name;
-        if (name == "ceiling") cName = "ceil";
-        std::ostringstream call;
-        call << cName << "(";
-        for (std::size_t i = 0; i < rendered.size(); ++i) {
-            if (i > 0) call << ", ";
-            call << rendered[i];
+        static const std::unordered_set<std::string> kCMathFuncs = {
+            "exp", "log10", "log2", "sqrt",
+            "sin", "cos", "tan", "asin", "acos", "atan",
+            "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+            "floor", "ceil", "fabs"
+        };
+        if (kCMathFuncs.count(lowerName) > 0 && rendered.size() == 1) {
+            return lowerName + "(" + rendered[0] + ")";
         }
-        call << ")";
-        return call.str();
+        throw std::runtime_error(
+            "C++ export: unsupported function '" + name + "' with " +
+            std::to_string(rendered.size()) + " argument(s)");
     }
     case Kind::TableFunction: {
         std::vector<double> xs = expr.tableXValues();
         std::vector<double> ys = expr.tableYValues();
         if (xs.empty() && !expr.tableFilePath().empty()) {
-            const auto table = TfunReader::read(expr.tableFilePath());
+            const auto table = TfunReader::readForModel(
+                expr.tableFilePath(), helpers.modelSourcePath, helpers.tfunBaseDir);
             xs = table.times;
             ys = table.values;
         }
@@ -474,6 +514,8 @@ using namespace std;
     // ===== calc_expressions, calc_observables, calc_ratelaws =====
     const auto derivedRateParams = NetWriter::buildDerivedRateParams(model, network);
     CppExportHelpers helpers;
+    helpers.modelSourcePath = model.getSourcePath();
+    helpers.tfunBaseDir = opts.tfunBaseDir;
     std::ostringstream funcsOut;
 
     funcsOut << "/* Calculate expressions */\n";
@@ -665,7 +707,12 @@ using namespace std;
                 double combined = statFactor * rateVal;
                 funcsOut << std::setprecision(17) << combined;
             } else {
-                std::string rateRef = convertRateToCVode(cleanRate, paramNames);
+                const auto paramIt = paramIndex.find(cleanRate);
+                if (paramIt == paramIndex.end()) {
+                    throw std::runtime_error(
+                        "C++ export: unresolved reaction rate expression '" + cleanRate + "'");
+                }
+                const std::string rateRef = "NV_Ith_S(expressions," + std::to_string(paramIt->second) + ")";
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
                     !dynUnitRef.empty() ||
@@ -694,6 +741,73 @@ using namespace std;
     }
     funcsOut << "}\n\n\n";
 
+    if (helpers.needTruthy) {
+        out << "static inline int bng_truthy(double v) {\n"
+            << "    return (v != 0.0 && !isnan(v)) ? 1 : 0;\n"
+            << "}\n\n";
+    }
+    if (helpers.needSat) {
+        out << "static inline double bng_sat(double vmax, double km, double s) {\n"
+            << "    if (isnan(vmax) || isnan(km) || isnan(s)) return NAN;\n"
+            << "    if (km >= 0.0 && s <= 0.0) return 0.0;\n"
+            << "    double denom = km + s;\n"
+            << "    return (denom != 0.0) ? (vmax * s / denom) : 0.0;\n"
+            << "}\n\n";
+    }
+    if (helpers.needHill) {
+        out << "static inline double bng_hill(double vmax, double kh, double n, double s) {\n"
+            << "    if (isnan(vmax) || isnan(kh) || isnan(n) || isnan(s)) return NAN;\n"
+            << "    if (s <= 0.0) {\n"
+            << "        if (kh > 0.0) {\n"
+            << "            if (n < 0.0) return vmax;\n"
+            << "            if (n == 0.0) return 0.5 * vmax;\n"
+            << "        }\n"
+            << "        return 0.0;\n"
+            << "    }\n"
+            << "    if (kh > 0.0) {\n"
+            << "        if (n == 0.0) return 0.5 * vmax;\n"
+            << "        double u = n * (log(s) - log(kh));\n"
+            << "        if (isnan(u)) return u;\n"
+            << "        if (u >= 0.0) return vmax / (1.0 + exp(-u));\n"
+            << "        double e = exp(u);\n"
+            << "        return vmax * (e / (1.0 + e));\n"
+            << "    }\n"
+            << "    if (kh == 0.0) {\n"
+            << "        if (n > 0.0) return vmax;\n"
+            << "        if (n == 0.0) return 0.5 * vmax;\n"
+            << "        return 0.0;\n"
+            << "    }\n"
+            << "    double sn = pow(s, n);\n"
+            << "    double den = pow(kh, n) + sn;\n"
+            << "    return (den != 0.0) ? (vmax * sn / den) : 0.0;\n"
+            << "}\n\n";
+    }
+    if (helpers.needQuotient) {
+        out << "static inline double bng_quotient(double a, double b) {\n"
+            << "    if (!isfinite(a) || isnan(b) || b == 0.0) return NAN;\n"
+            << "    if (isinf(b) || a == 0.0) return 0.0;\n"
+            << "    double dividend = fabs(a);\n"
+            << "    double divisor = fabs(b);\n"
+            << "    double q = trunc(dividend / divisor);\n"
+            << "    if (isfinite(q) && q != 0.0 && q <= ldexp(1.0, 53)) {\n"
+            << "        int odd = (fmod(dividend, 2.0 * divisor) >= divisor) ? 1 : 0;\n"
+            << "        if (odd != (fmod(q, 2.0) != 0.0 ? 1 : 0)) q -= 1.0;\n"
+            << "    }\n"
+            << "    return (q == 0.0 || signbit(a) == signbit(b)) ? q : -q;\n"
+            << "}\n\n";
+    }
+    if (helpers.needRem) {
+        out << "static inline double bng_rem(double a, double b) {\n"
+            << "    if (!isfinite(a) || !isfinite(b) || b == 0.0) return NAN;\n"
+            << "    return fmod(a, b);\n"
+            << "}\n\n";
+    }
+    if (helpers.needArrhenius) {
+        out << "static inline double bng_arrhenius(double phi, double ea) {\n"
+            << "    if (isnan(phi)) return NAN;\n"
+            << "    return exp(-ea);\n"
+            << "}\n\n";
+    }
     if (helpers.needMratio) {
         out << "static inline double bng_mratio(double a, double b, double z) {\n"
             << "    if (!isfinite(a) || !isfinite(b) || !isfinite(z)) return NAN;\n"

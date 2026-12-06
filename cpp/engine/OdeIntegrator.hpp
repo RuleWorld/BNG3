@@ -185,7 +185,7 @@ public:
         // rateConstant. Delayed completion may evaluate this expression at a
         // historical parameter snapshot after a continuation intervention.
         std::optional<ast::Expression> sourceRateExpr;
-        bool isTotalRate = false;     // no statistical/unit conversion factor
+        bool isTotalRate = false;     // no statistical/symmetry factor (compartment unit conversion preserved unless isAbsoluteFlux)
         bool isAbsoluteFlux = false;  // source law already includes reactant dependence
         bool isRateRuleChannel = false; // Atomizer continuous SBML rateRule channel
         double delay = 0.0;           // constant reaction delay (0 = ordinary reaction)
@@ -463,6 +463,7 @@ private:
     bool isDiscreteConjunct(const ast::Expression& conjunct) const;
     void pruneDiscreteEventRoots();
     std::vector<PendingEvent> pendingEvents_;
+    std::size_t totalEventExecutions_ = 0;
     // The root function value of every group at the last instant the events
     // were processed.  A group whose value changed its sign since then
     // crossed its trigger in the meantime.
@@ -498,6 +499,11 @@ private:
         const std::unordered_map<std::string, double>& eventValues) const;
     bool isClockSymbol(const std::string& name) const {
         return name == "time" || (name == "t" && !tIsUserSymbol_);
+    }
+    // Seconds per declared model time unit (1.0 when unset/second or units off).
+    double modelTimeScale_ = 1.0;
+    double expressionClock(double solverTime) const {
+        return solverTime / modelTimeScale_;
     }
     bool resolveTfunEntry(const std::string& tfunName, double value, double& out) const;
     void scanExpressionDelaysAndTfun(const ast::Expression& root,

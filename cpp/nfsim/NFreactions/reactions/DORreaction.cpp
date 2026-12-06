@@ -1132,6 +1132,11 @@ EnergyRxnClass::EnergyRxnClass(
 			     << name << endl;
 			throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:1060");
 		}
+		if (weightedType->isEquivalentComponent(condition.compName)) {
+			throw std::runtime_error(
+				"Compact EnergyRxnClass cannot bind unexpanded equivalent component '" +
+				condition.compName + "' on " + weightedType->getName() + " for " + name);
+		}
 		int componentIndex = weightedType->getCompIndexFromName(condition.compName);
 		if (componentIndex < 0) {
 			cerr << "Compact energy reaction context component is not present in "

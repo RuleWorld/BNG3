@@ -106,6 +106,7 @@ TemplateMolecule::TemplateMolecule(MoleculeType * moleculeType){
 
 	this->mappedTm = NULL;
 	this->compartment = NULL;
+	this->speciesCompartment = NULL;
 	this->compiledSimpleMatcherBuilt = false;
 	this->compiledSimpleMatcherSafe = false;
 }
@@ -262,7 +263,8 @@ bool TemplateMolecule::collectMembershipDependencies(
 			it != templates.end(); ++it) {
 		TemplateMolecule *tm = *it;
 		if (tm->n_symComps != 0 || tm->n_connectedTo != 0 ||
-				tm->compartment != 0 || !tm->bondExclusions.empty())
+				tm->compartment != 0 || tm->speciesCompartment != 0 ||
+				!tm->bondExclusions.empty())
 			return false;
 	}
 
@@ -447,7 +449,8 @@ void TemplateMolecule::addBondExclusion(
 		const string &cName, MoleculeType *partnerType,
 		const string &partnerCompName,
 		const vector<pair<string, string>> &partnerStates,
-		Compartment *partnerCompartment) {
+		Compartment *partnerCompartment,
+		const vector<string> &partnerEmptyComps) {
 	if (moleculeType->isEquivalentComponent(cName)) {
 		printErrorAndExit("Cannot add bond exclusion of a symmetric component with addBondExclusion() function.");
 	}
@@ -465,6 +468,12 @@ void TemplateMolecule::addBondExclusion(
 			int pCompIdx = partnerType->getCompIndexFromName(ps.first);
 			int pStateVal = partnerType->getStateValueFromName(pCompIdx, ps.second);
 			excl.partnerStates.emplace_back(pCompIdx, pStateVal);
+		}
+		for (const auto &ec : partnerEmptyComps) {
+			if (!partnerType->isEquivalentComponent(ec)) {
+				int pEmptyIdx = partnerType->getCompIndexFromName(ec);
+				if (pEmptyIdx >= 0) excl.partnerEmptyComps.push_back(pEmptyIdx);
+			}
 		}
 	}
 	bondExclusions.push_back(std::move(excl));
@@ -484,6 +493,14 @@ bool TemplateMolecule::matchesBondExclusions(Molecule *m) const {
 			if (partner->getComponentState(ps.first) != ps.second) {
 				allStatesMatch = false;
 				break;
+			}
+		}
+		if (allStatesMatch) {
+			for (int pEmptyIdx : excl.partnerEmptyComps) {
+				if (!partner->isBindingSiteOpen(pEmptyIdx)) {
+					allStatesMatch = false;
+					break;
+				}
 			}
 		}
 		if (allStatesMatch) return false;
@@ -1076,7 +1093,7 @@ void TemplateMolecule::buildCompiledSimpleMatcher()
 		[&](TemplateMolecule *tm, int parent, int parentComp, int selfComp) {
 			if (!compiledSimpleMatcherSafe) return;
 			if (tm == 0 || tm->n_symComps != 0 || tm->n_connectedTo != 0 ||
-					tm->compartment != 0 ||
+					tm->compartment != 0 || tm->speciesCompartment != 0 ||
 					!tm->excludedCompartments.empty()) {
 				compiledSimpleMatcherSafe = false;
 				return;
@@ -1545,6 +1562,42 @@ bool TemplateMolecule::compare(Molecule *m, ReactantContainer *rc, MappingSet *m
 	// Check compartment constraint
 	if (this->compartment != NULL) {
 		if (m->getCompartment() != this->compartment) {
+			clear(); return false;
+		}
+	}
+	if (this->speciesCompartment != NULL) {
+		Compartment *actualSpeciesComp = NULL;
+		if (m->getDegree() == 0) {
+			actualSpeciesComp = m->getCompartment();
+		} else {
+			Complex *cx = (m->getComplexID() >= 0) ? m->getComplex() : NULL;
+			if (cx != NULL && cx->isAlive()) {
+				for (Molecule *cm : cx->complexMembers) {
+					if (cm == NULL || !cm->isAlive()) continue;
+					Compartment *cc = cm->getCompartment();
+					if (cc == NULL) continue;
+					if (cc->getSpatialDimensions() == 2) {
+						actualSpeciesComp = cc;
+						break;
+					}
+					if (actualSpeciesComp == NULL) actualSpeciesComp = cc;
+				}
+			} else {
+				list<Molecule *> members;
+				m->traverseBondedNeighborhood(members, ReactionClass::NO_LIMIT);
+				for (Molecule *cm : members) {
+					if (cm == NULL || !cm->isAlive()) continue;
+					Compartment *cc = cm->getCompartment();
+					if (cc == NULL) continue;
+					if (cc->getSpatialDimensions() == 2) {
+						actualSpeciesComp = cc;
+						break;
+					}
+					if (actualSpeciesComp == NULL) actualSpeciesComp = cc;
+				}
+			}
+		}
+		if (actualSpeciesComp != this->speciesCompartment) {
 			clear(); return false;
 		}
 	}
@@ -2461,6 +2514,19 @@ bool TemplateMolecule::checkSymmetry(TemplateMolecule *tm1, TemplateMolecule *tm
 	if(tm1->getMoleculeType()->getTypeID() != tm2->getMoleculeType()->getTypeID())
 		return false;
 
+	// Compartments (and excluded compartments) must match: molecules in
+	// different compartments (e.g. A(b)@EC + A(b)@PM) are distinguishable.
+	if (tm1->getCompartment() != tm2->getCompartment())
+		return false;
+	if (tm1->getSpeciesCompartment() != tm2->getSpeciesCompartment())
+		return false;
+	if (tm1->excludedCompartments.size() != tm2->excludedCompartments.size())
+		return false;
+	if (!checkMapping(static_cast<int>(tm2->excludedCompartments.size()), [&](int i, int j) {
+		return tm1->excludedCompartments[static_cast<size_t>(i)] ==
+		       tm2->excludedCompartments[static_cast<size_t>(j)];
+	})) return false;
+
 	//Next, they can only be symmetric if the binding site is the same
 	if( bSite1.compare(bSite2)!=0 ) return false;
 
@@ -2471,6 +2537,20 @@ bool TemplateMolecule::checkSymmetry(TemplateMolecule *tm1, TemplateMolecule *tm
 	TemplateMolecule::traverse(tm2,t2Partners,false);
 
 	if(t1Partners.size()!=t2Partners.size()) return false;
+	if (!checkMapping(static_cast<int>(t2Partners.size()), [&](int i, int j) {
+		TemplateMolecule *p1 = t1Partners[static_cast<size_t>(i)];
+		TemplateMolecule *p2 = t2Partners[static_cast<size_t>(j)];
+		if (p1->getMoleculeType()->getTypeID() != p2->getMoleculeType()->getTypeID())
+			return false;
+		if (p1->getCompartment() != p2->getCompartment())
+			return false;
+		if (p1->excludedCompartments.size() != p2->excludedCompartments.size())
+			return false;
+		return checkMapping(static_cast<int>(p2->excludedCompartments.size()), [&](int ei, int ej) {
+			return p1->excludedCompartments[static_cast<size_t>(ei)] ==
+			       p2->excludedCompartments[static_cast<size_t>(ej)];
+		});
+	})) return false;
 
 
 	//Now compare the numbers of basic states, they must all match
@@ -2481,7 +2561,9 @@ bool TemplateMolecule::checkSymmetry(TemplateMolecule *tm1, TemplateMolecule *tm
 		const auto &a = tm1->bondExclusions[static_cast<size_t>(i)];
 		const auto &b = tm2->bondExclusions[static_cast<size_t>(j)];
 		return a.compIndex == b.compIndex && a.partnerType == b.partnerType &&
-		       a.partnerCompIndex == b.partnerCompIndex && a.partnerStates == b.partnerStates;
+		       a.partnerCompIndex == b.partnerCompIndex && a.partnerStates == b.partnerStates &&
+		       a.partnerEmptyComps == b.partnerEmptyComps &&
+		       a.partnerCompartment == b.partnerCompartment;
 	})) return false;
 	if(tm1->n_connectedTo != tm2->n_connectedTo) return false;
 	if(tm1->n_emptyComps != tm2->n_emptyComps) return false;
@@ -2515,7 +2597,9 @@ bool TemplateMolecule::checkSymmetry(TemplateMolecule *tm1, TemplateMolecule *tm
 	////////////////////////////////////////////////////////////////////////
 	if (!checkMapping(tm2->n_connectedTo, [&](int i, int j) {
 		return tm1->connectedTo[i]->getMoleculeType()->getTypeID() ==
-		       tm2->connectedTo[j]->getMoleculeType()->getTypeID();
+		       tm2->connectedTo[j]->getMoleculeType()->getTypeID() &&
+		       tm1->connectedTo[i]->getCompartment() ==
+		       tm2->connectedTo[j]->getCompartment();
 	})) return false;
 
 	////////////////////////////////////////////////////////////////////////
@@ -2536,7 +2620,9 @@ bool TemplateMolecule::checkSymmetry(TemplateMolecule *tm1, TemplateMolecule *tm
 			if (tm1->bondPartner[i] != NULL && tm2->bondPartner[j] != NULL) {
 				//then we can actually check the bond partner because we know it exists
 				return tm1->bondPartner[i]->getMoleculeType()->getTypeID() ==
-				       tm2->bondPartner[j]->getMoleculeType()->getTypeID();
+				       tm2->bondPartner[j]->getMoleculeType()->getTypeID() &&
+				       tm1->bondPartner[i]->getCompartment() ==
+				       tm2->bondPartner[j]->getCompartment();
 			}
 		}
 		return false;

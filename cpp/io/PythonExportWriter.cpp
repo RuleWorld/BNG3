@@ -93,11 +93,41 @@ std::string wrapIfNeeded(const std::string& s) {
     return needsOuterParens(s) ? ("(" + s + ")") : s;
 }
 
+std::string sanitizeOutputStem(const std::string& rawName) {
+    if (rawName.empty()) return {};
+    const std::size_t sep = rawName.find_last_of("/\\");
+    std::string base = (sep == std::string::npos) ? rawName : rawName.substr(sep + 1);
+    std::string clean;
+    clean.reserve(base.size());
+    for (unsigned char c : base) {
+        if (std::isalnum(c) != 0 || c == '_' || c == '-' || c == '.') {
+            clean.push_back(static_cast<char>(c));
+        } else {
+            clean.push_back('_');
+        }
+    }
+    while (!clean.empty() && clean.front() == '.') {
+        clean.erase(clean.begin());
+    }
+    if (clean.empty() || clean == "." || clean == ".." ||
+        clean.find("..") != std::string::npos) {
+        return {};
+    }
+    return clean;
+}
+
 struct PythonExportHelpers {
     bool needMratio = false;
     bool needTfun = false;
     bool needHill = false;
+    bool needSat = false;
+    bool needTruthy = false;
+    bool needQuotient = false;
+    bool needRem = false;
+    bool needArrhenius = false;
     std::vector<std::size_t> hillSubstrateSpecies;
+    std::filesystem::path modelSourcePath;
+    std::filesystem::path tfunBaseDir;
 };
 
 std::string renderExprToPython(
@@ -123,10 +153,10 @@ std::string renderExprToPython(
         if (auto it = obsIndex.find(name); it != obsIndex.end()) {
             return "observables[" + std::to_string(it->second) + "]";
         }
-        if (name == "time") return "t";
+        if (name == "time" || name == "t") return "t";
         if (name == "_pi" || name == "pi" || name == "_PI") return "math.pi";
         if (name == "_e" || name == "e") return "math.e";
-        return name;
+        throw std::runtime_error("Python export: unresolved identifier '" + name + "'");
     }
     case Kind::Unary: {
         const auto arg = renderExprToPython(expr.args().front(), paramIndex, obsIndex, helpers);
@@ -134,7 +164,8 @@ std::string renderExprToPython(
             return "(" + expr.name() + "(" + arg + "))";
         }
         if (expr.name() == "!" || expr.name() == "~") {
-            return "(1.0 if (" + arg + ") == 0.0 else 0.0)";
+            helpers.needTruthy = true;
+            return "(0.0 if _bng_truthy(" + arg + ") else 1.0)";
         }
         return arg;
     }
@@ -152,13 +183,16 @@ std::string renderExprToPython(
             return "(1.0 if (" + lhs + ") != (" + rhs + ") else 0.0)";
         }
         if (op == "&&") {
-            return "(1.0 if ((" + lhs + ") != 0.0 and (" + rhs + ") != 0.0) else 0.0)";
+            helpers.needTruthy = true;
+            return "(1.0 if (_bng_truthy(" + lhs + ") and _bng_truthy(" + rhs + ")) else 0.0)";
         }
         if (op == "||") {
-            return "(1.0 if ((" + lhs + ") != 0.0 or (" + rhs + ") != 0.0) else 0.0)";
+            helpers.needTruthy = true;
+            return "(1.0 if (_bng_truthy(" + lhs + ") or _bng_truthy(" + rhs + ")) else 0.0)";
         }
         if (op == "^^") {
-            return "(1.0 if (((" + lhs + ") != 0.0) != ((" + rhs + ") != 0.0)) else 0.0)";
+            helpers.needTruthy = true;
+            return "(1.0 if (_bng_truthy(" + lhs + ") != _bng_truthy(" + rhs + ")) else 0.0)";
         }
         if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") {
             return "(1.0 if ((" + lhs + ") " + op + " (" + rhs + ")) else 0.0)";
@@ -175,7 +209,11 @@ std::string renderExprToPython(
             if (auto it = paramIndex.find(name); it != paramIndex.end()) {
                 return "expressions[" + std::to_string(it->second) + "]";
             }
-            if (name == "time") return "t";
+            if (name == "time" || name == "t") return "t";
+            const std::string lowerZero = toLowerAscii(name);
+            if (lowerZero == "_pi" || lowerZero == "pi") return "math.pi";
+            if (lowerZero == "_e" || lowerZero == "e") return "math.e";
+            if (lowerZero == "piecewise_undefined") return "float('nan')";
         }
         if (name == "if" && expr.args().size() == 3) {
             const auto& cond = expr.args()[0];
@@ -216,7 +254,8 @@ std::string renderExprToPython(
         }
         const std::string lowerName = toLowerAscii(name);
         if ((lowerName == "sat" || lowerName == "mm") && rendered.size() == 3) {
-            return "((" + rendered[0] + ") * (" + rendered[2] + ") / ((" + rendered[1] + ") + (" + rendered[2] + ")))";
+            helpers.needSat = true;
+            return "_bng_sat(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
         if (lowerName == "mm" && rendered.size() == 4) {
             const auto& kcat = rendered[0];
@@ -238,6 +277,21 @@ std::string renderExprToPython(
             helpers.needMratio = true;
             return "_bng_mratio(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
+        if (lowerName == "quotient" && rendered.size() == 2) {
+            helpers.needQuotient = true;
+            return "_bng_quotient(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "rem" && rendered.size() == 2) {
+            helpers.needRem = true;
+            return "_bng_rem(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "arrhenius" && rendered.size() == 2) {
+            helpers.needArrhenius = true;
+            return "_bng_arrhenius(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "functionproduct" && rendered.size() == 2) {
+            return "((" + rendered[0] + ") * (" + rendered[1] + "))";
+        }
         auto joinArgs = [&]() {
             std::ostringstream oss;
             for (std::size_t i = 0; i < rendered.size(); ++i) {
@@ -246,33 +300,34 @@ std::string renderExprToPython(
             }
             return oss.str();
         };
-        if (name == "if" && rendered.size() == 3) {
-            return "((" + rendered[1] + ") if ((" + rendered[0] + ") != 0.0) else (" + rendered[2] + "))";
+        if (lowerName == "if" && rendered.size() == 3) {
+            helpers.needTruthy = true;
+            return "((" + rendered[1] + ") if _bng_truthy(" + rendered[0] + ") else (" + rendered[2] + "))";
         }
-        if ((name == "ln" || name == "log") && rendered.size() == 1) {
+        if ((lowerName == "ln" || lowerName == "log") && rendered.size() == 1) {
             return "math.log(" + rendered[0] + ")";
         }
-        if (name == "ceiling" && rendered.size() == 1) {
+        if (lowerName == "ceiling" && rendered.size() == 1) {
             return "math.ceil(" + rendered[0] + ")";
         }
-        if (name == "abs" && rendered.size() == 1) {
+        if (lowerName == "abs" && rendered.size() == 1) {
             return "abs(" + rendered[0] + ")";
         }
-        if (name == "rint" && rendered.size() == 1) {
+        if (lowerName == "rint" && rendered.size() == 1) {
             return "math.floor((" + rendered[0] + ") + 0.5)";
         }
-        if (name == "sign" && rendered.size() == 1) {
+        if (lowerName == "sign" && rendered.size() == 1) {
             return "(1.0 if (" + rendered[0] + ") > 0.0 else (-1.0 if (" + rendered[0] + ") < 0.0 else 0.0))";
         }
-        if ((name == "min" || name == "max") && !rendered.empty()) {
+        if ((lowerName == "min" || lowerName == "max") && !rendered.empty()) {
             if (rendered.size() == 1) return rendered[0];
-            return name + "(" + joinArgs() + ")";
+            return lowerName + "(" + joinArgs() + ")";
         }
-        if (name == "sum") {
+        if (lowerName == "sum") {
             if (rendered.empty()) return "0.0";
             return "sum([" + joinArgs() + "])";
         }
-        if (name == "avg" && !rendered.empty()) {
+        if (lowerName == "avg" && !rendered.empty()) {
             return "(sum([" + joinArgs() + "]) / " + std::to_string(rendered.size()) + ".0)";
         }
         if (lowerName == "factorial" && rendered.size() == 1) {
@@ -284,16 +339,19 @@ std::string renderExprToPython(
             "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
             "floor", "ceil", "fabs"
         };
-        if (kMathFuncs.count(name) > 0) {
-            return "math." + name + "(" + joinArgs() + ")";
+        if (kMathFuncs.count(lowerName) > 0 && rendered.size() == 1) {
+            return "math." + lowerName + "(" + rendered[0] + ")";
         }
-        return name + "(" + joinArgs() + ")";
+        throw std::runtime_error(
+            "Python export: unsupported function '" + name + "' with " +
+            std::to_string(rendered.size()) + " argument(s)");
     }
     case Kind::TableFunction: {
         std::vector<double> loadedX;
         std::vector<double> loadedY;
         if (expr.tableXValues().empty() && !expr.tableFilePath().empty()) {
-            const auto table = TfunReader::read(expr.tableFilePath());
+            const auto table = TfunReader::readForModel(
+                expr.tableFilePath(), helpers.modelSourcePath, helpers.tfunBaseDir);
             loadedX = table.times;
             loadedY = table.values;
         }
@@ -457,6 +515,8 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     // ===== calc_expressions, calc_observables, calc_ratelaws =====
     const auto derivedRateParams = NetWriter::buildDerivedRateParams(model, network);
     PythonExportHelpers helpers;
+    helpers.modelSourcePath = model.getSourcePath();
+    helpers.tfunBaseDir = opts.tfunBaseDir;
     std::ostringstream pyFuncs;
 
     pyFuncs << "def calc_expressions(parameters, t=0.0):\n";
@@ -770,7 +830,12 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
                 double combined = statFactor * rateVal;
                 pyFuncs << std::setprecision(17) << combined;
             } else {
-                std::string rateRef = convertRateToPython(cleanRate, paramNames);
+                const auto paramIt = paramIndex.find(cleanRate);
+                if (paramIt == paramIndex.end()) {
+                    throw std::runtime_error(
+                        "Python export: unresolved reaction rate expression '" + cleanRate + "'");
+                }
+                const std::string rateRef = "expressions[" + std::to_string(paramIt->second) + "]";
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
                     !dynUnitRef.empty() ||
@@ -843,6 +908,47 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
            << "    return (vmax * sn / den) if den != 0.0 else 0.0\n\n";
     }
 
+    if (helpers.needTruthy) {
+        py << "def _bng_truthy(v):\n"
+           << "    return (v != 0.0) and (not math.isnan(v))\n\n";
+    }
+    if (helpers.needSat) {
+        py << "def _bng_sat(vmax, km, s):\n"
+           << "    if math.isnan(vmax) or math.isnan(km) or math.isnan(s):\n"
+           << "        return float('nan')\n"
+           << "    if km >= 0.0 and s <= 0.0:\n"
+           << "        return 0.0\n"
+           << "    denom = km + s\n"
+           << "    return (vmax * s / denom) if denom != 0.0 else 0.0\n\n";
+    }
+    if (helpers.needQuotient) {
+        py << "def _bng_quotient(a, b):\n"
+           << "    if not math.isfinite(a) or math.isnan(b) or b == 0.0:\n"
+           << "        return float('nan')\n"
+           << "    if math.isinf(b) or a == 0.0:\n"
+           << "        return 0.0\n"
+           << "    dividend = abs(a)\n"
+           << "    divisor = abs(b)\n"
+           << "    q = math.trunc(dividend / divisor)\n"
+           << "    if math.isfinite(q) and q != 0.0 and q <= float(1 << 53):\n"
+           << "        odd = math.fmod(dividend, 2.0 * divisor) >= divisor\n"
+           << "        if odd != (math.fmod(q, 2.0) != 0.0):\n"
+           << "            q -= 1.0\n"
+           << "    same_sign = (math.copysign(1.0, a) == math.copysign(1.0, b))\n"
+           << "    return q if (q == 0.0 or same_sign) else -q\n\n";
+    }
+    if (helpers.needRem) {
+        py << "def _bng_rem(a, b):\n"
+           << "    if not math.isfinite(a) or not math.isfinite(b) or b == 0.0:\n"
+           << "        return float('nan')\n"
+           << "    return math.fmod(a, b)\n\n";
+    }
+    if (helpers.needArrhenius) {
+        py << "def _bng_arrhenius(phi, ea):\n"
+           << "    if math.isnan(phi):\n"
+           << "        return float('nan')\n"
+           << "    return math.exp(-ea)\n\n";
+    }
     if (helpers.needMratio) {
         py << "def _bng_mratio(a, b, z):\n"
            << "    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(z)):\n"
@@ -1306,12 +1412,13 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     py << "    timepoints_sim, species_out, observables_out = simulate(timepoints)\n";
     py << "\n";
     py << "    # Write .cdat file (time + species concentrations)\n";
-    if (modelName.empty()) {
+    const std::string safeModelStem = sanitizeOutputStem(modelName);
+    if (safeModelStem.empty()) {
         py << "    model_name = os.path.splitext(os.path.basename(__file__))[0]\n";
         py << "    if model_name.endswith('_pyode'):\n";
         py << "        model_name = model_name[:-len('_pyode')]\n";
     } else {
-        py << "    model_name = '" << escapePyString(modelName) << "'\n";
+        py << "    model_name = '" << escapePyString(safeModelStem) << "'\n";
     }
     py << "    cdat_path = model_name + '.cdat'\n";
     py << "    with open(cdat_path, 'w') as f:\n";

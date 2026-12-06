@@ -382,15 +382,32 @@ bool resolvedExpressionUsesLocal(const ResolvedExpression& expr, const std::stri
     return false;
 }
 
-void pruneUnusedProductScopes(CompiledRuleDirection& direction) {
+bool astExpressionUsesIdentifier(const ast::Expression& expr, const std::string& name) {
+    if (expr.kind() == ast::ExpressionKind::Identifier && expr.name() == name) {
+        return true;
+    }
+    for (const auto& arg : expr.args()) {
+        if (astExpressionUsesIdentifier(arg, name)) return true;
+    }
+    return false;
+}
+
+void pruneUnusedLocalScopes(CompiledRuleDirection& direction,
+                            const ast::Expression* rawRate) {
     if (!direction.rateLaw.has_value()) return;
     if (direction.rateLaw->kind == RateLawKind::FunctionProduct) return;
     const auto& resolved = direction.rateLaw->resolvedExpression();
     direction.localScopes.erase(
         std::remove_if(direction.localScopes.begin(), direction.localScopes.end(),
                        [&](const CompiledLocalScope& scope) {
-                           return scope.side == PatternSide::Product &&
-                                  !resolvedExpressionUsesLocal(resolved, scope.name);
+                           if (resolvedExpressionUsesLocal(resolved, scope.name)) {
+                               return false;
+                           }
+                           if (rawRate != nullptr &&
+                               astExpressionUsesIdentifier(*rawRate, scope.name)) {
+                               return false;
+                           }
+                           return true;
                        }),
         direction.localScopes.end());
 }
@@ -552,7 +569,9 @@ public:
             compiled.rateLaws_.push_back(std::move(compiledRate));
         }
         if (!compiled.rateLaws_.empty()) compiled.forward_.rateLaw = compiled.rateLaws_.front();
-        pruneUnusedProductScopes(compiled.forward_);
+        const ast::Expression* forwardRawRate =
+            rule.getRates().empty() ? nullptr : &rule.getRates().front();
+        pruneUnusedLocalScopes(compiled.forward_, forwardRawRate);
 
         const bool anyArrheniusRate = std::any_of(
             compiled.rateLaws_.begin(), compiled.rateLaws_.end(),
@@ -565,7 +584,11 @@ public:
                 compiled.rateLaws_[0].kind == RateLawKind::ArrheniusEnergy &&
                 compiled.rateLaws_[1].kind == RateLawKind::ArrheniusEnergy &&
                 compiled.rateLaws_[0].sourceExpression == compiled.rateLaws_[1].sourceExpression;
-            if (!identicalArrhenius) {
+            if (identicalArrhenius) {
+                // Normalize identical duplicate bidirectional Arrhenius rates to a
+                // single shared rate entry (phi forward, 1 - phi reverse).
+                compiled.rateLaws_.pop_back();
+            } else {
                 addRuleDiagnostic(
                     diagnostics, rule.getRuleName(),
                     "Found second ratelaw, but Arrhenius rate law is sufficient for both directions");
@@ -576,10 +599,47 @@ public:
             [](const CompiledModifier& mod) {
                 return mod.kind == ModifierKind::TotalRate;
             });
-        if (anyArrheniusRate && hasTotalRateModifier) {
-            addRuleDiagnostic(
-                diagnostics, rule.getRuleName(),
-                "TotalRate keyword is not compatible with Arrhenius type RateLaw");
+        const auto directionUsesLocalScope = [](const CompiledRuleDirection& dir) {
+            if (!dir.rateLaw.has_value() || dir.localScopes.empty()) return false;
+            const auto& resolved = dir.rateLaw->resolvedExpression();
+            return std::any_of(
+                dir.localScopes.begin(), dir.localScopes.end(),
+                [&](const CompiledLocalScope& scope) {
+                    return resolvedExpressionUsesLocal(resolved, scope.name);
+                });
+        };
+        if (hasTotalRateModifier) {
+            if (anyArrheniusRate) {
+                addRuleDiagnostic(
+                    diagnostics, rule.getRuleName(),
+                    "TotalRate keyword is not compatible with Arrhenius type RateLaw");
+            }
+            for (const auto& rl : compiled.rateLaws_) {
+                if (rl.kind == RateLawKind::MichaelisMenten) {
+                    addRuleDiagnostic(
+                        diagnostics, rule.getRuleName(),
+                        "TotalRate keyword is not compatible with Michaelis-Menten (MM) type RateLaw");
+                } else if (rl.kind == RateLawKind::Hill) {
+                    addRuleDiagnostic(
+                        diagnostics, rule.getRuleName(),
+                        "TotalRate keyword is not compatible with Hill type RateLaw");
+                } else if (rl.kind == RateLawKind::FunctionProduct) {
+                    addRuleDiagnostic(
+                        diagnostics, rule.getRuleName(),
+                        "TotalRate keyword is not compatible with FunctionProduct type RateLaw");
+                }
+            }
+            if (directionUsesLocalScope(compiled.forward_)) {
+                addRuleDiagnostic(
+                    diagnostics, rule.getRuleName(),
+                    "TotalRate keyword is not compatible with local functions");
+            }
+        }
+
+        compiled.forward_.hasPerPatternMatchOnce = rule.hasAnyPatternMatchOnce();
+        compiled.forward_.reactantMatchOnce.resize(compiled.forward_.reactantPatterns.size(), false);
+        for (std::size_t ri = 0; ri < compiled.forward_.reactantPatterns.size(); ++ri) {
+            compiled.forward_.reactantMatchOnce[ri] = rule.isReactantMatchOnce(ri);
         }
 
         // Preserve resolved product->reactant identity maps. These mappings are
@@ -718,6 +778,11 @@ public:
             CompiledRuleDirection reverse;
             reverse.reactantPatterns = compiled.forward_.productPatterns;
             reverse.productPatterns = compiled.forward_.reactantPatterns;
+            reverse.hasPerPatternMatchOnce = rule.hasAnyPatternMatchOnce();
+            reverse.reactantMatchOnce.resize(reverse.reactantPatterns.size(), false);
+            for (std::size_t ri = 0; ri < reverse.reactantPatterns.size(); ++ri) {
+                reverse.reactantMatchOnce[ri] = rule.isProductMatchOnce(ri);
+            }
             reverse.filters = reversedFilters(compiled.forward_.filters);
             reverse.moleculeMappings.reserve(compiled.moleculeMappings_.size());
             for (const auto& [fwdProd, fwdReac] : compiled.moleculeMappings_) {
@@ -741,12 +806,16 @@ public:
       // both directions (for example, a single Arrhenius expression).
       // Keep an explicit second rate when present, but do not silently
       // turn the reverse direction into a zero-rate reaction.
-      if (compiled.rateLaws_.size() >= 2) {
+            if (compiled.rateLaws_.size() >= 2) {
                 reverse.rateLaw = compiled.rateLaws_[1];
             } else if (!compiled.rateLaws_.empty()) {
                 reverse.rateLaw = compiled.rateLaws_.front();
             }
-            pruneUnusedProductScopes(reverse);
+            const ast::Expression* reverseRawRate =
+                rule.getRates().size() >= 2
+                    ? &rule.getRates()[1]
+                    : (rule.getRates().empty() ? nullptr : &rule.getRates().front());
+            pruneUnusedLocalScopes(reverse, reverseRawRate);
             reverse.transformationsComplete = true;
 
             auto productSiteForReactant = [&](const PatternSiteRef& reactantRef)
@@ -824,13 +893,16 @@ public:
             }
 
             for (const auto& modifier : compiled.modifiers_) {
-                if (modifier.kind == ModifierKind::Unknown ||
-                    modifier.kind == ModifierKind::MoveConnected ||
-                    modifier.kind == ModifierKind::DeleteMolecules) {
+                if (modifier.kind == ModifierKind::Unknown) {
                     reverse.transformationsComplete = false;
                 }
             }
             checkProductOnlyEdits(reverse, true);
+            if (hasTotalRateModifier && directionUsesLocalScope(reverse)) {
+                addRuleDiagnostic(
+                    diagnostics, rule.getRuleName(),
+                    "TotalRate keyword is not compatible with local functions");
+            }
             // Reverse mutations are rebuilt in reverse coordinates. Resolve
             // their default whole-pattern deletion just as for the forward rule.
             if (std::none_of(compiled.modifiers_.begin(), compiled.modifiers_.end(),
@@ -1252,6 +1324,7 @@ double CompiledRuleDirection::wholeReactantPermutationFactor() const noexcept {
             for (std::size_t j = i + 1; j < n; ++j) {
                 if (!assigned[j] && !pinned[j] &&
                     wholeDeleted[i] == wholeDeleted[j] &&
+                    reactantPatterns[i].isMatchOnce() == reactantPatterns[j].isMatchOnce() &&
                     arePatternsIsomorphic(reactantPatterns[i], reactantPatterns[j])) {
                     group.push_back(j);
                     assigned[j] = true;

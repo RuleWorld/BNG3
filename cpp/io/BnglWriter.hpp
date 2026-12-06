@@ -41,8 +41,8 @@ private:
     static std::string formatNumber(double value);
     static std::string writeParameters(const ast::Model& model, const Options& opts);
     static std::string writeCompartments(const ast::Model& model, const Options& opts);
-    static std::string writeMoleculeTypes(const ast::Model& model);
-    static std::string writeSeedSpecies(const ast::Model& model);
+    static std::string writeMoleculeTypes(const ast::Model& model, const engine::GeneratedNetwork* network = nullptr);
+    static std::string writeSeedSpecies(const ast::Model& model, const engine::GeneratedNetwork* network, const Options& opts);
     static std::string writeObservables(const ast::Model& model);
     static std::string writeFunctions(const ast::Model& model);
     // Energy and barrier patterns must be written before the reaction rules
@@ -50,7 +50,7 @@ private:
     // a barrier is only legal in a model that has a dG for it to modify.
     static std::string writeEnergyPatterns(const ast::Model& model);
     static std::string writeBarrierPatterns(const ast::Model& model);
-    static std::string writeReactionRules(const ast::Model& model);
+    static std::string writeReactionRules(const ast::Model& model, const engine::GeneratedNetwork* network = nullptr);
     static std::string writeEvents(const ast::Model& model);
     static std::string writeProtocol(const ast::Model& model);
     static std::string writeActions(const ast::Model& model);

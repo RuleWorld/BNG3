@@ -137,6 +137,17 @@ struct CompiledRuleDirection {
         return it == localScopes.end() ? nullptr : &*it;
     }
 
+    // Per-reactant-pattern {MatchOnce} flags for this direction.
+    std::vector<bool> reactantMatchOnce;
+    bool hasPerPatternMatchOnce = false;
+
+    bool isReactantMatchOnce(std::size_t index, bool ruleWideFallback) const noexcept {
+        if (hasPerPatternMatchOnce) {
+            return index < reactantMatchOnce.size() && reactantMatchOnce[index];
+        }
+        return ruleWideFallback;
+    }
+
     // False means this direction is semantically represented but the local
     // edit program could not be proven complete. Backends must use a declared
     // compatibility path rather than infer missing transformations.

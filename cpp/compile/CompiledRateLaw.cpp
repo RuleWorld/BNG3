@@ -170,6 +170,20 @@ void unresolved(std::vector<Diagnostic>& diagnostics, const std::string& name) {
     diagnostics.push_back(std::move(diagnostic));
 }
 
+void ambiguousReference(std::vector<Diagnostic>& diagnostics,
+                        const std::string& name,
+                        const char* kindA,
+                        const char* kindB) {
+    Diagnostic diagnostic;
+    diagnostic.code = DiagnosticCode::InvalidModel;
+    diagnostic.severity = Severity::Error;
+    diagnostic.category = ValidationCategory::Symbols;
+    diagnostic.entity = name;
+    diagnostic.message = "ambiguous reference to '" + name + "': " +
+                         kindA + " collides with " + kindB + " of the same name";
+    diagnostics.push_back(std::move(diagnostic));
+}
+
 ResolvedExpression resolveExpression(const ast::Expression& expression,
                                      const SymbolTable& symbols,
                                      std::vector<SymbolRef>& references,
@@ -421,6 +435,56 @@ void collectDependencies(const ResolvedExpression& expression,
     }
 }
 
+std::string tableFileKey(const std::string& tableFile, const std::string& tableMethod) {
+    const std::string base = "file_hex_" + encodeHex(tableFile);
+    const std::string method = lower(tableMethod);
+    if (method.empty() || method == "linear") {
+        return base;
+    }
+    return base + "_" + encodeHex(method);
+}
+
+std::optional<ast::Expression> expandZeroArgArrhenius(
+    const ast::Expression& expression,
+    const SymbolTable& symbols,
+    const std::unordered_set<std::string>& localNames,
+    const std::vector<ast::Function>& functions) {
+    if (functions.empty()) return std::nullopt;
+    std::unordered_set<std::string> visited;
+    const ast::Expression* current = &expression;
+    while (true) {
+        if (current->kind() != ast::ExpressionKind::Function &&
+            current->kind() != ast::ExpressionKind::ObservableRef &&
+            current->kind() != ast::ExpressionKind::Identifier) {
+            return std::nullopt;
+        }
+        if (!current->args().empty()) return std::nullopt;
+        const std::string& name = current->name();
+        if (localNames.count(name) != 0) return std::nullopt;
+        if (current->kind() == ast::ExpressionKind::Identifier &&
+            symbols.resolveParameter(name).has_value()) {
+            return std::nullopt;
+        }
+        if (symbols.resolveObservable(name).has_value()) return std::nullopt;
+        if (!visited.insert(name).second) return std::nullopt;
+
+        const auto fnIt = std::find_if(
+            functions.begin(), functions.end(), [&](const ast::Function& fn) {
+                return fn.getName() == name && fn.getArgs().empty();
+            });
+        if (fnIt == functions.end()) return std::nullopt;
+        const auto& body = fnIt->getExpression();
+        if ((body.kind() == ast::ExpressionKind::Function ||
+             body.kind() == ast::ExpressionKind::ObservableRef) &&
+            classifyFunction(body.name()) == RateLawKind::ArrheniusEnergy &&
+            !symbols.resolveFunction(body.name()).has_value() &&
+            !symbols.resolveObservable(body.name()).has_value()) {
+            return body;
+        }
+        current = &body;
+    }
+}
+
 } // namespace
 
 
@@ -471,12 +535,17 @@ CompiledRateLaw CompiledRateLaw::compile(
     const SymbolTable& symbols,
     const std::vector<std::string>& localNames,
     const std::vector<ast::Function>& functions) {
-    const auto simplified = ast::partialEvaluate(expression, functions);
+    const std::unordered_set<std::string> lexicalNames(
+        localNames.begin(), localNames.end());
+    auto simplified = ast::partialEvaluate(expression, functions);
+    if (const auto expandedArrhenius =
+            expandZeroArgArrhenius(simplified, symbols, lexicalNames, functions);
+        expandedArrhenius.has_value()) {
+        simplified = ast::partialEvaluate(*expandedArrhenius, functions);
+    }
     auto compiled = compile(simplified);
     compiled.sourceExpression = expression.toString();
     compiled.dependencies_ = {};
-    const std::unordered_set<std::string> lexicalNames(
-        localNames.begin(), localNames.end());
     compiled.resolved_ = resolveExpression(
         simplified, symbols, compiled.references_, compiled.diagnostics_, lexicalNames);
     collectDependencies(compiled.resolved_, compiled.dependencies_);
@@ -749,25 +818,28 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             if (!tableX.empty() && tableX.size() == tableY.size()) {
                 if (std::isnan(counter)) return counter;
                 if (tableX.size() == 1) return tableY.front();
-                if (counter <= tableX.front()) return tableY.front();
+                if (counter < tableX.front()) return tableY.front();
                 if (counter >= tableX.back()) return tableY.back();
                 const auto upper = std::upper_bound(tableX.begin(), tableX.end(), counter);
                 if (upper == tableX.begin()) return tableY.front();
                 if (upper == tableX.end()) return tableY.back();
                 const std::size_t right = static_cast<std::size_t>(upper - tableX.begin());
                 const std::size_t left = right - 1;
-                if (tableMethod == "step") return tableY[left];
+                if (tableMethod == "step" || tableX[right] == tableX[left]) return tableY[left];
                 const double fraction = (counter - tableX[left]) / (tableX[right] - tableX[left]);
                 return tableY[left] + fraction * (tableY[right] - tableY[left]);
             }
-            if (context.resolveTable && !tableFile.empty()) {
-                return context.resolveTable(tableFile, counter);
-            }
-            if (context.resolveIdentifier && !tableFile.empty()) {
-                std::ostringstream val;
-                val << std::scientific << std::setprecision(17) << counter;
-                return context.resolveIdentifier(
-                    "__tfun_file_hex_" + encodeHex(tableFile) + "_AT_" + val.str() + "__");
+            if (!tableFile.empty()) {
+                const std::string key = tableFileKey(tableFile, tableMethod);
+                if (context.resolveTable) {
+                    return context.resolveTable(key, counter);
+                }
+                if (context.resolveIdentifier) {
+                    std::ostringstream val;
+                    val << std::scientific << std::setprecision(17) << counter;
+                    return context.resolveIdentifier(
+                        "__tfun_" + key + "_AT_" + val.str() + "__");
+                }
             }
             return 0.0;
         }
@@ -813,25 +885,28 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         if (!tableX.empty() && tableX.size() == tableY.size()) {
             if (std::isnan(counter)) return counter;
             if (tableX.size() == 1) return tableY.front();
-            if (counter <= tableX.front()) return tableY.front();
+            if (counter < tableX.front()) return tableY.front();
             if (counter >= tableX.back()) return tableY.back();
             const auto upper = std::upper_bound(tableX.begin(), tableX.end(), counter);
             if (upper == tableX.begin()) return tableY.front();
             if (upper == tableX.end()) return tableY.back();
             const std::size_t right = static_cast<std::size_t>(upper - tableX.begin());
             const std::size_t left = right - 1;
-            if (tableMethod == "step") return tableY[left];
+            if (tableMethod == "step" || tableX[right] == tableX[left]) return tableY[left];
             const double fraction = (counter - tableX[left]) / (tableX[right] - tableX[left]);
             return tableY[left] + fraction * (tableY[right] - tableY[left]);
         }
-        if (context.resolveTable && !tableFile.empty()) {
-            return context.resolveTable(tableFile, counter);
-        }
-        if (context.resolveIdentifier && !tableFile.empty()) {
-            std::ostringstream val;
-            val << std::scientific << std::setprecision(17) << counter;
-            return context.resolveIdentifier(
-                "__tfun_file_hex_" + encodeHex(tableFile) + "_AT_" + val.str() + "__");
+        if (!tableFile.empty()) {
+            const std::string key = tableFileKey(tableFile, tableMethod);
+            if (context.resolveTable) {
+                return context.resolveTable(key, counter);
+            }
+            if (context.resolveIdentifier) {
+                std::ostringstream val;
+                val << std::scientific << std::setprecision(17) << counter;
+                return context.resolveIdentifier(
+                    "__tfun_" + key + "_AT_" + val.str() + "__");
+            }
         }
         return 0.0;
     }

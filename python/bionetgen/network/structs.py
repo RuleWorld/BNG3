@@ -117,13 +117,20 @@ class NetworkSpecies(NetworkObj):
 
 
 class NetworkFunction(NetworkObj):
-    def __init__(self, name, expr, args=None):
+    def __init__(self, name, expr, args=None, fid=None, comment=None):
         super().__init__()
+        if fid is not None:
+            self.line_label = fid
         self.name = name
         self.expr = expr
         self.args = args
+        if comment is not None:
+            self.comment = comment
 
     def gen_string(self) -> str:
+        if self.line_label is not None:
+            arg_str = ",".join(self.args) if self.args is not None else ""
+            return "{}({}) {}".format(self.name, arg_str, self.expr)
         if self.args is None:
             return "{} = {}".format(self.name, self.expr)
         return "{}({}) = {}".format(self.name, ",".join(self.args), self.expr)

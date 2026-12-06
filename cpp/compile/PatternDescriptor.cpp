@@ -237,6 +237,22 @@ Pattern Pattern::parse(std::string_view text) {
     // patterns). Preserve graph-level prefix compartments rather than asking
     // each backend to rediscover `@comp:` from source text.
     std::string patternBody = result.sourceText_;
+    const auto stripLeadingMatchOnce = [&](std::string& s) {
+        while (true) {
+            s = trim(std::move(s));
+            if (s.size() < 2 || s.front() != '{') break;
+            const auto close = s.find('}');
+            if (close == std::string::npos) break;
+            std::string inner = trim(s.substr(1, close - 1));
+            std::transform(inner.begin(), inner.end(), inner.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (inner != "matchonce") break;
+            result.matchOnce_ = true;
+            s = trim(s.substr(close + 1));
+        }
+    };
+    stripLeadingMatchOnce(patternBody);
     if (!patternBody.empty() && patternBody.front() == '@') {
         const auto colon = patternBody.find(':');
         const auto open = patternBody.find('(');
@@ -245,7 +261,12 @@ Pattern Pattern::parse(std::string_view text) {
             if (result.compartment_.empty())
                 throw std::invalid_argument("pattern compartment prefix is empty");
             result.compartmentIsPrefix_ = true;
-            patternBody = trim(patternBody.substr(colon + 1));
+            std::size_t afterColon = colon + 1;
+            if (afterColon < patternBody.size() && patternBody[afterColon] == ':') {
+                ++afterColon;
+            }
+            patternBody = trim(patternBody.substr(afterColon));
+            stripLeadingMatchOnce(patternBody);
         }
     }
 
@@ -450,6 +471,7 @@ Pattern Pattern::fromSpeciesGraph(const ast::SpeciesGraph& graph) {
     auto result = fromPatternGraph(graph.getGraph(), graph.getCompartment());
     result.sourceText_ = graph.toString();
     result.compartmentIsPrefix_ = graph.isCompartmentPrefix();
+    result.matchOnce_ = graph.isMatchOnce();
     return result;
 }
 
@@ -584,6 +606,7 @@ Pattern Pattern::fromSpeciesGraph(const ast::SpeciesGraph& graph,
 
 bool Pattern::semanticEqual(const Pattern& other) const noexcept {
     if (compartmentIsPrefix_ != other.compartmentIsPrefix_) return false;
+    if (matchOnce_ != other.matchOnce_) return false;
     if (molecules_.size() != other.molecules_.size()) {
         return false;
     }

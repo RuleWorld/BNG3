@@ -60,8 +60,12 @@ class BNGResult:
                 self.direct_path = path
                 self.file_name = fnoext
                 self.file_extension = fext
-                self.gnames[fnoext] = path
-                self.gdats[fnoext] = self.load(path)
+                if fext == ".cdat":
+                    self.cnames[fnoext] = path
+                    self.cdats[fnoext] = self.load(path)
+                else:
+                    self.gnames[fnoext] = path
+                    self.gdats[fnoext] = self.load(path)
             elif os.path.isdir(path):
                 self.path = path
                 self.find_dat_files()
@@ -88,11 +92,12 @@ class BNGResult:
         return s
 
     def __getitem__(self, key):
+        source = self.gdats if self.gdats else (self.cdats if self.cdats else self.scans)
         if isinstance(key, int):
-            k = list(self.gdats.keys())[key]
-            it = self.gdats[k]
+            k = list(source.keys())[key]
+            it = source[k]
         else:
-            it = self.gdats[key]
+            it = source[key]
         return it
 
     def __iter__(self):
@@ -157,21 +162,21 @@ class BNGResult:
             ext = "gdat"
             gdat_files = filter(lambda x: x.endswith(f".{ext}"), files)
             for dat_file in gdat_files:
-                name = dat_file.replace(f".{ext}", "")
+                name = dat_file.removesuffix(f".{ext}")
                 self.gnames[name] = dat_file
 
         if "cdat" in exts_to_load:
             ext = "cdat"
             cdat_files = filter(lambda x: x.endswith(f".{ext}"), files)
             for dat_file in cdat_files:
-                name = dat_file.replace(f".{ext}", "")
+                name = dat_file.removesuffix(f".{ext}")
                 self.cnames[name] = dat_file
 
         if "scan" in exts_to_load:
             ext = "scan"
             scan_files = filter(lambda x: x.endswith(f".{ext}"), files)
             for dat_file in scan_files:
-                name = dat_file.replace(f".{ext}", "")
+                name = dat_file.removesuffix(f".{ext}")
                 self.snames[name] = dat_file
 
     def load_results(self, folder_path=None):
@@ -229,5 +234,5 @@ class BNGResult:
         # return the loadtxt result as a record array
         # which is similar to pandas data format without the helper functions
         return np.rec.array(
-            np.loadtxt(path, dtype={"names": names, "formats": formats})
+            np.loadtxt(path, dtype={"names": names, "formats": formats}, ndmin=1)
         )

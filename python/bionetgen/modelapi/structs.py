@@ -325,6 +325,7 @@ class Action(ModelObj):
         self.name = action_type
         self.type = action_type
         self.args = {} if action_args is None else action_args
+        self._use_square_braces = self.type in self.square_braces
         AList.validate_action(self.type, self.args)
 
     def gen_string(self) -> str:
@@ -332,11 +333,14 @@ class Action(ModelObj):
         # requirements, e.g. method requires the value to
         # be a string
         action_str = "{}(".format(self.type)
+        use_square_braces = bool(
+            getattr(self, "_use_square_braces", self.type in self.square_braces)
+        )
         # we can skip curly if we don't have arguments
         # and we NEED to skip it for some actions
         if self.type in self.normal_types and not len(self.args) == 0:
             action_str += "{"
-        elif self.type in self.square_braces:
+        elif use_square_braces:
             action_str += "["
         # add arguments
         for iarg, arg in enumerate(self.args):
@@ -352,7 +356,7 @@ class Action(ModelObj):
         # and we NEED to skip it for some actions
         if self.type in self.normal_types and not len(self.args) == 0:
             action_str += "}"
-        elif self.type in self.square_braces:
+        elif use_square_braces:
             action_str += "]"
         # close up the action
         action_str += ")"

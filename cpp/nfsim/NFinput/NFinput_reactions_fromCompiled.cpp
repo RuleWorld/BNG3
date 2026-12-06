@@ -426,6 +426,11 @@ bool buildDirectProductMolecule(const CompiledModel& model,
                 ++seedMatches;
             }
         }
+        if (seedMatches == 0 && compartment != nullptr) {
+            auto* popMol = moleculeType->genDefaultMolecule(compartment);
+            popMol->setPopulation(0);
+            seedMatches = 1;
+        }
         if (seedMatches != 1) {
             diagnostic = "population product molecule requires a unique seeded population species";
             delete templateMolecule;
@@ -683,6 +688,13 @@ bool addFilters(const CompiledRuleDirection& direction,
                                                   disjoint, suggestedTraversalLimit,
                                                   diagnostic) || filterTemplates.empty()) {
                     return false;
+                }
+                if (wanted.compartmentIsPrefix() && !wanted.compartment().empty() &&
+                    wanted.molecules().size() == 1 &&
+                    wanted.molecules().front().compartment.empty()) {
+                    if (auto* filterComp = system.getCompartment(wanted.compartment())) {
+                        filterTemplates.front()->setCompartment(filterComp);
+                    }
                 }
                 std::map<std::string, NFcore::TemplateMolecule*> named;
                 for (std::size_t index = 0; index < filterTemplates.size(); ++index)
@@ -1681,6 +1693,77 @@ bool rejectIncompatibleTotalRate(const CompiledRule& rule,
     return true;
 }
 
+bool patternCanAnchorToAdjacentSurface(const CompiledModel& model,
+                                       const Pattern& pattern,
+                                       NFcore::System& system) {
+    // A species-level @VOL: prefix excludes membrane-anchored complexes (whose
+    // species compartment is 2D). Only a molecule-level 3D pattern without any
+    // 2D molecule in the pattern can match a surface-anchored runtime complex.
+    if (pattern.compartmentIsPrefix()) return false;
+    const auto* decl = reactantCompartmentDeclaration(model, pattern);
+    if (decl == nullptr || decl->dimension != 3) return false;
+    auto* volComp = system.getCompartment(decl->name);
+    if (volComp == nullptr || volComp->getSpatialDimensions() != 3) return false;
+    for (const auto& entry : system.getCompartments()) {
+        NFcore::Compartment* cand = entry.second;
+        if (cand != nullptr && cand->getSpatialDimensions() == 2 &&
+            cand->adjacent(volComp)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool directionNeedsDynamicCompartmentVolume(const CompiledModel& model,
+                                            const CompiledRuleDirection& direction,
+                                            NFcore::System& system) {
+    if (direction.reactantPatterns.size() <= 1 || model.compartments().empty()) {
+        return false;
+    }
+    for (const auto& pattern : direction.reactantPatterns) {
+        if (patternCanAnchorToAdjacentSurface(model, pattern, system)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool shouldSkipPrefixBindingMove(const CompiledModel& model,
+                                 const CompiledRuleDirection& direction,
+                                 const MoleculeMap& moleculeMappings,
+                                 const PatternMoleculeRef& productRef,
+                                 const Pattern& productPattern,
+                                 const bng::compile::PatternMoleculeDescriptor& productMolecule,
+                                 NFcore::Compartment* sourceComp,
+                                 NFcore::Compartment* destComp) {
+    // In cBNGL (e.g. @EC:L(r) + @PM:R(l) -> @PM:L(r!1).R(l!1)), a 3D ligand
+    // binding a 2D receptor does NOT teleport into the 2D membrane: the product
+    // species prefix @PM: denotes the complex's species compartment, while L
+    // remains in its adjacent 3D volume @EC.
+    if (!productMolecule.compartment.empty()) return false;
+    if (!productPattern.compartmentIsPrefix()) return false;
+    if (sourceComp == nullptr || destComp == nullptr) return false;
+    if (destComp->getSpatialDimensions() != 2 || sourceComp->getSpatialDimensions() != 3) return false;
+    if (!sourceComp->adjacent(destComp)) return false;
+
+    for (const auto& [otherProdRef, otherReactRef] : moleculeMappings) {
+        if (otherProdRef.side != PatternSide::Product ||
+            otherProdRef.patternIndex != productRef.patternIndex ||
+            otherProdRef.moleculeIndex == productRef.moleculeIndex) {
+            continue;
+        }
+        const auto* otherReactMol = referencedMolecule(direction, otherReactRef);
+        const auto* otherReactPat =
+            referencedPattern(direction, PatternSide::Reactant, otherReactRef.patternIndex);
+        if (otherReactMol == nullptr || otherReactPat == nullptr) continue;
+        const auto otherSrcName = compartmentName(model, *otherReactPat, *otherReactMol);
+        if (otherSrcName == destComp->getId()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool resolveReactantVolumeCompartments(
     const CompiledModel& model,
     const CompiledRuleDirection& direction,
@@ -2005,7 +2088,7 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
                         rule.name(), *phi, *activationEnergy, lhsType, lhsName,
                         rhsType, rhsName, &system, parameters, states,
                         blockSameComplexBinding, verbose, reactionCount,
-                        rule.isBidirectional(), lhsSiteName, rhsSiteName, drivingWork,
+                        rule.isBidirectional(), lhsName, rhsName, drivingWork,
                         true, ruleContext);
                 } catch (const std::exception& error) {
                     diagnostic = error.what();
@@ -2090,7 +2173,7 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
                         rule.name(), unbindPhi, *activationEnergy, lhsType, lhsName,
                         rhsType, rhsName, &system, parameters, states,
                         blockSameComplexBinding, verbose, reactionCount,
-                        true, lhsSiteName, rhsSiteName, unbindWork,
+                        true, lhsName, rhsName, unbindWork,
                         false, ruleContext);
                 } catch (const std::exception& error) {
                     diagnostic = error.what();
@@ -2149,7 +2232,7 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
                     rule.name(), *phi, *activationEnergy, moleculeType,
                     concreteName, *sourceState, mutation.newState, &system,
                     blockSameComplexBinding, verbose, reactionCount,
-                    rule.isBidirectional(), componentName, drivingWork, ruleContext);
+                    rule.isBidirectional(), concreteName, drivingWork, ruleContext);
             } catch (const std::exception& error) {
                 diagnostic = error.what();
                 semanticRejection = true;
@@ -2168,9 +2251,14 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
     for (std::size_t index = firstReaction; index < reactions.size(); ++index) {
         auto* reaction = reactions[index];
         reaction->setTotalRateFlag(hasModifier(rule, ModifierKind::TotalRate));
-        if (hasModifier(rule, ModifierKind::MatchOnce)) {
-            for (std::size_t reactant = 0; reactant < direction.reactantPatterns.size(); ++reactant)
+        const bool isRev = reaction->getName().find("_rev") != std::string::npos;
+        const auto& matchDir =
+            (isRev && rule.reverse().has_value()) ? *rule.reverse() : direction;
+        const bool ruleMatchOnce = hasModifier(rule, ModifierKind::MatchOnce);
+        for (std::size_t reactant = 0; reactant < reaction->getNumOfReactants(); ++reactant) {
+            if (matchDir.isReactantMatchOnce(reactant, ruleMatchOnce)) {
                 reaction->setMatchOnce(static_cast<unsigned int>(reactant), true);
+            }
         }
     }
     return true;
@@ -3765,6 +3853,12 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             if (destinationName.empty() || destinationName == sourceName) continue;
             auto* destination = resolveCompartment(system, destinationName, diagnostic);
             if (destination == nullptr) { delete transformations; return false; }
+            auto* sourceComp = sourceName.empty() ? nullptr : system.getCompartment(sourceName);
+            if (shouldSkipPrefixBindingMove(
+                    model, direction, moleculeMappings, productRef,
+                    *productPattern, *productMolecule, sourceComp, destination)) {
+                continue;
+            }
             NFcore::TemplateMolecule* target = nullptr;
             const bool speciesLevelMove =
                 productPattern->compartmentIsPrefix() &&
@@ -3776,7 +3870,7 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             const bool moveConnected =
                 hasModifier(rule, ModifierKind::MoveConnected) || speciesLevelMove;
             if (!templateForRef(reactantRef, templates, target, diagnostic) ||
-                !transformations->addMoveTransform(target, destination, moveConnected)) {
+                !transformations->addMoveTransform(target, destination, moveConnected, speciesLevelMove)) {
                 if (diagnostic.empty()) diagnostic = "could not lower compartment transport";
                 delete transformations;
                 return false;
@@ -3831,32 +3925,39 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             }
             if (!applied) break;
         }
-        for (const bng::compile::MutationSignature* bondMutation : bondMutations) {
-            if (!applied) break;
-            NFcore::TemplateMolecule* lhs = nullptr;
-            NFcore::TemplateMolecule* rhs = nullptr;
-            std::string lhsName, rhsName;
-            if (bondMutation->kind == MutationKind::DeleteBond &&
-                (wholeSpeciesDeletion(bondMutation->source.patternIndex) ||
-                 wholeSpeciesDeletion(bondMutation->partner.patternIndex))) {
-                continue;
-            }
-            if (!runtimeComponent(bondMutation->source, lhs, lhsName) ||
-                !runtimeComponent(bondMutation->partner, rhs, rhsName)) {
-                applied = false;
-                break;
-            }
-            try {
-                const auto [separates, staysConnected] =
-                    unbindingProductRelation(moleculeMappings, bondMutation->source, bondMutation->partner);
-                applied = bondMutation->kind == MutationKind::AddBond
-                    ? transformations->addBindingTransform(
-                          lhs, lhsName, rhs, rhsName)
-                    : transformations->addUnbindingTransform(
-                          lhs, lhsName, rhs, rhsName, separates, staysConnected);
-            } catch (const std::exception& error) {
-                diagnostic = error.what();
-                applied = false;
+        // Emit DeleteBond mutations before AddBond mutations so bond swaps and
+        // symmetric-site reconnections always release old bonds before binding.
+        for (int pass = 0; pass < 2 && applied; ++pass) {
+            const MutationKind wantedKind =
+                (pass == 0) ? MutationKind::DeleteBond : MutationKind::AddBond;
+            for (const bng::compile::MutationSignature* bondMutation : bondMutations) {
+                if (!applied) break;
+                if (bondMutation->kind != wantedKind) continue;
+                NFcore::TemplateMolecule* lhs = nullptr;
+                NFcore::TemplateMolecule* rhs = nullptr;
+                std::string lhsName, rhsName;
+                if (bondMutation->kind == MutationKind::DeleteBond &&
+                    (wholeSpeciesDeletion(bondMutation->source.patternIndex) ||
+                     wholeSpeciesDeletion(bondMutation->partner.patternIndex))) {
+                    continue;
+                }
+                if (!runtimeComponent(bondMutation->source, lhs, lhsName) ||
+                    !runtimeComponent(bondMutation->partner, rhs, rhsName)) {
+                    applied = false;
+                    break;
+                }
+                try {
+                    const auto [separates, staysConnected] =
+                        unbindingProductRelation(moleculeMappings, bondMutation->source, bondMutation->partner);
+                    applied = bondMutation->kind == MutationKind::AddBond
+                        ? transformations->addBindingTransform(
+                              lhs, lhsName, rhs, rhsName)
+                        : transformations->addUnbindingTransform(
+                              lhs, lhsName, rhs, rhsName, separates, staysConnected);
+                } catch (const std::exception& error) {
+                    diagnostic = error.what();
+                    applied = false;
+                }
             }
         }
         if (applied && !deleteMutations.empty()) {
@@ -3901,8 +4002,9 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             return false;
         }
         reaction->setTotalRateFlag(hasModifier(rule, ModifierKind::TotalRate));
-        if (hasModifier(rule, ModifierKind::MatchOnce)) {
-            for (std::size_t index = 0; index < roots.size(); ++index) {
+        const bool ruleMatchOnce = hasModifier(rule, ModifierKind::MatchOnce);
+        for (std::size_t index = 0; index < roots.size(); ++index) {
+            if (direction.isReactantMatchOnce(index, ruleMatchOnce)) {
                 reaction->setMatchOnce(static_cast<unsigned int>(index), true);
             }
         }
@@ -3911,12 +4013,25 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             !hasModifier(rule, ModifierKind::TotalRate) &&
             direction.reactantPatterns.size() > 1 &&
             !model.compartments().empty()) {
-            std::vector<NFcore::Compartment*> converted;
-            if (!resolveReactantVolumeCompartments(model, direction, system, converted, diagnostic)) {
-                delete reaction;
-                return false;
+            if (directionNeedsDynamicCompartmentVolume(model, direction, system)) {
+                if (reaction->getRxnType() == NFcore::ReactionClass::BASIC_RXN &&
+                    direction.reactantPatterns.size() == 2) {
+                    reaction->setDynamicCompartmentVolumeScaling(true);
+                    system.setUsingComplex(true);
+                } else {
+                    diagnostic = "NFcore dynamic compartment volume scaling requires a bimolecular basic reaction";
+                    semanticRejection = true;
+                    delete reaction;
+                    return false;
+                }
+            } else {
+                std::vector<NFcore::Compartment*> converted;
+                if (!resolveReactantVolumeCompartments(model, direction, system, converted, diagnostic)) {
+                    delete reaction;
+                    return false;
+                }
+                reaction->setReactantVolumeCompartments(converted);
             }
-            reaction->setReactantVolumeCompartments(converted);
         }
         ++reactionOrdinal;
         if (reaction->getRxnType() == NFcore::ReactionClass::BASIC_RXN &&
@@ -4042,12 +4157,40 @@ bool lowerDirection(const CompiledModel& model,
         return true;
     };
 
+    MoleculeMap moleculeMappings;
+    SiteMap siteMappings;
+    directionMappings(rule, reverse, moleculeMappings, siteMappings);
+
     for (const auto& mutation : direction.mutations)
         if (mutation.kind == MutationKind::AddMolecule && !addProduct(mutation.molecule)) return false;
     if (roots.empty() && addTemplates.empty()) {
         for (std::size_t pattern = 0; pattern < direction.productPatterns.size(); ++pattern)
             for (std::size_t molecule = 0; molecule < direction.productPatterns[pattern].molecules().size(); ++molecule)
                 if (!addProduct(PatternMoleculeRef{PatternSide::Product, pattern, molecule})) return false;
+    }
+
+    // Population compartment transport (@EC:Pop() -> @CP:Pop()) must decrement
+    // the source population by 1 and increment the destination population by 1,
+    // rather than moving the single population Molecule object with all count.
+    std::set<PatternMoleculeRef, MoleculeRefLess> populationTransports;
+    for (const auto& [productRef, reactantRef] : moleculeMappings) {
+        const auto* productMolecule = referencedMolecule(direction, productRef);
+        const auto* reactantMolecule = referencedMolecule(direction, reactantRef);
+        const auto* productPattern = referencedPattern(direction, PatternSide::Product, productRef.patternIndex);
+        const auto* reactantPattern = referencedPattern(direction, PatternSide::Reactant, reactantRef.patternIndex);
+        if (productMolecule == nullptr || reactantMolecule == nullptr ||
+            productPattern == nullptr || reactantPattern == nullptr) {
+            continue;
+        }
+        const auto destinationName = compartmentName(model, *productPattern, *productMolecule);
+        const auto sourceName = compartmentName(model, *reactantPattern, *reactantMolecule);
+        if (destinationName.empty() || destinationName == sourceName) continue;
+        NFcore::TemplateMolecule* target = nullptr;
+        if (templateForRef(reactantRef, templates, target, diagnostic) &&
+            target != nullptr && target->getMoleculeType()->isPopulationType()) {
+            if (!addProduct(productRef)) return false;
+            populationTransports.insert(productRef);
+        }
     }
 
     auto* transformations = addTemplates.empty()
@@ -4058,10 +4201,6 @@ bool lowerDirection(const CompiledModel& model,
     for (auto* creator : creators)
         if (!transformations->addAddMolecule(creator)) { delete transformations; return false; }
 
-    MoleculeMap moleculeMappings;
-    SiteMap siteMappings;
-    directionMappings(rule, reverse, moleculeMappings, siteMappings);
-
     if (!hasModifier(rule, ModifierKind::TotalRate)) {
         static const std::set<PatternSiteRef> emptyRc;
         const double totalSymmetryFactor =
@@ -4069,9 +4208,10 @@ bool lowerDirection(const CompiledModel& model,
             withinPatternSymmetryFactor(
                 model, rule, direction, moleculeMappings, siteMappings,
                 emptyRc, std::nullopt, /*symmetricExpanded=*/false);
-        if (totalSymmetryFactor != 1.0) {
-            transformations->setSymmetryFactor(totalSymmetryFactor);
-        }
+        // Always set explicit symmetry_factor (including 1.0) so NFsim's legacy
+        // checkForSymmetry() heuristic cannot override the compiler's calculation
+        // on asymmetric-wildcard homodimerization rules (e.g. A(a) + A(a,b!?)).
+        transformations->setSymmetryFactor(totalSymmetryFactor);
     }
 
     if (!addFilters(direction, system, *transformations, roots, templates,
@@ -4108,7 +4248,24 @@ bool lowerDirection(const CompiledModel& model,
         if (destinationName.empty() || destinationName == sourceName) continue;
         auto* destination = resolveCompartment(system, destinationName, diagnostic);
         if (destination == nullptr) { delete transformations; return false; }
+        auto* sourceComp = sourceName.empty() ? nullptr : system.getCompartment(sourceName);
+        if (shouldSkipPrefixBindingMove(
+                model, direction, moleculeMappings, productRef,
+                *productPattern, *productMolecule, sourceComp, destination)) {
+            continue;
+        }
         NFcore::TemplateMolecule* target = nullptr;
+        if (!templateForRef(reactantRef, templates, target, diagnostic)) {
+            if (diagnostic.empty()) diagnostic = "could not lower compartment transport";
+            delete transformations; return false;
+        }
+        if (populationTransports.count(productRef) != 0) {
+            if (!transformations->addDecrementPopulation(target)) {
+                diagnostic = "could not lower population compartment transport";
+                delete transformations; return false;
+            }
+            continue;
+        }
         const bool speciesLevelMove =
             productPattern->compartmentIsPrefix() &&
             reactantPattern->compartmentIsPrefix() &&
@@ -4118,8 +4275,7 @@ bool lowerDirection(const CompiledModel& model,
             productMolecule->compartment.empty();
         const bool moveConnected =
             hasModifier(rule, ModifierKind::MoveConnected) || speciesLevelMove;
-        if (!templateForRef(reactantRef, templates, target, diagnostic) ||
-            !transformations->addMoveTransform(target, destination, moveConnected)) {
+        if (!transformations->addMoveTransform(target, destination, moveConnected, speciesLevelMove)) {
             if (diagnostic.empty()) diagnostic = "could not lower compartment transport";
             delete transformations; return false;
         }
@@ -4282,31 +4438,45 @@ bool lowerDirection(const CompiledModel& model,
         system, sourcePath, ordinal, diagnostic, semanticRejection);
     if (reaction == nullptr) { delete transformations; return false; }
     reaction->setTotalRateFlag(hasModifier(rule, ModifierKind::TotalRate));
-    if (hasModifier(rule, ModifierKind::MatchOnce))
-        for (std::size_t index = 0; index < roots.size(); ++index)
+    const bool ruleMatchOnce = hasModifier(rule, ModifierKind::MatchOnce);
+    for (std::size_t index = 0; index < roots.size(); ++index) {
+        if (direction.isReactantMatchOnce(index, ruleMatchOnce)) {
             reaction->setMatchOnce(static_cast<unsigned int>(index), true);
+        }
+    }
 
     const auto& compiledRate = *direction.rateLaw;
     if (roots.empty()) {
+        // Per BNG2.pl (Rxn.pm) and BNG3 NetWriter, 0th-order synthesis scales
+        // by compartment size ONLY when every product species resolves to the
+        // exact same species compartment (anchored to a 2D surface if a single
+        // product complex spans 3D+2D).
         NFcore::Compartment* productCompartment = nullptr;
         std::optional<bng::compile::CompartmentId> productCompartmentId;
-        bool same = true;
+        bool same = !direction.productPatterns.empty();
         for (const auto& pattern : direction.productPatterns) {
+            NFcore::Compartment* patComp = nullptr;
+            std::optional<bng::compile::CompartmentId> patCompId;
             for (const auto& molecule : pattern.molecules()) {
                 const auto name = compartmentName(model, pattern, molecule);
                 if (name.empty()) continue;
                 auto* compartment = resolveCompartment(system, name, diagnostic);
                 if (compartment == nullptr) { delete reaction; return false; }
-                if (productCompartment == nullptr ||
-                    compartment->getSpatialDimensions() <
-                        productCompartment->getSpatialDimensions())
-                    productCompartment = compartment;
                 auto compartmentId = molecule.compartmentId;
                 if (!compartmentId.has_value()) compartmentId = pattern.compartmentId();
-                if (!compartmentId.has_value()) same = false;
-                else if (productCompartmentId.has_value() &&
-                         *productCompartmentId != *compartmentId) same = false;
-                else productCompartmentId = *compartmentId;
+                if (patComp == nullptr ||
+                    compartment->getSpatialDimensions() < patComp->getSpatialDimensions()) {
+                    patComp = compartment;
+                    patCompId = compartmentId;
+                }
+            }
+            if (patComp == nullptr) {
+                same = false;
+            } else if (productCompartment == nullptr) {
+                productCompartment = patComp;
+                productCompartmentId = patCompId;
+            } else if (productCompartment != patComp) {
+                same = false;
             }
         }
         double factor = 1.0;
@@ -4350,12 +4520,10 @@ bool lowerDirection(const CompiledModel& model,
                     reaction->scaleBaseRate(factor, "");
             }
         } else {
-            if (productCompartment != nullptr) {
+            if (productCompartment != nullptr && same) {
                 reaction->applyZeroOrderVolumeScaling(productCompartment);
             } else {
-                // No single product compartment: keep the default factor of
-                // 1.0 and leave the base rate (and its parameter name)
-                // untouched so later updates still refresh it.
+                // Multi-compartment or unplaced products: keep factor = 1.0.
                 reaction->volumeConversionFactor = 1.0;
             }
         }
@@ -4434,12 +4602,25 @@ bool lowerDirection(const CompiledModel& model,
                !hasModifier(rule, ModifierKind::TotalRate) &&
                direction.reactantPatterns.size() > 1 &&
                !model.compartments().empty()) {
-        std::vector<NFcore::Compartment*> converted;
-        if (!resolveReactantVolumeCompartments(model, direction, system, converted, diagnostic)) {
-            delete reaction;
-            return false;
+        if (directionNeedsDynamicCompartmentVolume(model, direction, system)) {
+            if (reaction->getRxnType() == NFcore::ReactionClass::BASIC_RXN &&
+                direction.reactantPatterns.size() == 2) {
+                reaction->setDynamicCompartmentVolumeScaling(true);
+                system.setUsingComplex(true);
+            } else {
+                diagnostic = "NFcore dynamic compartment volume scaling requires a bimolecular basic reaction";
+                semanticRejection = true;
+                delete reaction;
+                return false;
+            }
+        } else {
+            std::vector<NFcore::Compartment*> converted;
+            if (!resolveReactantVolumeCompartments(model, direction, system, converted, diagnostic)) {
+                delete reaction;
+                return false;
+            }
+            reaction->setReactantVolumeCompartments(converted);
         }
-        reaction->setReactantVolumeCompartments(converted);
     }
 
     if (reaction->getRxnType() == NFcore::ReactionClass::BASIC_RXN &&

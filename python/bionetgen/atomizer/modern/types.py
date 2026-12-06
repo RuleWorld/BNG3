@@ -1000,6 +1000,24 @@ def standardize_name(value: str) -> str:
     return result
 
 
+def is_ghost_empty_set(
+    species_id: Optional[str], model: Optional[SBMLModel] = None
+) -> bool:
+    """Return True only for an empty or undeclared synthetic ``EmptySet`` placeholder.
+
+    A real SBML ``<species id="EmptySet">`` declared in ``model.species`` is a
+    valid species and must never be dropped from reactions or stoichiometry.
+    """
+
+    if not species_id:
+        return True
+    if species_id != "EmptySet":
+        return False
+    if model is not None and species_id in model.species:
+        return False
+    return True
+
+
 def get_kinetic_math(kinetic_law: Any) -> str:
     if kinetic_law is None:
         return ""
@@ -1036,5 +1054,6 @@ __all__ = [
     "DEFAULT_NAMING_CONVENTIONS",
     "DEFAULT_NAMING_PATTERNS",
     "get_kinetic_math",
+    "is_ghost_empty_set",
     "standardize_name",
 ]

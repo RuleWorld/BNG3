@@ -673,8 +673,18 @@ def _load_document_v01(document: str | Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _quote_action_value(value: Any) -> str:
-    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    text = str(value)
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        raise ValueError(
+            "BNGL string literal cannot contain newline or NUL characters"
+        )
+    if '"' not in text:
+        return f'"{text}"'
+    if "'" not in text:
+        return f"'{text}'"
+    raise ValueError(
+        "BNGL string literal cannot contain both single and double quotes"
+    )
 
 
 _UNQUOTED_EXPR_FUNCS = frozenset(
@@ -748,8 +758,11 @@ def _is_unquoted_bngl_expr(raw: str) -> bool:
 
 def _action_value(value: Any) -> str:
     raw = str(value).strip()
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ValueError("BNGL action value cannot contain newline or NUL characters")
     if (
-        (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"')
+        (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"' and '"' not in raw[1:-1])
+        or (len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'" and "'" not in raw[1:-1])
         or (len(raw) >= 2 and raw[0] == "{" and raw[-1] == "}")
         or (len(raw) >= 2 and raw[0] == "[" and raw[-1] == "]")
         or re.fullmatch(r"[A-Za-z0-9_+./:-]+", raw)
@@ -760,8 +773,7 @@ def _action_value(value: Any) -> str:
 
 
 def _quote_string(value: Any) -> str:
-    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    return _quote_action_value(value)
 
 
 _POSITIONAL_TWO_ARG_ACTIONS = {
@@ -3919,6 +3931,22 @@ def from_bngir(document: str | Mapping[str, Any], *, native: bool = False):
         root = _load_document_v02(root)
         _validate_native_v02(root)
         model_data = _require_mapping(root["model"], "model")
+        metadata = _require_mapping(model_data.get("metadata", {}), "model.metadata")
+        for meta_key in ("name", "version", "substance_units"):
+            meta_val = metadata.get(meta_key)
+            if meta_val is not None and any(
+                ch in str(meta_val) for ch in ("\n", "\r", "\x00")
+            ):
+                raise ValueError(
+                    f"BNGIR model.metadata.{meta_key} cannot contain newline or NUL characters"
+                )
+        for opt_k, opt_v in (metadata.get("options") or {}).items():
+            if any(ch in str(opt_k) for ch in ("\n", "\r", "\x00")) or any(
+                ch in str(opt_v) for ch in ("\n", "\r", "\x00")
+            ):
+                raise ValueError(
+                    "BNGIR model.metadata.options cannot contain newline or NUL characters"
+                )
         native_data = dict(model_data)
         # The observables stay in the C++ input. A model function may name an
         # observable, and the native importer resolves that name against the
@@ -4001,7 +4029,24 @@ def from_bngir(document: str | Mapping[str, Any], *, native: bool = False):
             "name"
         )
 
+    expected_actions = list(
+        _require_mapping(root.get("protocol", {}), "protocol").get("actions", [])
+    )
+    expected_protocol_count = sum(
+        1 for a in expected_actions if a.get("scope") == "simulation_protocol"
+    )
+    expected_model_count = sum(
+        1 for a in expected_actions if a.get("scope", "model") == "model"
+    )
+
     native = _cpp.parse_string(source)
+    if (
+        len(getattr(native, "actions", [])) != expected_model_count
+        or len(getattr(native, "protocol_actions", [])) != expected_protocol_count
+    ):
+        raise ValueError(
+            "Unexpected action(s) parsed from BNGIR document; refusing potential action injection"
+        )
     raw_provenance = root.get("provenance")
     source_metadata = ""
     if isinstance(raw_provenance, Mapping):
@@ -6329,6 +6374,388 @@ def _canonical_seed_identity(model: Any, seed: Any) -> str | None:
     return canonical[0] if len(canonical) == 1 else None
 
 
+class _ExactUnit:
+    """Exact rational physical unit matching cpp/units/Unit.cpp."""
+
+    __slots__ = ("substance", "length", "time", "item", "mole", "factor")
+
+    def __init__(
+        self,
+        substance: int = 0,
+        length: int = 0,
+        time: int = 0,
+        item: int = 0,
+        mole: int = 0,
+        factor: Fraction = Fraction(1),
+    ) -> None:
+        self.substance = substance
+        self.length = length
+        self.time = time
+        self.item = item
+        self.mole = mole
+        self.factor = factor
+
+    def mul(self, other: "_ExactUnit", sign: int = 1) -> "_ExactUnit":
+        if sign == 1:
+            factor = self.factor * other.factor
+        else:
+            if other.factor <= 0:
+                raise EqualityUndecided("Non-positive unit scale factor", {})
+            factor = self.factor / other.factor
+        return _ExactUnit(
+            substance=self.substance + sign * other.substance,
+            length=self.length + sign * other.length,
+            time=self.time + sign * other.time,
+            item=self.item + sign * other.item,
+            mole=self.mole + sign * other.mole,
+            factor=factor,
+        )
+
+    def power(self, exponent: int) -> "_ExactUnit":
+        if exponent == 0:
+            return _ExactUnit()
+        if exponent > 0:
+            factor = self.factor**exponent
+        else:
+            factor = Fraction(1) / (self.factor ** (-exponent))
+        return _ExactUnit(
+            substance=self.substance * exponent,
+            length=self.length * exponent,
+            time=self.time * exponent,
+            item=self.item * exponent,
+            mole=self.mole * exponent,
+            factor=factor,
+        )
+
+    def same_scale(self, other: "_ExactUnit") -> bool:
+        return (
+            self.substance == other.substance
+            and self.length == other.length
+            and self.time == other.time
+            and self.item == other.item
+            and self.mole == other.mole
+            and self.factor == other.factor
+        )
+
+
+_EXACT_ITEM_UNIT = _ExactUnit(substance=1, item=1, factor=Fraction(1))
+_EXACT_SECOND_UNIT = _ExactUnit(time=1, factor=Fraction(1))
+
+_BUILTIN_EXACT_UNITS: dict[str, _ExactUnit] = {
+    "dimensionless": _ExactUnit(),
+    "mole": _ExactUnit(substance=1, mole=1, factor=Fraction(1)),
+    "mol": _ExactUnit(substance=1, mole=1, factor=Fraction(1)),
+    "item": _EXACT_ITEM_UNIT,
+    "molecule": _EXACT_ITEM_UNIT,
+    "metre": _ExactUnit(length=1, factor=Fraction(1)),
+    "meter": _ExactUnit(length=1, factor=Fraction(1)),
+    "cm": _ExactUnit(length=1, factor=Fraction(1, 100)),
+    "mm": _ExactUnit(length=1, factor=Fraction(1, 1000)),
+    "um": _ExactUnit(length=1, factor=Fraction(1, 10**6)),
+    "nm": _ExactUnit(length=1, factor=Fraction(1, 10**9)),
+    "second": _EXACT_SECOND_UNIT,
+    "s": _EXACT_SECOND_UNIT,
+    "min": _ExactUnit(time=1, factor=Fraction(60)),
+    "minute": _ExactUnit(time=1, factor=Fraction(60)),
+    "hr": _ExactUnit(time=1, factor=Fraction(3600)),
+    "hour": _ExactUnit(time=1, factor=Fraction(3600)),
+    "litre": _ExactUnit(length=3, factor=Fraction(1, 1000)),
+    "liter": _ExactUnit(length=3, factor=Fraction(1, 1000)),
+    "L": _ExactUnit(length=3, factor=Fraction(1, 1000)),
+    "mL": _ExactUnit(length=3, factor=Fraction(1, 10**6)),
+    "uL": _ExactUnit(length=3, factor=Fraction(1, 10**9)),
+    "nL": _ExactUnit(length=3, factor=Fraction(1, 10**12)),
+    "pL": _ExactUnit(length=3, factor=Fraction(1, 10**15)),
+    "fL": _ExactUnit(length=3, factor=Fraction(1, 10**18)),
+    "M": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1000)),
+    "mM": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1)),
+    "uM": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1, 1000)),
+    "nM": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1, 10**6)),
+    "pM": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1, 10**9)),
+}
+
+
+def _parse_exact_unit(expr: str, unit_table: Mapping[str, _ExactUnit]) -> _ExactUnit:
+    text = str(expr or "").strip()
+    if not text:
+        return _ExactUnit()
+    # Handle leading '/' (e.g. '/s') as '1/s'
+    if text.startswith("/"):
+        text = "1" + text
+    # Normalize '60 second' style whitespace multiplication to '*'
+    norm = re.sub(
+        r"(\d(?:\.\d*)?(?:[eE][+-]?\d+)?)\s+([A-Za-z_])", r"\1*\2", text
+    )
+    norm = norm.replace("^", "**")
+    try:
+        tree = ast.parse(norm, mode="eval").body
+    except SyntaxError as exc:
+        raise EqualityUndecided(
+            f"Unit expression {expr!r} could not be parsed for exact conversion",
+            {"unit": expr},
+        ) from exc
+
+    def _eval(node: ast.AST) -> _ExactUnit:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            val = Fraction(str(node.value))
+            if val <= 0:
+                raise EqualityUndecided(
+                    f"Non-positive numeric unit factor in {expr!r}", {"unit": expr}
+                )
+            return _ExactUnit(factor=val)
+        if isinstance(node, ast.Name):
+            found = unit_table.get(node.id)
+            if found is None:
+                raise EqualityUndecided(
+                    f"Unknown unit identifier {node.id!r} in {expr!r}",
+                    {"unit": expr, "identifier": node.id},
+                )
+            return found
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Mult):
+                return _eval(node.left).mul(_eval(node.right), 1)
+            if isinstance(node.op, ast.Div):
+                return _eval(node.left).mul(_eval(node.right), -1)
+            if isinstance(node.op, ast.Pow):
+                base = _eval(node.left)
+                exp_node = node.right
+                exp_val: int | None = None
+                if isinstance(exp_node, ast.Constant) and isinstance(
+                    exp_node.value, int
+                ):
+                    exp_val = exp_node.value
+                elif (
+                    isinstance(exp_node, ast.UnaryOp)
+                    and isinstance(exp_node.op, (ast.UAdd, ast.USub))
+                    and isinstance(exp_node.operand, ast.Constant)
+                    and isinstance(exp_node.operand.value, int)
+                ):
+                    exp_val = (
+                        -exp_node.operand.value
+                        if isinstance(exp_node.op, ast.USub)
+                        else exp_node.operand.value
+                    )
+                if exp_val is None:
+                    raise EqualityUndecided(
+                        f"Non-integer unit exponent in {expr!r}", {"unit": expr}
+                    )
+                return base.power(exp_val)
+        raise EqualityUndecided(
+            f"Unsupported syntax in unit expression {expr!r}", {"unit": expr}
+        )
+
+    return _eval(tree)
+
+
+def _build_model_unit_table(model: Any) -> dict[str, _ExactUnit]:
+    table = dict(_BUILTIN_EXACT_UNITS)
+    for udef in getattr(model._model, "unit_definitions", []) or []:
+        uid = getattr(udef, "id", None) or getattr(udef, "name", None)
+        uexpr = getattr(udef, "expression", None)
+        if uid and uexpr:
+            table[str(uid)] = _parse_exact_unit(str(uexpr), table)
+    return table
+
+
+def _model_number_per_quantity(model: Any) -> Fraction | None:
+    options = getattr(model._model, "options", {}) or {}
+    raw = options.get("NumberPerQuantityUnit")
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().strip("'\"")
+    if not cleaned:
+        return None
+    try:
+        val = Fraction(cleaned)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise EqualityUndecided(
+            f"Non-rational NumberPerQuantityUnit option {raw!r}", {"value": raw}
+        ) from exc
+    if val <= 0:
+        raise EqualityUndecided(
+            f"Non-positive NumberPerQuantityUnit option {raw!r}", {"value": raw}
+        )
+    return val
+
+
+def _exact_unit_conversion_factor(
+    from_u: _ExactUnit, to_u: _ExactUnit, npq: Fraction | None
+) -> Fraction:
+    if (from_u.substance, from_u.length, from_u.time) != (
+        to_u.substance,
+        to_u.length,
+        to_u.time,
+    ):
+        raise EqualityUndecided(
+            "Dimensionally incompatible units during exact conversion", {}
+        )
+    if from_u.item != to_u.item or from_u.mole != to_u.mole:
+        if npq is None or npq <= 0:
+            raise EqualityUndecided(
+                "Conversion between mole and item requires a positive NumberPerQuantityUnit",
+                {},
+            )
+        if from_u.item + from_u.mole != to_u.item + to_u.mole:
+            raise EqualityUndecided(
+                "Unit conversion changes substance exponent", {}
+            )
+        from_to_mole = (
+            npq ** (-from_u.item)
+            if -from_u.item >= 0
+            else Fraction(1) / (npq**from_u.item)
+        )
+        to_to_mole = (
+            npq ** (-to_u.item)
+            if -to_u.item >= 0
+            else Fraction(1) / (npq**to_u.item)
+        )
+        return (from_u.factor * from_to_mole) / (to_u.factor * to_to_mole)
+    return from_u.factor / to_u.factor
+
+
+def _infer_expr_exact_unit(
+    expr_str: str,
+    param_units: Mapping[str, _ExactUnit | None],
+    param_exprs: Mapping[str, str],
+    fn_bodies: Mapping[str, str],
+    _visiting: frozenset[str] = frozenset(),
+) -> _ExactUnit | None:
+    """Infer exact physical unit of a rate expression if any referenced term has units."""
+    norm = str(expr_str).strip().replace("^", "**")
+    if not norm:
+        return None
+    try:
+        tree = ast.parse(norm, mode="eval").body
+    except SyntaxError:
+        # If the model carries parameter units and we cannot inspect this expr,
+        # fail closed rather than silently dropping units.
+        raise EqualityUndecided(
+            f"Cannot infer physical unit for rate expression {expr_str!r}",
+            {"expression": expr_str},
+        )
+
+    def _is_zero_literal(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, (int, float))
+            and node.value == 0
+        )
+
+    def _eval(node: ast.AST) -> _ExactUnit | None:
+        if isinstance(node, ast.Constant):
+            return None
+        if isinstance(node, ast.Name):
+            name = node.id
+            if name in param_units and param_units[name] is not None:
+                return param_units[name]
+            if name in param_exprs and name not in _visiting:
+                return _infer_expr_exact_unit(
+                    param_exprs[name],
+                    param_units,
+                    param_exprs,
+                    fn_bodies,
+                    _visiting | {name},
+                )
+            if name in fn_bodies and name not in _visiting:
+                return _infer_expr_exact_unit(
+                    fn_bodies[name],
+                    param_units,
+                    param_exprs,
+                    fn_bodies,
+                    _visiting | {name},
+                )
+            return None
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and not node.args
+                and node.func.id in fn_bodies
+                and node.func.id not in _visiting
+            ):
+                return _infer_expr_exact_unit(
+                    fn_bodies[node.func.id],
+                    param_units,
+                    param_exprs,
+                    fn_bodies,
+                    _visiting | {node.func.id},
+                )
+            for arg in node.args:
+                arg_u = _eval(arg)
+                if arg_u is not None and not arg_u.same_scale(_ExactUnit()):
+                    raise EqualityUndecided(
+                        f"Unit-annotated argument inside function call in {expr_str!r}",
+                        {"expression": expr_str},
+                    )
+            return None
+        if isinstance(node, ast.UnaryOp):
+            return _eval(node.operand)
+        if isinstance(node, ast.BinOp):
+            lu = _eval(node.left)
+            ru = _eval(node.right)
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                if lu is None and ru is None:
+                    return None
+                if lu is not None and ru is not None:
+                    if not lu.same_scale(ru):
+                        raise EqualityUndecided(
+                            f"Incompatible unit scales combined in {expr_str!r}",
+                            {"expression": expr_str},
+                        )
+                    return lu
+                if lu is not None and _is_zero_literal(node.right):
+                    return lu
+                if ru is not None and _is_zero_literal(node.left):
+                    return ru
+                raise EqualityUndecided(
+                    f"Unit-annotated and dimensionless terms added in {expr_str!r}",
+                    {"expression": expr_str},
+                )
+            if isinstance(node.op, ast.Mult):
+                if lu is None:
+                    return ru
+                if ru is None:
+                    return lu
+                return lu.mul(ru, 1)
+            if isinstance(node.op, ast.Div):
+                if lu is None and ru is None:
+                    return None
+                return (lu or _ExactUnit()).mul(ru or _ExactUnit(), -1)
+            if isinstance(node.op, ast.Pow):
+                if ru is not None and not ru.same_scale(_ExactUnit()):
+                    raise EqualityUndecided(
+                        f"Unit-annotated exponent in {expr_str!r}",
+                        {"expression": expr_str},
+                    )
+                if lu is None:
+                    return None
+                exp_node = node.right
+                exp_val: int | None = None
+                if isinstance(exp_node, ast.Constant) and isinstance(
+                    exp_node.value, int
+                ):
+                    exp_val = exp_node.value
+                elif (
+                    isinstance(exp_node, ast.UnaryOp)
+                    and isinstance(exp_node.op, (ast.UAdd, ast.USub))
+                    and isinstance(exp_node.operand, ast.Constant)
+                    and isinstance(exp_node.operand.value, int)
+                ):
+                    exp_val = (
+                        -exp_node.operand.value
+                        if isinstance(exp_node.op, ast.USub)
+                        else exp_node.operand.value
+                    )
+                if exp_val is None:
+                    raise EqualityUndecided(
+                        f"Non-integer exponent on unit-annotated base in {expr_str!r}",
+                        {"expression": expr_str},
+                    )
+                return lu.power(exp_val)
+        return None
+
+    return _eval(tree)
+
+
 def _extract_jump_hazards(
     model: Any,
     *,
@@ -6405,11 +6832,101 @@ def _extract_jump_hazards(
         if is_const:
             constant_species.add(norm_sp)
 
+    comp_vol_specs = _compartment_volume_specs(model, obs_renaming=obs_renaming)
+    compartments_map: dict[str, tuple[int, tuple[str, Any]]] = {
+        c.name: (int(c.dimension), comp_vol_specs[c.name])
+        for c in model._model.compartments
+    }
+
+    # Exact physical unit tables for seed and rate normalization.
+    unit_table = _build_model_unit_table(model)
+    model_npq = _model_number_per_quantity(model)
+    comp_units_map: dict[str, _ExactUnit | None] = {}
+    for c in model._model.compartments:
+        raw_cu = str(getattr(c, "unit", "") or "").strip()
+        comp_units_map[c.name] = (
+            _parse_exact_unit(raw_cu, unit_table) if raw_cu else None
+        )
+    param_units_map: dict[str, _ExactUnit | None] = {}
+    param_exprs_map: dict[str, str] = {}
+    any_param_unit = False
+    for p in model._model.parameters:
+        raw_pu = str(getattr(p, "unit", "") or "").strip()
+        if raw_pu:
+            param_units_map[p.name] = _parse_exact_unit(raw_pu, unit_table)
+            any_param_unit = True
+        else:
+            param_units_map[p.name] = None
+        param_exprs_map[p.name] = p.expression.to_string()
+
     init_counts: dict[str, Fraction] = {sp: Fraction(0) for sp in species_names}
     for seed in model._model.seed_species:
         amount_val = _evaluate_model_expression_exact(
             seed.amount.to_string(), param_dict, zero_arg_fn_bodies
         )
+        raw_seed_unit = str(getattr(seed, "unit", "") or "").strip()
+        if raw_seed_unit:
+            seed_unit = _parse_exact_unit(raw_seed_unit, unit_table)
+            if (
+                seed_unit.substance == 1
+                and seed_unit.time == 0
+                and -3 <= seed_unit.length < 0
+            ):
+                comp_name = str(getattr(seed, "compartment", "") or "").strip()
+                if not comp_name:
+                    m_comp = re.match(
+                        r"^(?:\$)?@([A-Za-z_][A-Za-z0-9_]*)::?",
+                        str(seed.pattern).strip(),
+                    )
+                    if m_comp:
+                        comp_name = m_comp.group(1)
+                    else:
+                        m_suf = re.search(
+                            r"@([A-Za-z_][A-Za-z0-9_]*)$",
+                            str(seed.pattern).strip(),
+                        )
+                        if m_suf:
+                            comp_name = m_suf.group(1)
+                if not comp_name or comp_name not in compartments_map:
+                    raise EqualityUndecided(
+                        "Concentration seed unit requires a declared compartment",
+                        {"seed_pattern": seed.pattern, "unit": raw_seed_unit},
+                    )
+                _, vol_spec = compartments_map[comp_name]
+                comp_u = comp_units_map.get(comp_name)
+                if vol_spec[0] != "const" or comp_u is None:
+                    raise EqualityUndecided(
+                        "Concentration seed unit requires constant compartment volume and unit",
+                        {"compartment": comp_name, "unit": raw_seed_unit},
+                    )
+                if (
+                    comp_u.substance != 0
+                    or comp_u.time != 0
+                    or comp_u.length != -seed_unit.length
+                ):
+                    raise EqualityUndecided(
+                        "Compartment unit dimension does not match seed concentration unit",
+                        {"compartment": comp_name, "unit": raw_seed_unit},
+                    )
+                combined_u = seed_unit.mul(comp_u, 1)
+                conv = _exact_unit_conversion_factor(
+                    combined_u, _EXACT_ITEM_UNIT, model_npq
+                )
+                amount_val = amount_val * vol_spec[1] * conv
+            elif (
+                seed_unit.substance == 1
+                and seed_unit.time == 0
+                and seed_unit.length == 0
+            ):
+                conv = _exact_unit_conversion_factor(
+                    seed_unit, _EXACT_ITEM_UNIT, model_npq
+                )
+                amount_val = amount_val * conv
+            else:
+                raise EqualityUndecided(
+                    f"Unsupported physical seed unit {raw_seed_unit!r}",
+                    {"seed_pattern": seed.pattern, "unit": raw_seed_unit},
+                )
         identity = _canonical_seed_identity(model, seed)
         if identity is None or identity not in raw_to_norm:
             raise EqualityUndecided(
@@ -6481,12 +6998,6 @@ def _extract_jump_hazards(
                 barrier_by_center.get(center, Fraction(0)) + b_val
             )
 
-    comp_vol_specs = _compartment_volume_specs(model, obs_renaming=obs_renaming)
-    compartments_map: dict[str, tuple[int, tuple[str, Any]]] = {
-        c.name: (int(c.dimension), comp_vol_specs[c.name])
-        for c in model._model.compartments
-    }
-
     jump_hazards: dict[tuple[Any, ...], tuple[Any, ...]] = {}
     rxn_participants = net.reaction_participants
     rate_laws = net.reaction_rate_laws
@@ -6550,8 +7061,68 @@ def _extract_jump_hazards(
         rate_law_str = _strip_and_bind_local_suffix(rate_laws[idx])
         factor = Fraction(str(factors[idx]))
 
+        inferred_rate_unit: _ExactUnit | None = None
+        if any_param_unit and _parse_arrhenius_args(rate_law_str) is None:
+            inferred_rate_unit = _infer_expr_exact_unit(
+                rate_law_str,
+                param_units_map,
+                param_exprs_map,
+                zero_arg_fn_bodies,
+            )
+
         vol_factor_spec: tuple[str, Any] = ("const", Fraction(1))
-        if apply_volume_scaling:
+        if inferred_rate_unit is not None:
+            if is_total_rate:
+                raise EqualityUndecided(
+                    "Combining TotalRate with unit-annotated rates is not certified",
+                    {"reactants": reactants, "products": products},
+                )
+            molecularity = len(reactants)
+            exp_sub = 1 - molecularity
+            target_unit = _EXACT_ITEM_UNIT.power(exp_sub).mul(
+                _EXACT_SECOND_UNIT.power(-1), 1
+            )
+            if inferred_rate_unit.length == 0:
+                unit_factor = _exact_unit_conversion_factor(
+                    inferred_rate_unit, target_unit, model_npq
+                )
+                vol_factor_spec = ("const", unit_factor)
+            else:
+                # Concentration-based rate unit: resolve compartment volume & unit.
+                rxn_comps: set[str] = set()
+                for sp_name in reactants or products:
+                    m_c = re.match(r"^@([A-Za-z_][A-Za-z0-9_]*)::?", sp_name)
+                    if m_c:
+                        rxn_comps.add(m_c.group(1))
+                if len(rxn_comps) != 1:
+                    raise EqualityUndecided(
+                        "Concentration-based rate unit requires a single compartment context",
+                        {"reactants": reactants, "products": products},
+                    )
+                comp_name = next(iter(rxn_comps))
+                if comp_name not in compartments_map:
+                    raise EqualityUndecided(
+                        "Unknown compartment for concentration-based rate unit",
+                        {"compartment": comp_name},
+                    )
+                _, c_vol_spec = compartments_map[comp_name]
+                comp_u = comp_units_map.get(comp_name)
+                if c_vol_spec[0] != "const" or comp_u is None or c_vol_spec[1] <= 0:
+                    raise EqualityUndecided(
+                        "Concentration-based rate unit requires constant positive compartment volume and unit",
+                        {"compartment": comp_name},
+                    )
+                adjusted = inferred_rate_unit.mul(comp_u.power(exp_sub), 1)
+                conv = _exact_unit_conversion_factor(adjusted, target_unit, model_npq)
+                v_frac = c_vol_spec[1]
+                v_scale = (
+                    v_frac**exp_sub
+                    if exp_sub >= 0
+                    else Fraction(1) / (v_frac ** (-exp_sub))
+                )
+                vol_factor_spec = ("const", v_scale * conv)
+                any_volume_scaled = True
+        elif apply_volume_scaling:
             vol_factor_spec, was_scaled = _compartment_unit_conversion_exact(
                 reactants, products, compartments_map, is_total_rate
             )
@@ -7625,13 +8196,24 @@ def exact_process_equal(
             {"left_actions": left_actions, "right_actions": right_actions},
         )
 
-    for m in (left_model, right_model):
-        for f in m._model.functions:
-            body = f.expression.to_string()
-            if "unknown" in body or "undecided" in body:
+    def _expr_has_unresolved(node: Any) -> bool:
+        if isinstance(node, Mapping):
+            kind = node.get("kind")
+            if kind in {"unresolved", "unknown"}:
+                return True
+            return any(_expr_has_unresolved(v) for v in node.values())
+        if isinstance(node, list):
+            return any(_expr_has_unresolved(item) for item in node)
+        return False
+
+    for structural_doc in (left_structural, right_structural):
+        for fn_doc in structural_doc.get("functions", []) or []:
+            if isinstance(fn_doc, Mapping) and _expr_has_unresolved(
+                fn_doc.get("expression")
+            ):
                 raise EqualityUndecided(
-                    f"Symbolic function {f.name} requires proof certificate not decidable algebraically",
-                    {"function": f.name, "expression": body},
+                    f"Symbolic function {fn_doc.get('name', '')} requires proof certificate not decidable algebraically",
+                    {"function": fn_doc.get("name", "")},
                 )
 
     if any(

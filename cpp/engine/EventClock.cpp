@@ -32,13 +32,71 @@ void OdeIntegrator::initializePeriodicEventClocks(const std::vector<double>& sta
             expanded.name() != ">=" || !isTime(expanded.args()[0])) continue;
         const auto& rhs = expanded.args()[1];
         if (rhs.kind() != ast::ExpressionKind::Binary || rhs.name() != "+" ||
-            rhs.args()[1].kind() != ast::ExpressionKind::Number) continue;
-        const double period = rhs.args()[1].numberValue();
+            rhs.args().size() != 2) continue;
+
+        auto isStaticConstantExpr = [&](const auto& self,
+                                        const ast::Expression& expr) -> bool {
+            switch (expr.kind()) {
+            case ast::ExpressionKind::Number:
+                return true;
+            case ast::ExpressionKind::Identifier: {
+                const auto& nm = expr.name();
+                if (isClockSymbol(nm)) return false;
+                if (observableIndex_.count(nm) > 0) return false;
+                if (eventDependentParameterNames_.count(nm) > 0) return false;
+                if (model_.getParameters().contains(nm) &&
+                    model_.getParameters().isTimeDependent(nm)) return false;
+                return true;
+            }
+            case ast::ExpressionKind::ObservableRef:
+            case ast::ExpressionKind::TableFunction:
+                return false;
+            case ast::ExpressionKind::Unary:
+            case ast::ExpressionKind::Binary:
+            case ast::ExpressionKind::Function: {
+                if (expr.kind() == ast::ExpressionKind::Function &&
+                    (isClockSymbol(expr.name()) || expr.name() == "delay" ||
+                     observableIndex_.count(expr.name()) > 0)) {
+                    return false;
+                }
+                for (const auto& arg : expr.args()) {
+                    if (!self(self, arg)) return false;
+                }
+                return true;
+            }
+            }
+            return false;
+        };
+
+        // Accept either operand order: (reset + period) or (period + reset),
+        // where period is any static constant expression (e.g. literal or parameter).
+        const ast::Expression* resetExpr = nullptr;
+        const ast::Expression* periodExpr = nullptr;
+        auto isResetCandidate = [&](const ast::Expression& expr) {
+            return (expr.kind() == ast::ExpressionKind::Identifier ||
+                    expr.kind() == ast::ExpressionKind::ObservableRef) &&
+                   observableIndex_.count(expr.name()) > 0;
+        };
+        if (isResetCandidate(rhs.args()[0]) &&
+            isStaticConstantExpr(isStaticConstantExpr, rhs.args()[1])) {
+            resetExpr = &rhs.args()[0];
+            periodExpr = &rhs.args()[1];
+        } else if (isResetCandidate(rhs.args()[1]) &&
+                   isStaticConstantExpr(isStaticConstantExpr, rhs.args()[0])) {
+            resetExpr = &rhs.args()[1];
+            periodExpr = &rhs.args()[0];
+        } else {
+            continue;
+        }
+
+        double period = 0.0;
+        try {
+            period = evaluateExpressionWithHistory(*periodExpr, startTime, state.data());
+        } catch (...) {
+            continue;
+        }
         if (!std::isfinite(period) || !(period > 0.0)) continue;
-        const auto& reset = rhs.args()[0];
-        if (reset.kind() != ast::ExpressionKind::Identifier &&
-            reset.kind() != ast::ExpressionKind::ObservableRef) continue;
-        const auto observable = observableIndex_.find(reset.name());
+        const auto observable = observableIndex_.find(resetExpr->name());
         if (observable == observableIndex_.end()) continue;
         const auto& entries = compiledGroups_[observable->second].entries;
         if (entries.size() != 1 || entries[0].second != 1.0) continue;

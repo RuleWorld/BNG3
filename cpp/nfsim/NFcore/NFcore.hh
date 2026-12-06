@@ -2629,6 +2629,8 @@ namespace NFcore
 			void enablePropensityUpdates() { propensityUpdatesEnabled = true; }
 			bool usesZeroOrderVolumeScaling() const { return zeroOrderVolumeScaling; }
 			Compartment* getZeroOrderCompartment() const { return zeroOrderCompartment; }
+			void setDynamicCompartmentVolumeScaling(bool val) { dynamicCompartmentVolumeScaling = val; }
+			bool usesDynamicCompartmentVolumeScaling() const { return dynamicCompartmentVolumeScaling; }
 
 			void setTraversalLimit(int limit) { this->traversalLimit = limit; };
 
@@ -2956,6 +2958,7 @@ namespace NFcore
 			double reactantVolumeConversionFactor = 1.0;
 			double reactantUnscaledBaseRate = 0.0;
 			bool reactantVolumeScaling = false;
+			bool dynamicCompartmentVolumeScaling = false;
 			bool propensityUpdatesEnabled = false;
 			vector<Compartment*> reactantVolumeCompartments;
 			double a;

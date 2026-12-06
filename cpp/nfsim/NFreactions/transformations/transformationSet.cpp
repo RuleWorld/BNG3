@@ -11,6 +11,57 @@
 using namespace NFcore;
 
 namespace {
+Compartment *resolveComplexSpeciesCompartment(Molecule *molecule, bool &valid)
+{
+	valid = true;
+	if (!molecule) { valid = false; return NULL; }
+	Compartment *comp = molecule->getCompartment();
+	if (!comp) return NULL;
+	if (comp->getSpatialDimensions() == 2) return comp;
+	if (comp->getSpatialDimensions() == 3 && molecule->getDegree() > 0) {
+		System *sys = molecule->getMoleculeType() ? molecule->getMoleculeType()->getSystem() : NULL;
+		bool systemHas2D = false;
+		if (sys != NULL) {
+			for (const auto &entry : sys->getCompartments()) {
+				if (entry.second != NULL && entry.second->getSpatialDimensions() == 2) {
+					systemHas2D = true;
+					break;
+				}
+			}
+		}
+		if (systemHas2D) {
+			Compartment *foundSurface = NULL;
+			auto inspectMember = [&](Molecule *cm) {
+				if (!cm || !cm->isAlive()) return;
+				Compartment *cc = cm->getCompartment();
+				if (cc != NULL && cc->getSpatialDimensions() == 2) {
+					if (foundSurface != NULL && foundSurface != cc) {
+						valid = false;
+					} else {
+						foundSurface = cc;
+					}
+				}
+			};
+			Complex *cx = (molecule->getComplexID() >= 0) ? molecule->getComplex() : NULL;
+			if (cx != NULL && cx->isAlive()) {
+				for (Molecule *cm : cx->complexMembers) {
+					inspectMember(cm);
+					if (!valid) return NULL;
+				}
+			} else {
+				list<Molecule *> members;
+				molecule->traverseBondedNeighborhood(members, ReactionClass::NO_LIMIT);
+				for (Molecule *cm : members) {
+					inspectMember(cm);
+					if (!valid) return NULL;
+				}
+			}
+			if (foundSurface != NULL) return foundSurface;
+		}
+	}
+	return comp;
+}
+
 Compartment *selectReactionCompartment(MappingSet **mappingSets,
 		unsigned int nReactants, bool &compatible)
 {
@@ -23,7 +74,9 @@ Compartment *selectReactionCompartment(MappingSet **mappingSets,
 		Mapping *mapping = set && set->getNumOfMappings() > 0 ? set->get(0) : NULL;
 		Molecule *molecule = mapping ? mapping->getMolecule() : NULL;
 		if (!molecule) { compatible = false; return NULL; }
-		Compartment *compartment = molecule->getCompartment();
+		bool spValid = true;
+		Compartment *compartment = resolveComplexSpeciesCompartment(molecule, spValid);
+		if (!spValid) { compatible = false; return NULL; }
 		if (!compartment) missingCompartment = true;
 		else if (compartment->getSpatialDimensions() == 3) volumes.push_back(compartment);
 		else if (compartment->getSpatialDimensions() == 2) surfaces.push_back(compartment);
@@ -118,6 +171,7 @@ void TransformationSet::initCommon()
 	this->hasProductSideCheck = false;
 	this->productsCannotForm = false;
 	this->hasMoveTransformFlag = false;
+	this->hasBindingTransformFlag = false;
 
 	// complex bookkeeping is off by default
 	this->complex_bookkeeping = false;
@@ -604,7 +658,8 @@ bool TransformationSet::deletesWholeSpecies(unsigned int reactantIndex) const
 }
 
 
-bool TransformationSet::addMoveTransform(TemplateMolecule *t, Compartment *c, bool moveConnected)
+bool TransformationSet::addMoveTransform(TemplateMolecule *t, Compartment *c, bool moveConnected,
+		bool speciesLevelSurfaceTransport)
 {
 	if(finalized) { cerr<<"TransformationSet cannot add another transformation once it has been finalized!"<<endl; throw std::runtime_error("NFsim TransformationSet error at line 561"); }
 	int reactantIndex = find(t);
@@ -614,7 +669,7 @@ bool TransformationSet::addMoveTransform(TemplateMolecule *t, Compartment *c, bo
 	}
 
 	std::vector<int> excludedMappingIndices;
-	if (moveConnected) {
+	if (moveConnected || speciesLevelSurfaceTransport) {
 		std::vector<TemplateMolecule *> patternMolecules;
 		TemplateMolecule::traverse(reactants[reactantIndex], patternMolecules,
 				TemplateMolecule::FIND_ALL);
@@ -627,7 +682,7 @@ bool TransformationSet::addMoveTransform(TemplateMolecule *t, Compartment *c, bo
 		}
 	}
 	Transformation *transformation = new MoveTransformation(
-			c, t, moveConnected, reactantIndex, excludedMappingIndices);
+			c, t, moveConnected, reactantIndex, excludedMappingIndices, speciesLevelSurfaceTransport);
 	transformations[reactantIndex].push_back(transformation);
 	hasMoveTransformFlag = true;
 
@@ -925,8 +980,11 @@ string TransformationSet::transform(MappingSet **mappingSets, bool tracking)
 			{
 				deferredMoves.emplace_back(r, t);
 			}
-			else if (hasMoveTransformFlag && trType == (int)TransformationFactory::BINDING)
+			else if (trType == (int)TransformationFactory::BINDING)
 			{
+				// Always defer BINDING until all UNBINDING (and MOVE) transforms
+				// across all reactants have executed, so bond swaps and symmetric-site
+				// reconnections never clobber or null-event on still-bound sites.
 				deferredBindings.emplace_back(r, t);
 			}
 			else
@@ -945,7 +1003,7 @@ string TransformationSet::transform(MappingSet **mappingSets, bool tracking)
 		Molecule *primaryMol = mapObj != nullptr ? mapObj->getMolecule() : nullptr;
 		Compartment *dstComp = mv->getNewCompartment();
 		bool handledSurface = false;
-		if (primaryMol != nullptr && mv->isMoveConnected() &&
+		if (primaryMol != nullptr && mv->isSpeciesLevelSurfaceTransport() &&
 		    dstComp != nullptr && dstComp->getSpatialDimensions() == 2) {
 			list<Molecule *> members;
 			Molecule::breadthFirstSearch(members, primaryMol, 1000000);
@@ -1330,6 +1388,40 @@ bool TransformationSet::checkMolecularity( MappingSet ** mappingSets )
 	if ( complex_bookkeeping && productsCannotForm )
 		return false;
 
+	// Validate that newly created bonds only join molecules in identical or
+	// adjacent compartments (cBNGL prevents direct EC--CP bonds across a membrane).
+	// Skip here if the rule also moves molecules, since post-move topology is
+	// validated in checkProductFilters().
+	if (hasBindingTransformFlag && !hasMoveTransformFlag) {
+		for (unsigned int r = 0; r < n_reactants; ++r) {
+			if (mappingSets == nullptr || mappingSets[r] == nullptr) continue;
+			for (unsigned int t = 0; t < transformations[r].size(); ++t) {
+				Transformation *tr = transformations[r][t];
+				if (tr == nullptr || tr->getType() != (int)TransformationFactory::BINDING) continue;
+				auto *bt = static_cast<BindingTransform *>(tr);
+				const int otherR = bt->getOtherReactantIndex();
+				const int otherM = bt->getOtherMappingIndex();
+				if (otherR < 0 || otherM < 0) continue;
+				Mapping *m1 = (t < mappingSets[r]->getNumOfMappings()) ? mappingSets[r]->get(t) : nullptr;
+				Compartment *c1 = (m1 && m1->getMolecule()) ? m1->getMolecule()->getCompartment() : nullptr;
+				Compartment *c2 = nullptr;
+				if (static_cast<unsigned int>(otherR) < n_reactants) {
+					Mapping *m2 = (mappingSets[otherR] && static_cast<unsigned int>(otherM) < mappingSets[otherR]->getNumOfMappings())
+						? mappingSets[otherR]->get(static_cast<unsigned int>(otherM)) : nullptr;
+					c2 = (m2 && m2->getMolecule()) ? m2->getMolecule()->getCompartment() : nullptr;
+				} else {
+					const std::size_t addIdx = static_cast<std::size_t>(otherR - static_cast<int>(n_reactants));
+					if (addIdx < addMoleculeTransformations.size() && addMoleculeTransformations[addIdx] != nullptr) {
+						c2 = addMoleculeTransformations[addIdx]->getNewCompartment();
+					}
+				}
+				if (c1 != nullptr && c2 != nullptr && c1 != c2 && !c1->adjacent(c2)) {
+					return false;
+				}
+			}
+		}
+	}
+
 	// Separate reactant species can interact only when they all have a
 	// compartment, or all are unplaced. Compartmented reactions may span one
 	// 3-D volume and one adjacent 2-D surface (BNG2 interactingSet semantics).
@@ -1353,14 +1445,20 @@ bool TransformationSet::checkMolecularity( MappingSet ** mappingSets )
 	}
 	else if ( complex_bookkeeping )
 	{	// verify that each reactant pattern points to a unique complex
+		bool anyUntrackedComplex = false;
 		if (n_reactants == 2 &&
 				!reactants[0]->getMoleculeType()->isPopulationType() &&
 				!reactants[1]->getMoleculeType()->isPopulationType()) {
 			/* The general path below uses a hash set for arbitrary molecularity.
 			 * For the overwhelmingly common bimolecular case, uniqueness is
 			 * exactly one complex-ID comparison and does not need a container. */
-			if (mappingSets[0]->getComplexID() == mappingSets[1]->getComplexID())
+			const int cid0 = mappingSets[0]->getComplexID();
+			const int cid1 = mappingSets[1]->getComplexID();
+			if (cid0 < 0 || cid1 < 0) {
+				anyUntrackedComplex = true;
+			} else if (cid0 == cid1) {
 				return false;
+			}
 		}
 		else
 		{
@@ -1371,8 +1469,25 @@ bool TransformationSet::checkMolecularity( MappingSet ** mappingSets )
 				if ( reactants[ir]->getMoleculeType()->isPopulationType() ) continue;
 
 				complex_id = mappingSets[ir]->getComplexID();
+				if ( complex_id < 0 ) {
+					anyUntrackedComplex = true;
+					continue;
+				}
 				if ( !complex_ids.insert( complex_id ).second )
 				{   // two reactant patterns matched the same complex!
+					return false;
+				}
+			}
+		}
+
+		// If complexes are untracked (e.g. complex=>0), still guard against
+		// overlapping reaction centers (e.g. a molecule binding itself).
+		if ( anyUntrackedComplex && check_collisions ) {
+			for ( collision_pair_iter = collision_pairs.begin(); collision_pair_iter != collision_pairs.end(); ++collision_pair_iter )
+			{
+				if ( MappingSet::checkForCollisions( mappingSets[ (*collision_pair_iter).first  ],
+						                             mappingSets[ (*collision_pair_iter).second ]  ) )
+				{
 					return false;
 				}
 			}
@@ -1603,10 +1718,12 @@ void TransformationSet::finalize()
 		// indistinguishable from the second partner of a binding transform.
 		bool pureContext = true;
 		for (unsigned int t = 0; t < transformations[r].size(); ++t) {
-			if (transformations[r].at(t)->getType() !=
-					(int)TransformationFactory::LOCAL_FUNCTION_REFERENCE) {
+			const int trType = transformations[r].at(t)->getType();
+			if (trType == (int)TransformationFactory::BINDING) {
+				hasBindingTransformFlag = true;
+			}
+			if (trType != (int)TransformationFactory::LOCAL_FUNCTION_REFERENCE) {
 				pureContext = false;
-				break;
 			}
 		}
 		if (r < n_reactants && pureContext) {
@@ -1625,7 +1742,7 @@ void TransformationSet::finalize()
 	//   possibility of reactant center overlap: are there a common molecule types in
 	//   a pair of reactant templates. In the future, we could check a necessary and sufficent condition
 	//   (e.g. pattern overlap) to avoid extra work.
-	if ( (n_reactants>1)  &&  !complex_bookkeeping )
+	if ( n_reactants > 1 )
 	{
 		vector <TemplateMolecule *> tmList1;
 		vector <TemplateMolecule *> tmList2;
@@ -2072,22 +2189,7 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 				const int cIdx = tr->getComponentIndex();
 				s1->setShadowComponentState(cIdx, s1->getComponentState(cIdx) - 1);
 			} else if (type == (int)TransformationFactory::BINDING) {
-				if (hasMoveTransformFlag) {
-					deferredShadowBindings.emplace_back(r, t, s1);
-				} else {
-					auto *bt = static_cast<BindingTransform *>(tr);
-					const int otherR = bt->getOtherReactantIndex();
-					const int otherM = bt->getOtherMappingIndex();
-					if (otherR >= 0 && otherM >= 0 &&
-					    static_cast<unsigned int>(otherR) < getNmappingSets() &&
-					    static_cast<unsigned int>(otherM) < transformations[otherR].size()) {
-						Molecule *s2 = resolveShadow(
-							static_cast<unsigned int>(otherR),
-							static_cast<unsigned int>(otherM));
-						const int c2 = transformations[otherR][otherM]->getComponentIndex();
-						Molecule::bindShadow(s1, bt->getComponentIndex(), s2, c2);
-					}
-				}
+				deferredShadowBindings.emplace_back(r, t, s1);
 			} else if (type == (int)TransformationFactory::UNBINDING) {
 				Molecule::unbindShadow(s1, tr->getComponentIndex());
 			} else if (type == (int)TransformationFactory::MOVE) {
@@ -2111,7 +2213,7 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 		Compartment *srcComp = s1->getCompartment();
 		Compartment *dstComp = mv->getNewCompartment();
 		movedShadows.emplace_back(s1, srcComp);
-		if (!mv->isMoveConnected()) {
+		if (!mv->isMoveConnected() && !mv->isSpeciesLevelSurfaceTransport()) {
 			s1->setShadowCompartment(dstComp);
 			continue;
 		}
@@ -2135,9 +2237,10 @@ bool TransformationSet::checkProductFilters(MappingSet **mappingSets) const
 				}
 			}
 		}
-		// Surface transport (MoveConnected onto a 2D compartment): mirror the
+		// Surface transport (species-level prefix move onto a 2D compartment): mirror the
 		// whole-complex compartment remapping performed in transform().
-		if (dstComp != nullptr && dstComp->getSpatialDimensions() == 2) {
+		if (mv->isSpeciesLevelSurfaceTransport() &&
+		    dstComp != nullptr && dstComp->getSpatialDimensions() == 2) {
 			list<Molecule *> connected;
 			s1->traverseBondedNeighborhood(connected, ReactionClass::NO_LIMIT);
 			Compartment *srcSurf = srcComp;

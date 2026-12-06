@@ -312,6 +312,15 @@ class Atomizer:
     def _should_use_large_flat_fast_path(self, sbml_string: str) -> bool:
         if self.options.get("atomize"):
             return False
+        if self.model is not None and (
+            getattr(self.model, "multi_executable", False)
+            or getattr(self.model, "multi_molecule_types", None)
+            or getattr(self.model, "multi_species_patterns", None)
+            or getattr(self.model, "multi_complex_patterns", None)
+            or getattr(self.model, "multi_seed_patterns", None)
+            or getattr(self.model, "multi_reaction_mappings", None)
+        ):
+            return False
         if os.environ.get("ATOMIZER_LARGE_FASTPATH", "1") == "0":
             return False
         min_species = self._threshold("ATOMIZER_FASTPATH_MIN_SPECIES", 1500)

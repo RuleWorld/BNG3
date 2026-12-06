@@ -7,7 +7,9 @@
 
 
 
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include "reactionSelector.hh"
 
@@ -30,11 +32,13 @@ LogClassSelector::LogClassSelector(vector <ReactionClass *> &rxns, System *sys) 
 		}
 	}
 
-	//Now we initialize the basics
-	maxClassLimit = 30;
-	minClassLimit = 30;
+	// Cover the full IEEE-754 double exponent range [-1074, +1023] plus a
+	// dedicated inactive bucket at -minClassLimit (-1075) for zero propensities.
+	maxClassLimit = 1024;
+	minClassLimit = 1075;
 	Atot = 0;
 	n_reactions = rxns.size();
+	reactionClassList = 0;
 
 	n_activeLogClasses = 0;
 
@@ -68,17 +72,13 @@ LogClassSelector::LogClassSelector(vector <ReactionClass *> &rxns, System *sys) 
 
 
 
-	int startingClassCapacity=(int)n_reactions/10;
-	if(startingClassCapacity < 4) startingClassCapacity = 4;
-	for(int i=-(totalLogClassCount-1)/2; i<=(totalLogClassCount-1)/2; i++) {
+	const int halfSpan = (totalLogClassCount - 1) / 2;
+	for(int i=-halfSpan; i<=halfSpan; i++) {
 		logClassSize[i]=0;
-		logClassCapacity[i]=startingClassCapacity;
+		logClassCapacity[i]=0;
 		logClassPropensity[i]=0;
 		isLogClassActive[i]=false;
-
-		ReactionClass ** singleLogClass = new ReactionClass *[startingClassCapacity];
-		for(int k=0; k<startingClassCapacity; k++) singleLogClass[k]=0;
-		logClassList[i] = singleLogClass;
+		logClassList[i] = 0;
 	}
 
 
@@ -94,23 +94,15 @@ LogClassSelector::LogClassSelector(vector <ReactionClass *> &rxns, System *sys) 
 		place(rxns.at(r),currentClass,current_a);
 	}
 
-
-	//Print debug message
-	cout<<endl<<endl<<endl;
-	for(int i=-(totalLogClassCount-1)/2; i<=(totalLogClassCount-1)/2; i++) {
-		cout<<"logClassList["<<i<<"], size= "<<logClassSize[i];
-		cout<<" / "<<logClassCapacity[i]<<"  atot= "<<logClassPropensity[i];
-		cout<<" is active: "<<isLogClassActive[i]<<endl;
-	}
-
 	refactorPropensities();
 
-	//Print debug message
-	cout<<endl<<endl<<endl;
-	for(int i=-(totalLogClassCount-1)/2; i<=(totalLogClassCount-1)/2; i++) {
-		cout<<"logClassList["<<i<<"], size= "<<logClassSize[i];
-		cout<<" / "<<logClassCapacity[i]<<"  atot= "<<logClassPropensity[i];
-		cout<<" is active: "<<isLogClassActive[i]<<endl;
+	if (getenv("NFSIM_LOGSEL_STATS") != 0) {
+		for(int i=-halfSpan; i<=halfSpan; i++) {
+			if (logClassSize[i] == 0) continue;
+			cout<<"logClassList["<<i<<"], size= "<<logClassSize[i];
+			cout<<" / "<<logClassCapacity[i]<<"  atot= "<<logClassPropensity[i];
+			cout<<" is active: "<<isLogClassActive[i]<<endl;
+		}
 	}
 
 }
@@ -118,31 +110,29 @@ LogClassSelector::LogClassSelector(vector <ReactionClass *> &rxns, System *sys) 
 
 void LogClassSelector::setLogClassToActive(int logClass)
 {
+	if (isLogClassActive[logClass]) return;
 	isLogClassActive[logClass] = true;
-	this->n_activeLogClasses++;
-
-	int cPos = 0;
-	for(int c=maxClassLimit; c>=-minClassLimit;c--) {
-		if(isLogClassActive[c])
-		{
-			activeLogClasses[cPos] = c;
-			cPos++;
-		}
+	int pos = n_activeLogClasses;
+	while (pos > 0 && activeLogClasses[pos - 1] < logClass) {
+		activeLogClasses[pos] = activeLogClasses[pos - 1];
+		--pos;
 	}
+	activeLogClasses[pos] = logClass;
+	this->n_activeLogClasses++;
 }
 
 
 void LogClassSelector::setLogClassToInactive(int logClass)
 {
+	if (!isLogClassActive[logClass]) return;
 	isLogClassActive[logClass] = false;
-	this->n_activeLogClasses--;
-
-	int cPos = 0;
-	for(int c=maxClassLimit; c>=-minClassLimit;c--) {
-		if(isLogClassActive[c])
-		{
-			activeLogClasses[cPos] = c;
-			cPos++;
+	for (int pos = 0; pos < n_activeLogClasses; ++pos) {
+		if (activeLogClasses[pos] == logClass) {
+			for (int k = pos; k + 1 < n_activeLogClasses; ++k) {
+				activeLogClasses[k] = activeLogClasses[k + 1];
+			}
+			this->n_activeLogClasses--;
+			break;
 		}
 	}
 }
@@ -154,7 +144,7 @@ void LogClassSelector::place(ReactionClass *r,int logClass,double a)
 	if(this->logClassSize[logClass]>=this->logClassCapacity[logClass]) {
 		//Determine the new capacity for the log class
 		int oldCap = logClassCapacity[logClass];
-		int newCap = oldCap+oldCap/2;
+		int newCap = oldCap == 0 ? 4 : oldCap+oldCap/2;
 		if(newCap <= oldCap) newCap = oldCap + 4;
 
 		//create the new log class and copy over the new data
@@ -178,20 +168,23 @@ void LogClassSelector::place(ReactionClass *r,int logClass,double a)
 	mapRxnIdToLogClass[r->getRxnId()]=logClass;
 	mapRxnIdToLogClassPosition[r->getRxnId()]=logClassSize[logClass];
 
-	//update the size and propensities
-	if(!isLogClassActive[logClass]) setLogClassToActive(logClass);
+	//update the size and propensities (keep dedicated zero bucket inactive)
 	logClassSize[logClass]++;
-	logClassPropensity[logClass]+=a;
+	if (logClass > -minClassLimit) {
+		if(!isLogClassActive[logClass]) setLogClassToActive(logClass);
+		logClassPropensity[logClass]+=a;
+	}
 }
 
 
 
 LogClassSelector::~LogClassSelector()
 {
+	const int halfSpan = (totalLogClassCount - 1) / 2;
 	/* The class histogram is useful when tuning but must not be printed on
 	 * every run; it corrupted stdout for any caller parsing simulator output. */
 	if (getenv("NFSIM_LOGSEL_STATS") != 0) {
-		for(int i=-(totalLogClassCount-1)/2; i<=(totalLogClassCount-1)/2; i++) {
+		for(int i=-halfSpan; i<=halfSpan; i++) {
 			if (logClassSize[i] == 0) continue;
 			cout<<"logClassList["<<i<<"], size= "<<logClassSize[i];
 			cout<<" / "<<logClassCapacity[i]<<"  atot= "<<logClassPropensity[i];
@@ -199,19 +192,29 @@ LogClassSelector::~LogClassSelector()
 		}
 	}
 
-//	Atot = 0;
-//	n_reactions = 0;
-//	delete [] reactionClassList;
+	for (int i = -halfSpan; i <= halfSpan; ++i) {
+		delete [] logClassList[i];
+	}
+	delete [] (logClassList - halfSpan);
+	delete [] (logClassSize - halfSpan);
+	delete [] (logClassCapacity - halfSpan);
+	delete [] (logClassPropensity - halfSpan);
+	delete [] (isLogClassActive - halfSpan);
+	delete [] activeLogClasses;
+	delete [] mapRxnIdToLogClass;
+	delete [] mapRxnIdToLogClassPosition;
 }
 
 double LogClassSelector::refactorPropensities()
 {
 	//First, we have to clear all
 	Atot = 0;
+	n_activeLogClasses = 0;
 	int trla_index=0;
 	ReactionClass **tempRxnListArray = new ReactionClass *[n_reactions];
+	const int halfSpan = (totalLogClassCount - 1) / 2;
 
-	for(int i=-(totalLogClassCount-1)/2; i<=(totalLogClassCount-1)/2; i++) {
+	for(int i=-halfSpan; i<=halfSpan; i++) {
 		for(int k=0; k<logClassSize[i]; k++) {
 			tempRxnListArray[trla_index] = logClassList[i][k];
 			logClassList[i][k] = 0;
@@ -220,6 +223,7 @@ double LogClassSelector::refactorPropensities()
 		}
 		logClassSize[i]=0;
 		logClassPropensity[i]=0;
+		isLogClassActive[i]=false;
 	}
 
 
@@ -228,11 +232,12 @@ double LogClassSelector::refactorPropensities()
 	for(int r=0; r<n_reactions; r++)
 	{
 		current_a = tempRxnListArray[r]->get_a();
-		Atot += current_a;
+		if (current_a > 0.0) Atot += current_a;
 		currentClass=calculateClass(current_a);
 		place(tempRxnListArray[r],currentClass,current_a);
 	}
 
+	delete [] tempRxnListArray;
 	return Atot;
 }
 
@@ -244,8 +249,11 @@ double LogClassSelector::update(ReactionClass *r,double oldA, double newA)
 
 	//If the class doesn't change, just update the propensities
 	if(oldClass==newClass) {
-		logClassPropensity[newClass]-=oldA;
-		logClassPropensity[newClass]+=newA;
+		if (newClass > -minClassLimit) {
+			logClassPropensity[newClass]-=oldA;
+			logClassPropensity[newClass]+=newA;
+			if (logClassPropensity[newClass] < 0.0) logClassPropensity[newClass] = 0.0;
+		}
 	}
 
 	//If the class does change, we need to move the reaction
@@ -268,9 +276,12 @@ double LogClassSelector::update(ReactionClass *r,double oldA, double newA)
 		}
 		if(logClassSize[oldClass]==0) {
 			logClassPropensity[oldClass] = 0;
-			setLogClassToInactive(oldClass);
+			if (isLogClassActive[oldClass]) setLogClassToInactive(oldClass);
 		}
-		else logClassPropensity[oldClass]-=oldA;
+		else if (oldClass > -minClassLimit) {
+			logClassPropensity[oldClass]-=oldA;
+			if (logClassPropensity[oldClass] < 0.0) logClassPropensity[oldClass] = 0.0;
+		}
 
 
 		//And put the rxn into the new class
@@ -280,6 +291,7 @@ double LogClassSelector::update(ReactionClass *r,double oldA, double newA)
 
 	Atot-=oldA;
 	Atot+=newA;
+	if (Atot < 0.0) Atot = 0.0;
 	return Atot;
 }
 
@@ -287,46 +299,91 @@ double LogClassSelector::update(ReactionClass *r,double oldA, double newA)
 
 double LogClassSelector::getNextReactionClass(ReactionClass *&rc)
 {
+	rc = 0;
+	if (Atot <= 0.0 || n_activeLogClasses <= 0) {
+		return -1.0;
+	}
+
 	//Generate the random number based on the total propensity
 	double randNum = sys_->getRNG().random(Atot);
 
 	//First, we select the next class to fire based on the propensities
 	double a_sum=0; int selectedClass=0; int c=0;
+	bool foundClass = false;
+	int lastNonEmptyClass = 0;
+	double lastNonEmptyAsum = 0.0;
 
 	for(int actIndex=0; actIndex<n_activeLogClasses; actIndex++)
 	{
 		c=activeLogClasses[actIndex];
-		//if(logClassSize[c]<=0) continue;
+		if (logClassSize[c] <= 0 || logClassPropensity[c] <= 0.0) continue;
 		a_sum += logClassPropensity[c];
+		lastNonEmptyClass = c;
+		lastNonEmptyAsum = a_sum;
 		if(randNum <= a_sum)
 		{
 			selectedClass = c;
-			//cout<<"selected class propensity: "<<logClassPropensity[c]<<" and the a_sum: "<<a_sum<<endl;
-			//cout<<" and the randNum: "<<randNum<<endl;
+			foundClass = true;
 			break;
 		}
 	}
+	if (!foundClass) {
+		if (lastNonEmptyAsum <= 0.0) return -1.0;
+		selectedClass = lastNonEmptyClass;
+		a_sum = lastNonEmptyAsum;
+	}
 
+	// Rejection method using exact binary-exponent upper bound:
+	// every rule in class k satisfies 2^k <= a < 2^(k+1), so acceptance
+	// probability is in [0.5, 1.0) across the full IEEE-754 double range.
+	const double upperBound = (selectedClass >= 1023)
+		? std::numeric_limits<double>::max()
+		: std::ldexp(1.0, selectedClass + 1);
 
-	//cout<<"Selected class: "<<selectedClass<<endl;
+	int randRule = 0;
+	double randRule_A = 0.0;
+	double weight = 0.0;
+	bool accepted = false;
+	for (int attempt = 0; attempt < 1024; ++attempt) {
+		randRule = sys_->getRNG().random_int(0, logClassSize[selectedClass]);
+		randRule_A = logClassList[selectedClass][randRule]->get_a();
+		weight = upperBound * sys_->getRNG().random(1);
+		if (weight <= randRule_A && randRule_A > 0.0) {
+			accepted = true;
+			break;
+		}
+	}
+	if (!accepted) {
+		double classSum = 0.0;
+		for (int i = 0; i < logClassSize[selectedClass]; ++i) {
+			const double ai = logClassList[selectedClass][i]->get_a();
+			if (ai > 0.0) classSum += ai;
+		}
+		if (classSum <= 0.0) return -1.0;
+		double target = sys_->getRNG().random(classSum);
+		double acc = 0.0;
+		randRule = logClassSize[selectedClass] - 1;
+		for (int i = 0; i < logClassSize[selectedClass]; ++i) {
+			const double ai = logClassList[selectedClass][i]->get_a();
+			if (ai > 0.0) {
+				acc += ai;
+				if (target <= acc) {
+					randRule = i;
+					break;
+				}
+			}
+		}
+	}
 
-	//Then, we use a rejection method to select the next rule
-	 int randRule=0; double randRule_A=0; double weight;
-	 do {
-		 randRule = sys_->getRNG().random_int(0,logClassSize[selectedClass]);
-		 //cout<<" ** "<<logClassSize[selectedClass]<<"  and the selected rule: "<<randRule<<endl;
-		 randRule_A = logClassList[selectedClass][randRule]->get_a();
-		 weight = pow(2,(float)(selectedClass+1))*sys_->getRNG().random(1);
-	 } while (weight > randRule_A);
-
-
-	 //we have our rule
-	 rc=logClassList[selectedClass][randRule];
+	//we have our rule
+	rc=logClassList[selectedClass][randRule];
 
 	// Return the residual within the selected log-class interval (analogous to DirectSelector)
 	// so callers can use the returned value in the same way.
 	double last_a_sum = a_sum - logClassPropensity[selectedClass];
-	return (randNum - last_a_sum);
+	double residual = randNum - last_a_sum;
+	if (residual < 0.0) residual = 0.0;
+	return residual;
 
 
 
@@ -361,38 +418,14 @@ double LogClassSelector::getAtot()
 
 
 int LogClassSelector::calculateClass(double a) {
-
-	int logClass = 0; int i=0;
-	if(a==0) {
-		logClass = -minClassLimit;
+	if (!(a > 0.0) || !std::isfinite(a)) {
+		return -minClassLimit;
 	}
-
-	//Calculate the class for propensities larger than 1, by
-	//bit shifting to divide by 2 over and over
-	else if (a>=1) {
-		int e = (int)a;
-		while (e>1) {
-			e = e >> 1;
-			i+=1;
-		}
-		logClass = i;
-	}
-
-	//Now calculate them for propensities less than 1 by multiplying by 2
-	else if (a<1) {
-		double d = a;
-		 while (d < 1) {
-			 d *= 2;
-			 i-= 1;
-		 }
-		logClass = i;
-	}
-
-	//Finally, make sure we are within the bounds of the specified limits
-	if(logClass>maxClassLimit) logClass = maxClassLimit;
-	else if(logClass<-minClassLimit) logClass = -minClassLimit;
-
-
+	int exp = 0;
+	std::frexp(a, &exp);
+	int logClass = exp - 1;
+	if (logClass > maxClassLimit) logClass = maxClassLimit;
+	else if (logClass < -minClassLimit + 1) logClass = -minClassLimit + 1;
 	return logClass;
 
 

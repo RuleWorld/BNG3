@@ -105,7 +105,7 @@ private:
     // Firing generators
     void fireReactionsEuler(std::vector<double>& state, const std::vector<double>& a,
                             const std::vector<RxnClass>& classes, double tau,
-                            std::mt19937& rng) const;
+                            std::mt19937_64& rng) const;
 
     // Postleap checking
     bool checkNegativePopulations(const std::vector<double>& state) const;
@@ -127,6 +127,7 @@ private:
     std::vector<double> speciesG_;
     std::size_t nSpecies_ = 0;
     bool tIsUserSymbol_ = false;
+    double modelTimeScale_ = 1.0;
 };
 
 } // namespace bng::engine

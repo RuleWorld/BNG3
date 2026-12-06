@@ -1049,11 +1049,18 @@ __global__ void nfnextGraphBatchKernel(
     float ruleProps[256];
     float obsValues[64];
     unsigned long long events = 0ULL;
-    float time = 0.0f;
+    float t_hi = 0.0f;
+    float t_lo = 0.0f;
+    std::uint32_t stagnantTimeSteps = 0u;
 
     for (std::uint32_t outIdx = 0; outIdx < params.numOutputs; ++outIdx) {
         const float targetTime = sampleTimes[outIdx];
         for (;;) {
+            if ((t_hi + t_lo) >= targetTime) {
+                t_hi = targetTime;
+                t_lo = 0.0f;
+                break;
+            }
             if (hasDynamicRules) {
                 for (std::uint32_t oi = 0; oi < params.numObservables && oi < 64u; ++oi) {
                     bool bfsOverflow = false;
@@ -1072,16 +1079,6 @@ __global__ void nfnextGraphBatchKernel(
             float total = 0.0f;
             for (std::uint32_t r = 0; r < params.numRules; ++r) {
                 const GpuGraphRule rule = rules[r];
-                float rate = rule.rate;
-                if (rule.isDynamicRate != 0u) {
-                    bool ok = true;
-                    rate = evalVmCuda(rule.vmOffset, rule.vmLen, vmCode, obsValues, ok);
-                    if (!ok) {
-                        errorFlags[trajectory] = 3u;
-                        eventCounts[trajectory] = events;
-                        return;
-                    }
-                }
                 const std::uint32_t c0 = mlCounts[trajectory * params.numMatchLists + rule.matchList0];
                 float countF = 0.0f;
                 if (rule.isTwoComponent == 0u) {
@@ -1095,23 +1092,63 @@ __global__ void nfnextGraphBatchKernel(
                 if ((rule.pad0 & 0x04u) != 0u) {
                     countF *= 0.5f;
                 }
-                const float prop = (rule.isTotalRate != 0u)
-                    ? ((countF > 0.0f) ? rate : 0.0f)
-                    : (rate * countF);
+                if (!(countF > 0.0f)) {
+                    ruleProps[r] = 0.0f;
+                    continue;
+                }
+                float rate = rule.rate;
+                if (rule.isDynamicRate != 0u) {
+                    bool ok = true;
+                    rate = evalVmCuda(rule.vmOffset, rule.vmLen, vmCode, obsValues, ok);
+                    if (!ok) {
+                        errorFlags[trajectory] = 3u;
+                        eventCounts[trajectory] = events;
+                        return;
+                    }
+                }
+                const float prop = (rule.isTotalRate != 0u) ? rate : (rate * countF);
                 ruleProps[r] = prop;
                 total += prop;
             }
             if (!(total > 0.0f)) {
-                time = targetTime;
+                t_hi = targetTime;
+                t_lo = 0.0f;
                 break;
             }
             const float u1 = rng.nextFloat01();
             const float dt = -logf(u1) / total;
-            if (time + dt > targetTime) {
-                time = targetTime;
+            if (isnan(dt) || dt < 0.0f) {
+                errorFlags[trajectory] = 5u;
+                eventCounts[trajectory] = events;
+                return;
+            }
+            const float next_s = t_hi + dt;
+            const float next_v = next_s - t_hi;
+            const float next_e = (t_hi - (next_s - next_v)) + (dt - next_v) + t_lo;
+            const float next_hi = next_s + next_e;
+            const float next_lo = next_e - (next_hi - next_s);
+            const float nextTime = next_hi + next_lo;
+            if (nextTime > targetTime) {
+                t_hi = targetTime;
+                t_lo = 0.0f;
                 break;
             }
-            time += dt;
+            if (!isfinite(nextTime)) {
+                errorFlags[trajectory] = 5u;
+                eventCounts[trajectory] = events;
+                return;
+            }
+            if (next_hi == t_hi && next_lo == t_lo) {
+                if (++stagnantTimeSteps >= 1024u) {
+                    errorFlags[trajectory] = 5u;
+                    eventCounts[trajectory] = events;
+                    return;
+                }
+            } else {
+                stagnantTimeSteps = 0u;
+            }
+            t_hi = next_hi;
+            t_lo = next_lo;
             if (events >= static_cast<unsigned long long>(params.maxEvents)) {
                 errorFlags[trajectory] = 1u;
                 eventCounts[trajectory] = events;
@@ -1649,6 +1686,8 @@ NfnextDeviceOutput simulateNfnextGraphCuda(
             throw std::runtime_error("NFnext CUDA graph backend: invalid dynamic rate in trajectory " + std::to_string(t));
         if (flags[t] == 4u)
             throw std::runtime_error("NFnext CUDA graph backend: complex size exceeded bounded BFS limit in trajectory " + std::to_string(t));
+        if (flags[t] == 5u)
+            throw std::runtime_error("NFnext CUDA graph backend: event clock cannot advance in trajectory " + std::to_string(t));
     }
 
     NfnextDeviceOutput output;

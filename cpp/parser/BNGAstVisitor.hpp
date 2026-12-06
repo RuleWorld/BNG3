@@ -80,6 +80,8 @@ private:
     // index respectively.
     std::map<std::size_t, std::string> pendingBarrierLabels_;
     std::map<std::size_t, std::string> pendingDrivingWork_;
+    std::map<std::size_t, std::string> pendingRuleMatchOnce_;
+    std::map<std::size_t, std::string> pendingObservableMatchOnce_;
 };
 
 /// The single BNGL parse pipeline: normalize, visit, finalize thermodynamic

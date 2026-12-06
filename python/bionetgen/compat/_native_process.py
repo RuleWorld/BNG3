@@ -120,9 +120,10 @@ def _write_sim_result(path, result):
         field: getattr(result, field)
         for field in ("backend", "construction_path", "direct_unavailable_reason")
     }
+    metadata["batch_size"] = int(getattr(result, "batch_size", 0))
     arrays = {"time": result.time}
-    for field in ("observables", "functions"):
-        values = getattr(result, field)
+    for field in ("observables", "functions", "batch_std_devs"):
+        values = getattr(result, field, None) or {}
         metadata[field] = list(values)
         arrays.update(
             {f"{field}_{i}": value for i, value in enumerate(values.values())}
@@ -139,9 +140,10 @@ def _read_sim_result(path):
 
     with np.load(path, allow_pickle=False) as arrays:
         raw = json.loads(str(arrays["metadata"]))
-        for field in ("observables", "functions"):
+        for field in ("observables", "functions", "batch_std_devs"):
             raw[field] = {
-                name: arrays[f"{field}_{i}"] for i, name in enumerate(raw[field])
+                name: arrays[f"{field}_{i}"]
+                for i, name in enumerate(raw.get(field, ()))
             }
         raw["time"] = arrays["time"]
         raw["concentrations"] = arrays.get("concentrations")

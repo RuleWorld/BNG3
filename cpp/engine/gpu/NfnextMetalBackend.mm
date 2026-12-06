@@ -832,6 +832,7 @@ bool matchObsTermFromRoot(
 bool areInSameComplex(
     uint pBase,
     uint maxSites,
+    uint totalCapacity,
     int mA,
     int mB,
     int ignoreMolA,
@@ -842,6 +843,9 @@ bool areInSameComplex(
     device const char* alive,
     device const int* molType,
     device const int* siteBondMol,
+    device int* bfsQ,
+    device uint* bfsMark,
+    thread uint& bfsEpoch,
     thread bool& overflow)
 {
     if (mA == mB) return true;
@@ -858,11 +862,15 @@ bool areInSameComplex(
         if (p >= 0 && alive[pBase + (uint)p] != 0) hasAnyBond = true;
     }
     if (!hasAnyBond) return false;
-    int q[2048];
+    if (++bfsEpoch == 0u) {
+        for (uint zi = 0u; zi < totalCapacity; ++zi) bfsMark[zi] = 0u;
+        bfsEpoch = 1u;
+    }
     uint head = 0u, tail = 0u;
-    q[tail++] = mA;
+    bfsMark[(uint)mA] = bfsEpoch;
+    bfsQ[tail++] = mA;
     while (head < tail) {
-        const int cur = q[head++];
+        const int cur = bfsQ[head++];
         const uint sc = typeSiteCounts[(uint)molType[pBase + (uint)cur]];
         for (uint s = 0u; s < sc; ++s) {
             if ((cur == ignoreMolA && (int)s == ignoreSiteA) ||
@@ -872,16 +880,13 @@ bool areInSameComplex(
             const int p = siteBondMol[(pBase + (uint)cur) * maxSites + s];
             if (p < 0 || alive[pBase + (uint)p] == 0) continue;
             if (p == mB) return true;
-            bool seen = false;
-            for (uint k = 0u; k < tail; ++k) {
-                if (q[k] == p) { seen = true; break; }
-            }
-            if (!seen) {
-                if (tail >= 2048u) {
+            if (bfsMark[(uint)p] != bfsEpoch) {
+                if (tail >= totalCapacity) {
                     overflow = true;
                     return false;
                 }
-                q[tail++] = p;
+                bfsMark[(uint)p] = bfsEpoch;
+                bfsQ[tail++] = p;
             }
         }
     }
@@ -905,6 +910,9 @@ float evalObservable(
     device const int* siteState,
     device const int* siteBondMol,
     device const int* siteBondSite,
+    device int* bfsQ,
+    device uint* bfsMark,
+    thread uint& bfsEpoch,
     thread bool& bfsOverflow)
 {
     const GpuObsDef obs = observables[obsIdx];
@@ -932,12 +940,16 @@ float evalObservable(
         // that has at least one substructure match in the complex.
         for (uint m = 0u; m < params.totalCapacity; ++m) {
             if (alive[pBase + m] == 0) continue;
-            int comp[512];
+            if (++bfsEpoch == 0u) {
+                for (uint zi = 0u; zi < params.totalCapacity; ++zi) bfsMark[zi] = 0u;
+                bfsEpoch = 1u;
+            }
             uint head = 0u, tail = 0u;
-            comp[tail++] = (int)m;
+            bfsMark[m] = bfsEpoch;
+            bfsQ[tail++] = (int)m;
             bool isRoot = true;
             while (head < tail && isRoot) {
-                const int cur = comp[head++];
+                const int cur = bfsQ[head++];
                 const uint sc = typeSiteCounts[(uint)molType[pBase + (uint)cur]];
                 for (uint s = 0u; s < sc; ++s) {
                     const int p = siteBondMol[(pBase + (uint)cur) * params.maxSites + s];
@@ -946,16 +958,13 @@ float evalObservable(
                         isRoot = false;
                         break;
                     }
-                    bool seen = false;
-                    for (uint k = 0u; k < tail; ++k) {
-                        if (comp[k] == p) { seen = true; break; }
-                    }
-                    if (!seen) {
-                        if (tail >= 512u) {
+                    if (bfsMark[(uint)p] != bfsEpoch) {
+                        if (tail >= params.totalCapacity) {
                             bfsOverflow = true;
                             return 0.0f;
                         }
-                        comp[tail++] = p;
+                        bfsMark[(uint)p] = bfsEpoch;
+                        bfsQ[tail++] = p;
                     }
                 }
             }
@@ -968,7 +977,7 @@ float evalObservable(
                     if (!groupMatched) {
                         const GpuObsTermDef term = obsTerms[obs.termOffset + ti];
                         for (uint ci = 0u; ci < tail; ++ci) {
-                            if (matchObsTermFromRoot(pBase, params.maxSites, comp[ci], term,
+                            if (matchObsTermFromRoot(pBase, params.maxSites, bfsQ[ci], term,
                                                      obsNodes, obsBonds, constraints, typeSiteCounts,
                                                      alive, molType, siteState, siteBondMol, siteBondSite,
                                                      false)) {
@@ -1090,13 +1099,13 @@ float evalVm(
     return stack[0];
 }
 
-void addTouched(thread int* touched, thread uint& touchedCount, int mol, thread bool& overflow) {
-    if (mol < 0) return;
-    for (uint i = 0; i < touchedCount; ++i) {
-        if (touched[i] == mol) return;
-    }
-    if (touchedCount < 64u) {
-        touched[touchedCount++] = mol;
+void addTouched(device int* touchedBuf, device uint* touchedMark, uint touchedEpoch,
+                uint totalCapacity, thread uint& touchedCount, int mol, thread bool& overflow) {
+    if (mol < 0 || (uint)mol >= totalCapacity) return;
+    if (touchedMark[(uint)mol] == touchedEpoch) return;
+    touchedMark[(uint)mol] = touchedEpoch;
+    if (touchedCount < totalCapacity) {
+        touchedBuf[touchedCount++] = mol;
     } else {
         overflow = true;
     }
@@ -1104,9 +1113,9 @@ void addTouched(thread int* touched, thread uint& touchedCount, int mol, thread 
 
 kernel void nfnext_graph_batch(
     constant GraphSimParams& params [[buffer(0)]],
-    constant uint* typeOffsets [[buffer(1)]],
-    constant uint* typeCaps [[buffer(2)]],
-    constant uint* typeSiteCounts [[buffer(3)]],
+    constant uint* typeMeta [[buffer(1)]],
+    device int* scratchQueue [[buffer(2)]],
+    device uint* scratchMark [[buffer(3)]],
     constant char* initAlive [[buffer(4)]],
     constant int* initMolType [[buffer(5)]],
     constant int* initSiteState [[buffer(6)]],
@@ -1138,11 +1147,24 @@ kernel void nfnext_graph_batch(
 {
     if (trajectory >= params.batchSize) return;
 
+    constant uint* typeOffsets = typeMeta;
+    constant uint* typeCaps = typeMeta + params.numTypes;
+    constant uint* typeSiteCounts = typeMeta + params.numTypes * 2u;
+
     const uint pBase = trajectory * params.totalCapacity;
     const uint sBase = pBase * params.maxSites;
+    device int* bfsQ = scratchQueue + pBase * 2u;
+    device int* touchedBuf = bfsQ + params.totalCapacity;
+    device uint* bfsMark = scratchMark + pBase * 2u;
+    device uint* touchedMark = bfsMark + params.totalCapacity;
+    uint bfsEpoch = 0u;
+    uint touchedEpoch = 0u;
+
     for (uint m = 0; m < params.totalCapacity; ++m) {
         alive[pBase + m] = initAlive[m];
         molType[pBase + m] = initMolType[m];
+        bfsMark[m] = 0u;
+        touchedMark[m] = 0u;
         for (uint s = 0; s < params.maxSites; ++s) {
             const uint idx = m * params.maxSites + s;
             siteState[sBase + idx] = initSiteState[idx];
@@ -1177,11 +1199,20 @@ kernel void nfnext_graph_batch(
     float ruleProps[256];
     float obsValues[64];
     ulong events = 0ULL;
-    float time = 0.0f;
+    ulong nullEvents = 0ULL;
+    const ulong maxNullEvents = max((ulong)params.maxEvents * 8ULL, 64ULL);
+    float t_hi = 0.0f;
+    float t_lo = 0.0f;
+    uint stagnantTimeSteps = 0u;
 
     for (uint outIdx = 0; outIdx < params.numOutputs; ++outIdx) {
         const float targetTime = sampleTimes[outIdx];
         for (;;) {
+            if ((t_hi + t_lo) >= targetTime) {
+                t_hi = targetTime;
+                t_lo = 0.0f;
+                break;
+            }
             if (hasDynamicRules) {
                 for (uint oi = 0; oi < params.numObservables && oi < 64u; ++oi) {
                     bool bfsOverflow = false;
@@ -1189,7 +1220,7 @@ kernel void nfnext_graph_batch(
                         pBase, oi, params, typeOffsets, typeCaps, typeSiteCounts,
                         constraints, obsNodes, obsBonds, obsTerms, observables,
                         alive, molType, siteState, siteBondMol, siteBondSite,
-                        bfsOverflow);
+                        bfsQ, bfsMark, bfsEpoch, bfsOverflow);
                     if (bfsOverflow) {
                         errorFlags[trajectory] = 4u;
                         eventCounts[trajectory] = events;
@@ -1200,16 +1231,6 @@ kernel void nfnext_graph_batch(
             float total = 0.0f;
             for (uint r = 0; r < params.numRules; ++r) {
                 const GpuGraphRule rule = rules[r];
-                float rate = rule.rate;
-                if (rule.isDynamicRate != 0u) {
-                    bool ok = true;
-                    rate = evalVm(rule.vmOffset, rule.vmLen, vmCode, obsValues, ok);
-                    if (!ok) {
-                        errorFlags[trajectory] = 3u;
-                        eventCounts[trajectory] = events;
-                        return;
-                    }
-                }
                 const uint c0 = mlCounts[trajectory * params.numMatchLists + rule.matchList0];
                 float countF = 0.0f;
                 if (rule.isTwoComponent == 0u) {
@@ -1223,23 +1244,68 @@ kernel void nfnext_graph_batch(
                 if ((rule.pad0 & 0x04u) != 0u) {
                     countF *= 0.5f;
                 }
-                const float prop = (rule.isTotalRate != 0u)
-                    ? ((countF > 0.0f) ? rate : 0.0f)
-                    : (rate * countF);
+                // NFN-BUG-04: Skip dynamic functional rate evaluation when a rule has
+                // zero reactant matches (prevents 0/0 division-by-zero crashes like Xp/Xtot).
+                if (!(countF > 0.0f)) {
+                    ruleProps[r] = 0.0f;
+                    continue;
+                }
+                float rate = rule.rate;
+                if (rule.isDynamicRate != 0u) {
+                    bool ok = true;
+                    rate = evalVm(rule.vmOffset, rule.vmLen, vmCode, obsValues, ok);
+                    if (!ok) {
+                        errorFlags[trajectory] = 3u;
+                        eventCounts[trajectory] = events;
+                        return;
+                    }
+                }
+                const float prop = (rule.isTotalRate != 0u) ? rate : (rate * countF);
                 ruleProps[r] = prop;
                 total += prop;
             }
             if (!(total > 0.0f)) {
-                time = targetTime;
+                t_hi = targetTime;
+                t_lo = 0.0f;
                 break;
             }
             const float u1 = rng.next_float01();
             const float dt = -log(u1) / total;
-            if (time + dt > targetTime) {
-                time = targetTime;
+            if (isnan(dt) || dt < 0.0f) {
+                errorFlags[trajectory] = 5u;
+                eventCounts[trajectory] = events;
+                return;
+            }
+            // Compensated double-float (Knuth TwoSum) clock avoids spurious float32
+            // time+dt==time stagnation on stiff models while still failing closed if
+            // the compensated clock cannot advance across 1024 consecutive events.
+            const float next_s = t_hi + dt;
+            const float next_v = next_s - t_hi;
+            const float next_e = (t_hi - (next_s - next_v)) + (dt - next_v) + t_lo;
+            const float next_hi = next_s + next_e;
+            const float next_lo = next_e - (next_hi - next_s);
+            const float nextTime = next_hi + next_lo;
+            if (nextTime > targetTime) {
+                t_hi = targetTime;
+                t_lo = 0.0f;
                 break;
             }
-            time += dt;
+            if (!isfinite(nextTime)) {
+                errorFlags[trajectory] = 5u;
+                eventCounts[trajectory] = events;
+                return;
+            }
+            if (next_hi == t_hi && next_lo == t_lo) {
+                if (++stagnantTimeSteps >= 1024u) {
+                    errorFlags[trajectory] = 5u;
+                    eventCounts[trajectory] = events;
+                    return;
+                }
+            } else {
+                stagnantTimeSteps = 0u;
+            }
+            t_hi = next_hi;
+            t_lo = next_lo;
             if (events >= (ulong)params.maxEvents) {
                 errorFlags[trajectory] = 1u;
                 eventCounts[trajectory] = events;
@@ -1258,11 +1324,25 @@ kernel void nfnext_graph_batch(
                 if (cum >= pick) { selectedRule = r; break; }
             }
             if (selectedRule == params.numRules) selectedRule = lastPositive;
-            if (selectedRule >= params.numRules) continue;
+            if (selectedRule >= params.numRules) {
+                if (++nullEvents >= maxNullEvents) {
+                    errorFlags[trajectory] = 1u;
+                    eventCounts[trajectory] = events;
+                    return;
+                }
+                continue;
+            }
             const GpuGraphRule rule = rules[selectedRule];
             const GpuMatchListDef ml0 = matchLists[rule.matchList0];
             const uint c0 = mlCounts[trajectory * params.numMatchLists + rule.matchList0];
-            if (c0 == 0u) continue;
+            if (c0 == 0u) {
+                if (++nullEvents >= maxNullEvents) {
+                    errorFlags[trajectory] = 1u;
+                    eventCounts[trajectory] = events;
+                    return;
+                }
+                continue;
+            }
             const int m0 = mlItems[mlBaseAll + ml0.listOffset + rng.next_bounded(c0)];
 
             int nodes[4];
@@ -1271,7 +1351,14 @@ kernel void nfnext_graph_batch(
             if (rule.isTwoComponent != 0u) {
                 const GpuMatchListDef ml1 = matchLists[rule.matchList1];
                 const uint c1 = mlCounts[trajectory * params.numMatchLists + rule.matchList1];
-                if (c1 == 0u) continue;
+                if (c1 == 0u) {
+                    if (++nullEvents >= maxNullEvents) {
+                        errorFlags[trajectory] = 1u;
+                        eventCounts[trajectory] = events;
+                        return;
+                    }
+                    continue;
+                }
                 int m1 = mlItems[mlBaseAll + ml1.listOffset + rng.next_bounded(c1)];
                 if (m1 == m0) {
                     if (rule.isInterchangeable != 0u && c1 > 1u) {
@@ -1281,6 +1368,11 @@ kernel void nfnext_graph_batch(
                         m1 = mlItems[mlBaseAll + ml1.listOffset + idx1];
                     } else {
                         // Exact Gillespie thinning null event for identical-particle collision.
+                        if (++nullEvents >= maxNullEvents) {
+                            errorFlags[trajectory] = 1u;
+                            eventCounts[trajectory] = events;
+                            return;
+                        }
                         continue;
                     }
                 }
@@ -1293,29 +1385,45 @@ kernel void nfnext_graph_batch(
             if ((rule.pad0 & 0x01u) != 0u && rule.isTwoComponent != 0u) {
                 bool bfsOverflow = false;
                 const bool same = areInSameComplex(
-                    pBase, params.maxSites, nodes[0], nodes[1],
+                    pBase, params.maxSites, params.totalCapacity, nodes[0], nodes[1],
                     -1, -1, -1, -1,
-                    typeSiteCounts, alive, molType, siteBondMol, bfsOverflow);
+                    typeSiteCounts, alive, molType, siteBondMol,
+                    bfsQ, bfsMark, bfsEpoch, bfsOverflow);
                 if (bfsOverflow) {
                     errorFlags[trajectory] = 4u;
                     eventCounts[trajectory] = events;
                     return;
                 }
-                if (same) continue;
+                if (same) {
+                    if (++nullEvents >= maxNullEvents) {
+                        errorFlags[trajectory] = 1u;
+                        eventCounts[trajectory] = events;
+                        return;
+                    }
+                    continue;
+                }
             }
             // Enforce product DifferentComplex ('+') molecularity on unbind (forbids ring opening).
             if ((rule.pad0 & 0x02u) != 0u && ml0.partnerType >= 0) {
                 bool bfsOverflow = false;
                 const bool stillSame = areInSameComplex(
-                    pBase, params.maxSites, nodes[0], nodes[1],
+                    pBase, params.maxSites, params.totalCapacity, nodes[0], nodes[1],
                     nodes[0], (int)ml0.bondSite0, nodes[1], (int)ml0.bondSite1,
-                    typeSiteCounts, alive, molType, siteBondMol, bfsOverflow);
+                    typeSiteCounts, alive, molType, siteBondMol,
+                    bfsQ, bfsMark, bfsEpoch, bfsOverflow);
                 if (bfsOverflow) {
                     errorFlags[trajectory] = 4u;
                     eventCounts[trajectory] = events;
                     return;
                 }
-                if (stillSame) continue;
+                if (stillSame) {
+                    if (++nullEvents >= maxNullEvents) {
+                        errorFlags[trajectory] = 1u;
+                        eventCounts[trajectory] = events;
+                        return;
+                    }
+                    continue;
+                }
             }
 
             if (rule.filterCount > 0u) {
@@ -1324,26 +1432,27 @@ kernel void nfnext_graph_batch(
                     const GpuRuleFilter filt = ruleFilters[rule.filterOffset + fi];
                     const int root = nodes[filt.reactantNode];
                     if (root < 0) { filterPassed = false; break; }
-                    int comp[32];
+                    if (++bfsEpoch == 0u) {
+                        for (uint zi = 0u; zi < params.totalCapacity; ++zi) bfsMark[zi] = 0u;
+                        bfsEpoch = 1u;
+                    }
                     uint compHead = 0u, compTail = 0u;
-                    comp[compTail++] = root;
+                    bfsMark[(uint)root] = bfsEpoch;
+                    bfsQ[compTail++] = root;
                     while (compHead < compTail) {
-                        const int cur = comp[compHead++];
+                        const int cur = bfsQ[compHead++];
                         const uint sc = typeSiteCounts[(uint)molType[pBase + (uint)cur]];
                         for (uint s = 0u; s < sc; ++s) {
                             const int p = siteBondMol[(pBase + (uint)cur) * params.maxSites + s];
                             if (p < 0 || alive[pBase + (uint)p] == 0) continue;
-                            bool seen = false;
-                            for (uint k = 0u; k < compTail; ++k) {
-                                if (comp[k] == p) { seen = true; break; }
-                            }
-                            if (!seen) {
-                                if (compTail >= 32u) {
+                            if (bfsMark[(uint)p] != bfsEpoch) {
+                                if (compTail >= params.totalCapacity) {
                                     errorFlags[trajectory] = 4u;
                                     eventCounts[trajectory] = events;
                                     return;
                                 }
-                                comp[compTail++] = p;
+                                bfsMark[(uint)p] = bfsEpoch;
+                                bfsQ[compTail++] = p;
                             }
                         }
                     }
@@ -1351,7 +1460,7 @@ kernel void nfnext_graph_batch(
                     for (uint ti = 0u; ti < filt.termCount; ++ti) {
                         const GpuObsTermDef term = obsTerms[filt.termOffset + ti];
                         for (uint ci = 0u; ci < compTail; ++ci) {
-                            if (matchObsTermFromRoot(pBase, params.maxSites, comp[ci], term,
+                            if (matchObsTermFromRoot(pBase, params.maxSites, bfsQ[ci], term,
                                                      obsNodes, obsBonds, constraints, typeSiteCounts,
                                                      alive, molType, siteState, siteBondMol, siteBondSite,
                                                      false)) {
@@ -1366,7 +1475,14 @@ kernel void nfnext_graph_batch(
                         break;
                     }
                 }
-                if (!filterPassed) continue;
+                if (!filterPassed) {
+                    if (++nullEvents >= maxNullEvents) {
+                        errorFlags[trajectory] = 1u;
+                        eventCounts[trajectory] = events;
+                        return;
+                    }
+                    continue;
+                }
             }
 
             if ((rule.pad0 & 0x08u) != 0u) {
@@ -1376,26 +1492,27 @@ kernel void nfnext_graph_batch(
                     if (act.kind != 5u) continue;
                     const int root = nodes[act.targetNode];
                     if (root < 0) { dedupRejected = true; break; }
-                    int comp[512];
+                    if (++bfsEpoch == 0u) {
+                        for (uint zi = 0u; zi < params.totalCapacity; ++zi) bfsMark[zi] = 0u;
+                        bfsEpoch = 1u;
+                    }
                     uint compHead = 0u, compTail = 0u;
-                    comp[compTail++] = root;
+                    bfsMark[(uint)root] = bfsEpoch;
+                    bfsQ[compTail++] = root;
                     while (compHead < compTail) {
-                        const int cur = comp[compHead++];
+                        const int cur = bfsQ[compHead++];
                         const uint sc = typeSiteCounts[(uint)molType[pBase + (uint)cur]];
                         for (uint s = 0u; s < sc; ++s) {
                             const int p = siteBondMol[(pBase + (uint)cur) * params.maxSites + s];
                             if (p < 0 || alive[pBase + (uint)p] == 0) continue;
-                            bool seen = false;
-                            for (uint k = 0u; k < compTail; ++k) {
-                                if (comp[k] == p) { seen = true; break; }
-                            }
-                            if (!seen) {
-                                if (compTail >= 512u) {
+                            if (bfsMark[(uint)p] != bfsEpoch) {
+                                if (compTail >= params.totalCapacity) {
                                     errorFlags[trajectory] = 4u;
                                     eventCounts[trajectory] = events;
                                     return;
                                 }
-                                comp[compTail++] = p;
+                                bfsMark[(uint)p] = bfsEpoch;
+                                bfsQ[compTail++] = p;
                             }
                         }
                     }
@@ -1406,7 +1523,7 @@ kernel void nfnext_graph_batch(
                             if (rp > selectedRule) break;
                             const GpuMatchListDef mlP = matchLists[rules[rp].matchList0];
                             for (uint ci = 0u; ci < compTail; ++ci) {
-                                const int p = comp[ci];
+                                const int p = bfsQ[ci];
                                 if (rp == selectedRule && p >= m0) continue;
                                 if (molType[pBase + (uint)p] != mlP.anchorType) continue;
                                 const uint localIdx = (uint)p - typeOffsets[(uint)mlP.anchorType];
@@ -1421,7 +1538,7 @@ kernel void nfnext_graph_batch(
                         const int selfMol = nodes[act.targetNode];
                         const GpuMatchListDef mlP = matchLists[mlIdx];
                         for (uint ci = 0u; ci < compTail; ++ci) {
-                            const int p = comp[ci];
+                            const int p = bfsQ[ci];
                             if (p >= selfMol) continue;
                             if (molType[pBase + (uint)p] != mlP.anchorType) continue;
                             const uint localIdx = (uint)p - typeOffsets[(uint)mlP.anchorType];
@@ -1432,19 +1549,31 @@ kernel void nfnext_graph_batch(
                         }
                     }
                 }
-                if (dedupRejected) continue;
+                if (dedupRejected) {
+                    if (++nullEvents >= maxNullEvents) {
+                        errorFlags[trajectory] = 1u;
+                        eventCounts[trajectory] = events;
+                        return;
+                    }
+                    continue;
+                }
             }
 
-            int touched[64];
+            if (++touchedEpoch == 0u) {
+                for (uint zi = 0u; zi < params.totalCapacity; ++zi) touchedMark[zi] = 0u;
+                touchedEpoch = 1u;
+            }
             uint touchedCount = 0u;
             bool touchedOverflow = false;
             // Record reactants and their pre-reaction direct bond partners.
             for (uint ni = 0; ni < 2u; ++ni) {
                 if (nodes[ni] < 0) continue;
-                addTouched(touched, touchedCount, nodes[ni], touchedOverflow);
+                addTouched(touchedBuf, touchedMark, touchedEpoch, params.totalCapacity,
+                           touchedCount, nodes[ni], touchedOverflow);
                 const uint sc = typeSiteCounts[(uint)molType[pBase + (uint)nodes[ni]]];
                 for (uint s = 0; s < sc; ++s) {
-                    addTouched(touched, touchedCount,
+                    addTouched(touchedBuf, touchedMark, touchedEpoch, params.totalCapacity,
+                               touchedCount,
                                siteBondMol[(pBase + (uint)nodes[ni]) * params.maxSites + s],
                                touchedOverflow);
                 }
@@ -1476,7 +1605,8 @@ kernel void nfnext_graph_batch(
                         siteBondSite[sIdx] = -1;
                     }
                     nodes[act.targetNode] = slot;
-                    addTouched(touched, touchedCount, slot, touchedOverflow);
+                    addTouched(touchedBuf, touchedMark, touchedEpoch, params.totalCapacity,
+                               touchedCount, slot, touchedOverflow);
                 }
             }
             for (uint ai = 0; ai < rule.actionCount; ++ai) {
@@ -1513,13 +1643,15 @@ kernel void nfnext_graph_batch(
                             const uint iP = (pBase + (uint)p) * params.maxSites + (uint)ps;
                             siteBondMol[iP] = -1;
                             siteBondSite[iP] = -1;
-                            addTouched(touched, touchedCount, p, touchedOverflow);
+                            addTouched(touchedBuf, touchedMark, touchedEpoch, params.totalCapacity,
+                                       touchedCount, p, touchedOverflow);
                             // Also refresh 2-hop bond partners of freed partner p.
                             const uint pSc = typeSiteCounts[(uint)molType[pBase + (uint)p]];
                             for (uint ps2 = 0u; ps2 < pSc; ++ps2) {
                                 const int p2 = siteBondMol[(pBase + (uint)p) * params.maxSites + ps2];
                                 if (p2 >= 0 && p2 != m) {
-                                    addTouched(touched, touchedCount, p2, touchedOverflow);
+                                    addTouched(touchedBuf, touchedMark, touchedEpoch, params.totalCapacity,
+                                               touchedCount, p2, touchedOverflow);
                                 }
                             }
                         }
@@ -1528,15 +1660,15 @@ kernel void nfnext_graph_batch(
                     }
                     alive[pBase + (uint)m] = 0;
                 } else if (act.kind == 5u) {
-                    int dq[32];
                     uint dqh = 0u, dqt = 0u;
                     const int root = nodes[act.targetNode];
                     if (root >= 0 && alive[pBase + (uint)root] != 0) {
-                        dq[dqt++] = root;
+                        bfsQ[dqt++] = root;
                         alive[pBase + (uint)root] = 0;
-                        addTouched(touched, touchedCount, root, touchedOverflow);
+                        addTouched(touchedBuf, touchedMark, touchedEpoch, params.totalCapacity,
+                                   touchedCount, root, touchedOverflow);
                         while (dqh < dqt) {
-                            const int cur = dq[dqh++];
+                            const int cur = bfsQ[dqh++];
                             const uint sc = typeSiteCounts[(uint)molType[pBase + (uint)cur]];
                             for (uint s = 0; s < sc; ++s) {
                                 const uint iM = (pBase + (uint)cur) * params.maxSites + s;
@@ -1549,14 +1681,15 @@ kernel void nfnext_graph_batch(
                                     siteBondMol[iP] = -1;
                                     siteBondSite[iP] = -1;
                                     if (alive[pBase + (uint)p] != 0) {
-                                        if (dqt >= 32u) {
+                                        if (dqt >= params.totalCapacity) {
                                             errorFlags[trajectory] = 4u;
                                             eventCounts[trajectory] = events;
                                             return;
                                         }
                                         alive[pBase + (uint)p] = 0;
-                                        dq[dqt++] = p;
-                                        addTouched(touched, touchedCount, p, touchedOverflow);
+                                        bfsQ[dqt++] = p;
+                                        addTouched(touchedBuf, touchedMark, touchedEpoch, params.totalCapacity,
+                                                   touchedCount, p, touchedOverflow);
                                     }
                                 }
                             }
@@ -1571,7 +1704,7 @@ kernel void nfnext_graph_batch(
             }
 
             for (uint ti = 0; ti < touchedCount; ++ti) {
-                const int m = touched[ti];
+                const int m = touchedBuf[ti];
                 const int st = findSlotType(m, params.numTypes, typeOffsets, typeCaps);
                 if (st >= 0) {
                     refreshMolecule(trajectory, pBase, m, st, params, typeOffsets,
@@ -1588,7 +1721,7 @@ kernel void nfnext_graph_batch(
                 pBase, oi, params, typeOffsets, typeCaps, typeSiteCounts,
                 constraints, obsNodes, obsBonds, obsTerms, observables,
                 alive, molType, siteState, siteBondMol, siteBondSite,
-                bfsOverflow);
+                bfsQ, bfsMark, bfsEpoch, bfsOverflow);
             if (bfsOverflow) {
                 errorFlags[trajectory] = 4u;
                 eventCounts[trajectory] = events;
@@ -1676,11 +1809,18 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
         const auto eventBytes = checkedBytes(request.batchSize, sizeof(std::uint64_t));
         const auto outputBytes = checkedBytes(outputValues, sizeof(float));
 
+        std::vector<std::uint32_t> typeMeta;
+        typeMeta.reserve(static_cast<std::size_t>(plan.numTypes) * 3u);
+        typeMeta.insert(typeMeta.end(), plan.typeOffsets.begin(), plan.typeOffsets.end());
+        typeMeta.insert(typeMeta.end(), plan.typeCapacities.begin(), plan.typeCapacities.end());
+        typeMeta.insert(typeMeta.end(), plan.typeSiteCounts.begin(), plan.typeSiteCounts.end());
+        const std::size_t scratchSlots = checkedBytes(totalParticleSlots, 2u);
+
         ObjCOwned<id<MTLBuffer>> allBuffers[31] = {
             makeBuffer(device.get(), &params, sizeof(params)),
-            makeBuffer(device.get(), plan.typeOffsets.data(), checkedBytes(plan.typeOffsets.size(), sizeof(std::uint32_t))),
-            makeBuffer(device.get(), plan.typeCapacities.data(), checkedBytes(plan.typeCapacities.size(), sizeof(std::uint32_t))),
-            makeBuffer(device.get(), plan.typeSiteCounts.data(), checkedBytes(plan.typeSiteCounts.size(), sizeof(std::uint32_t))),
+            makeBuffer(device.get(), typeMeta.data(), checkedBytes(typeMeta.size(), sizeof(std::uint32_t))),
+            makeBuffer(device.get(), nullptr, checkedBytes(scratchSlots, sizeof(std::int32_t))),
+            makeBuffer(device.get(), nullptr, checkedBytes(scratchSlots, sizeof(std::uint32_t))),
             makeBuffer(device.get(), plan.initAlive.data(), checkedBytes(plan.initAlive.size(), sizeof(std::int8_t))),
             makeBuffer(device.get(), plan.initMolType.data(), checkedBytes(plan.initMolType.size(), sizeof(std::int32_t))),
             makeBuffer(device.get(), plan.initSiteState.data(), checkedBytes(plan.initSiteState.size(), sizeof(std::int32_t))),
@@ -1750,6 +1890,8 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
                 throw std::runtime_error("NFnext Metal graph backend: invalid dynamic rate in trajectory " + std::to_string(t));
             if (flags[t] == 4u)
                 throw std::runtime_error("NFnext Metal graph backend: complex size exceeded bounded BFS limit in trajectory " + std::to_string(t));
+            if (flags[t] == 5u)
+                throw std::runtime_error("NFnext Metal graph backend: event clock cannot advance in trajectory " + std::to_string(t));
         }
 
         NfnextDeviceOutput output;

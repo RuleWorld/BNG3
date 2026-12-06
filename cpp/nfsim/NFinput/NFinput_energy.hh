@@ -55,6 +55,16 @@ namespace NFinput {
         std::map<std::string, double> &parameters);
 
     /*
+     * Register an energy pattern on `ef`, expanding any symmetric/equivalent
+     * component slots (e.g. P(s,s,c) -> s1, s2) into their deduplicated
+     * concrete slot assignments so every symmetric site contributes to DeltaG.
+     */
+    void addSymmetricExpandedEnergyPattern(
+        NFcore::EnergyFunction *ef,
+        const NFcore::EnergyPatternInfo &baseInfo,
+        NFcore::System *s);
+
+    /*
      * Parse <ListOfEnergyPatterns> from the model XML.
      * Creates an EnergyFunction on the System if patterns exist.
      * Call this AFTER initParameters() and BEFORE initReactionRules().
