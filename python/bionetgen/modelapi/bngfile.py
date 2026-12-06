@@ -1,10 +1,9 @@
-from __future__ import annotations
-
 import glob
 import os
 import re
 import shutil
 import tempfile
+from typing import List, Optional
 
 from bionetgen.core.exc import BNGFileError
 from bionetgen.core.utils.utils import find_BNG_path, run_command, ActionList
@@ -50,7 +49,7 @@ def _compact_bngl_expr(text: str) -> str:
     return re.sub(r"\s+", "", str(text).strip())
 
 
-def _split_top_level_call_args(rate_text: str) -> list[str] | None:
+def _split_top_level_call_args(rate_text: str) -> Optional[List[str]]:
     text = str(rate_text).strip()
     open_idx = text.find("(")
     if open_idx < 0 or not text.endswith(")"):

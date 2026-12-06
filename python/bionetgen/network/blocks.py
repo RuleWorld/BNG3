@@ -191,7 +191,13 @@ class NetworkFunctionBlock(NetworkBlock):
         self.name = "functions"
 
     def add_function(self, *args, **kwargs) -> None:
+        fid = kwargs.pop("fid", None)
+        comment = kwargs.pop("comment", None)
         f = NetworkFunction(*args, **kwargs)
+        if fid is not None:
+            f.line_label = fid
+        if comment is not None:
+            f.comment = comment
         self.add_item((f.name, f))
 
 

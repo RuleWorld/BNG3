@@ -899,6 +899,7 @@ float evalObservable(
     constant GraphSimParams& params,
     constant uint* typeOffsets,
     constant uint* typeCaps,
+    thread const uint* typeHighWater,
     constant uint* typeSiteCounts,
     constant GpuSiteConstraint* constraints,
     constant GpuObsPatternNode* obsNodes,
@@ -922,7 +923,7 @@ float evalObservable(
             const GpuObsTermDef term = obsTerms[obs.termOffset + ti];
             const uint t0 = (uint)obsNodes[term.nodeOffset].molType;
             const uint start = typeOffsets[t0];
-            const uint end = start + typeCaps[t0];
+            const uint end = start + ((t0 < 256u) ? typeHighWater[t0] : typeCaps[t0]);
             uint matches = 0u;
             for (uint m = start; m < end; ++m) {
                 if (matchObsTermFromRoot(pBase, params.maxSites, (int)m, term,
@@ -938,57 +939,61 @@ float evalObservable(
         // Species observable: visit each live connected complex once via its
         // smallest live particle ID and count each original BNGL term group
         // that has at least one substructure match in the complex.
-        for (uint m = 0u; m < params.totalCapacity; ++m) {
-            if (alive[pBase + m] == 0) continue;
-            if (++bfsEpoch == 0u) {
-                for (uint zi = 0u; zi < params.totalCapacity; ++zi) bfsMark[zi] = 0u;
-                bfsEpoch = 1u;
-            }
-            uint head = 0u, tail = 0u;
-            bfsMark[m] = bfsEpoch;
-            bfsQ[tail++] = (int)m;
-            bool isRoot = true;
-            while (head < tail && isRoot) {
-                const int cur = bfsQ[head++];
-                const uint sc = typeSiteCounts[(uint)molType[pBase + (uint)cur]];
-                for (uint s = 0u; s < sc; ++s) {
-                    const int p = siteBondMol[(pBase + (uint)cur) * params.maxSites + s];
-                    if (p < 0 || alive[pBase + (uint)p] == 0) continue;
-                    if (p < (int)m) {
-                        isRoot = false;
-                        break;
-                    }
-                    if (bfsMark[(uint)p] != bfsEpoch) {
-                        if (tail >= params.totalCapacity) {
-                            bfsOverflow = true;
-                            return 0.0f;
+        for (uint t = 0u; t < params.numTypes; ++t) {
+            const uint tStart = typeOffsets[t];
+            const uint tEnd = tStart + ((t < 256u) ? typeHighWater[t] : typeCaps[t]);
+            for (uint m = tStart; m < tEnd; ++m) {
+                if (alive[pBase + m] == 0) continue;
+                if (++bfsEpoch == 0u) {
+                    for (uint zi = 0u; zi < params.totalCapacity; ++zi) bfsMark[zi] = 0u;
+                    bfsEpoch = 1u;
+                }
+                uint head = 0u, tail = 0u;
+                bfsMark[m] = bfsEpoch;
+                bfsQ[tail++] = (int)m;
+                bool isRoot = true;
+                while (head < tail && isRoot) {
+                    const int cur = bfsQ[head++];
+                    const uint sc = typeSiteCounts[(uint)molType[pBase + (uint)cur]];
+                    for (uint s = 0u; s < sc; ++s) {
+                        const int p = siteBondMol[(pBase + (uint)cur) * params.maxSites + s];
+                        if (p < 0 || alive[pBase + (uint)p] == 0) continue;
+                        if (p < (int)m) {
+                            isRoot = false;
+                            break;
                         }
-                        bfsMark[(uint)p] = bfsEpoch;
-                        bfsQ[tail++] = p;
+                        if (bfsMark[(uint)p] != bfsEpoch) {
+                            if (tail >= params.totalCapacity) {
+                                bfsOverflow = true;
+                                return 0.0f;
+                            }
+                            bfsMark[(uint)p] = bfsEpoch;
+                            bfsQ[tail++] = p;
+                        }
                     }
                 }
-            }
-            if (!isRoot) continue;
-            uint ti = 0u;
-            while (ti < obs.termCount) {
-                const uint groupId = obsTerms[obs.termOffset + ti].pad;
-                bool groupMatched = false;
-                while (ti < obs.termCount && obsTerms[obs.termOffset + ti].pad == groupId) {
-                    if (!groupMatched) {
-                        const GpuObsTermDef term = obsTerms[obs.termOffset + ti];
-                        for (uint ci = 0u; ci < tail; ++ci) {
-                            if (matchObsTermFromRoot(pBase, params.maxSites, bfsQ[ci], term,
-                                                     obsNodes, obsBonds, constraints, typeSiteCounts,
-                                                     alive, molType, siteState, siteBondMol, siteBondSite,
-                                                     false)) {
-                                groupMatched = true;
-                                break;
+                if (!isRoot) continue;
+                uint ti = 0u;
+                while (ti < obs.termCount) {
+                    const uint groupId = obsTerms[obs.termOffset + ti].pad;
+                    bool groupMatched = false;
+                    while (ti < obs.termCount && obsTerms[obs.termOffset + ti].pad == groupId) {
+                        if (!groupMatched) {
+                            const GpuObsTermDef term = obsTerms[obs.termOffset + ti];
+                            for (uint ci = 0u; ci < tail; ++ci) {
+                                if (matchObsTermFromRoot(pBase, params.maxSites, bfsQ[ci], term,
+                                                         obsNodes, obsBonds, constraints, typeSiteCounts,
+                                                         alive, molType, siteState, siteBondMol, siteBondSite,
+                                                         false)) {
+                                    groupMatched = true;
+                                    break;
+                                }
                             }
                         }
+                        ++ti;
                     }
-                    ++ti;
+                    if (groupMatched) ++total;
                 }
-                if (groupMatched) ++total;
             }
         }
     }
@@ -1160,31 +1165,53 @@ kernel void nfnext_graph_batch(
     uint bfsEpoch = 0u;
     uint touchedEpoch = 0u;
 
-    for (uint m = 0; m < params.totalCapacity; ++m) {
-        alive[pBase + m] = initAlive[m];
-        molType[pBase + m] = initMolType[m];
-        bfsMark[m] = 0u;
-        touchedMark[m] = 0u;
-        for (uint s = 0; s < params.maxSites; ++s) {
-            const uint idx = m * params.maxSites + s;
-            siteState[sBase + idx] = initSiteState[idx];
-            siteBondMol[sBase + idx] = initSiteBondMol[idx];
-            siteBondSite[sBase + idx] = initSiteBondSite[idx];
-        }
-    }
+    uint typeHighWater[256];
     const uint mlBaseAll = trajectory * params.totalMatchListSlots;
-    for (uint i = 0; i < params.totalMatchListSlots; ++i) {
-        mlPos[mlBaseAll + i] = -1;
-    }
     for (uint mlIdx = 0; mlIdx < params.numMatchLists; ++mlIdx) {
         mlCounts[trajectory * params.numMatchLists + mlIdx] = 0u;
     }
-    for (uint m = 0; m < params.totalCapacity; ++m) {
-        if (alive[pBase + m] == 0) continue;
-        const int t = molType[pBase + m];
-        refreshMolecule(trajectory, pBase, (int)m, t, params, typeOffsets,
-                        constraints, matchLists, alive, molType, siteState,
-                        siteBondMol, siteBondSite, mlItems, mlPos, mlCounts);
+    for (uint t = 0u; t < params.numTypes; ++t) {
+        const uint start = typeOffsets[t];
+        const uint cap = typeCaps[t];
+        uint hw = cap;
+        if (t < 256u) {
+            hw = 0u;
+            while (hw < cap && initAlive[start + hw] != 0) {
+                ++hw;
+            }
+            typeHighWater[t] = hw;
+        }
+        for (uint k = 0u; k < hw; ++k) {
+            const uint m = start + k;
+            alive[pBase + m] = initAlive[m];
+            molType[pBase + m] = initMolType[m];
+            bfsMark[m] = 0u;
+            touchedMark[m] = 0u;
+            for (uint s = 0u; s < params.maxSites; ++s) {
+                const uint idx = m * params.maxSites + s;
+                siteState[sBase + idx] = initSiteState[idx];
+                siteBondMol[sBase + idx] = initSiteBondMol[idx];
+                siteBondSite[sBase + idx] = initSiteBondSite[idx];
+            }
+        }
+        for (uint mlIdx = 0u; mlIdx < params.numMatchLists; ++mlIdx) {
+            const GpuMatchListDef ml = matchLists[mlIdx];
+            if (ml.anchorType != (int)t) continue;
+            const uint mlBase = mlBaseAll + ml.listOffset;
+            for (uint k = 0u; k < hw; ++k) {
+                mlPos[mlBase + k] = -1;
+            }
+        }
+    }
+    for (uint t = 0u; t < params.numTypes; ++t) {
+        const uint start = typeOffsets[t];
+        const uint hw = (t < 256u) ? typeHighWater[t] : typeCaps[t];
+        for (uint m = start; m < start + hw; ++m) {
+            if (alive[pBase + m] == 0) continue;
+            refreshMolecule(trajectory, pBase, (int)m, (int)t, params, typeOffsets,
+                            constraints, matchLists, alive, molType, siteState,
+                            siteBondMol, siteBondSite, mlItems, mlPos, mlCounts);
+        }
     }
 
     PCG32 rng;
@@ -1217,10 +1244,10 @@ kernel void nfnext_graph_batch(
                 for (uint oi = 0; oi < params.numObservables && oi < 64u; ++oi) {
                     bool bfsOverflow = false;
                     obsValues[oi] = evalObservable(
-                        pBase, oi, params, typeOffsets, typeCaps, typeSiteCounts,
-                        constraints, obsNodes, obsBonds, obsTerms, observables,
-                        alive, molType, siteState, siteBondMol, siteBondSite,
-                        bfsQ, bfsMark, bfsEpoch, bfsOverflow);
+                        pBase, oi, params, typeOffsets, typeCaps, typeHighWater,
+                        typeSiteCounts, constraints, obsNodes, obsBonds, obsTerms,
+                        observables, alive, molType, siteState, siteBondMol,
+                        siteBondSite, bfsQ, bfsMark, bfsEpoch, bfsOverflow);
                     if (bfsOverflow) {
                         errorFlags[trajectory] = 4u;
                         eventCounts[trajectory] = events;
@@ -1586,10 +1613,24 @@ kernel void nfnext_graph_batch(
                     // Create molecule of type act.value in its contiguous type slice.
                     const uint t = (uint)act.value;
                     const uint start = typeOffsets[t];
-                    const uint end = start + typeCaps[t];
+                    const uint cap = typeCaps[t];
+                    const uint hw = (t < 256u) ? typeHighWater[t] : cap;
                     int slot = -1;
-                    for (uint cand = start; cand < end; ++cand) {
+                    for (uint cand = start; cand < start + hw; ++cand) {
                         if (alive[pBase + cand] == 0) { slot = (int)cand; break; }
+                    }
+                    if (slot < 0 && t < 256u && hw < cap) {
+                        const uint newSlot = start + hw;
+                        typeHighWater[t] = hw + 1u;
+                        bfsMark[newSlot] = 0u;
+                        touchedMark[newSlot] = 0u;
+                        for (uint mlIdx = 0u; mlIdx < params.numMatchLists; ++mlIdx) {
+                            const GpuMatchListDef ml = matchLists[mlIdx];
+                            if (ml.anchorType == (int)t) {
+                                mlPos[mlBaseAll + ml.listOffset + hw] = -1;
+                            }
+                        }
+                        slot = (int)newSlot;
                     }
                     if (slot < 0) {
                         errorFlags[trajectory] = 2u;
@@ -1718,10 +1759,10 @@ kernel void nfnext_graph_batch(
         for (uint oi = 0; oi < params.numObservables; ++oi) {
             bool bfsOverflow = false;
             const float val = evalObservable(
-                pBase, oi, params, typeOffsets, typeCaps, typeSiteCounts,
-                constraints, obsNodes, obsBonds, obsTerms, observables,
-                alive, molType, siteState, siteBondMol, siteBondSite,
-                bfsQ, bfsMark, bfsEpoch, bfsOverflow);
+                pBase, oi, params, typeOffsets, typeCaps, typeHighWater,
+                typeSiteCounts, constraints, obsNodes, obsBonds, obsTerms,
+                observables, alive, molType, siteState, siteBondMol,
+                siteBondSite, bfsQ, bfsMark, bfsEpoch, bfsOverflow);
             if (bfsOverflow) {
                 errorFlags[trajectory] = 4u;
                 eventCounts[trajectory] = events;
