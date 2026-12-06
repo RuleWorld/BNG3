@@ -1652,14 +1652,17 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 			mappingSet[1] = nullptr;
 			return;
 		}
-		const double target = rng.random(totalWeight);
-		double acc = 0.0;
+		// A sole compatible pair needs no draw before selecting its mappings.
 		const CompPair *chosen = &pairs.back();
-		for (const auto &p : pairs) {
-			acc += p.weight;
-			if (target <= acc) {
-				chosen = &p;
-				break;
+		if (pairs.size() > 1) {
+			const double target = rng.random(totalWeight);
+			double acc = 0.0;
+			for (const auto &p : pairs) {
+				acc += p.weight;
+				if (target <= acc) {
+					chosen = &p;
+					break;
+				}
 			}
 		}
 		const auto &b0 = buckets0[chosen->idx0].items;
