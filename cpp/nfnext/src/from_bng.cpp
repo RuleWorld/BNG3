@@ -1,5 +1,7 @@
 #include "nfnext/from_bng.hpp"
 
+#include "ternary_match_count.hpp"
+
 #include "compile/CompiledModel.hpp"
 #include "compile/RuleUnitConversion.hpp"
 #include "compile/UnitAnalysis.hpp"
@@ -30,6 +32,8 @@
 
 namespace nfnext {
 namespace {
+
+using detail::TernaryMatchCount;
 
 using BngPattern = bng::compile::Pattern;
 using BngPatternSide = bng::compile::PatternSide;
@@ -8662,47 +8666,47 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                             }
                                         }
                                     }
-                                    if (singleCompOk) {
-                                        const std::size_t n0 = pools[0].keys.size();
-                                        const std::size_t n1 = pools[1].keys.size();
-                                        const std::size_t n2 = pools[2].keys.size();
-                                        unsigned __int128 ordered128 = 0;
+                                    const std::size_t n0 = pools[0].keys.size();
+                                    const std::size_t n1 = pools[1].keys.size();
+                                    const std::size_t n2 = pools[2].keys.size();
+                                    if (singleCompOk && detail::ternaryMatchCountFits(n0, n1, n2)) {
+                                        TernaryMatchCount orderedCount = 0;
                                         std::unordered_map<std::uint32_t, std::array<std::size_t, 3>> freq;
-                                        unsigned __int128 sum12 = 0;
+                                        TernaryMatchCount sum12 = 0;
                                         if (!allPairwiseDiff && !anySameType) {
-                                            ordered128 = static_cast<unsigned __int128>(n0) * n1 * n2;
+                                            orderedCount = static_cast<TernaryMatchCount>(n0) * n1 * n2;
                                         } else {
                                             freq.reserve(std::max({n0, n1, n2}));
                                             for (std::size_t ni = 0; ni < 3; ++ni) {
                                                 for (const auto k : pools[ni].keys) ++freq[k][ni];
                                             }
-                                            unsigned __int128 sum01 = 0, sum02 = 0, sum012 = 0;
+                                            TernaryMatchCount sum01 = 0, sum02 = 0, sum012 = 0;
                                             for (const auto& [_, f] : freq) {
-                                                const auto f0 = static_cast<unsigned __int128>(f[0]);
-                                                const auto f1 = static_cast<unsigned __int128>(f[1]);
-                                                const auto f2 = static_cast<unsigned __int128>(f[2]);
+                                                const auto f0 = static_cast<TernaryMatchCount>(f[0]);
+                                                const auto f1 = static_cast<TernaryMatchCount>(f[1]);
+                                                const auto f2 = static_cast<TernaryMatchCount>(f[2]);
                                                 sum01 += f0 * f1;
                                                 sum02 += f0 * f2;
                                                 sum12 += f1 * f2;
                                                 sum012 += f0 * f1 * f2;
                                             }
-                                            const unsigned __int128 pos =
-                                                static_cast<unsigned __int128>(n0) * n1 * n2 + 2 * sum012;
-                                            const unsigned __int128 neg =
-                                                static_cast<unsigned __int128>(n2) * sum01 +
-                                                static_cast<unsigned __int128>(n1) * sum02 +
-                                                static_cast<unsigned __int128>(n0) * sum12;
-                                            ordered128 = (pos >= neg) ? (pos - neg) : 0;
+                                            const TernaryMatchCount pos =
+                                                static_cast<TernaryMatchCount>(n0) * n1 * n2 + 2 * sum012;
+                                            const TernaryMatchCount neg =
+                                                static_cast<TernaryMatchCount>(n2) * sum01 +
+                                                static_cast<TernaryMatchCount>(n1) * sum02 +
+                                                static_cast<TernaryMatchCount>(n0) * sum12;
+                                            orderedCount = (pos >= neg) ? (pos - neg) : 0;
                                         }
-                                        const unsigned __int128 valid128 =
-                                            ordered128 / static_cast<unsigned __int128>(interDiv);
+                                        const TernaryMatchCount validCount =
+                                            orderedCount / static_cast<TernaryMatchCount>(interDiv);
                                         std::vector<Embedding> sampled;
                                         double prop = 0.0;
-                                        if (valid128 > 0) {
+                                        if (validCount > 0) {
                                             const double effRate = evalGlobalRate();
                                             prop = rule.total_rate
                                                 ? effRate
-                                                : (effRate * static_cast<double>(valid128) / rule.symmetry_divisor);
+                                                : (effRate * static_cast<double>(validCount) / rule.symmetry_divisor);
                                             if (prop > 0.0) {
                                                 std::size_t d0 = 0, d1 = 0, d2 = 0;
                                                 if (!allPairwiseDiff && !anySameType) {
@@ -8728,14 +8732,14 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                                         // Exact O(N) 3-stage weighted fallback (zero bias even near gelation).
                                                         const double u0 = rng.uniformOpen01(
                                                             layout.word(RngPurpose::Auxiliary, auxWord++));
-                                                        double target0 = u0 * static_cast<double>(ordered128);
+                                                        double target0 = u0 * static_cast<double>(orderedCount);
                                                         for (std::size_t i = 0; i < n0; ++i) {
                                                             const auto& f = freq[pools[0].keys[i]];
-                                                            const unsigned __int128 r1 = n1 - f[1];
-                                                            const unsigned __int128 r2 = n2 - f[2];
-                                                            const unsigned __int128 remSum12 =
-                                                                sum12 - static_cast<unsigned __int128>(f[1]) * f[2];
-                                                            const unsigned __int128 v =
+                                                            const TernaryMatchCount r1 = n1 - f[1];
+                                                            const TernaryMatchCount r2 = n2 - f[2];
+                                                            const TernaryMatchCount remSum12 =
+                                                                sum12 - static_cast<TernaryMatchCount>(f[1]) * f[2];
+                                                            const TernaryMatchCount v =
                                                                 (r1 * r2 >= remSum12) ? (r1 * r2 - remSum12) : 0;
                                                             const double vd = static_cast<double>(v);
                                                             if (target0 < vd) { d0 = i; break; }
@@ -8744,7 +8748,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                                         }
                                                         const auto k0 = pools[0].keys[d0];
                                                         const std::size_t f2k0 = freq[k0][2];
-                                                        unsigned __int128 total1 = 0;
+                                                        TernaryMatchCount total1 = 0;
                                                         for (std::size_t j = 0; j < n1; ++j) {
                                                             const auto k1 = pools[1].keys[j];
                                                             if (k1 == k0) continue;

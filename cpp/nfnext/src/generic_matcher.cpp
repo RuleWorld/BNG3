@@ -1,5 +1,7 @@
 #include "nfnext/generic_matcher.hpp"
 
+#include "ternary_match_count.hpp"
+
 #include "nfnext/validator.hpp"
 
 #include <algorithm>
@@ -18,6 +20,8 @@
 
 namespace nfnext {
 namespace {
+
+using detail::TernaryMatchCount;
 
 const MoleculeTypeIR* findType(const ModelIR& model, TypeId id) {
     if (id < model.molecule_types.size() && model.molecule_types[id].id == id) {
@@ -1775,10 +1779,16 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
                 }
             }
 
-            const auto n0 = static_cast<unsigned __int128>(result.candidates[0].size());
-            const auto n1 = static_cast<unsigned __int128>(result.candidates[1].size());
-            const auto n2 = static_cast<unsigned __int128>(result.candidates[2].size());
-            unsigned __int128 ordered = 0;
+            const std::size_t count0 = result.candidates[0].size();
+            const std::size_t count1 = result.candidates[1].size();
+            const std::size_t count2 = result.candidates[2].size();
+            if (!detail::ternaryMatchCountFits(count0, count1, count2)) {
+                return std::nullopt;
+            }
+            const auto n0 = static_cast<TernaryMatchCount>(count0);
+            const auto n1 = static_cast<TernaryMatchCount>(count1);
+            const auto n2 = static_cast<TernaryMatchCount>(count2);
+            TernaryMatchCount ordered = 0;
             if (!allPairwiseDiff && !anySameType) {
                 ordered = n0 * n1 * n2;
             } else {
@@ -1793,22 +1803,22 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
                         ++freq[k][i];
                     }
                 }
-                unsigned __int128 sum01 = 0, sum02 = 0, sum12 = 0, sum012 = 0;
+                TernaryMatchCount sum01 = 0, sum02 = 0, sum12 = 0, sum012 = 0;
                 for (const auto& [_, f] : freq) {
-                    const auto f0 = static_cast<unsigned __int128>(f[0]);
-                    const auto f1 = static_cast<unsigned __int128>(f[1]);
-                    const auto f2 = static_cast<unsigned __int128>(f[2]);
+                    const auto f0 = static_cast<TernaryMatchCount>(f[0]);
+                    const auto f1 = static_cast<TernaryMatchCount>(f[1]);
+                    const auto f2 = static_cast<TernaryMatchCount>(f[2]);
                     sum01 += f0 * f1;
                     sum02 += f0 * f2;
                     sum12 += f1 * f2;
                     sum012 += f0 * f1 * f2;
                 }
-                const unsigned __int128 pos = n0 * n1 * n2 + 2 * sum012;
-                const unsigned __int128 neg = n2 * sum01 + n1 * sum02 + n0 * sum12;
+                const TernaryMatchCount pos = n0 * n1 * n2 + 2 * sum012;
+                const TernaryMatchCount neg = n2 * sum01 + n1 * sum02 + n0 * sum12;
                 ordered = (pos >= neg) ? (pos - neg) : 0;
             }
-            const unsigned __int128 finalCount = ordered / static_cast<unsigned __int128>(interchangeable_divisor);
-            if (finalCount > static_cast<unsigned __int128>(std::numeric_limits<std::size_t>::max())) {
+            const TernaryMatchCount finalCount = ordered / static_cast<TernaryMatchCount>(interchangeable_divisor);
+            if (finalCount > static_cast<TernaryMatchCount>(std::numeric_limits<std::size_t>::max())) {
                 return std::nullopt;
             }
             result.count = static_cast<std::size_t>(finalCount);
