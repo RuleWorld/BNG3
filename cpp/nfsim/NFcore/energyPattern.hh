@@ -279,7 +279,7 @@ namespace NFcore {
             double phi,
             const std::string &molType, const std::string &comp,
             const std::string &stateFrom, const std::string &stateTo,
-            double drivingWork, bool centerIsUnbound
+            double drivingWork = 0.0, bool centerIsUnbound = false
         ) const;
 
         /*
