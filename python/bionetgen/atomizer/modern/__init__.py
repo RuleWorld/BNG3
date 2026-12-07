@@ -429,6 +429,7 @@ class Atomizer:
     def atomize(
         self, sbml_string: str, source_path: Optional[Path] = None
     ) -> AtomizerResult:
+        logger.clear()
         try:
             logger.info("ATM003", "Parsing SBML model...")
             self.model = self.parser.parse(
