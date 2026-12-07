@@ -1,4 +1,5 @@
 import os, subprocess
+from pathlib import Path
 from bionetgen.core.exc import BNGRunError
 from bionetgen.core.utils.logging import BNGLogger
 
@@ -115,6 +116,23 @@ class BNGCLI:
             else:
                 os.environ["BNGPATH"] = self.old_bngpath
 
+    def _safe_model_bngl_path(self):
+        raw_name = str(getattr(self.inp_file, "model_name", "") or "model").strip()
+        normalized = raw_name.replace("\\", "/").replace("\x00", "")
+        safe_name = os.path.basename(normalized)
+        if not safe_name or safe_name in {".", ".."}:
+            safe_name = "model"
+        fname = (
+            safe_name if safe_name.lower().endswith(".bngl") else safe_name + ".bngl"
+        )
+        output_root = Path(self.output).resolve()
+        write_to = (output_root / fname).resolve()
+        if not write_to.is_relative_to(output_root):
+            raise ValueError(
+                f"Unsafe model_name escapes output directory: {raw_name!r}"
+            )
+        return str(write_to)
+
     def _run_impl(self):
         self.logger.debug("Running", loc=f"{__file__} : BNGCLI.run()")
 
@@ -130,8 +148,7 @@ class BNGCLI:
 
             # Determine path to run on
             if self.is_bngmodel:
-                write_to = os.path.join(self.output, self.inp_file.model_name + ".bngl")
-                write_to = os.path.abspath(write_to)
+                write_to = self._safe_model_bngl_path()
                 with open(write_to, "w") as tfile:
                     tfile.write(str(self.inp_file))
                 inp_run_path = write_to
@@ -201,8 +218,7 @@ class BNGCLI:
             self.logger.debug(
                 "Writing the model to a file", loc=f"{__file__} : BNGCLI.run()"
             )
-            write_to = os.path.join(self.output, self.inp_file.model_name + ".bngl")
-            write_to = os.path.abspath(write_to)
+            write_to = self._safe_model_bngl_path()
             if os.path.isfile(write_to):
                 self.logger.warning(
                     f"Overwriting file {write_to}", loc=f"{__file__} : BNGCLI.run()"

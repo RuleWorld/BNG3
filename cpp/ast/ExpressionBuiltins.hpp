@@ -332,6 +332,9 @@ inline double evaluateSaturation(double Vmax, double Km, double S) {
     if (std::isnan(Vmax) || std::isnan(Km) || std::isnan(S)) {
         return std::numeric_limits<double>::quiet_NaN();
     }
+    if (Km >= 0.0 && S <= 0.0) {
+        return 0.0;
+    }
     const double absK = std::abs(Km);
     const double absS = std::abs(S);
     const double scale = std::max(absK, absS);
@@ -416,9 +419,11 @@ inline constexpr const char* kPiecewiseUndefinedMessage =
 /// Evaluate Hill(Vmax, Kh, n, S) = Vmax * S^n / (Kh^n + S^n) without intermediate
 /// underflow or overflow of S^n and Kh^n for positive S and Kh.
 inline double evaluateHillRate(double vmax, double kh, double n, double s) {
-    if (s <= 0.0) return 0.0;
     if (std::isnan(vmax) || std::isnan(kh) || std::isnan(n) || std::isnan(s)) {
         return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (s <= 0.0) {
+        return 0.0;
     }
     if (kh > 0.0) {
         if (n == 0.0) return 0.5 * vmax;

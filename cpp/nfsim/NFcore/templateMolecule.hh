@@ -139,7 +139,8 @@ namespace NFcore
 		void addBondExclusion(const string &cName, MoleculeType *partnerType,
 				const string &partnerCompName,
 				const vector<pair<string, string>> &partnerStates,
-				Compartment *partnerCompartment = NULL);
+				Compartment *partnerCompartment = NULL,
+				const vector<string> &partnerEmptyComps = vector<string>());
 		void addBond(const string& thisBsiteName,TemplateMolecule *t2, const string& bSiteName2);
 
 		/* Methods for adding a disjoint component to a template pattern
@@ -250,6 +251,8 @@ namespace NFcore
 		/* Compartment constraints for cBNGL */
 		Compartment* getCompartment() const { return compartment; }
 		void setCompartment(Compartment* comp) { compartment = comp; }
+		Compartment* getSpeciesCompartment() const { return speciesCompartment; }
+		void setSpeciesCompartment(Compartment* comp) { speciesCompartment = comp; }
 		void addExcludedCompartment(Compartment* comp) {
 			if (comp != NULL && std::find(excludedCompartments.begin(), excludedCompartments.end(), comp) == excludedCompartments.end()) {
 				excludedCompartments.push_back(comp);
@@ -341,6 +344,7 @@ namespace NFcore
 			MoleculeType *partnerType;
 			int partnerCompIndex;
 			vector<pair<int, int>> partnerStates;
+			vector<int> partnerEmptyComps;
 			Compartment *partnerCompartment = NULL;
 		};
 		vector<BondExclusion> bondExclusions;
@@ -405,6 +409,7 @@ namespace NFcore
 
 		/* Compartment for cBNGL spatial models */
 		Compartment *compartment;
+		Compartment *speciesCompartment;
 
 	};
 

@@ -545,7 +545,9 @@ nfnext::PatternIR lowerObservablePatternToIr(
 }
 
 detail::NfnextGraphPlan compileGraphPlan(
-    const bng::compile::CompiledModel& source, std::size_t maxParticles) {
+    const bng::compile::CompiledModel& source,
+    std::size_t maxParticles,
+    std::size_t batchSize) {
     const auto lowered = nfnext::lowerFromBioNetGen(source);
     if (!lowered.ok()) {
         for (const auto& issue : lowered.issues) {
@@ -913,14 +915,24 @@ detail::NfnextGraphPlan compileGraphPlan(
     if (totalInitial > maxParticles) {
         refuse("initial population exceeds max_particles budget");
     }
+    // NFN-BUG-07: Honor caller-supplied maxParticles for dynamically created
+    // molecule types within a bounded GPU working-set budget instead of
+    // hard-capping headroom at 2048 particles per type.
+    const std::uint64_t estBytesPerSlot =
+        64ULL + static_cast<std::uint64_t>(plan.maxSites) * 12ULL;
+    constexpr std::uint64_t kMaxDynamicWorkingSetBytes = 512ULL * 1024ULL * 1024ULL;
+    const std::uint64_t safeBatch = std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(batchSize));
+    const std::uint64_t memBoundedSlots =
+        kMaxDynamicWorkingSetBytes / (safeBatch * estBytesPerSlot);
+    const std::uint64_t effectiveMaxSlots = std::min<std::uint64_t>(
+        maxParticles,
+        std::max<std::uint64_t>(totalInitial, memBoundedSlots));
     const std::uint64_t headroomBudget =
-        createdTypes.empty()
-            ? 0
-            : std::min<std::uint64_t>(
-                  maxParticles - totalInitial,
-                  static_cast<std::uint64_t>(createdTypes.size()) * 2048ULL);
+        (createdTypes.empty() || effectiveMaxSlots <= totalInitial)
+            ? 0ULL
+            : (effectiveMaxSlots - totalInitial);
     const std::uint64_t perCreatedHeadroom =
-        createdTypes.empty() ? 0 : (headroomBudget / createdTypes.size());
+        createdTypes.empty() ? 0ULL : (headroomBudget / createdTypes.size());
 
     std::uint64_t runningOffset = 0;
     for (std::uint32_t t = 0; t < plan.numTypes; ++t) {
@@ -2013,13 +2025,24 @@ NfnextGpuResult simulateNfnextGpu(const bng::compile::CompiledModel& source,
     }
     if (request.sampleTimes.empty()) refuse("sample_times must not be empty");
     double previous = -1.0;
+    float previousDeviceTime = -1.0f;
+    bool hasPreviousDeviceTime = false;
     for (const double time : request.sampleTimes) {
         if (!std::isfinite(time) || time < 0.0 || time <= previous)
             refuse("sample_times must be finite, nonnegative, and strictly increasing");
+        const float deviceTime = static_cast<float>(time);
         if (request.mode == "unary") {
-            const float deviceTime = static_cast<float>(time);
             if (!std::isfinite(deviceTime) || static_cast<double>(deviceTime) != time)
                 refuse("sample_times must be exactly representable as finite GPU single precision");
+        } else {
+            // NFN-BUG-10: Reject float32 overflow (+INF) and precision collapse
+            // of distinct sample times in graph mode upfront.
+            if (!std::isfinite(deviceTime) || deviceTime < 0.0f)
+                refuse("sample_times must be finite and representable in GPU single precision");
+            if (hasPreviousDeviceTime && !(deviceTime > previousDeviceTime))
+                refuse("sample_times must remain strictly increasing in GPU single precision");
+            previousDeviceTime = deviceTime;
+            hasPreviousDeviceTime = true;
         }
         previous = time;
     }
@@ -2031,7 +2054,7 @@ NfnextGpuResult simulateNfnextGpu(const bng::compile::CompiledModel& source,
         refuse("max_particles exceeds native GPU particle indexing");
 
     if (request.mode == "graph") {
-        const auto plan = compileGraphPlan(source, request.maxParticles);
+        const auto plan = compileGraphPlan(source, request.maxParticles, request.batchSize);
         const auto expectedValues = checkedProduct(
             checkedProduct(request.batchSize, request.sampleTimes.size()),
             plan.observableNames.size());

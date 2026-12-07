@@ -7,6 +7,7 @@
 #include "compartment.hh"
 #include "systemSnapshot.hh"
 
+#include <algorithm>
 #include <cmath>
 #include <math.h>
 #include <fstream>
@@ -1044,7 +1045,9 @@ void System::prepareForSimulation()
 
 	filteredNonlinearReactions.clear();
 	for (ReactionClass *rxn : allReactions) {
-		if (rxn != nullptr && rxn->requiresFilteredReactantCounts()) {
+		if (rxn != nullptr &&
+		    (rxn->requiresFilteredReactantCounts() ||
+		     rxn->usesDynamicCompartmentVolumeScaling())) {
 			filteredNonlinearReactions.push_back(rxn);
 		}
 	}
@@ -1375,7 +1378,8 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 	tryToDump();
 	const auto evaluateSystemFunctions = [&]() {
 		for (unsigned int i=0; i<globalFunctions.size(); i++) {
-			if (globalFunctions.at(i)->getCtrType() == "System") {
+			if (globalFunctions.at(i)->getCtrType() == "System" ||
+			    globalFunctions.at(i)->getUsesExpressionTime()) {
 				FuncFactory::Eval(globalFunctions.at(i)->p);
 			}
 		}
@@ -1390,8 +1394,13 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 	bool logged = false;
 
 	const bool readsTimeTables = !timeBreakpoints.empty() || hasContinuousTimeFunctions;
+	unsigned long long stagnantTimeSteps = 0;
+	unsigned long long subUlpEndSteps = 0;
+	static const unsigned long long kMaxConsecutiveStagnantTimeSteps = 1024ULL;
+	static const unsigned long long kMaxConsecutiveSubUlpHorizonSteps = 100000ULL;
 	while(current_time<end_time)
 	{
+		const double stepStartTime = current_time;
 		//this->printAllObservableCounts(current_time);
 		//2: Recompute a_tot for this time
 		//cout<<" a_tot was : " << a_tot<<endl;
@@ -1422,8 +1431,8 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 					throw std::runtime_error("NFsim encountered non-finite total propensity");
 				}
 				if (a_tot > 0) {
-					pendingEventTime =
-						current_time + (-log(rng_.random_open()) / a_tot);
+					const double dtDraw = -log(rng_.random_open()) / a_tot;
+					pendingEventTime = current_time + dtDraw;
 					pendingEventValid = true;
 				} else {
 					current_time = end_time;
@@ -1436,6 +1445,24 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 				delta_t = 0;
 			}
 			nextEventTime = hasPendingEvent ? pendingEventTime : end_time;
+		}
+		if (hasPendingEvent && nextEventTime < end_time) {
+			if (nextEventTime <= stepStartTime) {
+				if (++stagnantTimeSteps >= kMaxConsecutiveStagnantTimeSteps) {
+					throw std::runtime_error(
+						"NFsim floating-point time stagnation: waiting time underflows current_time ULP");
+				}
+			} else {
+				stagnantTimeSteps = 0;
+			}
+			if (delta_t >= 0.0 && (end_time - delta_t == end_time)) {
+				if (++subUlpEndSteps >= kMaxConsecutiveSubUlpHorizonSteps) {
+					throw std::runtime_error(
+						"NFsim floating-point time stagnation: waiting time is below double precision relative to simulation horizon");
+				}
+			} else {
+				subUlpEndSteps = 0;
+			}
 		}
 		if(DEBUG) cout<<"   Determine dt : " << delta_t << endl;
 
@@ -1945,8 +1972,13 @@ double System::stepTo(double stoppingTime)
 		current_time = stoppingTime;
 		return current_time;
 	}
+	unsigned long long stagnantTimeSteps = 0;
+	unsigned long long subUlpEndSteps = 0;
+	static const unsigned long long kMaxConsecutiveStagnantTimeSteps = 1024ULL;
+	static const unsigned long long kMaxConsecutiveSubUlpHorizonSteps = 100000ULL;
 	while(current_time < stoppingTime)
 	{
+		const double stepStartTime = current_time;
 		if(!pendingEventValid) {
 			// Preserve the pending waiting-time draw across output intervals so
 			// repeated stepTo() calls consume the same RNG stream as sim().
@@ -1968,6 +2000,24 @@ double System::stepTo(double stoppingTime)
 		// Check if we've reached stopping time
 		if(pendingEventTime >= stoppingTime) {
 			break;
+		}
+
+		const double stepDt = pendingEventTime - stepStartTime;
+		if (pendingEventTime <= stepStartTime) {
+			if (++stagnantTimeSteps >= kMaxConsecutiveStagnantTimeSteps) {
+				throw std::runtime_error(
+					"NFsim floating-point time stagnation: waiting time underflows current_time ULP");
+			}
+		} else {
+			stagnantTimeSteps = 0;
+		}
+		if (stepDt >= 0.0 && (stoppingTime - stepDt == stoppingTime)) {
+			if (++subUlpEndSteps >= kMaxConsecutiveSubUlpHorizonSteps) {
+				throw std::runtime_error(
+					"NFsim floating-point time stagnation: waiting time is below double precision relative to simulation horizon");
+			}
+		} else {
+			subUlpEndSteps = 0;
 		}
 
 		// Select and fire the next reaction
@@ -2099,11 +2149,35 @@ void System::replenishFixedSpecies() {
 		const auto &specs = mt->getFixedSpecs();
 		const int nComps = mt->getNumOfComponents();
 		for (const auto &spec : specs) {
+			const int specComps = std::min(nComps, static_cast<int>(spec.componentStates.size()));
+			std::vector<std::pair<int, int>> specEqStates;
+			for (int c = 0; c < specComps; ++c) {
+				if (mt->isEquivalentComponent(c)) {
+					specEqStates.emplace_back(
+						mt->getEquivalenceClassNumber(c),
+						spec.componentStates[static_cast<size_t>(c)]);
+				}
+			}
+			std::sort(specEqStates.begin(), specEqStates.end());
+
+			std::vector<std::pair<int, int>> molEqStates;
+			molEqStates.reserve(specEqStates.size());
 			auto matchesSpec = [&](Molecule *m) -> bool {
 				if (!m->isAlive() || m->getDegree() != 0) return false;
 				if (spec.compartment != nullptr && m->getCompartment() != spec.compartment) return false;
-				for (int c = 0; c < nComps && c < static_cast<int>(spec.componentStates.size()); ++c) {
-					if (m->getComponentState(c) != spec.componentStates[static_cast<size_t>(c)]) {
+				molEqStates.clear();
+				for (int c = 0; c < specComps; ++c) {
+					if (mt->isEquivalentComponent(c)) {
+						molEqStates.emplace_back(
+							mt->getEquivalenceClassNumber(c),
+							m->getComponentState(c));
+					} else if (m->getComponentState(c) != spec.componentStates[static_cast<size_t>(c)]) {
+						return false;
+					}
+				}
+				if (!specEqStates.empty()) {
+					std::sort(molEqStates.begin(), molEqStates.end());
+					if (molEqStates != specEqStates) {
 						return false;
 					}
 				}
@@ -2975,6 +3049,10 @@ bool System::saveSpecies(string filename)
 			}
 
 			speciesString.append(")");
+			if (Compartment *comp = m->getCompartment()) {
+				speciesString.append("@");
+				speciesString.append(comp->getId());
+			}
 		}
 
 		reportedSpecies[speciesString] += mt->getMolecule(j)->getPopulation();

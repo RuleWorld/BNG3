@@ -23,6 +23,7 @@
 #include "compile/CompiledRateLaw.hpp"
 #include "compile/Document.hpp"
 #include "compile/TotalRate.hpp"
+#include "compile/UnitAnalysis.hpp"
 #include "io/NetWriter.hpp"
 #include "io/TfunReader.hpp"
 #include "ast/ReactionRule.hpp"
@@ -172,13 +173,80 @@ bool expressionUsesObservableImpl(const ast::Expression& expression,
     return false;
 }
 
-std::filesystem::path resolvePsaTfunPath(const std::string& rawPath,
+std::filesystem::path resolvePsaTfunPath(const std::string& rawPathStr,
                                            const std::filesystem::path& sourceDir) {
-    const std::filesystem::path p(rawPath);
-    if (p.is_absolute() || sourceDir.empty()) {
-        return p;
+    if (rawPathStr.empty()) {
+        throw std::runtime_error("PSA tfun: input path must not be empty");
     }
-    return sourceDir / p;
+    const std::filesystem::path rawPath(rawPathStr);
+    if (sourceDir.empty()) {
+        return rawPath;
+    }
+    std::error_code baseEc;
+    auto canonicalBase = std::filesystem::weakly_canonical(sourceDir, baseEc);
+    if (baseEc || canonicalBase.empty()) {
+        canonicalBase = std::filesystem::absolute(sourceDir, baseEc).lexically_normal();
+    }
+    const std::filesystem::path combined = rawPath.is_absolute()
+        ? rawPath.lexically_normal()
+        : (canonicalBase / rawPath).lexically_normal();
+    const auto isValidRel = [](const std::filesystem::path& rel) {
+        if (rel.empty() || rel.is_absolute()) return false;
+        const auto first = *rel.begin();
+        return first != ".." && first != ".";
+    };
+    const auto lexRel = combined.lexically_relative(canonicalBase);
+    if (!isValidRel(lexRel)) {
+        throw std::runtime_error(
+            "PSA tfun: input path '" + rawPathStr +
+            "' escapes model directory '" + sourceDir.string() + "'");
+    }
+    std::filesystem::path probe = canonicalBase;
+    for (const auto& part : lexRel) {
+        probe /= part;
+        int hops = 0;
+        for (; hops < 16; ++hops) {
+            std::error_code symEc;
+            const auto st = std::filesystem::symlink_status(probe, symEc);
+            if (symEc || !std::filesystem::is_symlink(st)) break;
+            auto linkTarget = std::filesystem::read_symlink(probe, symEc);
+            if (symEc) {
+                throw std::runtime_error(
+                    "PSA tfun: input path '" + rawPathStr +
+                    "' contains unreadable symlink inside '" + sourceDir.string() + "'");
+            }
+            if (!linkTarget.is_absolute()) {
+                linkTarget = probe.parent_path() / linkTarget;
+            }
+            std::error_code targetEc;
+            auto resolvedLink = std::filesystem::weakly_canonical(linkTarget, targetEc);
+            if (targetEc || resolvedLink.empty()) {
+                resolvedLink = linkTarget.lexically_normal();
+            }
+            const auto linkRel = resolvedLink.lexically_relative(canonicalBase);
+            if (linkRel.empty() || linkRel.is_absolute() || *linkRel.begin() == "..") {
+                throw std::runtime_error(
+                    "PSA tfun: input path '" + rawPathStr +
+                    "' escapes model directory '" + sourceDir.string() + "' via symlink");
+            }
+            probe = resolvedLink;
+        }
+        if (hops == 16) {
+            throw std::runtime_error(
+                "PSA tfun: input path '" + rawPathStr + "' exceeds symlink depth limit");
+        }
+    }
+    std::error_code targetEc;
+    auto canonicalTarget = std::filesystem::weakly_canonical(combined, targetEc);
+    if (!targetEc && !canonicalTarget.empty()) {
+        const auto canonRel = canonicalTarget.lexically_relative(canonicalBase);
+        if (!isValidRel(canonRel)) {
+            throw std::runtime_error(
+                "PSA tfun: input path '" + rawPathStr +
+                "' escapes model directory '" + sourceDir.string() + "' via symlink");
+        }
+    }
+    return combined;
 }
 
 ast::Expression materializeTfunExpression(const ast::Expression& expr,
@@ -422,6 +490,12 @@ PsaSimulator::PsaSimulator(const ast::Model& model, const GeneratedNetwork& netw
     if (model_.getEventFormatVersion().has_value()) {
         throw std::runtime_error(ast::kUnsupportedEventExecutionMessage);
     }
+    if (bng::compile::unitMode(model_) != bng::compile::UnitMode::Off) {
+        const double scale = bng::compile::timeUnitToSeconds(model_);
+        if (std::isfinite(scale) && scale > 0.0) {
+            modelTimeScale_ = scale;
+        }
+    }
     compile();
 }
 
@@ -642,6 +716,9 @@ void PsaSimulator::compile() {
         const bool ruleIsTotalRate = bng::compile::isTotalRateReaction(model_, originRuleName);
         crxn.isAbsoluteFlux = bng::compile::isAbsoluteFluxReaction(model_, rxn);
         crxn.isTotalRate = ruleIsTotalRate || crxn.isAbsoluteFlux;
+        const bool suppressUnitConv =
+            crxn.isTotalRate ||
+            bng::compile::suppressesCompartmentUnitConversion(model_, rxn);
 
         if (crxn.isAbsoluteFlux) {
             std::optional<ast::Expression> expression = rxn.getRateExpression();
@@ -663,18 +740,19 @@ void PsaSimulator::compile() {
             }
         }
 
-        // Match OdeIntegrator, NetWriter, and BNG3 TotalRate convention:
-        // TotalRate omits both symmetry factor and compartment 1/V conversion.
+        // Per BNG3 TotalRate contract (NetWriter / OdeIntegrator /
+        // test_engine_network_factor_agreement), TotalRate omits both the
+        // reaction-center symmetry factor and compartment unit conversion.
         double prefactor = 1.0;
-        if (!crxn.isTotalRate) {
-            if (hasCompartments) {
-                const auto unitFactor =
-                    bng::io::NetWriter::computeUnitConversionFactor(
-                        rxn, model_, network_);
-                if (unitFactor.has_value()) {
-                    prefactor *= *unitFactor;
-                }
+        if (!suppressUnitConv) {
+            const auto unitFactor =
+                bng::io::NetWriter::computeUnitConversionFactor(
+                    rxn, model_, network_);
+            if (unitFactor.has_value()) {
+                prefactor *= *unitFactor;
             }
+        }
+        if (!crxn.isTotalRate) {
             prefactor *= rxn.getFactor();
         }
         crxn.statFactor = prefactor;
@@ -739,6 +817,8 @@ void PsaSimulator::compile() {
         PsaRateLawKind detectedKind = PsaRateLawKind::Elementary;
         std::string kwLower;
         std::size_t kwLen = 0;
+        std::vector<ast::Expression> astTypedArgs;
+        std::vector<ast::Expression> astTypedPrefactors;
         if (typedKind.has_value()) {
             switch (*typedKind) {
                 case bng::compile::RateLawKind::Saturation:
@@ -759,7 +839,69 @@ void PsaSimulator::compile() {
                 default:
                     break;
             }
-        } else {
+        }
+        if (detectedKind == PsaRateLawKind::Elementary) {
+            // Inspect multiplicative AST prefactors (e.g. 2*Sat(k,K), c*MM(k,K),
+            // 2*Hill(k,K,2)) when CompiledRateLaw classified the outer expression
+            // as RateLawKind::Expression.
+            auto extractPrefactoredTyped =
+                [&](const auto& self, const ast::Expression& expr) -> bool {
+                if (expr.kind() == ast::ExpressionKind::Function) {
+                    std::string lo = expr.name();
+                    std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) {
+                        return static_cast<char>(std::tolower(c));
+                    });
+                    if (lo == "sat") {
+                        detectedKind = PsaRateLawKind::Saturation;
+                        kwLower = "sat";
+                        kwLen = 3;
+                        astTypedArgs = expr.args();
+                        return true;
+                    }
+                    if (lo == "mm") {
+                        detectedKind = PsaRateLawKind::MichaelisMenten;
+                        kwLower = "mm";
+                        kwLen = 2;
+                        astTypedArgs = expr.args();
+                        return true;
+                    }
+                    if (lo == "hill") {
+                        detectedKind = PsaRateLawKind::Hill;
+                        kwLower = "hill";
+                        kwLen = 4;
+                        astTypedArgs = expr.args();
+                        return true;
+                    }
+                    return false;
+                }
+                if (expr.kind() == ast::ExpressionKind::Unary &&
+                    expr.name() == "+" && expr.args().size() == 1) {
+                    return self(self, expr.args().front());
+                }
+                if (expr.kind() == ast::ExpressionKind::Binary &&
+                    expr.name() == "*" && expr.args().size() == 2) {
+                    if (self(self, expr.args()[1])) {
+                        astTypedPrefactors.push_back(expr.args()[0]);
+                        return true;
+                    }
+                    if (self(self, expr.args()[0])) {
+                        astTypedPrefactors.push_back(expr.args()[1]);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            std::optional<ast::Expression> prefactorCandidate = rxn.getRateExpression();
+            if (!prefactorCandidate.has_value()) {
+                try {
+                    prefactorCandidate = parser::parseExpression(rawRateLaw);
+                } catch (...) {}
+            }
+            if (prefactorCandidate.has_value()) {
+                extractPrefactoredTyped(extractPrefactoredTyped, *prefactorCandidate);
+            }
+        }
+        if (detectedKind == PsaRateLawKind::Elementary) {
             std::string tail;
             double strippedFactor = 1.0;
             if (stripTypedRateLawPrefactor(rawRateLaw, strippedFactor, tail)) {
@@ -797,7 +939,34 @@ void PsaSimulator::compile() {
             if (leadingTypedFactor != 1.0) {
                 crxn.statFactor *= leadingTypedFactor;
             }
-            auto argExprs = extractTypedRateLawArgs(rxn, effectiveRawRateLaw, kwLower, kwLen);
+            bool prefactorUsesObs = false;
+            std::optional<ast::Expression> dynamicPrefactorExpr;
+            for (const auto& prefExpr : astTypedPrefactors) {
+                if (expressionDependsOnTime(prefExpr, model_, functionEvaluator_, tIsUserSymbol_)) {
+                    throw std::runtime_error(
+                        "PSA does not support explicitly time-dependent rate laws");
+                }
+                auto expandedPref = materializeTfunExpression(
+                    functionEvaluator_.expandFunctions(prefExpr), sourceDir_);
+                if (expressionUsesObservableImpl(expandedPref, obsNames)) {
+                    prefactorUsesObs = true;
+                    dynamicPrefactorExpr = dynamicPrefactorExpr.has_value()
+                        ? ast::Expression::binary("*", std::move(*dynamicPrefactorExpr),
+                                                  std::move(expandedPref))
+                        : std::move(expandedPref);
+                } else {
+                    const double prefVal =
+                        functionEvaluator_.evaluate(expandedPref, paramResolver);
+                    if (!std::isfinite(prefVal)) {
+                        throw std::runtime_error(
+                            "PSA encountered a non-finite prefactor on " + kwLower + " rate law");
+                    }
+                    crxn.statFactor *= prefVal;
+                }
+            }
+            auto argExprs = !astTypedArgs.empty()
+                ? std::move(astTypedArgs)
+                : extractTypedRateLawArgs(rxn, effectiveRawRateLaw, kwLower, kwLen);
             const bool isMM = (detectedKind == PsaRateLawKind::MichaelisMenten);
             const bool isHill = (detectedKind == PsaRateLawKind::Hill);
             if (argExprs.empty()) {
@@ -809,11 +978,14 @@ void PsaSimulator::compile() {
                 throw std::runtime_error(
                     "PSA encountered a " + kwLower + " rate law without reactants");
             }
-            if (isMM && argExprs.size() == 2 && crxn.reactantIndices.size() >= 2 &&
-                crxn.reactantIndices[0] == crxn.reactantIndices[1]) {
-                throw std::runtime_error(
-                    "MM(kcat,Km) with identical substrate and enzyme reactants is unsupported; "
-                    "canonical BioNetGen rejects this rate-law configuration");
+            if (isMM && argExprs.size() == 2 && crxn.reactantIndices.size() >= 2) {
+                for (std::size_t ri = 1; ri < crxn.reactantIndices.size(); ++ri) {
+                    if (crxn.reactantIndices[0] == crxn.reactantIndices[ri]) {
+                        throw std::runtime_error(
+                            "MM(kcat,Km) with identical substrate and enzyme reactants is unsupported; "
+                            "canonical BioNetGen rejects this rate-law configuration");
+                    }
+                }
             }
             if (isHill && argExprs.size() < 2) {
                 throw std::runtime_error("PSA Hill rate law requires at least 2 arguments");
@@ -822,7 +994,7 @@ void PsaSimulator::compile() {
                 throw std::runtime_error("PSA MM rate law requires at least 2 arguments");
             }
 
-            bool anyUsesObs = false;
+            bool anyUsesObs = prefactorUsesObs;
             std::vector<ast::Expression> expandedArgs;
             expandedArgs.reserve(argExprs.size());
             for (const auto& argExpr : argExprs) {
@@ -840,6 +1012,9 @@ void PsaSimulator::compile() {
 
             crxn.rateLawKind = detectedKind;
             crxn.usesObservables = anyUsesObs;
+            if (dynamicPrefactorExpr.has_value()) {
+                crxn.functionalExpr = std::move(*dynamicPrefactorExpr);
+            }
             if (anyUsesObs) {
                 crxn.rateLawArgExprs = std::move(expandedArgs);
                 crxn.rateConstant = std::numeric_limits<double>::quiet_NaN();
@@ -1351,7 +1526,14 @@ bool PsaSimulator::updateConcentrationsPsa(std::size_t irxn,
     // Loop over reactants: decrease by s
     for (const auto ri : rxn.reactantIndices) {
         if (fixedSpecies_[ri] == 0u) {
-            state[ri] -= s;
+            const double prev = state[ri];
+            const double next = prev - s;
+            if (s > 0.0 && prev > 0.0 && next == prev) {
+                throw std::runtime_error(
+                    "PSA discrete population exceeds floating-point precision for "
+                    "step size s; cannot decrement without stagnation");
+            }
+            state[ri] = next;
             if (state[ri] < 0.0) {
                 state[ri] = 0.0;  // Guard against floating-point rounding only
             }
@@ -1460,9 +1642,13 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         }
     }
 
-    // Seed RNG
+    // Seed RNG: resume SimulationSession RNG across continue=>1 phases when
+    // no explicit new seed is supplied (matching OdeIntegrator::integrateSSA).
+    auto session = network_.snapshotSimulationSession();
     std::mt19937_64 rng;
-    if (opts.seed > 0) {
+    if (opts.continueSimulation && opts.seed == 0 && session.rngInitialized) {
+        rng = session.rng;
+    } else if (opts.seed > 0) {
         rng.seed(opts.seed);
     } else {
         std::random_device rd;
@@ -1499,7 +1685,7 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         }
     }
 
-    double evalTime = opts.tStart;
+    double evalTime = opts.tStart / modelTimeScale_;
     const auto dynResolver = [&](const std::string& name) -> double {
         if (name == "time" || (name == "t" && !tIsUserSymbol_)) {
             return evalTime;
@@ -1508,7 +1694,7 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         if (obsIt != obsNameToIndex.end()) {
             return currentObs[obsIt->second];
         }
-        return model_.getParameters().evaluate(name);
+        return model_.getParameters().evaluate(name, evalTime);
     };
 
     auto populateResultFunctions = [&](OdeResult& out) {
@@ -1516,7 +1702,7 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         if (resultFunctions.empty()) return;
         for (std::size_t step = 0; step < out.timePoints.size(); ++step) {
             currentObs = out.observables[step];
-            evalTime = out.timePoints[step];
+            evalTime = out.timePoints[step] / modelTimeScale_;
             auto& fnValues = out.functions[step];
             fnValues.clear();
             fnValues.reserve(resultFunctions.size());
@@ -1535,10 +1721,22 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         }
     };
 
-    // Initialize concentration array and round to nearest integer
+    // Initialize concentration array: round discrete participating species to
+    // nearest integer while preserving fractional constant/spectator species
+    // used only in functional rates (matching OdeIntegrator::integrateSSA).
+    std::vector<bool> participatesInPsa(nSpecies_, false);
+    for (const auto& rxn : compiledRxns_) {
+        for (const auto idx : rxn.reactantIndices) {
+            if (idx < nSpecies_) participatesInPsa[idx] = true;
+        }
+        for (const auto idx : rxn.productIndices) {
+            if (idx < nSpecies_) participatesInPsa[idx] = true;
+        }
+    }
     std::vector<double> c(nSpecies_);
     for (std::size_t i = 0; i < nSpecies_; ++i) {
-        c[i] = std::round(network_.species.get(i).getAmount());
+        const double raw = network_.species.get(i).getAmount();
+        c[i] = participatesInPsa[i] ? std::round(raw) : raw;
     }
     if (hasFunctional || stopIfExpr.has_value()) {
         updateObservables(c, currentObs);
@@ -1549,9 +1747,9 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         if (refreshObs) {
             updateObservables(c, currentObs);
         }
-        evalTime = checkTime;
+        evalTime = checkTime / modelTimeScale_;
         try {
-            return functionEvaluator_.evaluate(*stopIfExpr, dynResolver, checkTime) != 0.0;
+            return functionEvaluator_.evaluate(*stopIfExpr, dynResolver, evalTime) != 0.0;
         } catch (const std::exception& error) {
             throw std::runtime_error(
                 "Failed to evaluate stop_if expression '" +
@@ -1565,6 +1763,17 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
             return rxnRateScaled(rxnIdx, c, poplevel, pScaleChecker, rxnScaling);
         }
         if (rxn.rateLawKind != PsaRateLawKind::Elementary) {
+            double effStatFactor = rxn.statFactor;
+            if (rxn.functionalExpr.has_value()) {
+                const double prefVal =
+                    functionEvaluator_.evaluate(*rxn.functionalExpr, dynResolver);
+                if (!std::isfinite(prefVal)) {
+                    throw std::runtime_error(
+                        "PSA produced a non-finite functional prefactor for reaction " +
+                        std::to_string(rxnIdx + 1));
+                }
+                effStatFactor *= prefVal;
+            }
             std::vector<double> evalArgs;
             evalArgs.reserve(rxn.rateLawArgExprs.size());
             for (const auto& argExpr : rxn.rateLawArgExprs) {
@@ -1577,7 +1786,7 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
                 evalArgs.push_back(v);
             }
             return computeScaledTypedPropensity(
-                rxn.statFactor, rxn.reactantIndices, rxn.reactantOffsets,
+                effStatFactor, rxn.reactantIndices, rxn.reactantOffsets,
                 rxn.reactantMultiplicities, rxn.productIndices,
                 fixedSpecies_, c, evalArgs, static_cast<int>(rxn.rateLawKind),
                 poplevel, pScaleChecker, rxnScaling);
@@ -1627,30 +1836,58 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
     result.timePoints.reserve(targetTimes.size());
     result.concentrations.reserve(targetTimes.size());
 
-    double t = opts.tStart;
+    // Advance the simulation clock in relative elapsed coordinates [0, totalSpan]
+    // so large absolute clock origins (e.g. t_start = 1e14 where dt < ulp(t_start))
+    // never freeze output intervals into ULP staircases.
+    const double tOrigin = opts.tStart;
+    const double totalSpan = std::max(0.0, opts.tEnd - opts.tStart);
+    std::vector<double> targetElapsed(targetTimes.size(), 0.0);
+    if (opts.sampleTimes.empty() && targetTimes.size() > 1) {
+        const std::size_t nIntervals = targetTimes.size() - 1;
+        for (std::size_t i = 0; i < targetTimes.size(); ++i) {
+            targetElapsed[i] = (i == nIntervals)
+                ? totalSpan
+                : (totalSpan * static_cast<double>(i) / static_cast<double>(nIntervals));
+        }
+    } else {
+        for (std::size_t i = 0; i < targetTimes.size(); ++i) {
+            targetElapsed[i] = std::max(0.0, targetTimes[i] - tOrigin);
+        }
+    }
+    double elapsed = 0.0;
 
     // Determine max simulation steps
-    const double maxStep = (opts.maxSimStepsSpecified || opts.maxSimSteps > 0)
+    const bool hasMaxStepLimit = (opts.maxSimStepsSpecified || opts.maxSimSteps > 0);
+    const double maxStep = hasMaxStepLimit
         ? static_cast<double>(opts.maxSimSteps)
         : std::numeric_limits<double>::max();
 
     double nSteps = 0.0;
+    std::size_t psaStepCounter = 0;
+    std::size_t stagnantTimeSteps = 0;
+    std::size_t stagnantProgressWindows = 0;
+    double lastProgressCheckElapsed = 0.0;
     bool hitMaxSteps = false;
     bool hitStopCondition = false;
 
-    if (stopIfExpr.has_value() && stopConditionMet(t, false)) {
-        result.timePoints.push_back(t);
+    if ((stopIfExpr.has_value() && stopConditionMet(tOrigin, false)) ||
+        (opts.maxSimStepsSpecified && opts.maxSimSteps == 0)) {
+        result.timePoints.push_back(tOrigin);
         result.concentrations.push_back(c);
         result.observables.resize(1);
         updateObservables(c, result.observables[0]);
         populateResultFunctions(result);
+        session.rng = rng;
+        session.rngInitialized = true;
+        network_.replaceSimulationSession(std::move(session));
         return result;
     }
 
     // === MAIN SIMULATION LOOP (adaptive_scaling_network) ===
     for (std::size_t step = 0; step < targetTimes.size(); ++step) {
         const double outputTime = targetTimes[step];
-        double tRemain = outputTime - t;
+        const double outputElapsed = targetElapsed[step];
+        double tRemain = outputElapsed - elapsed;
 
         while (tRemain > 0.0) {
             // Check maxStep limit
@@ -1673,13 +1910,28 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
             while (rnd == 0.0 || rnd == 1.0) {
                 rnd = uniform(rng);
             }
-            double tau = -std::log(rnd) / aTot;
+            const double tau = -std::log(rnd) / aTot;
+            if (!std::isfinite(tau)) {
+                throw std::runtime_error(
+                    "PSA waiting time became non-finite due to extreme propensity");
+            }
 
+            const double prevRemain = tRemain;
             tRemain -= tau;
 
             // Don't fire the next reaction if it occurs past the current
             // integration endpoint
             if (tRemain < 0.0) break;
+
+            if (tRemain >= prevRemain) {
+                if (++stagnantTimeSteps >= 1024) {
+                    throw std::runtime_error(
+                        "PSA time stagnation detected: reaction waiting time is below "
+                        "floating-point clock precision");
+                }
+            } else {
+                stagnantTimeSteps = 0;
+            }
 
             // Select next reaction to fire
             std::size_t irxn = selectNextRxn(propensityTree, rng);
@@ -1704,13 +1956,29 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
             // Fire reaction by updating concentrations (PSA version)
             (void)updateConcentrationsPsa(irxn, c, s);
             nSteps += 1.0;
+            ++psaStepCounter;
+
+            const double curElapsed = outputElapsed - tRemain;
+            if (!hasMaxStepLimit && (psaStepCounter % 100000) == 0) {
+                const double progress = curElapsed - lastProgressCheckElapsed;
+                lastProgressCheckElapsed = curElapsed;
+                if (progress <= 0.0 || (totalSpan > 0.0 && progress < totalSpan * 1e-12)) {
+                    if (++stagnantProgressWindows >= 10) {
+                        throw std::runtime_error(
+                            "PSA progress stagnation detected: elapsed time advance is "
+                            "negligible relative to simulation horizon");
+                    }
+                } else {
+                    stagnantProgressWindows = 0;
+                }
+            }
 
             // Update observables before refreshing functional rates / stop_if
             if (hasFunctional || stopIfExpr.has_value()) {
                 updateObservables(c, currentObs);
             }
 
-            if (stopIfExpr.has_value() && stopConditionMet(outputTime - tRemain, false)) {
+            if (stopIfExpr.has_value() && stopConditionMet(tOrigin + curElapsed, false)) {
                 hitStopCondition = true;
                 break;
             }
@@ -1744,31 +2012,24 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         }
 
         if (hitMaxSteps || hitStopCondition) {
-            t = outputTime - std::max(0.0, tRemain);
+            elapsed = outputElapsed - std::max(0.0, tRemain);
         } else {
-            t = outputTime;
+            elapsed = outputElapsed;
         }
+        const double recordTime =
+            (hitMaxSteps || hitStopCondition) ? (tOrigin + elapsed) : outputTime;
 
         // Record state at this output time
-        result.timePoints.push_back(
-            hitMaxSteps || hitStopCondition ? t : outputTime);
+        result.timePoints.push_back(recordTime);
         result.concentrations.push_back(c);
 
         if (!hitStopCondition && stopIfExpr.has_value() &&
-            stopConditionMet(t, !hasFunctional)) {
+            stopConditionMet(recordTime, !hasFunctional)) {
             hitStopCondition = true;
         }
 
         if (hitMaxSteps || hitStopCondition) {
             break;
-        }
-    }
-
-    // Fill remaining output points if we hit maxStep (stop_if ends at the stop point)
-    if (!hitStopCondition) {
-        while (result.timePoints.size() < targetTimes.size()) {
-            result.timePoints.push_back(result.timePoints.back());
-            result.concentrations.push_back(c);
         }
     }
 
@@ -1778,6 +2039,10 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         updateObservables(result.concentrations[step], result.observables[step]);
     }
     populateResultFunctions(result);
+
+    session.rng = rng;
+    session.rngInitialized = true;
+    network_.replaceSimulationSession(std::move(session));
 
     return result;
 }

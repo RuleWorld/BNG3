@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,6 +52,8 @@ public:
         // Optional (target_observable, residual_expression) algebraic DAE
         // constraints attached to the model (e.g. from SBML algebraicRule).
         std::vector<std::pair<std::string, std::string>> algebraicRules;
+        // Optional base directory for resolving relative tfun() file paths.
+        std::filesystem::path tfunBaseDir;
     };
 
     static std::string write(
@@ -162,7 +166,8 @@ private:
         const ast::Model& model,
         const engine::GeneratedNetwork& network,
         const std::string& indent,
-        const SymbolIds& symbolIds);
+        const SymbolIds& symbolIds,
+        const std::optional<ast::Expression>& derivedRateOverride = std::nullopt);
 };
 
 } // namespace bng::io

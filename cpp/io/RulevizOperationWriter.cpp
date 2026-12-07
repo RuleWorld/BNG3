@@ -4,6 +4,25 @@
 
 namespace bng::io {
 
+namespace {
+std::string escapeGmlString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '"') {
+            out += "&quot;";
+        } else if (c == '&') {
+            out += "&amp;";
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+} // namespace
+
 RulevizOperationWriter::OperationGraph RulevizOperationWriter::build(const ast::Model& model) {
     OperationGraph graph;
     int nextId = 0;
@@ -82,7 +101,7 @@ std::string RulevizOperationWriter::toGML(const OperationGraph& graph) {
     for (const auto& rn : graph.ruleNodes) {
         gml << "  node [\n";
         gml << "    id " << rn.id << "\n";
-        gml << "    label \"" << rn.label << "\"\n";
+        gml << "    label \"" << escapeGmlString(rn.label) << "\"\n";
         gml << "    type \"rule\"\n";
         gml << "    graphics [\n";
         gml << "      type \"roundrectangle\"\n";
@@ -95,9 +114,9 @@ std::string RulevizOperationWriter::toGML(const OperationGraph& graph) {
     for (const auto& on : graph.operationNodes) {
         gml << "  node [\n";
         gml << "    id " << on.id << "\n";
-        gml << "    label \"" << on.label << "\"\n";
+        gml << "    label \"" << escapeGmlString(on.label) << "\"\n";
         gml << "    type \"operation\"\n";
-        gml << "    opType \"" << on.opType << "\"\n";
+        gml << "    opType \"" << escapeGmlString(on.opType) << "\"\n";
         gml << "    graphics [\n";
 
         // Color-code by operation type

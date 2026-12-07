@@ -580,21 +580,25 @@ NFcore::Transformation * TransformationFactory::genDecrementPopulationTransform(
 
 ///////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////
-MoveTransformation::MoveTransformation(Compartment * newCompartment, bool moveConnected) :
+MoveTransformation::MoveTransformation(Compartment * newCompartment, bool moveConnected,
+		bool speciesLevelSurfaceTransport) :
 	Transformation(TransformationFactory::MOVE)
 {
 	this->newCompartment = newCompartment;
 	this->moveConnected = moveConnected;
+	this->speciesLevelSurfaceTransport = speciesLevelSurfaceTransport;
 	this->tm = NULL;
 	this->reactantIndex = -1;
 }
 
 MoveTransformation::MoveTransformation(Compartment * newCompartment, TemplateMolecule * tm, bool moveConnected,
-		int reactantIndex, const vector<int> &excludedMappingIndices) :
+		int reactantIndex, const vector<int> &excludedMappingIndices,
+		bool speciesLevelSurfaceTransport) :
 	Transformation(TransformationFactory::MOVE)
 {
 	this->newCompartment = newCompartment;
 	this->moveConnected = moveConnected;
+	this->speciesLevelSurfaceTransport = speciesLevelSurfaceTransport;
 	this->tm = tm;
 	this->reactantIndex = reactantIndex;
 	this->excludedMappingIndices = excludedMappingIndices;
@@ -647,9 +651,52 @@ static void collectConnectedMoveCargo(
 	}
 }
 
+static void applyPopulationCompartmentMove(Molecule *primaryMol, Compartment *newCompartment)
+{
+	if (!primaryMol || !primaryMol->isPopulationType()) return;
+	Compartment *sourceCompartment = primaryMol->getCompartment();
+	if (sourceCompartment == newCompartment) return;
+	MoleculeType *mt = primaryMol->getMoleculeType();
+	if (!mt) return;
+	const int nComps = mt->getNumOfComponents();
+	Molecule *destMol = nullptr;
+	for (int i = 0; i < mt->getMoleculeCount(); ++i) {
+		Molecule *cand = mt->getMolecule(i);
+		if (!cand || !cand->isAlive() || cand->getCompartment() != newCompartment) continue;
+		bool statesMatch = true;
+		for (int c = 0; c < nComps; ++c) {
+			if (cand->getComponentState(c) != primaryMol->getComponentState(c)) {
+				statesMatch = false;
+				break;
+			}
+		}
+		if (statesMatch) {
+			destMol = cand;
+			break;
+		}
+	}
+	if (destMol == nullptr) {
+		destMol = mt->genDefaultMolecule(newCompartment);
+		for (int c = 0; c < nComps; ++c) {
+			destMol->setComponentState(c, primaryMol->getComponentState(c));
+		}
+		destMol->setPopulation(0);
+		mt->addMoleculeToRunningSystem(destMol);
+	}
+	primaryMol->decrementPopulation();
+	destMol->removeFromObservables();
+	destMol->incrementPopulation();
+	destMol->addToObservables();
+	mt->updateRxnMembership(destMol);
+}
+
 void MoveTransformation::apply(Mapping *m, MappingSet **ms)
 {
     Molecule *primaryMol = m->getMolecule();
+    if (primaryMol && primaryMol->isPopulationType()) {
+        applyPopulationCompartmentMove(primaryMol, newCompartment);
+        return;
+    }
     Compartment *sourceCompartment = primaryMol->getCompartment();
     primaryMol->setCompartment(newCompartment);
 
@@ -680,6 +727,15 @@ void MoveTransformation::apply(Mapping *m, MappingSet **ms)
 void MoveTransformation::apply(Mapping *m, MappingSet **ms, string &logstr)
 {
     Molecule *primaryMol = m->getMolecule();
+    if (primaryMol && primaryMol->isPopulationType()) {
+        applyPopulationCompartmentMove(primaryMol, newCompartment);
+        if (!logstr.empty()) {
+            logstr += " [\"Move\","
+                + to_string(primaryMol->getUniqueID())
+                + ",\"" + (newCompartment ? newCompartment->getId() : "") + "\"],\n";
+        }
+        return;
+    }
     Compartment *sourceCompartment = primaryMol->getCompartment();
     primaryMol->setCompartment(newCompartment);
 

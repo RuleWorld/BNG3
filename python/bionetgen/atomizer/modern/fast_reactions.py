@@ -56,7 +56,13 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .math_builtins import evaluate_math_builtin, format_number
-from .types import SBMLModel, SBMLReaction, SBMLSpecies, standardize_name
+from .types import (
+    SBMLModel,
+    SBMLReaction,
+    SBMLSpecies,
+    is_ghost_empty_set,
+    standardize_name,
+)
 from .helpers import clone_ast
 
 
@@ -99,13 +105,13 @@ def lower_fast_reactions(model: SBMLModel) -> Dict[str, FastReactionOutcome]:
         return {}
     outcomes: Dict[str, FastReactionOutcome] = {}
     reduced: List[str] = []
-    shared = _shared_fast_species(fast)
+    shared = _shared_fast_species(fast, model)
 
     # First attempt coupled reversible linear fast subsystems (connected
     # components of >= 2 fast reactions sharing species).
     handled_coupled: set[str] = set()
     if shared:
-        for component in _fast_reaction_components(fast):
+        for component in _fast_reaction_components(fast, model):
             if len(component) < 2:
                 continue
             if any(_reaction_id_is_referenced(model, rxn.id) for rxn in component):
@@ -134,13 +140,14 @@ def lower_fast_reactions(model: SBMLModel) -> Dict[str, FastReactionOutcome]:
 
 def _fast_reaction_components(
     fast: Sequence[SBMLReaction],
+    model: Optional[SBMLModel] = None,
 ) -> List[List[SBMLReaction]]:
     """Partition fast reactions into connected components by shared species."""
 
     by_id = {reaction.id: reaction for reaction in fast}
     species_to_rxns: Dict[str, List[str]] = {}
     for reaction in fast:
-        for sid in _reaction_species_ids(reaction):
+        for sid in _reaction_species_ids(reaction, model):
             species_to_rxns.setdefault(sid, []).append(reaction.id)
     visited: set[str] = set()
     components: List[List[SBMLReaction]] = []
@@ -153,7 +160,7 @@ def _fast_reaction_components(
         while queue:
             current = queue.pop(0)
             comp_ids.append(current)
-            for sid in _reaction_species_ids(by_id[current]):
+            for sid in _reaction_species_ids(by_id[current], model):
                 for neighbor in species_to_rxns.get(sid, ()):
                     if neighbor not in visited:
                         visited.add(neighbor)
@@ -162,7 +169,10 @@ def _fast_reaction_components(
     return components
 
 
-def _shared_fast_species(fast: Sequence[SBMLReaction]) -> Dict[str, List[str]]:
+def _shared_fast_species(
+    fast: Sequence[SBMLReaction],
+    model: Optional[SBMLModel] = None,
+) -> Dict[str, List[str]]:
     """Return the species more than one fast reaction converts.
 
     Two fast reactions that share a species describe one fast subsystem, and
@@ -172,7 +182,7 @@ def _shared_fast_species(fast: Sequence[SBMLReaction]) -> Dict[str, List[str]]:
 
     owners: Dict[str, List[str]] = {}
     for reaction in fast:
-        for identifier in _reaction_species_ids(reaction):
+        for identifier in _reaction_species_ids(reaction, model):
             owners.setdefault(identifier, []).append(reaction.id)
     return {
         identifier: reactions
@@ -181,11 +191,13 @@ def _shared_fast_species(fast: Sequence[SBMLReaction]) -> Dict[str, List[str]]:
     }
 
 
-def _reaction_species_ids(reaction: SBMLReaction) -> Tuple[str, ...]:
+def _reaction_species_ids(
+    reaction: SBMLReaction, model: Optional[SBMLModel] = None
+) -> Tuple[str, ...]:
     return tuple(
         reference.species
         for reference in [*reaction.reactants, *reaction.products]
-        if reference.species and reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     )
 
 
@@ -263,17 +275,17 @@ def _reduce_fast_reaction(
     reactants = [
         reference
         for reference in reaction.reactants
-        if reference.species and reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     ]
     products = [
         reference
         for reference in reaction.products
-        if reference.species and reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     ]
     if (len(reactants) == 2 and len(products) == 1) or (
         len(reactants) == 1 and len(products) == 2
     ):
-        for identifier in _reaction_species_ids(reaction):
+        for identifier in _reaction_species_ids(reaction, model):
             owners = shared.get(identifier)
             if owners:
                 others = ", ".join(f'"{owner}"' for owner in owners)
@@ -289,7 +301,7 @@ def _reduce_fast_reaction(
             model, reaction, products, reactants[0], dissociation=True
         )
     if len(reactants) == 2 and len(products) == 2:
-        for identifier in _reaction_species_ids(reaction):
+        for identifier in _reaction_species_ids(reaction, model):
             owners = shared.get(identifier)
             if owners:
                 others = ", ".join(f'"{owner}"' for owner in owners)
@@ -1115,10 +1127,10 @@ def _reduce_coupled_linear_fast_component(
         if rxn.multi_intra_species:
             return None
         reactants = [
-            ref for ref in rxn.reactants if ref.species and ref.species != "EmptySet"
+            ref for ref in rxn.reactants if not is_ghost_empty_set(ref.species, model)
         ]
         products = [
-            ref for ref in rxn.products if ref.species and ref.species != "EmptySet"
+            ref for ref in rxn.products if not is_ghost_empty_set(ref.species, model)
         ]
         if len(reactants) != 1 or len(products) != 1:
             return None
@@ -1184,8 +1196,16 @@ def _reduce_coupled_linear_fast_component(
     index_of = {sid: idx for idx, sid in enumerate(species_ids)}
     generator = [[0.0] * n for _ in range(n)]
     for rxn in component:
-        r_sid = next(ref.species for ref in rxn.reactants if ref.species != "EmptySet")
-        p_sid = next(ref.species for ref in rxn.products if ref.species != "EmptySet")
+        r_sid = next(
+            ref.species
+            for ref in rxn.reactants
+            if not is_ghost_empty_set(ref.species, model)
+        )
+        p_sid = next(
+            ref.species
+            for ref in rxn.products
+            if not is_ghost_empty_set(ref.species, model)
+        )
         expr = _parse_expression(_kinetic_law_math(rxn))
         if expr is None:
             return None
@@ -1888,7 +1908,7 @@ def _reduce_to_balance(
         participants = [
             reference.species
             for reference in [*other.reactants, *other.products]
-            if reference.species and reference.species != "EmptySet"
+            if not is_ghost_empty_set(reference.species, model)
         ]
         if not participants or not set(participants) <= {pinned_id, other_id}:
             continue

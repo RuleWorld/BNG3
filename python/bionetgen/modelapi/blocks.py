@@ -241,7 +241,8 @@ class ParameterBlock(ModelBlock):
                         )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -371,7 +372,8 @@ class ObservableBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -416,7 +418,8 @@ class SpeciesBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -468,7 +471,8 @@ class MoleculeTypeBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -513,7 +517,8 @@ class FunctionBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -563,7 +568,8 @@ class RuleBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -777,7 +783,8 @@ class EnergyPatternBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -836,7 +843,8 @@ class PopulationMapBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:

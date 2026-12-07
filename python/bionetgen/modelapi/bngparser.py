@@ -1,3 +1,4 @@
+import os
 from tempfile import TemporaryFile
 
 from bionetgen.core.exc import BNGParseError, BNGModelError
@@ -188,6 +189,8 @@ class BNGParser:
             # be done if we don't have anything left
             if len(action_list) == 0:
                 block.add_action(atype, {})
+                if atype in self.alist.square_braces and block.items:
+                    block.items[-1]._use_square_braces = False
                 continue
             # argument parsing
             if atype in self.alist.no_setter_syntax:
@@ -200,12 +203,16 @@ class BNGParser:
                     )
                     continue
             elif atype in self.alist.square_braces:
-                if len(action_list) > 0 and action_list[0] == "[":
+                has_brackets = len(action_list) > 0 and action_list[0] == "["
+                if has_brackets:
                     action_list = action_list[1:-1]
                 arg_dict = {}
                 for arg in action_list:
-                    arg_dict[arg] = None
+                    if arg != ",":
+                        arg_dict[arg] = None
                 block.add_action(atype, arg_dict)
+                if block.items:
+                    block.items[-1]._use_square_braces = has_brackets
                 continue
             elif atype in self.alist.normal_types:
                 if len(action_list) > 0 and action_list[0] == "{":
@@ -326,7 +333,11 @@ class BNGParser:
         model_obj.xml_dict = xml_dict
         first_key = list(xml_dict.keys())[0]
         xml_model = xml_dict[first_key]["model"]
-        model_obj.model_name = xml_model["@id"]
+        raw_id = str(xml_model.get("@id") or "model").strip()
+        safe_id = os.path.basename(raw_id.replace("\\", "/").replace("\x00", ""))
+        if not safe_id or safe_id in {".", ".."}:
+            safe_id = "model"
+        model_obj.model_name = safe_id
         for listkey in xml_model.keys():
             if listkey == "ListOfParameters":
                 param_list = xml_model[listkey]

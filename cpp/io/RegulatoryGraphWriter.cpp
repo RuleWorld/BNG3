@@ -11,6 +11,25 @@
 
 namespace bng::io {
 
+namespace {
+std::string escapeGmlString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '"') {
+            out += "&quot;";
+        } else if (c == '&') {
+            out += "&amp;";
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+} // namespace
+
 RegulatoryGraphWriter::RegulatoryGraph RegulatoryGraphWriter::build(
     const compile::CompiledModel& model, const engine::GeneratedNetwork& network) {
 
@@ -115,7 +134,7 @@ std::string RegulatoryGraphWriter::toGML(const RegulatoryGraph& graph) {
     for (std::size_t i = 0; i < graph.ruleNames.size(); ++i) {
         gml << "  node [\n";
         gml << "    id " << nodeId << "\n";
-        gml << "    label \"" << graph.ruleNames[i] << "\"\n";
+        gml << "    label \"" << escapeGmlString(graph.ruleNames[i]) << "\"\n";
         gml << "    isGroup 0\n";
         gml << "    type \"rule\"\n";
         gml << "    graphics [\n";
@@ -131,7 +150,7 @@ std::string RegulatoryGraphWriter::toGML(const RegulatoryGraph& graph) {
     for (std::size_t i = 0; i < graph.observableNames.size(); ++i) {
         gml << "  node [\n";
         gml << "    id " << nodeId << "\n";
-        gml << "    label \"" << graph.observableNames[i] << "\"\n";
+        gml << "    label \"" << escapeGmlString(graph.observableNames[i]) << "\"\n";
         gml << "    isGroup 0\n";
         gml << "    type \"observable\"\n";
         gml << "    graphics [\n";

@@ -758,6 +758,7 @@ void LocalFunction::setInterpolationMethod(string method)
 void LocalFunction::setCounterFromTime(System *s)
 {
 	this->counterVarRefIndex = -1;
+	this->isTimeDependent = true;
 	this->addSystemPointer(s);
 }
 

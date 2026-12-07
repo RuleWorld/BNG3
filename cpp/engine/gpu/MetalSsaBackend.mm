@@ -338,6 +338,12 @@ struct TrajectoryContext {
         float t_lo = 0.0f;
         uint nextOutputTime = 0;
         uint ssaStepCount = 0;
+        uint stagnantTimeSteps = 0;
+        uint stagnantProgressWindows = 0;
+        float lastProgressT = 0.0f;
+        const bool hasExplicitStepCap =
+            (params.maxSimStepsSpecified != 0u || params.maxSimSteps > 0u);
+        const uint kDefaultGpuMaxSimSteps = 50000000u;
 
         // Initial state output
         while (nextOutputTime < params.numOutputPoints && outputTimes[nextOutputTime] <= (t_hi + t_lo) + timeTol) {
@@ -352,9 +358,13 @@ struct TrajectoryContext {
                 ++nextOutputTime;
             }
 
-            if ((params.maxSimStepsSpecified != 0u || params.maxSimSteps > 0u) &&
-                ssaStepCount >= params.maxSimSteps) {
+            if (hasExplicitStepCap && ssaStepCount >= params.maxSimSteps) {
                 break;
+            }
+            if (!hasExplicitStepCap && ssaStepCount >= kDefaultGpuMaxSimSteps) {
+                errorFlags[trajId] = 5u;
+                trajectoryEventCounts[trajId] = ssaStepCount;
+                return;
             }
 
             if (params.hasFunctional != 0u) {
@@ -426,6 +436,29 @@ struct TrajectoryContext {
                 t_hi = duration;
                 t_lo = 0.0f;
                 break;
+            }
+
+            if (next_hi == t_hi && next_lo == t_lo) {
+                if (++stagnantTimeSteps >= 1024u) {
+                    errorFlags[trajId] = 5u;
+                    trajectoryEventCounts[trajId] = ssaStepCount;
+                    return;
+                }
+            } else {
+                stagnantTimeSteps = 0u;
+            }
+            if (!hasExplicitStepCap && ssaStepCount > 0u && (ssaStepCount & 0xFFFFu) == 0u) {
+                float progress = eventTime - lastProgressT;
+                lastProgressT = eventTime;
+                if (progress <= 0.0f || (duration > 0.0f && progress < duration * 1e-10f)) {
+                    if (++stagnantProgressWindows >= 8u) {
+                        errorFlags[trajId] = 5u;
+                        trajectoryEventCounts[trajId] = ssaStepCount;
+                        return;
+                    }
+                } else {
+                    stagnantProgressWindows = 0u;
+                }
             }
 
             while (nextOutputTime < params.numOutputPoints && outputTimes[nextOutputTime] < eventTime - timeTol) {
@@ -1043,6 +1076,11 @@ BatchSsaMetrics MetalSsaBackend::run(const BatchSsaOptions& options) {
                     "Metal backend: runtime functional rate species/observable count exceeded "
                     "float32 exact integer range (2^24) in trajectory " +
                     std::to_string(b) + "; falling back to CPU");
+            }
+            if (errFlags[b] == 5u) {
+                throw std::runtime_error(
+                    "Metal backend: SSA time/progress stagnation or event budget exceeded in trajectory " +
+                    std::to_string(b) + " (reaction rate too stiff for GPU SSA)");
             }
             if (errFlags[b] == 3u) {
                 throw std::runtime_error(

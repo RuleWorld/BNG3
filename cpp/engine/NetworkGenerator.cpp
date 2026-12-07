@@ -15,6 +15,7 @@
 
 #include "compile/LegacyAstLowering.hpp"
 #include "compile/PatternLowering.hpp"
+#include "compile/UnitAnalysis.hpp"
 #include "engine/NetworkRulePlan.hpp"
 #include "io/NetWriter.hpp"
 
@@ -246,14 +247,11 @@ units::Unit itemUnit() {
 units::ConversionContext conversionContext(const compile::CompiledModel& model,
                                            const compile::CompiledSeed& seed) {
     units::ConversionContext context;
-    const auto numberPerQuantity = model.metadata().options.find("NumberPerQuantityUnit");
-    if (numberPerQuantity != model.metadata().options.end()) {
-        try {
-            context.numberPerQuantityUnit = std::stod(numberPerQuantity->second);
-        } catch (...) {
-            throw std::runtime_error(
-                "NumberPerQuantityUnit must be numeric for unit-aware seed conversion");
-        }
+    std::string npqError;
+    if (const auto resolved = compile::resolveNumberPerQuantityUnit(model, &npqError)) {
+        context.numberPerQuantityUnit = *resolved;
+    } else if (!npqError.empty()) {
+        throw std::runtime_error(npqError);
     }
     if (seed.compartmentId.has_value()) {
         const auto& compartment = model.compartments()[seed.compartmentId->value()];

@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -424,8 +426,16 @@ std::string authoredPattern(const SpeciesGraph& pattern) {
 }
 
 std::string extractLeadingScopePrefix(const std::string& patternText) {
-    const std::size_t pos = patternText.find_first_not_of(" \t\r\n");
-    if (pos == std::string::npos || patternText[pos] != '%') return {};
+    std::size_t pos = patternText.find_first_not_of(" \t\r\n");
+    if (pos == std::string::npos) return {};
+    if (patternText[pos] == '{') {
+        const auto closeBrace = patternText.find('}', pos + 1);
+        if (closeBrace != std::string::npos) {
+            pos = patternText.find_first_not_of(" \t\r\n", closeBrace + 1);
+            if (pos == std::string::npos) return {};
+        }
+    }
+    if (patternText[pos] != '%') return {};
     const std::size_t begin = pos + 1;
     if (begin >= patternText.size() ||
         !(std::isalpha(static_cast<unsigned char>(patternText[begin])) ||
@@ -617,6 +627,14 @@ ExpandRuleResult expandRule(
         std::vector<std::string> reverseModifiers;
         reverseModifiers.reserve(rule.getModifiers().size());
         for (const auto& mod : rule.getModifiers()) {
+            std::string lowerMod = mod;
+            std::transform(lowerMod.begin(), lowerMod.end(), lowerMod.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lowerMod == "matchonce") {
+                // Forward reactant MatchOnce never leaks onto the reverse
+                // direction; product-side {MatchOnce} travels on productPatterns.
+                continue;
+            }
             std::string transformed = mod;
             if (mod.find("exclude_reactants") == 0) {
                 transformed.replace(0, 17, "exclude_products");
@@ -665,15 +683,6 @@ ExpandRuleResult expandRule(
         }
         return result;
     }
-
-    const bool ruleHasMatchOnce = std::any_of(
-        rule.getModifiers().begin(), rule.getModifiers().end(),
-        [](const std::string& mod) {
-            std::string lower = mod;
-            std::transform(lower.begin(), lower.end(), lower.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            return lower == "matchonce";
-        });
 
     const auto& reactantPatterns = rule.getReactantPatterns();
     const std::size_t nReactants = reactantPatterns.size();
@@ -743,17 +752,21 @@ ExpandRuleResult expandRule(
             // outside the reaction center are the same transition, so the
             // match count, and with it the child multiplicity below, counts
             // reaction-center images rather than graph automorphisms.
-            auto maps = rule.filterIdenticalByReactionCenter(
+            const bool patMatchOnce = rule.isReactantMatchOnce(ipatt);
+            auto countedMaps = rule.filterIdenticalByReactionCenterWithCounts(
                 ipatt, findAllMaps(patt.getGraph(), sgList[si].getGraph()));
-            const double weight = (ruleHasMatchOnce && maps.size() > 1)
-                ? (1.0 / static_cast<double>(maps.size()))
-                : 1.0;
-            for (auto& m : maps) {
+            std::size_t totalMult = 0;
+            for (const auto& entry : countedMaps) {
+                totalMult += entry.second;
+            }
+            for (auto& [m, mult] : countedMaps) {
                 ReactionRule::EmbeddingResult embed;
                 embed.speciesIndex = si;
                 embed.map = std::move(m);
-                embed.multiplicity = 1;
-                embed.matchOnceWeight = weight;
+                embed.multiplicity = mult;
+                embed.matchOnceWeight = (patMatchOnce && totalMult > 1)
+                    ? (static_cast<double>(mult) / static_cast<double>(totalMult))
+                    : 1.0;
                 rmatches[ipatt].push_back(std::move(embed));
             }
         }
@@ -886,7 +899,7 @@ ExpandRuleResult expandRule(
         std::vector<std::size_t> selfRxnCenterMult(nReactants, 1);
         for (std::size_t i = 0; i < nReactants; ++i) {
             parentWholeDel[i] = rule.deletesWholeReactantPattern(i);
-            if (!parentWholeDel[i] && !ruleHasMatchOnce) {
+            if (!parentWholeDel[i] && !rule.isReactantMatchOnce(i)) {
                 BNGcore::PatternGraph copyGraph;
                 auto cloneMap = cloneGraphInto(reactantPatterns[i].getGraph(), copyGraph);
                 (void)cloneMap;
@@ -926,18 +939,17 @@ ExpandRuleResult expandRule(
                     // wholeSpeciesDeleted skips intra-pattern center checks. Restore the parent's
                     // self-embedding center multiplicity so the refined rate is not divided twice.
                     double selfWholeDelCorrection = 1.0;
-                    if (!ruleHasMatchOnce) {
-                        for (std::size_t i = 0; i < nReactants; ++i) {
-                            if (ruleInstance[i].speciesIndex == static_cast<std::size_t>(-1) &&
-                                !parentWholeDel[i] &&
-                                childRule->deletesWholeReactantPattern(i)) {
-                                selfWholeDelCorrection *= static_cast<double>(selfRxnCenterMult[i]);
-                            }
+                    for (std::size_t i = 0; i < nReactants; ++i) {
+                        if (!rule.isReactantMatchOnce(i) &&
+                            ruleInstance[i].speciesIndex == static_cast<std::size_t>(-1) &&
+                            !parentWholeDel[i] &&
+                            childRule->deletesWholeReactantPattern(i)) {
+                            selfWholeDelCorrection *= static_cast<double>(selfRxnCenterMult[i]);
                         }
                     }
                     double matchOnceScale = 1.0;
-                    if (ruleHasMatchOnce) {
-                        for (std::size_t i = 0; i < nReactants; ++i) {
+                    for (std::size_t i = 0; i < nReactants; ++i) {
+                        if (rule.isReactantMatchOnce(i)) {
                             matchOnceScale *= ruleInstance[i].matchOnceWeight;
                         }
                     }
@@ -971,6 +983,26 @@ ExpandRuleResult expandRule(
                     const Expression factorExpr = Expression::number(factor);
                     const Expression origExpr = rates[0];
 
+                    auto isHoistedNameTaken = [&](const std::string& candidate) -> bool {
+                        if (hybridModel.getParameters().contains(candidate) ||
+                            model.getParameters().contains(candidate)) {
+                            return true;
+                        }
+                        for (const auto& obs : model.getObservables()) {
+                            if (obs.getName() == candidate) return true;
+                        }
+                        for (const auto& obs : hybridModel.getObservables()) {
+                            if (obs.getName() == candidate) return true;
+                        }
+                        for (const auto& fn : model.getFunctions()) {
+                            if (fn.getName() == candidate) return true;
+                        }
+                        for (const auto& fn : hybridModel.getFunctions()) {
+                            if (fn.getName() == candidate) return true;
+                        }
+                        return false;
+                    };
+
                     auto hoistScaledParameter = [&](const Expression& baseExpr) -> Expression {
                         const Expression scaled = Expression::binary("*", factorExpr, baseExpr);
                         if (!expressionCanBeParameter(baseExpr, model)) {
@@ -982,7 +1014,7 @@ ExpandRuleResult expandRule(
                         std::string newParamName;
                         for (int suffix = 1;; ++suffix) {
                             newParamName = baseParamName + "_" + std::to_string(suffix);
-                            if (!hybridModel.getParameters().contains(newParamName)) break;
+                            if (!isHoistedNameTaken(newParamName)) break;
                         }
                         hybridModel.addParameter(Parameter(newParamName, scaled));
                         return Expression::identifier(newParamName);
@@ -1012,7 +1044,7 @@ ExpandRuleResult expandRule(
                             std::string newParamName;
                             for (int suffix = 1;; ++suffix) {
                                 newParamName = baseParamName + "_" + std::to_string(suffix);
-                                if (!hybridModel.getParameters().contains(newParamName)) break;
+                                if (!isHoistedNameTaken(newParamName)) break;
                             }
                             hybridModel.addParameter(Parameter(newParamName, shiftedEa));
                             scaledArgs[1] = Expression::identifier(newParamName);
@@ -1696,11 +1728,68 @@ std::unique_ptr<ReactionRule> restrictRule(
         // filtering happens during rule application.
     }
 
+    // Canonically align split products to productPatterns order so compartment
+    // assignment, include_products/exclude_products filters, and product scope
+    // prefixes always see products[slotIdx] corresponding to rule.getProducts()[slotIdx].
+    if (nProducts > 1 && products.size() >= nProducts) {
+        const std::size_t nG = products.size();
+        auto buildAlignment = [&](bool useSubgraphIso) -> std::optional<std::vector<std::size_t>> {
+            auto moleculeTypes = [](const BNGcore::PatternGraph& graph) {
+                std::vector<std::string> names;
+                for (auto node = graph.begin(); node != graph.end(); ++node) {
+                    if (isMoleculeNode(**node)) names.push_back((*node)->get_type().get_type_name());
+                }
+                std::sort(names.begin(), names.end());
+                return names;
+            };
+            std::vector<std::vector<std::size_t>> candidates(nProducts);
+            for (std::size_t pi = 0; pi < nProducts; ++pi) {
+                const auto patTypes = useSubgraphIso ? std::vector<std::string>{}
+                                                     : moleculeTypes(productPatterns[pi].getGraph());
+                for (std::size_t gi = 0; gi < nG; ++gi) {
+                    const bool ok = useSubgraphIso
+                        ? hasSubgraphIso(productPatterns[pi].getGraph(), products[gi].getGraph())
+                        : (moleculeTypes(products[gi].getGraph()) == patTypes);
+                    if (ok) candidates[pi].push_back(gi);
+                }
+            }
+            std::vector<std::size_t> matched(nProducts, nG);
+            std::vector<bool> used(nG, false);
+            std::function<bool(std::size_t)> backtrack = [&](std::size_t pi) -> bool {
+                if (pi == nProducts) return true;
+                for (const std::size_t gi : candidates[pi]) {
+                    if (used[gi]) continue;
+                    used[gi] = true;
+                    matched[pi] = gi;
+                    if (backtrack(pi + 1)) return true;
+                    used[gi] = false;
+                }
+                return false;
+            };
+            if (backtrack(0)) return matched;
+            return std::nullopt;
+        };
+        auto alignment = buildAlignment(true);
+        if (!alignment) alignment = buildAlignment(false);
+        if (alignment) {
+            std::vector<SpeciesGraph> ordered;
+            ordered.reserve(nG);
+            std::vector<bool> used(nG, false);
+            for (std::size_t pi = 0; pi < nProducts; ++pi) {
+                const std::size_t gi = (*alignment)[pi];
+                ordered.push_back(std::move(products[gi]));
+                used[gi] = true;
+            }
+            for (std::size_t gi = 0; gi < nG; ++gi) {
+                if (!used[gi]) ordered.push_back(std::move(products[gi]));
+            }
+            products = std::move(ordered);
+        }
+    }
+
     // Product species compartments.  A product pattern that names its
     // compartment (@EC:A()) places the product there; otherwise a product
-    // stays where its reactants are when they share one compartment.  The
-    // aggregate split does not keep product-pattern order, so a product is
-    // matched to the product pattern with the same molecule types.
+    // stays where its reactants are when they share one compartment.
     {
         std::string sharedReactantCompartment;
         bool shared = !reactants.empty();
@@ -1709,29 +1798,10 @@ std::unique_ptr<ReactionRule> restrictRule(
             else if (reactants[i].getCompartment() != sharedReactantCompartment) shared = false;
         }
         if (!shared) sharedReactantCompartment.clear();
-        auto moleculeTypes = [](const BNGcore::PatternGraph& graph) {
-            std::vector<std::string> names;
-            for (auto node = graph.begin(); node != graph.end(); ++node) {
-                if (isMoleculeNode(**node)) names.push_back((*node)->get_type().get_type_name());
-            }
-            std::sort(names.begin(), names.end());
-            return names;
-        };
-        std::vector<bool> usedPattern(nProducts, false);
         for (std::size_t ip = 0; ip < products.size(); ++ip) {
             std::string compartment;
-            const auto types = moleculeTypes(products[ip].getGraph());
-            std::size_t matched = nProducts;
-            for (std::size_t pp = 0; pp < nProducts; ++pp) {
-                if (!usedPattern[pp] && moleculeTypes(productPatterns[pp].getGraph()) == types) {
-                    matched = pp;
-                    break;
-                }
-            }
-            if (matched == nProducts && ip < nProducts && !usedPattern[ip]) matched = ip;
-            if (matched < nProducts) {
-                usedPattern[matched] = true;
-                compartment = productPatterns[matched].getCompartment();
+            if (ip < nProducts) {
+                compartment = productPatterns[ip].getCompartment();
             }
             if (compartment.empty()) {
                 compartment = products[ip].inferCompartment(model.getCompartments());
@@ -1788,7 +1858,7 @@ std::unique_ptr<ReactionRule> restrictRule(
     auto filterTokenMatchesSpecies = [&](std::string token, const SpeciesGraph& sg) -> bool {
         token = trimSpaces(token);
         if (token.empty()) return false;
-        // Optional species-level @COMP: prefix
+        // Optional species-level @COMP: / @COMP:: prefix
         std::string reqPrefixComp;
         if (token.front() == '@') {
             const auto colon = token.find(':');
@@ -1802,7 +1872,7 @@ std::unique_ptr<ReactionRule> restrictRule(
             return false;
         }
         // Split complex pattern on top-level '.' into molecule specs.
-        std::vector<std::string> molSpecs;
+        std::vector<std::string> rawMolSpecs;
         {
             int depth = 0;
             std::size_t start = 0;
@@ -1811,22 +1881,29 @@ std::unique_ptr<ReactionRule> restrictRule(
                 else if (i < token.size() && token[i] == ')') --depth;
                 else if (i == token.size() || (token[i] == '.' && depth == 0)) {
                     auto part = trimSpaces(token.substr(start, i - start));
-                    if (!part.empty()) molSpecs.push_back(std::move(part));
+                    if (!part.empty()) rawMolSpecs.push_back(std::move(part));
                     start = i + 1;
                 }
             }
         }
-        if (molSpecs.empty()) return false;
+        if (rawMolSpecs.empty()) return false;
 
-        // Collect all molecule nodes in sg
-        std::vector<const BNGcore::Node*> sgMols;
-        for (auto it = sg.getGraph().begin(); it != sg.getGraph().end(); ++it) {
-            if (isMoleculeNode(**it)) sgMols.push_back(*it);
-        }
-
-        // Check if a single molecule spec (Name[@C][(comp~state!bond,...)][@C]) matches a node.
-        auto molSpecMatchesNode = [&](std::string spec, const BNGcore::Node* molNode) -> bool {
-            std::string reqMolComp;
+        struct ParsedCompSpec {
+            std::string name;
+            std::string reqState;
+            std::vector<std::string> explicitBondIds;
+            std::size_t plusWildcards = 0;
+            bool hasQmark = false;
+        };
+        struct ParsedMolSpec {
+            std::string name;
+            std::string reqComp;
+            std::vector<ParsedCompSpec> comps;
+        };
+        std::vector<ParsedMolSpec> molSpecs;
+        molSpecs.reserve(rawMolSpecs.size());
+        for (const auto& spec : rawMolSpecs) {
+            ParsedMolSpec parsed;
             const auto lparen = spec.find('(');
             const auto rparen = spec.rfind(')');
             std::string head = (lparen == std::string::npos) ? spec : spec.substr(0, lparen);
@@ -1834,100 +1911,199 @@ std::unique_ptr<ReactionRule> restrictRule(
             if (lparen != std::string::npos && rparen != std::string::npos && rparen > lparen) {
                 compsPart = spec.substr(lparen + 1, rparen - lparen - 1);
                 if (rparen + 1 < spec.size() && spec[rparen + 1] == '@') {
-                    reqMolComp = trimSpaces(spec.substr(rparen + 2));
+                    parsed.reqComp = trimSpaces(spec.substr(rparen + 2));
                 }
             }
             const auto atHead = head.find('@');
             if (atHead != std::string::npos) {
-                reqMolComp = trimSpaces(head.substr(atHead + 1));
+                parsed.reqComp = trimSpaces(head.substr(atHead + 1));
                 head = head.substr(0, atHead);
             }
-            const std::string molName = trimSpaces(head);
-            if (molNode->get_type().get_type_name() != molName) return false;
-            if (!reqMolComp.empty()) {
-                const std::string actualComp =
-                    molNode->get_compartment().empty() ? sg.getCompartment() : molNode->get_compartment();
-                if (actualComp != reqMolComp) return false;
-            }
+            parsed.name = trimSpaces(head);
             compsPart = trimSpaces(compsPart);
-            if (compsPart.empty()) return true;
-
-            // Match each specified component constraint against distinct components of molNode
-            std::vector<std::string> compSpecs;
-            {
+            if (!compsPart.empty()) {
                 std::size_t start = 0;
                 for (std::size_t i = 0; i <= compsPart.size(); ++i) {
                     if (i == compsPart.size() || compsPart[i] == ',') {
                         auto cs = trimSpaces(compsPart.substr(start, i - start));
-                        if (!cs.empty()) compSpecs.push_back(std::move(cs));
                         start = i + 1;
-                    }
-                }
-            }
-            std::vector<const BNGcore::Node*> nodeComps;
-            for (auto e = molNode->edges_out_begin(); e != molNode->edges_out_end(); ++e) {
-                if (isComponentNode(**e)) nodeComps.push_back(*e);
-            }
-            std::vector<bool> usedComp(nodeComps.size(), false);
-            for (const auto& cs : compSpecs) {
-                const auto tilde = cs.find('~');
-                const auto bang = cs.find('!');
-                const std::size_t nameEnd = std::min(tilde, bang);
-                const std::string cName = trimSpaces(cs.substr(0, nameEnd));
-                std::string reqState;
-                if (tilde != std::string::npos) {
-                    const std::size_t stEnd = (bang != std::string::npos && bang > tilde) ? bang : cs.size();
-                    reqState = trimSpaces(cs.substr(tilde + 1, stEnd - tilde - 1));
-                }
-                std::string reqBond = (bang != std::string::npos) ? trimSpaces(cs.substr(bang + 1)) : std::string();
-
-                bool matchedComp = false;
-                for (std::size_t ci = 0; ci < nodeComps.size(); ++ci) {
-                    if (usedComp[ci]) continue;
-                    const auto* cNode = nodeComps[ci];
-                    if (cNode->get_type().get_type_name() != cName) continue;
-                    if (!reqState.empty() && reqState != "?") {
-                        std::string st = cNode->get_state().get_BNG2_string();
-                        if (!st.empty() && st.front() == '~') st.erase(0, 1);
-                        if (st != reqState) continue;
-                    }
-                    if (reqBond != "?") {
-                        std::size_t boundCount = 0;
-                        for (auto be = cNode->edges_out_begin(); be != cNode->edges_out_end(); ++be) {
-                            if (isBondNode(**be) && (*be)->get_state() == BNGcore::BOUND_STATE) {
-                                ++boundCount;
+                        if (cs.empty()) continue;
+                        ParsedCompSpec cspec;
+                        const auto firstSpecial = cs.find_first_of("~!");
+                        cspec.name = trimSpaces(
+                            firstSpecial == std::string::npos ? cs : cs.substr(0, firstSpecial));
+                        std::size_t pos = firstSpecial;
+                        while (pos != std::string::npos && pos < cs.size()) {
+                            const char marker = cs[pos];
+                            const auto nextSpecial = cs.find_first_of("~!", pos + 1);
+                            const std::string val = trimSpaces(
+                                nextSpecial == std::string::npos
+                                    ? cs.substr(pos + 1)
+                                    : cs.substr(pos + 1, nextSpecial - pos - 1));
+                            if (marker == '~') {
+                                cspec.reqState = val;
+                            } else if (marker == '!') {
+                                if (val == "?") {
+                                    cspec.hasQmark = true;
+                                } else if (val == "+") {
+                                    ++cspec.plusWildcards;
+                                } else if (val == "-" || val == ".") {
+                                    // explicit unbound
+                                } else if (!val.empty()) {
+                                    cspec.explicitBondIds.push_back(val);
+                                }
                             }
+                            pos = nextSpecial;
                         }
-                        if (reqBond.empty()) {
-                            if (boundCount != 0) continue;
-                        } else if (reqBond == "+") {
-                            if (boundCount == 0) continue;
-                        } else {
-                            if (boundCount == 0) continue;
-                        }
+                        parsed.comps.push_back(std::move(cspec));
                     }
-                    usedComp[ci] = true;
-                    matchedComp = true;
-                    break;
                 }
-                if (!matchedComp) return false;
             }
-            return true;
+            molSpecs.push_back(std::move(parsed));
+        }
+
+        // Collect all molecule nodes in sg
+        std::vector<const BNGcore::Node*> sgMols;
+        for (auto it = sg.getGraph().begin(); it != sg.getGraph().end(); ++it) {
+            if (isMoleculeNode(**it)) sgMols.push_back(*it);
+        }
+
+        // Full backtracking subgraph match preserving exact shared bond nodes
+        // for numbered bond labels (!1, !2, ...), wildcards (!+, !?), states,
+        // and compartments.
+        std::vector<bool> usedMol(sgMols.size(), false);
+        std::unordered_map<std::string, const BNGcore::Node*> bondIdToNode;
+        std::unordered_map<const BNGcore::Node*, std::string> bondNodeToId;
+
+        std::function<bool(std::size_t)> matchMols;
+        std::function<bool(std::size_t,
+                           const std::vector<const BNGcore::Node*>&,
+                           std::vector<bool>&,
+                           std::size_t)> matchComps;
+        std::function<bool(std::size_t,
+                           const std::vector<const BNGcore::Node*>&,
+                           std::vector<bool>&,
+                           std::size_t,
+                           const std::vector<const BNGcore::Node*>&,
+                           std::vector<bool>&,
+                           std::size_t)> matchExplicitBonds;
+
+        matchExplicitBonds = [&](std::size_t molIdx,
+                                 const std::vector<const BNGcore::Node*>& nodeComps,
+                                 std::vector<bool>& usedComp,
+                                 std::size_t compIdx,
+                                 const std::vector<const BNGcore::Node*>& boundNodes,
+                                 std::vector<bool>& usedBoundNode,
+                                 std::size_t bondPos) -> bool {
+            const auto& cspec = molSpecs[molIdx].comps[compIdx];
+            if (bondPos == cspec.explicitBondIds.size()) {
+                // Verify remaining bound-node count satisfies + / ? / exact rules.
+                std::size_t remaining = 0;
+                for (bool used : usedBoundNode) {
+                    if (!used) ++remaining;
+                }
+                if (remaining < cspec.plusWildcards) return false;
+                if (!cspec.hasQmark && cspec.plusWildcards == 0 && remaining != 0) {
+                    return false;
+                }
+                return matchComps(molIdx, nodeComps, usedComp, compIdx + 1);
+            }
+            const std::string& bondId = cspec.explicitBondIds[bondPos];
+            const auto existingIt = bondIdToNode.find(bondId);
+            for (std::size_t bi = 0; bi < boundNodes.size(); ++bi) {
+                if (usedBoundNode[bi]) continue;
+                const BNGcore::Node* bNode = boundNodes[bi];
+                if (existingIt != bondIdToNode.end()) {
+                    if (existingIt->second != bNode) continue;
+                    usedBoundNode[bi] = true;
+                    if (matchExplicitBonds(molIdx, nodeComps, usedComp, compIdx,
+                                           boundNodes, usedBoundNode, bondPos + 1)) {
+                        return true;
+                    }
+                    usedBoundNode[bi] = false;
+                } else {
+                    if (bondNodeToId.find(bNode) != bondNodeToId.end()) continue;
+                    bondIdToNode[bondId] = bNode;
+                    bondNodeToId[bNode] = bondId;
+                    usedBoundNode[bi] = true;
+                    if (matchExplicitBonds(molIdx, nodeComps, usedComp, compIdx,
+                                           boundNodes, usedBoundNode, bondPos + 1)) {
+                        return true;
+                    }
+                    usedBoundNode[bi] = false;
+                    bondNodeToId.erase(bNode);
+                    bondIdToNode.erase(bondId);
+                }
+            }
+            return false;
         };
 
-        // Backtrack to assign distinct molecule nodes in sg to each spec in molSpecs
-        std::vector<bool> usedMol(sgMols.size(), false);
-        std::function<bool(std::size_t)> matchMols = [&](std::size_t idx) -> bool {
+        matchComps = [&](std::size_t molIdx,
+                         const std::vector<const BNGcore::Node*>& nodeComps,
+                         std::vector<bool>& usedComp,
+                         std::size_t compIdx) -> bool {
+            const auto& mspec = molSpecs[molIdx];
+            if (compIdx == mspec.comps.size()) {
+                return matchMols(molIdx + 1);
+            }
+            const auto& cspec = mspec.comps[compIdx];
+            for (std::size_t ci = 0; ci < nodeComps.size(); ++ci) {
+                if (usedComp[ci]) continue;
+                const auto* cNode = nodeComps[ci];
+                if (cNode->get_type().get_type_name() != cspec.name) continue;
+                if (!cspec.reqState.empty() && cspec.reqState != "?") {
+                    std::string st = cNode->get_state().get_BNG2_string();
+                    if (!st.empty() && st.front() == '~') st.erase(0, 1);
+                    if (st != cspec.reqState) continue;
+                }
+                std::vector<const BNGcore::Node*> boundNodes;
+                for (auto be = cNode->edges_out_begin(); be != cNode->edges_out_end(); ++be) {
+                    if (isBondNode(**be) && (*be)->get_state() == BNGcore::BOUND_STATE) {
+                        boundNodes.push_back(*be);
+                    }
+                }
+                if (boundNodes.size() < cspec.explicitBondIds.size() + cspec.plusWildcards) {
+                    continue;
+                }
+                if (!cspec.hasQmark && cspec.plusWildcards == 0 &&
+                    boundNodes.size() != cspec.explicitBondIds.size()) {
+                    continue;
+                }
+                usedComp[ci] = true;
+                std::vector<bool> usedBoundNode(boundNodes.size(), false);
+                if (matchExplicitBonds(molIdx, nodeComps, usedComp, compIdx,
+                                       boundNodes, usedBoundNode, 0)) {
+                    return true;
+                }
+                usedComp[ci] = false;
+            }
+            return false;
+        };
+
+        matchMols = [&](std::size_t idx) -> bool {
             if (idx == molSpecs.size()) return true;
+            const auto& mspec = molSpecs[idx];
             for (std::size_t mi = 0; mi < sgMols.size(); ++mi) {
                 if (usedMol[mi]) continue;
-                if (!molSpecMatchesNode(molSpecs[idx], sgMols[mi])) continue;
+                const auto* molNode = sgMols[mi];
+                if (molNode->get_type().get_type_name() != mspec.name) continue;
+                if (!mspec.reqComp.empty()) {
+                    const std::string actualComp =
+                        molNode->get_compartment().empty() ? sg.getCompartment() : molNode->get_compartment();
+                    if (actualComp != mspec.reqComp) continue;
+                }
+                std::vector<const BNGcore::Node*> nodeComps;
+                for (auto e = molNode->edges_out_begin(); e != molNode->edges_out_end(); ++e) {
+                    if (isComponentNode(**e)) nodeComps.push_back(*e);
+                }
                 usedMol[mi] = true;
-                if (matchMols(idx + 1)) return true;
+                std::vector<bool> usedComp(nodeComps.size(), false);
+                if (matchComps(idx, nodeComps, usedComp, 0)) return true;
                 usedMol[mi] = false;
             }
             return false;
         };
+
         return matchMols(0);
     };
 
@@ -1947,7 +2123,14 @@ std::unique_ptr<ReactionRule> restrictRule(
             isFilter = true; isInclude = false; isProduct = true;
         }
         if (!isFilter) {
-            filteredModifiers.push_back(mod);
+            std::string lowerMod = mod;
+            std::transform(lowerMod.begin(), lowerMod.end(), lowerMod.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            // Per-reactant {MatchOnce} is emitted directly on the particle
+            // reactant pattern rather than as an invalid trailing rule modifier.
+            if (lowerMod != "matchonce") {
+                filteredModifiers.push_back(mod);
+            }
             continue;
         }
         const auto lparen = mod.find('(');
@@ -2066,9 +2249,17 @@ std::unique_ptr<ReactionRule> restrictRule(
 
     // Build string representations, with the species-level compartment as
     // an @C: prefix and molecule compartments that differ from it, preserving
-    // any leading %scope: / %scope:: tags from the parent rule.
+    // any leading %scope: / %scope:: tags and per-reactant {MatchOnce} prefixes
+    // on unexpanded particle reactant slots.
     std::vector<std::string> reactantStrs, productStrs;
     for (std::size_t i = 0; i < reactants.size(); ++i) {
+        const bool keepMatchOnce =
+            i < ruleInstance.size() &&
+            ruleInstance[i].speciesIndex == static_cast<std::size_t>(-1) &&
+            rule.isReactantMatchOnce(i);
+        if (keepMatchOnce) {
+            reactants[i].setMatchOnce(true);
+        }
         std::string text = authoredPattern(reactants[i]);
         if (i < rule.getReactants().size()) {
             const std::string scopePrefix = extractLeadingScopePrefix(rule.getReactants()[i]);

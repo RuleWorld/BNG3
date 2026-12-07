@@ -1153,7 +1153,10 @@ bool NFinput::initFunctions(
 					} else if (ctrType == "Time") {
 						if (gf) gf->setCounterFromTime(system);
 						if (cf) cf->setCounterFromTime(system);
-						if (lf) lf->setCounterFromTime(system);
+						if (lf) {
+							lf->setCounterFromTime(system);
+							lf->setTimeDependent(true);
+						}
 						system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/true);
 						// Its breakpoints are where a rate law that reads it changes (#142).
 						const vector<double> &tfunXs = gf ? gf->getTfunXs() : (cf ? cf->getTfunXs() : lf->getTfunXs());

@@ -126,7 +126,11 @@ void Console::showObservables(const ast::Model& model) {
 
 bool Console::handleCommand(const std::string& line,
                             std::unique_ptr<ast::Model>& model,
-                            std::filesystem::path& sourcePath, bool verbose) {
+                            std::filesystem::path& sourcePath,
+                            actions::ActionSession& session,
+                            bool verbose,
+                            const std::filesystem::path& outputDirectory,
+                            bool allowExternalReads) {
     const std::string trimmed = trim(line);
     if (trimmed.empty()) return true;
 
@@ -170,6 +174,7 @@ bool Console::handleCommand(const std::string& line,
                 loaded->getActions().clear();
                 model = std::move(loaded);
                 sourcePath = filePath;
+                session.reset();
                 std::cout << "Model loaded from " << filePath << "\n";
                 std::cout << "  parameters=" << model->getParameters().size()
                           << ", molecule_types=" << model->getMoleculeTypes().size()
@@ -199,7 +204,9 @@ bool Console::handleCommand(const std::string& line,
             for (auto& act : tempModel->getActions()) {
                 model->addAction(std::move(act));
             }
-            actions::ActionDispatch::execute(*model, sourcePath, verbose);
+            actions::ActionDispatch::execute(
+                *model, sourcePath, session, verbose, outputDirectory,
+                allowExternalReads, /*confineExternalAbsoluteReads=*/true);
         } else {
             std::cerr << "ERROR: Could not parse command: " << trimmed << "\n";
         }
@@ -211,11 +218,15 @@ bool Console::handleCommand(const std::string& line,
 }
 
 void Console::run(std::unique_ptr<ast::Model> model,
-                  const std::filesystem::path& sourcePath, bool verbose) {
+                  const std::filesystem::path& sourcePath,
+                  bool verbose,
+                  const std::filesystem::path& outputDirectory,
+                  bool allowExternalReads) {
     if (model) {
         model->getActions().clear();
     }
     std::filesystem::path currentSourcePath = sourcePath;
+    actions::ActionSession session;
     std::cout << "BioNetGen C++ Interactive Console\n";
     std::cout << "Type 'help' for available commands, 'quit' to exit.\n\n";
 
@@ -236,7 +247,8 @@ void Console::run(std::unique_ptr<ast::Model> model,
             std::cout << "\n";
             break;
         }
-        if (!handleCommand(line, model, currentSourcePath, verbose)) {
+        if (!handleCommand(line, model, currentSourcePath, session, verbose,
+                           outputDirectory, allowExternalReads)) {
             break;
         }
     }

@@ -569,13 +569,21 @@ class BioNetGenModel:
         return self._model.get_parameter(name)
 
     def set_parameter(self, name: str, value: float) -> None:
+        if isinstance(value, bool):
+            raise TypeError("parameter value must be a finite number")
+        try:
+            numeric_value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise TypeError("parameter value must be a finite number") from exc
+        if not math.isfinite(numeric_value):
+            raise ValueError("parameter value must be finite")
         previous_network = self._network or self._continuation_network
         can_continue = self._simulation_has_run and previous_network is not None
         try:
-            self._model.set_parameter(name, value)
+            self._model.set_parameter(name, numeric_value)
             overrides = self.__dict__.setdefault("_parameter_overrides", {})
             overrides.pop(name, None)
-            overrides[name] = value
+            overrides[name] = numeric_value
         finally:
             # Generated networks contain evaluated seed amounts and other
             # parameter-dependent compile results. Also discard the cache if
@@ -742,6 +750,10 @@ class BioNetGenModel:
         pattern: str, compartment: Optional[str]
     ) -> tuple[str, Optional[str]]:
         text = re.sub(r"\s+", "", str(pattern))
+        leading_const = False
+        if text.startswith("$"):
+            leading_const = True
+            text = text[1:]
         match = re.match(r"^@([A-Za-z_][A-Za-z0-9_]*)::?(.*)$", text)
         if match:
             pat_comp, pat_body = match.group(1), match.group(2)
@@ -759,6 +771,8 @@ class BioNetGenModel:
                         f"pattern compartment {pat_comp!r} conflicts with compartment {compartment!r}"
                     )
                 text, compartment = pat_body, pat_comp
+        if leading_const and not text.startswith("$"):
+            text = "$" + text
         return text, compartment
 
     def _seed_line_indices(self, text: str, pattern: str, compartment):
@@ -1205,9 +1219,15 @@ class BioNetGenModel:
         self._edit_topology("remove_compartment", edit)
 
     def add_molecule_type(self, definition: str) -> None:
-        """Add a molecule type, for example ``"A(b,s~U~P)"``."""
+        """Add a molecule type, for example ``"A(b,s~U~P)"`` or ``"B"``."""
         text = str(definition).strip()
-        if not text or "\n" in text or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\(", text):
+        if (
+            not text
+            or "\n" in text
+            or not re.match(
+                r"^[A-Za-z_][A-Za-z0-9_]*(?:\([^()]*\))?(?:\s+population)?$", text
+            )
+        ):
             raise ValueError(f"invalid molecule type definition {definition!r}")
         self._edit_topology(
             "add_molecule_type",
@@ -1252,11 +1272,16 @@ class BioNetGenModel:
     ) -> None:
         """Add a seed species with an initial amount (a number or expression)."""
         text, compartment = self._split_pattern_compartment(pattern, compartment)
+        pat_constant = False
+        if text.startswith("$"):
+            pat_constant = True
+            text = text[1:]
         if not text:
             raise ValueError("pattern must be nonempty")
         if compartment is not None and not self._IDENTIFIER.match(str(compartment)):
             raise ValueError(f"invalid compartment name {compartment!r}")
-        line = ("$" if constant else "") + (
+        is_constant = bool(constant or pat_constant)
+        line = ("$" if is_constant else "") + (
             f"@{compartment}:" if compartment is not None else ""
         )
         line += f"{text} {self._format_amount(amount)}"
@@ -1981,29 +2006,68 @@ class BioNetGenModel:
                 # DECISIONS.md item 4: after full network-free corpus parity,
                 # method="nf" defaults to NFnext. NFcore remains explicitly
                 # selectable via method="nfcore".
+                zero_duration_grid = not normalized_sample_times and float(
+                    t_end
+                ) == float(t_start)
                 times = normalized_sample_times
-                if not times:
+                if zero_duration_grid:
+                    times = [float(t_start)]
+                    expected_zero_len = n_steps + 1
+                elif not times:
                     dt = (t_end - t_start) / float(n_steps)
                     times = [t_start + i * dt for i in range(n_steps)] + [t_end]
+                    expected_zero_len = None
+                else:
+                    expected_zero_len = None
                 requested_count = len(times)
                 if retain_nf_state and times[-1] < t_end:
                     times = [*times, t_end]
+                time_offset = (
+                    -float(t_start)
+                    if (nf_state is None and float(t_start) < 0.0)
+                    else 0.0
+                )
+                sim_t_start = float(t_start) + time_offset
+                sim_times = [float(tv) + time_offset for tv in times]
                 raw = _cpp.simulate_nfnext(
                     self._model,
-                    sample_times=times,
+                    sample_times=sim_times,
                     seed=seed,
                     max_events=max_sim_steps if max_sim_steps > 0 else 1_000_000,
-                    t_start=t_start,
+                    t_start=sim_t_start,
                     continuation=nf_state,
                     retain_state=retain_nf_state,
                     population_threshold=population_threshold,
                 )
+                if time_offset != 0.0:
+                    import numpy as np
+
+                    raw["time"] = np.asarray(raw["time"], dtype=float) - time_offset
                 if len(times) != requested_count:
                     raw["time"] = raw["time"][:requested_count]
                     raw["observables"] = {
                         name: values[:requested_count]
                         for name, values in raw["observables"].items()
                     }
+                if expected_zero_len is not None and len(raw["time"]) == 1:
+                    import numpy as np
+
+                    raw["time"] = np.full(
+                        expected_zero_len, float(t_start), dtype=float
+                    )
+                    raw["observables"] = {
+                        name: np.repeat(
+                            np.asarray(values, dtype=float), expected_zero_len
+                        )
+                        for name, values in raw["observables"].items()
+                    }
+                    if "functions" in raw and isinstance(raw["functions"], dict):
+                        raw["functions"] = {
+                            name: np.repeat(
+                                np.asarray(values, dtype=float), expected_zero_len
+                            )
+                            for name, values in raw["functions"].items()
+                        }
                 if isinstance(raw, dict) and "backend" not in raw:
                     raw["backend"] = "nfnext"
             else:
@@ -2285,6 +2349,33 @@ class BioNetGenModel:
                     seed=seed,
                     sample_times=normalized_sample_times,
                 )
+                if (
+                    not normalized_sample_times
+                    and float(t_end) == float(t_start)
+                    and n_steps > 0
+                    and len(raw["time"]) == 1
+                ):
+                    import numpy as np
+
+                    expected_len = n_steps + 1
+                    raw["time"] = np.full(expected_len, float(t_start), dtype=float)
+                    raw["observables"] = {
+                        name: np.repeat(np.asarray(values, dtype=float), expected_len)
+                        for name, values in raw["observables"].items()
+                    }
+                    if "functions" in raw and isinstance(raw["functions"], dict):
+                        raw["functions"] = {
+                            name: np.repeat(
+                                np.asarray(values, dtype=float), expected_len
+                            )
+                            for name, values in raw["functions"].items()
+                        }
+                    if raw.get("concentrations") is not None:
+                        conc = np.asarray(raw["concentrations"], dtype=float)
+                        if conc.ndim == 2 and conc.shape[0] == 1:
+                            raw["concentrations"] = np.repeat(
+                                conc, expected_len, axis=0
+                            )
                 if isinstance(raw, dict) and "backend" not in raw:
                     raw["backend"] = "native"
             elif method == "psa":

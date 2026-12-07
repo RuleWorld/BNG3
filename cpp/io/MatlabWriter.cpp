@@ -88,7 +88,9 @@ std::string wrapIfNeeded(const std::string& s) {
 std::string renderExprToMatlab(
     const ast::Expression& expr,
     const std::unordered_map<std::string, std::size_t>& paramIndex,
-    const std::unordered_map<std::string, std::size_t>& obsIndex) {
+    const std::unordered_map<std::string, std::size_t>& obsIndex,
+    const std::filesystem::path& modelSourcePath = {},
+    const std::filesystem::path& tfunBaseDir = {}) {
     using Kind = ast::ExpressionKind;
     switch (expr.kind()) {
     case Kind::Number: {
@@ -108,24 +110,24 @@ std::string renderExprToMatlab(
         if (auto it = obsIndex.find(name); it != obsIndex.end()) {
             return "observables(" + std::to_string(it->second + 1) + ")";
         }
-        if (name == "time") return "t";
+        if (name == "time" || name == "t") return "t";
         if (name == "_pi" || name == "pi" || name == "_PI") return "pi";
         if (name == "_e" || name == "e") return "exp(1)";
-        return name;
+        throw std::runtime_error("MATLAB export: unresolved identifier '" + name + "'");
     }
     case Kind::Unary: {
-        const auto arg = renderExprToMatlab(expr.args().front(), paramIndex, obsIndex);
+        const auto arg = renderExprToMatlab(expr.args().front(), paramIndex, obsIndex, modelSourcePath, tfunBaseDir);
         if (expr.name() == "-" || expr.name() == "+") {
             return "(" + expr.name() + "(" + arg + "))";
         }
         if (expr.name() == "!" || expr.name() == "~") {
-            return "double((" + arg + ") == 0)";
+            return "double(~bng_truthy(" + arg + "))";
         }
         return arg;
     }
     case Kind::Binary: {
-        const auto lhs = renderExprToMatlab(expr.args()[0], paramIndex, obsIndex);
-        const auto rhs = renderExprToMatlab(expr.args()[1], paramIndex, obsIndex);
+        const auto lhs = renderExprToMatlab(expr.args()[0], paramIndex, obsIndex, modelSourcePath, tfunBaseDir);
+        const auto rhs = renderExprToMatlab(expr.args()[1], paramIndex, obsIndex, modelSourcePath, tfunBaseDir);
         const auto& op = expr.name();
         if (op == "^" || op == "**") {
             return "((" + lhs + ") ^ (" + rhs + "))";
@@ -137,13 +139,13 @@ std::string renderExprToMatlab(
             return "double((" + lhs + ") ~= (" + rhs + "))";
         }
         if (op == "&&") {
-            return "double(((" + lhs + ") ~= 0) && ((" + rhs + ") ~= 0))";
+            return "double(bng_truthy(" + lhs + ") && bng_truthy(" + rhs + "))";
         }
         if (op == "||") {
-            return "double(((" + lhs + ") ~= 0) || ((" + rhs + ") ~= 0))";
+            return "double(bng_truthy(" + lhs + ") || bng_truthy(" + rhs + "))";
         }
         if (op == "^^") {
-            return "double(xor((" + lhs + ") ~= 0, (" + rhs + ") ~= 0))";
+            return "double(xor(bng_truthy(" + lhs + "), bng_truthy(" + rhs + ")))";
         }
         if (op == "==" || op == "<" || op == "<=" || op == ">" || op == ">=") {
             return "double((" + lhs + ") " + op + " (" + rhs + "))";
@@ -160,16 +162,20 @@ std::string renderExprToMatlab(
             if (auto it = paramIndex.find(name); it != paramIndex.end()) {
                 return "expressions(" + std::to_string(it->second + 1) + ")";
             }
-            if (name == "time") return "t";
+            if (name == "time" || name == "t") return "t";
+            const std::string lowerZero = toLowerAscii(name);
+            if (lowerZero == "_pi" || lowerZero == "pi") return "pi";
+            if (lowerZero == "_e" || lowerZero == "e") return "exp(1)";
+            if (lowerZero == "piecewise_undefined") return "NaN";
         }
         std::vector<std::string> rendered;
         rendered.reserve(expr.args().size());
         for (const auto& a : expr.args()) {
-            rendered.push_back(renderExprToMatlab(a, paramIndex, obsIndex));
+            rendered.push_back(renderExprToMatlab(a, paramIndex, obsIndex, modelSourcePath, tfunBaseDir));
         }
         const std::string lowerName = toLowerAscii(name);
         if ((lowerName == "sat" || lowerName == "mm") && rendered.size() == 3) {
-            return "((" + rendered[0] + ") * (" + rendered[2] + ") / ((" + rendered[1] + ") + (" + rendered[2] + ")))";
+            return "bng_sat(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
         if (lowerName == "mm" && rendered.size() == 4) {
             const auto& kcat = rendered[0];
@@ -180,54 +186,71 @@ std::string renderExprToMatlab(
                    ")) + sqrt((((" + st + ") - (" + km + ") - (" + et + ")) ^ 2) + 4.0 * (" + st + ") * (" + km + "))))";
         }
         if (lowerName == "hill" && rendered.size() == 4) {
-            const auto& vmax = rendered[0];
-            const auto& kh = rendered[1];
-            const auto& n = rendered[2];
-            const auto& s = rendered[3];
-            return "((" + vmax + ") * ((" + s + ") ^ (" + n + ")) / (((" + kh + ") ^ (" + n + ")) + ((" + s + ") ^ (" + n + "))))";
+            return "bng_hill(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ", " + rendered[3] + ")";
         }
         if (lowerName == "mratio" && rendered.size() == 3) {
             return "bng_mratio(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
-        if (name == "if" && rendered.size() == 3) {
+        if (lowerName == "quotient" && rendered.size() == 2) {
+            return "bng_quotient(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "rem" && rendered.size() == 2) {
+            return "bng_rem(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "arrhenius" && rendered.size() == 2) {
+            return "bng_arrhenius(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "functionproduct" && rendered.size() == 2) {
+            return "((" + rendered[0] + ") * (" + rendered[1] + "))";
+        }
+        if (lowerName == "if" && rendered.size() == 3) {
             return "bng_if(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
-        if (name == "ln" && rendered.size() == 1) return "log(" + rendered[0] + ")";
-        if (name == "ceiling" && rendered.size() == 1) return "ceil(" + rendered[0] + ")";
-        if (name == "fabs" && rendered.size() == 1) return "abs(" + rendered[0] + ")";
-        if (name == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
-        if (name == "sum") {
+        if ((lowerName == "ln" || lowerName == "log") && rendered.size() == 1) return "log(" + rendered[0] + ")";
+        if (lowerName == "ceiling" && rendered.size() == 1) return "ceil(" + rendered[0] + ")";
+        if (lowerName == "fabs" && rendered.size() == 1) return "abs(" + rendered[0] + ")";
+        if (lowerName == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
+        if (lowerName == "factorial" && rendered.size() == 1) {
+            return "gamma((" + rendered[0] + ") + 1.0)";
+        }
+        if (lowerName == "sum") {
             if (rendered.empty()) return "0";
             std::string acc = "(" + rendered[0];
             for (std::size_t i = 1; i < rendered.size(); ++i) acc += " + " + rendered[i];
             return acc + ")";
         }
-        if (name == "avg" && !rendered.empty()) {
+        if (lowerName == "avg" && !rendered.empty()) {
             std::string acc = "((" + rendered[0];
             for (std::size_t i = 1; i < rendered.size(); ++i) acc += " + " + rendered[i];
             return acc + ") / " + std::to_string(rendered.size()) + ")";
         }
-        if ((name == "min" || name == "max") && rendered.size() > 2) {
-            std::string acc = name + "(" + rendered[0] + ", " + rendered[1] + ")";
+        if ((lowerName == "min" || lowerName == "max") && !rendered.empty()) {
+            if (rendered.size() == 1) return rendered[0];
+            std::string acc = lowerName + "(" + rendered[0] + ", " + rendered[1] + ")";
             for (std::size_t i = 2; i < rendered.size(); ++i) {
-                acc = name + "(" + acc + ", " + rendered[i] + ")";
+                acc = lowerName + "(" + acc + ", " + rendered[i] + ")";
             }
             return acc;
         }
-        std::ostringstream call;
-        call << name << "(";
-        for (std::size_t i = 0; i < rendered.size(); ++i) {
-            if (i > 0) call << ", ";
-            call << rendered[i];
+        static const std::unordered_set<std::string> kMatlabMathFuncs = {
+            "exp", "log10", "log2", "sqrt", "abs",
+            "sin", "cos", "tan", "asin", "acos", "atan",
+            "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+            "floor", "ceil", "sign"
+        };
+        if (kMatlabMathFuncs.count(lowerName) > 0 && rendered.size() == 1) {
+            return lowerName + "(" + rendered[0] + ")";
         }
-        call << ")";
-        return call.str();
+        throw std::runtime_error(
+            "MATLAB export: unsupported function '" + name + "' with " +
+            std::to_string(rendered.size()) + " argument(s)");
     }
     case Kind::TableFunction: {
         std::vector<double> loadedX;
         std::vector<double> loadedY;
         if (expr.tableXValues().empty() && !expr.tableFilePath().empty()) {
-            const auto table = TfunReader::read(expr.tableFilePath());
+            const auto table = TfunReader::readForModel(
+                expr.tableFilePath(), modelSourcePath, tfunBaseDir);
             loadedX = table.times;
             loadedY = table.values;
         }
@@ -236,7 +259,8 @@ std::string renderExprToMatlab(
         if (xs.empty() || xs.size() != ys.size() || expr.args().size() != 1) {
             throw std::invalid_argument("MATLAB export cannot lower malformed table function");
         }
-        const std::string counter = renderExprToMatlab(expr.args().front(), paramIndex, obsIndex);
+        const std::string counter = renderExprToMatlab(
+            expr.args().front(), paramIndex, obsIndex, modelSourcePath, tfunBaseDir);
         std::ostringstream out;
         out << std::setprecision(17) << "bng_tfun([";
         for (std::size_t i = 0; i < xs.size(); ++i) {
@@ -485,7 +509,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
     m << "    p = zeros(" << paramNames.size() << ", 1);\n";
     for (std::size_t i = 0; i < paramNames.size(); ++i) {
         m << "    p(" << (i + 1) << ") = " << std::setprecision(15) << paramValues[i]
-          << "; % " << paramNames[i] << "\n";
+          << "; % " << sanitizeMatlabComment(paramNames[i]) << "\n";
     }
     m << "end\n\n";
 
@@ -533,7 +557,8 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
                         if (!deps.empty()) {
                             hasParamDep = true;
                         }
-                        std::string term = renderExprToMatlab(expanded, paramIndex, obsIndex);
+                        std::string term = renderExprToMatlab(
+                            expanded, paramIndex, obsIndex, model.getSourcePath(), opts.tfunBaseDir);
                         if (compiledSeed.evaluatedAmount.has_value() &&
                             std::abs(*compiledSeed.evaluatedAmount) > 0.0 &&
                             std::abs(normalized - *compiledSeed.evaluatedAmount) >
@@ -609,7 +634,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
             }
             if (allKnown) {
                 m << "    expressions(" << (i + 1) << ") = "
-                  << renderExprToMatlab(expandedParam, paramIndex, obsIndex)
+                  << renderExprToMatlab(expandedParam, paramIndex, obsIndex, model.getSourcePath(), opts.tfunBaseDir)
                   << "; % " << sanitizeMatlabComment(paramNames[i]) << "\n";
             } else {
                 m << "    expressions(" << (i + 1) << ") = parameters(" << (i + 1)
@@ -684,7 +709,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
                 inlineModelFunctions(*dynUnitExpr, model.getFunctions(), paramIndex, obsIndex),
                 model.getFunctions());
             dynUnitRef = wrapIfNeeded(
-                renderExprToMatlab(expandedUnit, paramIndex, obsIndex));
+                renderExprToMatlab(expandedUnit, paramIndex, obsIndex, model.getSourcePath(), opts.tfunBaseDir));
         }
 
         bool consumedReactants = false;
@@ -722,7 +747,8 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
             if (expanded.kind() == ast::ExpressionKind::Number) {
                 m << std::setprecision(17) << (statFactor * expanded.numberValue());
             } else {
-                const std::string rateRef = renderExprToMatlab(expanded, paramIndex, obsIndex);
+                const std::string rateRef = renderExprToMatlab(
+                    expanded, paramIndex, obsIndex, model.getSourcePath(), opts.tfunBaseDir);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
                     !dynUnitRef.empty() ||
@@ -747,7 +773,12 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
                 double combined = statFactor * rateVal;
                 m << std::setprecision(17) << combined;
             } else {
-                std::string rateRef = convertRateToMatlab(cleanRate, paramNames);
+                const auto paramIt = paramIndex.find(cleanRate);
+                if (paramIt == paramIndex.end()) {
+                    throw std::runtime_error(
+                        "MATLAB export: unresolved reaction rate expression '" + cleanRate + "'");
+                }
+                const std::string rateRef = "expressions(" + std::to_string(paramIt->second + 1) + ")";
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
                     !dynUnitRef.empty() ||
@@ -902,14 +933,127 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
     }
 
     const std::string bodySoFar = m.str();
+    if (bodySoFar.find("bng_truthy(") != std::string::npos) {
+        m << "%% NaN-falsy truthiness helper matching BNG3 Expression.cpp\n";
+        m << "function val = bng_truthy(v)\n";
+        m << "    val = (~isnan(v)) && (v ~= 0);\n";
+        m << "end\n\n";
+    }
     if (bodySoFar.find("bng_if(") != std::string::npos) {
         m << "%% Conditional helper for BNGL if(cond, a, b)\n";
         m << "function val = bng_if(cond, a, b)\n";
-        m << "    if (cond ~= 0)\n";
+        m << "    if (~isnan(cond) && (cond ~= 0))\n";
         m << "        val = a;\n";
         m << "    else\n";
         m << "        val = b;\n";
         m << "    end\n";
+        m << "end\n\n";
+    }
+    if (bodySoFar.find("bng_sat(") != std::string::npos) {
+        m << "%% Guarded saturation helper\n";
+        m << "function val = bng_sat(vmax, km, s)\n";
+        m << "    if (isnan(vmax) || isnan(km) || isnan(s))\n";
+        m << "        val = NaN; return;\n";
+        m << "    end\n";
+        m << "    if (km >= 0 && s <= 0)\n";
+        m << "        val = 0; return;\n";
+        m << "    end\n";
+        m << "    denom = km + s;\n";
+        m << "    if (denom == 0)\n";
+        m << "        val = 0;\n";
+        m << "    else\n";
+        m << "        val = (vmax * s) / denom;\n";
+        m << "    end\n";
+        m << "end\n\n";
+    }
+    if (bodySoFar.find("bng_hill(") != std::string::npos) {
+        m << "%% Overflow-safe Hill helper\n";
+        m << "function val = bng_hill(vmax, kh, n, s)\n";
+        m << "    if (isnan(vmax) || isnan(kh) || isnan(n) || isnan(s))\n";
+        m << "        val = NaN; return;\n";
+        m << "    end\n";
+        m << "    if (s <= 0)\n";
+        m << "        if (kh > 0)\n";
+        m << "            if (n < 0)\n";
+        m << "                val = vmax; return;\n";
+        m << "            end\n";
+        m << "            if (n == 0)\n";
+        m << "                val = 0.5 * vmax; return;\n";
+        m << "            end\n";
+        m << "        end\n";
+        m << "        val = 0; return;\n";
+        m << "    end\n";
+        m << "    if (kh > 0)\n";
+        m << "        if (n == 0)\n";
+        m << "            val = 0.5 * vmax; return;\n";
+        m << "        end\n";
+        m << "        u = n * (log(s) - log(kh));\n";
+        m << "        if (isnan(u))\n";
+        m << "            val = NaN; return;\n";
+        m << "        end\n";
+        m << "        if (u >= 0)\n";
+        m << "            val = vmax / (1 + exp(-u)); return;\n";
+        m << "        end\n";
+        m << "        e = exp(u); val = vmax * (e / (1 + e)); return;\n";
+        m << "    end\n";
+        m << "    if (kh == 0)\n";
+        m << "        if (n > 0)\n";
+        m << "            val = vmax; return;\n";
+        m << "        end\n";
+        m << "        if (n == 0)\n";
+        m << "            val = 0.5 * vmax; return;\n";
+        m << "        end\n";
+        m << "        val = 0; return;\n";
+        m << "    end\n";
+        m << "    sn = s ^ n; den = (kh ^ n) + sn;\n";
+        m << "    if (den == 0)\n";
+        m << "        val = 0;\n";
+        m << "    else\n";
+        m << "        val = (vmax * sn) / den;\n";
+        m << "    end\n";
+        m << "end\n\n";
+    }
+    if (bodySoFar.find("bng_quotient(") != std::string::npos) {
+        m << "%% Truncating quotient helper matching BNG3 evaluateQuotient\n";
+        m << "function val = bng_quotient(a, b)\n";
+        m << "    if (~isfinite(a) || isnan(b) || b == 0)\n";
+        m << "        val = NaN; return;\n";
+        m << "    end\n";
+        m << "    if (isinf(b) || a == 0)\n";
+        m << "        val = 0; return;\n";
+        m << "    end\n";
+        m << "    dividend = abs(a); divisor = abs(b);\n";
+        m << "    q = fix(dividend / divisor);\n";
+        m << "    if (isfinite(q) && q ~= 0 && q <= 9007199254740992)\n";
+        m << "        odd = (rem(dividend, 2 * divisor) >= divisor);\n";
+        m << "        rem_q = rem(q, 2);\n";
+        m << "        if (odd ~= (rem_q ~= 0))\n";
+        m << "            q = q - 1;\n";
+        m << "        end\n";
+        m << "    end\n";
+        m << "    if (q == 0 || ((a < 0) == (b < 0)))\n";
+        m << "        val = q;\n";
+        m << "    else\n";
+        m << "        val = -q;\n";
+        m << "    end\n";
+        m << "end\n\n";
+    }
+    if (bodySoFar.find("bng_rem(") != std::string::npos) {
+        m << "%% Truncating remainder helper\n";
+        m << "function val = bng_rem(a, b)\n";
+        m << "    if (~isfinite(a) || ~isfinite(b) || b == 0)\n";
+        m << "        val = NaN; return;\n";
+        m << "    end\n";
+        m << "    val = rem(a, b);\n";
+        m << "end\n\n";
+    }
+    if (bodySoFar.find("bng_arrhenius(") != std::string::npos) {
+        m << "%% Non-energy-coupled Arrhenius helper\n";
+        m << "function val = bng_arrhenius(phi, ea)\n";
+        m << "    if (isnan(phi))\n";
+        m << "        val = NaN; return;\n";
+        m << "    end\n";
+        m << "    val = exp(-ea);\n";
         m << "end\n\n";
     }
     if (bodySoFar.find("bng_mratio(") != std::string::npos) {

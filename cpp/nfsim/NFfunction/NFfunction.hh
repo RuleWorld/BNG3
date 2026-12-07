@@ -216,6 +216,8 @@ namespace NFcore {
 			string getCounterParamName() const { return counterParamName; }
 			string getInterpolationMethod() const { return interpolationMethod; }
 			const vector<vector<double> >& getTFUNData() const { return data; }
+			void setUsesExpressionTime(bool val) { usesExpressionTime = val; }
+			bool getUsesExpressionTime() const { return usesExpressionTime; }
 			bool fileFunc;
 			// AS-2021
 
@@ -249,6 +251,7 @@ namespace NFcore {
 			string filePath;
 			string counterParamName;
 			string interpolationMethod;
+			bool usesExpressionTime = false;
 			// AS-2021
 	};
 
@@ -525,6 +528,8 @@ namespace NFcore {
 			string getCounterParamName() const { return counterParamName; }
 			string getInterpolationMethod() const { return interpolationMethod; }
 			const vector<vector<double> >& getTFUNData() const { return data; }
+			void setUsesExpressionTime(bool val) { usesExpressionTime = val; }
+			bool getUsesExpressionTime() const { return usesExpressionTime; }
 			bool fileFunc;
 				// AS-2021
 
@@ -600,6 +605,7 @@ namespace NFcore {
 				int counterLocalScope = 0;
 				int counterRefLfIndex = -1;
 				double counterLocalValue = 0.0;
+				bool usesExpressionTime = false;
 				// AS-2021
 		};
 

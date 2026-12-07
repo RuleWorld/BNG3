@@ -883,6 +883,14 @@ void MoleculeType::buildMembershipDependencyIndex()
 	for (unsigned int r = 0; r < reactions.size(); ++r) {
 		if (!reactions[r]->propensityDependsOnlyOnMembership())
 			membershipNonlocalPropensityCandidates.push_back(r);
+		// DOR / DOR2 reactions evaluate complex-scoped local functions (or
+		// local energy context) during tryToAdd(), so any topology or state
+		// change in the connected complex can alter their mapping/tree state.
+		if (reactions[r]->getRxnType() == ReactionClass::DOR_RXN ||
+		    reactions[r]->getRxnType() == ReactionClass::DOR2_RXN) {
+			appendUniqueMembershipIndex(unconditionalMembershipCandidates, r);
+			continue;
+		}
 		TemplateMolecule *root = reactions[r]->getReactantTemplate(
 				reactionPositions[r]);
 		vector<MembershipPatternDependency> dependencies;

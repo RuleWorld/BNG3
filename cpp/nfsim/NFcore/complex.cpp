@@ -10,6 +10,7 @@
 // for labeling
 #include <sstream>
 #include <algorithm>
+#include <mutex>
 // WO-1b: one bundled nauty build for the whole platform. Resolved through the
 // `nauty` target's interface include directory (cpp/nauty), which is the same
 // header cpp/core/PatternGraph.cpp uses. The former cpp/nfsim/nauty24/ copy is
@@ -20,6 +21,12 @@ using namespace std;
 using namespace NFcore;
 
 const int Node::IS_MOLECULE = -1;
+
+namespace {
+// Nauty 2.4 keeps working buffers and graph state in file-scope static globals.
+// Serialize NFsim Nauty invocations across concurrent System instances.
+std::mutex g_nfsimNautyMutex;
+}
 
 Complex::Complex(System * s, int ID_complex, Molecule * m)
 	: is_canonical( false ), canonical_label("")
@@ -314,8 +321,8 @@ void Complex::generateCanonicalLabel ( )
         (*node_iter)->setIndex( v_index );
 
 
-    // declare various data elements for Nauty
-    static DEFAULTOPTIONS_SPARSEGRAPH(options);
+    // declare various data elements for Nauty (stack-local for thread safety)
+    DEFAULTOPTIONS_SPARSEGRAPH(options);
     statsblk stats;
     // Select option for canonical labelling
     options.getcanon   = TRUE;
@@ -324,7 +331,6 @@ void Complex::generateCanonicalLabel ( )
     options.digraph = FALSE;
     // define m (see Nauty documentation)
     m = (nv + WORDSIZE - 1) / WORDSIZE;
-    nauty_check( WORDSIZE, m, nv, NAUTYVERSIONID );
 
     // allocate memory for sparse graph
     SG_DECL(sg);
@@ -422,6 +428,8 @@ void Complex::generateCanonicalLabel ( )
         *  It is not necessary to pre-allocate space in cg1 and cg2, but
         *  they have to be initialised as we did above.
         */
+        std::lock_guard<std::mutex> nautyLock( g_nfsimNautyMutex );
+        nauty_check( WORDSIZE, m, nv, NAUTYVERSIONID );
         nauty( (graph*)&sg, lab, ptn, NULL, orbits, &options, &stats,
                       workspace, 10*m, m, nv, (graph*)&cg );
     }

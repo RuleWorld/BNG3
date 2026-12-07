@@ -1213,10 +1213,15 @@ double computeRuleSymmetryFactor(
     const std::vector<std::vector<ReactionRule::ReactionCenterRef>>& reactionCenter,
     const std::vector<std::optional<std::size_t>>& speciesTransportTarget,
     const std::vector<bool>& wholeSpeciesDeleted,
-    bool matchOnce) {
+    const std::vector<bool>& reactantMatchOnce) {
     const std::size_t nR = reactantPatterns.size();
     const std::size_t nP = productPatterns.size();
     if (nR == 0) return 1.0;
+    const bool allMatchOnce =
+        reactantMatchOnce.size() >= nR &&
+        std::all_of(reactantMatchOnce.begin(),
+                    reactantMatchOnce.begin() + static_cast<std::ptrdiff_t>(nR),
+                    [](bool flag) { return flag; });
 
     // Determine which reactant components are untouched pure-context sites.
     std::vector<std::vector<std::vector<bool>>> untouched(nR);
@@ -1570,20 +1575,21 @@ double computeRuleSymmetryFactor(
                 done = true;
                 return;
             }
-            if (matchOnce) {
+            if (allMatchOnce) {
                 localPatPerms.insert(localPerm);
             }
             if (selfCheck) {
                 bool fixesCenter = true;
                 for (const std::size_t pi : src.reactPats) {
                     const bool isWholeDel = (pi < wholeSpeciesDeleted.size() && wholeSpeciesDeleted[pi]);
+                    const bool isMatchOncePat = (pi < reactantMatchOnce.size() && reactantMatchOnce[pi]);
                     if ((pi < speciesTransportTarget.size() && speciesTransportTarget[pi].has_value()) ||
-                        isWholeDel) {
+                        isWholeDel || isMatchOncePat) {
                         if (globalPerm[pi] != pi) {
                             fixesCenter = false;
                             break;
                         }
-                        if (isWholeDel) {
+                        if (isWholeDel || isMatchOncePat) {
                             continue;
                         }
                     }
@@ -1675,7 +1681,7 @@ double computeRuleSymmetryFactor(
         const auto selfStats = inspectComponentPair(
             components[i], components[i], /*selfCheck=*/true, /*stopOnFirst=*/false);
         const double classFactorial = factorialDouble(classSize);
-        if (matchOnce) {
+        if (allMatchOnce) {
             const double localPatSym = static_cast<double>(std::max<std::size_t>(1, selfStats.patPermCount));
             patternSym *= classFactorial * std::pow(localPatSym, static_cast<double>(classSize));
         } else if (components[i].hasCenter) {
@@ -1686,7 +1692,7 @@ double computeRuleSymmetryFactor(
         }
     }
 
-    if (matchOnce) {
+    if (allMatchOnce) {
         // MatchOnce suppresses intra-pattern multiplicity (at most 1 embedding
         // per species per pattern), leaving only inter-pattern symmetries.
         return 1.0 / std::max(1.0, patternSym);
@@ -1955,6 +1961,27 @@ const std::vector<SpeciesGraph>& ReactionRule::getProductPatterns() const {
     return productPatterns_;
 }
 
+bool ReactionRule::hasAnyPatternMatchOnce() const {
+    for (const auto& pattern : reactantPatterns_) {
+        if (pattern.isMatchOnce()) return true;
+    }
+    for (const auto& pattern : productPatterns_) {
+        if (pattern.isMatchOnce()) return true;
+    }
+    return false;
+}
+
+bool ReactionRule::isReactantMatchOnce(std::size_t patternIndex) const {
+    if (patternIndex >= reactantPatterns_.size()) return false;
+    if (reactantPatterns_[patternIndex].isMatchOnce()) return true;
+    return !hasAnyPatternMatchOnce() && hasModifier(modifiers_, "matchonce");
+}
+
+bool ReactionRule::isProductMatchOnce(std::size_t patternIndex) const {
+    if (patternIndex >= productPatterns_.size()) return false;
+    return productPatterns_[patternIndex].isMatchOnce();
+}
+
 const std::vector<ReactionRule::TransformOp>& ReactionRule::getOperations() const {
     return operations_;
 }
@@ -2089,12 +2116,16 @@ void ReactionRule::initialize() {
     }
     if (productPatterns_.empty()) {
         patternCache_->speciesTransportTarget.assign(reactantPatterns_.size(), std::nullopt);
+        std::vector<bool> reactantMatchOnce(reactantPatterns_.size(), false);
+        for (std::size_t rpi = 0; rpi < reactantPatterns_.size(); ++rpi) {
+            reactantMatchOnce[rpi] = isReactantMatchOnce(rpi);
+        }
         patternCache_->ruleSymmetryFactor = computeRuleSymmetryFactor(
             reactantPatterns_, productPatterns_,
             patternCache_->reactantInfo, patternCache_->productInfo,
             moleculeMappings_, componentMappings_,
             reactionCenter_, patternCache_->speciesTransportTarget,
-            {}, hasModifier(modifiers_, "matchonce"));
+            {}, reactantMatchOnce);
         return;
     }
 
@@ -2479,9 +2510,19 @@ void ReactionRule::initialize() {
             }
             return wildcards;
         };
+        auto countExplicitBonds = [](const ComponentInfo& comp) -> std::size_t {
+            std::size_t bonds = 0;
+            for (const auto* bn : comp.bondNodes) {
+                if (bn->in_degree() >= 2) {
+                    ++bonds;
+                }
+            }
+            return bonds;
+        };
         struct WildcardTotals {
             std::size_t rWild = 0;
             std::size_t pWild = 0;
+            std::size_t rExplicit = 0;
         };
         using MolCompKey = std::tuple<std::size_t, std::size_t, std::size_t, std::size_t, std::string>;
         std::map<MolCompKey, WildcardTotals> wildcardCounts;
@@ -2493,6 +2534,7 @@ void ReactionRule::initialize() {
                 pRef.patternIndex, pRef.moleculeIndex, rComp.name}];
             entry.rWild += countMandatoryWildcards(rComp);
             entry.pWild += countMandatoryWildcards(pComp);
+            entry.rExplicit += countExplicitBonds(rComp);
         }
         for (const auto& [key, counts] : wildcardCounts) {
             (void)key;
@@ -2502,9 +2544,11 @@ void ReactionRule::initialize() {
                     "': a wildcard bond in reactants does not have a corresponding wildcard bond in products";
                 break;
             }
-            if (bidirectional_ && counts.pWild > counts.rWild) {
+            if (counts.pWild > counts.rWild && (bidirectional_ || counts.rExplicit == 0)) {
                 patternCache_->wildcardBondBreakError =
-                    "Found illegal wildcard bond breaking in reverse of rule '" + ruleName_ +
+                    std::string("Found illegal wildcard bond ") +
+                    (bidirectional_ ? "breaking in reverse of rule '" : "creation in rule '") +
+                    ruleName_ +
                     "': a wildcard bond in products does not have a corresponding wildcard bond in reactants";
                 break;
             }
@@ -2570,7 +2614,21 @@ void ReactionRule::initialize() {
                 ReactionCenterRef {productBond.second.patternIndex, productBond.second.moleculeIndex, true, productBond.second.componentIndex});
         }
     }
+    std::set<std::pair<std::size_t, std::size_t>> matchedReactantMols;
+    for (std::size_t i = 0; i < reactantMolecules.size(); ++i) {
+        if (reactantMatched[i]) {
+            matchedReactantMols.insert(
+                {reactantMolecules[i].base.patternIndex, reactantMolecules[i].base.moleculeIndex});
+        }
+    }
     for (const auto& [reactantBond, rCount] : reactantBonds) {
+        const bool bothEndpointsMatched =
+            matchedReactantMols.find(
+                {reactantBond.first.patternIndex, reactantBond.first.moleculeIndex}) !=
+                matchedReactantMols.end() &&
+            matchedReactantMols.find(
+                {reactantBond.second.patternIndex, reactantBond.second.moleculeIndex}) !=
+                matchedReactantMols.end();
         const auto pIt = remappedProductBonds.find(reactantBond);
         const std::size_t pCount = (pIt != remappedProductBonds.end()) ? pIt->second : 0;
         for (std::size_t k = pCount; k < rCount; ++k) {
@@ -2582,10 +2640,17 @@ void ReactionRule::initialize() {
                 0,
                 {},
             });
-            reactionCenter_[reactantBond.first.patternIndex].push_back(
-                ReactionCenterRef {reactantBond.first.patternIndex, reactantBond.first.moleculeIndex, true, reactantBond.first.componentIndex});
-            reactionCenter_[reactantBond.second.patternIndex].push_back(
-                ReactionCenterRef {reactantBond.second.patternIndex, reactantBond.second.moleculeIndex, true, reactantBond.second.componentIndex});
+            // BNG2 RxnRule.pm:2161: keep DeleteBond in operations_ for compiled
+            // transformation programs (NFcore2/NFnext), but do not add bond
+            // endpoints incident to a deleted molecule into reactionCenter_ so
+            // DeleteMolecules does not inflate multiplicity by bond degree on
+            // rings and hubs.
+            if (bothEndpointsMatched) {
+                reactionCenter_[reactantBond.first.patternIndex].push_back(
+                    ReactionCenterRef {reactantBond.first.patternIndex, reactantBond.first.moleculeIndex, true, reactantBond.first.componentIndex});
+                reactionCenter_[reactantBond.second.patternIndex].push_back(
+                    ReactionCenterRef {reactantBond.second.patternIndex, reactantBond.second.moleculeIndex, true, reactantBond.second.componentIndex});
+            }
         }
     }
 
@@ -2628,8 +2693,10 @@ void ReactionRule::initialize() {
     }
 
     std::vector<bool> wholeSpeciesDeleted(reactantPatterns_.size(), false);
+    std::vector<bool> reactantMatchOnce(reactantPatterns_.size(), false);
     for (std::size_t rpi = 0; rpi < reactantPatterns_.size(); ++rpi) {
         wholeSpeciesDeleted[rpi] = deletesWholeReactantPattern(rpi);
+        reactantMatchOnce[rpi] = isReactantMatchOnce(rpi);
     }
 
     patternCache_->ruleSymmetryFactor = computeRuleSymmetryFactor(
@@ -2637,7 +2704,7 @@ void ReactionRule::initialize() {
         patternCache_->reactantInfo, patternCache_->productInfo,
         moleculeMappings_, componentMappings_,
         reactionCenter_, patternCache_->speciesTransportTarget,
-        wholeSpeciesDeleted, hasModifier(modifiers_, "matchonce"));
+        wholeSpeciesDeleted, reactantMatchOnce);
 }
 
 void ReactionRule::validateSynthesizedProducts(
@@ -2781,27 +2848,55 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddings(
     return findEmbeddingsForSpecies(patternIndex, speciesList, allSpecies, state);
 }
 
-std::vector<BNGcore::Map> ReactionRule::filterIdenticalByReactionCenter(
+std::vector<std::pair<BNGcore::Map, std::size_t>>
+ReactionRule::filterIdenticalByReactionCenterWithCounts(
     std::size_t patternIndex, std::vector<BNGcore::Map> maps) const {
-    if (maps.size() < 2) return maps;
+    std::vector<std::pair<BNGcore::Map, std::size_t>> kept;
+    if (maps.empty()) return kept;
+    if (maps.size() == 1) {
+        kept.emplace_back(std::move(maps.front()), 1);
+        return kept;
+    }
     if (!patternCache_ || patternIndex >= reactionCenter_.size()) {
         throw std::logic_error(
             "filterIdenticalByReactionCenter requires an initialized rule");
     }
     const auto& center = reactionCenter_[patternIndex];
-    if (center.empty()) {
-        maps.resize(1);
-        return maps;
+    const bool isDeleteMoleculesDegradation =
+        operations_.empty() && productPatterns_.empty() &&
+        !reactantPatterns_.empty() && hasModifier(modifiers_, "deletemolecules");
+    if (center.empty() && !isDeleteMoleculesDegradation) {
+        kept.emplace_back(std::move(maps.front()), maps.size());
+        return kept;
     }
     const auto& infos = patternCache_->reactantInfo;
-    std::vector<BNGcore::Map> kept;
-    std::unordered_set<std::string> seen;
+    const auto& pattern = reactantPatterns_.at(patternIndex).getGraph();
+    std::unordered_map<std::string, std::size_t> sigToIdx;
     for (auto& map : maps) {
         const auto* target = map.get_target_graph();
         if (target == nullptr) continue;
-        if (seen.insert(reactionCenterSignature(infos, center, map, *target, patternIndex, &operations_)).second) {
-            kept.push_back(std::move(map));
+        const std::string sig = center.empty()
+            ? embeddingSignature(pattern, map, *target, /*distinguishMolecules=*/true)
+            : reactionCenterSignature(infos, center, map, *target, patternIndex, &operations_);
+        auto it = sigToIdx.find(sig);
+        if (it == sigToIdx.end()) {
+            sigToIdx[sig] = kept.size();
+            kept.emplace_back(std::move(map), 1);
+        } else {
+            ++kept[it->second].second;
         }
+    }
+    return kept;
+}
+
+std::vector<BNGcore::Map> ReactionRule::filterIdenticalByReactionCenter(
+    std::size_t patternIndex, std::vector<BNGcore::Map> maps) const {
+    auto counted = filterIdenticalByReactionCenterWithCounts(patternIndex, std::move(maps));
+    std::vector<BNGcore::Map> kept;
+    kept.reserve(counted.size());
+    for (auto& [map, count] : counted) {
+        (void)count;
+        kept.push_back(std::move(map));
     }
     return kept;
 }
@@ -2918,7 +3013,7 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
             productPatterns_[*patternCache_->speciesTransportTarget[patternIndex]].isCompartmentPrefix();
         const bool speciesLevelDeletion = deletesWholeReactantPatternForExecution(
             *this, patternIndex, hooks);
-        const bool matchOnce = hasModifier(modifiers_, "matchonce");
+        const bool matchOnce = isReactantMatchOnce(patternIndex);
         bool foundEmbeddingForSpecies = false;
         const std::size_t speciesStart = results.size();
 
@@ -3004,11 +3099,15 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
             if (speciesLevelTransport || speciesLevelDeletion) foundEmbeddingForSpecies = true;
         }
         if (matchOnce && !(speciesLevelTransport || speciesLevelDeletion)) {
-            const std::size_t speciesCount = results.size() - speciesStart;
-            if (speciesCount > 1) {
-                const double weight = 1.0 / static_cast<double>(speciesCount);
+            std::size_t totalMultiplicity = 0;
+            for (std::size_t i = speciesStart; i < results.size(); ++i) {
+                totalMultiplicity += results[i].multiplicity;
+            }
+            if (totalMultiplicity > 1) {
                 for (std::size_t i = speciesStart; i < results.size(); ++i) {
-                    results[i].matchOnceWeight = weight;
+                    results[i].matchOnceWeight =
+                        static_cast<double>(results[i].multiplicity) /
+                        static_cast<double>(totalMultiplicity);
                 }
             }
         }
@@ -3088,6 +3187,15 @@ std::size_t ReactionRule::expandRule(
             // Forward's include_products → Reverse's include_reactants
             std::vector<std::string> reverseModifiers;
             for (const auto& mod : modifiers_) {
+                std::string lowerMod = mod;
+                std::transform(lowerMod.begin(), lowerMod.end(), lowerMod.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (lowerMod == "matchonce") {
+                    // Per-pattern MatchOnce on forward reactants never leaks onto
+                    // the reverse direction; product-side {MatchOnce} is carried
+                    // directly on productPatterns_[i].isMatchOnce().
+                    continue;
+                }
                 std::string transformed = mod;
                 if (mod.find("exclude_reactants") == 0) {
                     transformed.replace(0, 17, "exclude_products");
@@ -3532,6 +3640,8 @@ bool ReactionRule::buildReaction(
     }
     std::vector<std::size_t> reactantIndices;
     reactantIndices.reserve(matchSet.size());
+    std::vector<std::string> allReactantCompartments;
+    allReactantCompartments.reserve(matchSet.size());
     std::string inferredCompartment;
     bool sameCompartment = true;
 
@@ -3555,6 +3665,7 @@ bool ReactionRule::buildReaction(
         }
         cloneMaps.push_back(std::move(cloneMap));
         reactantIndices.push_back(match.speciesIndex);
+        allReactantCompartments.push_back(compartment);
         if (reactantIndices.size() == 1) {
             inferredCompartment = compartment;
         } else if (compartment != inferredCompartment) {
@@ -4319,8 +4430,10 @@ bool ReactionRule::buildReaction(
                         compartmentToUse = *surfaces.begin();
                     }
                 }
-                if (compartmentToUse.empty() && sameCompartment) {
-                    compartmentToUse = inferredCompartment;
+                if (compartmentToUse.empty()) {
+                    compartmentToUse = sameCompartment
+                        ? inferredCompartment
+                        : surfaceOfInteractingSet(allReactantCompartments);
                 }
                 if (!compartmentToUse.empty()) {
                     for (auto nodeIter = productGraph.getGraph().begin();
@@ -4628,12 +4741,15 @@ bool ReactionRule::buildReaction(
                     return false;
                 }
             }
-            // Fallback: use product pattern compartment or inferred reactant compartment
+            // Fallback: use product pattern compartment, shared reactant compartment,
+            // or the surface compartment of the interacting reactant set (cBNGL).
             if (compartmentToUse.empty()) {
                 if (!patternCompartment.empty()) {
                     compartmentToUse = patternCompartment;
                 } else if (sameCompartment) {
                     compartmentToUse = inferredCompartment;
+                } else {
+                    compartmentToUse = surfaceOfInteractingSet(allReactantCompartments);
                 }
             }
             // Assign inferred compartment to the SpeciesGraph and molecules with
@@ -4976,8 +5092,10 @@ double ruleSymmetryFactorForRefinement(const ReactionRule& rule) {
     }
 
     std::vector<bool> wholeSpeciesDeleted(reactantPatterns.size(), false);
+    std::vector<bool> reactantMatchOnce(reactantPatterns.size(), false);
     for (std::size_t rpi = 0; rpi < reactantPatterns.size(); ++rpi) {
         wholeSpeciesDeleted[rpi] = rule.deletesWholeReactantPattern(rpi);
+        reactantMatchOnce[rpi] = rule.isReactantMatchOnce(rpi);
     }
 
     return computeRuleSymmetryFactor(
@@ -4985,7 +5103,7 @@ double ruleSymmetryFactorForRefinement(const ReactionRule& rule) {
         reactantInfo, productInfo,
         moleculeMappings, componentMappings,
         reactionCenter, speciesTransportTarget,
-        wholeSpeciesDeleted, hasModifier(rule.getModifiers(), "matchonce"));
+        wholeSpeciesDeleted, reactantMatchOnce);
 }
 
 } // namespace bng::ast

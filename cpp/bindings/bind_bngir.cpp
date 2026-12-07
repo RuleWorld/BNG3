@@ -1474,8 +1474,7 @@ std::unique_ptr<Model> modelFromBngirV02(const py::dict& document) {
             "id", "name", "dimension", "volume",
         };
         static const std::vector<std::string> allowed = {
-            "id", "name", "dimension", "volume", "unit",
-            "declared_unit", "normalized_volume", "parent_id", "parent",
+            "id", "name", "dimension", "volume", "parent_id", "parent",
         };
         requireObjectKeys(compartment, required, allowed, "compartment");
         const auto name = py::cast<std::string>(compartment["name"]);
@@ -1486,12 +1485,18 @@ std::unique_ptr<Model> modelFromBngirV02(const py::dict& document) {
         compartmentNames.push_back(name);
     }
 
+    std::map<std::string, std::string> compartmentParentByName;
     for (std::size_t index = 0; index < compartments.size(); ++index) {
         const auto compartment = py::cast<py::dict>(compartments[index]);
         const auto name = compartmentNames[index];
         const auto volume = finiteNumberFromBngir(
             compartment["volume"], "compartment volume");
-        const auto dimension = py::cast<int>(compartment["dimension"]);
+        const py::handle rawDimension = compartment["dimension"];
+        if (PyBool_Check(rawDimension.ptr()) || !PyLong_Check(rawDimension.ptr())) {
+            throw std::runtime_error(
+                "native BNGIR compartment dimension must be an integer (1, 2, or 3)");
+        }
+        const auto dimension = py::cast<int>(rawDimension);
         if (dimension < 1 || dimension > 3) {
             throw std::runtime_error(
                 "native BNGIR compartment dimension must be 1, 2, or 3");
@@ -1528,7 +1533,25 @@ std::unique_ptr<Model> modelFromBngirV02(const py::dict& document) {
             throw std::runtime_error(
                 "native BNGIR compartment cannot be its own parent");
         }
+        compartmentParentByName[name] = parent;
         model->addCompartment(Compartment(name, volume, dimension, parent));
+    }
+
+    for (const auto& name : compartmentNames) {
+        std::set<std::string> visiting;
+        std::string current = name;
+        while (!current.empty()) {
+            if (!visiting.insert(current).second) {
+                throw std::runtime_error(
+                    "Cyclic compartment parent hierarchy detected involving compartment '" +
+                    current + "'");
+            }
+            const auto it = compartmentParentByName.find(current);
+            if (it == compartmentParentByName.end()) {
+                break;
+            }
+            current = it->second;
+        }
     }
 
     // A binding-only component is reconstructible when a seed completes it as
@@ -1556,18 +1579,48 @@ std::unique_ptr<Model> modelFromBngirV02(const py::dict& document) {
 
     for (const auto& rawSeed : seeds) {
         const auto seed = py::cast<py::dict>(rawSeed);
+        static const std::vector<std::string> requiredSeedKeys = {
+            "id", "pattern", "amount", "constant",
+        };
+        static const std::vector<std::string> allowedSeedKeys = {
+            "id", "pattern", "amount", "constant", "compartment",
+        };
+        requireObjectKeys(seed, requiredSeedKeys, allowedSeedKeys, "seed");
+        const py::handle rawConstant = seed["constant"];
+        if (!PyBool_Check(rawConstant.ptr())) {
+            throw std::runtime_error(
+                "native BNGIR seed constant field must be boolean");
+        }
         auto graph = patternFromBngir(*model, py::cast<py::dict>(seed["pattern"]), true);
         auto amount = expressionFromBngir(
             py::cast<py::dict>(seed["amount"]), modelScope);
         std::string seedCompartment;
-        if (seed.contains(py::str("compartment")) &&
-            py::isinstance<py::str>(seed["compartment"])) {
+        if (seed.contains(py::str("compartment"))) {
+            if (!py::isinstance<py::str>(seed["compartment"])) {
+                throw std::runtime_error(
+                    "native BNGIR seed compartment must be a string");
+            }
             seedCompartment = py::cast<std::string>(seed["compartment"]);
+            if (seedCompartment.empty()) {
+                throw std::runtime_error(
+                    "native BNGIR seed compartment must be a nonempty string");
+            }
+            if (uniqueCompartmentNames.find(seedCompartment) ==
+                uniqueCompartmentNames.end()) {
+                throw std::runtime_error(
+                    "native BNGIR seed compartment references an unknown compartment");
+            }
         } else {
             seedCompartment = graph.getCompartment();
+            if (!seedCompartment.empty() &&
+                uniqueCompartmentNames.find(seedCompartment) ==
+                    uniqueCompartmentNames.end()) {
+                throw std::runtime_error(
+                    "native BNGIR seed compartment references an unknown compartment");
+            }
         }
         model->addSeedSpecies(SeedSpecies(
-            {}, std::move(amount), py::cast<bool>(seed["constant"]),
+            {}, std::move(amount), py::cast<bool>(rawConstant),
             seedCompartment, graph.getGraph()));
     }
 
@@ -1605,6 +1658,11 @@ std::unique_ptr<Model> modelFromBngirV02(const py::dict& document) {
             "mutations", "transformations_complete",
         };
         requireObjectKeys(direction, directionKeys, directionKeys, "rule direction");
+        if (!PyBool_Check(direction["transformations_complete"].ptr()) ||
+            !py::cast<bool>(direction["transformations_complete"])) {
+            throw std::runtime_error(
+                "native BNGIR forward rule direction has incomplete transformations");
+        }
         if (!py::cast<py::list>(direction["filters"]).empty() ||
             !py::cast<py::list>(direction["local_scopes"]).empty()) {
             throw std::runtime_error(
@@ -1764,6 +1822,13 @@ std::unique_ptr<Model> modelFromBngirV02(const py::dict& document) {
             }
         }
         const auto rate = py::cast<py::dict>(direction["rate"]);
+        static const std::vector<std::string> forwardRateKeys = {"kind", "expression"};
+        requireObjectKeys(rate, forwardRateKeys, forwardRateKeys,
+                          "forward rule rate");
+        if (indexFromBngir(rate["kind"], "forward rule rate kind") != 0) {
+            throw std::runtime_error(
+                "native BNGIR requires an expression forward rate");
+        }
         std::vector<Expression> rates;
         rates.push_back(expressionFromBngir(
             py::cast<py::dict>(rate["expression"]), modelScope));

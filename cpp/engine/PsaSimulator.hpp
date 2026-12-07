@@ -171,6 +171,7 @@ private:
     std::size_t nSpecies_ = 0;
     std::size_t nReactions_ = 0;
     bool tIsUserSymbol_ = false;
+    double modelTimeScale_ = 1.0;
 
     // Dependency lists: rxnUpdateRxn_[i] = list of reaction indices whose
     // propensities must be recomputed when reaction i fires.

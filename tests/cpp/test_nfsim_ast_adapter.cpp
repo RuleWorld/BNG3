@@ -8072,10 +8072,16 @@ end reaction rules
     for (int ruleIndex = 0; ruleIndex < 2; ++ruleIndex) {
         const auto rulePosition = xml.find("<ReactionRule ", searchPosition);
         REQUIRE(rulePosition != std::string::npos);
-        xml.insert(rulePosition + std::string("<ReactionRule ").size(),
-                   "symmetry_factor=\"0.5\" ");
-        searchPosition = rulePosition + std::string("<ReactionRule ").size() +
-                         std::string("symmetry_factor=\"0.5\" ").size();
+        const auto tagEnd = xml.find('>', rulePosition);
+        REQUIRE(tagEnd != std::string::npos);
+        const auto openTag = xml.substr(rulePosition, tagEnd - rulePosition);
+        if (openTag.find("symmetry_factor=") == std::string::npos) {
+            xml.insert(rulePosition + std::string("<ReactionRule ").size(),
+                       "symmetry_factor=\"0.5\" ");
+            searchPosition = tagEnd + std::string("symmetry_factor=\"0.5\" ").size();
+        } else {
+            searchPosition = tagEnd;
+        }
     }
     const auto totalRatePosition = xml.find(
         "totalrate=\"1\"", xml.find("RR2_RateLaw"));

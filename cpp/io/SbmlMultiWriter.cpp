@@ -19,6 +19,7 @@
 #include "SbmlWriter.hpp"
 #include "io/NetWriter.hpp"
 #include "compile/TotalRate.hpp"
+#include "compile/UnitAnalysis.hpp"
 #include "compile/Pattern.hpp"
 #include <map>
 #include <set>
@@ -163,22 +164,8 @@ MultiMassActionVolume multiMassActionVolume(const bng::ast::Model& model,
 }
 
 double resolveMultiNumberPerQuantityUnit(const bng::ast::Model& model) {
-    const auto it = model.getOptions().find("NumberPerQuantityUnit");
-    if (it == model.getOptions().end()) return 1.0;
-    std::string raw = it->second;
-    if (raw.size() >= 2 &&
-        ((raw.front() == '"' && raw.back() == '"') ||
-         (raw.front() == '\'' && raw.back() == '\''))) {
-        raw = raw.substr(1, raw.size() - 2);
-    }
-    try {
-        const double value = std::stod(raw);
-        if (std::isfinite(value) && value > 0.0) {
-            return value;
-        }
-    } catch (...) {
-    }
-    return 1.0;
+    const auto resolved = bng::compile::resolveNumberPerQuantityUnit(model);
+    return resolved.value_or(1.0);
 }
 
 std::string multiObservableSpeciesId(std::size_t observable, std::size_t pattern) {

@@ -992,11 +992,29 @@ FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
     flat.numReactions = static_cast<uint32_t>(compiledRxns.size());
     flat.numObservables = static_cast<uint32_t>(compiledGroups.size());
 
-    // Initial species populations (exact integers)
+    // Initial species populations (exact integers).
+    // Fail closed to CPU if any non-participating/constant spectator species
+    // carries a fractional amount that int32 rounding would silently distort
+    // (matching OdeIntegrator::integrateSSA's selective rounding contract).
     validateInitialSpeciesPopulations(network);
+    std::vector<bool> participatesInSsa(flat.numSpecies, false);
+    for (const auto& rxn : compiledRxns) {
+        for (const auto idx : rxn.reactantIndices) {
+            if (idx < flat.numSpecies) participatesInSsa[idx] = true;
+        }
+        for (const auto idx : rxn.productIndices) {
+            if (idx < flat.numSpecies) participatesInSsa[idx] = true;
+        }
+    }
     flat.initialSpecies.resize(flat.numSpecies);
     for (std::size_t i = 0; i < flat.numSpecies; ++i) {
         double amt = network.species.get(i).getAmount();
+        if (!participatesInSsa[i] && amt != std::round(amt)) {
+            throw std::runtime_error(
+                "Batch SSA/JAX flattening does not support fractional non-participating "
+                "species (species " + std::to_string(i + 1) + " has amount " +
+                std::to_string(amt) + "); falling back to CPU");
+        }
         flat.initialSpecies[i] = checkedPopulation(std::round(amt));
     }
 
@@ -1254,14 +1272,33 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
 
             // Sample observables onto the uniform batch grid, holding the frozen
             // final state through tEnd when max_sim_steps terminates a trajectory early.
+            // Use exact sample-index alignment when res.timePoints matches a prefix
+            // of metrics.timePointsDouble so large t_start offsets (dt < ulp(t_start))
+            // never pull future decayed states backward onto step 0.
             if (!res.observables.empty()) {
+                bool alignedPrefix = res.timePoints.size() <= numPoints;
+                if (alignedPrefix) {
+                    for (std::size_t k = 0; k < res.timePoints.size(); ++k) {
+                        if (res.timePoints[k] != metrics.timePointsDouble[k]) {
+                            alignedPrefix = false;
+                            break;
+                        }
+                    }
+                }
                 std::size_t srcStep = 0;
                 for (std::size_t step = 0; step < numPoints; ++step) {
-                    const double gridTime = metrics.timePointsDouble[step];
-                    while (srcStep + 1 < res.observables.size() &&
-                           srcStep + 1 < res.timePoints.size() &&
-                           res.timePoints[srcStep + 1] <= gridTime + timeTol) {
-                        ++srcStep;
+                    if (alignedPrefix) {
+                        srcStep = std::min(step, res.observables.size() - 1);
+                    } else if (step == 0 && !res.timePoints.empty() &&
+                               res.timePoints[0] == metrics.timePointsDouble[0]) {
+                        srcStep = 0;
+                    } else {
+                        const double gridTime = metrics.timePointsDouble[step];
+                        while (srcStep + 1 < res.observables.size() &&
+                               srcStep + 1 < res.timePoints.size() &&
+                               res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                            ++srcStep;
+                        }
                     }
                     const std::size_t rowOffset = step * numObs;
                     for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {
@@ -1413,13 +1450,29 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
                     }
 
                     if (!res.observables.empty()) {
+                        bool alignedPrefix = res.timePoints.size() <= numPoints;
+                        if (alignedPrefix) {
+                            for (std::size_t k = 0; k < res.timePoints.size(); ++k) {
+                                if (res.timePoints[k] != metrics.timePointsDouble[k]) {
+                                    alignedPrefix = false;
+                                    break;
+                                }
+                            }
+                        }
                         std::size_t srcStep = 0;
                         for (std::size_t step = 0; step < numPoints; ++step) {
-                            const double gridTime = metrics.timePointsDouble[step];
-                            while (srcStep + 1 < res.observables.size() &&
-                                   srcStep + 1 < res.timePoints.size() &&
-                                   res.timePoints[srcStep + 1] <= gridTime + timeTol) {
-                                ++srcStep;
+                            if (alignedPrefix) {
+                                srcStep = std::min(step, res.observables.size() - 1);
+                            } else if (step == 0 && !res.timePoints.empty() &&
+                                       res.timePoints[0] == metrics.timePointsDouble[0]) {
+                                srcStep = 0;
+                            } else {
+                                const double gridTime = metrics.timePointsDouble[step];
+                                while (srcStep + 1 < res.observables.size() &&
+                                       srcStep + 1 < res.timePoints.size() &&
+                                       res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                                    ++srcStep;
+                                }
                             }
                             const std::size_t rowOffset = step * numObs;
                             for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {

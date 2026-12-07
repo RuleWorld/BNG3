@@ -1,3 +1,5 @@
+import re
+
 from .blocks import ParameterBlock, CompartmentBlock, ObservableBlock
 from .blocks import SpeciesBlock, MoleculeTypeBlock
 from .blocks import FunctionBlock, RuleBlock
@@ -355,7 +357,12 @@ class CompartmentBlockXML(XMLObj):
             for comp in xml:
                 cname = comp["@id"]
                 dim = comp["@spatialDimensions"]
-                size = comp["@size"]
+                raw_size = (
+                    comp.get("@sizeParameter")
+                    or comp.get("@sizeExpression")
+                    or comp["@size"]
+                )
+                size = re.sub(r"\s+", "", str(raw_size))
                 outside = None
                 if "@outside" in comp:
                     outside = comp["@outside"]
@@ -363,7 +370,10 @@ class CompartmentBlockXML(XMLObj):
         else:
             cname = xml["@id"]
             dim = xml["@spatialDimensions"]
-            size = xml["@size"]
+            raw_size = (
+                xml.get("@sizeParameter") or xml.get("@sizeExpression") or xml["@size"]
+            )
+            size = re.sub(r"\s+", "", str(raw_size))
             outside = None
             if "@outside" in xml:
                 outside = xml["@outside"]

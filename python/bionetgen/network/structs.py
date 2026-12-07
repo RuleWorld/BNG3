@@ -124,6 +124,9 @@ class NetworkFunction(NetworkObj):
         self.args = args
 
     def gen_string(self) -> str:
+        if self.line_label is not None:
+            arg_str = ",".join(self.args) if self.args is not None else ""
+            return "{}({}) {}".format(self.name, arg_str, self.expr)
         if self.args is None:
             return "{} = {}".format(self.name, self.expr)
         return "{}({}) = {}".format(self.name, ",".join(self.args), self.expr)

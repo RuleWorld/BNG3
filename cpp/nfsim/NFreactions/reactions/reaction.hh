@@ -48,7 +48,7 @@ namespace NFcore
 				}
 				return false;
 			}
-			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts() && !hasPerComplexCount(); }
+			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts() && !hasPerComplexCount() && !dynamicCompartmentVolumeScaling; }
 			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
 			virtual int getReactantCount(unsigned int reactantIndex) const;
 			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
@@ -127,7 +127,7 @@ namespace NFcore
 			// MM builds its propensity from kcat/Km and applies the reactant
 			// compartment conversion through volumeConversionFactor.
 			virtual bool appliesVolumeConversionFactor() const { return true; }
-			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts() && !hasPerComplexCount(); }
+			virtual bool propensityDependsOnlyOnMembership() const { return !hasPopulationReactant() && !requiresFilteredReactantCounts() && !hasPerComplexCount() && !dynamicCompartmentVolumeScaling; }
 				virtual double exactRuleMonkey_a();
 				virtual void pickRuleMonkeyMappingSets(double randNumber) const { BasicRxnClass::pickRuleMonkeyMappingSets(randNumber); }
 			virtual void printDetails() const;

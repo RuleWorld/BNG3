@@ -103,9 +103,11 @@ const bng::ast::MoleculeType& ensureInferredMoleculeType(BNGParser::Molecule_pat
 BNGcore::PatternGraph buildPatternGraph(
     BNGParser::Species_defContext* ctx,
     ast::Model& model,
-    bool treatUnspecifiedBondAsWildcard) {
+    bool treatUnspecifiedBondAsWildcard,
+    bool validateExplicitBondDegree) {
     BNGcore::PatternGraph graph;
     std::unordered_map<std::string, BNGcore::Node*> bondNodesById;
+    std::vector<std::string> bondIdOrder;
 
     // Collect per-molecule compartments from the species_def level. These are
     // sparse direct children: molecules without suffix compartments do not
@@ -216,6 +218,7 @@ BNGcore::PatternGraph buildPatternGraph(
                             bondNode = graph.add_node(bondNodeValue);
                             bondNode->set_state(BNGcore::BOUND_STATE);
                             bondNodesById[bondId] = bondNode;
+                            bondIdOrder.push_back(bondId);
                         }
                         graph.add_edge(componentNode, bondNode);
                         handledBond = true;
@@ -263,6 +266,21 @@ BNGcore::PatternGraph buildPatternGraph(
                     }
                     componentNode->set_label_tag(unmangleKeywordIdent(tag));
                 }
+            }
+        }
+    }
+
+    if (validateExplicitBondDegree) {
+        for (const auto& bondId : bondIdOrder) {
+            const auto* bondNode = bondNodesById.at(bondId);
+            const auto endpoints = bondNode->in_degree();
+            // Reject 3-way+ hyperedge bonds (more than 2 binding sites on one
+            // bond label). Single-ended seed bond metadata (in_degree == 1) is
+            // preserved for legacy NFsim AST adapter compatibility.
+            if (endpoints > 2) {
+                throw std::runtime_error(
+                    "Invalid bond '!" + bondId + "' binds more than 2 components (" +
+                    std::to_string(endpoints) + ") in species graph");
             }
         }
     }

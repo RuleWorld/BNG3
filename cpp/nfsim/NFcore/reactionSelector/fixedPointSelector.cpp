@@ -168,8 +168,9 @@ double FixedPointSelector::updateBatch(vector<ReactionClass *> &rxns)
 {
 	for (std::size_t i = 0; i < rxns.size(); ++i) {
 		if (rxns[i] == 0) continue;
+		double newA = rxns[i]->update_a();
 		int reaction = indexOf(rxns[i]);
-		if (reaction >= 0) setQuantized(reaction, rxns[i]->get_a());
+		if (reaction >= 0) setQuantized(reaction, newA);
 	}
 	return getAtot();
 }

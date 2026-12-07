@@ -3914,17 +3914,37 @@ static bool initReactionRulesBody(
 
 				double volumeConversion = 1.0;
 				Compartment *zeroOrderProductComp = NULL;
-				if (ts->getNreactants() == 0) {
-					Compartment *productComp = NULL;
+				if (ts->getNreactants() == 0 && !productCompartments.empty()) {
+					Compartment *surfaceComp = NULL;
+					Compartment *volumeComp = NULL;
+					bool compatible = true;
 					for (size_t i = 0; i < productCompartments.size(); i++) {
 						Compartment *c = productCompartments[i];
-						if (c != NULL) {
-							if (productComp == NULL ||
-								c->getSpatialDimensions() < productComp->getSpatialDimensions()) {
-								productComp = c;
+						if (c == NULL) {
+							compatible = false;
+							break;
+						}
+						if (c->getSpatialDimensions() == 2) {
+							if (surfaceComp != NULL && surfaceComp != c) {
+								compatible = false;
+								break;
 							}
+							surfaceComp = c;
+						} else if (c->getSpatialDimensions() == 3) {
+							if (volumeComp != NULL && volumeComp != c) {
+								compatible = false;
+								break;
+							}
+							volumeComp = c;
 						}
 					}
+					if (compatible && surfaceComp != NULL && volumeComp != NULL &&
+						!surfaceComp->adjacent(volumeComp)) {
+						compatible = false;
+					}
+					Compartment *productComp = compatible
+						? (surfaceComp != NULL ? surfaceComp : volumeComp)
+						: NULL;
 
 					if (productComp != NULL) {
 						volumeConversion = productComp->getSize();
@@ -4116,17 +4136,6 @@ static bool initReactionRulesBody(
 								}
 							}
 						}
-						auto baseEnergyCompName = [](MoleculeType *mt, const string &compName) -> string {
-							if (!mt || compName.empty()) return compName;
-							try {
-								int cIdx = mt->getCompIndexFromName(compName);
-								if (mt->isEquivalentComponent(cIdx)) {
-									return mt->getEquivalenceClassComponentNameFromComponentIndex(cIdx);
-								}
-							} catch (...) {}
-							return compName;
-						};
-
 						// Extract rule-level non-center site constraints from the XML reactant
 						// patterns so context sites (including bivalent symmetric sibling sites)
 						// are preserved on Arrhenius expansion, failing closed when unsupported.
@@ -4250,13 +4259,11 @@ static bool initReactionRulesBody(
 								delete ts;
 								return false;
 							}
-							const string energyBind1 = baseEnergyCompName(mt0, addBondSite1);
-							const string energyBind2 = baseEnergyCompName(mt1, addBondSite2);
 							expanded = NFinput::createExpandedBindingReactions(
 								rxnName, rule_phi, Ea0, mt0,
 								addBondSite1, mt1, addBondSite2,
 								s, parameter, allowedStates, blockSameComplexBinding, verbose,
-								reaction_count, includeReverse, energyBind1, energyBind2, rule_drivingWork, true, xmlRuleCtx);
+								reaction_count, includeReverse, addBondSite1, addBondSite2, rule_drivingWork, true, xmlRuleCtx);
 						} else if (deleteBondCount == 1) {
 							std::set<string> centerIds;
 							if (operation->Attribute("site1")) centerIds.insert(operation->Attribute("site1"));
@@ -4267,7 +4274,8 @@ static bool initReactionRulesBody(
 							}
 							bool paired = false;
 							if constexpr (std::is_same_v<Element, TiXmlElement>)
-								paired = isPairedArrheniusUnbindingDirection(pRxnRule);
+								if (!bng3EnergyRule)
+									paired = isPairedArrheniusUnbindingDirection(pRxnRule);
 							if (!paired) {
 								rule_phi = 1.0 - rule_phi;
 								if (xmlRuleCtx.phiExpr) {
@@ -4280,13 +4288,11 @@ static bool initReactionRulesBody(
 									xmlRuleCtx.drivingWorkExpr = [origWork]() -> double { return -origWork(); };
 								}
 							}
-							const string energyDel1 = baseEnergyCompName(deleteBondType1, deleteBondSite1);
-							const string energyDel2 = baseEnergyCompName(deleteBondType2, deleteBondSite2);
 							expanded = NFinput::createExpandedBindingReactions(
 								rxnName, rule_phi, Ea0, deleteBondType1, deleteBondSite1,
 								deleteBondType2, deleteBondSite2, s, parameter, allowedStates,
 								blockSameComplexBinding, verbose, reaction_count,
-								true, energyDel1, energyDel2, rule_drivingWork, false, xmlRuleCtx);
+								true, deleteBondSite1, deleteBondSite2, rule_drivingWork, false, xmlRuleCtx);
 						} else if (arrheniusStateChangeCount == 1 && arrheniusStateMoleculeType &&
 								!arrheniusStateFrom.empty() && !arrheniusStateTo.empty() &&
 								arrheniusStateTo != "PLUS" && arrheniusStateTo != "MINUS") {
@@ -4303,12 +4309,11 @@ static bool initReactionRulesBody(
 									xmlRuleCtx.phiExpr = [origPhi]() -> double { return 1.0 - origPhi(); };
 								}
 							}
-							const string energyComp = baseEnergyCompName(arrheniusStateMoleculeType, arrheniusStateComponent);
 							expanded = NFinput::createExpandedStateChangeReactions(
 								rxnName, rule_phi, Ea0, arrheniusStateMoleculeType,
 								arrheniusStateComponent, arrheniusStateFrom, arrheniusStateTo,
 								s, blockSameComplexBinding, verbose, reaction_count,
-								includeReverse, energyComp, rule_drivingWork, xmlRuleCtx);
+								includeReverse, arrheniusStateComponent, rule_drivingWork, xmlRuleCtx);
 						}
 						const bool hadReactantFilters = ts->hasReactantFilters();
 						const unsigned int origReactants = ts->getNreactants();
@@ -5216,6 +5221,9 @@ static bool initReactionRulesBody(
 		//If we got here, then by golly, I think we have a new reaction rule
 		return true;
 
+	} catch (const std::exception& ex) {
+		cout<<"caught something when creating reaction rules: "<<ex.what()<<endl;
+		return false;
 	} catch (...) {
 		cout<<"caught something when creating reaction rules.."<<endl;
 		return false;

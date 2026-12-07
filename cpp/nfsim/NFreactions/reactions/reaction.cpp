@@ -3,6 +3,7 @@
 
 
 #include "reaction.hh"
+#include "../../NFcore/compartment.hh"
 
 #include <cmath>
 #include <functional>
@@ -1281,10 +1282,107 @@ double BasicRxnClass::exactRuleMonkey_a()
 	return validCombinations * baseRate;
 }
 
+namespace {
+Compartment *speciesCompartmentOfMapping(MappingSet *ms)
+{
+	if (ms == nullptr || ms->getNumOfMappings() == 0) return nullptr;
+	Mapping *m0 = ms->get(0);
+	Molecule *mol = (m0 != nullptr) ? m0->getMolecule() : nullptr;
+	if (mol == nullptr) return nullptr;
+	Compartment *comp = mol->getCompartment();
+	if (comp == nullptr) return nullptr;
+	if (comp->getSpatialDimensions() == 2) return comp;
+	if (comp->getSpatialDimensions() == 3 && mol->getDegree() > 0) {
+		Complex *cx = (mol->getComplexID() >= 0) ? mol->getComplex() : nullptr;
+		if (cx != nullptr && cx->isAlive()) {
+			for (Molecule *cm : cx->complexMembers) {
+				if (cm == nullptr || !cm->isAlive()) continue;
+				Compartment *cc = cm->getCompartment();
+				if (cc != nullptr && cc->getSpatialDimensions() == 2) return cc;
+			}
+		} else {
+			list<Molecule *> members;
+			mol->traverseBondedNeighborhood(members, ReactionClass::NO_LIMIT);
+			for (Molecule *cm : members) {
+				if (cm == nullptr || !cm->isAlive()) continue;
+				Compartment *cc = cm->getCompartment();
+				if (cc != nullptr && cc->getSpatialDimensions() == 2) return cc;
+			}
+		}
+	}
+	return comp;
+}
+
+double bimolecularPairVolumeDenom(Compartment *c0, Compartment *c1, double npqu)
+{
+	if (c0 == nullptr && c1 == nullptr) return 1.0;
+	if (c0 == nullptr || c1 == nullptr) return 0.0;
+	const int d0 = c0->getSpatialDimensions();
+	const int d1 = c1->getSpatialDimensions();
+	double vol = 0.0;
+	if (d0 == 2 && d1 == 2) {
+		if (c0 != c1) return 0.0;
+		vol = c0->getSize();
+	} else if (d0 == 2 && d1 == 3) {
+		if (!c0->adjacent(c1)) return 0.0;
+		vol = c1->getSize();
+	} else if (d0 == 3 && d1 == 2) {
+		if (!c1->adjacent(c0)) return 0.0;
+		vol = c0->getSize();
+	} else if (d0 == 3 && d1 == 3) {
+		if (c0 != c1) return 0.0;
+		vol = c0->getSize();
+	} else {
+		return 0.0;
+	}
+	if (npqu > 0.0) vol *= npqu;
+	return (std::isfinite(vol) && vol > 0.0) ? vol : 0.0;
+}
+} // namespace
+
 double BasicRxnClass::update_a()
 {
 	if (useRuleMonkey) {
 		a = exactRuleMonkey_a();
+		return a;
+	}
+	if (dynamicCompartmentVolumeScaling && n_reactants == 2 && !this->totalRateFlag) {
+		std::vector<std::pair<Compartment *, double>> counts0, counts1;
+		auto accumulateSlot = [&](unsigned int slot,
+		                          std::vector<std::pair<Compartment *, double>> &counts) {
+			ReactantList *rl = reactantLists[slot];
+			const int sz = rl->size();
+			for (int i = 0; i < sz; ++i) {
+				MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+				if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+				Compartment *spComp = speciesCompartmentOfMapping(ms);
+				const double weight = isPopulationType[slot]
+					? static_cast<double>(ms->get(0)->getMolecule()->getPopulation())
+					: 1.0;
+				bool found = false;
+				for (auto &entry : counts) {
+					if (entry.first == spComp) {
+						entry.second += weight;
+						found = true;
+						break;
+					}
+				}
+				if (!found) counts.emplace_back(spComp, weight);
+			}
+		};
+		accumulateSlot(0, counts0);
+		accumulateSlot(1, counts1);
+		const double npqu = (system != nullptr) ? system->getNumberPerQuantityUnit() : 0.0;
+		double weightedPairs = 0.0;
+		for (const auto &e0 : counts0) {
+			for (const auto &e1 : counts1) {
+				const double denom = bimolecularPairVolumeDenom(e0.first, e1.first, npqu);
+				if (denom > 0.0) {
+					weightedPairs += (e0.second * e1.second) / denom;
+				}
+			}
+		}
+		a = weightedPairs * baseRate * siblingComplexScaleFactor();
 		return a;
 	}
 	// Use the total rate law convention (macroscopic rate)
@@ -1500,6 +1598,79 @@ void BasicRxnClass::pickMappingSets(double random_A_number) const
 	}
 
     NfsimRNG& rng = system->getMappingRNG();
+	if (dynamicCompartmentVolumeScaling && n_reactants == 2 && !this->totalRateFlag) {
+		struct SlotBucket {
+			Compartment *comp = nullptr;
+			std::vector<MappingSet *> items;
+		};
+		std::vector<SlotBucket> buckets0, buckets1;
+		auto collectSlot = [&](unsigned int slot, std::vector<SlotBucket> &buckets) {
+			ReactantList *rl = reactantLists[slot];
+			const int sz = rl->size();
+			for (int i = 0; i < sz; ++i) {
+				MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+				if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+				Compartment *spComp = speciesCompartmentOfMapping(ms);
+				SlotBucket *target = nullptr;
+				for (auto &b : buckets) {
+					if (b.comp == spComp) { target = &b; break; }
+				}
+				if (target == nullptr) {
+					buckets.push_back(SlotBucket{spComp, {}});
+					target = &buckets.back();
+				}
+				target->items.push_back(ms);
+			}
+		};
+		collectSlot(0, buckets0);
+		collectSlot(1, buckets1);
+		const double npqu = (system != nullptr) ? system->getNumberPerQuantityUnit() : 0.0;
+		struct CompPair {
+			std::size_t idx0;
+			std::size_t idx1;
+			double weight;
+		};
+		std::vector<CompPair> pairs;
+		double totalWeight = 0.0;
+		for (std::size_t i = 0; i < buckets0.size(); ++i) {
+			for (std::size_t j = 0; j < buckets1.size(); ++j) {
+				const double denom = bimolecularPairVolumeDenom(
+					buckets0[i].comp, buckets1[j].comp, npqu);
+				if (denom > 0.0) {
+					const double w =
+						(static_cast<double>(buckets0[i].items.size()) *
+						 static_cast<double>(buckets1[j].items.size())) / denom;
+					if (w > 0.0) {
+						pairs.push_back(CompPair{i, j, w});
+						totalWeight += w;
+					}
+				}
+			}
+		}
+		if (pairs.empty() || totalWeight <= 0.0) {
+			mappingSet[0] = nullptr;
+			mappingSet[1] = nullptr;
+			return;
+		}
+		// A sole compatible pair needs no draw before selecting its mappings.
+		const CompPair *chosen = &pairs.back();
+		if (pairs.size() > 1) {
+			const double target = rng.random(totalWeight);
+			double acc = 0.0;
+			for (const auto &p : pairs) {
+				acc += p.weight;
+				if (target <= acc) {
+					chosen = &p;
+					break;
+				}
+			}
+		}
+		const auto &b0 = buckets0[chosen->idx0].items;
+		const auto &b1 = buckets1[chosen->idx1].items;
+		mappingSet[0] = b0[static_cast<std::size_t>(rng.random_int(0, b0.size()))];
+		mappingSet[1] = b1[static_cast<std::size_t>(rng.random_int(0, b1.size()))];
+		return;
+	}
 	if (requiresFilteredReactantCounts()) {
 		const bool checkSingleMol = (n_reactants == 1 &&
 			transformationSet->getComplexBookkeeping() &&

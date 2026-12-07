@@ -30,6 +30,9 @@ struct DerivedRateInfo {
     // Per-reaction rate parameters for Arrhenius energy-pattern rules:
     // maps reaction index -> (parameter name, numeric value)
     std::unordered_map<std::size_t, std::pair<std::string, double>> perReactionRates;
+    // Symbolic expressions for static per-reaction Arrhenius rate parameters:
+    // maps reaction index -> (parameter name, symbolic expression)
+    std::unordered_map<std::size_t, std::pair<std::string, ast::Expression>> perReactionRateExpressions;
     // Time-dependent scoped rates remain no-argument functions evaluated by
     // the simulation clock instead of being folded to per-reaction numbers.
     std::unordered_map<std::size_t,

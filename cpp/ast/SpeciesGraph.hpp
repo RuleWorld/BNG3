@@ -35,6 +35,8 @@ public:
     void setCompartment(std::string compartment);
     bool isCompartmentPrefix() const { return compartmentIsPrefix_; }
     void setCompartmentIsPrefix(bool v) { compartmentIsPrefix_ = v; }
+    bool isMatchOnce() const { return matchOnce_; }
+    void setMatchOnce(bool v) { matchOnce_ = v; }
 
     // Graph Operations (Tasks 5 & 6)
     bool isConnected() const;
@@ -47,6 +49,7 @@ private:
     BNGcore::PatternGraph graph_;
     std::string compartment_;
     bool compartmentIsPrefix_ = false;
+    bool matchOnce_ = false;
 };
 
 } // namespace bng::ast

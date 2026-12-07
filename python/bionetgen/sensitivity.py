@@ -37,6 +37,93 @@ def _final_values(result: SimResult, observable_names: Sequence[str]) -> np.ndar
     )
 
 
+def _values_at_time(
+    result: SimResult, observable_names: Sequence[str], target_time: float
+) -> np.ndarray:
+    times = np.asarray(result.time, dtype=float)
+    if times.size == 0:
+        return np.full(len(observable_names), np.nan, dtype=float)
+    if math.isclose(float(times[-1]), target_time, rel_tol=1e-12, abs_tol=1e-12):
+        return _final_values(result, observable_names)
+    return np.asarray(
+        [
+            float(
+                np.interp(
+                    target_time,
+                    times,
+                    np.asarray(result.observables[name], dtype=float),
+                )
+            )
+            for name in observable_names
+        ],
+        dtype=float,
+    )
+
+
+def _aligned_triplet_values(
+    model: BioNetGenModel,
+    parameter_name: str,
+    plus_value: float,
+    minus_value: float,
+    baseline: SimResult,
+    plus_result: SimResult,
+    minus_result: SimResult,
+    observable_names: Sequence[str],
+    sim_kwargs: dict,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Ensure baseline, +delta, and -delta are compared at a common time."""
+    t_base = float(baseline.time[-1])
+    t_plus = float(plus_result.time[-1])
+    t_minus = float(minus_result.time[-1])
+    if math.isclose(t_plus, t_base, rel_tol=1e-12, abs_tol=1e-12) and math.isclose(
+        t_minus, t_base, rel_tol=1e-12, abs_tol=1e-12
+    ):
+        return (
+            _final_values(baseline, observable_names),
+            _final_values(plus_result, observable_names),
+            _final_values(minus_result, observable_names),
+        )
+
+    if sim_kwargs.get("steady_state") and not sim_kwargs.get("stop_if"):
+        t_common = max(t_base, t_plus, t_minus)
+        t_start = float(sim_kwargs.get("t_start", 0.0))
+        if t_common > t_start:
+            eval_kwargs = {
+                **sim_kwargs,
+                "steady_state": False,
+                "t_end": t_common,
+                "n_steps": 1,
+                "sample_times": None,
+            }
+            base_eval = (
+                baseline
+                if math.isclose(t_base, t_common, rel_tol=1e-12, abs_tol=1e-12)
+                else _simulate_serial(model, {}, eval_kwargs)
+            )
+            plus_eval = (
+                plus_result
+                if math.isclose(t_plus, t_common, rel_tol=1e-12, abs_tol=1e-12)
+                else _simulate_serial(model, {parameter_name: plus_value}, eval_kwargs)
+            )
+            minus_eval = (
+                minus_result
+                if math.isclose(t_minus, t_common, rel_tol=1e-12, abs_tol=1e-12)
+                else _simulate_serial(model, {parameter_name: minus_value}, eval_kwargs)
+            )
+            return (
+                _final_values(base_eval, observable_names),
+                _final_values(plus_eval, observable_names),
+                _final_values(minus_eval, observable_names),
+            )
+
+    t_common = min(t_base, t_plus, t_minus)
+    return (
+        _values_at_time(baseline, observable_names, t_common),
+        _values_at_time(plus_result, observable_names, t_common),
+        _values_at_time(minus_result, observable_names, t_common),
+    )
+
+
 @dataclass
 class SensitivityResult:
     parameter_names: list[str]
@@ -61,6 +148,14 @@ class SensitivityResult:
     def to_dataframe(self):
         import pandas as pd
 
+        seen = {"parameter"}
+        for name in self.observable_names:
+            if name in seen:
+                raise ValueError(
+                    f"Column name collision in to_dataframe(): observable {name!r} "
+                    "conflicts with existing column"
+                )
+            seen.add(name)
         frame = pd.DataFrame(
             self.matrix, index=self.parameter_names, columns=self.observable_names
         )
@@ -120,16 +215,37 @@ def sensitivity_analysis(
     parallel: int = 0,
 ) -> SensitivityResult:
     model = _coerce_model(model_or_path)
-    parameter_names = list(parameters or _default_parameter_names(model))
-    observable_names = list(observables or _default_observable_names(model))
+    if isinstance(parameters, (str, bytes)):
+        raise TypeError(
+            "parameters must be a sequence of parameter names, not a string"
+        )
+    if isinstance(observables, (str, bytes)):
+        raise TypeError(
+            "observables must be a sequence of observable names, not a string"
+        )
+    parameter_names = (
+        _default_parameter_names(model) if parameters is None else list(parameters)
+    )
+    observable_names = (
+        _default_observable_names(model) if observables is None else list(observables)
+    )
     if not parameter_names:
         raise ValueError("At least one parameter is required")
     if not observable_names:
         raise ValueError("At least one observable is required")
     for parameter_name in parameter_names:
         _validate_parameter(model, parameter_name)
-    if not np.isfinite(float(delta)) or delta <= 0.0:
-        raise ValueError("delta must be finite and positive")
+    known_observables = set(_default_observable_names(model))
+    for observable_name in observable_names:
+        if observable_name not in known_observables:
+            raise KeyError(observable_name)
+    if (
+        isinstance(delta, bool)
+        or not np.isfinite(float(delta))
+        or float(delta) <= 0.0
+        or float(delta) >= 1.0
+    ):
+        raise ValueError("delta must be finite and strictly between 0 and 1")
     sim_kwargs = _simulation_kwargs(
         method=method,
         t_end=t_end,
@@ -154,7 +270,6 @@ def sensitivity_analysis(
     )
 
     baseline = _simulate_serial(model, {}, sim_kwargs)
-    baseline_values = _final_values(baseline, observable_names)
     matrix = np.zeros((len(parameter_names), len(observable_names)), dtype=float)
 
     if parallel and parallel > 1:
@@ -184,11 +299,22 @@ def sensitivity_analysis(
                 raise ValueError(
                     f"Parameter {parameter_name!r} does not have a numeric value"
                 )
+            plus_value = float(nominal) * (1.0 + delta)
+            minus_value = float(nominal) * (1.0 - delta)
             plus_result = perturbed_results[2 * parameter_index]
             minus_result = perturbed_results[2 * parameter_index + 1]
-            plus_values = _final_values(plus_result, observable_names)
-            minus_values = _final_values(minus_result, observable_names)
-            for observable_index, nominal_value in enumerate(baseline_values):
+            eval_base, plus_values, minus_values = _aligned_triplet_values(
+                model,
+                parameter_name,
+                plus_value,
+                minus_value,
+                baseline,
+                plus_result,
+                minus_result,
+                observable_names,
+                sim_kwargs,
+            )
+            for observable_index, nominal_value in enumerate(eval_base):
                 if nominal_value == 0.0 or nominal == 0.0:
                     matrix[parameter_index, observable_index] = np.nan
                 else:
@@ -205,15 +331,24 @@ def sensitivity_analysis(
             raise ValueError(
                 f"Parameter {parameter_name!r} does not have a numeric value"
             )
-        plus_result = _simulate_serial(
-            model, {parameter_name: float(nominal) * (1.0 + delta)}, sim_kwargs
-        )
+        plus_value = float(nominal) * (1.0 + delta)
+        minus_value = float(nominal) * (1.0 - delta)
+        plus_result = _simulate_serial(model, {parameter_name: plus_value}, sim_kwargs)
         minus_result = _simulate_serial(
-            model, {parameter_name: float(nominal) * (1.0 - delta)}, sim_kwargs
+            model, {parameter_name: minus_value}, sim_kwargs
         )
-        plus_values = _final_values(plus_result, observable_names)
-        minus_values = _final_values(minus_result, observable_names)
-        for observable_index, nominal_value in enumerate(baseline_values):
+        eval_base, plus_values, minus_values = _aligned_triplet_values(
+            model,
+            parameter_name,
+            plus_value,
+            minus_value,
+            baseline,
+            plus_result,
+            minus_result,
+            observable_names,
+            sim_kwargs,
+        )
+        for observable_index, nominal_value in enumerate(eval_base):
             if nominal_value == 0.0 or nominal == 0.0:
                 matrix[parameter_index, observable_index] = np.nan
             else:

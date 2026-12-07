@@ -37,6 +37,7 @@ from .types import (
     SBMLRule,
     SBMLSpecies,
     SBMLSpeciesReference,
+    is_ghost_empty_set,
     standardize_name as _raw_standardize_name,
 )
 
@@ -519,14 +520,21 @@ def _flatten_simple_external_comp(
         deletion_elements = list(deletions_lists[0])
         if not deletion_elements:
             return None
+        benign_deletion_attrs = {
+            comp_tag("id"),
+            comp_tag("name"),
+            "metaid",
+            "sboTerm",
+        }
         for deletion in deletion_elements:
             if deletion.tag != comp_tag("deletion") or list(deletion):
                 return None
+            semantic_attrs = set(deletion.attrib) - benign_deletion_attrs
             reaction_id = deletion.get(comp_tag("idRef"))
             initial_assignment_metaid = deletion.get(comp_tag("metaIdRef"))
-            if reaction_id and set(deletion.attrib) == {comp_tag("idRef")}:
+            if reaction_id and semantic_attrs == {comp_tag("idRef")}:
                 deleted_reaction_ids.append(reaction_id)
-            elif initial_assignment_metaid and set(deletion.attrib) == {
+            elif initial_assignment_metaid and semantic_attrs == {
                 comp_tag("metaIdRef")
             }:
                 deleted_core_rule_metaids.append(initial_assignment_metaid)
@@ -2098,7 +2106,7 @@ def _expand_rate_of_from_simple_reactions(model: SBMLModel) -> bool:
             species_id = str(reference.species)
             if value is None:
                 valid = False
-            elif species_id != "EmptySet":
+            elif not is_ghost_empty_set(species_id, model):
                 try:
                     numeric_value = float(value)
                 except ValueError:
@@ -2109,7 +2117,7 @@ def _expand_rate_of_from_simple_reactions(model: SBMLModel) -> bool:
             species_id = str(reference.species)
             if value is None:
                 valid = False
-            elif species_id != "EmptySet":
+            elif not is_ghost_empty_set(species_id, model):
                 try:
                     numeric_value = float(value)
                 except ValueError:
@@ -2453,7 +2461,7 @@ def _lower_simple_algebraic_parameters(model: SBMLModel) -> None:
         standardize_name(str(reference.species))
         for reaction in model.reactions.values()
         for reference in [*reaction.reactants, *reaction.products]
-        if reference.species and reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     }
     event_targets = {
         standardize_name(str(assignment.variable))
@@ -2466,7 +2474,10 @@ def _lower_simple_algebraic_parameters(model: SBMLModel) -> None:
         for identifier, species in model.species.items()
         if not getattr(species, "constant", True)
         and standardize_name(str(identifier)) not in controlled
-        and standardize_name(str(identifier)) not in reaction_species
+        and (
+            getattr(species, "boundary_condition", False)
+            or standardize_name(str(identifier)) not in reaction_species
+        )
         and standardize_name(str(identifier)) not in event_targets
     }
     possible_algebraic_variables = set(mutable_parameters)
@@ -4149,7 +4160,7 @@ class SBMLParser:
                 re.escape(alias) for alias in sorted(mapping, key=len, reverse=True)
             )
             pattern = re.compile(
-                rf"(?<![A-Za-z0-9_])(?:{alternatives})(?![A-Za-z0-9_])"
+                rf"(?<![A-Za-z0-9_])(?:{alternatives})(?![A-Za-z0-9_])(?!\s*\()"
             )
             normalized = pattern.sub(lambda match: mapping[match.group(0)], normalized)
         # The SBML ``time`` csymbol is the simulation clock, not a model

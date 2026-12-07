@@ -182,7 +182,7 @@ bool HybridModelGenerator::isIsomorphic(const std::string& pattern1,
         BNGParser parser1(&tokens1);
         auto* species1 = parser1.species_def();
         if (parser1.getNumberOfSyntaxErrors() != 0) return false;
-        const auto graph1 = bng::parser::buildPatternGraph(species1, mutableModel, false);
+        auto graph1 = bng::parser::buildPatternGraph(species1, mutableModel, false);
 
         antlr4::ANTLRInputStream input2(pattern2);
         BNGLexer lexer2(&input2);
@@ -190,7 +190,7 @@ bool HybridModelGenerator::isIsomorphic(const std::string& pattern1,
         BNGParser parser2(&tokens2);
         auto* species2 = parser2.species_def();
         if (parser2.getNumberOfSyntaxErrors() != 0) return false;
-        const auto graph2 = bng::parser::buildPatternGraph(species2, mutableModel, false);
+        auto graph2 = bng::parser::buildPatternGraph(species2, mutableModel, false);
 
         // A population lumps the particles of one compartment: @EC:L(r) and
         // @CP:L(r) are different species even though their graphs match.
@@ -200,6 +200,21 @@ bool HybridModelGenerator::isIsomorphic(const std::string& pattern1,
         if (comp2.empty()) comp2 = ast::SpeciesGraph(graph2).inferCompartment(model_.getCompartments());
         if (comp1 != comp2) {
             return false;
+        }
+        // Propagate species-level prefix/inferred compartments onto molecule nodes
+        // with empty compartments so suffix syntax (A(b)@EC) matches prefix syntax
+        // (@EC:A(b)) identically to countMatches().
+        if (!comp1.empty()) {
+            for (auto it = graph1.begin(); it != graph1.end(); ++it) {
+                if ((*it)->in_degree() == 0 && (*it)->get_compartment().empty()) {
+                    (*it)->set_compartment(comp1);
+                }
+            }
+            for (auto it = graph2.begin(); it != graph2.end(); ++it) {
+                if ((*it)->in_degree() == 0 && (*it)->get_compartment().empty()) {
+                    (*it)->set_compartment(comp2);
+                }
+            }
         }
 
         // Check both directions for isomorphism
@@ -509,21 +524,38 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
         return comp;
     };
     std::vector<PopInfo> populations;
+    std::set<std::string> seenPopulationTargets;
+    const auto populationIdentity = [](const std::string& name,
+                                       const std::string& compartment) {
+        return name + "\x1f" + compartment;
+    };
     for (const auto& pm : model_.getPopulationMaps()) {
         PopInfo pi;
         pi.speciesPattern = pm.patternText;
         pi.populationName = !pm.populationName.empty() ? pm.populationName : pm.populationFunction;
         pi.compartment = speciesCompartmentOf(pm.patternText);
+        // Reject conflicting population maps matching BNG2.pl PopulationList::add:
+        // (1) Two maps targeting the same (populationName, compartment)
+        const auto targetId = populationIdentity(pi.populationName, pi.compartment);
+        if (!seenPopulationTargets.insert(targetId).second) {
+            throw std::runtime_error(
+                "Population with label '" + pi.populationName +
+                "()' is already the target of a mapping");
+        }
+        // (2) Two maps with isomorphic reactant patterns in the same compartment
+        for (const auto& existing : populations) {
+            if (isIsomorphic(existing.speciesPattern, pi.speciesPattern)) {
+                throw std::runtime_error(
+                    "Species with label '" + pi.speciesPattern +
+                    "' is already mapped to a population object");
+            }
+        }
         // Build the population species string: just the population function name with args
         // In Perl: $pop->Population is the population molecule SpeciesGraph
         populations.push_back(pi);
     }
 
     std::set<std::string> addedPopulations;  // Track population/compartment instances
-    const auto populationIdentity = [](const std::string& name,
-                                       const std::string& compartment) {
-        return name + "\x1f" + compartment;
-    };
 
     for (const auto& species : model_.getSeedSpecies()) {
         const std::string& pattern = species.getPattern();
@@ -538,13 +570,15 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
             if (isIsomorphic(fullPattern, pop.speciesPattern)) {
                 // Replace with population species
                 // In Perl: $slist_new->add($pop->Population->copy(), $species->Concentration)
+                const std::string effectiveComp =
+                    !pop.compartment.empty() ? pop.compartment : species.getCompartment();
                 hybridModel.addSeedSpecies(ast::SeedSpecies(
                     pop.populationName + "()",
                     species.getAmount(),
                     species.isConstant(),
-                    species.getCompartment()));
+                    effectiveComp));
                 addedPopulations.insert(
-                    populationIdentity(pop.populationName, species.getCompartment()));
+                    populationIdentity(pop.populationName, effectiveComp));
                 isPop = true;
 
                 if (opts.verbose) {
@@ -1018,6 +1052,13 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
                 newArgs.push_back(self(self, arg, scopeToSpecies, substituted, depth + 1));
             }
             return ast::Expression::function(fnName, std::move(newArgs));
+        }
+        case ast::ExpressionKind::TableFunction: {
+            if (expr.args().size() != 1) return expr;
+            auto counter = self(self, expr.args()[0], scopeToSpecies, substituted, depth + 1);
+            return ast::Expression::tableFunction(
+                expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
+                std::move(counter), expr.tableMethod());
         }
         default:
             return expr;

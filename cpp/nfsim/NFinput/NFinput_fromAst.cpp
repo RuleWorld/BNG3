@@ -65,6 +65,7 @@
 #include "compile/Pattern.hpp"
 #include "compile/CompiledRateLaw.hpp"
 #include "compile/Capabilities.hpp"
+#include "compile/UnitAnalysis.hpp"
 
 #include "parser/antlr_compat.hpp"
 
@@ -144,28 +145,18 @@ bool addOptionsFromAst(const bng::ast::Model& model, System* s, bool verbose) {
     if (s == nullptr) return false;
 
     // NFinput reads this as a model attribute and applies it to concentration
-    // conversion.  Keep parsing strict here so malformed AST options take the
-    // compatibility path instead of silently changing molecule counts.
-    const auto& options = model.getOptions();
-    const auto numberPerQuantity = options.find("NumberPerQuantityUnit");
-    if (numberPerQuantity != options.end()) {
-        try {
-            std::size_t consumed = 0;
-            const double value = std::stod(numberPerQuantity->second, &consumed);
-            if (consumed != numberPerQuantity->second.size() || !std::isfinite(value) ||
-                value < 0.0) {
-                std::cerr << "[nfsim/ast] invalid NumberPerQuantityUnit value '"
-                          << numberPerQuantity->second << "'\n";
-                return false;
-            }
-            s->setNumberPerQuantityUnit(value);
-            if (verbose) {
-                std::cerr << "[nfsim/ast] NumberPerQuantityUnit = " << value << "\n";
-            }
-        } catch (const std::exception&) {
-            std::cerr << "[nfsim/ast] invalid NumberPerQuantityUnit value '"
-                      << numberPerQuantity->second << "'\n";
-            return false;
+    // conversion. Resolve literal numbers or defined constant parameters
+    // uniformly via compile::resolveNumberPerQuantityUnit (matching BNG2).
+    std::string error;
+    const auto resolved = bng::compile::resolveNumberPerQuantityUnit(model, &error);
+    if (!error.empty()) {
+        std::cerr << "[nfsim/ast] " << error << "\n";
+        return false;
+    }
+    if (resolved.has_value()) {
+        s->setNumberPerQuantityUnit(*resolved);
+        if (verbose) {
+            std::cerr << "[nfsim/ast] NumberPerQuantityUnit = " << *resolved << "\n";
         }
     }
 
@@ -1082,6 +1073,13 @@ bool collectGlobalFunctionReferences(
         }
         return true;
     case ExpressionKind::ObservableRef:
+        if (isSimulationTimeName(&model, &parameters, expression.name())) {
+            if (!expression.args().empty()) {
+                diagnostic = expression.name() + "() takes no arguments";
+                return false;
+            }
+            return true;
+        }
         if (hasModelFunction(model, expression.name())) {
             const auto* target = getModelFunction(model, expression.name());
             if (target == nullptr || !target->getArgs().empty() ||
@@ -1113,7 +1111,9 @@ bool expressionUsesTime(const bng::ast::Expression& expression,
         isSimulationTimeName(model, parameters, expression.name())) {
         return true;
     }
-    if (expression.kind() == bng::ast::ExpressionKind::Function &&
+    if ((expression.kind() == bng::ast::ExpressionKind::Function ||
+         expression.kind() == bng::ast::ExpressionKind::ObservableRef) &&
+        expression.args().empty() &&
         isSimulationTimeName(model, parameters, expression.name())) {
         return true;
     }
@@ -1220,6 +1220,13 @@ bool collectLocalFunctionReferences(
         }
         return true;
     case ExpressionKind::ObservableRef:
+        if (isSimulationTimeName(&model, &parameters, expression.name())) {
+            if (!expression.args().empty()) {
+                diagnostic = expression.name() + "() takes no arguments";
+                return false;
+            }
+            return true;
+        }
         if (hasModelFunction(model, expression.name())) {
             diagnostic = "local function calls model function '" + expression.name() +
                          "' (nested local/composite mapping is not direct yet)";
@@ -1352,6 +1359,13 @@ bool validateNestedLocalCompositeExpression(
         }
         return true;
     case ExpressionKind::ObservableRef:
+        if (isSimulationTimeName(&model, &parameters, expression.name())) {
+            if (!expression.args().empty()) {
+                diagnostic = expression.name() + "() takes no arguments";
+                return false;
+            }
+            return true;
+        }
         if (hasModelFunction(model, expression.name())) {
             const auto* target = getModelFunction(model, expression.name());
             if (target == nullptr) {
@@ -1846,8 +1860,13 @@ bool addFunctionsFromAst(const bng::ast::Model& model, System* s,
             return false;
         }
         if (function.usesTime) {
-            global->setCounterFromTime(s);
-            s->setHasTimeDependentFunctions(true);
+            if (function.tableFunction == nullptr) {
+                global->setCounterFromTime(s);
+                s->setHasTimeDependentFunctions(true);
+            } else {
+                global->setUsesExpressionTime(true);
+                s->setHasTimeDependentFunctions(true, /*timeTableOnly=*/false);
+            }
         }
         if (verbose) {
             std::cerr << "[nfsim/ast] global function " << function.name << "() = "
@@ -2047,8 +2066,13 @@ bool addFunctionsFromAst(const bng::ast::Model& model, System* s,
             s->addFunctionReference(function.name, callee);
         }
         if (function.usesTime) {
-            composite->setCounterFromTime(s);
-            s->setHasTimeDependentFunctions(true);
+            if (function.tableFunction == nullptr) {
+                composite->setCounterFromTime(s);
+                s->setHasTimeDependentFunctions(true);
+            } else {
+                composite->setUsesExpressionTime(true);
+                s->setHasTimeDependentFunctions(true, /*timeTableOnly=*/false);
+            }
         }
         if (verbose) {
             std::cerr << "[nfsim/ast] composite function " << function.name << "() = "
@@ -3436,8 +3460,8 @@ SymmetricReactionExpansionResult addSymmetricStateChangeReactionRulesFromAst(
                     reactionName, rateValue, rateParameterName, transformationSet, system);
             }
             reaction->setTotalRateFlag(hasReactionModifier(rule, "totalrate"));
-            if (hasReactionModifier(rule, "matchonce")) {
-                for (std::size_t index = 0; index < expandedPatterns.size(); ++index) {
+            for (std::size_t index = 0; index < expandedPatterns.size(); ++index) {
+                if (rule.isReactantMatchOnce(index)) {
                     reaction->setMatchOnce(static_cast<unsigned int>(index), true);
                 }
             }
@@ -3643,8 +3667,8 @@ SymmetricReactionExpansionResult addSymmetricBondReactionRulesFromAst(
                     reactionName, rateValue, rateParameterName, transformationSet, system);
             }
             reaction->setTotalRateFlag(hasReactionModifier(rule, "totalrate"));
-            if (hasReactionModifier(rule, "matchonce")) {
-                for (std::size_t index = 0; index < expandedPatterns.size(); ++index) {
+            for (std::size_t index = 0; index < expandedPatterns.size(); ++index) {
+                if (rule.isReactantMatchOnce(index)) {
                     reaction->setMatchOnce(static_cast<unsigned int>(index), true);
                 }
             }
@@ -3710,15 +3734,6 @@ bool addDynamicReactionRateFunction(
         tableFunctions.empty()) {
         diagnostic = "rate expression is not a supported dynamic function";
         return false;
-    }
-    if (usesTime && !tableFunctions.empty()) {
-        const auto& counter = tableFunctions.front()->args().front();
-        const auto counterName = counter.name();
-        if (!isSimulationTimeName(&model, &parameters, counterName)) {
-            diagnostic = "dynamic reaction rates cannot combine a non-time TFUN counter "
-                         "with a time-dependent expression";
-            return false;
-        }
     }
 
     std::string name = "__bng3_reaction_rate_" + std::to_string(ordinal + 1);
@@ -3848,8 +3863,13 @@ bool addDynamicReactionRateFunction(
         composite->finalizeInitialization(system);
         localFunctionArgumentNamesOut = std::move(argumentNames);
         if (usesTime) {
-            composite->setCounterFromTime(system);
-            system->setHasTimeDependentFunctions(true);
+            if (tableFunctions.empty()) {
+                composite->setCounterFromTime(system);
+                system->setHasTimeDependentFunctions(true);
+            } else {
+                composite->setUsesExpressionTime(true);
+                system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/false);
+            }
         }
         return true;
     }
@@ -3874,8 +3894,13 @@ bool addDynamicReactionRateFunction(
     }
     global = candidate.release();
     if (usesTime) {
-        global->setCounterFromTime(system);
-        system->setHasTimeDependentFunctions(true);
+        if (tableFunctions.empty()) {
+            global->setCounterFromTime(system);
+            system->setHasTimeDependentFunctions(true);
+        } else {
+            global->setUsesExpressionTime(true);
+            system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/false);
+        }
     }
     return true;
 }
@@ -4179,9 +4204,9 @@ bool addDirectArrheniusBinding(const bng::ast::ReactionRule& rule, System* syste
          reactionIndex < reactions.size(); ++reactionIndex) {
         auto* reaction = reactions[reactionIndex];
         reaction->setTotalRateFlag(hasReactionModifier(rule, "totalrate"));
-        if (hasReactionModifier(rule, "matchonce")) {
-            for (std::size_t reactantIndex = 0;
-                 reactantIndex < reactantPatterns.size(); ++reactantIndex) {
+        for (std::size_t reactantIndex = 0;
+             reactantIndex < reactantPatterns.size(); ++reactantIndex) {
+            if (rule.isReactantMatchOnce(reactantIndex)) {
                 reaction->setMatchOnce(static_cast<unsigned int>(reactantIndex), true);
             }
         }
@@ -4289,7 +4314,7 @@ bool addDirectArrheniusStateChange(const bng::ast::ReactionRule& rule, System* s
          reactionIndex < reactions.size(); ++reactionIndex) {
         auto* reaction = reactions[reactionIndex];
         reaction->setTotalRateFlag(hasReactionModifier(rule, "totalrate"));
-        if (hasReactionModifier(rule, "matchonce")) {
+        if (rule.isReactantMatchOnce(0)) {
             reaction->setMatchOnce(0, true);
         }
     }
@@ -6041,8 +6066,8 @@ bool addReactionRulesFromAst(const bng::ast::Model& model, System* s,
         }
 
         reaction->setTotalRateFlag(hasReactionModifier(rule, "totalrate"));
-        if (hasReactionModifier(rule, "matchonce")) {
-            for (std::size_t index = 0; index < reactantRoots.size(); ++index) {
+        for (std::size_t index = 0; index < reactantRoots.size(); ++index) {
+            if (rule.isReactantMatchOnce(index)) {
                 reaction->setMatchOnce(static_cast<unsigned int>(index), true);
             }
         }

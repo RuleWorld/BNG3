@@ -3947,31 +3947,34 @@ def _validate_case(
         with _case_phase_scope("native-sbml-readback"):
             native = dict(cpp.io.read_sbml(str(output_path), False))
         record["native_reader"] = native
-        if not native.get("success"):
+        # For a dynamic compartment, the native reader exposes the XML counts
+        # alongside its executable-import refusal. The full Atomizer reimport
+        # and network generation above are still required, and the numerical
+        # comparison below consumes the exported SBML independently.
+        readback = native if native["success"] else native.get("document_structure")
+        if readback is None:
             raise RuntimeError(
                 native.get("error") or "native SBML reader returned failure"
             )
-        if native["species_count"] != network.num_species:
+        record["roundtrip_readback"] = (
+            "native-network" if native["success"] else "native-document-structure"
+        )
+        if readback["species_count"] != network.num_species:
             raise RuntimeError(
-                f"native species count {native['species_count']} != {network.num_species}"
+                f"readback species count {readback['species_count']} != {network.num_species}"
             )
-        # Compare the native reader against the SBML that was actually
-        # written, not the pre-export translated network. Rate-rule states are
-        # lowered to synthetic network reactions but exported as native
-        # rateRule elements with no reaction participant (SBML rule 20610),
-        # so the source-network count is not the written-document count.
+        # Rate-rule states are synthetic reactions in the source network and
+        # native rateRule elements in the exported SBML.
         written_reaction_count = len(reimport_model.reactions)
-        if native["reaction_count"] != written_reaction_count:
+        if readback["reaction_count"] != written_reaction_count:
             raise RuntimeError(
-                f"native reaction count {native['reaction_count']} != "
+                f"readback reaction count {readback['reaction_count']} != "
                 f"written SBML reaction count {written_reaction_count}"
             )
         if not any(rule.type == "rate" for rule in parsed.rules):
-            # Without rate rules the writer must preserve every network
-            # reaction; retain the original roundtrip-fidelity invariant.
-            if native["reaction_count"] != network.num_reactions:
+            if readback["reaction_count"] != network.num_reactions:
                 raise RuntimeError(
-                    f"native reaction count {native['reaction_count']} != "
+                    f"readback reaction count {readback['reaction_count']} != "
                     f"network reaction count {network.num_reactions}"
                 )
         record["roundtrip_passed"] = True

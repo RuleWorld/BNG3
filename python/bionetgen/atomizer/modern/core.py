@@ -43,6 +43,7 @@ from .types import (
     SBMLImportWarning,
     SBMLModel,
     SBMLReaction,
+    is_ghost_empty_set,
     SBMLSpecies,
     SCTEntry,
     SeedSpeciesEntry,
@@ -530,13 +531,15 @@ def infer_modification(
     return best
 
 
-def _reaction_species(references: Iterable[object]) -> List[str]:
+def _reaction_species(
+    references: Iterable[object], model: Optional[SBMLModel] = None
+) -> List[str]:
     result = []
     for reference in references:
         species = getattr(reference, "species", None)
         if species is None and isinstance(reference, Mapping):
             species = reference.get("species")
-        if species and species != "EmptySet":
+        if species and not is_ghost_empty_set(str(species), model):
             result.append(str(species))
     return result
 
@@ -548,9 +551,11 @@ def _has_saturation_rate(reaction: SBMLReaction) -> bool:
     return "/" in math and "+" in math and math.count("*") >= 2
 
 
-def classify_reaction(reaction: SBMLReaction) -> ReactionPattern:
-    reactants = _reaction_species(reaction.reactants)
-    products = _reaction_species(reaction.products)
+def classify_reaction(
+    reaction: SBMLReaction, model: Optional[SBMLModel] = None
+) -> ReactionPattern:
+    reactants = _reaction_species(reaction.reactants, model)
+    products = _reaction_species(reaction.products, model)
     modifiers = [
         str(getattr(modifier, "species", modifier)) for modifier in reaction.modifiers
     ]
@@ -605,7 +610,7 @@ def analyze_reactions(model: SBMLModel) -> Dict[str, object]:
     patterns: Dict[str, ReactionPattern] = OrderedDict()
 
     for reaction_id, reaction in model.reactions.items():
-        pattern = classify_reaction(reaction)
+        pattern = classify_reaction(reaction, model)
         patterns[reaction_id] = pattern
         if pattern.type == "binding" and len(pattern.products) == 1:
             product = pattern.products[0]
@@ -655,7 +660,9 @@ def analyze_reactions(model: SBMLModel) -> Dict[str, object]:
     }
 
 
-def _stoichiometric_species(references: Iterable[object]) -> List[Tuple[str, float]]:
+def _stoichiometric_species(
+    references: Iterable[object], model: Optional[SBMLModel] = None
+) -> List[Tuple[str, float]]:
     """Return the referenced species with their stoichiometry."""
 
     result: List[Tuple[str, float]] = []
@@ -663,7 +670,7 @@ def _stoichiometric_species(references: Iterable[object]) -> List[Tuple[str, flo
         species = getattr(reference, "species", None)
         if species is None and isinstance(reference, Mapping):
             species = reference.get("species")
-        if not species or species == "EmptySet":
+        if not species or is_ghost_empty_set(str(species), model):
             continue
         stoichiometry = getattr(reference, "stoichiometry", 1.0)
         try:
@@ -745,8 +752,8 @@ def analyze_structural_topology(model: SBMLModel) -> Dict[str, object]:
     rejected: Dict[str, str] = OrderedDict()
 
     for reaction_id, reaction in model.reactions.items():
-        reactants = _stoichiometric_species(reaction.reactants)
-        products = _stoichiometric_species(reaction.products)
+        reactants = _stoichiometric_species(reaction.reactants, model)
+        products = _stoichiometric_species(reaction.products, model)
         distinct_reactants = _distinct_species(reactants)
         distinct_products = _distinct_species(products)
         unit_reactants = all(
@@ -1442,8 +1449,8 @@ def _cross_compartment_reaction_alternatives(
     inferred_products: Dict[str, List[Dict[str, Any]]] = OrderedDict()
     incompatible_reactant_uses: Dict[str, List[Dict[str, Any]]] = OrderedDict()
     for reaction_id, reaction in model.reactions.items():
-        reactants = _stoichiometric_species(reaction.reactants)
-        products = _stoichiometric_species(reaction.products)
+        reactants = _stoichiometric_species(reaction.reactants, model)
+        products = _stoichiometric_species(reaction.products, model)
         distinct_reactants = _distinct_species(reactants)
         distinct_products = _distinct_species(products)
         unit_reactants = all(stoichiometry == 1 for _, stoichiometry in reactants)

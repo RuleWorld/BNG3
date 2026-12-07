@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <vector>
 #include "ast/Model.hpp"
@@ -37,6 +38,7 @@ public:
         bool stats = false;
         bool bdf = false;
         double maxStep = 0.0;        // 0 = not set
+        std::filesystem::path tfunBaseDir;
     };
 
     static std::string write(

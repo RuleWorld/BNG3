@@ -13,7 +13,7 @@ import re
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Dict, Iterable, Mapping, Optional
 
-from .types import SBMLModel, standardize_name
+from .types import SBMLModel, is_ghost_empty_set, standardize_name
 
 # The number of significant digits used while a scaled value is computed.
 # A double carries at most seventeen, and a conversion factor adds a handful
@@ -257,7 +257,7 @@ def _source_coordinate_expression(
                 actual_text = " ".join(actuals)
                 if any(
                     re.search(
-                        rf"(?<![A-Za-z0-9_.$]){re.escape(symbol)}(?![A-Za-z0-9_])",
+                        rf"(?<![A-Za-z0-9_.$]){re.escape(symbol)}(?![A-Za-z0-9_])(?!\s*\()",
                         actual_text,
                     )
                     for symbol in factors
@@ -273,7 +273,7 @@ def _source_coordinate_expression(
         pattern = re.compile(
             r"(?<![A-Za-z0-9_.$])(?:"
             + "|".join(re.escape(symbol) for symbol in identifiers)
-            + r")(?![A-Za-z0-9_])"
+            + r")(?![A-Za-z0-9_])(?!\s*\()"
         )
 
         def source_coordinate(match: re.Match[str]) -> str:
@@ -491,26 +491,60 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
             return coordinate_factors[symbol]
         return coordinate_factors.get(standardize_name(symbol), 1.0)
 
+    dynamic_sref_ids: set[str] = set()
+    for initial_assignment in getattr(model, "initial_assignments", ()) or ():
+        if getattr(initial_assignment, "symbol", None):
+            dynamic_sref_ids.add(str(initial_assignment.symbol))
+    for rule in getattr(model, "rules", ()) or ():
+        if getattr(rule, "variable", None):
+            dynamic_sref_ids.add(str(rule.variable))
+    for event in getattr(model, "events", ()) or ():
+        for assignment in getattr(event, "assignments", ()) or ():
+            variable = (
+                assignment.get("variable")
+                if isinstance(assignment, Mapping)
+                else getattr(assignment, "variable", None)
+            )
+            if variable:
+                dynamic_sref_ids.add(str(variable))
+
+    def _is_dynamic_stoich_reference(reference: Any) -> bool:
+        if bool(getattr(reference, "variable_stoichiometry", False)):
+            return True
+        if bool(getattr(reference, "stoichiometry_math", "")):
+            return True
+        if not bool(getattr(reference, "constant", True)):
+            return True
+        ref_id = getattr(reference, "id", None)
+        if ref_id and str(ref_id) in dynamic_sref_ids:
+            return True
+        return False
+
     reaction_rate_factors: Dict[str, float] = {}
     for reaction_id, reaction in model.reactions.items():
         participants: Dict[str, float] = {}
         net_stoichiometry: Dict[str, float] = {}
+        dynamic_stoich_species: set[str] = set()
         for reference in reaction.reactants:
             species_id = str(reference.species)
-            if species_id == "EmptySet":
+            if is_ghost_empty_set(species_id, model):
                 continue
             net_stoichiometry[species_id] = net_stoichiometry.get(
                 species_id, 0
             ) - float(reference.stoichiometry)
+            if _is_dynamic_stoich_reference(reference):
+                dynamic_stoich_species.add(species_id)
         for reference in reaction.products:
             species_id = str(reference.species)
-            if species_id == "EmptySet":
+            if is_ghost_empty_set(species_id, model):
                 continue
             net_stoichiometry[species_id] = net_stoichiometry.get(
                 species_id, 0
             ) + float(reference.stoichiometry)
+            if _is_dynamic_stoich_reference(reference):
+                dynamic_stoich_species.add(species_id)
         for species_id, coefficient in net_stoichiometry.items():
-            if coefficient == 0:
+            if coefficient == 0 and species_id not in dynamic_stoich_species:
                 continue
             species = model.species.get(species_id)
             if species is None or species.boundary_condition or species.constant:

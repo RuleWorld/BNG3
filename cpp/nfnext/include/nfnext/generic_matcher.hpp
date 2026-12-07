@@ -98,6 +98,15 @@ struct IndependentMatchCount {
     bool interchangeable_pair{false};
     bool different_complex{false};
     bool same_type_pair{false};
+    std::size_t interchangeable_divisor{1};
+};
+
+// Single-node candidate pool for disconnected multi-reactant factoring.
+struct NodeCandidatePool {
+    std::vector<ParticleId> particles;
+    std::vector<std::vector<std::uint16_t>> site_maps;
+    std::uint16_t single_mentioned_site{0xFFFFu};
+    std::vector<std::uint16_t> concrete_sites;
 };
 
 class GenericMatcher {
@@ -118,6 +127,15 @@ public:
 
     // Exact match count without materializing Embedding vectors when possible.
     std::size_t countMatches(const PatternIR& pattern, const GenericGraphState& state) const;
+
+    // Collect single-node candidates (including duplicate-site maps and optional
+    // unmodified-site deduplication) for O(N) factored multi-reactant evaluation.
+    bool collectSingleNodeCandidates(
+        const PatternIR& pattern,
+        std::size_t node_index,
+        const GenericGraphState& state,
+        const std::vector<std::uint16_t>* relevant_sites,
+        NodeCandidatePool& out) const;
 
     // Fast exact count + uniform single sample for 2-node, 1-bond patterns.
     std::optional<std::pair<std::size_t, Embedding>> countAndSampleSimpleBond(

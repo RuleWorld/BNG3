@@ -75,6 +75,7 @@ from .types import (
     SpeciesCompositionTable,
     coerce_import_warning,
     get_kinetic_math,
+    is_ghost_empty_set,
     standardize_name as _raw_standardize_name,
 )
 
@@ -224,7 +225,7 @@ def _standardize_declared_id_runs(expression: str, names: Iterable[str]) -> str:
     """
 
     return _rewrite_declared_id_runs(
-        expression, names, standardize_name, skip_callees=False
+        expression, names, standardize_name, skip_callees=True
     )
 
 
@@ -1696,13 +1697,13 @@ def bngl_function(
             )
         }
         if comp_map:
-            result = _substitute_id_map(result, comp_map)
+            result = _substitute_id_map(result, comp_map, suffix_pattern=r"(?!\s*\()")
     if reaction_dict:
         rxn_map = {
             str(reaction_id): f"netflux_{reaction_name}"
             for reaction_id, reaction_name in reaction_dict.items()
         }
-        result = _substitute_id_map(result, rxn_map)
+        result = _substitute_id_map(result, rxn_map, suffix_pattern=r"(?!\s*\()")
     if assignment_rule_variables or rate_rule_variables:
         rate_replace: Dict[str, str] = {}
         assign_replace: Dict[str, str] = {}
@@ -2038,6 +2039,13 @@ def _is_functional_rate_expression(expression: str) -> bool:
             re.IGNORECASE,
         )
     )
+
+
+def _sanitize_bngl_comment(value: object) -> str:
+    """Keep untrusted SBML metadata/notes on a single BNGL `#` comment line."""
+
+    text = str(value if value is not None else "")
+    return re.sub(r"[\r\n\u2028\u2029\x00-\x1f\x7f]+", " ", text).strip()
 
 
 def _event_metadata_block(
@@ -3934,7 +3942,7 @@ def _reaction_compartment_id(reaction: SBMLReaction, model: SBMLModel) -> str:
     for refs in (reaction.reactants, reaction.products):
         participant_comps: List[str] = []
         for reference in refs:
-            if reference.species == "EmptySet":
+            if is_ghost_empty_set(reference.species, model):
                 continue
             species = model.species.get(reference.species)
             if species is not None and species.compartment:
@@ -4181,7 +4189,7 @@ def _rate_for_reaction(
         else [
             reference.species
             for reference in reaction.reactants
-            if reference.species != "EmptySet"
+            if not is_ghost_empty_set(reference.species, model)
             for _ in range(max(0, int(round(reference.stoichiometry))))
         ]
     )
@@ -4250,7 +4258,7 @@ def _rate_for_reaction(
         reactant_counts[species_id] = reactant_counts.get(species_id, 0) + 1
     product_counts: Dict[str, int] = {}
     for reference in reaction.products:
-        if reference.species != "EmptySet":
+        if not is_ghost_empty_set(reference.species, model):
             stoich = max(0, int(round(reference.stoichiometry)))
             if stoich > 0:
                 product_counts[reference.species] = (
@@ -4593,13 +4601,16 @@ def _rate_for_reaction(
 
 def _reaction_species_ids(
     references: Sequence[object],
+    model: Optional[SBMLModel] = None,
 ) -> List[str]:
     species_ids: List[str] = []
     for reference in references:
         species_id = getattr(reference, "species", None)
         if species_id is None and isinstance(reference, Mapping):
             species_id = reference.get("species")
-        if species_id in (None, "EmptySet"):
+        if is_ghost_empty_set(
+            str(species_id) if species_id is not None else None, model
+        ):
             continue
         stoichiometry = getattr(reference, "stoichiometry", None)
         if stoichiometry is None and isinstance(reference, Mapping):
@@ -4843,13 +4854,13 @@ def process_reaction_rate(
             force_irreversible=bool(reaction.reversible),
             is_total_rate=_rate_requires_total_rate(
                 rate,
-                _reaction_species_ids(reaction.reactants),
+                _reaction_species_ids(reaction.reactants, model),
                 prepared_math,
                 known_species_names={standardize_name(sid) for sid in model.species},
             ),
         )
 
-    forward_ids = _reaction_species_ids(reaction.reactants)
+    forward_ids = _reaction_species_ids(reaction.reactants, model)
     split = None
     if reaction.reversible:
         converted_prepared = convert_math_expression(
@@ -4880,13 +4891,13 @@ def process_reaction_rate(
             force_irreversible=bool(reaction.reversible),
             is_total_rate=_rate_requires_total_rate(
                 rate,
-                _reaction_species_ids(reaction.reactants),
+                _reaction_species_ids(reaction.reactants, model),
                 prepared_math,
                 known_species_names={standardize_name(sid) for sid in model.species},
             ),
         )
 
-    reverse_ids = _reaction_species_ids(reaction.products)
+    reverse_ids = _reaction_species_ids(reaction.products, model)
     forward_rate = _rate_for_reaction(
         reaction,
         model,
@@ -6816,7 +6827,7 @@ def _mixed_conversion_factor_expressions(
 
     expressions: "OrderedDict[str, Optional[str]]" = OrderedDict()
     for reference in [*reaction.reactants, *reaction.products]:
-        if reference.species == "EmptySet":
+        if is_ghost_empty_set(reference.species, model):
             continue
         species_id = str(reference.species)
         expressions[species_id] = _conversion_factor_for_species(species_id, model)
@@ -6843,7 +6854,7 @@ def _conversion_factor_for_reaction(
     for factor in [
         _conversion_factor_for_species(str(reference.species), model)
         for reference in [*reaction.reactants, *reaction.products]
-        if reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     ]:
         if factor is not None:
             return factor
@@ -7625,6 +7636,7 @@ def write_seed_species(
     seed_species: Sequence[SeedSpeciesEntry],
     sct: SpeciesCompositionTable,
     model: SBMLModel,
+    algebraic_targets: Optional[Set[str]] = None,
 ) -> Tuple[List[str], Dict[str, str], Dict[str, str]]:
     lines: List[str] = []
     sbml_to_pattern: Dict[str, str] = OrderedDict()
@@ -7662,6 +7674,7 @@ def write_seed_species(
         fixed = bool(
             source_species
             and seed.sbml_id not in rate_rule_targets
+            and seed.sbml_id not in (algebraic_targets or ())
             and (source_species.constant or source_species.boundary_condition)
         )
         concentration = seed.concentration
@@ -7758,8 +7771,10 @@ def write_observables(
             and amt_name not in used
         ):
             used.add(amt_name)
-            lines.append(f"Species {amt_name} {pattern} # {species_id} amount")
-        lines.append(f"Species {name} {pattern} # {species_id}")
+            lines.append(
+                f"Species {amt_name} {pattern} # {_sanitize_bngl_comment(species_id)} amount"
+            )
+        lines.append(f"Species {name} {pattern} # {_sanitize_bngl_comment(species_id)}")
         observable_map[species_id] = name
 
     sum_species_ids = {
@@ -8499,7 +8514,7 @@ def native_algebraic_targets(model: SBMLModel) -> List[str]:
         str(reference.species)
         for reaction in model.reactions.values()
         for reference in [*reaction.reactants, *reaction.products]
-        if reference.species and reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     }
     symbols = {
         name
@@ -8516,9 +8531,8 @@ def native_algebraic_targets(model: SBMLModel) -> List[str]:
             str(identifier): str(identifier)
             for identifier, species in model.species.items()
             if not species.constant
-            and not species.boundary_condition
             and str(identifier) not in controlled
-            and str(identifier) not in reaction_species
+            and (species.boundary_condition or str(identifier) not in reaction_species)
         }
     )
     targets = sorted(
@@ -8774,7 +8788,7 @@ def _write_functions_impl(
             safe = f"_farg{index}_{base}"
             argument_names.append(safe)
             if argument and argument != safe:
-                body = re.sub(rf"\b{re.escape(argument)}\b", safe, body)
+                body = re.sub(rf"\b{re.escape(argument)}\b(?!\s*\()", safe, body)
         args = ", ".join(argument_names)
         # A definition body reaches the functions block without passing through
         # ``bngl_function``; the same pre-pass keeps a raw species id from being
@@ -9689,12 +9703,14 @@ def _expand_multi_reaction_rules(
     active_reactants = [
         ref
         for ref in reaction.reactants
-        if ref.species != "EmptySet" and ref.species not in non_reaction_state_species
+        if not is_ghost_empty_set(ref.species, model)
+        and ref.species not in non_reaction_state_species
     ]
     active_products = [
         ref
         for ref in reaction.products
-        if ref.species != "EmptySet" and ref.species not in non_reaction_state_species
+        if not is_ghost_empty_set(ref.species, model)
+        and ref.species not in non_reaction_state_species
     ]
     has_multi_variant = any(
         len(variants_map.get(ref.species, ())) > 1
@@ -10136,9 +10152,11 @@ def _expand_multi_reaction_rules(
             branch_reactants, branch_products = _align_multi_anchor_links(
                 list(chosen_reactants), list(prod_combo)
             )
+            branch_rate = rate
             if reaction.multi_intra_species and _has_real_multi_bond(
                 (*branch_reactants, *branch_products)
             ):
+                orig_branch_reactants = len(branch_reactants)
                 if len(branch_reactants) > 1:
                     joined_r = _join_intra_species_patterns(branch_reactants)
                     if joined_r is None:
@@ -10151,6 +10169,30 @@ def _expand_multi_reaction_rules(
                         )
                         return []
                     branch_reactants = [joined_r]
+                    if not is_total:
+                        branch_comp = _reaction_compartment_id(reaction, model)
+                        if branch_comp:
+                            comp_obj = model.compartments.get(branch_comp)
+                            if (
+                                comp_obj is None
+                                or int(comp_obj.spatial_dimensions or 3) != 0
+                            ):
+                                vol_token = (
+                                    f"__compartment_{standardize_name(branch_comp)}__"
+                                )
+                                scale_div = (
+                                    f"({vol_token})**({orig_branch_reactants - 1})"
+                                    if orig_branch_reactants > 2
+                                    else vol_token
+                                )
+                                split_branch = _split_top_level_comma(branch_rate)
+                                if split_branch is not None:
+                                    branch_rate = (
+                                        f"({split_branch[0]}) / ({scale_div}), "
+                                        f"{split_branch[1]}"
+                                    )
+                                else:
+                                    branch_rate = f"({branch_rate}) / ({scale_div})"
                 if len(branch_products) > 1:
                     joined_p = _join_intra_species_patterns(branch_products)
                     if joined_p is None:
@@ -10183,10 +10225,342 @@ def _expand_multi_reaction_rules(
             total_mod = " TotalRate" if is_total else ""
             emitted_lines.append(
                 f"{rule_label}: {' + '.join(branch_reactants) if branch_reactants else '0'} "
-                f"-> {' + '.join(branch_products) if branch_products else '0'} {rate}{total_mod}"
+                f"-> {' + '.join(branch_products) if branch_products else '0'} {branch_rate}{total_mod}"
             )
 
     return emitted_lines
+
+
+def _split_top_level_comma(text: str) -> Optional[Tuple[str, str]]:
+    """Split ``text`` on the first comma outside parentheses."""
+
+    depth = 0
+    for index, character in enumerate(text):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+        elif character == "," and depth == 0:
+            return text[:index].strip(), text[index + 1 :].strip()
+    return None
+
+
+def _multi_molecule_type_definitions(
+    model: SBMLModel,
+) -> Dict[str, List[Tuple[str, List[str]]]]:
+    """Return declared component definitions ``{mol_name: [(comp_name, states)]}``."""
+
+    defs: Dict[str, List[Tuple[str, List[str]]]] = {}
+    for mt_str in getattr(model, "multi_molecule_types", ()) or ():
+        try:
+            parsed = read_from_string(str(mt_str))
+        except (TypeError, ValueError):
+            continue
+        for mol in parsed.molecules:
+            comps = [(c.name, list(c.states)) for c in mol.components]
+            defs[mol.name] = comps
+            defs[f"M_{standardize_name(mol.name)}"] = comps
+    return defs
+
+
+def _intra_products_can_stay_connected(
+    products: Sequence[str], model: SBMLModel
+) -> bool:
+    """Return True when intraSpeciesReaction product molecules can stay tethered."""
+
+    defs = _multi_molecule_type_definitions(model)
+    if not defs:
+        return True
+    for pat in products:
+        body = pat
+        if body.startswith("@") and ":" in body:
+            body = body.split(":", 1)[1]
+        try:
+            parsed = read_from_string(body)
+        except (TypeError, ValueError):
+            return True
+        for mol in parsed.molecules:
+            mt_comps = defs.get(mol.name)
+            if mt_comps is None:
+                continue
+            present_counts: Dict[str, int] = {}
+            for comp in mol.components:
+                present_counts[comp.name] = present_counts.get(comp.name, 0) + 1
+                if any(str(b) in {"+", "?"} for b in comp.bonds):
+                    return True
+            mt_binding_counts: Dict[str, int] = {}
+            for comp_name, states in mt_comps:
+                if not states:
+                    mt_binding_counts[comp_name] = (
+                        mt_binding_counts.get(comp_name, 0) + 1
+                    )
+            for comp_name, total_count in mt_binding_counts.items():
+                if present_counts.get(comp_name, 0) < total_count:
+                    return True
+    return False
+
+
+def _handle_multi_component_map_permutation(
+    reaction_id: str,
+    reaction: SBMLReaction,
+    model: SBMLModel,
+    species_compartment_prefix: bool,
+) -> Optional[Tuple[str, object]]:
+    """Detect and expand (or refuse) Multi component-map swaps that collapse to X -> X."""
+
+    active_reactants = [
+        ref for ref in reaction.reactants if not is_ghost_empty_set(ref.species, model)
+    ]
+    active_products = [
+        ref for ref in reaction.products if not is_ghost_empty_set(ref.species, model)
+    ]
+    if not any(getattr(ref, "multi_component_maps", None) for ref in active_products):
+        return None
+
+    has_mapped_change = False
+    mol_map_1to1: Dict[int, int] = {}
+    can_expand_1to1 = (
+        len(active_reactants) == 1
+        and len(active_products) == 1
+        and int(round(active_reactants[0].stoichiometry)) == 1
+        and int(round(active_products[0].stoichiometry)) == 1
+    )
+
+    for prod_ref in active_products:
+        maps = getattr(prod_ref, "multi_component_maps", None) or ()
+        if not maps:
+            continue
+        prod_species = model.species.get(prod_ref.species)
+        prod_type = prod_species.species_type if prod_species else None
+        prod_pattern = model.multi_species_patterns.get(prod_ref.species)
+        if not prod_type or not prod_pattern:
+            continue
+        try:
+            prod_struct = read_from_string(prod_pattern)
+        except (TypeError, ValueError):
+            continue
+        for mapping in maps:
+            src_ref = next(
+                (
+                    item
+                    for item in active_reactants
+                    if getattr(item, "id", None) == mapping.reactant
+                ),
+                None,
+            )
+            if src_ref is None:
+                continue
+            src_species = model.species.get(src_ref.species)
+            src_type = src_species.species_type if src_species else None
+            src_pattern = model.multi_species_patterns.get(src_ref.species)
+            if not src_type or not src_pattern:
+                continue
+            try:
+                src_struct = read_from_string(src_pattern)
+            except (TypeError, ValueError):
+                continue
+            src_loc = _multi_alias_location(model, src_type, mapping.reactant_component)
+            dst_loc = _multi_alias_location(model, prod_type, mapping.product_component)
+            if src_loc is None or dst_loc is None:
+                continue
+            src_kind, src_mol_spec, src_comp_spec = src_loc
+            dst_kind, dst_mol_spec, dst_comp_spec = dst_loc
+            pairs: List[Tuple[int, int]] = []
+            if src_kind == "molecule" and dst_kind == "molecule":
+                pairs = [(src_mol_spec, dst_mol_spec)]
+            elif src_kind == "molecule_group" and dst_kind == "molecule_group":
+                pairs = list(zip(src_mol_spec, dst_mol_spec))
+            elif src_kind in {"component", "component_group"} and dst_kind in {
+                "component",
+                "component_group",
+            }:
+                pairs = [(src_mol_spec, dst_mol_spec)]
+            for s_idx, d_idx in pairs:
+                if s_idx >= len(src_struct.molecules) or d_idx >= len(
+                    prod_struct.molecules
+                ):
+                    continue
+                if can_expand_1to1:
+                    mol_map_1to1[s_idx] = d_idx
+                s_mol = src_struct.molecules[s_idx]
+                d_mol = prod_struct.molecules[d_idx]
+                s_by_name = {c.name: c for c in s_mol.components}
+                for d_comp in d_mol.components:
+                    s_comp = s_by_name.get(d_comp.name)
+                    if s_comp is None:
+                        continue
+                    if (
+                        s_comp.active_state
+                        and d_comp.active_state
+                        and s_comp.active_state != d_comp.active_state
+                    ):
+                        has_mapped_change = True
+                    if s_comp.bonds != d_comp.bonds:
+                        has_mapped_change = True
+
+    if not has_mapped_change:
+        return None
+
+    # A non-identity component-map permutation collapsed into identical BNGL
+    # reactant and product patterns (which BNGL's minimum-edit matcher would
+    # silently turn into a no-op). Expand over distinguishing finite-state
+    # components when possible; otherwise fail closed.
+    if not can_expand_1to1:
+        return (
+            "dropped",
+            f'Reaction "{reaction_id}" speciesTypeComponentMapInProduct induces a '
+            "non-identity permutation that collapses to a BNGL no-op and cannot be "
+            "expanded automatically.",
+        )
+
+    src_ref = active_reactants[0]
+    prod_ref = active_products[0]
+    src_pattern = model.multi_species_patterns.get(src_ref.species)
+    prod_pattern = model.multi_species_patterns.get(prod_ref.species)
+    if not src_pattern or not prod_pattern:
+        return (
+            "dropped",
+            f'Reaction "{reaction_id}" speciesTypeComponentMapInProduct permutation '
+            "collapsed to a BNGL no-op.",
+        )
+    src_struct = read_from_string(src_pattern)
+    mapped_prod = _multi_product_structure(model, prod_ref.species, reaction, prod_ref)
+    if mapped_prod is None:
+        mapped_prod = read_from_string(prod_pattern)
+    if (
+        len(src_struct.molecules) != len(mapped_prod.molecules)
+        or set(mol_map_1to1.keys()) != set(range(len(src_struct.molecules)))
+        or set(mol_map_1to1.values()) != set(range(len(mapped_prod.molecules)))
+    ):
+        return (
+            "dropped",
+            f'Reaction "{reaction_id}" speciesTypeComponentMapInProduct permutation '
+            "collapsed to a BNGL no-op without a complete molecule bijection.",
+        )
+
+    defs = _multi_molecule_type_definitions(model)
+    slots: List[Tuple[int, str, List[str]]] = []
+    for m_idx, mol in enumerate(src_struct.molecules):
+        mt_comps = defs.get(mol.name)
+        if mt_comps is None:
+            return (
+                "dropped",
+                f'Reaction "{reaction_id}" speciesTypeComponentMapInProduct permutation '
+                "collapsed to a BNGL no-op for an undeclared molecule type.",
+            )
+        present_by_name: Dict[str, List[object]] = {}
+        for comp in mol.components:
+            present_by_name.setdefault(comp.name, []).append(comp)
+        mt_counts: Dict[str, int] = {}
+        for comp_name, states in mt_comps:
+            mt_counts[comp_name] = mt_counts.get(comp_name, 0) + 1
+            if not states:
+                # Binding site: if omitted or wildcarded, subunits can differ by
+                # arbitrary bound partner graphs, which cannot be finitely expanded.
+                present_list = present_by_name.get(comp_name, [])
+                if len(present_list) < mt_counts[comp_name]:
+                    return (
+                        "dropped",
+                        f'Reaction "{reaction_id}" speciesTypeComponentMapInProduct '
+                        "permutation depends on an unspecified binding site and cannot "
+                        "be expanded losslessly.",
+                    )
+                if any(
+                    str(b) in {"+", "?"}
+                    for c in present_list
+                    for b in getattr(c, "bonds", ())
+                ):
+                    return (
+                        "dropped",
+                        f'Reaction "{reaction_id}" speciesTypeComponentMapInProduct '
+                        "permutation depends on a wildcard binding site and cannot "
+                        "be expanded losslessly.",
+                    )
+        # Collect unspecified finite-state components on this molecule.
+        seen_state_names: Set[str] = set()
+        for comp_name, states in mt_comps:
+            if len(states) < 2 or comp_name in seen_state_names:
+                continue
+            seen_state_names.add(comp_name)
+            present_list = present_by_name.get(comp_name, [])
+            if len(present_list) == 1 and not getattr(
+                present_list[0], "active_state", ""
+            ):
+                slots.append((m_idx, comp_name, list(states)))
+            elif not present_list:
+                slots.append((m_idx, comp_name, list(states)))
+
+    if not slots:
+        # No unspecified features or binding sites distinguish the subunits:
+        # the symmetric graph is physically identical.
+        return None
+
+    total_combos = 1
+    for _m_idx, _cname, states in slots:
+        total_combos *= len(states)
+        if total_combos > 64:
+            return (
+                "dropped",
+                f'Reaction "{reaction_id}" speciesTypeComponentMapInProduct permutation '
+                "requires expanding too many distinguishing feature states.",
+            )
+
+    src_comp = _multi_reference_compartment(
+        src_ref,
+        model,
+        getattr(model.species.get(src_ref.species), "compartment", ""),
+    )
+    prod_comp = _multi_reference_compartment(
+        prod_ref,
+        model,
+        getattr(model.species.get(prod_ref.species), "compartment", ""),
+    )
+
+    expanded_pairs: List[Tuple[str, str]] = []
+    seen_pairs: Set[Tuple[str, str]] = set()
+    for state_combo in itertools.product(*(states for _m, _c, states in slots)):
+        r_clone = src_struct.copy()
+        p_clone = mapped_prod.copy()
+        for (m_idx, comp_name, _states), chosen_state in zip(slots, state_combo):
+            for clone_mol in (
+                r_clone.molecules[m_idx],
+                p_clone.molecules[mol_map_1to1[m_idx]],
+            ):
+                target_comp = next(
+                    (c for c in clone_mol.components if c.name == comp_name), None
+                )
+                if target_comp is not None:
+                    target_comp.active_state = chosen_state
+                else:
+                    from .structures import Component as _MultiComponent
+
+                    clone_mol.components.append(
+                        _MultiComponent(
+                            comp_name, states=[chosen_state], active_state=chosen_state
+                        )
+                    )
+        _override_structure_compartment(
+            r_clone,
+            src_comp,
+            getattr(model.species.get(src_ref.species), "compartment", ""),
+        )
+        _override_structure_compartment(
+            p_clone,
+            prod_comp,
+            getattr(model.species.get(prod_ref.species), "compartment", ""),
+        )
+        r_pat = _pattern(r_clone, src_comp)
+        p_pat = _pattern(p_clone, prod_comp)
+        if species_compartment_prefix:
+            r_pat = _species_compartment_prefix(r_pat, src_comp)
+            p_pat = _species_compartment_prefix(p_pat, prod_comp)
+        if r_pat != p_pat and (r_pat, p_pat) not in seen_pairs:
+            seen_pairs.add((r_pat, p_pat))
+            expanded_pairs.append((r_pat, p_pat))
+
+    if expanded_pairs:
+        return ("expanded", expanded_pairs)
+    return None
 
 
 def _has_real_multi_bond(patterns: Sequence[str]) -> bool:
@@ -10313,6 +10687,7 @@ def write_reaction_rules(
     replace_loc_params: bool = True,
     species_compartment_prefix: bool = False,
     synthetic_rate_rule_variables: Optional[Set[str]] = None,
+    algebraic_targets: Optional[Set[str]] = None,
 ) -> List[str]:
     with _writer_model_cache(model):
         return _write_reaction_rules_impl(
@@ -10324,6 +10699,7 @@ def write_reaction_rules(
             replace_loc_params=replace_loc_params,
             species_compartment_prefix=species_compartment_prefix,
             synthetic_rate_rule_variables=synthetic_rate_rule_variables,
+            algebraic_targets=algebraic_targets,
         )
 
 
@@ -10336,6 +10712,7 @@ def _write_reaction_rules_impl(
     replace_loc_params: bool = True,
     species_compartment_prefix: bool = False,
     synthetic_rate_rule_variables: Optional[Set[str]] = None,
+    algebraic_targets: Optional[Set[str]] = None,
 ) -> List[str]:
     # BNGL represents stoichiometry by repeating a species pattern. Very
     # large source stoichiometries cannot therefore be represented as a
@@ -10362,7 +10739,15 @@ def _write_reaction_rules_impl(
         )
     }
     algebraic_assignment_species = set(_lowerable_species_assignment_rules(model))
-    non_reaction_state_species = rate_rule_species | algebraic_assignment_species
+    boundary_algebraic_species = {
+        species_id
+        for species_id in (algebraic_targets or ())
+        if species_id in model.species
+        and getattr(model.species[species_id], "boundary_condition", False)
+    }
+    non_reaction_state_species = (
+        rate_rule_species | algebraic_assignment_species | boundary_algebraic_species
+    )
     for reaction_id, reaction in model.reactions.items():
         # SBML permits a reaction with no species references.  Preserve its
         # kinetic-law identity as a zero-effect BNGL rule; BNG3's parser and
@@ -10386,7 +10771,7 @@ def _write_reaction_rules_impl(
             )
         if model.compartments and reactant_compartment:
             for reference in reaction.products:
-                if reference.species == "EmptySet":
+                if is_ghost_empty_set(reference.species, model):
                     continue
                 product_species = model.species.get(reference.species)
                 product_compartment = (
@@ -10413,7 +10798,8 @@ def _write_reaction_rules_impl(
         dynamic_references = [
             reference
             for reference in [*reaction.reactants, *reaction.products]
-            if reference.species != "EmptySet" and reference.variable_stoichiometry
+            if not is_ghost_empty_set(reference.species, model)
+            and reference.variable_stoichiometry
         ]
         # A BNGL reaction pattern can only spell a nonnegative integer
         # molecule count.  A fixed stoichiometry that is negative or
@@ -10421,7 +10807,7 @@ def _write_reaction_rules_impl(
         # where the sign and the fraction live in the rate coefficient
         # instead of in the pattern.
         negative_stoichiometry = any(
-            reference.species != "EmptySet"
+            not is_ghost_empty_set(reference.species, model)
             and not reference.variable_stoichiometry
             and math.isfinite(reference.stoichiometry)
             and reference.stoichiometry < 0
@@ -10434,7 +10820,7 @@ def _write_reaction_rules_impl(
         # integral, so detect the rounds-to-zero case explicitly and lower it
         # to a deterministic TotalRate flux that carries the coefficient.
         fractional_stoichiometry = any(
-            reference.species != "EmptySet"
+            not is_ghost_empty_set(reference.species, model)
             and not reference.variable_stoichiometry
             and math.isfinite(reference.stoichiometry)
             and (
@@ -10447,7 +10833,7 @@ def _write_reaction_rules_impl(
         oversized_stoichiometries = [
             reference
             for reference in [*reaction.reactants, *reaction.products]
-            if reference.species != "EmptySet"
+            if not is_ghost_empty_set(reference.species, model)
             and math.isfinite(reference.stoichiometry)
             and reference.stoichiometry >= 0
             and int(round(reference.stoichiometry)) > max_bngl_stoichiometry
@@ -10513,7 +10899,7 @@ def _write_reaction_rules_impl(
                 ("+", reaction.products),
             ):
                 for reference in references:
-                    if reference.species == "EmptySet":
+                    if is_ghost_empty_set(reference.species, model):
                         continue
                     coefficient = dynamic_coefficients.get(id(reference))
                     if coefficient is None:
@@ -10620,7 +11006,7 @@ def _write_reaction_rules_impl(
             (
                 reference
                 for reference in [*reaction.reactants, *reaction.products]
-                if reference.species != "EmptySet"
+                if not is_ghost_empty_set(reference.species, model)
                 and not math.isfinite(reference.stoichiometry)
             ),
             None,
@@ -10658,7 +11044,7 @@ def _write_reaction_rules_impl(
         products: List[str] = []
         for reference in reaction.reactants:
             if (
-                reference.species == "EmptySet"
+                is_ghost_empty_set(reference.species, model)
                 or reference.species in non_reaction_state_species
             ):
                 continue
@@ -10684,7 +11070,7 @@ def _write_reaction_rules_impl(
             )
         for reference in reaction.products:
             if (
-                reference.species == "EmptySet"
+                is_ghost_empty_set(reference.species, model)
                 or reference.species in non_reaction_state_species
             ):
                 continue
@@ -10799,13 +11185,13 @@ def _write_reaction_rules_impl(
             )
             net_stoichiometry: "OrderedDict[str, float]" = OrderedDict()
             for reference in reaction.reactants:
-                if reference.species != "EmptySet":
+                if not is_ghost_empty_set(reference.species, model):
                     net_stoichiometry[reference.species] = (
                         net_stoichiometry.get(reference.species, 0.0)
                         - reference.stoichiometry
                     )
             for reference in reaction.products:
-                if reference.species != "EmptySet":
+                if not is_ghost_empty_set(reference.species, model):
                     net_stoichiometry[reference.species] = (
                         net_stoichiometry.get(reference.species, 0.0)
                         + reference.stoichiometry
@@ -10995,14 +11381,14 @@ def _write_reaction_rules_impl(
         if mixed_source_rate is not None and species_cf_map is not None:
             net_stoichiometry: "OrderedDict[str, float]" = OrderedDict()
             for reference in reaction.reactants:
-                if reference.species == "EmptySet":
+                if is_ghost_empty_set(reference.species, model):
                     continue
                 net_stoichiometry[reference.species] = (
                     net_stoichiometry.get(reference.species, 0.0)
                     - reference.stoichiometry
                 )
             for reference in reaction.products:
-                if reference.species == "EmptySet":
+                if is_ghost_empty_set(reference.species, model):
                     continue
                 net_stoichiometry[reference.species] = (
                     net_stoichiometry.get(reference.species, 0.0)
@@ -11114,6 +11500,40 @@ def _write_reaction_rules_impl(
                 )
                 continue
 
+        if (
+            model.multi_executable
+            and sorted(reactants) == sorted(products)
+            and any(
+                getattr(ref, "multi_component_maps", None) for ref in reaction.products
+            )
+        ):
+            cmap_outcome = _handle_multi_component_map_permutation(
+                reaction_id, reaction, model, species_compartment_prefix
+            )
+            if cmap_outcome is not None:
+                outcome_kind, outcome_payload = cmap_outcome
+                if outcome_kind == "dropped":
+                    _record_import_warning(
+                        model,
+                        str(outcome_payload),
+                        category="package:multi",
+                        severity="dropped",
+                    )
+                    continue
+                if outcome_kind == "expanded":
+                    total_mod = " TotalRate" if processed.is_total_rate else ""
+                    for pair_idx, (r_pat, p_pat) in enumerate(outcome_payload, 1):
+                        pair_label = f"{candidate}_cmap{pair_idx}"
+                        suffix = 2
+                        while pair_label in used_labels:
+                            pair_label = f"{candidate}_cmap{pair_idx}_{suffix}"
+                            suffix += 1
+                        used_labels.add(pair_label)
+                        lines.append(
+                            f"{pair_label}: {r_pat} {arrow} {p_pat} {rate}{total_mod}"
+                        )
+                    continue
+
         if reaction.multi_intra_species and _has_real_multi_bond(
             (*reactants, *products)
         ):
@@ -11130,7 +11550,12 @@ def _write_reaction_rules_impl(
                     )
                     continue
                 reactants = [joined_r]
-                if not processed.is_total_rate and reactant_compartment:
+                fwd_is_total = (
+                    processed.forward_is_total_rate
+                    if arrow == "<->"
+                    else processed.is_total_rate
+                )
+                if not fwd_is_total and reactant_compartment:
                     comp_obj = model.compartments.get(reactant_compartment)
                     if comp_obj is None or int(comp_obj.spatial_dimensions or 3) != 0:
                         vol_token = (
@@ -11141,12 +11566,17 @@ def _write_reaction_rules_impl(
                             if orig_reactant_count > 2
                             else vol_token
                         )
-                        if "," in rate:
-                            fwd_part, rev_part = rate.split(",", 1)
-                            rate = f"({fwd_part.strip()}) / ({scale_div}), {rev_part.strip()}"
+                        split_rate = _split_top_level_comma(rate)
+                        if split_rate is not None:
+                            fwd_part, rev_part = split_rate
+                            forward = f"({fwd_part}) / ({scale_div})"
+                            reverse = rev_part
+                            rate = f"{forward}, {reverse}"
+                            split_at = len(forward)
                         else:
                             rate = f"({rate}) / ({scale_div})"
             if len(products) > 1 and arrow == "<->":
+                orig_product_count = len(products)
                 joined_p = _join_intra_species_patterns(products)
                 if joined_p is None:
                     _record_import_warning(
@@ -11157,10 +11587,33 @@ def _write_reaction_rules_impl(
                         severity="dropped",
                     )
                     continue
-                if "," in rate:
-                    fwd_part, rev_part = rate.split(",", 1)
+                split_rate = _split_top_level_comma(rate)
+                if split_rate is not None:
+                    fwd_part, rev_part = split_rate
                 else:
                     fwd_part, rev_part = rate, rate
+                prod_comp = reactant_compartment or _reaction_compartment_id(
+                    reaction, model
+                )
+                if reaction.products:
+                    first_prod_sp = model.species.get(reaction.products[0].species)
+                    first_prod_comp = _multi_reference_compartment(
+                        reaction.products[0],
+                        model,
+                        getattr(first_prod_sp, "compartment", "") or "",
+                    )
+                    if first_prod_comp:
+                        prod_comp = first_prod_comp
+                if not processed.reverse_is_total_rate and prod_comp:
+                    comp_obj = model.compartments.get(prod_comp)
+                    if comp_obj is None or int(comp_obj.spatial_dimensions or 3) != 0:
+                        vol_token = f"__compartment_{standardize_name(prod_comp)}__"
+                        scale_div_p = (
+                            f"({vol_token})**({orig_product_count - 1})"
+                            if orig_product_count > 2
+                            else vol_token
+                        )
+                        rev_part = f"({rev_part}) / ({scale_div_p})"
                 fwd_mod = " TotalRate" if processed.forward_is_total_rate else ""
                 rev_mod = " TotalRate" if processed.reverse_is_total_rate else ""
                 fwd_lbl = f"{candidate}_forward"
@@ -11170,12 +11623,26 @@ def _write_reaction_rules_impl(
                     rev_lbl = f"{rev_lbl}_2"
                 used_labels.update((fwd_lbl, rev_lbl))
                 lines.append(
-                    f"{fwd_lbl}: {' + '.join(reactants)} -> {' + '.join(products)} {fwd_part.strip()}{fwd_mod}"
+                    f"{fwd_lbl}: {' + '.join(reactants)} -> {joined_p} {fwd_part.strip()}{fwd_mod}"
                 )
                 lines.append(
                     f"{rev_lbl}: {joined_p} -> {' + '.join(reactants)} {rev_part.strip()}{rev_mod}"
                 )
                 continue
+            if len(products) > 1 and _intra_products_can_stay_connected(
+                products, model
+            ):
+                joined_p = _join_intra_species_patterns(products)
+                if joined_p is None:
+                    _record_import_warning(
+                        model,
+                        f'Intra-species reaction "{reaction_id}" produces molecules '
+                        "in incompatible compartments and cannot be lowered.",
+                        category="package:multi",
+                        severity="dropped",
+                    )
+                    continue
+                products = [joined_p]
         if model.multi_executable and _multi_has_incompatible_cross_compartment_bond(
             [*reactants, *products], model
         ):
@@ -11489,6 +11956,7 @@ def _reaction_rules_section(
     replace_loc_params: bool = True,
     species_compartment_prefix: bool = False,
     synthetic_rate_rule_variables: Optional[Set[str]] = None,
+    algebraic_targets: Optional[Set[str]] = None,
 ) -> str:
     """Render the shared reaction-rule implementation as a BNGL section."""
 
@@ -11503,6 +11971,7 @@ def _reaction_rules_section(
             replace_loc_params=replace_loc_params,
             species_compartment_prefix=species_compartment_prefix,
             synthetic_rate_rule_variables=synthetic_rate_rule_variables,
+            algebraic_targets=algebraic_targets,
         ),
     )
 
@@ -11515,6 +11984,7 @@ def write_reaction_rules_flat(
     replace_loc_params: bool = True,
     species_compartment_prefix: bool = False,
     synthetic_rate_rule_variables: Optional[Set[str]] = None,
+    algebraic_targets: Optional[Set[str]] = None,
 ) -> str:
     """Render the Playground flat reaction-rule writer entry point.
 
@@ -11533,6 +12003,7 @@ def write_reaction_rules_flat(
         replace_loc_params=replace_loc_params,
         species_compartment_prefix=species_compartment_prefix,
         synthetic_rate_rule_variables=synthetic_rate_rule_variables,
+        algebraic_targets=algebraic_targets,
     )
 
 
@@ -11544,6 +12015,7 @@ def write_reaction_rules_atomized(
     replace_loc_params: bool = True,
     species_compartment_prefix: bool = False,
     synthetic_rate_rule_variables: Optional[Set[str]] = None,
+    algebraic_targets: Optional[Set[str]] = None,
 ) -> str:
     """Render the Playground atomized reaction-rule writer entry point."""
 
@@ -11556,6 +12028,7 @@ def write_reaction_rules_atomized(
         replace_loc_params=replace_loc_params,
         species_compartment_prefix=species_compartment_prefix,
         synthetic_rate_rule_variables=synthetic_rate_rule_variables,
+        algebraic_targets=algebraic_targets,
     )
 
 
@@ -11567,6 +12040,7 @@ def write_reaction_rules_flat_v2(
     replace_loc_params: bool = True,
     species_compartment_prefix: bool = False,
     synthetic_rate_rule_variables: Optional[Set[str]] = None,
+    algebraic_targets: Optional[Set[str]] = None,
 ) -> str:
     """Render the patched Playground flat writer used by BNGL generation."""
 
@@ -11579,6 +12053,7 @@ def write_reaction_rules_flat_v2(
         replace_loc_params=replace_loc_params,
         species_compartment_prefix=species_compartment_prefix,
         synthetic_rate_rule_variables=synthetic_rate_rule_variables,
+        algebraic_targets=algebraic_targets,
     )
 
 
@@ -11958,9 +12433,11 @@ def _generate_bngl_impl(
     if unsupported_import is not None:
         raise ValueError(unsupported_import.message)
     native_algebraic_supported = False
+    algebraic_target_ids: Set[str] = set()
     if native_dae_runtime and any(rule.type == "algebraic" for rule in model.rules):
         try:
-            native_algebraic_supported = bool(native_algebraic_targets(model))
+            algebraic_target_ids = set(native_algebraic_targets(model))
+            native_algebraic_supported = bool(algebraic_target_ids)
         except ValueError:
             # Keep the parser's explicit loss diagnostic for systems whose
             # free-state dimension cannot be represented by the native DAE.
@@ -11981,7 +12458,7 @@ def _generate_bngl_impl(
         str(reference.species)
         for reaction in model.reactions.values()
         for reference in [*reaction.reactants, *reaction.products]
-        if reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     }
     if algebraic_reaction_species:
         _record_import_warning(
@@ -12450,7 +12927,7 @@ def _generate_bngl_impl(
         synthetic_rate_rule_variables | synthetic_algebraic_variables
     )
     assignment_variables.update(
-        standardize_name(variable) for variable in synthetic_algebraic_variables
+        standardize_name(variable) for variable in synthetic_state_variables
     )
 
     if synthetic_rate_rule_variables:
@@ -12476,7 +12953,7 @@ def _generate_bngl_impl(
 
     sections = [
         "# BNGL model generated by the Playground-derived Python atomizer",
-        f"# Model: {model.name}",
+        f"# Model: {_sanitize_bngl_comment(model.name)}",
         f"# Species: {len(model.species)}, Reactions: {len(model.reactions)}",
         "",
         "begin model",
@@ -12495,7 +12972,10 @@ def _generate_bngl_impl(
         _section("molecule types", write_molecule_types(augmented_molecule_types))
     )
     seed_lines, species_to_pattern, _pattern_to_id = write_seed_species(
-        augmented_seed_species, augmented_sct, model
+        augmented_seed_species,
+        augmented_sct,
+        model,
+        algebraic_targets=algebraic_target_ids,
     )
     if seed_lines:
         sections.append(_section("seed species", seed_lines))
@@ -12555,6 +13035,7 @@ def _generate_bngl_impl(
         replace_loc_params=replace_loc_params,
         species_compartment_prefix=True,
         synthetic_rate_rule_variables=synthetic_state_variables,
+        algebraic_targets=algebraic_target_ids,
     )
     sections.append(reaction_rule_section)
     # The generated kinetic laws are SBML extent fluxes.  Retain that source
@@ -17033,6 +17514,66 @@ def _generate_bngl_impl(
                     if getattr(assignment, "variable", None)
                     and is_promotable_symbol(str(assignment.variable))
                 }
+
+                # Also promote promotable symbols assigned by sibling events
+                # when a native event (or transitive cascading chain) reads
+                # them in its trigger, delay, priority, or assignments.
+                def _event_referenced_std(ev: SBMLEvent) -> Set[str]:
+                    refs: Set[str] = set()
+                    exprs = [ev.trigger, ev.delay, ev.priority]
+                    for assign in ev.assignments:
+                        if isinstance(assign, Mapping):
+                            exprs.append(assign.get("math", ""))
+                        else:
+                            exprs.append(getattr(assign, "math", ""))
+                    for expr in exprs:
+                        if expr:
+                            for tok in re.findall(
+                                r"\b[A-Za-z_][A-Za-z0-9_]*\b", str(expr)
+                            ):
+                                refs.add(standardize_name(tok))
+                    return refs
+
+                native_referenced_std: Set[str] = set()
+                for ev in native_events:
+                    raw_trig_tokens = {
+                        tok.lower()
+                        for tok in re.findall(
+                            r"\b[A-Za-z_][A-Za-z0-9_]*\b", str(ev.trigger or "")
+                        )
+                    }
+                    if "time" not in raw_trig_tokens:
+                        native_referenced_std.update(_event_referenced_std(ev))
+                already_promoted_std = {
+                    standardize_name(var) for var in assigned_parameters
+                }
+                cascading_sibling_events: List[SBMLEvent] = []
+                cascading_seen_ids: Set[int] = {id(ev) for ev in native_events}
+                changed = True
+                while changed:
+                    changed = False
+                    for ev in event_translation_events:
+                        if id(ev) in cascading_seen_ids:
+                            continue
+                        matched_vars = [
+                            str(getattr(a, "variable", "") or "")
+                            for a in ev.assignments
+                            if getattr(a, "variable", None)
+                            and standardize_name(str(a.variable))
+                            in native_referenced_std
+                            and standardize_name(str(a.variable))
+                            not in already_promoted_std
+                            and is_promotable_symbol(str(a.variable))
+                        ]
+                        if matched_vars:
+                            assigned_parameters.update(matched_vars)
+                            already_promoted_std.update(
+                                standardize_name(v) for v in matched_vars
+                            )
+                            cascading_sibling_events.append(ev)
+                            cascading_seen_ids.add(id(ev))
+                            native_referenced_std.update(_event_referenced_std(ev))
+                            changed = True
                 # Also promote dynamic compartments assigned by sibling events
                 # when a native event assigns a concentration-valued species in
                 # those compartments.
@@ -17268,6 +17809,10 @@ def _generate_bngl_impl(
                     }
                     promotion_native_events = list(native_events)
                     known_native_ids = {id(ev) for ev in promotion_native_events}
+                    for ev in cascading_sibling_events:
+                        if id(ev) not in known_native_ids:
+                            promotion_native_events.append(ev)
+                            known_native_ids.add(id(ev))
                     for ev in event_translation_events:
                         if id(ev) in known_native_ids:
                             continue
@@ -17431,15 +17976,23 @@ def _generate_bngl_impl(
                 # The native runtime could have executed the events, but it
                 # refuses a group whose execution order the specification
                 # leaves to a random draw.
-                notes.append(f"#   native event runtime: {native_event_refusal}\n")
+                notes.append(
+                    f"#   native event runtime: {_sanitize_bngl_comment(native_event_refusal)}\n"
+                )
             for event, reason in event_result.untranslated:
-                label = event.id or event.name or "event"
-                notes.append(f"#   event {label}: {reason}\n")
-                notes.append(f"#     trigger: {event.trigger or '(none)'}\n")
+                label = _sanitize_bngl_comment(event.id or event.name or "event")
+                notes.append(f"#   event {label}: {_sanitize_bngl_comment(reason)}\n")
+                notes.append(
+                    f"#     trigger: {_sanitize_bngl_comment(event.trigger or '(none)')}\n"
+                )
                 if event.delay:
-                    notes.append(f"#     delay: {event.delay}\n")
+                    notes.append(
+                        f"#     delay: {_sanitize_bngl_comment(event.delay)}\n"
+                    )
                 if getattr(event, "priority", None):
-                    notes.append(f"#     priority: {event.priority}\n")
+                    notes.append(
+                        f"#     priority: {_sanitize_bngl_comment(event.priority)}\n"
+                    )
                 for assignment in event.assignments:
                     if isinstance(assignment, Mapping):
                         variable = assignment.get("variable", "")
@@ -17447,7 +18000,10 @@ def _generate_bngl_impl(
                     else:
                         variable = assignment[0] if len(assignment) > 0 else ""
                         assignment_math = assignment[1] if len(assignment) > 1 else ""
-                    notes.append(f"#     assign: {variable} := {assignment_math}\n")
+                    notes.append(
+                        f"#     assign: {_sanitize_bngl_comment(variable)} := "
+                        f"{_sanitize_bngl_comment(assignment_math)}\n"
+                    )
         notes.append("# ============================\n")
         model_text += "\n" + "".join(notes)
 
@@ -17529,24 +18085,24 @@ def _generate_bngl_impl(
     if model.import_warnings or has_multi:
         model_text += "\n# ==== SBML IMPORT NOTES ====\n"
         for warning in model.import_warnings:
-            category = warning.get("category", "import")
-            severity = warning.get("severity", "info")
-            message = warning.get("message", "")
+            category = _sanitize_bngl_comment(warning.get("category", "import"))
+            severity = _sanitize_bngl_comment(warning.get("severity", "info"))
+            message = _sanitize_bngl_comment(warning.get("message", ""))
             count = warning.get("count", 1)
             suffix = f" (x{count})" if count and count != 1 else ""
             model_text += f"# [{severity}] {category}: {message}{suffix}\n"
         if model.multi_molecule_types and not model.multi_executable:
             model_text += "# SBML Multi molecule-type skeletons (reference only):\n"
             for molecule_type in model.multi_molecule_types:
-                model_text += f"#     {molecule_type}\n"
+                model_text += f"#     {_sanitize_bngl_comment(molecule_type)}\n"
         if model.multi_complex_patterns and not model.multi_executable:
             model_text += "# SBML Multi bonded complex patterns (reference only):\n"
             for pattern in model.multi_complex_patterns:
-                model_text += f"#     {pattern}\n"
+                model_text += f"#     {_sanitize_bngl_comment(pattern)}\n"
         if model.multi_seed_patterns and not model.multi_executable:
             model_text += "# SBML Multi seed patterns (reference only):\n"
             for pattern in model.multi_seed_patterns:
-                model_text += f"#     {pattern}\n"
+                model_text += f"#     {_sanitize_bngl_comment(pattern)}\n"
         if model.multi_executable:
             model_text += (
                 "# SBML Multi species types, patterns, and product mappings were "

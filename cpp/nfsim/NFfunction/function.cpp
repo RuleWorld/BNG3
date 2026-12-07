@@ -1,4 +1,5 @@
 #include "NFfunction.hh"
+#include <algorithm>
 #include <stdexcept>
 #include <cctype>
 #include <set>
@@ -66,18 +67,34 @@ double tfun_interpolate_value(
 	if (xs.empty()) return 0.0;
 	if (xs.size() == 1) return ys.front();
 
-	const bool increasing = xs[1] > xs[0];
+	// Determine table direction from endpoints rather than xs[1] > xs[0] so
+	// leading duplicate x knots (e.g. [0, 0, 1, 2]) stay non-decreasing.
+	const bool increasing = xs.back() >= xs.front();
 	if (increasing) {
-		if (x <= xs.front()) return ys.front();
+		if (x < xs.front()) return ys.front();
 		if (x >= xs.back()) return ys.back();
-	} else {
-		if (x >= xs.front()) return ys.front();
-		if (x <= xs.back()) return ys.back();
+
+		// Right-continuous lookup matching TfunReader.hpp / Expression.cpp.
+		auto it = std::upper_bound(xs.begin(), xs.end(), x);
+		size_t i = static_cast<size_t>((it - xs.begin()) - 1);
+		if (method == "step") {
+			return ys[i];
+		}
+
+		double x0 = xs[i];
+		double x1 = xs[i + 1];
+		double y0 = ys[i];
+		double y1 = ys[i + 1];
+		if (x1 == x0) return y1;
+		return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
 	}
 
+	// Monotonically decreasing table
+	if (x > xs.front()) return ys.front();
+	if (x <= xs.back()) return ys.back();
+
 	size_t i = 0;
-	while ((i + 1) < (xs.size() - 1) &&
-		(increasing ? (x >= xs[i + 1]) : (x <= xs[i + 1]))) {
+	while ((i + 1) < (xs.size() - 1) && x <= xs[i + 1]) {
 		++i;
 	}
 
@@ -89,6 +106,7 @@ double tfun_interpolate_value(
 	double x1 = xs[i + 1];
 	double y0 = ys[i];
 	double y1 = ys[i + 1];
+	if (x1 == x0) return y1;
 	return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
 }
 
@@ -181,7 +199,7 @@ void GlobalFunction::prepareForSimulation(System *s)
 			}
 		}
 
-		if (this->ctrType == "System") {
+		if (this->ctrType == "System" || this->usesExpressionTime) {
 			// Keep simulation time live throughout NFsim's event loop without
 			// shadowing a user-declared parameter, observable, or function named t.
 			double *currentTime = s->getCurrentTimePtr();

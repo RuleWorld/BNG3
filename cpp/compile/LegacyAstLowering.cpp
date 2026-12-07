@@ -196,6 +196,7 @@ ast::SpeciesGraph lowerPatternToSpeciesGraph(
     auto graph = lowerPatternToBNGcore(pattern, context);
     ast::SpeciesGraph result(std::move(graph), pattern.compartment());
     result.setCompartmentIsPrefix(pattern.compartmentIsPrefix());
+    result.setMatchOnce(pattern.isMatchOnce());
     return result;
 }
 

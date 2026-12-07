@@ -6,6 +6,25 @@
 
 namespace bng::io {
 
+namespace {
+std::string escapeGmlString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '"') {
+            out += "&quot;";
+        } else if (c == '&') {
+            out += "&amp;";
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+} // namespace
+
 ReactionNetworkGraphWriter::ReactionNetworkGraph ReactionNetworkGraphWriter::build(
     const engine::GeneratedNetwork& network) {
 
@@ -48,7 +67,7 @@ std::string ReactionNetworkGraphWriter::toGML(const ReactionNetworkGraph& graph)
     for (const auto& sp : graph.species) {
         gml << "  node [\n";
         gml << "    id " << sp.index << "\n";
-        gml << "    label \"" << sp.label << "\"\n";
+        gml << "    label \"" << escapeGmlString(sp.label) << "\"\n";
         gml << "    graphics [\n";
         gml << "      type \"ellipse\"\n";
         gml << "      fill \"#CCFFCC\"\n";
@@ -61,7 +80,7 @@ std::string ReactionNetworkGraphWriter::toGML(const ReactionNetworkGraph& graph)
         gml << "  edge [\n";
         gml << "    source " << edge.sourceSpecies << "\n";
         gml << "    target " << edge.targetSpecies << "\n";
-        gml << "    label \"" << edge.reactionLabel << "\"\n";
+        gml << "    label \"" << escapeGmlString(edge.reactionLabel) << "\"\n";
         gml << "    graphics [\n";
         gml << "      targetArrow \"standard\"\n";
         gml << "    ]\n";

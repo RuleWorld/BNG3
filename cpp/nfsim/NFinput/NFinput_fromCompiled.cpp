@@ -1,12 +1,14 @@
 #include "NFinput_fromCompiled.hh"
 
 #include "compile/CompiledModel.hpp"
+#include "compile/UnitAnalysis.hpp"
 #include "compile/energy/DrivenEnergy.hpp"
 #include "units/Unit.hpp"
 #include "compartment_size_expression.hh"
 #include "NFcore/NFcore.hh"
 #include "NFcore/compartment.hh"
 #include "NFcore/energyPattern.hh"
+#include "NFinput_energy.hh"
 #include "nfsim_pattern_lowering.hh"
 #include "NFfunction/NFfunction.hh"
 
@@ -135,15 +137,9 @@ bool seedCount(const bng::compile::CompiledModel& model,
     }
     if (found == overrides.end() && seed.declaredUnit.has_value()) {
         bng::units::ConversionContext context;
-        if (const auto option = model.metadata().options.find("NumberPerQuantityUnit");
-            option != model.metadata().options.end()) {
-            try {
-                std::size_t consumed = 0;
-                const double value = std::stod(option->second, &consumed);
-                if (consumed == option->second.size() && std::isfinite(value) && value > 0.0)
-                    context.numberPerQuantityUnit = value;
-            } catch (...) {
-            }
+        if (const auto npqu = bng::compile::resolveNumberPerQuantityUnit(model);
+            npqu.has_value() && std::isfinite(*npqu) && *npqu > 0.0) {
+            context.numberPerQuantityUnit = *npqu;
         }
         const auto& unit = *seed.declaredUnit;
         bng::units::ConversionResult converted;
@@ -378,13 +374,15 @@ struct ExpressionDependencies {
     std::set<std::string> observables;
     std::set<std::string> functions;
     bool usesTime = false;
+    bool usesExpressionTime = false;
     bool hasLocal = false;
     bool hasTable = false;
 };
 
 void collectDependencies(const bng::compile::CompiledModel& model,
                          const bng::compile::ResolvedExpression& expression,
-                         ExpressionDependencies& deps) {
+                         ExpressionDependencies& deps,
+                         bool inTableCounter = false) {
     using Kind = bng::compile::ResolvedExpressionKind;
     if (expression.kind == Kind::ParameterRef && expression.symbol.has_value()) {
         if (const auto* p = model.parameter(bng::compile::ParameterId::fromDenseIndex(
@@ -401,12 +399,16 @@ void collectDependencies(const bng::compile::CompiledModel& model,
                (expression.kind == Kind::BuiltinCall && expression.builtin.has_value() &&
                 *expression.builtin == bng::compile::BuiltinFunction::Time)) {
         deps.usesTime = true;
+        if (!inTableCounter) deps.usesExpressionTime = true;
     } else if (expression.kind == Kind::LocalRef) {
         deps.hasLocal = true;
     } else if (expression.kind == Kind::TableFunction) {
         deps.hasTable = true;
     }
-    for (const auto& child : expression.arguments) collectDependencies(model, child, deps);
+    const bool childInTable = inTableCounter || (expression.kind == Kind::TableFunction);
+    for (const auto& child : expression.arguments) {
+        collectDependencies(model, child, deps, childInTable);
+    }
 }
 
 std::string replaceCompiledObservableNames(
@@ -523,7 +525,12 @@ bool configureTableFunction(
     };
 
     const auto& counter = table.arguments.front();
-    if (counter.kind == Kind::TimeRef) {
+    const bool counterIsTime =
+        counter.kind == Kind::TimeRef ||
+        (counter.kind == Kind::BuiltinCall && counter.builtin.has_value() &&
+         *counter.builtin == bng::compile::BuiltinFunction::Time &&
+         counter.arguments.empty());
+    if (counterIsTime) {
         if (!configureTarget()) return false;
         if (global) global->setCounterFromTime(system);
         else if (composite) composite->setCounterFromTime(system);
@@ -857,20 +864,16 @@ bool configureTableFunctionFromCompiled(
 bool addOptionsFromCompiled(const bng::compile::CompiledModel& model,
                             NFcore::System* system, bool verbose) {
     if (system == nullptr) return false;
-    const auto& options = model.metadata().options;
-    const auto found = options.find("NumberPerQuantityUnit");
-    if (found == options.end()) return true;
-    try {
-        std::size_t consumed = 0;
-        const double value = std::stod(found->second, &consumed);
-        if (consumed != found->second.size() || !std::isfinite(value) || value < 0.0)
-            return false;
-        system->setNumberPerQuantityUnit(value);
-        if (verbose) std::cerr << "[nfsim/compiled] NumberPerQuantityUnit = " << value << "\n";
-        return true;
-    } catch (...) {
+    std::string error;
+    const auto resolved = bng::compile::resolveNumberPerQuantityUnit(model, &error);
+    if (!error.empty()) {
+        std::cerr << "[nfsim/compiled] " << error << "\n";
         return false;
     }
+    if (!resolved.has_value()) return true;
+    system->setNumberPerQuantityUnit(*resolved);
+    if (verbose) std::cerr << "[nfsim/compiled] NumberPerQuantityUnit = " << *resolved << "\n";
+    return true;
 }
 
 bool addParametersFromCompiled(const bng::compile::CompiledModel& model,
@@ -1811,7 +1814,7 @@ bool addEnergyPatternsFromCompiled(const bng::compile::CompiledModel& model,
             second.bondPartnerId = info.molecules[bond.mol1].xmlId;
         }
 
-        energyFunction->addEnergyPattern(info);
+        NFinput::addSymmetricExpandedEnergyPattern(energyFunction, info, system);
         if (verbose)
             std::cerr << "[nfsim/compiled] energy pattern " << info.id
                       << " = " << info.energyValue << "\n";
@@ -2183,6 +2186,9 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
                 if (it->deps.usesTime && it->tables.empty()) {
                     global->setCounterFromTime(system);
                     system->setHasTimeDependentFunctions(true);
+                } else if (it->deps.usesExpressionTime) {
+                    global->setUsesExpressionTime(true);
+                    system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/false);
                 }
             } else {
                 std::map<std::string, std::string> observableAliases;
@@ -2223,6 +2229,9 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
                 if (it->deps.usesTime && it->tables.empty()) {
                     composite->setCounterFromTime(system);
                     system->setHasTimeDependentFunctions(true);
+                } else if (it->deps.usesExpressionTime) {
+                    composite->setUsesExpressionTime(true);
+                    system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/false);
                 }
 
             }
@@ -2342,6 +2351,9 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
             if (deps.usesTime && tables.empty()) {
                 composite->setCounterFromTime(system);
                 system->setHasTimeDependentFunctions(true);
+            } else if (deps.usesExpressionTime) {
+                composite->setUsesExpressionTime(true);
+                system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/false);
             }
             built.insert(function->name);
             it = deferredLocalComposites.erase(it);
