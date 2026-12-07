@@ -631,13 +631,32 @@ begin reaction rules
 end reaction rules
 end model"""))
 
+    m_num_comp = bionetgen.BioNetGenModel(cpp.parse_string("""begin model
+begin molecule types
+  A()
+  B()
+end molecule types
+begin compartments
+  c1 3 5.0
+end compartments
+begin seed species
+  @c1:A() 10
+end seed species
+begin reaction rules
+  @c1:A() -> @c1:B() 1.0
+end reaction rules
+end model"""))
+
     for bad_vol in (0.0, -5.0):
         ir = json.loads(bngir.to_bngir(m_comp, version="0.2"))
         ir["model"]["compartments"][0]["volume"] = bad_vol
         with pytest.raises(ValueError, match="positive"):
             bngir.from_bngir(json.dumps(ir), native=True)
+
+        ir_num = json.loads(bngir.to_bngir(m_num_comp, version="0.2"))
+        ir_num["model"]["compartments"][0]["volume"] = bad_vol
         with pytest.raises(RuntimeError, match="positive"):
-            cpp._model_from_bngir_v02(ir["model"])
+            cpp._model_from_bngir_v02(ir_num["model"])
 
     ir_inj = json.loads(bngir.to_bngir(m_comp, version="0.2"))
     ir_inj["model"]["compartments"][0]["volume_expression"] = (

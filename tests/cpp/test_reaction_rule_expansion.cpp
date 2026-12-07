@@ -2474,7 +2474,7 @@ end model
         const auto& rule = model->getReactionRules()[0];
         auto state = rule.createExecutionState();
         ast::RxnList rxns;
-        const auto count = rule.expandRule(species, rxns, 0, *state, {}, 1, model.get());
+        const auto count = rule.expandRule(species, rxns, 0, *state, {}, species.size(), model.get());
         CHECK(count == 2);
         CHECK(rxns.size() == 2);
     }
@@ -2484,7 +2484,7 @@ end model
         const auto& rule = model->getReactionRules()[1];
         auto state = rule.createExecutionState();
         ast::RxnList rxns;
-        const auto count = rule.expandRule(species, rxns, 0, *state, {}, 1, model.get());
+        const auto count = rule.expandRule(species, rxns, 0, *state, {}, species.size(), model.get());
         CHECK(count == 2);
         CHECK(rxns.size() == 2);
     }
@@ -2506,10 +2506,14 @@ end model
 
         ast::SpeciesList bidirSpecies;
         bidirSpecies.add(ast::Species(ast::SpeciesGraph(model->getSeedSpecies()[0].getGraph()), 10.0));
+        // Forward creates A(b) and B(a) in iteration 0; reverse matches them in iteration 1.
         auto state = ruleCopy.createExecutionState();
         ast::RxnList bidirRxns;
         ruleCopy.expandRule(
             bidirSpecies, bidirRxns, 0, *state, {},
+            std::numeric_limits<std::size_t>::max(), model.get());
+        ruleCopy.expandRule(
+            bidirSpecies, bidirRxns, 1, *state, {},
             std::numeric_limits<std::size_t>::max(), model.get());
         REQUIRE(bidirRxns.size() == 2);
         CHECK(bidirRxns.all()[0].isAbsoluteFlux());

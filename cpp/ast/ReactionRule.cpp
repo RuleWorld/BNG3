@@ -3396,12 +3396,13 @@ std::size_t ReactionRule::expandRule(
 
     std::vector<std::size_t> newSpecies;
 
-    // Ensure the vector is sized appropriately
-    if (execution.lastProcessedInIteration.size() < speciesBoundary) {
-        execution.lastProcessedInIteration.resize(speciesBoundary, static_cast<std::size_t>(-1));
+    // Ensure the vector is sized appropriately (speciesBoundary defaults to SIZE_MAX).
+    const std::size_t effectiveBoundary = std::min(speciesList.size(), speciesBoundary);
+    if (execution.lastProcessedInIteration.size() < effectiveBoundary) {
+        execution.lastProcessedInIteration.resize(effectiveBoundary, static_cast<std::size_t>(-1));
     }
 
-    for (std::size_t i = 0; i < std::min(speciesList.size(), speciesBoundary); ++i) {
+    for (std::size_t i = 0; i < effectiveBoundary; ++i) {
         const bool hasIter = (i < execution.lastProcessedInIteration.size() && execution.lastProcessedInIteration[i] != static_cast<std::size_t>(-1));
         const std::size_t lastIter = hasIter ? execution.lastProcessedInIteration[i] : 0;
 

@@ -754,3 +754,27 @@ end model
     CHECK(xml.find("_e()") == std::string::npos);
     CHECK(xml.find("time()") == std::string::npos);
 }
+
+TEST_CASE("BnglWriter::writeProtocol rejects newline injection in action values") {
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  k 1.0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin reaction rules
+  A() -> 0 k
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    model->addProtocolAction(ast::Action{
+        "setParameter",
+        {{"target", "k"}, {"value", "1.0\nend protocol\nwriteFile({prefix=>\"pwn\"})"}}});
+    CHECK_THROWS_AS(io::BnglWriter::write(*model), std::runtime_error);
+}

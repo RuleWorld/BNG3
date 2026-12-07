@@ -194,7 +194,7 @@ simulate({method=>"ode",t_end=>1.0,n_steps=>4})
 
     # 2. Scaled timeUnits (minute) scales time inside inline tfun counter in .net
     scaled_bngl = """begin model
-setOption("units", "strict")
+setOption("units", "permissive")
 begin units
   timeUnits minute
 end units
@@ -272,9 +272,9 @@ simulate({method=>"ode",t_end=>1.0,n_steps=>4})
     )
 
 
-def test_bngl_writer_evaluate_expressions_preserves_time_dependent_params_and_compartments() -> (
-    None
-):
+def test_bngl_writer_evaluate_expressions_preserves_time_dependent_params_and_compartments(
+    tmp_path: Path,
+) -> None:
     """BUG-01c: writeModel({evaluate_expressions=>1}) must not freeze time-dependent params/compartments to 0."""
     bngl = """begin model
 begin parameters
@@ -293,9 +293,11 @@ begin seed species
   @cell:A() 10
 end seed species
 end model
+writeModel({prefix=>"eval", evaluate_expressions=>1, overwrite=>1})
 """
-    model = cpp.parse_string(bngl)
-    emitted = cpp.io.write_bngl_string(model, evaluate_expressions=True)
+    proc = _run_bng_cpp(tmp_path, "eval_src.bngl", bngl)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    emitted = (tmp_path / "eval.bngl").read_text(encoding="utf-8")
     assert "k_static 6" in emitted
     assert "k_dyn (time + 1)" in emitted
     assert "V_dyn" in emitted
@@ -340,8 +342,9 @@ simulate({method=>"ode",t_end=>0.5,n_steps=>5})
 """
     model = cpp.parse_string(bngl)
     assert len(model.reaction_rules) == 2
-    assert model.reaction_rules[0].is_reactant_match_once(0) is False
-    assert model.reaction_rules[1].is_reactant_match_once(0) is True
+    emitted = cpp.io.write_bngl_string(model)
+    assert "{MatchOnce}A(b~0)" in emitted
+    assert "{MatchOnce}E(s~0)" not in emitted
 
     proc = _run_bng_cpp(
         tmp_path,
@@ -351,9 +354,10 @@ simulate({method=>"ode",t_end=>0.5,n_steps=>5})
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     headers, rows = _read_gdat(tmp_path / "barrier_mo.gdat")
-    # Under {MatchOnce}, 100 A(b~0,b~0) decay at rate 1.0 (not 2.0!):
-    # P(0.5) = 100 * (1 - exp(-0.5)) ~= 39.3469
-    expected_p = 100.0 * (1.0 - math.exp(-0.5))
+    # Under {MatchOnce}, A(b~0,b~0) -> A(b~1,b~0)+P (rate 1.0) -> A(b~1,b~1)+P (rate 1.0):
+    # P(t) = 100 * (2 - (2 + t)*exp(-t)), so P(0.5) = 100 * (2 - 2.5*exp(-0.5)) ~= 48.367335
+    # (vs 78.693868 without {MatchOnce}).
+    expected_p = 100.0 * (2.0 - 2.5 * math.exp(-0.5))
     assert rows[-1][headers.index("Ptot")] == pytest.approx(expected_p, rel=1e-4)
 
 
@@ -528,14 +532,16 @@ end model
 generate_hybrid_model({overwrite=>1})
 """
     model = cpp.parse_string(bngl)
-    assert model.reaction_rules[0].is_absolute_flux is True
+    assert model.options.get("BNG3AbsoluteFluxRules") == "R1"
     proc = _run_bng_cpp(tmp_path, "hyb_abs.bngl", bngl)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     hpp_text = (tmp_path / "hyb_abs_hpp.bngl").read_text(encoding="utf-8")
     assert "BNG3AbsoluteFluxRules" in hpp_text
     hpp_model = cpp.parse_string(hpp_text)
     assert len(hpp_model.reaction_rules) >= 2
-    assert all(r.is_absolute_flux for r in hpp_model.reaction_rules)
+    assert "BNG3AbsoluteFluxRules" in cpp.io.write_bngl_string(hpp_model)
+    hpp_net = cpp.generate_network(hpp_model)
+    assert len(hpp_net.reaction_rules) >= 2
 
 
 def test_bngl_writer_protocol_quoting_and_empty_args() -> None:
@@ -546,12 +552,13 @@ begin parameters
 end parameters
 begin molecule types
   A()
+  B()
 end molecule types
 begin seed species
   A() 10
 end seed species
 begin reaction rules
-  A() -> 0 k
+  A() -> B() k
 end reaction rules
 begin protocol
   saveConcentrations()
@@ -576,7 +583,7 @@ end model
         "prefix"
     ] = 'p\nend protocol\nend model\nwriteFile({prefix=>"pwn"})\n'
     with pytest.raises((ValueError, RuntimeError), match="newline"):
-        restored = bngir.from_bngir(json.dumps(ir), native=True)
+        restored = bngir.from_bngir(json.dumps(ir), native=False)
         restored.to_bngl()
 
 

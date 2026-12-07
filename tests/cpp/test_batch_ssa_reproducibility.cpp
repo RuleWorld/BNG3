@@ -144,8 +144,8 @@ TEST_CASE("BatchSsa preserves endpoint alignment and normalizes 4-arg MM against
     auto model = parser::parseModel(R"(
 begin model
 begin parameters
-  kcat 1e18
-  Km 1e20
+  kcat 1152921504606846976.0
+  Km 73786976294838206464.0
 end parameters
 begin molecule types
   S()
@@ -171,7 +171,7 @@ end model
     engine::NetworkGenerator generator(*model);
     const auto network = generator.generateNative();
 
-    // Verify FlattenedReactionNetwork compiles 4-arg MM with large Km without overflowing VM stack.
+    // Verify FlattenedReactionNetwork compiles 4-arg MM with large Km (2^66, whose square overflows float32) without failing.
     const auto flat = engine::FlattenedReactionNetwork::fromModelAndNetwork(*model, network);
     REQUIRE(flat.numReactions == 1);
     CHECK_FALSE(flat.vmCode.empty());
@@ -186,6 +186,6 @@ end model
     const auto metrics = simulator.simulateMultiCore(opts, 2);
     REQUIRE(metrics.timePointsDouble.size() == 8);
     CHECK(metrics.timePointsDouble.back() == opts.tEnd);
-    // kcat * St * Et / Km = 1e18 * 100 * 50 / 1e20 = 50/s initially.
-    CHECK(metrics.meanObservables.back()[2] > 20.0);
+    // kcat * St * Et / Km = 2^60 * 100 * 50 / 2^66 = 78.125/s initially.
+    CHECK(metrics.meanObservables.back()[2] > 30.0);
 }
