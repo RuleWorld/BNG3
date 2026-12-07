@@ -551,30 +551,38 @@ void MMRxnClass::resetBaseRateFromSystemParamter() {
 	bool refreshed = false;
 	if (kcatExpression) {
 		const double val = kcatExpression();
-		if (std::isfinite(val) && val >= 0.0) {
-			kcat = val;
-			refreshed = true;
+		if (!std::isfinite(val) || val < 0.0) {
+			throw std::runtime_error("NFsim MM kcat must remain finite and nonnegative: " + name);
 		}
+		kcat = val;
+		refreshed = true;
 	} else if (!kcatParameterName.empty()) {
 		double *value = system->getParameterPtr(kcatParameterName);
 		if (value == 0) {
 			cerr << "Warning! MM reaction '" << name << "': kcat parameter '" << kcatParameterName << "' does not exist; keeping value " << kcat << "." << endl;
 		} else {
+			if (!std::isfinite(*value) || *value < 0.0) {
+				throw std::runtime_error("NFsim MM kcat must remain finite and nonnegative: " + name);
+			}
 			kcat = *value;
 			refreshed = true;
 		}
 	}
 	if (kmExpression) {
 		const double val = kmExpression();
-		if (std::isfinite(val) && val >= 0.0) {
-			Km = val;
-			refreshed = true;
+		if (!std::isfinite(val) || val < 0.0) {
+			throw std::runtime_error("NFsim MM Km must remain finite and nonnegative: " + name);
 		}
+		Km = val;
+		refreshed = true;
 	} else if (!kmParameterName.empty()) {
 		double *value = system->getParameterPtr(kmParameterName);
 		if (value == 0) {
 			cerr << "Warning! MM reaction '" << name << "': Km parameter '" << kmParameterName << "' does not exist; keeping value " << Km << "." << endl;
 		} else {
+			if (!std::isfinite(*value) || *value < 0.0) {
+				throw std::runtime_error("NFsim MM Km must remain finite and nonnegative: " + name);
+			}
 			Km = *value;
 			refreshed = true;
 		}
@@ -695,10 +703,11 @@ void SatRxnClass::resetBaseRateFromSystemParamter() {
 	for (size_t i = 0; i < saturationConstants.size(); ++i) {
 		if (i < constantExpressions.size() && constantExpressions[i]) {
 			const double val = constantExpressions[i]();
-			if (std::isfinite(val) && val >= 0.0) {
-				saturationConstants[i] = val;
-				refreshed = true;
+			if (!std::isfinite(val) || val < 0.0) {
+				throw std::runtime_error("NFsim Sat constant must remain finite and nonnegative: " + name);
 			}
+			saturationConstants[i] = val;
+			refreshed = true;
 			continue;
 		}
 		if (i < constantParameterNames.size() && !constantParameterNames[i].empty()) {
@@ -706,6 +715,9 @@ void SatRxnClass::resetBaseRateFromSystemParamter() {
 			if (value == 0) {
 				cerr << "Warning! Sat reaction '" << name << "': parameter '" << constantParameterNames[i] << "' does not exist; keeping value " << saturationConstants[i] << "." << endl;
 				continue;
+			}
+			if (!std::isfinite(*value) || *value < 0.0) {
+				throw std::runtime_error("NFsim Sat constant must remain finite and nonnegative: " + name);
 			}
 			saturationConstants[i] = *value;
 			refreshed = true;
@@ -810,10 +822,11 @@ void HillRxnClass::resetBaseRateFromSystemParamter() {
 	auto refreshSlot = [&](size_t idx, double &target) {
 		if (idx < constantExpressions.size() && constantExpressions[idx]) {
 			const double val = constantExpressions[idx]();
-			if (std::isfinite(val) && val >= 0.0) {
-				target = val;
-				refreshed = true;
+			if (!std::isfinite(val) || val < 0.0) {
+				throw std::runtime_error("NFsim Hill constant must remain finite and nonnegative: " + name);
 			}
+			target = val;
+			refreshed = true;
 			return;
 		}
 		if (idx < constantParameterNames.size() && !constantParameterNames[idx].empty()) {
@@ -821,6 +834,9 @@ void HillRxnClass::resetBaseRateFromSystemParamter() {
 			if (valPtr == 0) {
 				cerr << "Warning! Hill reaction '" << name << "': parameter '" << constantParameterNames[idx] << "' does not exist; keeping value " << target << "." << endl;
 			} else {
+				if (!std::isfinite(*valPtr) || *valPtr < 0.0) {
+					throw std::runtime_error("NFsim Hill constant must remain finite and nonnegative: " + name);
+				}
 				target = *valPtr;
 				refreshed = true;
 			}

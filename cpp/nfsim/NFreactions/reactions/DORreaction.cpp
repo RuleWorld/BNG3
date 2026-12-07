@@ -1327,39 +1327,45 @@ void EnergyRxnClass::resetBaseRateFromSystemParamter()
 	bool changed = false;
 	if (phiExpression) {
 		const double newPhi = phiExpression();
-		if (std::isfinite(newPhi)) {
-			phi = newPhi;
-			changed = true;
+		if (!std::isfinite(newPhi)) {
+			throw std::runtime_error("NFsim Arrhenius phi must remain finite: " + name);
 		}
+		phi = newPhi;
+		changed = true;
 	}
 	EnergyFunction *ef = (system != 0) ? system->getEnergyFunction() : 0;
 	if (ef != 0 && barrierExpression) {
 		const double newBarrier = barrierExpression(ef);
-		if (std::isfinite(newBarrier) && newBarrier != barrierEnergy) {
+		if (!std::isfinite(newBarrier)) {
+			throw std::runtime_error("NFsim Arrhenius barrier must remain finite: " + name);
+		}
+		if (newBarrier != barrierEnergy) {
 			barrierEnergy = newBarrier;
 			changed = true;
 		}
 	}
 	if (ea0Expression || barrierExpression) {
 		const double newEa0 = ea0Expression ? ea0Expression() : staticEa0;
-		if (std::isfinite(newEa0)) {
-			double updatedBaseRate = std::exp(-(newEa0 + barrierEnergy) / RT);
-			if (!this->totalRateFlag) {
-				if (transformationSet->usingSymmetryFactor()) {
-					updatedBaseRate *= transformationSet->getSymmetryFactor();
-				} else if (isDimerStyle) {
-					updatedBaseRate *= 0.5;
-				}
-			}
-			if (reactantVolumeScaling && n_reactants > 0) {
-				reactantUnscaledBaseRate = updatedBaseRate;
-				updatedBaseRate *= reactantVolumeConversionFactor;
-			}
-			if (std::isfinite(updatedBaseRate) && updatedBaseRate >= 0.0) {
-				this->baseRate = updatedBaseRate;
-				changed = true;
+		if (!std::isfinite(newEa0)) {
+			throw std::runtime_error("NFsim Arrhenius activation energy must remain finite: " + name);
+		}
+		double updatedBaseRate = std::exp(-(newEa0 + barrierEnergy) / RT);
+		if (!this->totalRateFlag) {
+			if (transformationSet->usingSymmetryFactor()) {
+				updatedBaseRate *= transformationSet->getSymmetryFactor();
+			} else if (isDimerStyle) {
+				updatedBaseRate *= 0.5;
 			}
 		}
+		if (reactantVolumeScaling && n_reactants > 0) {
+			reactantUnscaledBaseRate = updatedBaseRate;
+			updatedBaseRate *= reactantVolumeConversionFactor;
+		}
+		if (!std::isfinite(updatedBaseRate) || updatedBaseRate < 0.0) {
+			throw std::runtime_error("NFsim Arrhenius base rate must remain finite and nonnegative: " + name);
+		}
+		this->baseRate = updatedBaseRate;
+		changed = true;
 	}
 	if (ef != 0) {
 		if (!basePatternIndices.empty()) {
@@ -2211,7 +2217,7 @@ DOR2RxnClass::DOR2RxnClass(
 	// DOR reactant2
 	//Array to double check that we have used all pointer references we have created
 	bool *hasMatched2 = new bool [transformationSet->getNumOfTransformations(DORreactantIndex2)];
-	for (int i=0; i<transformationSet->getNumOfTransformations(DORreactantIndex1); i++) hasMatched2[i]=false;
+	for (int i=0; i<transformationSet->getNumOfTransformations(DORreactantIndex2); i++) hasMatched2[i]=false;
 
 	//make sure that we have the right number of functions and argument names
 	if((unsigned)function2->getNumOfArgs()!=lfArgumentPointerNameList2.size()) {

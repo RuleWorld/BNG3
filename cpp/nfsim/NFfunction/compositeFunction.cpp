@@ -728,7 +728,8 @@ bool CompositeFunction::hasTimeDependentLocalFunction() const {
 		}
 	}
 	for (int i = 0; i < n_lfs; ++i) {
-		if (lfs[i] != nullptr && lfs[i]->getTimeDependent() && lfs[i]->p != nullptr) {
+		if (lfs[i] != nullptr && lfs[i]->p != nullptr &&
+		    (lfs[i]->getTimeDependent() || lfs[i]->getCtrType() == "System")) {
 			return true;
 		}
 	}

@@ -3189,7 +3189,7 @@ double withinPatternSymmetryFactor(
     const std::set<PatternSiteRef>& reactionCenter,
     const std::optional<std::pair<PatternSiteRef, PatternSiteRef>>& symmetricIntraBond,
     bool symmetricExpanded) {
-    if (hasModifier(rule, ModifierKind::MatchOnce)) return 1.0;
+    const bool ruleMatchOnce = hasModifier(rule, ModifierKind::MatchOnce);
 
     // Collect product bonds involving newly created molecules so any existing
     // reactant site bonded to an added product molecule is distinguished.
@@ -3256,6 +3256,7 @@ double withinPatternSymmetryFactor(
     double factor = 1.0;
     for (std::size_t p = 0; p < direction.reactantPatterns.size(); ++p) {
         if (isWholeSpeciesDeleted(p)) continue;
+        if (direction.isReactantMatchOnce(p, ruleMatchOnce)) continue;
         const auto& pattern = direction.reactantPatterns[p];
         const auto& mols = pattern.molecules();
         const std::size_t nMols = mols.size();
