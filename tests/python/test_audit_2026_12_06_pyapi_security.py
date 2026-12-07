@@ -292,7 +292,8 @@ def test_a17_11_bngnotebook_prevents_code_and_json_injection_and_regex_crash(tmp
 
 
 def test_a15_11_cli_notebook_handles_quotes_in_path(tmp_path):
-    model_path = tmp_path / 'my"model.bngl'
+    filename = "my'model.bngl" if sys.platform == "win32" else 'my"model.bngl'
+    model_path = tmp_path / filename
     model_path.write_text(
         "begin model\nbegin parameters\n  k 1\nend parameters\nend model\n",
         encoding="utf-8",
