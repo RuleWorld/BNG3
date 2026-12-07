@@ -1512,7 +1512,6 @@ def _reduce_zero_switch(
 
     target_coeff_norm = standardize_name(coefficient)
     positive_events: List[Any] = []
-    has_nonpositive_event = False
     for event in model.events:
         for assignment in event.assignments:
             variable = getattr(assignment, "variable", None)
@@ -1524,8 +1523,6 @@ def _reduce_zero_switch(
                 return refuse("an event assigns a non-constant fast coefficient")
             if value > 0:
                 positive_events.append(event)
-            else:
-                has_nonpositive_event = True
     if not positive_events:
         return refuse("no event turns the fast coefficient on")
 
@@ -1588,12 +1585,7 @@ def _reduce_zero_switch(
     coeff_starts_zero = (
         not has_coeff_ia and coeff_param is not None and float(coeff_param.value) == 0.0
     )
-    if (
-        constant_slow_r is not None
-        and coeff_starts_zero
-        and not has_nonpositive_event
-        and len(positive_events) == 1
-    ):
+    if constant_slow_r is not None and coeff_starts_zero and len(positive_events) == 1:
         # Before the fast coefficient turns on for the first time, the source
         # trajectory of the held species is affine. Record it so the event
         # lowering can prove the first trigger crossing on the exact source.
