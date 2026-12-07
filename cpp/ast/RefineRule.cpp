@@ -475,7 +475,7 @@ bool expressionCanBeParameter(const Expression& expr, const Model& model) {
         return true;
     case ExpressionKind::Identifier: {
         const auto& name = expr.name();
-        if (name == "time" || name == "t") return false;
+        if (name == "time" || (name == "t" && !model.getParameters().contains("t"))) return false;
         return model.getParameters().contains(name);
     }
     case ExpressionKind::Unary:
@@ -663,6 +663,8 @@ ExpandRuleResult expandRule(
                              rule.getReactantPatterns());
         forward.setHasScopePrefix(rule.hasScopePrefix());
         reverse.setHasScopePrefix(rule.hasScopePrefix());
+        forward.setAbsoluteFlux(rule.isAbsoluteFlux());
+        reverse.setAbsoluteFlux(rule.isAbsoluteFlux());
         if (rule.getDelayExpression()) {
             forward.setDelay(*rule.getDelayExpression(), rule.isNonConsuming());
             reverse.setDelay(*rule.getDelayExpression(), rule.isNonConsuming());
@@ -929,8 +931,8 @@ ExpandRuleResult expandRule(
                     crProducts.push_back(p);
                 std::string sid = buildStringID(
                     crReactants, crProducts, rule.getProductPatterns().size());
-                if (ruleIsTotalRate) {
-                    // TotalRate fixes the total channel rate without symmetry scaling.
+                if (ruleIsTotalRate || rule.isAbsoluteFlux()) {
+                    // TotalRate / AbsoluteFlux fixes the total channel rate without symmetry scaling.
                     factorMap[sid] = 1.0;
                 } else {
                     const double childScale = ruleSymmetryFactorForRefinement(*childRule);
@@ -976,7 +978,8 @@ ExpandRuleResult expandRule(
         std::sort(childOrder.begin(), childOrder.end());
         for (const auto& [idx, sid] : childOrder) {
             double factor = factorMap.count(sid) ? factorMap[sid] : 1.0;
-            if (!ruleIsTotalRate && std::abs(factor - 1.0) > 1e-12 && idx < result.childRules.size()) {
+            if (!ruleIsTotalRate && !rule.isAbsoluteFlux() &&
+                std::abs(factor - 1.0) > 1e-12 && idx < result.childRules.size()) {
                 auto& childRule = result.childRules[idx];
                 const auto& rates = childRule.getRates();
                 if (!rates.empty()) {
@@ -1069,6 +1072,7 @@ ExpandRuleResult expandRule(
                         childRule.getReactantPatterns(),
                         childRule.getProductPatterns());
                     refinedRule.setHasScopePrefix(childRule.hasScopePrefix());
+                    refinedRule.setAbsoluteFlux(childRule.isAbsoluteFlux());
                     if (childRule.getDelayExpression()) {
                         refinedRule.setDelay(*childRule.getDelayExpression(),
                                              childRule.isNonConsuming());
@@ -2297,6 +2301,7 @@ std::unique_ptr<ReactionRule> restrictRule(
         std::move(reactants),
         std::move(products));
     childRule->setHasScopePrefix(rule.hasScopePrefix());
+    childRule->setAbsoluteFlux(rule.isAbsoluteFlux());
     if (rule.getDelayExpression()) {
         childRule->setDelay(*rule.getDelayExpression(), rule.isNonConsuming());
     }
@@ -2340,6 +2345,7 @@ std::unique_ptr<ReactionRule> restrictRule(
             childRule->getReactantPatterns(),
             childRule->getProductPatterns());
         rebuilt->setHasScopePrefix(childRule->hasScopePrefix());
+        rebuilt->setAbsoluteFlux(childRule->isAbsoluteFlux());
         if (childRule->getDelayExpression()) {
             rebuilt->setDelay(*childRule->getDelayExpression(), childRule->isNonConsuming());
         }

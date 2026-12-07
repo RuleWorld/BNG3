@@ -194,7 +194,7 @@ double evaluateScopedRateExpression(
     if (expression.name() == "-")
       return -value;
     if (expression.name() == "!" || expression.name() == "~")
-      return value == 0.0 ? 1.0 : 0.0;
+      return (std::isnan(value) || value == 0.0) ? 1.0 : 0.0;
     throw std::runtime_error("unsupported unary operator '" +
                              expression.name() + "'");
   }
@@ -206,6 +206,7 @@ double evaluateScopedRateExpression(
         expression.args()[0], model, localCounts, environment, activeFunctions);
     const double rhs = evaluateScopedRateExpression(
         expression.args()[1], model, localCounts, environment, activeFunctions);
+    const auto isTruthy = [](double v) { return !std::isnan(v) && v != 0.0; };
     const auto &op = expression.name();
     if (op == "+")
       return lhs + rhs;
@@ -232,11 +233,11 @@ double evaluateScopedRateExpression(
     if (op == "!=" || op == "~=")
       return lhs != rhs ? 1.0 : 0.0;
     if (op == "&&")
-      return lhs != 0.0 && rhs != 0.0 ? 1.0 : 0.0;
+      return (isTruthy(lhs) && isTruthy(rhs)) ? 1.0 : 0.0;
     if (op == "||")
-      return lhs != 0.0 || rhs != 0.0 ? 1.0 : 0.0;
+      return (isTruthy(lhs) || isTruthy(rhs)) ? 1.0 : 0.0;
     if (op == "^^")
-      return (lhs != 0.0) != (rhs != 0.0) ? 1.0 : 0.0;
+      return isTruthy(lhs) != isTruthy(rhs) ? 1.0 : 0.0;
     throw std::runtime_error("unsupported binary operator '" + op + "'");
   }
   case Kind::ObservableRef: {
@@ -301,8 +302,7 @@ double evaluateScopedRateExpression(
         throw std::runtime_error("recursive local function cycle at '" + name +
                                  "'");
       }
-      std::unordered_map<std::string, ScopedRateValue> nestedEnvironment =
-          environment;
+      std::unordered_map<std::string, ScopedRateValue> nestedEnvironment;
       for (std::size_t index = 0; index < args.size(); ++index) {
         ScopedRateValue value;
         if (args[index].kind() == Kind::Identifier) {
@@ -342,7 +342,8 @@ double evaluateScopedRateExpression(
     if (lowerName == "if") {
       if (args.size() != 3)
         throw std::runtime_error("if expects three arguments");
-      return eval(0) != 0.0 ? eval(1) : eval(2);
+      const double cond = eval(0);
+      return (!std::isnan(cond) && cond != 0.0) ? eval(1) : eval(2);
     }
     if (lowerName == "exp" && args.size() == 1)
       return std::exp(eval(0));
@@ -362,17 +363,64 @@ double evaluateScopedRateExpression(
       return std::cos(eval(0));
     if (lowerName == "tan" && args.size() == 1)
       return std::tan(eval(0));
+    if (lowerName == "asin" && args.size() == 1)
+      return std::asin(eval(0));
+    if (lowerName == "acos" && args.size() == 1)
+      return std::acos(eval(0));
+    if (lowerName == "atan" && args.size() == 1)
+      return std::atan(eval(0));
+    if (lowerName == "sinh" && args.size() == 1)
+      return std::sinh(eval(0));
+    if (lowerName == "cosh" && args.size() == 1)
+      return std::cosh(eval(0));
+    if (lowerName == "tanh" && args.size() == 1)
+      return std::tanh(eval(0));
+    if (lowerName == "asinh" && args.size() == 1)
+      return std::asinh(eval(0));
+    if (lowerName == "acosh" && args.size() == 1)
+      return std::acosh(eval(0));
+    if (lowerName == "atanh" && args.size() == 1)
+      return std::atanh(eval(0));
+    if (lowerName == "rint" && args.size() == 1)
+      return std::floor(eval(0) + 0.5);
+    if (lowerName == "floor" && args.size() == 1)
+      return std::floor(eval(0));
+    if (lowerName == "ceil" && args.size() == 1)
+      return std::ceil(eval(0));
+    if (lowerName == "sign" && args.size() == 1) {
+      const double v = eval(0);
+      if (std::isnan(v)) return v;
+      return (v > 0.0) ? 1.0 : ((v < 0.0) ? -1.0 : 0.0);
+    }
     if (lowerName == "min" && !args.empty()) {
       double value = eval(0);
-      for (std::size_t index = 1; index < args.size(); ++index)
-        value = std::min(value, eval(index));
+      for (std::size_t index = 1; index < args.size(); ++index) {
+        const double next = eval(index);
+        value = (std::isnan(value) || std::isnan(next))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::min(value, next);
+      }
       return value;
     }
     if (lowerName == "max" && !args.empty()) {
       double value = eval(0);
-      for (std::size_t index = 1; index < args.size(); ++index)
-        value = std::max(value, eval(index));
+      for (std::size_t index = 1; index < args.size(); ++index) {
+        const double next = eval(index);
+        value = (std::isnan(value) || std::isnan(next))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::max(value, next);
+      }
       return value;
+    }
+    if (lowerName == "sum") {
+      double total = 0.0;
+      for (std::size_t index = 0; index < args.size(); ++index) total += eval(index);
+      return total;
+    }
+    if (lowerName == "avg" && !args.empty()) {
+      double total = 0.0;
+      for (std::size_t index = 0; index < args.size(); ++index) total += eval(index);
+      return total / static_cast<double>(args.size());
     }
     throw std::runtime_error("unsupported function '" + name +
                              "' in a local finite-network rate");
@@ -579,8 +627,7 @@ ast::Expression lowerScopedTimeRateExpression(
         throw std::runtime_error("recursive local function cycle at '" + name +
                                  "'");
       }
-      std::unordered_map<std::string, ScopedRateValue> nestedEnvironment =
-          environment;
+      std::unordered_map<std::string, ScopedRateValue> nestedEnvironment;
       for (std::size_t index = 0; index < arguments.size(); ++index) {
         ScopedRateValue value;
         if (arguments[index].kind() == Kind::Identifier) {
@@ -644,8 +691,10 @@ ast::Expression lowerScopedTimeRateExpression(
           true, specializeStaticConditionals);
       if (specializeStaticConditionals &&
           loweredCondition.kind() == Kind::Number) {
-        return loweredCondition.numberValue() != 0.0 ? loweredTrue
-                                                     : loweredFalse;
+        return (!std::isnan(loweredCondition.numberValue()) &&
+                loweredCondition.numberValue() != 0.0)
+                   ? loweredTrue
+                   : loweredFalse;
       }
       std::vector<ast::Expression> loweredArguments;
       loweredArguments.reserve(arguments.size());
@@ -659,7 +708,9 @@ ast::Expression lowerScopedTimeRateExpression(
 
     static const std::unordered_set<std::string> dynamicMathBuiltins = {
         "exp", "ln", "log10", "log2", "sqrt", "abs", "sin", "cos",
-        "tan", "min", "max"};
+        "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+        "asinh", "acosh", "atanh", "rint", "floor", "ceil", "sign",
+        "min", "max", "sum", "avg"};
     if (dynamicMathBuiltins.count(lowerName) == 0) {
       throw std::runtime_error("unsupported function '" + name +
                                "' in a local finite-network rate");
@@ -744,17 +795,43 @@ std::string formatFactor(double factor) {
 }
 
 std::string compactExpression(std::string text) {
-    // Remove all whitespace
-    text.erase(std::remove_if(text.begin(), text.end(), [](unsigned char c) {
-        return std::isspace(c) != 0;
-    }), text.end());
+    // Remove whitespace outside single- or double-quoted string literals (e.g., tfun paths)
+    std::string compacted;
+    compacted.reserve(text.size());
+    char quote = '\0';
+    for (const char ch : text) {
+        if (quote != '\0') {
+            compacted.push_back(ch);
+            if (ch == quote) quote = '\0';
+            continue;
+        }
+        if (ch == '\'' || ch == '"') {
+            quote = ch;
+            compacted.push_back(ch);
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(ch)) == 0) {
+            compacted.push_back(ch);
+        }
+    }
+    text = std::move(compacted);
     // Strip redundant outer parentheses: "(expr)" → "expr" if the parens are matched
     while (text.size() >= 2 && text.front() == '(' && text.back() == ')') {
         int depth = 0;
         bool outermost = true;
+        char parenQuote = '\0';
         for (std::size_t i = 0; i < text.size() - 1; ++i) {
-            if (text[i] == '(') ++depth;
-            else if (text[i] == ')') {
+            const char ch = text[i];
+            if (parenQuote != '\0') {
+                if (ch == parenQuote) parenQuote = '\0';
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                parenQuote = ch;
+                continue;
+            }
+            if (ch == '(') ++depth;
+            else if (ch == ')') {
                 --depth;
                 if (depth == 0 && i < text.size() - 1) {
                     outermost = false;
@@ -939,7 +1016,8 @@ std::string formatNetExpression(const ast::Expression& expr, const ast::Model& m
         const bool needsParens =
             child.kind() == Kind::Unary ||
             ((expr.name() == "-" || expr.name() == "+") &&
-             child.kind() == Kind::Number && child.numberValue() < 0.0);
+             child.kind() == Kind::Number &&
+             (child.numberValue() < 0.0 || std::signbit(child.numberValue())));
         return needsParens ? (expr.name() + "(" + rendered + ")")
                            : (expr.name() + rendered);
     }
@@ -950,7 +1028,8 @@ std::string formatNetExpression(const ast::Expression& expr, const ast::Model& m
         if ((op == "^" || op == "**") &&
             (expr.args()[0].kind() == Kind::Unary ||
              (expr.args()[0].kind() == Kind::Number &&
-              expr.args()[0].numberValue() < 0.0))) {
+              (expr.args()[0].numberValue() < 0.0 ||
+               std::signbit(expr.args()[0].numberValue()))))) {
             lhs = "(" + lhs + ")";
         }
         return "(" + lhs + " " + op + " " + rhs + ")";
@@ -971,8 +1050,35 @@ std::string formatNetExpression(const ast::Expression& expr, const ast::Model& m
         }
         return expr.name() + "(" + joinArgs(expr.args()) + ")";
     }
-    case Kind::TableFunction:
-        return expr.toBnglString();
+    case Kind::TableFunction: {
+        std::ostringstream out;
+        out << "tfun(";
+        if (!expr.tableFilePath().empty()) {
+            const char quote =
+                (expr.tableFilePath().find('\'') == std::string::npos) ? '\'' : '"';
+            out << quote << expr.tableFilePath() << quote;
+        } else {
+            const auto writeValues = [&](const std::vector<double>& values) {
+                out << '[';
+                for (std::size_t i = 0; i < values.size(); ++i) {
+                    if (i > 0) out << ", ";
+                    out << std::setprecision(17) << values[i];
+                }
+                out << ']';
+            };
+            writeValues(expr.tableXValues());
+            out << ", ";
+            writeValues(expr.tableYValues());
+        }
+        if (!expr.args().empty()) {
+            out << ", " << formatNetExpression(expr.args().front(), model);
+        }
+        if (expr.tableMethod() != "linear") {
+            out << ", method=>\"" << expr.tableMethod() << "\"";
+        }
+        out << ')';
+        return out.str();
+    }
     }
     return expr.toBnglString();
 }
@@ -1866,14 +1972,27 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
             [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; });
     };
 
-    // Helper: Check if expression references observables
-    auto referencesObservables = [&](const std::string& expr) -> bool {
-        for (const auto& obs : model.getObservables()) {
-            if (expr.find(obs.getName()) != std::string::npos) {
+    // Helper: Check if expression references observables via exact AST symbol matching
+    std::unordered_set<std::string> observableNameSet;
+    for (const auto& obs : model.getObservables()) {
+        observableNameSet.insert(obs.getName());
+    }
+    auto referencesObservablesAst = [&](const ast::Expression& expressionTree) -> bool {
+        std::function<bool(const ast::Expression&)> visit = [&](
+            const ast::Expression& current) {
+            if ((current.kind() == ast::ExpressionKind::Identifier ||
+                 current.kind() == ast::ExpressionKind::Function ||
+                 current.kind() == ast::ExpressionKind::ObservableRef) &&
+                observableNameSet.count(current.name()) > 0 &&
+                !model.getParameters().contains(current.name())) {
                 return true;
             }
-        }
-        return false;
+            for (const auto& child : current.args()) {
+                if (visit(child)) return true;
+            }
+            return false;
+        };
+        return visit(expressionTree);
     };
 
     auto referencesModelFunction = [&](const ast::Expression& expression) {
@@ -1893,11 +2012,11 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
         return visit(expression);
     };
 
-    // A rate law that reads the simulation clock is dynamic even when it names
-    // neither an observable nor a model function: the parameter-only resolver
-    // used to fold it cannot evaluate the clock, so folding `kon*time()` would
-    // silently emit the rate at t=0 for the whole run. Both spellings of the
-    // builtin are recognised, bare and called.
+    // A rate law that reads the simulation clock (directly or via a
+    // time-dependent parameter) is dynamic even when it names neither an
+    // observable nor a model function: the parameter-only resolver used to fold
+    // it cannot evaluate the clock, so folding `k*p_dyn` would silently emit
+    // 0 / t=0 for the whole run.
     auto referencesSimulationTime = [&](const ast::Expression& expression) {
         std::function<bool(const ast::Expression&)> visit = [&](
             const ast::Expression& current) {
@@ -1905,8 +2024,14 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                  current.kind() == ast::ExpressionKind::Function) &&
                 (current.name() == "time" ||
                  (current.name() == "t" &&
-                  current.kind() == ast::ExpressionKind::Identifier &&
-                  !model.getParameters().contains("t")))) {
+                  ((current.kind() == ast::ExpressionKind::Function &&
+                    current.args().empty()) ||
+                   !model.getParameters().contains("t"))))) {
+                return true;
+            }
+            if (current.kind() == ast::ExpressionKind::Identifier &&
+                model.getParameters().contains(current.name()) &&
+                model.getParameters().isTimeDependent(current.name())) {
                 return true;
             }
             for (const auto& child : current.args()) {
@@ -1917,10 +2042,10 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
         return visit(expression);
     };
 
-    auto isDynamicRateExpression = [&](const std::string& expression,
+    auto isDynamicRateExpression = [&](const std::string& /*expression*/,
                                        const ast::Expression& expressionTree) {
         return referencesSimulationTime(expressionTree) ||
-               referencesObservables(expression) ||
+               referencesObservablesAst(expressionTree) ||
                referencesModelFunction(expressionTree);
     };
 
@@ -2020,6 +2145,57 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                                               const ast::Expression &expression) {
       return localScopeArgument(directionName, expression).has_value();
     };
+    auto maybeDeriveReverseRate = [&]() {
+        if (!rule.isBidirectional() || rule.getRates().size() <= 1) return;
+        const std::string reverseRuleName = "_reverse__" + ruleName;
+        if (derived.find(reverseRuleName) != derived.end()) return;
+        const auto& rawReverseRate = rule.getRates()[1];
+        if (extractExpandedArrhenius(rawReverseRate, model).has_value()) {
+            return;
+        }
+        const auto reverseRateExprObj = ast::partialEvaluate(
+            expandParameterizedFunctions(rawReverseRate, 0),
+            model.getFunctions());
+        if (reverseRateExprObj.kind() == ast::ExpressionKind::Function &&
+            builtinRateLawFunctions.count(reverseRateExprObj.name()) > 0) {
+            return;
+        }
+        if (containsImplicitSaturatingMacroForArity(
+                reverseRateExprObj, rule.getProductPatterns().size())) {
+            return;
+        }
+        bool reverseIsDirectModelFunction = false;
+        if ((rawReverseRate.kind() == ast::ExpressionKind::Function ||
+             rawReverseRate.kind() == ast::ExpressionKind::ObservableRef ||
+             rawReverseRate.kind() == ast::ExpressionKind::Identifier) &&
+            rawReverseRate.args().empty()) {
+            for (const auto& function : model.getFunctions()) {
+                if (function.getName() == rawReverseRate.name() &&
+                    function.getArgs().empty()) {
+                    reverseIsDirectModelFunction = true;
+                    break;
+                }
+            }
+        }
+        const std::string reverseRateExpr = reverseRateExprObj.toBnglString();
+        if (!reverseIsDirectModelFunction && !isSimpleExpression(reverseRateExpr)) {
+            const bool reverseAsFunction = isDynamicRateExpression(
+                reverseRateExpr, reverseRateExprObj);
+            const std::string reverseParamName =
+                (reverseAsFunction ? "_rateLaw" : "rateLaw") +
+                std::to_string(rateLawCounter++);
+            derived.emplace(
+                reverseRuleName,
+                DerivedRateInfo {
+                    reverseParamName,
+                    reverseRateExpr,
+                    reverseRateExprObj,
+                    true,  // reverseDirection
+                    reverseAsFunction
+                });
+        }
+    };
+
     std::unordered_set<std::string> functionScan;
     const std::string reverseRuleName = "_reverse__" + ruleName;
     const bool hasForwardScopedFunction = hasScopedFunctionContext(ruleName, rateExprObj);
@@ -2147,15 +2323,20 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
               buildPerReactionRateInfo(reverseRuleName, reverseRate);
         }
       }
-      if (derived.find(ruleName) != derived.end()) continue;
+      if (derived.find(ruleName) != derived.end()) {
+        maybeDeriveReverseRate();
+        continue;
+      }
     }
 
     // Skip built-in BNG rate law functions (Sat, MM, Hill, Arrhenius, etc.)
     // These are written directly in the reaction rate field or handled by the
-    // Arrhenius energy-pattern pass below.
+    // Arrhenius energy-pattern pass below, while still deriving any compound
+    // reverse rate expression on bidirectional rules.
     if ((rateExprObj.kind() == ast::ExpressionKind::Function &&
          builtinRateLawFunctions.count(rateExprObj.name()) > 0) ||
         extractExpandedArrhenius(sourceRateExprObj, model).has_value()) {
+            maybeDeriveReverseRate();
             continue;
         }
 
@@ -2215,13 +2396,48 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 const auto& formalArgs = matchedFunc->getArgs();
                 const auto& funcExpr = matchedFunc->getExpression();
 
-                // Find ALL observables referenced in function body
-                std::vector<std::string> localObsNames;
-                for (const auto& obs : model.getObservables()) {
-                    if (funcExpr.toString().find(obs.getName()) != std::string::npos) {
-                        localObsNames.push_back(obs.getName());
+                auto collectReferencedObs = [&](const ast::Expression& bodyExpr,
+                                              const std::vector<std::string>& argList) {
+                    std::unordered_set<std::string> locals(argList.begin(), argList.end());
+                    std::vector<std::string> out;
+                    std::unordered_set<std::string> seen;
+                    std::function<void(const ast::Expression&)> walk = [&](const ast::Expression& node) {
+                        if ((node.kind() == ast::ExpressionKind::Identifier ||
+                             node.kind() == ast::ExpressionKind::Function ||
+                             node.kind() == ast::ExpressionKind::ObservableRef) &&
+                            observableNameSet.count(node.name()) > 0 &&
+                            locals.count(node.name()) == 0 &&
+                            !model.getParameters().contains(node.name()) &&
+                            seen.insert(node.name()).second) {
+                            out.push_back(node.name());
+                        }
+                        for (const auto& child : node.args()) walk(child);
+                    };
+                    walk(bodyExpr);
+                    return out;
+                };
+                auto replaceScopedObsCall = [](std::string& body,
+                                               const std::string& obsName,
+                                               const std::string& farg,
+                                               const std::string& replacement) {
+                    const std::string pat = obsName + "(" + farg + ")";
+                    const auto isIdent = [](unsigned char c) {
+                        return std::isalnum(c) != 0 || c == '_';
+                    };
+                    std::string::size_type pos = 0;
+                    while ((pos = body.find(pat, pos)) != std::string::npos) {
+                        const bool leftOk = (pos == 0) || !isIdent(static_cast<unsigned char>(body[pos - 1]));
+                        if (leftOk) {
+                            body.replace(pos, pat.length(), replacement);
+                            pos += replacement.length();
+                        } else {
+                            pos += pat.length();
+                        }
                     }
-                }
+                };
+
+                // Find ALL observables referenced in function body
+                std::vector<std::string> localObsNames = collectReferencedObs(funcExpr, formalArgs);
 
                 // Compute per-reaction observable values and create rate params.
                 // For scope-prefix rules, the rate law may contain "|local:obs=count;..."
@@ -2292,12 +2508,7 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                             std::string countStr = token.substr(eqPos + 1);
                             // Substitute this observable in the function body
                             for (const auto& farg : formalArgs) {
-                                std::string pat = obsName + "(" + farg + ")";
-                                std::string::size_type pos = 0;
-                                while ((pos = funcBody.find(pat, pos)) != std::string::npos) {
-                                    funcBody.replace(pos, pat.length(), countStr);
-                                    pos += countStr.length();
-                                }
+                                replaceScopedObsCall(funcBody, obsName, farg, countStr);
                             }
                         }
                     } else {
@@ -2307,12 +2518,7 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                             const std::size_t obsCount =
                                 evaluateObservableCountOnSpecies(localObsName, speciesIdx);
                             for (const auto& farg : formalArgs) {
-                                std::string pat = localObsName + "(" + farg + ")";
-                                std::string::size_type pos = 0;
-                                while ((pos = funcBody.find(pat, pos)) != std::string::npos) {
-                                    funcBody.replace(pos, pat.length(), std::to_string(obsCount));
-                                    pos += std::to_string(obsCount).length();
-                                }
+                                replaceScopedObsCall(funcBody, localObsName, farg, std::to_string(obsCount));
                             }
                         }
                     }
@@ -2323,7 +2529,7 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                         rateValue = evaluateExpressionString(funcBody,
                             [&](const std::string& name) -> double {
                                 if (model.getParameters().contains(name))
-                                    return model.getParameters().get(name).getValue();
+                                    return model.getParameters().evaluate(name, 0.0);
                                 return 0.0;
                             });
                     } catch (...) {}
@@ -2348,23 +2554,20 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 if (derived.find(reverseRuleName) == derived.end()) {
                     const auto reverseRateExprObj = ast::partialEvaluate(
                         rule.getRates()[1], model.getFunctions());
-                    const std::string reverseRateExpr = reverseRateExprObj.toBnglString();
                     const ast::Function* reverseMatchedFunc = nullptr;
-                    for (const auto& func : model.getFunctions()) {
-                        if (reverseRateExpr.find(func.getName()) != std::string::npos) {
-                            reverseMatchedFunc = &func;
-                            break;
+                    if (reverseRateExprObj.kind() == ast::ExpressionKind::Function ||
+                        reverseRateExprObj.kind() == ast::ExpressionKind::ObservableRef) {
+                        for (const auto& func : model.getFunctions()) {
+                            if (func.getName() == reverseRateExprObj.name()) {
+                                reverseMatchedFunc = &func;
+                                break;
+                            }
                         }
                     }
                     if (reverseMatchedFunc != nullptr) {
                         const auto& revFormalArgs = reverseMatchedFunc->getArgs();
                         const auto& revFuncExpr = reverseMatchedFunc->getExpression();
-                        std::vector<std::string> revObsNames;
-                        for (const auto& obs : model.getObservables()) {
-                            if (revFuncExpr.toString().find(obs.getName()) != std::string::npos) {
-                                revObsNames.push_back(obs.getName());
-                            }
-                        }
+                        std::vector<std::string> revObsNames = collectReferencedObs(revFuncExpr, revFormalArgs);
                         DerivedRateInfo revInfo;
                         // Molecule-tag scopes use Perl's __reverse__R{N}_local
                         // convention; other paths keep their existing names.
@@ -2425,12 +2628,7 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                                     std::string obsName = token.substr(0, eqPos);
                                     std::string countStr = token.substr(eqPos + 1);
                                     for (const auto& farg : revFormalArgs) {
-                                        std::string pat = obsName + "(" + farg + ")";
-                                        std::string::size_type pos = 0;
-                                        while ((pos = funcBody.find(pat, pos)) != std::string::npos) {
-                                            funcBody.replace(pos, pat.length(), countStr);
-                                            pos += countStr.length();
-                                        }
+                                        replaceScopedObsCall(funcBody, obsName, farg, countStr);
                                     }
                                 }
                             } else {
@@ -2438,12 +2636,7 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                                     const std::size_t obsCount =
                                         evaluateObservableCountOnSpecies(obsName, speciesIdx);
                                     for (const auto& farg : revFormalArgs) {
-                                        std::string pat = obsName + "(" + farg + ")";
-                                        std::string::size_type pos = 0;
-                                        while ((pos = funcBody.find(pat, pos)) != std::string::npos) {
-                                            funcBody.replace(pos, pat.length(), std::to_string(obsCount));
-                                            pos += std::to_string(obsCount).length();
-                                        }
+                                        replaceScopedObsCall(funcBody, obsName, farg, std::to_string(obsCount));
                                     }
                                 }
                             }
@@ -2452,7 +2645,7 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                                 rateValue = evaluateExpressionString(funcBody,
                                     [&](const std::string& name) -> double {
                                         if (model.getParameters().contains(name))
-                                            return model.getParameters().get(name).getValue();
+                                            return model.getParameters().evaluate(name, 0.0);
                                         return 0.0;
                                     });
                             } catch (...) {}
@@ -2505,6 +2698,7 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 derived.emplace(ruleName, DerivedRateInfo {
                     localParamName, funcBody, ast::Expression::number(0), false, false
                 });
+                maybeDeriveReverseRate();
                 continue;
             }
             if (isModelFunction && functionRateExprObj.args().empty()) {
@@ -2512,99 +2706,10 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
                 // in begin reactions; argument-bearing calls fall through to
                 // derived _rateLaw synthesis. A forward function rate can still
                 // be reversible; derive any compound reverse rate here.
-                if (rule.isBidirectional() && rule.getRates().size() > 1) {
-                    const auto& rawReverseRate = rule.getRates()[1];
-                    const auto reverseRateExprObj = ast::partialEvaluate(
-                        expandParameterizedFunctions(rawReverseRate, 0),
-                        model.getFunctions());
-                    const std::string reverseRateExpr = reverseRateExprObj.toBnglString();
-                    bool reverseIsDirectModelFunction = false;
-                    if ((rawReverseRate.kind() == ast::ExpressionKind::Function ||
-                         rawReverseRate.kind() == ast::ExpressionKind::ObservableRef ||
-                         rawReverseRate.kind() == ast::ExpressionKind::Identifier) &&
-                        rawReverseRate.args().empty()) {
-                        for (const auto& function : model.getFunctions()) {
-                            if (function.getName() == rawReverseRate.name() &&
-                                function.getArgs().empty()) {
-                                reverseIsDirectModelFunction = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!reverseIsDirectModelFunction && !isSimpleExpression(reverseRateExpr) &&
-                        !extractExpandedArrhenius(rawReverseRate, model).has_value() &&
-                        !containsImplicitSaturatingMacroForArity(
-                            reverseRateExprObj, rule.getProductPatterns().size())) {
-                        const bool reverseAsFunction = isDynamicRateExpression(
-                            reverseRateExpr, reverseRateExprObj);
-                        const std::string reverseParamName =
-                            (reverseAsFunction ? "_rateLaw" : "rateLaw") +
-                            std::to_string(rateLawCounter++);
-                        derived.emplace(
-                            "_reverse__" + ruleName,
-                            DerivedRateInfo {
-                                reverseParamName,
-                                reverseRateExpr,
-                                reverseRateExprObj,
-                                true,
-                                reverseAsFunction
-                            });
-                    }
-                }
+                maybeDeriveReverseRate();
                 continue;
             }
         }
-
-        auto maybeDeriveReverseRate = [&]() {
-            if (!rule.isBidirectional() || rule.getRates().size() <= 1) return;
-            const std::string reverseRuleName = "_reverse__" + ruleName;
-            if (derived.find(reverseRuleName) != derived.end()) return;
-            const auto& rawReverseRate = rule.getRates()[1];
-            if (extractExpandedArrhenius(rawReverseRate, model).has_value()) {
-                return;
-            }
-            const auto reverseRateExprObj = ast::partialEvaluate(
-                expandParameterizedFunctions(rawReverseRate, 0),
-                model.getFunctions());
-            if (reverseRateExprObj.kind() == ast::ExpressionKind::Function &&
-                builtinRateLawFunctions.count(reverseRateExprObj.name()) > 0) {
-                return;
-            }
-            if (containsImplicitSaturatingMacroForArity(
-                    reverseRateExprObj, rule.getProductPatterns().size())) {
-                return;
-            }
-            bool reverseIsDirectModelFunction = false;
-            if ((rawReverseRate.kind() == ast::ExpressionKind::Function ||
-                 rawReverseRate.kind() == ast::ExpressionKind::ObservableRef ||
-                 rawReverseRate.kind() == ast::ExpressionKind::Identifier) &&
-                rawReverseRate.args().empty()) {
-                for (const auto& function : model.getFunctions()) {
-                    if (function.getName() == rawReverseRate.name() &&
-                        function.getArgs().empty()) {
-                        reverseIsDirectModelFunction = true;
-                        break;
-                    }
-                }
-            }
-            const std::string reverseRateExpr = reverseRateExprObj.toBnglString();
-            if (!reverseIsDirectModelFunction && !isSimpleExpression(reverseRateExpr)) {
-                const bool reverseAsFunction = isDynamicRateExpression(
-                    reverseRateExpr, reverseRateExprObj);
-                const std::string reverseParamName =
-                    (reverseAsFunction ? "_rateLaw" : "rateLaw") +
-                    std::to_string(rateLawCounter++);
-                derived.emplace(
-                    reverseRuleName,
-                    DerivedRateInfo {
-                        reverseParamName,
-                        reverseRateExpr,
-                        reverseRateExprObj,
-                        true,  // reverseDirection
-                        reverseAsFunction
-                    });
-            }
-        };
 
         // Skip forward derivation if rate expression is a simple identifier
         // (parameter or function name), while still deriving complex reverse rates.
@@ -3483,7 +3588,7 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
             double val = info.exprTree.evaluate(
                 [&](const std::string& name) -> double {
                     if (model.getParameters().contains(name)) {
-                        return model.getParameters().get(name).getValue();
+                        return model.getParameters().evaluate(name, 0.0);
                     }
                     return 0.0;
                 });

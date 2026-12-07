@@ -1,4 +1,4 @@
-﻿#include "ReactionRule.hpp"
+#include "ReactionRule.hpp"
 #include "MoleculeType.hpp"
 #include "core/PatternMatching.hpp"
 
@@ -3219,6 +3219,14 @@ std::size_t ReactionRule::expandRule(
                 productPatterns_,
                 reactantPatterns_);
             execution.reverseRule->setHasScopePrefix(hasScopePrefix_);
+            execution.reverseRule->setAbsoluteFlux(absoluteFlux_);
+            if (delayExpression_.has_value()) {
+                execution.reverseRule->setDelay(*delayExpression_, nonConsuming_);
+            }
+            if (hasDrivingWork_) {
+                execution.reverseRule->setDrivingWorkExpression(
+                    ast::Expression::unary("-", drivingWork_));
+            }
             execution.reverseState = execution.reverseRule->createExecutionState();
         }
         const ExecutionHooks* reverseHooks = hooks != nullptr ? hooks->reverse : nullptr;
@@ -3388,12 +3396,13 @@ std::size_t ReactionRule::expandRule(
 
     std::vector<std::size_t> newSpecies;
 
-    // Ensure the vector is sized appropriately
-    if (execution.lastProcessedInIteration.size() < speciesBoundary) {
-        execution.lastProcessedInIteration.resize(speciesBoundary, static_cast<std::size_t>(-1));
+    // Ensure the vector is sized appropriately (speciesBoundary defaults to SIZE_MAX).
+    const std::size_t effectiveBoundary = std::min(speciesList.size(), speciesBoundary);
+    if (execution.lastProcessedInIteration.size() < effectiveBoundary) {
+        execution.lastProcessedInIteration.resize(effectiveBoundary, static_cast<std::size_t>(-1));
     }
 
-    for (std::size_t i = 0; i < std::min(speciesList.size(), speciesBoundary); ++i) {
+    for (std::size_t i = 0; i < effectiveBoundary; ++i) {
         const bool hasIter = (i < execution.lastProcessedInIteration.size() && execution.lastProcessedInIteration[i] != static_cast<std::size_t>(-1));
         const std::size_t lastIter = hasIter ? execution.lastProcessedInIteration[i] : 0;
 
@@ -4918,34 +4927,56 @@ void ReactionRule::parseReactantFilters() {
         const auto comma = inner.find(',');
         if (comma == std::string::npos) continue;
         const auto indexStr = inner.substr(0, comma);
-        auto molName = inner.substr(comma + 1);
-        // Trim whitespace
-        molName.erase(0, molName.find_first_not_of(" \t"));
-        molName.erase(molName.find_last_not_of(" \t") + 1);
-        // Remove any trailing component list like "()" for simple molecule name matching
-        const auto parenPos = molName.find('(');
-        if (parenPos != std::string::npos) {
-            molName = molName.substr(0, parenPos);
+        const auto patternsStr = inner.substr(comma + 1);
+        std::vector<std::string> patternParts;
+        {
+            int depth = 0;
+            std::size_t partStart = 0;
+            for (std::size_t i = 0; i <= patternsStr.size(); ++i) {
+                if (i == patternsStr.size()) {
+                    patternParts.push_back(patternsStr.substr(partStart));
+                } else if (patternsStr[i] == '(') {
+                    ++depth;
+                } else if (patternsStr[i] == ')' && depth > 0) {
+                    --depth;
+                } else if (patternsStr[i] == ',' && depth == 0) {
+                    patternParts.push_back(patternsStr.substr(partStart, i - partStart));
+                    partStart = i + 1;
+                }
+            }
         }
         try {
             const std::size_t idx = std::stoul(indexStr) - 1; // Convert 1-based to 0-based
-            ReactantFilter filter{type, side, idx, molName};
-            if (side == ReactantFilter::Side::Reactant) {
-                reactantFilters_.push_back(std::move(filter));
-            } else {
-                productFilters_.push_back(std::move(filter));
+            for (auto molName : patternParts) {
+                const auto first = molName.find_first_not_of(" \t");
+                if (first == std::string::npos) continue;
+                molName.erase(0, first);
+                molName.erase(molName.find_last_not_of(" \t") + 1);
+                // Remove any trailing component list like "()" for simple molecule name matching
+                const auto parenPos = molName.find('(');
+                if (parenPos != std::string::npos) {
+                    molName = molName.substr(0, parenPos);
+                }
+                if (molName.empty()) continue;
+                ReactantFilter filter{type, side, idx, std::move(molName)};
+                if (side == ReactantFilter::Side::Reactant) {
+                    reactantFilters_.push_back(std::move(filter));
+                } else {
+                    productFilters_.push_back(std::move(filter));
+                }
             }
         } catch (...) {}
     }
 }
 
 bool ReactionRule::passesReactantFilters(std::size_t patternIndex, const SpeciesGraph& species) const {
+    bool hasInclude = false;
+    bool includeMatched = false;
+    const auto& graph = species.getGraph();
     for (const auto& filter : reactantFilters_) {
         if (filter.patternIndex != patternIndex) continue;
 
-        // Check if species contains a molecule with the given name
         bool containsMolecule = false;
-        const auto& graph = species.getGraph();
         for (auto nodeIter = graph.begin(); nodeIter != graph.end(); ++nodeIter) {
             if (isMoleculeNode(**nodeIter) &&
                 (*nodeIter)->get_type().get_type_name() == filter.moleculeName) {
@@ -4954,22 +4985,22 @@ bool ReactionRule::passesReactantFilters(std::size_t patternIndex, const Species
             }
         }
 
-        if (filter.type == ReactantFilter::Type::Include && !containsMolecule) {
-            return false; // Must contain molecule but doesn't
-        }
-        if (filter.type == ReactantFilter::Type::Exclude && containsMolecule) {
+        if (filter.type == ReactantFilter::Type::Include) {
+            hasInclude = true;
+            if (containsMolecule) includeMatched = true;
+        } else if (filter.type == ReactantFilter::Type::Exclude && containsMolecule) {
             return false; // Must not contain molecule but does
         }
     }
-    return true;
+    return !hasInclude || includeMatched;
 }
 
 bool ReactionRule::passesProductFilters(const std::vector<SpeciesGraph>& products) const {
+    std::unordered_map<std::size_t, bool> includeMatchedByPattern;
     for (const auto& filter : productFilters_) {
         if (filter.patternIndex >= products.size()) continue;
         const auto& product = products[filter.patternIndex];
 
-        // Check if product contains a molecule with the given name
         bool containsMolecule = false;
         const auto& graph = product.getGraph();
         for (auto nodeIter = graph.begin(); nodeIter != graph.end(); ++nodeIter) {
@@ -4980,12 +5011,16 @@ bool ReactionRule::passesProductFilters(const std::vector<SpeciesGraph>& product
             }
         }
 
-        if (filter.type == ReactantFilter::Type::Include && !containsMolecule) {
-            return false; // Product must contain molecule but doesn't
-        }
-        if (filter.type == ReactantFilter::Type::Exclude && containsMolecule) {
+        if (filter.type == ReactantFilter::Type::Include) {
+            auto& matched = includeMatchedByPattern[filter.patternIndex];
+            if (containsMolecule) matched = true;
+        } else if (filter.type == ReactantFilter::Type::Exclude && containsMolecule) {
             return false; // Product must not contain molecule but does
         }
+    }
+    for (const auto& [patternIdx, matched] : includeMatchedByPattern) {
+        (void)patternIdx;
+        if (!matched) return false;
     }
     return true;
 }

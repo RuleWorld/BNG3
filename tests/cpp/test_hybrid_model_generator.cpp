@@ -652,3 +652,36 @@ end model
         }
     }
 }
+
+TEST_CASE("hybrid refinement specializes scoped user functions and strips bound population scopes",
+          "[hybrid][RefineRule][compartments]") {
+    for (const std::string& rateExpr : {std::string("k_ec(x)"), std::string("k")}) {
+        CAPTURE(rateExpr);
+        auto model = bng::parser::parseModel(
+            "begin model\n"
+            "begin parameters\n  k 1.0\n  kg 100.0\nend parameters\n"
+            "begin compartments\n  EC 3 10.0\n  PM 2 1.0 EC\nend compartments\n"
+            "begin molecule types\n  A(b)\n  B(a)\nend molecule types\n"
+            "begin seed species\n  A(b)@EC 100\n  B(a)@PM 50\nend seed species\n"
+            "begin observables\n  Molecules A_EC A(b)@EC\nend observables\n"
+            "begin functions\n  k_ec(x) = 2.0 * A_EC(x)\nend functions\n"
+            "begin reaction rules\n"
+            "  R1: %x:A(b)@EC + B(a)@PM -> %x:A(b!1)@EC.B(a!1)@PM " + rateExpr + "\n"
+            "end reaction rules\n"
+            "begin population maps\n  A(b)@EC -> A_ec_pop() kg\nend population maps\n"
+            "end model\n");
+        REQUIRE(model != nullptr);
+
+        HybridModelGenerator generator(*model);
+        HybridModelGenerator::Options opts;
+        opts.prefix = "test_hybrid_scoped_comp";
+        opts.overwrite = true;
+        opts.safe = false;
+        generator.generate("test_hybrid_scoped_comp.bngl", opts);
+
+        const std::string generated = slurp("test_hybrid_scoped_comp_hpp.bngl");
+        CHECK(generated.find("%x:") == std::string::npos);
+        auto reparsed = bng::parser::parseModel(generated);
+        REQUIRE(reparsed != nullptr);
+    }
+}

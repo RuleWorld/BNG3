@@ -89,12 +89,13 @@ void OdeIntegrator::initializePeriodicEventClocks(const std::vector<double>& sta
             continue;
         }
 
-        double period = 0.0;
+        double periodModel = 0.0;
         try {
-            period = evaluateExpressionWithHistory(*periodExpr, startTime, state.data());
+            periodModel = evaluateExpressionWithHistory(*periodExpr, startTime, state.data());
         } catch (...) {
             continue;
         }
+        const double period = periodModel * modelTimeScale_;
         if (!std::isfinite(period) || !(period > 0.0)) continue;
         const auto observable = observableIndex_.find(resetExpr->name());
         if (observable == observableIndex_.end()) continue;
@@ -127,13 +128,13 @@ void OdeIntegrator::initializePeriodicEventClocks(const std::vector<double>& sta
         clock.group = group;
         clock.species = species;
         clock.period = period;
-        clock.origin = state[species];
+        clock.origin = state[species] * modelTimeScale_;
         if (continuing && activeSimulationSession_) {
             const auto phase = activeSimulationSession_->periodicEventPhases.find(
                 trigger.toString());
             if (phase != activeSimulationSession_->periodicEventPhases.end() &&
-                std::fma(static_cast<double>(phase->second.ticks), period,
-                         phase->second.origin) == state[species]) {
+                expressionClock(std::fma(static_cast<double>(phase->second.ticks),
+                                         period, phase->second.origin)) == state[species]) {
                 clock.origin = phase->second.origin;
                 clock.ticks = phase->second.ticks;
             } else if (phase != activeSimulationSession_->periodicEventPhases.end()) {

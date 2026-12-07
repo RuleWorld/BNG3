@@ -10,7 +10,7 @@ import math
 import operator
 import os
 import sys
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 _USER_EXPLICIT_BACKEND = (
     "JAX_PLATFORMS" in os.environ or "JAX_PLATFORM_NAME" in os.environ
@@ -246,6 +246,8 @@ def _eval_snapshot_expr_f64(
             return 1.0 if (_is_truthy_f64(lhs) and _is_truthy_f64(rhs)) else 0.0
         if op == "or":
             return 1.0 if (_is_truthy_f64(lhs) or _is_truthy_f64(rhs)) else 0.0
+        if op == "xor":
+            return 1.0 if (_is_truthy_f64(lhs) != _is_truthy_f64(rhs)) else 0.0
         if op == "modulo":
             if rhs == 0.0:
                 return math.nan
@@ -421,12 +423,27 @@ def _probe_seed_unit_conversion(
     return (v1, False)
 
 
-def _remap_param_refs(node: Any, idx_map: Dict[int, int]) -> Any:
-    """Remap parameter_ref indices in a compiled expression AST."""
+def _remap_ast_refs(
+    node: Any,
+    param_idx_map: Dict[int, int],
+    obs_idx_map: Optional[Dict[int, int]] = None,
+    fn_idx_map: Optional[Dict[int, int]] = None,
+) -> Any:
+    """Remap parameter_ref, observable_ref, and function_ref indices in an expression AST."""
     if not isinstance(node, dict):
         return node
     out = dict(node)
-    if out.get("kind") == "parameter_ref":
+    kind = out.get("kind")
+    idx_map = (
+        param_idx_map
+        if kind == "parameter_ref"
+        else (
+            obs_idx_map
+            if kind == "observable_ref"
+            else (fn_idx_map if kind == "function_ref" else None)
+        )
+    )
+    if idx_map is not None:
         sym = out.get("symbol")
         if isinstance(sym, dict) and "index" in sym:
             old_idx = int(sym["index"])
@@ -435,12 +452,17 @@ def _remap_param_refs(node: Any, idx_map: Dict[int, int]) -> Any:
                 new_sym["index"] = idx_map[old_idx]
                 out["symbol"] = new_sym
     if "arguments" in out and isinstance(out["arguments"], list):
-        out["arguments"] = [_remap_param_refs(a, idx_map) for a in out["arguments"]]
+        out["arguments"] = [
+            _remap_ast_refs(a, param_idx_map, obs_idx_map, fn_idx_map)
+            for a in out["arguments"]
+        ]
     return out
 
 
 def _compile_compartment_volume_asts(
-    comp_vol_exprs: Dict[str, str], snapshot: Dict[str, Any]
+    comp_vol_exprs: Dict[str, str],
+    snapshot: Dict[str, Any],
+    native_model: Any = None,
 ) -> Dict[str, Any]:
     """Compile symbolic BNGL compartment volume expressions using BNG3's native parser."""
     if not comp_vol_exprs:
@@ -456,10 +478,10 @@ def _compile_compartment_volume_asts(
         ((int(p.get("id", i)), p) for i, p in enumerate(param_defs)),
         key=lambda item: item[0],
     )
-    name_to_real_id: Dict[str, int] = {}
+    name_to_real_pid: Dict[str, int] = {}
     for real_pid, p in ordered_params:
         pname = p["name"]
-        name_to_real_id[pname] = real_pid
+        name_to_real_pid[pname] = real_pid
         cval = p.get("constant_value", 1.0)
         try:
             fval = float(cval)
@@ -473,26 +495,125 @@ def _compile_compartment_volume_asts(
         synth = f"{prefix}{idx}"
         cname_to_synth[cname] = synth
         lines.append(f"  {synth} {expr_text}")
-    lines.extend(["end parameters", "end model"])
+    lines.append("end parameters")
+
+    if native_model is not None:
+        comps = list(getattr(native_model, "compartments", []))
+        if comps:
+            lines.append("begin compartments")
+            for comp in comps:
+                cvol = float(getattr(comp, "volume", 1.0))
+                cvol_str = repr(cvol) if math.isfinite(cvol) and cvol > 0.0 else "1.0"
+                parent = f" {comp.parent}" if getattr(comp, "parent", "") else ""
+                lines.append(f"  {comp.name} {int(comp.dimension)} {cvol_str}{parent}")
+            lines.append("end compartments")
+
+        mtypes = list(getattr(native_model, "molecule_types", []))
+        if mtypes:
+            lines.append("begin molecule types")
+            for mt in mtypes:
+                comps = []
+                for comp in getattr(mt, "components", []):
+                    states = list(getattr(comp, "allowed_states", []))
+                    comps.append(
+                        comp.name + (("~" + "~".join(states)) if states else "")
+                    )
+                pop = " population" if getattr(mt, "is_population", False) else ""
+                lines.append(f"  {mt.name}({','.join(comps)}){pop}")
+            lines.append("end molecule types")
+
+        obs_list = list(getattr(native_model, "observables", []))
+        if obs_list:
+            lines.append("begin observables")
+            for obs in obs_list:
+                lines.append(f"  {obs.type} {obs.name} {','.join(obs.patterns)}")
+            lines.append("end observables")
+
+        fn_list = list(getattr(native_model, "functions", []))
+        if fn_list:
+            lines.append("begin functions")
+            for fn in fn_list:
+                args_str = ",".join(getattr(fn, "args", []))
+                lines.append(f"  {fn.name}({args_str}) = {fn.expression.to_string()}")
+            lines.append("end functions")
+
+    lines.append("end model")
+
+    name_to_real_oid = {
+        obs["name"]: int(obs.get("id", i))
+        for i, obs in enumerate(snapshot.get("observables", []))
+        if "name" in obs
+    }
+    name_to_real_fid = {
+        fn["name"]: int(fn.get("id", i))
+        for i, fn in enumerate(snapshot.get("functions", []))
+        if "name" in fn
+    }
 
     probe_snap = cpp._compiled_snapshot(cpp.parse_string("\n".join(lines)))
     probe_params = probe_snap.get("parameters", [])
-    idx_map: Dict[int, int] = {}
+    param_idx_map: Dict[int, int] = {}
     synth_exprs: Dict[str, Any] = {}
     for i, p in enumerate(probe_params):
         pname = p.get("name", "")
         probe_pid = int(p.get("id", i))
-        if pname in name_to_real_id:
-            idx_map[probe_pid] = name_to_real_id[pname]
+        if pname in name_to_real_pid:
+            param_idx_map[probe_pid] = name_to_real_pid[pname]
         elif pname.startswith(prefix):
             synth_exprs[pname] = p.get("expression")
+
+    obs_idx_map: Dict[int, int] = {}
+    for i, obs in enumerate(probe_snap.get("observables", [])):
+        oname = obs.get("name", "")
+        if oname in name_to_real_oid:
+            obs_idx_map[int(obs.get("id", i))] = name_to_real_oid[oname]
+
+    fn_idx_map: Dict[int, int] = {}
+    for i, fn in enumerate(probe_snap.get("functions", [])):
+        fname = fn.get("name", "")
+        if fname in name_to_real_fid:
+            fn_idx_map[int(fn.get("id", i))] = name_to_real_fid[fname]
 
     result: Dict[str, Any] = {}
     for cname, synth in cname_to_synth.items():
         expr = synth_exprs.get(synth)
         if expr is not None:
-            result[cname] = _remap_param_refs(expr, idx_map)
+            result[cname] = _remap_ast_refs(
+                expr, param_idx_map, obs_idx_map, fn_idx_map
+            )
     return result
+
+
+def _parse_local_rate_bindings(rate_law: str) -> Dict[str, float]:
+    """Extract local observable counts from a reaction's '|local:k=v;...' suffix."""
+    marker = "|local:"
+    idx = rate_law.find(marker)
+    if idx < 0:
+        return {}
+    bindings: Dict[str, float] = {}
+    for token in rate_law[idx + len(marker) :].split(";"):
+        entry = token.strip()
+        if not entry or "=" not in entry:
+            continue
+        key, raw_val = entry.split("=", 1)
+        try:
+            bindings[key.strip()] = float(raw_val.strip())
+        except ValueError:
+            continue
+    return bindings
+
+
+def _lookup_snapshot_rule(
+    r_name: str,
+    rules_by_name: Dict[str, Dict[str, Any]],
+) -> tuple[Dict[str, Any], bool]:
+    """Resolve (rule_dict, is_reverse) respecting exact rule names before _reverse__."""
+    if r_name in rules_by_name:
+        return rules_by_name[r_name], False
+    if r_name.startswith("_reverse__"):
+        base_name = r_name[len("_reverse__") :]
+        return rules_by_name.get(base_name, {}), True
+    return {}, False
 
 
 def _extract_ode_data(model: Any) -> Dict[str, Any]:
@@ -517,6 +638,7 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
     species_names = list(network.species_names)
     data["snapshot"] = snapshot
     data["reaction_rules"] = list(network.reaction_rules)
+    data["reaction_rate_laws"] = list(getattr(network, "reaction_rate_laws", []))
     data["reaction_factors"] = list(network.reaction_factors)
     data["species_names"] = species_names
     data["species_compartments"] = [
@@ -527,7 +649,12 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
     )
     compartments = list(getattr(native_model, "compartments", []))
     if compartments:
-        from bionetgen.bngir import _compartment_volume_expressions
+        from bionetgen.bngir import (
+            _build_model_unit_table,
+            _compartment_volume_expressions,
+            _parse_exact_unit,
+        )
+        from bionetgen.model import BioNetGenModel
 
         comp_vol_exprs = _compartment_volume_expressions(native_model)
         preserved = getattr(model, "_compartment_volume_expressions", None)
@@ -536,7 +663,7 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
                 comp_vol_exprs.setdefault(str(k), str(v))
         data["compartment_volume_expressions"] = comp_vol_exprs
         data["compartment_volume_asts"] = _compile_compartment_volume_asts(
-            comp_vol_exprs, snapshot
+            comp_vol_exprs, snapshot, native_model=native_model
         )
         data["compartment_dims"] = {c.name: int(c.dimension) for c in compartments}
         data["compartment_nominal_volumes"] = {
@@ -545,12 +672,66 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
         opts = getattr(native_model, "options", {}) or {}
         npq_raw = opts.get("NumberPerQuantityUnit")
         data["compartment_npq"] = float(npq_raw) if npq_raw is not None else None
+
+        unit_mode_on = (
+            str(opts.get("units", "off")).strip().lower() != "off"
+            or bool(getattr(native_model, "unit_defaults", {}))
+            or bool(getattr(native_model, "unit_definitions", []))
+            or any(
+                getattr(p, "unit", "") for p in getattr(native_model, "parameters", [])
+            )
+            or any(getattr(c, "unit", "") for c in compartments)
+            or any(
+                getattr(s, "unit", "")
+                for s in getattr(native_model, "seed_species", [])
+            )
+        )
+        n_rxns = len(data["reaction_rules"])
+        vol_scale_eligible = [True] * n_rxns
+        if unit_mode_on:
+            wrapped_for_units = (
+                model
+                if isinstance(model, BioNetGenModel)
+                else BioNetGenModel(native_model)
+            )
+            try:
+                unit_table = _build_model_unit_table(wrapped_for_units)
+            except Exception:
+                unit_table = {}
+            rules_by_name = {
+                r["name"]: r for r in snapshot.get("rules", []) if "name" in r
+            }
+            lbl_counts: Dict[str, int] = {}
+            for r in snapshot.get("rules", []):
+                lbl = str(r.get("label", "")).rstrip(":")
+                if lbl:
+                    lbl_counts[lbl] = lbl_counts.get(lbl, 0) + 1
+            for r in snapshot.get("rules", []):
+                lbl = str(r.get("label", "")).rstrip(":")
+                if lbl and lbl_counts.get(lbl) == 1 and lbl not in rules_by_name:
+                    rules_by_name[lbl] = r
+            for rxn_idx, r_name in enumerate(data["reaction_rules"]):
+                rule_dict, is_rev = _lookup_snapshot_rule(r_name, rules_by_name)
+                dir_key = "reverse" if is_rev else "forward"
+                rate_info = (rule_dict.get(dir_key) or {}).get("rate") or {}
+                rate_u_str = str(
+                    rate_info.get("resolved_unit") or rate_info.get("unit") or ""
+                ).strip()
+                if rate_u_str and unit_table:
+                    try:
+                        parsed_u = _parse_exact_unit(rate_u_str, unit_table)
+                        if parsed_u.length == 0:
+                            vol_scale_eligible[rxn_idx] = False
+                    except Exception:
+                        pass
+        data["compartment_vol_scale_eligible"] = vol_scale_eligible
     else:
         data["compartment_volume_expressions"] = {}
         data["compartment_volume_asts"] = {}
         data["compartment_dims"] = {}
         data["compartment_nominal_volumes"] = {}
         data["compartment_npq"] = None
+        data["compartment_vol_scale_eligible"] = []
 
     # Compute exact per-seed unit/compartment conversion scales using C++'s own
     # unit converter so zero-valued seeds and mixed-unit duplicate seeds preserve
@@ -690,6 +871,9 @@ def _model_is_time_dependent(data: Dict[str, Any]) -> bool:
     snapshot = data.get("snapshot") or {}
     functions = {int(f["id"]): f for f in snapshot.get("functions", []) if "id" in f}
     parameters = {int(p["id"]): p for p in snapshot.get("parameters", []) if "id" in p}
+    for vol_ast in (data.get("compartment_volume_asts") or {}).values():
+        if _expr_contains_time_ref(vol_ast, functions, parameters):
+            return True
     for rule in snapshot.get("rules", []):
         for direction_key in ("forward", "reverse"):
             direction = rule.get(direction_key)
@@ -979,6 +1163,8 @@ def _eval_expr(
     locals_dict: Optional[Dict[str, Any]] = None,
     rxn_reactant_vals: Optional[list[Any]] = None,
     top_level_special: bool = False,
+    local_counts: Optional[Dict[str, float]] = None,
+    obs_id_to_name: Optional[Dict[int, str]] = None,
 ) -> Any:
     """Recursively evaluate a resolved expression using JAX primitives."""
     if not isinstance(node, dict):
@@ -1005,6 +1191,8 @@ def _eval_expr(
                 locals_dict,
                 rxn_reactant_vals=rxn_reactant_vals,
                 top_level_special=False,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
             )
 
         if builtin == "if":
@@ -1242,13 +1430,47 @@ def _eval_expr(
         idx = node["symbol"]["index"]
         return params[idx]
     elif kind == "observable_ref":
+        obs_arg_nodes = node.get("arguments", [])
+        obs_name = node.get("name")
+        if obs_name is None and obs_id_to_name is not None:
+            sym = node.get("symbol")
+            if isinstance(sym, dict) and sym.get("index") in obs_id_to_name:
+                obs_name = obs_id_to_name[sym["index"]]
+        if obs_arg_nodes and local_counts is not None and obs_name is not None:
+            arg0 = _eval_expr(
+                obs_arg_nodes[0],
+                time,
+                params,
+                observables,
+                functions,
+                obs_id_to_idx,
+                obs_name_to_idx,
+                dtype,
+                locals_dict,
+                rxn_reactant_vals=rxn_reactant_vals,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
+            )
+            scope_name = (
+                arg0[1]
+                if isinstance(arg0, tuple)
+                and len(arg0) == 2
+                and arg0[0] == "__bng_local_scope__"
+                else obs_arg_nodes[0].get("name")
+            )
+            if isinstance(scope_name, str) and scope_name:
+                scoped_key = f"{scope_name}::{obs_name}"
+                if scoped_key in local_counts:
+                    return jnp.asarray(local_counts[scoped_key], dtype=dtype)
+            if obs_name in local_counts:
+                return jnp.asarray(local_counts[obs_name], dtype=dtype)
         g_idx = None
         if "symbol" in node and isinstance(node["symbol"], dict):
             sym_idx = node["symbol"].get("index")
             if sym_idx in obs_id_to_idx:
                 g_idx = obs_id_to_idx[sym_idx]
-        if g_idx is None and "name" in node:
-            g_idx = obs_name_to_idx.get(node["name"])
+        if g_idx is None and obs_name is not None:
+            g_idx = obs_name_to_idx.get(obs_name)
         if g_idx is None:
             raise NotImplementedError(
                 f"Observable '{node.get('name', node)}' not found in compiled groups"
@@ -1275,6 +1497,8 @@ def _eval_expr(
                     dtype,
                     locals_dict,
                     rxn_reactant_vals=rxn_reactant_vals,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
                 )
                 for arg in node.get("arguments", [])
             ]
@@ -1296,6 +1520,8 @@ def _eval_expr(
                 dtype,
                 new_locals,
                 rxn_reactant_vals=rxn_reactant_vals,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
             )
         raise NotImplementedError(f"Function index {idx} not found in model functions")
     elif kind == "unary":
@@ -1311,6 +1537,8 @@ def _eval_expr(
             dtype,
             locals_dict,
             rxn_reactant_vals=rxn_reactant_vals,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
         )
         if op == "plus":
             return +arg
@@ -1333,6 +1561,8 @@ def _eval_expr(
             dtype,
             locals_dict,
             rxn_reactant_vals=rxn_reactant_vals,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
         )
         right = _eval_expr(
             node["arguments"][1],
@@ -1345,6 +1575,8 @@ def _eval_expr(
             dtype,
             locals_dict,
             rxn_reactant_vals=rxn_reactant_vals,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
         )
         if op == "add":
             return left + right
@@ -1378,6 +1610,10 @@ def _eval_expr(
             return jnp.asarray(
                 _is_truthy_jax(left) | _is_truthy_jax(right), dtype=dtype
             )
+        elif op == "xor":
+            return jnp.asarray(
+                _is_truthy_jax(left) ^ _is_truthy_jax(right), dtype=dtype
+            )
         else:
             raise NotImplementedError(
                 f"JAX ODE does not support binary operator '{op}'"
@@ -1399,6 +1635,8 @@ def _eval_compound_implicit_rate(
     mass_action_factor: Any,
     locals_dict: Optional[Dict[str, Any]] = None,
     local_consumed: Optional[Dict[str, bool]] = None,
+    local_counts: Optional[Dict[str, float]] = None,
+    obs_id_to_name: Optional[Dict[int, str]] = None,
 ) -> tuple[Any, bool]:
     """Evaluate a compound rate expression containing implicit-reactant Sat/MM/Hill.
 
@@ -1421,6 +1659,8 @@ def _eval_compound_implicit_rate(
             locals_dict=locals_dict,
             rxn_reactant_vals=None,
             top_level_special=False,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
         )
 
     if not _contains_implicit_saturating_macro(
@@ -1441,6 +1681,8 @@ def _eval_compound_implicit_rate(
             locals_dict=locals_dict,
             rxn_reactant_vals=rxn_reactant_vals,
             top_level_special=True,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
         )
         return val, True
 
@@ -1478,6 +1720,8 @@ def _eval_compound_implicit_rate(
                 mass_action_factor,
                 locals_dict=locals_dict,
                 local_consumed=local_consumed,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
             )
             new_locals[p_name] = arg_val
             new_local_consumed[p_name] = arg_cons
@@ -1494,6 +1738,8 @@ def _eval_compound_implicit_rate(
             mass_action_factor,
             locals_dict=new_locals,
             local_consumed=new_local_consumed,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
         )
 
     if kind == "unary":
@@ -1512,6 +1758,8 @@ def _eval_compound_implicit_rate(
                 mass_action_factor,
                 locals_dict=locals_dict,
                 local_consumed=local_consumed,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
             )
             return (+val if op == "plus" else -val), consumed
 
@@ -1539,6 +1787,8 @@ def _eval_compound_implicit_rate(
                     mass_action_factor,
                     locals_dict=locals_dict,
                     local_consumed=local_consumed,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
                 )
                 return lv * _eval_plain(rhs_node), lc
             if rhs_macro and not lhs_macro:
@@ -1555,6 +1805,8 @@ def _eval_compound_implicit_rate(
                     mass_action_factor,
                     locals_dict=locals_dict,
                     local_consumed=local_consumed,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
                 )
                 return _eval_plain(lhs_node) * rv, rc
             raise ValueError(
@@ -1575,6 +1827,8 @@ def _eval_compound_implicit_rate(
                     mass_action_factor,
                     locals_dict=locals_dict,
                     local_consumed=local_consumed,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
                 )
                 return lv / _eval_plain(rhs_node), lc
             raise ValueError(
@@ -1594,6 +1848,8 @@ def _eval_compound_implicit_rate(
                 mass_action_factor,
                 locals_dict=locals_dict,
                 local_consumed=local_consumed,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
             )
             rv, rc = _eval_compound_implicit_rate(
                 rhs_node,
@@ -1608,6 +1864,8 @@ def _eval_compound_implicit_rate(
                 mass_action_factor,
                 locals_dict=locals_dict,
                 local_consumed=local_consumed,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
             )
             if not lc:
                 lv = lv * mass_action_factor
@@ -1636,6 +1894,8 @@ def _eval_compound_implicit_rate(
                     mass_action_factor,
                     locals_dict=locals_dict,
                     local_consumed=local_consumed,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
                 )
                 if not bcons:
                     bval = bval * mass_action_factor
@@ -1739,17 +1999,22 @@ def _compile_mass_action_rhs(
         if state.ndim != 1 or state.shape[0] != n_species:
             raise ValueError("state length must match generated network species count")
 
-        reactant_values = jnp.where(
-            reactant_mask_jax,
-            state[reactants_jax],
-            jnp.ones((), dtype=state.dtype),
-        )
+        if n_species == 0:
+            reactant_values = jnp.ones(reactant_mask_jax.shape, dtype=state.dtype)
+        else:
+            reactant_values = jnp.where(
+                reactant_mask_jax,
+                state[reactants_jax],
+                jnp.ones((), dtype=state.dtype),
+            )
         mass_action_factors = jnp.prod(reactant_values, axis=1)
         fluxes = rate_constants_jax * jnp.where(
             absolute_flux_jax,
             jnp.ones_like(mass_action_factors),
             mass_action_factors,
         )
+        if n_species == 0 or not change_species:
+            return jnp.zeros((n_species,), dtype=state.dtype)
         derivative = (
             jnp.zeros((n_species,), dtype=state.dtype)
             .at[change_species_jax]
@@ -2008,17 +2273,96 @@ def _eval_text_expr_jax(
     return _visit(tree)
 
 
+def _raw_geometric_compartment_scale(
+    r_indices: Any,
+    p_indices: Any,
+    species_comps: list[str],
+    comp_dims: Dict[str, int],
+    comp_sizes: Mapping[str, Any],
+    npq_val: Any,
+    one: Any,
+) -> Any:
+    """Pure geometric compartment volume scale (without unit-to-liter conversion factors)."""
+    if len(r_indices) > 0:
+        r_comps: list[tuple[int, Any]] = []
+        for sp_idx in r_indices:
+            idx_i = int(sp_idx)
+            cname = species_comps[idx_i] if idx_i < len(species_comps) else ""
+            if cname and cname in comp_dims:
+                size = comp_sizes[cname]
+                if npq_val is not None:
+                    size = size * npq_val
+                r_comps.append((comp_dims[cname], size))
+        if len(r_comps) <= 1:
+            return one
+        anchor = -1
+        for j, (dim, _) in enumerate(r_comps):
+            if dim == 2:
+                anchor = j
+                break
+        if anchor < 0:
+            for j, (dim, _) in enumerate(r_comps):
+                if dim == 3:
+                    anchor = j
+                    break
+        if anchor < 0:
+            anchor = 0
+        scale = one
+        for j, (_, size) in enumerate(r_comps):
+            if j != anchor:
+                scale = scale / size
+        return scale
+    if len(p_indices) > 0:
+        prod_comp: str | None = None
+        uniform = True
+        for sp_idx in p_indices:
+            idx_i = int(sp_idx)
+            cname = species_comps[idx_i] if idx_i < len(species_comps) else ""
+            if not cname or cname not in comp_sizes:
+                uniform = False
+                break
+            if prod_comp is None:
+                prod_comp = cname
+            elif prod_comp != cname:
+                uniform = False
+                break
+        if uniform and prod_comp is not None:
+            return comp_sizes[prod_comp]
+    return one
+
+
+def _compartment_vols_dynamic_in_time_or_obs(data: Dict[str, Any]) -> bool:
+    """Return True if any compartment volume AST references simulation time or observables."""
+    comp_vol_asts: Dict[str, Any] = data.get("compartment_volume_asts") or {}
+    if not comp_vol_asts:
+        return False
+    snapshot = data.get("snapshot") or {}
+    functions = {int(f["id"]): f for f in snapshot.get("functions", []) if "id" in f}
+    parameters = {int(p["id"]): p for p in snapshot.get("parameters", []) if "id" in p}
+    for vol_ast in comp_vol_asts.values():
+        if _expr_contains_time_ref(
+            vol_ast, functions, parameters
+        ) or _expr_contains_observable(vol_ast, functions):
+            return True
+    return False
+
+
 def _compute_dynamic_volume_scales_jax(
     data: Dict[str, Any],
-    params_jax: jax.Array,
+    params_jax: Any,
     reactant_offsets: np.ndarray,
     reactant_species: np.ndarray,
     product_offsets: np.ndarray,
     product_species: np.ndarray,
     n_reactions: int,
     dtype: Any,
+    *,
+    time: Any = None,
+    obs_values: Any = None,
+    obs_id_to_idx: Optional[Dict[int, int]] = None,
+    obs_name_to_idx: Optional[Dict[str, int]] = None,
 ) -> list[Any] | None:
-    """Recompute compartment unit-conversion volume scales differentiably from params_jax."""
+    """Recompute compartment unit-conversion volume scales differentiably from params/time/obs."""
     comp_dims: Dict[str, int] = data.get("compartment_dims") or {}
     if not comp_dims:
         return None
@@ -2026,18 +2370,28 @@ def _compute_dynamic_volume_scales_jax(
     comp_vol_exprs: Dict[str, str] = data.get("compartment_volume_expressions") or {}
     comp_nom_vols: Dict[str, float] = data.get("compartment_nominal_volumes") or {}
     species_comps: list[str] = data.get("species_compartments") or []
+    volume_scales = data.get("volume_scales")
+    vol_scale_eligible: list[bool] = data.get("compartment_vol_scale_eligible") or []
     npq = data.get("compartment_npq")
     snapshot = data.get("snapshot", {})
     functions_by_id = {f["id"]: f for f in snapshot.get("functions", []) if "id" in f}
     param_defs = snapshot.get("parameters", [])
     param_vals_by_name: Dict[str, Any] = {}
+    n_params = len(params_jax) if isinstance(params_jax, list) else params_jax.shape[0]
     for i, p in enumerate(param_defs):
         pid = int(p.get("id", i))
-        if pid < params_jax.shape[0]:
+        if pid < n_params:
             param_vals_by_name[p["name"]] = params_jax[pid]
 
-    zero_time = jnp.asarray(0.0, dtype=dtype)
-    empty_obs = jnp.zeros((0,), dtype=dtype)
+    eval_time = jnp.asarray(0.0, dtype=dtype) if time is None else time
+    eval_obs = (
+        jnp.zeros((len(data.get("group_names", [])),), dtype=dtype)
+        if obs_values is None
+        else obs_values
+    )
+    obs_id_map = obs_id_to_idx or {}
+    obs_name_map = obs_name_to_idx or {}
+
     comp_sizes_jax: Dict[str, Any] = {}
     for cname, nom_vol in comp_nom_vols.items():
         vol_ast = comp_vol_asts.get(cname)
@@ -2045,12 +2399,12 @@ def _compute_dynamic_volume_scales_jax(
             comp_sizes_jax[cname] = jnp.asarray(
                 _eval_expr(
                     vol_ast,
-                    zero_time,
+                    eval_time,
                     params_jax,
-                    empty_obs,
+                    eval_obs,
                     functions_by_id,
-                    {},
-                    {},
+                    obs_id_map,
+                    obs_name_map,
                     dtype,
                 ),
                 dtype=dtype,
@@ -2063,8 +2417,18 @@ def _compute_dynamic_volume_scales_jax(
             comp_sizes_jax[cname] = jnp.asarray(nom_vol, dtype=dtype)
 
     one = jnp.asarray(1.0, dtype=dtype)
+    npq_jax = jnp.asarray(npq, dtype=dtype) if npq is not None else None
     scales: list[Any] = []
     for rxn_idx in range(n_reactions):
+        if rxn_idx < len(vol_scale_eligible) and not vol_scale_eligible[rxn_idx]:
+            nom_vs = (
+                float(volume_scales[rxn_idx])
+                if volume_scales is not None and rxn_idx < len(volume_scales)
+                else 1.0
+            )
+            scales.append(jnp.asarray(nom_vs, dtype=dtype))
+            continue
+
         r_start = int(reactant_offsets[rxn_idx])
         r_end = int(reactant_offsets[rxn_idx + 1])
         r_indices = reactant_species[r_start:r_end]
@@ -2072,56 +2436,34 @@ def _compute_dynamic_volume_scales_jax(
         p_end = int(product_offsets[rxn_idx + 1])
         p_indices = product_species[p_start:p_end]
 
-        if len(r_indices) > 0:
-            r_comps: list[tuple[int, Any]] = []
-            for sp_idx in r_indices:
-                idx_i = int(sp_idx)
-                cname = species_comps[idx_i] if idx_i < len(species_comps) else ""
-                if cname and cname in comp_dims:
-                    size = comp_sizes_jax[cname]
-                    if npq is not None:
-                        size = size * jnp.asarray(npq, dtype=dtype)
-                    r_comps.append((comp_dims[cname], size))
-            if len(r_comps) <= 1:
-                scales.append(one)
+        raw_curr = _raw_geometric_compartment_scale(
+            r_indices,
+            p_indices,
+            species_comps,
+            comp_dims,
+            comp_sizes_jax,
+            npq_jax,
+            one,
+        )
+        if volume_scales is not None and rxn_idx < len(volume_scales):
+            raw_nom = float(
+                _raw_geometric_compartment_scale(
+                    r_indices,
+                    p_indices,
+                    species_comps,
+                    comp_dims,
+                    comp_nom_vols,
+                    npq,
+                    1.0,
+                )
+            )
+            nom_vs = float(volume_scales[rxn_idx])
+            if raw_nom != 0.0:
+                scales.append(jnp.asarray(nom_vs / raw_nom, dtype=dtype) * raw_curr)
             else:
-                anchor = -1
-                for j, (dim, _) in enumerate(r_comps):
-                    if dim == 2:
-                        anchor = j
-                        break
-                if anchor < 0:
-                    for j, (dim, _) in enumerate(r_comps):
-                        if dim == 3:
-                            anchor = j
-                            break
-                if anchor < 0:
-                    anchor = 0
-                scale = one
-                for j, (_, size) in enumerate(r_comps):
-                    if j != anchor:
-                        scale = scale / size
-                scales.append(scale)
-        elif len(p_indices) > 0:
-            prod_comp: str | None = None
-            uniform = True
-            for sp_idx in p_indices:
-                idx_i = int(sp_idx)
-                cname = species_comps[idx_i] if idx_i < len(species_comps) else ""
-                if not cname or cname not in comp_sizes_jax:
-                    uniform = False
-                    break
-                if prod_comp is None:
-                    prod_comp = cname
-                elif prod_comp != cname:
-                    uniform = False
-                    break
-            if uniform and prod_comp is not None:
-                scales.append(comp_sizes_jax[prod_comp])
-            else:
-                scales.append(one)
+                scales.append(jnp.asarray(nom_vs, dtype=dtype))
         else:
-            scales.append(one)
+            scales.append(raw_curr)
     return scales
 
 
@@ -2308,9 +2650,12 @@ def _compile_dynamic_rhs(
 
     obs_name_to_idx = {name: i for i, name in enumerate(group_names)}
     obs_id_to_idx = {}
+    obs_id_to_name = {}
     for obs in snapshot.get("observables", []):
-        if "id" in obs and "name" in obs and obs["name"] in obs_name_to_idx:
-            obs_id_to_idx[obs["id"]] = obs_name_to_idx[obs["name"]]
+        if "id" in obs and "name" in obs:
+            obs_id_to_name[obs["id"]] = obs["name"]
+            if obs["name"] in obs_name_to_idx:
+                obs_id_to_idx[obs["id"]] = obs_name_to_idx[obs["name"]]
 
     params_jax = _resolve_params_jax(
         snapshot,
@@ -2338,6 +2683,7 @@ def _compile_dynamic_rhs(
             rules_by_name[lbl] = r
 
     reaction_rules = data.get("reaction_rules", [])
+    reaction_rate_laws = data.get("reaction_rate_laws", [])
     reaction_factors = data.get("reaction_factors", [1.0] * n_reactions)
     effective_stat_factors = data.get("effective_stat_factors")
     volume_scales = data.get("volume_scales")
@@ -2347,6 +2693,7 @@ def _compile_dynamic_rhs(
     )
     is_dynamic = functional | time_dependent
 
+    comp_vols_need_runtime_eval = _compartment_vols_dynamic_in_time_or_obs(data)
     dynamic_vol_scales = (
         _compute_dynamic_volume_scales_jax(
             data,
@@ -2358,7 +2705,7 @@ def _compile_dynamic_rhs(
             n_reactions,
             initial_state.dtype,
         )
-        if custom_parameters is not None
+        if custom_parameters is not None and not comp_vols_need_runtime_eval
         else None
     )
 
@@ -2372,25 +2719,66 @@ def _compile_dynamic_rhs(
         change_stoichiometry, dtype=initial_state.dtype
     )
 
-    # Pre-extract expressions, reactant index lists, and effective stat*volume factors
+    # Pre-extract expressions, reactant index lists, local scopes/counts,
+    # and effective stat*volume factors.
     rxn_exprs = []
     rxn_stat_factors = []
+    rxn_base_stat_factors = []
+    rxn_is_special_flags = []
+    rxn_authored_total_flags = []
+    rxn_local_scopes: list[Dict[str, Any]] = []
+    rxn_local_counts: list[Dict[str, float]] = []
     rxn_reactant_indices: list[list[int]] = []
     one_scalar = jnp.asarray(1.0, dtype=initial_state.dtype)
+
+    def _base_stat_for_rxn(
+        rxn_idx: int, r_factor: float, authored_total_rate: bool, has_special: bool
+    ) -> Any:
+        if has_special:
+            return (
+                one_scalar
+                if authored_total_rate
+                else jnp.asarray(r_factor, dtype=initial_state.dtype)
+            )
+        if bool(absolute_flux[rxn_idx]) or bool(total_rate[rxn_idx]):
+            return one_scalar
+        nom_v = (
+            float(volume_scales[rxn_idx])
+            if volume_scales is not None and rxn_idx < len(volume_scales)
+            else 1.0
+        )
+        if (
+            effective_stat_factors is not None
+            and rxn_idx < len(effective_stat_factors)
+            and nom_v != 0.0
+        ):
+            return jnp.asarray(
+                float(effective_stat_factors[rxn_idx]) / nom_v,
+                dtype=initial_state.dtype,
+            )
+        return jnp.asarray(r_factor, dtype=initial_state.dtype)
+
     for rxn_idx in range(n_reactions):
         start = int(reactant_offsets[rxn_idx])
         end = int(reactant_offsets[rxn_idx + 1])
         rxn_reactant_indices.append([int(x) for x in reactant_species[start:end]])
 
         r_name = reaction_rules[rxn_idx] if rxn_idx < len(reaction_rules) else ""
-        if r_name.startswith("_reverse__"):
-            base_name = r_name[len("_reverse__") :]
-            rule = rules_by_name.get(base_name, {})
-            expr = rule.get("reverse", {}).get("rate", {}).get("expression")
-        else:
-            rule = rules_by_name.get(r_name, {})
-            expr = rule.get("forward", {}).get("rate", {}).get("expression")
+        rule, is_rev = _lookup_snapshot_rule(r_name, rules_by_name)
+        dir_dict = rule.get("reverse" if is_rev else "forward", {})
+        expr = dir_dict.get("rate", {}).get("expression")
         rxn_exprs.append(expr)
+
+        scope_map: Dict[str, Any] = {}
+        for scope_entry in dir_dict.get("local_scopes", []):
+            sname = scope_entry.get("name")
+            if isinstance(sname, str) and sname:
+                scope_map[sname] = ("__bng_local_scope__", sname)
+        rxn_local_scopes.append(scope_map)
+        raw_rl = (
+            reaction_rate_laws[rxn_idx] if rxn_idx < len(reaction_rate_laws) else ""
+        )
+        rxn_local_counts.append(_parse_local_rate_bindings(raw_rl))
 
         r_factor = (
             float(reaction_factors[rxn_idx]) if rxn_idx < len(reaction_factors) else 1.0
@@ -2399,32 +2787,26 @@ def _compile_dynamic_rhs(
             isinstance(m, dict) and m.get("kind") == "total_rate"
             for m in rule.get("modifiers", [])
         )
+        has_special = _has_special_rate_law_expr(expr, functions_by_id)
+        rxn_is_special_flags.append(has_special)
+        rxn_authored_total_flags.append(authored_total_rate)
+
+        base_stat = _base_stat_for_rxn(
+            rxn_idx, r_factor, authored_total_rate, has_special
+        )
+        rxn_base_stat_factors.append(base_stat)
+
         if dynamic_vol_scales is not None:
             dyn_v = dynamic_vol_scales[rxn_idx]
-            if _has_special_rate_law_expr(expr, functions_by_id):
+            if bool(absolute_flux[rxn_idx]) or bool(total_rate[rxn_idx]):
                 stat_f = (
                     one_scalar
-                    if authored_total_rate
-                    else jnp.asarray(r_factor, dtype=initial_state.dtype) * dyn_v
+                    if (not has_special or authored_total_rate)
+                    else base_stat * dyn_v
                 )
-            elif bool(absolute_flux[rxn_idx]) or bool(total_rate[rxn_idx]):
-                stat_f = one_scalar
             else:
-                nom_v = (
-                    float(volume_scales[rxn_idx])
-                    if volume_scales is not None and rxn_idx < len(volume_scales)
-                    else 1.0
-                )
-                if (
-                    effective_stat_factors is not None
-                    and rxn_idx < len(effective_stat_factors)
-                    and nom_v != 0.0
-                ):
-                    base_stat = float(effective_stat_factors[rxn_idx]) / nom_v
-                else:
-                    base_stat = r_factor
-                stat_f = jnp.asarray(base_stat, dtype=initial_state.dtype) * dyn_v
-        elif _has_special_rate_law_expr(expr, functions_by_id):
+                stat_f = base_stat * dyn_v
+        elif has_special:
             v_scale = (
                 float(volume_scales[rxn_idx])
                 if volume_scales is not None and rxn_idx < len(volume_scales)
@@ -2508,11 +2890,14 @@ def _compile_dynamic_rhs(
         if state.ndim != 1 or state.shape[0] != n_species:
             raise ValueError("state length must match generated network species count")
 
-        reactant_values = jnp.where(
-            reactant_mask_jax,
-            state[reactants_jax],
-            jnp.ones((), dtype=state.dtype),
-        )
+        if n_species == 0:
+            reactant_values = jnp.ones(reactant_mask_jax.shape, dtype=state.dtype)
+        else:
+            reactant_values = jnp.where(
+                reactant_mask_jax,
+                state[reactants_jax],
+                jnp.ones((), dtype=state.dtype),
+            )
         mass_action_factors = jnp.prod(reactant_values, axis=1)
 
         if n_groups > 0:
@@ -2537,19 +2922,52 @@ def _compile_dynamic_rhs(
                             obs_id_to_idx,
                             obs_name_to_idx,
                             state.dtype,
+                            obs_id_to_name=obs_id_to_name,
                         ),
                         dtype=state.dtype,
                     )
         else:
             eval_params = params_jax
 
+        runtime_dyn_vols = (
+            _compute_dynamic_volume_scales_jax(
+                data,
+                eval_params,
+                reactant_offsets,
+                reactant_species,
+                product_offsets,
+                product_species,
+                n_reactions,
+                state.dtype,
+                time=time,
+                obs_values=obs_values,
+                obs_id_to_idx=obs_id_to_idx,
+                obs_name_to_idx=obs_name_to_idx,
+            )
+            if comp_vols_need_runtime_eval
+            else None
+        )
+
         rate_list = []
         for i in range(n_reactions):
+            stat_f_i = stat_factors_jax[i]
+            if runtime_dyn_vols is not None:
+                dyn_v_i = runtime_dyn_vols[i]
+                if bool(absolute_flux[i]) or bool(total_rate[i]):
+                    stat_f_i = (
+                        one_scalar
+                        if (not rxn_is_special_flags[i] or rxn_authored_total_flags[i])
+                        else rxn_base_stat_factors[i] * dyn_v_i
+                    )
+                else:
+                    stat_f_i = rxn_base_stat_factors[i] * dyn_v_i
             if (
                 is_dynamic[i]
                 or rxn_uses_dynamic_param[i]
                 or custom_parameters is not None
             ) and rxn_exprs[i] is not None:
+                loc_scopes = rxn_local_scopes[i] or None
+                loc_counts = rxn_local_counts[i] or None
                 if rxn_is_top_level_special[i]:
                     r_vals = [state[sp_i] for sp_i in rxn_reactant_indices[i]]
                     raw_val = _eval_expr(
@@ -2561,8 +2979,11 @@ def _compile_dynamic_rhs(
                         obs_id_to_idx,
                         obs_name_to_idx,
                         state.dtype,
+                        locals_dict=loc_scopes,
                         rxn_reactant_vals=r_vals,
                         top_level_special=True,
+                        local_counts=loc_counts,
+                        obs_id_to_name=obs_id_to_name,
                     )
                 elif rxn_is_compound_implicit[i]:
                     r_vals = [state[sp_i] for sp_i in rxn_reactant_indices[i]]
@@ -2577,6 +2998,9 @@ def _compile_dynamic_rhs(
                         state.dtype,
                         rxn_reactant_vals=r_vals,
                         mass_action_factor=mass_action_factors[i],
+                        locals_dict=loc_scopes,
+                        local_counts=loc_counts,
+                        obs_id_to_name=obs_id_to_name,
                     )
                     if not consumed:
                         raw_val = raw_val * mass_action_factors[i]
@@ -2590,10 +3014,29 @@ def _compile_dynamic_rhs(
                         obs_id_to_idx,
                         obs_name_to_idx,
                         state.dtype,
+                        locals_dict=loc_scopes,
                         rxn_reactant_vals=None,
                         top_level_special=False,
+                        local_counts=loc_counts,
+                        obs_id_to_name=obs_id_to_name,
                     )
-                rate_val = stat_factors_jax[i] * raw_val
+                rate_val = stat_f_i * raw_val
+            elif runtime_dyn_vols is not None:
+                nom_v_i = (
+                    float(volume_scales[i])
+                    if volume_scales is not None and i < len(volume_scales)
+                    else 1.0
+                )
+                if (
+                    nom_v_i != 0.0
+                    and not bool(absolute_flux[i])
+                    and not bool(total_rate[i])
+                ):
+                    rate_val = rate_constants_jax[i] * (
+                        runtime_dyn_vols[i] / jnp.asarray(nom_v_i, dtype=state.dtype)
+                    )
+                else:
+                    rate_val = rate_constants_jax[i]
             else:
                 rate_val = rate_constants_jax[i]
             rate_list.append(rate_val)
@@ -2608,6 +3051,8 @@ def _compile_dynamic_rhs(
             jnp.ones_like(mass_action_factors),
             mass_action_factors,
         )
+        if n_species == 0 or not change_species:
+            return jnp.zeros((n_species,), dtype=state.dtype)
         derivative = (
             jnp.zeros((n_species,), dtype=state.dtype)
             .at[change_species_jax]
@@ -2637,6 +3082,7 @@ def _compile_rhs_from_data(
         or np.any(time_dependent)
         or custom_parameters is not None
         or has_dynamic_params
+        or _compartment_vols_dynamic_in_time_or_obs(data)
     ):
         return _compile_dynamic_rhs(
             data,

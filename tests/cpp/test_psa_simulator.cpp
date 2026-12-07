@@ -371,3 +371,125 @@ end reaction rules
     const double exact = 100000.0 * (1.0 - std::exp(-2.0));
     CHECK(mean == Catch::Approx(exact).margin(5000.0));
 }
+
+TEST_CASE("PsaSimulator treats explicit-substrate MM and Hill on bimolecular rules as complete fluxes",
+          "[PsaSimulator][MM][Hill]") {
+    const auto runMean = [](const std::string& rateLaw, double eInit = 50.0) {
+        auto model = bng::parser::parseModel(
+            "begin model\n"
+            "begin parameters\n"
+            "  kcat 1.0\n"
+            "  Km 10.0\n"
+            "end parameters\n"
+            "begin molecule types\n"
+            "  S()\n"
+            "  E()\n"
+            "  P()\n"
+            "end molecule types\n"
+            "begin seed species\n"
+            "  S() 100\n"
+            "  E() " + std::to_string(eInit) + "\n"
+            "  P() 0\n"
+            "end seed species\n"
+            "begin observables\n"
+            "  Molecules S_obs S()\n"
+            "  Molecules E_obs E()\n"
+            "  Molecules P_obs P()\n"
+            "end observables\n"
+            "begin reaction rules\n"
+            "  S() + E() -> P() + E() " + rateLaw + "\n"
+            "end reaction rules\n"
+            "end model\n");
+        REQUIRE(model != nullptr);
+        bng::engine::NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        bng::engine::PsaSimulator psa(*model, network);
+        bng::engine::OdeOptions psaOpts;
+        psaOpts.method = "psa";
+        psaOpts.tEnd = 1.0;
+        psaOpts.nSteps = 4;
+
+        double psaTotal = 0.0;
+        constexpr std::size_t runs = 40;
+        for (std::size_t s = 1; s <= runs; ++s) {
+            psaOpts.seed = static_cast<unsigned int>(s);
+            psaTotal += psa.simulate(psaOpts, 0.0).observables.back()[2];
+        }
+        bng::engine::OdeIntegrator ode(*model, network);
+        bng::engine::OdeOptions odeOpts;
+        odeOpts.method = (eInit == 0.0) ? "ssa" : "cvode";
+        odeOpts.tEnd = 1.0;
+        odeOpts.nSteps = 4;
+        odeOpts.seed = 1;
+        const double refP = ode.integrate(odeOpts).observables.back()[2];
+        return std::pair<double, double>{psaTotal / runs, refP};
+    };
+
+    const auto [mm4Psa, mm4Ode] = runMean("MM(kcat, Km, S_obs, E_obs)");
+    CHECK(mm4Ode < 45.0);
+    CHECK(mm4Psa == Catch::Approx(mm4Ode).margin(4.0));
+
+    const auto [mm3Psa, mm3Ode] = runMean("MM(50.0, Km, S_obs)");
+    CHECK(mm3Ode < 50.0);
+    CHECK(mm3Psa == Catch::Approx(mm3Ode).margin(4.0));
+
+    const auto [hill4Psa, hill4Ode] = runMean("Hill(50.0, Km, 2, S_obs)");
+    CHECK(hill4Ode < 55.0);
+    CHECK(hill4Psa == Catch::Approx(hill4Ode).margin(4.0));
+
+    // When catalyst E is absent, discrete availability gating keeps SSA and PSA propensity at 0.
+    const auto [zeroEPsa, zeroESsa] = runMean("Hill(50.0, Km, 2, S_obs)", 0.0);
+    CHECK(zeroESsa == 0.0);
+    CHECK(zeroEPsa == 0.0);
+}
+
+TEST_CASE("PsaSimulator expands user-defined functions wrapping Sat, MM, or Hill",
+          "[PsaSimulator][Functions]") {
+    auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin parameters
+  kcat 1.0
+  Km 10.0
+end parameters
+begin molecule types
+  S()
+  P()
+end molecule types
+begin seed species
+  S() 100
+  P() 0
+end seed species
+begin observables
+  Molecules P_obs P()
+end observables
+begin functions
+  my_sat() = Sat(kcat, Km)
+end functions
+begin reaction rules
+  S() -> P() my_sat()
+end reaction rules
+end model
+)BNGL");
+    REQUIRE(model != nullptr);
+    bng::engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+    bng::engine::OdeIntegrator ode(*model, network);
+    bng::engine::OdeOptions odeOpts;
+    odeOpts.method = "cvode";
+    odeOpts.tEnd = 10.0;
+    odeOpts.nSteps = 4;
+    const double odeP = ode.integrate(odeOpts).observables.back()[0];
+
+    bng::engine::PsaSimulator psa(*model, network);
+    bng::engine::OdeOptions psaOpts;
+    psaOpts.method = "psa";
+    psaOpts.tEnd = 10.0;
+    psaOpts.nSteps = 4;
+    double psaSum = 0.0;
+    constexpr std::size_t runs = 40;
+    for (std::size_t s = 1; s <= runs; ++s) {
+        psaOpts.seed = static_cast<unsigned int>(s);
+        psaSum += psa.simulate(psaOpts, 0.0).observables.back()[0];
+    }
+    CHECK((psaSum / runs) == Catch::Approx(odeP).margin(2.0));
+}

@@ -754,6 +754,10 @@ _ALLOWED_MEX_FUNCS = frozenset(
         "Not",
         "Eq",
         "Ne",
+        "Lt",
+        "Le",
+        "Gt",
+        "Ge",
         "_bng_cond",
         "_bng_eq",
         "_bng_ne",
@@ -889,6 +893,101 @@ def _safe_parse_mex_expr(expr: str, local_dict: Dict[str, object]) -> sp.Expr:
             f"Disallowed syntax construct in mathematical expression: {type(node).__name__}"
         )
 
+    class _NormalizeCompareAST(ast.NodeTransformer):
+        _CMP_MAP = {
+            ast.Eq: "Eq",
+            ast.NotEq: "Ne",
+            ast.Lt: "Lt",
+            ast.LtE: "Le",
+            ast.Gt: "Gt",
+            ast.GtE: "Ge",
+        }
+        _BOOL_CALLS = frozenset({"And", "Or", "Not", "_bng_cond", "bng_truthy"})
+
+        def visit_in_bool_ctx(self, node: ast.AST) -> ast.AST:
+            if isinstance(node, ast.Compare):
+                return self._compare_to_sympy_bool(node)
+            if isinstance(node, ast.BoolOp):
+                fn = "And" if isinstance(node.op, ast.And) else "Or"
+                return ast.Call(
+                    func=ast.Name(id=fn, ctx=ast.Load()),
+                    args=[self.visit_in_bool_ctx(v) for v in node.values],
+                    keywords=[],
+                )
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                return ast.Call(
+                    func=ast.Name(id="Not", ctx=ast.Load()),
+                    args=[self.visit_in_bool_ctx(node.operand)],
+                    keywords=[],
+                )
+            return self.visit(node)
+
+        def _compare_to_sympy_bool(self, node: ast.Compare) -> ast.AST:
+            left_val = self.visit(node.left)
+            parts: list[ast.AST] = []
+            prev = left_val
+            for op, comp in zip(node.ops, node.comparators):
+                comp_val = self.visit(comp)
+                fn_name = self._CMP_MAP[type(op)]
+                parts.append(
+                    ast.Call(
+                        func=ast.Name(id=fn_name, ctx=ast.Load()),
+                        args=[prev, comp_val],
+                        keywords=[],
+                    )
+                )
+                prev = comp_val
+            if len(parts) == 1:
+                return parts[0]
+            return ast.Call(
+                func=ast.Name(id="And", ctx=ast.Load()),
+                args=parts,
+                keywords=[],
+            )
+
+        def visit_Compare(self, node: ast.Compare) -> ast.AST:
+            cond = self._compare_to_sympy_bool(node)
+            return ast.Call(
+                func=ast.Name(id="Piecewise", ctx=ast.Load()),
+                args=[
+                    ast.Tuple(
+                        elts=[ast.Constant(value=1), cond],
+                        ctx=ast.Load(),
+                    ),
+                    ast.Tuple(
+                        elts=[ast.Constant(value=0), ast.Constant(value=True)],
+                        ctx=ast.Load(),
+                    ),
+                ],
+                keywords=[],
+            )
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            if isinstance(node.func, ast.Name):
+                fname = node.func.id
+                if fname == "Piecewise":
+                    new_args: list[ast.AST] = []
+                    for arg in node.args:
+                        if isinstance(arg, ast.Tuple) and len(arg.elts) == 2:
+                            val_node = self.visit(arg.elts[0])
+                            cond_node = self.visit_in_bool_ctx(arg.elts[1])
+                            new_args.append(
+                                ast.Tuple(elts=[val_node, cond_node], ctx=ast.Load())
+                            )
+                        else:
+                            new_args.append(self.visit(arg))
+                    return ast.Call(func=node.func, args=new_args, keywords=[])
+                if fname in self._BOOL_CALLS:
+                    return ast.Call(
+                        func=node.func,
+                        args=[self.visit_in_bool_ctx(a) for a in node.args],
+                        keywords=[],
+                    )
+            return self.generic_visit(node)
+
+    tree = ast.fix_missing_locations(_NormalizeCompareAST().visit(tree))
+    text = ast.unparse(tree)
+
     global_dict: Dict[str, object] = {
         "__builtins__": {},
         "Symbol": sp.Symbol,
@@ -925,6 +1024,10 @@ def _math_local_dict(t: sp.Symbol) -> Dict[str, object]:
         "Not": sp.Not,
         "Eq": sp.Eq,
         "Ne": sp.Ne,
+        "Lt": sp.Lt,
+        "Le": sp.Le,
+        "Gt": sp.Gt,
+        "Ge": sp.Ge,
         "_bng_cond": _bng_cond,
         "_bng_eq": _bng_eq,
         "_bng_ne": _bng_ne,

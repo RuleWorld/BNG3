@@ -202,14 +202,37 @@ class BioNetGenModel:
         except Exception:
             volume_scales = None
             effective_stat_factors = None
-        if self.compartments and volume_scales is None:
+        has_unit_annotations = (
+            str(getattr(self._model, "options", {}).get("units", "off")).strip().lower()
+            != "off"
+            or bool(getattr(self._model, "unit_defaults", {}))
+            or bool(getattr(self._model, "unit_definitions", []))
+            or any(getattr(p, "unit", "") for p in self.parameters)
+            or any(getattr(c, "unit", "") for c in self.compartments)
+            or any(
+                getattr(s, "unit", "") for s in getattr(self._model, "seed_species", [])
+            )
+        )
+        if volume_scales is None and (self.compartments or has_unit_annotations):
+            from bionetgen.bngir import (
+                _EXACT_ITEM_UNIT,
+                _EXACT_SECOND_UNIT,
+                _build_model_unit_table,
+                _exact_unit_conversion_factor,
+                _infer_expr_exact_unit,
+                _model_number_per_quantity,
+                _parse_exact_unit,
+                _strip_and_bind_local_suffix,
+            )
+
             comp_dim = {c.name: int(c.dimension) for c in self.compartments}
             raw_comp_vol = {c.name: float(c.volume) for c in self.compartments}
             comp_vol = dict(raw_comp_vol)
             npq_opt = getattr(self._model, "options", {}).get("NumberPerQuantityUnit")
             if npq_opt is not None:
-                npq = float(npq_opt)
-                comp_vol = {k: v * npq for k, v in raw_comp_vol.items()}
+                npq_float = float(npq_opt)
+                comp_vol = {k: v * npq_float for k, v in raw_comp_vol.items()}
+
             species_comp: list[Optional[str]] = []
             for sname in network.species_names:
                 m_pre = re.match(r"^\$?@([A-Za-z_][A-Za-z0-9_]*)::?", sname.strip())
@@ -218,39 +241,142 @@ class BioNetGenModel:
                     continue
                 m_suf = re.search(r"@([A-Za-z_][A-Za-z0-9_]*)$", sname.strip())
                 species_comp.append(m_suf.group(1) if m_suf else None)
-            computed_scales: list[float] = []
-            for reactants, products in network.reaction_participants:
-                scale = 1.0
-                if reactants:
-                    r_geoms = []
-                    for idx in reactants:
-                        cname = species_comp[idx] if idx < len(species_comp) else None
-                        if cname and cname in comp_dim:
-                            r_geoms.append((comp_dim[cname], comp_vol[cname]))
-                    if len(r_geoms) > 1:
-                        anchor = next(
-                            (i for i, (d, _) in enumerate(r_geoms) if d == 2),
-                            None,
-                        )
-                        if anchor is None:
-                            anchor = next(
-                                (i for i, (d, _) in enumerate(r_geoms) if d == 3),
-                                0,
+
+            unit_table: dict[str, Any] = {}
+            model_npq = None
+            comp_units_map: dict[str, Any] = {}
+            param_units_map: dict[str, Any] = {}
+            param_exprs_map: dict[str, str] = {}
+            zero_arg_fn_bodies: dict[str, str] = {}
+            if has_unit_annotations:
+                try:
+                    unit_table = _build_model_unit_table(self)
+                    model_npq = _model_number_per_quantity(self)
+                    unit_defaults = getattr(self._model, "unit_defaults", {}) or {}
+                    for c in self.compartments:
+                        raw_cu = str(getattr(c, "unit", "") or "").strip()
+                        if not raw_cu:
+                            role = (
+                                "areaUnits"
+                                if int(c.dimension) == 2
+                                and "areaUnits" in unit_defaults
+                                else (
+                                    "lengthUnits"
+                                    if int(c.dimension) == 1
+                                    and "lengthUnits" in unit_defaults
+                                    else "volumeUnits"
+                                )
                             )
-                        for i, (_, vol) in enumerate(r_geoms):
-                            if i != anchor and vol > 0.0:
-                                scale /= vol
-                elif products:
-                    p_comps = [
-                        species_comp[idx] if idx < len(species_comp) else None
-                        for idx in products
-                    ]
-                    if (
-                        p_comps
-                        and all(c and c == p_comps[0] for c in p_comps)
-                        and p_comps[0] in raw_comp_vol
-                    ):
-                        scale = raw_comp_vol[p_comps[0]]
+                            raw_cu = str(unit_defaults.get(role, "") or "").strip()
+                        comp_units_map[c.name] = (
+                            _parse_exact_unit(raw_cu, unit_table) if raw_cu else None
+                        )
+                    for p in self._model.parameters:
+                        raw_pu = str(getattr(p, "unit", "") or "").strip()
+                        param_units_map[p.name] = (
+                            _parse_exact_unit(raw_pu, unit_table) if raw_pu else None
+                        )
+                        param_exprs_map[p.name] = p.expression.to_string()
+                    for fn in self._model.functions:
+                        if not fn.args:
+                            zero_arg_fn_bodies[fn.name] = fn.expression.to_string()
+                except Exception:
+                    unit_table = {}
+
+            computed_scales: list[float] = []
+            for rxn_idx, (reactants, products) in enumerate(
+                network.reaction_participants
+            ):
+                scale: Optional[float] = None
+                if (
+                    has_unit_annotations
+                    and unit_table
+                    and rate_laws is not None
+                    and rxn_idx < len(rate_laws)
+                ):
+                    try:
+                        clean_rate = _strip_and_bind_local_suffix(rate_laws[rxn_idx])
+                        inferred_u = _infer_expr_exact_unit(
+                            clean_rate,
+                            param_units_map,
+                            param_exprs_map,
+                            zero_arg_fn_bodies,
+                        )
+                    except Exception:
+                        inferred_u = None
+                    if inferred_u is not None:
+                        try:
+                            exp_sub = 1 - len(reactants)
+                            target_unit = _EXACT_ITEM_UNIT.power(exp_sub).mul(
+                                _EXACT_SECOND_UNIT.power(-1), 1
+                            )
+                            if inferred_u.length == 0:
+                                scale = float(
+                                    _exact_unit_conversion_factor(
+                                        inferred_u, target_unit, model_npq
+                                    )
+                                )
+                            else:
+                                rxn_comps = {
+                                    species_comp[i]
+                                    for i in (reactants or products)
+                                    if i < len(species_comp) and species_comp[i]
+                                }
+                                if len(rxn_comps) == 1:
+                                    cname = next(iter(rxn_comps))
+                                    comp_u = comp_units_map.get(cname)
+                                    c_vol = raw_comp_vol.get(cname)
+                                    if (
+                                        comp_u is not None
+                                        and c_vol is not None
+                                        and c_vol > 0.0
+                                    ):
+                                        adjusted = inferred_u.mul(
+                                            comp_u.power(exp_sub), 1
+                                        )
+                                        conv = float(
+                                            _exact_unit_conversion_factor(
+                                                adjusted, target_unit, model_npq
+                                            )
+                                        )
+                                        scale = (c_vol**exp_sub) * conv
+                        except Exception:
+                            scale = None
+
+                if scale is None:
+                    scale = 1.0
+                    if reactants:
+                        r_geoms = []
+                        for idx in reactants:
+                            cname = (
+                                species_comp[idx] if idx < len(species_comp) else None
+                            )
+                            if cname and cname in comp_dim:
+                                r_geoms.append((comp_dim[cname], comp_vol[cname]))
+                        if len(r_geoms) > 1:
+                            anchor = next(
+                                (i for i, (d, _) in enumerate(r_geoms) if d == 2),
+                                None,
+                            )
+                            if anchor is None:
+                                anchor = next(
+                                    (i for i, (d, _) in enumerate(r_geoms) if d == 3),
+                                    0,
+                                )
+                            for i, (_, vol) in enumerate(r_geoms):
+                                if i != anchor and vol > 0.0:
+                                    scale /= vol
+                    elif products:
+                        p_comps = [
+                            species_comp[idx] if idx < len(species_comp) else None
+                            for idx in products
+                        ]
+                        if (
+                            p_comps
+                            and all(c and c == p_comps[0] for c in p_comps)
+                            and p_comps[0] in raw_comp_vol
+                        ):
+                            scale = raw_comp_vol[p_comps[0]]
                 computed_scales.append(scale)
             volume_scales = computed_scales
 
@@ -338,7 +464,7 @@ class BioNetGenModel:
                 return "time_dependent"
             base_key = (
                 raw_rname[len("_reverse__") :]
-                if raw_rname.startswith("_reverse__")
+                if raw_rname not in rules_by_key and raw_rname.startswith("_reverse__")
                 else raw_rname
             )
             origin_rule = rules_by_key.get(base_key)
@@ -383,7 +509,7 @@ class BioNetGenModel:
                 if rule_names is not None and index < len(rule_names)
                 else ""
             )
-            if raw_rname.startswith("_reverse__"):
+            if raw_rname not in rule_labels and raw_rname.startswith("_reverse__"):
                 base_rname = raw_rname[len("_reverse__") :]
                 rname = f"_reverse__{rule_labels.get(base_rname, base_rname)}"
             else:

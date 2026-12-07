@@ -4124,6 +4124,7 @@ class SBMLParser:
         if not normalized:
             return normalized
         mapping: Dict[str, str] = {}
+        claimed: Set[str] = set()
         # Fast path: extract identifiers occurring in ``normalized`` once and
         # check only those keys against the supplied alias maps.
         present_runs = {
@@ -4140,18 +4141,24 @@ class SBMLParser:
                 continue
             if len(aliases) > len(present_all) * 2:
                 for token in present_all:
+                    if token in claimed:
+                        continue
                     canonical = aliases.get(token)
                     if canonical is None:
                         continue
                     canonical = str(canonical).strip()
-                    if canonical and token != canonical:
-                        mapping.setdefault(token, canonical)
+                    if canonical:
+                        claimed.add(token)
+                        if token != canonical:
+                            mapping[token] = canonical
             else:
                 for alias, canonical in aliases.items():
                     alias = str(alias or "").strip()
                     canonical = str(canonical or "").strip()
-                    if alias and canonical and alias != canonical:
-                        mapping.setdefault(alias, canonical)
+                    if alias and canonical and alias not in claimed:
+                        claimed.add(alias)
+                        if alias != canonical:
+                            mapping[alias] = canonical
         if mapping:
             # Longest alternative first. The trailing lookahead already makes
             # the match unambiguous, but ordering by length keeps the engine from

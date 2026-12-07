@@ -103,7 +103,9 @@ std::vector<double> batchOutputTimesDouble(const BatchSsaOptions& options) {
         ? (options.tEnd - options.tStart) / static_cast<double>(options.nSteps)
         : 0.0;
     for (std::size_t i = 0; i < numPoints; ++i) {
-        times[i] = options.tStart + static_cast<double>(i) * step;
+        times[i] = (i == numPoints - 1 && options.nSteps > 0)
+            ? options.tEnd
+            : (options.tStart + static_cast<double>(i) * step);
     }
     return times;
 }
@@ -835,6 +837,97 @@ struct BatchVmCompiler {
                     const uint32_t jmpKmBranchDone = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzKmNotZero].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackKm;
+                    // If Km > 0, normalize by M = max(Km, St, Et) so bHat^2 + 4*sHat*kHat
+                    // never overflows float32 when Km, St, or Et are large.
+                    compileExpr(expr.arguments[1]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzKmNotPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    // Km > 0: if St <= 0 || Et <= 0 -> 0
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzPosStNonPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[3]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzPosEtNonPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    auto emitM = [&]() {
+                        compileExpr(expr.arguments[1]);
+                        compileExpr(expr.arguments[2]);
+                        compileExpr(expr.arguments[3]);
+                        emitOp(kBatchVmMax, -1);
+                        emitOp(kBatchVmMax, -1);
+                    };
+                    auto emitSHat = [&]() {
+                        compileExpr(expr.arguments[2]);
+                        emitM();
+                        emitOp(kBatchVmDiv, -1);
+                    };
+                    auto emitEHat = [&]() {
+                        compileExpr(expr.arguments[3]);
+                        emitM();
+                        emitOp(kBatchVmDiv, -1);
+                    };
+                    auto emitKHat = [&]() {
+                        compileExpr(expr.arguments[1]);
+                        emitM();
+                        emitOp(kBatchVmDiv, -1);
+                    };
+                    auto emitSigma = [&]() {
+                        // sigma = sHat + eHat + kHat + sqrt((sHat - kHat - eHat)^2 + 4*sHat*kHat)
+                        emitSHat();
+                        emitEHat();
+                        emitOp(kBatchVmAdd, -1);
+                        emitKHat();
+                        emitOp(kBatchVmAdd, -1);
+                        emitSHat();
+                        emitKHat();
+                        emitOp(kBatchVmSub, -1);
+                        emitEHat();
+                        emitOp(kBatchVmSub, -1);
+                        emitConst(2.0);
+                        emitOp(kBatchVmPow, -1);
+                        emitConst(4.0);
+                        emitSHat();
+                        emitOp(kBatchVmMul, -1);
+                        emitKHat();
+                        emitOp(kBatchVmMul, -1);
+                        emitOp(kBatchVmAdd, -1);
+                        emitOp(kBatchVmSqrt, 0);
+                        emitOp(kBatchVmAdd, -1);
+                    };
+
+                    // rate = (2 / sigma) * (kcat * (max(St, Et) / M)) * min(St, Et)
+                    emitConst(2.0);
+                    emitSigma();
+                    emitOp(kBatchVmDiv, -1);
+                    compileExpr(expr.arguments[0]);
+                    compileExpr(expr.arguments[2]);
+                    compileExpr(expr.arguments[3]);
+                    emitOp(kBatchVmMax, -1);
+                    emitM();
+                    emitOp(kBatchVmDiv, -1);
+                    emitOp(kBatchVmMul, -1);
+                    emitOp(kBatchVmMul, -1);
+                    compileExpr(expr.arguments[2]);
+                    compileExpr(expr.arguments[3]);
+                    emitOp(kBatchVmMin, -1);
+                    emitOp(kBatchVmMul, -1);
+                    const uint32_t jmpKmPosDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    const uint32_t kmPosZeroPc = static_cast<uint32_t>(out.size()) - baseOffset;
+                    out[baseOffset + jzPosStNonPos].index = kmPosZeroPc;
+                    out[baseOffset + jzPosEtNonPos].index = kmPosZeroPc;
+                    curStack = stackKm;
+                    emitConst(0.0);
+                    const uint32_t jmpKmPosZeroDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    // Km < 0 fallback
+                    out[baseOffset + jzKmNotPos].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackKm;
                     auto emitB = [&]() {
                         compileExpr(expr.arguments[2]);
                         compileExpr(expr.arguments[1]);
@@ -901,6 +994,8 @@ struct BatchVmCompiler {
                     emitConst(0.0);
                     const uint32_t endMmPc = static_cast<uint32_t>(out.size()) - baseOffset;
                     out[baseOffset + jmpDen].index = endMmPc;
+                    out[baseOffset + jmpKmPosDone].index = endMmPc;
+                    out[baseOffset + jmpKmPosZeroDone].index = endMmPc;
                     out[baseOffset + jmpKmZeroDone].index = endMmPc;
                     out[baseOffset + jmpKmBranchDone].index = endMmPc;
                     return;
@@ -1294,10 +1389,15 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
                         srcStep = 0;
                     } else {
                         const double gridTime = metrics.timePointsDouble[step];
-                        while (srcStep + 1 < res.observables.size() &&
-                               srcStep + 1 < res.timePoints.size() &&
-                               res.timePoints[srcStep + 1] <= gridTime + timeTol) {
-                            ++srcStep;
+                        if (gridTime <= options.tStart && step < res.timePoints.size() &&
+                            res.timePoints[step] == options.tStart) {
+                            srcStep = std::min(step, res.observables.size() - 1);
+                        } else {
+                            while (srcStep + 1 < res.observables.size() &&
+                                   srcStep + 1 < res.timePoints.size() &&
+                                   res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                                ++srcStep;
+                            }
                         }
                     }
                     const std::size_t rowOffset = step * numObs;
@@ -1468,10 +1568,15 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
                                 srcStep = 0;
                             } else {
                                 const double gridTime = metrics.timePointsDouble[step];
-                                while (srcStep + 1 < res.observables.size() &&
-                                       srcStep + 1 < res.timePoints.size() &&
-                                       res.timePoints[srcStep + 1] <= gridTime + timeTol) {
-                                    ++srcStep;
+                                if (gridTime <= options.tStart && step < res.timePoints.size() &&
+                                    res.timePoints[step] == options.tStart) {
+                                    srcStep = std::min(step, res.observables.size() - 1);
+                                } else {
+                                    while (srcStep + 1 < res.observables.size() &&
+                                           srcStep + 1 < res.timePoints.size() &&
+                                           res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                                        ++srcStep;
+                                    }
                                 }
                             }
                             const std::size_t rowOffset = step * numObs;

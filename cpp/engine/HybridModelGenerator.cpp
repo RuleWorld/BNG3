@@ -973,16 +973,10 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
                     }
                 }
             }
-            if (expr.kind() == ast::ExpressionKind::ObservableRef) {
-                std::vector<ast::Expression> newArgs;
-                newArgs.reserve(args.size());
-                for (const auto& arg : args) {
-                    newArgs.push_back(self(self, arg, scopeToSpecies, substituted, depth + 1));
-                }
-                return ast::Expression::observableRef(fnName, std::move(newArgs));
-            }
             // Scoped user function call: f(x, ...) where at least one argument
-            // binds to a concrete population species pattern.
+            // binds to a concrete population species pattern. Check before
+            // returning ObservableRef because BNGAstVisitor parses user function
+            // calls as ObservableRef nodes.
             for (const auto& modelFn : model_.getFunctions()) {
                 if (modelFn.getName() != fnName ||
                     modelFn.getArgs().size() != args.size() ||
@@ -1050,6 +1044,9 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
             newArgs.reserve(args.size());
             for (const auto& arg : args) {
                 newArgs.push_back(self(self, arg, scopeToSpecies, substituted, depth + 1));
+            }
+            if (expr.kind() == ast::ExpressionKind::ObservableRef) {
+                return ast::Expression::observableRef(fnName, std::move(newArgs));
             }
             return ast::Expression::function(fnName, std::move(newArgs));
         }
@@ -1297,23 +1294,32 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
                     }
                 }
             }
-            if (!boundPopScopes.empty() && !childRule.getRates().empty()) {
+            if (!boundPopScopes.empty()) {
                 bool substituted = false;
-                const ast::Expression specialized = specializeScopedExpression(
-                    specializeScopedExpression,
-                    childRule.getRates()[0],
-                    boundPopScopes,
-                    substituted,
-                    0);
-                if (substituted) {
-                    for (auto& prodStr : updatedProducts) {
-                        const auto parsed = splitLeadingScopePrefix(prodStr);
-                        if (!parsed.name.empty() &&
-                            boundPopScopes.count(parsed.name) != 0 &&
-                            !exprMentionsIdentifier(specialized, parsed.name)) {
-                            prodStr = parsed.remainder;
-                        }
+                std::optional<ast::Expression> specializedOpt;
+                if (!childRule.getRates().empty()) {
+                    const ast::Expression specialized = specializeScopedExpression(
+                        specializeScopedExpression,
+                        childRule.getRates()[0],
+                        boundPopScopes,
+                        substituted,
+                        0);
+                    if (substituted) {
+                        specializedOpt = specialized;
                     }
+                }
+                for (auto& prodStr : updatedProducts) {
+                    const auto parsed = splitLeadingScopePrefix(prodStr);
+                    if (!parsed.name.empty() &&
+                        boundPopScopes.count(parsed.name) != 0 &&
+                        (!specializedOpt.has_value() ||
+                         !exprMentionsIdentifier(*specializedOpt, parsed.name))) {
+                        prodStr = parsed.remainder;
+                    }
+                }
+                std::vector<ast::Expression> newRates = childRule.getRates();
+                if (substituted && specializedOpt.has_value()) {
+                    const ast::Expression& specialized = *specializedOpt;
                     std::vector<std::string> remainingScopes;
                     std::set<std::string> remainingScopeSet;
                     auto collectRemainingScope = [&](const std::string& patStr) {
@@ -1330,7 +1336,7 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
                     std::string baseRule = childRule.getRuleName();
                     const auto cut = baseRule.rfind("_v");
                     if (cut != std::string::npos) baseRule = baseRule.substr(0, cut);
-                    std::vector<ast::Expression> newRates;
+                    newRates.clear();
                     if (remainingScopes.empty() && exprCanLiveInParameters(specialized, model_)) {
                         std::string derivedName;
                         for (int suffix = 1;; ++suffix) {
@@ -1360,30 +1366,30 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
                     for (std::size_t ri = 1; ri < childRule.getRates().size(); ++ri) {
                         newRates.push_back(childRule.getRates()[ri]);
                     }
-                    ast::ReactionRule specializedRule(
-                        childRule.getRuleName(),
-                        childRule.getLabel(),
-                        std::move(updatedReactants),
-                        std::move(updatedProducts),
-                        std::move(newRates),
-                        childRule.getModifiers(),
-                        childRule.isBidirectional(),
-                        childRule.getReactantPatterns(),
-                        childRule.getProductPatterns());
-                    bool stillScoped = false;
-                    for (const auto& rStr : specializedRule.getReactants()) {
-                        if (!splitLeadingScopePrefix(rStr).name.empty()) stillScoped = true;
-                    }
-                    specializedRule.setHasScopePrefix(stillScoped);
-                    if (childRule.getDelayExpression()) {
-                        specializedRule.setDelay(*childRule.getDelayExpression(),
-                                                 childRule.isNonConsuming());
-                    }
-                    if (childRule.hasDrivingWork()) {
-                        specializedRule.setDrivingWorkExpression(childRule.drivingWorkExpression());
-                    }
-                    childRule = std::move(specializedRule);
                 }
+                ast::ReactionRule specializedRule(
+                    childRule.getRuleName(),
+                    childRule.getLabel(),
+                    std::move(updatedReactants),
+                    std::move(updatedProducts),
+                    std::move(newRates),
+                    childRule.getModifiers(),
+                    childRule.isBidirectional(),
+                    childRule.getReactantPatterns(),
+                    childRule.getProductPatterns());
+                bool stillScoped = false;
+                for (const auto& rStr : specializedRule.getReactants()) {
+                    if (!splitLeadingScopePrefix(rStr).name.empty()) stillScoped = true;
+                }
+                specializedRule.setHasScopePrefix(stillScoped);
+                if (childRule.getDelayExpression()) {
+                    specializedRule.setDelay(*childRule.getDelayExpression(),
+                                             childRule.isNonConsuming());
+                }
+                if (childRule.hasDrivingWork()) {
+                    specializedRule.setDrivingWorkExpression(childRule.drivingWorkExpression());
+                }
+                childRule = std::move(specializedRule);
             }
             hybridModel.addReactionRule(std::move(childRule));
             ++ruleCount;

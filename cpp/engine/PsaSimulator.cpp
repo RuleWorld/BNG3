@@ -898,7 +898,9 @@ void PsaSimulator::compile() {
                 } catch (...) {}
             }
             if (prefactorCandidate.has_value()) {
-                extractPrefactoredTyped(extractPrefactoredTyped, *prefactorCandidate);
+                const auto expandedCandidate =
+                    functionEvaluator_.expandFunctions(*prefactorCandidate);
+                extractPrefactoredTyped(extractPrefactoredTyped, expandedCandidate);
             }
         }
         if (detectedKind == PsaRateLawKind::Elementary) {
@@ -1387,12 +1389,7 @@ double computeScaledTypedPropensity(
                 const double required = reactantOffsets[i] + 1.0;
                 if (state[reactants[i]] < required) return 0.0;
             }
-            double rate = statFactor * evalSelfConsistentMM(args[0], args[1], args[2], args[3]);
-            for (std::size_t i = 1; i < nReactants; ++i) {
-                const double n = reactantOffsets[i];
-                rate *= std::max(0.0, state[reactants[i]] - scaling * n);
-            }
-            unscaled = rate;
+            unscaled = statFactor * evalSelfConsistentMM(args[0], args[1], args[2], args[3]);
         } else if (args.size() >= 3) {
             // Gate on availability of every non-constant reactant so mass is conserved.
             for (std::size_t i = 0; i < nReactants; ++i) {
@@ -1404,13 +1401,8 @@ double computeScaledTypedPropensity(
             const double km = args[1];
             const double sVal = args[2];
             if (sVal <= 0.0) return 0.0;
-            double rate = statFactor * (
+            unscaled = statFactor * (
                 (km == 0.0) ? vmax : ast::builtins::evaluateSaturation(vmax, km, sVal));
-            for (std::size_t i = 1; i < nReactants; ++i) {
-                const double n = reactantOffsets[i];
-                rate *= std::max(0.0, state[reactants[i]] - scaling * n);
-            }
-            unscaled = rate;
         } else if (nReactants >= 2) {
             const double kcat = args[0];
             const double km = args[1];
@@ -1461,9 +1453,11 @@ double computeScaledTypedPropensity(
             return 0.0;
         }
         double rate = statFactor * hillRate;
-        for (std::size_t i = 1; i < nReactants; ++i) {
-            const double n = reactantOffsets[i];
-            rate *= std::max(0.0, state[reactants[i]] - scaling * n);
+        if (!hasExplicitSubstrate) {
+            for (std::size_t i = 1; i < nReactants; ++i) {
+                const double n = reactantOffsets[i];
+                rate *= std::max(0.0, state[reactants[i]] - scaling * n);
+            }
         }
         unscaled = rate;
     }

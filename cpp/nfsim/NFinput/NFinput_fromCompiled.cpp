@@ -2112,9 +2112,12 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
                 return false;
             }
         }
-        if (deps.usesTime) {
+        if (deps.usesTime && tables.empty()) {
             local->setTimeDependent(true);
             system->setHasTimeDependentFunctions(true);
+        } else if (deps.usesExpressionTime) {
+            local->setTimeDependent(true);
+            system->setHasTimeDependentFunctions(true, /*timeTableOnly=*/false);
         }
         std::vector<std::string> functionsCalled{function.name};
         std::vector<std::string> parameterNames;

@@ -70,6 +70,13 @@ public:
 private:
     friend class SbmlMultiWriter;
 
+    struct ScopedSbmlTarget {
+        int prevLevel;
+        int prevVersion;
+        ScopedSbmlTarget(int level, int version);
+        ~ScopedSbmlTarget();
+    };
+
     static std::unordered_set<std::string> collectAlgebraicResidualFunctionNames(
         const ast::Model& model,
         const std::vector<std::pair<std::string, std::string>>& algebraicRules);

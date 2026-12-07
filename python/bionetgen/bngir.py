@@ -165,14 +165,15 @@ def _compartment_volume_expressions(native: Any) -> dict[str, str]:
         comp = by_name.get(name)
         if comp is None:
             continue
-        if comp.unit:
-            unit_suffix = f"[{comp.unit}]"
-            if rest.endswith(unit_suffix):
+        if comp.unit or comp.parent:
+            unit_suffix = f"[{comp.unit}]" if comp.unit else ""
+            parent_suffix = f" {comp.parent}" if comp.parent else ""
+            if unit_suffix and rest.endswith(unit_suffix):
                 rest = rest[: -len(unit_suffix)].rstrip()
-        if comp.parent:
-            parent_suffix = f" {comp.parent}"
-            if rest.endswith(parent_suffix):
+            if parent_suffix and rest.endswith(parent_suffix):
                 rest = rest[: -len(parent_suffix)].rstrip()
+            if unit_suffix and rest.endswith(unit_suffix):
+                rest = rest[: -len(unit_suffix)].rstrip()
         vol_expr = rest.strip()
         if vol_expr and not re.fullmatch(
             r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", vol_expr
@@ -772,6 +773,13 @@ def _quote_string(value: Any) -> str:
     return _quote_action_value(value)
 
 
+def _no_ctrl_chars(value: Any, where: str) -> str:
+    text = str(value)
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"BNGIR {where} cannot contain newline or NUL characters")
+    return text
+
+
 _POSITIONAL_TWO_ARG_ACTIONS = {
     "setconcentration": "setConcentration",
     "addconcentration": "addConcentration",
@@ -781,7 +789,7 @@ _POSITIONAL_TWO_ARG_ACTIONS = {
 
 def _action_lines(action: Mapping[str, Any]) -> str:
     arguments = action.get("arguments", {})
-    name = str(action["name"])
+    name = _no_ctrl_chars(action["name"], "action name")
     if not arguments:
         return f"  {name}()"
     canonical = _POSITIONAL_TWO_ARG_ACTIONS.get(name.lower())
@@ -789,10 +797,11 @@ def _action_lines(action: Mapping[str, Any]) -> str:
         target_raw = str(arguments["target"])
         if len(target_raw) >= 2 and target_raw[0] == '"' and target_raw[-1] == '"':
             target_raw = target_raw[1:-1]
-        value_raw = str(arguments["value"])
+        value_raw = _no_ctrl_chars(arguments["value"], f"action {name} value")
         return f"  {canonical}({_quote_string(target_raw)}, {value_raw})"
     pairs = ", ".join(
-        f"{key}=>{_action_value(value)}" for key, value in arguments.items()
+        f"{_no_ctrl_chars(key, 'action argument key')}=>{_action_value(value)}"
+        for key, value in arguments.items()
     )
     return f"  {name}({{{pairs}}})"
 
@@ -815,20 +824,31 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
     if unit_defaults or unit_definitions:
         lines += ["begin units"]
         for role in sorted(unit_defaults):
-            lines.append(f"  {role} = {unit_defaults[role]}")
+            lines.append(
+                f"  {_no_ctrl_chars(role, 'unit_defaults key')} = "
+                f"{_no_ctrl_chars(unit_defaults[role], f'unit_defaults[{role}]')}"
+            )
         for defn in unit_definitions:
             if isinstance(defn, Mapping):
                 name = defn.get("name", defn.get("id"))
                 expression = defn.get("expression")
                 if isinstance(name, str) and name and isinstance(expression, str):
-                    lines.append(f"  unit {name} = {expression}")
+                    lines.append(
+                        f"  unit {_no_ctrl_chars(name, 'unit_definition id')} = "
+                        f"{_no_ctrl_chars(expression, 'unit_definition expression')}"
+                    )
         lines += ["end units"]
     parameters = model.get("parameters", [])
     if parameters:
         lines += ["begin parameters"]
         lines += [
-            f"  {item['name']} {item['expression']}"
-            + (f" [{item['unit']}]" if item.get("unit") else "")
+            f"  {_no_ctrl_chars(item['name'], 'parameter name')} "
+            f"{_no_ctrl_chars(item['expression'], 'parameter expression')}"
+            + (
+                f" [{_no_ctrl_chars(item['unit'], 'parameter unit')}]"
+                if item.get("unit")
+                else ""
+            )
             for item in parameters
         ]
         lines += ["end parameters"]
@@ -836,11 +856,23 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
     if compartments:
         lines += ["begin compartments"]
         for item in compartments:
-            suffix = f" {item.get('parent', '')}" if item.get("parent") else ""
-            unit_suffix = f" [{item['unit']}]" if item.get("unit") else ""
-            vol_text = item.get("volume_expression") or item["volume"]
+            suffix = (
+                f" {_no_ctrl_chars(item.get('parent', ''), 'compartment parent')}"
+                if item.get("parent")
+                else ""
+            )
+            unit_suffix = (
+                f" [{_no_ctrl_chars(item['unit'], 'compartment unit')}]"
+                if item.get("unit")
+                else ""
+            )
+            vol_text = _no_ctrl_chars(
+                item.get("volume_expression") or item["volume"],
+                "compartment volume_expression",
+            )
             lines.append(
-                f"  {item['name']} {int(item['dimension'])} {vol_text}{suffix}{unit_suffix}"
+                f"  {_no_ctrl_chars(item['name'], 'compartment name')} "
+                f"{int(item['dimension'])} {vol_text}{suffix}{unit_suffix}"
             )
         lines += ["end compartments"]
     molecule_types = model.get("molecule_types", [])
@@ -850,47 +882,75 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
             components = []
             for component in item.get("components", []):
                 states = "".join(
-                    f"~{state}" for state in component.get("allowed_states", [])
+                    f"~{_no_ctrl_chars(state, 'component state')}"
+                    for state in component.get("allowed_states", [])
                 )
-                components.append(f"{component['name']}{states}")
+                components.append(
+                    f"{_no_ctrl_chars(component['name'], 'component name')}{states}"
+                )
             suffix = f"({','.join(components)})" if components else "()"
             population = " population" if item.get("population") else ""
-            lines.append(f"  {item['name']}{suffix}{population}")
+            lines.append(
+                f"  {_no_ctrl_chars(item['name'], 'molecule type name')}{suffix}{population}"
+            )
         lines += ["end molecule types"]
     seeds = model.get("seeds", [])
     if seeds:
         lines += ["begin seed species"]
         for item in seeds:
-            pattern = item["pattern"]
-            compartment = item.get("compartment", "")
+            pattern = _no_ctrl_chars(item["pattern"], "seed pattern")
+            compartment = _no_ctrl_chars(
+                item.get("compartment", ""), "seed compartment"
+            )
             if compartment and "@" not in pattern:
                 pattern = f"@{compartment}:{pattern}"
             if item.get("constant") and not pattern.startswith("$"):
                 pattern = "$" + pattern
-            unit_suffix = f" [{item['unit']}]" if item.get("unit") else ""
-            lines.append(f"  {pattern} {item['amount']}{unit_suffix}")
+            unit_suffix = (
+                f" [{_no_ctrl_chars(item['unit'], 'seed unit')}]"
+                if item.get("unit")
+                else ""
+            )
+            amount_text = _no_ctrl_chars(item["amount"], "seed amount")
+            lines.append(f"  {pattern} {amount_text}{unit_suffix}")
         lines += ["end seed species"]
     observables = model.get("observables", [])
     if observables:
         lines += ["begin observables"]
         for item in observables:
+            patterns_text = ",".join(
+                _no_ctrl_chars(pat, "observable pattern") for pat in item["patterns"]
+            )
             lines.append(
-                f"  {item['type']} {item['name']} {','.join(item['patterns'])}"
+                f"  {_no_ctrl_chars(item['type'], 'observable type')} "
+                f"{_no_ctrl_chars(item['name'], 'observable name')} {patterns_text}"
             )
         lines += ["end observables"]
     functions = model.get("functions", [])
     if functions:
         lines += ["begin functions"]
         for item in functions:
-            args = ",".join(item.get("args", []))
-            lines.append(f"  {item['name']}({args}) = {item['expression']}")
+            args = ",".join(
+                _no_ctrl_chars(arg, "function argument") for arg in item.get("args", [])
+            )
+            lines.append(
+                f"  {_no_ctrl_chars(item['name'], 'function name')}({args}) = "
+                f"{_no_ctrl_chars(item['expression'], 'function expression')}"
+            )
         lines += ["end functions"]
     energy_patterns = model.get("energy_patterns", [])
     if energy_patterns:
         lines += ["begin energy patterns"]
         for item in energy_patterns:
-            label = f"{item['label']}: " if item.get("label") else ""
-            lines.append(f"  {label}{item['pattern']} {item['expression']}")
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'energy pattern label')}: "
+                if item.get("label")
+                else ""
+            )
+            lines.append(
+                f"  {label}{_no_ctrl_chars(item['pattern'], 'energy pattern')} "
+                f"{_no_ctrl_chars(item['expression'], 'energy expression')}"
+            )
         lines += ["end energy patterns"]
     barrier_patterns = model.get("barrier_patterns", [])
     if barrier_patterns:
@@ -898,12 +958,29 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
         # has a dG for it to modify.
         lines += ["begin barrier patterns"]
         for item in barrier_patterns:
-            label = f"{item['label']}: " if item.get("label") else ""
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'barrier pattern label')}: "
+                if item.get("label")
+                else ""
+            )
             arrow = "<->" if item.get("bidirectional") else "->"
-            reactants = " + ".join(item.get("reactants", [])) or "0"
-            products = " + ".join(item.get("products", [])) or "0"
+            reactants = (
+                " + ".join(
+                    _no_ctrl_chars(r, "barrier reactant")
+                    for r in item.get("reactants", [])
+                )
+                or "0"
+            )
+            products = (
+                " + ".join(
+                    _no_ctrl_chars(p, "barrier product")
+                    for p in item.get("products", [])
+                )
+                or "0"
+            )
             lines.append(
-                f"  {label}{reactants} {arrow} {products} {item['expression']}"
+                f"  {label}{reactants} {arrow} {products} "
+                f"{_no_ctrl_chars(item['expression'], 'barrier expression')}"
             )
         lines += ["end barrier patterns"]
     population_maps = model.get("population_maps", [])
@@ -915,10 +992,20 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
                     "BNGIR v0.1 population map is missing rate; "
                     "lossless population map deserialization requires an explicit rate"
                 )
-            label = f"{item['label']}: " if item.get("label") else ""
-            args = ",".join(item.get("args", []))
-            rate = item["rate"]
-            line = f"  {label}{item['pattern']} -> {item['function']}({args}) {rate}"
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'population map label')}: "
+                if item.get("label")
+                else ""
+            )
+            args = ",".join(
+                _no_ctrl_chars(arg, "population map argument")
+                for arg in item.get("args", [])
+            )
+            rate = _no_ctrl_chars(item["rate"], "population map rate")
+            line = (
+                f"  {label}{_no_ctrl_chars(item['pattern'], 'population map pattern')} -> "
+                f"{_no_ctrl_chars(item['function'], 'population map function')}({args}) {rate}"
+            )
             if item.get("total_rate", False):
                 line += " TotalRate"
             lines.append(line)
@@ -928,7 +1015,7 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
     if rules:
         lines += ["begin reaction rules"]
         for item in rules:
-            raw_label = str(item.get("label", "")).strip()
+            raw_label = _no_ctrl_chars(item.get("label", ""), "rule label").strip()
             if not raw_label:
                 name = ""
             elif raw_label.isdigit():
@@ -936,22 +1023,37 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
             else:
                 name = f"{raw_label.rstrip(':')}: "
             arrow = "<->" if item.get("bidirectional") else "->"
-            rate = ", ".join(item.get("rates", []))
-            reactants = " + ".join(item["reactants"]) or "0"
-            products = " + ".join(item["products"]) or "0"
+            rate = ", ".join(
+                _no_ctrl_chars(r, "rule rate") for r in item.get("rates", [])
+            )
+            reactants = (
+                " + ".join(
+                    _no_ctrl_chars(r, "rule reactant") for r in item["reactants"]
+                )
+                or "0"
+            )
+            products = (
+                " + ".join(_no_ctrl_chars(p, "rule product") for p in item["products"])
+                or "0"
+            )
             line = f"  {name}{reactants} {arrow} {products}"
             if rate:
                 line += f" {rate}"
             if item.get("delay"):
-                line += f" delay={item['delay']}"
+                line += f" delay={_no_ctrl_chars(item['delay'], 'rule delay')}"
             if item.get("non_consuming"):
                 line += " NonConsuming"
             if item.get("modifiers"):
-                line += " " + " ".join(item["modifiers"])
+                line += " " + " ".join(
+                    _no_ctrl_chars(m, "rule modifier") for m in item["modifiers"]
+                )
             # Reservoir work is kinetics, not annotation: dropping it would
             # silently turn a driven model into an equilibrium one.
             if item.get("driving_work"):
-                line += f" driven_by({item['driving_work']})"
+                line += (
+                    " driven_by("
+                    f"{_no_ctrl_chars(item['driving_work'], 'rule driving_work')})"
+                )
             lines.append(line)
         lines += ["end reaction rules"]
     actions = list(
@@ -2840,6 +2942,24 @@ def _validate_native_v02(root: Mapping[str, Any]) -> None:
         molecule_names.add(name)
         molecule_types_by_id[index] = molecule
 
+    if not isinstance(model["compartments"], list):
+        raise ValueError("native BNGIR model.compartments must be an array")
+    for index, raw in enumerate(model["compartments"]):
+        comp = _require_mapping(raw, f"model.compartments[{index}]")
+        if "volume" not in comp or not _is_native_finite_number(comp["volume"]):
+            raise ValueError(
+                f"native BNGIR model.compartments[{index}].volume must be finite"
+            )
+        if float(comp["volume"]) <= 0.0:
+            raise ValueError("native BNGIR compartment volume must be positive")
+        if "volume_expression" in comp and comp["volume_expression"] is not None:
+            if not isinstance(comp["volume_expression"], str) or any(
+                ch in comp["volume_expression"] for ch in ("\n", "\r", "\x00")
+            ):
+                raise ValueError(
+                    f"native BNGIR model.compartments[{index}].volume_expression is invalid"
+                )
+
     if not model["seeds"]:
         raise ValueError("native BNGIR requires at least one seed")
     for index, raw in enumerate(model["seeds"]):
@@ -3445,6 +3565,7 @@ _BINARY_TOKENS = {
     "subtract": "-",
     "multiply": "*",
     "divide": "/",
+    "modulo": "%",
     "power": "^",
     "less": "<",
     "less_equal": "<=",
@@ -3454,6 +3575,7 @@ _BINARY_TOKENS = {
     "not_equal": "!=",
     "and": "&&",
     "or": "||",
+    "xor": "^^",
 }
 _UNARY_TOKENS = {"plus": "+", "negate": "-", "not": "!"}
 # BNGL keyword spellings for builtins whose identifier differs from the wire
@@ -3715,18 +3837,27 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
         # through the same block normalizeUnitSyntax() consumes on read-back.
         lines.append("begin units")
         for role in sorted(unit_defaults):
-            lines.append(f"  {role} = {unit_defaults[role]}")
+            lines.append(
+                f"  {_no_ctrl_chars(role, 'unit_defaults key')} = "
+                f"{_no_ctrl_chars(unit_defaults[role], f'unit_defaults[{role}]')}"
+            )
         for definition in unit_definitions:
-            lines.append(f"  unit {definition['id']} = {definition['expression']}")
+            lines.append(
+                f"  unit {_no_ctrl_chars(definition['id'], 'unit_definition id')} = "
+                f"{_no_ctrl_chars(definition['expression'], 'unit_definition expression')}"
+            )
         lines.append("end units")
 
     parameters = model.get("parameters", [])
     if parameters:
         lines.append("begin parameters")
         for item in parameters:
-            line = f"  {item['name']} {_expression_v02(item['expression'], model)}"
+            line = (
+                f"  {_no_ctrl_chars(item['name'], 'parameter name')} "
+                f"{_expression_v02(item['expression'], model)}"
+            )
             if item.get("unit"):
-                line += f" [{item['unit']}]"
+                line += f" [{_no_ctrl_chars(item['unit'], 'parameter unit')}]"
             lines.append(line)
         lines.append("end parameters")
 
@@ -3734,11 +3865,23 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
     if compartments:
         lines.append("begin compartments")
         for item in compartments:
-            suffix = f" {item['parent']}" if item.get("parent") else ""
-            unit = f" [{item['unit']}]" if item.get("unit") else ""
-            vol_text = item.get("volume_expression") or item["volume"]
+            suffix = (
+                f" {_no_ctrl_chars(item['parent'], 'compartment parent')}"
+                if item.get("parent")
+                else ""
+            )
+            unit = (
+                f" [{_no_ctrl_chars(item['unit'], 'compartment unit')}]"
+                if item.get("unit")
+                else ""
+            )
+            vol_text = _no_ctrl_chars(
+                item.get("volume_expression") or item["volume"],
+                "compartment volume_expression",
+            )
             lines.append(
-                f"  {item['name']} {int(item['dimension'])} {vol_text}"
+                f"  {_no_ctrl_chars(item['name'], 'compartment name')} "
+                f"{int(item['dimension'])} {vol_text}"
                 f"{suffix}{unit}"
             )
         lines.append("end compartments")
@@ -3748,24 +3891,29 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
         lines.append("begin molecule types")
         for item in molecule_types:
             components = [
-                component["name"]
-                + "".join(f"~{state}" for state in component.get("states", []))
+                _no_ctrl_chars(component["name"], "component name")
+                + "".join(
+                    f"~{_no_ctrl_chars(state, 'component state')}"
+                    for state in component.get("states", [])
+                )
                 for component in item.get("components", [])
             ]
             population = " population" if item.get("population") else ""
-            lines.append(f"  {item['name']}({','.join(components)}){population}")
+            lines.append(
+                f"  {_no_ctrl_chars(item['name'], 'molecule type name')}({','.join(components)}){population}"
+            )
         lines.append("end molecule types")
 
     seeds = model.get("seeds", [])
     if seeds:
         lines.append("begin seed species")
         for item in seeds:
-            pattern = _pattern_v02(item["pattern"])
+            pattern = _no_ctrl_chars(_pattern_v02(item["pattern"]), "seed pattern")
             if item.get("constant") and not pattern.startswith("$"):
                 pattern = "$" + pattern
             line = f"  {pattern} {_expression_v02(item['amount'], model)}"
             if item.get("unit"):
-                line += f" [{item['unit']}]"
+                line += f" [{_no_ctrl_chars(item['unit'], 'seed unit')}]"
             lines.append(line)
         lines.append("end seed species")
 
@@ -3779,18 +3927,25 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
                 else ("Species" if item.get("kind") == "species" else "Counter")
             )
             rendered_terms = [
-                _observable_term_v02(term) for term in item.get("terms", [])
+                _no_ctrl_chars(_observable_term_v02(term), "observable term")
+                for term in item.get("terms", [])
             ]
-            lines.append(f"  {kind} {item['name']} {','.join(rendered_terms)}")
+            lines.append(
+                f"  {kind} {_no_ctrl_chars(item['name'], 'observable name')} {','.join(rendered_terms)}"
+            )
         lines.append("end observables")
 
     functions = model.get("functions", [])
     if functions:
         lines.append("begin functions")
         for item in functions:
-            args = ",".join(item.get("arguments", []))
+            args = ",".join(
+                _no_ctrl_chars(arg, "function argument")
+                for arg in item.get("arguments", [])
+            )
             lines.append(
-                f"  {item['name']}({args}) = {_expression_v02(item['expression'], model)}"
+                f"  {_no_ctrl_chars(item['name'], 'function name')}({args}) = "
+                f"{_expression_v02(item['expression'], model)}"
             )
         lines.append("end functions")
 
@@ -3798,9 +3953,14 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
     if energy_patterns:
         lines.append("begin energy patterns")
         for item in energy_patterns:
-            label = f"{item['label']}: " if item.get("label") else ""
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'energy pattern label')}: "
+                if item.get("label")
+                else ""
+            )
             lines.append(
-                f"  {label}{_pattern_v02(item['pattern'])} {_expression_v02(item['expression'], model)}"
+                f"  {label}{_no_ctrl_chars(_pattern_v02(item['pattern']), 'energy pattern')} "
+                f"{_expression_v02(item['expression'], model)}"
             )
         lines.append("end energy patterns")
 
@@ -3812,20 +3972,29 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
             # The wire transition is BarrierPattern::toString(): it already
             # carries the label prefix, the arrow, and the energy expression,
             # so it is the whole line. Validation guaranteed it is present.
-            lines.append(f"  {item['transition']}")
+            lines.append(
+                f"  {_no_ctrl_chars(item['transition'], 'barrier transition')}"
+            )
         lines.append("end barrier patterns")
 
     population_maps = model.get("population_maps", [])
     if population_maps:
         lines.append("begin population maps")
         for item in population_maps:
-            label = f"{item['label']}: " if item.get("label") else ""
-            args = ",".join(item.get("arguments", []))
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'population map label')}: "
+                if item.get("label")
+                else ""
+            )
+            args = ",".join(
+                _no_ctrl_chars(arg, "population map argument")
+                for arg in item.get("arguments", [])
+            )
             rate = _expression_v02(item["rate"], model)
             modifier = " TotalRate" if item.get("total_rate", False) else ""
             lines.append(
-                f"  {label}{_pattern_v02(item['pattern'])} -> "
-                f"{item['population']}({args}) {rate}{modifier}"
+                f"  {label}{_no_ctrl_chars(_pattern_v02(item['pattern']), 'population map pattern')} -> "
+                f"{_no_ctrl_chars(item['population'], 'population map target')}({args}) {rate}{modifier}"
             )
         lines.append("end population maps")
 
@@ -3835,10 +4004,18 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
         for item in rules:
             forward = _require_mapping(item["forward"], "rule.forward")
             reactants = (
-                " + ".join(_direction_pattern_strings_v02(forward, "reactants")) or "0"
+                " + ".join(
+                    _no_ctrl_chars(p, "rule reactant")
+                    for p in _direction_pattern_strings_v02(forward, "reactants")
+                )
+                or "0"
             )
             products = (
-                " + ".join(_direction_pattern_strings_v02(forward, "products")) or "0"
+                " + ".join(
+                    _no_ctrl_chars(p, "rule product")
+                    for p in _direction_pattern_strings_v02(forward, "products")
+                )
+                or "0"
             )
             arrow = "<->" if item.get("bidirectional") else "->"
             rates = []
@@ -3858,7 +4035,7 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
                 )
                 if not is_single_arrhenius:
                     rates.append(_expression_v02(rev_expr, model))
-            raw_label = str(item.get("label", "")).strip()
+            raw_label = _no_ctrl_chars(item.get("label", ""), "rule label").strip()
             if not raw_label:
                 prefix = ""
             elif raw_label.isdigit():
@@ -3879,7 +4056,7 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
                 if isinstance(delay_val, Mapping):
                     line += f" delay={_expression_v02(delay_val, model)}"
                 else:
-                    line += f" delay={delay_val}"
+                    line += f" delay={_no_ctrl_chars(delay_val, 'rule delay')}"
             if item.get("non_consuming"):
                 line += " NonConsuming"
             # driven_by() follows the rate law and any modifiers, which is
@@ -3887,7 +4064,10 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
             driving_work = item.get("driving_work")
             if driving_work:
                 if isinstance(driving_work, str):
-                    line += f" driven_by({driving_work})"
+                    line += (
+                        " driven_by("
+                        f"{_no_ctrl_chars(driving_work, 'rule driving_work')})"
+                    )
                 else:
                     line += f" driven_by({_expression_v02(driving_work, model)})"
             lines.append(line)
@@ -6544,8 +6724,12 @@ def _parse_exact_unit(expr: str, unit_table: Mapping[str, _ExactUnit]) -> _Exact
 def _build_model_unit_table(model: Any) -> dict[str, _ExactUnit]:
     table = dict(_BUILTIN_EXACT_UNITS)
     for udef in getattr(model._model, "unit_definitions", []) or []:
-        uid = getattr(udef, "id", None) or getattr(udef, "name", None)
-        uexpr = getattr(udef, "expression", None)
+        if isinstance(udef, Mapping):
+            uid = udef.get("id") or udef.get("name")
+            uexpr = udef.get("expression")
+        else:
+            uid = getattr(udef, "id", None) or getattr(udef, "name", None)
+            uexpr = getattr(udef, "expression", None)
         if uid and uexpr:
             table[str(uid)] = _parse_exact_unit(str(uexpr), table)
     return table
@@ -6999,11 +7183,15 @@ def _extract_jump_hazards(
         products = tuple(sorted(species_names[i] for i in products_idx))
 
         raw_rule_name = rxn_rule_names[idx] if idx < len(rxn_rule_names) else ""
-        is_reverse = raw_rule_name.startswith("_reverse__")
-        base_rule_name = (
-            raw_rule_name[len("_reverse__") :] if is_reverse else raw_rule_name
-        )
-        rule_obj = rules_by_name.get(base_rule_name)
+        if raw_rule_name in rules_by_name:
+            is_reverse = False
+            rule_obj = rules_by_name[raw_rule_name]
+        else:
+            is_reverse = raw_rule_name.startswith("_reverse__")
+            base_rule_name = (
+                raw_rule_name[len("_reverse__") :] if is_reverse else raw_rule_name
+            )
+            rule_obj = rules_by_name.get(base_rule_name)
 
         delay_spec: Fraction | None = None
         non_consuming = False

@@ -1,4 +1,5 @@
 import json
+import re
 
 
 class BNGNotebook:
@@ -32,17 +33,25 @@ class BNGNotebook:
 
     @staticmethod
     def _replace_in_source_line(line: str, odict: dict, *, is_code: bool) -> str:
-        for key, raw_value in odict.items():
-            value = str(raw_value)
-            if is_code:
-                escaped_literal = json.dumps(value)
-                inner_escaped = escaped_literal[1:-1]
-                line = line.replace(f'"{key}"', escaped_literal)
-                line = line.replace(f"'{key}'", escaped_literal)
-                line = line.replace(key, inner_escaped)
-            else:
-                line = line.replace(key, value)
-        return line
+        if not odict:
+            return line
+        if not is_code:
+            pattern = re.compile(
+                "|".join(re.escape(key) for key in sorted(odict, key=len, reverse=True))
+            )
+            return pattern.sub(lambda m: str(odict[m.group(0)]), line)
+        tokens: list[str] = []
+        replacements: dict[str, str] = {}
+        for key in sorted(odict, key=len, reverse=True):
+            escaped_literal = json.dumps(str(odict[key]))
+            inner_escaped = escaped_literal[1:-1]
+            for quoted in (f'"{key}"', f"'{key}'"):
+                tokens.append(re.escape(quoted))
+                replacements[quoted] = escaped_literal
+            tokens.append(re.escape(key))
+            replacements[key] = inner_escaped
+        pattern = re.compile("|".join(tokens))
+        return pattern.sub(lambda m: replacements[m.group(0)], line)
 
     def write(self, outfile):
         """

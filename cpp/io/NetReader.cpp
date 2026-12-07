@@ -540,8 +540,22 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
         while (std::getline(infile, line)) {
             lineNum++;
 
-            // Remove comments (everything after #)
-            auto commentPos = line.find('#');
+            // Remove comments (everything after '#' outside quoted strings)
+            std::size_t commentPos = std::string::npos;
+            {
+                char quote = '\0';
+                for (std::size_t i = 0; i < line.size(); ++i) {
+                    const char ch = line[i];
+                    if (quote != '\0') {
+                        if (ch == quote) quote = '\0';
+                    } else if (ch == '\'' || ch == '"') {
+                        quote = ch;
+                    } else if (ch == '#') {
+                        commentPos = i;
+                        break;
+                    }
+                }
+            }
             const auto inlineComment = commentPos == std::string::npos
                 ? std::string() : trim(line.substr(commentPos));
             if (commentPos != std::string::npos) {

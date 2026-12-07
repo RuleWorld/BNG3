@@ -2154,15 +2154,6 @@ bool energyPatternHasCompartment(const bng::compile::CompiledEnergyFactor& ep) {
     return false;
 }
 
-bool patternHasMatchOncePrefix(const bng::compile::Pattern& pattern) {
-    std::string lower = pattern.sourceText();
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    const auto first = lower.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return false;
-    return lower.compare(first, 11, "{matchonce}") == 0;
-}
 
 void addDirection(const bng::compile::CompiledRule& rule,
                   const bng::compile::CompiledRuleDirection& direction,
@@ -2296,7 +2287,7 @@ void addDirection(const bng::compile::CompiledRule& rule,
     bool anyPerPatternMatchOnce = false;
     std::vector<bool> reactantMatchOnce(direction.reactantPatterns.size(), false);
     for (std::size_t pi = 0; pi < direction.reactantPatterns.size(); ++pi) {
-        if (patternHasMatchOncePrefix(direction.reactantPatterns[pi])) {
+        if (direction.isReactantMatchOnce(pi, false)) {
             reactantMatchOnce[pi] = true;
             anyPerPatternMatchOnce = true;
         }
@@ -2371,7 +2362,6 @@ void addDirection(const bng::compile::CompiledRule& rule,
             for (std::size_t other = first + 1;
                  other < direction.reactantPatterns.size(); ++other) {
                 if (grouped[other] ||
-                    reactantMatchOnce[other] != reactantMatchOnce[first] ||
                     direction.reactantPatterns[other].molecules().size() != moleculeCount)
                     continue;
                 const auto mapping = patternMoleculeMapping(
@@ -2384,7 +2374,11 @@ void addDirection(const bng::compile::CompiledRule& rule,
             if (duplicates.size() < 2) continue;
             bool actionsSymmetric = true;
             bool filtersSymmetric = true;
+            bool allSameMatchOnce = true;
             for (std::size_t dupIdx = 1; dupIdx < duplicates.size(); ++dupIdx) {
+                if (reactantMatchOnce[duplicates[dupIdx]] != reactantMatchOnce[duplicates[0]]) {
+                    allSameMatchOnce = false;
+                }
                 if (!filtersInvariantUnderReactantSwap(
                         direction.filters, duplicates[0], duplicates[dupIdx])) {
                     filtersSymmetric = false;
@@ -2405,7 +2399,8 @@ void addDirection(const bng::compile::CompiledRule& rule,
             }
             if (!actionsSymmetric) continue;
             const bool allowInterchangeable =
-                direction.localScopes.empty() && !hasProductFilter && filtersSymmetric;
+                direction.localScopes.empty() && !hasProductFilter && filtersSymmetric &&
+                allSameMatchOnce;
             if (!allowInterchangeable) {
                 // Keep ordered matching so slot-specific filters, product filters, and
                 // scoped expressions evaluate on exact slots while preserving the

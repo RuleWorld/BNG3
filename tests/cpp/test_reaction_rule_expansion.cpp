@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -9,6 +10,7 @@
 #include "compile/LegacyAstLowering.hpp"
 #include "compile/PatternLowering.hpp"
 #include "engine/NetworkRulePlan.hpp"
+#include "ast/RefineRule.hpp"
 #include "parser/BNGAstVisitor.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "core/PatternMatching.hpp"
@@ -2429,4 +2431,103 @@ end model
     const auto& rxn = network.reactions.all().front();
     CHECK(rxn.getFactor() == 2.0);
     CHECK(rxn.getOriginRuleComment() == "R1,R2");
+}
+
+TEST_CASE("ReactionRule direct expandRule honors disjunctive and comma-list include_reactants filters and reverse metadata",
+          "[ReactionRule]") {
+    auto model = parseModel(R"(
+begin model
+begin parameters
+  kf 1.0
+  kr 2.0
+  w  3.0
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+  C(a)
+  D(a)
+  P()
+end molecule types
+begin seed species
+  A(b!1).B(a!1) 10
+  A(b!1).C(a!1) 10
+  A(b!1).D(a!1) 10
+end seed species
+begin reaction rules
+  multi_inc: A(b!+) -> A(b!+) + P() kf include_reactants(1, B()) include_reactants(1, C())
+  comma_inc: A(b!+) -> A(b!+) + P() kf include_reactants(1, B(), C())
+  bidir_meta: A(b!1).B(a!1) <-> A(b) + B(a) kf, kr TotalRate
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    REQUIRE(model->getReactionRules().size() == 3);
+
+    ast::SpeciesList species;
+    for (const auto& seed : model->getSeedSpecies()) {
+        species.add(ast::Species(ast::SpeciesGraph(seed.getGraph()), 10.0));
+    }
+
+    // 1. Disjunctive separate include_reactants(1, B()) include_reactants(1, C()) without hooks
+    {
+        const auto& rule = model->getReactionRules()[0];
+        auto state = rule.createExecutionState();
+        ast::RxnList rxns;
+        const auto count = rule.expandRule(species, rxns, 0, *state, {}, species.size(), model.get());
+        CHECK(count == 2);
+        CHECK(rxns.size() == 2);
+    }
+
+    // 2. Comma-separated include_reactants(1, B(), C()) without hooks
+    {
+        const auto& rule = model->getReactionRules()[1];
+        auto state = rule.createExecutionState();
+        ast::RxnList rxns;
+        const auto count = rule.expandRule(species, rxns, 0, *state, {}, species.size(), model.get());
+        CHECK(count == 2);
+        CHECK(rxns.size() == 2);
+    }
+
+    // 3. Bidirectional expandRule and RefineRule::expandRule propagate absoluteFlux and drivingWork to reverse rule
+    {
+        ast::ReactionRule ruleCopy(
+            model->getReactionRules()[2].getRuleName(),
+            model->getReactionRules()[2].getLabel(),
+            model->getReactionRules()[2].getReactants(),
+            model->getReactionRules()[2].getProducts(),
+            model->getReactionRules()[2].getRates(),
+            model->getReactionRules()[2].getModifiers(),
+            model->getReactionRules()[2].isBidirectional(),
+            model->getReactionRules()[2].getReactantPatterns(),
+            model->getReactionRules()[2].getProductPatterns());
+        ruleCopy.setAbsoluteFlux(true);
+        ruleCopy.setDrivingWorkExpression(ast::Expression::identifier("w"));
+
+        ast::SpeciesList bidirSpecies;
+        bidirSpecies.add(ast::Species(ast::SpeciesGraph(model->getSeedSpecies()[0].getGraph()), 10.0));
+        // Forward creates A(b) and B(a) in iteration 0; reverse matches them in iteration 1.
+        auto state = ruleCopy.createExecutionState();
+        ast::RxnList bidirRxns;
+        ruleCopy.expandRule(
+            bidirSpecies, bidirRxns, 0, *state, {},
+            std::numeric_limits<std::size_t>::max(), model.get());
+        ruleCopy.expandRule(
+            bidirSpecies, bidirRxns, 1, *state, {},
+            std::numeric_limits<std::size_t>::max(), model.get());
+        REQUIRE(bidirRxns.size() == 2);
+        CHECK(bidirRxns.all()[0].isAbsoluteFlux());
+        CHECK(bidirRxns.all()[1].isAbsoluteFlux());
+
+        ast::Model hybridOut;
+        const auto refined = ast::expandRule(ruleCopy, {}, *model, hybridOut, {});
+        REQUIRE(refined.error.empty());
+        REQUIRE(refined.childRules.size() == 2);
+        CHECK(refined.childRules[0].isAbsoluteFlux());
+        CHECK(refined.childRules[1].isAbsoluteFlux());
+        CHECK(refined.childRules[0].hasDrivingWork());
+        CHECK(refined.childRules[1].hasDrivingWork());
+        CHECK(refined.childRules[0].drivingWorkExpression().toString() == "w");
+        CHECK(refined.childRules[1].drivingWorkExpression().toString() == "-w");
+    }
 }

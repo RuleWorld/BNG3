@@ -11,6 +11,7 @@
         "tests": [
           "tests.python.test_audit_2026_12_01_py",
           "tests.python.test_audit_2026_12_06_pyapi_security",
+          "tests.python.test_audit_2026_12_07_jax_python_api",
           "tests.python.test_audit_r3_py",
           "tests.python.test_audit_wave1_writers",
           "tests.python.test_audit_wave3_bngir_api",

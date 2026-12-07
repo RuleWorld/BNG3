@@ -269,3 +269,44 @@ TEST_CASE("Native SBML reader accepts history and distrib csymbols", "[SbmlReade
     CHECK(parsed.functions[1].second == "rateOf(k)");
     CHECK(parsed.functions[2].second == "distrib_exponential(k)");
 }
+
+TEST_CASE("SBML writer lowers L3V2 quotient/rem for L2 targets and preserves 17-digit/non-finite numbers",
+          "[SbmlWriter]") {
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  a 1/3
+  b 2
+end parameters
+begin compartments
+  c 3 1/3
+end compartments
+begin functions
+  q() = quotient(a, b)
+  r() = rem(a, b)
+  m() = min()
+end functions
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::GeneratedNetwork network;
+
+    io::SbmlWriter::Options l2Opts;
+    l2Opts.level = 2;
+    l2Opts.version = 4;
+    const std::string l2Xml = io::SbmlWriter::write(*model, &network, l2Opts);
+    CHECK(l2Xml.find("<quotient/>") == std::string::npos);
+    CHECK(l2Xml.find("<rem/>") == std::string::npos);
+    CHECK(l2Xml.find("<floor/>") != std::string::npos);
+    CHECK(l2Xml.find("<ceiling/>") != std::string::npos);
+    CHECK(l2Xml.find("size=\"0.33333333333333331\"") != std::string::npos);
+    CHECK(l2Xml.find("value=\"0.33333333333333331\"") != std::string::npos);
+    CHECK(l2Xml.find("<notanumber/>") != std::string::npos);
+
+    io::SbmlWriter::Options l3Opts;
+    l3Opts.level = 3;
+    l3Opts.version = 2;
+    const std::string l3Xml = io::SbmlWriter::write(*model, &network, l3Opts);
+    CHECK(l3Xml.find("<quotient/>") != std::string::npos);
+    CHECK(l3Xml.find("<rem/>") != std::string::npos);
+}

@@ -138,3 +138,54 @@ TEST_CASE("the multi-worker batch SSA pool is reproducible for a constant rate m
     requireSameEnsemble(first, second);
     REQUIRE(first.totalEvents > 0);
 }
+
+TEST_CASE("BatchSsa preserves endpoint alignment and normalizes 4-arg MM against float32 overflow",
+          "[BatchSsa][MM]") {
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  kcat 1152921504606846976.0
+  Km 73786976294838206464.0
+end parameters
+begin molecule types
+  S()
+  E()
+  P()
+end molecule types
+begin seed species
+  S() 100
+  E() 50
+  P() 0
+end seed species
+begin observables
+  Molecules S_obs S()
+  Molecules E_obs E()
+  Molecules P_obs P()
+end observables
+begin reaction rules
+  S() + E() -> P() + E() MM(kcat, Km)
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+
+    // Verify FlattenedReactionNetwork compiles 4-arg MM with large Km (2^66, whose square overflows float32) without failing.
+    const auto flat = engine::FlattenedReactionNetwork::fromModelAndNetwork(*model, network);
+    REQUIRE(flat.numReactions == 1);
+    CHECK_FALSE(flat.vmCode.empty());
+
+    engine::CpuBatchSsaSimulator simulator(*model, network);
+    engine::BatchSsaOptions opts;
+    opts.tStart = 0.0;
+    opts.tEnd = 0.7;
+    opts.nSteps = 7;
+    opts.batchSize = 64;
+    opts.baseSeed = 42;
+    const auto metrics = simulator.simulateMultiCore(opts, 2);
+    REQUIRE(metrics.timePointsDouble.size() == 8);
+    CHECK(metrics.timePointsDouble.back() == opts.tEnd);
+    // kcat * St * Et / Km = 2^60 * 100 * 50 / 2^66 = 78.125/s initially.
+    CHECK(metrics.meanObservables.back()[2] > 30.0);
+}

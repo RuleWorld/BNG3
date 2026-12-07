@@ -954,13 +954,15 @@ def _flatten_math_node(
                 sub_dims = {k: v for k, v in dim_env.items() if k not in bound}
                 sub_syms = {k: v for k, v in symbol_shapes.items() if k not in bound}
                 sub_locs = {k: v for k, v in local_shapes.items() if k not in bound}
+                sub_scalars = {k: v for k, v in const_scalars.items() if k not in bound}
+                sub_arrays = {k: v for k, v in const_arrays.items() if k not in bound}
                 res = _flatten_math_node(
                     child,
                     sub_dims,
                     sub_syms,
                     sub_locs,
-                    const_scalars,
-                    const_arrays,
+                    sub_scalars,
+                    sub_arrays,
                     func_defs,
                 )
                 if not isinstance(res, ET.Element):
@@ -2527,6 +2529,23 @@ def flatten_arrays_sbml(sbml_string: str) -> str:
                 )
                 new_constraints.append(clone)
         constraints_list[:] = new_constraints
+
+    # 2i. FunctionDefinitions (flatten array reductions / array symbol checks)
+    fns_list = _first_core_child(model, "listOfFunctionDefinitions")
+    if fns_list is not None:
+        for fn in list(fns_list):
+            if _local_name(str(fn.tag)) != "functionDefinition":
+                continue
+            _flatten_scalar_math_container(
+                fn,
+                {},
+                arrays_ns,
+                symbol_shapes,
+                {},
+                const_scalars,
+                const_arrays,
+                func_defs,
+            )
 
     # Strip root arrays:* attributes (such as arrays:required).
     for attr_key in list(root.attrib):

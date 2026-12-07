@@ -447,6 +447,12 @@ OdeIntegrator::OdeIntegrator(const ast::Model& model, const GeneratedNetwork& ne
     for (const auto& parameter : model_.getParameters().all()) {
         scanExpressionDelaysAndTfun(parameter.getExpression(), true);
     }
+    for (const auto& comp : model_.getCompartments()) {
+        if (comp.getVolumeExpression().has_value()) {
+            const auto expanded = functionEvaluator_.expandFunctions(*comp.getVolumeExpression());
+            scanExpressionDelaysAndTfun(expanded, true);
+        }
+    }
     ast::validateNativeEventSubset(model_);
     if (model_.getEventFormatVersion()) {
         const compile::CompiledModel compiled(model_);
@@ -650,13 +656,39 @@ void OdeIntegrator::scanExpressionDelaysAndTfun(const ast::Expression& root,
                     timeIndexedTfunKeys_.insert(expression.tableFilePath());
                 }
             } else if (!expression.args().empty()) {
-                if (!expression.tableXValues().empty()) {
-                    stateTfunStepSpecs_.push_back(
-                        {expression.args().front(), expression.tableXValues(), {}, {}});
-                } else if (!expression.tableFilePath().empty()) {
-                    stateTfunStepSpecs_.push_back(
-                        {expression.args().front(), {}, expression.tableFileKey(),
-                         expression.tableFilePath()});
+                const auto& counter = expression.args().front();
+                if (expressionDependsOnClock(counter)) {
+                    if (!expression.tableXValues().empty()) {
+                        for (double k : expression.tableXValues()) {
+                            if (std::isfinite(k)) {
+                                clockComparisonSurfaces_.push_back(ast::Expression::binary(
+                                    "-", counter, ast::Expression::number(k)));
+                            }
+                        }
+                    } else if (!expression.tableFilePath().empty()) {
+                        const auto found = tfunFileStepKnotsByName_.find(expression.tableFileKey());
+                        if (found != tfunFileStepKnotsByName_.end()) {
+                            for (double k : found->second) {
+                                if (std::isfinite(k)) {
+                                    clockComparisonSurfaces_.push_back(ast::Expression::binary(
+                                        "-", counter, ast::Expression::number(k)));
+                                }
+                            }
+                        } else {
+                            clockExprFileTfunSpecs_.push_back(
+                                {counter, {}, expression.tableFileKey(),
+                                 expression.tableFilePath()});
+                        }
+                    }
+                } else {
+                    if (!expression.tableXValues().empty()) {
+                        stateTfunStepSpecs_.push_back(
+                            {counter, expression.tableXValues(), {}, {}});
+                    } else if (!expression.tableFilePath().empty()) {
+                        stateTfunStepSpecs_.push_back(
+                            {counter, {}, expression.tableFileKey(),
+                             expression.tableFilePath()});
+                    }
                 }
             }
         } else if (expression.kind() == ast::ExpressionKind::Function &&
@@ -1715,7 +1747,10 @@ bool OdeIntegrator::solveClockComparisonCrossings(
                 if (op == "^") {
                     if (c == 0.0) return true;
                     if (target == 0.0) {
-                        return c > 0.0 ? solveInverted(expr.args()[0], 0.0, depth + 1) : true;
+                        return solveInverted(expr.args()[0], 0.0, depth + 1);
+                    }
+                    if (c < 0.0 && !solveInverted(expr.args()[0], 0.0, depth + 1)) {
+                        return false;
                     }
                     const bool isInt = std::floor(c) == c && std::abs(c) < 1e15;
                     const bool isEven = isInt && (static_cast<long long>(c) % 2 == 0);
@@ -1744,14 +1779,25 @@ bool OdeIntegrator::solveClockComparisonCrossings(
                     return c == 0.0 ? true : solveInverted(expr.args()[1], target / c, depth + 1);
                 }
                 if (op == "/") {
-                    return target == 0.0 ? true
-                                         : solveInverted(expr.args()[1], c / target, depth + 1);
+                    if (target == 0.0) {
+                        return solveInverted(expr.args()[1], 0.0, depth + 1);
+                    }
+                    return solveInverted(expr.args()[1], c / target, depth + 1) &&
+                           solveInverted(expr.args()[1], 0.0, depth + 1);
                 }
                 if (op == "^" && c > 0.0 && c != 1.0) {
                     if (target <= 0.0) return true;
                     return solveInverted(expr.args()[1], std::log(target) / std::log(c),
                                          depth + 1);
                 }
+            }
+            if (op == "/") {
+                const auto numerEq = ast::Expression::binary(
+                    "-",
+                    expr.args()[0],
+                    ast::Expression::binary("*", ast::Expression::number(target), expr.args()[1]));
+                return solveInverted(numerEq, 0.0, depth + 1) &&
+                       solveInverted(expr.args()[1], 0.0, depth + 1);
             }
             return false;
         }
@@ -1912,23 +1958,24 @@ std::vector<double> OdeIntegrator::collectStepKnots(double tStart, double tEnd) 
     std::vector<double> knots;
     knots.reserve(tfunInlineStepKnots_.size() + tfunFileStepKnots_.size() +
                   clockComparisonSurfaces_.size());
-    const auto addKnots = [&](const std::vector<double>& src) {
-        for (double x : src) {
+    const auto addKnots = [&](const std::vector<double>& src, double scale) {
+        for (double rawX : src) {
+            const double x = rawX * scale;
             if (std::isfinite(x) && x > tStart && x < tEnd) {
                 knots.push_back(x);
             }
         }
     };
-    addKnots(collectClockComparisonKnots(tStart, tEnd));
-    addKnots(tfunInlineStepKnots_);
+    addKnots(collectClockComparisonKnots(tStart, tEnd), 1.0);
+    addKnots(tfunInlineStepKnots_, modelTimeScale_);
     if (!timeIndexedTfunKeys_.empty()) {
         for (const auto& [name, xs] : tfunFileStepKnotsByName_) {
             if (timeIndexedTfunKeys_.count(name) > 0) {
-                addKnots(xs);
+                addKnots(xs, modelTimeScale_);
             }
         }
     } else if (stateTfunStepSpecs_.empty()) {
-        addKnots(tfunFileStepKnots_);
+        addKnots(tfunFileStepKnots_, modelTimeScale_);
     }
     if (knots.empty()) return knots;
     std::sort(knots.begin(), knots.end());
@@ -3521,11 +3568,13 @@ void OdeIntegrator::compile() {
                         if (lower == "mm") {
                             consumedReactants = true;
                             if (crxn.reactantIndices.size() >= 2) {
-                                if (crxn.reactantIndices[0] == crxn.reactantIndices[1]) {
-                                    throw std::runtime_error(
-                                        "MM(kcat,Km) with identical substrate and enzyme "
-                                        "reactants is unsupported; canonical BioNetGen "
-                                        "rejects this rate-law configuration");
+                                for (std::size_t ri = 1; ri < crxn.reactantIndices.size(); ++ri) {
+                                    if (crxn.reactantIndices[0] == crxn.reactantIndices[ri]) {
+                                        throw std::runtime_error(
+                                            "MM(kcat,Km) with identical substrate and enzyme "
+                                            "reactants is unsupported; canonical BioNetGen "
+                                            "rejects this rate-law configuration");
+                                    }
                                 }
                                 ast::Expression etExpr = plainReactantRef(1);
                                 for (std::size_t ri = 2; ri < crxn.reactantIndices.size(); ++ri) {
@@ -5004,7 +5053,7 @@ double OdeIntegrator::evaluateExpressionWithHistoryPrepared(
                 }
                 const auto tfunName = name.substr(7, name.size() - 9);
                 double tfunOut = 0.0;
-                if (resolveTfunEntry(tfunName, currentTime, tfunOut)) {
+                if (resolveTfunEntry(tfunName, currentModelTime, tfunOut)) {
                     return tfunOut;
                 }
                 throw std::runtime_error("TFUN table '" + tfunName + "' is not loaded");
@@ -6429,7 +6478,7 @@ std::pair<double, double> OdeIntegrator::evaluateAffineInTime(
             case ast::ExpressionKind::Identifier:
             case ast::ExpressionKind::ObservableRef: {
                 if (isClockSymbol(node.name())) {
-                    return {time, 1.0};
+                    return {expressionClock(time), 1.0 / modelTimeScale_};
                 }
                 double slope = 0.0;
                 if (continuousRates != nullptr) {
@@ -6468,7 +6517,7 @@ std::pair<double, double> OdeIntegrator::evaluateAffineInTime(
             }
             case ast::ExpressionKind::Function:
                 if (isClockSymbol(node.name())) {
-                    return {time, 1.0};
+                    return {expressionClock(time), 1.0 / modelTimeScale_};
                 }
                 return {eventValue(node, time, state), 0.0};
             case ast::ExpressionKind::TableFunction:

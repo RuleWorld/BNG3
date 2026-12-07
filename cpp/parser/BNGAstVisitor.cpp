@@ -587,7 +587,9 @@ bool isBlockedParamKeyword(std::string_view ident) {
         "species", "compartments", "observables", "functions", "parameters",
         "reaction", "rules", "groups", "events", "event", "protocol",
         "population", "energy", "barrier", "patterns", "unit", "units",
-        "true", "false", "ode", "ssa", "nf", "pla"
+        "true", "false", "ode", "ssa", "nf", "pla",
+        "version", "types", "Counter", "maps", "molecule_types", "reaction_rules",
+        "substanceUnits", "setOption", "setModelName"
     };
     return kBlocked.find(ident) != kBlocked.end();
 }
@@ -654,9 +656,36 @@ std::string rewriteKeywordTokensInSegment(
     return out;
 }
 
+std::size_t findUnquotedComment(std::string_view line) {
+    char quote = '\0';
+    bool escaped = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (quote != '\0') {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
+        if (ch == '\'' || ch == '"') {
+            quote = ch;
+            continue;
+        }
+        if (ch == '#') {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
 std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
     std::unordered_set<std::string> keywordParams;
     std::unordered_set<std::string> keywordFuncs;
+    std::unordered_map<std::size_t, std::unordered_set<std::string>> functionLineKeywordArgs;
 
     bool inParameters = false;
     bool inFunctions = false;
@@ -667,9 +696,9 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                                  ? (source.size() - lineStart)
                                  : (lineEnd - lineStart);
         const std::string_view rawLine(source.data() + lineStart, lineLen);
-        const auto commentPos = rawLine.find('#');
+        const auto commentPos = findUnquotedComment(rawLine);
         const std::string code = trimCopy(std::string(
-            commentPos == std::string::npos ? rawLine : rawLine.substr(0, commentPos)));
+            commentPos == std::string_view::npos ? rawLine : rawLine.substr(0, commentPos)));
         const std::string lowerCode = toLower(code);
 
         if (lowerCode == "begin parameters") {
@@ -738,16 +767,51 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                 }
             }
             if (start < code.size() && isIdentStart(code[start])) {
+                std::size_t probe = start + 1;
+                while (probe < code.size() && isIdentChar(code[probe])) ++probe;
+                if (probe < code.size() && code[probe] == ':') {
+                    start = probe + 1;
+                    while (start < code.size() &&
+                           (code[start] == ' ' || code[start] == '\t')) {
+                        ++start;
+                    }
+                }
+            }
+            if (start < code.size() && isIdentStart(code[start])) {
                 std::size_t pos = start + 1;
                 while (pos < code.size() && isIdentChar(code[pos])) ++pos;
                 const std::string ident = code.substr(start, pos - start);
                 std::size_t rest = pos;
                 while (rest < code.size() && (code[rest] == ' ' || code[rest] == '\t')) ++rest;
-                if (rest < code.size() && code[rest] == '(' &&
-                    ident != "priority" &&
-                    !isBuiltinFunctionCallKeyword(toLower(ident)) &&
-                    !tokenizesAsPlainString(ident)) {
-                    keywordFuncs.insert(ident);
+                if (rest < code.size() && code[rest] == '(') {
+                    if (ident != "priority" &&
+                        !isBuiltinFunctionCallKeyword(toLower(ident)) &&
+                        !tokenizesAsPlainString(ident)) {
+                        keywordFuncs.insert(ident);
+                    }
+                    const std::size_t closeParen = code.find(')', rest + 1);
+                    if (closeParen != std::string::npos) {
+                        std::unordered_set<std::string> lineKwArgs;
+                        std::size_t aStart = rest + 1;
+                        while (aStart <= closeParen) {
+                            const std::size_t comma = code.find(',', aStart);
+                            const std::size_t aEnd =
+                                (comma != std::string::npos && comma < closeParen)
+                                    ? comma
+                                    : closeParen;
+                            const std::string arg = trimCopy(code.substr(aStart, aEnd - aStart));
+                            if (!arg.empty() && isIdentStart(arg.front()) &&
+                                std::all_of(arg.begin(), arg.end(), isIdentChar) &&
+                                !tokenizesAsPlainString(arg)) {
+                                lineKwArgs.insert(arg);
+                            }
+                            if (aEnd == closeParen) break;
+                            aStart = comma + 1;
+                        }
+                        if (!lineKwArgs.empty()) {
+                            functionLineKeywordArgs.emplace(lineStart, std::move(lineKwArgs));
+                        }
+                    }
                 }
             }
         }
@@ -756,7 +820,7 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
         lineStart = lineEnd + 1;
     }
 
-    if (keywordParams.empty() && keywordFuncs.empty()) {
+    if (keywordParams.empty() && keywordFuncs.empty() && functionLineKeywordArgs.empty()) {
         return source;
     }
 
@@ -772,9 +836,9 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                                  ? (source.size() - lineStart)
                                  : (lineEnd - lineStart);
         const std::string_view rawLine(source.data() + lineStart, lineLen);
-        const auto commentPos = rawLine.find('#');
+        const auto commentPos = findUnquotedComment(rawLine);
         const std::string code = trimCopy(std::string(
-            commentPos == std::string::npos ? rawLine : rawLine.substr(0, commentPos)));
+            commentPos == std::string_view::npos ? rawLine : rawLine.substr(0, commentPos)));
         const std::string lowerCode = toLower(code);
 
         if (lowerCode == "begin parameters") {
@@ -800,7 +864,7 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                 // Preserve a trailing `population` modifier keyword on a molecule
                 // type declaration while mangling molecule/component/state names
                 // that collide with parameter keywords (e.g., `ode`, `model`).
-                const auto commentPosInLine = rawLine.find('#');
+                const auto commentPosInLine = findUnquotedComment(rawLine);
                 const std::string_view codeSpan = commentPosInLine == std::string_view::npos
                     ? rawLine
                     : rawLine.substr(0, commentPosInLine);
@@ -830,7 +894,14 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                     result.push_back('\n');
                 }
             } else {
-                result.append(rewriteKeywordTokensInSegment(rawLine, keywordParams, keywordFuncs));
+                const auto fnArgsIt = functionLineKeywordArgs.find(lineStart);
+                if (fnArgsIt != functionLineKeywordArgs.end()) {
+                    auto mergedParams = keywordParams;
+                    mergedParams.insert(fnArgsIt->second.begin(), fnArgsIt->second.end());
+                    result.append(rewriteKeywordTokensInSegment(rawLine, mergedParams, keywordFuncs));
+                } else {
+                    result.append(rewriteKeywordTokensInSegment(rawLine, keywordParams, keywordFuncs));
+                }
                 if (lineEnd != std::string::npos) {
                     result.push_back('\n');
                 }
@@ -1196,10 +1267,12 @@ std::string normalizeLooseActionsInsideModel(const std::string& source) {
             deferringContinuation = hasTrailingContinuation(line);
         } else {
             output.push_back(line);
-            if (command == "begin") {
-                ++nestedBlockDepth;
-            } else if (command == "end" && nestedBlockDepth > 0) {
-                --nestedBlockDepth;
+            if (!block.empty() && isIdentStart(block.front())) {
+                if (command == "begin") {
+                    ++nestedBlockDepth;
+                } else if (command == "end" && nestedBlockDepth > 0) {
+                    --nestedBlockDepth;
+                }
             }
         }
 
@@ -1292,32 +1365,6 @@ std::string normalizeMixedTopLevelActions(const std::string& source) {
         ++lineIdx;
     }
     return result;
-}
-
-std::size_t findUnquotedComment(std::string_view line) {
-    char quote = '\0';
-    bool escaped = false;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-        const char ch = line[i];
-        if (quote != '\0') {
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == quote) {
-                quote = '\0';
-            }
-            continue;
-        }
-        if (ch == '\'' || ch == '"') {
-            quote = ch;
-            continue;
-        }
-        if (ch == '#') {
-            return i;
-        }
-    }
-    return std::string_view::npos;
 }
 
 std::string stripLineComments(const std::string& source) {
@@ -3206,6 +3253,7 @@ std::string normalizePerPatternMatchOnce(const std::string& source) {
     std::vector<std::string> outputLines;
     const bool hadTrailingNewline = !source.empty() && source.back() == '\n';
     bool inRules = false;
+    bool inBarriers = false;
     bool inObservables = false;
     std::size_t ruleIdx = 0;
     std::size_t obsIdx = 0;
@@ -3233,11 +3281,23 @@ std::string normalizePerPatternMatchOnce(const std::string& source) {
                    header == "end reactions") {
             inRules = false;
             outputLines.push_back(std::move(line));
+        } else if (header == "begin barrier patterns") {
+            inBarriers = true;
+            outputLines.push_back(std::move(line));
+        } else if (header == "end barrier patterns") {
+            inBarriers = false;
+            outputLines.push_back(std::move(line));
         } else if (header == "begin observables") {
             inObservables = true;
             outputLines.push_back(std::move(line));
         } else if (header == "end observables") {
             inObservables = false;
+            outputLines.push_back(std::move(line));
+        } else if (inBarriers && !trimmed.empty()) {
+            // Barrier patterns normalize into reaction rules visited in source
+            // order before/after authored rules; count each barrier rule so
+            // ruleIdx matches visitReaction_rule_def indices.
+            ++ruleIdx;
             outputLines.push_back(std::move(line));
         } else if (inRules && !trimmed.empty()) {
             const std::size_t curRuleIdx = ruleIdx++;
@@ -5492,7 +5552,7 @@ void captureParameterComments(const std::string& source, ast::Model& model) {
     std::istringstream lines(source);
     std::string line;
     while (std::getline(lines, line)) {
-        const auto commentStart = line.find('#');
+        const auto commentStart = findUnquotedComment(line);
         const std::string code = trimCopy(line.substr(0, commentStart));
         const std::string header = toLower(code);
         if (header == "begin parameters") {

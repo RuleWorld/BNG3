@@ -617,8 +617,7 @@ Expression partialEvaluateImpl(const Expression& expression,
         }
         const auto rebuilt =
             Expression::observableRef(expression.name(), arguments);
-        if (expandFunction && !builtins::isBuiltin(expression.name()) &&
-            !isSpecialFunction(expression.name()) &&
+        if (expandFunction && !isSpecialFunction(expression.name()) &&
             state.expanding.count(expression.name()) == 0) {
             if (arguments.empty()) {
                 const auto cached = state.nullaryMemo.find(expression.name());
@@ -949,6 +948,7 @@ double Expression::evaluateWithFunctions(
         if (text_ == "sign") {
             requireArity(text_, children_, 1);
             const double value = evalArg(0);
+            if (std::isnan(value)) return value;
             return (value > 0.0) ? 1.0 : ((value < 0.0) ? -1.0 : 0.0);
         }
         if (text_ == "min") {
@@ -1213,7 +1213,8 @@ std::string Expression::renderExpression(bool canonicalFunctionNames) const {
         std::string operand = children_.front().renderExpression(canonicalFunctionNames);
         if (children_.front().kind() == ExpressionKind::Unary ||
             (children_.front().kind() == ExpressionKind::Number &&
-             children_.front().numberValue() < 0.0)) {
+             (children_.front().numberValue() < 0.0 ||
+              std::signbit(children_.front().numberValue())))) {
             operand = "(" + operand + ")";
         }
         return text_ + operand;
@@ -1222,7 +1223,7 @@ std::string Expression::renderExpression(bool canonicalFunctionNames) const {
         std::string lhs = children_[0].renderExpression(canonicalFunctionNames);
         const auto needsPowerBaseParens = [](const Expression& expr) {
             if (expr.kind() == ExpressionKind::Number) {
-                return expr.numberValue() < 0.0;
+                return expr.numberValue() < 0.0 || std::signbit(expr.numberValue());
             }
             return expr.kind() == ExpressionKind::Unary;
         };
@@ -1245,7 +1246,8 @@ std::string Expression::renderExpression(bool canonicalFunctionNames) const {
         std::ostringstream out;
         out << "tfun(";
         if (!tableFilePath_.empty()) {
-            out << '\'' << tableFilePath_ << '\'';
+            const char quote = (tableFilePath_.find('\'') == std::string::npos) ? '\'' : '"';
+            out << quote << tableFilePath_ << quote;
         } else {
             const auto writeValues = [&](const std::vector<double>& values) {
                 out << '[';

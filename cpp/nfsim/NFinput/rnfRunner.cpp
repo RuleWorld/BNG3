@@ -405,13 +405,13 @@ bool NFinput::runRNFcommands(System *s, map<string,string> &argMap, vector<strin
 			string args = com.substr(id1+16);
 			NFutil::trim(args);
 
-			string::size_type firstWhiteSpace = args.find_first_of(" \t");
-			if(firstWhiteSpace==string::npos) {
+			string::size_type lastWhiteSpace = args.find_last_of(" \t");
+			if(lastWhiteSpace==string::npos) {
 				throw std::invalid_argument("RNF addConcentration missing count: " + com);
 			}
 
-			string pattern = args.substr(0,firstWhiteSpace);
-			string countStr = args.substr(firstWhiteSpace);
+			string pattern = args.substr(0,lastWhiteSpace);
+			string countStr = args.substr(lastWhiteSpace);
 			NFutil::trim(pattern);
 			NFutil::trim(countStr);
 

@@ -37,6 +37,7 @@ namespace bng::io {
 namespace {
 
 thread_local bool gNextExprExpectsBoolean = false;
+thread_local int gCurrentSbmlLevel = 3;
 thread_local int gCurrentSbmlVersion = 2;
 thread_local std::filesystem::path gCurrentModelSourcePath;
 thread_local std::filesystem::path gCurrentTfunBaseDir;
@@ -67,15 +68,32 @@ struct ScopedBooleanMathML {
     }
 };
 
-struct ScopedSbmlVersion {
-    int previous;
-    explicit ScopedSbmlVersion(int version) : previous(gCurrentSbmlVersion) {
-        gCurrentSbmlVersion = version;
+std::string formatXmlDouble(double value) {
+    if (std::isnan(value)) return "NaN";
+    if (std::isinf(value)) return value > 0 ? "INF" : "-INF";
+    std::ostringstream out;
+    out << std::setprecision(17) << value;
+    return out.str();
+}
+
+void emitMathMLNumber(std::ostream& out, double value, const std::string& ind) {
+    if (std::isnan(value)) {
+        out << ind << "<notanumber/>\n";
+        return;
     }
-    ~ScopedSbmlVersion() {
-        gCurrentSbmlVersion = previous;
+    if (std::isinf(value)) {
+        if (value > 0) {
+            out << ind << "<infinity/>\n";
+        } else {
+            out << ind << "<apply>\n"
+                << ind << "  <minus/>\n"
+                << ind << "  <infinity/>\n"
+                << ind << "</apply>\n";
+        }
+        return;
     }
-};
+    out << ind << "<cn> " << std::setprecision(17) << value << " </cn>\n";
+}
 
 std::string base64Encode(const std::string& input) {
     static constexpr char alphabet[] =
@@ -774,6 +792,8 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     // is accepted by both SBML L2 and L3 and keeps generated documents stable.
     sbml << writeParameters(model, groups, symbolIds, compiled, algebraicResidualFunctions);
 
+    ScopedSbmlTarget scopedTarget(options.level, options.version);
+
     // Assignment, rate, and algebraic rules
     const bool hasDynamicCompartment = std::any_of(
         model.getCompartments().begin(), model.getCompartments().end(),
@@ -798,7 +818,6 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
 
     // Events
     if (model.getEventFormatVersion().has_value()) {
-        ScopedSbmlVersion scopedVersion(options.version);
         sbml << writeEvents(model, groups, symbolIds, network, options.level, options.startTime);
     }
 
@@ -806,6 +825,17 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     sbml << "</sbml>\n";
 
     return sbml.str();
+}
+
+SbmlWriter::ScopedSbmlTarget::ScopedSbmlTarget(int level, int version)
+    : prevLevel(gCurrentSbmlLevel), prevVersion(gCurrentSbmlVersion) {
+    gCurrentSbmlLevel = level;
+    gCurrentSbmlVersion = version;
+}
+
+SbmlWriter::ScopedSbmlTarget::~ScopedSbmlTarget() {
+    gCurrentSbmlLevel = prevLevel;
+    gCurrentSbmlVersion = prevVersion;
 }
 
 std::string SbmlWriter::writeSourceMetadata(const std::string& payload) {
@@ -861,7 +891,7 @@ std::string SbmlWriter::writeCompartments(
         sbml << "      <compartment id=\"" << compartmentId(comp.getName())
              << "\" name=\"" << escapeXml(comp.getName())
              << "\" spatialDimensions=\"" << comp.getDimension()
-             << "\" size=\"" << comp.getVolume()
+             << "\" size=\"" << formatXmlDouble(comp.getVolume())
              << "\" constant=\"" << (dynamicComp ? "false" : "true") << "\""
              << sbml_units::attribute(compiled, comp.getUnitName());
 
@@ -954,7 +984,7 @@ std::string SbmlWriter::writeParameters(
         const bool isTimeDependent = model.getParameters().isTimeDependent(param.getName());
         sbml << "      <parameter id=\"" << id
              << "\" name=\"" << escapeXml(param.getName())
-             << "\" value=\"" << param.getValue()
+             << "\" value=\"" << formatXmlDouble(param.getValue())
              << "\" constant=\""
              << ((eventParameters.count(param.getName()) == 0 && !isTimeDependent)
                      ? "true" : "false")
@@ -1015,7 +1045,7 @@ std::string SbmlWriter::writeSpecies(
             sbml << "      <species id=\"" << speciesId
                  << "\" name=\"" << escapeXml(species.getSpeciesGraph().toString())
                  << "\" compartment=\"" << compId
-                 << "\" initialAmount=\"" << species.getAmount()
+                 << "\" initialAmount=\"" << formatXmlDouble(species.getAmount())
                  << "\" hasOnlySubstanceUnits=\"true\""
                  // Unit-aware generated networks are lowered to item counts;
                  // make that backend basis explicit even when the model
@@ -1051,7 +1081,7 @@ std::string SbmlWriter::writeSpecies(
             sbml << "      <species id=\"" << speciesId
                  << "\" name=\"" << escapeXml(seed.getPattern())
                  << "\" compartment=\"" << compId
-                 << "\" initialAmount=\"" << amountValue
+                 << "\" initialAmount=\"" << formatXmlDouble(amountValue)
                  << "\" hasOnlySubstanceUnits=\"true\""
                  << (sbml_units::enabled(compiled)
                          ? sbml_units::speciesAttribute(compiled, "item", level)
@@ -1741,8 +1771,7 @@ std::string SbmlWriter::exprToMathML(
         std::ostringstream out;
         switch (node.kind()) {
         case ast::ExpressionKind::Number:
-            out << ind << "<cn> " << std::setprecision(17)
-                << node.numberValue() << " </cn>\n";
+            emitMathMLNumber(out, node.numberValue(), ind);
             break;
 
         case ast::ExpressionKind::Identifier: {
@@ -2084,7 +2113,7 @@ std::string SbmlWriter::exprToMathML(
                 if (funcName == "min" || funcName == "max") {
                     const auto& args = node.args();
                     if (args.empty()) {
-                        out << ind << "<cn> NaN </cn>\n";
+                        out << ind << "<notanumber/>\n";
                     } else {
                         const bool isMin = funcName == "min";
                         const std::function<std::string(std::size_t, std::size_t, const std::string&)>
@@ -2113,6 +2142,36 @@ std::string SbmlWriter::exprToMathML(
                         out << emitExtremum(0, args.size() - 1, ind);
                     }
                     break;
+                }
+                if (funcName == "quotient" || funcName == "rem") {
+                    if (node.args().size() != 2) {
+                        throw std::invalid_argument(
+                            "SBML writer requires 2 arguments for '" + funcName + "'");
+                    }
+                    const bool supportsL3V2Ops =
+                        gCurrentSbmlLevel > 3 ||
+                        (gCurrentSbmlLevel == 3 && gCurrentSbmlVersion >= 2);
+                    if (!supportsL3V2Ops) {
+                        // <quotient/> and <rem/> were added in SBML L3V2; lower to
+                        // truncating division via floor/ceil/if for L2 and L3V1.
+                        const auto q = ast::Expression::binary("/", node.args()[0], node.args()[1]);
+                        const auto truncQ = ast::Expression::function(
+                            "if",
+                            {ast::Expression::binary(">=", q, ast::Expression::number(0.0)),
+                             ast::Expression::function("floor", {q}),
+                             ast::Expression::function("ceil", {q})});
+                        if (funcName == "quotient") {
+                            return emit(truncQ, ind, false);
+                        }
+                        const auto lowered = ast::Expression::binary(
+                            "-", node.args()[0],
+                            ast::Expression::binary("*", node.args()[1], truncQ));
+                        return emit(lowered, ind, false);
+                    }
+                }
+                if (funcName == "factorial" && node.args().size() != 1) {
+                    throw std::invalid_argument(
+                        "SBML writer requires 1 argument for 'factorial'");
                 }
                 out << ind << "<apply>\n";
                 if (funcName == "ln" || funcName == "log") {
@@ -2497,7 +2556,7 @@ std::string SbmlWriter::rateLawToMathML(
 
     const auto isClockTime = [&](const std::string& sym) {
         if (sym == "time") return true;
-        if (sym == "TIME") {
+        if (sym == "TIME" || sym == "t") {
             return symbolIds.parameters.count(sym) == 0 &&
                    symbolIds.functions.count(sym) == 0 &&
                    symbolIds.observables.count(sym) == 0 &&
@@ -2526,7 +2585,7 @@ std::string SbmlWriter::rateLawToMathML(
             out << indent << "  <times/>\n";
 
             if (hasCombinedFactor) {
-                out << indent << "  <cn> " << combinedFactor << " </cn>\n";
+                emitMathMLNumber(out, combinedFactor, indent + "  ");
             }
             if (dynUnitExpr.has_value()) {
                 out << exprToMathML(*dynUnitExpr, indent + "  ", symbolIds);
@@ -2578,7 +2637,7 @@ std::string SbmlWriter::rateLawToMathML(
             // Just the rate constant
             if (isNumeric) {
                 double combined = combinedFactor * rateVal;
-                out << indent << "<cn> " << combined << " </cn>\n";
+                emitMathMLNumber(out, combined, indent);
             } else if (isClockTime(cleanRate)) {
                 out << indent
                     << "<csymbol encoding=\"text\" "

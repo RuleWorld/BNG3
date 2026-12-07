@@ -6820,6 +6820,111 @@ def _conversion_factor_for_species(species_id: str, model: SBMLModel) -> Optiona
     return factor_std
 
 
+def _expr_provably_nonnegative(
+    expr_text: str, model: SBMLModel, depth: int = 0
+) -> bool:
+    if depth > 2 or not str(expr_text or "").strip():
+        return False
+    try:
+        tree = ast.parse(str(expr_text).strip().replace("^", "**"), mode="eval")
+    except SyntaxError:
+        return False
+
+    assign_targets = {
+        standardize_name(str(rule.variable))
+        for rule in model.rules
+        if rule.type == "assignment" and rule.variable
+    }
+    rate_rules = {
+        standardize_name(str(rule.variable)): str(rule.math or "")
+        for rule in model.rules
+        if rule.type == "rate" and rule.variable
+    }
+    event_assigns: Dict[str, List[str]] = {}
+    for event in model.events:
+        for assign in event.assignments:
+            var = getattr(assign, "variable", None)
+            if var:
+                event_assigns.setdefault(standardize_name(str(var)), []).append(
+                    str(getattr(assign, "math", "") or "")
+                )
+
+    def _name_nonnegative(name: str) -> bool:
+        base = name[:-4] if name.endswith("_amt") else name
+        std_base = standardize_name(base)
+        if std_base in assign_targets:
+            return False
+        for assigned_math in event_assigns.get(std_base, ()):
+            val = _numeric_value(assigned_math)
+            if val is None or not math.isfinite(val) or val < 0:
+                return False
+        if std_base in rate_rules:
+            if not _expr_provably_nonnegative(rate_rules[std_base], model, depth + 1):
+                return False
+        for pid, param in model.parameters.items():
+            if standardize_name(pid) == std_base:
+                val = _numeric_value(getattr(param, "value", None))
+                return val is not None and math.isfinite(val) and val >= 0
+        for sid, sp in model.species.items():
+            if standardize_name(sid) == std_base:
+                if std_base in rate_rules:
+                    val = _numeric_value(
+                        sp.initial_amount
+                        if sp.initial_amount_set
+                        else sp.initial_concentration
+                    )
+                    return val is not None and math.isfinite(val) and val >= 0
+                return True
+        for rxn in model.reactions.values():
+            for ref in [*rxn.reactants, *rxn.products]:
+                if ref.id and standardize_name(str(ref.id)) == std_base:
+                    val = _numeric_value(ref.stoichiometry)
+                    return val is not None and math.isfinite(val) and val >= 0
+        return False
+
+    def _node_nonnegative(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return (
+                isinstance(node.value, (int, float))
+                and not isinstance(node.value, bool)
+                and math.isfinite(node.value)
+                and node.value >= 0
+            )
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return _node_nonnegative(node.operand)
+        if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Mult, ast.Div, ast.Pow)
+        ):
+            return _node_nonnegative(node.left) and _node_nonnegative(node.right)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            fn = node.func.id.lower()
+            if fn in {"exp", "abs"} and len(node.args) == 1:
+                return True
+            if fn.startswith("_c_") and not node.args:
+                return _name_nonnegative(node.func.id[3:])
+            return False
+        if isinstance(node, ast.Name):
+            return _name_nonnegative(node.id)
+        return False
+
+    return _node_nonnegative(tree.body)
+
+
+def _variable_stoich_term_nonnegative(
+    coeff_expr: str,
+    source_flux: str,
+    factor_expr: Optional[str],
+    model: SBMLModel,
+) -> bool:
+    if not _expr_provably_nonnegative(coeff_expr, model):
+        return False
+    if not _expr_provably_nonnegative(source_flux, model):
+        return False
+    if factor_expr is not None and not _expr_provably_nonnegative(factor_expr, model):
+        return False
+    return True
+
+
 def _mixed_conversion_factor_expressions(
     reaction: SBMLReaction, model: SBMLModel
 ) -> Optional[Dict[str, Optional[str]]]:
@@ -10941,8 +11046,15 @@ def _write_reaction_rules_impl(
                     ("produce", f"if(({derivative}) > 0, ({derivative}), 0)"),
                     ("consume", f"if(({derivative}) < 0, -({derivative}), 0)"),
                 )
+                can_skip_sign_guard = (
+                    not reaction.reversible
+                    and len(terms) == 1
+                    and _variable_stoich_term_nonnegative(
+                        terms[0][1:], source_flux, factor, model
+                    )
+                )
                 for side, rate_expression in rule_specs:
-                    if not reaction.reversible and len(terms) == 1:
+                    if can_skip_sign_guard:
                         produces = terms[0].startswith("+")
                         if (side == "produce") != produces:
                             continue
@@ -11361,7 +11473,7 @@ def _write_reaction_rules_impl(
                 # without changing the model semantics.
                 reversed_numeric_flux = True
                 reactants, products = products, reactants
-                rate = f"{-numeric_rate:g}"
+                rate = _number(-numeric_rate)
                 _record_import_warning(
                     model,
                     f'Reaction "{reaction_id}" has a negative numeric rate '
@@ -11404,7 +11516,14 @@ def _write_reaction_rules_impl(
                 severity="info",
             )
             for species_id, coefficient in net_stoichiometry.items():
-                if species_id in rate_rule_species or abs(coefficient) <= 1e-12:
+                species = model.species.get(species_id)
+                if (
+                    species_id in non_reaction_state_species
+                    or abs(coefficient) <= 1e-12
+                    or species is None
+                    or getattr(species, "boundary_condition", False)
+                    or getattr(species, "constant", False)
+                ):
                     continue
                 factor = species_cf_map.get(species_id)
                 scaled_rate = (
@@ -11412,7 +11531,6 @@ def _write_reaction_rules_impl(
                     if factor is None
                     else f"{factor} * ({mixed_source_rate})"
                 )
-                species = model.species.get(species_id)
                 pattern = _reaction_pattern(
                     species_id,
                     sct,
