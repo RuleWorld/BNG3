@@ -152,6 +152,15 @@ def simulate(
     if max_steps < 0:
         raise ValueError("max_steps must be a non-negative integer")
 
+    if isinstance(base_seed, bool):
+        raise TypeError("base_seed must be a non-negative integer")
+    try:
+        base_seed = operator.index(base_seed)
+    except TypeError as exc:
+        raise TypeError("base_seed must be a non-negative integer") from exc
+    if base_seed < 0 or base_seed >= (1 << 64):
+        raise ValueError("base_seed must be in [0, 2**64 - 1]")
+
     event_dtype = jnp.uint64 if use_x64 else jnp.uint32
     np_event_dtype = np.dtype(event_dtype)
     event_max = int(np.iinfo(np_event_dtype).max)
@@ -247,11 +256,19 @@ def simulate(
         time_grid = np.linspace(0.0, final_time, n_steps + 1)
         dt_steps = np.diff(time_grid)
         dt_hi_np = dt_steps.astype(np_float_dtype)
+        if np.any(~np.isfinite(dt_hi_np)) or np.any(dt_hi_np < float_limits.tiny):
+            raise OverflowError(
+                f"JAX SSA output step size dt lies outside {np_float_dtype.name} normal range "
+                "(subnormals/underflow may collapse step grid); reduce n_steps, "
+                "rescale time units, or enable jax_enable_x64"
+            )
         dt_lo_np = (dt_steps - dt_hi_np.astype(np.float64)).astype(np_float_dtype)
         j_dt_hi = jnp.asarray(dt_hi_np, dtype=float_dtype)
         j_dt_lo = jnp.asarray(dt_lo_np, dtype=float_dtype)
 
         def compute_propensities(y):
+            if S == 0:
+                return j_rate_constants
             pops = y[j_padded_reactants].astype(float_dtype)
             eff = jnp.maximum(
                 jnp.asarray(0.0, dtype=float_dtype), pops - j_padded_offsets

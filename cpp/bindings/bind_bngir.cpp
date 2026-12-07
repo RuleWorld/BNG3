@@ -1491,6 +1491,10 @@ std::unique_ptr<Model> modelFromBngirV02(const py::dict& document) {
         const auto name = compartmentNames[index];
         const auto volume = finiteNumberFromBngir(
             compartment["volume"], "compartment volume");
+        if (volume <= 0.0) {
+            throw std::runtime_error(
+                "native BNGIR compartment volume must be positive");
+        }
         const py::handle rawDimension = compartment["dimension"];
         if (PyBool_Check(rawDimension.ptr()) || !PyLong_Check(rawDimension.ptr())) {
             throw std::runtime_error(

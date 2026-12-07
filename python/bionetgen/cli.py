@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -578,13 +579,23 @@ def notebook(input_path, output_path, open_notebook):
             escaped_literal = json.dumps(resolved_input)
             inner_escaped = escaped_literal[1:-1]
             is_code = cell.get("cell_type") == "code"
+            code_pattern = re.compile(r'"INPUT_ARG"|\'INPUT_ARG\'|INPUT_ARG')
+
+            def _sub_code(text: str) -> str:
+                return code_pattern.sub(
+                    lambda m: (
+                        escaped_literal
+                        if m.group(0)[0] in ('"', "'")
+                        else inner_escaped
+                    ),
+                    text,
+                )
+
             source = cell["source"]
             if isinstance(source, list):
                 cell["source"] = [
                     (
-                        line.replace('"INPUT_ARG"', escaped_literal)
-                        .replace("'INPUT_ARG'", escaped_literal)
-                        .replace("INPUT_ARG", inner_escaped)
+                        _sub_code(line)
                         if is_code
                         else line.replace("INPUT_ARG", resolved_input)
                     )
@@ -592,9 +603,7 @@ def notebook(input_path, output_path, open_notebook):
                 ]
             elif isinstance(source, str):
                 cell["source"] = (
-                    source.replace('"INPUT_ARG"', escaped_literal)
-                    .replace("'INPUT_ARG'", escaped_literal)
-                    .replace("INPUT_ARG", inner_escaped)
+                    _sub_code(source)
                     if is_code
                     else source.replace("INPUT_ARG", resolved_input)
                 )
