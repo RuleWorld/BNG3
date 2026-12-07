@@ -239,45 +239,31 @@ ParsedPattern parsePattern(const std::string& text) {
 
     // Strip a leading compartment prefix. BNGL source spells this either with
     // the legacy double-colon '@Comp::M()' or the source single-colon
-    // '@Comp:M()'. Parse "::" first so a double colon is not mistaken for two
-    // single-colon separators.
+    // '@Comp:M()'. Find the first ':' right after @Comp so a later '%x::'
+    // molecule scope is never mistaken for the compartment delimiter.
     if (!input.empty() && input[0] == '@') {
-        auto colonPos = input.find("::");
-        std::size_t separatorLength = 2;
-        if (colonPos == std::string::npos) {
-            colonPos = input.find(':');
-            separatorLength = 1;
-        }
+        const auto colonPos = input.find(':');
         if (colonPos != std::string::npos && colonPos > 1) {
-            pattern.compartment = input.substr(1, colonPos - 1);
-            input = input.substr(colonPos + separatorLength);
-            hadLeadingCompartmentPrefix = true;
-        } else {
-            // BNGL source spells the species-level compartment with a single
-            // colon (`@EC:A()`). Accept it when the colon precedes any
-            // molecule text; otherwise leave the input untouched.
-            const auto single = input.find(':');
-            if (single != std::string::npos) {
-                const std::string candidate = input.substr(1, single - 1);
-                const bool plausible = !candidate.empty() &&
-                    std::all_of(candidate.begin(), candidate.end(),
-                        [](unsigned char ch) {
-                            return std::isalnum(ch) || ch == '_';
-                        });
-                if (plausible) {
-                    pattern.compartment = candidate;
-                    input = input.substr(single + 1);
-                    hadLeadingCompartmentPrefix = true;
-                }
+            const std::string candidate = input.substr(1, colonPos - 1);
+            const bool plausible = std::all_of(
+                candidate.begin(), candidate.end(),
+                [](unsigned char ch) {
+                    return std::isalnum(ch) || ch == '_';
+                });
+            if (plausible) {
+                const std::size_t separatorLength =
+                    (colonPos + 1 < input.size() && input[colonPos + 1] == ':') ? 2 : 1;
+                pattern.compartment = candidate;
+                input = input.substr(colonPos + separatorLength);
+                hadLeadingCompartmentPrefix = true;
             }
         }
     }
 
-    // A single-colon %label: is a SpeciesGraph label only at the raw pattern
-    // start. Do not promote it after the compartment header; that spelling is
-    // outside the source-compatible form handled here.
-    // Keep recognized labels on ParsedPattern so XML puts them on
-    // ReactantPattern or ProductPattern, rather than on the first molecule.
+    // Keep recognized leading %label: / %label:: scope labels on ParsedPattern
+    // (including after a leading @COMP: compartment prefix) so XML places them
+    // on ReactantPattern or ProductPattern rather than on the first molecule.
+    (void)hadLeadingCompartmentPrefix;
     const auto leading = input.find_first_not_of(" \t\r\n");
     if (leading != std::string::npos && input[leading] == '%') {
         std::size_t labelEnd = leading + 1;
@@ -292,17 +278,22 @@ ParsedPattern parsePattern(const std::string& text) {
             }
             const bool doubleColon = labelEnd + 1 < input.size() &&
                                      input[labelEnd + 1] == ':';
-            if (labelEnd < input.size() && input[labelEnd] == ':' &&
-                (!hadLeadingCompartmentPrefix || doubleColon)) {
-                const auto colonEnd = labelEnd +
-                    (doubleColon ? 2 : 1);
+            if (labelEnd < input.size() && input[labelEnd] == ':') {
+                const auto colonEnd = labelEnd + (doubleColon ? 2 : 1);
                 pattern.scopeLabel = input.substr(leading + 1, labelEnd - leading - 1);
                 input.erase(leading, colonEnd - leading);
             }
         }
     }
 
-    // Track bond endpoints: bondId -> list of (molIdx, compIdx)
+    // Track bond endpoints: bondToken -> list of (molIdx, compIdx)
+    struct RawBondEndpoint {
+        int molIdx = 0;
+        int compIdx = 0;
+        std::size_t bondPos = 0;
+        std::string token;
+    };
+    std::vector<RawBondEndpoint> rawBondEndpoints;
     std::map<int, std::vector<std::pair<int, int>>> bondEndpoints;
 
     // Split by '.' at top level (not inside parentheses)
@@ -411,16 +402,36 @@ ParsedPattern parsePattern(const std::string& text) {
                         bondStr = afterBang.substr(0, bondEnd);
                         rem = beforeBang + afterBang.substr(bondEnd);
 
-                        if (bondStr == "?") {
+                        if (bondStr.empty()) {
+                            throw std::runtime_error(
+                                "Invalid empty bond specification in pattern '" + text + "'");
+                        }
+                        if (bondStr == "-") {
+                            // Explicit unbound marker (!-) leaves zero bonds on this site.
+                        } else if (bondStr == "?") {
                             comp.bonds.push_back(-1);
                         } else if (bondStr == "+") {
                             comp.bonds.push_back(-2);
                         } else {
-                            try {
+                            const bool isDigits = std::all_of(
+                                bondStr.begin(), bondStr.end(),
+                                [](unsigned char ch) { return std::isdigit(ch) != 0; });
+                            if (isDigits) {
                                 comp.bonds.push_back(std::stoi(bondStr));
-                            } catch (...) {}
+                            } else {
+                                const std::size_t placeholderIdx = comp.bonds.size();
+                                comp.bonds.push_back(0);
+                                rawBondEndpoints.push_back(RawBondEndpoint{
+                                    static_cast<int>(pattern.molecules.size()),
+                                    static_cast<int>(mol.components.size()),
+                                    placeholderIdx,
+                                    bondStr});
+                            }
                         }
                     }
+
+                    // Strip unbound DOT markers (e.g., A(b.) -> component name 'b').
+                    rem.erase(std::remove(rem.begin(), rem.end(), '.'), rem.end());
 
                     // Parse state (~)
                     auto tildePos = rem.find('~');
@@ -446,15 +457,23 @@ ParsedPattern parsePattern(const std::string& text) {
                         }
                     }
 
-                    // Record bond endpoints
+                    // Record numeric bond endpoints immediately; named bonds are
+                    // assigned collision-free integer IDs below.
                     int molIdx = static_cast<int>(pattern.molecules.size());
                     int compIdx = static_cast<int>(mol.components.size());
-                    for (int bondId : comp.bonds) {
-                        // BNGL bond identifiers are zero-based.  Preserve
-                        // bond 0; it is the first explicit bond in most
-                        // two-molecule patterns.
+                    for (std::size_t bIdx = 0; bIdx < comp.bonds.size(); ++bIdx) {
+                        const int bondId = comp.bonds[bIdx];
                         if (bondId >= 0) {
-                            bondEndpoints[bondId].push_back({molIdx, compIdx});
+                            const bool isNamedPlaceholder = std::any_of(
+                                rawBondEndpoints.begin(), rawBondEndpoints.end(),
+                                [&](const RawBondEndpoint& ep) {
+                                    return ep.molIdx == molIdx &&
+                                           ep.compIdx == compIdx &&
+                                           ep.bondPos == bIdx;
+                                });
+                            if (!isNamedPlaceholder) {
+                                bondEndpoints[bondId].push_back({molIdx, compIdx});
+                            }
                         }
                     }
 
@@ -493,6 +512,23 @@ ParsedPattern parsePattern(const std::string& text) {
         }
 
         pattern.molecules.push_back(std::move(mol));
+    }
+
+    // Assign deterministic collision-free integer IDs for named bonds (e.g. !x)
+    if (!rawBondEndpoints.empty()) {
+        int nextBondId = bondEndpoints.empty() ? 1 : (bondEndpoints.rbegin()->first + 1);
+        if (nextBondId < 0) nextBondId = 0;
+        std::unordered_map<std::string, int> namedBondIds;
+        for (const auto& ep : rawBondEndpoints) {
+            auto [it, inserted] = namedBondIds.emplace(ep.token, nextBondId);
+            if (inserted) {
+                while (bondEndpoints.count(nextBondId) != 0) ++nextBondId;
+                it->second = nextBondId++;
+            }
+            const int assignedId = it->second;
+            pattern.molecules[ep.molIdx].components[ep.compIdx].bonds[ep.bondPos] = assignedId;
+            bondEndpoints[assignedId].push_back({ep.molIdx, ep.compIdx});
+        }
     }
 
     // Build bond list from endpoints
@@ -1068,7 +1104,8 @@ std::string formatXmlUnary(const std::string& op, const ast::Expression& child,
     }
     if ((op == "-" || op == "+") &&
         (child.kind() == ast::ExpressionKind::Unary ||
-         (child.kind() == ast::ExpressionKind::Number && child.numberValue() < 0.0))) {
+         (child.kind() == ast::ExpressionKind::Number &&
+          (child.numberValue() < 0.0 || std::signbit(child.numberValue()))))) {
         return op + "(" + operand + ")";
     }
     return op + operand;
@@ -1102,7 +1139,7 @@ std::string formatXmlBinary(const std::string& op, const ast::Expression& lhsExp
     if ((xmlOp == "^") &&
         (lhsExpr.kind() == ast::ExpressionKind::Unary ||
          (lhsExpr.kind() == ast::ExpressionKind::Number &&
-          lhsExpr.numberValue() < 0.0))) {
+          (lhsExpr.numberValue() < 0.0 || std::signbit(lhsExpr.numberValue()))))) {
         lhs = "(" + lhs + ")";
     }
     return "(" + lhs + " " + xmlOp + " " + rhs + ")";
@@ -1212,6 +1249,12 @@ std::string expressionForXml(const ast::Expression& expression) {
             expressionForXml(expression.args()[0]),
             expressionForXml(expression.args()[1]));
     case ExpressionKind::Function:
+        if (expression.args().empty() &&
+            (expression.name() == "time" || expression.name() == "_pi" ||
+             expression.name() == "_e")) {
+            return expression.name();
+        }
+        [[fallthrough]];
     case ExpressionKind::ObservableRef: {
         std::ostringstream output;
         output << expression.name() << '(';
@@ -1383,7 +1426,7 @@ bool expandDynamicRateExpression(
             expanded = name;
             return true;
         }
-        if (name == "_PI" || name == "_e" || name == "_Na") {
+        if (name == "_PI" || name == "_pi" || name == "_e" || name == "_Na") {
             expanded = name;
             return true;
         }
@@ -1470,6 +1513,11 @@ bool expandDynamicRateExpression(
                 return false;
             }
             addFunctionReference(references, name, "Time");
+            expanded = name;
+            return true;
+        }
+        if (expression.args().empty() &&
+            (name == "_pi" || name == "_e")) {
             expanded = name;
             return true;
         }
@@ -3230,7 +3278,7 @@ std::string XmlWriter::writeObservables(const ast::Model& model) {
             xml << "          <Pattern id=\"" << patId << "\"";
             xml << " automorphisms=\"" << automorphisms << "\"";
             if (!parsed.compartment.empty()) {
-                xml << " compartment=\"" << parsed.compartment << "\"";
+                xml << " compartment=\"" << escapeXml(parsed.compartment) << "\"";
             }
             if (hasQuantifier) {
                 xml << " relation=\"" << escapeXml(relation) << "\" quantity=\""

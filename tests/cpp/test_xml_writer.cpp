@@ -711,3 +711,46 @@ end model
     CHECK_THAT(xml, Catch::Matchers::ContainsSubstring(
         "NumberPerQuantityUnit=\"2\""));
 }
+
+TEST_CASE("XmlWriter preserves named bonds, unbound dots, compartment+scope prefixes, and _pi/_e/time expressions") {
+    const std::string xml = writeXml(R"(
+begin model
+begin parameters
+    k1 1.0
+end parameters
+begin compartments
+    EC 3 1
+end compartments
+begin molecule types
+    A(b,s~u~p)
+    B(a)
+end molecule types
+begin seed species
+    @EC:A(b!x,s~u).B(a!x) 10
+    @EC:A(b.,s~u) 5
+end seed species
+begin functions
+    f_const(x) = _pi() + _e() + time()
+end functions
+begin reaction rules
+    R1: @EC:%x::A(b!x,s~u).B(a!x) -> @EC:A(b.,s~p) + @EC:B(a.) k1
+    R2: @EC:%y:A(b.,s~u) -> @EC:A(b.,s~p) k1
+end reaction rules
+end model
+)");
+    CHECK_THAT(xml, Catch::Matchers::ContainsSubstring(
+        "<Bond id=\"S1_B1\" site1=\"S1_M1_C1\" site2=\"S1_M2_C1\"/>"));
+    CHECK_THAT(xml, Catch::Matchers::ContainsSubstring(
+        "<Component id=\"S2_M1_C1\" name=\"b\" numberOfBonds=\"0\"/>"));
+    CHECK_THAT(xml, Catch::Matchers::ContainsSubstring(
+        "<ReactantPattern id=\"RR1_RP1\" label=\"x\" compartment=\"EC\">"));
+    CHECK_THAT(xml, Catch::Matchers::ContainsSubstring(
+        "<ReactantPattern id=\"RR2_RP1\" label=\"y\" compartment=\"EC\">"));
+    CHECK_THAT(xml, Catch::Matchers::ContainsSubstring(
+        "<Expression>((_pi + _e) + time)</Expression>"));
+    CHECK(xml.find("compartment=\"EC:%") == std::string::npos);
+    CHECK(xml.find("name=\"b.\"") == std::string::npos);
+    CHECK(xml.find("_pi()") == std::string::npos);
+    CHECK(xml.find("_e()") == std::string::npos);
+    CHECK(xml.find("time()") == std::string::npos);
+}

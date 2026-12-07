@@ -351,8 +351,12 @@ std::string BnglWriter::writeParameters(const ast::Model& model, const Options& 
     for (const auto& param : model.getParameters().all()) {
         bngl << "  " << param.getName() << " ";
 
-        if (opts.evaluateExpressions) {
-            bngl << formatNumber(param.getValue());
+        const bool isTimeDep = model.getParameters().isTimeDependent(param.getName());
+        if (opts.evaluateExpressions && !isTimeDep) {
+            const double val = param.hasValue()
+                ? param.getValue()
+                : model.getParameters().evaluate(param.getName(), 0.0);
+            bngl << formatNumber(val);
         } else {
             bngl << param.getExpression().toBnglString();
         }
@@ -374,7 +378,8 @@ std::string BnglWriter::writeCompartments(const ast::Model& model,
         bngl << "  " << comp.getName()
              << " " << comp.getDimension() << " ";
 
-        if (!opts.evaluateExpressions && comp.getVolumeExpression().has_value()) {
+        if (comp.getVolumeExpression().has_value() &&
+            (!opts.evaluateExpressions || comp.isVolumeTimeDependent())) {
             bngl << comp.getVolumeExpression()->toBnglString();
         } else {
             bngl << formatNumber(comp.getVolume());
@@ -840,6 +845,12 @@ std::string BnglWriter::writeActions(const ast::Model& model) {
             const auto target = action.arguments.find("target");
             const auto value = action.arguments.find("value");
             if (target != action.arguments.end() && value != action.arguments.end()) {
+                if (value->second.find('\r') != std::string::npos ||
+                    value->second.find('\n') != std::string::npos ||
+                    value->second.find('\0') != std::string::npos) {
+                    throw std::runtime_error(
+                        "BNGL action value cannot contain newline or NUL characters");
+                }
                 bngl << "  " << actionName << "("
                      << quoteBnglString(stripOuterQuotes(target->second))
                      << ", " << value->second << ")\n";
@@ -928,9 +939,19 @@ std::string BnglWriter::writeProtocol(const ast::Model& model) {
                     "Cannot serialize protocol action without target and value: " +
                     action.name);
             }
+            if (value->second.find('\r') != std::string::npos ||
+                value->second.find('\n') != std::string::npos ||
+                value->second.find('\0') != std::string::npos) {
+                throw std::runtime_error(
+                    "BNGL action value cannot contain newline or NUL characters");
+            }
             bngl << "  " << protocolActionName << "("
                  << quoteBnglString(stripOuterQuotes(target->second)) << ", "
                  << value->second << ")\n";
+            continue;
+        }
+        if (action.arguments.empty()) {
+            bngl << "  " << protocolActionName << "()\n";
             continue;
         }
         bngl << "  " << protocolActionName << "({";
@@ -938,7 +959,12 @@ std::string BnglWriter::writeProtocol(const ast::Model& model) {
         for (const auto& [key, value] : action.arguments) {
             if (!first) bngl << ", ";
             first = false;
-            bngl << key << "=>" << value;
+            bngl << key << "=>";
+            if (isNumericOrStructuredActionValue(value)) {
+                bngl << value;
+            } else {
+                bngl << quoteBnglString(value);
+            }
         }
         bngl << "})\n";
     }

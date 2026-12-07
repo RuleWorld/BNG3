@@ -313,6 +313,12 @@ double ParameterList::evaluateIndex(std::size_t index, std::unordered_map<std::s
         [&](const std::string& dependency) {
             const auto iter = indexByName_.find(dependency);
             if (iter == indexByName_.end()) {
+                if (dependency == "_pi" || dependency == "_PI") {
+                    return 3.14159265358979323846;
+                }
+                if (dependency == "_e") {
+                    return 2.71828182845904523536;
+                }
                 throw std::runtime_error(
                     "Unknown parameter dependency '" + dependency + "' referenced by '" + name + "'");
             }
