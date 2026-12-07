@@ -2688,3 +2688,189 @@ end bng3_events
     CHECK_THAT(result.observables.back()[1], Catch::Matchers::WithinAbs(15.0, 1e-12));
     CHECK_THAT(result.observables.back()[2], Catch::Matchers::WithinAbs(0.0, 1e-12));
 }
+
+TEST_CASE("OdeIntegrator compound MM rejects duplicate substrate beyond second reactant",
+          "[OdeOptions][rate-law]") {
+    auto model = parser::parseModel(R"(
+begin parameters
+  kcat 1.0
+  Km 10.0
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 10
+  B() 5
+  C() 0
+end seed species
+begin functions
+  r_mm() = 0.01 + MM(kcat, Km)
+end functions
+begin reaction rules
+  A() + B() + A() -> C() r_mm()
+end reaction rules
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+    CHECK_THROWS_WITH(engine::OdeIntegrator(*model, network),
+                      Catch::Matchers::ContainsSubstring("identical substrate and enzyme"));
+}
+
+TEST_CASE("timeUnits = minute scales SSA triggers, PeriodicEventClock, and TFUN step knots",
+          "[OdeOptions][Events][Units]") {
+    {
+        auto model = parser::parseModel(R"(
+begin model
+  setOption("units", "permissive")
+  begin units
+    timeUnits = minute
+  end units
+  begin molecule types
+    Reset()
+    Tick()
+  end molecule types
+  begin seed species
+    Reset() 0
+    Tick() 0
+  end seed species
+  begin observables
+    Molecules reset Reset()
+    Molecules ticks Tick()
+  end observables
+  begin bng3_events version 1
+    event "tick"
+      trigger: time >= reset + 0.5
+      initial_value: false
+      persistent: false
+      use_values_from_trigger_time: true
+      assignment: reset = time
+      assignment: ticks = ticks + 1
+    end event
+  end bng3_events
+end model
+)");
+        REQUIRE(model != nullptr);
+        engine::NetworkGenerator generator(*model);
+        auto network = generator.generateNative();
+        for (const std::string& method : {"cvode", "ssa"}) {
+            CAPTURE(method);
+            engine::OdeIntegrator integrator(*model, network);
+            engine::OdeOptions opts;
+            opts.method = method;
+            opts.tEnd = 120.0;
+            opts.nSteps = 4;
+            opts.seed = 1;
+            const auto result = integrator.integrate(opts);
+            REQUIRE(result.observables.size() == 5);
+            for (std::size_t step = 0; step <= 4; ++step) {
+                CHECK_THAT(result.observables[step][0],
+                           Catch::Matchers::WithinAbs(0.5 * static_cast<double>(step), 1e-12));
+                CHECK_THAT(result.observables[step][1],
+                           Catch::Matchers::WithinAbs(static_cast<double>(step), 1e-12));
+            }
+        }
+    }
+
+    {
+        auto model = parser::parseModel(R"(
+begin model
+  setOption("units", "permissive")
+  begin units
+    timeUnits = minute
+  end units
+  begin molecule types
+    A()
+  end molecule types
+  begin seed species
+    A() 0
+  end seed species
+  begin observables
+    Molecules A_obs A()
+  end observables
+  begin functions
+    pulse() = tfun([0, 1, 1.01, 2], [0, 100, 0, 0], time, method=>"step")
+    f_out() = pulse()
+  end functions
+  begin reaction rules
+    0 -> A() pulse()
+  end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        engine::NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        engine::OdeIntegrator integrator(*model, network);
+        engine::OdeOptions opts;
+        opts.method = "cvode";
+        opts.tEnd = 120.0;
+        opts.nSteps = 2;
+        const auto result = integrator.integrate(opts);
+        REQUIRE(result.observables.size() == 3);
+        REQUIRE(result.functions.size() == 3);
+        // Active for 0.01 min = 0.6 s at rate 100 => A(120 s) = 60.0.
+        CHECK_THAT(result.observables.back()[0], Catch::Matchers::WithinAbs(60.0, 1e-4));
+        CHECK_THAT(result.functions[0][0], Catch::Matchers::WithinAbs(0.0, 1e-12));
+        CHECK_THAT(result.functions[1][0], Catch::Matchers::WithinAbs(100.0, 1e-12));
+        CHECK_THAT(result.functions[2][0], Catch::Matchers::WithinAbs(0.0, 1e-12));
+    }
+}
+
+TEST_CASE("CVODE isolates clock-expression TFUN step knots and reciprocal pole discontinuities",
+          "[OdeOptions][Events][Knots]") {
+    {
+        auto model = parser::parseModel(R"(
+begin model
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin functions
+  pulse() = tfun([0, 1, 1.00001, 100], [0, 1e5, 0, 0], time - 49, method=>"step")
+end functions
+begin reaction rules
+  0 -> A() pulse()
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        engine::NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        engine::OdeOptions opts;
+        opts.method = "cvode";
+        opts.tEnd = 100.0;
+        opts.nSteps = 1;
+        const auto result = engine::OdeIntegrator(*model, network).integrate(opts);
+        CHECK_THAT(result.observables.back()[0], Catch::Matchers::WithinAbs(1.0, 1e-5));
+    }
+
+    for (const std::string& expr : {"1 / (time - 1) > 1000", "(time - 1)^(-1) > 1000"}) {
+        CAPTURE(expr);
+        auto model = parser::parseModel(
+            "begin model\n"
+            "begin molecule types\n  A()\n  B()\nend molecule types\n"
+            "begin seed species\n  A() 100\n  B() 0\nend seed species\n"
+            "begin observables\n  Molecules B_obs B()\nend observables\n"
+            "begin functions\n  pulse() = if(" + expr + ", 1000, 0)\nend functions\n"
+            "begin reaction rules\n  A() -> B() pulse()\nend reaction rules\n"
+            "end model\n");
+        REQUIRE(model != nullptr);
+        engine::NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        engine::OdeOptions opts;
+        opts.method = "cvode";
+        opts.tEnd = 2.0;
+        opts.nSteps = 2;
+        const auto result = engine::OdeIntegrator(*model, network).integrate(opts);
+        const double expected = 100.0 * (1.0 - std::exp(-1.0));
+        CHECK_THAT(result.observables.back()[0], Catch::Matchers::WithinRel(expected, 1e-4));
+    }
+}

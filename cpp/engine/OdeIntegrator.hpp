@@ -166,6 +166,16 @@ public:
         tfunFileStepKnots_.insert(
             tfunFileStepKnots_.end(), table.times.begin(), table.times.end());
         tfunFileStepKnotsByName_[name] = table.times;
+        for (const auto& spec : clockExprFileTfunSpecs_) {
+            if (spec.tableKey == name || spec.tablePath == name || spec.tablePath == filePath) {
+                for (double k : table.times) {
+                    if (std::isfinite(k)) {
+                        clockComparisonSurfaces_.push_back(ast::Expression::binary(
+                            "-", spec.counter, ast::Expression::number(k)));
+                    }
+                }
+            }
+        }
         tfunRegistry_.addTable(name, std::move(table));
     }
     io::TfunRegistry& getTfunRegistry() { return tfunRegistry_; }
@@ -260,6 +270,7 @@ private:
         std::string tablePath;
     };
     std::vector<StateTfunStepSpec> stateTfunStepSpecs_;
+    std::vector<StateTfunStepSpec> clockExprFileTfunSpecs_;
     struct StateTfunKnotRoot {
         ast::Expression counter;
         double knot = 0.0;
