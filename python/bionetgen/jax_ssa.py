@@ -291,6 +291,7 @@ def simulate(
                     jnp.broadcast_to(init_obs, (n_steps + 1, G)),
                     jnp.bool_(False),
                     jnp.bool_(False),
+                    jnp.bool_(False),
                 )
             obs_history = (
                 jnp.zeros((n_steps + 1, G), dtype=float_dtype).at[0].set(init_obs)

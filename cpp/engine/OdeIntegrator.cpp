@@ -8926,6 +8926,17 @@ static int cvodeCallbackWrapper(sunrealtype t, N_Vector y, N_Vector ydot, void* 
         self->cvodeDerivs(static_cast<double>(t), NV_DATA_S(y), NV_DATA_S(ydot));
         return 0;
     } catch (...) {
+        // When CVODE probes an unphysical negative trial state during a BDF
+        // predictor step (e.g. factorial(ceil(4*S)) when S overshoots < 0),
+        // signal a recoverable RHS error (+1) so CVODE shrinks h and retries
+        // inside the valid domain rather than aborting.
+        const sunindextype n = N_VGetLength_Serial(y);
+        const sunrealtype* data = NV_DATA_S(y);
+        for (sunindextype i = 0; i < n; ++i) {
+            if (static_cast<double>(data[i]) < 0.0) {
+                return 1;
+            }
+        }
         self->captureSolverCallbackException(std::current_exception());
         return -1;
     }
