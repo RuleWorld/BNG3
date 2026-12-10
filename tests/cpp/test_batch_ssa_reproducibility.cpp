@@ -13,14 +13,19 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "ast/Expression.hpp"
+#include "compile/CompiledRateLaw.hpp"
 #include "engine/BatchSsa.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
+#include "nfnext/include/nfnext/function_vm.hpp"
 #include "parser/BNGAstVisitor.hpp"
 
 using namespace bng;
@@ -188,4 +193,153 @@ end model
     CHECK(metrics.timePointsDouble.back() == opts.tEnd);
     // kcat * St * Et / Km = 2^60 * 100 * 50 / 2^66 = 78.125/s initially.
     CHECK(metrics.meanObservables.back()[2] > 30.0);
+}
+
+TEST_CASE("CompiledRateLaw matches ast::Expression on factorial, sign, min/max, delay, Sat/MM/Hill arity, and rate-string division",
+          "[CompiledRateLaw][Audit]") {
+    compile::SymbolTable symbols;
+    compile::RateEvaluationContext ctx;
+    const double nanVal = std::numeric_limits<double>::quiet_NaN();
+
+    // 1. factorial rejects non-integer, negative, and > 170 just like Expression::evaluate
+    {
+        auto fFrac = compile::CompiledRateLaw::compile(
+            ast::Expression::function("factorial", {ast::Expression::number(3.5)}), symbols);
+        CHECK_THROWS_AS(fFrac.evaluate(ctx), std::domain_error);
+
+        auto fNeg = compile::CompiledRateLaw::compile(
+            ast::Expression::function("factorial", {ast::Expression::number(-1.0)}), symbols);
+        CHECK_THROWS_AS(fNeg.evaluate(ctx), std::domain_error);
+
+        auto fOver = compile::CompiledRateLaw::compile(
+            ast::Expression::function("factorial", {ast::Expression::number(171.0)}), symbols);
+        CHECK_THROWS_AS(fOver.evaluate(ctx), std::overflow_error);
+
+        auto fOk = compile::CompiledRateLaw::compile(
+            ast::Expression::function("factorial", {ast::Expression::number(5.0)}), symbols);
+        CHECK(fOk.evaluate(ctx) == 120.0);
+    }
+
+    // 2. sign(NaN), min(1, NaN), max(1, NaN) propagate NaN; empty min/max throw
+    {
+        auto fSignNan = compile::CompiledRateLaw::compile(
+            ast::Expression::function("sign", {ast::Expression::number(nanVal)}), symbols);
+        CHECK(std::isnan(fSignNan.evaluate(ctx)));
+
+        auto fMinNan = compile::CompiledRateLaw::compile(
+            ast::Expression::function("min", {ast::Expression::number(1.0), ast::Expression::number(nanVal)}),
+            symbols);
+        CHECK(std::isnan(fMinNan.evaluate(ctx)));
+
+        auto fMaxNan = compile::CompiledRateLaw::compile(
+            ast::Expression::function("max", {ast::Expression::number(1.0), ast::Expression::number(nanVal)}),
+            symbols);
+        CHECK(std::isnan(fMaxNan.evaluate(ctx)));
+
+        auto fMinEmpty = compile::CompiledRateLaw::compile(
+            ast::Expression::function("min", {}), symbols);
+        CHECK_THROWS_AS(fMinEmpty.evaluate(ctx), std::runtime_error);
+    }
+
+    // 3. delay validates duration and requires historical-state resolver for tau > 0
+    {
+        auto fNegDelay = compile::CompiledRateLaw::compile(
+            ast::Expression::function("delay", {ast::Expression::number(4.0), ast::Expression::number(-1.0)}),
+            symbols);
+        CHECK_THROWS_AS(fNegDelay.evaluate(ctx), std::runtime_error);
+
+        auto fPosDelay = compile::CompiledRateLaw::compile(
+            ast::Expression::function("delay", {ast::Expression::number(4.0), ast::Expression::number(1.0)}),
+            symbols);
+        CHECK_THROWS_AS(fPosDelay.evaluate(ctx), std::runtime_error);
+
+        auto fZeroDelay = compile::CompiledRateLaw::compile(
+            ast::Expression::function("delay", {ast::Expression::number(4.0), ast::Expression::number(0.0)}),
+            symbols);
+        CHECK(fZeroDelay.evaluate(ctx) == 4.0);
+    }
+
+    // 4. Sat/MM/Hill enforce exact arity matching Expression::evaluate
+    {
+        auto fSat2 = compile::CompiledRateLaw::compile(
+            ast::Expression::function("Sat", {ast::Expression::number(2.0), ast::Expression::number(3.0)}),
+            symbols);
+        CHECK_THROWS_AS(fSat2.evaluate(ctx), std::runtime_error);
+
+        auto fMM2 = compile::CompiledRateLaw::compile(
+            ast::Expression::function("MM", {ast::Expression::number(2.0), ast::Expression::number(3.0)}),
+            symbols);
+        CHECK_THROWS_AS(fMM2.evaluate(ctx), std::runtime_error);
+
+        auto fHill3 = compile::CompiledRateLaw::compile(
+            ast::Expression::function("Hill", {ast::Expression::number(2.0), ast::Expression::number(3.0),
+                                               ast::Expression::number(1.0)}),
+            symbols);
+        CHECK_THROWS_AS(fHill3.evaluate(ctx), std::runtime_error);
+    }
+
+    // 5. evaluateRateString preserves IEEE division by zero instead of returning 0.0
+    {
+        const double infVal = compile::evaluateRateString("1/0", [](const std::string&) { return 0.0; });
+        CHECK(std::isinf(infVal));
+    }
+}
+
+TEST_CASE("BatchSsa ReactantCountRef matches OdeIntegrator raw species count on homodimer rules",
+          "[BatchSsa][Audit]") {
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  k 1.0
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 2
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() + A() -> B() k * reactant_2
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+
+    const auto flat = engine::FlattenedReactionNetwork::fromModelAndNetwork(*model, network);
+    REQUIRE(flat.numReactions == 1);
+    bool foundSpeciesCountOp = false;
+    for (const auto& ins : flat.vmCode) {
+        if (ins.op == engine::kBatchVmSpeciesCount) {
+            foundSpeciesCountOp = true;
+            // reactant_2 must load raw population (offset 0.0f), not (population - 1).
+            CHECK(ins.value == 0.0f);
+        }
+    }
+    CHECK(foundSpeciesCountOp);
+}
+
+TEST_CASE("nfnext FunctionVM treats NaN as falsy in if() and propagates NaN in min/max",
+          "[nfnext][Audit]") {
+    nfnext::FunctionEnvironment env;
+    env.addParameter("x", std::numeric_limits<double>::quiet_NaN(), 0);
+    nfnext::FunctionCompilerOptions opts;
+    opts.nonfinite_policy = nfnext::NonFinitePolicy::Allow;
+    nfnext::FunctionCompiler compiler(opts);
+
+    auto fnIf = compiler.compile("if(x, 10, 20)", env);
+    CHECK(fnIf.evaluate(env) == 20.0);
+
+    auto fnMin = compiler.compile("min(5, x)", env);
+    CHECK(std::isnan(fnMin.evaluate(env)));
+
+    auto fnMax = compiler.compile("max(5, x)", env);
+    CHECK(std::isnan(fnMax.evaluate(env)));
 }
