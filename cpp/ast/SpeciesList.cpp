@@ -86,9 +86,6 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
                 if (existingSpecies.getCompartment() != species.getCompartment()) {
                     continue;
                 }
-                if (existingSpecies.getCompartment().empty() && !species.getCompartment().empty()) {
-                    existingSpecies.setCompartment(species.getCompartment());
-                }
                 return {index, false};
             }
         }
@@ -107,9 +104,6 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
                     auto& existingSpecies = species_[index];
                     if (existingSpecies.getCompartment() != species.getCompartment()) {
                         continue;
-                    }
-                    if (existingSpecies.getCompartment().empty() && !species.getCompartment().empty()) {
-                        existingSpecies.setCompartment(species.getCompartment());
                     }
                     return {index, false};
                 }
@@ -173,9 +167,6 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
                     species.getSpeciesGraph().getGraph())) {
                 continue;
             }
-            if (existingSpecies.getCompartment().empty() && !species.getCompartment().empty()) {
-                existingSpecies.setCompartment(species.getCompartment());
-            }
             return {index, false};
         }
     }
@@ -193,9 +184,6 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
             if (!existingSpecies.getSpeciesGraph().graphIsomorphicTo(
                     species.getSpeciesGraph().getGraph())) {
                 continue;
-            }
-            if (existingSpecies.getCompartment().empty() && !species.getCompartment().empty()) {
-                existingSpecies.setCompartment(species.getCompartment());
             }
             indicesByLabel_[label].push_back(index);
             return {index, false};

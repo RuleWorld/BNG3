@@ -1075,7 +1075,7 @@ double Expression::evaluateWithFunctions(
             // Try to resolve via special key that the ODE integrator sets up
             if (children_[1].kind() == ExpressionKind::Identifier) {
                 std::ostringstream valStr;
-                valStr << std::scientific << indexVal;
+                valStr << std::scientific << std::setprecision(17) << indexVal;
                 std::string tfunKey = "__tfun_" + children_[1].name() + "_AT_" + valStr.str() + "__";
                 try { return resolveIdentifier(tfunKey); } catch (...) {}
                 

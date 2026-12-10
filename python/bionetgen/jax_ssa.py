@@ -310,6 +310,7 @@ def simulate(
                 jnp.int32(1),
                 jnp.bool_(False),
                 jnp.bool_(False),
+                jnp.bool_(False),
             )
 
             def cond_fun(val):
@@ -323,9 +324,13 @@ def simulate(
                     next_idx,
                     prop_overflowed,
                     pop_overflowed,
+                    pop_underflowed,
                 ) = val
                 not_done = (
-                    (next_idx <= n_steps) & (~prop_overflowed) & (~pop_overflowed)
+                    (next_idx <= n_steps)
+                    & (~prop_overflowed)
+                    & (~pop_overflowed)
+                    & (~pop_underflowed)
                 )
                 if max_steps > 0:
                     not_done = not_done & (events < j_max_steps)
@@ -342,6 +347,7 @@ def simulate(
                     next_idx,
                     prop_overflowed,
                     pop_overflowed,
+                    pop_underflowed,
                 ) = val
                 props = compute_propensities(y)
                 cum = jnp.cumsum(props)
@@ -410,6 +416,7 @@ def simulate(
                         next_idx,
                         jnp.bool_(True),
                         pop_overflowed,
+                        pop_underflowed,
                     )
 
                 def step_grid():
@@ -425,6 +432,7 @@ def simulate(
                         next_idx + 1,
                         prop_overflowed,
                         pop_overflowed,
+                        pop_underflowed,
                     )
 
                 def step_event():
@@ -442,14 +450,15 @@ def simulate(
                     safe_idx = jnp.maximum(r_idx, jnp.int32(0))
                     delta = j_delta_V[safe_idx]
                     will_overflow = can_fire & jnp.any(
-                        ((delta > 0) & (y > (pop_max - delta)))
-                        | ((delta < 0) & (y < -delta))
+                        (delta > 0) & (y > (pop_max - delta))
                     )
-                    apply_event = can_fire & (~will_overflow)
+                    will_underflow = can_fire & jnp.any((delta < 0) & (y < -delta))
+                    invalid_pop = will_overflow | will_underflow
+                    apply_event = can_fire & (~invalid_pop)
                     new_y = jnp.where(apply_event, y + delta, y)
                     new_events = jnp.where(apply_event, events + one_ev, events)
-                    new_t_hi = jnp.where(will_overflow, t_hi, safe_ev_hi)
-                    new_t_lo = jnp.where(will_overflow, t_lo, ev_lo)
+                    new_t_hi = jnp.where(invalid_pop, t_hi, safe_ev_hi)
+                    new_t_lo = jnp.where(invalid_pop, t_lo, ev_lo)
                     return (
                         new_t_hi,
                         new_t_lo,
@@ -460,6 +469,7 @@ def simulate(
                         next_idx,
                         prop_overflowed,
                         pop_overflowed | will_overflow,
+                        pop_underflowed | will_underflow,
                     )
 
                 return lax.cond(
@@ -478,6 +488,7 @@ def simulate(
                 final_idx,
                 final_prop_overflow,
                 final_pop_overflow,
+                final_pop_underflow,
             ) = lax.while_loop(cond_fun, body_fun, init_val)
 
             def fill_remaining(val):
@@ -499,6 +510,7 @@ def simulate(
                 completed_obs,
                 final_prop_overflow,
                 final_pop_overflow,
+                final_pop_underflow,
             )
 
         master_key = jax.random.PRNGKey(base_seed)
@@ -517,17 +529,24 @@ def simulate(
             obs_batch,
             prop_overflow_batch,
             pop_overflow_batch,
+            pop_underflow_batch,
         ) = vmapped_sim(keys)
         final_y_batch.block_until_ready()
         t_sim_end = _time.perf_counter()
 
         has_pop_overflow = bool(jnp.any(pop_overflow_batch))
+        has_pop_underflow = bool(jnp.any(pop_underflow_batch))
         has_prop_overflow = bool(jnp.any(prop_overflow_batch))
 
     if has_pop_overflow:
         raise OverflowError(
             "JAX SSA species population overflowed integer precision "
             f"({np.dtype(pop_dtype).name}); reduce population scale or enable jax_enable_x64"
+        )
+    if has_pop_underflow:
+        raise ValueError(
+            "JAX SSA reaction produced negative species population; "
+            "check reaction stoichiometry and rate-law exhaustion guards"
         )
     if has_prop_overflow:
         raise ValueError(

@@ -318,7 +318,8 @@ __device__ float evalVmCuda(
         } else if (op == 22u) {
             float b = stack[--top]; stack[top - 1u] = (stack[top - 1u] != b) ? 1.0f : 0.0f;
         } else if (op == 23u) {
-            if (stack[--top] == 0.0f) pc = ins.index;
+            float cond = stack[--top];
+            if (cond == 0.0f || isnan(cond)) pc = ins.index;
         } else if (op == 24u) {
             pc = ins.index;
         } else if (op == 25u) {

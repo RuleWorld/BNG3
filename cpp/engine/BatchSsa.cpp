@@ -380,12 +380,10 @@ struct BatchVmCompiler {
             if (sIdx >= numSpecies) {
                 throw std::runtime_error("Batch SSA: reactant species index out of range");
             }
-            const std::size_t priorCount = static_cast<std::size_t>(std::count(
-                reactantIndices.begin(),
-                reactantIndices.begin() + static_cast<std::ptrdiff_t>(expr.reactantIndex),
-                sIdx));
-            emitOp(kBatchVmSpeciesCount, +1, static_cast<uint32_t>(sIdx),
-                   static_cast<float>(priorCount));
+            // Match OdeIntegrator::resolveReactantCount: reactant_N evaluates to
+            // the raw population of reactant N (discrete combinatorics offsets
+            // for __substrate_N_offK are handled by LocalRef above).
+            emitOp(kBatchVmSpeciesCount, +1, static_cast<uint32_t>(sIdx), 0.0f);
             return;
         }
 

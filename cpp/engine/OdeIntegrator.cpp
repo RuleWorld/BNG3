@@ -4650,12 +4650,10 @@ void OdeIntegrator::evaluateFunctionalRateCoefficients(
                     std::to_string(idx + 1) + ": " + error.what());
             }
         } else {
-            if (failOnError) {
-                throw std::runtime_error(
-                    "SSA has no compiled functional rate expression for reaction " +
-                    std::to_string(idx + 1));
-            }
-            rate = rxn.rateConstant;
+            throw std::runtime_error(
+                std::string(failOnError ? "SSA" : "ODE") +
+                " has no compiled functional rate expression for reaction " +
+                std::to_string(idx + 1));
         }
         if (failOnError && !std::isfinite(rate)) {
             throw std::runtime_error(

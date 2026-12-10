@@ -326,8 +326,10 @@ inline double evaluateBuiltin(std::uint8_t id, const double* args) {
         case 5: return std::cos(args[0]);
         case 6: return std::tan(args[0]);
         case 7: return std::abs(args[0]);
-        case 8: return std::min(args[0], args[1]);
-        case 9: return std::max(args[0], args[1]);
+        case 8: return (std::isnan(args[0]) || std::isnan(args[1]))
+            ? std::numeric_limits<double>::quiet_NaN() : std::min(args[0], args[1]);
+        case 9: return (std::isnan(args[0]) || std::isnan(args[1]))
+            ? std::numeric_limits<double>::quiet_NaN() : std::max(args[0], args[1]);
         default: throw FunctionEvaluationError("unknown compiled function");
     }
 }
@@ -363,10 +365,12 @@ public:
                 case Op::GreaterEqual: binary(stack, top, [](double a, double b) { return a >= b; }); break;
                 case Op::Equal: binary(stack, top, [](double a, double b) { return a == b; }); break;
                 case Op::NotEqual: binary(stack, top, [](double a, double b) { return a != b; }); break;
-                case Op::JumpIfZero:
+                case Op::JumpIfZero: {
                     if (top == 0) throw FunctionEvaluationError("condition stack underflow");
-                    if (stack[--top] == 0.0) pc = instruction.jump_target;
+                    const double cond = stack[--top];
+                    if (cond == 0.0 || std::isnan(cond)) pc = instruction.jump_target;
                     break;
+                }
                 case Op::Jump: pc = instruction.jump_target; break;
                 case Op::Function: {
                     if (top < instruction.argc) throw FunctionEvaluationError("function stack underflow");

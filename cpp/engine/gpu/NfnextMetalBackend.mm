@@ -1092,7 +1092,8 @@ float evalVm(
             float b = stack[--top]; stack[top - 1u] = (stack[top - 1u] != b) ? 1.0f : 0.0f;
         } else if (op == 23u) {
             if (top < 1u) { ok = false; return 0.0f; }
-            if (stack[--top] == 0.0f) pc = ins.index;
+            float cond = stack[--top];
+            if (cond == 0.0f || isnan(cond)) pc = ins.index;
         } else if (op == 24u) {
             pc = ins.index;
         }

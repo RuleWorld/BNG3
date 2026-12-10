@@ -689,9 +689,16 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         case BuiltinFunction::Floor:
             return std::floor(evalArg(0));
         case BuiltinFunction::Factorial: {
+            if (arguments.size() != 1) {
+                throw std::runtime_error("Function 'factorial' expects 1 argument(s)");
+            }
             const double val = evalArg(0);
-            if (!std::isfinite(val) || val < 0.0) return 0.0;
-            if (val > 170.0) return std::numeric_limits<double>::infinity();
+            if (!std::isfinite(val) || val < 0.0 || std::floor(val) != val) {
+                throw std::domain_error("Function 'factorial' expects a non-negative integer");
+            }
+            if (val > 170.0) {
+                throw std::overflow_error("Function 'factorial' overflows double precision");
+            }
             double res = 1.0;
             for (double i = 2.0; i <= val; i += 1.0) res *= i;
             return res;
@@ -705,15 +712,29 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         case BuiltinFunction::Log2:
             return std::log2(evalArg(0));
         case BuiltinFunction::Max: {
-            if (arguments.empty()) return 0.0;
+            if (arguments.empty()) {
+                throw std::runtime_error("Function 'max' expects at least one argument");
+            }
             double m = evalArg(0);
-            for (std::size_t i = 1; i < arguments.size(); ++i) m = std::max(m, evalArg(i));
+            for (std::size_t i = 1; i < arguments.size(); ++i) {
+                const double next = evalArg(i);
+                m = (std::isnan(m) || std::isnan(next))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::max(m, next);
+            }
             return m;
         }
         case BuiltinFunction::Min: {
-            if (arguments.empty()) return 0.0;
+            if (arguments.empty()) {
+                throw std::runtime_error("Function 'min' expects at least one argument");
+            }
             double m = evalArg(0);
-            for (std::size_t i = 1; i < arguments.size(); ++i) m = std::min(m, evalArg(i));
+            for (std::size_t i = 1; i < arguments.size(); ++i) {
+                const double next = evalArg(i);
+                m = (std::isnan(m) || std::isnan(next))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::min(m, next);
+            }
             return m;
         }
         case BuiltinFunction::MRatio:
@@ -731,6 +752,7 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             return std::floor(evalArg(0) + 0.5);
         case BuiltinFunction::Sign: {
             const double val = evalArg(0);
+            if (std::isnan(val)) return val;
             return (val > 0.0) ? 1.0 : ((val < 0.0) ? -1.0 : 0.0);
         }
         case BuiltinFunction::Sin:
@@ -754,47 +776,54 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             return std::tan(evalArg(0));
         case BuiltinFunction::Tanh:
             return std::tanh(evalArg(0));
-        case BuiltinFunction::Delay:
-            if (context.resolveDelay && arguments.size() >= 2) {
-                const double tau = evalArg(1);
-                return context.resolveDelay(arguments[0], context.time - tau);
+        case BuiltinFunction::Delay: {
+            if (arguments.size() != 2) {
+                throw std::runtime_error("Function 'delay' expects 2 argument(s)");
             }
-            return evalArg(0);
+            const double tau = evalArg(1);
+            if (!std::isfinite(tau) || tau < 0.0) {
+                throw std::runtime_error(
+                    "delay duration must be finite and nonnegative");
+            }
+            if (tau == 0.0) return evalArg(0);
+            if (!context.resolveDelay) {
+                throw std::runtime_error(
+                    "delay(expr, tau) requires a historical-state evaluator");
+            }
+            return context.resolveDelay(arguments[0], context.time - tau);
+        }
         case BuiltinFunction::Saturation: {
-            if (arguments.size() >= 3) {
-                return bng::ast::builtins::evaluateSaturation(
-                    evalArg(0), evalArg(1), evalArg(2));
+            if (arguments.size() != 3) {
+                throw std::runtime_error("Function 'Sat' expects 3 argument(s)");
             }
-            if (arguments.size() == 2) {
-                return evalArg(0);
-            }
-            return 0.0;
+            return bng::ast::builtins::evaluateSaturation(
+                evalArg(0), evalArg(1), evalArg(2));
         }
         case BuiltinFunction::MichaelisMenten: {
             if (arguments.size() == 4) {
                 return bng::ast::builtins::evaluateMichaelisMenten4(
                     evalArg(0), evalArg(1), evalArg(2), evalArg(3));
             }
-            if (arguments.size() >= 3) {
-                const double Vmax = evalArg(0);
-                const double Km = evalArg(1);
-                const double S = evalArg(2);
-                if (Km == 0.0) {
-                    return (S > 0.0) ? Vmax : 0.0;
-                }
-                return bng::ast::builtins::evaluateSaturation(Vmax, Km, S);
+            if (arguments.size() != 3) {
+                throw std::runtime_error("Function 'MM' expects 3 argument(s)");
             }
-            return 0.0;
+            const double Vmax = evalArg(0);
+            const double Km = evalArg(1);
+            const double S = evalArg(2);
+            if (Km == 0.0) {
+                return (S > 0.0) ? Vmax : 0.0;
+            }
+            return bng::ast::builtins::evaluateSaturation(Vmax, Km, S);
         }
         case BuiltinFunction::Hill: {
-            if (arguments.size() >= 4) {
-                const double Vmax = evalArg(0);
-                const double Kh = evalArg(1);
-                const double n = evalArg(2);
-                const double S = evalArg(3);
-                return ast::builtins::evaluateHillRate(Vmax, Kh, n, S);
+            if (arguments.size() != 4) {
+                throw std::runtime_error("Function 'Hill' expects 4 argument(s)");
             }
-            return 0.0;
+            const double Vmax = evalArg(0);
+            const double Kh = evalArg(1);
+            const double n = evalArg(2);
+            const double S = evalArg(3);
+            return ast::builtins::evaluateHillRate(Vmax, Kh, n, S);
         }
         case BuiltinFunction::Arrhenius: {
             if (arguments.size() >= 2) {
@@ -1106,7 +1135,7 @@ double evaluateRateString(
     if (lastMulDiv >= 0) {
         double l = evaluateRateString(s.substr(0, lastMulDiv), resolver);
         double r = evaluateRateString(s.substr(lastMulDiv + 1), resolver);
-        return (s[lastMulDiv] == '*') ? (l * r) : ((r != 0.0) ? (l / r) : 0.0);
+        return (s[lastMulDiv] == '*') ? (l * r) : (l / r);
     }
     if (lastPower >= 0) {
         const size_t opLen = (s[lastPower] == '*' && lastPower + 1 < static_cast<int>(s.size()) && s[lastPower + 1] == '*') ? 2 : 1;
