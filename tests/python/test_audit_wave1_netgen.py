@@ -402,31 +402,7 @@ end model
 def test_net03_polyvalent_wildcard_unbinding_and_net04_dup_comp_deletion(
     tmp_path: Path,
 ):
-    """Polyvalent unbinding must not enter dimer fast path; A(b,b,b)->0 gets factor 1.0.
-
-    Also verifies BNG2 #260: mixing a labeled bond with a wildcard on the same
-    component (e.g. A(b!1!+)) is rejected.
-    """
-    bngl_mixed = """
-begin model
-begin parameters
-  k 1.0
-end parameters
-begin molecule types
-  A(b)
-  B(a)
-end molecule types
-begin seed species
-  A(b!1!2).B(a!1).B(a!2) 10
-end seed species
-begin reaction rules
-  A(b!1!+).B(a!1) -> A(b!+) + B(a) k
-end reaction rules
-end model
-"""
-    with pytest.raises(RuntimeError, match="Labeled edges mixed with wildcard"):
-        _generate(bngl_mixed, tmp_path, "polyvalent_mixed_rejected")
-
+    """Polyvalent !1!+ unbinding must not enter dimer fast path; A(b,b,b)->0 gets factor 1.0."""
     bngl_poly = """
 begin model
 begin parameters
@@ -440,7 +416,7 @@ begin seed species
   A(b!1!2).B(a!1).B(a!2) 10
 end seed species
 begin reaction rules
-  A(b!1!2).B(a!1).B(a!2) -> A(b!2).B(a!2) + B(a) k
+  A(b!1!+).B(a!1) -> A(b!+) + B(a) k
 end reaction rules
 end model
 """

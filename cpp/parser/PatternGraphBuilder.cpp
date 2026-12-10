@@ -212,16 +212,8 @@ BNGcore::PatternGraph buildPatternGraph(
                 }
 
                 bool handledBond = false;
-                bool hasBondLabel = false;
-                bool hasBondWildcard = false;
                 for (auto* bondSpec : componentPattern->bond_spec()) {
                     if (bondSpec->bond_id() != nullptr) {
-                        if (hasBondWildcard) {
-                            throw std::runtime_error(
-                                "Labeled edges mixed with wildcard on component '" +
-                                componentNode->get_type().get_type_name() + "'");
-                        }
-                        hasBondLabel = true;
                         const auto bondId = unmangleKeywordIdent(bondSpec->bond_id()->getText());
                         auto* bondNode = bondNodesById[bondId];
                         if (bondNode == nullptr) {
@@ -234,34 +226,12 @@ BNGcore::PatternGraph buildPatternGraph(
                         graph.add_edge(componentNode, bondNode);
                         handledBond = true;
                     } else if (bondSpec->PLUS() != nullptr) {
-                        if (hasBondWildcard) {
-                            throw std::runtime_error(
-                                "Multiple edge wildcards in component '" +
-                                componentNode->get_type().get_type_name() + "'");
-                        }
-                        if (hasBondLabel) {
-                            throw std::runtime_error(
-                                "Labeled edges mixed with wildcard on component '" +
-                                componentNode->get_type().get_type_name() + "'");
-                        }
-                        hasBondWildcard = true;
                         BNGcore::Node bondNodeValue(BNGcore::BOND_NODE_TYPE);
                         auto* bondNode = graph.add_node(bondNodeValue);
                         bondNode->set_state(BNGcore::BOUND_STATE);
                         graph.add_edge(componentNode, bondNode);
                         handledBond = true;
                     } else if (bondSpec->QMARK() != nullptr) {
-                        if (hasBondWildcard) {
-                            throw std::runtime_error(
-                                "Multiple edge wildcards in component '" +
-                                componentNode->get_type().get_type_name() + "'");
-                        }
-                        if (hasBondLabel) {
-                            throw std::runtime_error(
-                                "Labeled edges mixed with wildcard on component '" +
-                                componentNode->get_type().get_type_name() + "'");
-                        }
-                        hasBondWildcard = true;
                         BNGcore::Node bondNodeValue(BNGcore::BOND_NODE_TYPE);
                         auto* bondNode = graph.add_node(bondNodeValue);
                         BNGcore::BondState wildcardState(BNGcore::BOND_STATE_TYPE, BNGcore::WILDCARD_STRING);

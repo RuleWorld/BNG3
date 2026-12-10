@@ -2536,31 +2536,7 @@ end model
     }
 }
 
-TEST_CASE("BNG2 upstream sync (#260, #344, #365, #366, #368, #369)", "[ReactionRule][BNG2Sync]") {
-    SECTION("#260 rejects labeled bond mixed with wildcard on same component") {
-        for (const std::string& rule : {
-                 "A(b!1!+).B(a!1) -> A(b) + B(a) 1",
-                 "A(b!1!?).B(a!1) -> A(b) + B(a) 1",
-             }) {
-            const std::string bngl = R"(
-begin model
-begin molecule types
-  A(b)
-  B(a)
-end molecule types
-begin seed species
-  A(b) 10
-  B(a) 10
-end seed species
-begin reaction rules
-  )" + rule + R"(
-end reaction rules
-end model
-)";
-            CHECK_THROWS_AS(parser::parseModel(bngl), std::runtime_error);
-        }
-    }
-
+TEST_CASE("BNG2 upstream sync (#344, #365, #366, #368, #369)", "[ReactionRule][BNG2Sync]") {
     SECTION("#365 function without '=' preserves '==' operator") {
         auto model = parser::parseModel(R"(
 begin model

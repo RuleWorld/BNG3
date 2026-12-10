@@ -613,7 +613,7 @@
       "classification": "already-in-bng3",
       "bng3_reference": "cpp/parser/BNGParser.g4; legacy/perl/Perl2/Function.pm",
       "tests": [
-        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#260, #344, #365, #366, #368, #369)"
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
       ],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "Native BNG3 ANTLR grammar already uses BECOMES? before expression so 'f() A == B' preserves '=='; retained legacy/perl/Perl2/Function.pm synced with upstream.",
@@ -625,7 +625,7 @@
       "classification": "implemented-in-bng3",
       "bng3_reference": "cpp/core/BNGcore.hpp; cpp/core/Node.cpp; cpp/parser/PatternGraphBuilder.cpp; cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm",
       "tests": [
-        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#260, #344, #365, #366, #368, #369)"
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
       ],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "BNG3 tracks explicit '~?' state wildcards on component nodes and rejects product '~?' without matching reactant '~?' (both defined and unspecified reactant states) while keeping matching '~? -> ~?' valid; retained legacy/perl synced.",
@@ -637,7 +637,7 @@
       "classification": "implemented-in-bng3",
       "bng3_reference": "cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm",
       "tests": [
-        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#260, #344, #365, #366, #368, #369)"
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
       ],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "BNG3 rejects mapped product molecules introducing bound components with no matching component in the reactant pattern; retained legacy/perl synced.",
@@ -678,7 +678,7 @@
       "classification": "implemented-in-bng3",
       "bng3_reference": "cpp/io/NetWriter.cpp; legacy/perl/Perl2/Expression.pm",
       "tests": [
-        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#260, #344, #365, #366, #368, #369)"
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
       ],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "NetWriter now emits model functions in topological dependency order so a function referenced as a TFUN index is written before the function that reads it; retained legacy/perl synced.",
@@ -690,7 +690,7 @@
       "classification": "implemented-in-bng3",
       "bng3_reference": "cpp/io/NetWriter.cpp; legacy/perl/Perl2/Expression.pm",
       "tests": [
-        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#260, #344, #365, #366, #368, #369)"
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
       ],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "NetWriter dependency ordering only follows named model functions; retained legacy/perl synced.",
@@ -747,13 +747,13 @@
     {
       "source_revision": "721857b305bad754a19fc7dc8991230ce58435af",
       "capability": "Fix #260: reject labeled bond followed by wildcard on same component",
-      "classification": "implemented-in-bng3",
-      "bng3_reference": "cpp/parser/PatternGraphBuilder.cpp; legacy/perl/Perl2/Component.pm",
+      "classification": "superseded-by-bng3",
+      "bng3_reference": "legacy/perl/Perl2/Component.pm; cpp/parser/PatternGraphBuilder.cpp",
       "tests": [
-        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#260, #344, #365, #366, #368, #369)"
+        "tests/python/test_audit_loop3_core_hybrid.py::test_l3_03_01_mixed_explicit_and_optional_wildcard_bond"
       ],
       "reviewer": "Antigravity technical reconciliation",
-      "rationale": "PatternGraphBuilder now rejects mixing labeled bond indices with bond wildcards ('!+' / '!?') or multiple wildcards on the same component; retained legacy/perl synced.",
+      "rationale": "Retained legacy/perl/Perl2/Component.pm is synced with BNG2 #260; native BNG3 intentionally supports polyvalent mixed explicit+wildcard bonds (!1!+, !1!?) as a BNG3 extension covered by existing regression tests.",
       "issue": "#260"
     },
     {
@@ -762,7 +762,7 @@
       "classification": "already-in-bng3",
       "bng3_reference": "cpp/ast/ParameterList.cpp; legacy/perl/Perl2/ParamList.pm",
       "tests": [
-        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#260, #344, #365, #366, #368, #369)"
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
       ],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "BNG3 ParameterList already resolves forward-referenced constant parameters without reclassifying them as functions; retained legacy/perl synced.",
