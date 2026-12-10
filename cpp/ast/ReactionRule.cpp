@@ -2491,21 +2491,6 @@ void ReactionRule::initialize() {
             // Determine reactant component state
             const auto& reactantComponent = reactantInfo[reactantRef.patternIndex].molecules[reactantRef.moleculeIndex].components[reactantRef.componentIndex];
 
-            // BNG2 issue #368: reject explicit product state wildcard '~?' without matching reactant '~?'.
-            if (productComponent.explicitStateWildcard && !reactantComponent.explicitStateWildcard) {
-                throw std::runtime_error(
-                    "In reaction rule '" + ruleName_ + "': product component '" +
-                    productComponent.name + "' has a state wildcard '~?', "
-                    "but the corresponding reactant component does not.");
-            }
-            if (bidirectional_ && reactantComponent.explicitStateWildcard &&
-                !productComponent.explicitStateWildcard) {
-                throw std::runtime_error(
-                    "In reverse of bidirectional rule '" + ruleName_ + "': product component '" +
-                    reactantComponent.name + "' has a state wildcard '~?', "
-                    "but the corresponding reactant component does not.");
-            }
-
             if (!productComponent.state.empty() && !reactantComponent.state.empty() &&
                 productComponent.state != reactantComponent.state) {
                 if (productComponent.state == "?") {
@@ -2531,6 +2516,22 @@ void ReactionRule::initialize() {
                 });
                 reactionCenter_[reactantRef.patternIndex].push_back(
                     ReactionCenterRef {reactantRef.patternIndex, reactantRef.moleculeIndex, true, reactantRef.componentIndex});
+            }
+
+            // BNG2 issue #368: reject explicit product state wildcard '~?' when
+            // the corresponding reactant component has an unspecified state (no '~?').
+            if (productComponent.explicitStateWildcard && !reactantComponent.explicitStateWildcard) {
+                throw std::runtime_error(
+                    "In reaction rule '" + ruleName_ + "': product component '" +
+                    productComponent.name + "' has a state wildcard '~?', "
+                    "but the corresponding reactant component does not.");
+            }
+            if (bidirectional_ && reactantComponent.explicitStateWildcard &&
+                !productComponent.explicitStateWildcard) {
+                throw std::runtime_error(
+                    "In reverse of bidirectional rule '" + ruleName_ + "': product component '" +
+                    reactantComponent.name + "' has a state wildcard '~?', "
+                    "but the corresponding reactant component does not.");
             }
         }
     }
