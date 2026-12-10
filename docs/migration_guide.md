@@ -8,7 +8,7 @@ For the complete, searchable family-by-family table of every user-visible change
 
 | Software | `v3.0.0a1` pre-release (`8482215c`) | Source `main` (`90832910`) |
 | --- | --- | --- |
-| **BNG2 (`RuleWorld/bionetgen`)** | `9601746f8884ed19ab2acea49fe87fc4660ace46` | `740006ff3cfa0b6d5445e10367c9f2fcd0f75d67` (BioNetGen 2.9.5) |
+| **BNG2 (`RuleWorld/bionetgen`)** | `9601746f8884ed19ab2acea49fe87fc4660ace46` | `68afd078d30585e5ea025a04c5f67bf0231dfbea` (BioNetGen 2.9.5 + #364–#375) |
 | **NFsim (`RuleWorld/NFsim`)** | `8c449bbccc4a0c54586ae562f46f4955e65fe876` | `d45b7d99cf1905199911a3187edbba585fad56ba` (NFsim v2.0.1 + `#160`) |
 | **PyBioNetGen (`RuleWorld/PyBioNetGen`)** | `28bf351a9bbfc197e19487c26dedda683716bb64` (v0.8.7 lineage) | `28bf351a9bbfc197e19487c26dedda683716bb64` (v0.8.7 lineage) |
 

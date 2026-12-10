@@ -181,6 +181,7 @@ struct ComponentInfo {
     std::vector<BNGcore::Node*> bondNodes;  // supports polyvalent (multi-bond) components
     std::string name;
     std::string state;
+    bool explicitStateWildcard = false;
     std::vector<ReactionRule::ComponentRef> partners;  // one per bond partner
     std::string label;  // component tag label (e.g., "1", "2" from %1, %2)
     // Convenience accessors for single-bond backward compatibility
@@ -272,6 +273,7 @@ PatternInfo describePattern(const SpeciesGraph& patternGraph, std::size_t patter
             component.node = *edge;
             component.name = component.node->get_type().get_type_name();
             component.state = stateToken(*component.node);
+            component.explicitStateWildcard = component.node->has_explicit_state_wildcard();
             component.label = component.node->get_label_tag();
             for (auto bondEdge = component.node->edges_out_begin(); bondEdge != component.node->edges_out_end(); ++bondEdge) {
                 if (isBondNode(**bondEdge)) {
@@ -2170,6 +2172,23 @@ void ReactionRule::initialize() {
                 break;
             }
         }
+        // Pass 0b: if an explicitly tagged molecule (%tag) has the same molecule
+        // type name but differing component lists (e.g. A%1(x) -> A%1(x,y!1)),
+        // still honor the tag mapping so component validation (#369) catches
+        // unmapped product components instead of silently deleting/synthesizing.
+        if (!productToReactant[i].has_value()) {
+            const std::string& pName = productInfo[pBase.patternIndex].molecules[pBase.moleculeIndex].name;
+            for (auto cand = it->second.begin(); cand != it->second.end(); ++cand) {
+                const auto& rBase = reactantMolecules[*cand].base;
+                const std::string& rName = reactantInfo[rBase.patternIndex].molecules[rBase.moleculeIndex].name;
+                if (!reactantMatched[*cand] && rName == pName) {
+                    productToReactant[i] = *cand;
+                    reactantMatched[*cand] = true;
+                    it->second.erase(cand);
+                    break;
+                }
+            }
+        }
     }
 
     std::map<std::pair<std::string, std::string>, std::vector<std::size_t>> unmatchedReactantsByKeyAndComp;
@@ -2439,6 +2458,13 @@ void ReactionRule::initialize() {
                             break;
                         }
                     }
+                    if (hasRealBound) {
+                        throw std::runtime_error(
+                            "In reaction rule '" + ruleName_ + "': component '" +
+                            productComponent.name + "' of mapped molecule '" +
+                            productMol.name +
+                            "' appears in product pattern with a bond but has no matching component in reactant pattern.");
+                    }
                     const bool hasConcreteState =
                         !productComponent.state.empty() && productComponent.state != "?";
                     if (hasConcreteState || !hasRealBound) {
@@ -2464,6 +2490,21 @@ void ReactionRule::initialize() {
 
             // Determine reactant component state
             const auto& reactantComponent = reactantInfo[reactantRef.patternIndex].molecules[reactantRef.moleculeIndex].components[reactantRef.componentIndex];
+
+            // BNG2 issue #368: reject explicit product state wildcard '~?' without matching reactant '~?'.
+            if (productComponent.explicitStateWildcard && !reactantComponent.explicitStateWildcard) {
+                throw std::runtime_error(
+                    "In reaction rule '" + ruleName_ + "': product component '" +
+                    productComponent.name + "' has a state wildcard '~?', "
+                    "but the corresponding reactant component does not.");
+            }
+            if (bidirectional_ && reactantComponent.explicitStateWildcard &&
+                !productComponent.explicitStateWildcard) {
+                throw std::runtime_error(
+                    "In reverse of bidirectional rule '" + ruleName_ + "': product component '" +
+                    reactantComponent.name + "' has a state wildcard '~?', "
+                    "but the corresponding reactant component does not.");
+            }
 
             if (!productComponent.state.empty() && !reactantComponent.state.empty() &&
                 productComponent.state != reactantComponent.state) {

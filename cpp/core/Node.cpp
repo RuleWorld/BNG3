@@ -69,6 +69,7 @@ Node::Node ( const Node & orig )
     index = orig.index;
     compartment_ = orig.compartment_;
     labelTag_ = orig.labelTag_;
+    explicitStateWildcard_ = orig.explicitStateWildcard_;
 }
 
 

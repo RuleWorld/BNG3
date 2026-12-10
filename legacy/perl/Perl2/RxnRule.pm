@@ -2193,6 +2193,26 @@ sub findMap
 	}
 
 
+    # Check that every component of a mapped product molecule has a counterpart in reactants
+    foreach my $imP ( 0 .. $#{$pg->Molecules} )
+    {
+        next unless ( $pused[$imP] );
+        my $molP = $pg->Molecules->[$imP];
+        foreach my $icP ( 0 .. $#{$molP->Components} )
+        {
+            my $cref = $map->MapR->{"$imP.$icP"};
+            if ( !defined($cref)  or  $cref eq '-1' )
+            {
+                my $comp = $molP->Components->[$icP];
+                my $err = sprintf( "In reaction rule: component '%s' of mapped molecule '%s' "
+                                 . "appears in product pattern but has no matching component in reactant pattern.",
+                                   $comp->Name, $molP->Name );
+                return $err;
+            }
+        }
+    }
+
+
     # Edges added : Need to convert pointers to products back to pointers to reactants
     # There is a problem for molecules that appear in products but not in reactants.
     # For these, the only way to add the edge is to assign the mapping of product molecules
@@ -2272,14 +2292,24 @@ sub findMap
             my $stateR = $componentsR->[$icR]->State;
 			my $stateP = $componentsP->[$icP]->State;
 
-            # check for defined state transforming to a wildcard (NOT ALLOWED!)
+            # check for defined state transforming to an undefined state (NOT ALLOWED!)
 			if ( defined($stateR)  and  !defined($stateP) )
 			{
 				exit_error( "Component with state attribute defined in reactant pattern cannot map"
 					        ." to component with undefined state attribute in product pattern",
 					        $rr->toString()
 				          );
-			}  
+			}
+
+            # check for state wildcard '?' in product without matching '?' in reactant (NOT ALLOWED!)
+			if ( defined($stateP)  and  $stateP eq '?'
+			     and  ( !defined($stateR)  or  $stateR ne '?' ) )
+			{
+				my $err = sprintf( "In reaction rule: product component %s has a state wildcard '~?', ",
+				                   $componentsP->[$icP]->toString() )
+				         ."but the corresponding reactant component does not.";
+				return $err;
+			}
 
             # if stateR is different than stateP, write state change transformation
             # (be careful that we're not comparing undefined things!)
@@ -2695,6 +2725,63 @@ sub findMap
 
 	## finished compartment changes.
 
+	# Warn when a multi-reactant rule places reactants in compartments that
+	# cannot form an interacting set (issue #232).
+	if ( @{$rr->Reactants} > 1 )
+	{
+		my $incompat = !SpeciesGraph::interactingSet( @{$rr->Reactants} );
+		if ( !$incompat )
+		{
+			# Also check molecule-level compartment specifications (e.g. A()@C1 + B()@C3)
+			# when every reactant pattern has an unambiguous compartment and none can
+			# bridge via a surface-anchored complex.
+			my @eff_comps;
+			my $all_defined = 1;
+			foreach my $r ( @{$rr->Reactants} )
+			{
+				if ( defined $r->Compartment )
+				{
+					push @eff_comps, $r->Compartment;
+				}
+				elsif ( @{$r->Molecules} == 1 && defined $r->Molecules->[0]->Compartment
+				        && @{$r->Molecules->[0]->Components} == 0 )
+				{
+					push @eff_comps, $r->Molecules->[0]->Compartment;
+				}
+				else
+				{
+					$all_defined = 0;
+					last;
+				}
+			}
+			if ( $all_defined && @eff_comps > 1 )
+			{
+				my ($vol, $surf);
+				foreach my $c (@eff_comps)
+				{
+					if ( $c->SpatialDimensions == 2 )
+					{
+						if ( defined $surf && $surf != $c ) { $incompat = 1; last; }
+						$surf = $c;
+					}
+					elsif ( $c->SpatialDimensions == 3 )
+					{
+						if ( defined $vol && $vol != $c ) { $incompat = 1; last; }
+						$vol = $c;
+					}
+				}
+				if ( !$incompat && defined $surf && defined $vol && !$surf->adjacent($vol) )
+				{
+					$incompat = 1;
+				}
+			}
+		}
+		if ($incompat)
+		{
+			send_warning( sprintf("Reaction rule '%s' has reactants in incompatible compartments and will never generate reactions.", $rr->Name) );
+		}
+	}
+
 
     # Determine the reaction center of this rule
     my $err = $rr->find_reaction_center( $mapr_new );
@@ -2756,13 +2843,6 @@ sub findMap
     push @pattern_r_auto, $auto if $preserves_patterns;
 	}
 	@r_auto = @pattern_r_auto;
-	# Find product graph automorphisms
-	my @p_auto   = $pg->isomorphicToSubgraph($pg);
-	
-	# Set up product automorphism hash (includes identity - trivial autmorphism)
-	my %p_auto_hash = ();
-	foreach my $auto (@p_auto)
-	{  $p_auto_hash{ $auto->toString() } = 1;  }
 
 	# For each R automorphism we're checking the existence
 	# of a P automorphism.  Specifically, find autoP s.t for all r
@@ -2773,6 +2853,10 @@ sub findMap
 	# of the Rule Group, RG.  If not, the automorphism corresponds to a new
 	# class of reaction mechanism.
 	#
+	# Verify the induced permutation directly on $pg instead of enumerating
+	# all product graph automorphisms, which blows up as N! for high product
+	# symmetry (issue #214).
+	#
 	# See "getInducedPermutation" for more notes.
 	my @RuleGroup = ();
 	my @candP = ();
@@ -2780,7 +2864,7 @@ sub findMap
 	{
 	    my ($permP, $err) = $auto->get_induced_permutation( $map );
 		push @candP,$permP;
-	    if ( exists $p_auto_hash{ $permP->toString() } )
+	    if ( $pg->isAutomorphism( $permP ) )
 	    {   push @RuleGroup, $auto;   }
 	}
 	
@@ -2911,6 +2995,7 @@ sub findMap
 		print $autfile "Reactant Automorphisms (autoR:R->R)\n";
 		map { print $autfile $_->toString()."\n"; } @r_auto;
 		print $autfile "Product Automorphisms (autoP:P->P)\n";
+		my @p_auto = $pg->isomorphicToSubgraph($pg);
 		map { print $autfile $_->toString()."\n"; } @p_auto;
 		print $autfile "Candidate Product Automorphisms (candP = map o autoR o map^-1, candP:P->P)\n";
 		map { print $autfile $_->toString()."\n"; } @candP;
