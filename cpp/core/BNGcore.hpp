@@ -439,11 +439,13 @@ namespace BNGcore
             int               get_index ( ) const {  return index;   };
             const std::string & get_compartment ( ) const { return compartment_; };
             const std::string & get_label_tag ( ) const { return labelTag_; };
+            bool  has_explicit_state_wildcard ( ) const { return explicitStateWildcard_; };
             // set methods
             bool  set_state ( const State & new_state );
             void  set_index ( int _index );
             void  set_compartment ( const std::string & comp ) { compartment_ = comp; };
             void  set_label_tag ( const std::string & tag ) { labelTag_ = tag; };
+            void  set_explicit_state_wildcard ( bool v ) { explicitStateWildcard_ = v; };
             // query in and out degree of node
             size_t  in_degree   ( ) const { return edges_in.size();  };
             size_t  out_degree  ( ) const { return edges_out.size(); };
@@ -489,6 +491,7 @@ namespace BNGcore
 		    mutable int         index;
             std::string         compartment_;
             std::string         labelTag_;  // component tag label (e.g., "1" from %1)
+            bool                explicitStateWildcard_ = false;  // explicit '~?' in pattern
 	};
 
 

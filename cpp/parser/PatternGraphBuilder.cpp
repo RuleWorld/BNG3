@@ -196,10 +196,13 @@ BNGcore::PatternGraph buildPatternGraph(
                 const auto& runtimeStateType = componentNode->get_type().get_state_type();
                 if (const auto* labelStateType = dynamic_cast<const BNGcore::LabelStateType*>(&runtimeStateType)) {
                     if (!componentPattern->state_value().empty()) {
-                        BNGcore::LabelState state(
-                            *labelStateType,
-                            unmangleKeywordIdent(componentPattern->state_value().front()->getText()));
+                        const std::string stateText =
+                            unmangleKeywordIdent(componentPattern->state_value().front()->getText());
+                        BNGcore::LabelState state(*labelStateType, stateText);
                         componentNode->set_state(state);
+                        if (stateText == "?") {
+                            componentNode->set_explicit_state_wildcard(true);
+                        }
                     } else {
                         // No state specified in pattern → wildcard (matches any state)
                         // Use "?" which LabelState::operator== treats as wildcard

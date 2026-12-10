@@ -33,12 +33,12 @@
     "bionetgen": {
       "repository": "https://github.com/RuleWorld/bionetgen.git",
       "branch": "master",
-      "revision": "740006ff3cfa0b6d5445e10367c9f2fcd0f75d67",
+      "revision": "68afd078d30585e5ea025a04c5f67bf0231dfbea",
       "role": "reconciliation-source-and-bng2-oracle-lineage",
       "status": "accepted",
       "evidence": {
         "kind": "remote-commit",
-        "checked_at": "2026-11-25"
+        "checked_at": "2026-12-10"
       }
     },
     "nfsim": {

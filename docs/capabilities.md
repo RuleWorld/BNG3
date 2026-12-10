@@ -9,7 +9,7 @@ Support claims below distinguish the **published pre-release** from **source `ma
 | Target | Revision / Version | Pinned Upstream Oracles |
 | --- | --- | --- |
 | **Published pre-release** | `v3.0.0a1` (`8482215c`, GitHub Releases) | `RuleWorld/bionetgen@9601746f`, `RuleWorld/NFsim@8c449bbc`, `RuleWorld/PyBioNetGen@28bf351a` |
-| **Source checkout (`main`)** | `9d6d5321` (`origin/main`) | `RuleWorld/bionetgen@740006ff` (v2.9.5), `RuleWorld/NFsim@d45b7d99` (v2.0.1 + #160), `RuleWorld/PyBioNetGen@28bf351a` (v0.8.7 lineage) |
+| **Source checkout (`main`)** | `9d6d5321` (`origin/main`) | `RuleWorld/bionetgen@68afd078` (v2.9.5 + #364–#375), `RuleWorld/NFsim@d45b7d99` (v2.0.1 + #160), `RuleWorld/PyBioNetGen@28bf351a` (v0.8.7 lineage) |
 
 Authoritative source pins and oracle digests live in [`provenance/upstreams.lock.yml`](../provenance/upstreams.lock.yml); release policies live in [Maintainer Decisions](DECISIONS.md). Features added after `v3.0.0a1` are marked **(post-`v3.0.0a1` `main`)** below.
 

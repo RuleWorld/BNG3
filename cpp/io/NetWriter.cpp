@@ -3717,8 +3717,50 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
     if (hasModelFunctions || hasDerivedFunctions) {
         out << "begin functions\n";
         std::size_t functionIndex = 1;
-        // Write model-level named functions first
-        for (const auto& func : model.getFunctions()) {
+        // Write model-level named functions in dependency order so a function
+        // referenced as a tfun index (or called by another function) is emitted
+        // before the function that reads it (BNG2 issue #366).
+        const auto& modelFunctions = model.getFunctions();
+        std::unordered_map<std::string, std::size_t> funcIndexByName;
+        for (std::size_t fi = 0; fi < modelFunctions.size(); ++fi) {
+            funcIndexByName.emplace(modelFunctions[fi].getName(), fi);
+        }
+        std::vector<std::size_t> orderedFunctions;
+        orderedFunctions.reserve(modelFunctions.size());
+        std::vector<std::uint8_t> funcVisitState(modelFunctions.size(), 0);  // 0=unvisited, 1=visiting, 2=done
+        auto collectReferencedFunctionIndices =
+            [&](const auto& self, const ast::Expression& expr, std::vector<std::size_t>& deps) -> void {
+                if (expr.kind() == ast::ExpressionKind::Identifier ||
+                    expr.kind() == ast::ExpressionKind::Function ||
+                    expr.kind() == ast::ExpressionKind::ObservableRef) {
+                    const auto it = funcIndexByName.find(expr.name());
+                    if (it != funcIndexByName.end()) {
+                        deps.push_back(it->second);
+                    }
+                }
+                for (const auto& arg : expr.args()) {
+                    self(self, arg, deps);
+                }
+            };
+        auto emitTopo = [&](const auto& self, std::size_t fi) -> void {
+            if (funcVisitState[fi] != 0) return;
+            funcVisitState[fi] = 1;
+            std::vector<std::size_t> deps;
+            collectReferencedFunctionIndices(
+                collectReferencedFunctionIndices, modelFunctions[fi].getExpression(), deps);
+            for (const std::size_t depIdx : deps) {
+                if (depIdx != fi && funcVisitState[depIdx] == 0) {
+                    self(self, depIdx);
+                }
+            }
+            funcVisitState[fi] = 2;
+            orderedFunctions.push_back(fi);
+        };
+        for (std::size_t fi = 0; fi < modelFunctions.size(); ++fi) {
+            emitTopo(emitTopo, fi);
+        }
+        for (const std::size_t fi : orderedFunctions) {
+            const auto& func = modelFunctions[fi];
             out << "    " << functionIndex++ << " " << func.getName() << "(";
             const auto& args = func.getArgs();
             for (std::size_t i = 0; i < args.size(); ++i) {

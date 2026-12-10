@@ -9871,7 +9871,7 @@
   "oracle": {
     "BNG2_PERL": "/home/runner/work/_temp/ensemble-bng2/bng2/BNG2.pl",
     "name": "Perl BNG2.pl plus run_network",
-    "revision": "740006ff3cfa0b6d5445e10367c9f2fcd0f75d67",
+    "revision": "68afd078d30585e5ea025a04c5f67bf0231dfbea",
     "sha256": {
       "BNG2.pl": "cf5fd82d3df9b84835d29234bd32268b87eaa985dd221bd5d39aadef744795f4",
       "Perl2/BNGAction.pm": "c081eb0cb550ea50110c5fce242c3b3b0b95cee67a62818fe4c65c2ab0343f07",

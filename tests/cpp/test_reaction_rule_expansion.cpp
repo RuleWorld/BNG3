@@ -1,6 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -13,6 +16,7 @@
 #include "ast/RefineRule.hpp"
 #include "parser/BNGAstVisitor.hpp"
 #include "engine/NetworkGenerator.hpp"
+#include "io/NetWriter.hpp"
 #include "core/PatternMatching.hpp"
 
 using namespace bng;
@@ -2529,5 +2533,210 @@ end model
         CHECK(refined.childRules[1].hasDrivingWork());
         CHECK(refined.childRules[0].drivingWorkExpression().toString() == "w");
         CHECK(refined.childRules[1].drivingWorkExpression().toString() == "-w");
+    }
+}
+
+TEST_CASE("BNG2 upstream sync (#344, #365, #366, #368, #369)", "[ReactionRule][BNG2Sync]") {
+    SECTION("#365 function without '=' preserves '==' operator") {
+        auto model = parser::parseModel(R"(
+begin model
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin functions
+  eq_fn() Atot == 10
+end functions
+begin reaction rules
+  A() -> 0 eq_fn()
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        REQUIRE(model->getFunctions().size() == 1);
+        CHECK(model->getFunctions()[0].getExpression().toString().find("==") != std::string::npos);
+    }
+
+    SECTION("#366 NetWriter emits function used as tfun index before reader") {
+        auto model = parser::parseModel(R"(
+begin model
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 100
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin functions
+  F() = tfun([0,50.5,100],[0,1e3,1e3], c, method=>"step")
+  c() = Atot
+end functions
+begin reaction rules
+  A() -> 0 F()
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        engine::NetworkGenerator gen(*model);
+        const auto net = gen.generateNative();
+        const auto netPath = std::filesystem::temp_directory_path() / "bng3_test_issue_366.net";
+        io::NetWriter::write(netPath, *model, net);
+        std::ifstream netFile(netPath);
+        std::ostringstream buf;
+        buf << netFile.rdbuf();
+        const std::string netText = buf.str();
+        std::error_code ec;
+        std::filesystem::remove(netPath, ec);
+        const auto posC = netText.find(" c()");
+        const auto posF = netText.find(" F()");
+        REQUIRE(posC != std::string::npos);
+        REQUIRE(posF != std::string::npos);
+        CHECK(posC < posF);
+    }
+
+    SECTION("#368 rejects product state wildcard '~?' without matching reactant '~?'") {
+        for (const std::string& rule : {
+                 "A(s~0) -> A(s~?) 1",
+                 "A(s) -> A(s~?) 1",
+             }) {
+            const std::string bngl = R"(
+begin model
+begin molecule types
+  A(s~0~1)
+end molecule types
+begin seed species
+  A(s~0) 100
+end seed species
+begin reaction rules
+  )" + rule + R"(
+end reaction rules
+end model
+)";
+            CHECK_THROWS_AS(
+                ([&]() {
+                    auto model = parser::parseModel(bngl);
+                    engine::NetworkGenerator gen(*model);
+                    (void)gen.generateNative();
+                })(),
+                std::runtime_error);
+        }
+
+        // Valid companion: matching '~?' on both sides succeeds
+        auto validModel = parser::parseModel(R"(
+begin model
+begin molecule types
+  A(s~0~1,b)
+  B(a)
+end molecule types
+begin seed species
+  A(s~0,b) 100
+  B(a) 100
+end seed species
+begin reaction rules
+  A(s~?,b) + B(a) -> A(s~?,b!1).B(a!1) 0.01
+end reaction rules
+end model
+)");
+        REQUIRE(validModel != nullptr);
+        engine::NetworkGenerator gen(*validModel);
+        const auto net = gen.generateNative();
+        CHECK(net.species.size() == 3);
+        CHECK(net.reactions.size() == 1);
+    }
+
+    SECTION("#369 rejects unmapped bound components on mapped product molecules") {
+        const std::string dupBngl = R"(
+begin model
+begin molecule types
+  P(b,b)
+  B(a)
+end molecule types
+begin seed species
+  P(b,b) 100
+  B(a) 100
+end seed species
+begin reaction rules
+  P%1(b) + B(a) -> P%1(b,b!1).B(a!1) 0.01
+end reaction rules
+end model
+)";
+        CHECK_THROWS_AS(
+            ([&]() {
+                auto m = parser::parseModel(dupBngl);
+                (void)engine::NetworkGenerator(*m).generateNative();
+            })(),
+            std::runtime_error);
+
+        const std::string omittedBngl = R"(
+begin model
+begin molecule types
+  A(x,y)
+  B(a)
+end molecule types
+begin seed species
+  A(x,y) 100
+  B(a) 100
+end seed species
+begin reaction rules
+  A%1(x) + B(a) -> A%1(x,y!1).B(a!1) 0.01
+end reaction rules
+end model
+)";
+        CHECK_THROWS_AS(
+            ([&]() {
+                auto m = parser::parseModel(omittedBngl);
+                (void)engine::NetworkGenerator(*m).generateNative();
+            })(),
+            std::runtime_error);
+
+        // Valid companion
+        auto validModel = parser::parseModel(R"(
+begin model
+begin molecule types
+  A(x,y)
+  B(a)
+end molecule types
+begin seed species
+  A(x,y) 100
+  B(a) 100
+end seed species
+begin reaction rules
+  A%1(x,y) + B(a) -> A%1(x,y!1).B(a!1) 0.01
+end reaction rules
+end model
+)");
+        REQUIRE(validModel != nullptr);
+        const auto net = engine::NetworkGenerator(*validModel).generateNative();
+        CHECK(net.species.size() == 3);
+        CHECK(net.reactions.size() == 1);
+    }
+
+    SECTION("#344 forward-referenced constant parameter evaluates cleanly") {
+        auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  k1 k2 * 3
+  k2 2
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin reaction rules
+  A() + A() -> A() k1
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        CHECK(model->getParameters().evaluate("k1") == 6.0);
     }
 }
