@@ -653,7 +653,7 @@
       "rationale": "Merge commit recording PR #370; parent commits are classified individually."
     },
     {
-      "source_revision": "3e8527809864f290f109e796186e8627e05b08f",
+      "source_revision": "3e8527809864f290f0109e796186e8627e05b08f",
       "capability": "Fix #367: use a portable generator for run_network's SSA random numbers",
       "classification": "already-in-bng3",
       "bng3_reference": "cpp/engine/OdeIntegrator.cpp; cpp/engine/PsaSimulator.cpp; cpp/engine/PlaSimulator.cpp",
