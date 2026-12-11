@@ -408,6 +408,11 @@ TEST_CASE("SBML reader lowers ceiling to ceil and handles extreme unit multiplie
           <unit kind="second" exponent="1" scale="-400" multiplier="1e200"/>
         </listOfUnits>
       </unitDefinition>
+      <unitDefinition id="subnormal_scale_time">
+        <listOfUnits>
+          <unit kind="second" exponent="1" scale="-315" multiplier="1e200"/>
+        </listOfUnits>
+      </unitDefinition>
     </listOfUnitDefinitions>
     <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
@@ -439,6 +444,12 @@ TEST_CASE("SBML reader lowers ceiling to ceil and handles extreme unit multiplie
     REQUIRE(parsed.reactions.size() == 1);
     CHECK(parsed.reactions.front().find("ceil(") != std::string::npos);
     CHECK(parsed.reactions.front().find("ceiling(") == std::string::npos);
+    REQUIRE(parsed.unitDefinitions.count("subnormal_scale_time") == 1);
+    const auto& subnormalExpr = parsed.unitDefinitions.at("subnormal_scale_time");
+    const auto starPos = subnormalExpr.find('*');
+    REQUIRE(starPos != std::string::npos);
+    const double parsedFactor = std::stod(subnormalExpr.substr(0, starPos));
+    CHECK(parsedFactor == Catch::Approx(1e-115).epsilon(1e-12));
 
     // Trailing garbage in unit scale must be rejected instead of silently truncated.
     const auto badScalePath = std::filesystem::temp_directory_path() /

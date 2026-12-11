@@ -1364,9 +1364,7 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 
 	//Determine when to sample and print out initial setup
 	const double startSimTime = current_time;
-	const double dSampleTime = (sampleTimes > 0)
-		? (duration / static_cast<double>(sampleTimes))
-		: 0.0;
+	const long int effectiveSampleTimes = sampleTimes > 0 ? sampleTimes : 0;
 	double curSampleTime = current_time;
 	double lastSampleTime = current_time;
 	long int sampleIntervalsWritten = 0;
@@ -1499,17 +1497,17 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 				current_time = eventTime;
 				lastSampleTime = curSampleTime;
 				//outputGroupData(curSampleTime);
-				if (sampleIntervalsWritten == sampleTimes) {
+				if (sampleIntervalsWritten >= effectiveSampleTimes) {
 					curSampleTime = std::numeric_limits<double>::infinity();
 					break;
 				}
 				++sampleIntervalsWritten;
-				if (sampleIntervalsWritten == sampleTimes) {
+				if (sampleIntervalsWritten >= effectiveSampleTimes) {
 					curSampleTime = end_time;
 				} else {
 					const double alpha =
 						static_cast<double>(sampleIntervalsWritten) /
-						static_cast<double>(sampleTimes);
+						static_cast<double>(effectiveSampleTimes);
 					curSampleTime = startSimTime + alpha * duration;
 				}
 			}
@@ -1641,7 +1639,7 @@ nextReaction->fire(randElement);
 		tryToDump();
 
 	}
-	if(curSampleTime-dSampleTime<(end_time-0.5*dSampleTime)) {
+	if (effectiveSampleTimes > 0 && duration > 0.0 && curSampleTime <= end_time) {
 		const double eventTime = current_time;
 		current_time = curSampleTime;
 		try {

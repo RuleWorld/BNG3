@@ -771,4 +771,8 @@ TEST_CASE("ExpressionBuiltins: negative-Kh Hill overflow/underflow and +inf Km M
     // MM4 with Km = +inf and finite positive inputs evaluates to 0.0, not NaN
     CHECK(bng::ast::builtins::evaluateMichaelisMenten4(3.0, inf, 10.0, 5.0) == 0.0);
     CHECK(std::isnan(bng::ast::builtins::evaluateMichaelisMenten4(inf, inf, 10.0, 5.0)));
+    // MM4 with St = +inf or Et = +inf and finite positive Km evaluates to kcat * min(St, Et)
+    CHECK_THAT(bng::ast::builtins::evaluateMichaelisMenten4(3.0, 2.0, inf, 5.0), WithinRel(15.0, 1e-12));
+    CHECK_THAT(bng::ast::builtins::evaluateMichaelisMenten4(3.0, 2.0, 10.0, inf), WithinRel(30.0, 1e-12));
+    CHECK(std::isinf(bng::ast::builtins::evaluateMichaelisMenten4(3.0, 2.0, inf, inf)));
 }

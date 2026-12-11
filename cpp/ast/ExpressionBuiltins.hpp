@@ -383,6 +383,9 @@ inline double evaluateMichaelisMenten4(double kcat, double Km, double St, double
             ? 0.0
             : std::numeric_limits<double>::quiet_NaN();
     }
+    if (Km > 0.0 && (std::isinf(St) || std::isinf(Et))) {
+        return kcat * std::min(St, Et);
+    }
     if (Km < 0.0) {
         const double b = St - Km - Et;
         const double disc = b * b + 4.0 * St * Km;

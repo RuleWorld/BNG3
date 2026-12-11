@@ -244,7 +244,7 @@ std::string unitDefinitionExpression(const TiXmlElement* definition) {
         double effectiveMultiplier = 0.0;
         const double scaleFactor = std::pow(10.0, static_cast<double>(scale));
         const double scaled = multiplier * scaleFactor;
-        if (std::isfinite(scaled) && scaled > 0.0) {
+        if (std::isnormal(scaleFactor) && std::isnormal(scaled)) {
             effectiveMultiplier = std::pow(scaled, static_cast<double>(exponent));
         }
         if (!std::isfinite(effectiveMultiplier) || effectiveMultiplier <= 0.0) {
