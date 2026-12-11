@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, DecimalException, localcontext
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 from .types import SBMLModel, is_ghost_empty_set, standardize_name
@@ -97,7 +97,7 @@ def decimal_conversion_factor(terms: Iterable[Any]) -> Optional[Decimal]:
             factor *= (
                 base**exponent if exponent >= 0 else Decimal(1) / base ** (-exponent)
             )
-        except (InvalidOperation, OverflowError, ValueError, ZeroDivisionError):
+        except (DecimalException, OverflowError, ValueError, ZeroDivisionError):
             return None
     if not factor.is_finite() or factor == 0:
         return None
@@ -149,7 +149,7 @@ def scaled_value(
         with localcontext() as context:
             context.prec = _SCALING_PRECISION
             return float(Decimal(value) * factor)
-    except (InvalidOperation, OverflowError, ValueError):
+    except (DecimalException, OverflowError, ValueError):
         return value * fallback
 
 

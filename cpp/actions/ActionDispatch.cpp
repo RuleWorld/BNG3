@@ -6624,16 +6624,23 @@ void executeActionsWithState(ast::Model& model,
                 }
                 scanValues.reserve(points);
                 for (std::size_t i = 0; i < points; ++i) {
-                    const double alpha = points == 1
-                        ? 0.0
-                        : static_cast<double>(i) / static_cast<double>(points - 1);
+                    if (points == 1 || i == 0) {
+                        scanValues.push_back(minValue);
+                        continue;
+                    }
+                    if (i + 1 == points) {
+                        scanValues.push_back(maxValue);
+                        continue;
+                    }
+                    const double alpha =
+                        static_cast<double>(i) / static_cast<double>(points - 1);
                     if (logScale) {
                         scanValues.push_back(std::exp(
-                            std::log(minValue) +
-                            alpha * (std::log(maxValue) - std::log(minValue))));
+                            (1.0 - alpha) * std::log(minValue) +
+                            alpha * std::log(maxValue)));
                     } else {
                         scanValues.push_back(
-                            minValue + alpha * (maxValue - minValue));
+                            (1.0 - alpha) * minValue + alpha * maxValue);
                     }
                 }
             } else if (hasExplicitValues) {
@@ -7311,14 +7318,23 @@ void executeActionsWithState(ast::Model& model,
                 }
                 scanValues.reserve(points);
                 for (std::size_t i = 0; i < points; ++i) {
-                    const double alpha = points == 1
-                        ? 0.0
-                        : static_cast<double>(i) / static_cast<double>(points - 1);
+                    if (points == 1 || i == 0) {
+                        scanValues.push_back(minValue);
+                        continue;
+                    }
+                    if (i + 1 == points) {
+                        scanValues.push_back(maxValue);
+                        continue;
+                    }
+                    const double alpha =
+                        static_cast<double>(i) / static_cast<double>(points - 1);
                     if (logScale) {
                         scanValues.push_back(std::exp(
-                            std::log(minValue) + alpha * (std::log(maxValue) - std::log(minValue))));
+                            (1.0 - alpha) * std::log(minValue) +
+                            alpha * std::log(maxValue)));
                     } else {
-                        scanValues.push_back(minValue + alpha * (maxValue - minValue));
+                        scanValues.push_back(
+                            (1.0 - alpha) * minValue + alpha * maxValue);
                     }
                 }
             } else if (hasExplicitValues) {

@@ -228,7 +228,10 @@ class _FirstOrderCycleTrajectory:
                 return roots
             phase = math.atan2(-cosine_coefficient, sine_coefficient)
             first_n = math.floor(-phase / math.pi) - 1
-            count = math.ceil(omega * horizon / math.pi) + 4
+            span_ratio = omega * horizon / math.pi
+            if not math.isfinite(span_ratio) or span_ratio > 10_000:
+                return None
+            count = math.ceil(span_ratio) + 4
             if count > 10_000:
                 return None
             for n in range(first_n, first_n + count):

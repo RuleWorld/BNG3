@@ -329,15 +329,29 @@ def scan_values(request):
     inclusive.
     """
     n = request.n_scan_pts
-    lo, hi = request.par_min, request.par_max
+    if n <= 0:
+        raise ValueError("n_scan_pts must be positive")
+    par_min, par_max = float(request.par_min), float(request.par_max)
+    if not math.isfinite(par_min) or not math.isfinite(par_max):
+        raise ValueError("par_min and par_max must be finite")
     if request.log_scale:
-        lo, hi = math.log(lo), math.log(hi)
+        if par_min <= 0.0 or par_max <= 0.0:
+            raise ValueError("log_scale scan requires positive par_min and par_max")
+        lo, hi = math.log(par_min), math.log(par_max)
+    else:
+        lo, hi = par_min, par_max
     if n == 1:
-        return [math.exp(lo) if request.log_scale else lo]
-    delta = (hi - lo) / (n - 1)
+        return [par_min]
     out = []
     for k in range(n):
-        v = lo + k * delta
+        if k == 0:
+            out.append(par_min)
+            continue
+        if k == n - 1:
+            out.append(par_max)
+            continue
+        alpha = k / (n - 1)
+        v = (1.0 - alpha) * lo + alpha * hi
         out.append(math.exp(v) if request.log_scale else v)
     return out
 

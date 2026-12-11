@@ -1341,7 +1341,7 @@ bool OdeIntegrator::solveClockComparisonCrossings(
             else if (op == "-") v = *lhs - *rhs;
             else if (op == "*") v = *lhs * *rhs;
             else if (op == "/" && *rhs != 0.0) v = *lhs / *rhs;
-            else if (op == "^") v = std::pow(*lhs, *rhs);
+            else if (op == "^" || op == "**") v = std::pow(*lhs, *rhs);
             return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
         }
         if (expr.kind() == Kind::Function) {
@@ -1722,8 +1722,14 @@ bool OdeIntegrator::solveClockComparisonCrossings(
                     const double uHi = std::max(a + b * tMin, a + b * tMax);
                     const double spanPeriods = (uHi - uLo) / absP;
                     if (!std::isfinite(spanPeriods) || spanPeriods > 2048.0) return false;
-                    const long long kMin = static_cast<long long>(std::floor(uLo / absP)) - 1;
-                    const long long kMax = static_cast<long long>(std::ceil(uHi / absP)) + 1;
+                    const double kMinF = std::floor(uLo / absP);
+                    const double kMaxF = std::ceil(uHi / absP);
+                    if (!std::isfinite(kMinF) || !std::isfinite(kMaxF) ||
+                        std::abs(kMinF) > 1e15 || std::abs(kMaxF) > 1e15) {
+                        return false;
+                    }
+                    const long long kMin = static_cast<long long>(kMinF) - 1;
+                    const long long kMax = static_cast<long long>(kMaxF) + 1;
                     for (long long k = kMin; k <= kMax; ++k) {
                         const double uWrap = static_cast<double>(k) * absP;
                         const double tWrap = (uWrap - a) / b;
@@ -1744,7 +1750,7 @@ bool OdeIntegrator::solveClockComparisonCrossings(
                     }
                     return true;
                 }
-                if (op == "^") {
+                if (op == "^" || op == "**") {
                     if (c == 0.0) return true;
                     if (target == 0.0) {
                         return solveInverted(expr.args()[0], 0.0, depth + 1);
@@ -1785,7 +1791,7 @@ bool OdeIntegrator::solveClockComparisonCrossings(
                     return solveInverted(expr.args()[1], c / target, depth + 1) &&
                            solveInverted(expr.args()[1], 0.0, depth + 1);
                 }
-                if (op == "^" && c > 0.0 && c != 1.0) {
+                if ((op == "^" || op == "**") && c > 0.0 && c != 1.0) {
                     if (target <= 0.0) return true;
                     return solveInverted(expr.args()[1], std::log(target) / std::log(c),
                                          depth + 1);
@@ -1882,12 +1888,19 @@ bool OdeIntegrator::solveClockComparisonCrossings(
                     baseAngles.push_back(-theta);
                 } else {
                     baseAngles.push_back(std::atan(target));
+                    // tan(u) jumps across vertical asymptotes u = pi/2 + k*pi,
+                    // changing sign of (tan(u) - target) without passing through 0.
+                    baseAngles.push_back(0.5 * kPi);
                 }
                 for (double base : baseAngles) {
-                    const long long kStart =
-                        static_cast<long long>(std::floor((uLo - base) / period)) - 1;
-                    const long long kEnd =
-                        static_cast<long long>(std::ceil((uHi - base) / period)) + 1;
+                    const double kStartF = std::floor((uLo - base) / period);
+                    const double kEndF = std::ceil((uHi - base) / period);
+                    if (!std::isfinite(kStartF) || !std::isfinite(kEndF) ||
+                        std::abs(kStartF) > 1e15 || std::abs(kEndF) > 1e15) {
+                        return false;
+                    }
+                    const long long kStart = static_cast<long long>(kStartF) - 1;
+                    const long long kEnd = static_cast<long long>(kEndF) + 1;
                     for (long long k = kStart; k <= kEnd; ++k) {
                         const double u = base + static_cast<double>(k) * period;
                         const double tRoot = (u - a) / b;
@@ -6795,7 +6808,11 @@ double OdeIntegrator::eventSideDerivative(const ast::Expression& expression,
         }
         if (expression.name() == "/") {
             const double rVal = eventValue(rhs, time, state);
-            return (left * rVal - eventValue(lhs, time, state) * right) / (rVal * rVal);
+            const double lVal = eventValue(lhs, time, state);
+            if (rVal == 0.0) {
+                return (left * rVal - lVal * right) / (rVal * rVal);
+            }
+            return (left - (lVal / rVal) * right) / rVal;
         }
         if ((expression.name() == "**" || expression.name() == "^") &&
             expression.args().size() == 2) {

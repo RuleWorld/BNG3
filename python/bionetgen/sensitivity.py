@@ -251,6 +251,19 @@ def sensitivity_analysis(
         or float(delta) >= 1.0
     ):
         raise ValueError("delta must be finite and strictly between 0 and 1")
+    delta_f = float(delta)
+    if (1.0 + delta_f) == 1.0 or (1.0 - delta_f) == 1.0:
+        raise ValueError("delta is below float64 relative precision (1 + delta == 1)")
+    for parameter_name in parameter_names:
+        nominal_f = float(model.get_parameter(parameter_name).value)
+        if nominal_f != 0.0:
+            plus_v = nominal_f * (1.0 + delta_f)
+            minus_v = nominal_f * (1.0 - delta_f)
+            if not math.isfinite(plus_v) or not math.isfinite(minus_v):
+                raise ValueError(
+                    f"Perturbed value for parameter {parameter_name!r} overflows "
+                    "finite float64 range"
+                )
     sim_kwargs = _simulation_kwargs(
         method=method,
         t_end=t_end,
