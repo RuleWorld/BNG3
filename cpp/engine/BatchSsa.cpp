@@ -121,7 +121,10 @@ std::vector<float> batchOutputTimes(const BatchSsaOptions& options) {
         ? (options.tEnd - options.tStart) / options.nSteps
         : 0.0;
     for (std::size_t i = 0; i < numPoints; ++i) {
-        times[i] = static_cast<float>(options.tStart + static_cast<double>(i) * step);
+        times[i] = static_cast<float>(
+            (i == numPoints - 1 && options.nSteps > 0)
+                ? options.tEnd
+                : (options.tStart + static_cast<double>(i) * step));
     }
     return times;
 }
@@ -526,7 +529,7 @@ struct BatchVmCompiler {
                 emitOp(kBatchVmAbs, 0);
                 return;
             case B::Min:
-                if (expr.arguments.size() < 2) throw std::runtime_error("Batch SSA: min() expects >=2 arguments");
+                if (expr.arguments.empty()) throw std::runtime_error("Batch SSA: min() expects >=1 argument");
                 compileExpr(expr.arguments[0]);
                 for (std::size_t i = 1; i < expr.arguments.size(); ++i) {
                     compileExpr(expr.arguments[i]);
@@ -534,7 +537,7 @@ struct BatchVmCompiler {
                 }
                 return;
             case B::Max:
-                if (expr.arguments.size() < 2) throw std::runtime_error("Batch SSA: max() expects >=2 arguments");
+                if (expr.arguments.empty()) throw std::runtime_error("Batch SSA: max() expects >=1 argument");
                 compileExpr(expr.arguments[0]);
                 for (std::size_t i = 1; i < expr.arguments.size(); ++i) {
                     compileExpr(expr.arguments[i]);
@@ -874,6 +877,13 @@ struct BatchVmCompiler {
                         emitM();
                         emitOp(kBatchVmDiv, -1);
                     };
+                    auto emitBHat = [&]() {
+                        emitSHat();
+                        emitKHat();
+                        emitOp(kBatchVmSub, -1);
+                        emitEHat();
+                        emitOp(kBatchVmSub, -1);
+                    };
                     auto emitSigma = [&]() {
                         // sigma = sHat + eHat + kHat + sqrt((sHat - kHat - eHat)^2 + 4*sHat*kHat)
                         emitSHat();
@@ -881,13 +891,9 @@ struct BatchVmCompiler {
                         emitOp(kBatchVmAdd, -1);
                         emitKHat();
                         emitOp(kBatchVmAdd, -1);
-                        emitSHat();
-                        emitKHat();
-                        emitOp(kBatchVmSub, -1);
-                        emitEHat();
-                        emitOp(kBatchVmSub, -1);
-                        emitConst(2.0);
-                        emitOp(kBatchVmPow, -1);
+                        emitBHat();
+                        emitBHat();
+                        emitOp(kBatchVmMul, -1);
                         emitConst(4.0);
                         emitSHat();
                         emitOp(kBatchVmMul, -1);
@@ -935,8 +941,8 @@ struct BatchVmCompiler {
                     };
                     auto emitQ = [&]() {
                         emitB();
-                        emitConst(2.0);
-                        emitOp(kBatchVmPow, -1);
+                        emitB();
+                        emitOp(kBatchVmMul, -1);
                         emitConst(4.0);
                         compileExpr(expr.arguments[2]);
                         emitOp(kBatchVmMul, -1);
@@ -1428,10 +1434,10 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     metrics.totalWallTimeMs = totalMs;
     metrics.totalEvents = totalEvents;
 
-    metrics.trajectoriesPerSecSim = (options.batchSize / (simMs / 1000.0));
-    metrics.trajectoriesPerSecTotal = (options.batchSize / (totalMs / 1000.0));
-    metrics.eventsPerSecSim = (totalEvents / (simMs / 1000.0));
-    metrics.eventsPerSecTotal = (totalEvents / (totalMs / 1000.0));
+    metrics.trajectoriesPerSecSim = (simMs > 0.0) ? (options.batchSize / (simMs / 1000.0)) : 0.0;
+    metrics.trajectoriesPerSecTotal = (totalMs > 0.0) ? (options.batchSize / (totalMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecSim = (simMs > 0.0) ? (totalEvents / (simMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecTotal = (totalMs > 0.0) ? (totalEvents / (totalMs / 1000.0)) : 0.0;
     metrics.memoryUsageBytes = sizeof(OdeIntegrator) + options.batchSize * (numSpecies * sizeof(int32_t) + numObs * sizeof(float));
 
     // Compute means and standard deviations in full double precision
@@ -1615,10 +1621,10 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     metrics.totalWallTimeMs = totalMs;
     metrics.totalEvents = totalEvents;
 
-    metrics.trajectoriesPerSecSim = (options.batchSize / (simMs / 1000.0));
-    metrics.trajectoriesPerSecTotal = (options.batchSize / (totalMs / 1000.0));
-    metrics.eventsPerSecSim = (totalEvents / (simMs / 1000.0));
-    metrics.eventsPerSecTotal = (totalEvents / (totalMs / 1000.0));
+    metrics.trajectoriesPerSecSim = (simMs > 0.0) ? (options.batchSize / (simMs / 1000.0)) : 0.0;
+    metrics.trajectoriesPerSecTotal = (totalMs > 0.0) ? (options.batchSize / (totalMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecSim = (simMs > 0.0) ? (totalEvents / (simMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecTotal = (totalMs > 0.0) ? (totalEvents / (totalMs / 1000.0)) : 0.0;
     // One compiled model backs the whole pool, not one per worker.
     metrics.memoryUsageBytes = sizeof(OdeIntegrator) +
                               options.batchSize * (numSpecies * sizeof(int32_t) + numObs * sizeof(float));

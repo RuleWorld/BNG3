@@ -419,6 +419,7 @@ TEST_CASE("Shared evaluateRateString evaluates nested expressions, unary signs, 
     CHECK(bng::compile::evaluateRateString(" sign(42) ", resolver) == Catch::Approx(1.0));
     CHECK(bng::compile::evaluateRateString(" sign(-0.5) ", resolver) == Catch::Approx(-1.0));
     CHECK(bng::compile::evaluateRateString(" sign(0) ", resolver) == Catch::Approx(0.0));
+    CHECK(std::isnan(bng::compile::evaluateRateString(" sign(0 / 0) ", resolver)));
     CHECK(bng::compile::evaluateRateString(" floor(2.7) ", resolver) == Catch::Approx(2.0));
     CHECK(bng::compile::evaluateRateString(" ceil(2.1) ", resolver) == Catch::Approx(3.0));
     CHECK(bng::compile::evaluateRateString(" rint(2.5) ", resolver) == Catch::Approx(3.0));

@@ -310,9 +310,9 @@ def _eval_snapshot_expr_f64(
         if builtin == "log2":
             return math.log2(args[0])
         if builtin == "max":
-            return max(args)
+            return math.nan if any(math.isnan(v) for v in args) else max(args)
         if builtin == "min":
-            return min(args)
+            return math.nan if any(math.isnan(v) for v in args) else min(args)
         if builtin == "pi":
             return math.pi
         if builtin == "quotient":
@@ -330,6 +330,8 @@ def _eval_snapshot_expr_f64(
         if builtin == "rint":
             return float(math.floor(args[0] + 0.5))
         if builtin == "sign":
+            if math.isnan(args[0]):
+                return math.nan
             return 1.0 if args[0] > 0.0 else (-1.0 if args[0] < 0.0 else 0.0)
         if builtin == "sin":
             return math.sin(args[0])
@@ -1115,7 +1117,12 @@ def _eval_sat_jax(Vmax: Any, Km: Any, S: Any, dtype: Any) -> Any:
             ),
         ),
     )
-    return jnp.where(nonzero, res, zero)
+    any_nan = jnp.isnan(Vmax) | jnp.isnan(Km) | jnp.isnan(S)
+    return jnp.where(
+        any_nan,
+        jnp.asarray(jnp.nan, dtype=dtype),
+        jnp.where(nonzero, res, zero),
+    )
 
 
 def _eval_mm_tight_binding(kcat: Any, Km: Any, St: Any, Et: Any, dtype: Any) -> Any:
@@ -1148,7 +1155,12 @@ def _eval_mm_tight_binding(kcat: Any, Km: Any, St: Any, Et: Any, dtype: Any) -> 
         lambda: _safe_mul3_jax(kcat, lo, hi / safe_M),
         lambda: _safe_mul3_jax(kcat / safe_M, lo, hi),
     )
-    return jnp.where(pos_sigma, (two / safe_sigma) * scaled_prod, zero)
+    any_nan = jnp.isnan(kcat) | jnp.isnan(Km) | jnp.isnan(St) | jnp.isnan(Et)
+    return jnp.where(
+        any_nan,
+        jnp.asarray(jnp.nan, dtype=dtype),
+        jnp.where(pos_sigma, (two / safe_sigma) * scaled_prod, zero),
+    )
 
 
 def _eval_expr(
@@ -1314,10 +1326,15 @@ def _eval_expr(
             elif len(args) == 3:
                 Vmax, Km, S = args[0], args[1], args[2]
                 zero = jnp.asarray(0.0, dtype=dtype)
+                any_nan = jnp.isnan(Vmax) | jnp.isnan(Km) | jnp.isnan(S)
                 return jnp.where(
-                    Km == zero,
-                    jnp.where(S > zero, Vmax, zero),
-                    _eval_sat_jax(Vmax, Km, S, dtype),
+                    any_nan,
+                    jnp.asarray(jnp.nan, dtype=dtype),
+                    jnp.where(
+                        Km == zero,
+                        jnp.where(S > zero, Vmax, zero),
+                        _eval_sat_jax(Vmax, Km, S, dtype),
+                    ),
                 )
             elif len(args) == 2 and rxn_reactant_vals:
                 kcat, Km = args[0], args[1]
@@ -1372,7 +1389,12 @@ def _eval_expr(
                     jnp.where(at_zero_n1, S, zero),
                     dtype,
                 )
-                return jnp.where(s_pos, val, jnp.where(at_zero_n1, sat_at_zero, zero))
+                any_nan = jnp.isnan(Vmax) | jnp.isnan(Kh) | jnp.isnan(n) | jnp.isnan(S)
+                return jnp.where(
+                    any_nan,
+                    jnp.asarray(jnp.nan, dtype=dtype),
+                    jnp.where(s_pos, val, jnp.where(at_zero_n1, sat_at_zero, zero)),
+                )
 
             if len(args) >= 4:
                 return _eval_hill(args[0], args[1], args[2], args[3])

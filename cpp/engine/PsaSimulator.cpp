@@ -472,7 +472,9 @@ std::vector<double> psaOutputTimes(const OdeOptions& opts) {
     std::vector<double> times;
     times.reserve(opts.nSteps + 1);
     for (std::size_t step = 0; step <= opts.nSteps; ++step) {
-        times.push_back(opts.tStart + static_cast<double>(step) * dt);
+        times.push_back(step == opts.nSteps
+                            ? opts.tEnd
+                            : (opts.tStart + static_cast<double>(step) * dt));
     }
     return times;
 }
@@ -1743,7 +1745,8 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         }
         evalTime = checkTime / modelTimeScale_;
         try {
-            return functionEvaluator_.evaluate(*stopIfExpr, dynResolver, evalTime) != 0.0;
+            const double value = functionEvaluator_.evaluate(*stopIfExpr, dynResolver, evalTime);
+            return value != 0.0 && !std::isnan(value);
         } catch (const std::exception& error) {
             throw std::runtime_error(
                 "Failed to evaluate stop_if expression '" +

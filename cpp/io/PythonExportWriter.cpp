@@ -317,7 +317,8 @@ std::string renderExprToPython(
             return "math.floor((" + rendered[0] + ") + 0.5)";
         }
         if (lowerName == "sign" && rendered.size() == 1) {
-            return "(1.0 if (" + rendered[0] + ") > 0.0 else (-1.0 if (" + rendered[0] + ") < 0.0 else 0.0))";
+            return "(float('nan') if math.isnan(" + rendered[0] + ") else (1.0 if (" + rendered[0] +
+                   ") > 0.0 else (-1.0 if (" + rendered[0] + ") < 0.0 else 0.0)))";
         }
         if ((lowerName == "min" || lowerName == "max") && !rendered.empty()) {
             if (rendered.size() == 1) return rendered[0];

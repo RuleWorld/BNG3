@@ -235,6 +235,11 @@ def sensitivity_analysis(
         raise ValueError("At least one observable is required")
     for parameter_name in parameter_names:
         _validate_parameter(model, parameter_name)
+        nominal = model.get_parameter(parameter_name).value
+        if nominal is None or not math.isfinite(float(nominal)):
+            raise ValueError(
+                f"Parameter {parameter_name!r} does not have a finite numeric value"
+            )
     known_observables = set(_default_observable_names(model))
     for observable_name in observable_names:
         if observable_name not in known_observables:
@@ -277,9 +282,9 @@ def sensitivity_analysis(
         payloads = []
         for parameter_name in parameter_names:
             nominal = model.get_parameter(parameter_name).value
-            if nominal is None:
+            if nominal is None or not math.isfinite(float(nominal)):
                 raise ValueError(
-                    f"Parameter {parameter_name!r} does not have a numeric value"
+                    f"Parameter {parameter_name!r} does not have a finite numeric value"
                 )
             plus_value = float(nominal) * (1.0 + delta)
             minus_value = float(nominal) * (1.0 - delta)
@@ -295,9 +300,9 @@ def sensitivity_analysis(
 
         for parameter_index, parameter_name in enumerate(parameter_names):
             nominal = model.get_parameter(parameter_name).value
-            if nominal is None:
+            if nominal is None or not math.isfinite(float(nominal)):
                 raise ValueError(
-                    f"Parameter {parameter_name!r} does not have a numeric value"
+                    f"Parameter {parameter_name!r} does not have a finite numeric value"
                 )
             plus_value = float(nominal) * (1.0 + delta)
             minus_value = float(nominal) * (1.0 - delta)
@@ -319,17 +324,15 @@ def sensitivity_analysis(
                     matrix[parameter_index, observable_index] = np.nan
                 else:
                     matrix[parameter_index, observable_index] = (
-                        (plus_values[observable_index] - minus_values[observable_index])
-                        / (2.0 * delta * float(nominal))
-                        * (float(nominal) / float(nominal_value))
-                    )
+                        plus_values[observable_index] - minus_values[observable_index]
+                    ) / (2.0 * delta * float(nominal_value))
         return SensitivityResult(parameter_names, observable_names, matrix, baseline)
 
     for parameter_index, parameter_name in enumerate(parameter_names):
         nominal = model.get_parameter(parameter_name).value
-        if nominal is None:
+        if nominal is None or not math.isfinite(float(nominal)):
             raise ValueError(
-                f"Parameter {parameter_name!r} does not have a numeric value"
+                f"Parameter {parameter_name!r} does not have a finite numeric value"
             )
         plus_value = float(nominal) * (1.0 + delta)
         minus_value = float(nominal) * (1.0 - delta)
@@ -353,10 +356,8 @@ def sensitivity_analysis(
                 matrix[parameter_index, observable_index] = np.nan
             else:
                 matrix[parameter_index, observable_index] = (
-                    (plus_values[observable_index] - minus_values[observable_index])
-                    / (2.0 * delta * float(nominal))
-                    * (float(nominal) / float(nominal_value))
-                )
+                    plus_values[observable_index] - minus_values[observable_index]
+                ) / (2.0 * delta * float(nominal_value))
 
     return SensitivityResult(parameter_names, observable_names, matrix, baseline)
 
