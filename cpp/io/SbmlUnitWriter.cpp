@@ -104,6 +104,11 @@ std::string unitDefinition(const std::string& id, const units::Unit& unit) {
         physicalBaseFactor *= std::pow(baseFactor(base), exponent);
     }
     const double relativeFactor = unit.factor / physicalBaseFactor;
+    if (!(relativeFactor > 0.0) || !std::isfinite(relativeFactor)) {
+        throw std::invalid_argument(
+            "SBML UnitDefinition '" + id +
+            "' has a non-positive or non-finite relative unit factor");
+    }
     if (unit.baseExponents.empty()) {
         int scale = 0;
         if (isPowerOfTen(relativeFactor, scale)) {

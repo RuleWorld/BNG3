@@ -277,15 +277,22 @@ std::optional<double> constantExpression(
     using Binary = bng::compile::BinaryOp;
     using Builtin = bng::compile::BuiltinFunction;
 
+    const auto finiteOpt = [](double v) -> std::optional<double> {
+        return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
+    };
+    const auto isTruthy = [](double v) -> bool {
+        return v != 0.0 && !std::isnan(v);
+    };
+
     switch (expression.kind) {
     case Kind::Number:
-        return expression.numberValue;
+        return finiteOpt(expression.numberValue);
     case Kind::ParameterRef:
         if (expression.symbol && expression.symbol->kind == bng::compile::SymbolKind::Parameter) {
             const auto* parameter = model.parameter(
                 bng::compile::ParameterId::fromDenseIndex(expression.symbol->index));
             if (parameter && !parameter->timeDependent && parameter->constantValue)
-                return parameter->constantValue;
+                return finiteOpt(*parameter->constantValue);
         }
         return std::nullopt;
     case Kind::Unary: {
@@ -293,9 +300,9 @@ std::optional<double> constantExpression(
         const auto value = constantExpression(expression.arguments.front(), model);
         if (!value) return std::nullopt;
         switch (*expression.unaryOp) {
-        case Unary::Plus: return *value;
-        case Unary::Negate: return -*value;
-        case Unary::LogicalNot: return *value == 0.0 ? 1.0 : 0.0;
+        case Unary::Plus: return finiteOpt(*value);
+        case Unary::Negate: return finiteOpt(-*value);
+        case Unary::LogicalNot: return isTruthy(*value) ? 0.0 : 1.0;
         case Unary::Unknown: return std::nullopt;
         }
         return std::nullopt;
@@ -303,30 +310,49 @@ std::optional<double> constantExpression(
     case Kind::Binary: {
         if (expression.arguments.size() != 2 || !expression.binaryOp) return std::nullopt;
         const auto left = constantExpression(expression.arguments[0], model);
+        if (!left) return std::nullopt;
+        if (*expression.binaryOp == Binary::LogicalAnd) {
+            if (!isTruthy(*left)) return 0.0;
+            const auto right = constantExpression(expression.arguments[1], model);
+            return right ? std::optional<double>(isTruthy(*right) ? 1.0 : 0.0) : std::nullopt;
+        }
+        if (*expression.binaryOp == Binary::LogicalOr) {
+            if (isTruthy(*left)) return 1.0;
+            const auto right = constantExpression(expression.arguments[1], model);
+            return right ? std::optional<double>(isTruthy(*right) ? 1.0 : 0.0) : std::nullopt;
+        }
         const auto right = constantExpression(expression.arguments[1], model);
-        if (!left || !right) return std::nullopt;
+        if (!right) return std::nullopt;
         switch (*expression.binaryOp) {
-        case Binary::Add: return *left + *right;
-        case Binary::Subtract: return *left - *right;
-        case Binary::Multiply: return *left * *right;
-        case Binary::Divide: return *right == 0.0 ? std::nullopt : std::optional<double>(*left / *right);
-        case Binary::Modulo: return *right == 0.0 ? std::nullopt : std::optional<double>(std::fmod(*left, *right));
-        case Binary::Power: return std::pow(*left, *right);
+        case Binary::Add: return finiteOpt(*left + *right);
+        case Binary::Subtract: return finiteOpt(*left - *right);
+        case Binary::Multiply: return finiteOpt(*left * *right);
+        case Binary::Divide: return *right == 0.0 ? std::nullopt : finiteOpt(*left / *right);
+        case Binary::Modulo: return *right == 0.0 ? std::nullopt : finiteOpt(std::fmod(*left, *right));
+        case Binary::Power: return finiteOpt(std::pow(*left, *right));
         case Binary::Less: return *left < *right ? 1.0 : 0.0;
         case Binary::LessEqual: return *left <= *right ? 1.0 : 0.0;
         case Binary::Greater: return *left > *right ? 1.0 : 0.0;
         case Binary::GreaterEqual: return *left >= *right ? 1.0 : 0.0;
         case Binary::Equal: return *left == *right ? 1.0 : 0.0;
         case Binary::NotEqual: return *left != *right ? 1.0 : 0.0;
-        case Binary::LogicalAnd: return (*left != 0.0 && *right != 0.0) ? 1.0 : 0.0;
-        case Binary::LogicalOr: return (*left != 0.0 || *right != 0.0) ? 1.0 : 0.0;
-        case Binary::LogicalXor: return ((*left != 0.0) != (*right != 0.0)) ? 1.0 : 0.0;
+        case Binary::LogicalAnd:
+        case Binary::LogicalOr:
+            return std::nullopt;
+        case Binary::LogicalXor: return (isTruthy(*left) != isTruthy(*right)) ? 1.0 : 0.0;
         case Binary::Unknown: return std::nullopt;
         }
         return std::nullopt;
     }
     case Kind::BuiltinCall: {
         if (!expression.builtin) return std::nullopt;
+        if (*expression.builtin == Builtin::If) {
+            if (expression.arguments.size() != 3) return std::nullopt;
+            const auto cond = constantExpression(expression.arguments[0], model);
+            if (!cond) return std::nullopt;
+            return constantExpression(
+                expression.arguments[isTruthy(*cond) ? 1 : 2], model);
+        }
         std::vector<double> args;
         for (const auto& argument : expression.arguments) {
             const auto value = constantExpression(argument, model);
@@ -337,37 +363,47 @@ std::optional<double> constantExpression(
         if (*expression.builtin == Builtin::E && args.empty()) return std::exp(1.0);
         if (args.size() == 1) {
             switch (*expression.builtin) {
-            case Builtin::Abs: return std::fabs(args[0]);
-            case Builtin::Exp: return std::exp(args[0]);
-            case Builtin::Ln: return std::log(args[0]);
-            case Builtin::Log10: return std::log10(args[0]);
-            case Builtin::Log2: return std::log2(args[0]);
-            case Builtin::Sqrt: return std::sqrt(args[0]);
-            case Builtin::Sin: return std::sin(args[0]);
-            case Builtin::Cos: return std::cos(args[0]);
-            case Builtin::Tan: return std::tan(args[0]);
-            case Builtin::Sinh: return std::sinh(args[0]);
-            case Builtin::Cosh: return std::cosh(args[0]);
-            case Builtin::Tanh: return std::tanh(args[0]);
-            case Builtin::Floor: return std::floor(args[0]);
-            case Builtin::Ceil: return std::ceil(args[0]);
+            case Builtin::Abs: return finiteOpt(std::fabs(args[0]));
+            case Builtin::Exp: return finiteOpt(std::exp(args[0]));
+            case Builtin::Ln: return finiteOpt(std::log(args[0]));
+            case Builtin::Log10: return finiteOpt(std::log10(args[0]));
+            case Builtin::Log2: return finiteOpt(std::log2(args[0]));
+            case Builtin::Sqrt: return finiteOpt(std::sqrt(args[0]));
+            case Builtin::Sin: return finiteOpt(std::sin(args[0]));
+            case Builtin::Cos: return finiteOpt(std::cos(args[0]));
+            case Builtin::Tan: return finiteOpt(std::tan(args[0]));
+            case Builtin::Sinh: return finiteOpt(std::sinh(args[0]));
+            case Builtin::Cosh: return finiteOpt(std::cosh(args[0]));
+            case Builtin::Tanh: return finiteOpt(std::tanh(args[0]));
+            case Builtin::Floor: return finiteOpt(std::floor(args[0]));
+            case Builtin::Ceil: return finiteOpt(std::ceil(args[0]));
             default: break;
             }
         }
         if (*expression.builtin == Builtin::Min && !args.empty()) {
-            double value = args.front(); for (double arg : args) value = std::min(value, arg); return value;
+            double value = args.front();
+            for (double arg : args) {
+                if (std::isnan(value) || std::isnan(arg)) return std::nullopt;
+                value = std::min(value, arg);
+            }
+            return finiteOpt(value);
         }
         if (*expression.builtin == Builtin::Max && !args.empty()) {
-            double value = args.front(); for (double arg : args) value = std::max(value, arg); return value;
+            double value = args.front();
+            for (double arg : args) {
+                if (std::isnan(value) || std::isnan(arg)) return std::nullopt;
+                value = std::max(value, arg);
+            }
+            return finiteOpt(value);
         }
         if ((*expression.builtin == Builtin::Sum || *expression.builtin == Builtin::Avg) && !args.empty()) {
             double value = 0.0; for (double arg : args) value += arg;
-            return *expression.builtin == Builtin::Avg ? value / static_cast<double>(args.size()) : value;
+            return finiteOpt(*expression.builtin == Builtin::Avg ? value / static_cast<double>(args.size()) : value);
         }
         if (*expression.builtin == Builtin::Arrhenius && args.size() >= 2) {
             // BNGL Arrhenius(phi, Ea): base rate exp(-Ea) in canonical RT==1
             // convention when no deltaG/barrier/driving modulation applies.
-            return std::exp(-args[1]);
+            return finiteOpt(std::exp(-args[1]));
         }
         return std::nullopt;
     }

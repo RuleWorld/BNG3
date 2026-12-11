@@ -2923,15 +2923,27 @@ def _quadratic_state_at_time(
         return value if math.isfinite(value) else None
     discriminant = linear * linear - 4.0 * quadratic * constant
     tolerance = 1e-14 * max(1.0, linear * linear, abs(4.0 * quadratic * constant))
+    if not (math.isfinite(discriminant) and math.isfinite(tolerance)):
+        return None
     if discriminant > tolerance:
         root = math.sqrt(discriminant)
-        first = (-linear + root) / (2.0 * quadratic)
-        second = (-linear - root) / (2.0 * quadratic)
-        if abs(initial - first) <= tolerance or abs(initial - second) <= tolerance:
+        if linear >= 0.0:
+            denom_q = -linear - root
+            second = denom_q / (2.0 * quadratic)
+            first = (2.0 * constant) / denom_q
+        else:
+            denom_q = -linear + root
+            first = denom_q / (2.0 * quadratic)
+            second = (2.0 * constant) / denom_q
+        if not (math.isfinite(first) and math.isfinite(second)):
+            return None
+        if abs(initial - first) <= 1e-14 * max(abs(initial), abs(first)) or abs(
+            initial - second
+        ) <= 1e-14 * max(abs(initial), abs(second)):
             return initial
         initial_ratio = (initial - first) / (initial - second)
         try:
-            ratio = initial_ratio * math.exp(quadratic * (first - second) * time)
+            ratio = initial_ratio * math.exp(root * time)
         except OverflowError:
             return None
         denominator = ratio - 1.0
@@ -2984,18 +2996,33 @@ def _quadratic_crossing_time(
     else:
         discriminant = linear * linear - 4.0 * quadratic * constant
         tolerance = 1e-14 * max(1.0, linear * linear, abs(4.0 * quadratic * constant))
+        if not (math.isfinite(discriminant) and math.isfinite(tolerance)):
+            return None
         if discriminant > tolerance:
             root = math.sqrt(discriminant)
-            first = (-linear + root) / (2.0 * quadratic)
-            second = (-linear - root) / (2.0 * quadratic)
-            if target == first or target == second:
+            if linear >= 0.0:
+                denom_q = -linear - root
+                second = denom_q / (2.0 * quadratic)
+                first = (2.0 * constant) / denom_q
+            else:
+                denom_q = -linear + root
+                first = denom_q / (2.0 * quadratic)
+                second = (2.0 * constant) / denom_q
+            if not (math.isfinite(first) and math.isfinite(second)):
+                return None
+            if (
+                target == first
+                or target == second
+                or initial == first
+                or initial == second
+            ):
                 return None
             initial_ratio = (initial - first) / (initial - second)
             target_ratio = (target - first) / (target - second)
             ratio = target_ratio / initial_ratio if initial_ratio else -1.0
             if ratio <= 0 or not math.isfinite(ratio):
                 return None
-            time = math.log(ratio) / (quadratic * (first - second))
+            time = math.log(ratio) / root
         elif discriminant < -tolerance:
             root = math.sqrt(-discriminant)
             initial_angle = math.atan((2.0 * quadratic * initial + linear) / root)

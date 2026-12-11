@@ -48,6 +48,15 @@ public:
                 acc += tree_[next];
             }
         }
+        // Floating-point non-associativity between prefix(n) and the top-down
+        // Fenwick walk can advance idx to values_.size() (or past the last
+        // positive-weight entry) when target is near total(). Clamp back to
+        // the last strictly positive entry so lowerBound never returns an
+        // out-of-bounds or zero-weight tail index.
+        if (idx >= values_.size()) {
+            idx = values_.size() - 1;
+            while (idx > 0 && !(values_[idx] > 0.0)) --idx;
+        }
         return idx; // 0-based because idx is count of entries <= target
     }
 

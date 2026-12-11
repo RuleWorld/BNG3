@@ -48,9 +48,15 @@ public:
             throw RateLawError("invalid Michaelis-Menten coefficient");
     }
     double evaluate(const RateContext& context) const {
-        const auto denominator = km_ + context.substrate_count;
-        if (!(denominator > 0.0) || !std::isfinite(denominator)) throw RateLawError("invalid Michaelis-Menten denominator");
-        return vmax_ * context.substrate_count / denominator;
+        if (!std::isfinite(context.substrate_count) || context.substrate_count < 0.0)
+            throw RateLawError("invalid Michaelis-Menten substrate");
+        const double scale = std::max(km_, context.substrate_count);
+        if (!(scale > 0.0)) throw RateLawError("invalid Michaelis-Menten denominator");
+        const double kHat = km_ / scale;
+        const double sHat = context.substrate_count / scale;
+        const double denom = kHat + sHat;
+        if (!(denom > 0.0) || !std::isfinite(denom)) throw RateLawError("invalid Michaelis-Menten denominator");
+        return vmax_ * (sHat / denom);
     }
 private:
     double vmax_, km_;
@@ -89,7 +95,8 @@ class EnergyRateLaw {
 public:
     EnergyRateLaw(double forward, double reverse, double delta)
         : forward_(forward), reverse_(reverse), delta_(delta) {
-        if (!(forward_ > 0.0) || !(reverse_ > 0.0) || !std::isfinite(delta_))
+        if (!std::isfinite(forward_) || !(forward_ > 0.0) ||
+            !std::isfinite(reverse_) || !(reverse_ > 0.0) || !std::isfinite(delta_))
             throw RateLawError("invalid energy rate law");
     }
     double forwardRate() const noexcept { return forward_; }

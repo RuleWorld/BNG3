@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "nfnext/adaptive_scheduler.hpp"
 #include "nfnext/cache.hpp"
 #include "nfnext/compiler.hpp"
 #include "nfnext/compiled_model.hpp"
@@ -8,15 +9,18 @@
 #include "nfnext/counter_rng.hpp"
 #include "nfnext/fenwick.hpp"
 #include "nfnext/lattice.hpp"
+#include "nfnext/rate_laws.hpp"
 #include "nfnext/soa_arena.hpp"
 #include "nfnext/scheduler.hpp"
 #include "nfnext/trajectory.hpp"
 
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 
 using namespace nfnext;
 
@@ -195,6 +199,90 @@ int main() {
             assert(serial[i].run.null_events == parallel[i].run.null_events);
             assert(serial[i].run.time == parallel[i].run.time);
         }
+    }
+    {
+        // FenwickTree::lowerBound IEEE-754 non-associativity regression:
+        // prefix(7) = (tree_[7] + tree_[6]) + tree_[4] = 1e16 + 2.0, while
+        // the top-down walk accumulates ((tree_[4] + tree_[6]) + tree_[7]) = 1e16.
+        // lowerBound must stay in-bounds and return a positive-weight index.
+        FenwickTree f(7);
+        f.set(3, 1e16);
+        f.set(5, 1.0);
+        f.set(6, 1.0);
+        assert(f.total() > 1e16);
+        const std::size_t idx = f.lowerBound(1e16);
+        assert(idx < f.size());
+        assert(f.value(idx) > 0.0);
+    }
+    {
+        // HierarchicalScheduler & AdaptiveScheduler boundary rounding regression.
+        HierarchicalScheduler hs({1, 2});
+        hs.set(0, 0, 1e15);
+        hs.set(1, 0, 0.1);
+        hs.set(1, 1, 0.1);
+        const double tNear = std::nextafter(hs.total(), 0.0);
+        const auto chosen = hs.sample(tNear);
+        assert(chosen.family < 2);
+        assert(hs.get(chosen.family, chosen.channel) > 0.0);
+
+        AdaptiveScheduler as;
+        as.reset({1, 2});
+        as.set(0, 0, 1e15);
+        as.set(1, 0, 0.1);
+        as.set(1, 1, 0.1);
+        const auto chosen2 = as.sample(std::nextafter(as.total(), 0.0));
+        assert(chosen2.family < 2);
+    }
+    {
+        // StrictCounterRng::exponential must reject NaN rates.
+        StrictCounterRng rng(1, 2);
+        bool threw = false;
+        try {
+            (void)rng.exponential(0, std::numeric_limits<double>::quiet_NaN());
+        } catch (const RngDomainError&) {
+            threw = true;
+        }
+        assert(threw);
+    }
+    {
+        // MichaelisMentenRateLaw: reject negative/NaN substrate; avoid vmax*S overflow.
+        MichaelisMentenRateLaw mm(1e200, 1.0);
+        RateContext ctx;
+        ctx.substrate_count = 1e200;
+        const double rate = mm.evaluate(ctx);
+        assert(std::isfinite(rate) && std::abs(rate - 1e200) <= 1e186);
+
+        bool threwNeg = false;
+        ctx.substrate_count = -0.5;
+        try {
+            (void)mm.evaluate(ctx);
+        } catch (const RateLawError&) {
+            threwNeg = true;
+        }
+        assert(threwNeg);
+
+        bool threwInfEnergy = false;
+        try {
+            EnergyRateLaw bad(std::numeric_limits<double>::infinity(), 1.0, 0.0);
+            (void)bad;
+        } catch (const RateLawError&) {
+            threwInfEnergy = true;
+        }
+        assert(threwInfEnergy);
+    }
+    {
+        // GenomeLattice must reject non-finite rates.
+        LatticeConfig cfg;
+        cfg.length = 4;
+        cfg.hop_rate = std::numeric_limits<double>::infinity();
+        bool threw = false;
+        try {
+            GenomeLattice bad(cfg);
+            (void)bad;
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        assert(threw);
     }
     std::cout << "nfnext tests: PASS\n";
     return 0;

@@ -60,7 +60,13 @@ public:
             throw SchedulerError("scheduler target out of range");
         const auto family = totals_.lowerBound(target);
         const auto before = totals_.prefix(family);
-        return {family, local_[family].lowerBound(target - before)};
+        const double localTotal = local_[family].total();
+        if (!(localTotal > 0.0))
+            throw SchedulerError("selected scheduler family has zero propensity");
+        double localTarget = target - before;
+        if (!(localTarget >= 0.0)) localTarget = 0.0;
+        if (!(localTarget < localTotal)) localTarget = std::nextafter(localTotal, 0.0);
+        return {family, local_[family].lowerBound(localTarget)};
     }
 
     std::vector<double> familySnapshot(std::size_t family) const {

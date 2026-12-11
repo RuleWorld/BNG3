@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 import importlib
+import math
 import operator
 from pathlib import Path
 import sys
@@ -63,8 +64,28 @@ def _scan_values(*, values=None, min=None, max=None, n_points=None, log_scale=Fa
     if log_scale and (lower <= 0.0 or upper <= 0.0):
         raise ValueError("Log-scale scan bounds must be positive")
     if log_scale:
-        return np.logspace(np.log10(lower), np.log10(upper), count)
-    return np.linspace(lower, upper, count)
+        if count == 1:
+            return np.asarray([lower], dtype=float)
+        log_lo = math.log(lower)
+        log_hi = math.log(upper)
+        values_out = np.empty(count, dtype=float)
+        values_out[0] = lower
+        values_out[-1] = upper
+        denom = float(count - 1)
+        for i in range(1, count - 1):
+            alpha = i / denom
+            values_out[i] = math.exp((1.0 - alpha) * log_lo + alpha * log_hi)
+        return values_out
+    if count == 1:
+        return np.asarray([lower], dtype=float)
+    values_out = np.empty(count, dtype=float)
+    values_out[0] = lower
+    values_out[-1] = upper
+    denom = float(count - 1)
+    for i in range(1, count - 1):
+        alpha = i / denom
+        values_out[i] = (1.0 - alpha) * lower + alpha * upper
+    return values_out
 
 
 def _simulation_kwargs(

@@ -2649,7 +2649,7 @@ def _safe_numeric_expression(
         "pow": pow,
         "quotient": lambda a, b: _eval_required_builtin("quotient", a, b),
         "rem": lambda a, b: _eval_required_builtin("rem", a, b),
-        "rint": round,
+        "rint": lambda x: float(math.floor(x + 0.5)),
         "sin": math.sin,
         "sinh": math.sinh,
         "sqrt": math.sqrt,

@@ -2,6 +2,7 @@
 
 #include "nfnext/fenwick.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
@@ -47,7 +48,12 @@ public:
     ScheduledChannel sample(double target) const {
         const std::size_t family = family_totals_.lowerBound(target);
         const double before = family_totals_.prefix(family);
-        return ScheduledChannel{family, families_[family].lowerBound(target - before)};
+        const double localTotal = families_[family].total();
+        if (!(localTotal > 0.0)) throw std::out_of_range("HierarchicalScheduler::sample empty family");
+        double localTarget = target - before;
+        if (!(localTarget >= 0.0)) localTarget = 0.0;
+        if (!(localTarget < localTotal)) localTarget = std::nextafter(localTotal, 0.0);
+        return ScheduledChannel{family, families_[family].lowerBound(localTarget)};
     }
 
 private:
