@@ -224,9 +224,15 @@ class _FirstOrderCycleTrajectory:
             omega = math.sqrt(-q)
             cosine_coefficient = self.mu * self.u + self.v
             sine_coefficient = self.mu * self.v / omega - omega * self.u
+            if not math.isfinite(cosine_coefficient) or not math.isfinite(
+                sine_coefficient
+            ):
+                return None
             if cosine_coefficient == 0 and sine_coefficient == 0:
                 return roots
             phase = math.atan2(-cosine_coefficient, sine_coefficient)
+            if not math.isfinite(phase):
+                return None
             first_n = math.floor(-phase / math.pi) - 1
             span_ratio = omega * horizon / math.pi
             if not math.isfinite(span_ratio) or span_ratio > 10_000:

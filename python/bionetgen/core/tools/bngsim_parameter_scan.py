@@ -329,8 +329,8 @@ def scan_values(request):
     inclusive.
     """
     n = request.n_scan_pts
-    if n <= 0:
-        raise ValueError("n_scan_pts must be positive")
+    if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+        raise ValueError("n_scan_pts must be a positive integer")
     par_min, par_max = float(request.par_min), float(request.par_max)
     if not math.isfinite(par_min) or not math.isfinite(par_max):
         raise ValueError("par_min and par_max must be finite")

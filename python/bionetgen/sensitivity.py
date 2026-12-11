@@ -264,6 +264,11 @@ def sensitivity_analysis(
                     f"Perturbed value for parameter {parameter_name!r} overflows "
                     "finite float64 range"
                 )
+            if plus_v == minus_v:
+                raise ValueError(
+                    f"Perturbed values for parameter {parameter_name!r} are "
+                    "indistinguishable in float64 precision"
+                )
     sim_kwargs = _simulation_kwargs(
         method=method,
         t_end=t_end,
@@ -333,12 +338,18 @@ def sensitivity_analysis(
                 sim_kwargs,
             )
             for observable_index, nominal_value in enumerate(eval_base):
-                if nominal_value == 0.0 or nominal == 0.0:
+                denom = 2.0 * delta_f * float(nominal_value)
+                if (
+                    nominal_value == 0.0
+                    or nominal == 0.0
+                    or not math.isfinite(denom)
+                    or denom == 0.0
+                ):
                     matrix[parameter_index, observable_index] = np.nan
                 else:
                     matrix[parameter_index, observable_index] = (
                         plus_values[observable_index] - minus_values[observable_index]
-                    ) / (2.0 * delta * float(nominal_value))
+                    ) / denom
         return SensitivityResult(parameter_names, observable_names, matrix, baseline)
 
     for parameter_index, parameter_name in enumerate(parameter_names):
@@ -365,12 +376,18 @@ def sensitivity_analysis(
             sim_kwargs,
         )
         for observable_index, nominal_value in enumerate(eval_base):
-            if nominal_value == 0.0 or nominal == 0.0:
+            denom = 2.0 * delta_f * float(nominal_value)
+            if (
+                nominal_value == 0.0
+                or nominal == 0.0
+                or not math.isfinite(denom)
+                or denom == 0.0
+            ):
                 matrix[parameter_index, observable_index] = np.nan
             else:
                 matrix[parameter_index, observable_index] = (
                     plus_values[observable_index] - minus_values[observable_index]
-                ) / (2.0 * delta * float(nominal_value))
+                ) / denom
 
     return SensitivityResult(parameter_names, observable_names, matrix, baseline)
 

@@ -6600,6 +6600,10 @@ void executeActionsWithState(ast::Model& model,
             if (hasMin && hasMax && hasPoints) {
                 const double minValue = parseScalarValue(minText, model);
                 const double maxValue = parseScalarValue(maxText, model);
+                if (!std::isfinite(minValue) || !std::isfinite(maxValue)) {
+                    throw std::runtime_error(
+                        "parameter_scan requires finite par_min and par_max");
+                }
                 const auto points = parseNonNegativeCount(
                     pointsText, model, "n_scan_pts");
                 if (points > kMaxScanPts) {
@@ -7299,6 +7303,10 @@ void executeActionsWithState(ast::Model& model,
             if (hasMin && hasMax && hasPoints) {
                 const double minValue = parseScalarValue(minText, model);
                 const double maxValue = parseScalarValue(maxText, model);
+                if (!std::isfinite(minValue) || !std::isfinite(maxValue)) {
+                    throw std::runtime_error(
+                        "bifurcate requires finite par_min and par_max");
+                }
                 const auto points = parseNonNegativeCount(pointsText, model, "n_scan_pts");
                 if (points < 1) {
                     throw std::runtime_error("bifurcate requires n_scan_pts >= 1");

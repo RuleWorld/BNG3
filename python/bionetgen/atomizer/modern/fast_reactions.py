@@ -602,7 +602,7 @@ def _reduce_bimolecular_equilibrium(
     if not math.isfinite(denom) or denom <= 0:
         return refuse("the initial fast equilibrium is outside the nonnegative branch")
     c0 = (2.0 * pool_a0 * pool_b0) / denom
-    if c0 < 0 or c0 > min(pool_a0, pool_b0):
+    if not math.isfinite(c0) or c0 < 0 or c0 > min(pool_a0, pool_b0):
         return refuse("the initial fast equilibrium is outside the nonnegative branch")
 
     pool_a_expr, pool_b_expr = pool_a, pool_b
@@ -758,7 +758,7 @@ def _reduce_homodimer_equilibrium(
         return refuse("the initial fast equilibrium is outside the nonnegative branch")
     a0 = (2.0 * pool0) / (1.0 + math.sqrt(1.0 + ratio))
     c0 = (pool0 - a0) / 2.0
-    if a0 < -1e-12 or c0 < -1e-12:
+    if not math.isfinite(a0) or not math.isfinite(c0) or a0 < -1e-12 or c0 < -1e-12:
         return refuse("the initial fast equilibrium is outside the nonnegative branch")
     a0 = max(0.0, a0)
     c0 = max(0.0, c0)
@@ -974,8 +974,9 @@ def _reduce_bimolecular_exchange_equilibrium(
     else:
         quad_a = k_eq - 1.0
         quad_b = k_eq * (p0 + q0) + (r0 - p0)
-        disc = quad_b * quad_b - 4.0 * quad_a * k_eq * p0 * q0
-        if disc < -1e-12:
+        four_a_k = 4.0 * quad_a * k_eq
+        disc = quad_b * quad_b - four_a_k * p0 * q0
+        if not math.isfinite(four_a_k) or not math.isfinite(disc) or disc < -1e-12:
             return refuse("the initial pools have no real fast exchange equilibrium")
         sqrt_disc = math.sqrt(max(0.0, disc))
         if quad_b > 0.0:
@@ -983,7 +984,10 @@ def _reduce_bimolecular_exchange_equilibrium(
         else:
             c0 = (quad_b - sqrt_disc) / (2.0 * quad_a)
     a0, b0, d0 = p0 - c0, q0 - c0, r0 - p0 + c0
-    if min(a0, b0, c0, d0) < -1e-10:
+    if (
+        not all(math.isfinite(v) for v in (a0, b0, c0, d0))
+        or min(a0, b0, c0, d0) < -1e-10
+    ):
         return refuse(
             "the initial fast exchange equilibrium is outside the nonnegative branch"
         )

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import bionetgen
+from bionetgen.atomizer.modern import Atomizer
 from bionetgen.atomizer.modern.events import _FirstOrderCycleTrajectory
 from bionetgen.atomizer.modern.fast_reactions import lower_fast_reactions
 from bionetgen.atomizer.modern.types import (
@@ -22,6 +23,7 @@ from bionetgen.atomizer.modern.units import (
     decimal_conversion_factor,
     scaled_value,
 )
+from bionetgen.core.exc import BNGError
 from bionetgen.core.tools.bngsim_parameter_scan import scan_values
 from bionetgen.sensitivity import sensitivity_analysis
 
@@ -152,6 +154,82 @@ class TestFastReactionNumericalStability:
         rhs = c * d
         assert math.isclose(lhs, rhs, rel_tol=1e-9, abs_tol=1e-12)
 
+    def test_bimolecular_exchange_overflow_discriminant_refused(self) -> None:
+        # Huge k_eq and pools overflow quad_b^2 - 4*a*k*p*q to NaN/inf.
+        # Must refuse rather than silently zeroing all species via max(0.0, NaN).
+        model = _make_fast_model(
+            species_amounts={"A": 1e200, "B": 1e200, "C": 1e200, "D": 1e200},
+            reactants=[("A", 1.0), ("B", 1.0)],
+            products=[("C", 1.0), ("D", 1.0)],
+            kinetic_law="1e200 * A * B - 1.0 * C * D",
+        )
+        outcomes = lower_fast_reactions(model)
+        assert not outcomes["r_fast"].reduced
+
+    def test_bimolecular_exchange_full_sbml_to_cvode_crosses_quad_b_zero(
+        self, tmp_path
+    ) -> None:
+        # Starts with quad_b < 0 (C=10, D=0, K=0.01) and slowly adds D so
+        # quad_b crosses from negative to positive during ODE integration,
+        # exercising both branches of the emitted if((b_expr) > 0, ...) BNGL.
+        sbml_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level2/version4" level="2" version="4">
+  <model id="fast_exchange_cross">
+    <listOfCompartments>
+      <compartment id="c" size="1" constant="true"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="A" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"/>
+      <species id="B" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"/>
+      <species id="C" compartment="c" initialAmount="10" hasOnlySubstanceUnits="true"/>
+      <species id="D" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"/>
+    </listOfSpecies>
+    <listOfReactions>
+      <reaction id="r_fast" reversible="true" fast="true">
+        <listOfReactants>
+          <speciesReference species="A" stoichiometry="1"/>
+          <speciesReference species="B" stoichiometry="1"/>
+        </listOfReactants>
+        <listOfProducts>
+          <speciesReference species="C" stoichiometry="1"/>
+          <speciesReference species="D" stoichiometry="1"/>
+        </listOfProducts>
+        <kineticLaw>
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><minus/>
+              <apply><times/><cn>0.01</cn><ci>A</ci><ci>B</ci></apply>
+              <apply><times/><cn>1.0</cn><ci>C</ci><ci>D</ci></apply>
+            </apply>
+          </math>
+        </kineticLaw>
+      </reaction>
+      <reaction id="r_slow_in" reversible="false" fast="false">
+        <listOfProducts>
+          <speciesReference species="D" stoichiometry="1"/>
+        </listOfProducts>
+        <kineticLaw>
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <cn>1.0</cn>
+          </math>
+        </kineticLaw>
+      </reaction>
+    </listOfReactions>
+  </model>
+</sbml>
+"""
+        atomized = Atomizer().atomize(sbml_xml)
+        model = _load_bngl(tmp_path, atomized.bngl)
+        sim = model.simulate(
+            method="ode", t_end=15.0, n_steps=30, rtol=1e-9, atol=1e-11
+        )
+        for idx in (0, 15, 30):
+            a = float(sim.functions["A"][idx])
+            b = float(sim.functions["B"][idx])
+            c = float(sim.functions["C"][idx])
+            d = float(sim.functions["D"][idx])
+            assert min(a, b, c, d) >= -1e-9
+            assert math.isclose(0.01 * a * b, c * d, rel_tol=1e-5, abs_tol=1e-8)
+
 
 def _load_bngl(tmp_path, bngl: str):
     path = tmp_path / "model.bngl"
@@ -227,6 +305,39 @@ end model
                 delta=0.9,
             )
 
+    def test_subnormal_indistinguishable_perturbation_rejected(self, tmp_path) -> None:
+        model = _load_bngl(
+            tmp_path,
+            """
+begin model
+begin parameters
+  tiny 1e-300 * 1e-23
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin reaction rules
+  A() -> 0 tiny
+end reaction rules
+end model
+""",
+        )
+        with pytest.raises(ValueError, match="indistinguishable"):
+            sensitivity_analysis(
+                model,
+                parameters=["tiny"],
+                observables=["Atot"],
+                t_end=1.0,
+                n_steps=2,
+                delta=0.01,
+            )
+
 
 class TestModernAtomizerMathGuards:
     def test_decimal_conversion_factor_extreme_scale_returns_none(self) -> None:
@@ -260,11 +371,37 @@ class TestModernAtomizerMathGuards:
         # omega = 1e150, horizon = 1e200 -> omega*horizon/pi overflows to inf.
         assert traj.extrema_times(1e200) is None
 
+    def test_cycle_extrema_times_nan_sine_coeff_returns_none(self) -> None:
+        traj = _FirstOrderCycleTrajectory(
+            rates=(1.0, 1.0, 1.0),
+            equilibrium=(1.0, 1.0, 1.0),
+            total=3.0,
+            mu=1e200,
+            discriminant=-1e300,
+            u=1e200,
+            w=-1.0,
+            v=1e200,
+            z=0.0,
+            a11=0.0,
+            a12=0.0,
+            a21=0.0,
+            a22=0.0,
+        )
+        # sine_coefficient = mu*v/omega - omega*u = inf - inf = NaN.
+        assert traj.extrema_times(10.0) is None
+
 
 class TestScanValuesMathEdgeCases:
     def test_nonpositive_n_scan_pts_raises(self) -> None:
         req = SimpleNamespace(n_scan_pts=0, par_min=1.0, par_max=10.0, log_scale=False)
         with pytest.raises(ValueError, match="positive"):
+            scan_values(req)
+
+    def test_bool_n_scan_pts_raises(self) -> None:
+        req = SimpleNamespace(
+            n_scan_pts=True, par_min=1.0, par_max=10.0, log_scale=False
+        )
+        with pytest.raises(ValueError, match="positive integer"):
             scan_values(req)
 
     def test_log_scale_nonpositive_bounds_raises(self) -> None:
@@ -480,3 +617,30 @@ parameter_scan({parameter=>"p_unused",par_min=>-1e308,par_max=>1e308,n_scan_pts=
         assert first_vals[0] == -1e308
         assert first_vals[1] == 0.0
         assert first_vals[2] == 1e308
+
+    def test_action_parameter_scan_rejects_nonfinite_bounds(self, tmp_path) -> None:
+        bngl = tmp_path / "nan_scan.bngl"
+        bngl.write_text("""
+begin model
+begin parameters
+  p_unused 0.0
+  k 1.0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin reaction rules
+  A() -> 0 k
+end reaction rules
+end model
+generate_network({overwrite=>1})
+parameter_scan({parameter=>"p_unused",par_min=>0/0,par_max=>10,n_scan_pts=>3,log_scale=>1,method=>"ode",t_end=>0.1,n_steps=>2})
+""")
+        with pytest.raises(BNGError, match="finite par_min and par_max"):
+            bionetgen.run(str(bngl), out=str(tmp_path))
