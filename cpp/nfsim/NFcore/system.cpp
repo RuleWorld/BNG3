@@ -1363,8 +1363,12 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 
 
 	//Determine when to sample and print out initial setup
-	double dSampleTime = duration / sampleTimes;
-	double curSampleTime=current_time;
+	const double startSimTime = current_time;
+	const double dSampleTime = (sampleTimes > 0)
+		? (duration / static_cast<double>(sampleTimes))
+		: 0.0;
+	double curSampleTime = current_time;
+	double lastSampleTime = current_time;
 	long int sampleIntervalsWritten = 0;
 
 	//Do this once at the beginning, so that we start on the right page
@@ -1374,7 +1378,10 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 	if (!pendingEventValid) recompute_A_tot();
 
 	double delta_t = 0; unsigned long long iteration = 0, stepIteration = 0;
-	double end_time = current_time+duration;
+	double end_time = current_time + duration;
+	if (!std::isfinite(end_time)) {
+		throw std::overflow_error("NFsim simulation end time overflows double precision");
+	}
 	tryToDump();
 	const auto evaluateSystemFunctions = [&]() {
 		for (unsigned int i=0; i<globalFunctions.size(); i++) {
@@ -1490,16 +1497,20 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 					throw;
 				}
 				current_time = eventTime;
+				lastSampleTime = curSampleTime;
 				//outputGroupData(curSampleTime);
 				if (sampleIntervalsWritten == sampleTimes) {
-					curSampleTime = end_time + dSampleTime;
+					curSampleTime = std::numeric_limits<double>::infinity();
 					break;
 				}
 				++sampleIntervalsWritten;
 				if (sampleIntervalsWritten == sampleTimes) {
 					curSampleTime = end_time;
 				} else {
-					curSampleTime += dSampleTime;
+					const double alpha =
+						static_cast<double>(sampleIntervalsWritten) /
+						static_cast<double>(sampleTimes);
+					curSampleTime = startSimTime + alpha * duration;
 				}
 			}
 			// Output evaluation temporarily advances the clock. Restore system
@@ -1507,7 +1518,7 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 			// so an output checkpoint cannot change event selection or its wait.
 			restoreEventTime(eventTime);
 			if(verbose) {
-			cout << "Sim time: " << (curSampleTime - dSampleTime);
+			cout << "Sim time: " << lastSampleTime;
 			current_cpu_time = ((double) (clock() - start) / (double) CLOCKS_PER_SEC);
 			cout << "\tCPU time (total): "
 					<< current_cpu_time

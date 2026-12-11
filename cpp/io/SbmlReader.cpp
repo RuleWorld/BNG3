@@ -217,10 +217,20 @@ std::string unitDefinitionExpression(const TiXmlElement* definition) {
         if (exponent == 0) continue;
 
         double multiplier = 1.0;
+        int scale = 0;
         try {
-            multiplier = std::stod(attribute(unit, "multiplier", "1"));
-            const auto scale = std::stoi(attribute(unit, "scale", "0"));
-            multiplier *= std::pow(10.0, static_cast<double>(scale));
+            const std::string multText = trim(attribute(unit, "multiplier", "1"));
+            const std::string scaleText = trim(attribute(unit, "scale", "0"));
+            std::size_t multConsumed = 0;
+            multiplier = std::stod(multText, &multConsumed);
+            if (multConsumed != multText.size()) {
+                throw std::runtime_error("trailing characters in multiplier");
+            }
+            std::size_t scaleConsumed = 0;
+            scale = std::stoi(scaleText, &scaleConsumed);
+            if (scaleConsumed != scaleText.size()) {
+                throw std::runtime_error("trailing characters in scale");
+            }
         } catch (...) {
             throw std::runtime_error("SBML unit multiplier/scale is invalid");
         }
@@ -228,9 +238,21 @@ std::string unitDefinitionExpression(const TiXmlElement* definition) {
             throw std::runtime_error("SBML unit multiplier/scale must be positive and finite");
         }
         // Per SBML spec, (multiplier * 10^scale * kind)^exponent raises
-        // the combined multiplier*10^scale factor to `exponent`.
-        const double effectiveMultiplier =
-            std::pow(multiplier, static_cast<double>(exponent));
+        // the combined multiplier*10^scale factor to `exponent`. Avoid premature
+        // intermediate overflow/underflow of 10^scale before multiplying by
+        // `multiplier` or raising to `exponent`.
+        double effectiveMultiplier = 0.0;
+        const double scaleFactor = std::pow(10.0, static_cast<double>(scale));
+        const double scaled = multiplier * scaleFactor;
+        if (std::isfinite(scaled) && scaled > 0.0) {
+            effectiveMultiplier = std::pow(scaled, static_cast<double>(exponent));
+        }
+        if (!std::isfinite(effectiveMultiplier) || effectiveMultiplier <= 0.0) {
+            const double log10Effective =
+                (std::log10(multiplier) + static_cast<double>(scale)) *
+                static_cast<double>(exponent);
+            effectiveMultiplier = std::pow(10.0, log10Effective);
+        }
         if (!std::isfinite(effectiveMultiplier) || effectiveMultiplier <= 0.0) {
             throw std::runtime_error("SBML unit multiplier^exponent must be positive and finite");
         }
@@ -707,6 +729,7 @@ std::string mathExpression(
             {"root", "sqrt"}, {"arcsin", "asin"}, {"arccos", "acos"},
             {"arctan", "atan"}, {"arcsinh", "asinh"},
             {"arccosh", "acosh"}, {"arctanh", "atanh"},
+            {"ceiling", "ceil"},
         };
         const auto found = bnglNames.find(op);
         const auto& bnglName = found == bnglNames.end() ? op : found->second;

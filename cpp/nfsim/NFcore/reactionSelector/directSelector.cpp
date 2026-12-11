@@ -9,6 +9,9 @@
 
 #include "reactionSelector.hh"
 
+#include <cmath>
+#include <stdexcept>
+
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -413,6 +416,7 @@ double DirectSelector::getCheckedAtot()
 	static const double fallFraction = 1.0 / 1024.0;
 	if (Atot > peakAtot) peakAtot = Atot;
 	if (updatesSinceSum >= resumInterval ||
+			!std::isfinite(Atot) ||
 			Atot < peakAtot * fallFraction || Atot < 0)
 		resumAtotFromCache();
 	return Atot;
@@ -593,101 +597,120 @@ double DirectSelector::updateCompactPartnerPoolBatch(
 
 double DirectSelector::getNextReactionClass(ReactionClass *&rc)
 {
-	/* Nothing can fire from a total that is not above zero.  random(0)
-	 * returns 0, which would pick the first reaction whatever its propensity,
-	 * or recurse without end through refactorPropensities() below. */
-	if (!(Atot > 0)) {
-		rc = 0;
-		return 0;
-	}
-	double randNum = sys_->getRNG().random(Atot);
-
-	double a_sum=0, last_a_sum=0;
-	/* Compact EnergyPattern reactions can omit zero-rate entries while keeping
-	 * reaction order.  Prefix blocks bound the scan and retain a dense fallback
-	 * for reaction classes that cannot prove this invariant. */
-	if (sparseSelectionTrackingActive && selectionBlockPropensities.size() > 1) {
-		for (std::size_t block = 0;
-				block < selectionBlockPropensities.size(); ++block) {
-			double blockPropensity = selectionBlockPropensities[block];
-			if (randNum <= a_sum + blockPropensity) {
-				std::size_t first = block * selectionBlockSize;
-				std::size_t last = std::min<std::size_t>(
-						first + selectionBlockSize,
-						static_cast<std::size_t>(n_reactions));
-				/* Enumerate only active rules in the selected block.  Blocks may span
-				 * several 64-bit words (the tuned default is 128).  Mask the boundary
-				 * words and enumerate set bits in ascending reaction order, preserving
-				 * exactly the scalar accumulation/RNG protocol. */
-				std::size_t firstWord = first >> 6;
-				std::size_t lastWord = (last - 1) >> 6;
-				for (std::size_t wordIndex = firstWord; wordIndex <= lastWord; ++wordIndex) {
-					std::uint64_t active = activeReactionBits[wordIndex];
-					if (wordIndex == firstWord && (first & 63) != 0)
-						active &= (~std::uint64_t(0) << (first & 63));
-					if (wordIndex == lastWord && (last & 63) != 0)
-						active &= (std::uint64_t(1) << (last & 63)) - 1;
-					while (active != 0) {
-						unsigned int bit = directSelectorTrailingZeroCount(active);
-						std::size_t r = (wordIndex << 6) + bit;
-						active &= active - 1;
-						a_sum += getSelectionPropensity(r);
-						if (randNum <= a_sum) {
-							rc = reactionClassList[r];
-							return (randNum-last_a_sum);
-						}
-						last_a_sum = a_sum;
-					}
-				}
-				/* Re-entering the next block after an exact scan handles the rare
-				 * one-ulp difference between block and scalar prefix sums. */
-				last_a_sum = a_sum;
-				continue;
-			}
-			a_sum += blockPropensity;
-			last_a_sum = a_sum;
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		if (!std::isfinite(Atot)) {
+			throw std::runtime_error(
+				"NFsim DirectSelector encountered non-finite total propensity");
 		}
-		this->refactorPropensities();
-		return getNextReactionClass(rc);
-	}
+		/* Nothing can fire from a total that is not above zero.  random(0)
+		 * returns 0, which would pick the first reaction whatever its propensity,
+		 * or recurse without end through refactorPropensities() below. */
+		if (!(Atot > 0)) {
+			rc = 0;
+			return 0;
+		}
+		double randNum = sys_->getRNG().random(Atot);
 
-	//WARNING - DO NOT USE THE DEFAULT C++ RANDOM NUMBER GENERATOR FOR THIS STEP
-	// - IT INTRODUCES SMALL NUMERICAL ERRORS CAUSING THE ORDER OF RXNS TO
-	//   AFFECT SIMULATION RESULTS
-	if (sparseSelectionTrackingActive) {
-		for(std::size_t wordIndex=0; wordIndex<activeReactionBits.size();
-				++wordIndex) {
-			std::uint64_t active = activeReactionBits[wordIndex];
-			while (active != 0) {
-				unsigned int bit = directSelectorTrailingZeroCount(active);
-				unsigned int r = static_cast<unsigned int>((wordIndex << 6) + bit);
-				active &= active - 1;
-				a_sum += getSelectionPropensity(r);
+		double a_sum=0, last_a_sum=0;
+		/* Compact EnergyPattern reactions can omit zero-rate entries while keeping
+		 * reaction order.  Prefix blocks bound the scan and retain a dense fallback
+		 * for reaction classes that cannot prove this invariant. */
+		if (sparseSelectionTrackingActive && selectionBlockPropensities.size() > 1) {
+			for (std::size_t block = 0;
+					block < selectionBlockPropensities.size(); ++block) {
+				double blockPropensity = selectionBlockPropensities[block];
+				if (randNum <= a_sum + blockPropensity) {
+					std::size_t first = block * selectionBlockSize;
+					std::size_t last = std::min<std::size_t>(
+							first + selectionBlockSize,
+							static_cast<std::size_t>(n_reactions));
+					/* Enumerate only active rules in the selected block.  Blocks may span
+					 * several 64-bit words (the tuned default is 128).  Mask the boundary
+					 * words and enumerate set bits in ascending reaction order, preserving
+					 * exactly the scalar accumulation/RNG protocol. */
+					std::size_t firstWord = first >> 6;
+					std::size_t lastWord = (last - 1) >> 6;
+					for (std::size_t wordIndex = firstWord; wordIndex <= lastWord; ++wordIndex) {
+						std::uint64_t active = activeReactionBits[wordIndex];
+						if (wordIndex == firstWord && (first & 63) != 0)
+							active &= (~std::uint64_t(0) << (first & 63));
+						if (wordIndex == lastWord && (last & 63) != 0)
+							active &= (std::uint64_t(1) << (last & 63)) - 1;
+						while (active != 0) {
+							unsigned int bit = directSelectorTrailingZeroCount(active);
+							std::size_t r = (wordIndex << 6) + bit;
+							active &= active - 1;
+							a_sum += getSelectionPropensity(r);
+							if (randNum <= a_sum) {
+								rc = reactionClassList[r];
+								return (randNum-last_a_sum);
+							}
+							last_a_sum = a_sum;
+						}
+					}
+					/* Re-entering the next block after an exact scan handles the rare
+					 * one-ulp difference between block and scalar prefix sums. */
+					last_a_sum = a_sum;
+					continue;
+				}
+				a_sum += blockPropensity;
+				last_a_sum = a_sum;
+			}
+			this->refactorPropensities();
+			continue;
+		}
+
+		//WARNING - DO NOT USE THE DEFAULT C++ RANDOM NUMBER GENERATOR FOR THIS STEP
+		// - IT INTRODUCES SMALL NUMERICAL ERRORS CAUSING THE ORDER OF RXNS TO
+		//   AFFECT SIMULATION RESULTS
+		if (sparseSelectionTrackingActive) {
+			for(std::size_t wordIndex=0; wordIndex<activeReactionBits.size();
+					++wordIndex) {
+				std::uint64_t active = activeReactionBits[wordIndex];
+				while (active != 0) {
+					unsigned int bit = directSelectorTrailingZeroCount(active);
+					unsigned int r = static_cast<unsigned int>((wordIndex << 6) + bit);
+					active &= active - 1;
+					a_sum += getSelectionPropensity(r);
+					if(randNum <= a_sum)
+					{
+						rc = reactionClassList[r];
+						return (randNum-last_a_sum);
+					}
+					last_a_sum = a_sum;
+				}
+			}
+		} else {
+			for(int r=0; r<n_reactions; r++) {
+				a_sum += reactionClassList[r]->get_a();
 				if(randNum <= a_sum)
 				{
 					rc = reactionClassList[r];
-					return (randNum-last_a_sum);
+					double residual = randNum-last_a_sum;
+					considerSparseSelectionActivation(static_cast<std::size_t>(r));
+					return residual;
 				}
 				last_a_sum = a_sum;
 			}
 		}
-	} else {
-		for(int r=0; r<n_reactions; r++) {
-			a_sum += reactionClassList[r]->get_a();
-			if(randNum <= a_sum)
-			{
-				rc = reactionClassList[r];
-				double residual = randNum-last_a_sum;
-				considerSparseSelectionActivation(static_cast<std::size_t>(r));
-				return residual;
-			}
-			last_a_sum = a_sum;
+
+		this->refactorPropensities();
+	}
+	// After a fresh refactor, select the last positive-propensity reaction if
+	// floating-point rounding placed randNum within 1 ULP above the prefix sum.
+	if (!std::isfinite(Atot)) {
+		throw std::runtime_error(
+			"NFsim DirectSelector encountered non-finite total propensity");
+	}
+	for (int r = n_reactions - 1; r >= 0; --r) {
+		const double prop = reactionClassList[r]->get_a();
+		if (prop > 0.0) {
+			rc = reactionClassList[r];
+			return prop;
 		}
 	}
-
-	this->refactorPropensities();
-	return getNextReactionClass(rc);
-
+	rc = 0;
+	return 0;
 }
 
 

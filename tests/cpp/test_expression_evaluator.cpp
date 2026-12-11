@@ -754,3 +754,21 @@ TEST_CASE("Expression handles sign(NaN), -0.0 parenthesization, user sign() part
     CHECK_THAT(params.evaluate("area"), WithinRel(4.0 * 3.14159265358979323846, 1e-12));
     CHECK_THAT(params.evaluate("euler"), WithinRel(2.71828182845904523536, 1e-12));
 }
+
+TEST_CASE("ExpressionBuiltins: negative-Kh Hill overflow/underflow and +inf Km MM4",
+          "[Expression][builtins][MathAuditRound4]") {
+    const double inf = std::numeric_limits<double>::infinity();
+    // Negative Kh with even integer exponent avoids S^n / Kh^n overflow and underflow
+    CHECK_THAT(bng::ast::builtins::evaluateHillRate(5.0, -2.0, 2.0, 1e200), WithinRel(5.0, 1e-12));
+    CHECK_THAT(bng::ast::builtins::evaluateHillRate(5.0, -1e200, 2.0, 1e200), WithinRel(2.5, 1e-12));
+    CHECK_THAT(bng::ast::builtins::evaluateHillRate(5.0, -1e-200, 2.0, 1e-200), WithinRel(2.5, 1e-12));
+    // Negative Kh with odd integer exponent: S^3 / (S^3 - |Kh|^3)
+    CHECK_THAT(bng::ast::builtins::evaluateHillRate(5.0, -2.0, 3.0, 1e200), WithinRel(5.0, 1e-12));
+    CHECK_THAT(bng::ast::builtins::evaluateHillRate(7.0, -2.0, 3.0, 4.0), WithinRel(8.0, 1e-12));
+    CHECK(bng::ast::builtins::evaluateHillRate(5.0, -2.0, 3.0, 2.0) == 0.0);
+    // Negative Kh with non-integer exponent stays NaN
+    CHECK(std::isnan(bng::ast::builtins::evaluateHillRate(5.0, -2.0, 2.5, 4.0)));
+    // MM4 with Km = +inf and finite positive inputs evaluates to 0.0, not NaN
+    CHECK(bng::ast::builtins::evaluateMichaelisMenten4(3.0, inf, 10.0, 5.0) == 0.0);
+    CHECK(std::isnan(bng::ast::builtins::evaluateMichaelisMenten4(inf, inf, 10.0, 5.0)));
+}

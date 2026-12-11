@@ -94,7 +94,13 @@ std::string MdlWriter::write(const ast::Model& model, const engine::GeneratedNet
                     "MCell MDL export does not support time-dependent parameter '" +
                     param.getName() + "'");
             }
-            out << param.getName() << " = " << std::setprecision(15) << param.getValue() << "\n";
+            const double val = param.getValue();
+            if (!std::isfinite(val)) {
+                throw std::runtime_error(
+                    "MCell MDL export requires finite value for parameter '" +
+                    param.getName() + "'");
+            }
+            out << param.getName() << " = " << std::setprecision(15) << val << "\n";
         }
         out << "\n";
     }

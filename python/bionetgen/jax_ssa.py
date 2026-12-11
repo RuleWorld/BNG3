@@ -131,6 +131,8 @@ def simulate(
     if not math.isfinite(final_time) or final_time <= 0.0:
         raise ValueError("t_end must be finite and positive")
 
+    if isinstance(batch_size, bool):
+        raise TypeError("batch_size must be a positive integer")
     try:
         batch_size = operator.index(batch_size)
     except TypeError as exc:
@@ -138,6 +140,8 @@ def simulate(
     if batch_size <= 0:
         raise ValueError("batch_size must be a positive integer")
 
+    if isinstance(n_steps, bool):
+        raise TypeError("n_steps must be a positive integer")
     try:
         n_steps = operator.index(n_steps)
     except TypeError as exc:
@@ -145,6 +149,8 @@ def simulate(
     if n_steps <= 0:
         raise ValueError("n_steps must be a positive integer")
 
+    if isinstance(max_steps, bool):
+        raise TypeError("max_steps must be a non-negative integer")
     try:
         max_steps = operator.index(max_steps)
     except TypeError as exc:
@@ -562,8 +568,8 @@ def simulate(
     np_event_counts = np.asarray(events_batch)
     np_obs_batch = np.asarray(obs_batch)
 
-    mean_obs = np.mean(np_obs_batch, axis=0)
-    std_obs = np.std(np_obs_batch, axis=0)
+    mean_obs = np.mean(np_obs_batch, axis=0, dtype=np.float64)
+    std_obs = np.std(np_obs_batch, axis=0, dtype=np.float64)
     final_observables = np_obs_batch[:, -1, :]
 
     obs_names = flat["observable_names"]
@@ -572,7 +578,7 @@ def simulate(
 
     return {
         "batch_size": batch_size,
-        "total_events": int(np.sum(np_event_counts)),
+        "total_events": sum(int(x) for x in np_event_counts),
         "time": time_grid,
         "observable_means": obs_means_dict,
         "observable_stds": obs_stds_dict,

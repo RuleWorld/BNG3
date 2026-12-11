@@ -392,3 +392,74 @@ TEST_CASE("SBML reader rejects invalid SIds and trailing parameter garbage",
     CHECK_FALSE(badParamRes.success);
     CHECK(badParamRes.error.find("invalid numeric value") != std::string::npos);
 }
+
+TEST_CASE("SBML reader lowers ceiling to ceil and handles extreme unit multiplier*10^scale",
+          "[SbmlReader][MathAuditRound4]") {
+    const auto ceilPath = std::filesystem::temp_directory_path() /
+        "bng3_sbml_ceiling_test.xml";
+    {
+        std::ofstream out(ceilPath);
+        out << R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="ceil_model">
+    <listOfUnitDefinitions>
+      <unitDefinition id="scaled_time">
+        <listOfUnits>
+          <unit kind="second" exponent="1" scale="-400" multiplier="1e200"/>
+        </listOfUnits>
+      </unitDefinition>
+    </listOfUnitDefinitions>
+    <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
+    <listOfSpecies>
+      <species id="A" compartment="c" initialAmount="10" hasOnlySubstanceUnits="true"
+               boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfParameters><parameter id="k" value="1.2" constant="true"/></listOfParameters>
+    <listOfReactions>
+      <reaction id="R1" reversible="false">
+        <listOfReactants><speciesReference species="A" stoichiometry="1" constant="true"/></listOfReactants>
+        <kineticLaw>
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply>
+              <times/>
+              <apply><ceiling/><ci>k</ci></apply>
+              <ci>A</ci>
+            </apply>
+          </math>
+        </kineticLaw>
+      </reaction>
+    </listOfReactions>
+  </model>
+</sbml>)xml";
+    }
+    const auto parsed = bng::io::SbmlReader::parse(ceilPath);
+    std::filesystem::remove(ceilPath);
+    INFO("SbmlReader error: " << parsed.error);
+    REQUIRE(parsed.success);
+    REQUIRE(parsed.reactions.size() == 1);
+    CHECK(parsed.reactions.front().find("ceil(") != std::string::npos);
+    CHECK(parsed.reactions.front().find("ceiling(") == std::string::npos);
+
+    // Trailing garbage in unit scale must be rejected instead of silently truncated.
+    const auto badScalePath = std::filesystem::temp_directory_path() /
+        "bng3_sbml_bad_unit_scale.xml";
+    {
+        std::ofstream out(badScalePath);
+        out << R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="bad_scale">
+    <listOfUnitDefinitions>
+      <unitDefinition id="bad_time">
+        <listOfUnits>
+          <unit kind="second" exponent="1" scale="2.5" multiplier="1"/>
+        </listOfUnits>
+      </unitDefinition>
+    </listOfUnitDefinitions>
+  </model>
+</sbml>)xml";
+    }
+    const auto badScaleRes = bng::io::SbmlReader::parse(badScalePath);
+    std::filesystem::remove(badScalePath);
+    CHECK_FALSE(badScaleRes.success);
+    CHECK(badScaleRes.error.find("multiplier/scale is invalid") != std::string::npos);
+}
