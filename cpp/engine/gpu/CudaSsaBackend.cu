@@ -1031,10 +1031,10 @@ BatchSsaMetrics CudaSsaBackend::simulate(const FlattenedReactionNetwork& net,
     }
     metrics.totalEvents = totalEvents;
 
-    metrics.trajectoriesPerSecSim = (options.batchSize / (metrics.simulationTimeMs / 1000.0));
-    metrics.trajectoriesPerSecTotal = (options.batchSize / (metrics.totalWallTimeMs / 1000.0));
-    metrics.eventsPerSecSim = (totalEvents / (metrics.simulationTimeMs / 1000.0));
-    metrics.eventsPerSecTotal = (totalEvents / (metrics.totalWallTimeMs / 1000.0));
+    metrics.trajectoriesPerSecSim = (metrics.simulationTimeMs > 0.0) ? (options.batchSize / (metrics.simulationTimeMs / 1000.0)) : 0.0;
+    metrics.trajectoriesPerSecTotal = (metrics.totalWallTimeMs > 0.0) ? (options.batchSize / (metrics.totalWallTimeMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecSim = (metrics.simulationTimeMs > 0.0) ? (totalEvents / (metrics.simulationTimeMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecTotal = (metrics.totalWallTimeMs > 0.0) ? (totalEvents / (metrics.totalWallTimeMs / 1000.0)) : 0.0;
 
     metrics.observableMeans.resize(numPoints, std::vector<float>(numObs, 0.0f));
     metrics.observableStdDevs.resize(numPoints, std::vector<float>(numObs, 0.0f));

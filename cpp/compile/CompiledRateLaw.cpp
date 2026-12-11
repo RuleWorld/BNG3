@@ -1170,6 +1170,7 @@ double evaluateRateString(
         if (func == "rint") return std::floor(evaluateRateString(inside, resolver) + 0.5);
         if (func == "sign") {
             const double val = evaluateRateString(inside, resolver);
+            if (std::isnan(val)) return val;
             return (val > 0.0) ? 1.0 : ((val < 0.0) ? -1.0 : 0.0);
         }
     }

@@ -5328,7 +5328,8 @@ bool OdeIntegrator::stopConditionMet(const ast::Expression& condition,
                                      double time,
                                      const std::vector<double>& state) const {
     try {
-        return evaluateExpressionWithHistory(condition, time, state.data()) != 0.0;
+        const double value = evaluateExpressionWithHistory(condition, time, state.data());
+        return value != 0.0 && !std::isnan(value);
     } catch (const std::exception& error) {
         throw std::runtime_error(
             "Failed to evaluate stop_if expression '" +
@@ -5925,7 +5926,7 @@ double drawSbmlDistribution(const std::string& name,
     const auto unit = [&]() {
         std::uniform_real_distribution<double> distribution(0.0, 1.0);
         double value = distribution(rng);
-        while (value == 0.0) value = distribution(rng);
+        while (value <= 0.0 || value >= 1.0) value = distribution(rng);
         return value;
     };
 

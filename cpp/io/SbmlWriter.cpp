@@ -1966,8 +1966,13 @@ std::string SbmlWriter::exprToMathML(
                     << emit(ast::Expression::binary("<", x, ast::Expression::number(0.0)),
                             ind + "    ", true)
                     << ind << "  </piece>\n"
-                    << ind << "  <otherwise>\n"
+                    << ind << "  <piece>\n"
                     << ind << "    <cn> 0 </cn>\n"
+                    << emit(ast::Expression::binary("==", x, ast::Expression::number(0.0)),
+                            ind + "    ", true)
+                    << ind << "  </piece>\n"
+                    << ind << "  <otherwise>\n"
+                    << emit(x, ind + "    ", false)
                     << ind << "  </otherwise>\n"
                     << ind << "</piecewise>\n";
                 break;

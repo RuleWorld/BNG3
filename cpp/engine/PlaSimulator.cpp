@@ -370,7 +370,9 @@ std::vector<double> plaOutputTimes(const OdeOptions& opts) {
     std::vector<double> times;
     times.reserve(opts.nSteps + 1);
     for (std::size_t step = 0; step <= opts.nSteps; ++step) {
-        times.push_back(opts.tStart + static_cast<double>(step) * dt);
+        times.push_back(step == opts.nSteps
+                            ? opts.tEnd
+                            : (opts.tStart + static_cast<double>(step) * dt));
     }
     return times;
 }
@@ -1179,7 +1181,8 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         updateObservables(currentState, currentObs);
         evalTime = checkTime / modelTimeScale_;
         try {
-            return fnEval.evaluate(*stopIfExpr, dynResolver, evalTime) != 0.0;
+            const double value = fnEval.evaluate(*stopIfExpr, dynResolver, evalTime);
+            return value != 0.0 && !std::isnan(value);
         } catch (const std::exception& error) {
             throw std::runtime_error(
                 "Failed to evaluate stop_if expression '" +

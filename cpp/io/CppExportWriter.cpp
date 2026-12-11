@@ -224,7 +224,8 @@ std::string renderExprToCVode(
         if (lowerName == "ceiling" && rendered.size() == 1) return "ceil(" + rendered[0] + ")";
         if (lowerName == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
         if (lowerName == "sign" && rendered.size() == 1) {
-            return "((" + rendered[0] + ") > 0.0 ? 1.0 : ((" + rendered[0] + ") < 0.0 ? -1.0 : 0.0))";
+            return "(isnan(" + rendered[0] + ") ? (" + rendered[0] + ") : ((" + rendered[0] +
+                   ") > 0.0 ? 1.0 : ((" + rendered[0] + ") < 0.0 ? -1.0 : 0.0)))";
         }
         if ((lowerName == "min" || lowerName == "max") && !rendered.empty()) {
             const std::string fn = (lowerName == "min") ? "fmin" : "fmax";
