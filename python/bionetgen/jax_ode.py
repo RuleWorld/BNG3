@@ -217,9 +217,23 @@ def _eval_snapshot_expr_f64(
         raise ValueError(f"unsupported unary op {op!r}")
     if kind == "binary":
         args = node["arguments"]
-        lhs = _eval_snapshot_expr_f64(args[0], param_vals, functions_by_id, locals_dict)
-        rhs = _eval_snapshot_expr_f64(args[1], param_vals, functions_by_id, locals_dict)
         op = node.get("operator")
+        lhs = _eval_snapshot_expr_f64(args[0], param_vals, functions_by_id, locals_dict)
+        if op == "and":
+            if not _is_truthy_f64(lhs):
+                return 0.0
+            rhs = _eval_snapshot_expr_f64(
+                args[1], param_vals, functions_by_id, locals_dict
+            )
+            return 1.0 if _is_truthy_f64(rhs) else 0.0
+        if op == "or":
+            if _is_truthy_f64(lhs):
+                return 1.0
+            rhs = _eval_snapshot_expr_f64(
+                args[1], param_vals, functions_by_id, locals_dict
+            )
+            return 1.0 if _is_truthy_f64(rhs) else 0.0
+        rhs = _eval_snapshot_expr_f64(args[1], param_vals, functions_by_id, locals_dict)
         if op in ("+", "add"):
             return lhs + rhs
         if op in ("-", "subtract"):
@@ -227,9 +241,34 @@ def _eval_snapshot_expr_f64(
         if op in ("*", "multiply"):
             return lhs * rhs
         if op in ("/", "divide"):
+            if rhs == 0.0:
+                if lhs == 0.0 or math.isnan(lhs):
+                    return math.nan
+                return math.copysign(math.inf, lhs) * math.copysign(1.0, rhs)
             return lhs / rhs
         if op in ("^", "**", "power"):
-            return lhs**rhs
+            if math.isnan(lhs) or math.isnan(rhs):
+                return math.nan
+            if lhs == 0.0 and rhs < 0.0:
+                odd_int = (
+                    math.isfinite(rhs)
+                    and rhs == math.floor(rhs)
+                    and abs(rhs) < 9007199254740992.0
+                    and (int(rhs) & 1) == 1
+                )
+                return math.copysign(math.inf, lhs) if odd_int else math.inf
+            try:
+                return math.pow(lhs, rhs)
+            except ValueError:
+                return math.nan
+            except OverflowError:
+                odd_int = (
+                    math.isfinite(rhs)
+                    and rhs == math.floor(rhs)
+                    and abs(rhs) < 9007199254740992.0
+                    and (int(rhs) & 1) == 1
+                )
+                return -math.inf if (lhs < 0.0 and odd_int) else math.inf
         if op == "less":
             return 1.0 if lhs < rhs else 0.0
         if op == "less_equal":
@@ -242,10 +281,6 @@ def _eval_snapshot_expr_f64(
             return 1.0 if lhs == rhs else 0.0
         if op == "not_equal":
             return 1.0 if lhs != rhs else 0.0
-        if op == "and":
-            return 1.0 if (_is_truthy_f64(lhs) and _is_truthy_f64(rhs)) else 0.0
-        if op == "or":
-            return 1.0 if (_is_truthy_f64(lhs) or _is_truthy_f64(rhs)) else 0.0
         if op == "xor":
             return 1.0 if (_is_truthy_f64(lhs) != _is_truthy_f64(rhs)) else 0.0
         if op == "modulo":
@@ -321,7 +356,11 @@ def _eval_snapshot_expr_f64(
                 return math.nan
             if math.isinf(b) or a == 0.0:
                 return 0.0
-            return float(math.trunc(Fraction(a) / Fraction(b)))
+            exact_q = math.trunc(Fraction(a) / Fraction(b))
+            try:
+                return float(exact_q)
+            except OverflowError:
+                return math.inf if exact_q > 0 else -math.inf
         if builtin == "rem":
             a, b = args[0], args[1]
             if not (math.isfinite(a) and math.isfinite(b)) or b == 0.0:
@@ -1118,10 +1157,11 @@ def _eval_sat_jax(Vmax: Any, Km: Any, S: Any, dtype: Any) -> Any:
         ),
     )
     any_nan = jnp.isnan(Vmax) | jnp.isnan(Km) | jnp.isnan(S)
+    clamped_zero = (Km >= zero) & (S < zero)
     return jnp.where(
         any_nan,
         jnp.asarray(jnp.nan, dtype=dtype),
-        jnp.where(nonzero, res, zero),
+        jnp.where(nonzero & (~clamped_zero), res, zero),
     )
 
 
@@ -1301,7 +1341,15 @@ def _eval_expr(
                 jnp.isfinite(a) & (b != zero), signed, jnp.asarray(jnp.nan, dtype=dtype)
             )
         elif builtin == "rem":
-            return jnp.fmod(args[0], args[1])
+            a, b = args[0], args[1]
+            zero = jnp.asarray(0.0, dtype=dtype)
+            one = jnp.asarray(1.0, dtype=dtype)
+            valid = jnp.isfinite(a) & jnp.isfinite(b) & (b != zero)
+            return jnp.where(
+                valid,
+                jnp.fmod(a, jnp.where(valid, b, one)),
+                jnp.asarray(jnp.nan, dtype=dtype),
+            )
         elif builtin == "rint":
             if len(args) != 1:
                 raise ValueError(f"Function 'rint' expects 1 argument, got {len(args)}")
@@ -1586,20 +1634,36 @@ def _eval_expr(
             local_counts=local_counts,
             obs_id_to_name=obs_id_to_name,
         )
-        right = _eval_expr(
-            node["arguments"][1],
-            time,
-            params,
-            observables,
-            functions,
-            obs_id_to_idx,
-            obs_name_to_idx,
-            dtype,
-            locals_dict,
-            rxn_reactant_vals=rxn_reactant_vals,
-            local_counts=local_counts,
-            obs_id_to_name=obs_id_to_name,
-        )
+
+        def _eval_right() -> Any:
+            return _eval_expr(
+                node["arguments"][1],
+                time,
+                params,
+                observables,
+                functions,
+                obs_id_to_idx,
+                obs_name_to_idx,
+                dtype,
+                locals_dict,
+                rxn_reactant_vals=rxn_reactant_vals,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
+            )
+
+        if op == "and":
+            return lax.cond(
+                _is_truthy_jax(left),
+                lambda: jnp.asarray(_is_truthy_jax(_eval_right()), dtype=dtype),
+                lambda: jnp.asarray(0.0, dtype=dtype),
+            )
+        if op == "or":
+            return lax.cond(
+                _is_truthy_jax(left),
+                lambda: jnp.asarray(1.0, dtype=dtype),
+                lambda: jnp.asarray(_is_truthy_jax(_eval_right()), dtype=dtype),
+            )
+        right = _eval_right()
         if op == "add":
             return left + right
         elif op == "subtract":
@@ -1624,14 +1688,6 @@ def _eval_expr(
             return jnp.asarray(left == right, dtype=dtype)
         elif op == "not_equal":
             return jnp.asarray(left != right, dtype=dtype)
-        elif op == "and":
-            return jnp.asarray(
-                _is_truthy_jax(left) & _is_truthy_jax(right), dtype=dtype
-            )
-        elif op == "or":
-            return jnp.asarray(
-                _is_truthy_jax(left) | _is_truthy_jax(right), dtype=dtype
-            )
         elif op == "xor":
             return jnp.asarray(
                 _is_truthy_jax(left) ^ _is_truthy_jax(right), dtype=dtype

@@ -1402,9 +1402,7 @@ double computeScaledTypedPropensity(
             const double vmax = args[0];
             const double km = args[1];
             const double sVal = args[2];
-            if (sVal <= 0.0) return 0.0;
-            unscaled = statFactor * (
-                (km == 0.0) ? vmax : ast::builtins::evaluateSaturation(vmax, km, sVal));
+            unscaled = statFactor * ast::builtins::evaluateSaturation(vmax, km, sVal);
         } else if (nReactants >= 2) {
             const double kcat = args[0];
             const double km = args[1];
@@ -1424,10 +1422,8 @@ double computeScaledTypedPropensity(
             const double kcat = args[0];
             const double km = args[1];
             const double st = state[reactants[0]];
-            if (st <= 0.0) return 0.0;
             if (km < 0.0 && st <= -km) return 0.0;
-            unscaled = statFactor * (
-                (km == 0.0) ? kcat : ast::builtins::evaluateSaturation(kcat, km, st));
+            unscaled = statFactor * ast::builtins::evaluateSaturation(kcat, km, st);
         }
     } else if (rateLawKindInt == 3) {
         // Hill: Hill(Vmax, Kh, n) or Hill(Vmax, Kh, n, S)
@@ -1446,13 +1442,16 @@ double computeScaledTypedPropensity(
         const double kh = args[1];
         const double nExp = (args.size() >= 3) ? args[2] : 1.0;
         const double sVal = hasExplicitSubstrate ? args[3] : state[reactants[0]];
-        if (!std::isfinite(sVal) || sVal <= 0.0 ||
-            !std::isfinite(vmax) || !std::isfinite(kh) || !std::isfinite(nExp)) {
+        if (!std::isfinite(sVal) || !std::isfinite(vmax) ||
+            !std::isfinite(kh) || !std::isfinite(nExp)) {
+            throw std::runtime_error("PSA produced a non-finite typed reaction propensity");
+        }
+        if (sVal <= 0.0) {
             return 0.0;
         }
         const double hillRate = ast::builtins::evaluateHillRate(vmax, kh, nExp, sVal);
         if (!std::isfinite(hillRate)) {
-            return 0.0;
+            throw std::runtime_error("PSA produced a non-finite typed reaction propensity");
         }
         double rate = statFactor * hillRate;
         if (!hasExplicitSubstrate) {

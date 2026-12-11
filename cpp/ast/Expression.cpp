@@ -1029,13 +1029,7 @@ double Expression::evaluateWithFunctions(
             }
             // Fallback for 3-arg form (legacy): Vmax * S / (Km + S)
             requireArity(text_, children_, 3);
-            const double Vmax = evalArg(0);
-            const double Km = evalArg(1);
-            const double S = evalArg(2);
-            if (Km == 0.0) {
-                return (S > 0.0) ? Vmax : 0.0;
-            }
-            return builtins::evaluateSaturation(Vmax, Km, S);
+            return builtins::evaluateSaturation(evalArg(0), evalArg(1), evalArg(2));
         }
         // Hill(Vmax, Kh, n, S) -> Vmax * S^n / (Kh^n + S^n)
         if (text_ == "Hill" || text_ == "hill") {

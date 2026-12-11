@@ -904,6 +904,8 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
            << "        if n == 0.0:\n"
            << "            return 0.5 * vmax\n"
            << "        return 0.0\n"
+           << "    if n != math.floor(n):\n"
+           << "        return float('nan')\n"
            << "    sn = s ** n\n"
            << "    den = (kh ** n) + sn\n"
            << "    return (vmax * sn / den) if den != 0.0 else 0.0\n\n";
@@ -930,7 +932,8 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
            << "        return 0.0\n"
            << "    dividend = abs(a)\n"
            << "    divisor = abs(b)\n"
-           << "    q = math.trunc(dividend / divisor)\n"
+           << "    raw = dividend / divisor\n"
+           << "    q = float(math.trunc(raw)) if math.isfinite(raw) else raw\n"
            << "    if math.isfinite(q) and q != 0.0 and q <= float(1 << 53):\n"
            << "        odd = math.fmod(dividend, 2.0 * divisor) >= divisor\n"
            << "        if odd != (math.fmod(q, 2.0) != 0.0):\n"

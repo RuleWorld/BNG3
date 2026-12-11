@@ -368,3 +368,240 @@ def test_jax_ode_nan_propagation_and_finite_hill_gradients():
         jnp.float64,
     )
     assert bool(jnp.isnan(mm3_val))
+
+
+def test_jax_ode_snapshot_and_expr_edge_cases():
+    """Verify JAX ODE snapshot & traced evaluators on IEEE div/pow, rem(x, inf), Sat(S<0), short-circuit."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    jax.config.update("jax_enable_x64", True)
+
+    from bionetgen import jax_ode
+
+    # 1. Snapshot f64: IEEE division by zero, real power (no complex), quotient overflow, short-circuit
+    zero_node = {"kind": "number", "value": 0.0}
+    one_node = {"kind": "number", "value": 1.0}
+    neg_two_node = {"kind": "number", "value": -2.0}
+    half_node = {"kind": "number", "value": 0.5}
+    neg_one_node = {"kind": "number", "value": -1.0}
+    undef_node = {
+        "kind": "builtin_call",
+        "builtin": "piecewise_undefined",
+        "arguments": [],
+    }
+
+    assert math.isinf(
+        jax_ode._eval_snapshot_expr_f64(
+            {
+                "kind": "binary",
+                "operator": "divide",
+                "arguments": [one_node, zero_node],
+            },
+            {},
+            {},
+        )
+    )
+    assert math.isnan(
+        jax_ode._eval_snapshot_expr_f64(
+            {
+                "kind": "binary",
+                "operator": "divide",
+                "arguments": [zero_node, zero_node],
+            },
+            {},
+            {},
+        )
+    )
+    neg_sqrt = jax_ode._eval_snapshot_expr_f64(
+        {"kind": "binary", "operator": "power", "arguments": [neg_two_node, half_node]},
+        {},
+        {},
+    )
+    assert isinstance(neg_sqrt, float) and math.isnan(neg_sqrt)
+    assert math.isinf(
+        jax_ode._eval_snapshot_expr_f64(
+            {
+                "kind": "binary",
+                "operator": "power",
+                "arguments": [zero_node, neg_one_node],
+            },
+            {},
+            {},
+        )
+    )
+    assert (
+        jax_ode._eval_snapshot_expr_f64(
+            {"kind": "binary", "operator": "and", "arguments": [zero_node, undef_node]},
+            {},
+            {},
+        )
+        == 0.0
+    )
+    assert (
+        jax_ode._eval_snapshot_expr_f64(
+            {"kind": "binary", "operator": "or", "arguments": [one_node, undef_node]},
+            {},
+            {},
+        )
+        == 1.0
+    )
+    assert math.isinf(
+        jax_ode._eval_snapshot_expr_f64(
+            {
+                "kind": "builtin_call",
+                "builtin": "quotient",
+                "arguments": [
+                    {"kind": "number", "value": 1e308},
+                    {"kind": "number", "value": 1e-308},
+                ],
+            },
+            {},
+            {},
+        )
+    )
+
+    # 2. Traced _eval_expr: rem(5.0, +inf) must return NaN (matching SBML L3V2 / C++)
+    rem_node = {
+        "kind": "builtin_call",
+        "builtin": "rem",
+        "arguments": [
+            {"kind": "number", "value": 5.0},
+            {"kind": "number", "value": float("inf")},
+        ],
+    }
+    rem_val = jax_ode._eval_expr(
+        rem_node,
+        jnp.asarray(0.0, dtype=jnp.float64),
+        jnp.zeros((0,), dtype=jnp.float64),
+        jnp.zeros((0,), dtype=jnp.float64),
+        {},
+        {},
+        {},
+        jnp.float64,
+    )
+    assert bool(jnp.isnan(rem_val))
+
+    # 3. _eval_sat_jax clamps S < 0 when Km >= 0, while preserving d/dS = Vmax/Km at S == 0
+    zero64 = jnp.asarray(0.0, dtype=jnp.float64)
+    two64 = jnp.asarray(2.0, dtype=jnp.float64)
+    ten64 = jnp.asarray(10.0, dtype=jnp.float64)
+    neg_one64 = jnp.asarray(-1.0, dtype=jnp.float64)
+    assert float(jax_ode._eval_sat_jax(ten64, two64, neg_one64, jnp.float64)) == 0.0
+    assert float(jax_ode._eval_sat_jax(ten64, zero64, neg_one64, jnp.float64)) == 0.0
+    d_sat = jax.grad(lambda s: jax_ode._eval_sat_jax(ten64, two64, s, jnp.float64))(
+        zero64
+    )
+    assert math.isclose(float(d_sat), 5.0, rel_tol=1e-12)
+
+
+def test_atomizer_math_builtins_edge_cases():
+    """Atomizer math_builtins handles 1-arg log, arccot(0), and overflowing quotient."""
+    from bionetgen.atomizer.modern.math_builtins import (
+        _quotient,
+        evaluate_math_builtin,
+    )
+
+    log_val = evaluate_math_builtin("log", [math.e])
+    assert log_val is not None and math.isclose(log_val, 1.0, rel_tol=1e-12)
+
+    arccot_zero = evaluate_math_builtin("arccot", [0.0])
+    assert arccot_zero is not None and math.isclose(
+        arccot_zero, math.pi / 2.0, rel_tol=1e-12
+    )
+
+    assert math.isinf(_quotient([1e308, 1e-308]))
+    assert math.isinf(_quotient([-1e308, 1e-308])) and _quotient([-1e308, 1e-308]) < 0.0
+
+
+def test_python_export_writer_quotient_overflow_and_hill_negative_kh(tmp_path):
+    """PythonExportWriter _bng_quotient handles overflow and _bng_hill avoids complex numbers."""
+    bngl = """
+begin model
+begin parameters
+  k 1
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin functions
+  q_fn() = quotient(A_obs, k)
+  h_fn() = Hill(10, -2, 0.5, A_obs)
+end functions
+begin reaction rules
+  A() -> 0 q_fn() + h_fn()
+end reaction rules
+end model
+generate_network({overwrite=>1})
+writeCPYfile({overwrite=>1})
+"""
+    bngl_path = tmp_path / "py_export_math.bngl"
+    bngl_path.write_text(bngl, encoding="utf-8")
+    bionetgen.load(str(bngl_path)).execute()
+    py_code = (tmp_path / "py_export_math_pyode.py").read_text(encoding="utf-8")
+    ns: dict = {}
+    exec(compile(py_code, "<exported_python>", "exec"), ns)
+
+    q_res = ns["_bng_quotient"](1e308, 1e-10)
+    assert math.isinf(q_res) and q_res > 0.0
+    q_neg = ns["_bng_quotient"](-1e308, 1e-10)
+    assert math.isinf(q_neg) and q_neg < 0.0
+
+    h_res = ns["_bng_hill"](10.0, -2.0, 0.5, 4.0)
+    assert isinstance(h_res, float) and math.isnan(h_res)
+
+
+def test_pla_and_psa_reject_nan_propensities():
+    """PLA and PSA reject NaN rate propensities instead of silently clamping to zero."""
+    pla_bngl = """
+begin model
+begin parameters
+  k 0/0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  A() -> 0 k
+end reaction rules
+end model
+"""
+    pla_model = _load_bngl(pla_bngl)
+    with pytest.raises(RuntimeError, match="non-finite"):
+        pla_model.simulate(method="pla", t_end=1.0, n_steps=5)
+
+    psa_hill_bngl = """
+begin model
+begin parameters
+  vmax 0/0
+  kh 2
+  n 2
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  A() -> 0 Hill(vmax, kh, n)
+end reaction rules
+end model
+"""
+    psa_model = _load_bngl(psa_hill_bngl)
+    with pytest.raises(RuntimeError, match="non-finite"):
+        psa_model.simulate(method="psa", t_end=1.0, n_steps=5)
