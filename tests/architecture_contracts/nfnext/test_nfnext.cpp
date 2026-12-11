@@ -213,6 +213,17 @@ int main() {
         const std::size_t idx = f.lowerBound(1e16);
         assert(idx < f.size());
         assert(f.value(idx) > 0.0);
+
+        // Zero-weight tail regression: with trailing zero entries (idx < size()),
+        // lowerBound must still clamp back to a strictly positive entry.
+        FenwickTree fTail(10);
+        fTail.set(5, 1.0);
+        fTail.set(6, 1.0);
+        fTail.set(3, 1e16);
+        assert(fTail.total() > 1e16);
+        const std::size_t tailIdx = fTail.lowerBound(1e16);
+        assert(tailIdx < fTail.size());
+        assert(fTail.value(tailIdx) > 0.0);
     }
     {
         // HierarchicalScheduler & AdaptiveScheduler boundary rounding regression.

@@ -653,6 +653,9 @@ struct LiveCompiledExprNode {
         using UOp = bng::compile::UnaryOp;
         using BOp = bng::compile::BinaryOp;
         using Fn = bng::compile::BuiltinFunction;
+        const auto isTruthy = [](double v) -> bool {
+            return v != 0.0 && !std::isnan(v);
+        };
         switch (kind) {
         case Kind::Number:
             return numberValue;
@@ -666,13 +669,21 @@ struct LiveCompiledExprNode {
             switch (unaryOp) {
             case UOp::Plus: return v;
             case UOp::Negate: return -v;
-            case UOp::LogicalNot: return (v == 0.0) ? 1.0 : 0.0;
+            case UOp::LogicalNot: return isTruthy(v) ? 0.0 : 1.0;
             default: return std::numeric_limits<double>::quiet_NaN();
             }
         }
         case Kind::Binary: {
             if (children.size() != 2) return std::numeric_limits<double>::quiet_NaN();
             const double a = children[0]->eval(params);
+            if (binaryOp == BOp::LogicalAnd) {
+                if (!isTruthy(a)) return 0.0;
+                return isTruthy(children[1]->eval(params)) ? 1.0 : 0.0;
+            }
+            if (binaryOp == BOp::LogicalOr) {
+                if (isTruthy(a)) return 1.0;
+                return isTruthy(children[1]->eval(params)) ? 1.0 : 0.0;
+            }
             const double b = children[1]->eval(params);
             switch (binaryOp) {
             case BOp::Add: return a + b;
@@ -687,13 +698,20 @@ struct LiveCompiledExprNode {
             case BOp::GreaterEqual: return a >= b ? 1.0 : 0.0;
             case BOp::Equal: return a == b ? 1.0 : 0.0;
             case BOp::NotEqual: return a != b ? 1.0 : 0.0;
-            case BOp::LogicalAnd: return (a != 0.0 && b != 0.0) ? 1.0 : 0.0;
-            case BOp::LogicalOr: return (a != 0.0 || b != 0.0) ? 1.0 : 0.0;
-            case BOp::LogicalXor: return ((a != 0.0) != (b != 0.0)) ? 1.0 : 0.0;
+            case BOp::LogicalAnd:
+            case BOp::LogicalOr:
+                return std::numeric_limits<double>::quiet_NaN();
+            case BOp::LogicalXor: return (isTruthy(a) != isTruthy(b)) ? 1.0 : 0.0;
             default: return std::numeric_limits<double>::quiet_NaN();
             }
         }
         case Kind::BuiltinCall: {
+            if (builtin == Fn::If) {
+                if (children.size() != 3) return std::numeric_limits<double>::quiet_NaN();
+                return isTruthy(children[0]->eval(params))
+                    ? children[1]->eval(params)
+                    : children[2]->eval(params);
+            }
             std::vector<double> args;
             args.reserve(children.size());
             for (const auto& c : children) args.push_back(c->eval(params));
@@ -723,16 +741,30 @@ struct LiveCompiledExprNode {
             case Fn::Ln: return args.size() == 1 ? std::log(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Log10: return args.size() == 1 ? std::log10(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Log2: return args.size() == 1 ? std::log2(args[0]) : std::numeric_limits<double>::quiet_NaN();
-            case Fn::Rint: return args.size() == 1 ? std::rint(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Rint: return args.size() == 1 ? std::floor(args[0] + 0.5) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Sin: return args.size() == 1 ? std::sin(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Sinh: return args.size() == 1 ? std::sinh(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Sqrt: return args.size() == 1 ? std::sqrt(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Tan: return args.size() == 1 ? std::tan(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Tanh: return args.size() == 1 ? std::tanh(args[0]) : std::numeric_limits<double>::quiet_NaN();
-            case Fn::Min: return args.empty() ? std::numeric_limits<double>::quiet_NaN()
-                                              : *std::min_element(args.begin(), args.end());
-            case Fn::Max: return args.empty() ? std::numeric_limits<double>::quiet_NaN()
-                                              : *std::max_element(args.begin(), args.end());
+            case Fn::Min: {
+                if (args.empty()) return std::numeric_limits<double>::quiet_NaN();
+                double result = args.front();
+                for (double v : args) {
+                    if (std::isnan(result) || std::isnan(v)) return std::numeric_limits<double>::quiet_NaN();
+                    result = std::min(result, v);
+                }
+                return result;
+            }
+            case Fn::Max: {
+                if (args.empty()) return std::numeric_limits<double>::quiet_NaN();
+                double result = args.front();
+                for (double v : args) {
+                    if (std::isnan(result) || std::isnan(v)) return std::numeric_limits<double>::quiet_NaN();
+                    result = std::max(result, v);
+                }
+                return result;
+            }
             case Fn::Sum: {
                 double s = 0.0;
                 for (double v : args) s += v;
@@ -745,8 +777,7 @@ struct LiveCompiledExprNode {
                 return s / static_cast<double>(args.size());
             }
             case Fn::If:
-                return args.size() == 3 ? (args[0] != 0.0 ? args[1] : args[2])
-                                        : std::numeric_limits<double>::quiet_NaN();
+                return std::numeric_limits<double>::quiet_NaN();
             case Fn::E: return 2.71828182845904523536;
             case Fn::Pi: return 3.14159265358979323846;
             default: return std::numeric_limits<double>::quiet_NaN();

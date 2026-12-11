@@ -106,13 +106,11 @@ def test_tfun_interpolate_wide_time_span(tmp_path: Path) -> None:
 
 
 def test_nfnext_constant_expression_short_circuit_and_if(tmp_path: Path) -> None:
-    """NFnext lowering must short-circuit dead branches in constant rate expressions."""
+    """NFnext lowering must short-circuit dead branches and support rint in inline rule rates."""
     bngl = """
     begin model
     begin parameters
-        k_and (0 && (1/0)) + 1.0
-        k_or (1 || (1/0))
-        k_if if(1, 2.0, 1/0)
+        x 2.5
     end parameters
     begin molecule types
         A()
@@ -124,7 +122,7 @@ def test_nfnext_constant_expression_short_circuit_and_if(tmp_path: Path) -> None
         Molecules A_obs A()
     end observables
     begin reaction rules
-        A() -> 0 k_if
+        A() -> 0 if(1, 2.0, 1/0) + (0 && (1/0)) + (1 || (1/0)) + rint(x)
     end reaction rules
     end model
     """
@@ -132,6 +130,33 @@ def test_nfnext_constant_expression_short_circuit_and_if(tmp_path: Path) -> None
     res = model.simulate(method="nf", t_end=0.5, n_steps=5, seed=7)
     assert np.all(np.isfinite(res.observables["A_obs"]))
     assert res.observables["A_obs"][0] == pytest.approx(20.0)
+
+
+def test_nfcore_rint_round_half_up_and_short_circuit(tmp_path: Path) -> None:
+    """NFcore compiled-model rate evaluation must use round-half-up rint and short-circuit if."""
+    bngl = """
+    begin model
+    begin parameters
+        x 2.5
+    end parameters
+    begin molecule types
+        A()
+    end molecule types
+    begin seed species
+        A() 0
+    end seed species
+    begin observables
+        Molecules A_obs A()
+    end observables
+    begin reaction rules
+        0 -> A() if(1, rint(x), 1/0)
+    end reaction rules
+    end model
+    """
+    model = _load_bngl(tmp_path, bngl, "nfcore_rint.bngl")
+    res = model.simulate(method="nfcore", t_end=100.0, n_steps=1, seed=42)
+    # rint(2.5) == floor(2.5 + 0.5) == 3.0 -> Poisson(300) (~260..340), NOT 2.0 -> Poisson(200).
+    assert res.observables["A_obs"][-1] > 260.0
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +190,7 @@ def test_nfsim_fixed_point_selector_large_propensity(
     end model
     """
     model = _load_bngl(tmp_path, bngl, "nfsim_fp.bngl")
-    res = model.simulate(method="nf", t_end=1e-39, n_steps=2, seed=11)
+    res = model.simulate(method="nfcore", t_end=1e-39, n_steps=2, seed=11)
     assert np.all(np.isfinite(res.observables["A_obs"]))
     assert res.observables["A_obs"][-1] == pytest.approx(0.0)
 
@@ -250,6 +275,23 @@ def test_quadratic_citardauq_avoids_catastrophic_cancellation() -> None:
     t_half = _quadratic_crossing_time(0.0, 0.5e-8, a, b, c)
     assert t_half is not None
     assert math.isclose(t_half, math.log(2.0) / 1e8, rel_tol=1e-5)
+
+    # Large root*time where exp(root*time) overflows on a converging trajectory
+    # must return the stable equilibrium rather than None.
+    state_asymp = _quadratic_state_at_time(0.0, a, b, c, 1e-4)
+    assert state_asymp is not None
+    assert math.isclose(state_asymp, 1e-8, rel_tol=1e-6)
+
+
+def test_quadratic_post_blowup_and_pole_crossing_return_none() -> None:
+    """Riccati helpers must return None after finite-time blow-up or across a blow-up pole."""
+    # Distinct roots: dx/dt = x^2 - 1, x(0) = 2 blows up at t = ln(3)/2 ~ 0.5493.
+    assert _quadratic_state_at_time(2.0, 1.0, 0.0, -1.0, 1.0) is None
+    assert _quadratic_crossing_time(2.0, -2.0, 1.0, 0.0, -1.0) is None
+
+    # Repeated root: dx/dt = (x - 1)^2, x(0) = 2 blows up at t = 1.0.
+    assert _quadratic_state_at_time(2.0, 1.0, -2.0, 1.0, 2.0) is None
+    assert _quadratic_crossing_time(2.0, 0.0, 1.0, -2.0, 1.0) is None
 
 
 # ---------------------------------------------------------------------------

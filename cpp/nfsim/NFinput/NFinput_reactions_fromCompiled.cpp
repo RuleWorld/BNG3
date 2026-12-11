@@ -200,6 +200,20 @@ std::optional<double> evaluateBuiltin(const CompiledModel& model,
                                       std::string& diagnostic) {
     using Fn = bng::compile::BuiltinFunction;
     if (!expression.builtin.has_value()) return std::nullopt;
+    const auto finiteOpt = [](double v) -> std::optional<double> {
+        return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
+    };
+    const auto isTruthy = [](double v) -> bool {
+        return v != 0.0 && !std::isnan(v);
+    };
+    if (*expression.builtin == Fn::If) {
+        if (expression.arguments.size() != 3) return std::nullopt;
+        const auto cond = evaluateStatic(model, expression.arguments[0],
+                                         activeFunctions, diagnostic);
+        if (!cond.has_value()) return std::nullopt;
+        return evaluateStatic(model, expression.arguments[isTruthy(*cond) ? 1 : 2],
+                              activeFunctions, diagnostic);
+    }
     std::vector<double> args;
     for (const auto& argument : expression.arguments) {
         const auto value = evaluateStatic(model, argument, activeFunctions, diagnostic);
@@ -207,7 +221,7 @@ std::optional<double> evaluateBuiltin(const CompiledModel& model,
         args.push_back(*value);
     }
     const auto unary = [&](auto fn) -> std::optional<double> {
-        return args.size() == 1 ? std::optional<double>(fn(args[0])) : std::nullopt;
+        return args.size() == 1 ? finiteOpt(fn(args[0])) : std::nullopt;
     };
     switch (*expression.builtin) {
     case Fn::Abs: return unary([](double x) { return std::fabs(x); });
@@ -224,45 +238,51 @@ std::optional<double> evaluateBuiltin(const CompiledModel& model,
     case Fn::Floor: return unary([](double x) { return std::floor(x); });
     case Fn::Quotient:
         if (args.size() != 2) return std::nullopt;
-        {
-            const double value = bng::compile::evaluateQuotient(args[0], args[1]);
-            return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
-        }
+        return finiteOpt(bng::compile::evaluateQuotient(args[0], args[1]));
     case Fn::Rem:
         if (args.size() != 2) return std::nullopt;
-        {
-            const double value = bng::compile::evaluateRemainder(args[0], args[1]);
-            return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
-        }
+        return finiteOpt(bng::compile::evaluateRemainder(args[0], args[1]));
     case Fn::Ln: return unary([](double x) { return std::log(x); });
     case Fn::Log10: return unary([](double x) { return std::log10(x); });
     case Fn::Log2: return unary([](double x) { return std::log2(x); });
-    case Fn::Rint: return unary([](double x) { return std::rint(x); });
+    case Fn::Rint: return unary([](double x) { return std::floor(x + 0.5); });
     case Fn::Sin: return unary([](double x) { return std::sin(x); });
     case Fn::Sinh: return unary([](double x) { return std::sinh(x); });
     case Fn::Sqrt: return unary([](double x) { return std::sqrt(x); });
     case Fn::Tan: return unary([](double x) { return std::tan(x); });
     case Fn::Tanh: return unary([](double x) { return std::tanh(x); });
-    case Fn::Min:
+    case Fn::Min: {
         if (args.empty()) return std::nullopt;
-        return *std::min_element(args.begin(), args.end());
-    case Fn::Max:
+        double result = args.front();
+        for (double v : args) {
+            if (std::isnan(result) || std::isnan(v)) return std::nullopt;
+            result = std::min(result, v);
+        }
+        return finiteOpt(result);
+    }
+    case Fn::Max: {
         if (args.empty()) return std::nullopt;
-        return *std::max_element(args.begin(), args.end());
+        double result = args.front();
+        for (double v : args) {
+            if (std::isnan(result) || std::isnan(v)) return std::nullopt;
+            result = std::max(result, v);
+        }
+        return finiteOpt(result);
+    }
     case Fn::Sum: {
         double total = 0.0;
         for (const auto value : args) total += value;
-        return total;
+        return finiteOpt(total);
     }
     case Fn::Avg: {
         if (args.empty()) return std::nullopt;
+        const double invCount = 1.0 / static_cast<double>(args.size());
         double total = 0.0;
-        for (const auto value : args) total += value;
-        return total / static_cast<double>(args.size());
+        for (const auto value : args) total += value * invCount;
+        return finiteOpt(total);
     }
     case Fn::If:
-        return args.size() == 3 ? std::optional<double>(args[0] != 0.0 ? args[1] : args[2])
-                                : std::nullopt;
+        return std::nullopt;
     case Fn::E: return 2.71828182845904523536;
     case Fn::Pi: return 3.14159265358979323846;
     default:
@@ -275,15 +295,22 @@ std::optional<double> evaluateStatic(const CompiledModel& model,
                                      const ResolvedExpression& expression,
                                      std::unordered_set<std::size_t>& activeFunctions,
                                      std::string& diagnostic) {
+    const auto finiteOpt = [](double v) -> std::optional<double> {
+        return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
+    };
+    const auto isTruthy = [](double v) -> bool {
+        return v != 0.0 && !std::isnan(v);
+    };
     switch (expression.kind) {
     case ResolvedExpressionKind::Number:
-        return std::isfinite(expression.numberValue)
-                   ? std::optional<double>(expression.numberValue) : std::nullopt;
+        return finiteOpt(expression.numberValue);
     case ResolvedExpressionKind::ParameterRef: {
         if (!expression.symbol.has_value()) return std::nullopt;
         const auto* parameter = model.parameter(
             bng::compile::ParameterId::fromDenseIndex(expression.symbol->index));
-        return parameter == nullptr ? std::nullopt : parameter->constantValue;
+        return (parameter == nullptr || !parameter->constantValue.has_value())
+                   ? std::nullopt
+                   : finiteOpt(*parameter->constantValue);
     }
     case ResolvedExpressionKind::FunctionRef: {
         if (!expression.symbol.has_value() || !expression.arguments.empty()) return std::nullopt;
@@ -308,9 +335,9 @@ std::optional<double> evaluateStatic(const CompiledModel& model,
                                           activeFunctions, diagnostic);
         if (!value.has_value()) return std::nullopt;
         switch (*expression.unaryOp) {
-        case UnaryOp::Plus: return *value;
-        case UnaryOp::Negate: return -*value;
-        case UnaryOp::LogicalNot: return *value == 0.0 ? 1.0 : 0.0;
+        case UnaryOp::Plus: return finiteOpt(*value);
+        case UnaryOp::Negate: return finiteOpt(-*value);
+        case UnaryOp::LogicalNot: return isTruthy(*value) ? 0.0 : 1.0;
         case UnaryOp::Unknown: return std::nullopt;
         }
         return std::nullopt;
@@ -320,25 +347,39 @@ std::optional<double> evaluateStatic(const CompiledModel& model,
             return std::nullopt;
         const auto lhs = evaluateStatic(model, expression.arguments[0],
                                         activeFunctions, diagnostic);
+        if (!lhs.has_value()) return std::nullopt;
+        if (*expression.binaryOp == BinaryOp::LogicalAnd) {
+            if (!isTruthy(*lhs)) return 0.0;
+            const auto rhs = evaluateStatic(model, expression.arguments[1],
+                                            activeFunctions, diagnostic);
+            return rhs.has_value() ? std::optional<double>(isTruthy(*rhs) ? 1.0 : 0.0) : std::nullopt;
+        }
+        if (*expression.binaryOp == BinaryOp::LogicalOr) {
+            if (isTruthy(*lhs)) return 1.0;
+            const auto rhs = evaluateStatic(model, expression.arguments[1],
+                                            activeFunctions, diagnostic);
+            return rhs.has_value() ? std::optional<double>(isTruthy(*rhs) ? 1.0 : 0.0) : std::nullopt;
+        }
         const auto rhs = evaluateStatic(model, expression.arguments[1],
                                         activeFunctions, diagnostic);
-        if (!lhs.has_value() || !rhs.has_value()) return std::nullopt;
+        if (!rhs.has_value()) return std::nullopt;
         switch (*expression.binaryOp) {
-        case BinaryOp::Add: return *lhs + *rhs;
-        case BinaryOp::Subtract: return *lhs - *rhs;
-        case BinaryOp::Multiply: return *lhs * *rhs;
-        case BinaryOp::Divide: return *rhs == 0.0 ? std::nullopt : std::optional<double>(*lhs / *rhs);
-        case BinaryOp::Modulo: return *rhs == 0.0 ? std::nullopt : std::optional<double>(std::fmod(*lhs, *rhs));
-        case BinaryOp::Power: return std::pow(*lhs, *rhs);
+        case BinaryOp::Add: return finiteOpt(*lhs + *rhs);
+        case BinaryOp::Subtract: return finiteOpt(*lhs - *rhs);
+        case BinaryOp::Multiply: return finiteOpt(*lhs * *rhs);
+        case BinaryOp::Divide: return *rhs == 0.0 ? std::nullopt : finiteOpt(*lhs / *rhs);
+        case BinaryOp::Modulo: return *rhs == 0.0 ? std::nullopt : finiteOpt(std::fmod(*lhs, *rhs));
+        case BinaryOp::Power: return finiteOpt(std::pow(*lhs, *rhs));
         case BinaryOp::Less: return *lhs < *rhs ? 1.0 : 0.0;
         case BinaryOp::LessEqual: return *lhs <= *rhs ? 1.0 : 0.0;
         case BinaryOp::Greater: return *lhs > *rhs ? 1.0 : 0.0;
         case BinaryOp::GreaterEqual: return *lhs >= *rhs ? 1.0 : 0.0;
         case BinaryOp::Equal: return *lhs == *rhs ? 1.0 : 0.0;
         case BinaryOp::NotEqual: return *lhs != *rhs ? 1.0 : 0.0;
-        case BinaryOp::LogicalAnd: return (*lhs != 0.0 && *rhs != 0.0) ? 1.0 : 0.0;
-        case BinaryOp::LogicalOr: return (*lhs != 0.0 || *rhs != 0.0) ? 1.0 : 0.0;
-        case BinaryOp::LogicalXor: return ((*lhs != 0.0) != (*rhs != 0.0)) ? 1.0 : 0.0;
+        case BinaryOp::LogicalAnd:
+        case BinaryOp::LogicalOr:
+            return std::nullopt;
+        case BinaryOp::LogicalXor: return (isTruthy(*lhs) != isTruthy(*rhs)) ? 1.0 : 0.0;
         case BinaryOp::Unknown: return std::nullopt;
         }
         return std::nullopt;

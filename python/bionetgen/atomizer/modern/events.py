@@ -2942,12 +2942,17 @@ def _quadratic_state_at_time(
         ) <= 1e-14 * max(abs(initial), abs(second)):
             return initial
         initial_ratio = (initial - first) / (initial - second)
+        blows_up = 0.0 < initial_ratio < 1.0
         try:
             ratio = initial_ratio * math.exp(root * time)
         except OverflowError:
+            return None if blows_up else second
+        if not math.isfinite(ratio):
+            return None if blows_up else second
+        if blows_up and ratio >= 1.0 - 1e-14:
             return None
         denominator = ratio - 1.0
-        if not math.isfinite(ratio) or abs(denominator) <= 1e-14:
+        if abs(denominator) <= 1e-14:
             return None
         value = (ratio * second - first) / denominator
     elif discriminant < -tolerance:
@@ -2963,7 +2968,7 @@ def _quadratic_state_at_time(
         if delta == 0:
             return initial
         denominator = 1.0 - quadratic * delta * time
-        if abs(denominator) <= 1e-14:
+        if denominator <= 1e-14:
             return None
         value = repeated + delta / denominator
     return value if math.isfinite(value) else None
@@ -3019,6 +3024,8 @@ def _quadratic_crossing_time(
                 return None
             initial_ratio = (initial - first) / (initial - second)
             target_ratio = (target - first) / (target - second)
+            if 0.0 < initial_ratio < 1.0 and target_ratio >= 1.0:
+                return None
             ratio = target_ratio / initial_ratio if initial_ratio else -1.0
             if ratio <= 0 or not math.isfinite(ratio):
                 return None
@@ -3033,6 +3040,8 @@ def _quadratic_crossing_time(
             initial_delta = initial - repeated
             target_delta = target - repeated
             if initial_delta == 0 or target_delta == 0:
+                return None
+            if initial_delta * target_delta <= 0.0:
                 return None
             time = (1.0 / initial_delta - 1.0 / target_delta) / quadratic
     return time if math.isfinite(time) and time >= 0 else None

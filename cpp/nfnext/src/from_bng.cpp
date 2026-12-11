@@ -377,6 +377,7 @@ std::optional<double> constantExpression(
             case Builtin::Tanh: return finiteOpt(std::tanh(args[0]));
             case Builtin::Floor: return finiteOpt(std::floor(args[0]));
             case Builtin::Ceil: return finiteOpt(std::ceil(args[0]));
+            case Builtin::Rint: return finiteOpt(std::floor(args[0] + 0.5));
             default: break;
             }
         }
@@ -396,9 +397,16 @@ std::optional<double> constantExpression(
             }
             return finiteOpt(value);
         }
-        if ((*expression.builtin == Builtin::Sum || *expression.builtin == Builtin::Avg) && !args.empty()) {
-            double value = 0.0; for (double arg : args) value += arg;
-            return finiteOpt(*expression.builtin == Builtin::Avg ? value / static_cast<double>(args.size()) : value);
+        if (*expression.builtin == Builtin::Sum && !args.empty()) {
+            double value = 0.0;
+            for (double arg : args) value += arg;
+            return finiteOpt(value);
+        }
+        if (*expression.builtin == Builtin::Avg && !args.empty()) {
+            const double invCount = 1.0 / static_cast<double>(args.size());
+            double value = 0.0;
+            for (double arg : args) value += arg * invCount;
+            return finiteOpt(value);
         }
         if (*expression.builtin == Builtin::Arrhenius && args.size() >= 2) {
             // BNGL Arrhenius(phi, Ea): base rate exp(-Ea) in canonical RT==1
