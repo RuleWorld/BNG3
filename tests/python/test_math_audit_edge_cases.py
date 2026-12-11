@@ -554,6 +554,12 @@ writeCPYfile({overwrite=>1})
 
     h_res = ns["_bng_hill"](10.0, -2.0, 0.5, 4.0)
     assert isinstance(h_res, float) and math.isnan(h_res)
+    h_inf = ns["_bng_hill"](10.0, -2.0, float("inf"), 4.0)
+    assert isinstance(h_inf, float) and math.isnan(h_inf)
+    h_ninf = ns["_bng_hill"](10.0, -2.0, float("-inf"), 4.0)
+    assert isinstance(h_ninf, float) and math.isnan(h_ninf)
+    assert ns["_bng_hill"](10.0, -2.0, 2000.0, 4.0) == 10.0
+    assert ns["_bng_hill"](10.0, -2.0, 2000.0, 1.0) == 0.0
 
 
 def test_pla_and_psa_reject_nan_propensities():
@@ -605,3 +611,175 @@ end model
     psa_model = _load_bngl(psa_hill_bngl)
     with pytest.raises(RuntimeError, match="non-finite"):
         psa_model.simulate(method="psa", t_end=1.0, n_steps=5)
+
+    # PSA Sat and MM must reject NaN parameters even when substrate is zero or Km < 0.
+    psa_sat_zero_bngl = """
+begin model
+begin parameters
+  vmax 0/0
+  km 2
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  A() -> 0 Sat(vmax, km)
+end reaction rules
+end model
+"""
+    with pytest.raises(RuntimeError, match="non-finite"):
+        _load_bngl(psa_sat_zero_bngl).simulate(method="psa", t_end=1.0, n_steps=5)
+
+    psa_mm_neg_km_bngl = """
+begin model
+begin parameters
+  kcat 0/0
+  km -5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 2
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  A() -> 0 MM(kcat, km)
+end reaction rules
+end model
+"""
+    with pytest.raises(RuntimeError, match="non-finite"):
+        _load_bngl(psa_mm_neg_km_bngl).simulate(method="psa", t_end=1.0, n_steps=5)
+
+
+def test_jax_ode_snapshot_ieee_builtins_and_traced_short_circuit():
+    """Snapshot evaluator follows IEEE-754 on domain/overflow/non-finite inputs and traced and/or works under jit/grad/vmap."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    jax.config.update("jax_enable_x64", True)
+
+    from bionetgen import jax_ode
+
+    def num(v: float) -> dict:
+        return {"kind": "number", "value": v}
+
+    def ev(node: dict) -> float:
+        return jax_ode._eval_snapshot_expr_f64(node, {}, {})
+
+    # IEEE-754 pow(NaN, 0) == 1.0 and pow(1.0, NaN) == 1.0
+    assert (
+        ev(
+            {
+                "kind": "binary",
+                "operator": "power",
+                "arguments": [num(math.nan), num(0.0)],
+            }
+        )
+        == 1.0
+    )
+    assert (
+        ev(
+            {
+                "kind": "binary",
+                "operator": "power",
+                "arguments": [num(1.0), num(math.nan)],
+            }
+        )
+        == 1.0
+    )
+
+    # modulo with non-finite lhs
+    assert math.isnan(
+        ev(
+            {
+                "kind": "binary",
+                "operator": "modulo",
+                "arguments": [num(math.inf), num(2.0)],
+            }
+        )
+    )
+
+    # floor/ceil/rint on inf/nan
+    assert math.isinf(
+        ev({"kind": "builtin_call", "builtin": "floor", "arguments": [num(math.inf)]})
+    )
+    assert math.isnan(
+        ev({"kind": "builtin_call", "builtin": "floor", "arguments": [num(math.nan)]})
+    )
+    assert math.isinf(
+        ev({"kind": "builtin_call", "builtin": "ceil", "arguments": [num(-math.inf)]})
+    )
+    assert math.isinf(
+        ev({"kind": "builtin_call", "builtin": "rint", "arguments": [num(math.inf)]})
+    )
+
+    # overflow & domain builtins
+    assert math.isinf(
+        ev({"kind": "builtin_call", "builtin": "exp", "arguments": [num(1000.0)]})
+    )
+    assert math.isinf(
+        ev({"kind": "builtin_call", "builtin": "cosh", "arguments": [num(1000.0)]})
+    )
+    sinh_neg = ev(
+        {"kind": "builtin_call", "builtin": "sinh", "arguments": [num(-1000.0)]}
+    )
+    assert math.isinf(sinh_neg) and sinh_neg < 0.0
+    for log_fn in ("ln", "log10", "log2"):
+        res0 = ev({"kind": "builtin_call", "builtin": log_fn, "arguments": [num(0.0)]})
+        assert math.isinf(res0) and res0 < 0.0
+        assert math.isnan(
+            ev({"kind": "builtin_call", "builtin": log_fn, "arguments": [num(-1.0)]})
+        )
+    assert math.isnan(
+        ev({"kind": "builtin_call", "builtin": "sqrt", "arguments": [num(-1.0)]})
+    )
+    for inv_fn, bad in (("acos", 2.0), ("asin", 2.0), ("acosh", 0.5), ("atanh", 2.0)):
+        assert math.isnan(
+            ev({"kind": "builtin_call", "builtin": inv_fn, "arguments": [num(bad)]})
+        )
+    assert math.isinf(
+        ev({"kind": "builtin_call", "builtin": "atanh", "arguments": [num(1.0)]})
+    )
+    atanh_neg1 = ev(
+        {"kind": "builtin_call", "builtin": "atanh", "arguments": [num(-1.0)]}
+    )
+    assert math.isinf(atanh_neg1) and atanh_neg1 < 0.0
+
+    # Traced and/or under jit, grad, vmap
+    and_node = {
+        "kind": "binary",
+        "operator": "and",
+        "arguments": [
+            {"kind": "parameter_ref", "symbol": {"index": 0}},
+            {
+                "kind": "builtin_call",
+                "builtin": "ln",
+                "arguments": [{"kind": "parameter_ref", "symbol": {"index": 0}}],
+            },
+        ],
+    }
+
+    def eval_and(x):
+        return jax_ode._eval_expr(
+            and_node,
+            jnp.asarray(0.0, dtype=jnp.float64),
+            jnp.array([x], dtype=jnp.float64),
+            jnp.zeros((0,), dtype=jnp.float64),
+            {},
+            {},
+            {},
+            jnp.float64,
+        )
+
+    assert float(jax.jit(eval_and)(jnp.asarray(0.0, dtype=jnp.float64))) == 0.0
+    assert float(jax.grad(eval_and)(jnp.asarray(0.0, dtype=jnp.float64))) == 0.0
+    vmapped = jax.vmap(eval_and)(jnp.array([0.0, 2.0], dtype=jnp.float64))
+    assert list(map(float, vmapped)) == [0.0, 1.0]

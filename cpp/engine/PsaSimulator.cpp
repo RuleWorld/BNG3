@@ -1356,10 +1356,17 @@ double computeScaledTypedPropensity(
         } else {
             const std::size_t nDenom = std::min(args.size() - 1, nReactants);
             double rate = statFactor * args[0];
+            if (!std::isfinite(rate)) {
+                throw std::runtime_error("PSA produced a non-finite typed reaction propensity");
+            }
             for (std::size_t i = 0; i < nDenom; ++i) {
                 const double x = state[reactants[i]];
                 const double n = reactantOffsets[i];
-                const double eff = std::max(0.0, x - scaling * n);
+                const double rawEff = x - scaling * n;
+                if (!std::isfinite(rawEff) || std::isnan(args[i + 1])) {
+                    throw std::runtime_error("PSA produced a non-finite typed reaction propensity");
+                }
+                const double eff = (rawEff < 0.0) ? 0.0 : rawEff;
                 if (eff <= 0.0) return 0.0;
                 if (n == 0.0) {
                     if (args[i + 1] == 0.0) continue;
@@ -1375,7 +1382,11 @@ double computeScaledTypedPropensity(
             for (std::size_t i = nDenom; i < nReactants; ++i) {
                 const double x = state[reactants[i]];
                 const double n = reactantOffsets[i];
-                rate *= std::max(0.0, x - scaling * n);
+                const double rawEff = x - scaling * n;
+                if (!std::isfinite(rawEff)) {
+                    throw std::runtime_error("PSA produced a non-finite typed reaction propensity");
+                }
+                rate *= (rawEff < 0.0) ? 0.0 : rawEff;
             }
             unscaled = rate;
         }
@@ -1411,6 +1422,9 @@ double computeScaledTypedPropensity(
             for (std::size_t i = 1; i < nReactants; ++i) {
                 et += state[reactants[i]];
             }
+            if (std::isnan(kcat) || std::isnan(km) || !std::isfinite(st) || !std::isfinite(et)) {
+                throw std::runtime_error("PSA produced a non-finite typed reaction propensity");
+            }
             if (st <= 0.0 || et <= 0.0) return 0.0;
             for (std::size_t i = 0; i < nReactants; ++i) {
                 if (reactants[i] < fixedSpecies.size() && fixedSpecies[reactants[i]] != 0u) continue;
@@ -1422,6 +1436,9 @@ double computeScaledTypedPropensity(
             const double kcat = args[0];
             const double km = args[1];
             const double st = state[reactants[0]];
+            if (std::isnan(kcat) || std::isnan(km) || !std::isfinite(st)) {
+                throw std::runtime_error("PSA produced a non-finite typed reaction propensity");
+            }
             if (km < 0.0 && st <= -km) return 0.0;
             unscaled = statFactor * ast::builtins::evaluateSaturation(kcat, km, st);
         }
@@ -1457,7 +1474,11 @@ double computeScaledTypedPropensity(
         if (!hasExplicitSubstrate) {
             for (std::size_t i = 1; i < nReactants; ++i) {
                 const double n = reactantOffsets[i];
-                rate *= std::max(0.0, state[reactants[i]] - scaling * n);
+                const double rawEff = state[reactants[i]] - scaling * n;
+                if (!std::isfinite(rawEff)) {
+                    throw std::runtime_error("PSA produced a non-finite typed reaction propensity");
+                }
+                rate *= (rawEff < 0.0) ? 0.0 : rawEff;
             }
         }
         unscaled = rate;

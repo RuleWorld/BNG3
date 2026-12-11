@@ -247,8 +247,6 @@ def _eval_snapshot_expr_f64(
                 return math.copysign(math.inf, lhs) * math.copysign(1.0, rhs)
             return lhs / rhs
         if op in ("^", "**", "power"):
-            if math.isnan(lhs) or math.isnan(rhs):
-                return math.nan
             if lhs == 0.0 and rhs < 0.0:
                 odd_int = (
                     math.isfinite(rhs)
@@ -284,7 +282,7 @@ def _eval_snapshot_expr_f64(
         if op == "xor":
             return 1.0 if (_is_truthy_f64(lhs) != _is_truthy_f64(rhs)) else 0.0
         if op == "modulo":
-            if rhs == 0.0:
+            if not math.isfinite(lhs) or math.isnan(rhs) or rhs == 0.0:
                 return math.nan
             return math.fmod(lhs, rhs)
         raise ValueError(f"unsupported binary op {op!r}")
@@ -313,37 +311,73 @@ def _eval_snapshot_expr_f64(
         if builtin == "abs":
             return abs(args[0])
         if builtin == "acos":
-            return math.acos(args[0])
+            try:
+                return math.acos(args[0])
+            except ValueError:
+                return math.nan
         if builtin == "acosh":
-            return math.acosh(args[0])
+            try:
+                return math.acosh(args[0])
+            except ValueError:
+                return math.nan
         if builtin == "asin":
-            return math.asin(args[0])
+            try:
+                return math.asin(args[0])
+            except ValueError:
+                return math.nan
         if builtin == "asinh":
             return math.asinh(args[0])
         if builtin == "atan":
             return math.atan(args[0])
         if builtin == "atanh":
-            return math.atanh(args[0])
+            x = args[0]
+            if x == 1.0:
+                return math.inf
+            if x == -1.0:
+                return -math.inf
+            try:
+                return math.atanh(x)
+            except ValueError:
+                return math.nan
         if builtin == "ceil":
-            return float(math.ceil(args[0]))
+            return float(math.ceil(args[0])) if math.isfinite(args[0]) else args[0]
         if builtin == "cos":
             return math.cos(args[0])
         if builtin == "cosh":
-            return math.cosh(args[0])
+            try:
+                return math.cosh(args[0])
+            except OverflowError:
+                return math.inf
         if builtin == "e":
             return math.e
         if builtin == "exp":
-            return math.exp(args[0])
+            try:
+                return math.exp(args[0])
+            except OverflowError:
+                return math.inf
         if builtin == "floor":
-            return float(math.floor(args[0]))
-        if builtin == "if":
-            return args[1] if _is_truthy_f64(args[0]) else args[2]
+            return float(math.floor(args[0])) if math.isfinite(args[0]) else args[0]
         if builtin == "ln":
-            return math.log(args[0])
+            x = args[0]
+            if x == 0.0:
+                return -math.inf
+            if x < 0.0:
+                return math.nan
+            return math.log(x)
         if builtin == "log10":
-            return math.log10(args[0])
+            x = args[0]
+            if x == 0.0:
+                return -math.inf
+            if x < 0.0:
+                return math.nan
+            return math.log10(x)
         if builtin == "log2":
-            return math.log2(args[0])
+            x = args[0]
+            if x == 0.0:
+                return -math.inf
+            if x < 0.0:
+                return math.nan
+            return math.log2(x)
         if builtin == "max":
             return math.nan if any(math.isnan(v) for v in args) else max(args)
         if builtin == "min":
@@ -367,7 +401,8 @@ def _eval_snapshot_expr_f64(
                 return math.nan
             return math.fmod(a, b)
         if builtin == "rint":
-            return float(math.floor(args[0] + 0.5))
+            x = args[0]
+            return float(math.floor(x + 0.5)) if math.isfinite(x) else x
         if builtin == "sign":
             if math.isnan(args[0]):
                 return math.nan
@@ -375,9 +410,13 @@ def _eval_snapshot_expr_f64(
         if builtin == "sin":
             return math.sin(args[0])
         if builtin == "sinh":
-            return math.sinh(args[0])
+            try:
+                return math.sinh(args[0])
+            except OverflowError:
+                return math.copysign(math.inf, args[0])
         if builtin == "sqrt":
-            return math.sqrt(args[0])
+            x = args[0]
+            return math.nan if x < 0.0 else math.sqrt(x)
         if builtin == "tan":
             return math.tan(args[0])
         if builtin == "tanh":

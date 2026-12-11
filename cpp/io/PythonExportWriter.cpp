@@ -904,10 +904,18 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
            << "        if n == 0.0:\n"
            << "            return 0.5 * vmax\n"
            << "        return 0.0\n"
-           << "    if n != math.floor(n):\n"
+           << "    if not math.isfinite(n) or n != math.floor(n):\n"
            << "        return float('nan')\n"
-           << "    sn = s ** n\n"
-           << "    den = (kh ** n) + sn\n"
+           << "    try:\n"
+           << "        sn = math.pow(s, n)\n"
+           << "        khn = math.pow(kh, n)\n"
+           << "    except OverflowError:\n"
+           << "        if abs(s) > abs(kh):\n"
+           << "            return vmax if n > 0.0 else 0.0\n"
+           << "        if abs(s) < abs(kh):\n"
+           << "            return 0.0 if n > 0.0 else vmax\n"
+           << "        return float('nan')\n"
+           << "    den = khn + sn\n"
            << "    return (vmax * sn / den) if den != 0.0 else 0.0\n\n";
     }
 
