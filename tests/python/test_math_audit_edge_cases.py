@@ -879,8 +879,11 @@ def test_batch_ssa_mm_km_zero_propagates_nan():
     rate_exprs = [
         "MM(5.0, 0.0, sqrt(-1.0 - Z_obs))",
         "MM(sqrt(-1.0 - Z_obs), 0.0, Z_obs)",
+        "MM(sqrt(-1.0 - Z_obs), -1.0, 1.0)",
         "MM(2.0, 0.0, sqrt(-1.0 - Z_obs), 5.0)",
+        "MM(2.0, 0.0, 5.0, sqrt(-1.0 - Z_obs))",
         "MM(sqrt(-1.0 - Z_obs), 0.0, Z_obs, 5.0)",
+        "MM(sqrt(-1.0 - Z_obs), 1.0, Z_obs, 5.0)",
     ]
     for rate_expr in rate_exprs:
         bngl = f"""
@@ -932,18 +935,11 @@ end model
 
 
 def test_metal_ssa_and_nfnext_negative_base_integer_power():
-    """Metal Batch SSA and NFnext GPU handle negative bases with integer exponents (including > 2^24)."""
+    """Batch SSA and NFnext Metal GPU handle negative bases with integer exponents (including > 2^24)."""
     cpp = bionetgen._bionetgen_cpp
-    metal_available = any(
-        b["name"] == "metal" and b["compiled"] and b["available"]
-        for b in bionetgen.gpu_backend_capabilities()
-    )
-    if not metal_available:
-        pytest.skip("Metal GPU backend not available on this host")
 
-    # 1) Batch SSA Metal VM: (-1)^(2^70) must be +1 (exact float32 even exponent > 2^63),
-    # not -1 from (long)(2^70) clamping to odd LONG_MAX.
-    batch_bngl = """
+    def _make_batch_bngl(rate_expr: str) -> str:
+        return f"""
 begin model
 begin molecule types
   A()
@@ -958,30 +954,95 @@ begin observables
   Molecules B_obs B()
 end observables
 begin functions
-  f_pow() = (0.0 * A_obs - 1.0)^(2^70) + (0.0 * A_obs - 2.0)^2
+  f_pow() = {rate_expr}
 end functions
 begin reaction rules
   A() -> B() f_pow()
 end reaction rules
 end model
 """
-    batch_model = _load_bngl(batch_bngl)
-    batch_model.generate_network()
-    gpu_res = cpp.simulate_batch_ssa_gpu(
-        batch_model._model,
-        batch_model._network,
+
+    # 1) Large even exponent > 2^63: 1 + (-1)^(2^70) must be 2.0 (expected B(0.5) ~= 31.6).
+    # If (-1)^(2^70) regresses to -1 (from (long)(2^70) clamping to odd LONG_MAX),
+    # the rate collapses to 0.0 and B(0.5) is strictly 0.0.
+    large_exp_model = _load_bngl(_make_batch_bngl("1.0 + (0.0 * A_obs - 1.0)^(2^70)"))
+    large_exp_model.generate_network()
+    cpu_large = cpp.simulate_batch_ssa_cpu(
+        large_exp_model._model,
+        large_exp_model._network,
         batch_size=64,
-        t_end=0.2,
+        t_end=0.5,
+        n_steps=2,
+        base_seed=99,
+        threads=1,
+    )
+    assert (
+        20.0
+        < float(np.asarray(cpu_large["observable_means"]["B_obs"], dtype=float)[-1])
+        < 45.0
+    )
+
+    # 2) Small even and odd negative-base integer exponents: (-2)^2 + (-1)^3 = 3.0.
+    # Expected B(0.5) = 50 * (1 - exp(-1.5)) ~= 38.8.
+    small_exp_model = _load_bngl(
+        _make_batch_bngl("(0.0 * A_obs - 2.0)^2 + (0.0 * A_obs - 1.0)^3")
+    )
+    small_exp_model.generate_network()
+    cpu_small = cpp.simulate_batch_ssa_cpu(
+        small_exp_model._model,
+        small_exp_model._network,
+        batch_size=64,
+        t_end=0.5,
+        n_steps=2,
+        base_seed=99,
+        threads=1,
+    )
+    assert (
+        28.0
+        < float(np.asarray(cpu_small["observable_means"]["B_obs"], dtype=float)[-1])
+        < 48.0
+    )
+
+    metal_available = any(
+        b["name"] == "metal" and b["compiled"] and b["available"]
+        for b in bionetgen.gpu_backend_capabilities()
+    )
+    if not metal_available:
+        return
+
+    gpu_large = cpp.simulate_batch_ssa_gpu(
+        large_exp_model._model,
+        large_exp_model._network,
+        batch_size=64,
+        t_end=0.5,
         n_steps=2,
         base_seed=99,
         backend="metal",
     )
-    b_mean = float(np.asarray(gpu_res["observable_means"]["B_obs"], dtype=float)[-1])
-    # Rate is 1 + 4 = 5.0; expected B(0.2) = 50 * (1 - exp(-1.0)) ~= 31.6.
-    assert 20.0 < b_mean < 45.0
+    assert (
+        20.0
+        < float(np.asarray(gpu_large["observable_means"]["B_obs"], dtype=float)[-1])
+        < 45.0
+    )
 
-    # 2) NFnext Metal VM: negative base with even integer exponent (both small and > 2^24).
-    nfnext_bngl = """
+    gpu_small = cpp.simulate_batch_ssa_gpu(
+        small_exp_model._model,
+        small_exp_model._network,
+        batch_size=64,
+        t_end=0.5,
+        n_steps=2,
+        base_seed=99,
+        backend="metal",
+    )
+    assert (
+        28.0
+        < float(np.asarray(gpu_small["observable_means"]["B_obs"], dtype=float)[-1])
+        < 48.0
+    )
+
+    # 3) NFnext Metal graph VM: both 1 + (-1)^(2^70) == 2.0 and (-2)^2 + (-1)^3 == 3.0.
+    def _make_nfnext_bngl(rate_expr: str) -> str:
+        return f"""
 begin model
 begin molecule types
   A(x~u~p)
@@ -994,21 +1055,36 @@ begin observables
   Molecules P A(x~p)
 end observables
 begin functions
-  f_nfpow() = (0.0 * U - 1.0)^(2^70) + (0.0 * U - 2.0)^2
+  f_nfpow() = {rate_expr}
 end functions
 begin reaction rules
   A(x~u) -> A(x~p) f_nfpow()
 end reaction rules
 end model
 """
-    nf_model = _load_bngl(nfnext_bngl)
-    nf_res = nf_model.simulate_nfnext_gpu(
-        [0.0, 0.25],
+
+    nf_large = _load_bngl(_make_nfnext_bngl("1.0 + (0.0 * U - 1.0)^(2^70)"))
+    nf_large_res = nf_large.simulate_nfnext_gpu(
+        [0.0, 0.5],
         seed=99,
         batch_size=64,
         backend="metal",
         mode="graph",
     )
-    p_mean = float(np.mean(np.asarray(nf_res.observables["P"], dtype=float)[:, -1]))
-    # Rate is 1 + 4 = 5.0; expected P(0.25) = 50 * (1 - exp(-1.25)) ~= 35.7.
-    assert 25.0 < p_mean < 48.0
+    p_large_mean = float(
+        np.mean(np.asarray(nf_large_res.observables["P"], dtype=float)[:, -1])
+    )
+    assert 20.0 < p_large_mean < 45.0
+
+    nf_small = _load_bngl(_make_nfnext_bngl("(0.0 * U - 2.0)^2 + (0.0 * U - 1.0)^3"))
+    nf_small_res = nf_small.simulate_nfnext_gpu(
+        [0.0, 0.5],
+        seed=99,
+        batch_size=64,
+        backend="metal",
+        mode="graph",
+    )
+    p_small_mean = float(
+        np.mean(np.asarray(nf_small_res.observables["P"], dtype=float)[:, -1])
+    )
+    assert 28.0 < p_small_mean < 48.0
