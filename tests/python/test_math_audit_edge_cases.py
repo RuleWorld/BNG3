@@ -783,3 +783,232 @@ def test_jax_ode_snapshot_ieee_builtins_and_traced_short_circuit():
     assert float(jax.grad(eval_and)(jnp.asarray(0.0, dtype=jnp.float64))) == 0.0
     vmapped = jax.vmap(eval_and)(jnp.array([0.0, 2.0], dtype=jnp.float64))
     assert list(map(float, vmapped)) == [0.0, 1.0]
+
+
+def test_export_writers_quotient_large_tie_correction(tmp_path, monkeypatch):
+    """Python, C++, MEX, and MATLAB writers implement q > 2^53 tie-correction in quotient()."""
+    from fractions import Fraction
+
+    bngl = """
+begin model
+begin parameters
+  k 3.0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin functions
+  f_q() = quotient(A_obs, k)
+end functions
+begin reaction rules
+  A() -> 0 f_q()
+end reaction rules
+end model
+generate_network({overwrite=>1})
+writeCPPfile({overwrite=>1})
+writeCPYfile({overwrite=>1,t_start=>0,t_end=>1,n_steps=>5})
+"""
+    bngl_path = tmp_path / "quotient_tie.bngl"
+    bngl_path.write_text(bngl, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    model = bionetgen.load(bngl_path)
+    model.execute()
+
+    # Python writer: inspect and execute _bng_quotient on tie-correction cases above 2^53.
+    py_files = list(tmp_path.glob("*.py"))
+    assert py_files, "writeCPYfile did not produce a Python file"
+    py_src = py_files[0].read_text(encoding="utf-8")
+    assert "math.frexp" in py_src
+    assert "math.ldexp" in py_src
+
+    ns: dict[str, object] = {}
+    exec(py_src, ns)
+    py_quotient = ns["_bng_quotient"]
+    assert callable(py_quotient)
+
+    # Exact (3 * 2^53 + 4) / 3 = 2^53 + 4/3 -> exact trunc = 2^53 + 1,
+    # which rounds-to-nearest-even to 2^53 (while trunc(a / b) overshoots to 2^53 + 2).
+    tie_cases = [
+        (3.0 * (2**53) + 4.0, 3.0),
+        (-(3.0 * (2**53) + 4.0), 3.0),
+        (3.0 * (2**53) + 4.0, -3.0),
+        (3.0 * (2**53) + 8.0, 3.0),
+        (3.0 * (2**54) + 8.0, 3.0),
+    ]
+    for a, b in tie_cases:
+        expected = float(math.trunc(Fraction(a) / Fraction(b)))
+        got = py_quotient(a, b)
+        assert got == expected, f"_bng_quotient({a!r}, {b!r}) = {got!r} != {expected!r}"
+
+    # C++ writer
+    cpp_files = list(tmp_path.glob("*.cpp")) + list(tmp_path.glob("*.h"))
+    assert cpp_files, "writeCPPfile did not produce C++ files"
+    cpp_src = "\n".join(p.read_text(encoding="utf-8") for p in cpp_files)
+    assert "ilogb(q) - 52" in cpp_src
+    assert "ldexp(divisor, shift)" in cpp_src
+
+    # MEX writer
+    model.generate_network()
+    mex_src = bionetgen._bionetgen_cpp.io.write_mex_string(model._model, model._network)
+    assert "ilogb(q) - 52" in mex_src
+    assert "ldexp(divisor, shift)" in mex_src
+
+    # MATLAB writer
+    m_path = tmp_path / "quotient_tie.m"
+    bionetgen._bionetgen_cpp.io.write_matlab(model._model, model._network, str(m_path))
+    m_src = m_path.read_text(encoding="utf-8")
+    assert "log2(q)" in m_src
+    assert "pow2(divisor, shift)" in m_src
+
+
+def test_batch_ssa_mm_km_zero_propagates_nan():
+    """Batch SSA 3-arg and 4-arg MM with Km == 0 must fail closed on NaN instead of returning 0."""
+    cpp = bionetgen._bionetgen_cpp
+    gpu_backend = cpp.default_gpu_backend()
+    backends = ["cpu"]
+    if gpu_backend in {"metal", "cuda"}:
+        backends.append(gpu_backend)
+
+    # Runtime-evaluated NaN via sqrt(-1 - Z_obs) avoids compile-time constant folding.
+    rate_exprs = [
+        "MM(5.0, 0.0, sqrt(-1.0 - Z_obs))",
+        "MM(sqrt(-1.0 - Z_obs), 0.0, Z_obs)",
+        "MM(2.0, 0.0, sqrt(-1.0 - Z_obs), 5.0)",
+        "MM(sqrt(-1.0 - Z_obs), 0.0, Z_obs, 5.0)",
+    ]
+    for rate_expr in rate_exprs:
+        bngl = f"""
+begin model
+begin molecule types
+  A()
+  Z()
+end molecule types
+begin seed species
+  A() 10
+  Z() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules Z_obs Z()
+end observables
+begin functions
+  f_mm() = {rate_expr}
+end functions
+begin reaction rules
+  A() -> 0 f_mm()
+end reaction rules
+end model
+"""
+        model = _load_bngl(bngl)
+        model.generate_network()
+        for backend in backends:
+            with pytest.raises(RuntimeError):
+                if backend == "cpu":
+                    cpp.simulate_batch_ssa_cpu(
+                        model._model,
+                        model._network,
+                        batch_size=4,
+                        t_end=0.5,
+                        n_steps=2,
+                        base_seed=11,
+                        threads=1,
+                    )
+                else:
+                    cpp.simulate_batch_ssa_gpu(
+                        model._model,
+                        model._network,
+                        batch_size=4,
+                        t_end=0.5,
+                        n_steps=2,
+                        base_seed=11,
+                        backend=backend,
+                    )
+
+
+def test_metal_ssa_and_nfnext_negative_base_integer_power():
+    """Metal Batch SSA and NFnext GPU handle negative bases with integer exponents (including > 2^24)."""
+    cpp = bionetgen._bionetgen_cpp
+    metal_available = any(
+        b["name"] == "metal" and b["compiled"] and b["available"]
+        for b in bionetgen.gpu_backend_capabilities()
+    )
+    if not metal_available:
+        pytest.skip("Metal GPU backend not available on this host")
+
+    # 1) Batch SSA Metal VM: (-1)^(2^70) must be +1 (exact float32 even exponent > 2^63),
+    # not -1 from (long)(2^70) clamping to odd LONG_MAX.
+    batch_bngl = """
+begin model
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 50
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin functions
+  f_pow() = (0.0 * A_obs - 1.0)^(2^70) + (0.0 * A_obs - 2.0)^2
+end functions
+begin reaction rules
+  A() -> B() f_pow()
+end reaction rules
+end model
+"""
+    batch_model = _load_bngl(batch_bngl)
+    batch_model.generate_network()
+    gpu_res = cpp.simulate_batch_ssa_gpu(
+        batch_model._model,
+        batch_model._network,
+        batch_size=64,
+        t_end=0.2,
+        n_steps=2,
+        base_seed=99,
+        backend="metal",
+    )
+    b_mean = float(np.asarray(gpu_res["observable_means"]["B_obs"], dtype=float)[-1])
+    # Rate is 1 + 4 = 5.0; expected B(0.2) = 50 * (1 - exp(-1.0)) ~= 31.6.
+    assert 20.0 < b_mean < 45.0
+
+    # 2) NFnext Metal VM: negative base with even integer exponent (both small and > 2^24).
+    nfnext_bngl = """
+begin model
+begin molecule types
+  A(x~u~p)
+end molecule types
+begin seed species
+  A(x~u) 50
+end seed species
+begin observables
+  Molecules U A(x~u)
+  Molecules P A(x~p)
+end observables
+begin functions
+  f_nfpow() = (0.0 * U - 1.0)^(2^70) + (0.0 * U - 2.0)^2
+end functions
+begin reaction rules
+  A(x~u) -> A(x~p) f_nfpow()
+end reaction rules
+end model
+"""
+    nf_model = _load_bngl(nfnext_bngl)
+    nf_res = nf_model.simulate_nfnext_gpu(
+        [0.0, 0.25],
+        seed=99,
+        batch_size=64,
+        backend="metal",
+        mode="graph",
+    )
+    p_mean = float(np.mean(np.asarray(nf_res.observables["P"], dtype=float)[:, -1]))
+    # Rate is 1 + 4 = 5.0; expected P(0.25) = 50 * (1 - exp(-1.25)) ~= 35.7.
+    assert 25.0 < p_mean < 48.0
