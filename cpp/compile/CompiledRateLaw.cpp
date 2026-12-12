@@ -768,9 +768,30 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         }
         case BuiltinFunction::Avg: {
             if (arguments.empty()) return 0.0;
-            double s = 0.0;
-            for (std::size_t i = 0; i < arguments.size(); ++i) s += evalArg(i);
-            return s / static_cast<double>(arguments.size());
+            const double count = static_cast<double>(arguments.size());
+            std::vector<double> values;
+            values.reserve(arguments.size());
+            double sum = 0.0;
+            bool allFinite = true;
+            for (std::size_t i = 0; i < arguments.size(); ++i) {
+                const double v = evalArg(i);
+                if (!std::isfinite(v)) allFinite = false;
+                values.push_back(v);
+                sum += v;
+            }
+            if (!std::isfinite(sum)) {
+                double halfScaledSum = 0.0;
+                for (const double v : values) {
+                    halfScaledSum += (v * 0.5) / count;
+                }
+                const double result = halfScaledSum * 2.0;
+                if (allFinite && !std::isfinite(result)) {
+                    return std::copysign(
+                        std::numeric_limits<double>::max(), halfScaledSum);
+                }
+                return result;
+            }
+            return sum / count;
         }
         case BuiltinFunction::Tan:
             return std::tan(evalArg(0));
@@ -851,8 +872,15 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
                 const std::size_t right = static_cast<std::size_t>(upper - tableX.begin());
                 const std::size_t left = right - 1;
                 if (tableMethod == "step" || tableX[right] == tableX[left]) return tableY[left];
-                const double fraction = (counter - tableX[left]) / (tableX[right] - tableX[left]);
-                return tableY[left] + fraction * (tableY[right] - tableY[left]);
+                const double x0 = tableX[left];
+                const double x1 = tableX[right];
+                const double dx = x1 - x0;
+                const double fraction = std::isfinite(dx)
+                    ? ((counter - x0) / dx)
+                    : ((counter * 0.5 - x0 * 0.5) / (x1 * 0.5 - x0 * 0.5));
+                if (fraction <= 0.0 || tableY[left] == tableY[right]) return tableY[left];
+                if (fraction >= 1.0) return tableY[right];
+                return (1.0 - fraction) * tableY[left] + fraction * tableY[right];
             }
             if (!tableFile.empty()) {
                 const std::string key = tableFileKey(tableFile, tableMethod);
@@ -918,8 +946,15 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             const std::size_t right = static_cast<std::size_t>(upper - tableX.begin());
             const std::size_t left = right - 1;
             if (tableMethod == "step" || tableX[right] == tableX[left]) return tableY[left];
-            const double fraction = (counter - tableX[left]) / (tableX[right] - tableX[left]);
-            return tableY[left] + fraction * (tableY[right] - tableY[left]);
+            const double x0 = tableX[left];
+            const double x1 = tableX[right];
+            const double dx = x1 - x0;
+            const double fraction = std::isfinite(dx)
+                ? ((counter - x0) / dx)
+                : ((counter * 0.5 - x0 * 0.5) / (x1 * 0.5 - x0 * 0.5));
+            if (fraction <= 0.0 || tableY[left] == tableY[right]) return tableY[left];
+            if (fraction >= 1.0) return tableY[right];
+            return (1.0 - fraction) * tableY[left] + fraction * tableY[right];
         }
         if (!tableFile.empty()) {
             const std::string key = tableFileKey(tableFile, tableMethod);

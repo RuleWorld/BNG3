@@ -5313,13 +5313,23 @@ std::vector<double> OdeIntegrator::outputTimes(const OdeOptions& options) const 
             std::to_string(kMaxOutputSteps) + ")");
     }
 
-    const double dt = (options.tEnd - options.tStart) /
-                      static_cast<double>(options.nSteps);
+    const double span = options.tEnd - options.tStart;
+    const double nStepsDouble = static_cast<double>(options.nSteps);
+    const double dt = span / nStepsDouble;
+    const bool finiteSpan = std::isfinite(span);
     std::vector<double> times;
     times.reserve(options.nSteps + 1);
     for (std::size_t step = 0; step <= options.nSteps; ++step) {
-        times.push_back(step == options.nSteps ? options.tEnd
-                                               : options.tStart + step * dt);
+        if (step == 0) {
+            times.push_back(options.tStart);
+        } else if (step == options.nSteps) {
+            times.push_back(options.tEnd);
+        } else if (finiteSpan) {
+            times.push_back(options.tStart + static_cast<double>(step) * dt);
+        } else {
+            const double frac = static_cast<double>(step) / nStepsDouble;
+            times.push_back((1.0 - frac) * options.tStart + frac * options.tEnd);
+        }
     }
     return times;
 }
@@ -5418,12 +5428,24 @@ bool OdeIntegrator::steadyStateReached(
         derivs(time, state.data(), derivatives.data());
         derivPtr = derivatives.data();
     }
-    double sumSq = 0.0;
+    double maxAbs = 0.0;
     for (std::size_t i = 0; i < nSpecies_; ++i) {
         const double derivative = derivPtr[i];
-        sumSq += derivative * derivative;
+        if (!std::isfinite(derivative)) {
+            return false;
+        }
+        maxAbs = std::max(maxAbs, std::abs(derivative));
     }
-    const double dx = std::sqrt(sumSq) / static_cast<double>(nSpecies_);
+    if (maxAbs == 0.0) {
+        return 0.0 < options.steadyStateTol;
+    }
+    double scaledSumSq = 0.0;
+    for (std::size_t i = 0; i < nSpecies_; ++i) {
+        const double scaled = derivPtr[i] / maxAbs;
+        scaledSumSq += scaled * scaled;
+    }
+    const double dx =
+        maxAbs * (std::sqrt(scaledSumSq) / static_cast<double>(nSpecies_));
     return dx < options.steadyStateTol;
 }
 
@@ -5963,8 +5985,18 @@ double drawSbmlDistribution(const std::string& name,
         if (!(args[0] < args[1])) {
             throw std::runtime_error("SBML uniform minimum must be less than maximum");
         }
-        std::uniform_real_distribution<double> distribution(args[0], args[1]);
-        return distribution(rng);
+        const double span = args[1] - args[0];
+        if (std::isfinite(span)) {
+            std::uniform_real_distribution<double> distribution(args[0], args[1]);
+            return distribution(rng);
+        }
+        std::uniform_real_distribution<double> unitDist(0.0, 1.0);
+        const double u = unitDist(rng);
+        // Since args[1] - args[0] overflowed while both endpoints are finite,
+        // args[0] < 0 < args[1], so the two terms have opposite signs and the
+        // convex combination cannot overflow.
+        const double draw = (1.0 - u) * args[0] + u * args[1];
+        return draw >= args[1] ? std::nextafter(args[1], args[0]) : draw;
     }
     if (name == "distrib_bernoulli") {
         requireCount({1});
@@ -6143,7 +6175,9 @@ double OdeIntegrator::eventAssignmentValue(const ast::Expression& expression,
             // branches would consume unused distribution draws and change
             // subsequent event values even when the condition selects a constant.
             const auto condition = sampleDraws(args[0]);
-            return sampleDraws(args[eventValue(condition, time, state) != 0.0 ? 1 : 2]);
+            const double condValue = eventValue(condition, time, state);
+            const bool condTruthy = (condValue != 0.0 && !std::isnan(condValue));
+            return sampleDraws(args[condTruthy ? 1 : 2]);
         }
         if (current.kind() == ast::ExpressionKind::Function &&
             current.name().rfind("distrib_", 0) == 0) {
@@ -12339,6 +12373,10 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             break;
         }
         double nextReactionLocal = std::numeric_limits<double>::infinity();
+        if (!std::isfinite(totalPropensity)) {
+            throw std::runtime_error(
+                "SSA total propensity overflowed finite range");
+        }
         if (tau < horizon && totalPropensity > 0.0) {
             if (session) {
                 if (!session->ssaHazardInitialized) {

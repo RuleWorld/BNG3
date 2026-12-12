@@ -181,6 +181,30 @@ class SensitivityResult:
         return fig, ax
 
 
+def _relative_central_sensitivity(
+    nominal_param: float,
+    nominal_value: float,
+    plus_value: float,
+    minus_value: float,
+    delta_f: float,
+) -> float:
+    """Compute scale-invariant log-sensitivity ((plus - minus) / y0) / (2 * delta)."""
+    y0 = float(nominal_value)
+    plus_f = float(plus_value)
+    minus_f = float(minus_value)
+    if (
+        nominal_param == 0.0
+        or y0 == 0.0
+        or not math.isfinite(y0)
+        or not math.isfinite(plus_f)
+        or not math.isfinite(minus_f)
+    ):
+        return np.nan
+    diff = plus_f - minus_f
+    rel_diff = diff / y0 if math.isfinite(diff) else (plus_f / y0 - minus_f / y0)
+    return rel_diff / (2.0 * delta_f)
+
+
 def _worker_sensitivity_single(payload):
     source_path, updates, sim_kwargs = payload
     return _worker_scan_single((source_path, updates, sim_kwargs))
@@ -338,18 +362,15 @@ def sensitivity_analysis(
                 sim_kwargs,
             )
             for observable_index, nominal_value in enumerate(eval_base):
-                denom = 2.0 * delta_f * float(nominal_value)
-                if (
-                    nominal_value == 0.0
-                    or nominal == 0.0
-                    or not math.isfinite(denom)
-                    or denom == 0.0
-                ):
-                    matrix[parameter_index, observable_index] = np.nan
-                else:
-                    matrix[parameter_index, observable_index] = (
-                        plus_values[observable_index] - minus_values[observable_index]
-                    ) / denom
+                matrix[parameter_index, observable_index] = (
+                    _relative_central_sensitivity(
+                        float(nominal),
+                        float(nominal_value),
+                        float(plus_values[observable_index]),
+                        float(minus_values[observable_index]),
+                        delta_f,
+                    )
+                )
         return SensitivityResult(parameter_names, observable_names, matrix, baseline)
 
     for parameter_index, parameter_name in enumerate(parameter_names):
@@ -376,18 +397,13 @@ def sensitivity_analysis(
             sim_kwargs,
         )
         for observable_index, nominal_value in enumerate(eval_base):
-            denom = 2.0 * delta_f * float(nominal_value)
-            if (
-                nominal_value == 0.0
-                or nominal == 0.0
-                or not math.isfinite(denom)
-                or denom == 0.0
-            ):
-                matrix[parameter_index, observable_index] = np.nan
-            else:
-                matrix[parameter_index, observable_index] = (
-                    plus_values[observable_index] - minus_values[observable_index]
-                ) / denom
+            matrix[parameter_index, observable_index] = _relative_central_sensitivity(
+                float(nominal),
+                float(nominal_value),
+                float(plus_values[observable_index]),
+                float(minus_values[observable_index]),
+                delta_f,
+            )
 
     return SensitivityResult(parameter_names, observable_names, matrix, baseline)
 

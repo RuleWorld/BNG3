@@ -642,9 +642,9 @@ struct RunningMoments {
     }
 
     double standardDeviation() const {
-        return count > 0
-            ? std::sqrt(std::max(0.0, m2 / static_cast<double>(count)))
-            : 0.0;
+        if (count == 0) return 0.0;
+        if (std::isnan(m2)) return m2;
+        return std::sqrt(std::max(0.0, m2 / static_cast<double>(count)));
     }
 };
 

@@ -17,6 +17,9 @@
 #include <unordered_set>
 #include <vector>
 
+#include "compile/CompiledRateLaw.hpp"
+#include "compile/SymbolTable.hpp"
+#include "compile/energy/ThermodynamicConstraints.hpp"
 #include "engine/BatchSsa.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
@@ -390,4 +393,289 @@ end model
     }
     REQUIRE(factors.size() == 1);
     CHECK_THAT(factors.front(), Catch::Matchers::WithinRel(2.0, 1e-12));
+}
+
+TEST_CASE("CompiledRateLaw avg and TableFunction avoid wide-span overflow",
+          "[correctness][math]") {
+    compile::SymbolTable symbols;
+    compile::RateEvaluationContext ctx;
+    ctx.time = 1e308;
+
+    const auto avgExpr = ast::Expression::function(
+        "avg", {ast::Expression::identifier("time"), ast::Expression::identifier("time")});
+    const auto compiledAvg = compile::CompiledRateLaw::compile(avgExpr, symbols);
+    const double avgVal = compiledAvg.evaluate(ctx);
+    CHECK(std::isfinite(avgVal));
+    CHECK_THAT(avgVal, Catch::Matchers::WithinRel(1e308, 1e-12));
+
+    // Three copies of DBL_MAX overflow naive sum(v / 3) due to upward rounding.
+    const double dblMax = std::numeric_limits<double>::max();
+    const auto avgMax3 = ast::Expression::function(
+        "avg", {ast::Expression::number(dblMax),
+                ast::Expression::number(dblMax),
+                ast::Expression::number(dblMax)});
+    const double avgMax3Val = compile::CompiledRateLaw::compile(avgMax3, symbols).evaluate(ctx);
+    CHECK(std::isfinite(avgMax3Val));
+    CHECK_THAT(avgMax3Val, Catch::Matchers::WithinRel(dblMax, 1e-12));
+
+    // Finite prefix overflow before -inf must yield -inf, not NaN.
+    const auto avgFiniteInf = ast::Expression::function(
+        "avg", {ast::Expression::number(1e308),
+                ast::Expression::number(1e308),
+                ast::Expression::number(-std::numeric_limits<double>::infinity())});
+    const double avgFiniteInfVal =
+        compile::CompiledRateLaw::compile(avgFiniteInf, symbols).evaluate(ctx);
+    CHECK(std::isinf(avgFiniteInfVal));
+    CHECK(avgFiniteInfVal < 0.0);
+
+    const auto tfunExpr = ast::Expression::tableFunction(
+        {-1e308, 1e308}, {-1e308, 1e308}, "",
+        ast::Expression::identifier("time"), "linear");
+    const auto compiledTfun = compile::CompiledRateLaw::compile(tfunExpr, symbols);
+    ctx.time = 0.0;
+    const double midVal = compiledTfun.evaluate(ctx);
+    CHECK(std::isfinite(midVal));
+    CHECK_THAT(midVal, Catch::Matchers::WithinAbs(0.0, 1e-12));
+
+    ctx.time = -1e308;
+    CHECK_THAT(compiledTfun.evaluate(ctx), Catch::Matchers::WithinRel(-1e308, 1e-12));
+    ctx.time = 1e308;
+    CHECK_THAT(compiledTfun.evaluate(ctx), Catch::Matchers::WithinRel(1e308, 1e-12));
+}
+
+TEST_CASE("analyzeThermodynamics rejects overflowing tree edge residuals",
+          "[correctness][energy][math]") {
+    compile::energy::ThermodynamicGraph graph;
+    graph.addReversibleEdge("A", "B", 1e308, 0.0);
+    graph.addReversibleEdge("B", "C", 1e308, 0.0);
+    const auto analysis = compile::energy::analyzeThermodynamics(graph, 1e-9);
+    CHECK_FALSE(analysis.isEquilibriumCompatible);
+    CHECK_FALSE(std::isfinite(analysis.maxEdgeResidual));
+}
+
+TEST_CASE("SSA throws explicitly when total propensity overflows finite range",
+          "[correctness][ssa][math]") {
+    auto model = parse(R"(
+begin model
+begin parameters
+  k 1e308
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 1
+end seed species
+begin observables
+  Molecules Aobs A()
+end observables
+begin reaction rules
+  r1: A() -> B() k
+  r2: A() -> C() k
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    engine::OdeOptions opts;
+    opts.method = "ssa";
+    opts.tStart = 0.0;
+    opts.tEnd = 1.0;
+    opts.nSteps = 1;
+    opts.seed = 1;
+    REQUIRE_THROWS_WITH(
+        integrator.integrate(opts),
+        Catch::Matchers::ContainsSubstring("total propensity overflowed"));
+}
+
+TEST_CASE("steadyStateReached scales L2 derivative norm to avoid underflow",
+          "[correctness][ode][math]") {
+    auto model = parse(R"(
+begin model
+begin parameters
+  k 1e-200
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 1
+end seed species
+begin observables
+  Molecules Aobs A()
+end observables
+begin reaction rules
+  r1: 0 -> A() k
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    engine::OdeOptions opts;
+    opts.method = "euler";
+    opts.tStart = 0.0;
+    opts.tEnd = 2.0;
+    opts.nSteps = 2;
+    opts.steadyState = true;
+    opts.steadyStateTol = 1e-250;
+    const auto result = integrator.integrate(opts);
+    // |dy/dt| = 1e-200 >> steadyStateTol (1e-250); must not falsely stop at t=1.
+    REQUIRE(result.timePoints.size() == 3);
+    CHECK_THAT(result.timePoints.back(), Catch::Matchers::WithinAbs(2.0, 1e-12));
+
+    // 4 species each with derivative 1e308 => true dx = 5e307 < 1e308; must not
+    // overflow maxAbs * sqrt(4) to +inf before dividing by nSpecies.
+    auto modelLarge = parse(R"(
+begin model
+begin parameters
+  k 1e308
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+  D()
+end molecule types
+begin seed species
+  A() 1
+  B() 1
+  C() 1
+  D() 1
+end seed species
+begin observables
+  Molecules Aobs A()
+end observables
+begin reaction rules
+  r1: 0 -> A() k
+  r2: 0 -> B() k
+  r3: 0 -> C() k
+  r4: 0 -> D() k
+end reaction rules
+end model
+)");
+    REQUIRE(modelLarge != nullptr);
+    engine::NetworkGenerator genLarge(*modelLarge);
+    auto netLarge = genLarge.generateNative();
+    engine::OdeIntegrator intLarge(*modelLarge, netLarge);
+    engine::OdeOptions optsLarge;
+    optsLarge.method = "euler";
+    optsLarge.tStart = 0.0;
+    optsLarge.tEnd = 2e-308;
+    optsLarge.nSteps = 2;
+    optsLarge.steadyState = true;
+    optsLarge.steadyStateTol = 1e308;
+    const auto resLarge = intLarge.integrate(optsLarge);
+    // True dx = 5e307 < steadyStateTol (1e308), so it must stop at the first step.
+    REQUIRE(resLarge.timePoints.size() == 2);
+}
+
+TEST_CASE("eventAssignmentValue treats NaN if-condition as falsy and handles wide distrib_uniform",
+          "[correctness][events][math]") {
+    auto model = parse(R"(
+begin model
+begin parameters
+  p_if 0
+  p_uni 0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 1
+end seed species
+begin observables
+  Molecules Aobs A()
+end observables
+begin functions
+  f_if() = p_if
+  f_uni() = p_uni
+end functions
+begin reaction rules
+  r1: A() -> A() 0
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    model->setEventFormatVersion(1);
+    ast::Event evIf;
+    evIf.id = "ev_nan_if";
+    evIf.trigger = ast::Expression::binary(
+        ">=", ast::Expression::identifier("time"), ast::Expression::number(0.5));
+    evIf.assignments.push_back(ast::EventAssignment{
+        "p_if",
+        ast::Expression::function(
+            "if",
+            {ast::Expression::binary(
+                 ">",
+                 ast::Expression::function("sqrt", {ast::Expression::number(-1.0)}),
+                 ast::Expression::number(0.0)),
+             ast::Expression::function(
+                 "distrib_uniform",
+                 {ast::Expression::number(10.0), ast::Expression::number(20.0)}),
+             ast::Expression::number(42.0)})});
+    evIf.assignments.push_back(ast::EventAssignment{
+        "p_uni",
+        ast::Expression::function(
+            "distrib_uniform",
+            {ast::Expression::number(-1e308), ast::Expression::number(1e308)})});
+    model->addEvent(std::move(evIf));
+
+    engine::NetworkGenerator generator(*model);
+    auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    engine::OdeOptions opts;
+    opts.method = "cvode";
+    opts.tStart = 0.0;
+    opts.tEnd = 1.0;
+    opts.nSteps = 2;
+    opts.seed = 12345;
+    const auto result = integrator.integrate(opts);
+
+    REQUIRE_FALSE(result.functions.empty());
+    REQUIRE(result.functions.back().size() >= 2);
+    CHECK_THAT(result.functions.back()[0], Catch::Matchers::WithinAbs(42.0, 1e-12));
+    const double uniVal = result.functions.back()[1];
+    CHECK(std::isfinite(uniVal));
+    CHECK(uniVal >= -1e308);
+    CHECK(uniVal < 1e308);
+}
+
+TEST_CASE("OdeIntegrator outputTimes avoids overflow on wide finite time spans",
+          "[correctness][ode][math]") {
+    auto model = parse(R"(
+begin model
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 1
+end seed species
+begin reaction rules
+  r1: A() -> A() 0
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    engine::OdeOptions opts;
+    opts.method = "euler";
+    opts.tStart = -1e308;
+    opts.tEnd = 1e308;
+    opts.nSteps = 2;
+    const auto result = integrator.integrate(opts);
+    REQUIRE(result.timePoints.size() == 3);
+    CHECK(std::isfinite(result.timePoints[0]));
+    CHECK(std::isfinite(result.timePoints[1]));
+    CHECK(std::isfinite(result.timePoints[2]));
+    CHECK_THAT(result.timePoints[0], Catch::Matchers::WithinRel(-1e308, 1e-12));
+    CHECK_THAT(result.timePoints[1], Catch::Matchers::WithinAbs(0.0, 1e-12));
+    CHECK_THAT(result.timePoints[2], Catch::Matchers::WithinRel(1e308, 1e-12));
 }
