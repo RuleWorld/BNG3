@@ -52,9 +52,11 @@ struct RunningMoments {
     }
 
     double average() const {
-        return count > 0
-            ? (sum / static_cast<double>(count))
-            : std::numeric_limits<double>::quiet_NaN();
+        if (count == 0) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const double avg = sum / static_cast<double>(count);
+        return std::isfinite(avg) ? avg : mean;
     }
 
     double standardDeviation() const {

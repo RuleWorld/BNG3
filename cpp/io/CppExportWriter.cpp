@@ -876,8 +876,12 @@ using namespace std;
             << "    if (lo <= 0) return ys[0];\n"
             << "    if (lo >= n) return ys[n - 1];\n"
             << "    int i = lo - 1;\n"
-            << "    if (is_step || xs[lo] == xs[i]) return ys[i];\n"
-            << "    return ys[i] + ((x - xs[i]) / (xs[lo] - xs[i])) * (ys[lo] - ys[i]);\n"
+            << "    if (is_step || xs[lo] == xs[i] || x == xs[i]) return ys[i];\n"
+            << "    double dx = xs[lo] - xs[i];\n"
+            << "    double alpha = isfinite(dx)\n"
+            << "        ? ((x - xs[i]) / dx)\n"
+            << "        : ((0.5 * x - 0.5 * xs[i]) / (0.5 * xs[lo] - 0.5 * xs[i]));\n"
+            << "    return (1.0 - alpha) * ys[i] + alpha * ys[lo];\n"
             << "}\n\n";
     }
     out << funcsOut.str();

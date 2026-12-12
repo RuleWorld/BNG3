@@ -929,7 +929,10 @@ double PlaSimulator::computeTau(const std::vector<double>& state, const std::vec
             ? (bound / absMu)
             : std::numeric_limits<double>::infinity();
         const double bound_sigma = (sigma2[s] > 0.0)
-            ? ((bound * bound) / sigma2[s])
+            ? [&]() {
+                  const double ratio = bound / std::sqrt(sigma2[s]);
+                  return ratio * ratio;
+              }()
             : std::numeric_limits<double>::infinity();
 
         const double tau_s = std::min(bound_mu, bound_sigma);
@@ -1478,7 +1481,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 accT += seg.dT;
                 continue;
             }
-            const double u1 = seg.dT * (1.0 - std::pow(drawOpenUnit(), 1.0 / seg.dK));
+            const double u1 = seg.dT * (-std::expm1(std::log(drawOpenUnit()) / seg.dK));
             const double remDT = std::max(0.0, seg.dT - u1);
             const double remDK = std::max(0.0, seg.dK - 1.0);
             q[j] = BridgeSegment{u1, 0.0, false};

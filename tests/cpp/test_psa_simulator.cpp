@@ -493,3 +493,76 @@ end model
     }
     CHECK((psaSum / runs) == Catch::Approx(odeP).margin(2.0));
 }
+
+TEST_CASE("PSA rejects zero-order scaling overflow and non-finite total propensity", "[psa][math-audit-round6]") {
+    SECTION("Zero-order synthesis scaling overflow fails closed") {
+        auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin parameters
+  k 1.0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 1e10
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  0 -> A() k
+end reaction rules
+end model
+)BNGL");
+        REQUIRE(model != nullptr);
+        bng::engine::NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        bng::engine::PsaSimulator psa(*model, network);
+        bng::engine::OdeOptions opts;
+        opts.method = "psa";
+        opts.tEnd = 1.0;
+        opts.nSteps = 1;
+        opts.seed = 1;
+        // tempPop / poplevel = 1e10 / 1e-300 = 1e310 overflows double -> must throw, not freeze.
+        CHECK_THROWS_AS(psa.simulate(opts, 1e-300), std::runtime_error);
+    }
+
+    SECTION("Total propensity sum overflow fails closed immediately") {
+        auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin parameters
+  k 1e307
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 10
+  B() 10
+  C() 0
+end seed species
+begin observables
+  Molecules C_obs C()
+end observables
+begin reaction rules
+  A() -> C() k
+  B() -> C() k
+end reaction rules
+end model
+)BNGL");
+        REQUIRE(model != nullptr);
+        bng::engine::NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        bng::engine::PsaSimulator psa(*model, network);
+        bng::engine::OdeOptions opts;
+        opts.method = "psa";
+        opts.tEnd = 1.0;
+        opts.nSteps = 1;
+        opts.seed = 1;
+        // Each propensity is 1e308 (finite), but aTot = 2e308 overflows to +inf -> must throw immediately.
+        CHECK_THROWS_AS(psa.simulate(opts, 0.0), std::runtime_error);
+    }
+}
