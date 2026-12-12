@@ -615,7 +615,9 @@ def _extract_ode_assignments(text: str) -> Dict[int, str]:
 
 def _bng_is_bool(val: Any) -> bool:
     return isinstance(val, bool) or (
-        _SympyBoolean is not None and isinstance(val, _SympyBoolean)
+        _SympyBoolean is not None
+        and isinstance(val, _SympyBoolean)
+        and not isinstance(val, sp.Symbol)
     )
 
 
@@ -631,6 +633,16 @@ def _bng_cond(cond: Any) -> Any:
     return sp.Ne(cond, 0)
 
 
+def _bng_is_one(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return val == 1
+    if isinstance(val, sp.Basic):
+        return (val - 1).is_zero is True
+    return False
+
+
 def _bng_eq(lhs: Any, rhs: Any) -> Any:
     lhs_bool = _bng_is_bool(lhs)
     rhs_bool = _bng_is_bool(rhs)
@@ -638,6 +650,10 @@ def _bng_eq(lhs: Any, rhs: Any) -> Any:
         return sp.Not(lhs)
     if rhs_bool and _bng_is_zero(lhs):
         return sp.Not(rhs)
+    if lhs_bool and _bng_is_one(rhs):
+        return lhs
+    if rhs_bool and _bng_is_one(lhs):
+        return rhs
     if lhs_bool and rhs_bool:
         return sp.Equivalent(lhs, rhs)
     return sp.Eq(lhs, rhs)
@@ -650,6 +666,10 @@ def _bng_ne(lhs: Any, rhs: Any) -> Any:
         return lhs
     if rhs_bool and _bng_is_zero(lhs):
         return rhs
+    if lhs_bool and _bng_is_one(rhs):
+        return sp.Not(lhs)
+    if rhs_bool and _bng_is_one(lhs):
+        return sp.Not(rhs)
     if lhs_bool and rhs_bool:
         return sp.Xor(lhs, rhs)
     return sp.Ne(lhs, rhs)
@@ -1110,7 +1130,9 @@ def _split_top_level_ops(
 def _rewrite_c_bool_operand(expr: str) -> str:
     text = _rewrite_c_ternary(expr.strip())
     inner = _strip_outer_parens(text)
-    if _split_top_level_ops(inner, ("||", "&&", "==", "!=")) is not None:
+    if _split_top_level_ops(inner, ("||", "&&", "==", "!=")) is not None or (
+        inner.startswith("!") and not inner.startswith("!=")
+    ):
         return _rewrite_c_bool(inner)
     return text
 
@@ -1131,12 +1153,33 @@ def _rewrite_c_bool(expr: str) -> str:
         lhs, op, rhs = split
         fn = "_bng_eq" if op == "==" else "_bng_ne"
         return f"{fn}({_rewrite_c_bool_operand(lhs)}, {_rewrite_c_bool_operand(rhs)})"
+    if inner.startswith("!") and not inner.startswith("!="):
+        return f"Not({_rewrite_c_bool(inner[1:])})"
     return f"_bng_cond({inner})"
+
+
+def _split_top_level_commas(expr: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(expr):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(expr[start:i])
+            start = i + 1
+    parts.append(expr[start:])
+    return parts
 
 
 def _rewrite_c_ternary(expr: str) -> str:
     if "?" not in expr:
         return expr
+    comma_parts = _split_top_level_commas(expr)
+    if len(comma_parts) > 1:
+        return ", ".join(_rewrite_c_ternary(part.strip()) for part in comma_parts)
     n = len(expr)
     depth = 0
     q_pos = -1

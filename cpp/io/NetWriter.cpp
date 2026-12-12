@@ -434,9 +434,21 @@ double evaluateScopedRateExpression(
       return total;
     }
     if (lowerName == "avg" && !args.empty()) {
+      std::vector<double> vals;
+      vals.reserve(args.size());
       double total = 0.0;
-      for (std::size_t index = 0; index < args.size(); ++index) total += eval(index);
-      return total / static_cast<double>(args.size());
+      for (std::size_t index = 0; index < args.size(); ++index) {
+        const double v = eval(index);
+        vals.push_back(v);
+        total += v;
+      }
+      if (std::isfinite(total)) {
+        return total / static_cast<double>(args.size());
+      }
+      const double n = static_cast<double>(vals.size());
+      double scaled = 0.0;
+      for (double v : vals) scaled += v / n;
+      return scaled;
     }
     if (lowerName == "quotient" && args.size() == 2)
       return ast::builtins::evaluateQuotient(eval(0), eval(1));

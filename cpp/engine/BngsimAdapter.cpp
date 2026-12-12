@@ -1583,12 +1583,17 @@ BngsimRateReference resolveBngsimRateReference(
                         "BNGsim adapter rejected " + context +
                         ": 3-argument MM(Vmax, Km, S) is unsupported in BNGsim PSA");
                 }
-                // Vmax * S / (Km + S) with statistical/volume factor
+                // Vmax * S / (Km + S) with statistical/volume factor, guarded
+                // against 0 / 0 = NaN when Km == 0 and S == 0.
                 auto num = ast::Expression::binary("*", special->args[0], special->args[2]);
                 auto den = ast::Expression::binary("+", special->args[1], special->args[2]);
+                auto cond = ast::Expression::binary("!=", den, ast::Expression::number(0.0));
+                auto ratio = ast::Expression::binary("/", std::move(num), std::move(den));
                 BngsimRateReference ref;
                 ref.kind = BngsimRateKind::AbsoluteFlux;
-                ref.expression = ast::Expression::binary("/", std::move(num), std::move(den));
+                ref.expression = ast::Expression::function(
+                    "if",
+                    {std::move(cond), std::move(ratio), ast::Expression::number(0.0)});
                 ref.applyStatFactorToAbsoluteFlux = true;
                 return ref;
             }
@@ -2294,10 +2299,12 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
                 model, rate.lawArgs[1], rateName + "_km",
                 options.sourcePath, builder, tableIndex);
             // BNGsim multiplies by all reactant counts (and discrete falling
-            // factorial in SSA) when apply_species_factor = true.
+            // factorial in SSA) when apply_species_factor = true. Guard against
+            // 0 / 0 or inf * 0 = NaN when Km == 0 and S == 0.
             builder.add_function(
                 rateName,
-                "((" + kcatStr + ") / ((" + kmStr + ") + " + sObs + "))");
+                "if(((" + kmStr + ") + " + sObs + ") != 0, ((" + kcatStr + ") / ((" +
+                kmStr + ") + " + sObs + ")), 0)");
             applySpeciesFactor = true;
             break;
         }
@@ -2316,12 +2323,14 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
             const std::string nStr = expressionForBngsim(
                 model, rate.lawArgs[2], rateName + "_n",
                 options.sourcePath, builder, tableIndex);
+            const std::string denom =
+                "(((" + khStr + ") ^ (" + nStr + ")) + (" + sObs + " ^ (" + nStr + ")))";
             const std::string body =
-                "((" + vmaxStr + ") * (" + sObs + " ^ ((" + nStr + ") - 1)) / (((" +
-                khStr + ") ^ (" + nStr + ")) + (" + sObs + " ^ (" + nStr + "))))";
+                "((" + vmaxStr + ") * (" + sObs + " ^ ((" + nStr + ") - 1)) / " + denom + ")";
             builder.add_function(
                 rateName,
-                "if((" + sObs + " > 0) or ((" + nStr + ") >= 1), " + body + ", 0)");
+                "if(((" + sObs + " > 0) or (((" + nStr + ") >= 1) and ((" + khStr +
+                ") > 0))) and (" + denom + " != 0), " + body + ", 0)");
             applySpeciesFactor = true;
             break;
         }
@@ -2345,25 +2354,24 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
                 options.sourcePath, builder, tableIndex);
             const std::string bFn = makeUniqueSyntheticFunctionName(
                 model, usedSyntheticNames, base + "_b");
-            const std::string qFn = makeUniqueSyntheticFunctionName(
-                model, usedSyntheticNames, base + "_q");
-            const std::string sfFn = makeUniqueSyntheticFunctionName(
-                model, usedSyntheticNames, base + "_sf");
+            const std::string denomFn = makeUniqueSyntheticFunctionName(
+                model, usedSyntheticNames, base + "_denom");
             rateName = makeUniqueSyntheticFunctionName(
                 model, usedSyntheticNames, base + "_rate");
+            // Exact cancellation-free identity:
+            //   kcat * Et * Sf / (Km + Sf)
+            //   = 2 * kcat * St * Et / ((St + Km + Et) + sqrt((St - Km - Et)^2 + 4 * St * Km))
+            // Preserves the exact Km -> 0+ limit kcat * min(St, Et) even when St < Et.
             builder.add_function(
                 bFn, "(" + stObs + " - (" + kmStr + ") - " + etObs + ")");
             builder.add_function(
-                qFn, "sqrt((" + bFn + " * " + bFn + ") + (4 * " + stObs + " * (" + kmStr + ")))");
-            builder.add_function(
-                sfFn,
-                "if(" + bFn + " >= 0, 0.5 * (" + bFn + " + " + qFn +
-                "), if((" + qFn + " - " + bFn + ") > 0, (2 * " + stObs + " * (" + kmStr +
-                ")) / (" + qFn + " - " + bFn + "), 0))");
+                denomFn,
+                "((" + stObs + " + (" + kmStr + ") + " + etObs + ") + sqrt((" + bFn +
+                " * " + bFn + ") + (4 * " + stObs + " * (" + kmStr + "))))");
             builder.add_function(
                 rateName,
-                "if(((" + kmStr + ") + " + sfFn + ") > 0, ((" + kcatStr + ") * " +
-                etObs + " * " + sfFn + ") / ((" + kmStr + ") + " + sfFn + "), 0)");
+                "if(" + denomFn + " > 0, (2 * (" + kcatStr + ") * " + stObs + " * " +
+                etObs + ") / " + denomFn + ", 0)");
             applySpeciesFactor = false;
             break;
         }

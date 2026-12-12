@@ -971,16 +971,26 @@ void DORRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 		return;
 	}
 
-	// Select a valid pair weighted by the DOR tree factors
+	// Select a valid pair weighted by the DOR tree factors. Never select a
+	// zero-weight pair even on RNG underflow or floating-point rounding.
 	double randNum = system->getRNG().random(totalWeight);
-	double cumulative = 0;
-	int selectedIndex = static_cast<int>(validPairsBuffer.size()) - 1;
+	double cumulative = 0.0;
+	int selectedIndex = -1;
+	int lastPositiveIndex = -1;
 	for (size_t k = 0; k < validPairsBuffer.size(); ++k) {
-		cumulative += validWeightsBuffer[k];
+		const double w = validWeightsBuffer[k];
+		if (!(w > 0.0)) continue;
+		lastPositiveIndex = static_cast<int>(k);
+		cumulative += w;
 		if (randNum <= cumulative) {
 			selectedIndex = static_cast<int>(k);
 			break;
 		}
+	}
+	if (selectedIndex < 0) {
+		selectedIndex = lastPositiveIndex >= 0
+			? lastPositiveIndex
+			: static_cast<int>(validPairsBuffer.size()) - 1;
 	}
 
 	int i = validPairsBuffer[selectedIndex].first;
@@ -2916,15 +2926,25 @@ void DOR2RxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 		return;
 	}
 
+	// Never select a zero-weight pair even on RNG underflow or rounding.
 	double randNum = system->getRNG().random(totalWeight);
-	double cumulative = 0;
-	int selectedIndex = static_cast<int>(validPairsBuffer.size()) - 1;
+	double cumulative = 0.0;
+	int selectedIndex = -1;
+	int lastPositiveIndex = -1;
 	for (size_t k = 0; k < validPairsBuffer.size(); ++k) {
-		cumulative += validWeightsBuffer[k];
+		const double w = validWeightsBuffer[k];
+		if (!(w > 0.0)) continue;
+		lastPositiveIndex = static_cast<int>(k);
+		cumulative += w;
 		if (randNum <= cumulative) {
 			selectedIndex = static_cast<int>(k);
 			break;
 		}
+	}
+	if (selectedIndex < 0) {
+		selectedIndex = lastPositiveIndex >= 0
+			? lastPositiveIndex
+			: static_cast<int>(validPairsBuffer.size()) - 1;
 	}
 
 	int i = validPairsBuffer[selectedIndex].first;
