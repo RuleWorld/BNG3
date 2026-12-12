@@ -6,6 +6,7 @@
 #include <cmath>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <cctype>
@@ -250,9 +251,18 @@ std::vector<MultiStateFeatureGroup> collectMultiStateFeatureGroups(
     return groups;
 }
 
+std::size_t checkedMulSizeT(std::size_t a, std::size_t b, const char* context) {
+    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+        throw std::invalid_argument(std::string(context) + " overflowed size_t");
+    }
+    return a * b;
+}
+
 std::size_t multiFactorial(std::size_t n) {
     std::size_t result = 1;
-    for (std::size_t i = 2; i <= n; ++i) result *= i;
+    for (std::size_t i = 2; i <= n; ++i) {
+        result = checkedMulSizeT(result, i, "SBML-Multi factorial multiplicity");
+    }
     return result;
 }
 
@@ -289,7 +299,9 @@ std::size_t multiPatternAutomorphismCount(const MultiPattern& pattern) {
         std::sort(nonExactSites[m].begin(), nonExactSites[m].end());
         for (const auto& [sig, count] : nonExactCounts) {
             (void)sig;
-            withinMolSym *= multiFactorial(count);
+            withinMolSym = checkedMulSizeT(
+                withinMolSym, multiFactorial(count),
+                "SBML-Multi within-molecule automorphism multiplicity");
         }
     }
 
@@ -307,9 +319,14 @@ std::size_t multiPatternAutomorphismCount(const MultiPattern& pattern) {
     std::sort(baseEdges.begin(), baseEdges.end());
     std::size_t bondSym = 1;
     for (const auto& [edge, count] : edgeCounts) {
-        bondSym *= multiFactorial(count);
+        bondSym = checkedMulSizeT(
+            bondSym, multiFactorial(count),
+            "SBML-Multi bond automorphism multiplicity");
         if (edge.first == edge.second) {
-            for (std::size_t k = 0; k < count; ++k) bondSym *= 2;
+            for (std::size_t k = 0; k < count; ++k) {
+                bondSym = checkedMulSizeT(
+                    bondSym, 2, "SBML-Multi self-bond automorphism multiplicity");
+            }
         }
     }
 
@@ -342,7 +359,11 @@ std::size_t multiPatternAutomorphismCount(const MultiPattern& pattern) {
         }
     } while (std::next_permutation(perm.begin(), perm.end()));
 
-    const std::size_t total = std::max<std::size_t>(1, validPerms) * withinMolSym * bondSym;
+    const std::size_t total = checkedMulSizeT(
+        checkedMulSizeT(
+            std::max<std::size_t>(1, validPerms), withinMolSym,
+            "SBML-Multi pattern automorphism multiplicity"),
+        bondSym, "SBML-Multi pattern automorphism multiplicity");
     return std::max<std::size_t>(1, total);
 }
 
@@ -663,11 +684,23 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
                             termBudget *= choices;
                         }
                         expandedRepeatedSite = true;
+                        std::size_t specSpecFactorial = 1;
+                        for (const auto& spec : specs) {
+                            specSpecFactorial = checkedMulSizeT(
+                                specSpecFactorial, multiFactorial(spec.specified),
+                                "SBML-Multi repeated-site observable multiplicity");
+                        }
+                        const std::size_t fullPatAut = multiPatternAutomorphismCount(pat);
+                        const std::size_t baseOtherWeight =
+                            (fullPatAut >= specSpecFactorial &&
+                             fullPatAut % specSpecFactorial == 0)
+                                ? (fullPatAut / specSpecFactorial)
+                                : 1;
                         std::vector<std::size_t> counts(specs.size(), 0);
                         std::function<void(std::size_t)> emitCombo = [&](std::size_t g) {
                             if (g == specs.size()) {
                                 bool isBase = true;
-                                std::size_t totalWeight = 1;
+                                std::size_t totalWeight = baseOtherWeight;
                                 std::map<std::string, std::pair<std::string, std::size_t>> groupCounts;
                                 std::string occSuffix;
                                 for (std::size_t i = 0; i < specs.size(); ++i) {
@@ -676,9 +709,24 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
                                     if (j != k) isBase = false;
                                     std::size_t binom = 1;
                                     for (std::size_t t = 1; t < k; ++t) {
-                                        binom = (binom * (j - t)) / t;
+                                        std::size_t num = j - t;
+                                        std::size_t den = t;
+                                        const std::size_t g1 = std::gcd(binom, den);
+                                        binom /= g1;
+                                        den /= g1;
+                                        const std::size_t g2 = std::gcd(num, den);
+                                        num /= g2;
+                                        den /= g2;
+                                        binom = checkedMulSizeT(
+                                            binom, num,
+                                            "SBML-Multi repeated-site binomial weight") / den;
                                     }
-                                    totalWeight *= multiFactorial(k) * binom;
+                                    const std::size_t termWeight = checkedMulSizeT(
+                                        multiFactorial(k), binom,
+                                        "SBML-Multi repeated-site term weight");
+                                    totalWeight = checkedMulSizeT(
+                                        totalWeight, termWeight,
+                                        "SBML-Multi repeated-site total weight");
                                     groupCounts[specs[i].compName] = {specs[i].state, j};
                                     if (specs.size() == 1) {
                                         occSuffix = "_occ" + std::to_string(j);

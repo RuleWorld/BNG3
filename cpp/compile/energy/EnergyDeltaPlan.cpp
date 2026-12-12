@@ -126,7 +126,14 @@ std::optional<double> EnergyDeltaPlan::tryArrheniusFactor(
     if (!deltaG.has_value()) return std::nullopt;
 
     const double coefficient = isForward ? phi : (phi - 1.0);
-    const double factor = std::exp(-(coefficient * *deltaG) / RT);
+    double exponent = -(coefficient * *deltaG) / RT;
+    if (!std::isfinite(exponent)) {
+        const double scaledDeltaG = *deltaG / RT;
+        if (std::isfinite(scaledDeltaG)) {
+            exponent = -(coefficient * scaledDeltaG);
+        }
+    }
+    const double factor = std::exp(exponent);
     if (!std::isfinite(factor)) return std::nullopt;
     return factor;
 }

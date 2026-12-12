@@ -4,15 +4,22 @@
 // BNG2 (bionetgen 0.8.7) writeXML, with BNG2's RxnRule.pm / SpeciesGraph.pm
 // as oracle. Expected strings were diffed against BNG2-generated XML.
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "ast/Model.hpp"
+#include "compile/CompiledModel.hpp"
 #include "compile/RuleUnitConversion.hpp"
+#include "compile/energy/EnergyDeltaPlan.hpp"
 #include "io/BnglWriter.hpp"
+#include "io/ResolvedExpressionMathML.hpp"
 #include "io/XmlWriter.hpp"
+#include "nfsim/NFutil/nfsim_rng.h"
 #include "parser/BNGAstVisitor.hpp"
 
 using namespace bng;
@@ -777,4 +784,107 @@ end model
         "setParameter",
         {{"target", "k"}, {"value", "1.0\nend protocol\nwriteFile({prefix=>\"pwn\"})"}}});
     CHECK_THROWS_AS(io::BnglWriter::write(*model), std::runtime_error);
+}
+
+TEST_CASE("ResolvedExpressionMathML handles non-finite literals, boolean coercion, and xor") {
+    ast::Model rawModel;
+    compile::CompiledModel emptyModel(rawModel);
+
+    compile::ResolvedExpression nanExpr;
+    nanExpr.kind = compile::ResolvedExpressionKind::Number;
+    nanExpr.numberValue = std::numeric_limits<double>::quiet_NaN();
+    CHECK_THAT(io::resolvedExpressionToMathML(nanExpr, emptyModel),
+               Catch::Matchers::ContainsSubstring("<notanumber/>"));
+
+    compile::ResolvedExpression posInf;
+    posInf.kind = compile::ResolvedExpressionKind::Number;
+    posInf.numberValue = std::numeric_limits<double>::infinity();
+    CHECK_THAT(io::resolvedExpressionToMathML(posInf, emptyModel),
+               Catch::Matchers::ContainsSubstring("<infinity/>"));
+
+    compile::ResolvedExpression negInf;
+    negInf.kind = compile::ResolvedExpressionKind::Number;
+    negInf.numberValue = -std::numeric_limits<double>::infinity();
+    const auto negInfXml = io::resolvedExpressionToMathML(negInf, emptyModel);
+    CHECK_THAT(negInfXml, Catch::Matchers::ContainsSubstring("<minus/>"));
+    CHECK_THAT(negInfXml, Catch::Matchers::ContainsSubstring("<infinity/>"));
+
+    // if(x, 1, 2): numeric condition must be coerced to boolean (<neq/> x 0)
+    compile::ResolvedExpression condNum;
+    condNum.kind = compile::ResolvedExpressionKind::LocalRef;
+    condNum.localName = "x";
+    compile::ResolvedExpression one;
+    one.kind = compile::ResolvedExpressionKind::Number;
+    one.numberValue = 1.0;
+    compile::ResolvedExpression two;
+    two.kind = compile::ResolvedExpressionKind::Number;
+    two.numberValue = 2.0;
+
+    compile::ResolvedExpression ifExpr;
+    ifExpr.kind = compile::ResolvedExpressionKind::BuiltinCall;
+    ifExpr.builtin = compile::BuiltinFunction::If;
+    ifExpr.arguments = {condNum, one, two};
+    const auto ifXml = io::resolvedExpressionToMathML(ifExpr, emptyModel);
+    CHECK_THAT(ifXml, Catch::Matchers::ContainsSubstring("<piecewise>"));
+    CHECK_THAT(ifXml, Catch::Matchers::ContainsSubstring("<neq/>"));
+    CHECK_THAT(ifXml, Catch::Matchers::ContainsSubstring("<ci>x</ci>"));
+
+    // LogicalXor in numeric context must emit <xor/> wrapped in <piecewise>
+    compile::ResolvedExpression xorExpr;
+    xorExpr.kind = compile::ResolvedExpressionKind::Binary;
+    xorExpr.binaryOp = compile::BinaryOp::LogicalXor;
+    xorExpr.arguments = {condNum, one};
+    const auto xorXml = io::resolvedExpressionToMathML(xorExpr, emptyModel);
+    CHECK_THAT(xorXml, Catch::Matchers::ContainsSubstring("<xor/>"));
+    CHECK_THAT(xorXml, Catch::Matchers::ContainsSubstring("<piecewise>"));
+}
+
+TEST_CASE("EnergyDeltaPlan::tryArrheniusFactor avoids spurious overflow when deltaG/RT is finite") {
+    const auto plan = compile::energy::EnergyDeltaPlan::constant(1e308);
+    const auto factor = plan.tryArrheniusFactor(0, 2.0, 1e308, /*isForward=*/true);
+    REQUIRE(factor.has_value());
+    CHECK(*factor == Catch::Approx(std::exp(-2.0)).epsilon(1e-12));
+}
+
+TEST_CASE("reactantUnitConversionFactor avoids intermediate overflow and rejects non-positive sizes") {
+    // Anchor first volume (1.0), remaining volumes: 1e200 * 1e200 * 1e-300 = 1e100 => factor 1e-100
+    const std::vector<compile::ReactantCompartment> extreme = {
+        {3, 1.0}, {3, 1e200}, {3, 1e200}, {3, 1e-300}};
+    const auto factor = compile::reactantUnitConversionFactor(extreme);
+    REQUIRE(factor.has_value());
+    CHECK(*factor == Catch::Approx(1e-100).epsilon(1e-10));
+
+    CHECK_THROWS_AS(
+        compile::reactantUnitConversionFactor({{3, 1.0}, {3, 0.0}}),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        compile::reactantUnitConversionFactor({{3, 1.0}, {3, -2.0}}),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        compile::reactantUnitConversionFactor(
+            {{3, 1.0}, {3, std::numeric_limits<double>::quiet_NaN()}}),
+        std::invalid_argument);
+}
+
+TEST_CASE("NfsimRNG::random_int guards max <= min without underflow and preserves RNG advancement") {
+    NFcore::NfsimRNG rngA(12345UL);
+    NFcore::NfsimRNG rngB(12345UL);
+
+    // max < min must not underflow unsigned long and must return min
+    CHECK(rngA.random_int(5, 2) == 5);
+    // Stream advancement must match a single rand_half_open draw
+    (void)rngB.rand_half_open();
+    CHECK(rngA.rand_int32() == rngB.rand_int32());
+
+    // max == min returns min and advances RNG once
+    CHECK(rngA.random_int(0, 0) == 0);
+    (void)rngB.rand_half_open();
+    CHECK(rngA.rand_int32() == rngB.rand_int32());
+
+    // Normal range [10, 20)
+    for (int i = 0; i < 100; ++i) {
+        const int v = rngA.random_int(10, 20);
+        CHECK(v >= 10);
+        CHECK(v < 20);
+    }
 }

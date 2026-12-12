@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <sstream>
 #include <stdexcept>
@@ -61,6 +62,10 @@ bool tfun_parse_csv_numbers(const string &csv, vector<double> &values, string &e
 		}
 		if (*end != '\0') {
 			error = "unexpected trailing characters in token '" + token + "'";
+			return false;
+		}
+		if (!std::isfinite(v)) {
+			error = "non-finite numeric token '" + token + "'";
 			return false;
 		}
 		values.push_back(v);
@@ -1051,7 +1056,7 @@ bool NFinput::initFunctions(
 							return false;
 						}
 						for (size_t i = 1; i < inlineXs.size(); ++i) {
-							if (inlineXs[i] <= inlineXs[i - 1]) {
+							if (!(inlineXs[i] > inlineXs[i - 1])) {
 								cerr<<"!!!Error:  TFUN function "<<funcName
 								    <<" xData must be strictly increasing.  Quitting."<<endl;
 								return false;
