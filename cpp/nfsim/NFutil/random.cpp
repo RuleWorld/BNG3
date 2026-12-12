@@ -19,6 +19,7 @@
 /* files needed to seed and compute random numbers */
 #include <time.h>
 #include <cstdlib>
+#include <limits>
 #include <math.h>
 #include <random>
 
@@ -110,10 +111,20 @@ double NFutil::RANDOM_GAUSSIAN()
 int NFutil::RANDOM_INT(unsigned long min, unsigned long max)
 {
 	initializeRandom();
+	const unsigned long maxInt = static_cast<unsigned long>(std::numeric_limits<int>::max());
 	if (max <= min) {
-		return static_cast<int>(min);
+		return static_cast<int>(min > maxInt ? maxInt : min);
 	}
-	return ( min+int((max-min)*getDRand()()) );
+	const unsigned long span = max - min;
+	const double scaled = static_cast<double>(span) * getDRand()();
+	unsigned long offset = (scaled >= static_cast<double>(span))
+		? (span - 1UL)
+		: static_cast<unsigned long>(scaled);
+	if (offset >= span) {
+		offset = span - 1UL;
+	}
+	const unsigned long result = (min > maxInt - offset) ? maxInt : (min + offset);
+	return static_cast<int>(result);
 }
 
 

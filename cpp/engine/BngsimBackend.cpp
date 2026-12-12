@@ -3,6 +3,7 @@
 #ifdef BNG3_HAS_BNGSIM_ADAPTER
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,11 +22,18 @@ bngsim::TimeSpec toBngsimTimeSpec(const OdeOptions& opts) {
     ts.t_start = opts.tStart;
     ts.t_end = opts.tEnd;
     if (!opts.sampleTimes.empty()) {
+        if (opts.sampleTimes.size() >
+            static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("BNGsim sample_times count exceeds int range");
+        }
         ts.sample_times = opts.sampleTimes;
         // n_points is ignored when sample_times is set, but keep it consistent
         ts.n_points = static_cast<int>(opts.sampleTimes.size());
     } else {
         // OdeOptions nSteps is number of intervals; TimeSpec n_points includes t0.
+        if (opts.nSteps >= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("BNGsim n_steps exceeds int range");
+        }
         ts.n_points = static_cast<int>(opts.nSteps) + 1;
     }
     return ts;

@@ -463,17 +463,20 @@ void bind_nfsim(py::module_& m) {
             };
 
             if (output_times.empty()) {
-                const double dt = (t_end - t_start) / static_cast<double>(n_steps);
-                if (!std::isfinite(dt)) {
+                const double span = t_end - t_start;
+                if (!std::isfinite(span) ||
+                    !std::isfinite(span / static_cast<double>(n_steps))) {
                     throw std::invalid_argument("t_end - t_start step size must be finite");
                 }
-                double t_current = t_start;
+                time_points.reserve(static_cast<std::size_t>(n_steps) + 1);
                 time_points.push_back(t_start);
                 record_observables();
                 for (int step = 1; step <= n_steps; ++step) {
+                    const double frac =
+                        static_cast<double>(step) / static_cast<double>(n_steps);
                     const double checkpoint = step == n_steps
                         ? t_end
-                        : (t_current += dt);
+                        : std::clamp(std::fma(frac, span, t_start), t_start, t_end);
                     system->stepTo(checkpoint);
                     time_points.push_back(checkpoint);
                     record_observables();

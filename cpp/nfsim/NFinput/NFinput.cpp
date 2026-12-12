@@ -2015,13 +2015,17 @@ static string initStartSpeciesBody(
 			//Round to the nearest whole number, halves up, as BioNetGen's SSA (run_network)
 			//does, so that simulate_nf and simulate({method=>"ssa"}) start from the same
 			//counts. NFsim used to truncate (#160).
-			if(specCountValue >= (double)INT_MAX) {
+			if (!std::isfinite(specCountValue) || specCountValue < 0.0) {
+				cerr<<"I cannot, in good conscience, make a negative or non-finite number ("<<specCount<<") of species when creating species "<<speciesName<<". Quitting"<<endl;
+				return "";
+			}
+			double specCountRounded = std::round(specCountValue);
+			if (specCountRounded > static_cast<double>(INT_MAX)) {
 				cerr<<"The amount of species "<<speciesName<<" ("<<specCount<<") is too large. Quitting"<<endl;
 				return "";
 			}
-			double specCountRounded = floor(specCountValue + 0.5);
-			int specCountInteger = (int)specCountRounded;
-			if(specCountValue >= 0 && specCountRounded != specCountValue) {
+			int specCountInteger = static_cast<int>(specCountRounded);
+			if(specCountRounded != specCountValue) {
 				cout<<"Warning: the amount of species ";
 				if(pSpec->Attribute("name")) cout<<pSpec->Attribute("name");
 				else cout<<speciesName;
@@ -2029,13 +2033,6 @@ static string initStartSpeciesBody(
 				if(parameter.find(specCount)!=parameter.end())
 					cout<<" = "<<specCountValue;
 				cout<<") is not a whole number; rounded to "<<specCountInteger<<"."<<endl;
-			}
-
-			//Make sure we didn't try to create a negative number of molecules
-			if(specCountInteger<0) {
-				cerr<<"I cannot, in good conscience, make a negative number ("<<specCount<<") of species when creating species "<<speciesName<<". Quitting"<<endl;
-				// AS2023 - fails now return empty strings
-				return "";
 			}
 
 			// Parse Fixed attribute
@@ -2968,7 +2965,7 @@ static bool initReactionRulesBody(
 				{
 					try {
 						symmetryFactor = NFutil::convertToDouble(pRxnRule->Attribute("symmetry_factor"));
-						if ( symmetryFactor <= 0.0 ) throw std::runtime_error("Symmetry Factor must be a positive value!");
+						if (!std::isfinite(symmetryFactor) || !(symmetryFactor > 0.0)) throw std::runtime_error("Symmetry Factor must be a positive finite value!");
 						useSymmetryFactor = true;
 						if (verbose) cout << "\t\t\tUsing symmetry factor = " << symmetryFactor << endl;
 					} catch (std::runtime_error &e1) {
@@ -4068,6 +4065,11 @@ static bool initReactionRulesBody(
 							     << "' for Arrhenius rule " << rxnName << endl;
 							return false;
 						}
+						if (!std::isfinite(rule_phi)) {
+							cerr << "Error!! phi parameter for Arrhenius rule " << rxnName
+							     << " is not finite. Quitting." << endl;
+							return false;
+						}
 
 						Element *pRateConstant2 = pRateConstant->NextSiblingElement("RateConstant");
 						if (!pRateConstant2 || !pRateConstant2->Attribute("value")) {
@@ -4080,6 +4082,11 @@ static bool initReactionRulesBody(
 						catch (...) {
 							cerr << "Cannot resolve Ea0 parameter '" << rateValue
 							     << "' for Arrhenius rule " << rxnName << endl;
+							return false;
+						}
+						if (!std::isfinite(Ea0)) {
+							cerr << "Error!! Ea0 parameter for Arrhenius rule " << rxnName
+							     << " is not finite. Quitting." << endl;
 							return false;
 						}
 

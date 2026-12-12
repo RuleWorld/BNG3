@@ -1,13 +1,19 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "NFinput.hh"
 #include "NFinput_fromAst.hh"
 #include "NFcore.hh"
+#include "compartment.hh"
+#include "NFutil.hh"
 #include "parser/BNGAstVisitor.hpp"
 #include "driver.hh"
 #include "seed.hh"
@@ -523,4 +529,90 @@ end reaction rules
     REQUIRE(model != nullptr);
     auto c = makeDriverCase(*model);
     (void)c;
+}
+
+TEST_CASE("Round 12 math audit: NFutil::RANDOM_INT avoids signed overflow UB") {
+    NFutil::SEED_RANDOM(12345UL);
+    for (int i = 0; i < 64; ++i) {
+        const int v = NFutil::RANDOM_INT(10UL, 20UL);
+        REQUIRE(v >= 10);
+        REQUIRE(v < 20);
+    }
+    REQUIRE(NFutil::RANDOM_INT(5UL, 5UL) == 5);
+    REQUIRE(NFutil::RANDOM_INT(9UL, 3UL) == 9);
+    const unsigned long huge =
+        static_cast<unsigned long>(std::numeric_limits<int>::max()) + 1000UL;
+    const int clamped = NFutil::RANDOM_INT(huge, huge);
+    REQUIRE(clamped == std::numeric_limits<int>::max());
+    const int wide = NFutil::RANDOM_INT(0UL, huge);
+    REQUIRE(wide >= 0);
+}
+
+TEST_CASE("Round 12 math audit: NFinput XML path rounds nextafter(0.5, 0) seed amount to 0") {
+    auto model = bng::parser::parseModel(R"(
+begin parameters
+    a_below 0.49999999999999994
+    a_half 0.5
+end parameters
+begin molecule types
+    A()
+    B()
+end molecule types
+begin seed species
+    A() a_below
+    B() a_half
+end seed species
+begin reaction rules
+    A() -> B() 1.0
+end reaction rules
+)");
+    REQUIRE(model != nullptr);
+    int suggestedTraversalLimit = 0;
+    std::unique_ptr<NFcore::System> system(
+        NFinput::initializeFromModel(model.get(), false, 100, false, suggestedTraversalLimit));
+    REQUIRE(system != nullptr);
+    REQUIRE(countOf(system.get(), "A") == 0);
+    REQUIRE(countOf(system.get(), "B") == 1);
+}
+
+TEST_CASE("Round 12 math audit: zero-order volume refresh ignores non-positive and non-finite sizes") {
+    auto model = bng::parser::parseModel(R"(
+begin compartments
+    C 3 2.0
+end compartments
+begin molecule types
+    A()
+end molecule types
+begin seed species
+    @C:A() 1
+end seed species
+begin reaction rules
+    0 -> @C:A() 3.0
+end reaction rules
+)");
+    REQUIRE(model != nullptr);
+    std::unique_ptr<NFcore::System> system(buildSystem(*model));
+    REQUIRE(system != nullptr);
+    NFcore::Compartment* comp = system->getCompartment("C");
+    REQUIRE(comp != nullptr);
+    const auto reactions = system->getAllReactions();
+    REQUIRE(reactions.size() == 1);
+    const double baseline = reactions[0]->volumeConversionFactor;
+    REQUIRE(baseline == Catch::Approx(2.0));
+
+    comp->setSize(0.0);
+    reactions[0]->refreshZeroOrderVolumeFactor();
+    REQUIRE(reactions[0]->volumeConversionFactor == Catch::Approx(baseline));
+
+    comp->setSize(-5.0);
+    reactions[0]->refreshZeroOrderVolumeFactor();
+    REQUIRE(reactions[0]->volumeConversionFactor == Catch::Approx(baseline));
+
+    comp->setSize(std::numeric_limits<double>::quiet_NaN());
+    reactions[0]->refreshZeroOrderVolumeFactor();
+    REQUIRE(reactions[0]->volumeConversionFactor == Catch::Approx(baseline));
+
+    comp->setSize(std::numeric_limits<double>::infinity());
+    reactions[0]->refreshZeroOrderVolumeFactor();
+    REQUIRE(reactions[0]->volumeConversionFactor == Catch::Approx(baseline));
 }

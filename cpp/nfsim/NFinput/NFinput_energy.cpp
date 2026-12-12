@@ -890,7 +890,13 @@ bool createExpandedBindingReactions(
     }
 
     if (useCompact) {
-        const double activationRate = std::exp(-(Ea0 + barrier) / ef->getRT());
+        const double rtScale = (ef->getRT() == 0.0) ? 1.0 : ef->getRT();
+        if (!std::isfinite(rtScale) || !(rtScale > 0.0)) {
+            cerr << "Error: Arrhenius RT scale for " << rxnName
+                 << " is not finite and positive." << endl;
+            return false;
+        }
+        const double activationRate = std::exp(-(Ea0 + barrier) / rtScale);
         if (!std::isfinite(activationRate) || activationRate < 0.0) {
             cerr << "Error: Arrhenius activation rate for " << rxnName
                  << " is not finite and non-negative." << endl;

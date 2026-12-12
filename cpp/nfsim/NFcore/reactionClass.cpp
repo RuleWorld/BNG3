@@ -604,10 +604,12 @@ void ReactionClass::applyZeroOrderVolumeScaling(Compartment *productCompartment)
 void ReactionClass::refreshZeroOrderVolumeFactor() {
 	if (!zeroOrderVolumeScaling || zeroOrderCompartment == 0) return;
 	double scaledVolume = zeroOrderCompartment->getSize();
+	if (!std::isfinite(scaledVolume) || !(scaledVolume > 0.0)) return;
 	if (system != 0) {
 		const double numberPerQuantity = system->getNumberPerQuantityUnit();
 		if (numberPerQuantity > 0.0) scaledVolume *= numberPerQuantity;
 	}
+	if (!std::isfinite(scaledVolume) || !(scaledVolume > 0.0)) return;
 	volumeConversionFactor = scaledVolume;
 }
 

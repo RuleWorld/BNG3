@@ -37,34 +37,68 @@ unsigned long long profileHistogramQuantile(
     if (hist == 0 || samples == 0 || denominator == 0 || numerator == 0)
         return 0;
 
-    // Compute ceil(samples * numerator / denominator) without multiplying
-    // the potentially large sample count by the numerator.
+    // Compute ceil(samples * numerator / denominator) without overflowing
+    // or wrapping unsigned long long.
+    constexpr unsigned long long kMaxUll = std::numeric_limits<unsigned long long>::max();
+    unsigned long long rank = 0;
+#if defined(__SIZEOF_INT128__)
+    const unsigned __int128 prod =
+        static_cast<unsigned __int128>(samples) * static_cast<unsigned __int128>(numerator);
+    const unsigned __int128 q = prod / denominator + (prod % denominator != 0 ? 1 : 0);
+    rank = (q > static_cast<unsigned __int128>(kMaxUll))
+        ? kMaxUll
+        : static_cast<unsigned long long>(q);
+#else
     unsigned long long whole = samples / denominator;
     unsigned long long remainder = samples % denominator;
-    unsigned long long rank = whole >
-        std::numeric_limits<unsigned long long>::max() / numerator
-        ? std::numeric_limits<unsigned long long>::max()
-        : whole * numerator;
-    unsigned long long remainderProduct = remainder * numerator;
-    rank += remainderProduct / denominator;
-    if (remainderProduct % denominator != 0 &&
-            rank != std::numeric_limits<unsigned long long>::max()) {
+    rank = whole > kMaxUll / numerator ? kMaxUll : whole * numerator;
+    unsigned long long remWhole = 0;
+    bool remHasFrac = false;
+    if (remainder != 0) {
+        if (remainder <= kMaxUll / numerator) {
+            const unsigned long long remainderProduct = remainder * numerator;
+            remWhole = remainderProduct / denominator;
+            remHasFrac = (remainderProduct % denominator) != 0;
+        } else {
+            // Fallback using long double when remainder * numerator exceeds ULLONG_MAX.
+            const long double scaled =
+                (static_cast<long double>(remainder) * static_cast<long double>(numerator)) /
+                static_cast<long double>(denominator);
+            if (scaled >= static_cast<long double>(kMaxUll)) {
+                rank = kMaxUll;
+            } else {
+                remWhole = static_cast<unsigned long long>(scaled);
+                remHasFrac = scaled > static_cast<long double>(remWhole);
+            }
+        }
+    }
+    if (rank >= kMaxUll - remWhole) {
+        rank = kMaxUll;
+    } else {
+        rank += remWhole;
+    }
+    if (remHasFrac && rank != kMaxUll) {
         ++rank;
     }
+#endif
     if (rank == 0) rank = 1;
 
     unsigned long long cumulative = 0;
     for (unsigned int bucket = 0; bucket < PROFILE_HISTOGRAM_BUCKETS;
             ++bucket) {
-        cumulative += hist[bucket];
+        if (hist[bucket] >= kMaxUll - cumulative) {
+            cumulative = kMaxUll;
+        } else {
+            cumulative += hist[bucket];
+        }
         if (cumulative >= rank) {
             if (bucket == 0) return 0;
-            if (bucket >= PROFILE_HISTOGRAM_BUCKETS - 1)
-                return std::numeric_limits<unsigned long long>::max();
+            if (bucket >= PROFILE_HISTOGRAM_BUCKETS - 1 || bucket >= 64)
+                return kMaxUll;
             return (1ULL << bucket) - 1ULL;
         }
     }
-    return std::numeric_limits<unsigned long long>::max();
+    return kMaxUll;
 }
 
 }
