@@ -110,6 +110,9 @@ double NFutil::RANDOM_GAUSSIAN()
 int NFutil::RANDOM_INT(unsigned long min, unsigned long max)
 {
 	initializeRandom();
+	if (max <= min) {
+		return static_cast<int>(min);
+	}
 	return ( min+int((max-min)*getDRand()()) );
 }
 
@@ -117,6 +120,8 @@ int NFutil::RANDOM_INT(unsigned long min, unsigned long max)
 /* Seed the number generator with a positive 32 bit integer */
 void NFutil::SEED_RANDOM( unsigned long seedInt ){
     getIRand().seed(seedInt);
+    haveNextGaussian = false;
+    nextGaussian = 0.0;
     initflag = 0;
 }
 

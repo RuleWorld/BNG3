@@ -865,10 +865,17 @@ double PlaSimulator::computePropensity(const CompiledReaction& rxn, const std::v
             std::count(rxn.reactantIndices.begin(),
                        rxn.reactantIndices.begin() + static_cast<std::ptrdiff_t>(i),
                        idx));
-        prop *= std::max(0.0, state[idx] - offset);
+        const double eff = state[idx] - offset;
+        if (!std::isfinite(eff)) {
+            throw std::runtime_error("PLA produced a non-finite reaction propensity");
+        }
+        prop *= (eff < 0.0) ? 0.0 : eff;
     }
 
-    return std::max(0.0, prop);
+    if (!std::isfinite(prop)) {
+        throw std::runtime_error("PLA produced a non-finite reaction propensity");
+    }
+    return (prop < 0.0) ? 0.0 : prop;
 }
 
 void PlaSimulator::computeAllPropensities(const std::vector<double>& state, std::vector<double>& a) const {
@@ -1221,9 +1228,16 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     std::count(rxn.reactantIndices.begin(),
                                rxn.reactantIndices.begin() + static_cast<std::ptrdiff_t>(i),
                                idx));
-                prop *= std::max(0.0, currentState[idx] - offset);
+                const double eff = currentState[idx] - offset;
+                if (!std::isfinite(eff)) {
+                    throw std::runtime_error("PLA produced a non-finite reaction propensity");
+                }
+                prop *= (eff < 0.0) ? 0.0 : eff;
             }
-            aOut[r] = std::max(0.0, prop);
+            if (!std::isfinite(prop)) {
+                throw std::runtime_error("PLA produced a non-finite reaction propensity");
+            }
+            aOut[r] = (prop < 0.0) ? 0.0 : prop;
         }
     };
 

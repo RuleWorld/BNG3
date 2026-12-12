@@ -1,6 +1,7 @@
 #include "ThermodynamicConstraints.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <deque>
 #include <numeric>
 #include <unordered_map>
@@ -307,7 +308,8 @@ ThermodynamicAnalysis analyzeThermodynamics(
 
     // --- Equilibrium compatibility ----------------------------------------
     for (std::size_t index = 0; index < analysis.cycleAffinities.size(); ++index) {
-        if (std::fabs(analysis.cycleAffinities[index]) > tolerance) {
+        const double affinity = analysis.cycleAffinities[index];
+        if (!std::isfinite(affinity) || std::fabs(affinity) > tolerance) {
             analysis.isEquilibriumCompatible = false;
             analysis.drivenCycleIndices.push_back(index);
         }
@@ -318,7 +320,12 @@ ThermodynamicAnalysis analyzeThermodynamics(
         const auto to = stateIndex.at(edge.to);
         const double residual =
             std::fabs((potential[to] - potential[from]) - edge.effectiveDeltaG());
-        analysis.maxEdgeResidual = std::max(analysis.maxEdgeResidual, residual);
+        if (std::isnan(residual)) {
+            analysis.maxEdgeResidual = residual;
+            analysis.isEquilibriumCompatible = false;
+        } else if (!std::isnan(analysis.maxEdgeResidual)) {
+            analysis.maxEdgeResidual = std::max(analysis.maxEdgeResidual, residual);
+        }
     }
 
     return analysis;

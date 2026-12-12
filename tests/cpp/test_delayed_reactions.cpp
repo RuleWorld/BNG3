@@ -1150,3 +1150,79 @@ end model
                           Catch::Matchers::ContainsSubstring("delay(x, tau) expressions are not supported"));
     }
 }
+
+TEST_CASE("delayed ODE steady-state check rejects NaN lagged state differences") {
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  tau 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10
+  B() 10
+end seed species
+begin observables
+  Molecules Aobs A()
+end observables
+begin reaction rules
+  A() -> 0 0*delay(Aobs, tau)
+end reaction rules
+end model
+)");
+    engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+    const std::size_t idxB = speciesIndex(network, "B");
+
+    // Stage 1: populate history on [0, 0.5] so lagged queries at t >= 0.5 hit history.
+    engine::OdeIntegrator integrator(*model, network);
+    engine::OdeOptions stage1;
+    stage1.tStart = 0.0;
+    stage1.tEnd = 0.5;
+    stage1.nSteps = 5;
+    stage1.method = "cvode";
+    (void)integrator.integrate(stage1);
+
+    const auto cleanSession = network.snapshotSimulationSession();
+    REQUIRE(!cleanSession.history.empty());
+
+    // Control: finite history + zero derivatives -> steady_state stops early at t = 0.6.
+    {
+        network.replaceSimulationSession(cleanSession);
+        engine::OdeOptions stage2;
+        stage2.tStart = 0.5;
+        stage2.tEnd = 1.0;
+        stage2.nSteps = 5;
+        stage2.method = "cvode";
+        stage2.continueSimulation = true;
+        stage2.steadyState = true;
+        const auto res = integrator.integrate(stage2);
+        REQUIRE(res.timePoints.size() < 6);
+        CHECK(res.timePoints.back() == Catch::Approx(0.6));
+    }
+
+    // Regression: NaN in lagged history for decoupled species B must not pass
+    // steadyStateReached() (std::abs(NaN) > tol is false without isfinite guard).
+    {
+        auto nanSession = cleanSession;
+        for (auto& pt : nanSession.history) {
+            if (idxB < pt.state.size()) {
+                pt.state[idxB] = std::numeric_limits<double>::quiet_NaN();
+            }
+        }
+        network.replaceSimulationSession(std::move(nanSession));
+        engine::OdeOptions stage2;
+        stage2.tStart = 0.5;
+        stage2.tEnd = 1.0;
+        stage2.nSteps = 5;
+        stage2.method = "cvode";
+        stage2.continueSimulation = true;
+        stage2.steadyState = true;
+        const auto res = integrator.integrate(stage2);
+        REQUIRE(res.timePoints.size() == 6);
+        CHECK(res.timePoints.back() == Catch::Approx(1.0));
+    }
+}

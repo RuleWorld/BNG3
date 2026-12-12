@@ -194,8 +194,8 @@ struct TrajectoryContext {
                     float rb = rint(b);
                     if (b == rb) {
                         float mag = pow(-a, b);
-                        long ib = (long)rb;
-                        stack[top - 1u] = ((ib & 1L) != 0L) ? -mag : mag;
+                        bool isOdd = (fabs(rb) < 16777216.0f) && ((((long)rb) & 1L) != 0L);
+                        stack[top - 1u] = isOdd ? -mag : mag;
                     } else {
                         stack[top - 1u] = pow(a, b);
                     }
