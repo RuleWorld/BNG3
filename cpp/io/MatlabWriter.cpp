@@ -178,12 +178,7 @@ std::string renderExprToMatlab(
             return "bng_sat(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
         if (lowerName == "mm" && rendered.size() == 4) {
-            const auto& kcat = rendered[0];
-            const auto& km = rendered[1];
-            const auto& st = rendered[2];
-            const auto& et = rendered[3];
-            return "(2.0 * (" + kcat + ") * (" + st + ") * (" + et + ") / (((" + st + ") + (" + km + ") + (" + et +
-                   ")) + sqrt((((" + st + ") - (" + km + ") - (" + et + ")) ^ 2) + 4.0 * (" + st + ") * (" + km + "))))";
+            return "bng_mm4(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ", " + rendered[3] + ")";
         }
         if (lowerName == "hill" && rendered.size() == 4) {
             return "bng_hill(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ", " + rendered[3] + ")";
@@ -950,7 +945,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
         m << "end\n\n";
     }
     if (bodySoFar.find("bng_sat(") != std::string::npos) {
-        m << "%% Guarded saturation helper\n";
+        m << "%% Scale-invariant saturation helper\n";
         m << "function val = bng_sat(vmax, km, s)\n";
         m << "    if (isnan(vmax) || isnan(km) || isnan(s))\n";
         m << "        val = NaN; return;\n";
@@ -958,12 +953,77 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
         m << "    if (km >= 0 && s <= 0)\n";
         m << "        val = 0; return;\n";
         m << "    end\n";
-        m << "    denom = km + s;\n";
+        m << "    abs_k = abs(km); abs_s = abs(s);\n";
+        m << "    scale = max(abs_k, abs_s);\n";
+        m << "    if (scale == 0)\n";
+        m << "        val = 0; return;\n";
+        m << "    end\n";
+        m << "    if (abs_s >= abs_k)\n";
+        m << "        if (s < 0); s_hat = -1; else; s_hat = 1; end\n";
+        m << "        denom = (km / scale) + s_hat;\n";
+        m << "        if (denom == 0); val = 0; else; val = vmax * (s_hat / denom); end\n";
+        m << "        return;\n";
+        m << "    end\n";
+        m << "    if (km < 0); k_hat = -1; else; k_hat = 1; end\n";
+        m << "    s_hat = s / scale; denom = k_hat + s_hat;\n";
         m << "    if (denom == 0)\n";
         m << "        val = 0;\n";
+        m << "    elseif (scale <= 1)\n";
+        m << "        if (abs(vmax) > 1); val = ((vmax * s) / scale) / denom;\n";
+        m << "        else; val = (vmax * s_hat) / denom; end\n";
+        m << "    elseif (abs(vmax) >= abs_s)\n";
+        m << "        val = ((vmax / scale) * s) / denom;\n";
         m << "    else\n";
-        m << "        val = (vmax * s) / denom;\n";
+        m << "        val = (vmax * s_hat) / denom;\n";
         m << "    end\n";
+        m << "end\n\n";
+    }
+    if (bodySoFar.find("bng_mm4(") != std::string::npos) {
+        m << "%% Scale-invariant 4-argument Michaelis-Menten helper\n";
+        m << "function val = bng_mm4(kcat, km, st, et)\n";
+        m << "    if (isnan(kcat) || isnan(km) || isnan(st) || isnan(et))\n";
+        m << "        val = NaN; return;\n";
+        m << "    end\n";
+        m << "    if (st <= 0 || et <= 0)\n";
+        m << "        val = 0; return;\n";
+        m << "    end\n";
+        m << "    if (km == 0)\n";
+        m << "        val = kcat * min(st, et); return;\n";
+        m << "    end\n";
+        m << "    if (isinf(km) && km > 0)\n";
+        m << "        if (isfinite(kcat) && isfinite(st) && isfinite(et)); val = 0; else; val = NaN; end\n";
+        m << "        return;\n";
+        m << "    end\n";
+        m << "    if (km > 0 && (isinf(st) || isinf(et)))\n";
+        m << "        val = kcat * min(st, et); return;\n";
+        m << "    end\n";
+        m << "    if (km < 0)\n";
+        m << "        b = st - km - et; disc = b * b + 4 * st * km;\n";
+        m << "        if (disc < 0); val = 0; return; end\n";
+        m << "        q = sqrt(disc);\n";
+        m << "        if (b >= 0); s = 0.5 * (b + q); elseif (q - b ~= 0); s = 2 * st * km / (q - b); else; s = 0; end\n";
+        m << "        if (km + s ~= 0); val = kcat * et * s / (km + s); else; val = 0; end\n";
+        m << "        return;\n";
+        m << "    end\n";
+        m << "    m_scale = max([km, st, et]);\n";
+        m << "    if (m_scale == 0); val = 0; return; end\n";
+        m << "    k_hat = km / m_scale; s_hat = st / m_scale; e_hat = et / m_scale;\n";
+        m << "    b_hat = s_hat - k_hat - e_hat;\n";
+        m << "    disc = b_hat * b_hat + 4 * s_hat * k_hat;\n";
+        m << "    if (disc > 0); q_hat = sqrt(disc); else; q_hat = 0; end\n";
+        m << "    sigma = s_hat + e_hat + k_hat + q_hat;\n";
+        m << "    if (sigma == 0); val = 0; return; end\n";
+        m << "    lo = min(st, et); hi = max(st, et);\n";
+        m << "    if (hi == m_scale)\n";
+        m << "        val = (2 / sigma) * (kcat * lo); return;\n";
+        m << "    end\n";
+        m << "    if (km <= 1 || abs(kcat) < hi)\n";
+        m << "        terms = [kcat, lo, hi / km];\n";
+        m << "    else\n";
+        m << "        terms = [kcat / km, lo, hi];\n";
+        m << "    end\n";
+        m << "    [~, idx] = sort(abs(terms));\n";
+        m << "    val = (2 / sigma) * ((terms(idx(1)) * terms(idx(3))) * terms(idx(2)));\n";
         m << "end\n\n";
     }
     if (bodySoFar.find("bng_hill(") != std::string::npos) {

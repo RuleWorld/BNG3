@@ -174,7 +174,9 @@ if _JAX_AVAILABLE:
         x_pos = x > zero
         safe_x_log = jnp.where(x_pos, x, one)
         dy_coeff = jnp.where(x_pos, z * jnp.log(safe_x_log), zero)
-        return z, dx_coeff * dx + dy_coeff * dy
+        dx_term = jnp.where(dx == zero, zero, dx_coeff * dx)
+        dy_term = jnp.where(dy == zero, zero, dy_coeff * dy)
+        return z, dx_term + dy_term
 
 else:
 
@@ -402,7 +404,10 @@ def _eval_snapshot_expr_f64(
             return math.fmod(a, b)
         if builtin == "rint":
             x = args[0]
-            return float(math.floor(x + 0.5)) if math.isfinite(x) else x
+            if not math.isfinite(x):
+                return x
+            fl = float(math.floor(x))
+            return (fl + 1.0) if (x - fl) >= 0.5 else fl
         if builtin == "sign":
             if math.isnan(args[0]):
                 return math.nan
@@ -1392,8 +1397,15 @@ def _eval_expr(
         elif builtin == "rint":
             if len(args) != 1:
                 raise ValueError(f"Function 'rint' expects 1 argument, got {len(args)}")
-            # Match canonical BNG2 / C++ Expression.cpp round-half-up semantics: floor(x + 0.5).
-            return jnp.floor(args[0] + jnp.asarray(0.5, dtype=dtype))
+            # Match canonical BNG2 / C++ Expression.cpp exact round-half-up semantics
+            # without IEEE-754 double-rounding at 0.5 - 2^-p or odd integers in [2^(p-1), 2^p).
+            x = args[0]
+            fl = jnp.floor(x)
+            half = jnp.asarray(0.5, dtype=dtype)
+            one = jnp.asarray(1.0, dtype=dtype)
+            return jnp.where(
+                jnp.isfinite(x), jnp.where((x - fl) >= half, fl + one, fl), x
+            )
         elif builtin == "sign":
             return jnp.sign(args[0])
         elif builtin == "sin":

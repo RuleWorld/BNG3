@@ -1196,9 +1196,12 @@ double evaluateRateString(
         if (func == "sinh") return std::sinh(evaluateRateString(inside, resolver));
         if (func == "cosh") return std::cosh(evaluateRateString(inside, resolver));
         if (func == "tanh") return std::tanh(evaluateRateString(inside, resolver));
+        if (func == "asinh") return std::asinh(evaluateRateString(inside, resolver));
+        if (func == "acosh") return std::acosh(evaluateRateString(inside, resolver));
+        if (func == "atanh") return std::atanh(evaluateRateString(inside, resolver));
         if (func == "floor") return std::floor(evaluateRateString(inside, resolver));
         if (func == "ceil") return std::ceil(evaluateRateString(inside, resolver));
-        if (func == "rint") return std::floor(evaluateRateString(inside, resolver) + 0.5);
+        if (func == "rint") return ast::builtins::evaluateRintHalfUp(evaluateRateString(inside, resolver));
         if (func == "sign") {
             const double val = evaluateRateString(inside, resolver);
             if (std::isnan(val)) return val;

@@ -187,8 +187,11 @@ def _relative_central_sensitivity(
     plus_value: float,
     minus_value: float,
     delta_f: float,
+    *,
+    plus_param: Optional[float] = None,
+    minus_param: Optional[float] = None,
 ) -> float:
-    """Compute scale-invariant log-sensitivity ((plus - minus) / y0) / (2 * delta)."""
+    """Compute scale-invariant log-sensitivity ((plus - minus) / y0) / rel_step."""
     y0 = float(nominal_value)
     plus_f = float(plus_value)
     minus_f = float(minus_value)
@@ -200,9 +203,16 @@ def _relative_central_sensitivity(
         or not math.isfinite(minus_f)
     ):
         return np.nan
+    rel_step = (
+        (float(plus_param) - float(minus_param)) / float(nominal_param)
+        if plus_param is not None and minus_param is not None
+        else (2.0 * delta_f)
+    )
+    if not math.isfinite(rel_step) or rel_step == 0.0:
+        return np.nan
     diff = plus_f - minus_f
     rel_diff = diff / y0 if math.isfinite(diff) else (plus_f / y0 - minus_f / y0)
-    return rel_diff / (2.0 * delta_f)
+    return rel_diff / rel_step
 
 
 def _worker_sensitivity_single(payload):
@@ -369,6 +379,8 @@ def sensitivity_analysis(
                         float(plus_values[observable_index]),
                         float(minus_values[observable_index]),
                         delta_f,
+                        plus_param=plus_value,
+                        minus_param=minus_value,
                     )
                 )
         return SensitivityResult(parameter_names, observable_names, matrix, baseline)
@@ -403,6 +415,8 @@ def sensitivity_analysis(
                 float(plus_values[observable_index]),
                 float(minus_values[observable_index]),
                 delta_f,
+                plus_param=plus_value,
+                minus_param=minus_value,
             )
 
     return SensitivityResult(parameter_names, observable_names, matrix, baseline)

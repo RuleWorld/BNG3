@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <limits>
 #include <numeric>
 #include <unordered_map>
 #include <utility>
@@ -56,6 +57,10 @@ struct TreeAdjacency {
 } // namespace
 
 ThermodynamicRatePair ThermodynamicRate::rates() const {
+    if (!std::isfinite(RT) || RT < 0.0) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        return ThermodynamicRatePair{nan, nan};
+    }
     // RT == 0 would make both directions meaningless; treat it as unit scale
     // rather than producing inf/nan, and leave the caller's validation to
     // reject the model. The compiler never constructs a zero-RT rate.
@@ -309,7 +314,7 @@ ThermodynamicAnalysis analyzeThermodynamics(
     // --- Equilibrium compatibility ----------------------------------------
     for (std::size_t index = 0; index < analysis.cycleAffinities.size(); ++index) {
         const double affinity = analysis.cycleAffinities[index];
-        if (!std::isfinite(affinity) || std::fabs(affinity) > tolerance) {
+        if (!std::isfinite(affinity) || !(std::fabs(affinity) <= tolerance)) {
             analysis.isEquilibriumCompatible = false;
             analysis.drivenCycleIndices.push_back(index);
         }

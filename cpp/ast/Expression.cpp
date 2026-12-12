@@ -929,7 +929,7 @@ double Expression::evaluateWithFunctions(
         // rint(-1.5) gives -2 where BNG2 gives -1. Neither is correct; the
         // oracle's floor(x + 0.5) is. Keep this identical to the NFsim-side
         // definition in cpp/nfsim/NFfunction/nfsim_funcparser.h.
-        if (text_ == "rint") { requireArity(text_, children_, 1); return std::floor(evalArg(0) + 0.5); }
+        if (text_ == "rint") { requireArity(text_, children_, 1); return builtins::evaluateRintHalfUp(evalArg(0)); }
         if (text_ == "floor") { requireArity(text_, children_, 1); return std::floor(evalArg(0)); }
         if (text_ == "ceil") { requireArity(text_, children_, 1); return std::ceil(evalArg(0)); }
         if (text_ == "factorial") {

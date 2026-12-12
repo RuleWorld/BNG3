@@ -121,6 +121,9 @@ struct PythonExportHelpers {
     bool needTfun = false;
     bool needHill = false;
     bool needSat = false;
+    bool needMm4 = false;
+    bool needRint = false;
+    bool needMinMax = false;
     bool needTruthy = false;
     bool needQuotient = false;
     bool needRem = false;
@@ -258,12 +261,8 @@ std::string renderExprToPython(
             return "_bng_sat(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
         if (lowerName == "mm" && rendered.size() == 4) {
-            const auto& kcat = rendered[0];
-            const auto& km = rendered[1];
-            const auto& st = rendered[2];
-            const auto& et = rendered[3];
-            return "(2.0 * (" + kcat + ") * (" + st + ") * (" + et + ") / (((" + st + ") + (" + km + ") + (" + et +
-                   ")) + math.sqrt((((" + st + ") - (" + km + ") - (" + et + ")) ** 2.0) + 4.0 * (" + st + ") * (" + km + "))))";
+            helpers.needMm4 = true;
+            return "_bng_mm4(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ", " + rendered[3] + ")";
         }
         if (lowerName == "hill" && rendered.size() == 4) {
             helpers.needHill = true;
@@ -314,7 +313,8 @@ std::string renderExprToPython(
             return "abs(" + rendered[0] + ")";
         }
         if (lowerName == "rint" && rendered.size() == 1) {
-            return "math.floor((" + rendered[0] + ") + 0.5)";
+            helpers.needRint = true;
+            return "_bng_rint(" + rendered[0] + ")";
         }
         if (lowerName == "sign" && rendered.size() == 1) {
             return "(float('nan') if math.isnan(" + rendered[0] + ") else (1.0 if (" + rendered[0] +
@@ -322,7 +322,8 @@ std::string renderExprToPython(
         }
         if ((lowerName == "min" || lowerName == "max") && !rendered.empty()) {
             if (rendered.size() == 1) return rendered[0];
-            return lowerName + "(" + joinArgs() + ")";
+            helpers.needMinMax = true;
+            return "_bng_" + lowerName + "(" + joinArgs() + ")";
         }
         if (lowerName == "sum") {
             if (rendered.empty()) return "0.0";
@@ -929,8 +930,83 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
            << "        return float('nan')\n"
            << "    if km >= 0.0 and s <= 0.0:\n"
            << "        return 0.0\n"
-           << "    denom = km + s\n"
-           << "    return (vmax * s / denom) if denom != 0.0 else 0.0\n\n";
+           << "    abs_k = abs(km)\n"
+           << "    abs_s = abs(s)\n"
+           << "    scale = abs_k if abs_k >= abs_s else abs_s\n"
+           << "    if scale == 0.0:\n"
+           << "        return 0.0\n"
+           << "    if abs_s >= abs_k:\n"
+           << "        s_hat = math.copysign(1.0, s)\n"
+           << "        denom = (km / scale) + s_hat\n"
+           << "        return (vmax * (s_hat / denom)) if denom != 0.0 else 0.0\n"
+           << "    k_hat = math.copysign(1.0, km)\n"
+           << "    s_hat = s / scale\n"
+           << "    denom = k_hat + s_hat\n"
+           << "    if denom == 0.0:\n"
+           << "        return 0.0\n"
+           << "    if scale <= 1.0:\n"
+           << "        if abs(vmax) > 1.0:\n"
+           << "            return ((vmax * s) / scale) / denom\n"
+           << "        return (vmax * s_hat) / denom\n"
+           << "    if abs(vmax) >= abs_s:\n"
+           << "        return ((vmax / scale) * s) / denom\n"
+           << "    return (vmax * s_hat) / denom\n\n";
+    }
+    if (helpers.needMm4) {
+        py << "def _bng_mm4(kcat, km, st, et):\n"
+           << "    if math.isnan(kcat) or math.isnan(km) or math.isnan(st) or math.isnan(et):\n"
+           << "        return float('nan')\n"
+           << "    if st <= 0.0 or et <= 0.0:\n"
+           << "        return 0.0\n"
+           << "    if km == 0.0:\n"
+           << "        return kcat * min(st, et)\n"
+           << "    if math.isinf(km) and km > 0.0:\n"
+           << "        return 0.0 if (math.isfinite(kcat) and math.isfinite(st) and math.isfinite(et)) else float('nan')\n"
+           << "    if km > 0.0 and (math.isinf(st) or math.isinf(et)):\n"
+           << "        return kcat * min(st, et)\n"
+           << "    if km < 0.0:\n"
+           << "        b = st - km - et\n"
+           << "        disc = b * b + 4.0 * st * km\n"
+           << "        if disc < 0.0:\n"
+           << "            return 0.0\n"
+           << "        q = math.sqrt(disc)\n"
+           << "        s = (0.5 * (b + q)) if b >= 0.0 else ((2.0 * st * km / (q - b)) if (q - b) != 0.0 else 0.0)\n"
+           << "        return (kcat * et * s / (km + s)) if (km + s) != 0.0 else 0.0\n"
+           << "    m = max(km, st, et)\n"
+           << "    if m == 0.0:\n"
+           << "        return 0.0\n"
+           << "    k_hat, s_hat, e_hat = km / m, st / m, et / m\n"
+           << "    b_hat = s_hat - k_hat - e_hat\n"
+           << "    disc = b_hat * b_hat + 4.0 * s_hat * k_hat\n"
+           << "    q_hat = math.sqrt(disc) if disc > 0.0 else 0.0\n"
+           << "    sigma = s_hat + e_hat + k_hat + q_hat\n"
+           << "    if sigma == 0.0:\n"
+           << "        return 0.0\n"
+           << "    lo, hi = (st, et) if st <= et else (et, st)\n"
+           << "    if hi == m:\n"
+           << "        return (2.0 / sigma) * (kcat * lo)\n"
+           << "    t = sorted(\n"
+           << "        [kcat, lo, hi / km] if (km <= 1.0 or abs(kcat) < hi) else [kcat / km, lo, hi],\n"
+           << "        key=abs,\n"
+           << "    )\n"
+           << "    return (2.0 / sigma) * ((t[0] * t[2]) * t[1])\n\n";
+    }
+    if (helpers.needRint) {
+        py << "def _bng_rint(x):\n"
+           << "    if not math.isfinite(x):\n"
+           << "        return x\n"
+           << "    fl = float(math.floor(x))\n"
+           << "    return (fl + 1.0) if (x - fl) >= 0.5 else fl\n\n";
+    }
+    if (helpers.needMinMax) {
+        py << "def _bng_min(*args):\n"
+           << "    if any(math.isnan(v) for v in args):\n"
+           << "        return float('nan')\n"
+           << "    return min(args)\n\n"
+           << "def _bng_max(*args):\n"
+           << "    if any(math.isnan(v) for v in args):\n"
+           << "        return float('nan')\n"
+           << "    return max(args)\n\n";
     }
     if (helpers.needQuotient) {
         py << "def _bng_quotient(a, b):\n"

@@ -1032,7 +1032,10 @@ def _reduce_bimolecular_exchange_equilibrium(
                 rate_r.append(f"({format_number(symbol_scale * (sa + sd))}) * ({rate})")
 
     if abs(k_eq - 1.0) <= 1e-12:
-        c_expr = f"(({pool_p} * {pool_q}) / ({pool_q} + {pool_r}))"
+        c_expr = (
+            f"if(({pool_q} + {pool_r}) > 0, "
+            f"(({pool_p} * {pool_q}) / ({pool_q} + {pool_r})), 0)"
+        )
     else:
         quad_a = k_eq - 1.0
         k_text = format_number(k_eq)
