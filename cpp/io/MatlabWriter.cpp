@@ -1112,7 +1112,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
         m << "    idx = find(xs <= x, 1, 'last');\n";
         m << "    if (isempty(idx)), val = ys(1); return; end\n";
         m << "    if (idx >= n), val = ys(n); return; end\n";
-        m << "    if (is_step || xs(idx + 1) == xs(idx) || x == xs(idx))\n";
+        m << "    if (is_step || xs(idx + 1) == xs(idx) || x == xs(idx) || ys(idx) == ys(idx + 1))\n";
         m << "        val = ys(idx);\n";
         m << "    else\n";
         m << "        dx = xs(idx + 1) - xs(idx);\n";

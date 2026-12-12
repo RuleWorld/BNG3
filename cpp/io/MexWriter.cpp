@@ -831,7 +831,7 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
             << "    if (lo <= 0) return ys[0];\n"
             << "    if (lo >= n) return ys[n - 1];\n"
             << "    i = lo - 1;\n"
-            << "    if (is_step || xs[lo] == xs[i] || x == xs[i]) return ys[i];\n"
+            << "    if (is_step || xs[lo] == xs[i] || x == xs[i] || ys[i] == ys[lo]) return ys[i];\n"
             << "    {\n"
             << "        double dx = xs[lo] - xs[i];\n"
             << "        double alpha = isfinite(dx)\n"

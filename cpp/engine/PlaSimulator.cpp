@@ -323,7 +323,9 @@ std::vector<RxnClass> classifyReactionsForTau(const std::vector<double>& a,
     std::vector<RxnClass> classes(a.size(), RxnClass::ExactStochastic);
     for (std::size_t r = 0; r < a.size(); ++r) {
         const double expectedFirings = a[r] * tau;
-        if (!std::isfinite(expectedFirings) || expectedFirings <= 0.0) {
+        if (std::isinf(expectedFirings) && expectedFirings > 0.0) {
+            classes[r] = RxnClass::Deterministic;
+        } else if (!std::isfinite(expectedFirings) || expectedFirings <= 0.0) {
             classes[r] = RxnClass::ExactStochastic;
         } else if (std::sqrt(expectedFirings) > config.gg1) {
             classes[r] = RxnClass::Deterministic;
@@ -894,6 +896,9 @@ double PlaSimulator::computeTau(const std::vector<double>& state, const std::vec
     if (config.fixedTau > 0.0) return config.fixedTau;
 
     double a0 = computeTotalPropensity(a);
+    if (!std::isfinite(a0)) {
+        throw std::runtime_error("PLA produced non-finite total propensity");
+    }
     if (a0 <= 0.0) return std::numeric_limits<double>::infinity();
 
     // Adaptive tau calculation (Cao et al. 2006) in O(R + S) via scatter-accumulation
@@ -909,6 +914,9 @@ double PlaSimulator::computeTau(const std::vector<double>& state, const std::vec
                 const double c = static_cast<double>(coeff);
                 mu[idx] += c * ar;
                 sigma2[idx] += c * c * ar;
+                if (!std::isfinite(mu[idx]) || !std::isfinite(sigma2[idx])) {
+                    throw std::runtime_error("PLA produced non-finite tau-leaping drift or variance");
+                }
             }
         }
     }

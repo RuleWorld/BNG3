@@ -30,9 +30,16 @@ struct RunningMoments {
     void add(double value) {
         ++count;
         sum += value;
+        const double n = static_cast<double>(count);
         const double delta = value - mean;
-        mean += delta / static_cast<double>(count);
-        centeredSumSquares += delta * (value - mean);
+        if (std::isfinite(delta)) {
+            mean += delta / n;
+            centeredSumSquares += delta * (value - mean);
+        } else {
+            const double scaledDelta = value / n - mean / n;
+            mean += scaledDelta;
+            centeredSumSquares += delta * (value - mean);
+        }
     }
 
     void merge(const RunningMoments& other) {
@@ -44,10 +51,18 @@ struct RunningMoments {
         const std::size_t combinedCount = count + other.count;
         const double delta = other.mean - mean;
         const double otherWeight = static_cast<double>(other.count) / combinedCount;
-        centeredSumSquares += other.centeredSumSquares
-            + delta * delta * static_cast<double>(count) * otherWeight;
+        if (std::isfinite(delta)) {
+            centeredSumSquares += other.centeredSumSquares
+                + delta * delta * static_cast<double>(count) * otherWeight;
+            mean += delta * otherWeight;
+        } else {
+            const double thisWeight = static_cast<double>(count) / combinedCount;
+            mean = mean * thisWeight + other.mean * otherWeight;
+            centeredSumSquares = (std::isnan(mean) || std::isnan(centeredSumSquares) || std::isnan(other.centeredSumSquares))
+                ? std::numeric_limits<double>::quiet_NaN()
+                : std::numeric_limits<double>::infinity();
+        }
         sum += other.sum;
-        mean += delta * otherWeight;
         count = combinedCount;
     }
 
@@ -60,9 +75,11 @@ struct RunningMoments {
     }
 
     double standardDeviation() const {
-        return count > 0
-            ? std::sqrt(std::max(0.0, centeredSumSquares / count))
-            : 0.0;
+        if (count == 0) return 0.0;
+        if (std::isnan(centeredSumSquares)) return std::numeric_limits<double>::quiet_NaN();
+        return centeredSumSquares <= 0.0
+            ? 0.0
+            : std::sqrt(centeredSumSquares / static_cast<double>(count));
     }
 };
 

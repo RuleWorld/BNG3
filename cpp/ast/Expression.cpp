@@ -229,7 +229,9 @@ double interpolateTable(const std::vector<double>& xs,
     if (upper == xs.end()) return ys.back();
     const std::size_t right = static_cast<std::size_t>(upper - xs.begin());
     const std::size_t left = right - 1;
-    if (method == "step" || xs[right] == xs[left] || x == xs[left]) return ys[left];
+    if (method == "step" || xs[right] == xs[left] || x == xs[left] || ys[left] == ys[right]) {
+        return ys[left];
+    }
 
     const double dx = xs[right] - xs[left];
     double fraction = 0.0;
@@ -1001,11 +1003,19 @@ double Expression::evaluateWithFunctions(
             if (std::isfinite(total) || !allFinite) {
                 return total / count;
             }
-            double scaledTotal = 0.0;
+            double maxAbs = 0.0;
             for (const double v : values) {
-                scaledTotal += v / count;
+                maxAbs = std::max(maxAbs, std::abs(v));
             }
-            return scaledTotal;
+            if (maxAbs == 0.0) {
+                return 0.0;
+            }
+            double normalizedTotal = 0.0;
+            for (const double v : values) {
+                normalizedTotal += v / maxAbs;
+            }
+            const double normalizedAvg = std::clamp(normalizedTotal / count, -1.0, 1.0);
+            return normalizedAvg * maxAbs;
         }
         if (text_ == "if") {
             const Expression* current = this;

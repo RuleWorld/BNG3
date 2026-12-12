@@ -1031,7 +1031,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
            << "    if lo >= n:\n"
            << "        return ys[-1]\n"
            << "    i = lo - 1\n"
-           << "    if is_step or xs[lo] == xs[i] or x == xs[i]:\n"
+           << "    if is_step or xs[lo] == xs[i] or x == xs[i] or ys[i] == ys[lo]:\n"
            << "        return ys[i]\n"
            << "    dx = xs[lo] - xs[i]\n"
            << "    if math.isfinite(dx):\n"

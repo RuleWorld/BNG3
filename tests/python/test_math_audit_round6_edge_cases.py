@@ -85,6 +85,26 @@ end model
     assert math.isfinite(val_wide_x)
     assert val_wide_x == pytest.approx(20.0, rel=1e-12)
 
+    # Constant y segment must remain exact (no 1-ULP drift from (1-f)*y + f*y).
+    bngl_const_y = """\
+begin model
+begin parameters
+  x0 0.2
+  out tfun([0.0, 1.0], [0.1, 0.1], x0)
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 1
+end seed species
+begin reaction rules
+  A() -> 0 1
+end reaction rules
+end model
+"""
+    assert _eval_model_param(bngl_const_y) == 0.1
+
 
 def test_expression_avg_overflow_safe() -> None:
     """Expression.cpp avg(...) must not overflow intermediate sum for finite inputs."""
@@ -94,9 +114,11 @@ begin parameters
   a 1e308
   b 1e308
   c -1e308
+  m 1.7976931348623157e308
   out1 avg(a, b)
   out2 avg(a, b, c)
   out3 avg(1.0, 2.0, 3.0)
+  out4 avg(m, m, m)
 end parameters
 begin molecule types
   A()
@@ -113,6 +135,9 @@ end model
     assert model.get_parameter("out1").value == pytest.approx(1e308, rel=1e-12)
     assert model.get_parameter("out2").value == pytest.approx(1e308 / 3.0, rel=1e-12)
     assert model.get_parameter("out3").value == pytest.approx(2.0, rel=1e-12)
+    out4 = model.get_parameter("out4").value
+    assert math.isfinite(out4)
+    assert out4 == pytest.approx(1.7976931348623157e308, rel=1e-12)
 
 
 def test_exported_tfun_helpers_overflow_safe(tmp_path: Path) -> None:
@@ -167,21 +192,22 @@ writeMfile({})
         20.0, rel=1e-12
     )
     assert math.isnan(bng_tfun([0.0, 1.0], [1.0, 2.0], float("nan"), False))
+    assert bng_tfun([0.0, 1.0], [0.1, 0.1], 0.2, False) == 0.1
 
     cpp_files = list(tmp_path.glob("*.h")) + list(tmp_path.glob("*.cpp"))
     assert cpp_files, "Expected writeCppfile to emit a .h/.cpp file"
     cpp_src = cpp_files[0].read_text(encoding="utf-8")
-    assert "x == xs[i]" in cpp_src
+    assert "x == xs[i] || ys[i] == ys[lo]" in cpp_src
     assert "(1.0 - alpha) * ys[i] + alpha * ys[lo]" in cpp_src
 
     mex_files = list(tmp_path.glob("*_mex*.c"))
     assert mex_files, "Expected writeMexfile to emit a *_mex*.c file"
     mex_src = mex_files[0].read_text(encoding="utf-8")
-    assert "x == xs[i]" in mex_src
+    assert "x == xs[i] || ys[i] == ys[lo]" in mex_src
     assert "(1.0 - alpha) * ys[i] + alpha * ys[lo]" in mex_src
 
     m_files = list(tmp_path.glob("*.m"))
     assert m_files, "Expected writeMfile to emit a .m file"
     matlab_src = m_files[0].read_text(encoding="utf-8")
-    assert "x == xs(idx)" in matlab_src
+    assert "x == xs(idx) || ys(idx) == ys(idx + 1)" in matlab_src
     assert "(1.0 - alpha) * ys(idx) + alpha * ys(idx + 1)" in matlab_src

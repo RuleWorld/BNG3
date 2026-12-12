@@ -1323,12 +1323,10 @@ double computeScaledElementaryPropensity(double baseRate,
     }
     if (nReactants == 0) {
         rate *= invScaling;
-    } else if (nReactants == 2) {
-        rate *= scaling;
-    } else if (nReactants == 3) {
-        rate *= scaling * scaling;
-    } else if (nReactants > 3) {
-        rate *= std::pow(scaling, static_cast<double>(nReactants - 1));
+    } else {
+        for (std::size_t k = 1; k < nReactants; ++k) {
+            rate *= scaling;
+        }
     }
     if (!std::isfinite(rate)) {
         throw std::runtime_error("PSA produced a non-finite elementary reaction propensity");
