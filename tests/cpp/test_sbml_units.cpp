@@ -5,8 +5,12 @@
 #include <filesystem>
 #include <fstream>
 #include <cmath>
+#include <iostream>
+#include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "io/BnglWriter.hpp"
 #include "io/NetWriter.hpp"
@@ -17,6 +21,10 @@
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "compile/CompiledModel.hpp"
+#include "compile/Document.hpp"
+#include "compile/energy/DrivenEnergy.hpp"
+#include "nfsim/NFcore/compartment.hh"
+#include "nfsim/NFinput/NFinput.hh"
 #include "parser/BNGAstVisitor.hpp"
 
 namespace {
@@ -1059,4 +1067,171 @@ end model
 )BNGL");
     REQUIRE(largePatModel != nullptr);
     CHECK_THROWS_AS(bng::io::SbmlMultiWriter::write(*largePatModel), std::invalid_argument);
+}
+
+TEST_CASE("Document simulation option bounds reject overflow, negative seed, and malformed sample_times",
+          "[compile][math-audit-round13]") {
+    const auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin reaction rules
+  A() -> 0 1
+end reaction rules
+end model
+simulate({method=>"ssa", t_end=>1, n_steps=>10, output_step_interval=>1e30, max_sim_steps=>1e30, seed=>-1, sample_times=>"[0, 0.5abc, 1]"})
+simulate({method=>"ssa", t_end=>1, n_steps=>10, output_step_interval=>1.5, seed=>123.5, sample_times=>"[0, nan, 1]"})
+simulate({method=>"ssa", t_end=>1, n_steps=>10, output_step_interval=>5, max_sim_steps=>100, seed=>42, sample_times=>[0, 0.5, 1]})
+)BNGL");
+    REQUIRE(model != nullptr);
+    bng::compile::Document doc(*model);
+    const auto actions = doc.protocol().actions;
+    REQUIRE(actions.size() == 3);
+
+    REQUIRE(actions[0].simulationOptions.has_value());
+    CHECK_FALSE(actions[0].simulationOptions->outputStepInterval.has_value());
+    CHECK(actions[0].simulationOptions->outputStepIntervalDiagnostic.has_value());
+    CHECK_FALSE(actions[0].simulationOptions->maxSimSteps.has_value());
+    CHECK(actions[0].simulationOptions->maxSimStepsDiagnostic.has_value());
+    CHECK_FALSE(actions[0].simulationOptions->seed.has_value());
+    CHECK(actions[0].simulationOptions->sampleTimesDiagnostic.has_value());
+
+    REQUIRE(actions[1].simulationOptions.has_value());
+    CHECK_FALSE(actions[1].simulationOptions->outputStepInterval.has_value());
+    CHECK(actions[1].simulationOptions->outputStepIntervalDiagnostic.has_value());
+    CHECK_FALSE(actions[1].simulationOptions->seed.has_value());
+    CHECK(actions[1].simulationOptions->sampleTimesDiagnostic.has_value());
+
+    REQUIRE(actions[2].simulationOptions.has_value());
+    CHECK(actions[2].simulationOptions->outputStepInterval == 5);
+    CHECK_FALSE(actions[2].simulationOptions->outputStepIntervalDiagnostic.has_value());
+    CHECK(actions[2].simulationOptions->maxSimSteps == 100);
+    CHECK_FALSE(actions[2].simulationOptions->maxSimStepsDiagnostic.has_value());
+    CHECK(actions[2].simulationOptions->seed == 42U);
+    CHECK_FALSE(actions[2].simulationOptions->sampleTimesDiagnostic.has_value());
+    REQUIRE(actions[2].simulationOptions->sampleTimes.size() == 3);
+    CHECK(actions[2].simulationOptions->sampleTimes[1] == Catch::Approx(0.5));
+}
+
+TEST_CASE("drivenArrheniusRate rejects negative and non-finite RT",
+          "[energy][math-audit-round13]") {
+    using bng::compile::energy::drivenArrheniusRate;
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    CHECK(std::isnan(drivenArrheniusRate(1.0, 0.0, 2.0, 0.0, 0.5, -1.0, true)));
+    CHECK(std::isnan(drivenArrheniusRate(1.0, 0.0, 2.0, 0.0, 0.5, qnan, true)));
+    CHECK(std::isnan(drivenArrheniusRate(1.0, 0.0, 2.0, 0.0, 0.5, inf, true)));
+    CHECK(std::isnan(drivenArrheniusRate(1.0, 0.0, 2.0, 0.0, 0.5, -inf, false)));
+
+    // RT == 0 preserves legacy unit-scale default; positive finite RT matches exact formula.
+    CHECK(drivenArrheniusRate(1.0, 0.5, 2.0, 0.0, 0.5, 0.0, true) ==
+          Catch::Approx(std::exp(-2.5)));
+    CHECK(drivenArrheniusRate(1.0, 0.5, 2.0, 0.0, 0.5, 2.0, true) ==
+          Catch::Approx(std::exp(-1.25)));
+}
+
+TEST_CASE("NFinput::parseSequence guards ULP stalling, drift, and missing colons",
+          "[nfsim][math-audit-round13]") {
+    std::vector<double> times;
+    CHECK_FALSE(NFinput::parseSequence("garbage", times));
+    CHECK(times.empty());
+
+    // ULP-stalling range must fail cleanly rather than infinite-looping.
+    CHECK_FALSE(NFinput::parseSequence("1e16:1:10000000000000010", times));
+    CHECK(times.empty());
+
+    // Exact dyadic step grid produces all endpoints cleanly.
+    CHECK(NFinput::parseSequence("0:0.25:0.75", times));
+    REQUIRE(times.size() == 4);
+    CHECK(times[0] == Catch::Approx(0.0));
+    CHECK(times[3] == Catch::Approx(0.75));
+
+    // Single-point sequence appends cleanly when strictly greater than previous.
+    CHECK(NFinput::parseSequence("5:1:5", times));
+    REQUIRE(times.size() == 5);
+    CHECK(times[4] == Catch::Approx(5.0));
+
+    // Reversed range, non-positive step, and huge grids are rejected in O(1).
+    CHECK_FALSE(NFinput::parseSequence("10:1:5", times));
+    CHECK_FALSE(NFinput::parseSequence("6:0:10", times));
+    CHECK_FALSE(NFinput::parseSequence("6:-1:10", times));
+    CHECK_FALSE(NFinput::parseSequence("6:1e-100:10", times));
+    CHECK_FALSE(NFinput::parseSequence("6:1:1e12", times));
+    CHECK(times.size() == 5);
+
+    // Overflow-spanning range with only 3 points must succeed cleanly via fma.
+    std::vector<double> wideTimes;
+    CHECK(NFinput::parseSequence("-1e308:1e308:1e308", wideTimes));
+    REQUIRE(wideTimes.size() == 3);
+    CHECK(wideTimes[0] == Catch::Approx(-1e308));
+    CHECK(wideTimes[1] == Catch::Approx(0.0));
+    CHECK(wideTimes[2] == Catch::Approx(1e308));
+}
+
+TEST_CASE("NFcore::Compartment constructor warns on non-finite size",
+          "[nfsim][math-audit-round13]") {
+    std::ostringstream captured;
+    auto* prevBuf = std::cerr.rdbuf(captured.rdbuf());
+    try {
+        NFcore::Compartment okComp("C_ok", 3, 2.0);
+        CHECK(okComp.getSize() == Catch::Approx(2.0));
+        CHECK(captured.str().empty());
+
+        NFcore::Compartment nanComp("C_nan", 3, std::numeric_limits<double>::quiet_NaN());
+        CHECK(std::isnan(nanComp.getSize()));
+        CHECK(captured.str().find("C_nan") != std::string::npos);
+
+        captured.str("");
+        captured.clear();
+        NFcore::Compartment infComp("C_inf", 3, std::numeric_limits<double>::infinity());
+        CHECK(std::isinf(infComp.getSize()));
+        CHECK(captured.str().find("C_inf") != std::string::npos);
+    } catch (...) {
+        std::cerr.rdbuf(prevBuf);
+        throw;
+    }
+    std::cerr.rdbuf(prevBuf);
+}
+
+TEST_CASE("NetworkRulePlan folds LogicalXor in local structural rate expressions",
+          "[engine][math-audit-round13]") {
+    const auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin molecule types
+  A(s~0~1)
+end molecule types
+begin seed species
+  A(s~0) 10
+  A(s~1) 10
+end seed species
+begin observables
+  Molecules A0 A(s~0)
+  Molecules A1 A(s~1)
+end observables
+begin functions
+  xorRate(x) = (A0(x) > 0) ^^ (A1(x) > 0)
+  xorSame(x) = (A0(x) > 0) ^^ (A0(x) > 0)
+end functions
+begin reaction rules
+  %x:A() -> 0 xorRate(x)
+  %x:A() -> A(s~1) xorSame(x)
+end reaction rules
+end model
+generate_network({prune_zero_rates=>1})
+)BNGL");
+    REQUIRE(model != nullptr);
+    bng::engine::NetworkGenerator gen(*model);
+    const auto net = gen.generate(std::filesystem::path("xor_fold.bngl"));
+    // xorRate(x) evaluates to 1.0 (kept for both A(s~0) and A(s~1));
+    // xorSame(x) evaluates to 0.0 (pruned by rejectZeroRate via LogicalXor).
+    CHECK(net.reactions.all().size() == 2);
+    for (const auto& rxn : net.reactions.all()) {
+        CHECK(rxn.getOriginRuleName().find("xorSame") == std::string::npos);
+        CHECK(rxn.getProducts().empty());
+    }
 }

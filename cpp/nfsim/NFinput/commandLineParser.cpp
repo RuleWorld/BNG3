@@ -6,6 +6,7 @@
  */
 
 #include "NFinput.hh"
+#include <cmath>
 
 
 
@@ -139,27 +140,31 @@ bool NFinput::parseSequence(string numString, vector <double> &outputTimes)
 	try {
 
 		string::size_type c1 = numString.find_first_of(':');
-		if(c1!=string::npos) {
-			string::size_type c2 = numString.find_first_of(':',c1+1);
-			if(c2!=string::npos) {
-					startVal= NFutil::convertToDouble(numString.substr(0,c1));
-					stepVal= NFutil::convertToDouble(numString.substr(c1+1,c2-c1-1));
-					endVal= NFutil::convertToDouble(numString.substr(c2+1));
+		if(c1==string::npos) {
+			return false;
+		}
+		string::size_type c2 = numString.find_first_of(':',c1+1);
+		if(c2!=string::npos) {
+				startVal= NFutil::convertToDouble(numString.substr(0,c1));
+				stepVal= NFutil::convertToDouble(numString.substr(c1+1,c2-c1-1));
+				endVal= NFutil::convertToDouble(numString.substr(c2+1));
 
-			} else {
-					startVal= NFutil::convertToDouble(numString.substr(0,c1));
-					endVal= NFutil::convertToDouble(numString.substr(c1+1));
-			}
+		} else {
+				startVal= NFutil::convertToDouble(numString.substr(0,c1));
+				endVal= NFutil::convertToDouble(numString.substr(c1+1));
 		}
 
 	} catch(std::runtime_error e) {
 		return false;
 	}
 
-	if(startVal>endVal) {
+	if(!std::isfinite(startVal) || !std::isfinite(stepVal) || !std::isfinite(endVal)) {
+		cout<<"Error: sequence bounds and step must be finite numbers."<<endl;
+		return false;
+	} else if(startVal>endVal) {
 		cout<<"Error: start value of sequence must be <= end value."<<endl;
 		return false;
-	} else if(stepVal<=0) {
+	} else if(!(stepVal>0.0)) {
 		cout<<"Error: step value of sequence must be >0."<<endl;
 		return false;
 	} else {
@@ -169,10 +174,37 @@ bool NFinput::parseSequence(string numString, vector <double> &outputTimes)
 				cout<<"must be monotonically increasing without any repeated elements.";
 				return false;
 			}
-		//Only if everything went as planned to we then add the output steps accordingly
-		for(double d=startVal; d<=endVal; d+=stepVal) {
-			outputTimes.push_back(d);
+		// Compute each point from startVal + k*stepVal to prevent cumulative
+		// drift, and abort if ULP stalling prevents progress or the grid is
+		// pathologically large.
+		constexpr std::size_t kMaxSequencePoints = 10000000;
+		const double span = endVal - startVal;
+		const double estSteps = std::isfinite(span)
+			? (span / stepVal)
+			: ((endVal / stepVal) - (startVal / stepVal));
+		if(!std::isfinite(estSteps) ||
+		   estSteps > static_cast<double>(kMaxSequencePoints)) {
+			cout<<"Error: sequence exceeds maximum supported point count."<<endl;
+			return false;
 		}
+		vector<double> generated;
+		generated.push_back(startVal);
+		double prev = startVal;
+		for(std::size_t k = 1; ; ++k) {
+			const double d = std::fma(static_cast<double>(k), stepVal, startVal);
+			if(!std::isfinite(d) || d > endVal) break;
+			if(!(d > prev)) {
+				cout<<"Error: step value of sequence is below floating-point precision."<<endl;
+				return false;
+			}
+			if(generated.size() >= kMaxSequencePoints) {
+				cout<<"Error: sequence exceeds maximum supported point count."<<endl;
+				return false;
+			}
+			generated.push_back(d);
+			prev = d;
+		}
+		outputTimes.insert(outputTimes.end(), generated.begin(), generated.end());
 		return true;
 	}
 	return true;

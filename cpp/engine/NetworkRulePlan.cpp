@@ -858,9 +858,10 @@ std::optional<double> evaluateStructuralExpression(
         case BinaryOp::GreaterEqual: return *lhs >= *rhs ? 1.0 : 0.0;
         case BinaryOp::Equal: return *lhs == *rhs ? 1.0 : 0.0;
         case BinaryOp::NotEqual: return *lhs != *rhs ? 1.0 : 0.0;
+        case BinaryOp::LogicalXor:
+            return ((*lhs != 0.0) != (*rhs != 0.0)) ? 1.0 : 0.0;
         case BinaryOp::LogicalAnd:
         case BinaryOp::LogicalOr:
-        case BinaryOp::LogicalXor:
         case BinaryOp::Unknown: return std::nullopt;
         }
         return std::nullopt;

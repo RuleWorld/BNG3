@@ -709,10 +709,14 @@ def _expanded_species(
 
     result: List[str] = []
     for species, stoichiometry in references:
-        if not math.isfinite(stoichiometry) or stoichiometry < 0:
+        if (
+            not math.isfinite(stoichiometry)
+            or stoichiometry <= 0
+            or stoichiometry > 10000
+        ):
             return None
         count = int(round(stoichiometry))
-        if abs(stoichiometry - count) > 1e-9:
+        if count <= 0 or abs(stoichiometry - count) > 1e-9:
             return None
         result.extend([species] * count)
     return result

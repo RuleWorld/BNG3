@@ -244,11 +244,17 @@ using namespace std;
 // std::random_device so that unseeded runs differ, and print it so the run can
 // be repeated (issue #124). The seed stays in [1, 2^31 - 1] so that -seed reads
 // it back unchanged.
-static int chooseSeed(map<string,string> &argMap)
+static unsigned long safeAbsSeed(int raw)
 {
-	int seed;
+	const long long wide = static_cast<long long>(raw);
+	return static_cast<unsigned long>(wide < 0 ? -wide : wide);
+}
+
+static unsigned long chooseSeed(map<string,string> &argMap)
+{
+	unsigned long seed;
 	if(argMap.find("seed")!=argMap.end()) {
-		seed = abs(NFinput::parseAsInt(argMap,"seed",0));
+		seed = safeAbsSeed(NFinput::parseAsInt(argMap,"seed",0));
 	} else {
 		unsigned long r;
 		try {
@@ -257,7 +263,7 @@ static int chooseSeed(map<string,string> &argMap)
 		} catch (...) {
 			r = (unsigned long) time(NULL);
 		}
-		seed = (int) (r % 2147483647UL) + 1;
+		seed = (r % 2147483647UL) + 1UL;
 	}
 	cout<<"Seeding random number generator with: "<<seed<<endl;
 	return seed;
@@ -324,7 +330,7 @@ int main(int argc, char *argv[])
 		// NFutil's process-wide generator is used only by the built-in tests;
 		// simulations draw from the System's generator (see chooseSeed).
 		if(argMap.find("seed")!= argMap.end()) {
-			NFutil::SEED_RANDOM(abs(NFinput::parseAsInt(argMap,"seed",0)));
+			NFutil::SEED_RANDOM(safeAbsSeed(NFinput::parseAsInt(argMap,"seed",0)));
 		}
 
 
@@ -627,8 +633,7 @@ System *initSystemFromFlags(map<string,string> argMap, bool verbose)
 				// the command-line seed aligned with that per-instance generator;
 				// seeding NFutil's legacy global RNG alone is insufficient.
 				if (argMap.find("seed") != argMap.end()) {
-					int seed = abs(NFinput::parseAsInt(argMap, "seed", 0));
-					s->seedRNG(static_cast<unsigned long>(seed));
+					s->seedRNG(safeAbsSeed(NFinput::parseAsInt(argMap, "seed", 0)));
 				}
 
 				if (argMap.find("i") != argMap.end()) {
