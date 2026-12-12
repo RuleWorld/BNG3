@@ -529,6 +529,85 @@ bool expressionContainsAnySaturatingMacro(
     return false;
 }
 
+// Keep the MM expansion temporaries off the recursive MathML emitter's
+// stack. The expanded expression itself requires several levels of recursion.
+ast::Expression lowerFourArgumentMM(const ast::Expression& node) {
+    const auto& kcat = node.args()[0];
+    const auto& Km = node.args()[1];
+    const auto& St = node.args()[2];
+    const auto& Et = node.args()[3];
+    const auto zero = ast::Expression::number(0.0);
+    const auto b = ast::Expression::binary(
+        "-", ast::Expression::binary("-", St, Km), Et);
+    const auto disc = ast::Expression::binary(
+        "+",
+        ast::Expression::binary("^", b, ast::Expression::number(2.0)),
+        ast::Expression::binary(
+            "*",
+            ast::Expression::binary("*", ast::Expression::number(4.0), St),
+            Km));
+    const auto q = ast::Expression::function("sqrt", {disc});
+    // For Km >= 0, St > 0, Et > 0, the equilibrium bound complex is
+    // C = 2*St*Et / (St + Et + Km + sqrt((St - Km - Et)^2 + 4*St*Km)),
+    // which avoids cancellation and smoothly reduces to min(St, Et) at Km == 0.
+    const auto denomPos = ast::Expression::binary(
+        "+",
+        ast::Expression::binary(
+            "+", ast::Expression::binary("+", St, Et), Km),
+        q);
+    const auto posKmRate = ast::Expression::binary(
+        "/",
+        ast::Expression::binary(
+            "*",
+            ast::Expression::binary(
+                "*", ast::Expression::number(2.0),
+                ast::Expression::binary("*", kcat, St)),
+            Et),
+        denomPos);
+    const auto qMinusB = ast::Expression::binary("-", q, b);
+    const auto S = ast::Expression::function(
+        "if",
+        {ast::Expression::binary(">=", b, zero),
+         ast::Expression::binary("*", ast::Expression::number(0.5),
+                                 ast::Expression::binary("+", b, q)),
+         ast::Expression::function(
+             "if",
+             {ast::Expression::binary("!=", qMinusB, zero),
+              ast::Expression::binary(
+                  "/",
+                  ast::Expression::binary(
+                      "*",
+                      ast::Expression::binary("*", ast::Expression::number(2.0), St),
+                      Km),
+                  qMinusB),
+              zero})});
+    const auto kmPlusS = ast::Expression::binary("+", Km, S);
+    const auto negKmRate = ast::Expression::function(
+        "if",
+        {ast::Expression::binary("<", disc, zero),
+         zero,
+         ast::Expression::function(
+             "if",
+             {ast::Expression::binary("==", kmPlusS, zero),
+              zero,
+              ast::Expression::binary(
+                  "/",
+                  ast::Expression::binary("*", ast::Expression::binary("*", kcat, Et), S),
+                  kmPlusS)})});
+    return ast::Expression::function(
+        "if",
+        {ast::Expression::binary(
+             "||",
+             ast::Expression::binary("<=", St, zero),
+             ast::Expression::binary("<=", Et, zero)),
+         zero,
+         ast::Expression::function(
+             "if",
+             {ast::Expression::binary(">=", Km, zero),
+              posKmRate,
+              negKmRate})});
+}
+
 }  // namespace
 
 std::string SbmlWriter::escapeXml(const std::string& text) {
@@ -2004,37 +2083,7 @@ std::string SbmlWriter::exprToMathML(
                 return emit(lowered, ind, false);
             }
             if (lowerName == "mm" && node.args().size() == 4) {
-                const auto& kcat = node.args()[0];
-                const auto& Km = node.args()[1];
-                const auto& St = node.args()[2];
-                const auto& Et = node.args()[3];
-                const auto b = ast::Expression::binary(
-                    "-", ast::Expression::binary("-", St, Km), Et);
-                const auto q = ast::Expression::function(
-                    "sqrt",
-                    {ast::Expression::binary(
-                        "+",
-                        ast::Expression::binary("^", b, ast::Expression::number(2.0)),
-                        ast::Expression::binary(
-                            "*",
-                            ast::Expression::binary("*", ast::Expression::number(4.0), St),
-                            Km))});
-                const auto S = ast::Expression::function(
-                    "if",
-                    {ast::Expression::binary(">=", b, ast::Expression::number(0.0)),
-                     ast::Expression::binary("*", ast::Expression::number(0.5),
-                                             ast::Expression::binary("+", b, q)),
-                     ast::Expression::binary(
-                         "/",
-                         ast::Expression::binary(
-                             "*",
-                             ast::Expression::binary("*", ast::Expression::number(2.0), St),
-                             Km),
-                         ast::Expression::binary("-", q, b))});
-                const auto lowered = ast::Expression::binary(
-                    "/",
-                    ast::Expression::binary("*", ast::Expression::binary("*", kcat, Et), S),
-                    ast::Expression::binary("+", Km, S));
+                const auto lowered = lowerFourArgumentMM(node);
                 return emit(lowered, ind, false);
             }
             if (lowerName == "hill" && node.args().size() == 4) {

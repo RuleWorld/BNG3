@@ -1,5 +1,7 @@
 #include "NFfunction.hh"
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <cctype>
 #include <set>
@@ -64,37 +66,55 @@ double tfun_interpolate_value(
 	const string &method,
 	double x)
 {
-	if (xs.empty()) return 0.0;
-	if (xs.size() == 1) return ys.front();
+	const size_t n = std::min(xs.size(), ys.size());
+	if (n == 0) return 0.0;
+	if (std::isnan(x)) return std::numeric_limits<double>::quiet_NaN();
+	if (n == 1) return ys.front();
+
+	const auto linearInterpolate = [](double q, double x0, double x1, double y0, double y1) {
+		if (x1 == x0) return y1;
+		if (q == x0) return y0;
+		if (q == x1) return y1;
+		if (y0 == y1) return y0;
+		const double span = x1 - x0;
+		double alpha = 0.0;
+		if (std::isfinite(span)) {
+			alpha = (q - x0) / span;
+		} else {
+			const double halfSpan = 0.5 * x1 - 0.5 * x0;
+			alpha = (0.5 * q - 0.5 * x0) / halfSpan;
+		}
+		if (alpha <= 0.0) return y0;
+		if (alpha >= 1.0) return y1;
+		return (1.0 - alpha) * y0 + alpha * y1;
+	};
 
 	// Determine table direction from endpoints rather than xs[1] > xs[0] so
 	// leading duplicate x knots (e.g. [0, 0, 1, 2]) stay non-decreasing.
-	const bool increasing = xs.back() >= xs.front();
+	const bool increasing = xs[n - 1] >= xs.front();
 	if (increasing) {
 		if (x < xs.front()) return ys.front();
-		if (x >= xs.back()) return ys.back();
+		if (x >= xs[n - 1]) return ys[n - 1];
 
 		// Right-continuous lookup matching TfunReader.hpp / Expression.cpp.
-		auto it = std::upper_bound(xs.begin(), xs.end(), x);
+		auto endIt = xs.begin() + static_cast<std::ptrdiff_t>(n);
+		auto it = std::upper_bound(xs.begin(), endIt, x);
+		if (it == xs.begin()) return ys.front();
+		if (it == endIt) return ys[n - 1];
 		size_t i = static_cast<size_t>((it - xs.begin()) - 1);
 		if (method == "step") {
 			return ys[i];
 		}
 
-		double x0 = xs[i];
-		double x1 = xs[i + 1];
-		double y0 = ys[i];
-		double y1 = ys[i + 1];
-		if (x1 == x0) return y1;
-		return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+		return linearInterpolate(x, xs[i], xs[i + 1], ys[i], ys[i + 1]);
 	}
 
 	// Monotonically decreasing table
 	if (x > xs.front()) return ys.front();
-	if (x <= xs.back()) return ys.back();
+	if (x <= xs[n - 1]) return ys[n - 1];
 
 	size_t i = 0;
-	while ((i + 1) < (xs.size() - 1) && x <= xs[i + 1]) {
+	while ((i + 1) < (n - 1) && x <= xs[i + 1]) {
 		++i;
 	}
 
@@ -102,12 +122,7 @@ double tfun_interpolate_value(
 		return ys[i];
 	}
 
-	double x0 = xs[i];
-	double x1 = xs[i + 1];
-	double y0 = ys[i];
-	double y1 = ys[i + 1];
-	if (x1 == x0) return y1;
-	return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+	return linearInterpolate(x, xs[i], xs[i + 1], ys[i], ys[i + 1]);
 }
 
 

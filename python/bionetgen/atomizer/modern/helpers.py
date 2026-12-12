@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 import random
 import ast
@@ -206,22 +207,25 @@ def isValidBNGLName(name: str) -> bool:
 
 
 def factorial(value: float) -> int:
+    if not math.isfinite(value):
+        raise ValueError("factorial requires a finite argument")
     if value <= 1:
         return 1
-    result = 1
-    current = 2
-    while current <= value:
-        result *= current
-        current += 1
-    return result
+    return math.factorial(math.floor(value))
 
 
 def comb(n: float, k: float) -> float:
+    if not (math.isfinite(n) and math.isfinite(k)):
+        return math.nan
     if k < 0 or k > n:
         return 0
     if k == 0 or k == n:
         return 1
-    return factorial(n) / (factorial(k) * factorial(n - k))
+    n_int = int(n)
+    k_int = int(k)
+    if n_int == n and k_int == k:
+        return math.comb(n_int, k_int)
+    return factorial(n) // (factorial(k) * factorial(n - k))
 
 
 def _split_arguments(value: str) -> List[str]:

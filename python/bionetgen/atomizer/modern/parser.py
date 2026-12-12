@@ -1419,7 +1419,9 @@ def _evaluate_math_builtin_call(
         if lowered == "eq":
             return 1.0 if all(a == b for a, b in pairs) else 0.0
         if lowered == "neq":
-            return 1.0 if len(values) == 2 and values[0] != values[1] else None
+            return (
+                (1.0 if values[0] != values[1] else 0.0) if len(values) == 2 else None
+            )
 
     builtin = MATH_BUILTIN_BY_NAME.get(name)
     if builtin is None or builtin.evaluate is None:
@@ -1453,6 +1455,10 @@ def _evaluate_static_arithmetic(
     count.
     """
 
+    def format_substituted(val: float) -> str:
+        rendered = format_number(val)
+        return f"({rendered})" if rendered.startswith("-") else rendered
+
     result = str(expression or "").strip()
     if symbols:
         if all(
@@ -1462,7 +1468,7 @@ def _evaluate_static_arithmetic(
             result = re.sub(
                 r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()",
                 lambda match: (
-                    format_number(symbols[match.group(1)])
+                    format_substituted(symbols[match.group(1)])
                     if match.group(1) in symbols
                     else match.group(0)
                 ),
@@ -1476,7 +1482,7 @@ def _evaluate_static_arithmetic(
                     rf"\b({'|'.join(re.escape(key) for key in ordered)})\b(?!\s*\()"
                 )
                 result = pattern.sub(
-                    lambda match: format_number(symbols[match.group(1)]),
+                    lambda match: format_substituted(symbols[match.group(1)]),
                     result,
                 )
 
@@ -1566,7 +1572,9 @@ def _evaluate_static_arithmetic(
             if value is None:
                 return None
             result = (
-                result[: call.start()] + format_number(value) + result[closing + 1 :]
+                result[: call.start()]
+                + format_substituted(value)
+                + result[closing + 1 :]
             )
             continue
         if function_key in function_stack:
@@ -1597,7 +1605,9 @@ def _evaluate_static_arithmetic(
         )
         if value is None:
             return None
-        result = result[: call.start()] + format_number(value) + result[closing + 1 :]
+        result = (
+            result[: call.start()] + format_substituted(value) + result[closing + 1 :]
+        )
 
     tokens = re.findall(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+\-*/^()]", result)
     if not tokens or "".join(tokens) != re.sub(r"\s+", "", result):
@@ -1650,6 +1660,8 @@ def _evaluate_static_arithmetic(
             elif operator == "/":
                 value /= right
             else:
+                if value < 0.0 and not right.is_integer():
+                    raise ValueError("negative base with non-integer exponent")
                 value = value**right
         return value
 
