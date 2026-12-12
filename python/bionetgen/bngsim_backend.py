@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib
 import math
 import os
+from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Optional
@@ -170,6 +171,33 @@ def bngsim_version() -> str:
     return str(bngsim_capabilities()["version"])
 
 
+def _parse_non_negative_int(value: Any, name: str) -> int:
+    """Validate and convert an integer option, rejecting bools, non-finite, fractional, and negative values."""
+    if isinstance(value, (bool, np.bool_)):
+        raise RuntimeError(
+            f"BNGsim adapter rejected {name}: {name} must be a non-negative integer"
+        )
+    if isinstance(value, (float, np.floating)):
+        val_f = float(value)
+        if not math.isfinite(val_f) or not val_f.is_integer():
+            raise RuntimeError(
+                f"BNGsim adapter rejected {name}: {name} must be a finite non-negative integer"
+            )
+        val_i = int(val_f)
+    else:
+        try:
+            val_i = int(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError(
+                f"BNGsim adapter rejected {name}: {name} must be a finite non-negative integer"
+            ) from exc
+    if val_i < 0:
+        raise RuntimeError(
+            f"BNGsim adapter rejected {name}: {name} must be non-negative"
+        )
+    return val_i
+
+
 def _validate_runtime_options(
     *,
     method: str,
@@ -179,17 +207,19 @@ def _validate_runtime_options(
     check_product_scale: float,
     steady_state: bool,
     steady_state_tol: float,
-    sample_times: list[float],
+    sample_times: Optional[Iterable[float]],
     max_sim_steps: int,
     output_step_interval: int,
     batch_size: int,
     psa_poplevel: float = 100.0,
 ) -> None:
     """Mirror cpp/engine/BngsimBackend.cpp fail-closed runtime option checks."""
-    if sample_times:
+    sample_times_list = (
+        [float(t) for t in sample_times] if sample_times is not None else []
+    )
+    if sample_times_list:
         prev_t: float | None = None
-        for raw_t in sample_times:
-            t_val = float(raw_t)
+        for t_val in sample_times_list:
             if not math.isfinite(t_val):
                 raise RuntimeError(
                     "BNGsim adapter rejected sample_times: all sample_times must be finite"
@@ -260,7 +290,7 @@ def _validate_runtime_options(
             raise RuntimeError(
                 "BNGsim adapter rejected output_step_interval: output_step_interval must be non-negative"
             )
-        if output_step_interval > 0 and not sample_times:
+        if output_step_interval > 0 and not sample_times_list:
             raise RuntimeError(
                 "BNGsim adapter rejected output_step_interval: event-indexed output is not represented by TimeSpec"
             )
@@ -274,11 +304,16 @@ def _convert_python_bngsim_result(
     bngsim_result: Any,
     *,
     expected_observable_names: list[str],
-    expected_sample_times: list[float],
+    expected_sample_times: Optional[Iterable[float]],
 ) -> dict[str, Any]:
     """Convert a LANL Python ``bngsim.Result`` into BNG3's SimResult raw dict."""
     time_arr = np.asarray(bngsim_result.time, dtype=float)
-    if expected_sample_times and len(time_arr) != len(expected_sample_times):
+    expected_times = (
+        [float(t) for t in expected_sample_times]
+        if expected_sample_times is not None
+        else []
+    )
+    if expected_times and len(time_arr) != len(expected_times):
         raise RuntimeError(
             "BNGsim adapter rejected sample_times: BNGsim result length did not match requested sample_times"
         )
@@ -322,12 +357,12 @@ def simulate_via_python_bngsim(
     n_steps: int,
     rtol: float,
     atol: float,
-    seed: int,
+    seed: Optional[int],
     max_step: float,
     steady_state: bool,
     steady_state_tol: float,
     stop_if: str,
-    sample_times: list[float],
+    sample_times: Optional[Iterable[float]],
     max_sim_steps: int,
     output_step_interval: int,
     sparse: bool,
@@ -353,7 +388,9 @@ def simulate_via_python_bngsim(
             "BNGsim Python bridge unavailable: BNG3 native NET exporter is missing"
         )
 
-    sample_times_list = [float(t) for t in sample_times] if sample_times else []
+    sample_times_list = (
+        [float(t) for t in sample_times] if sample_times is not None else []
+    )
 
     _validate_runtime_options(
         method=method,
@@ -384,27 +421,7 @@ def simulate_via_python_bngsim(
             raise RuntimeError(
                 "BNGsim adapter rejected time span: t_end must be >= t_start"
             )
-        if isinstance(n_steps, bool):
-            raise RuntimeError(
-                "BNGsim adapter rejected n_steps: n_steps must be a non-negative integer"
-            )
-        if isinstance(n_steps, float):
-            if not math.isfinite(n_steps) or not n_steps.is_integer():
-                raise RuntimeError(
-                    "BNGsim adapter rejected n_steps: n_steps must be a finite non-negative integer"
-                )
-            n_steps_i = int(n_steps)
-        else:
-            try:
-                n_steps_i = int(n_steps)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise RuntimeError(
-                    "BNGsim adapter rejected n_steps: n_steps must be a finite non-negative integer"
-                ) from exc
-        if n_steps_i < 0:
-            raise RuntimeError(
-                "BNGsim adapter rejected n_steps: n_steps must be non-negative"
-            )
+        n_steps_i = _parse_non_negative_int(n_steps, "n_steps")
         run_kwargs["t_span"] = (t_start_f, t_end_f)
         run_kwargs["n_points"] = n_steps_i + 1
 
@@ -432,8 +449,10 @@ def simulate_via_python_bngsim(
             run_kwargs["steady_state"] = True
             run_kwargs["steady_state_tol"] = float(steady_state_tol)
     elif method in ("ssa", "psa"):
-        if seed:
-            run_kwargs["seed"] = int(seed)
+        if seed is not None:
+            seed_i = _parse_non_negative_int(seed, "seed")
+            if seed_i > 0:
+                run_kwargs["seed"] = seed_i
 
     model_options = getattr(cpp_model, "options", {}) or {}
     if model_options.get("BNG3AbsoluteFluxRules"):

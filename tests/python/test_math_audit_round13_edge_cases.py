@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from bionetgen.atomizer.modern.core import _expanded_species
@@ -112,6 +113,19 @@ class TestBngsimBackendValidation:
             ({"method": "ssa", "batch_size": -1}, "batch_size"),
             ({"method": "ssa", "max_sim_steps": -1}, "max_sim_steps"),
             ({"method": "ssa", "output_step_interval": -1}, "output_step_interval"),
+            ({"method": "ssa", "seed": True}, "seed"),
+            ({"method": "ssa", "seed": False}, "seed"),
+            ({"method": "ssa", "seed": np.bool_(True)}, "seed"),
+            ({"method": "ssa", "seed": float("nan")}, "seed"),
+            ({"method": "ssa", "seed": float("inf")}, "seed"),
+            ({"method": "ssa", "seed": float("-inf")}, "seed"),
+            ({"method": "ssa", "seed": 1.5}, "seed"),
+            ({"method": "ssa", "seed": -1}, "seed"),
+            ({"method": "psa", "seed": True}, "seed"),
+            ({"method": "psa", "seed": False}, "seed"),
+            ({"method": "psa", "seed": float("nan")}, "seed"),
+            ({"method": "psa", "seed": 2.5}, "seed"),
+            ({"method": "psa", "seed": -5}, "seed"),
         ]
         for overrides, pattern in invalid_overrides:
             kwargs = {**base_kwargs, **overrides}
@@ -170,6 +184,191 @@ class TestBngsimBackendValidation:
         )
         assert captured["sample_times"] == [0.0, 0.5, 1.0]
         assert list(res["time"]) == [0.0, 0.5, 1.0]
+
+    def test_sample_times_numpy_arrays_supported_and_validated(self, monkeypatch):
+        _validate_runtime_options(
+            method="ssa",
+            n_species=2,
+            stop_if="",
+            sparse=False,
+            check_product_scale=0.0,
+            steady_state=False,
+            steady_state_tol=1e-6,
+            sample_times=np.linspace(0.0, 1.0, 5),
+            max_sim_steps=0,
+            output_step_interval=1,
+            batch_size=0,
+        )
+
+        with pytest.raises(RuntimeError, match="output_step_interval"):
+            _validate_runtime_options(
+                method="ssa",
+                n_species=2,
+                stop_if="",
+                sparse=False,
+                check_product_scale=0.0,
+                steady_state=False,
+                steady_state_tol=1e-6,
+                sample_times=np.array([]),
+                max_sim_steps=0,
+                output_step_interval=1,
+                batch_size=0,
+            )
+
+        for bad_arr in (np.array([0.0, np.nan, 1.0]), np.array([1.0, 0.5])):
+            with pytest.raises(RuntimeError, match="sample_times"):
+                _validate_runtime_options(
+                    method="ode",
+                    n_species=2,
+                    stop_if="",
+                    sparse=False,
+                    check_product_scale=0.0,
+                    steady_state=False,
+                    steady_state_tol=1e-6,
+                    sample_times=bad_arr,
+                    max_sim_steps=0,
+                    output_step_interval=0,
+                    batch_size=0,
+                )
+
+        captured_calls: list[dict[str, object]] = []
+
+        class _RecordingSim:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def run(self, **kwargs):
+                captured_calls.append(dict(kwargs))
+                times = kwargs.get("sample_times")
+                if times is None:
+                    times = [0.0, 0.5, 1.0]
+                return SimpleNamespace(
+                    time=list(times),
+                    species=[[1.0, 0.0] for _ in times],
+                    observables=None,
+                    observable_names=[],
+                )
+
+        dummy_bngsim = SimpleNamespace(
+            Model=SimpleNamespace(from_net=lambda path: object()),
+            Simulator=_RecordingSim,
+        )
+        dummy_cpp = SimpleNamespace(io=SimpleNamespace(write_net=lambda m, n, p: None))
+        monkeypatch.setattr(
+            "bionetgen.bngsim_backend._import_python_bngsim", lambda: dummy_bngsim
+        )
+        monkeypatch.setattr("bionetgen.bngsim_backend._cpp_module", lambda: dummy_cpp)
+
+        dummy_model = SimpleNamespace(options={}, observables=[])
+        dummy_net = SimpleNamespace(num_species=2)
+
+        common = dict(
+            method="ode",
+            t_start=0.0,
+            t_end=1.0,
+            n_steps=2,
+            rtol=1e-6,
+            atol=1e-8,
+            seed=0,
+            max_step=0.0,
+            steady_state=False,
+            steady_state_tol=1e-6,
+            stop_if="",
+            max_sim_steps=0,
+            output_step_interval=0,
+            sparse=False,
+            check_product_scale=0.0,
+            batch_size=0,
+        )
+
+        # Multi-element NumPy array
+        res_multi = simulate_via_python_bngsim(
+            dummy_model, dummy_net, sample_times=np.linspace(0.0, 1.0, 5), **common
+        )
+        assert captured_calls[-1]["sample_times"] == [0.0, 0.25, 0.5, 0.75, 1.0]
+        assert list(res_multi["time"]) == [0.0, 0.25, 0.5, 0.75, 1.0]
+
+        # Single-element zero NumPy array must not be treated as falsy
+        res_single = simulate_via_python_bngsim(
+            dummy_model, dummy_net, sample_times=np.array([0.0]), **common
+        )
+        assert captured_calls[-1]["sample_times"] == [0.0]
+        assert list(res_single["time"]) == [0.0]
+
+        # Empty NumPy array falls back to t_span/n_points
+        simulate_via_python_bngsim(
+            dummy_model, dummy_net, sample_times=np.array([]), **common
+        )
+        assert "sample_times" not in captured_calls[-1]
+        assert captured_calls[-1]["t_span"] == (0.0, 1.0)
+        assert captured_calls[-1]["n_points"] == 3
+
+    def test_valid_seeds_forwarded_for_ssa_and_psa(self, monkeypatch):
+        captured_calls: list[dict[str, object]] = []
+
+        class _RecordingSim:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def run(self, **kwargs):
+                captured_calls.append(dict(kwargs))
+                return SimpleNamespace(
+                    time=[0.0, 1.0],
+                    species=[[1.0, 0.0], [0.0, 1.0]],
+                    observables=None,
+                    observable_names=[],
+                )
+
+        dummy_bngsim = SimpleNamespace(
+            Model=SimpleNamespace(from_net=lambda path: object()),
+            Simulator=_RecordingSim,
+        )
+        dummy_cpp = SimpleNamespace(io=SimpleNamespace(write_net=lambda m, n, p: None))
+        monkeypatch.setattr(
+            "bionetgen.bngsim_backend._import_python_bngsim", lambda: dummy_bngsim
+        )
+        monkeypatch.setattr("bionetgen.bngsim_backend._cpp_module", lambda: dummy_cpp)
+
+        dummy_model = SimpleNamespace(options={}, observables=[])
+        dummy_net = SimpleNamespace(num_species=2)
+
+        common = dict(
+            t_start=0.0,
+            t_end=1.0,
+            n_steps=1,
+            rtol=1e-6,
+            atol=1e-8,
+            max_step=0.0,
+            steady_state=False,
+            steady_state_tol=1e-6,
+            stop_if="",
+            sample_times=[],
+            max_sim_steps=0,
+            output_step_interval=0,
+            sparse=False,
+            check_product_scale=0.0,
+            batch_size=0,
+        )
+
+        simulate_via_python_bngsim(
+            dummy_model, dummy_net, method="ssa", seed=0, **common
+        )
+        assert "seed" not in captured_calls[-1]
+
+        simulate_via_python_bngsim(
+            dummy_model, dummy_net, method="ssa", seed=None, **common
+        )
+        assert "seed" not in captured_calls[-1]
+
+        simulate_via_python_bngsim(
+            dummy_model, dummy_net, method="ssa", seed=42, **common
+        )
+        assert captured_calls[-1]["seed"] == 42
+
+        simulate_via_python_bngsim(
+            dummy_model, dummy_net, method="psa", seed=7.0, **common  # type: ignore[arg-type]
+        )
+        assert captured_calls[-1]["seed"] == 7
 
 
 class TestAtomizerExpandedSpecies:
