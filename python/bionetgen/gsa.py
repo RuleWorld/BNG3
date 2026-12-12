@@ -133,6 +133,11 @@ def _validate_bounds_and_scales(
                 raise ValueError(
                     f"Log-scale bounds for parameter {name!r} must be strictly positive"
                 )
+            if math.log10(low) >= math.log10(high):
+                raise ValueError(
+                    f"Log-scale bounds for parameter {name!r} are indistinguishable "
+                    f"in float64 precision: ({low}, {high})"
+                )
 
     return param_names, bounds, scales
 
@@ -203,6 +208,8 @@ def _validate_conf_level(conf_level: float) -> float:
 def _validate_timepoints(
     timepoints: Optional[Sequence[float]], t_start: float
 ) -> Optional[np.ndarray]:
+    if math.isnan(t_start) or t_start == math.inf:
+        raise ValueError("t_start must not be NaN or +inf")
     if timepoints is None:
         return None
     arr = np.asarray(timepoints, dtype=float)
@@ -231,6 +238,7 @@ def _unit_to_physical(
             X[:, j] = np.power(10.0, log_lo + U[:, j] * (log_hi - log_lo))
         else:
             X[:, j] = low + U[:, j] * (high - low)
+        np.clip(X[:, j], low, high, out=X[:, j])
     return X
 
 
@@ -253,11 +261,15 @@ def _transformed_to_physical(
     X_trans: np.ndarray,
     param_names: list[str],
     scales: dict[str, str],
+    bounds: Optional[dict[str, tuple[float, float]]] = None,
 ) -> np.ndarray:
     X = np.array(X_trans, dtype=float, copy=True)
     for j, name in enumerate(param_names):
         if scales[name] == "log":
             X[:, j] = np.power(10.0, X[:, j])
+        if bounds is not None and name in bounds:
+            low, high = bounds[name]
+            np.clip(X[:, j], low, high, out=X[:, j])
     return X
 
 
@@ -353,8 +365,14 @@ class GlobalSensitivityResult:
         metric_name = metric or self._default_metric()
         if metric_name not in self.indices:
             raise KeyError(metric_name)
+        arr = self.indices[metric_name]
+        if arr.ndim != 3:
+            raise ValueError(
+                f"Metric {metric_name!r} has {arr.ndim} dimensions and cannot be "
+                "indexed as per-parameter scalars; access result.indices[metric] directly"
+            )
         o_idx = self.output_names.index(output)
-        vals = self.indices[metric_name][o_idx, timepoint_index]
+        vals = arr[o_idx, timepoint_index]
         return {
             name: float(vals[p_idx]) for p_idx, name in enumerate(self.parameter_names)
         }
@@ -536,8 +554,9 @@ def _native_analyze_sobol_1d(
             res["S2_conf"] = np.full((D, D), np.nan)
         return res
 
-    std = float(np.std(Y_reshaped))
-    if std == 0.0:
+    Y_centered = Y_reshaped - float(np.mean(Y_reshaped))
+    max_abs = float(np.max(np.abs(Y_centered)))
+    if max_abs == 0.0:
         res = {
             "S1": np.zeros(D),
             "S1_conf": np.zeros(D),
@@ -549,7 +568,21 @@ def _native_analyze_sobol_1d(
             res["S2_conf"] = np.full((D, D), np.nan)
         return res
 
-    Yn = (Y_reshaped - float(np.mean(Y_reshaped))) / std
+    Y_scaled = Y_centered / max_abs
+    std_scaled = float(np.std(Y_scaled))
+    if std_scaled == 0.0:
+        res = {
+            "S1": np.zeros(D),
+            "S1_conf": np.zeros(D),
+            "ST": np.zeros(D),
+            "ST_conf": np.zeros(D),
+        }
+        if calc_second_order:
+            res["S2"] = np.full((D, D), np.nan)
+            res["S2_conf"] = np.full((D, D), np.nan)
+        return res
+
+    Yn = Y_scaled / std_scaled
     A = Yn[:, 0]
     B = Yn[:, step - 1]
     AB = Yn[:, 1 : 1 + D]
@@ -658,6 +691,7 @@ def _native_sample_morris(
             U[offset + 1 + step_idx] = x_next
             x_cur = x_next
 
+    np.clip(U, 0.0, 1.0, out=U)
     return U, step_orders, step_signs
 
 
@@ -743,13 +777,18 @@ def _native_sample_fast(
         for j in range(D):
             block[:, j] = 0.5 + (1.0 / math.pi) * np.arcsin(np.sin(omegas[j] * s + phi))
         U[i * N : (i + 1) * N] = block
+    np.clip(U, 0.0, 1.0, out=U)
     return U, omega_i, M_eff
 
 
 def _fast_compute_orders(
     outputs: np.ndarray, N: int, M_eff: int, omega_i: int
 ) -> tuple[float, float]:
-    f = np.fft.fft(outputs)
+    y_centered = outputs - float(np.mean(outputs))
+    max_abs = float(np.max(np.abs(y_centered)))
+    if max_abs == 0.0:
+        return 0.0, 0.0
+    f = np.fft.fft(y_centered / max_abs)
     half = math.ceil(N / 2)
     sp_arr = np.power(np.abs(f[1:half]) / N, 2)
     V = float(2.0 * np.sum(sp_arr))
@@ -905,9 +944,12 @@ def _native_analyze_dgsm_1d(
     if N > 1 and num_resamples > 1:
         boot_idx = rng.integers(0, N, size=(num_resamples, N))
         var_boot = np.var(y_base[boot_idx], axis=1)
+        safe_var_boot = np.where(var_boot > 0.0, var_boot, 1.0)
         for i in range(D):
             vi_boot = np.mean(d2[:, i][boot_idx], axis=1)
-            ratio = np.where(var_boot > 0.0, vi_boot * param_vars[i] / var_boot, 0.0)
+            ratio = np.where(
+                var_boot > 0.0, vi_boot * param_vars[i] / safe_var_boot, 0.0
+            )
             dgsm_conf[i] = Z * float(np.std(ratio, ddof=1))
 
     return {
@@ -1166,7 +1208,7 @@ def _run_gsa_analysis(
             delta=delta,
             seed=seed,
         )
-        X_phys = _transformed_to_physical(X_trans, param_names, scales)
+        X_phys = _transformed_to_physical(X_trans, param_names, scales, bounds)
         Y, failures = evaluator(X_phys)
         tp_resolved = timepoints[0] if isinstance(timepoints, list) else timepoints
         n_out, n_t = len(output_names), len(tp_resolved)
@@ -1604,6 +1646,13 @@ def global_sensitivity(
         if obs_name not in model_obs_names:
             raise ValueError(f"Unknown observable/output {obs_name!r}")
 
+    if not math.isfinite(float(t_start)):
+        raise ValueError("t_start must be finite")
+    if t_end is not None:
+        if not math.isfinite(float(t_end)):
+            raise ValueError("t_end must be finite")
+        if float(t_end) < float(t_start):
+            raise ValueError("t_end must be >= t_start")
     tp_arr = _validate_timepoints(timepoints, t_start)
     if tp_arr is not None:
         effective_t_end = (

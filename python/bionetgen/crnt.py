@@ -26,8 +26,10 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from dataclasses import dataclass
+from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1149,7 +1151,9 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
     for rxn in reactions:
         rl_type = rxn.rate_law.type if rxn.rate_law is not None else "unknown"
         is_non_ma_flag = rxn.provenance is not None and (
-            rxn.provenance.is_total_rate or rxn.provenance.is_absolute_flux
+            rxn.provenance.is_total_rate
+            or rxn.provenance.is_absolute_flux
+            or rxn.provenance.is_non_consuming
         )
         if rl_type != "mass_action" or is_non_ma_flag:
             non_ma.append(rxn.index)
@@ -1160,6 +1164,7 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
             bool(getattr(rule, "has_delay", False)) for rule in model.reaction_rules
         )
     has_events = bool(getattr(model._model, "num_events", 0) > 0)
+    has_algebraic_rules = bool(getattr(model, "_algebraic_rules", None))
 
     warnings: List[str] = []
     if not prov.generation_converged:
@@ -1174,6 +1179,8 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
         warnings.append("model contains delayed reactions")
     if has_events:
         warnings.append("model contains discrete events")
+    if has_algebraic_rules:
+        warnings.append("model contains algebraic rules (DAE)")
 
     valid = (
         prov.generation_converged
@@ -1181,6 +1188,7 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
         and not non_ma
         and not has_delays
         and not has_events
+        and not has_algebraic_rules
     )
     return CRNTEligibility(
         is_converged=prov.generation_converged,
@@ -1361,9 +1369,29 @@ def _optional_rational_float(val: Any, field_name: str) -> Optional[float]:
             raise ValueError(
                 f"crnt-lean Analysis {field_name} rational has zero denominator: {val!r}"
             )
-        return float(num) / float(den)
+        try:
+            out = float(Fraction(num, den))
+        except OverflowError as exc:
+            raise ValueError(
+                f"crnt-lean Analysis {field_name} rational overflows float64: {val!r}"
+            ) from exc
+        if not math.isfinite(out):
+            raise ValueError(
+                f"crnt-lean Analysis {field_name} rational is non-finite: {val!r}"
+            )
+        return out
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
+        try:
+            out = float(val)
+        except OverflowError as exc:
+            raise ValueError(
+                f"crnt-lean Analysis {field_name} value overflows float64: {val!r}"
+            ) from exc
+        if not math.isfinite(out):
+            raise ValueError(
+                f"crnt-lean Analysis {field_name} value is non-finite: {val!r}"
+            )
+        return out
     raise ValueError(
         f"crnt-lean Analysis {field_name} has invalid rational/float value: {val!r}"
     )
@@ -1596,6 +1624,11 @@ def analyze_with_crnt_lean(
         if elig.has_events:
             raise CRNTUnsupportedSemanticsError(
                 "CRNT analysis refused: discrete events violate autonomous mass-action CRNT "
+                "(pass allow_non_mass_action=True for structural-only analysis)"
+            )
+        if getattr(model, "_algebraic_rules", None):
+            raise CRNTUnsupportedSemanticsError(
+                "CRNT analysis refused: algebraic rules (DAE) violate autonomous mass-action CRNT "
                 "(pass allow_non_mass_action=True for structural-only analysis)"
             )
 
