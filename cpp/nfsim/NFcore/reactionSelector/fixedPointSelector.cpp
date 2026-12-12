@@ -19,6 +19,8 @@
 #include "reactionSelector.hh"
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 
 using namespace NFcore;
 
@@ -79,7 +81,7 @@ void FixedPointSelector::chooseScale(double atotEstimate)
 		std::frexp(atotEstimate, &e);          /* atot < 2^e */
 		bits = 60 - 8 - e;
 		if (bits > 52) bits = 52;
-		if (bits < -60) bits = -60;
+		if (bits < -1020) bits = -1020;
 	}
 	scaleBits = bits;
 	scale = std::ldexp(1.0, bits);
@@ -88,9 +90,16 @@ void FixedPointSelector::chooseScale(double atotEstimate)
 
 std::uint64_t FixedPointSelector::quantize(double a) const
 {
+	if (!std::isfinite(a)) {
+		throw std::runtime_error("FixedPointSelector encountered non-finite propensity");
+	}
 	if (!(a > 0.0)) return 0;
 	double q = std::nearbyint(a * scale);
 	if (q < 1.0) q = 1.0;  /* never lose a nonzero channel entirely */
+	constexpr double kUint64Upper = 18446744073709551616.0; /* 2^64 */
+	if (!std::isfinite(q) || q >= kUint64Upper) {
+		throw std::runtime_error("FixedPointSelector propensity exceeds uint64 quantization range");
+	}
 	return static_cast<std::uint64_t>(q);
 }
 

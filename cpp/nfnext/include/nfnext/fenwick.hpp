@@ -48,6 +48,22 @@ public:
                 acc += tree_[next];
             }
         }
+        // Floating-point non-associativity between prefix(n) and the top-down
+        // Fenwick walk can advance idx to values_.size() or onto a zero-weight
+        // tail entry when target is near total(). Clamp back to a strictly
+        // positive entry so lowerBound never returns an OOB or zero-weight index.
+        if (idx >= values_.size()) {
+            idx = values_.size() - 1;
+        }
+        if (!(values_[idx] > 0.0)) {
+            std::size_t left = idx;
+            while (left > 0 && !(values_[left] > 0.0)) --left;
+            if (values_[left] > 0.0) {
+                idx = left;
+            } else {
+                while (idx + 1 < values_.size() && !(values_[idx] > 0.0)) ++idx;
+            }
+        }
         return idx; // 0-based because idx is count of entries <= target
     }
 

@@ -15,8 +15,10 @@ GenomeLattice::GenomeLattice(LatticeConfig config)
         throw std::invalid_argument("periodic lattice currently supports footprint=1 only");
     if (config_.initiation_position + config_.footprint > config_.length)
         throw std::invalid_argument("initiation span exceeds lattice");
-    if (!(config_.hop_rate >= 0.0) || !(config_.initiation_rate >= 0.0) || !(config_.termination_rate >= 0.0))
-        throw std::invalid_argument("rates must be >= 0");
+    if (!std::isfinite(config_.hop_rate) || !(config_.hop_rate >= 0.0) ||
+        !std::isfinite(config_.initiation_rate) || !(config_.initiation_rate >= 0.0) ||
+        !std::isfinite(config_.termination_rate) || !(config_.termination_rate >= 0.0))
+        throw std::invalid_argument("rates must be finite and >= 0");
 }
 
 bool GenomeLattice::occupied(Position p) const {
@@ -143,7 +145,7 @@ LatticeRunResult GenomeLattice::run(std::uint64_t max_events, double max_time, s
         const double term_a = terminationPropensity();
         const double total = init_a + hop_a + term_a;
         if (!(total > 0.0)) break;
-        const std::uint64_t base_counter = out.events * 2;
+        const std::uint64_t base_counter = (out.events + out.null_events) * 2;
         const double dt = rng.exponential(base_counter, total);
         if (out.time + dt > max_time) { out.time = max_time; break; }
         double target = rng.uniformOpen01(base_counter + 1) * total;
@@ -151,9 +153,10 @@ LatticeRunResult GenomeLattice::run(std::uint64_t max_events, double max_time, s
         bool fired = false;
         if (target < init_a) {
             fired = initiate(); if (fired) ++out.initiations;
-        } else if ((target -= init_a) < hop_a) {
-            const Position p = selectHop(target); fired = hop(p); if (fired) ++out.hops;
-        } else {
+        } else if ((target -= init_a) < hop_a || (hop_a > 0.0 && !(term_a > 0.0))) {
+            const double hopTarget = (target < hop_a) ? target : std::nextafter(hop_a, 0.0);
+            const Position p = selectHop(hopTarget); fired = hop(p); if (fired) ++out.hops;
+        } else if (term_a > 0.0) {
             fired = terminate(); if (fired) ++out.terminations;
         }
         if (fired) ++out.events; else ++out.null_events;

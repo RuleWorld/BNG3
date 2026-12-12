@@ -44,9 +44,12 @@ struct TfunTable {
         const double t0 = times[i], t1 = times[right];
         const double v0 = values[i], v1 = values[right];
         if (method == "step") return v0;
-        if (t1 == t0) return v0;
-        const double alpha = (t - t0) / (t1 - t0);
-        return v0 + alpha * (v1 - v0);
+        if (t1 == t0 || t == t0) return v0;
+        const double span = t1 - t0;
+        const double alpha = std::isfinite(span)
+            ? ((t - t0) / span)
+            : ((0.5 * t - 0.5 * t0) / (0.5 * t1 - 0.5 * t0));
+        return (1.0 - alpha) * v0 + alpha * v1;
     }
 };
 

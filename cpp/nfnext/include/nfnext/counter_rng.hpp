@@ -49,7 +49,7 @@ public:
     using CounterRng::CounterRng;
 
     double exponential(std::uint64_t counter, double rate) const {
-        if (rate < 0.0) throw RngDomainError("exponential rate must be non-negative");
+        if (std::isnan(rate) || rate < 0.0) throw RngDomainError("exponential rate must be non-negative");
         return CounterRng::exponential(counter, rate);
     }
 };
