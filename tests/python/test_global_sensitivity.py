@@ -1447,7 +1447,7 @@ class TestGSARegressionAndStochasticEdgeCases:
 
         def legacy_sobol(*, d, scramble=True, seed=None):
             calls.append({"d": d, "scramble": scramble, "seed": seed})
-            return real_sobol(d=d, scramble=scramble, rng=seed)
+            return real_sobol(d=d, scramble=scramble, seed=seed)
 
         monkeypatch.setattr(qmc, "Sobol", legacy_sobol)
         res = global_sensitivity_callable(
