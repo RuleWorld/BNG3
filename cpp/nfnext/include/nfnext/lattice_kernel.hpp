@@ -49,8 +49,14 @@ public:
             throw std::invalid_argument("lattice footprint out of range");
         if (config_.initiation_position >= config_.length)
             throw std::invalid_argument("initiation position out of range");
-        if (config_.periodic && config_.length == 0)
-            throw std::invalid_argument("periodic lattice length must be positive");
+        if (!std::isfinite(config_.hop_rate) || config_.hop_rate < 0.0 ||
+            !std::isfinite(config_.initiation_rate) || config_.initiation_rate < 0.0 ||
+            !std::isfinite(config_.termination_rate) || config_.termination_rate < 0.0)
+            throw std::invalid_argument("lattice rates must be finite and non-negative");
+        for (const double rate : config_.coordinate_rates) {
+            if (!std::isfinite(rate) || rate < 0.0)
+                throw std::invalid_argument("lattice coordinate rates must be finite and non-negative");
+        }
         if (config_.storage == LatticeStorage::Dense)
             dense_occupant_.assign(static_cast<std::size_t>(config_.length), invalid_position());
         if (config_.coordinate_rates.size() > config_.length)
@@ -66,6 +72,7 @@ public:
 
     bool canPlaceRibosome(Position head) const {
         if (head >= config_.length) return false;
+        if (!config_.periodic && head > config_.length - config_.footprint) return false;
         for (const auto coordinate : span(head)) {
             if (blocked(coordinate) || occupied(coordinate)) return false;
         }
@@ -87,10 +94,10 @@ public:
 
     bool canHop(Position head) const {
         if (!isHead(head)) return false;
-        const auto entering = config_.periodic ?
-            (head + static_cast<Position>(config_.footprint)) % config_.length :
-            head + static_cast<Position>(config_.footprint);
-        if (!config_.periodic && entering >= config_.length) return false;
+        const auto delta = static_cast<Position>(config_.footprint);
+        const auto rem = config_.length - head;
+        if (!config_.periodic && delta >= rem) return false;
+        const auto entering = (delta < rem) ? (head + delta) : ((delta - rem) % config_.length);
         return !blocked(entering) && !occupied(entering);
     }
     bool hop(Position head) {
@@ -150,18 +157,26 @@ public:
     LatticeEvent selectByUnit(double unit) const {
         if (!(unit >= 0.0 && unit < 1.0)) throw std::out_of_range("lattice selection unit out of range");
         const auto total = totalPropensity();
+        if (!std::isfinite(total)) throw std::overflow_error("lattice total propensity is not finite");
         if (!(total > 0.0)) return {LatticeEvent::Kind::Hop, invalid_position()};
         double target = unit * total;
+        LatticeEvent lastPositive{LatticeEvent::Kind::Hop, invalid_position()};
         for (const auto head : heads_) {
             const auto propensity = hopPropensityAt(head);
-            if (target < propensity) return {LatticeEvent::Kind::Hop, head};
+            if (!(propensity > 0.0)) continue;
+            lastPositive = {LatticeEvent::Kind::Hop, head};
+            if (target < propensity) return lastPositive;
             target -= propensity;
         }
         if (canInitiate()) {
-            if (target < config_.initiation_rate) return {LatticeEvent::Kind::Initiate, config_.initiation_position};
+            lastPositive = {LatticeEvent::Kind::Initiate, config_.initiation_position};
+            if (target < config_.initiation_rate) return lastPositive;
             target -= config_.initiation_rate;
         }
-        return {LatticeEvent::Kind::Terminate, config_.length - config_.footprint};
+        if (canTerminate()) {
+            return {LatticeEvent::Kind::Terminate, config_.length - config_.footprint};
+        }
+        return lastPositive;
     }
     bool fire(const LatticeEvent& event) {
         switch (event.kind) {
@@ -194,7 +209,7 @@ private:
     static constexpr Position invalid_position() noexcept { return std::numeric_limits<Position>::max(); }
 
     Position next(Position coordinate) const noexcept {
-        if (coordinate + 1 < config_.length) return coordinate + 1;
+        if (coordinate < config_.length - 1) return coordinate + 1;
         return config_.periodic ? 0 : config_.length;
     }
     std::vector<Position> span(Position head) const {
@@ -202,9 +217,14 @@ private:
         coordinates.reserve(config_.footprint);
         for (std::uint32_t i = 0; i < config_.footprint; ++i) {
             const auto delta = static_cast<Position>(i);
-            const auto coordinate = config_.periodic ?
-                (head + delta) % config_.length : head + delta;
-            if (!config_.periodic && coordinate >= config_.length) break;
+            Position coordinate = 0;
+            if (config_.periodic) {
+                const auto rem = config_.length - head;
+                coordinate = (delta < rem) ? (head + delta) : ((delta - rem) % config_.length);
+            } else {
+                if (delta >= config_.length - head) break;
+                coordinate = head + delta;
+            }
             coordinates.push_back(coordinate);
         }
         return coordinates;

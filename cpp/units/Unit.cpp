@@ -465,16 +465,37 @@ ConversionResult conversionFactor(const Unit& from, const Unit& to,
                     "conversion between mole and item requires a positive "
                     "NumberPerQuantityUnit"};
         }
-        if (fromItem + fromMole != toItem + toMole) {
+        if (static_cast<long long>(fromItem) + static_cast<long long>(fromMole) !=
+            static_cast<long long>(toItem) + static_cast<long long>(toMole)) {
             return {std::nullopt, "unit conversion changes the substance exponent"};
         }
     }
 
+    if (!std::isfinite(from.factor) || from.factor <= 0.0 ||
+        !std::isfinite(to.factor) || to.factor <= 0.0) {
+        return {std::nullopt, "unit conversion factor is not finite"};
+    }
+
     const double bridge = context.numberPerQuantityUnit.value_or(1.0);
-    const double itemRatio = (fromItem == toItem)
-        ? 1.0
-        : std::pow(bridge, static_cast<double>(toItem) - static_cast<double>(fromItem));
-    const double factor = (from.factor / to.factor) * itemRatio;
+    const double deltaItem =
+        static_cast<double>(toItem) - static_cast<double>(fromItem);
+    const double baseRatio = from.factor / to.factor;
+    const double itemRatio =
+        (fromItem == toItem) ? 1.0 : std::pow(bridge, deltaItem);
+    double factor = baseRatio * itemRatio;
+    const double minNormal = std::numeric_limits<double>::min();
+    if (!std::isfinite(baseRatio) || baseRatio < minNormal ||
+        !std::isfinite(itemRatio) || itemRatio < minNormal ||
+        !std::isfinite(factor) || factor <= 0.0) {
+        // Avoid premature intermediate overflow/underflow or subnormal
+        // precision loss when the combined ratio is representable in double.
+        const double logFactor =
+            (std::log(from.factor) - std::log(to.factor)) +
+            ((fromItem == toItem) ? 0.0 : deltaItem * std::log(bridge));
+        if (std::isfinite(logFactor)) {
+            factor = std::exp(logFactor);
+        }
+    }
     if (!std::isfinite(factor) || factor <= 0.0) {
         return {std::nullopt, "unit conversion factor is not finite"};
     }
@@ -508,10 +529,28 @@ ConversionResult concentrationToItemAmount(double value, const Unit& concentrati
     item.name = "item";
     item.dimension.substance = 1;
     item.baseExponents[BaseUnit::Item] = 1;
-    const auto amountUnit = multiplyUnits(concentration, volumeUnit);
+    Unit amountUnit;
+    try {
+        amountUnit = multiplyUnits(concentration, volumeUnit);
+    } catch (const std::exception& error) {
+        return {std::nullopt, error.what()};
+    }
     const auto factor = conversionFactor(amountUnit, item, context);
     if (!factor) return factor;
-    const double converted = value * volume * *factor.factor;
+    if (value == 0.0 || volume == 0.0) {
+        return {0.0, {}};
+    }
+    const double scaled = value * volume;
+    double converted = scaled * *factor.factor;
+    const double minNormal = std::numeric_limits<double>::min();
+    if (!std::isfinite(scaled) || std::abs(scaled) < minNormal ||
+        !std::isfinite(converted) || converted == 0.0) {
+        const double logAbs =
+            std::log(std::abs(value)) + std::log(volume) + std::log(*factor.factor);
+        if (std::isfinite(logAbs)) {
+            converted = std::copysign(std::exp(logAbs), value);
+        }
+    }
     if (!std::isfinite(converted)) return {std::nullopt, "converted item amount is not finite"};
     return {converted, {}};
 }
@@ -531,7 +570,12 @@ ConversionResult stochasticRateFactor(const Unit& rateUnit, std::size_t molecula
     second.dimension.time = 1;
     second.baseExponents[BaseUnit::Second] = 1;
     const auto exponent = 1 - static_cast<int>(molecularity);
-    const auto target = multiplyUnits(powerUnit(item, exponent), powerUnit(second, -1));
+    Unit target;
+    try {
+        target = multiplyUnits(powerUnit(item, exponent), powerUnit(second, -1));
+    } catch (const std::exception& error) {
+        return {std::nullopt, error.what()};
+    }
 
     // A count-based rate unit is already in the backend basis.  A unit with a
     // non-zero spatial exponent is a concentration-rate unit and must be
@@ -551,14 +595,62 @@ ConversionResult stochasticRateFactor(const Unit& rateUnit, std::size_t molecula
     }
 
     const auto volumeExponent = 1 - static_cast<int>(molecularity);
-    const auto adjusted = multiplyUnits(
-        rateUnit, powerUnit(*context.volumeUnit, volumeExponent));
-    const auto factor = conversionFactor(adjusted, target, context);
-    if (!factor) return factor;
-    const double numericVolumeFactor = std::pow(
-        *context.compartmentVolume, static_cast<double>(volumeExponent));
-    const double result = numericVolumeFactor * *factor.factor;
-    if (!std::isfinite(result)) return {std::nullopt, "stochastic rate factor is not finite"};
+    // Combine compartmentVolume with volumeUnit.factor before raising to
+    // volumeExponent so cancelling scales (e.g. 1e15 fL = 1e-3 m^3 at high
+    // molecularity) do not spuriously overflow intermediate powers.
+    Unit scaledVolumeUnit = *context.volumeUnit;
+    const double physicalVolume = *context.compartmentVolume * scaledVolumeUnit.factor;
+    if (std::isfinite(physicalVolume) &&
+        physicalVolume >= std::numeric_limits<double>::min()) {
+        scaledVolumeUnit.factor = physicalVolume;
+        try {
+            const auto adjusted = multiplyUnits(
+                rateUnit, powerUnit(scaledVolumeUnit, volumeExponent));
+            return conversionFactor(adjusted, target, context);
+        } catch (const std::overflow_error&) {
+            // Fall through to log-space evaluation after validating dimensions.
+        } catch (const std::exception& error) {
+            return {std::nullopt, error.what()};
+        }
+    }
+
+    // Dimension-only check (unit factor = 1.0) so overflow in intermediate
+    // powers never hides a dimensional mismatch or throws uncaught.
+    Unit unitOnlyVolume = *context.volumeUnit;
+    unitOnlyVolume.factor = 1.0;
+    Unit unitOnlyRate = rateUnit;
+    unitOnlyRate.factor = 1.0;
+    Unit adjustedDims;
+    try {
+        adjustedDims = multiplyUnits(unitOnlyRate, powerUnit(unitOnlyVolume, volumeExponent));
+    } catch (const std::exception& error) {
+        return {std::nullopt, error.what()};
+    }
+    const auto bridgeCheck = conversionFactor(adjustedDims, target, context);
+    if (!bridgeCheck) {
+        return bridgeCheck;
+    }
+    if (!std::isfinite(rateUnit.factor) || rateUnit.factor <= 0.0 ||
+        !std::isfinite(context.volumeUnit->factor) || context.volumeUnit->factor <= 0.0 ||
+        !std::isfinite(target.factor) || target.factor <= 0.0) {
+        return {std::nullopt, "stochastic rate factor is not finite"};
+    }
+    const int fromItem = adjustedDims.exponent(BaseUnit::Item);
+    const int toItem = target.exponent(BaseUnit::Item);
+    const double bridge = context.numberPerQuantityUnit.value_or(1.0);
+    const double logResult =
+        std::log(rateUnit.factor) - std::log(target.factor) +
+        static_cast<double>(volumeExponent) *
+            (std::log(*context.compartmentVolume) + std::log(context.volumeUnit->factor)) +
+        ((fromItem == toItem)
+             ? 0.0
+             : (static_cast<double>(toItem) - static_cast<double>(fromItem)) *
+                   std::log(bridge));
+    const double result = std::isfinite(logResult) ? std::exp(logResult)
+                                                   : std::numeric_limits<double>::quiet_NaN();
+    if (!std::isfinite(result) || result <= 0.0) {
+        return {std::nullopt, "stochastic rate factor is not finite"};
+    }
     return {result, {}};
 }
 

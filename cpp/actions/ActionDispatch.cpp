@@ -1682,9 +1682,11 @@ void writeSensitivityFile(const std::filesystem::path& baselinePath,
             "sensitivity baseline and perturbed trajectories have different shapes");
     }
     for (std::size_t row = 0; row < baseline.rows.size(); ++row) {
-        if (std::abs(baseline.rows[row][0] - perturbed.rows[row][0]) >
-            1e-12 * std::max({1.0, std::abs(baseline.rows[row][0]),
-                              std::abs(perturbed.rows[row][0])})) {
+        const double tBase = baseline.rows[row][0];
+        const double tPert = perturbed.rows[row][0];
+        if (!std::isfinite(tBase) || !std::isfinite(tPert) ||
+            std::abs(tBase - tPert) >
+                1e-12 * std::max({1.0, std::abs(tBase), std::abs(tPert)})) {
             throw std::runtime_error(
                 "sensitivity baseline and perturbed trajectories use different time grids");
         }
@@ -6627,24 +6629,28 @@ void executeActionsWithState(ast::Model& model,
                         "parameter_scan with log_scale requires positive par_min and par_max");
                 }
                 scanValues.reserve(points);
-                for (std::size_t i = 0; i < points; ++i) {
-                    if (points == 1 || i == 0) {
-                        scanValues.push_back(minValue);
-                        continue;
-                    }
-                    if (i + 1 == points) {
-                        scanValues.push_back(maxValue);
-                        continue;
-                    }
-                    const double alpha =
-                        static_cast<double>(i) / static_cast<double>(points - 1);
-                    if (logScale) {
-                        scanValues.push_back(std::exp(
-                            (1.0 - alpha) * std::log(minValue) +
-                            alpha * std::log(maxValue)));
-                    } else {
-                        scanValues.push_back(
-                            (1.0 - alpha) * minValue + alpha * maxValue);
+                if (minValue == maxValue) {
+                    scanValues.assign(points, minValue);
+                } else {
+                    for (std::size_t i = 0; i < points; ++i) {
+                        if (points == 1 || i == 0) {
+                            scanValues.push_back(minValue);
+                            continue;
+                        }
+                        if (i + 1 == points) {
+                            scanValues.push_back(maxValue);
+                            continue;
+                        }
+                        const double alpha =
+                            static_cast<double>(i) / static_cast<double>(points - 1);
+                        if (logScale) {
+                            scanValues.push_back(std::exp(
+                                (1.0 - alpha) * std::log(minValue) +
+                                alpha * std::log(maxValue)));
+                        } else {
+                            scanValues.push_back(
+                                (1.0 - alpha) * minValue + alpha * maxValue);
+                        }
                     }
                 }
             } else if (hasExplicitValues) {
@@ -7008,6 +7014,10 @@ void executeActionsWithState(ast::Model& model,
             }
             const double atol = parseScalarValue(readArgument(action, "atol", "1e-12"), model);
             const double rtol = parseScalarValue(readArgument(action, "rtol", "1e-8"), model);
+            if (!std::isfinite(atol) || !(atol > 0.0) || !std::isfinite(rtol) || !(rtol > 0.0)) {
+                throw std::runtime_error(
+                    "LinearParameterSensitivity requires finite positive atol and rtol");
+            }
             const auto nSteps = parseBoundedInt<std::size_t>(
                 readArgument(action, "n_steps", "50"), model, 1,
                 kMaxSimSteps, "n_steps");
@@ -7017,6 +7027,10 @@ void executeActionsWithState(ast::Model& model,
             const auto reEquilText = lowercase(stripQuotes(readArgument(action, "re_equil", "1")));
             const bool reEquil = (reEquilText == "1" || reEquilText == "true");
             const double tEquil = parseScalarValue(readArgument(action, "t_equil", "1e6"), model);
+            if ((initEquil || reEquil) && (!std::isfinite(tEquil) || !(tEquil > 0.0))) {
+                throw std::runtime_error(
+                    "LinearParameterSensitivity requires a finite positive t_equil");
+            }
 
             const std::string defaultLpsPrefix = !netFileArg.empty()
                 ? std::filesystem::path(netFileArg).stem().string()
@@ -7195,6 +7209,11 @@ void executeActionsWithState(ast::Model& model,
                 }
 
                 const double newValue = paramValue * (1.0 + bump / 100.0);
+                if (!std::isfinite(newValue) || newValue == paramValue) {
+                    throw std::runtime_error(
+                        "LinearParameterSensitivity: bump produced a non-finite or "
+                        "unresolvable perturbation for parameter '" + paramName + "'");
+                }
 
                 // Restore all original parameter ASTs before applying this single-parameter bump
                 for (const auto& orig : originalParameters) {
@@ -7325,24 +7344,28 @@ void executeActionsWithState(ast::Model& model,
                     throw std::runtime_error("bifurcate with log_scale requires positive par_min and par_max");
                 }
                 scanValues.reserve(points);
-                for (std::size_t i = 0; i < points; ++i) {
-                    if (points == 1 || i == 0) {
-                        scanValues.push_back(minValue);
-                        continue;
-                    }
-                    if (i + 1 == points) {
-                        scanValues.push_back(maxValue);
-                        continue;
-                    }
-                    const double alpha =
-                        static_cast<double>(i) / static_cast<double>(points - 1);
-                    if (logScale) {
-                        scanValues.push_back(std::exp(
-                            (1.0 - alpha) * std::log(minValue) +
-                            alpha * std::log(maxValue)));
-                    } else {
-                        scanValues.push_back(
-                            (1.0 - alpha) * minValue + alpha * maxValue);
+                if (minValue == maxValue) {
+                    scanValues.assign(points, minValue);
+                } else {
+                    for (std::size_t i = 0; i < points; ++i) {
+                        if (points == 1 || i == 0) {
+                            scanValues.push_back(minValue);
+                            continue;
+                        }
+                        if (i + 1 == points) {
+                            scanValues.push_back(maxValue);
+                            continue;
+                        }
+                        const double alpha =
+                            static_cast<double>(i) / static_cast<double>(points - 1);
+                        if (logScale) {
+                            scanValues.push_back(std::exp(
+                                (1.0 - alpha) * std::log(minValue) +
+                                alpha * std::log(maxValue)));
+                        } else {
+                            scanValues.push_back(
+                                (1.0 - alpha) * minValue + alpha * maxValue);
+                        }
                     }
                 }
             } else if (hasExplicitValues) {

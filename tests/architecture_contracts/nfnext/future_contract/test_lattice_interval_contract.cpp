@@ -114,6 +114,58 @@ CONTRACT_CASE("random local update propensity agrees with full recomputation ora
     for(int trial=0;trial<2000;++trial){Position p=rng()%c.length; if((rng()&1)&&s.canPlaceRibosome(p))s.placeRibosome(p); else if(s.isHead(p)&&s.canHop(p))s.hop(p); REQUIRE_NEAR(s.totalPropensity(),s.fullRecomputeTotalPropensity(),1e-12);}
 }
 
+CONTRACT_CASE("non-periodic lattice rejects ribosomes overhanging genome end") {
+    TranslationLatticeConfig c; c.length=10; c.footprint=3; c.periodic=false;
+    TranslationLattice s(c);
+    REQUIRE(s.canPlaceRibosome(7));
+    REQUIRE(!s.canPlaceRibosome(8));
+    REQUIRE(!s.canPlaceRibosome(9));
+    REQUIRE(!s.placeRibosome(9));
+    REQUIRE_EQ(s.ribosomeCount(), 0u);
+}
+
+CONTRACT_CASE("selectByUnit never falls through to Terminate when termination is disabled") {
+    TranslationLatticeConfig c; c.length=100; c.footprint=1; c.hop_rate=1.0; c.termination_rate=0.0;
+    c.coordinate_rates.assign(100, 1.0);
+    c.coordinate_rates[0] = 1e16;
+    c.coordinate_rates[10] = 1.0;
+    c.coordinate_rates[20] = 1.0;
+    TranslationLattice s(c);
+    REQUIRE(s.placeRibosome(0));
+    REQUIRE(s.placeRibosome(10));
+    REQUIRE(s.placeRibosome(20));
+    const double nearOne = std::nextafter(1.0, 0.0);
+    const auto ev = s.selectByUnit(nearOne);
+    REQUIRE_EQ(ev.kind, LatticeEvent::Kind::Hop);
+    REQUIRE(ev.position == 0u || ev.position == 10u || ev.position == 20u);
+}
+
+CONTRACT_CASE("lattice rejects negative or non-finite rates and overflowing total propensity") {
+    TranslationLatticeConfig neg; neg.length=10; neg.hop_rate=-1.0;
+    REQUIRE_THROWS_AS(TranslationLattice(neg), std::invalid_argument);
+    TranslationLatticeConfig nanCfg; nanCfg.length=10; nanCfg.initiation_rate=std::numeric_limits<double>::quiet_NaN();
+    REQUIRE_THROWS_AS(TranslationLattice(nanCfg), std::invalid_argument);
+    TranslationLatticeConfig ovf; ovf.length=10; ovf.footprint=1; ovf.hop_rate=std::numeric_limits<double>::max();
+    TranslationLattice s(ovf);
+    REQUIRE(s.placeRibosome(0));
+    REQUIRE(s.placeRibosome(2));
+    REQUIRE_THROWS_AS(s.selectByUnit(0.5), std::overflow_error);
+}
+
+CONTRACT_CASE("periodic sparse lattice avoids unsigned wraparound in canHop near Position max") {
+    TranslationLatticeConfig c;
+    c.length = std::numeric_limits<Position>::max() - 1;
+    c.footprint = 5;
+    c.periodic = true;
+    c.storage = LatticeStorage::Sparse;
+    TranslationLattice s(c);
+    const Position head = c.length - 1;
+    REQUIRE(s.placeRibosome(head));
+    REQUIRE(s.canHop(head));
+    REQUIRE(s.hop(head));
+    REQUIRE(s.isHead(0));
+}
+
 CONTRACT_MAIN("lattice-interval")
 #else
 #error "RED CONTRACT: implement sparse interval genome and production lattice kernel"
