@@ -595,6 +595,18 @@ class BioNetGenModel:
 
         return _sensitivity(self, *args, **kwargs)
 
+    def global_sensitivity(self, *args, **kwargs):
+        from bionetgen.gsa import global_sensitivity as _global_sensitivity
+
+        return _global_sensitivity(self, *args, **kwargs)
+
+    def structural_identifiability(self, *args, **kwargs):
+        from bionetgen.identifiability import (
+            structural_identifiability as _structural_identifiability,
+        )
+
+        return _structural_identifiability(self, *args, **kwargs)
+
     def contact_map(self, path: Optional[str] = None):
         from bionetgen.viz import write_contact_map
 
