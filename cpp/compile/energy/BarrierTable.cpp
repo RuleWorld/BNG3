@@ -143,8 +143,16 @@ bool BarrierTable::add(
                      key.toString();
         return false;
     }
+    const auto existing = entries_.find(key);
+    const double currentBarrier = existing == entries_.end() ? 0.0 : existing->second.barrier;
+    const double updatedBarrier = currentBarrier + barrier;
+    if (!std::isfinite(updatedBarrier)) {
+        diagnostic = "accumulated transition-state energy for " +
+                     key.toString() + " overflowed finite double precision";
+        return false;
+    }
     auto& entry = entries_[key];
-    entry.barrier += barrier;
+    entry.barrier = updatedBarrier;
     ++entry.contributingPatterns;
     entry.sources.push_back(sourceLabel);
     return true;

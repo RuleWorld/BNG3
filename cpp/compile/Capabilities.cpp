@@ -182,8 +182,21 @@ std::optional<double> evaluateStaticRateExpression(
         if (!expression.binaryOp.has_value() || expression.arguments.size() != 2)
             return std::nullopt;
         const auto lhs = evaluateStaticRateExpression(model, expression.arguments[0]);
+        if (!lhs.has_value()) return std::nullopt;
+        if (*expression.binaryOp == BinaryOp::LogicalAnd) {
+            if (*lhs == 0.0) return 0.0;
+            const auto rhs = evaluateStaticRateExpression(model, expression.arguments[1]);
+            if (!rhs.has_value()) return std::nullopt;
+            return *rhs != 0.0 ? 1.0 : 0.0;
+        }
+        if (*expression.binaryOp == BinaryOp::LogicalOr) {
+            if (*lhs != 0.0) return 1.0;
+            const auto rhs = evaluateStaticRateExpression(model, expression.arguments[1]);
+            if (!rhs.has_value()) return std::nullopt;
+            return *rhs != 0.0 ? 1.0 : 0.0;
+        }
         const auto rhs = evaluateStaticRateExpression(model, expression.arguments[1]);
-        if (!lhs.has_value() || !rhs.has_value()) return std::nullopt;
+        if (!rhs.has_value()) return std::nullopt;
         double out = 0.0;
         switch (*expression.binaryOp) {
         case BinaryOp::Add: out = *lhs + *rhs; break;
@@ -213,6 +226,13 @@ std::optional<double> evaluateStaticRateExpression(
     }
     case Kind::BuiltinCall: {
         if (!expression.builtin.has_value()) return std::nullopt;
+        if (*expression.builtin == BuiltinFunction::If) {
+            if (expression.arguments.size() != 3) return std::nullopt;
+            const auto cond = evaluateStaticRateExpression(model, expression.arguments[0]);
+            if (!cond.has_value()) return std::nullopt;
+            return evaluateStaticRateExpression(
+                model, expression.arguments[*cond != 0.0 ? 1 : 2]);
+        }
         std::vector<double> args;
         args.reserve(expression.arguments.size());
         for (const auto& argument : expression.arguments) {

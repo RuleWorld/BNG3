@@ -233,3 +233,16 @@ TEST_CASE("canonical Arrhenius expansion matches BNG2 with no extra RT scaling")
     CHECK(fwd->rate == Catch::Approx(std::exp(-(Ea0 + phi * dG))));
     CHECK(rev->rate == Catch::Approx(std::exp(-(Ea0 + (phi - 1.0) * dG))));
 }
+
+TEST_CASE("BarrierTable rejects accumulated overflow without mutating entry") {
+    BarrierTable table;
+    const auto key = ReactionCenterKey::binding("A", "x", "B", "y");
+    std::string diagnostic;
+    REQUIRE(table.add(key, 1e308, "p1", diagnostic));
+    CHECK_FALSE(table.add(key, 1e308, "p2", diagnostic));
+    CHECK(diagnostic.find("overflowed") != std::string::npos);
+    CHECK(table.lookup(key) == Catch::Approx(1e308));
+    const auto* entry = table.find(key);
+    REQUIRE(entry != nullptr);
+    CHECK(entry->contributingPatterns == 1);
+}

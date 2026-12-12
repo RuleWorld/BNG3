@@ -144,6 +144,10 @@ def _exp(values: Sequence[float]) -> float:
 
 
 def _log(values: Sequence[float]) -> float:
+    if len(values) == 1:
+        return math.log(values[0])
+    if len(values) != 2:
+        raise ValueError("log expects 1 or 2 arguments")
     # ``log(base, value)`` lowers to ``(ln(value)/ln(base))``.
     return math.log(values[1]) / math.log(values[0])
 
@@ -297,6 +301,14 @@ def _lower_abs(arguments: Sequence[str]) -> str:
     return f"if({arg}>=0,{arg},-({arg}))"
 
 
+def _arccot(values: Sequence[float]) -> float:
+    # Lowered expression is ``atan(1/(x))``: at x == 0 IEEE-754 gives atan(+inf) = pi/2.
+    x = values[0]
+    if x == 0.0:
+        return math.pi / 2.0
+    return math.atan(1.0 / x)
+
+
 def _quotient(values: Sequence[float]) -> float:
     # SBML Level 3 Version 2 Core Sec. 3.4.1 defines quotient as integer
     # division truncating toward zero (MathML / OpenMath integer1#quotient).
@@ -310,7 +322,10 @@ def _quotient(values: Sequence[float]) -> float:
     if math.isinf(b) or a == 0.0:
         return 0.0
     exact_q = math.trunc(Fraction(a) / Fraction(b))
-    return float(exact_q)
+    try:
+        return float(exact_q)
+    except OverflowError:
+        return math.inf if exact_q > 0 else -math.inf
 
 
 def _remainder(values: Sequence[float]) -> float:
@@ -423,7 +438,7 @@ MATH_BUILTINS: "Tuple[MathBuiltin, ...]" = (
         ("arccot",),
         _call("arccot"),
         _lower_unary("arccot", "atan(1/({0}))"),
-        _inverse_reciprocal(math.atan),
+        _arccot,
     ),
     MathBuiltin(
         "asinh",

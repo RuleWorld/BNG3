@@ -807,13 +807,8 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             if (arguments.size() != 3) {
                 throw std::runtime_error("Function 'MM' expects 3 argument(s)");
             }
-            const double Vmax = evalArg(0);
-            const double Km = evalArg(1);
-            const double S = evalArg(2);
-            if (Km == 0.0) {
-                return (S > 0.0) ? Vmax : 0.0;
-            }
-            return bng::ast::builtins::evaluateSaturation(Vmax, Km, S);
+            return bng::ast::builtins::evaluateSaturation(
+                evalArg(0), evalArg(1), evalArg(2));
         }
         case BuiltinFunction::Hill: {
             if (arguments.size() != 4) {
@@ -843,7 +838,8 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             return prod;
         }
         case BuiltinFunction::TableFunction: {
-            const double counter = evalArg(0);
+            const double counter =
+                (!arguments.empty()) ? evalArg(0) : context.time;
             if (!tableX.empty() && tableX.size() == tableY.size()) {
                 if (std::isnan(counter)) return counter;
                 if (tableX.size() == 1) return tableY.front();
