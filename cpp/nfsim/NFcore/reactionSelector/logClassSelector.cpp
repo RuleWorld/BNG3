@@ -232,8 +232,12 @@ double LogClassSelector::refactorPropensities()
 	for(int r=0; r<n_reactions; r++)
 	{
 		current_a = tempRxnListArray[r]->get_a();
-		if (current_a > 0.0) Atot += current_a;
+		if (!std::isfinite(current_a)) {
+			delete [] tempRxnListArray;
+			throw std::runtime_error("NFsim LogClassSelector encountered non-finite reaction propensity");
+		}
 		currentClass=calculateClass(current_a);
+		if (currentClass > -minClassLimit && current_a > 0.0) Atot += current_a;
 		place(tempRxnListArray[r],currentClass,current_a);
 	}
 
@@ -244,14 +248,19 @@ double LogClassSelector::refactorPropensities()
 
 double LogClassSelector::update(ReactionClass *r,double oldA, double newA)
 {
+	if (!std::isfinite(newA)) {
+		throw std::runtime_error("NFsim LogClassSelector encountered non-finite reaction propensity");
+	}
 	int oldClass = mapRxnIdToLogClass[r->getRxnId()];
 	int newClass = calculateClass(newA);
+	const double clampedOld = (oldClass > -minClassLimit && std::isfinite(oldA) && oldA > 0.0) ? oldA : 0.0;
+	const double clampedNew = (newClass > -minClassLimit && newA > 0.0) ? newA : 0.0;
 
 	//If the class doesn't change, just update the propensities
 	if(oldClass==newClass) {
 		if (newClass > -minClassLimit) {
-			logClassPropensity[newClass]-=oldA;
-			logClassPropensity[newClass]+=newA;
+			logClassPropensity[newClass]-=clampedOld;
+			logClassPropensity[newClass]+=clampedNew;
 			if (logClassPropensity[newClass] < 0.0) logClassPropensity[newClass] = 0.0;
 		}
 	}
@@ -279,7 +288,7 @@ double LogClassSelector::update(ReactionClass *r,double oldA, double newA)
 			if (isLogClassActive[oldClass]) setLogClassToInactive(oldClass);
 		}
 		else if (oldClass > -minClassLimit) {
-			logClassPropensity[oldClass]-=oldA;
+			logClassPropensity[oldClass]-=clampedOld;
 			if (logClassPropensity[oldClass] < 0.0) logClassPropensity[oldClass] = 0.0;
 		}
 
@@ -289,8 +298,8 @@ double LogClassSelector::update(ReactionClass *r,double oldA, double newA)
 	}
 
 
-	Atot-=oldA;
-	Atot+=newA;
+	Atot-=clampedOld;
+	Atot+=clampedNew;
 	if (Atot < 0.0) Atot = 0.0;
 	return Atot;
 }
@@ -300,7 +309,10 @@ double LogClassSelector::update(ReactionClass *r,double oldA, double newA)
 double LogClassSelector::getNextReactionClass(ReactionClass *&rc)
 {
 	rc = 0;
-	if (Atot <= 0.0 || n_activeLogClasses <= 0) {
+	if (!std::isfinite(Atot)) {
+		throw std::runtime_error("NFsim LogClassSelector encountered non-finite total propensity");
+	}
+	if (!(Atot > 0.0) || n_activeLogClasses <= 0) {
 		return -1.0;
 	}
 

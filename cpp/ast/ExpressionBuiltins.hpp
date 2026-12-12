@@ -378,6 +378,14 @@ inline double evaluateMichaelisMenten4(double kcat, double Km, double St, double
     if (Km == 0.0) {
         return kcat * std::min(St, Et);
     }
+    if (std::isinf(Km) && Km > 0.0) {
+        return (std::isfinite(kcat) && std::isfinite(St) && std::isfinite(Et))
+            ? 0.0
+            : std::numeric_limits<double>::quiet_NaN();
+    }
+    if (Km > 0.0 && (std::isinf(St) || std::isinf(Et))) {
+        return kcat * std::min(St, Et);
+    }
     if (Km < 0.0) {
         const double b = St - Km - Et;
         const double disc = b * b + 4.0 * St * Km;
@@ -440,8 +448,34 @@ inline double evaluateHillRate(double vmax, double kh, double n, double s) {
         if (n == 0.0) return 0.5 * vmax;
         return 0.0;
     }
-    const double sn = std::pow(s, n);
-    const double den = std::pow(kh, n) + sn;
-    return (den != 0.0) ? (vmax * sn / den) : 0.0;
+    // kh < 0: avoid S^n / Kh^n overflow or underflow for integer exponents by
+    // working in log-ratio space; non-integer exponents yield NaN.
+    if (!std::isfinite(n) || std::trunc(n) != n) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (n == 0.0) {
+        return 0.5 * vmax;
+    }
+    const double absKh = -kh;
+    const double logRatio = n * (std::log(s) - std::log(absKh));
+    if (std::isnan(logRatio)) {
+        return logRatio;
+    }
+    const double absN = std::abs(n);
+    const bool isEven = absN >= 9007199254740992.0 || std::fmod(absN, 2.0) == 0.0;
+    if (isEven) {
+        if (logRatio >= 0.0) {
+            return vmax / (1.0 + std::exp(-logRatio));
+        }
+        const double e = std::exp(logRatio);
+        return vmax * (e / (1.0 + e));
+    }
+    if (logRatio == 0.0) {
+        return 0.0;
+    }
+    if (logRatio > 0.0) {
+        return -vmax / std::expm1(-logRatio);
+    }
+    return vmax * (std::exp(logRatio) / std::expm1(logRatio));
 }
 } // namespace bng::ast::builtins

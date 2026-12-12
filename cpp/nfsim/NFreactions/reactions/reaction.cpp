@@ -4,6 +4,7 @@
 
 #include "reaction.hh"
 #include "../../NFcore/compartment.hh"
+#include "../../../ast/ExpressionBuiltins.hpp"
 
 #include <cmath>
 #include <functional>
@@ -616,25 +617,11 @@ double MMRxnClass::update_a()
 		}
 		E = validPairs / S;
 	}
-	const double b = S - Km - E;
-	// Solve the quadratic for free substrate without losing the small root
-	// when enzyme is in excess.  The direct ``b + sqrt(b*b + 4*Km*S)``
-	// expression rounds to zero for the tiny-Km regression from
-	// NFsim/test/MM/mm_small_km.bngl.  hypot keeps the discriminant stable,
-	// while the alternate root form avoids cancellation when b is negative.
-	const double KmS = Km * S;
-	const double discriminant = (Km >= 0.0 && S >= 0.0)
-		? std::hypot(b, 2.0 * std::sqrt(KmS))
-		: std::sqrt(b * b + 4.0 * KmS);
-	if (b < 0.0 && KmS > 0.0) {
-		sFree = (2.0 * KmS) / (discriminant - b);
-	} else {
-		sFree = 0.5 * (b + discriminant);
+	a = bng::ast::builtins::evaluateMichaelisMenten4(kcat, Km, S, E);
+	if (!std::isfinite(a) || a < 0.0) {
+		a = 0.0;
 	}
-	const double denominator = Km + sFree;
-	a = (denominator > 0.0 && std::isfinite(denominator))
-		? kcat * sFree * E / denominator
-		: 0.0;
+	sFree = 0.0;
 	// Reactant compartment conversion (Rxn.pm unit_conversion): MM is a
 	// concentration-based law, so the count propensity needs the same
 	// 1/product(remaining sizes) factor as Basic/Sat/Hill.

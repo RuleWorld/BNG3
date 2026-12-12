@@ -54,8 +54,14 @@ std::string SscWriter::writeConfig(const ast::Model& model) {
             throw std::runtime_error(
                 "SSC export: invalid parameter identifier '" + param.getName() + "'");
         }
+        const double val = param.getValue();
+        if (!std::isfinite(val)) {
+            throw std::runtime_error(
+                "SSC export requires finite value for parameter '" +
+                param.getName() + "'");
+        }
         out << "const " << param.getName() << " = "
-            << std::setprecision(15) << param.getValue() << ";\n";
+            << std::setprecision(15) << val << ";\n";
     }
     return out.str();
 }
@@ -84,8 +90,14 @@ std::string SscWriter::write(const ast::Model& model, const engine::GeneratedNet
             throw std::runtime_error(
                 "SSC export: invalid parameter identifier '" + param.getName() + "'");
         }
+        const double val = param.getValue();
+        if (!std::isfinite(val)) {
+            throw std::runtime_error(
+                "SSC export requires finite value for parameter '" +
+                param.getName() + "'");
+        }
         paramNames.push_back(param.getName());
-        paramValues.push_back(param.getValue());
+        paramValues.push_back(val);
     }
 
     // Sanitize species names for SSC identifiers

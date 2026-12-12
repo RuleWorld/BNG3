@@ -39,14 +39,19 @@ ReactantTree::ReactantTree(
 	else
 		maxElementCount = init_capacity;
 
-	//Get the depth of the tree, (can cast here because depth will always be a small integer)
-	this->treeDepth = (unsigned int)ceil((double)log((double)maxElementCount)/(double)log((double)2)) ;
-
-	//Calculate the max number of elements we can store (number of leaves)
-	this->maxElementCount = (unsigned int) ((double)pow((double)2,(double)treeDepth));
-
-	//Calculate the number of nodes we need (and thus the length of the tree arrays)
-	this->numOfNodes = ((unsigned int) ((double)pow((double)2,(double)(treeDepth+1))) ) - 1;
+	// Exact power-of-2 capacity and depth (avoids floating-point log2 rounding overshoot).
+	if (maxElementCount > (1U << 30)) {
+		throw std::overflow_error("ReactantTree capacity exceeds maximum supported power-of-2 size");
+	}
+	unsigned int cap = 1;
+	unsigned int depth = 0;
+	while (cap < maxElementCount) {
+		cap <<= 1;
+		++depth;
+	}
+	this->treeDepth = depth;
+	this->maxElementCount = cap;
+	this->numOfNodes = (cap << 1) - 1;
 
 	//Calculate the first index that can store a molecule element - this is useful
 	//to have later
@@ -127,10 +132,19 @@ void ReactantTree::expandTree(int newCapacity)
 	//Step 1: reallocate new arrays to store the tree, which is the exact same procedure
 	//as creating the tree to begin with.  I name everything with the xx_ prefix to make
 	//sure I'm working with new variables, not existing member variables.
-	int xx_maxElementCount = newCapacity;
-	int xx_treeDepth = (unsigned int)ceil((double)log((double)xx_maxElementCount)/(double)log((double)2));
-	xx_maxElementCount = (unsigned int) ((double)pow((double)2,(double)xx_treeDepth));
-	int xx_numOfNodes = ((unsigned int) ((double)pow((double)2,(double)(xx_treeDepth+1))) ) - 1;
+	unsigned int xx_cap = 1;
+	unsigned int xx_depth = 0;
+	const unsigned int targetCap = newCapacity > 1 ? static_cast<unsigned int>(newCapacity) : 1U;
+	if (targetCap > (1U << 30)) {
+		throw std::overflow_error("ReactantTree expanded capacity exceeds maximum supported power-of-2 size");
+	}
+	while (xx_cap < targetCap) {
+		xx_cap <<= 1;
+		++xx_depth;
+	}
+	int xx_treeDepth = static_cast<int>(xx_depth);
+	int xx_maxElementCount = static_cast<int>(xx_cap);
+	int xx_numOfNodes = static_cast<int>((xx_cap << 1) - 1);
 
 	int xx_firstMappingTreeIndex = xx_maxElementCount;
 
@@ -347,8 +361,10 @@ void ReactantTree::removeFromTreeOnly(int msTreeArrayPosition, unsigned int mapp
 
 	if(n_mappingSets<=1)
 		leftRateFactorSum[0] = 0;
-	else
+	else {
 		leftRateFactorSum[0] -= rateFactor;
+		if (leftRateFactorSum[0] < 0.0) leftRateFactorSum[0] = 0.0;
+	}
 
 	//Work our way back up to the root
 	while(cn>1)
@@ -357,7 +373,12 @@ void ReactantTree::removeFromTreeOnly(int msTreeArrayPosition, unsigned int mapp
 		if(cn%2==0)  //Then I was the left child, and we have to make adjustments
 		{
 			leftElementCount[parent]--;
-			leftRateFactorSum[parent] -= rateFactor;
+			if (leftElementCount[parent] <= 0) {
+				leftRateFactorSum[parent] = 0.0;
+			} else {
+				leftRateFactorSum[parent] -= rateFactor;
+				if (leftRateFactorSum[parent] < 0.0) leftRateFactorSum[parent] = 0.0;
+			}
 		}
 		else  //I was the right child, and we don't have to make adjustments
 		{
@@ -477,8 +498,17 @@ void ReactantTree::pickReactantFromValue(MappingSet *&ms, double value, double b
 	//Keep going down the tree until we reach the bottom
 	while(cn < firstMappingTreeIndex)
 	{
-		//Pick the side of the tree to go down based on the value
-		if( value <= (leftRateFactorSum[cn] * baseRate) )
+		// Never descend into an empty subtree due to floating-point rounding drift
+		// between leftRateFactorSum[0] and internal prefix sums.
+		if (rightElementCount[cn] <= 0)
+		{
+			cn = 2*cn;
+		}
+		else if (leftElementCount[cn] <= 0)
+		{
+			cn = 2*cn+1;
+		}
+		else if( value <= (leftRateFactorSum[cn] * baseRate) )
 		{
 			// Go down the left path
 			cn = 2*cn;
@@ -565,6 +595,7 @@ bool ReactantTree::updateValue(unsigned int mappingSetId, double newRateFactor)
 	leftRateFactorSum[cn] = newRateFactor;
 	leftRateFactorSum[0] -= oldRateFactor;
 	leftRateFactorSum[0] += newRateFactor;
+	if (leftRateFactorSum[0] < 0.0) leftRateFactorSum[0] = 0.0;
 
 	//Work our way back up to the root
 	while(cn>1)
@@ -574,6 +605,7 @@ bool ReactantTree::updateValue(unsigned int mappingSetId, double newRateFactor)
 		{
 			leftRateFactorSum[parent] -= oldRateFactor;
 			leftRateFactorSum[parent] += newRateFactor;
+			if (leftRateFactorSum[parent] < 0.0) leftRateFactorSum[parent] = 0.0;
 		}
 		//In this case, the right child doesn't have to do anything
 

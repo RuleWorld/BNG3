@@ -651,6 +651,36 @@ def _eval_static_value(
             fn_spec.body, sub_dims, sub_scalars, sub_arrays, func_defs, depth + 1
         )
 
+    if op_local in {"and", "or", "implies"}:
+        if op_local == "implies":
+            if len(args) != 2:
+                raise ArraysFlatteningError("<implies> expects 2 operands.")
+            lhs = _eval_static_value(
+                args[0], dim_env, const_scalars, const_arrays, func_defs, depth + 1
+            )
+            if not isinstance(lhs, bool):
+                raise ArraysFlatteningError("<implies> requires boolean operands.")
+            if not lhs:
+                return True
+            rhs = _eval_static_value(
+                args[1], dim_env, const_scalars, const_arrays, func_defs, depth + 1
+            )
+            if not isinstance(rhs, bool):
+                raise ArraysFlatteningError("<implies> requires boolean operands.")
+            return rhs
+        short_val = False if op_local == "and" else True
+        for arg in args:
+            val = _eval_static_value(
+                arg, dim_env, const_scalars, const_arrays, func_defs, depth + 1
+            )
+            if not isinstance(val, bool):
+                raise ArraysFlatteningError(
+                    f"Operator <{op_local}> requires boolean operands."
+                )
+            if val is short_val:
+                return short_val
+        return not short_val
+
     eval_args = [
         _eval_static_value(
             arg, dim_env, const_scalars, const_arrays, func_defs, depth + 1
@@ -760,17 +790,8 @@ def _eval_static_value(
         if len(bools) != 1:
             raise ArraysFlatteningError("<not> expects 1 operand.")
         return not bools[0]
-    if op_local == "and":
-        return all(_require_bools(eval_args))
-    if op_local == "or":
-        return any(_require_bools(eval_args))
     if op_local == "xor":
         return sum(_require_bools(eval_args)) % 2 == 1
-    if op_local == "implies":
-        bools = _require_bools(eval_args)
-        if len(bools) != 2:
-            raise ArraysFlatteningError("<implies> expects 2 operands.")
-        return (not bools[0]) or bools[1]
     if op_local in {"eq", "neq", "lt", "leq", "gt", "geq"}:
         if len(eval_args) < 2:
             raise ArraysFlatteningError(f"<{op_local}> expects at least 2 operands.")

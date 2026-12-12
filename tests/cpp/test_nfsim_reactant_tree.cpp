@@ -557,3 +557,181 @@ TEST_CASE("NFsim MoleculeType exposes one compact pool per component") {
     CHECK(moleculeType->getOrCreateCompactPartnerPool(-1) == nullptr);
     CHECK(moleculeType->getOrCreateCompactPartnerPool(2) == nullptr);
 }
+
+TEST_CASE("NFsim ReactantTree never descends into an empty subtree under floating-point drift") {
+    NFcore::System system("ReactantTree drift contract");
+    std::vector<std::string> componentNames {"site"};
+    auto* moleculeType = new NFcore::MoleculeType(
+        "DriftTest", componentNames, &system);
+    auto* templateMolecule = new NFcore::TemplateMolecule(moleculeType);
+    NFcore::TransformationSet transformations({templateMolecule});
+    transformations.finalize();
+
+    NFcore::ReactantTree tree(0, &transformations, 4);
+    auto* first = tree.pushNextAvailableMappingSet();
+    auto* second = tree.pushNextAvailableMappingSet();
+    auto* third = tree.pushNextAvailableMappingSet();
+    REQUIRE(first != nullptr);
+    REQUIRE(second != nullptr);
+    REQUIRE(third != nullptr);
+
+    tree.confirmPush(first->getId(), 1.0);
+    tree.confirmPush(second->getId(), 1e16);
+    tree.confirmPush(third->getId(), 1.0);
+    // Remove right-subtree entries so the right subtree becomes empty while
+    // floating-point subtraction drift could leave total slightly above left sum.
+    tree.removeMappingSet(second->getId());
+
+    NFcore::MappingSet* picked = nullptr;
+    REQUIRE_NOTHROW(tree.pickReactantFromValue(picked, tree.getRateFactorSum() * 1.0001, 1.0));
+    REQUIRE(picked != nullptr);
+    CHECK((picked == first || picked == third));
+
+    // Also verify zero-left-subtree case never picks an unassigned leaf.
+    tree.removeMappingSet(first->getId());
+    REQUIRE_NOTHROW(tree.pickReactantFromValue(picked, 0.0, 1.0));
+    REQUIRE(picked != nullptr);
+    CHECK(picked == third);
+}
+
+TEST_CASE("NFsim System::sim handles sampleTimes==0 and rejects overflowing end_time") {
+    auto model = bng::parser::parseModel(R"BNG(
+begin parameters
+    k 1.0
+end parameters
+begin molecule types
+    A()
+end molecule types
+begin seed species
+    A() 10
+end seed species
+begin observables
+    Molecules A_tot A()
+end observables
+begin reaction rules
+    A() -> 0 k
+end reaction rules
+)BNG");
+    REQUIRE(model != nullptr);
+
+    int traversalLimit = 0;
+    auto* system = NFinput::buildSystemFromAst(
+        *model, false, 100, false, traversalLimit);
+    REQUIRE(system != nullptr);
+    system->seedRNG(42);
+    system->prepareForSimulation();
+    system->getOutputFileStream().setUseFile(false);
+
+    REQUIRE_NOTHROW(system->sim(1.0, 0, false));
+    CHECK(system->getCurrentTime() == Catch::Approx(1.0));
+    CHECK_THROWS_AS(system->sim(1.0, -5, false), std::invalid_argument);
+    REQUIRE_NOTHROW(system->sim(1e308, 1, false));
+    CHECK_THROWS_AS(system->sim(1e308, 1, false), std::overflow_error);
+
+    delete system;
+}
+
+TEST_CASE("NFsim ReactantTree rejects overflowing power-of-2 capacity") {
+    NFcore::System system("ReactantTree overflow contract");
+    std::vector<std::string> componentNames {"site"};
+    auto* moleculeType = new NFcore::MoleculeType(
+        "OverflowTest", componentNames, &system);
+    auto* templateMolecule = new NFcore::TemplateMolecule(moleculeType);
+    NFcore::TransformationSet transformations({templateMolecule});
+    transformations.finalize();
+
+    CHECK_THROWS_AS(
+        NFcore::ReactantTree(0, &transformations, (1U << 30) + 1U),
+        std::overflow_error);
+}
+
+TEST_CASE("NFsim DirectSelector and LogClassSelector reject non-finite propensities") {
+    auto model = bng::parser::parseModel(R"BNG(
+begin parameters
+    k 1.0
+end parameters
+begin molecule types
+    A()
+end molecule types
+begin seed species
+    A() 5
+end seed species
+begin reaction rules
+    A() -> 0 k
+end reaction rules
+)BNG");
+    REQUIRE(model != nullptr);
+
+    int traversalLimit = 0;
+    auto* system = NFinput::buildSystemFromAst(
+        *model, false, 100, false, traversalLimit);
+    REQUIRE(system != nullptr);
+    system->seedRNG(11);
+    system->prepareForSimulation();
+
+    auto rxns = system->getAllReactions();
+    REQUIRE(rxns.size() == 1);
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    NFcore::DirectSelector direct(rxns, system);
+    const double initialA = rxns[0]->get_a();
+    REQUIRE(initialA > 0.0);
+    direct.update(rxns[0], initialA, inf);
+    NFcore::ReactionClass* picked = nullptr;
+    CHECK_THROWS_AS(direct.getNextReactionClass(picked), std::runtime_error);
+    // getCheckedAtot() resums from finite cached reaction propensities cleanly.
+    CHECK(std::isfinite(direct.getCheckedAtot()));
+    CHECK(direct.getCheckedAtot() == Catch::Approx(initialA));
+
+    NFcore::LogClassSelector logSel(rxns, system);
+    CHECK_THROWS_AS(logSel.update(rxns[0], initialA, inf), std::runtime_error);
+    CHECK_THROWS_AS(logSel.update(rxns[0], initialA, nan), std::runtime_error);
+    // Updating to <= 0 clamps Atot to 0 and keeps selector consistent.
+    CHECK(logSel.update(rxns[0], initialA, -2.0) == 0.0);
+    CHECK(logSel.getAtot() == 0.0);
+    CHECK(logSel.getNextReactionClass(picked) == -1.0);
+    CHECK(picked == nullptr);
+
+    delete system;
+}
+
+TEST_CASE("NFsim MMRxnClass matches exact kcat*min(S,E) limit when Km == 0 and S <= E") {
+    auto model = bng::parser::parseModel(R"BNG(
+begin parameters
+    kcat 2.0
+    Km 0.0
+end parameters
+begin molecule types
+    S()
+    E()
+    P()
+end molecule types
+begin seed species
+    S() 5
+    E() 10
+end seed species
+begin observables
+    Molecules S_tot S()
+    Molecules P_tot P()
+end observables
+begin reaction rules
+    S() + E() -> P() + E() MM(kcat, Km)
+end reaction rules
+)BNG");
+    REQUIRE(model != nullptr);
+
+    int traversalLimit = 0;
+    auto* system = NFinput::buildSystemFromAst(
+        *model, false, 100, false, traversalLimit);
+    REQUIRE(system != nullptr);
+    system->seedRNG(7);
+    system->prepareForSimulation();
+    // Exact propensity at S=5, E=10, Km=0, kcat=2 is kcat * min(S, E) = 10.0
+    // (previously 0.0 whenever S <= E, so zero products formed).
+    system->sim(5.0, 5, false);
+    CHECK(system->getObservableByName("P_tot")->getCount() == 5);
+    CHECK(system->getObservableByName("S_tot")->getCount() == 0);
+
+    delete system;
+}
