@@ -331,7 +331,7 @@ def _parse_bngl_expr(
     """Parse a BNGL mathematical expression into SymPy, rejecting unsupported ops."""
     cleaned = expr_str.strip()
 
-    # Normalize zero-arg observable/parameter calls emitted by BNG network expansion (e.g. A_obs() -> A_obs)
+    # Normalize observable and parameter references written as calls with no arguments.
     def _strip_empty_call(m: re.Match) -> str:
         ident = m.group(1)
         if ident in local_dict and not callable(local_dict[ident]):
@@ -577,7 +577,7 @@ def extract_symbolic_ode_system(
     # 5. Build state symbols & observable projection expressions
     n_species = int(network.num_species)
     species_names = list(network.species_names)
-    fixed_flags = [bool(f) for f in flat["fixed_species"]]
+    fixed_flags = network.species_is_constant
     state_syms = [sp.Symbol(f"x_{i}") for i in range(n_species)]
 
     # Observable linear combinations from flat["group_*"]
