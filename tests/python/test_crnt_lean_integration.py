@@ -707,14 +707,16 @@ end model
 
 def test_analyze_crnt_subprocess_bridge_and_non_strict_overrides(tmp_path, monkeypatch):
     """End-to-end subprocess test of analyze_crnt() using an oracle-backed v19 shim."""
-    import stat
+    import subprocess
     import sys
+    from types import SimpleNamespace
+
+    import bionetgen.crnt as crnt_module
 
     oracle_dir = str(Path(__file__).resolve().parent)
     shim = tmp_path / "fake_analyze.py"
     shim.write_text(
-        f"""#!{sys.executable}
-import json, sys
+        f"""import json, sys
 sys.path.insert(0, {oracle_dir!r})
 from _crnt_oracle import analyze_network_data_oracle
 
@@ -753,7 +755,15 @@ print(json.dumps(out))
 """,
         encoding="utf-8",
     )
-    shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
+
+    def run_shim(command, **kwargs):
+        assert command == [str(shim.resolve())]
+        return subprocess.run([sys.executable, *command], **kwargs)
+
+    # Exercise binary discovery and real stdin/stdout without requiring the OS
+    # to treat a Python source file as a native executable.
+    monkeypatch.delenv("BNG3_CRNT_LEAN_ROOT", raising=False)
+    monkeypatch.setattr(crnt_module, "subprocess", SimpleNamespace(run=run_shim))
 
     # 1. Strict mode succeeds on reversible binding via analyze_bin
     binding = _load_model(tmp_path, "binding.bngl", REVERSIBLE_BINDING_BNGL)
