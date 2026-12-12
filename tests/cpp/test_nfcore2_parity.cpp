@@ -1,13 +1,23 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "NFinput.hh"
 #include "NFinput_fromAst.hh"
 #include "NFcore.hh"
+#include "NFcore/profile.hh"
+#include "compartment.hh"
+#include "NFutil.hh"
+#include "io/XmlWriter.hpp"
 #include "parser/BNGAstVisitor.hpp"
 #include "driver.hh"
 #include "seed.hh"
@@ -523,4 +533,271 @@ end reaction rules
     REQUIRE(model != nullptr);
     auto c = makeDriverCase(*model);
     (void)c;
+}
+
+TEST_CASE("Round 12 math audit: NFutil::RANDOM_INT avoids signed overflow UB") {
+    NFutil::SEED_RANDOM(12345UL);
+    for (int i = 0; i < 64; ++i) {
+        const int v = NFutil::RANDOM_INT(10UL, 20UL);
+        REQUIRE(v >= 10);
+        REQUIRE(v < 20);
+    }
+    REQUIRE(NFutil::RANDOM_INT(5UL, 5UL) == 5);
+    REQUIRE(NFutil::RANDOM_INT(9UL, 3UL) == 9);
+    const unsigned long huge =
+        static_cast<unsigned long>(std::numeric_limits<int>::max()) + 1000UL;
+    const int clamped = NFutil::RANDOM_INT(huge, huge);
+    REQUIRE(clamped == std::numeric_limits<int>::max());
+    const unsigned long maxUl = std::numeric_limits<unsigned long>::max();
+    for (int i = 0; i < 64; ++i) {
+        const int wide = NFutil::RANDOM_INT(0UL, maxUl);
+        REQUIRE(wide >= 0);
+        const int shifted = NFutil::RANDOM_INT(
+            static_cast<unsigned long>(std::numeric_limits<int>::max()) - 10UL,
+            maxUl);
+        REQUIRE(shifted >= std::numeric_limits<int>::max() - 10);
+    }
+    REQUIRE(NFutil::RANDOM_INT(huge, maxUl) == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("Round 12 math audit: profileHistogramQuantile is exact and overflow-free") {
+    constexpr unsigned long long kMaxUll = std::numeric_limits<unsigned long long>::max();
+    unsigned long long hist[NFcore::PROFILE_HISTOGRAM_BUCKETS] = {};
+
+    // Exact ceil(samples * numerator / denominator) when remainder * numerator > ULLONG_MAX
+    // and where 53-bit IEEE-754 double/long double loses precision:
+    // samples = (1<<62) - 1, numerator = (1<<60) + 1, denominator = (1<<62)
+    // exact product = (2^62 - 1)(2^60 + 1) = 2^122 + 2^62 - 2^60 - 1
+    // dividing by 2^62 gives floor = 2^60, remainder = 2^62 - 2^60 - 1 > 0 -> ceil = 2^60 + 1.
+    const unsigned long long samples = (1ULL << 62) - 1ULL;
+    const unsigned long long numerator = (1ULL << 60) + 1ULL;
+    const unsigned long long denominator = (1ULL << 62);
+    const unsigned long long expectedRank = (1ULL << 60) + 1ULL;
+    hist[1] = expectedRank - 1ULL;
+    hist[2] = 1ULL;
+    hist[3] = samples - expectedRank;
+    // Bucket 1 has cumulative = expectedRank - 1 (< expectedRank), bucket 2 reaches expectedRank.
+    REQUIRE(NFcore::profileHistogramQuantile(hist, samples, numerator, denominator) == 3ULL);
+
+    // Saturation when ceil(samples * numerator / denominator) > ULLONG_MAX.
+    unsigned long long satHist[NFcore::PROFILE_HISTOGRAM_BUCKETS] = {};
+    satHist[5] = kMaxUll;
+    REQUIRE(NFcore::profileHistogramQuantile(satHist, kMaxUll, 3ULL, 2ULL) == 31ULL);
+
+    // Cumulative sum saturation (must not wrap around unsigned long long).
+    unsigned long long wrapHist[NFcore::PROFILE_HISTOGRAM_BUCKETS] = {};
+    wrapHist[1] = kMaxUll - 5ULL;
+    wrapHist[2] = 100ULL;
+    REQUIRE(NFcore::profileHistogramQuantile(wrapHist, kMaxUll, 1ULL, 1ULL) == 3ULL);
+
+    // Last bucket (bucket == 64) must return kMaxUll without 1ULL << 64 shift UB.
+    unsigned long long topHist[NFcore::PROFILE_HISTOGRAM_BUCKETS] = {};
+    topHist[NFcore::PROFILE_HISTOGRAM_BUCKETS - 1] = 1ULL;
+    REQUIRE(NFcore::profileHistogramQuantile(topHist, 1ULL, 1ULL, 1ULL) == kMaxUll);
+}
+
+TEST_CASE("Round 12 math audit: NFinput XML rejects NaN symmetry_factor and Arrhenius parameters") {
+    auto model = bng::parser::parseModel(R"(
+begin parameters
+    k 1.0
+end parameters
+begin molecule types
+    A()
+    B()
+end molecule types
+begin seed species
+    A() 2
+end seed species
+begin reaction rules
+    A() -> B() k
+end reaction rules
+)");
+    REQUIRE(model != nullptr);
+    const std::string baseXml = bng::io::XmlWriter::write(*model);
+    auto runXml = [](const std::string& xml, const std::string& tag) -> NFcore::System* {
+        const auto tmpPath =
+            std::filesystem::temp_directory_path() / ("bng3_round12_" + tag + ".xml");
+        {
+            std::ofstream out(tmpPath);
+            out << xml;
+        }
+        int suggestedLimit = 0;
+        NFcore::System* sys = nullptr;
+        try {
+            sys = NFinput::initializeFromXML(
+                tmpPath.string(), false, 100, false, suggestedLimit);
+        } catch (...) {
+            std::error_code ec;
+            std::filesystem::remove(tmpPath, ec);
+            throw;
+        }
+        std::error_code ec;
+        std::filesystem::remove(tmpPath, ec);
+        return sys;
+    };
+
+    // Mutate symmetry_factor to NaN -> must be rejected (nullptr) by NFinput.cpp guard.
+    std::string nanSymXml = baseXml;
+    const auto rulePos = nanSymXml.find("<ReactionRule ");
+    REQUIRE(rulePos != std::string::npos);
+    nanSymXml.insert(rulePos + std::string("<ReactionRule ").size(), "symmetry_factor=\"NaN\" ");
+    std::unique_ptr<NFcore::System> nanSymSys(runXml(nanSymXml, "nan_sym"));
+    REQUIRE(nanSymSys == nullptr);
+
+    // Energy model XML: mutate Arrhenius phi and Ea0 expressions to 0/0 (NaN) -> must be rejected.
+    auto energyModel = bng::parser::parseModel(R"(
+begin parameters
+    phi 0.5
+    Ea0 1.0
+    gf -2.0
+    g_coop -1.0
+end parameters
+begin molecule types
+    A(b, c~0~1)
+    B(b)
+end molecule types
+begin seed species
+    A(b, c~0) 5
+    A(b, c~1) 5
+    B(b) 10
+end seed species
+begin energy patterns
+    A(b!1).B(b!1) gf
+    A(b!1, c~1).B(b!1) g_coop
+end energy patterns
+begin reaction rules
+    A(b) + B(b) <-> A(b!1).B(b!1) Arrhenius(phi, Ea0)
+end reaction rules
+)");
+    REQUIRE(energyModel != nullptr);
+    const std::string energyXml = bng::io::XmlWriter::write(*energyModel);
+
+    auto mutateRateConstant = [&](const std::string& from, const std::string& to, const std::string& tag) {
+        std::string xml = energyXml;
+        const auto pos = xml.find(from);
+        REQUIRE(pos != std::string::npos);
+        xml.replace(pos, from.size(), to);
+        std::unique_ptr<NFcore::System> sys(runXml(xml, tag));
+        REQUIRE(sys == nullptr);
+    };
+    mutateRateConstant("value=\"phi\"", "value=\"1e308*10\"", "inf_phi");
+    mutateRateConstant("value=\"Ea0\"", "value=\"1e308*10\"", "inf_ea0");
+}
+
+TEST_CASE("Round 12 math audit: compact Arrhenius binding handles RT == 0 without NaN or Inf") {
+    auto model = bng::parser::parseModel(R"(
+begin parameters
+    RT 0.0
+    phi 0.5
+    Ea0 1.0
+    gf -2.0
+    g_coop -1.0
+end parameters
+begin molecule types
+    A(b, c)
+    B(b)
+    C(c)
+end molecule types
+begin seed species
+    A(b, c) 5
+    A(b, c!1).C(c!1) 5
+    B(b) 10
+end seed species
+begin energy patterns
+    A(b!1).B(b!1) gf
+    A(b!1, c!2).B(b!1).C(c!2) g_coop
+end energy patterns
+begin reaction rules
+    A(b) + B(b) <-> A(b!1).B(b!1) Arrhenius(phi, Ea0)
+end reaction rules
+)");
+    REQUIRE(model != nullptr);
+    int suggestedLimit = 0;
+    std::unique_ptr<NFcore::System> system(
+        NFinput::initializeFromModel(model.get(), false, 100, false, suggestedLimit));
+    REQUIRE(system != nullptr);
+    system->prepareForSimulation();
+    const auto reactions = system->getAllReactions();
+    // Compact path creates 2 EnergyRxnClass rules (1 fwd + 1 rev), not 4 expanded variants.
+    REQUIRE(reactions.size() == 2);
+    bool anyPositive = false;
+    for (auto* rxn : reactions) {
+        REQUIRE(rxn != nullptr);
+        const double a = rxn->update_a();
+        REQUIRE(std::isfinite(a));
+        REQUIRE(a >= 0.0);
+        if (a > 0.0) {
+            anyPositive = true;
+        }
+    }
+    REQUIRE(anyPositive);
+}
+
+TEST_CASE("Round 12 math audit: NFinput XML path rounds nextafter(0.5, 0) seed amount to 0") {
+    auto model = bng::parser::parseModel(R"(
+begin parameters
+    a_below 0.49999999999999994
+    a_half 0.5
+end parameters
+begin molecule types
+    A()
+    B()
+end molecule types
+begin seed species
+    A() a_below
+    B() a_half
+end seed species
+begin reaction rules
+    A() -> B() 1.0
+end reaction rules
+)");
+    REQUIRE(model != nullptr);
+    int suggestedTraversalLimit = 0;
+    std::unique_ptr<NFcore::System> system(
+        NFinput::initializeFromModel(model.get(), false, 100, false, suggestedTraversalLimit));
+    REQUIRE(system != nullptr);
+    REQUIRE(countOf(system.get(), "A") == 0);
+    REQUIRE(countOf(system.get(), "B") == 1);
+}
+
+TEST_CASE("Round 12 math audit: zero-order volume refresh ignores non-positive and non-finite sizes") {
+    auto model = bng::parser::parseModel(R"(
+begin compartments
+    C 3 2.0
+end compartments
+begin molecule types
+    A()
+end molecule types
+begin seed species
+    @C:A() 1
+end seed species
+begin reaction rules
+    0 -> @C:A() 3.0
+end reaction rules
+)");
+    REQUIRE(model != nullptr);
+    std::unique_ptr<NFcore::System> system(buildSystem(*model));
+    REQUIRE(system != nullptr);
+    NFcore::Compartment* comp = system->getCompartment("C");
+    REQUIRE(comp != nullptr);
+    const auto reactions = system->getAllReactions();
+    REQUIRE(reactions.size() == 1);
+    const double baseline = reactions[0]->volumeConversionFactor;
+    REQUIRE(baseline == Catch::Approx(2.0));
+
+    comp->setSize(0.0);
+    reactions[0]->refreshZeroOrderVolumeFactor();
+    REQUIRE(reactions[0]->volumeConversionFactor == Catch::Approx(baseline));
+
+    comp->setSize(-5.0);
+    reactions[0]->refreshZeroOrderVolumeFactor();
+    REQUIRE(reactions[0]->volumeConversionFactor == Catch::Approx(baseline));
+
+    comp->setSize(std::numeric_limits<double>::quiet_NaN());
+    reactions[0]->refreshZeroOrderVolumeFactor();
+    REQUIRE(reactions[0]->volumeConversionFactor == Catch::Approx(baseline));
+
+    comp->setSize(std::numeric_limits<double>::infinity());
+    reactions[0]->refreshZeroOrderVolumeFactor();
+    REQUIRE(reactions[0]->volumeConversionFactor == Catch::Approx(baseline));
 }

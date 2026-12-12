@@ -1,5 +1,6 @@
 #include "profile.hh"
 
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -28,6 +29,48 @@ unsigned int profileHistogramBucket(unsigned long long value)
     return bucket + 1;
 }
 
+// Exact portable ceil(a * b / d) saturated to uint64_t::max() for a, b, d > 0.
+std::uint64_t mulDivCeilU64(std::uint64_t a, std::uint64_t b, std::uint64_t d)
+{
+    constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+    constexpr std::uint64_t kLow32 = 0xFFFFFFFFULL;
+
+    const std::uint64_t aLo = a & kLow32;
+    const std::uint64_t aHi = a >> 32;
+    const std::uint64_t bLo = b & kLow32;
+    const std::uint64_t bHi = b >> 32;
+
+    const std::uint64_t p0 = aLo * bLo;
+    const std::uint64_t p1 = aLo * bHi;
+    const std::uint64_t p2 = aHi * bLo;
+    const std::uint64_t p3 = aHi * bHi;
+
+    const std::uint64_t mid = (p0 >> 32) + (p1 & kLow32) + (p2 & kLow32);
+    const std::uint64_t lo = (p0 & kLow32) | (mid << 32);
+    const std::uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+
+    if (hi >= d) {
+        return kMaxU64;
+    }
+
+    std::uint64_t quotient = 0;
+    std::uint64_t rem = hi;
+    for (int bit = 63; bit >= 0; --bit) {
+        const bool carry = (rem >> 63) != 0;
+        rem = (rem << 1) | ((lo >> bit) & 1ULL);
+        if (carry || rem >= d) {
+            rem -= d;
+            quotient |= (1ULL << bit);
+        }
+    }
+    if (rem != 0 && quotient != kMaxU64) {
+        ++quotient;
+    }
+    return quotient;
+}
+
+}
+
 unsigned long long profileHistogramQuantile(
     const unsigned long long *hist,
     unsigned long long samples,
@@ -37,36 +80,32 @@ unsigned long long profileHistogramQuantile(
     if (hist == 0 || samples == 0 || denominator == 0 || numerator == 0)
         return 0;
 
-    // Compute ceil(samples * numerator / denominator) without multiplying
-    // the potentially large sample count by the numerator.
-    unsigned long long whole = samples / denominator;
-    unsigned long long remainder = samples % denominator;
-    unsigned long long rank = whole >
-        std::numeric_limits<unsigned long long>::max() / numerator
-        ? std::numeric_limits<unsigned long long>::max()
-        : whole * numerator;
-    unsigned long long remainderProduct = remainder * numerator;
-    rank += remainderProduct / denominator;
-    if (remainderProduct % denominator != 0 &&
-            rank != std::numeric_limits<unsigned long long>::max()) {
-        ++rank;
-    }
+    // Compute ceil(samples * numerator / denominator) without overflowing
+    // or wrapping unsigned long long.
+    constexpr unsigned long long kMaxUll = std::numeric_limits<unsigned long long>::max();
+    unsigned long long rank = static_cast<unsigned long long>(
+        mulDivCeilU64(
+            static_cast<std::uint64_t>(samples),
+            static_cast<std::uint64_t>(numerator),
+            static_cast<std::uint64_t>(denominator)));
     if (rank == 0) rank = 1;
 
     unsigned long long cumulative = 0;
     for (unsigned int bucket = 0; bucket < PROFILE_HISTOGRAM_BUCKETS;
             ++bucket) {
-        cumulative += hist[bucket];
+        if (hist[bucket] >= kMaxUll - cumulative) {
+            cumulative = kMaxUll;
+        } else {
+            cumulative += hist[bucket];
+        }
         if (cumulative >= rank) {
             if (bucket == 0) return 0;
-            if (bucket >= PROFILE_HISTOGRAM_BUCKETS - 1)
-                return std::numeric_limits<unsigned long long>::max();
+            if (bucket >= PROFILE_HISTOGRAM_BUCKETS - 1 || bucket >= 64)
+                return kMaxUll;
             return (1ULL << bucket) - 1ULL;
         }
     }
-    return std::numeric_limits<unsigned long long>::max();
-}
-
+    return kMaxUll;
 }
 
 bool ProfileConnectivityKey::operator<(

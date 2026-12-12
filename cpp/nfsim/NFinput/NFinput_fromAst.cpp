@@ -2512,7 +2512,7 @@ bool parseSeedAmount(const bng::ast::SeedSpecies& seed,
             diagnostic = "seed amount is outside NFsim's nonnegative integer range";
             return false;
         }
-        const double rounded = std::floor(amount + 0.5);
+        const double rounded = std::round(amount);
         if (rounded > static_cast<double>(std::numeric_limits<int>::max())) {
             diagnostic = "seed amount is outside NFsim's nonnegative integer range";
             return false;
@@ -4781,7 +4781,7 @@ bool addSpeciesFromAstWithOverrides(
                           << "': action concentration must be a nonnegative number\n";
                 return false;
             }
-            const double rounded = std::floor(amount + 0.5);
+            const double rounded = std::round(amount);
             if (rounded > static_cast<double>(std::numeric_limits<int>::max())) {
                 std::cerr << "[nfsim/ast] cannot map seed species '"
                           << seed.getPattern()

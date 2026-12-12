@@ -35,6 +35,47 @@ def _details(
     )
 
 
+def _normalize_axis_bounds(lo: float, hi: float) -> tuple[float, float]:
+    """Ensure finite axis bounds with hi > lo without collapsing small ranges."""
+    if hi > lo:
+        return lo, hi
+    delta = max(1.0, abs(lo) * 1e-6)
+    hi_candidate = lo + delta
+    if math.isfinite(hi_candidate) and hi_candidate > lo:
+        return lo, hi_candidate
+    lo_candidate = lo - delta
+    if math.isfinite(lo_candidate) and lo_candidate < lo:
+        return lo_candidate, lo
+    hi_next = math.nextafter(lo, math.inf)
+    if math.isfinite(hi_next) and hi_next > lo:
+        return lo, hi_next
+    lo_prev = math.nextafter(lo, -math.inf)
+    return lo_prev, lo
+
+
+def _axis_fraction(value: float, lo: float, hi: float) -> float:
+    """Compute (value - lo) / (hi - lo) without overflow when hi - lo overflows."""
+    span = hi - lo
+    if math.isfinite(span) and span > 0.0:
+        num = value - lo
+        if math.isfinite(num):
+            return num / span
+    half_lo = lo * 0.5
+    half_hi = hi * 0.5
+    half_span = half_hi - half_lo
+    if not math.isfinite(half_span) or half_span <= 0.0:
+        return 0.0
+    return (value * 0.5 - half_lo) / half_span
+
+
+def _axis_tick(lo: float, hi: float, fraction: float) -> float:
+    """Interpolate tick value in [lo, hi] without overflow in hi - lo."""
+    span = hi - lo
+    if math.isfinite(span):
+        return lo + fraction * span
+    return lo * (1.0 - fraction) + hi * fraction
+
+
 def _embed_svg(svg: str, alt: str) -> str:
     encoded = base64.b64encode(svg.encode("utf-8")).decode("ascii")
     return f'<img alt="{_escape(alt)}" src="data:image/svg+xml;base64,{encoded}" />'
@@ -68,14 +109,13 @@ def _line_chart_svg(
             f'<text x="20" y="30">{_escape(title)}: no data</text></svg>'
         )
 
-    x_min = float(np.min(finite_x))
-    x_max = float(np.max(finite_x))
-    y_min = float(min(np.min(part) for part in finite_y_parts))
-    y_max = float(max(np.max(part) for part in finite_y_parts))
-    if np.isclose(x_min, x_max):
-        x_max = x_min + 1.0
-    if np.isclose(y_min, y_max):
-        y_max = y_min + 1.0
+    x_min, x_max = _normalize_axis_bounds(
+        float(np.min(finite_x)), float(np.max(finite_x))
+    )
+    y_min, y_max = _normalize_axis_bounds(
+        float(min(np.min(part) for part in finite_y_parts)),
+        float(max(np.max(part) for part in finite_y_parts)),
+    )
 
     margin_left = 60
     margin_right = 20
@@ -85,13 +125,13 @@ def _line_chart_svg(
     plot_height = height - margin_top - margin_bottom
 
     def x_map(value: float) -> float:
-        return margin_left + (float(value) - x_min) / (x_max - x_min) * plot_width
+        return margin_left + _axis_fraction(float(value), x_min, x_max) * plot_width
 
     def y_map(value: float) -> float:
         return (
             margin_top
             + plot_height
-            - (float(value) - y_min) / (y_max - y_min) * plot_height
+            - _axis_fraction(float(value), y_min, y_max) * plot_height
         )
 
     colors = ["#1f77b4", "#d62728", "#2ca02c", "#ff7f0e", "#9467bd", "#17becf"]
@@ -108,7 +148,7 @@ def _line_chart_svg(
     tick_count = 4
     for idx in range(tick_count + 1):
         fraction = idx / tick_count
-        x_tick = x_min + fraction * (x_max - x_min)
+        x_tick = _axis_tick(x_min, x_max, fraction)
         x_pos = x_map(x_tick)
         parts.append(
             f'<line x1="{x_pos:.2f}" y1="{margin_top + plot_height}" x2="{x_pos:.2f}" y2="{margin_top + plot_height + 5}" stroke="#333" />'
@@ -119,7 +159,7 @@ def _line_chart_svg(
 
     for idx in range(tick_count + 1):
         fraction = idx / tick_count
-        y_tick = y_min + fraction * (y_max - y_min)
+        y_tick = _axis_tick(y_min, y_max, fraction)
         y_pos = y_map(y_tick)
         parts.append(
             f'<line x1="{margin_left - 5}" y1="{y_pos:.2f}" x2="{margin_left}" y2="{y_pos:.2f}" stroke="#333" />'
@@ -193,14 +233,12 @@ def _heatmap_svg(
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">'
             f'<text x="20" y="30">{_escape(title)}: no data</text></svg>'
         )
-    x_min = float(np.min(finite_x))
-    x_max = float(np.max(finite_x))
-    y_min = float(np.min(finite_y))
-    y_max = float(np.max(finite_y))
-    if np.isclose(x_min, x_max):
-        x_max = x_min + 1.0
-    if np.isclose(y_min, y_max):
-        y_max = y_min + 1.0
+    x_min, x_max = _normalize_axis_bounds(
+        float(np.min(finite_x)), float(np.max(finite_x))
+    )
+    y_min, y_max = _normalize_axis_bounds(
+        float(np.min(finite_y)), float(np.max(finite_y))
+    )
 
     margin_left = 70
     margin_right = 20
@@ -210,30 +248,31 @@ def _heatmap_svg(
     plot_height = height - margin_top - margin_bottom
 
     def x_map(value: float) -> float:
-        return margin_left + (float(value) - x_min) / (x_max - x_min) * plot_width
+        return margin_left + _axis_fraction(float(value), x_min, x_max) * plot_width
 
     def y_map(value: float) -> float:
         return (
             margin_top
             + plot_height
-            - (float(value) - y_min) / (y_max - y_min) * plot_height
+            - _axis_fraction(float(value), y_min, y_max) * plot_height
         )
 
     finite_values = values[np.isfinite(values)]
     if finite_values.size > 0:
-        min_value = float(np.min(finite_values))
-        max_value = float(np.max(finite_values))
+        min_value, max_value = _normalize_axis_bounds(
+            float(np.min(finite_values)), float(np.max(finite_values))
+        )
     else:
         min_value = 0.0
         max_value = 1.0
-    if np.isclose(min_value, max_value):
-        max_value = min_value + 1.0
 
     def color(value: float) -> str:
         val = float(value)
         if not math.isfinite(val):
             return "#ccc"
-        fraction = (val - min_value) / (max_value - min_value)
+        fraction = _axis_fraction(val, min_value, max_value)
+        if not math.isfinite(fraction):
+            fraction = 0.0
         fraction = min(max(fraction, 0.0), 1.0)
         red = int(33 + fraction * 180)
         green = int(102 + (1.0 - fraction) * 120)

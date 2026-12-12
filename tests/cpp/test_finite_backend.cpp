@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <limits>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
@@ -360,3 +361,32 @@ simulate({method=>"ode",backend=>"bngsim",t_end=>1,n_steps=>2})
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
 }
+
+#ifdef BNG3_HAS_BNGSIM_ADAPTER
+TEST_CASE("Round 12 math audit: BngsimBackend rejects nSteps overflow before int cast", "[finite_backend]") {
+    auto model = parser::parseModel(R"(
+begin parameters
+ k 0.1
+end parameters
+begin molecule types
+ X()
+end molecule types
+begin seed species
+ X() 10
+end seed species
+begin reaction rules
+ X() -> 0 k
+end reaction rules
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator gen(*model);
+    auto net = gen.generateNative();
+    engine::OdeOptions opts;
+    opts.tStart = 0.0;
+    opts.tEnd = 1.0;
+    opts.nSteps = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    REQUIRE_THROWS_AS(
+        engine::simulateFiniteOde(*model, net, opts, engine::FiniteBackend::Bngsim),
+        std::overflow_error);
+}
+#endif

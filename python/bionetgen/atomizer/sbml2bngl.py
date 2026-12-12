@@ -659,49 +659,32 @@ class SBML2BNGL:
                     self.all_syms[name] = sympy.symbols(name)
         # let's parse the formula and get non-numerical symbols
         form = libsbml.formulaToString(math)
-        # If we need to replace anything
-        # TODO: Replace all of these with regexp
-        for it in replace_dict.items():
-            form = form.replace(it[0], it[1])
+        # Replace Python-reserved identifiers using word boundaries so
+        # substrings like "mass"/"fast"/"caspase" are never corrupted.
+        for orig_name, replacement in replace_dict.items():
+            form = re.sub(r"\b" + re.escape(orig_name) + r"\b", replacement, form)
         # Let's also pool this in used_symbols
         for sym in self.all_syms.keys():
             if sym not in self.used_symbols:
                 self.used_symbols.append(sym)
-        # Sympy doesn't allow and/not/or to be used
-        # outside what it deems to be acceptable
-        # TODO: Replace all of these with regexp
-        if "piecewise(" in form:
-            form = form.replace("piecewise(", "sympyPiece(")
-            replace_dict["piecewise"] = "sympyPiece"
-        if "gt(" in form:
-            form = form.replace("gt(", "sympyGT(")
-            replace_dict["gt"] = "sympyGT"
-        if "geq(" in form:
-            form = form.replace("geq(", "sympyGEQ(")
-            replace_dict["geq"] = "sympyGEQ"
-        if "lt(" in form:
-            form = form.replace("lt(", "sympyLT(")
-            replace_dict["lt"] = "sympyLT"
-        if "leq(" in form:
-            form = form.replace("leq(", "sympyLEQ(")
-            replace_dict["leq"] = "sympyLEQ"
-        if "if(" in form:
-            form = form.replace("if(", "sympyIF(")
-            replace_dict["if"] = "sympyIF"
-        if "and(" in form:
-            form = form.replace("and(", "sympyAnd(")
-            replace_dict["and"] = "sympyAnd"
-        # TODO: "or(" catches stuff like "floor(" and other
-        # potential functions. This needs to be extended
-        # to more potential or statements (e.g. *or(, +or( etc
-        # the same goes for other functions too but this is
-        # particularly a problem for this one
-        if " or(" in form:
-            form = form.replace("or(", "sympyOr(")
-            replace_dict["or"] = "sympyOr"
-        if "not(" in form:
-            form = form.replace("not(", "sympyNot(")
-            replace_dict["not"] = "sympyNot"
+        # Sympy doesn't allow and/not/or to be used outside what it deems
+        # acceptable. Match whole function names before "(" so identifiers
+        # such as floor(...), band(...), or shift(...) are never corrupted.
+        for fn_name, replacement in (
+            ("piecewise", "sympyPiece"),
+            ("gt", "sympyGT"),
+            ("geq", "sympyGEQ"),
+            ("lt", "sympyLT"),
+            ("leq", "sympyLEQ"),
+            ("if", "sympyIF"),
+            ("and", "sympyAnd"),
+            ("or", "sympyOr"),
+            ("not", "sympyNot"),
+        ):
+            pattern = r"\b" + re.escape(fn_name) + r"(?=\()"
+            if re.search(pattern, form):
+                form = re.sub(pattern, replacement, form)
+                replace_dict[fn_name] = replacement
         return form, replace_dict
 
     def analyzeReactionRate(
