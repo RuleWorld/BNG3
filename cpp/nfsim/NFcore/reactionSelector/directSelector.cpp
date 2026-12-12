@@ -612,7 +612,7 @@ double DirectSelector::getNextReactionClass(ReactionClass *&rc)
 		double randNum = sys_->getRNG().random(Atot);
 
 		double a_sum=0, last_a_sum=0;
-		/* Compact EnergyPattern reactions can omit zero-rate entries while keeping
+		/* Compact EnergyPattern reactions can omit zero-propensity entries while keeping
 		 * reaction order.  Prefix blocks bound the scan and retain a dense fallback
 		 * for reaction classes that cannot prove this invariant. */
 		if (sparseSelectionTrackingActive && selectionBlockPropensities.size() > 1) {
@@ -625,7 +625,7 @@ double DirectSelector::getNextReactionClass(ReactionClass *&rc)
 							first + selectionBlockSize,
 							static_cast<std::size_t>(n_reactions));
 					/* Enumerate only active rules in the selected block.  Blocks may span
-					 * several 64-bit words (the tuned default is 128).  Mask the boundary
+					 * several 64-bit words (the tuned default is 128).  Mask the edge
 					 * words and enumerate set bits in ascending reaction order, preserving
 					 * exactly the scalar accumulation/RNG protocol. */
 					std::size_t firstWord = first >> 6;

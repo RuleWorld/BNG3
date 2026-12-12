@@ -127,10 +127,8 @@ def test_arrays_static_boolean_operators_short_circuit():
 
 
 def test_jax_ssa_rejects_bool_arguments_and_uses_float64_summary_stats(tmp_path):
+    pytest.importorskip("jax")
     from bionetgen import jax_ssa
-
-    if not jax_ssa._JAX_AVAILABLE:
-        pytest.skip("JAX not installed")
 
     bngl_path = tmp_path / "jax_ssa_test.bngl"
     bngl_path.write_text(
