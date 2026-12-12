@@ -184,7 +184,8 @@ kernel void nfnext_unary_state_batch(
                 const int state = particleStates[particleBase + particle];
                 if (targetState < 0 || state == targetState) ++count;
             }
-            outputs[(trajectory * params.numOutputs + output) * params.numObservables + observable] =
+            outputs[((ulong)trajectory * (ulong)params.numOutputs + (ulong)output) *
+                        (ulong)params.numObservables + (ulong)observable] =
                 (float)count;
         }
     }

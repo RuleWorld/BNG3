@@ -1211,7 +1211,7 @@ def _eval_mm_tight_binding(kcat: Any, Km: Any, St: Any, Et: Any, dtype: Any) -> 
     two = jnp.asarray(2.0, dtype=dtype)
     four = jnp.asarray(4.0, dtype=dtype)
     active = (St >= zero) & (Et >= zero)
-    M = lax.stop_gradient(jnp.maximum(jnp.maximum(Km, St), Et))
+    M = lax.stop_gradient(jnp.maximum(jnp.maximum(jnp.abs(Km), St), Et))
     pos_M = active & (M > zero)
     safe_M = jnp.where(pos_M, M, one)
     k_hat = Km / safe_M
@@ -1223,7 +1223,7 @@ def _eval_mm_tight_binding(kcat: Any, Km: Any, St: Any, Et: Any, dtype: Any) -> 
     safe_disc = jnp.where(pos_disc, disc, one)
     q_hat = jnp.where(pos_disc, jnp.sqrt(safe_disc), zero)
     sigma = s_hat + e_hat + k_hat + q_hat
-    pos_sigma = pos_M & (sigma > zero)
+    pos_sigma = pos_M & (disc >= zero) & (sigma > zero)
     safe_sigma = jnp.where(pos_sigma, sigma, one)
     lo_is_st = lax.stop_gradient(St <= Et)
     lo = jnp.where(lo_is_st, St, Et)

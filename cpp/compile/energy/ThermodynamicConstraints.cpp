@@ -320,8 +320,10 @@ ThermodynamicAnalysis analyzeThermodynamics(
         const auto to = stateIndex.at(edge.to);
         const double residual =
             std::fabs((potential[to] - potential[from]) - edge.effectiveDeltaG());
-        if (std::isnan(residual)) {
-            analysis.maxEdgeResidual = residual;
+        if (!std::isfinite(residual)) {
+            if (!std::isnan(analysis.maxEdgeResidual)) {
+                analysis.maxEdgeResidual = residual;
+            }
             analysis.isEquilibriumCompatible = false;
         } else if (!std::isnan(analysis.maxEdgeResidual)) {
             analysis.maxEdgeResidual = std::max(analysis.maxEdgeResidual, residual);

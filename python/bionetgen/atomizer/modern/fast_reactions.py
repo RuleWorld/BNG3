@@ -1113,10 +1113,25 @@ def _solve_linear_system(
     """Solve an n x n linear system with partial pivoting; return None if singular."""
 
     n = len(rhs)
+    if n == 0:
+        return []
     aug = [list(row) + [rhs[i]] for i, row in enumerate(matrix)]
+    # Row-equilibrate so systems mixing different row scales (such as small
+    # Markov generator rates paired with a unit normalization row) are not
+    # falsely rejected as singular by an unscaled pivot tolerance.
+    for i in range(n):
+        row = aug[i]
+        if any(not math.isfinite(val) for val in row):
+            return None
+        row_scale = max((abs(row[j]) for j in range(n)), default=0.0)
+        if row_scale == 0.0 or not math.isfinite(row_scale):
+            return None
+        for j in range(n + 1):
+            row[j] /= row_scale
     for col in range(n):
         pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
-        if abs(aug[pivot][col]) <= 1e-14:
+        pivot_val = aug[pivot][col]
+        if not math.isfinite(pivot_val) or abs(pivot_val) <= 1e-14:
             return None
         if pivot != col:
             aug[col], aug[pivot] = aug[pivot], aug[col]
