@@ -631,7 +631,7 @@ void bind_engine(py::module_& m) {
                 flags.push_back(sp.isConstant());
             }
             return flags;
-        }, "Whether each generated species is a constant/boundary species ($X)")
+        }, "Whether each generated species is a constant/clamped species ($X)")
         .def_property_readonly("species_initial_amounts", [](const GeneratedNetwork& gn) {
             std::vector<double> amounts;
             amounts.reserve(gn.species.size());

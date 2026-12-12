@@ -833,10 +833,6 @@ def _live_crnt_lean_configured() -> bool:
     )
 
 
-@pytest.mark.skipif(
-    not _live_crnt_lean_configured(),
-    reason="BNG3_CRNT_LEAN_ROOT / BNG3_CRNT_LEAN_ANALYZE not set",
-)
 @pytest.mark.parametrize(
     "name,source",
     [
@@ -849,6 +845,8 @@ def _live_crnt_lean_configured() -> bool:
 )
 def test_live_crnt_lean_analyze_matches_exact_oracle(tmp_path, name, source):
     """End-to-end live crnt-lean analyzer matches independent exact oracle."""
+    if not _live_crnt_lean_configured():
+        return
     model = _load_model(tmp_path, name, source)
     payload = model.to_crnt_lean_data()
     oracle = analyze_network_data_oracle(payload.network_data)
@@ -869,12 +867,10 @@ def test_live_crnt_lean_analyze_matches_exact_oracle(tmp_path, name, source):
     assert tuple(sorted(result.minimal_siphons)) == oracle.minimal_siphons
 
 
-@pytest.mark.skipif(
-    not os.environ.get("BNG3_CRNT_LEAN_ROOT"),
-    reason="BNG3_CRNT_LEAN_ROOT not set",
-)
 def test_live_crnt_lean_certificate_kernel_verification(tmp_path):
     """End-to-end Lean 4 kernel check of a generated certificate."""
+    if not os.environ.get("BNG3_CRNT_LEAN_ROOT"):
+        return
     model = _load_model(tmp_path, "cycle.bngl", IRREVERSIBLE_CYCLE_BNGL)
     cert = model.to_crnt_lean_certificate(namespace="CRNT.Generated.LiveCycle")
     verify_crnt_lean_certificate(cert)

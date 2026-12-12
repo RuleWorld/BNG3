@@ -158,10 +158,7 @@ class BioNetGenModel:
     def _build_crn_bundle(self):
         """Build and cache provenance-linked (species, complexes, reactions, provenance)."""
         network = self._get_crn_network()
-        if (
-            self._crn_bundle_cache is not None
-            and self._crn_bundle_cache[0] is network
-        ):
+        if self._crn_bundle_cache is not None and self._crn_bundle_cache[0] is network:
             return self._crn_bundle_cache[1]
 
         from bionetgen.crnt import build_crn_provenance

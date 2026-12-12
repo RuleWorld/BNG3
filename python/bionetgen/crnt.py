@@ -9,7 +9,7 @@ This module provides:
    with strict referential-integrity validation and deterministic SHA-256
    digests.
 2. **CRNT projection and soundness eligibility** (:class:`CRNTProjectionMap`,
-   :class:`CRNTEligibility`) handling constant/boundary species (``$X``)
+   :class:`CRNTEligibility`) handling constant/clamped species (``$X``)
    projection and guarding dynamical CRNT verdicts against non-mass-action,
    delayed, event-bearing, or truncated/pruned networks.
 3. **Path A — ``marpaia/crnt-lean`` Analyzer bridge (contract v19)**:
