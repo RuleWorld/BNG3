@@ -374,6 +374,7 @@ GeneratedNetwork NetworkGenerator::generateNative(std::size_t maxIter) {
     if (ngTiming) { const auto m = clock::now(); tPlans = us(ngMark, m); ngMark = m; }
 
     network.species.setCheckIso(checkIso);
+    network.seedSpeciesIndices.reserve(compiled.seeds().size());
     for (const auto& seed : compiled.seeds()) {
         if (!seed.evaluatedAmount.has_value()) {
             throw std::runtime_error(
@@ -393,6 +394,7 @@ GeneratedNetwork NetworkGenerator::generateNative(std::size_t maxIter) {
         const double normalizedAmount = NetworkGenerator::normalizeSeedAmount(compiled, seed);
         const auto [existingIndex, inserted] = network.species.add(ast::Species(
             std::move(seedGraph), normalizedAmount, seed.constant, seedComp));
+        network.seedSpeciesIndices.push_back(existingIndex);
         if (!inserted) {
             auto& existing = network.species.get(existingIndex);
             if (existing.isConstant() != seed.constant) {

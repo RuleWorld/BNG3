@@ -351,6 +351,9 @@ void bind_model(py::module_& m) {
             return result;
         })
         .def_property_readonly("options", &Model::getOptions)
+        .def_property_readonly("num_events", [](const Model& m) {
+            return m.getEvents().size();
+        })
         .def("set_model_name", &Model::setModelName, py::arg("name"))
         .def("addObservable", &Model::addObservable, py::arg("observable"))
         .def("define_unit", &Model::defineUnit,
