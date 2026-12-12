@@ -1,0 +1,48 @@
+name: Analysis oracle parity
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/analysis-oracle-parity.yml
+      - pyproject.toml
+      - python/bionetgen/gsa.py
+      - python/bionetgen/identifiability.py
+      - tests/python/test_global_sensitivity.py
+      - tests/python/live_structural_identifiability_julia.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analysis-oracle-parity:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      BNG3_PYTHON_TEST_MODE: installed
+      CMAKE_ARGS: -DBUILD_TESTS=OFF -DBUILD_CLI=OFF
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9 # v2
+        with:
+          version: "1.13.5"
+
+      - name: Install BNG3 and SALib
+        run: python -m pip install pytest "SALib==1.6.0" ".[gsa,identifiability,legacy]"
+
+      - name: Install the Julia oracle
+        run: julia --startup-file=no -e 'using Pkg; Pkg.add(name="StructuralIdentifiability", version="0.6.1"); using StructuralIdentifiability'
+
+      - name: Compare BNG3 with the live analysis oracles
+        run: >-
+          python -m pytest -q
+          tests/python/test_global_sensitivity.py::TestLiveSALibParity
+          tests/python/live_structural_identifiability_julia.py

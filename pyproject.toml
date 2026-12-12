@@ -48,6 +48,13 @@ plotting = [
     "pandas>=1.3",
     "matplotlib>=3.4",
 ]
+gsa = [
+    "SALib>=1.4",
+    "scipy>=1.7",
+]
+identifiability = [
+    "sympy>=1.10",
+]
 jax = [
     "jax>=0.4.30",
     "jaxlib>=0.4.30",

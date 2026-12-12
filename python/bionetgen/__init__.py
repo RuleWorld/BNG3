@@ -292,6 +292,32 @@ def __getattr__(name):
                 value = _missing_sympy
         globals()[name] = value
         return value
+    if name in {
+        "GlobalSensitivityResult",
+        "global_sensitivity",
+        "global_sensitivity_callable",
+    }:
+        from bionetgen import gsa as _gsa_mod
+
+        value = getattr(_gsa_mod, name)
+        globals()[name] = value
+        return value
+    if name in {
+        "GLOBALLY_IDENTIFIABLE",
+        "LOCALLY_IDENTIFIABLE",
+        "NON_IDENTIFIABLE",
+        "StructuralIdentifiabilityResult",
+        "SymbolicODESystem",
+        "UnsupportedModelError",
+        "extract_symbolic_ode_system",
+        "structural_identifiability",
+        "structural_identifiability_ode",
+    }:
+        from bionetgen import identifiability as _si_mod
+
+        value = getattr(_si_mod, name)
+        globals()[name] = value
+        return value
     if name == "BNGSIM_AVAILABLE":
         try:
             from bionetgen.core.tools.bngsim_bridge import BNGSIM_AVAILABLE as value
@@ -326,6 +352,18 @@ __all__ = [
     "parameter_scan_2d",
     "SensitivityResult",
     "sensitivity_analysis",
+    "GlobalSensitivityResult",
+    "global_sensitivity",
+    "global_sensitivity_callable",
+    "GLOBALLY_IDENTIFIABLE",
+    "LOCALLY_IDENTIFIABLE",
+    "NON_IDENTIFIABLE",
+    "StructuralIdentifiabilityResult",
+    "SymbolicODESystem",
+    "UnsupportedModelError",
+    "extract_symbolic_ode_system",
+    "structural_identifiability",
+    "structural_identifiability_ode",
     "from_sbml",
     "sbml_to_bngl",
     "ModelBuilder",
