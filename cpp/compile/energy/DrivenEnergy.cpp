@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 namespace bng::compile::energy {
 
@@ -29,6 +30,9 @@ double drivenArrheniusRate(
     double phi,
     double RT,
     bool isForward) {
+    if (!std::isfinite(RT) || RT < 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
     const double scale = RT == 0.0 ? 1.0 : RT;
     const double effective = deltaG - work;
     const double distribution = isForward ? phi : phi - 1.0;

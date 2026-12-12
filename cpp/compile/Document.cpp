@@ -996,10 +996,26 @@ SimulationOptions compileSimulationOptions(
             try {
                 const auto expr = parser::parseExpression(expressionSource);
                 double val = 0.0;
-                if (evaluateFiniteStaticExpression(expr, val) && val >= 0.0) {
-                    options.outputStepInterval = static_cast<std::size_t>(val);
+                if (!evaluateFiniteStaticExpression(expr, val)) {
+                    options.outputStepIntervalDiagnostic = outputStepIntervalDiagnostic(
+                        source, "must evaluate to a finite number");
+                } else if (val < 0.0 || std::floor(val) != val) {
+                    options.outputStepIntervalDiagnostic = outputStepIntervalDiagnostic(
+                        source, "must evaluate to a non-negative integer");
+                } else {
+                    const double firstUnsupportedValue =
+                        std::ldexp(1.0, std::numeric_limits<std::size_t>::digits);
+                    if (val >= firstUnsupportedValue) {
+                        options.outputStepIntervalDiagnostic = outputStepIntervalDiagnostic(
+                            source, "exceeds the supported integer step-interval range");
+                    } else {
+                        options.outputStepInterval = static_cast<std::size_t>(val);
+                    }
                 }
-            } catch (...) {}
+            } catch (...) {
+                options.outputStepIntervalDiagnostic = outputStepIntervalDiagnostic(
+                    source, "could not be parsed as a numeric expression");
+            }
         }
     }
 
@@ -1083,10 +1099,18 @@ SimulationOptions compileSimulationOptions(
             try {
                 const auto expr = parser::parseExpression(expressionSource);
                 double val = 0.0;
-                if (evaluateFiniteStaticExpression(expr, val)) {
-                    if (val < 0.0 || std::floor(val) != val) {
+                if (!evaluateFiniteStaticExpression(expr, val)) {
+                    options.maxSimStepsDiagnostic = nStepsDiagnostic(
+                        source, "max_sim_steps must evaluate to a finite number");
+                } else if (val < 0.0 || std::floor(val) != val) {
+                    options.maxSimStepsDiagnostic = nStepsDiagnostic(
+                        source, "max_sim_steps must be a non-negative integer");
+                } else {
+                    const double firstUnsupportedValue =
+                        std::ldexp(1.0, std::numeric_limits<std::size_t>::digits);
+                    if (val >= firstUnsupportedValue) {
                         options.maxSimStepsDiagnostic = nStepsDiagnostic(
-                            source, "max_sim_steps must be a non-negative integer");
+                            source, "max_sim_steps exceeds the supported integer step-count range");
                     } else {
                         options.maxSimSteps = static_cast<std::size_t>(val);
                     }
@@ -1199,10 +1223,15 @@ SimulationOptions compileSimulationOptions(
 
     const auto seedFound = arguments.find("seed");
     if (seedFound != arguments.end()) {
-        const auto val = unquoteActionValue(seedFound->second);
-        if (containsOnlyNumericActionSyntax(val)) {
+        const auto val = trim(unquoteActionValue(seedFound->second));
+        if (!val.empty() && val.front() != '-' && containsOnlyNumericActionSyntax(val)) {
             try {
-                options.seed = static_cast<unsigned int>(std::stoul(val));
+                std::size_t consumed = 0;
+                const unsigned long parsed = std::stoul(val, &consumed, 10);
+                if (consumed == val.size() &&
+                    parsed <= static_cast<unsigned long>(std::numeric_limits<unsigned int>::max())) {
+                    options.seed = static_cast<unsigned int>(parsed);
+                }
             } catch (...) {}
         }
     }
@@ -1219,7 +1248,13 @@ SimulationOptions compileSimulationOptions(
                 item = trim(item);
                 if (item.empty()) continue;
                 try {
-                    times.push_back(std::stod(item));
+                    std::size_t consumed = 0;
+                    const double parsedTime = std::stod(item, &consumed);
+                    if (consumed != item.size() || !std::isfinite(parsedTime)) {
+                        ok = false;
+                        break;
+                    }
+                    times.push_back(parsedTime);
                 } catch (...) {
                     ok = false;
                     break;

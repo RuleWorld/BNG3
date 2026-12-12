@@ -229,9 +229,13 @@ class NumericStringParser(object):
             "cos": math.cos,
             "tan": math.tan,
             "abs": abs,
-            "trunc": lambda a: int(a),
+            "trunc": lambda a: a if not math.isfinite(a) else math.trunc(a),
             "round": round,
-            "sgn": lambda a: abs(a) > epsilon and cmp(a, 0) or 0,
+            "sgn": lambda a: (
+                float("nan")
+                if math.isnan(a)
+                else (0 if abs(a) <= epsilon else (1 if a > 0 else -1))
+            ),
         }
 
     def evaluateStack(self, s):

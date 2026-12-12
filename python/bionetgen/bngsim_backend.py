@@ -186,6 +186,20 @@ def _validate_runtime_options(
     psa_poplevel: float = 100.0,
 ) -> None:
     """Mirror cpp/engine/BngsimBackend.cpp fail-closed runtime option checks."""
+    if sample_times:
+        prev_t: float | None = None
+        for raw_t in sample_times:
+            t_val = float(raw_t)
+            if not math.isfinite(t_val):
+                raise RuntimeError(
+                    "BNGsim adapter rejected sample_times: all sample_times must be finite"
+                )
+            if prev_t is not None and t_val < prev_t:
+                raise RuntimeError(
+                    "BNGsim adapter rejected sample_times: sample_times must be non-decreasing"
+                )
+            prev_t = t_val
+
     if method == "ode":
         if stop_if:
             raise RuntimeError(
@@ -195,7 +209,12 @@ def _validate_runtime_options(
             raise RuntimeError(
                 "BNGsim adapter rejected sparse: BNG3 GMRES selection is not equivalent to BNGsim KLU selection"
             )
-        if check_product_scale > 0.0:
+        check_scale_f = float(check_product_scale)
+        if not math.isfinite(check_scale_f) or check_scale_f < 0.0:
+            raise RuntimeError(
+                "BNGsim adapter rejected check_product_scale: value must be finite and non-negative"
+            )
+        if check_scale_f > 0.0:
             raise RuntimeError(
                 "BNGsim adapter rejected check_product_scale: native threshold warnings are not emitted by BNGsim"
             )
@@ -358,16 +377,45 @@ def simulate_via_python_bngsim(
 
     run_kwargs: dict[str, Any] = {}
     if sample_times:
-        run_kwargs["sample_times"] = list(sample_times)
+        run_kwargs["sample_times"] = [float(t) for t in sample_times]
     else:
-        run_kwargs["t_span"] = (float(t_start), float(t_end))
+        t_start_f = float(t_start)
+        t_end_f = float(t_end)
+        if not (math.isfinite(t_start_f) and math.isfinite(t_end_f)):
+            raise RuntimeError(
+                "BNGsim adapter rejected time span: t_start and t_end must be finite"
+            )
+        if t_end_f < t_start_f:
+            raise RuntimeError(
+                "BNGsim adapter rejected time span: t_end must be >= t_start"
+            )
+        if int(n_steps) < 0:
+            raise RuntimeError(
+                "BNGsim adapter rejected n_steps: n_steps must be non-negative"
+            )
+        run_kwargs["t_span"] = (t_start_f, t_end_f)
         run_kwargs["n_points"] = int(n_steps) + 1
 
     if method == "ode":
-        run_kwargs["rtol"] = float(rtol)
-        run_kwargs["atol"] = float(atol)
-        if max_step > 0.0:
-            run_kwargs["max_step_size"] = float(max_step)
+        rtol_f = float(rtol)
+        atol_f = float(atol)
+        max_step_f = float(max_step)
+        if not math.isfinite(rtol_f) or rtol_f <= 0.0:
+            raise RuntimeError(
+                "BNGsim adapter rejected rtol: a finite positive relative tolerance is required"
+            )
+        if not math.isfinite(atol_f) or atol_f <= 0.0:
+            raise RuntimeError(
+                "BNGsim adapter rejected atol: a finite positive absolute tolerance is required"
+            )
+        if not math.isfinite(max_step_f) or max_step_f < 0.0:
+            raise RuntimeError(
+                "BNGsim adapter rejected max_step: a finite non-negative max_step is required"
+            )
+        run_kwargs["rtol"] = rtol_f
+        run_kwargs["atol"] = atol_f
+        if max_step_f > 0.0:
+            run_kwargs["max_step_size"] = max_step_f
         if steady_state:
             run_kwargs["steady_state"] = True
             run_kwargs["steady_state_tol"] = float(steady_state_tol)

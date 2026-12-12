@@ -27,9 +27,9 @@ Compartment::Compartment(
 		     << spatialDimensions << " (expected 2 or 3)" << endl;
 	}
 	
-	if (size <= 0) {
-		cerr << "Warning: Compartment '" << id << "' has non-positive size: " 
-		     << size << endl;
+	if (!(size > 0.0) || !std::isfinite(size)) {
+		cerr << "Warning: Compartment '" << id << "' has non-positive or "
+		     << "non-finite size: " << size << endl;
 	}
 }
 

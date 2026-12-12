@@ -182,7 +182,8 @@ public:
                                           "declared seed unit '" + seed.getUnitName() +
                                           "' is incompatible with the inferred expression unit: " +
                                           conversion.error);
-                    } else if (std::abs(*conversion.factor - 1.0) > 1e-12) {
+                    } else if (!std::isfinite(*conversion.factor) ||
+                               std::abs(*conversion.factor - 1.0) > 1e-12) {
                         addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
                                           "declared seed unit '" + seed.getUnitName() +
                                           "' has a different scale from the inferred expression unit '" +
@@ -332,7 +333,8 @@ private:
                                       "declared unit '" + parameter.getUnitName() +
                                       "' is incompatible with the inferred expression unit: " +
                                       conversion.error);
-                } else if (std::abs(*conversion.factor - 1.0) > 1e-12) {
+                } else if (!std::isfinite(*conversion.factor) ||
+                           std::abs(*conversion.factor - 1.0) > 1e-12) {
                     addUnitDiagnostic(result_.diagnostics, Severity::Error, name,
                                       "declared unit '" + parameter.getUnitName() +
                                       "' has a different scale from the inferred expression unit '" +
@@ -524,7 +526,8 @@ private:
             // (e.g. `1 [s] + 1 [min]`) would silently add raw numbers without
             // conversion. Reject scale mismatches unless conversion factor == 1.
             if (lhs.hasKnownOperand && rhs.hasKnownOperand &&
-                std::abs(*conversion.factor - 1.0) > 1e-12) {
+                (!std::isfinite(*conversion.factor) ||
+                 std::abs(*conversion.factor - 1.0) > 1e-12)) {
                 addUnitDiagnostic(result_.diagnostics, Severity::Error, entity,
                                   "cannot combine differently scaled units '" +
                                   units::formatUnit(*lhs.unit) + "' and '" +
@@ -640,7 +643,8 @@ private:
                                           "' requires convertible argument units");
                     } else if (arguments.front().hasKnownOperand &&
                                arguments[index].hasKnownOperand &&
-                               std::abs(*conv.factor - 1.0) > 1e-12) {
+                               (!std::isfinite(*conv.factor) ||
+                                std::abs(*conv.factor - 1.0) > 1e-12)) {
                         addUnitDiagnostic(result_.diagnostics, Severity::Error, entity,
                                           "function '" + name +
                                           "' cannot combine differently scaled argument units");
@@ -666,7 +670,8 @@ private:
                     addUnitDiagnostic(result_.diagnostics, Severity::Error, entity,
                                       "if branches must have convertible units");
                 } else if (arguments[1].hasKnownOperand && arguments[2].hasKnownOperand &&
-                           std::abs(*conv.factor - 1.0) > 1e-12) {
+                           (!std::isfinite(*conv.factor) ||
+                            std::abs(*conv.factor - 1.0) > 1e-12)) {
                     addUnitDiagnostic(result_.diagnostics, Severity::Error, entity,
                                       "if branches cannot have differently scaled units");
                 }
