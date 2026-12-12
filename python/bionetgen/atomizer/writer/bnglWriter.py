@@ -172,13 +172,9 @@ def bnglFunction(
         return "{0} {1} {2}".format(match.group(2), operator, exponent)
 
     def ceilfloorParse(math):
-        flag = False
         if math.group(1) == "ceil":
-            flag = True
-        if flag:
-            return "min(rint({0}+0.5),rint({0} + 1))".format(math.group(2))
-        else:
-            return "min(rint({0}-0.5),rint({0}+0.5))".format(math.group(2))
+            return "ceil(({0}))".format(math.group(2))
+        return "floor(({0}))".format(math.group(2))
 
     def parameterRewrite(match):
         return match.group(1) + "param_" + match.group(2) + match.group(3)
@@ -200,12 +196,12 @@ def bnglFunction(
                 parsedString += "(" + constructFromList(argList[idx], optionList) + ")"
             elif argList[idx] in optionList:
                 if argList[idx] == "ceil":
-                    parsedString += "min(rint(({0}) + 0.5),rint(({0}) + 1))".format(
+                    parsedString += "ceil(({0}))".format(
                         constructFromList(argList[idx + 1], optionList)
                     )
                     idx += 1
                 elif argList[idx] == "floor":
-                    parsedString += "min(rint(({0}) -0.5),rint(({0}) + 0.5))".format(
+                    parsedString += "floor(({0}))".format(
                         constructFromList(argList[idx + 1], optionList)
                     )
                     idx += 1
@@ -234,9 +230,9 @@ def bnglFunction(
                 elif argList[idx] == "root":
                     index = rindex(argList[idx + 1], ",")
                     tmp = (
-                        "1/("
+                        "(1/("
                         + constructFromList(argList[idx + 1][0:index], optionList)
-                        + "))"
+                        + ")))"
                     )
                     parsedString += (
                         "(("

@@ -1,4 +1,5 @@
 import ctypes
+import math
 import numpy as np
 
 from .bngsimulator import BNGSimulator
@@ -64,8 +65,21 @@ class CSimWrapper:
         self.parameters = np.array(arr, dtype=np.float64)
 
     def simulate(self, t_start=0, t_end=100, n_steps=100):
-        del_t = (t_end - t_start) / float(n_steps)
-        timepoints = np.arange(t_start, t_end + 1, del_t)
+        t_start_f = float(t_start)
+        t_end_f = float(t_end)
+        if not (math.isfinite(t_start_f) and math.isfinite(t_end_f)):
+            raise BNGSimulatorError(
+                f"t_start ({t_start}) and t_end ({t_end}) must be finite numbers"
+            )
+        if t_end_f < t_start_f:
+            raise BNGSimulatorError(
+                f"t_end ({t_end}) must be greater than or equal to t_start ({t_start})"
+            )
+        if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 1:
+            raise BNGSimulatorError(
+                f"n_steps must be a positive integer, got {n_steps!r}"
+            )
+        timepoints = np.linspace(t_start_f, t_end_f, n_steps + 1, dtype=np.float64)
         ntpts = len(timepoints)
         self.result = self.return_struct.from_address(
             self.lib.simulate(

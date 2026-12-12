@@ -10,6 +10,14 @@
 // Include implementation to exercise evaluateRateString in anonymous namespace.
 #include "../../cpp/engine/NetworkGenerator.cpp"
 #include "../../cpp/ast/SpeciesList.hpp"
+#include "../../cpp/io/BnglWriter.hpp"
+#include "../../cpp/io/LatexWriter.hpp"
+#include "nfnext/generic_matcher.hpp"
+#include "nfnext/hybrid_state.hpp"
+#include "nfnext/rule_family.hpp"
+
+#include <cmath>
+#include <limits>
 
 using namespace bng::engine;
 
@@ -232,4 +240,162 @@ TEST_CASE("MacroBNGModel pre_macr runs the species and rule transforms", "[Macro
     REQUIRE(generated.find("begin species") != std::string::npos);
     REQUIRE(generated.find("Lig_l(l) 10") != std::string::npos);
     REQUIRE(generated.find("begin reaction_rules") != std::string::npos);
+}
+
+TEST_CASE("BnglWriter and LatexWriter parenthesize compound rates when scaled by factor", "[BnglWriter][LatexWriter]") {
+    bng::ast::Model model;
+    model.setModelName("scaled_compound_rate");
+    model.addParameter(bng::ast::Parameter("k1", bng::ast::Expression::number(1.0)));
+    model.addParameter(bng::ast::Parameter("k2", bng::ast::Expression::number(3.0)));
+    model.getParameters().evaluateAll();
+
+    BNGcore::EntityType typeA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType typeB("B", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    auto makeSpecies = [](const BNGcore::EntityType& type) {
+        auto* node = new BNGcore::Node(type);
+        BNGcore::PatternGraph graph;
+        graph.add_node(node);
+        return bng::ast::Species(bng::ast::SpeciesGraph(graph), 10.0, true);
+    };
+
+    GeneratedNetwork network;
+    network.species.add(makeSpecies(typeA));
+    network.species.add(makeSpecies(typeB));
+
+    auto sumExpr = bng::ast::Expression::binary(
+        "+",
+        bng::ast::Expression::identifier("k1"),
+        bng::ast::Expression::identifier("k2"));
+    network.reactions.add(bng::ast::Rxn(
+        "R1", {0, 0}, {1}, "k1 + k2", 0.5, "R1", sumExpr));
+    network.reactions.add(bng::ast::Rxn(
+        "R2", {0}, {1}, "1e-5", 0.5, "R2", std::nullopt));
+
+    bng::io::BnglWriter::Options opts;
+    opts.includeComments = false;
+    opts.includeActions = false;
+    opts.evaluateExpressions = false;
+    const std::string bngl = bng::io::BnglWriter::write(model, &network, opts);
+    REQUIRE(bngl.find("0.5*(k1 + k2)") != std::string::npos);
+    REQUIRE(bngl.find("0.5*1e-5") != std::string::npos);
+    REQUIRE(bngl.find("0.5*(1e-5)") == std::string::npos);
+
+    const std::string latex = bng::io::LatexWriter::write(model, network);
+    REQUIRE(latex.find("0.5 \\cdot (\\text{k1 + k2})") != std::string::npos);
+}
+
+TEST_CASE("nfnext stripTrailingIndex rejects uint64 wraparound", "[nfnext][math_audit]") {
+    std::uint32_t idx = 99;
+    // 2^64 + 1 must not wrap modulo 2^64 to 1 and falsely strip the suffix.
+    REQUIRE(nfnext::stripTrailingIndex("R_18446744073709551617", &idx) ==
+            "R_18446744073709551617");
+    REQUIRE(idx == 0u);
+    REQUIRE(nfnext::stripTrailingIndex("R_4294967296", &idx) == "R_4294967296");
+    REQUIRE(idx == 0u);
+    REQUIRE(nfnext::stripTrailingIndex("R_4294967295", &idx) == "R");
+    REQUIRE(idx == 4294967295u);
+}
+
+TEST_CASE("nfnext HybridState and CompiledHybridRule guard overflow, duplicates, and binomial symmetry", "[nfnext][math_audit]") {
+    nfnext::HybridSchema schema;
+    const auto sp = schema.populationType("P");
+    nfnext::HybridState state(schema);
+    state.setPopulation(sp, 4);
+
+    // Duplicate species in consumed_pop must aggregate before checking underflow.
+    nfnext::HybridEvent dup_ev;
+    dup_ev.consumed_pop = {{sp, 3}, {sp, 3}};
+    REQUIRE_THROWS_AS(dup_ev.fire(state), nfnext::PopulationError);
+    REQUIRE(state.population(sp) == 4u);
+
+    // produced_pop overflow must throw instead of wrapping uint64_t.
+    const auto near_max = std::numeric_limits<std::uint64_t>::max() - 1;
+    state.setPopulation(sp, near_max);
+    nfnext::HybridEvent ovf_ev;
+    ovf_ev.produced_pop = {{sp, 5}};
+    REQUIRE_THROWS_AS(ovf_ev.fire(state), nfnext::PopulationError);
+    REQUIRE(state.population(sp) == near_max);
+
+    // departicleizeEligible overflow must throw instead of wrapping uint64_t.
+    nfnext::HybridSchema hschema;
+    const auto htype = hschema.hybridizableType("H", {});
+    nfnext::HybridState hstate(hschema);
+    hstate.setPopulation(htype, std::numeric_limits<std::uint64_t>::max());
+    hstate.create(htype);
+    REQUIRE_THROWS_AS(hstate.departicleizeEligible(htype), nfnext::PopulationError);
+    REQUIRE(hstate.population(htype) == std::numeric_limits<std::uint64_t>::max());
+
+    // Binomial symmetry: C(2000, 1999) == 2000.0 without intermediate inf overflow.
+    state.setPopulation(sp, 2000);
+    nfnext::HybridRule r_sym;
+    r_sym.rate = 1.0;
+    r_sym.consumePopulation(sp, 1999);
+    const auto c_sym = schema.compile(r_sym);
+    REQUIRE(std::abs(c_sym.propensity(state) - 2000.0) < 1e-9);
+
+    // Duplicate species entries in consumed_pop combine to C(5, 2) == 10.
+    state.setPopulation(sp, 5);
+    nfnext::HybridRule r_dup;
+    r_dup.rate = 1.0;
+    r_dup.consumePopulation(sp, 1);
+    r_dup.consumePopulation(sp, 1);
+    const auto c_dup = schema.compile(r_dup);
+    REQUIRE(std::abs(c_dup.propensity(state) - 10.0) < 1e-12);
+
+    // Zero rate with huge binomial returns 0.0 (not 0.0 * inf == NaN).
+    state.setPopulation(sp, 2000);
+    nfnext::HybridRule r_zero;
+    r_zero.rate = 0.0;
+    r_zero.consumePopulation(sp, 1000);
+    const auto c_zero = schema.compile(r_zero);
+    REQUIRE(c_zero.propensity(state) == 0.0);
+
+    // Negative / NaN / inf rates must throw.
+    nfnext::HybridRule r_neg;
+    r_neg.rate = -1.0;
+    REQUIRE_THROWS_AS(schema.compile(r_neg).propensity(state), nfnext::HybridValidationError);
+    nfnext::HybridRule r_nan;
+    r_nan.rate = std::numeric_limits<double>::quiet_NaN();
+    REQUIRE_THROWS_AS(schema.compile(r_nan).propensity(state), nfnext::HybridValidationError);
+}
+
+TEST_CASE("nfnext GenericMatcher countAndSampleSimpleBond clamps non-unit and NaN u01", "[nfnext][math_audit]") {
+    nfnext::ModelIR m;
+    nfnext::MoleculeTypeIR a;
+    a.id = 0;
+    a.name = "A";
+    a.sites = {{"b", {}}};
+    nfnext::MoleculeTypeIR b;
+    b.id = 1;
+    b.name = "B";
+    b.sites = {{"a", {}}};
+    m.molecule_types = {a, b};
+
+    nfnext::GenericGraphState state(m);
+    const auto pA = state.create(0);
+    const auto pB = state.create(1);
+    state.bind(pA, 0, pB, 0);
+
+    nfnext::PatternIR pat;
+    nfnext::PatternIR::Node n0;
+    n0.molecule_type = 0;
+    nfnext::PatternIR::Node n1;
+    n1.molecule_type = 1;
+    pat.nodes = {n0, n1};
+    pat.bonds = {{0, 0, 1, 0}};
+
+    nfnext::GenericMatcher matcher(m);
+    for (const double u : {
+             std::numeric_limits<double>::quiet_NaN(),
+             -1.0,
+             0.0,
+             0.5,
+             1.0,
+             2.0,
+             std::numeric_limits<double>::infinity()}) {
+        const auto sampled = matcher.countAndSampleSimpleBond(pat, state, u);
+        REQUIRE(sampled.has_value());
+        REQUIRE(sampled->first == 1u);
+        REQUIRE(sampled->second.particles().size() == 2u);
+    }
 }
