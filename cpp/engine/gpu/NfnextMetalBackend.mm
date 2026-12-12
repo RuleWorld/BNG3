@@ -1035,7 +1035,20 @@ float evalVm(
             stack[top - 1u] /= b;
         } else if (op == 6u) {
             if (top < 2u) { ok = false; return 0.0f; }
-            float b = stack[--top]; stack[top - 1u] = pow(stack[top - 1u], b);
+            float b = stack[--top];
+            float a = stack[top - 1u];
+            if (a < 0.0f) {
+                float rb = rint(b);
+                if (b == rb) {
+                    float mag = pow(-a, b);
+                    bool isOdd = (fabs(rb) < 16777216.0f) && ((((long)rb) & 1L) != 0L);
+                    stack[top - 1u] = isOdd ? -mag : mag;
+                } else {
+                    stack[top - 1u] = pow(a, b);
+                }
+            } else {
+                stack[top - 1u] = pow(a, b);
+            }
         } else if (op == 7u) {
             if (top < 1u) { ok = false; return 0.0f; }
             stack[top - 1u] = -stack[top - 1u];

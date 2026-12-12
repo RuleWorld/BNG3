@@ -184,7 +184,7 @@ private:
             advance();
         }
         const auto start = position_;
-        long value = 0;
+        long long value = 0;
         while (!atEnd() && std::isdigit(static_cast<unsigned char>(peek()))) {
             value = value * 10 + (peek() - '0');
             if (value > std::numeric_limits<int>::max()) return std::nullopt;

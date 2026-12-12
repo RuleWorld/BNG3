@@ -760,6 +760,31 @@ struct BatchVmCompiler {
                 throw std::runtime_error("Batch SSA: Hill() requires 4 arguments; failing closed.");
             }
             case B::MichaelisMenten: {
+                // Emit 0.0 if every expression in `args` is non-NaN; otherwise
+                // propagate the NaN so GPU eval_vm fails closed instead of
+                // silently swallowing NaN into 0.0.
+                auto emitZeroOrPropagateNaN =
+                    [&](std::initializer_list<const compile::ResolvedExpression*> args) {
+                        const int32_t baseStack = curStack;
+                        std::vector<uint32_t> doneJumps;
+                        for (const auto* arg : args) {
+                            compileExpr(*arg);
+                            compileExpr(*arg);
+                            emitOp(kBatchVmNotEqual, -1); // 1.0 iff isnan(*arg)
+                            const uint32_t jzNotNaN = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                            compileExpr(*arg);
+                            doneJumps.push_back(emitOp(kBatchVmJump, 0, 0u));
+                            out[baseOffset + jzNotNaN].index =
+                                static_cast<uint32_t>(out.size()) - baseOffset;
+                            curStack = baseStack;
+                        }
+                        emitConst(0.0);
+                        const uint32_t endPc = static_cast<uint32_t>(out.size()) - baseOffset;
+                        for (const uint32_t jmp : doneJumps) {
+                            out[baseOffset + jmp].index = endPc;
+                        }
+                        curStack = baseStack + 1;
+                    };
                 if (expr.arguments.size() == 3) {
                     // MM(Vmax, Km, S): if Km == 0 -> (S > 0 ? Vmax : 0), else Sat(Vmax, Km, S)
                     compileExpr(expr.arguments[1]);
@@ -775,7 +800,7 @@ struct BatchVmCompiler {
                     const uint32_t jmpKmZeroDone = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzSNonPos].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackKm;
-                    emitConst(0.0);
+                    emitZeroOrPropagateNaN({&expr.arguments[0], &expr.arguments[2]});
                     const uint32_t jmpKmBranchDone = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzKmNotZero].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackKm;
@@ -796,7 +821,7 @@ struct BatchVmCompiler {
                     const uint32_t jmpPc = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
-                    emitConst(0.0);
+                    emitZeroOrPropagateNaN({&expr.arguments[0]});
                     const uint32_t endPc = static_cast<uint32_t>(out.size()) - baseOffset;
                     out[baseOffset + jmpPc].index = endPc;
                     out[baseOffset + jmpKmZeroDone].index = endPc;
@@ -834,7 +859,8 @@ struct BatchVmCompiler {
                     out[baseOffset + jzStNonPos].index = kmZeroElsePc;
                     out[baseOffset + jzEtNonPos].index = kmZeroElsePc;
                     curStack = stackKm;
-                    emitConst(0.0);
+                    emitZeroOrPropagateNaN(
+                        {&expr.arguments[0], &expr.arguments[2], &expr.arguments[3]});
                     const uint32_t jmpKmBranchDone = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzKmNotZero].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackKm;
@@ -926,7 +952,8 @@ struct BatchVmCompiler {
                     out[baseOffset + jzPosStNonPos].index = kmPosZeroPc;
                     out[baseOffset + jzPosEtNonPos].index = kmPosZeroPc;
                     curStack = stackKm;
-                    emitConst(0.0);
+                    emitZeroOrPropagateNaN(
+                        {&expr.arguments[0], &expr.arguments[2], &expr.arguments[3]});
                     const uint32_t jmpKmPosZeroDone = emitOp(kBatchVmJump, 0, 0u);
 
                     // Km < 0 fallback
@@ -995,7 +1022,8 @@ struct BatchVmCompiler {
                     const uint32_t jmpDen = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzDen].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackDen;
-                    emitConst(0.0);
+                    emitZeroOrPropagateNaN(
+                        {&expr.arguments[0], &expr.arguments[1], &expr.arguments[2], &expr.arguments[3]});
                     const uint32_t endMmPc = static_cast<uint32_t>(out.size()) - baseOffset;
                     out[baseOffset + jmpDen].index = endMmPc;
                     out[baseOffset + jmpKmPosDone].index = endMmPc;

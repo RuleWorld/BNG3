@@ -5374,7 +5374,8 @@ bool OdeIntegrator::steadyStateReached(
             for (const double delay : historyDelays_) {
                 const auto laggedState = historyStateAt(time - delay);
                 for (std::size_t i = 0; i < nSpecies_ && i < laggedState.size(); ++i) {
-                    if (std::abs(state[i] - laggedState[i]) > options.steadyStateTol) {
+                    const double diff = state[i] - laggedState[i];
+                    if (!std::isfinite(diff) || std::abs(diff) > options.steadyStateTol) {
                         return false;
                     }
                 }
