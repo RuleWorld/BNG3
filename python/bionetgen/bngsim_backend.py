@@ -235,6 +235,10 @@ def _validate_runtime_options(
                     "BNGsim adapter rejected poplevel: BNGsim PSA requires finite poplevel > 1 "
                     "(use method='ssa' for exact unscaled SSA)"
                 )
+        if batch_size < 0:
+            raise RuntimeError(
+                "BNGsim adapter rejected batch_size: batch_size must be non-negative"
+            )
         if batch_size > 0:
             raise RuntimeError(
                 "BNGsim backend does not support batch_size; use backend='native' or 'auto'"
@@ -243,10 +247,18 @@ def _validate_runtime_options(
             raise RuntimeError(
                 "BNGsim adapter rejected stop_if: native event stop expressions are not supported"
             )
+        if max_sim_steps < 0:
+            raise RuntimeError(
+                "BNGsim adapter rejected max_sim_steps: max_sim_steps must be non-negative"
+            )
         if max_sim_steps > 0:
             label = "PSA" if method == "psa" else "SSA"
             raise RuntimeError(
                 f"BNGsim adapter rejected max_sim_steps: BNGsim {label} has no reaction-event cap"
+            )
+        if output_step_interval < 0:
+            raise RuntimeError(
+                "BNGsim adapter rejected output_step_interval: output_step_interval must be non-negative"
             )
         if output_step_interval > 0 and not sample_times:
             raise RuntimeError(
@@ -341,6 +353,8 @@ def simulate_via_python_bngsim(
             "BNGsim Python bridge unavailable: BNG3 native NET exporter is missing"
         )
 
+    sample_times_list = [float(t) for t in sample_times] if sample_times else []
+
     _validate_runtime_options(
         method=method,
         n_species=int(getattr(cpp_network, "num_species", 0)),
@@ -349,35 +363,16 @@ def simulate_via_python_bngsim(
         check_product_scale=check_product_scale,
         steady_state=steady_state,
         steady_state_tol=steady_state_tol,
-        sample_times=sample_times,
+        sample_times=sample_times_list,
         max_sim_steps=max_sim_steps,
         output_step_interval=output_step_interval,
         batch_size=batch_size,
         psa_poplevel=psa_poplevel,
     )
 
-    model_options = getattr(cpp_model, "options", {}) or {}
-    if model_options.get("BNG3AbsoluteFluxRules"):
-        raise RuntimeError(
-            "BNGsim Python bridge rejected absolute-flux reactions: "
-            "BNG3AbsoluteFluxRules require the compiled C++ BNGsim adapter"
-        )
-
-    with TemporaryDirectory(prefix="bng3-bngsim-py-") as tmpdir:
-        net_path = str(Path(tmpdir) / "network.net")
-        cpp.io.write_net(cpp_model, cpp_network, net_path)
-        bngsim_model = bngsim_mod.Model.from_net(net_path)
-
-    if method == "psa":
-        sim = bngsim_mod.Simulator(
-            bngsim_model, method="psa", poplevel=float(psa_poplevel)
-        )
-    else:
-        sim = bngsim_mod.Simulator(bngsim_model, method=method)
-
     run_kwargs: dict[str, Any] = {}
-    if sample_times:
-        run_kwargs["sample_times"] = [float(t) for t in sample_times]
+    if sample_times_list:
+        run_kwargs["sample_times"] = sample_times_list
     else:
         t_start_f = float(t_start)
         t_end_f = float(t_end)
@@ -389,12 +384,29 @@ def simulate_via_python_bngsim(
             raise RuntimeError(
                 "BNGsim adapter rejected time span: t_end must be >= t_start"
             )
-        if int(n_steps) < 0:
+        if isinstance(n_steps, bool):
+            raise RuntimeError(
+                "BNGsim adapter rejected n_steps: n_steps must be a non-negative integer"
+            )
+        if isinstance(n_steps, float):
+            if not math.isfinite(n_steps) or not n_steps.is_integer():
+                raise RuntimeError(
+                    "BNGsim adapter rejected n_steps: n_steps must be a finite non-negative integer"
+                )
+            n_steps_i = int(n_steps)
+        else:
+            try:
+                n_steps_i = int(n_steps)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError(
+                    "BNGsim adapter rejected n_steps: n_steps must be a finite non-negative integer"
+                ) from exc
+        if n_steps_i < 0:
             raise RuntimeError(
                 "BNGsim adapter rejected n_steps: n_steps must be non-negative"
             )
         run_kwargs["t_span"] = (t_start_f, t_end_f)
-        run_kwargs["n_points"] = int(n_steps) + 1
+        run_kwargs["n_points"] = n_steps_i + 1
 
     if method == "ode":
         rtol_f = float(rtol)
@@ -423,6 +435,25 @@ def simulate_via_python_bngsim(
         if seed:
             run_kwargs["seed"] = int(seed)
 
+    model_options = getattr(cpp_model, "options", {}) or {}
+    if model_options.get("BNG3AbsoluteFluxRules"):
+        raise RuntimeError(
+            "BNGsim Python bridge rejected absolute-flux reactions: "
+            "BNG3AbsoluteFluxRules require the compiled C++ BNGsim adapter"
+        )
+
+    with TemporaryDirectory(prefix="bng3-bngsim-py-") as tmpdir:
+        net_path = str(Path(tmpdir) / "network.net")
+        cpp.io.write_net(cpp_model, cpp_network, net_path)
+        bngsim_model = bngsim_mod.Model.from_net(net_path)
+
+    if method == "psa":
+        sim = bngsim_mod.Simulator(
+            bngsim_model, method="psa", poplevel=float(psa_poplevel)
+        )
+    else:
+        sim = bngsim_mod.Simulator(bngsim_model, method=method)
+
     try:
         raw_result = sim.run(**run_kwargs)
     except Exception as exc:
@@ -432,7 +463,7 @@ def simulate_via_python_bngsim(
     return _convert_python_bngsim_result(
         raw_result,
         expected_observable_names=expected_obs,
-        expected_sample_times=sample_times,
+        expected_sample_times=sample_times_list,
     )
 
 

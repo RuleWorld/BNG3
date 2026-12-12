@@ -230,7 +230,7 @@ class NumericStringParser(object):
             "tan": math.tan,
             "abs": abs,
             "trunc": lambda a: a if not math.isfinite(a) else math.trunc(a),
-            "round": round,
+            "round": lambda a: a if not math.isfinite(a) else round(a),
             "sgn": lambda a: (
                 float("nan")
                 if math.isnan(a)

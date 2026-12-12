@@ -5,7 +5,9 @@
 #include <filesystem>
 #include <fstream>
 #include <cmath>
+#include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1154,17 +1156,82 @@ TEST_CASE("NFinput::parseSequence guards ULP stalling, drift, and missing colons
     REQUIRE(times.size() == 5);
     CHECK(times[4] == Catch::Approx(5.0));
 
-    // Reversed range and non-positive step are rejected.
+    // Reversed range, non-positive step, and huge grids are rejected in O(1).
     CHECK_FALSE(NFinput::parseSequence("10:1:5", times));
     CHECK_FALSE(NFinput::parseSequence("6:0:10", times));
     CHECK_FALSE(NFinput::parseSequence("6:-1:10", times));
+    CHECK_FALSE(NFinput::parseSequence("6:1e-100:10", times));
+    CHECK_FALSE(NFinput::parseSequence("6:1:1e12", times));
     CHECK(times.size() == 5);
+
+    // Overflow-spanning range with only 3 points must succeed cleanly via fma.
+    std::vector<double> wideTimes;
+    CHECK(NFinput::parseSequence("-1e308:1e308:1e308", wideTimes));
+    REQUIRE(wideTimes.size() == 3);
+    CHECK(wideTimes[0] == Catch::Approx(-1e308));
+    CHECK(wideTimes[1] == Catch::Approx(0.0));
+    CHECK(wideTimes[2] == Catch::Approx(1e308));
 }
 
-TEST_CASE("NFcore::Compartment constructor handles non-finite size cleanly",
+TEST_CASE("NFcore::Compartment constructor warns on non-finite size",
           "[nfsim][math-audit-round13]") {
-    NFcore::Compartment nanComp("C_nan", 3, std::numeric_limits<double>::quiet_NaN());
-    CHECK(std::isnan(nanComp.getSize()));
-    NFcore::Compartment infComp("C_inf", 3, std::numeric_limits<double>::infinity());
-    CHECK(std::isinf(infComp.getSize()));
+    std::ostringstream captured;
+    auto* prevBuf = std::cerr.rdbuf(captured.rdbuf());
+    try {
+        NFcore::Compartment okComp("C_ok", 3, 2.0);
+        CHECK(okComp.getSize() == Catch::Approx(2.0));
+        CHECK(captured.str().empty());
+
+        NFcore::Compartment nanComp("C_nan", 3, std::numeric_limits<double>::quiet_NaN());
+        CHECK(std::isnan(nanComp.getSize()));
+        CHECK(captured.str().find("C_nan") != std::string::npos);
+
+        captured.str("");
+        captured.clear();
+        NFcore::Compartment infComp("C_inf", 3, std::numeric_limits<double>::infinity());
+        CHECK(std::isinf(infComp.getSize()));
+        CHECK(captured.str().find("C_inf") != std::string::npos);
+    } catch (...) {
+        std::cerr.rdbuf(prevBuf);
+        throw;
+    }
+    std::cerr.rdbuf(prevBuf);
+}
+
+TEST_CASE("NetworkRulePlan folds LogicalXor in local structural rate expressions",
+          "[engine][math-audit-round13]") {
+    const auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin molecule types
+  A(s~0~1)
+end molecule types
+begin seed species
+  A(s~0) 10
+  A(s~1) 10
+end seed species
+begin observables
+  Molecules A0 A(s~0)
+  Molecules A1 A(s~1)
+end observables
+begin functions
+  xorRate(x) = (A0(x) > 0) ^^ (A1(x) > 0)
+  xorSame(x) = (A0(x) > 0) ^^ (A0(x) > 0)
+end functions
+begin reaction rules
+  %x:A() -> 0 xorRate(x)
+  %x:A() -> A(s~1) xorSame(x)
+end reaction rules
+end model
+generate_network({prune_zero_rates=>1})
+)BNGL");
+    REQUIRE(model != nullptr);
+    bng::engine::NetworkGenerator gen(*model);
+    const auto net = gen.generate(std::filesystem::path("xor_fold.bngl"));
+    // xorRate(x) evaluates to 1.0 (kept for both A(s~0) and A(s~1));
+    // xorSame(x) evaluates to 0.0 (pruned by rejectZeroRate via LogicalXor).
+    CHECK(net.reactions.all().size() == 2);
+    for (const auto& rxn : net.reactions.all()) {
+        CHECK(rxn.getOriginRuleName().find("xorSame") == std::string::npos);
+        CHECK(rxn.getProducts().empty());
+    }
 }

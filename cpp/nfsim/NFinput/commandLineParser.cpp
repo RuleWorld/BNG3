@@ -178,6 +178,15 @@ bool NFinput::parseSequence(string numString, vector <double> &outputTimes)
 		// drift, and abort if ULP stalling prevents progress or the grid is
 		// pathologically large.
 		constexpr std::size_t kMaxSequencePoints = 10000000;
+		const double span = endVal - startVal;
+		const double estSteps = std::isfinite(span)
+			? (span / stepVal)
+			: ((endVal / stepVal) - (startVal / stepVal));
+		if(!std::isfinite(estSteps) ||
+		   estSteps > static_cast<double>(kMaxSequencePoints)) {
+			cout<<"Error: sequence exceeds maximum supported point count."<<endl;
+			return false;
+		}
 		vector<double> generated;
 		generated.push_back(startVal);
 		double prev = startVal;
