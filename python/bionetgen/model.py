@@ -966,6 +966,7 @@ class BioNetGenModel:
             # parameter reevaluation raises after changing the model.
             self._continuation_network = previous_network if can_continue else None
             self._network = None
+            self._crn_bundle_cache = None
             self._network_from_continuation = False
             self._simulation_has_run = can_continue
 
@@ -974,6 +975,7 @@ class BioNetGenModel:
         if self._network is not None and _cpp is not None:
             _cpp.reset_simulation(self._network)
         self._network = None
+        self._crn_bundle_cache = None
         self._continuation_network = None
         self._network_from_continuation = False
         self._simulation_has_run = False
@@ -1487,6 +1489,7 @@ class BioNetGenModel:
         if drop_parameter_override is not None:
             overrides.pop(drop_parameter_override, None)
         self._network = None
+        self._crn_bundle_cache = None
         self._continuation_network = None
         self._network_from_continuation = False
         self._simulation_has_run = False

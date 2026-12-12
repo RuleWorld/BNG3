@@ -591,7 +591,7 @@ def _resolve_rule_origin(
 ) -> CRNRuleOrigin:
     direction = "forward"
     base_key = raw_origin
-    if raw_origin.startswith("_reverse__"):
+    if raw_origin not in rules_by_key and raw_origin.startswith("_reverse__"):
         direction = "reverse"
         base_key = raw_origin[len("_reverse__") :]
 

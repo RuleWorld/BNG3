@@ -523,3 +523,40 @@ end model
     assert prov.species[0].initial_amount == pytest.approx(15.0)
     assert prov.species[0].initial_amount_parameters == ("A1", "A2")
     assert prov.parameter_to_seed_species == {0: (0,), 1: (1,)}
+
+
+def test_resolve_rule_origin_preserves_literal_reverse_prefix():
+    """Rules literally named '_reverse__...' must not be misclassified as reverse."""
+    from types import SimpleNamespace
+    from bionetgen.crnt import _resolve_rule_origin
+
+    literal_rule = SimpleNamespace(
+        rule_name="_reverse__custom",
+        label="_reverse__custom:",
+        is_bidirectional=False,
+    )
+    bidir_rule = SimpleNamespace(
+        rule_name="R2",
+        label="bind:",
+        is_bidirectional=True,
+    )
+    rules_by_key = {
+        "R1": (0, literal_rule),
+        "_reverse__custom": (0, literal_rule),
+        "R2": (1, bidir_rule),
+        "bind": (1, bidir_rule),
+    }
+
+    lit_origin = _resolve_rule_origin("_reverse__custom", rules_by_key)
+    assert lit_origin.rule_index == 0
+    assert lit_origin.rule_name == "_reverse__custom"
+    assert lit_origin.rule_label == "_reverse__custom"
+    assert lit_origin.direction == "forward"
+    assert lit_origin.is_bidirectional is False
+
+    rev_origin = _resolve_rule_origin("_reverse__R2", rules_by_key)
+    assert rev_origin.rule_index == 1
+    assert rev_origin.rule_name == "R2"
+    assert rev_origin.rule_label == "bind"
+    assert rev_origin.direction == "reverse"
+    assert rev_origin.is_bidirectional is True
