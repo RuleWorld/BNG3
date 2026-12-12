@@ -386,6 +386,110 @@ end model
     with pytest.raises(CRNTUnsupportedSemanticsError, match="converged"):
         poly.analyze_crnt()
 
+    # 3. Pruned network (max_agg)
+    pruned = _load_model(
+        tmp_path,
+        "pruned.bngl",
+        """
+begin model
+begin parameters
+    k 1.0
+end parameters
+begin molecule types
+    A(l,r)
+end molecule types
+begin seed species
+    A(l,r) 10
+end seed species
+begin reaction rules
+    grow: A(r) + A(l) -> A(r!1).A(l!1) k
+end reaction rules
+end model
+generate_network({max_iter=>10, max_agg=>2})
+""",
+    )
+    payload_pruned = pruned.to_crnt_lean_data()
+    assert payload_pruned.eligibility.is_pruned is True
+    assert payload_pruned.eligibility.dynamical_claims_valid is False
+    with pytest.raises(CRNTUnsupportedSemanticsError, match="pruned"):
+        pruned.analyze_crnt()
+
+    # 4. Delayed reaction (delay=tau)
+    delayed = _load_model(
+        tmp_path,
+        "delayed.bngl",
+        """
+begin model
+begin parameters
+    k 1.0
+    tau 2.0
+end parameters
+begin molecule types
+    A()
+    B()
+end molecule types
+begin seed species
+    A() 10
+end seed species
+begin reaction rules
+    r_del: A() -> B() k delay=tau
+end reaction rules
+end model
+""",
+    )
+    payload_del = delayed.to_crnt_lean_data()
+    assert payload_del.eligibility.has_delays is True
+    assert payload_del.eligibility.dynamical_claims_valid is False
+    with pytest.raises(CRNTUnsupportedSemanticsError, match="delayed"):
+        delayed.analyze_crnt()
+
+    # 5. Discrete SBML event
+    sbml_path = tmp_path / "event_model.xml"
+    sbml_path.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="ev_model">
+    <listOfCompartments>
+      <compartment id="C" spatialDimensions="3" size="1" constant="true"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="A" compartment="C" initialAmount="10" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+      <species id="B" compartment="C" initialAmount="0" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfParameters>
+      <parameter id="k" value="1" constant="true"/>
+    </listOfParameters>
+    <listOfReactions>
+      <reaction id="r1" reversible="false">
+        <listOfReactants><speciesReference species="A" stoichiometry="1" constant="true"/></listOfReactants>
+        <listOfProducts><speciesReference species="B" stoichiometry="1" constant="true"/></listOfProducts>
+        <kineticLaw><math xmlns="http://www.w3.org/1998/Math/MathML"><apply><times/><ci>k</ci><ci>A</ci></apply></math></kineticLaw>
+      </reaction>
+    </listOfReactions>
+    <listOfEvents>
+      <event id="e1" useValuesFromTriggerTime="true">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><gt/><csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/time">t</csymbol><cn>5</cn></apply>
+          </math>
+        </trigger>
+        <listOfEventAssignments>
+          <eventAssignment variable="A"><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>10</cn></math></eventAssignment>
+        </listOfEventAssignments>
+      </event>
+    </listOfEvents>
+  </model>
+</sbml>
+""",
+        encoding="utf-8",
+    )
+    ev_model = bionetgen.from_sbml(sbml_path)
+    payload_ev = ev_model.to_crnt_lean_data()
+    assert payload_ev.eligibility.has_events is True
+    assert payload_ev.eligibility.dynamical_claims_valid is False
+    with pytest.raises(CRNTUnsupportedSemanticsError, match="events"):
+        ev_model.analyze_crnt()
+
 
 def test_parse_crnt_lean_analysis_v19_backmaps_acr_and_siphons(tmp_path):
     """Path A parser validates v19 contract and resolves indices back to BNGL species."""
@@ -396,7 +500,13 @@ def test_parse_crnt_lean_analysis_v19_backmaps_acr_and_siphons(tmp_path):
     by_name = {s.name: s.index for s in model.species}
     a_crnt_idx = payload.projection.bngl_to_crnt_species[by_name["A()"]]
 
-    raw = _make_v19_analysis_payload(oracle, acr_species=[a_crnt_idx])
+    raw = _make_v19_analysis_payload(
+        oracle,
+        acr_species=[a_crnt_idx],
+        gershgorin_stability_margin=[0, 1],
+        gershgorin_col_stability_margin=[-3, 2],
+        hopf_boundary_margin=None,
+    )
     result = parse_crnt_lean_analysis(
         raw, payload, model.crn_provenance, crnt_lean_revision="deadbeef"
     )
@@ -408,11 +518,14 @@ def test_parse_crnt_lean_analysis_v19_backmaps_acr_and_siphons(tmp_path):
     assert dict(result.acr_bngl_species[0].provenance.molecule_types) == {"A": 1}
     assert len(result.minimal_siphon_bngl_species) == 1
     assert {sp.name for sp in result.minimal_siphon_bngl_species[0]} == {"B()"}
+    assert result.gershgorin_stability_margin == pytest.approx(0.0)
+    assert result.gershgorin_col_stability_margin == pytest.approx(-1.5)
+    assert result.hopf_boundary_margin is None
     assert result.dynamical_claims_valid is True
     assert result.provenance_digest == model.crn_provenance.network_digest
     assert result.crnt_lean_revision == "deadbeef"
 
-    # Contract mismatch errors: wrong version, wrong numSpecies, out-of-bounds index
+    # Contract mismatch errors: wrong version, wrong numSpecies, out-of-bounds index, bad rational
     bad_ver = dict(raw, version=18)
     with pytest.raises(ValueError, match="version"):
         parse_crnt_lean_analysis(bad_ver, payload, model.crn_provenance)
@@ -424,6 +537,14 @@ def test_parse_crnt_lean_analysis_v19_backmaps_acr_and_siphons(tmp_path):
     bad_acr = dict(raw, acrSpecies=[99])
     with pytest.raises(ValueError, match="out of bounds"):
         parse_crnt_lean_analysis(bad_acr, payload, model.crn_provenance)
+
+    bad_rat_zero = dict(raw, gershgorinStabilityMargin=[1, 0])
+    with pytest.raises(ValueError, match="zero denominator"):
+        parse_crnt_lean_analysis(bad_rat_zero, payload, model.crn_provenance)
+
+    bad_rat_len = dict(raw, hopfBoundaryMargin=[1, 2, 3])
+    with pytest.raises(ValueError, match="length 2"):
+        parse_crnt_lean_analysis(bad_rat_len, payload, model.crn_provenance)
 
 
 def test_lean_certificate_codegen_structure_sanitization_and_walks(tmp_path):
@@ -460,21 +581,29 @@ end model
     assert isinstance(cert, CRNTLeanCertificate)
     src = cert.lean_source
 
-    # Exact emission order per docs/generated-certificates.md
+    # Exact emission order per docs/generated-certificates.md & CodegenExamples.lean
     markers = [
         "import CRNT",
+        "set_option backward.isDefEq.respectTransparency false",
         "namespace CRNT.Generated.TestBinding",
+        "open CRNT",
         "inductive Species",
-        "deriving DecidableEq, Repr, Fintype",
+        "deriving DecidableEq, Fintype, Repr",
+        "fun s => match s with",
         "inductive Rxn",
         "def reaction : Rxn → Reaction Species",
+        "source := c0, target := c1",
         "def N : Network Species",
+        "decEqR := inferInstance, fintypeR := inferInstance",
+        "example : N.numComplexes = 2 := by decide",
         "WeaklyReversible",
         "end CRNT.Generated.TestBinding",
     ]
     positions = [src.find(m) for m in markers]
     assert all(p != -1 for p in positions), f"Missing markers in:\n{src}"
     assert positions == sorted(positions), "Certificate sections out of order"
+    assert "Complex.single" not in src
+    assert "Finset.univ.image" not in src
 
     # All emitted Lean identifiers are valid and collision-free
     lean_ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -526,11 +655,33 @@ def test_lean_certificate_cycle_return_walks_match_oracle(tmp_path):
     cert = model.to_crnt_lean_certificate(namespace="CRNT.Generated.Cycle3")
     assert "WeaklyReversible" in cert.lean_source
     assert "N.reaches_of_walk" in cert.lean_source
+    # Verify exact 2-step complex walks against oracle:
+    # r1: c0 -> c1 (return c1 -> c2 -> c0), r2: c1 -> c2 (return c2 -> c0 -> c1), r3: c2 -> c0 (return c0 -> c1 -> c2)
+    edges = [(0, 1), (1, 2), (2, 0)]
+    for u, v in edges:
+        rxn_walk = shortest_return_walk(3, edges, v, u)
+        assert rxn_walk is not None and len(rxn_walk) == 2
+        expected_complexes = ", ".join(f"c{edges[r][1]}" for r in rxn_walk)
+        assert (
+            f"N.reaches_of_walk c{v} c{u} [{expected_complexes}] (by decide) (by decide)"
+            in cert.lean_source
+        )
 
     # Verify non-WR chain does NOT emit a false WeaklyReversible proof
     chain = _load_model(tmp_path, "chain.bngl", IRREVERSIBLE_CHAIN_BNGL)
     chain_cert = chain.to_crnt_lean_certificate(namespace="CRNT.Generated.Chain")
     assert "WeaklyReversible" not in chain_cert.lean_source
+
+    # Verify zero complex emits `fun _ => 0` (open buffered model: 0 <-> A)
+    open_buf = _load_model(tmp_path, "open_buf.bngl", OPEN_BUFFERED_BNGL)
+    open_cert = open_buf.to_crnt_lean_certificate(namespace="CRNT.Generated.Open")
+    assert "fun _ => 0" in open_cert.lean_source
+    assert (
+        "N.reaches_of_walk c1 c0 [c0] (by decide) (by decide)" in open_cert.lean_source
+    )
+    assert (
+        "N.reaches_of_walk c0 c1 [c1] (by decide) (by decide)" in open_cert.lean_source
+    )
 
     # Verify empty and seed-only models emit valid nomatch reaction function
     seed_only = _load_model(
@@ -548,7 +699,9 @@ end model
 """,
     )
     seed_cert = seed_only.to_crnt_lean_certificate(namespace="CRNT.Generated.SeedOnly")
+    assert "inductive Rxn : Type" in seed_cert.lean_source
     assert "nomatch r" in seed_cert.lean_source
+    assert "example : N.numComplexes = 0 := by decide" in seed_cert.lean_source
     assert "WeaklyReversible" not in seed_cert.lean_source
 
 
@@ -592,9 +745,9 @@ out = {{
     "srSignConsistent": False,
     "srPMatrixPointIndep": False,
     "numDiagonalDriveSpecies": 0,
-    "gershgorinStabilityMargin": None,
-    "gershgorinColStabilityMargin": None,
-    "hopfBoundaryMargin": None,
+    "gershgorinStabilityMargin": [0, 1] if o.num_species > 0 else None,
+    "gershgorinColStabilityMargin": [0, 1] if o.num_species > 0 else None,
+    "hopfBoundaryMargin": [-1, 2] if o.num_species == 3 else None,
 }}
 print(json.dumps(out))
 """,
@@ -608,6 +761,9 @@ print(json.dumps(out))
     assert res.deficiency == 0
     assert res.weakly_reversible is True
     assert res.dynamical_claims_valid is True
+    assert res.gershgorin_stability_margin == pytest.approx(0.0)
+    assert res.gershgorin_col_stability_margin == pytest.approx(0.0)
+    assert res.hopf_boundary_margin == pytest.approx(-0.5)
     assert len(res.minimal_siphon_bngl_species) == 2
 
     # 2. Env var discovery via BNG3_CRNT_LEAN_ANALYZE

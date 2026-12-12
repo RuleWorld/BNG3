@@ -387,17 +387,33 @@ class CRNProvenance:
                     f"reaction crn_id mismatch at {idx}: expected R{idx}, got {rxn.crn_id}"
                 )
 
+        expected_sp_reactant_rxns: List[Set[int]] = [set() for _ in range(num_species)]
+        expected_sp_product_rxns: List[Set[int]] = [set() for _ in range(num_species)]
         for idx, comp in enumerate(self.complexes):
             for r_idx in comp.reactant_reaction_indices:
                 if r_idx < 0 or r_idx >= num_reactions:
                     raise CRNProvenanceError(
                         f"complex C{idx} references out-of-bounds reactant reaction {r_idx}"
                     )
+                for sp_idx in comp.species_indices:
+                    expected_sp_reactant_rxns[sp_idx].add(r_idx)
             for r_idx in comp.product_reaction_indices:
                 if r_idx < 0 or r_idx >= num_reactions:
                     raise CRNProvenanceError(
                         f"complex C{idx} references out-of-bounds product reaction {r_idx}"
                     )
+                for sp_idx in comp.species_indices:
+                    expected_sp_product_rxns[sp_idx].add(r_idx)
+
+        for idx, sp in enumerate(self.species):
+            if set(sp.reactant_reaction_indices) != expected_sp_reactant_rxns[idx]:
+                raise CRNProvenanceError(
+                    f"species S{idx} reactant_reaction_indices disagrees with complex incidence"
+                )
+            if set(sp.product_reaction_indices) != expected_sp_product_rxns[idx]:
+                raise CRNProvenanceError(
+                    f"species S{idx} product_reaction_indices disagrees with complex incidence"
+                )
 
         # 2. Reverse index exact reconstruction checks
         expected_mol_to_sp: Dict[str, List[int]] = {}
@@ -648,6 +664,7 @@ def build_crn_provenance(
     # Seed species -> generated species mapping
     seed_species_to_species: Dict[int, int] = {}
     first_seed_for_species: Dict[int, int] = {}
+    all_seeds_for_species: Dict[int, List[int]] = {}
     parameter_to_seed_species_lists: Dict[int, List[int]] = {}
     seed_amount_params_by_seed: Dict[int, Tuple[str, ...]] = {}
 
@@ -673,11 +690,13 @@ def build_crn_provenance(
             sp_i = int(sp_idx)
             seed_species_to_species[seed_idx] = sp_i
             first_seed_for_species.setdefault(sp_i, seed_idx)
+            all_seeds_for_species.setdefault(sp_i, []).append(seed_idx)
     else:
         # Fallback if using a mock network without seed_species_indices
         for seed_idx in range(min(len(model.seed_species), num_species)):
             seed_species_to_species[seed_idx] = seed_idx
             first_seed_for_species.setdefault(seed_idx, seed_idx)
+            all_seeds_for_species.setdefault(seed_idx, []).append(seed_idx)
 
     # Native C++ observable -> species weights
     species_obs_links: List[List[CRNObservableLink]] = [[] for _ in range(num_species)]
@@ -775,8 +794,15 @@ def build_crn_provenance(
             else 0.0
         )
         seed_idx = first_seed_for_species.get(sp_idx)
-        init_amt_params = (
-            seed_amount_params_by_seed.get(seed_idx, ()) if seed_idx is not None else ()
+        merged_seed_indices = all_seeds_for_species.get(sp_idx, ())
+        init_amt_params = tuple(
+            sorted(
+                {
+                    pname
+                    for s_idx in merged_seed_indices
+                    for pname in seed_amount_params_by_seed.get(s_idx, ())
+                }
+            )
         )
 
         species_provs.append(
@@ -1122,7 +1148,10 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
     has_delays = False
     for rxn in reactions:
         rl_type = rxn.rate_law.type if rxn.rate_law is not None else "unknown"
-        if rl_type != "mass_action":
+        is_non_ma_flag = rxn.provenance is not None and (
+            rxn.provenance.is_total_rate or rxn.provenance.is_absolute_flux
+        )
+        if rl_type != "mass_action" or is_non_ma_flag:
             non_ma.append(rxn.index)
         if rxn.provenance is not None and rxn.provenance.has_delay:
             has_delays = True
@@ -1307,10 +1336,37 @@ class CRNTAnalysisResult:
         }
 
 
-def _optional_float(val: Any) -> Optional[float]:
+def _optional_rational_float(val: Any, field_name: str) -> Optional[float]:
+    """Parse a ``crnt-lean`` v19 rational margin (``[num, den]``, float, or ``None``)."""
     if val is None:
         return None
-    return float(val)
+    if isinstance(val, (list, tuple)):
+        if len(val) != 2:
+            raise ValueError(
+                f"crnt-lean Analysis {field_name} rational array must have length 2, "
+                f"got {val!r}"
+            )
+        num, den = val
+        if (
+            isinstance(num, bool)
+            or isinstance(den, bool)
+            or not isinstance(num, int)
+            or not isinstance(den, int)
+        ):
+            raise ValueError(
+                f"crnt-lean Analysis {field_name} rational pair must contain ints, "
+                f"got {val!r}"
+            )
+        if den == 0:
+            raise ValueError(
+                f"crnt-lean Analysis {field_name} rational has zero denominator: {val!r}"
+            )
+        return float(num) / float(den)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    raise ValueError(
+        f"crnt-lean Analysis {field_name} has invalid rational/float value: {val!r}"
+    )
 
 
 def parse_crnt_lean_analysis(
@@ -1409,13 +1465,16 @@ def parse_crnt_lean_analysis(
         sr_sign_consistent=bool(raw_json.get("srSignConsistent", False)),
         sr_p_matrix_point_indep=bool(raw_json.get("srPMatrixPointIndep", False)),
         num_diagonal_drive_species=int(raw_json.get("numDiagonalDriveSpecies", 0)),
-        gershgorin_stability_margin=_optional_float(
-            raw_json.get("gershgorinStabilityMargin")
+        gershgorin_stability_margin=_optional_rational_float(
+            raw_json.get("gershgorinStabilityMargin"), "gershgorinStabilityMargin"
         ),
-        gershgorin_col_stability_margin=_optional_float(
-            raw_json.get("gershgorinColStabilityMargin")
+        gershgorin_col_stability_margin=_optional_rational_float(
+            raw_json.get("gershgorinColStabilityMargin"),
+            "gershgorinColStabilityMargin",
         ),
-        hopf_boundary_margin=_optional_float(raw_json.get("hopfBoundaryMargin")),
+        hopf_boundary_margin=_optional_rational_float(
+            raw_json.get("hopfBoundaryMargin"), "hopfBoundaryMargin"
+        ),
         acr_bngl_species=acr_bngl,
         minimal_siphon_bngl_species=siphon_bngl,
         projection=payload.projection,
@@ -1582,23 +1641,24 @@ def _sanitize_lean_ident(raw: str, prefix: str, used: Set[str]) -> str:
     return candidate
 
 
-def _find_shortest_walk(
+def _find_shortest_complex_walk(
     num_complexes: int,
     edges: Sequence[Tuple[int, int]],
     start: int,
     target: int,
 ) -> Optional[Tuple[int, ...]]:
+    """Find a shortest directed walk of complex indices after ``start`` ending at ``target``."""
     if start == target:
         return ()
-    adj: Dict[int, List[Tuple[int, int]]] = {i: [] for i in range(num_complexes)}
-    for rxn_idx, (u, v) in enumerate(edges):
-        adj[u].append((v, rxn_idx))
+    adj: Dict[int, List[int]] = {i: [] for i in range(num_complexes)}
+    for u, v in edges:
+        adj[u].append(v)
     visited: Set[int] = {start}
     queue: deque[Tuple[int, Tuple[int, ...]]] = deque([(start, ())])
     while queue:
         curr, path = queue.popleft()
-        for nxt, rxn_idx in adj[curr]:
-            nxt_path = path + (rxn_idx,)
+        for nxt in adj[curr]:
+            nxt_path = path + (nxt,)
             if nxt == target:
                 return nxt_path
             if nxt not in visited:
@@ -1643,18 +1703,14 @@ def _format_lean_complex_expr(
     vec: Sequence[int],
     crnt_idx_to_ident: Sequence[str],
 ) -> str:
-    terms: List[str] = []
-    for crnt_idx, coeff in enumerate(vec):
-        if coeff <= 0:
-            continue
-        sp_ref = f"Species.{crnt_idx_to_ident[crnt_idx]}"
-        if coeff == 1:
-            terms.append(f"Complex.single {sp_ref}")
-        else:
-            terms.append(f"{coeff} • Complex.single {sp_ref}")
-    if not terms:
-        return "0"
-    return " + ".join(terms)
+    """Format a ``Complex Species`` (``Species → ℕ``) matching ``crnt-lean``."""
+    if not crnt_idx_to_ident or all(coeff <= 0 for coeff in vec):
+        return "fun _ => 0"
+    arms = " ".join(
+        f"| .{crnt_idx_to_ident[crnt_idx]} => {int(coeff)}"
+        for crnt_idx, coeff in enumerate(vec)
+    )
+    return f"fun s => match s with {arms}"
 
 
 def generate_crnt_lean_certificate(
@@ -1719,13 +1775,13 @@ def generate_crnt_lean_certificate(
         ident = _sanitize_lean_ident(raw_name, f"r{r_idx}", used_rxn)
         reaction_identifiers[r_idx] = ident
 
-    # Compute return walks for weak reversibility certificate
+    # Compute return walks (lists of intermediate complexes ending at source)
     return_walks: Optional[List[Tuple[int, ...]]] = None
     if include_weak_reversibility_proof and edges:
         walks: List[Tuple[int, ...]] = []
         all_reachable = True
         for u, v in edges:
-            walk = _find_shortest_walk(len(complex_vecs), edges, v, u)
+            walk = _find_shortest_complex_walk(len(complex_vecs), edges, v, u)
             if walk is None:
                 all_reachable = False
                 break
@@ -1737,6 +1793,8 @@ def generate_crnt_lean_certificate(
     lines: List[str] = [
         "import CRNT",
         "",
+        "set_option backward.isDefEq.respectTransparency false",
+        "",
         "/-!",
         "Auto-generated by BNG3 for marpaia/crnt-lean.",
         f"Model: {model_label}",
@@ -1744,46 +1802,58 @@ def generate_crnt_lean_certificate(
         f"Dynamical claims valid: {payload.eligibility.dynamical_claims_valid}",
         "-/",
         "",
-        "open CRNT",
-        "",
         f"namespace {namespace}",
         "",
-        "inductive Species where",
+        "open CRNT",
+        "",
     ]
-    for bngl_sp_idx in proj.crnt_to_bngl_species:
-        sp = species[bngl_sp_idx]
-        ident = species_identifiers[bngl_sp_idx]
-        mol_desc = (
-            ", ".join(f"{k}:{v}" for k, v in sp.provenance.molecule_types)
-            if sp.provenance is not None
-            else ""
-        )
-        lines.append(
-            f"  /-- BNGL S{bngl_sp_idx}: `{sp.name}` (molecules: {mol_desc}) -/"
-        )
-        lines.append(f"  | {ident}")
-    lines.append("  deriving DecidableEq, Repr, Fintype")
+    if proj.crnt_to_bngl_species:
+        lines.append("inductive Species where")
+        for bngl_sp_idx in proj.crnt_to_bngl_species:
+            sp = species[bngl_sp_idx]
+            ident = species_identifiers[bngl_sp_idx]
+            mol_desc = (
+                ", ".join(f"{k}:{v}" for k, v in sp.provenance.molecule_types)
+                if sp.provenance is not None
+                else ""
+            )
+            lines.append(
+                f"  /-- BNGL S{bngl_sp_idx}: `{sp.name}` (molecules: {mol_desc}) -/"
+            )
+            lines.append(f"  | {ident}")
+        lines.append("  deriving DecidableEq, Fintype, Repr")
+    else:
+        lines.append("inductive Species : Type")
+        lines.append("  deriving DecidableEq, Fintype, Repr")
     lines.append("")
 
     for c_idx, vec in enumerate(complex_vecs):
         c_ident = complex_identifiers[c_idx]
         expr = _format_lean_complex_expr(vec, crnt_idx_to_sp_ident)
         lines.append(f"def {c_ident} : Complex Species := {expr}")
-    lines.append("")
+    if complex_vecs:
+        lines.append("")
 
-    lines.append("inductive Rxn where")
-    for r_idx, rxn in enumerate(reactions):
-        r_ident = reaction_identifiers[r_idx]
-        origin_desc = (
-            ", ".join(
-                f"{o.rule_label}({o.direction})" for o in rxn.provenance.origin_rules
+    if reactions:
+        lines.append("inductive Rxn where")
+        for r_idx, rxn in enumerate(reactions):
+            r_ident = reaction_identifiers[r_idx]
+            origin_desc = (
+                ", ".join(
+                    f"{o.rule_label}({o.direction})"
+                    for o in rxn.provenance.origin_rules
+                )
+                if rxn.provenance is not None and rxn.provenance.origin_rules
+                else rxn.label
             )
-            if rxn.provenance is not None and rxn.provenance.origin_rules
-            else rxn.label
-        )
-        lines.append(f"  /-- BNGL R{r_idx}: `{rxn.label}` [rules: {origin_desc}] -/")
-        lines.append(f"  | {r_ident}")
-    lines.append("  deriving DecidableEq, Repr, Fintype")
+            lines.append(
+                f"  /-- BNGL R{r_idx}: `{rxn.label}` [rules: {origin_desc}] -/"
+            )
+            lines.append(f"  | {r_ident}")
+        lines.append("  deriving DecidableEq, Fintype, Repr")
+    else:
+        lines.append("inductive Rxn : Type")
+        lines.append("  deriving DecidableEq, Fintype, Repr")
     lines.append("")
 
     lines.append("def reaction : Rxn → Reaction Species")
@@ -1791,31 +1861,35 @@ def generate_crnt_lean_certificate(
         for r_idx, (src_c, tgt_c) in enumerate(edges):
             r_ident = reaction_identifiers[r_idx]
             lines.append(
-                f"  | .{r_ident} => ⟨{complex_identifiers[src_c]}, {complex_identifiers[tgt_c]}⟩"
+                f"  | .{r_ident} => {{ source := {complex_identifiers[src_c]}, "
+                f"target := {complex_identifiers[tgt_c]} }}"
             )
     else:
         lines.append("  | r => nomatch r")
     lines.append("")
 
     lines.append("def N : Network Species :=")
-    lines.append("  ⟨Finset.univ.image reaction⟩")
+    lines.append(
+        "  { R := Rxn, decEqR := inferInstance, fintypeR := inferInstance, "
+        "reaction := reaction }"
+    )
     lines.append("")
 
-    lines.append(f"example : N.complexes.card = {len(complex_vecs)} := by decide")
+    lines.append(f"example : N.numComplexes = {len(complex_vecs)} := by decide")
     lines.append("")
 
     if return_walks is not None:
         lines.append("example : N.WeaklyReversible := by")
-        lines.append("  intro r hr")
-        lines.append("  rcases Finset.mem_image.mp hr with ⟨rxn, _, rfl⟩")
-        lines.append("  cases rxn with")
+        lines.append("  intro r")
+        lines.append("  cases r with")
         for r_idx, walk in enumerate(return_walks):
             r_ident = reaction_identifiers[r_idx]
-            walk_expr = ", ".join(
-                f"reaction .{reaction_identifiers[w_idx]}" for w_idx in walk
-            )
+            src_c, tgt_c = edges[r_idx]
+            walk_expr = ", ".join(complex_identifiers[c_idx] for c_idx in walk)
             lines.append(
-                f"  | {r_ident} => exact N.reaches_of_walk [{walk_expr}] (by decide) (by decide)"
+                f"  | {r_ident} => exact N.reaches_of_walk "
+                f"{complex_identifiers[tgt_c]} {complex_identifiers[src_c]} "
+                f"[{walk_expr}] (by decide) (by decide)"
             )
         lines.append("")
 

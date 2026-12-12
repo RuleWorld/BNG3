@@ -410,6 +410,12 @@ end model
     with pytest.raises(CRNProvenanceError):
         bad_rxns.validate()
 
+    # 7. Tampered species <-> complex reaction incidence (in-bounds but inconsistent)
+    bad_sp0_inc = replace(sp0, reactant_reaction_indices=())
+    bad_sp_inc = replace(prov, species=(bad_sp0_inc,) + prov.species[1:])
+    with pytest.raises(CRNProvenanceError, match="reactant_reaction_indices"):
+        bad_sp_inc.validate()
+
 
 def test_to_crn_additive_v1_schema_and_deterministic_digest(tmp_path):
     """to_crn() keeps version '1.0', adds full provenance, and has deterministic digest."""
@@ -495,12 +501,16 @@ def test_empty_seed_only_and_merged_seed_provenance(tmp_path):
         "seed_only.bngl",
         """
 begin model
+begin parameters
+    A1 10
+    A2 5
+end parameters
 begin molecule types
     A()
 end molecule types
 begin seed species
-    A() 10
-    A() 5
+    A() A1
+    A() A2
 end seed species
 end model
 """,
@@ -511,3 +521,5 @@ end model
     assert prov.seed_species_to_species == {0: 0, 1: 0}
     assert prov.species[0].seed_species_index == 0
     assert prov.species[0].initial_amount == pytest.approx(15.0)
+    assert prov.species[0].initial_amount_parameters == ("A1", "A2")
+    assert prov.parameter_to_seed_species == {0: (0,), 1: (1,)}
