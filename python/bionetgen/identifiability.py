@@ -145,7 +145,16 @@ class SymbolicODESystem:
             comma = "," if idx < len(out_items) - 1 else ""
             lines.append(f"    {out_name}(t) = {_fmt(out_expr)}{comma}")
         lines.append(")")
-        funcs_str = ", ".join(p.name for p in self.parameters)
+        ode_out_syms: set[sp.Symbol] = set()
+        for expr in self.odes:
+            ode_out_syms.update(expr.free_symbols)
+        for expr in self.outputs.values():
+            ode_out_syms.update(expr.free_symbols)
+        active_params = [p for p in self.parameters if p in ode_out_syms]
+        if not active_params:
+            lines.append("res = Dict{Any, Symbol}()")
+            return "\n".join(lines)
+        funcs_str = ", ".join(p.name for p in active_params)
         if known_initial_conditions is True:
             known_str = ", ".join(s.name for s in self.states)
             lines.append(
@@ -1347,12 +1356,21 @@ def _assess_local_identifiability_modular(
 # ---------------------------------------------------------------------------
 
 
+class _SymbolicBudgetExceeded(Exception):
+    """Raised when symbolic Lie-derivative or polynomial algebra exceeds budget."""
+
+
 def _symbolic_taylor_outputs(
     ode_sys: SymbolicODESystem,
     unknown_ic_indices: list[int],
     order: int,
+    *,
+    max_ops: int = 1500,
+    deadline: Optional[float] = None,
 ) -> tuple[list[sp.Expr], list[sp.Symbol]]:
     """Compute symbolic Taylor coefficients y_m^(k)(0) / k! up to `order`."""
+    import time
+
     n = len(ode_sys.states)
     unk_ic_set = set(unknown_ic_indices)
     x0_syms: list[sp.Symbol] = []
@@ -1373,16 +1391,27 @@ def _symbolic_taylor_outputs(
     out_list = list(ode_sys.outputs.values())
     current_lie = list(out_list)
     for k in range(order + 1):
+        if deadline is not None and time.monotonic() > deadline:
+            raise _SymbolicBudgetExceeded("Lie derivative time budget exceeded")
         for expr in current_lie:
-            coeffs.append(sp.cancel(expr.subs(sub_init)))
+            if int(sp.count_ops(expr)) > max_ops:
+                raise _SymbolicBudgetExceeded("Lie derivative expression too large")
+            c_expr = sp.cancel(expr.subs(sub_init))
+            if int(sp.count_ops(c_expr)) > max_ops:
+                raise _SymbolicBudgetExceeded("Taylor coefficient expression too large")
+            coeffs.append(c_expr)
         if k < order:
             next_lie = []
             for expr in current_lie:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise _SymbolicBudgetExceeded("Lie derivative time budget exceeded")
                 deriv = sp.Integer(0)
                 for i in range(n):
                     d_i = sp.diff(expr, ode_sys.states[i])
                     if d_i != 0:
                         deriv += d_i * ode_sys.odes[i]
+                if int(sp.count_ops(deriv)) > max_ops * 2:
+                    raise _SymbolicBudgetExceeded("Lie derivative expression too large")
                 next_lie.append(sp.cancel(deriv))
             current_lie = next_lie
     return coeffs, x0_syms
@@ -1399,11 +1428,15 @@ def _assess_global_identifiability(
 
     Returns (classifications, symbolic_taylor_coeffs, status).
     """
+    import time
+
     classifications: dict[str, str] = {}
     local_params = [p for p in ode_sys.parameter_names if local_flags[p]]
     for p in ode_sys.parameter_names:
         if not local_flags[p]:
             classifications[p] = NON_IDENTIFIABLE
+
+    deadline = time.monotonic() + 3.0
 
     if not local_params:
         # Still compute small-order Taylor coeffs for combination extraction if tiny
@@ -1411,7 +1444,11 @@ def _assess_global_identifiability(
         if len(ode_sys.states) <= 5 and k_eff <= 5:
             try:
                 coeffs, _ = _symbolic_taylor_outputs(
-                    ode_sys, unknown_ic_indices, min(k_eff + 1, 5)
+                    ode_sys,
+                    unknown_ic_indices,
+                    min(k_eff + 1, 5),
+                    max_ops=800,
+                    deadline=deadline,
                 )
             except Exception:
                 coeffs = []
@@ -1427,7 +1464,11 @@ def _assess_global_identifiability(
     try:
         taylor_order = min(k_eff + 1, 6)
         coeffs, x0_syms = _symbolic_taylor_outputs(
-            ode_sys, unknown_ic_indices, taylor_order
+            ode_sys,
+            unknown_ic_indices,
+            taylor_order,
+            max_ops=1200,
+            deadline=deadline,
         )
     except Exception:
         for p in local_params:
@@ -1463,7 +1504,12 @@ def _assess_global_identifiability(
     # Build polynomial equations N(z) - c(z*) * D(z) = 0
     poly_eqs: list[sp.Expr] = []
     denoms: list[sp.Expr] = []
+    total_poly_ops = 0
     for c_expr in coeffs:
+        if time.monotonic() > deadline:
+            for p in local_params:
+                classifications[p] = LOCALLY_IDENTIFIABLE
+            return classifications, coeffs, "inconclusive"
         c_sub = sp.cancel(c_expr.subs(fixed_trbasis_subs))
         if not c_sub.free_symbols:
             continue
@@ -1474,11 +1520,16 @@ def _assess_global_identifiability(
         target_val = sp.Rational(num.subs(z_star), den_val)
         eq = sp.expand(num - target_val * den)
         if eq != 0:
+            total_poly_ops += int(sp.count_ops(eq))
+            if total_poly_ops > 800:
+                for p in local_params:
+                    classifications[p] = LOCALLY_IDENTIFIABLE
+                return classifications, coeffs, "inconclusive"
             poly_eqs.append(eq)
             if den.free_symbols:
                 denoms.append(den)
 
-    if not poly_eqs or not active_syms:
+    if not poly_eqs or not active_syms or len(active_syms) > 10:
         for p in local_params:
             classifications[p] = LOCALLY_IDENTIFIABLE
         return classifications, coeffs, "inconclusive"
