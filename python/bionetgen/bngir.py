@@ -4970,13 +4970,32 @@ def _poly_exp_constant(rate: tuple[Any, ...]) -> Fraction | None:
     return None
 
 
+def _tfun_candidate_points(all_xs: list[Fraction], nonneg: bool) -> list[Fraction]:
+    if nonneg:
+        bp = sorted({x for x in all_xs if x >= 0} | {Fraction(0)})
+        pts: list[Fraction] = list(bp)
+        pts.append(bp[-1] + Fraction(1))
+        for i in range(len(bp) - 1):
+            pts.append((bp[i] + bp[i + 1]) / Fraction(2))
+        return sorted(set(pts))
+    bp = sorted(set(all_xs))
+    if not bp:
+        return [Fraction(0)]
+    pts = list(bp)
+    pts.append(bp[0] - Fraction(1))
+    pts.append(bp[-1] + Fraction(1))
+    for i in range(len(bp) - 1):
+        pts.append((bp[i] + bp[i + 1]) / Fraction(2))
+    return sorted(set(pts))
+
+
 def _tfun_rate_counterexample(
     rate_l: tuple[Any, ...], rate_r: tuple[Any, ...]
 ) -> dict[str, str] | None:
     if rate_l[0] == "tfun" and rate_r[0] == "tfun":
         if rate_l[2] == rate_r[2]:
             return _tfun_counterexample(rate_l[1], rate_r[1])
-        # Compare scaled tfun curves at combined knots.
+        # Compare scaled tfun curves at knots, midpoints, and clamp regions.
         l_counter, l_method, l_pts = rate_l[1]
         r_counter, r_method, r_pts = rate_r[1]
         if l_counter != r_counter:
@@ -4985,13 +5004,16 @@ def _tfun_rate_counterexample(
         l_ys = tuple(p[1] for p in l_pts)
         r_xs = tuple(p[0] for p in r_pts)
         r_ys = tuple(p[1] for p in r_pts)
-        candidates = sorted(set(l_xs) | set(r_xs) | {Fraction(0)})
-        for t in candidates:
-            lv = rate_l[2] * _eval_tfun_exact(l_xs, l_ys, l_method, t)
-            rv = rate_r[2] * _eval_tfun_exact(r_xs, r_ys, r_method, t)
+        nonneg = l_counter[0] in {"time", "obs"}
+        all_xs = sorted(set(l_xs) | set(r_xs))
+        l_eval_method = "linear" if l_method == "const" else l_method
+        r_eval_method = "linear" if r_method == "const" else r_method
+        for t in _tfun_candidate_points(all_xs, nonneg):
+            lv = rate_l[2] * _eval_tfun_exact(l_xs, l_ys, l_eval_method, t)
+            rv = rate_r[2] * _eval_tfun_exact(r_xs, r_ys, r_eval_method, t)
             if lv != rv:
                 return {
-                    "counter": l_counter[0],
+                    "counter": l_counter[1],
                     "point": str(t),
                     "left": str(lv),
                     "right": str(rv),
@@ -5007,11 +5029,13 @@ def _tfun_rate_counterexample(
                 counter, method, pts = tfun_side[1]
                 xs = tuple(p[0] for p in pts)
                 ys = tuple(p[1] for p in pts)
-                for t in sorted(set(xs) | {Fraction(0)}):
-                    tv = tfun_side[2] * _eval_tfun_exact(xs, ys, method, t)
+                nonneg = counter[0] in {"time", "obs"}
+                eval_method = "linear" if method == "const" else method
+                for t in _tfun_candidate_points(sorted(set(xs)), nonneg):
+                    tv = tfun_side[2] * _eval_tfun_exact(xs, ys, eval_method, t)
                     if tv != c_val:
                         return {
-                            "counter": counter[0],
+                            "counter": counter[1],
                             "point": str(t),
                             "left": str(c_val if flipped else tv),
                             "right": str(tv if flipped else c_val),
@@ -5151,21 +5175,7 @@ def _tfun_counterexample(
     r_ys = tuple(y for _, y in r_pts)
     all_xs = sorted(set(l_xs) | set(r_xs))
     nonneg = l_counter[0] in {"time", "obs"}
-    candidates: list[Fraction] = list(all_xs)
-    if all_xs:
-        low = all_xs[0] - Fraction(1)
-        if not nonneg or low >= 0:
-            candidates.append(low)
-        elif nonneg:
-            candidates.append(Fraction(0))
-        candidates.append(all_xs[-1] + Fraction(1))
-    for i in range(len(all_xs) - 1):
-        mid = (all_xs[i] + all_xs[i + 1]) / Fraction(2)
-        if not nonneg or mid >= 0:
-            candidates.append(mid)
-    for t in candidates:
-        if nonneg and t < 0:
-            continue
+    for t in _tfun_candidate_points(all_xs, nonneg):
         lv = _eval_tfun_exact(
             l_xs, l_ys, "linear" if l_method == "const" else l_method, t
         )
@@ -6578,28 +6588,55 @@ class _ExactUnit:
             if other.factor <= 0:
                 raise EqualityUndecided("Non-positive unit scale factor", {})
             factor = self.factor / other.factor
+        dims = (
+            self.substance + sign * other.substance,
+            self.length + sign * other.length,
+            self.time + sign * other.time,
+            self.item + sign * other.item,
+            self.mole + sign * other.mole,
+        )
+        if (
+            any(abs(d) > 256 for d in dims)
+            or max(factor.numerator.bit_length(), factor.denominator.bit_length())
+            > 2048
+        ):
+            raise EqualityUndecided("Unit scale or dimension exponent out of range", {})
         return _ExactUnit(
-            substance=self.substance + sign * other.substance,
-            length=self.length + sign * other.length,
-            time=self.time + sign * other.time,
-            item=self.item + sign * other.item,
-            mole=self.mole + sign * other.mole,
+            substance=dims[0],
+            length=dims[1],
+            time=dims[2],
+            item=dims[3],
+            mole=dims[4],
             factor=factor,
         )
 
     def power(self, exponent: int) -> "_ExactUnit":
         if exponent == 0:
             return _ExactUnit()
+        if abs(exponent) > 64:
+            raise EqualityUndecided("Unit exponent out of range", {})
+        dims = (
+            self.substance * exponent,
+            self.length * exponent,
+            self.time * exponent,
+            self.item * exponent,
+            self.mole * exponent,
+        )
+        max_bits = max(
+            self.factor.numerator.bit_length(), self.factor.denominator.bit_length()
+        )
+        if any(abs(d) > 256 for d in dims) or max_bits * abs(exponent) > 2048:
+            raise EqualityUndecided("Unit scale or dimension exponent out of range", {})
         if exponent > 0:
             factor = self.factor**exponent
         else:
             factor = Fraction(1) / (self.factor ** (-exponent))
         return _ExactUnit(
-            substance=self.substance * exponent,
-            length=self.length * exponent,
-            time=self.time * exponent,
-            item=self.item * exponent,
-            mole=self.mole * exponent,
+            substance=dims[0],
+            length=dims[1],
+            time=dims[2],
+            item=dims[3],
+            mole=dims[4],
             factor=factor,
         )
 
@@ -6671,6 +6708,14 @@ def _parse_exact_unit(expr: str, unit_table: Mapping[str, _ExactUnit]) -> _Exact
 
     def _eval(node: ast.AST) -> _ExactUnit:
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            if isinstance(node.value, bool):
+                raise EqualityUndecided(
+                    f"Boolean constant in unit expression {expr!r}", {"unit": expr}
+                )
+            if isinstance(node.value, float) and not math.isfinite(node.value):
+                raise EqualityUndecided(
+                    f"Non-finite numeric unit factor in {expr!r}", {"unit": expr}
+                )
             val = Fraction(str(node.value))
             if val <= 0:
                 raise EqualityUndecided(
@@ -6694,8 +6739,10 @@ def _parse_exact_unit(expr: str, unit_table: Mapping[str, _ExactUnit]) -> _Exact
                 base = _eval(node.left)
                 exp_node = node.right
                 exp_val: int | None = None
-                if isinstance(exp_node, ast.Constant) and isinstance(
-                    exp_node.value, int
+                if (
+                    isinstance(exp_node, ast.Constant)
+                    and isinstance(exp_node.value, int)
+                    and not isinstance(exp_node.value, bool)
                 ):
                     exp_val = exp_node.value
                 elif (
@@ -6703,6 +6750,7 @@ def _parse_exact_unit(expr: str, unit_table: Mapping[str, _ExactUnit]) -> _Exact
                     and isinstance(exp_node.op, (ast.UAdd, ast.USub))
                     and isinstance(exp_node.operand, ast.Constant)
                     and isinstance(exp_node.operand.value, int)
+                    and not isinstance(exp_node.operand.value, bool)
                 ):
                     exp_val = (
                         -exp_node.operand.value
@@ -6712,6 +6760,10 @@ def _parse_exact_unit(expr: str, unit_table: Mapping[str, _ExactUnit]) -> _Exact
                 if exp_val is None:
                     raise EqualityUndecided(
                         f"Non-integer unit exponent in {expr!r}", {"unit": expr}
+                    )
+                if abs(exp_val) > 64:
+                    raise EqualityUndecided(
+                        f"Unit exponent out of range in {expr!r}", {"unit": expr}
                     )
                 return base.power(exp_val)
         raise EqualityUndecided(

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cmath>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 namespace bng::compile {
@@ -59,11 +61,33 @@ inline std::optional<double> reactantUnitConversionFactor(
 
     if (surfaces.empty() && volumes.empty() && others.empty()) return std::nullopt;
 
+    auto validateAndAccumulate = [](const std::vector<double>& sizes, double& denom) {
+        for (const double size : sizes) {
+            if (!std::isfinite(size) || !(size > 0.0)) {
+                throw std::invalid_argument(
+                    "reactant compartment size must be finite and positive");
+            }
+            denom *= size;
+        }
+    };
     double denominator = 1.0;
-    for (const double size : surfaces) denominator *= size;
-    for (const double size : volumes) denominator *= size;
-    for (const double size : others) denominator *= size;
-    return 1.0 / denominator;
+    validateAndAccumulate(surfaces, denominator);
+    validateAndAccumulate(volumes, denominator);
+    validateAndAccumulate(others, denominator);
+    if (std::isfinite(denominator) && denominator > 0.0) {
+        const double factor = 1.0 / denominator;
+        if (std::isfinite(factor) && factor > 0.0) return factor;
+    }
+    double logDenom = 0.0;
+    for (const double size : surfaces) logDenom += std::log(size);
+    for (const double size : volumes) logDenom += std::log(size);
+    for (const double size : others) logDenom += std::log(size);
+    const double factor = std::exp(-logDenom);
+    if (!std::isfinite(factor)) {
+        throw std::overflow_error(
+            "reactant compartment unit conversion factor overflowed double");
+    }
+    return factor;
 }
 
 } // namespace bng::compile

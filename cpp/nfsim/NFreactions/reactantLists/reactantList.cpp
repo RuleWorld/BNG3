@@ -73,7 +73,14 @@ void ReactantList::pickRandom(MappingSet *&ms, NfsimRNG& rng)
 
 void ReactantList::pickRandomFromPopulation(MappingSet *&ms, NfsimRNG& rng)
 {
-	int rand = rng.random_int(0, getPopulation());
+	const int pop = getPopulation();
+	if (pop <= 0)
+	{
+		cerr<<"!! Some problem picking population-weighted mappingSets from ReactionList (non-positive population: "
+		    << pop << ")!" << endl;
+		throw std::runtime_error("NFsim runtime error in NFreactions/reactantLists/reactantList.cpp: non-positive population");
+	}
+	int rand = rng.random_int(0, static_cast<unsigned long>(pop));
 
 	int cum = 0;
 	int ii = 0;

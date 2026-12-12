@@ -116,6 +116,7 @@ add_library(bng_engine STATIC
     io/EnergyExportGuard.cpp
     io/SbmlWriter.cpp
     io/SbmlMultiWriter.cpp
+    io/ResolvedExpressionMathML.cpp
     io/MatlabWriter.cpp
     io/CppExportWriter.cpp
     io/PythonExportWriter.cpp

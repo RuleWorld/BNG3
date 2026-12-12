@@ -97,7 +97,16 @@ public:
 
     // Uniform integer on [min, max) — used for molecule selection
     int random_int(unsigned long min, unsigned long max) {
-        return static_cast<int>(min + static_cast<unsigned long>((max - min) * rand_half_open()));
+        const double u = rand_half_open();
+        if (max <= min) {
+            return static_cast<int>(min);
+        }
+        const unsigned long span = max - min;
+        unsigned long offset = static_cast<unsigned long>(static_cast<double>(span) * u);
+        if (offset >= span) {
+            offset = span - 1;
+        }
+        return static_cast<int>(min + offset);
     }
 
     // Standard normal (mean=0, var=1) — Box-Muller polar method
