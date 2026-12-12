@@ -929,7 +929,8 @@ double OdeIntegrator::capTargetForStateTfunExplicit(
     if (stateTfunSortedKnots_.empty() || target <= t) return target;
     double capped = target;
     const double minDtTol =
-        64.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(t));
+        64.0 * std::numeric_limits<double>::epsilon() *
+        std::max(std::abs(t), std::abs(target));
     for (const auto& group : stateTfunSortedKnots_) {
         if (group.knots.empty()) continue;
         const double c = evaluateExpressionWithHistory(group.counter, t, state.data());

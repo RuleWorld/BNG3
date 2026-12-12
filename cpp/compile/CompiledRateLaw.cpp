@@ -1219,6 +1219,10 @@ double evaluateRemainder(double a, double b) {
     return ast::builtins::evaluateRemainder(a, b);
 }
 
+double evaluateRintHalfUp(double x) {
+    return ast::builtins::evaluateRintHalfUp(x);
+}
+
 const char* piecewiseUndefinedMessage() noexcept {
     return ast::builtins::kPiecewiseUndefinedMessage;
 }

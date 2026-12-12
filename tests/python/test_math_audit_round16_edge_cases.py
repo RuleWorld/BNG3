@@ -455,8 +455,54 @@ class TestJaxEdgeCases:
         assert _eval_snapshot_expr_f64(node_half, {}, {}) == 0.0
         assert _eval_snapshot_expr_f64(node_odd, {}, {}) == odd_big
 
-        # Differentiating 0^y w.r.t. y at y = 0.5 must yield 0.0, not NaN.
-        grad_y = jax.jacfwd(lambda y: _safe_pow_jax(jnp.asarray(0.0), y))(
+        # Differentiating 0^y w.r.t. y at y = 0.5 must yield 0.0 (not NaN) in both
+        # forward-mode (jacfwd) and reverse-mode (grad / jacrev), and reverse-mode
+        # AD / Hessian / JIT must remain functional for general (x, y) inputs.
+        grad_y_fwd = jax.jacfwd(lambda y: _safe_pow_jax(jnp.asarray(0.0), y))(
             jnp.asarray(0.5)
         )
-        assert float(grad_y) == 0.0
+        grad_y_rev = jax.grad(lambda y: _safe_pow_jax(jnp.asarray(0.0), y))(
+            jnp.asarray(0.5)
+        )
+        assert float(grad_y_fwd) == 0.0
+        assert float(grad_y_rev) == 0.0
+
+        grad_x_rev = jax.grad(lambda x: _safe_pow_jax(x, jnp.asarray(0.5)))(
+            jnp.asarray(2.0)
+        )
+        assert float(grad_x_rev) == pytest.approx(0.5 * (2.0**-0.5), rel=1e-6)
+
+        grad_both = jax.jit(jax.grad(lambda xy: _safe_pow_jax(xy[0], xy[1])))(
+            jnp.asarray([2.0, 0.5])
+        )
+        assert float(grad_both[0]) == pytest.approx(0.5 * (2.0**-0.5), rel=1e-6)
+        assert float(grad_both[1]) == pytest.approx(
+            (2.0**0.5) * math.log(2.0), rel=1e-6
+        )
+
+        hess = jax.hessian(lambda xy: _safe_pow_jax(xy[0], xy[1]))(
+            jnp.asarray([2.0, 0.5])
+        )
+        assert np.all(np.isfinite(np.asarray(hess)))
+
+        # Traced JAX rint in float32 must avoid 0.5 - 2^-25 double-rounding
+        # and odd-integer corruption at 2^23 + 1.
+        from bionetgen.jax_ode import _eval_expr
+
+        f32_half_minus_ulp = np.nextafter(np.float32(0.5), np.float32(0.0))
+        f32_odd_big = np.float32((1 << 23) + 1)
+        expr_f32_half = {
+            "kind": "builtin_call",
+            "builtin": "rint",
+            "arguments": [{"kind": "number", "value": float(f32_half_minus_ulp)}],
+        }
+        expr_f32_odd = {
+            "kind": "builtin_call",
+            "builtin": "rint",
+            "arguments": [{"kind": "number", "value": float(f32_odd_big)}],
+        }
+        t0 = jnp.asarray(0.0, dtype=jnp.float32)
+        val_half = _eval_expr(expr_f32_half, t0, {}, {}, {}, {}, {}, jnp.float32)
+        val_odd = _eval_expr(expr_f32_odd, t0, {}, {}, {}, {}, {}, jnp.float32)
+        assert float(val_half) == 0.0
+        assert float(val_odd) == float(f32_odd_big)

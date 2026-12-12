@@ -143,7 +143,6 @@ if _JAX_AVAILABLE:
         """Compute x**y with NaN-free forward/reverse AD for x <= 0 and constant exponents."""
         return jnp.power(x, y)
 
-    @_safe_pow_jax.defjvp
     def _safe_pow_jax_jvp(primals, tangents):
         x, y = primals
         dx, dy = tangents
@@ -151,32 +150,45 @@ if _JAX_AVAILABLE:
         dtype = z.dtype
         zero = jnp.asarray(0.0, dtype=dtype)
         one = jnp.asarray(1.0, dtype=dtype)
-        y_zero = y == zero
-        x_zero = x == zero
-        # Guard x == 0 for y >= 1 and y == 0 so x**(y - 1) never produces inf*0 or NaN.
-        safe_x_dx = jnp.where(y_zero | (x_zero & (y >= one)), one, x)
-        dx_coeff = jnp.where(
-            y_zero,
-            zero,
-            jnp.where(
-                x_zero & (y == one),
-                one,
+        symbolic_zero_cls = jax.custom_derivatives.SymbolicZero
+        dx_zero = isinstance(dx, symbolic_zero_cls)
+        dy_zero = isinstance(dy, symbolic_zero_cls)
+        if dx_zero and dy_zero:
+            return z, symbolic_zero_cls(z.aval)
+        if not dx_zero:
+            y_zero = y == zero
+            x_zero = x == zero
+            # Guard x == 0 for y >= 1 and y == 0 so x**(y - 1) never produces inf*0 or NaN.
+            safe_x_dx = jnp.where(y_zero | (x_zero & (y >= one)), one, x)
+            dx_coeff = jnp.where(
+                y_zero,
+                zero,
                 jnp.where(
-                    x_zero & (y > one),
-                    zero,
-                    y * _safe_pow_jax(safe_x_dx, y - one),
+                    x_zero & (y == one),
+                    one,
+                    jnp.where(
+                        x_zero & (y > one),
+                        zero,
+                        y * _safe_pow_jax(safe_x_dx, y - one),
+                    ),
                 ),
-            ),
-        )
-        # For x <= 0, real log(x) is undefined (or -inf at 0 where lim_{x->0+} x^y log(x) = 0
-        # for y > 0). Masking x <= 0 prevents NaN * 0.0 poisoning in forward-mode AD (jacfwd)
-        # when differentiating w.r.t. x with a constant integer exponent y.
-        x_pos = x > zero
-        safe_x_log = jnp.where(x_pos, x, one)
-        dy_coeff = jnp.where(x_pos, z * jnp.log(safe_x_log), zero)
-        dx_term = jnp.where(dx == zero, zero, dx_coeff * dx)
-        dy_term = jnp.where(dy == zero, zero, dy_coeff * dy)
+            )
+            dx_term = dx_coeff * dx
+        if not dy_zero:
+            # For x <= 0, real log(x) is undefined (or -inf at 0 where lim_{x->0+} x^y log(x) = 0
+            # for y > 0). Masking x <= 0 prevents NaN * 0.0 poisoning in forward-mode AD (jacfwd)
+            # when differentiating w.r.t. x with a constant integer exponent y.
+            x_pos = x > zero
+            safe_x_log = jnp.where(x_pos, x, one)
+            dy_coeff = jnp.where(x_pos, z * jnp.log(safe_x_log), zero)
+            dy_term = dy_coeff * dy
+        if dx_zero:
+            return z, dy_term
+        if dy_zero:
+            return z, dx_term
         return z, dx_term + dy_term
+
+    _safe_pow_jax.defjvp(_safe_pow_jax_jvp, symbolic_zeros=True)
 
 else:
 

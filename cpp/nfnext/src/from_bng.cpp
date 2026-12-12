@@ -377,7 +377,7 @@ std::optional<double> constantExpression(
             case Builtin::Tanh: return finiteOpt(std::tanh(args[0]));
             case Builtin::Floor: return finiteOpt(std::floor(args[0]));
             case Builtin::Ceil: return finiteOpt(std::ceil(args[0]));
-            case Builtin::Rint: return finiteOpt(std::floor(args[0] + 0.5));
+            case Builtin::Rint: return finiteOpt(bng::compile::evaluateRintHalfUp(args[0]));
             default: break;
             }
         }
