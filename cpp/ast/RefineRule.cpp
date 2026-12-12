@@ -590,8 +590,12 @@ std::string hybridRuleBaseName(const ReactionRule& rule) {
 // ---- factorial ----
 // Perl lines 756-761
 double factorial(int n) {
-    if (n <= 0) return 1.0;
-    return static_cast<double>(n) * factorial(n - 1);
+    if (n <= 1) return 1.0;
+    double result = 1.0;
+    for (int i = 2; i <= n; ++i) {
+        result *= static_cast<double>(i);
+    }
+    return result;
 }
 
 
@@ -955,6 +959,11 @@ ExpandRuleResult expandRule(
                             matchOnceScale *= ruleInstance[i].matchOnceWeight;
                         }
                     }
+                    if (!std::isfinite(childScale) || !(childScale > 0.0)) {
+                        throw std::runtime_error(
+                            "RefineRule: non-positive or non-finite child symmetry scale for rule '" +
+                            rule.getRuleName() + "'");
+                    }
                     factorMap[sid] += (parentScale / childScale) * selfWholeDelCorrection * matchOnceScale;
                 }
             }
@@ -978,6 +987,11 @@ ExpandRuleResult expandRule(
         std::sort(childOrder.begin(), childOrder.end());
         for (const auto& [idx, sid] : childOrder) {
             double factor = factorMap.count(sid) ? factorMap[sid] : 1.0;
+            if (!std::isfinite(factor)) {
+                throw std::runtime_error(
+                    "RefineRule: non-finite statistical factor for rule '" +
+                    rule.getRuleName() + "'");
+            }
             if (!ruleIsTotalRate && !rule.isAbsoluteFlux() &&
                 std::abs(factor - 1.0) > 1e-12 && idx < result.childRules.size()) {
                 auto& childRule = result.childRules[idx];

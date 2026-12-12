@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -595,9 +596,18 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
                                                fourthQuote - thirdQuote - 1);
                 for (const auto& rawToken : split(value, ',')) {
                     const auto token = trim(rawToken);
+                    if (token.empty() ||
+                        !std::all_of(token.begin(), token.end(), [](unsigned char c) {
+                            return std::isdigit(c) != 0;
+                        })) {
+                        throw std::runtime_error(
+                            "invalid or duplicate absolute-flux reaction index");
+                    }
                     std::size_t parsedLength = 0;
                     const auto index = std::stoull(token, &parsedLength);
                     if (parsedLength != token.size() || index == 0 ||
+                        index > static_cast<unsigned long long>(
+                                    std::numeric_limits<std::size_t>::max()) ||
                         !result.absoluteFluxReactionIndices.insert(
                             static_cast<std::size_t>(index)).second) {
                         throw std::runtime_error(

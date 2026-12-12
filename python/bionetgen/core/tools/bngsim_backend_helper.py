@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -45,19 +46,56 @@ class BackendHelperJob:
 
 
 def _as_number(value: Any, default: float | None = None):
-    if value is None:
+    if value is None or isinstance(value, bool):
         return default
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(number):
+        return default
+    return number
 
 
 def _as_int(value: Any, default: int | None = None):
     number = _as_number(value)
-    if number is None:
+    if number is None or not number.is_integer():
         return default
     return int(number)
+
+
+def _require_finite_number(name: str, raw: Any, default: float) -> float:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise BNGSimError(f"Invalid {name}: expected a finite number, got {raw!r}")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise BNGSimError(
+            f"Invalid {name}: expected a finite number, got {raw!r}"
+        ) from exc
+    if not math.isfinite(value):
+        raise BNGSimError(f"Invalid {name}: expected a finite number, got {raw!r}")
+    return value
+
+
+def _require_int_option(name: str, raw: Any, minimum: int) -> int:
+    if isinstance(raw, bool):
+        raise BNGSimError(
+            f"Invalid {name}: expected an integer >= {minimum}, got {raw!r}"
+        )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise BNGSimError(
+            f"Invalid {name}: expected an integer >= {minimum}, got {raw!r}"
+        ) from exc
+    if not math.isfinite(value) or not value.is_integer() or int(value) < minimum:
+        raise BNGSimError(
+            f"Invalid {name}: expected an integer >= {minimum}, got {raw!r}"
+        )
+    return int(value)
 
 
 def _parse_nf_param_flags(param: Any) -> dict[str, Any]:
@@ -155,16 +193,31 @@ def load_backend_job(payload: dict[str, Any]) -> BackendHelperJob:
 
 def direct_job_from_backend_job(job: BackendHelperJob) -> BngsimDirectJob:
     opts = dict(job.simulation_options)
-    t_start = _as_number(opts.pop("t_start", None), 0.0)
-    t_end = _as_number(opts.pop("t_end", None), 100.0)
+    t_start = _require_finite_number("t_start", opts.pop("t_start", None), 0.0)
+    t_end = _require_finite_number("t_end", opts.pop("t_end", None), 100.0)
+    if t_end < t_start:
+        raise BNGSimError(
+            f"Invalid time span: t_end ({t_end}) must be >= t_start ({t_start})"
+        )
     if job.method in NETWORK_FREE_METHODS and t_start != 0.0:
         t_end = t_end - t_start
         t_start = 0.0
     sample_times = opts.pop("sample_times", None)
-    n_points = _as_int(opts.pop("n_points", None))
-    n_steps = _as_int(opts.pop("n_steps", opts.pop("n_output_steps", None)))
+    raw_n_points = opts.pop("n_points", None)
+    raw_n_steps = opts.pop("n_steps", opts.pop("n_output_steps", None))
+    n_points = (
+        None
+        if raw_n_points is None
+        else _require_int_option("n_points", raw_n_points, 1)
+    )
+    n_steps = (
+        None if raw_n_steps is None else _require_int_option("n_steps", raw_n_steps, 0)
+    )
     if sample_times:
-        sample_times = [float(t_start)] + [float(t) for t in sample_times]
+        validated_times = [
+            _require_finite_number("sample_times entry", t, 0.0) for t in sample_times
+        ]
+        sample_times = [float(t_start)] + validated_times
         opts["sample_times"] = sample_times
         n_points = len(sample_times)
     elif n_points is None:

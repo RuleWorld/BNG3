@@ -1,12 +1,19 @@
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 
 #include "ast/Model.hpp"
+#include "ast/RefineRule.hpp"
+#include "compile/CompiledModel.hpp"
 #include "compile/Document.hpp"
 #include "io/BnglWriter.hpp"
+#include "io/NetReader.hpp"
+#include "io/XmlWriter.hpp"
 #include "parser/BNGAstVisitor.hpp"
 
 TEST_CASE("BNGL observable species-count patterns allow empty parentheses") {
@@ -616,4 +623,110 @@ simulate_ps({t_end=>10,n_steps=>100,max_prob=>0.05})
     CHECK(model->getActions().front().arguments.at("t_end") == "10");
     CHECK(model->getActions().front().arguments.at("n_steps") == "100");
     CHECK(model->getActions().front().arguments.at("max_prob") == "0.05");
+}
+
+TEST_CASE("Model::merge detects conflicting sub-femto unit scale factors") {
+    auto modelA = bng::parser::parseModel(R"BNGL(
+begin units
+  unit attoVol = 1e-18 * litre
+end units
+)BNGL");
+    auto modelB = bng::parser::parseModel(R"BNGL(
+begin units
+  unit attoVol = 5e-18 * litre
+end units
+)BNGL");
+    auto modelSame = bng::parser::parseModel(R"BNGL(
+begin units
+  unit attoVol = 1e-18 * litre
+end units
+)BNGL");
+    REQUIRE(modelA != nullptr);
+    REQUIRE(modelB != nullptr);
+    REQUIRE(modelSame != nullptr);
+
+    // 1e-18 vs 5e-18 differs by 5x; an absolute 1e-15 tolerance previously missed this.
+    CHECK_THROWS_AS(modelA->merge(*modelB), std::runtime_error);
+    // Identical sub-femto definitions must still merge cleanly.
+    CHECK_NOTHROW(modelA->merge(*modelSame));
+}
+
+TEST_CASE("Reaction filter modifiers reject negative, zero, and trailing-junk indices") {
+    const std::string baseSource = R"BNGL(
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin reaction rules
+  A() -> 0 1.0
+end reaction rules
+)BNGL";
+    for (const std::string badIdx : {"-1", "0", "1abc"}) {
+        const auto parsed = bng::parser::parseModel(baseSource);
+        REQUIRE(parsed != nullptr);
+        REQUIRE(parsed->getReactionRules().size() == 1);
+        const auto& baseRule = parsed->getReactionRules()[0];
+        bng::ast::ReactionRule badRule(
+            baseRule.getRuleName(),
+            baseRule.getLabel(),
+            baseRule.getReactants(),
+            baseRule.getProducts(),
+            baseRule.getRates(),
+            {"include_reactants(" + badIdx + ",B())"},
+            baseRule.isBidirectional(),
+            baseRule.getReactantPatterns(),
+            baseRule.getProductPatterns());
+        parsed->getReactionRules()[0] = std::move(badRule);
+
+        const bng::compile::CompiledModel compiled(*parsed);
+        CHECK_FALSE(compiled.valid());
+        CHECK_THROWS(bng::io::XmlWriter::write(*parsed));
+
+        // Verify ReactionRule::parseFilterModifiers did not install a filter at index 0
+        // (for "1abc", std::stoul previously ignored trailing "abc" and installed index 0).
+        bng::ast::SpeciesList speciesList;
+        speciesList.add(bng::ast::Species(
+            bng::ast::SpeciesGraph(parsed->getSeedSpecies()[0].getGraph()), 10.0, false));
+        bng::ast::RxnList rxnList;
+        auto state = parsed->getReactionRules()[0].createExecutionState();
+        const auto generated =
+            parsed->getReactionRules()[0].expandRule(speciesList, rxnList, 0, *state);
+        CHECK(generated == 1);
+    }
+}
+
+TEST_CASE("NetReader rejects negative BNG3AbsoluteFluxReactionIndices") {
+    const auto tmpPath =
+        std::filesystem::temp_directory_path() / "bng3_round14_neg_absflux.net";
+    {
+        std::ofstream out(tmpPath);
+        out << "setOption(\"BNG3AbsoluteFluxReactionIndices\",\"-1\")\n"
+            << "begin parameters\n  1 k 1.0\nend parameters\n"
+            << "begin species\n  1 A() 10\nend species\n"
+            << "begin reactions\n  1 1 0 k\nend reactions\n";
+    }
+    const auto result = bng::io::NetReader::parse(tmpPath);
+    std::filesystem::remove(tmpPath);
+    CHECK_FALSE(result.success);
+}
+
+TEST_CASE("BNGAstVisitor rejects negative synthetic option indices") {
+    const std::string badSeedOpt = R"BNGL(
+begin seed species
+  A() 10
+end seed species
+setOption("__bng3_unit_seed:-1","item")
+)BNGL";
+    CHECK_THROWS_AS(bng::parser::parseModel(badSeedOpt), std::runtime_error);
+}
+
+TEST_CASE("RefineRule factorial computes iteratively for small and zero inputs") {
+    CHECK(bng::ast::factorial(-3) == 1.0);
+    CHECK(bng::ast::factorial(0) == 1.0);
+    CHECK(bng::ast::factorial(1) == 1.0);
+    CHECK(bng::ast::factorial(5) == 120.0);
+    CHECK(bng::ast::factorial(10) == 3628800.0);
 }

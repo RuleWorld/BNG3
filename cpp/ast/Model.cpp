@@ -314,9 +314,14 @@ void Model::merge(Model& other) {
         if (const auto* existing = unitSystem_.find(definition.id); existing == nullptr) {
             defineUnit(definition.id, definition.expression);
         } else {
+            const double existingFactor = existing->factor;
+            const double incomingFactor = definition.unit.factor;
+            const double scale =
+                std::max(std::abs(existingFactor), std::abs(incomingFactor));
             if (existing->dimension != definition.unit.dimension ||
                 existing->baseExponents != definition.unit.baseExponents ||
-                std::abs(existing->factor - definition.unit.factor) > 1e-15) {
+                !std::isfinite(existingFactor) || !std::isfinite(incomingFactor) ||
+                std::abs(existingFactor - incomingFactor) > 1e-12 * scale) {
                 throw std::runtime_error(
                     "cannot merge conflicting unit definition '" + definition.id + "'");
             }

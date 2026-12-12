@@ -4860,6 +4860,21 @@ std::any BNGAstVisitor::visitSet_option(BNGParser::Set_optionContext* ctx) {
         constexpr std::string_view parameterPrefix = "__bng3_unit_parameter:";
         constexpr std::string_view compartmentPrefix = "__bng3_unit_compartment:";
         constexpr std::string_view seedPrefix = "__bng3_unit_seed:";
+        const auto parseStrictUnsignedIndex = [](const std::string& raw) -> std::size_t {
+            if (raw.empty() ||
+                !std::all_of(raw.begin(), raw.end(), [](unsigned char c) {
+                    return std::isdigit(c) != 0;
+                })) {
+                throw std::invalid_argument("index");
+            }
+            std::size_t consumed = 0;
+            const auto parsed = std::stoull(raw, &consumed);
+            if (consumed != raw.size() ||
+                parsed > static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max())) {
+                throw std::out_of_range("index");
+            }
+            return static_cast<std::size_t>(parsed);
+        };
         if (key.compare(0, definitionPrefix.size(), definitionPrefix) == 0) {
             currentModel_->defineUnit(key.substr(definitionPrefix.size()), value);
         } else if (key.compare(0, defaultPrefix.size(), defaultPrefix) == 0) {
@@ -4871,39 +4886,39 @@ std::any BNGAstVisitor::visitSet_option(BNGParser::Set_optionContext* ctx) {
         } else if (key.compare(0, std::string_view(kBarrierLabelOptionPrefix).size(),
                                kBarrierLabelOptionPrefix) == 0) {
             try {
-                pendingBarrierLabels_[static_cast<std::size_t>(std::stoull(
-                    key.substr(std::string_view(kBarrierLabelOptionPrefix).size())))] = value;
+                pendingBarrierLabels_[parseStrictUnsignedIndex(
+                    key.substr(std::string_view(kBarrierLabelOptionPrefix).size()))] = value;
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic barrier-pattern label annotation");
             }
         } else if (key.compare(0, std::string_view(kDrivingWorkOptionPrefix).size(),
                                kDrivingWorkOptionPrefix) == 0) {
             try {
-                pendingDrivingWork_[static_cast<std::size_t>(std::stoull(
-                    key.substr(std::string_view(kDrivingWorkOptionPrefix).size())))] = value;
+                pendingDrivingWork_[parseStrictUnsignedIndex(
+                    key.substr(std::string_view(kDrivingWorkOptionPrefix).size()))] = value;
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic driving-work annotation");
             }
         } else if (key.compare(0, kRuleMatchOnceOptionPrefix.size(),
                                kRuleMatchOnceOptionPrefix) == 0) {
             try {
-                pendingRuleMatchOnce_[static_cast<std::size_t>(std::stoull(
-                    key.substr(kRuleMatchOnceOptionPrefix.size())))] = value;
+                pendingRuleMatchOnce_[parseStrictUnsignedIndex(
+                    key.substr(kRuleMatchOnceOptionPrefix.size()))] = value;
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic rule MatchOnce annotation");
             }
         } else if (key.compare(0, kObservableMatchOnceOptionPrefix.size(),
                                kObservableMatchOnceOptionPrefix) == 0) {
             try {
-                pendingObservableMatchOnce_[static_cast<std::size_t>(std::stoull(
-                    key.substr(kObservableMatchOnceOptionPrefix.size())))] = value;
+                pendingObservableMatchOnce_[parseStrictUnsignedIndex(
+                    key.substr(kObservableMatchOnceOptionPrefix.size()))] = value;
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic observable MatchOnce annotation");
             }
         } else if (key.compare(0, seedPrefix.size(), seedPrefix) == 0) {
             try {
                 currentModel_->setSeedUnit(
-                    static_cast<std::size_t>(std::stoull(key.substr(seedPrefix.size()))), value);
+                    parseStrictUnsignedIndex(key.substr(seedPrefix.size())), value);
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic seed unit annotation");
             }

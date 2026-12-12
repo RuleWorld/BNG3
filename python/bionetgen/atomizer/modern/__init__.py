@@ -426,6 +426,34 @@ class Atomizer:
             seed_species,
         )
 
+    @staticmethod
+    def _parse_t_end_option(raw: Any) -> float:
+        if raw is None:
+            return 10.0
+        if isinstance(raw, bool):
+            raise ValueError("t_end must be a non-negative number")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("t_end must be a non-negative number") from exc
+        if math.isnan(value) or value < 0.0:
+            raise ValueError("t_end must be a non-negative number")
+        return value
+
+    @staticmethod
+    def _parse_n_steps_option(raw: Any) -> int:
+        if raw is None:
+            return 100
+        if isinstance(raw, bool):
+            raise ValueError("n_steps must be a non-negative integer")
+        try:
+            numeric = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("n_steps must be a non-negative integer") from exc
+        if not math.isfinite(numeric) or numeric < 0.0 or not numeric.is_integer():
+            raise ValueError("n_steps must be a non-negative integer")
+        return int(numeric)
+
     def atomize(
         self, sbml_string: str, source_path: Optional[Path] = None
     ) -> AtomizerResult:
@@ -460,8 +488,10 @@ class Atomizer:
                     seed_species,
                     atomize=False,
                     actions=str(self.options.get("actions", "") or ""),
-                    t_end=float(self.options.get("t_end", 10) or 10),
-                    n_steps=int(self.options.get("n_steps", 100) or 100),
+                    t_end=self._parse_t_end_option(self.options.get("t_end", 10)),
+                    n_steps=self._parse_n_steps_option(
+                        self.options.get("n_steps", 100)
+                    ),
                     replace_loc_params=bool(
                         self.options.get("replace_loc_params", True)
                     ),
@@ -521,8 +551,8 @@ class Atomizer:
                 seed_species,
                 atomize=bool(self.options.get("atomize", False)),
                 actions=str(self.options.get("actions", "") or ""),
-                t_end=float(self.options.get("t_end", 10) or 10),
-                n_steps=int(self.options.get("n_steps", 100) or 100),
+                t_end=self._parse_t_end_option(self.options.get("t_end", 10)),
+                n_steps=self._parse_n_steps_option(self.options.get("n_steps", 100)),
                 replace_loc_params=bool(self.options.get("replace_loc_params", True)),
                 native_dae_runtime=bool(self.options.get("native_dae_runtime", False)),
             )
