@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+from fractions import Fraction
 import math
 from types import SimpleNamespace
 
@@ -111,11 +113,23 @@ class TestBngsimBackendValidation:
             ({"max_step": -1.0}, "max_step"),
             ({"max_step": float("inf")}, "max_step"),
             ({"method": "ssa", "batch_size": -1}, "batch_size"),
+            ({"method": "ssa", "batch_size": float("nan")}, "batch_size"),
+            ({"method": "ssa", "batch_size": True}, "batch_size"),
             ({"method": "ssa", "max_sim_steps": -1}, "max_sim_steps"),
+            ({"method": "ssa", "max_sim_steps": float("nan")}, "max_sim_steps"),
             ({"method": "ssa", "output_step_interval": -1}, "output_step_interval"),
+            (
+                {"method": "ssa", "output_step_interval": float("nan")},
+                "output_step_interval",
+            ),
             ({"method": "ssa", "seed": True}, "seed"),
             ({"method": "ssa", "seed": False}, "seed"),
             ({"method": "ssa", "seed": np.bool_(True)}, "seed"),
+            ({"method": "ssa", "seed": np.array(True)}, "seed"),
+            ({"method": "ssa", "seed": np.array(1.5)}, "seed"),
+            ({"method": "ssa", "seed": Decimal("1.5")}, "seed"),
+            ({"method": "ssa", "seed": Fraction(3, 2)}, "seed"),
+            ({"method": "ssa", "seed": "42"}, "seed"),
             ({"method": "ssa", "seed": float("nan")}, "seed"),
             ({"method": "ssa", "seed": float("inf")}, "seed"),
             ({"method": "ssa", "seed": float("-inf")}, "seed"),
@@ -215,7 +229,15 @@ class TestBngsimBackendValidation:
                 batch_size=0,
             )
 
-        for bad_arr in (np.array([0.0, np.nan, 1.0]), np.array([1.0, 0.5])):
+        for bad_arr in (
+            np.array([0.0, np.nan, 1.0]),
+            np.array([1.0, 0.5]),
+            np.array(1.0),
+            np.zeros((2, 2)),
+            np.array([False, True]),
+            [False, True],
+            "01",
+        ):
             with pytest.raises(RuntimeError, match="sample_times"):
                 _validate_runtime_options(
                     method="ode",
@@ -364,6 +386,12 @@ class TestBngsimBackendValidation:
             dummy_model, dummy_net, method="ssa", seed=42, **common
         )
         assert captured_calls[-1]["seed"] == 42
+
+        simulate_via_python_bngsim(
+            dummy_model, dummy_net, method="ssa", seed=np.int64(42), **common  # type: ignore[arg-type]
+        )
+        assert captured_calls[-1]["seed"] == 42
+        assert type(captured_calls[-1]["seed"]) is int
 
         simulate_via_python_bngsim(
             dummy_model, dummy_net, method="psa", seed=7.0, **common  # type: ignore[arg-type]

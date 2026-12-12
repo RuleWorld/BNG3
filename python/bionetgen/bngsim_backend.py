@@ -177,7 +177,9 @@ def _parse_non_negative_int(value: Any, name: str) -> int:
         raise RuntimeError(
             f"BNGsim adapter rejected {name}: {name} must be a non-negative integer"
         )
-    if isinstance(value, (float, np.floating)):
+    if isinstance(value, (int, np.integer)):
+        val_i = int(value)
+    elif isinstance(value, (float, np.floating)):
         val_f = float(value)
         if not math.isfinite(val_f) or not val_f.is_integer():
             raise RuntimeError(
@@ -185,17 +187,50 @@ def _parse_non_negative_int(value: Any, name: str) -> int:
             )
         val_i = int(val_f)
     else:
-        try:
-            val_i = int(value)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError(
-                f"BNGsim adapter rejected {name}: {name} must be a finite non-negative integer"
-            ) from exc
+        raise RuntimeError(
+            f"BNGsim adapter rejected {name}: {name} must be a finite non-negative integer"
+        )
     if val_i < 0:
         raise RuntimeError(
             f"BNGsim adapter rejected {name}: {name} must be non-negative"
         )
     return val_i
+
+
+def _materialize_sample_times(
+    sample_times: Optional[Iterable[float]],
+) -> list[float]:
+    """Materialize an optional 1D iterable of sample times into a list of floats."""
+    if sample_times is None:
+        return []
+    if isinstance(sample_times, (str, bytes, bytearray)):
+        raise RuntimeError(
+            "BNGsim adapter rejected sample_times: sample_times must be a 1D iterable of finite numbers"
+        )
+    if isinstance(sample_times, np.ndarray):
+        if sample_times.ndim != 1 or sample_times.dtype == np.bool_:
+            raise RuntimeError(
+                "BNGsim adapter rejected sample_times: sample_times must be a 1D iterable of finite numbers"
+            )
+    try:
+        items = list(sample_times)
+    except TypeError as exc:
+        raise RuntimeError(
+            "BNGsim adapter rejected sample_times: sample_times must be a 1D iterable of finite numbers"
+        ) from exc
+    result: list[float] = []
+    for item in items:
+        if isinstance(item, (bool, np.bool_)):
+            raise RuntimeError(
+                "BNGsim adapter rejected sample_times: sample_times must contain finite numbers, not booleans"
+            )
+        try:
+            result.append(float(item))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "BNGsim adapter rejected sample_times: sample_times must contain finite numbers"
+            ) from exc
+    return result
 
 
 def _validate_runtime_options(
@@ -214,9 +249,7 @@ def _validate_runtime_options(
     psa_poplevel: float = 100.0,
 ) -> None:
     """Mirror cpp/engine/BngsimBackend.cpp fail-closed runtime option checks."""
-    sample_times_list = (
-        [float(t) for t in sample_times] if sample_times is not None else []
-    )
+    sample_times_list = _materialize_sample_times(sample_times)
     if sample_times_list:
         prev_t: float | None = None
         for t_val in sample_times_list:
@@ -254,7 +287,8 @@ def _validate_runtime_options(
                     "BNGsim adapter rejected steady_state: empty-state steady-state truncation differs; "
                     "native stops at the first non-initial output point while BNGsim returns the full algebraic-only grid"
                 )
-            if not math.isfinite(float(steady_state_tol)) or steady_state_tol <= 0.0:
+            steady_state_tol_f = float(steady_state_tol)
+            if not math.isfinite(steady_state_tol_f) or steady_state_tol_f <= 0.0:
                 raise RuntimeError(
                     "BNGsim adapter rejected steady_state_tol: a finite positive tolerance is required to match native semantics"
                 )
@@ -265,11 +299,8 @@ def _validate_runtime_options(
                     "BNGsim adapter rejected poplevel: BNGsim PSA requires finite poplevel > 1 "
                     "(use method='ssa' for exact unscaled SSA)"
                 )
-        if batch_size < 0:
-            raise RuntimeError(
-                "BNGsim adapter rejected batch_size: batch_size must be non-negative"
-            )
-        if batch_size > 0:
+        batch_size_i = _parse_non_negative_int(batch_size, "batch_size")
+        if batch_size_i > 0:
             raise RuntimeError(
                 "BNGsim backend does not support batch_size; use backend='native' or 'auto'"
             )
@@ -277,20 +308,16 @@ def _validate_runtime_options(
             raise RuntimeError(
                 "BNGsim adapter rejected stop_if: native event stop expressions are not supported"
             )
-        if max_sim_steps < 0:
-            raise RuntimeError(
-                "BNGsim adapter rejected max_sim_steps: max_sim_steps must be non-negative"
-            )
-        if max_sim_steps > 0:
+        max_sim_steps_i = _parse_non_negative_int(max_sim_steps, "max_sim_steps")
+        if max_sim_steps_i > 0:
             label = "PSA" if method == "psa" else "SSA"
             raise RuntimeError(
                 f"BNGsim adapter rejected max_sim_steps: BNGsim {label} has no reaction-event cap"
             )
-        if output_step_interval < 0:
-            raise RuntimeError(
-                "BNGsim adapter rejected output_step_interval: output_step_interval must be non-negative"
-            )
-        if output_step_interval > 0 and not sample_times_list:
+        output_step_interval_i = _parse_non_negative_int(
+            output_step_interval, "output_step_interval"
+        )
+        if output_step_interval_i > 0 and not sample_times_list:
             raise RuntimeError(
                 "BNGsim adapter rejected output_step_interval: event-indexed output is not represented by TimeSpec"
             )
@@ -308,11 +335,7 @@ def _convert_python_bngsim_result(
 ) -> dict[str, Any]:
     """Convert a LANL Python ``bngsim.Result`` into BNG3's SimResult raw dict."""
     time_arr = np.asarray(bngsim_result.time, dtype=float)
-    expected_times = (
-        [float(t) for t in expected_sample_times]
-        if expected_sample_times is not None
-        else []
-    )
+    expected_times = _materialize_sample_times(expected_sample_times)
     if expected_times and len(time_arr) != len(expected_times):
         raise RuntimeError(
             "BNGsim adapter rejected sample_times: BNGsim result length did not match requested sample_times"
@@ -388,9 +411,7 @@ def simulate_via_python_bngsim(
             "BNGsim Python bridge unavailable: BNG3 native NET exporter is missing"
         )
 
-    sample_times_list = (
-        [float(t) for t in sample_times] if sample_times is not None else []
-    )
+    sample_times_list = _materialize_sample_times(sample_times)
 
     _validate_runtime_options(
         method=method,
