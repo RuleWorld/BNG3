@@ -316,12 +316,14 @@ TEST_CASE("nfnext HybridState and CompiledHybridRule guard overflow, duplicates,
     REQUIRE_THROWS_AS(ovf_ev.fire(state), nfnext::PopulationError);
     REQUIRE(state.population(sp) == near_max);
 
-    // departicleizeEligible overflow must throw instead of wrapping uint64_t.
+    // departicleizeEligible and totalCopies overflow must throw instead of wrapping uint64_t.
     nfnext::HybridSchema hschema;
     const auto htype = hschema.hybridizableType("H", {});
     nfnext::HybridState hstate(hschema);
     hstate.setPopulation(htype, std::numeric_limits<std::uint64_t>::max());
     hstate.create(htype);
+    REQUIRE_THROWS_AS(hstate.totalCopies(htype), nfnext::PopulationError);
+    REQUIRE_THROWS_AS(hstate.observableTotal(htype), nfnext::PopulationError);
     REQUIRE_THROWS_AS(hstate.departicleizeEligible(htype), nfnext::PopulationError);
     REQUIRE(hstate.population(htype) == std::numeric_limits<std::uint64_t>::max());
 

@@ -1651,9 +1651,7 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
 
         const std::size_t c0 = result.candidates[0].size();
         const std::size_t c1 = result.candidates[1].size();
-        const double raw_prod = static_cast<double>(c0) * static_cast<double>(c1);
-        if (!std::isfinite(raw_prod) ||
-            raw_prod > static_cast<double>(std::numeric_limits<std::size_t>::max())) {
+        if (c0 != 0 && c1 > std::numeric_limits<std::size_t>::max() / c0) {
             return std::nullopt;
         }
         std::size_t invalid_pairs = 0;

@@ -296,7 +296,12 @@ public:
     }
 
     std::uint64_t totalCopies(TypeId type) const {
-        return particleCount(type) + population(type);
+        const std::uint64_t particles = particleCount(type);
+        const std::uint64_t pop = population(type);
+        if (pop > std::numeric_limits<std::uint64_t>::max() - particles) {
+            throw PopulationError("population overflow in totalCopies");
+        }
+        return particles + pop;
     }
 
     void particleize(TypeId type, std::uint64_t count) {

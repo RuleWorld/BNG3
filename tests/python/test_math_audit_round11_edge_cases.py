@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import bionetgen
+from bionetgen.atomizer.bngModel import Function as AtomizerFunction
 from bionetgen.atomizer.writer.bnglWriter import bnglFunction
 from bionetgen.core.exc import BNGSimulatorError
 from bionetgen.simulator.csimulator import CSimWrapper
@@ -83,6 +84,28 @@ def test_bngl_writer_ceil_and_floor_exact_values(
     assert _eval_bngl_expr(expr, tmp_path) == expected
 
 
+@pytest.mark.parametrize(
+    ("expr_in", "expected"),
+    [
+        ("root(2, 9)", 3.0),
+        ("root(3, 27)", 3.0),
+        ("ceil(2.0)", 2.0),
+        ("ceil(2.1)", 3.0),
+        ("ceil(-2.0)", -2.0),
+        ("floor(2.9)", 2.0),
+        ("floor(-2.1)", -3.0),
+    ],
+)
+def test_bng_model_adjust_func_def_root_ceil_floor(
+    expr_in: str, expected: float, tmp_path
+) -> None:
+    """bngModel.Function.adjust_func_def must preserve root/ceil/floor semantics."""
+    expr = AtomizerFunction().adjust_func_def(expr_in)
+    assert math.isclose(
+        _eval_bngl_expr(expr, tmp_path), expected, rel_tol=1e-12, abs_tol=1e-12
+    )
+
+
 def test_csim_wrapper_simulate_timepoint_grid_and_validation() -> None:
     """CSimWrapper.simulate must build an exact linspace grid and reject bad inputs."""
     captured: dict[str, object] = {}
@@ -105,7 +128,7 @@ def test_csim_wrapper_simulate_timepoint_grid_and_validation() -> None:
     wrapper.parameters = np.array([1.0], dtype=np.float64)
 
     with pytest.raises(RuntimeError, match="sentinel stop"):
-        wrapper.simulate(t_start=0.0, t_end=1.0, n_steps=10)
+        wrapper.simulate(t_start=0.0, t_end=1.0, n_steps=np.int64(10))
 
     tpts = captured["timepoints"]
     assert isinstance(tpts, np.ndarray)
@@ -119,6 +142,8 @@ def test_csim_wrapper_simulate_timepoint_grid_and_validation() -> None:
         {"t_start": 2.0, "t_end": 1.0, "n_steps": 5},
         {"t_start": float("nan"), "t_end": 1.0, "n_steps": 5},
         {"t_start": 0.0, "t_end": float("inf"), "n_steps": 5},
+        {"t_start": True, "t_end": 1.0, "n_steps": 5},
+        {"t_start": 0.0, "t_end": "bad", "n_steps": 5},
     ):
         with pytest.raises(BNGSimulatorError):
             wrapper.simulate(**bad_kwargs)

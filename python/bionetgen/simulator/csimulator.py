@@ -1,5 +1,6 @@
 import ctypes
 import math
+import numbers
 import numpy as np
 
 from .bngsimulator import BNGSimulator
@@ -65,8 +66,17 @@ class CSimWrapper:
         self.parameters = np.array(arr, dtype=np.float64)
 
     def simulate(self, t_start=0, t_end=100, n_steps=100):
-        t_start_f = float(t_start)
-        t_end_f = float(t_end)
+        if isinstance(t_start, bool) or isinstance(t_end, bool):
+            raise BNGSimulatorError(
+                f"t_start ({t_start!r}) and t_end ({t_end!r}) must be finite numbers"
+            )
+        try:
+            t_start_f = float(t_start)
+            t_end_f = float(t_end)
+        except (TypeError, ValueError) as exc:
+            raise BNGSimulatorError(
+                f"t_start ({t_start!r}) and t_end ({t_end!r}) must be finite numbers"
+            ) from exc
         if not (math.isfinite(t_start_f) and math.isfinite(t_end_f)):
             raise BNGSimulatorError(
                 f"t_start ({t_start}) and t_end ({t_end}) must be finite numbers"
@@ -75,11 +85,16 @@ class CSimWrapper:
             raise BNGSimulatorError(
                 f"t_end ({t_end}) must be greater than or equal to t_start ({t_start})"
             )
-        if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 1:
+        if (
+            isinstance(n_steps, bool)
+            or not isinstance(n_steps, numbers.Integral)
+            or int(n_steps) < 1
+        ):
             raise BNGSimulatorError(
                 f"n_steps must be a positive integer, got {n_steps!r}"
             )
-        timepoints = np.linspace(t_start_f, t_end_f, n_steps + 1, dtype=np.float64)
+        n_steps_i = int(n_steps)
+        timepoints = np.linspace(t_start_f, t_end_f, n_steps_i + 1, dtype=np.float64)
         ntpts = len(timepoints)
         self.result = self.return_struct.from_address(
             self.lib.simulate(
