@@ -236,8 +236,18 @@ std::string render(const compile::ResolvedExpression& e,
                   << i << "</apply>\n";
                 return o.str();
             }
+            if (*e.builtin == F::Sum) {
+                if (e.arguments.empty()) return i + "<cn>0</cn>\n";
+                if (e.arguments.size() == 1) return render(e.arguments[0], m, i, false);
+            }
+            if ((*e.builtin == F::Max || *e.builtin == F::Min) && e.arguments.empty()) {
+                throw std::invalid_argument("max/min requires at least one arg");
+            }
             auto* t = builtTag(*e.builtin);
             if (!t) throw std::invalid_argument("builtin has no faithful generic SBML mapping: " + e.operation);
+            if (e.arguments.empty()) {
+                throw std::invalid_argument("builtin requires at least one arg: " + e.operation);
+            }
             o << i << "<apply>\n" << i << "  <" << t << "/>\n";
             for (auto& a : e.arguments) o << child(a);
             o << i << "</apply>\n";

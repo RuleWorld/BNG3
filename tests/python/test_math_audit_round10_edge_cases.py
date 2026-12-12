@@ -131,8 +131,64 @@ class TestBngirTfunAndUnitEdgeCases:
         assert ce is not None
         assert ce["counter"] == "ObsA"
 
+    def test_tfun_counterexample_detects_straddling_zero_nonneg_midpoint(self) -> None:
+        # Interval [-3, 1] straddles 0 on nonneg domain [0, inf):
+        # 2 * linear([-3, 1], [0, 2]) agrees with 1 * step([-3, 1], [3, 4]) at t=0, 1, 2,
+        # but disagrees on (0, 1) at t = 1/2 (7/2 vs 3).
+        left_rate = (
+            "tfun",
+            (
+                ("time", "time"),
+                "linear",
+                ((Fraction(-3), Fraction(0)), (Fraction(1), Fraction(2))),
+            ),
+            Fraction(2),
+        )
+        right_rate = (
+            "tfun",
+            (
+                ("time", "time"),
+                "step",
+                ((Fraction(-3), Fraction(3)), (Fraction(1), Fraction(4))),
+            ),
+            Fraction(1),
+        )
+        ce = bngir._tfun_rate_counterexample(left_rate, right_rate)
+        assert ce is not None
+        assert ce["counter"] == "time"
+        assert Fraction(ce["point"]) == Fraction(1, 2)
+        assert Fraction(ce["left"]) == Fraction(7, 2)
+        assert Fraction(ce["right"]) == Fraction(3)
+
+        # Same bug in _tfun_counterexample (equal scale factors)
+        ce_same = bngir._tfun_counterexample(
+            (
+                ("time", "time"),
+                "linear",
+                ((Fraction(-3), Fraction(0)), (Fraction(1), Fraction(4))),
+            ),
+            (
+                ("time", "time"),
+                "step",
+                ((Fraction(-3), Fraction(3)), (Fraction(1), Fraction(4))),
+            ),
+        )
+        assert ce_same is not None
+        assert Fraction(ce_same["point"]) == Fraction(1, 2)
+        assert Fraction(ce_same["left"]) == Fraction(7, 2)
+        assert Fraction(ce_same["right"]) == Fraction(3)
+
     @pytest.mark.parametrize(
-        "expr", ["True", "False", "second^True", "second^100000000", "1e500*second"]
+        "expr",
+        [
+            "True",
+            "False",
+            "second^True",
+            "second^100000000",
+            "1e500*second",
+            "((2*second)^64)^64",
+            "((second)^64)^5",
+        ],
     )
     def test_parse_exact_unit_rejects_bool_nonfinite_and_huge_exponent(
         self, expr: str

@@ -837,13 +837,45 @@ TEST_CASE("ResolvedExpressionMathML handles non-finite literals, boolean coercio
     const auto xorXml = io::resolvedExpressionToMathML(xorExpr, emptyModel);
     CHECK_THAT(xorXml, Catch::Matchers::ContainsSubstring("<xor/>"));
     CHECK_THAT(xorXml, Catch::Matchers::ContainsSubstring("<piecewise>"));
+
+    // 0-arg Sum emits <cn>0</cn>, 1-arg Sum unwraps, 0-arg Max/Min throws
+    compile::ResolvedExpression sum0;
+    sum0.kind = compile::ResolvedExpressionKind::BuiltinCall;
+    sum0.builtin = compile::BuiltinFunction::Sum;
+    CHECK_THAT(io::resolvedExpressionToMathML(sum0, emptyModel),
+               Catch::Matchers::ContainsSubstring("<cn>0</cn>"));
+
+    compile::ResolvedExpression sum1;
+    sum1.kind = compile::ResolvedExpressionKind::BuiltinCall;
+    sum1.builtin = compile::BuiltinFunction::Sum;
+    sum1.arguments = {condNum};
+    const auto sum1Xml = io::resolvedExpressionToMathML(sum1, emptyModel);
+    CHECK_THAT(sum1Xml, Catch::Matchers::ContainsSubstring("<ci>x</ci>"));
+    CHECK(sum1Xml.find("<plus/>") == std::string::npos);
+
+    compile::ResolvedExpression max0;
+    max0.kind = compile::ResolvedExpressionKind::BuiltinCall;
+    max0.builtin = compile::BuiltinFunction::Max;
+    CHECK_THROWS_AS(io::resolvedExpressionToMathML(max0, emptyModel), std::invalid_argument);
 }
 
-TEST_CASE("EnergyDeltaPlan::tryArrheniusFactor avoids spurious overflow when deltaG/RT is finite") {
-    const auto plan = compile::energy::EnergyDeltaPlan::constant(1e308);
-    const auto factor = plan.tryArrheniusFactor(0, 2.0, 1e308, /*isForward=*/true);
-    REQUIRE(factor.has_value());
-    CHECK(*factor == Catch::Approx(std::exp(-2.0)).epsilon(1e-12));
+TEST_CASE("EnergyDeltaPlan::tryArrheniusFactor avoids spurious overflow and underflow") {
+    const auto planOverflowDelta = compile::energy::EnergyDeltaPlan::constant(1e308);
+    const auto factor1 = planOverflowDelta.tryArrheniusFactor(0, 2.0, 1e308, /*isForward=*/true);
+    REQUIRE(factor1.has_value());
+    CHECK(*factor1 == Catch::Approx(std::exp(-2.0)).epsilon(1e-12));
+
+    // Coefficient-dominated overflow: coeff * deltaG overflows, coeff / RT is exact
+    const auto planOverflowCoeff = compile::energy::EnergyDeltaPlan::constant(2.0);
+    const auto factor2 = planOverflowCoeff.tryArrheniusFactor(0, 1e308, 1e308, /*isForward=*/true);
+    REQUIRE(factor2.has_value());
+    CHECK(*factor2 == Catch::Approx(std::exp(-2.0)).epsilon(1e-12));
+
+    // Intermediate product underflow: coeff * deltaG underflows to 0 while deltaG / RT is finite
+    const auto planUnderflow = compile::energy::EnergyDeltaPlan::constant(1e-160);
+    const auto factor3 = planUnderflow.tryArrheniusFactor(0, 1e-160, 1e-320, /*isForward=*/true);
+    REQUIRE(factor3.has_value());
+    CHECK(*factor3 == Catch::Approx(std::exp(-1.0)).epsilon(1e-12));
 }
 
 TEST_CASE("reactantUnitConversionFactor avoids intermediate overflow and rejects non-positive sizes") {
