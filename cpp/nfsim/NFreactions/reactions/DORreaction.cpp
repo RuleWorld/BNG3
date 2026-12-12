@@ -22,6 +22,24 @@ void validateDorRateFactor(const string &rxnName, double value) {
 			"); reaction propensities must be finite and non-negative");
 	}
 }
+
+size_t pickPositiveWeightedIndex(const vector<double> &weights, double randNum) {
+	double cumulative = 0.0;
+	size_t selectedIndex = weights.size();
+	size_t lastPositiveIndex = weights.size();
+	for (size_t k = 0; k < weights.size(); ++k) {
+		const double w = weights[k];
+		if (!std::isfinite(w) || !(w > 0.0)) continue;
+		lastPositiveIndex = k;
+		cumulative += w;
+		if (randNum <= cumulative) {
+			selectedIndex = k;
+			break;
+		}
+	}
+	if (selectedIndex < weights.size()) return selectedIndex;
+	return lastPositiveIndex < weights.size() ? lastPositiveIndex : weights.size() - 1;
+}
 } // namespace
 
 
@@ -953,20 +971,21 @@ void DORRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 			msPairBuffer[1] = reps1[j];
 
 			if (transformationSet->checkMolecularity(msPairBuffer)) {
-				validPairsBuffer.push_back(make_pair(static_cast<int>(i), static_cast<int>(j)));
 				double weight = 1.0;
 				if (0 == DORreactantIndex) {
 					weight = reactantTree->getRateFactor(idx0[i]);
 				} else if (1 == DORreactantIndex) {
 					weight = reactantTree->getRateFactor(idx1[j]);
 				}
+				if (!std::isfinite(weight) || !(weight > 0.0)) continue;
+				validPairsBuffer.push_back(make_pair(static_cast<int>(i), static_cast<int>(j)));
 				validWeightsBuffer.push_back(weight);
 				totalWeight += weight;
 			}
 		}
 	}
 
-	if (validPairsBuffer.empty() || totalWeight <= 0) {
+	if (validPairsBuffer.empty() || !(totalWeight > 0.0)) {
 		pickNonDorAndDor();
 		return;
 	}
@@ -974,24 +993,7 @@ void DORRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 	// Select a valid pair weighted by the DOR tree factors. Never select a
 	// zero-weight pair even on RNG underflow or floating-point rounding.
 	double randNum = system->getRNG().random(totalWeight);
-	double cumulative = 0.0;
-	int selectedIndex = -1;
-	int lastPositiveIndex = -1;
-	for (size_t k = 0; k < validPairsBuffer.size(); ++k) {
-		const double w = validWeightsBuffer[k];
-		if (!(w > 0.0)) continue;
-		lastPositiveIndex = static_cast<int>(k);
-		cumulative += w;
-		if (randNum <= cumulative) {
-			selectedIndex = static_cast<int>(k);
-			break;
-		}
-	}
-	if (selectedIndex < 0) {
-		selectedIndex = lastPositiveIndex >= 0
-			? lastPositiveIndex
-			: static_cast<int>(validPairsBuffer.size()) - 1;
-	}
+	const size_t selectedIndex = pickPositiveWeightedIndex(validWeightsBuffer, randNum);
 
 	int i = validPairsBuffer[selectedIndex].first;
 	int j = validPairsBuffer[selectedIndex].second;
@@ -2007,25 +2009,18 @@ void EnergyRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 				msPairBuffer[1] = compactPartnerMappingSet;
 				if (!transformationSet->checkMolecularity(msPairBuffer)) continue;
 
-				validPairsBuffer.push_back(make_pair(i,j));
 				double weight = reactantTree->getRateFactor(i);
+				if (!std::isfinite(weight) || !(weight > 0.0)) continue;
+				validPairsBuffer.push_back(make_pair(i,j));
 				validWeightsBuffer.push_back(weight);
 				totalWeight += weight;
 			}
 		}
 
-		if (validPairsBuffer.empty() || totalWeight <= 0.0) return;
+		if (validPairsBuffer.empty() || !(totalWeight > 0.0)) return;
 
 		double randNum = system->getRNG().random(totalWeight);
-		double cumulative = 0.0;
-		size_t selectedIndex = validPairsBuffer.size() - 1;
-		for (size_t k=0; k<validPairsBuffer.size(); ++k) {
-			cumulative += validWeightsBuffer[k];
-			if (randNum <= cumulative) {
-				selectedIndex = k;
-				break;
-			}
-		}
+		const size_t selectedIndex = pickPositiveWeightedIndex(validWeightsBuffer, randNum);
 
 		const pair<int,int> selected = validPairsBuffer[selectedIndex];
 		mappingSet[0] = reactantTree->getMappingSetByIndex(selected.first);
@@ -2054,25 +2049,18 @@ void EnergyRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 			msPairBuffer[1] = partnerList->getMappingSetByIndex(j);
 			if (!transformationSet->checkMolecularity(msPairBuffer)) continue;
 
-			validPairsBuffer.push_back(make_pair(i,j));
 			double weight = reactantTree->getRateFactor(i);
+			if (!std::isfinite(weight) || !(weight > 0.0)) continue;
+			validPairsBuffer.push_back(make_pair(i,j));
 			validWeightsBuffer.push_back(weight);
 			totalWeight += weight;
 		}
 	}
 
-	if (validPairsBuffer.empty() || totalWeight <= 0.0) return;
+	if (validPairsBuffer.empty() || !(totalWeight > 0.0)) return;
 
 	double randNum = system->getRNG().random(totalWeight);
-	double cumulative = 0.0;
-	size_t selectedIndex = validPairsBuffer.size() - 1;
-	for (size_t k=0; k<validPairsBuffer.size(); ++k) {
-		cumulative += validWeightsBuffer[k];
-		if (randNum <= cumulative) {
-			selectedIndex = k;
-			break;
-		}
-	}
+	const size_t selectedIndex = pickPositiveWeightedIndex(validWeightsBuffer, randNum);
 
 	const pair<int,int> selected = validPairsBuffer[selectedIndex];
 	mappingSet[0] = reactantTree->getMappingSetByIndex(selected.first);
@@ -2908,44 +2896,28 @@ void DOR2RxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 			msPairBuffer[1] = reps1[j];
 
 			if (transformationSet->checkMolecularity(msPairBuffer)) {
-				validPairsBuffer.push_back(make_pair(static_cast<int>(i), static_cast<int>(j)));
 				double weight0 = (0 == DORreactantIndex1) ? reactantTree1->getRateFactor(idx0[i]) :
 				                 ((0 == DORreactantIndex2) ? reactantTree2->getRateFactor(idx0[i]) : 1.0);
 				double weight1 = (1 == DORreactantIndex1) ? reactantTree1->getRateFactor(idx1[j]) :
 				                 ((1 == DORreactantIndex2) ? reactantTree2->getRateFactor(idx1[j]) : 1.0);
 
 				double weight = weight0 * weight1;
+				if (!std::isfinite(weight) || !(weight > 0.0)) continue;
+				validPairsBuffer.push_back(make_pair(static_cast<int>(i), static_cast<int>(j)));
 				validWeightsBuffer.push_back(weight);
 				totalWeight += weight;
 			}
 		}
 	}
 
-	if (validPairsBuffer.empty() || totalWeight <= 0) {
+	if (validPairsBuffer.empty() || !(totalWeight > 0.0)) {
 		pickIndependent();
 		return;
 	}
 
 	// Never select a zero-weight pair even on RNG underflow or rounding.
 	double randNum = system->getRNG().random(totalWeight);
-	double cumulative = 0.0;
-	int selectedIndex = -1;
-	int lastPositiveIndex = -1;
-	for (size_t k = 0; k < validPairsBuffer.size(); ++k) {
-		const double w = validWeightsBuffer[k];
-		if (!(w > 0.0)) continue;
-		lastPositiveIndex = static_cast<int>(k);
-		cumulative += w;
-		if (randNum <= cumulative) {
-			selectedIndex = static_cast<int>(k);
-			break;
-		}
-	}
-	if (selectedIndex < 0) {
-		selectedIndex = lastPositiveIndex >= 0
-			? lastPositiveIndex
-			: static_cast<int>(validPairsBuffer.size()) - 1;
-	}
+	const size_t selectedIndex = pickPositiveWeightedIndex(validWeightsBuffer, randNum);
 
 	int i = validPairsBuffer[selectedIndex].first;
 	int j = validPairsBuffer[selectedIndex].second;

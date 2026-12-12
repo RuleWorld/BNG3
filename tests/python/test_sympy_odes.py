@@ -109,3 +109,76 @@ def test_unary_c_logical_not_and_numeric_symbol_conditions():
     assert float(expr_not_and.subs({x: 0, y: 3})) == pytest.approx(10.0)
     assert float(expr_not_and.subs({x: 2, y: 3})) == pytest.approx(20.0)
     assert float(expr_not_and.subs({x: 0, y: 0})) == pytest.approx(20.0)
+
+
+def test_boolean_equality_with_booleans_and_symbols():
+    import sympy
+    from bionetgen.modelapi.sympy_odes import (
+        _math_local_dict,
+        _normalize_expr,
+        _safe_parse_mex_expr,
+    )
+
+    x, y, z, t = sympy.symbols("x y z t")
+    local = {"x": x, "y": y, "z": z, **_math_local_dict(t)}
+
+    expr_bool_eq = _safe_parse_mex_expr(
+        _normalize_expr("(((x < y) && (y < z)) == ((x < y) || (y < z))) ? 10 : 20"),
+        local,
+    )
+    assert float(expr_bool_eq.subs({x: 1, y: 2, z: 3})) == pytest.approx(10.0)
+    assert float(expr_bool_eq.subs({x: 1, y: 5, z: 3})) == pytest.approx(20.0)
+
+    expr_bool_ne = _safe_parse_mex_expr(
+        _normalize_expr("(((x < y) && (y < z)) != ((x < y) || (y < z))) ? 10 : 20"),
+        local,
+    )
+    assert float(expr_bool_ne.subs({x: 1, y: 2, z: 3})) == pytest.approx(20.0)
+    assert float(expr_bool_ne.subs({x: 1, y: 5, z: 3})) == pytest.approx(10.0)
+
+    expr_not_eq = _safe_parse_mex_expr(
+        _normalize_expr("((!(x < y)) == (!(y < z))) ? 10 : 20"), local
+    )
+    assert float(expr_not_eq.subs({x: 5, y: 1, z: 0})) == pytest.approx(10.0)
+    assert float(expr_not_eq.subs({x: 1, y: 5, z: 0})) == pytest.approx(20.0)
+
+    expr_bool_sym = _safe_parse_mex_expr(
+        _normalize_expr("(((x < y) && (y < z)) == z) ? 10 : 20"), local
+    )
+    assert float(expr_bool_sym.subs({x: 0, y: 0.5, z: 1})) == pytest.approx(10.0)
+    assert float(expr_bool_sym.subs({x: 5, y: 1, z: 0})) == pytest.approx(10.0)
+    assert float(expr_bool_sym.subs({x: 0, y: 0.5, z: 2})) == pytest.approx(20.0)
+
+
+def test_unary_c_logical_not_precedence_and_arithmetic():
+    import sympy
+    from bionetgen.modelapi.sympy_odes import (
+        _math_local_dict,
+        _normalize_expr,
+        _safe_parse_mex_expr,
+    )
+
+    x, y, z, t = sympy.symbols("x y z t")
+    local = {"x": x, "y": y, "z": z, **_math_local_dict(t)}
+
+    expr_rel = _safe_parse_mex_expr(_normalize_expr("(!x < y) ? 10 : 20"), local)
+    assert float(expr_rel.subs({x: 0, y: 2})) == pytest.approx(10.0)
+    assert float(expr_rel.subs({x: 0, y: 0.5})) == pytest.approx(20.0)
+    assert float(expr_rel.subs({x: 2, y: 0.5})) == pytest.approx(10.0)
+
+    expr_arith = _safe_parse_mex_expr(
+        _normalize_expr("(!(x < y) + 1) ? 10 : 20"), local
+    )
+    assert float(expr_arith.subs({x: 1, y: 5})) == pytest.approx(10.0)
+
+    expr_sum = _safe_parse_mex_expr(_normalize_expr("((!x) + (!y)) ? 10 : 20"), local)
+    assert float(expr_sum.subs({x: 0, y: 1})) == pytest.approx(10.0)
+    assert float(expr_sum.subs({x: 1, y: 1})) == pytest.approx(20.0)
+
+    expr_outside = _safe_parse_mex_expr(_normalize_expr("1 + !(x < y)"), local)
+    assert float(expr_outside.subs({x: 1, y: 5})) == pytest.approx(1.0)
+    assert float(expr_outside.subs({x: 5, y: 1})) == pytest.approx(2.0)
+
+    expr_double_not = _safe_parse_mex_expr(_normalize_expr("(!!x) ? 10 : 20"), local)
+    assert float(expr_double_not.subs({x: 0})) == pytest.approx(20.0)
+    assert float(expr_double_not.subs({x: 5})) == pytest.approx(10.0)
