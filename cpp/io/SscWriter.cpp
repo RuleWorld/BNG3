@@ -21,6 +21,15 @@
 namespace bng::io {
 
 namespace {
+bool isValidSscIdentifier(const std::string& name) {
+    if (name.empty()) return false;
+    const unsigned char first = static_cast<unsigned char>(name[0]);
+    if (std::isalpha(first) == 0 && first != '_') return false;
+    return std::all_of(name.begin() + 1, name.end(), [](unsigned char c) {
+        return std::isalnum(c) != 0 || c == '_';
+    });
+}
+
 std::string sanitizeLineComment(std::string text) {
     for (char& ch : text) {
         if (ch == '\r' || ch == '\n') ch = ' ';
@@ -36,6 +45,15 @@ std::string SscWriter::writeConfig(const ast::Model& model) {
     out << "# SSC cfg file for model " << sanitizeLineComment(model.getModelName())
         << " created by BioNetGen\n";
     for (const auto& param : model.getParameters().all()) {
+        if (model.getParameters().isTimeDependent(param.getName())) {
+            throw std::runtime_error(
+                "SSC export does not support time-dependent parameter '" +
+                param.getName() + "'");
+        }
+        if (!isValidSscIdentifier(param.getName())) {
+            throw std::runtime_error(
+                "SSC export: invalid parameter identifier '" + param.getName() + "'");
+        }
         out << "const " << param.getName() << " = "
             << std::setprecision(15) << param.getValue() << ";\n";
     }
@@ -57,6 +75,15 @@ std::string SscWriter::write(const ast::Model& model, const engine::GeneratedNet
     std::vector<std::string> paramNames;
     std::vector<double> paramValues;
     for (const auto& param : model.getParameters().all()) {
+        if (model.getParameters().isTimeDependent(param.getName())) {
+            throw std::runtime_error(
+                "SSC export does not support time-dependent parameter '" +
+                param.getName() + "'");
+        }
+        if (!isValidSscIdentifier(param.getName())) {
+            throw std::runtime_error(
+                "SSC export: invalid parameter identifier '" + param.getName() + "'");
+        }
         paramNames.push_back(param.getName());
         paramValues.push_back(param.getValue());
     }
@@ -131,6 +158,10 @@ std::string SscWriter::write(const ast::Model& model, const engine::GeneratedNet
     out << "// Reactions\n";
     for (std::size_t r = 0; r < nRxns; ++r) {
         const auto& rxn = network.reactions.all()[r];
+        if (NetWriter::dynamicUnitConversionExpression(rxn, model, network).has_value()) {
+            throw std::runtime_error(
+                "SSC export does not support dynamic compartment volumes");
+        }
         const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
         const auto spec = detail::lowerParticleReaction(
             rxn, model, network, unitFactor, "SSC");

@@ -21,6 +21,8 @@ bool patternMatchesSpecies(const BNGcore::PatternGraph& pattern,
                            const BNGcore::PatternGraph& species);
 
 std::size_t countPatternMatches(const ast::SpeciesGraph& pattern,
+                                const ast::SpeciesGraph& species);
+std::size_t countPatternMatches(const ast::SpeciesGraph& pattern,
                                 const BNGcore::PatternGraph& speciesGraph);
 std::size_t countPatternMatches(const BNGcore::PatternGraph& pattern,
                                 const BNGcore::PatternGraph& speciesGraph);
@@ -34,5 +36,7 @@ std::size_t countPatternMatchesForScopedMolecule(
     const ast::SpeciesGraph& pattern,
     const BNGcore::PatternGraph& speciesGraph,
     const BNGcore::Node* scopedMolecule);
+
+std::size_t countExactPatternAutomorphisms(const BNGcore::PatternGraph& pattern);
 
 } // namespace bng::core

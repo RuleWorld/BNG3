@@ -22,12 +22,23 @@
 #include "compile/CompiledModel.hpp"
 #include "compile/CompiledRateLaw.hpp"
 #include "compile/TotalRate.hpp"
+#include "compile/UnitAnalysis.hpp"
 #include "io/NetWriter.hpp"
 #include "io/TfunReader.hpp"
 
 namespace bng::engine {
 
 namespace {
+
+bool isResultFunction(const std::string& name) {
+    return !name.empty() && name.front() != '_' &&
+           name.rfind("__assign_rule__", 0) != 0 &&
+           name.rfind("__rate_rule_in_", 0) != 0 &&
+           name.rfind("__rate_rule_out_", 0) != 0 &&
+           name.rfind("__rate_rule__", 0) != 0 &&
+           name.rfind("__rate_rule_pos__", 0) != 0 &&
+           name.rfind("__rate_rule_neg__", 0) != 0;
+}
 
 double evaluateRateString(const std::string& rateStr,
                           const std::function<double(const std::string&)>& resolve) {
@@ -40,6 +51,101 @@ std::string stripPlaLocalTag(std::string rateLaw) {
         rateLaw.erase(localPos);
     }
     return rateLaw;
+}
+
+bool exprContainsUnsupportedPlaTypedRateLaw(const ast::Expression& expr) {
+    if (expr.kind() == ast::ExpressionKind::Function) {
+        std::string lo = expr.name();
+        std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (lo == "sat" || lo == "mm" || lo == "hill") {
+            return true;
+        }
+    }
+    for (const auto& arg : expr.args()) {
+        if (exprContainsUnsupportedPlaTypedRateLaw(arg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::filesystem::path resolveConfinedPlaTfunPath(
+    const std::string& rawPathStr,
+    const std::filesystem::path& sourceDir) {
+    if (rawPathStr.empty()) {
+        throw std::runtime_error("PLA tfun: input path must not be empty");
+    }
+    const std::filesystem::path rawPath(rawPathStr);
+    if (sourceDir.empty()) {
+        return rawPath;
+    }
+    std::error_code baseEc;
+    auto canonicalBase = std::filesystem::weakly_canonical(sourceDir, baseEc);
+    if (baseEc || canonicalBase.empty()) {
+        canonicalBase = std::filesystem::absolute(sourceDir, baseEc).lexically_normal();
+    }
+    const std::filesystem::path combined = rawPath.is_absolute()
+        ? rawPath.lexically_normal()
+        : (canonicalBase / rawPath).lexically_normal();
+    const auto isValidRel = [](const std::filesystem::path& rel) {
+        if (rel.empty() || rel.is_absolute()) return false;
+        const auto first = *rel.begin();
+        return first != ".." && first != ".";
+    };
+    const auto lexRel = combined.lexically_relative(canonicalBase);
+    if (!isValidRel(lexRel)) {
+        throw std::runtime_error(
+            "PLA tfun: input path '" + rawPathStr +
+            "' escapes model directory '" + sourceDir.string() + "'");
+    }
+    std::filesystem::path probe = canonicalBase;
+    for (const auto& part : lexRel) {
+        probe /= part;
+        int hops = 0;
+        for (; hops < 16; ++hops) {
+            std::error_code symEc;
+            const auto st = std::filesystem::symlink_status(probe, symEc);
+            if (symEc || !std::filesystem::is_symlink(st)) break;
+            auto linkTarget = std::filesystem::read_symlink(probe, symEc);
+            if (symEc) {
+                throw std::runtime_error(
+                    "PLA tfun: input path '" + rawPathStr +
+                    "' contains unreadable symlink inside '" + sourceDir.string() + "'");
+            }
+            if (!linkTarget.is_absolute()) {
+                linkTarget = probe.parent_path() / linkTarget;
+            }
+            std::error_code targetEc;
+            auto resolvedLink = std::filesystem::weakly_canonical(linkTarget, targetEc);
+            if (targetEc || resolvedLink.empty()) {
+                resolvedLink = linkTarget.lexically_normal();
+            }
+            const auto linkRel = resolvedLink.lexically_relative(canonicalBase);
+            if (linkRel.empty() || linkRel.is_absolute() || *linkRel.begin() == "..") {
+                throw std::runtime_error(
+                    "PLA tfun: input path '" + rawPathStr +
+                    "' escapes model directory '" + sourceDir.string() + "' via symlink");
+            }
+            probe = resolvedLink;
+        }
+        if (hops == 16) {
+            throw std::runtime_error(
+                "PLA tfun: input path '" + rawPathStr + "' exceeds symlink depth limit");
+        }
+    }
+    std::error_code targetEc;
+    auto canonicalTarget = std::filesystem::weakly_canonical(combined, targetEc);
+    if (!targetEc && !canonicalTarget.empty()) {
+        const auto canonRel = canonicalTarget.lexically_relative(canonicalBase);
+        if (!isValidRel(canonRel)) {
+            throw std::runtime_error(
+                "PLA tfun: input path '" + rawPathStr +
+                "' escapes model directory '" + sourceDir.string() + "' via symlink");
+        }
+    }
+    return combined;
 }
 
 bool isUnsupportedPlaTypedRateLaw(const std::string& rawRateLaw) {
@@ -190,11 +296,8 @@ ast::Expression materializePlaTfunExpression(const ast::Expression& expr,
             }
             auto counter = materializePlaTfunExpression(expr.args().front(), sourceDir);
             if (!expr.tableFilePath().empty()) {
-                const std::filesystem::path rawPath(expr.tableFilePath());
                 const std::filesystem::path resolvedPath =
-                    (rawPath.is_absolute() || sourceDir.empty())
-                        ? rawPath
-                        : (sourceDir / rawPath);
+                    resolveConfinedPlaTfunPath(expr.tableFilePath(), sourceDir);
                 auto table = bng::io::TfunReader::read(resolvedPath.string());
                 return ast::Expression::tableFunction(
                     std::move(table.times),
@@ -267,7 +370,9 @@ std::vector<double> plaOutputTimes(const OdeOptions& opts) {
     std::vector<double> times;
     times.reserve(opts.nSteps + 1);
     for (std::size_t step = 0; step <= opts.nSteps; ++step) {
-        times.push_back(opts.tStart + static_cast<double>(step) * dt);
+        times.push_back(step == opts.nSteps
+                            ? opts.tEnd
+                            : (opts.tStart + static_cast<double>(step) * dt));
     }
     return times;
 }
@@ -418,6 +523,12 @@ PlaSimulator::PlaSimulator(const ast::Model& model, const GeneratedNetwork& netw
     if (model_.getEventFormatVersion().has_value()) {
         throw std::runtime_error(ast::kUnsupportedEventExecutionMessage);
     }
+    if (bng::compile::unitMode(model_) != bng::compile::UnitMode::Off) {
+        const double scale = bng::compile::timeUnitToSeconds(model_);
+        if (std::isfinite(scale) && scale > 0.0) {
+            modelTimeScale_ = scale;
+        }
+    }
     compile();
     compileGroups();
 }
@@ -458,6 +569,32 @@ void PlaSimulator::compile() {
     obsNames.reserve(model_.getObservables().size());
     for (const auto& obs : model_.getObservables()) {
         obsNames.insert(obs.getName());
+    }
+
+    for (const auto& comp : model_.getCompartments()) {
+        bool isDynamic = comp.isVolumeTimeDependent();
+        if (!isDynamic && comp.getVolumeExpression().has_value()) {
+            const auto& volExpr = *comp.getVolumeExpression();
+            if (plaExprDependsOnTime(volExpr, model_, fnEval, tIsUserSymbol_)) {
+                isDynamic = true;
+            } else {
+                try {
+                    const auto expanded = fnEval.expandFunctions(volExpr);
+                    if (plaExprUsesObservableImpl(expanded, obsNames)) {
+                        isDynamic = true;
+                    }
+                } catch (const std::exception&) {
+                    if (plaExprUsesObservableImpl(volExpr, obsNames)) {
+                        isDynamic = true;
+                    }
+                }
+            }
+        }
+        if (isDynamic) {
+            throw std::runtime_error(
+                "PLA does not support dynamic (time- or state-dependent) compartment volumes ('" +
+                comp.getName() + "'); failing closed.");
+        }
     }
 
     // Build per-reaction derived rate maps from NetWriter (Arrhenius, scoped
@@ -575,12 +712,20 @@ void PlaSimulator::compile() {
             }
 
             if (parsedRate.has_value()) {
+                if (exprContainsUnsupportedPlaTypedRateLaw(*parsedRate)) {
+                    throw std::runtime_error(
+                        "PLA does not support Sat/MM/Hill rate laws; failing closed.");
+                }
                 if (plaExprDependsOnTime(*parsedRate, model_, fnEval, tIsUserSymbol_)) {
                     throw std::runtime_error(
                         "PLA does not support explicitly time-dependent rate laws");
                 }
                 const auto expanded = materializePlaTfunExpression(
                     fnEval.expandFunctions(*parsedRate), sourceDir_);
+                if (exprContainsUnsupportedPlaTypedRateLaw(expanded)) {
+                    throw std::runtime_error(
+                        "PLA does not support Sat/MM/Hill rate laws; failing closed.");
+                }
                 if (plaExprUsesObservableImpl(expanded, obsNames)) {
                     crxn.usesObservables = true;
                     crxn.functionalExpr = expanded;
@@ -720,10 +865,17 @@ double PlaSimulator::computePropensity(const CompiledReaction& rxn, const std::v
             std::count(rxn.reactantIndices.begin(),
                        rxn.reactantIndices.begin() + static_cast<std::ptrdiff_t>(i),
                        idx));
-        prop *= std::max(0.0, state[idx] - offset);
+        const double eff = state[idx] - offset;
+        if (!std::isfinite(eff)) {
+            throw std::runtime_error("PLA produced a non-finite reaction propensity");
+        }
+        prop *= (eff < 0.0) ? 0.0 : eff;
     }
 
-    return std::max(0.0, prop);
+    if (!std::isfinite(prop)) {
+        throw std::runtime_error("PLA produced a non-finite reaction propensity");
+    }
+    return (prop < 0.0) ? 0.0 : prop;
 }
 
 void PlaSimulator::computeAllPropensities(const std::vector<double>& state, std::vector<double>& a) const {
@@ -801,7 +953,7 @@ std::vector<RxnClass> PlaSimulator::classifyReactions(const std::vector<double>&
 
 void PlaSimulator::fireReactionsEuler(std::vector<double>& state, const std::vector<double>& a,
                                        const std::vector<RxnClass>& classes, double tau,
-                                       std::mt19937& rng) const {
+                                       std::mt19937_64& rng) const {
     std::normal_distribution<double> normal01(0.0, 1.0);
     for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
         if (a[r] <= 0.0 || classes[r] == RxnClass::ExactStochastic) continue;
@@ -924,8 +1076,26 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
     const std::vector<double> targetTimes = plaOutputTimes(opts);
     const double tStart = opts.tStart;
     const double tEnd = opts.tEnd;
-    const double minTauFloor = 1e-15 * std::max(1.0, std::abs(tEnd - tStart));
-    const double maxPostTau = std::max(std::abs(tEnd - tStart), 1.0);
+    const double totalSpan = tEnd - tStart;
+    std::vector<double> targetElapsed;
+    targetElapsed.reserve(targetTimes.size());
+    if (!opts.sampleTimes.empty()) {
+        for (const double sampleTime : targetTimes) {
+            targetElapsed.push_back(sampleTime - tStart);
+        }
+    } else if (totalSpan == 0.0) {
+        targetElapsed.push_back(0.0);
+    } else {
+        for (std::size_t step = 0; step <= opts.nSteps; ++step) {
+            targetElapsed.push_back(
+                step == opts.nSteps
+                    ? totalSpan
+                    : totalSpan * (static_cast<double>(step) /
+                                   static_cast<double>(opts.nSteps)));
+        }
+    }
+    const double minTauFloor = 1e-15 * std::max(1.0, std::abs(totalSpan));
+    const double maxPostTau = std::max(std::abs(totalSpan), 1.0);
     const bool useEpsPostcheck =
         config.checkType == PlaConfig::CheckType::PreEps ||
         config.checkType == PlaConfig::CheckType::PostEps;
@@ -949,6 +1119,18 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         }
     }
 
+    std::vector<std::optional<ast::Expression>> resultFunctions;
+    for (const auto& fn : model_.getFunctions()) {
+        if (fn.getArgs().empty() && isResultFunction(fn.getName())) {
+            try {
+                resultFunctions.push_back(materializePlaTfunExpression(
+                    fnEval.expandFunctions(fn.getExpression()), sourceDir_));
+            } catch (const std::exception&) {
+                resultFunctions.push_back(std::nullopt);
+            }
+        }
+    }
+
     bool hasFunctional = false;
     for (const auto& crxn : compiledRxns_) {
         if (crxn.usesObservables) {
@@ -959,14 +1141,14 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
 
     std::unordered_map<std::string, std::size_t> obsNameToIndex;
     std::vector<double> currentObs(compiledGroups_.size(), 0.0);
-    if (hasFunctional || stopIfExpr.has_value()) {
+    if (hasFunctional || stopIfExpr.has_value() || !resultFunctions.empty()) {
         obsNameToIndex.reserve(compiledGroups_.size());
         for (std::size_t g = 0; g < compiledGroups_.size(); ++g) {
             obsNameToIndex.emplace(compiledGroups_[g].name, g);
         }
     }
 
-    double evalTime = tStart;
+    double evalTime = tStart / modelTimeScale_;
     const auto dynResolver = [&](const std::string& name) -> double {
         if (name == "time" || (name == "t" && !tIsUserSymbol_)) {
             return evalTime;
@@ -975,15 +1157,39 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         if (obsIt != obsNameToIndex.end()) {
             return currentObs[obsIt->second];
         }
-        return model_.getParameters().evaluate(name);
+        return model_.getParameters().evaluate(name, evalTime);
+    };
+
+    auto populateResultFunctions = [&](OdeResult& out) {
+        out.functions.resize(out.timePoints.size());
+        if (resultFunctions.empty()) return;
+        for (std::size_t step = 0; step < out.timePoints.size(); ++step) {
+            currentObs = out.observables[step];
+            evalTime = out.timePoints[step] / modelTimeScale_;
+            auto& fnValues = out.functions[step];
+            fnValues.clear();
+            fnValues.reserve(resultFunctions.size());
+            for (const auto& fnExpr : resultFunctions) {
+                if (!fnExpr.has_value()) {
+                    fnValues.push_back(0.0);
+                    continue;
+                }
+                try {
+                    fnValues.push_back(fnEval.evaluate(*fnExpr, dynResolver, evalTime));
+                } catch (const std::exception&) {
+                    fnValues.push_back(0.0);
+                }
+            }
+        }
     };
 
     auto stopConditionMet = [&](double checkTime, const std::vector<double>& currentState) -> bool {
         if (!stopIfExpr.has_value()) return false;
         updateObservables(currentState, currentObs);
-        evalTime = checkTime;
+        evalTime = checkTime / modelTimeScale_;
         try {
-            return fnEval.evaluate(*stopIfExpr, dynResolver, checkTime) != 0.0;
+            const double value = fnEval.evaluate(*stopIfExpr, dynResolver, evalTime);
+            return value != 0.0 && !std::isnan(value);
         } catch (const std::exception& error) {
             throw std::runtime_error(
                 "Failed to evaluate stop_if expression '" +
@@ -1022,20 +1228,37 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     std::count(rxn.reactantIndices.begin(),
                                rxn.reactantIndices.begin() + static_cast<std::ptrdiff_t>(i),
                                idx));
-                prop *= std::max(0.0, currentState[idx] - offset);
+                const double eff = currentState[idx] - offset;
+                if (!std::isfinite(eff)) {
+                    throw std::runtime_error("PLA produced a non-finite reaction propensity");
+                }
+                prop *= (eff < 0.0) ? 0.0 : eff;
             }
-            aOut[r] = std::max(0.0, prop);
+            if (!std::isfinite(prop)) {
+                throw std::runtime_error("PLA produced a non-finite reaction propensity");
+            }
+            aOut[r] = (prop < 0.0) ? 0.0 : prop;
         }
     };
 
-    // Initialize state
+    // Initialize state preserving exact (possibly fractional) species amounts
+    // for hybrid Langevin/Deterministic leaps and ODE->PLA continuations.
     std::vector<double> state(nSpecies_);
     for (std::size_t i = 0; i < nSpecies_; ++i) {
         state[i] = network_.species.get(i).getAmount();
     }
 
-    // Random number generator
-    std::mt19937 rng(opts.seed > 0 ? opts.seed : std::random_device{}());
+    // Random number generator: persist and resume via SimulationSession across
+    // continue=>1 phases when no explicit new seed is supplied.
+    auto session = network_.snapshotSimulationSession();
+    std::mt19937_64 rng;
+    if (opts.continueSimulation && opts.seed == 0 && session.rngInitialized) {
+        rng = session.rng;
+    } else if (opts.seed > 0) {
+        rng.seed(static_cast<std::mt19937_64::result_type>(opts.seed));
+    } else {
+        rng.seed(static_cast<std::mt19937_64::result_type>(std::random_device{}()));
+    }
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     std::normal_distribution<double> normal01(0.0, 1.0);
 
@@ -1049,6 +1272,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
 
     auto applySingleReaction = [&](std::vector<double>& st, std::size_t rxnIdx) {
         if (rxnIdx >= compiledRxns_.size()) return;
+        constexpr double kMaxExactFloat64Int = 9007199254740992.0;  // 2^53
         double extent = 1.0;
         for (const auto& [idx, coeff] : compiledRxns_[rxnIdx].stoich) {
             if (!fixedSpecies_[idx] && coeff < 0) {
@@ -1062,6 +1286,11 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         if (extent <= 0.0) return;
         for (const auto& [idx, coeff] : compiledRxns_[rxnIdx].stoich) {
             if (!fixedSpecies_[idx]) {
+                if (std::abs(st[idx]) >= kMaxExactFloat64Int) {
+                    throw std::runtime_error(
+                        "PLA exact-stochastic population exceeds exact float64 integer "
+                        "precision (2^53); cannot apply unit firing without stagnation");
+                }
                 st[idx] += static_cast<double>(coeff) * extent;
                 if (st[idx] < 0.0 && st[idx] > -1e-12) {
                     st[idx] = 0.0;
@@ -1377,24 +1606,58 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
     std::vector<double> firings(compiledRxns_.size(), 0.0);
     std::vector<bool> alreadyES(compiledRxns_.size(), false);
 
-    double t = tStart;
+    // Advance the simulation clock in elapsed coordinates relative to tStart
+    // so large absolute clock origins (e.g. t_start = 1e16) never lose
+    // floating-point resolution on waiting times, leaps, or output intervals.
+    double elapsed = 0.0;
     bool systemInactive = false;
     bool hitStopCondition = false;
     double postTau = 0.0;
     bool hasPostTau = false;
+    std::size_t plaStepCount = 0;
+    std::size_t stagnantTimeSteps = 0;
+    std::size_t stagnantProgressWindows = 0;
+    double lastProgressCheckElapsed = 0.0;
+    auto checkPlaProgress = [&](double prevElapsed, double newElapsed) {
+        ++plaStepCount;
+        if (newElapsed <= prevElapsed) {
+            if (++stagnantTimeSteps >= 1024) {
+                throw std::runtime_error(
+                    "PLA time stagnation detected: step size is below floating-point "
+                    "clock precision");
+            }
+        } else {
+            stagnantTimeSteps = 0;
+        }
+        if ((plaStepCount % 100000) == 0) {
+            const double progress = newElapsed - lastProgressCheckElapsed;
+            lastProgressCheckElapsed = newElapsed;
+            if (progress <= 0.0 || (totalSpan > 0.0 && progress < totalSpan * 1e-12)) {
+                if (++stagnantProgressWindows >= 10) {
+                    throw std::runtime_error(
+                        "PLA progress stagnation detected: elapsed time advance is "
+                        "negligible relative to simulation horizon");
+                }
+            } else {
+                stagnantProgressWindows = 0;
+            }
+        }
+    };
 
-    if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
-        result.timePoints.push_back(t);
+    if (stopIfExpr.has_value() && stopConditionMet(tStart, state)) {
+        result.timePoints.push_back(tStart);
         result.concentrations.push_back(state);
         updateObservables(state, obsValues);
         result.observables.push_back(obsValues);
+        populateResultFunctions(result);
         return result;
     }
 
     for (std::size_t outIdx = 0; outIdx < targetTimes.size(); ++outIdx) {
         const double nextOutputTime = targetTimes[outIdx];
+        const double nextOutputElapsed = targetElapsed[outIdx];
 
-        while (!systemInactive && !hitStopCondition && t < nextOutputTime) {
+        while (!systemInactive && !hitStopCondition && elapsed < nextOutputElapsed) {
             computeStepPropensities(state, a);
 
             const double a0 = computeTotalPropensity(a);
@@ -1403,22 +1666,30 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             }
             if (a0 <= 0.0) {
                 systemInactive = true;
-                t = tEnd;
+                elapsed = totalSpan;
                 break;
             }
 
-            const double maxTau = nextOutputTime - t;
+            const double maxTau = nextOutputElapsed - elapsed;
             double trialTau = 0.0;
             if (config.fixedTau > 0.0) {
                 trialTau = config.fixedTau;
             } else if (usePostAdaptiveTau && hasPostTau) {
                 trialTau = postTau;
+                if (config.checkType == PlaConfig::CheckType::PostNeg) {
+                    // Cap post-neg adaptive step by the eps-based leap bound so
+                    // growth systems cannot grow postTau unboundedly to the output interval.
+                    const double epsTau = computeTau(state, a, config);
+                    if (std::isfinite(epsTau) && epsTau > 0.0) {
+                        trialTau = std::min(trialTau, epsTau);
+                    }
+                }
             } else {
                 trialTau = computeTau(state, a, config);
             }
             if (!std::isfinite(trialTau) || trialTau <= 0.0) {
                 systemInactive = true;
-                t = tEnd;
+                elapsed = totalSpan;
                 break;
             }
 
@@ -1440,12 +1711,14 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     ? stepExactSsa(state, a, a0, maxTau, dtTaken)
                     : stepExactMnrm(state, a, maxTau, dtTaken);
                 if (!fired) {
-                    t = nextOutputTime;
+                    elapsed = nextOutputElapsed;
                     break;
                 }
-                t += dtTaken;
+                const double prevElapsed = elapsed;
+                elapsed += dtTaken;
+                checkPlaProgress(prevElapsed, elapsed);
                 hasPostTau = false;
-                if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
+                if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
                     hitStopCondition = true;
                     break;
                 }
@@ -1502,9 +1775,11 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                         }
                     }
                     applySingleReaction(state, esRxn);
-                    t += tau;
+                    const double prevElapsed = elapsed;
+                    elapsed += tau;
+                    checkPlaProgress(prevElapsed, elapsed);
                     hasPostTau = false;
-                    if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
+                    if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
                         hitStopCondition = true;
                         break;
                     }
@@ -1515,7 +1790,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                         consumeNoFiringInterval(r, a[r] * maxTau);
                     }
                 }
-                t = nextOutputTime;
+                elapsed = nextOutputElapsed;
                 break;
             }
 
@@ -1585,12 +1860,14 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     ? stepExactSsa(state, a, a0, maxTau, dtTaken)
                     : stepExactMnrm(state, a, maxTau, dtTaken);
                 if (!fired) {
-                    t = nextOutputTime;
+                    elapsed = nextOutputElapsed;
                     break;
                 }
-                t += dtTaken;
+                const double prevElapsed = elapsed;
+                elapsed += dtTaken;
+                checkPlaProgress(prevElapsed, elapsed);
                 hasPostTau = false;
-                if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
+                if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
                     hitStopCondition = true;
                     break;
                 }
@@ -1629,14 +1906,16 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             }
 
             clampNegatives(state);
-            t += tau;
-            if (stopIfExpr.has_value() && stopConditionMet(t, state)) {
+            const double prevElapsed = elapsed;
+            elapsed += tau;
+            checkPlaProgress(prevElapsed, elapsed);
+            if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
                 hitStopCondition = true;
                 break;
             }
         }
 
-        const double recordTime = hitStopCondition ? t : nextOutputTime;
+        const double recordTime = hitStopCondition ? (tStart + elapsed) : nextOutputTime;
         result.timePoints.push_back(recordTime);
         result.concentrations.push_back(state);
         updateObservables(state, obsValues);
@@ -1651,6 +1930,10 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         }
     }
 
+    populateResultFunctions(result);
+    session.rng = rng;
+    session.rngInitialized = true;
+    network_.replaceSimulationSession(std::move(session));
     return result;
 }
 

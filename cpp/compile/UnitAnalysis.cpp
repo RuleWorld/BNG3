@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "CompiledModel.hpp"
 #include "ast/Model.hpp"
 
 namespace bng::compile {
@@ -28,6 +29,24 @@ std::string stripQuotes(std::string value) {
         return value.substr(1, value.size() - 2);
     }
     return value;
+}
+
+std::string trimWhitespace(std::string value) {
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+std::optional<double> parseNumericLiteral(const std::string& text) {
+    if (text.empty()) return std::nullopt;
+    try {
+        std::size_t consumed = 0;
+        const double value = std::stod(text, &consumed);
+        if (consumed == text.size()) return value;
+    } catch (...) {
+    }
+    return std::nullopt;
 }
 
 void addUnitDiagnostic(std::vector<Diagnostic>& diagnostics, Severity severity,
@@ -64,15 +83,12 @@ class Analyzer {
 public:
     Analyzer(const ast::Model& model, UnitAnalysisResult& result)
         : model_(model), result_(result) {
-        const auto found = model_.getOptions().find("NumberPerQuantityUnit");
-        if (found != model_.getOptions().end()) {
-            try {
-                context_.numberPerQuantityUnit =
-                    std::stod(stripQuotes(found->second));
-            } catch (...) {
-                addUnitDiagnostic(result_.diagnostics, Severity::Error, "model",
-                                  "NumberPerQuantityUnit must be numeric");
-            }
+        std::string npqError;
+        const auto resolved = resolveNumberPerQuantityUnit(model_, &npqError);
+        if (resolved.has_value()) {
+            context_.numberPerQuantityUnit = *resolved;
+        } else if (!npqError.empty()) {
+            addUnitDiagnostic(result_.diagnostics, Severity::Error, "model", npqError);
         }
     }
 
@@ -112,6 +128,18 @@ public:
             }
         }
 
+        for (const auto& function : model_.getFunctions()) {
+            if (function.getArgs().empty()) {
+                auto inferred = userFunctionUnit(function.getName());
+                if (inferred.unit.has_value()) {
+                    result_.inferredExpressions[function.getName() + "()"] = *inferred.unit;
+                }
+            } else {
+                // Validate dimensional consistency inside parameterized function bodies.
+                (void)expressionUnit(function.getExpression(), function.getName());
+            }
+        }
+
         for (const auto& compartment : model_.getCompartments()) {
             if (!compartment.hasUnit()) continue;
             const auto& dim = compartment.getUnit()->dimension;
@@ -131,6 +159,10 @@ public:
                                   "compartment size must have " + expectedKind + " dimensions");
             }
         }
+        const auto isValidSeedQuantityDimension = [](const units::Dimension& dimension) {
+            return dimension.substance == 1 && dimension.time == 0 &&
+                   dimension.length <= 0 && dimension.length >= -3;
+        };
         for (const auto& seed : model_.getSeedSpecies()) {
             const auto inferred = expressionUnit(seed.getAmount(), seed.getPattern());
             if (seed.hasUnit()) {
@@ -138,6 +170,10 @@ public:
                 if (dimension.substance == 0) {
                     addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
                                       "seed species quantity must have substance dimensions");
+                } else if (!isValidSeedQuantityDimension(dimension)) {
+                    addUnitDiagnostic(
+                        result_.diagnostics, Severity::Error, seed.getPattern(),
+                        "seed species quantity must have substance amount or concentration dimensions");
                 } else if (inferred.unit.has_value() && inferred.hasKnownOperand) {
                     const auto conversion = units::conversionFactor(
                         *inferred.unit, *seed.getUnit(), context_);
@@ -146,12 +182,22 @@ public:
                                           "declared seed unit '" + seed.getUnitName() +
                                           "' is incompatible with the inferred expression unit: " +
                                           conversion.error);
+                    } else if (std::abs(*conversion.factor - 1.0) > 1e-12) {
+                        addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
+                                          "declared seed unit '" + seed.getUnitName() +
+                                          "' has a different scale from the inferred expression unit '" +
+                                          units::formatUnit(*inferred.unit) + "'");
                     }
                 }
             } else if (inferred.unit.has_value() && inferred.hasKnownOperand) {
-                if (inferred.unit->dimension.substance == 0) {
+                const auto& dimension = inferred.unit->dimension;
+                if (dimension.substance == 0) {
                     addUnitDiagnostic(result_.diagnostics, Severity::Error, seed.getPattern(),
                                       "seed species quantity must have substance dimensions");
+                } else if (!isValidSeedQuantityDimension(dimension)) {
+                    addUnitDiagnostic(
+                        result_.diagnostics, Severity::Error, seed.getPattern(),
+                        "seed species quantity must have substance amount or concentration dimensions");
                 } else {
                     result_.inferredExpressions[seed.getAmount().toString()] = *inferred.unit;
                 }
@@ -231,6 +277,38 @@ private:
     units::ConversionContext context_;
     std::map<std::string, InferredUnit> cache_;
     std::set<std::string> visiting_;
+    std::map<std::string, InferredUnit> functionCache_;
+    std::set<std::string> visitingFunctions_;
+
+    bool isObservableName(const std::string& name) const {
+        for (const auto& observable : model_.getObservables()) {
+            if (observable.getName() == name) return true;
+        }
+        return false;
+    }
+
+    const ast::Function* findZeroArgFunction(const std::string& name) const {
+        for (const auto& fn : model_.getFunctions()) {
+            if (fn.getName() == name && fn.getArgs().empty()) return &fn;
+        }
+        return nullptr;
+    }
+
+    InferredUnit userFunctionUnit(const std::string& name) {
+        const auto cached = functionCache_.find(name);
+        if (cached != functionCache_.end()) return cached->second;
+        const auto* fn = findZeroArgFunction(name);
+        if (fn == nullptr) return {std::nullopt, false, true};
+        if (!visitingFunctions_.insert(name).second) {
+            addUnitDiagnostic(result_.diagnostics, Severity::Error, name,
+                              "circular unit dependency detected");
+            return {};
+        }
+        auto inferred = expressionUnit(fn->getExpression(), name);
+        visitingFunctions_.erase(name);
+        functionCache_[name] = inferred;
+        return inferred;
+    }
 
     InferredUnit parameterUnit(const std::string& name) {
         const auto cached = cache_.find(name);
@@ -346,6 +424,16 @@ private:
             units::powerUnit(*second.unit, -1));
     }
 
+    std::optional<units::Unit> defaultTimeUnit() const {
+        std::string timeUnitName = "second";
+        const auto it = model_.getUnitDefaults().find("timeUnits");
+        if (it != model_.getUnitDefaults().end() && !it->second.empty()) {
+            timeUnitName = it->second;
+        }
+        const auto parsed = model_.getUnitSystem().parse(timeUnitName);
+        return parsed ? parsed.unit : std::optional<units::Unit>{};
+    }
+
     InferredUnit expressionUnit(const ast::Expression& expression, const std::string& entity) {
         using Kind = ast::ExpressionKind;
         if (expression.kind() == Kind::Number) {
@@ -359,21 +447,34 @@ private:
                 result.hasKnownOperand = result.unit.has_value();
                 return result;
             }
+            if (!isObservableName(name) && findZeroArgFunction(name) != nullptr) {
+                auto result = userFunctionUnit(name);
+                result.hasKnownOperand = result.unit.has_value();
+                return result;
+            }
             if (name == "time" || name == "TIME") {
-                const auto* selected = model_.getUnitSystem().find("second");
-                return {selected == nullptr ? std::optional<units::Unit>{} : *selected, true, false};
+                return {defaultTimeUnit(), true, false};
             }
             return {std::nullopt, false, true};
         }
-        if (expression.kind() == Kind::ObservableRef ||
-            expression.kind() == Kind::TableFunction) {
+        if (expression.kind() == Kind::ObservableRef) {
+            if (expression.args().empty() && !isObservableName(expression.name()) &&
+                findZeroArgFunction(expression.name()) != nullptr) {
+                auto result = userFunctionUnit(expression.name());
+                result.hasKnownOperand = result.unit.has_value();
+                return result;
+            }
+            return {std::nullopt, false, true};
+        }
+        if (expression.kind() == Kind::TableFunction) {
             return {std::nullopt, false, true};
         }
         if (expression.kind() == Kind::Unary) {
             const auto operand = expression.args().empty()
                                      ? InferredUnit {}
                                      : expressionUnit(expression.args().front(), entity);
-            if (expression.name() == "!" || expression.name() == "~") {
+            if (expression.name() == "!" || expression.name() == "~" ||
+                lower(expression.name()) == "not") {
                 auto dimensionless = model_.getUnitSystem().parse("dimensionless");
                 return {dimensionless.unit, operand.hasKnownOperand, operand.hasUnknownOperand};
             }
@@ -394,6 +495,13 @@ private:
         result.hasUnknownOperand = lhs.hasUnknownOperand || rhs.hasUnknownOperand;
         const auto op = expression.name();
         if (!lhs.unit.has_value() || !rhs.unit.has_value()) return result;
+
+        const auto lowerOp = lower(op);
+        if (op == "&&" || op == "||" || op == "^^" ||
+            lowerOp == "and" || lowerOp == "or" || lowerOp == "xor") {
+            result.unit = model_.getUnitSystem().parse("dimensionless").unit;
+            return result;
+        }
 
         if (op == "+" || op == "-" || op == "%" || op == "==" || op == "!=" || op == "~=" ||
             op == ">" || op == ">=" || op == "<" || op == "<=") {
@@ -497,12 +605,20 @@ private:
         const auto name = lower(expression.name());
         std::vector<InferredUnit> arguments;
         for (const auto& argument : expression.args()) arguments.push_back(expressionUnit(argument, entity));
+        if (arguments.empty() && findZeroArgFunction(expression.name()) != nullptr) {
+            auto result = userFunctionUnit(expression.name());
+            result.hasKnownOperand = result.unit.has_value();
+            return result;
+        }
         InferredUnit result;
         for (const auto& argument : arguments) {
             result.hasKnownOperand = result.hasKnownOperand || argument.hasKnownOperand;
             result.hasUnknownOperand = result.hasUnknownOperand || argument.hasUnknownOperand;
         }
         const auto dimensionless = model_.getUnitSystem().parse("dimensionless").unit;
+        if (name == "time" && arguments.empty()) {
+            return {defaultTimeUnit(), true, false};
+        }
         if (name == "abs") {
             if (!arguments.empty()) result.unit = arguments.front().unit;
             return result;
@@ -593,10 +709,88 @@ UnitMode unitMode(const ast::Model& model) {
     return UnitMode::Strict;
 }
 
+double timeUnitToSeconds(const ast::Model& model) {
+    const auto it = model.getUnitDefaults().find("timeUnits");
+    if (it == model.getUnitDefaults().end() || it->second.empty()) return 1.0;
+    const auto parsed = model.getUnitSystem().parse(it->second);
+    const auto second = model.getUnitSystem().parse("second");
+    if (!parsed || !second) return 1.0;
+    const auto conversion = units::conversionFactor(*parsed.unit, *second.unit);
+    if (!conversion || !conversion.factor.has_value() ||
+        !std::isfinite(*conversion.factor) || *conversion.factor <= 0.0) {
+        return 1.0;
+    }
+    return *conversion.factor;
+}
+
+std::optional<double> resolveNumberPerQuantityUnit(
+    const ast::Model& model,
+    std::string* error) {
+    const auto found = model.getOptions().find("NumberPerQuantityUnit");
+    if (found == model.getOptions().end()) return std::nullopt;
+    const std::string raw = trimWhitespace(stripQuotes(found->second));
+    std::optional<double> value = parseNumericLiteral(raw);
+    if (!value.has_value() && !raw.empty() && model.getParameters().contains(raw)) {
+        if (model.getParameters().isTimeDependent(raw)) {
+            if (error != nullptr) {
+                *error = "NumberPerQuantityUnit parameter '" + raw + "' must be constant";
+            }
+            return std::nullopt;
+        }
+        try {
+            value = model.getParameters().evaluate(raw, 0.0);
+        } catch (...) {
+            value.reset();
+        }
+    }
+    if (!value.has_value()) {
+        if (error != nullptr) *error = "NumberPerQuantityUnit must be numeric";
+        return std::nullopt;
+    }
+    if (!std::isfinite(*value) || *value <= 0.0) {
+        if (error != nullptr) *error = "NumberPerQuantityUnit must be finite and positive";
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::optional<double> resolveNumberPerQuantityUnit(
+    const CompiledModel& model,
+    std::string* error) {
+    const auto found = model.metadata().options.find("NumberPerQuantityUnit");
+    if (found == model.metadata().options.end()) return std::nullopt;
+    const std::string raw = trimWhitespace(stripQuotes(found->second));
+    std::optional<double> value = parseNumericLiteral(raw);
+    if (!value.has_value() && !raw.empty()) {
+        if (const auto paramId = model.symbols().resolveParameter(raw)) {
+            const auto* param = model.parameter(*paramId);
+            if (param != nullptr) {
+                if (param->timeDependent) {
+                    if (error != nullptr) {
+                        *error = "NumberPerQuantityUnit parameter '" + raw + "' must be constant";
+                    }
+                    return std::nullopt;
+                }
+                value = param->constantValue;
+            }
+        }
+    }
+    if (!value.has_value()) {
+        if (error != nullptr) *error = "NumberPerQuantityUnit must be numeric";
+        return std::nullopt;
+    }
+    if (!std::isfinite(*value) || *value <= 0.0) {
+        if (error != nullptr) *error = "NumberPerQuantityUnit must be finite and positive";
+        return std::nullopt;
+    }
+    return value;
+}
+
 UnitAnalysisResult analyzeUnits(const ast::Model& model) {
     UnitAnalysisResult result;
     result.mode = unitMode(model);
     result.enabled = result.mode != UnitMode::Off || hasUnitAnnotations(model);
+    result.timeUnitToSeconds = timeUnitToSeconds(model);
     if (result.mode == UnitMode::Strict) {
         const auto found = model.getOptions().find("units");
         if (found != model.getOptions().end() &&

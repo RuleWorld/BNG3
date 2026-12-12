@@ -66,6 +66,8 @@ class CRNSpecies:
     index: int
     name: str
     is_constant: bool = False
+    crn_id: str = ""
+    provenance: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,8 @@ class CRNComplex:
 
     index: int
     species: tuple[int, ...]
+    crn_id: str = ""
+    provenance: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,9 @@ class CRNReaction:
     reactant_complex: int = -1
     product_complex: int = -1
     rate_law: Optional[CRNRateLaw] = None
+    crn_id: str = ""
+    origin_rules: tuple[str, ...] = ()
+    provenance: Optional[Any] = None
 
 
 class BioNetGenModel:
@@ -122,6 +129,7 @@ class BioNetGenModel:
         self._source_metadata = source_metadata or ""
         self._algebraic_rules = list(algebraic_rules or [])
         self._network: Optional[_cpp.GeneratedNetwork] = None
+        self._crn_bundle_cache: Optional[tuple[Any, Any]] = None
         self._continuation_network: Optional[_cpp.GeneratedNetwork] = None
         self._network_from_continuation = False
         self._simulation_has_run = False
@@ -147,76 +155,205 @@ class BioNetGenModel:
             self.generate_network()
         return self._network
 
-    @property
-    def species(self) -> tuple[CRNSpecies, ...]:
-        """Generated network species in native network order."""
+    def _build_crn_bundle(self):
+        """Build and cache provenance-linked (species, complexes, reactions, provenance)."""
         network = self._get_crn_network()
-        return tuple(
+        if self._crn_bundle_cache is not None and self._crn_bundle_cache[0] is network:
+            return self._crn_bundle_cache[1]
+
+        from bionetgen.crnt import build_crn_provenance
+
+        raw_const = getattr(network, "species_is_constant", None)
+        base_species = tuple(
             CRNSpecies(
                 index,
                 name,
-                is_constant=_is_constant_species_name(name),
+                is_constant=(
+                    bool(raw_const[index])
+                    if raw_const is not None and index < len(raw_const)
+                    else _is_constant_species_name(name)
+                ),
+                crn_id=f"S{index}",
             )
             for index, name in enumerate(network.species_names)
         )
 
-    @property
-    def complexes(self) -> tuple[CRNComplex, ...]:
-        """Unique reaction complexes (multisets of species) in network order."""
-        network = self._get_crn_network()
         complex_map: dict[tuple[int, ...], int] = {}
-        complex_list: list[CRNComplex] = []
+        base_complexes_list: list[CRNComplex] = []
         for reactants, products in network.reaction_participants:
             for multiset in (tuple(sorted(reactants)), tuple(sorted(products))):
                 if multiset not in complex_map:
-                    idx = len(complex_list)
+                    idx = len(base_complexes_list)
                     complex_map[multiset] = idx
-                    complex_list.append(CRNComplex(idx, multiset))
-        return tuple(complex_list)
-
-    @property
-    def reactions(self) -> tuple[CRNReaction, ...]:
-        """Generated reactions in native network order."""
-        network = self._get_crn_network()
-        complexes = self.complexes
-        complex_map = {c.species: c.index for c in complexes}
+                    base_complexes_list.append(
+                        CRNComplex(idx, multiset, crn_id=f"C{idx}")
+                    )
+        base_complexes = tuple(base_complexes_list)
 
         rate_laws = getattr(network, "reaction_rate_laws", None)
         factors = getattr(network, "reaction_factors", None)
         rule_names = getattr(network, "reaction_rules", None)
+        origin_rules_all = getattr(network, "reaction_origin_rules", None)
 
         volume_scales: Optional[list[float]] = None
-        if self.compartments:
-            try:
-                flat = _cpp.jax_ode_flatten(
-                    self._model, network, list(self._algebraic_rules or [])
-                )
-                raw_scales = flat.get("volume_scales")
-                if raw_scales is not None and len(raw_scales) == len(
-                    network.reaction_strings
+        effective_stat_factors: Optional[list[float]] = None
+        try:
+            flat = _cpp.jax_ode_flatten(
+                self._model, network, list(self._algebraic_rules or [])
+            )
+            raw_eff = flat.get("effective_stat_factors")
+            if raw_eff is not None and len(raw_eff) == len(network.reaction_strings):
+                effective_stat_factors = [float(v) for v in raw_eff]
+            raw_scales = flat.get("volume_scales")
+            if raw_scales is not None and len(raw_scales) == len(
+                network.reaction_strings
+            ):
+                volume_scales = [float(v) for v in raw_scales]
+        except Exception:
+            volume_scales = None
+            effective_stat_factors = None
+        has_unit_annotations = (
+            str(getattr(self._model, "options", {}).get("units", "off")).strip().lower()
+            != "off"
+            or bool(getattr(self._model, "unit_defaults", {}))
+            or bool(getattr(self._model, "unit_definitions", []))
+            or any(getattr(p, "unit", "") for p in self.parameters)
+            or any(getattr(c, "unit", "") for c in self.compartments)
+            or any(
+                getattr(s, "unit", "") for s in getattr(self._model, "seed_species", [])
+            )
+        )
+        if volume_scales is None and (self.compartments or has_unit_annotations):
+            from bionetgen.bngir import (
+                _EXACT_ITEM_UNIT,
+                _EXACT_SECOND_UNIT,
+                _build_model_unit_table,
+                _exact_unit_conversion_factor,
+                _infer_expr_exact_unit,
+                _model_number_per_quantity,
+                _parse_exact_unit,
+                _strip_and_bind_local_suffix,
+            )
+
+            comp_dim = {c.name: int(c.dimension) for c in self.compartments}
+            raw_comp_vol = {c.name: float(c.volume) for c in self.compartments}
+            comp_vol = dict(raw_comp_vol)
+            npq_opt = getattr(self._model, "options", {}).get("NumberPerQuantityUnit")
+            if npq_opt is not None:
+                npq_float = float(npq_opt)
+                comp_vol = {k: v * npq_float for k, v in raw_comp_vol.items()}
+
+            species_comp: list[Optional[str]] = []
+            for sname in network.species_names:
+                m_pre = re.match(r"^\$?@([A-Za-z_][A-Za-z0-9_]*)::?", sname.strip())
+                if m_pre:
+                    species_comp.append(m_pre.group(1))
+                    continue
+                m_suf = re.search(r"@([A-Za-z_][A-Za-z0-9_]*)$", sname.strip())
+                species_comp.append(m_suf.group(1) if m_suf else None)
+
+            unit_table: dict[str, Any] = {}
+            model_npq = None
+            comp_units_map: dict[str, Any] = {}
+            param_units_map: dict[str, Any] = {}
+            param_exprs_map: dict[str, str] = {}
+            zero_arg_fn_bodies: dict[str, str] = {}
+            if has_unit_annotations:
+                try:
+                    unit_table = _build_model_unit_table(self)
+                    model_npq = _model_number_per_quantity(self)
+                    unit_defaults = getattr(self._model, "unit_defaults", {}) or {}
+                    for c in self.compartments:
+                        raw_cu = str(getattr(c, "unit", "") or "").strip()
+                        if not raw_cu:
+                            role = (
+                                "areaUnits"
+                                if int(c.dimension) == 2
+                                and "areaUnits" in unit_defaults
+                                else (
+                                    "lengthUnits"
+                                    if int(c.dimension) == 1
+                                    and "lengthUnits" in unit_defaults
+                                    else "volumeUnits"
+                                )
+                            )
+                            raw_cu = str(unit_defaults.get(role, "") or "").strip()
+                        comp_units_map[c.name] = (
+                            _parse_exact_unit(raw_cu, unit_table) if raw_cu else None
+                        )
+                    for p in self._model.parameters:
+                        raw_pu = str(getattr(p, "unit", "") or "").strip()
+                        param_units_map[p.name] = (
+                            _parse_exact_unit(raw_pu, unit_table) if raw_pu else None
+                        )
+                        param_exprs_map[p.name] = p.expression.to_string()
+                    for fn in self._model.functions:
+                        if not fn.args:
+                            zero_arg_fn_bodies[fn.name] = fn.expression.to_string()
+                except Exception:
+                    unit_table = {}
+
+            computed_scales: list[float] = []
+            for rxn_idx, (reactants, products) in enumerate(
+                network.reaction_participants
+            ):
+                scale: Optional[float] = None
+                if (
+                    has_unit_annotations
+                    and unit_table
+                    and rate_laws is not None
+                    and rxn_idx < len(rate_laws)
                 ):
-                    volume_scales = [float(v) for v in raw_scales]
-            except Exception:
-                volume_scales = None
-            if volume_scales is None:
-                comp_dim = {c.name: int(c.dimension) for c in self.compartments}
-                comp_vol = {c.name: float(c.volume) for c in self.compartments}
-                npq_opt = getattr(self._model, "options", {}).get(
-                    "NumberPerQuantityUnit"
-                )
-                if npq_opt is not None:
-                    npq = float(npq_opt)
-                    comp_vol = {k: v * npq for k, v in comp_vol.items()}
-                species_comp: list[Optional[str]] = []
-                for sname in network.species_names:
-                    m_pre = re.match(r"^\$?@([A-Za-z_][A-Za-z0-9_]*)::?", sname.strip())
-                    if m_pre:
-                        species_comp.append(m_pre.group(1))
-                        continue
-                    m_suf = re.search(r"@([A-Za-z_][A-Za-z0-9_]*)$", sname.strip())
-                    species_comp.append(m_suf.group(1) if m_suf else None)
-                computed_scales: list[float] = []
-                for reactants, products in network.reaction_participants:
+                    try:
+                        clean_rate = _strip_and_bind_local_suffix(rate_laws[rxn_idx])
+                        inferred_u = _infer_expr_exact_unit(
+                            clean_rate,
+                            param_units_map,
+                            param_exprs_map,
+                            zero_arg_fn_bodies,
+                        )
+                    except Exception:
+                        inferred_u = None
+                    if inferred_u is not None:
+                        try:
+                            exp_sub = 1 - len(reactants)
+                            target_unit = _EXACT_ITEM_UNIT.power(exp_sub).mul(
+                                _EXACT_SECOND_UNIT.power(-1), 1
+                            )
+                            if inferred_u.length == 0:
+                                scale = float(
+                                    _exact_unit_conversion_factor(
+                                        inferred_u, target_unit, model_npq
+                                    )
+                                )
+                            else:
+                                rxn_comps = {
+                                    species_comp[i]
+                                    for i in (reactants or products)
+                                    if i < len(species_comp) and species_comp[i]
+                                }
+                                if len(rxn_comps) == 1:
+                                    cname = next(iter(rxn_comps))
+                                    comp_u = comp_units_map.get(cname)
+                                    c_vol = raw_comp_vol.get(cname)
+                                    if (
+                                        comp_u is not None
+                                        and c_vol is not None
+                                        and c_vol > 0.0
+                                    ):
+                                        adjusted = inferred_u.mul(
+                                            comp_u.power(exp_sub), 1
+                                        )
+                                        conv = float(
+                                            _exact_unit_conversion_factor(
+                                                adjusted, target_unit, model_npq
+                                            )
+                                        )
+                                        scale = (c_vol**exp_sub) * conv
+                        except Exception:
+                            scale = None
+
+                if scale is None:
                     scale = 1.0
                     if reactants:
                         r_geoms = []
@@ -247,11 +384,11 @@ class BioNetGenModel:
                         if (
                             p_comps
                             and all(c and c == p_comps[0] for c in p_comps)
-                            and p_comps[0] in comp_vol
+                            and p_comps[0] in raw_comp_vol
                         ):
-                            scale = comp_vol[p_comps[0]]
-                    computed_scales.append(scale)
-                volume_scales = computed_scales
+                            scale = raw_comp_vol[p_comps[0]]
+                computed_scales.append(scale)
+            volume_scales = computed_scales
 
         model_params = {p.name: p for p in self.parameters}
         model_functions = {f.name: f for f in self.functions}
@@ -337,7 +474,7 @@ class BioNetGenModel:
                 return "time_dependent"
             base_key = (
                 raw_rname[len("_reverse__") :]
-                if raw_rname.startswith("_reverse__")
+                if raw_rname not in rules_by_key and raw_rname.startswith("_reverse__")
                 else raw_rname
             )
             origin_rule = rules_by_key.get(base_key)
@@ -358,7 +495,13 @@ class BioNetGenModel:
                 return "functional"
             return "mass_action"
 
-        result = []
+        def format_rule_display(raw_name: str) -> str:
+            if raw_name not in rule_labels and raw_name.startswith("_reverse__"):
+                base_rname = raw_name[len("_reverse__") :]
+                return f"_reverse__{rule_labels.get(base_rname, base_rname)}"
+            return rule_labels.get(raw_name, raw_name)
+
+        base_reactions_list: list[CRNReaction] = []
         for index, (label, (reactants, products)) in enumerate(
             zip(network.reaction_strings, network.reaction_participants)
         ):
@@ -377,17 +520,20 @@ class BioNetGenModel:
                 if volume_scales is not None and index < len(volume_scales)
                 else 1.0
             )
-            factor = float(raw_factor) * float(vol_scale)
             raw_rname = (
                 rule_names[index]
                 if rule_names is not None and index < len(rule_names)
                 else ""
             )
-            if raw_rname.startswith("_reverse__"):
-                base_rname = raw_rname[len("_reverse__") :]
-                rname = f"_reverse__{rule_labels.get(base_rname, base_rname)}"
+            rname = format_rule_display(raw_rname)
+            if origin_rules_all is not None and index < len(origin_rules_all):
+                origin_display = tuple(
+                    format_rule_display(name) for name in origin_rules_all[index]
+                )
+            elif rname:
+                origin_display = (rname,)
             else:
-                rname = rule_labels.get(raw_rname, raw_rname)
+                origin_display = ()
 
             (
                 referenced_params,
@@ -402,6 +548,14 @@ class BioNetGenModel:
                 referenced_observables,
                 uses_time,
             )
+            if effective_stat_factors is not None and index < len(
+                effective_stat_factors
+            ):
+                factor = float(effective_stat_factors[index])
+            elif rl_type == "total_rate":
+                factor = 1.0
+            else:
+                factor = float(raw_factor) * float(vol_scale)
             rate_law = CRNRateLaw(
                 type=rl_type,
                 expression=expr,
@@ -416,7 +570,7 @@ class BioNetGenModel:
                     if model_params[name].unit
                 ),
             )
-            result.append(
+            base_reactions_list.append(
                 CRNReaction(
                     index=index,
                     label=label,
@@ -425,9 +579,79 @@ class BioNetGenModel:
                     reactant_complex=r_c,
                     product_complex=p_c,
                     rate_law=rate_law,
+                    crn_id=f"R{index}",
+                    origin_rules=origin_display,
                 )
             )
-        return tuple(result)
+        base_reactions = tuple(base_reactions_list)
+
+        provenance = build_crn_provenance(
+            self,
+            network,
+            base_species,
+            base_complexes,
+            base_reactions,
+            volume_scales=volume_scales,
+        )
+
+        linked_species = tuple(
+            CRNSpecies(
+                index=sp.index,
+                name=sp.name,
+                is_constant=sp.is_constant,
+                crn_id=sp_prov.crn_id,
+                provenance=sp_prov,
+            )
+            for sp, sp_prov in zip(base_species, provenance.species)
+        )
+        linked_complexes = tuple(
+            CRNComplex(
+                index=comp.index,
+                species=comp.species,
+                crn_id=comp_prov.crn_id,
+                provenance=comp_prov,
+            )
+            for comp, comp_prov in zip(base_complexes, provenance.complexes)
+        )
+        linked_reactions = tuple(
+            CRNReaction(
+                index=rxn.index,
+                label=rxn.label,
+                reactants=rxn.reactants,
+                products=rxn.products,
+                reactant_complex=rxn.reactant_complex,
+                product_complex=rxn.product_complex,
+                rate_law=rxn.rate_law,
+                crn_id=rxn_prov.crn_id,
+                origin_rules=rxn.origin_rules,
+                provenance=rxn_prov,
+            )
+            for rxn, rxn_prov in zip(base_reactions, provenance.reactions)
+        )
+
+        bundle = (linked_species, linked_complexes, linked_reactions, provenance)
+        self._crn_bundle_cache = (network, bundle)
+        return bundle
+
+    @property
+    def species(self) -> tuple[CRNSpecies, ...]:
+        """Generated network species in native network order."""
+        return self._build_crn_bundle()[0]
+
+    @property
+    def complexes(self) -> tuple[CRNComplex, ...]:
+        """Unique reaction complexes (multisets of species) in network order."""
+        return self._build_crn_bundle()[1]
+
+    @property
+    def reactions(self) -> tuple[CRNReaction, ...]:
+        """Generated reactions in native network order."""
+        return self._build_crn_bundle()[2]
+
+    @property
+    def crn_provenance(self):
+        """Strict bidirectional BNGL <-> CRN provenance graph."""
+        return self._build_crn_bundle()[3]
 
     @property
     def stoichiometric_matrix(self):
@@ -445,9 +669,13 @@ class BioNetGenModel:
         return matrix
 
     def to_crn(self) -> dict:
-        """Export the chemical reaction network as a portable dictionary."""
+        """Export the chemical reaction network as a portable dictionary with provenance."""
+        from bionetgen.crnt import CRN_PROVENANCE_VERSION
+
+        species, complexes, reactions, provenance = self._build_crn_bundle()
         return {
             "version": "1.0",
+            "provenance_version": CRN_PROVENANCE_VERSION,
             "name": self.name,
             "units": {
                 "substance": self._model.substance_units,
@@ -473,21 +701,98 @@ class BioNetGenModel:
                 }
                 for p in self.parameters
             ],
+            "molecule_types": [
+                {
+                    "index": idx,
+                    "name": mt.name,
+                    "components": [
+                        {
+                            "name": comp.name,
+                            "allowed_states": list(comp.allowed_states),
+                        }
+                        for comp in mt.components
+                    ],
+                    "is_population": bool(mt.is_population),
+                }
+                for idx, mt in enumerate(self.molecule_types)
+            ],
+            "seed_species": [
+                {
+                    "index": idx,
+                    "pattern": s.pattern,
+                    "amount": s.amount.to_string(),
+                    "is_constant": bool(s.is_constant),
+                    "compartment": s.compartment or None,
+                    "unit": s.unit or None,
+                    "species_index": provenance.seed_species_to_species.get(idx),
+                }
+                for idx, s in enumerate(self.seed_species)
+            ],
+            "observables": [
+                {
+                    "index": idx,
+                    "name": o.name,
+                    "type": o.type,
+                    "patterns": list(o.patterns),
+                }
+                for idx, o in enumerate(self.observables)
+            ],
+            "functions": [
+                {
+                    "index": idx,
+                    "name": f.name,
+                    "args": list(f.args),
+                    "expression": f.expression.to_string(),
+                }
+                for idx, f in enumerate(self.functions)
+            ],
+            "reaction_rules": [
+                {
+                    "index": idx,
+                    "label": (r.label or "").rstrip(":") or f"R{idx + 1}",
+                    "rule_name": getattr(r, "rule_name", "") or f"R{idx + 1}",
+                    "is_bidirectional": bool(r.is_bidirectional),
+                    "has_delay": bool(getattr(r, "has_delay", False)),
+                    "reactant_patterns": list(r.reactant_patterns),
+                    "product_patterns": list(r.product_patterns),
+                    "rates": list(r.rates),
+                    "modifiers": list(r.modifiers),
+                }
+                for idx, r in enumerate(self.reaction_rules)
+            ],
             "species": [
-                {"index": s.index, "name": s.name, "is_constant": s.is_constant}
-                for s in self.species
+                {
+                    "index": s.index,
+                    "crn_id": s.crn_id,
+                    "name": s.name,
+                    "is_constant": s.is_constant,
+                    "provenance": (
+                        s.provenance.to_dict() if s.provenance is not None else None
+                    ),
+                }
+                for s in species
             ],
             "complexes": [
-                {"index": c.index, "species": list(c.species)} for c in self.complexes
+                {
+                    "index": c.index,
+                    "crn_id": c.crn_id,
+                    "species": list(c.species),
+                    "provenance": (
+                        c.provenance.to_dict() if c.provenance is not None else None
+                    ),
+                }
+                for c in complexes
             ],
             "reactions": [
                 {
                     "index": r.index,
+                    "crn_id": r.crn_id,
                     "label": r.label,
                     "reactants": list(r.reactants),
                     "products": list(r.products),
                     "reactant_complex": r.reactant_complex,
                     "product_complex": r.product_complex,
+                    "origin_rules": list(r.origin_rules),
                     "rate_law": (
                         {
                             "type": r.rate_law.type,
@@ -502,10 +807,14 @@ class BioNetGenModel:
                         if r.rate_law is not None
                         else None
                     ),
+                    "provenance": (
+                        r.provenance.to_dict() if r.provenance is not None else None
+                    ),
                 }
-                for r in self.reactions
+                for r in reactions
             ],
             "stoichiometric_matrix": self.stoichiometric_matrix.tolist(),
+            "provenance": provenance.to_dict(),
         }
 
     def write_crn(self, path: Union[str, Path]) -> None:
@@ -514,6 +823,81 @@ class BioNetGenModel:
 
         p = Path(path)
         p.write_text(json.dumps(self.to_crn(), indent=2), encoding="utf-8")
+
+    def to_crnt_lean_data(self, *, include_constant_species: bool = False):
+        """Export the CRN to ``marpaia/crnt-lean`` ``NetworkData`` payload + provenance."""
+        from bionetgen.crnt import export_crnt_lean_network_data
+
+        return export_crnt_lean_network_data(
+            self, include_constant_species=include_constant_species
+        )
+
+    def analyze_crnt(
+        self,
+        *,
+        crnt_lean_root: Optional[Union[str, Path]] = None,
+        analyze_bin: Optional[Union[str, Path]] = None,
+        include_constant_species: bool = False,
+        allow_non_mass_action: bool = False,
+        allow_incomplete: bool = False,
+        timeout: float = 60.0,
+    ):
+        """Run ``marpaia/crnt-lean`` analyzer (v19) with strict soundness & provenance."""
+        from bionetgen.crnt import analyze_with_crnt_lean
+
+        return analyze_with_crnt_lean(
+            self,
+            crnt_lean_root=crnt_lean_root,
+            analyze_bin=analyze_bin,
+            include_constant_species=include_constant_species,
+            allow_non_mass_action=allow_non_mass_action,
+            allow_incomplete=allow_incomplete,
+            timeout=timeout,
+        )
+
+    def to_crnt_lean_certificate(
+        self,
+        *,
+        namespace: str = "CRNT.Generated.BNG3",
+        include_constant_species: bool = False,
+        include_weak_reversibility_proof: bool = True,
+    ):
+        """Emit a kernel-checkable ``marpaia/crnt-lean`` Lean 4 certificate."""
+        from bionetgen.crnt import generate_crnt_lean_certificate
+
+        return generate_crnt_lean_certificate(
+            self,
+            namespace=namespace,
+            include_constant_species=include_constant_species,
+            include_weak_reversibility_proof=include_weak_reversibility_proof,
+        )
+
+    def write_crnt_lean_certificate(
+        self,
+        path: Union[str, Path],
+        *,
+        namespace: str = "CRNT.Generated.BNG3",
+        include_constant_species: bool = False,
+        include_weak_reversibility_proof: bool = True,
+        write_sidecar: bool = True,
+    ) -> tuple[Path, Optional[Path]]:
+        """Write a Lean 4 certificate file and optional ``.provenance.json`` sidecar."""
+        import json
+
+        cert = self.to_crnt_lean_certificate(
+            namespace=namespace,
+            include_constant_species=include_constant_species,
+            include_weak_reversibility_proof=include_weak_reversibility_proof,
+        )
+        lean_path = Path(path)
+        lean_path.write_text(cert.lean_source, encoding="utf-8")
+        sidecar_path: Optional[Path] = None
+        if write_sidecar:
+            sidecar_path = lean_path.with_suffix(".provenance.json")
+            sidecar_path.write_text(
+                json.dumps(cert.sidecar_dict(), indent=2) + "\n", encoding="utf-8"
+            )
+        return lean_path, sidecar_path
 
     @property
     def observables(self) -> list:
@@ -546,6 +930,13 @@ class BioNetGenModel:
                 "use to_bngir(version='0.2') to preserve the structural model"
             )
 
+    def _require_no_algebraic_rules(self, operation: str) -> None:
+        if getattr(self, "_algebraic_rules", None):
+            raise ValueError(
+                f"{operation} does not preserve SBML algebraic rules; "
+                "use write_sbml() or sbml_multi() instead"
+            )
+
     @property
     def source_path(self) -> Optional[str]:
         return self._source_path
@@ -554,19 +945,28 @@ class BioNetGenModel:
         return self._model.get_parameter(name)
 
     def set_parameter(self, name: str, value: float) -> None:
+        if isinstance(value, bool):
+            raise TypeError("parameter value must be a finite number")
+        try:
+            numeric_value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise TypeError("parameter value must be a finite number") from exc
+        if not math.isfinite(numeric_value):
+            raise ValueError("parameter value must be finite")
         previous_network = self._network or self._continuation_network
         can_continue = self._simulation_has_run and previous_network is not None
         try:
-            self._model.set_parameter(name, value)
+            self._model.set_parameter(name, numeric_value)
             overrides = self.__dict__.setdefault("_parameter_overrides", {})
             overrides.pop(name, None)
-            overrides[name] = value
+            overrides[name] = numeric_value
         finally:
             # Generated networks contain evaluated seed amounts and other
             # parameter-dependent compile results. Also discard the cache if
             # parameter reevaluation raises after changing the model.
             self._continuation_network = previous_network if can_continue else None
             self._network = None
+            self._crn_bundle_cache = None
             self._network_from_continuation = False
             self._simulation_has_run = can_continue
 
@@ -575,6 +975,7 @@ class BioNetGenModel:
         if self._network is not None and _cpp is not None:
             _cpp.reset_simulation(self._network)
         self._network = None
+        self._crn_bundle_cache = None
         self._continuation_network = None
         self._network_from_continuation = False
         self._simulation_has_run = False
@@ -715,12 +1116,23 @@ class BioNetGenModel:
         parts = stripped.split(None, 1)
         token = parts[0]
         rest = parts[1] if len(parts) > 1 else ""
-        constant = token.startswith("$")
-        token = token[1:] if constant else token
+        constant = False
+        if token.startswith("$"):
+            constant = True
+            token = token[1:]
         compartment = None
         match = re.match(r"^@([A-Za-z_][A-Za-z0-9_]*)::?(.*)$", token)
         if match:
             compartment, token = match.group(1), match.group(2)
+        if token.startswith("$"):
+            constant = True
+            token = token[1:]
+        if "." not in token:
+            suffix = re.match(r"^([^@]+)@([A-Za-z_][A-Za-z0-9_]*)$", token)
+            if suffix:
+                token = suffix.group(1)
+                if compartment is None:
+                    compartment = suffix.group(2)
         return constant, compartment, token, rest
 
     @staticmethod
@@ -728,6 +1140,10 @@ class BioNetGenModel:
         pattern: str, compartment: Optional[str]
     ) -> tuple[str, Optional[str]]:
         text = re.sub(r"\s+", "", str(pattern))
+        leading_const = False
+        if text.startswith("$"):
+            leading_const = True
+            text = text[1:]
         match = re.match(r"^@([A-Za-z_][A-Za-z0-9_]*)::?(.*)$", text)
         if match:
             pat_comp, pat_body = match.group(1), match.group(2)
@@ -735,14 +1151,30 @@ class BioNetGenModel:
                 raise ValueError(
                     f"pattern compartment {pat_comp!r} conflicts with compartment {compartment!r}"
                 )
-            return pat_body, pat_comp
+            text, compartment = pat_body, pat_comp
+        if "." not in text:
+            suffix = re.match(r"^([^@]+)@([A-Za-z_][A-Za-z0-9_]*)$", text)
+            if suffix:
+                pat_body, pat_comp = suffix.group(1), suffix.group(2)
+                if compartment is not None and compartment != pat_comp:
+                    raise ValueError(
+                        f"pattern compartment {pat_comp!r} conflicts with compartment {compartment!r}"
+                    )
+                text, compartment = pat_body, pat_comp
+        if leading_const and not text.startswith("$"):
+            text = "$" + text
         return text, compartment
 
     def _seed_line_indices(self, text: str, pattern: str, compartment):
         span = self._block_body(text, "seed species")
         if span is None:
             return span, []
-        wanted, compartment = self._split_pattern_compartment(pattern, compartment)
+        pat_clean = re.sub(r"\s+", "", str(pattern))
+        if pat_clean.startswith("$"):
+            pat_clean = pat_clean[1:]
+        wanted, compartment = self._split_pattern_compartment(pat_clean, compartment)
+        if wanted.startswith("$"):
+            wanted = wanted[1:]
         lines = text[span[0] : span[1]].split("\n")
         matches = []
         for index, line in enumerate(lines):
@@ -827,22 +1259,41 @@ class BioNetGenModel:
         lines = text[span[0] : span[1]].split("\n")
         matches = []
         target = name_or_label.strip()
+        target_label = target.rstrip(":").strip()
+        native_rules = list(getattr(self._model, "reaction_rules", []) or [])
+        rule_idx = 0
         for index, line in enumerate(lines):
             stripped = line.split("#", 1)[0].strip()
             if not stripped:
                 continue
+            native_name = (
+                str(getattr(native_rules[rule_idx], "rule_name", "") or "")
+                if rule_idx < len(native_rules)
+                else ""
+            )
+            rule_idx += 1
             match = re.match(
                 r"^(?:(\d+)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$", stripped
             )
             if match:
                 lbl = match.group(2)
                 rule_body = match.group(3).strip()
-                if lbl == target or stripped == target or rule_body == target:
+                if (
+                    lbl == target
+                    or (target_label and lbl == target_label)
+                    or stripped == target
+                    or rule_body == target
+                    or (native_name and native_name == target)
+                ):
                     matches.append(index)
                     continue
             parts = stripped.split(None, 1)
             body = parts[1] if parts[0].isdigit() and len(parts) > 1 else stripped
-            if body == target or stripped == target:
+            if (
+                body == target
+                or stripped == target
+                or (native_name and native_name == target)
+            ):
                 matches.append(index)
         return span, matches
 
@@ -916,14 +1367,52 @@ class BioNetGenModel:
                     matches.append(index)
         return span, matches
 
+    _CANONICAL_ACTION_NAMES = {
+        "setparameter": "setParameter",
+        "setconcentration": "setConcentration",
+        "addconcentration": "addConcentration",
+        "saveconcentrations": "saveConcentrations",
+        "resetconcentrations": "resetConcentrations",
+        "saveparameters": "saveParameters",
+        "resetparameters": "resetParameters",
+        "setvolume": "setVolume",
+        "writexml": "writeXML",
+        "writesbml": "writeSBML",
+        "writesbmlmulti": "writeSBMLMulti",
+        "writemodel": "writeModel",
+        "writenetwork": "writeNetwork",
+        "writefile": "writeFile",
+        "writemfile": "writeMfile",
+        "writemexfile": "writeMexfile",
+        "writecppfile": "writeCPPfile",
+        "writecpyfile": "writeCPYfile",
+        "writelatex": "writeLatex",
+        "writemdl": "writeMDL",
+        "writessc": "writeSSC",
+        "writessccfg": "writeSSCcfg",
+        "readfile": "readFile",
+        "linearparametersensitivity": "LinearParameterSensitivity",
+    }
+
     @staticmethod
     def _format_action_bngl(action) -> str:
-        name = str(action.name)
+        raw_name = str(action.name)
+        lower_name = raw_name.lower()
+        name = BioNetGenModel._CANONICAL_ACTION_NAMES.get(lower_name, raw_name)
         args = dict(getattr(action, "arguments", {}) or {})
-        if name in {"setconcentration", "addconcentration", "setparameter"} and (
-            "target" in args and "value" in args
-        ):
-            target = str(args["target"]).replace("\\", "\\\\").replace('"', '\\"')
+        if lower_name in {
+            "setconcentration",
+            "addconcentration",
+            "setparameter",
+            "setvolume",
+        } and ("target" in args and "value" in args):
+            raw_target = str(args["target"])
+            if len(raw_target) >= 2 and (
+                (raw_target[0] == '"' and raw_target[-1] == '"')
+                or (raw_target[0] == "'" and raw_target[-1] == "'")
+            ):
+                raw_target = raw_target[1:-1]
+            target = raw_target.replace("\\", "\\\\").replace('"', '\\"')
             return f'{name}("{target}", {args["value"]})'
         if not args:
             return f"{name}()"
@@ -944,7 +1433,10 @@ class BioNetGenModel:
         if model_name and not re.search(r"(?im)^[ \t]*setModelName\s*\(", text):
             escaped = str(model_name).replace("\\", "\\\\").replace('"', '\\"')
             text = f'setModelName("{escaped}")\n' + text
-        if protocol_actions:
+        if (
+            protocol_actions
+            and BioNetGenModel._block_line("protocol", "begin").search(text) is None
+        ):
             proto_lines = "\n".join(
                 "  " + BioNetGenModel._format_action_bngl(act)
                 for act in protocol_actions
@@ -1009,6 +1501,7 @@ class BioNetGenModel:
         if drop_parameter_override is not None:
             overrides.pop(drop_parameter_override, None)
         self._network = None
+        self._crn_bundle_cache = None
         self._continuation_network = None
         self._network_from_continuation = False
         self._simulation_has_run = False
@@ -1117,9 +1610,15 @@ class BioNetGenModel:
         self._edit_topology("remove_compartment", edit)
 
     def add_molecule_type(self, definition: str) -> None:
-        """Add a molecule type, for example ``"A(b,s~U~P)"``."""
+        """Add a molecule type, for example ``"A(b,s~U~P)"`` or ``"B"``."""
         text = str(definition).strip()
-        if not text or "\n" in text or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\(", text):
+        if (
+            not text
+            or "\n" in text
+            or not re.match(
+                r"^[A-Za-z_][A-Za-z0-9_]*(?:\([^()]*\))?(?:\s+population)?$", text
+            )
+        ):
             raise ValueError(f"invalid molecule type definition {definition!r}")
         self._edit_topology(
             "add_molecule_type",
@@ -1164,11 +1663,16 @@ class BioNetGenModel:
     ) -> None:
         """Add a seed species with an initial amount (a number or expression)."""
         text, compartment = self._split_pattern_compartment(pattern, compartment)
+        pat_constant = False
+        if text.startswith("$"):
+            pat_constant = True
+            text = text[1:]
         if not text:
             raise ValueError("pattern must be nonempty")
         if compartment is not None and not self._IDENTIFIER.match(str(compartment)):
             raise ValueError(f"invalid compartment name {compartment!r}")
-        line = ("$" if constant else "") + (
+        is_constant = bool(constant or pat_constant)
+        line = ("$" if is_constant else "") + (
             f"@{compartment}:" if compartment is not None else ""
         )
         line += f"{text} {self._format_amount(amount)}"
@@ -1312,11 +1816,10 @@ class BioNetGenModel:
         if name is not None:
             if not self._IDENTIFIER.match(str(name)):
                 raise ValueError(f"invalid function name {name!r}")
-            if not (
-                text_def.startswith(f"{name}(")
-                or text_def.startswith(f"{name} =")
-                or text_def.startswith(f"{name} ")
-            ):
+            has_header = bool(
+                re.match(rf"^{re.escape(name)}\s*(?:\([^)]*\))?\s*=", text_def)
+            )
+            if not has_header:
                 line = f"{name}() = {text_def}"
             else:
                 line = text_def
@@ -1894,29 +2397,68 @@ class BioNetGenModel:
                 # DECISIONS.md item 4: after full network-free corpus parity,
                 # method="nf" defaults to NFnext. NFcore remains explicitly
                 # selectable via method="nfcore".
+                zero_duration_grid = not normalized_sample_times and float(
+                    t_end
+                ) == float(t_start)
                 times = normalized_sample_times
-                if not times:
+                if zero_duration_grid:
+                    times = [float(t_start)]
+                    expected_zero_len = n_steps + 1
+                elif not times:
                     dt = (t_end - t_start) / float(n_steps)
                     times = [t_start + i * dt for i in range(n_steps)] + [t_end]
+                    expected_zero_len = None
+                else:
+                    expected_zero_len = None
                 requested_count = len(times)
                 if retain_nf_state and times[-1] < t_end:
                     times = [*times, t_end]
+                time_offset = (
+                    -float(t_start)
+                    if (nf_state is None and float(t_start) < 0.0)
+                    else 0.0
+                )
+                sim_t_start = float(t_start) + time_offset
+                sim_times = [float(tv) + time_offset for tv in times]
                 raw = _cpp.simulate_nfnext(
                     self._model,
-                    sample_times=times,
+                    sample_times=sim_times,
                     seed=seed,
                     max_events=max_sim_steps if max_sim_steps > 0 else 1_000_000,
-                    t_start=t_start,
+                    t_start=sim_t_start,
                     continuation=nf_state,
                     retain_state=retain_nf_state,
                     population_threshold=population_threshold,
                 )
+                if time_offset != 0.0:
+                    import numpy as np
+
+                    raw["time"] = np.asarray(raw["time"], dtype=float) - time_offset
                 if len(times) != requested_count:
                     raw["time"] = raw["time"][:requested_count]
                     raw["observables"] = {
                         name: values[:requested_count]
                         for name, values in raw["observables"].items()
                     }
+                if expected_zero_len is not None and len(raw["time"]) == 1:
+                    import numpy as np
+
+                    raw["time"] = np.full(
+                        expected_zero_len, float(t_start), dtype=float
+                    )
+                    raw["observables"] = {
+                        name: np.repeat(
+                            np.asarray(values, dtype=float), expected_zero_len
+                        )
+                        for name, values in raw["observables"].items()
+                    }
+                    if "functions" in raw and isinstance(raw["functions"], dict):
+                        raw["functions"] = {
+                            name: np.repeat(
+                                np.asarray(values, dtype=float), expected_zero_len
+                            )
+                            for name, values in raw["functions"].items()
+                        }
                 if isinstance(raw, dict) and "backend" not in raw:
                     raw["backend"] = "nfnext"
             else:
@@ -2198,6 +2740,33 @@ class BioNetGenModel:
                     seed=seed,
                     sample_times=normalized_sample_times,
                 )
+                if (
+                    not normalized_sample_times
+                    and float(t_end) == float(t_start)
+                    and n_steps > 0
+                    and len(raw["time"]) == 1
+                ):
+                    import numpy as np
+
+                    expected_len = n_steps + 1
+                    raw["time"] = np.full(expected_len, float(t_start), dtype=float)
+                    raw["observables"] = {
+                        name: np.repeat(np.asarray(values, dtype=float), expected_len)
+                        for name, values in raw["observables"].items()
+                    }
+                    if "functions" in raw and isinstance(raw["functions"], dict):
+                        raw["functions"] = {
+                            name: np.repeat(
+                                np.asarray(values, dtype=float), expected_len
+                            )
+                            for name, values in raw["functions"].items()
+                        }
+                    if raw.get("concentrations") is not None:
+                        conc = np.asarray(raw["concentrations"], dtype=float)
+                        if conc.ndim == 2 and conc.shape[0] == 1:
+                            raw["concentrations"] = np.repeat(
+                                conc, expected_len, axis=0
+                            )
                 if isinstance(raw, dict) and "backend" not in raw:
                     raw["backend"] = "native"
             elif method == "psa":
@@ -2274,15 +2843,18 @@ class BioNetGenModel:
 
     def write_xml(self, path: str) -> None:
         self._require_export_supported("BNG-XML export")
+        self._require_no_algebraic_rules("BNG-XML export")
         _cpp.io.write_xml(self._model, path)
 
     def to_xml(self) -> str:
         """Serialize the model to an in-memory BNG-XML string."""
         self._require_export_supported("BNG-XML export")
+        self._require_no_algebraic_rules("BNG-XML export")
         return _cpp.io.write_xml_string(self._model)
 
     def write_bngl(self, path: str) -> None:
         self._require_export_supported("BNGL export")
+        self._require_no_algebraic_rules("BNGL export")
         _cpp.io.write_bngl(self._model, path)
 
     def save(self, path: str) -> None:
@@ -2293,9 +2865,24 @@ class BioNetGenModel:
         """Write the model to a BNGL file (PyBioNetGen-style alias)."""
         self.write_bngl(path)
 
+    def _serialize_bngl_for_worker(self) -> str:
+        """Serialize BNGL text including model name and actions for parallel workers."""
+        self._require_export_supported("BNGL export")
+        text = _cpp.io.write_bngl_string(self._model)
+        saved_name = str(getattr(self._model, "model_name", "") or "")
+        saved_actions = list(getattr(self._model, "actions", []) or [])
+        saved_protocol = list(getattr(self._model, "protocol_actions", []) or [])
+        return self._inject_preserved_directives(
+            text,
+            model_name=saved_name,
+            actions=saved_actions,
+            protocol_actions=saved_protocol,
+        )
+
     def to_bngl(self) -> str:
         """Serialize the model to an in-memory BNGL string."""
         self._require_export_supported("BNGL export")
+        self._require_no_algebraic_rules("BNGL export")
         text = _cpp.io.write_bngl_string(self._model)
         saved_name = str(getattr(self._model, "model_name", "") or "")
         if saved_name and not re.search(r"(?im)^[ \t]*setModelName\s*\(", text):
@@ -2315,6 +2902,7 @@ class BioNetGenModel:
 
     def write_net(self, path: str) -> None:
         self._require_export_supported("NET export")
+        self._require_no_algebraic_rules("NET export")
         if self._network is None:
             self.generate_network()
         _cpp.io.write_net(self._model, self._network, path)
@@ -2358,12 +2946,14 @@ class BioNetGenModel:
 
     def write_matlab(self, path: str) -> None:
         self._require_export_supported("MATLAB export")
+        self._require_no_algebraic_rules("MATLAB export")
         if self._network is None:
             self.generate_network()
         _cpp.io.write_matlab(self._model, self._network, path)
 
     def write_latex(self, path: str) -> None:
         self._require_export_supported("LaTeX export")
+        self._require_no_algebraic_rules("LaTeX export")
         if self._network is None:
             self.generate_network()
         _cpp.io.write_latex(self._model, self._network, path)

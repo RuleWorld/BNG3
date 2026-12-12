@@ -121,10 +121,14 @@ void bind_viz(py::module_& m) {
 
     viz.def(
         "write_sbml_multi",
-        [](Model& model, const py::object& path) {
-            auto content = SbmlMultiWriter::write(model);
+        [](Model& model, const py::object& path,
+           const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
+            SbmlMultiWriter::Options opts;
+            opts.algebraicRules = algebraicRules;
+            auto content = SbmlMultiWriter::write(model, opts);
             return writeMaybeToPath(content, path);
         },
         py::arg("model"), py::arg("path") = py::none(),
+        py::arg("algebraic_rules") = std::vector<std::pair<std::string, std::string>>{},
         "Write an SBML Multi document and optionally save it to disk");
 }

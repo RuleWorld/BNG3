@@ -72,11 +72,21 @@ def _rates(sbml):
     return dict(re.findall(r"^\s*(R\d+):.*?->\s*0\s+(\S+)\s*$", bngl, re.MULTILINE))
 
 
+def _parameters(sbml):
+    bngl = sbml_to_bngl(sbml).bngl
+    block = bngl.split("begin parameters")[1].split("end parameters")[0]
+    return dict(re.findall(r"^\s*(\S+)\s+(\S+)\s*$", block, re.MULTILINE))
+
+
 def test_colliding_global_parameter_ids_keep_their_own_rate():
     """``k-1`` must not be retargeted onto the canonical id of ``k_1``."""
 
-    rates = _rates(_model(_COLLIDING_IDS, _COLLIDING_IDS))
-    assert rates == {"R0": "1", "R1": "7"}
+    sbml = _model(_COLLIDING_IDS, _COLLIDING_IDS)
+    rates = _rates(sbml)
+    params = _parameters(sbml)
+    assert rates == {"R0": "k_1", "R1": "k_1_2"}
+    assert float(params[rates["R0"]]) == 1.0
+    assert float(params[rates["R1"]]) == 7.0
 
 
 def test_colliding_global_parameter_ids_resolve_through_the_parsed_model():
@@ -89,10 +99,14 @@ def test_colliding_global_parameter_ids_resolve_through_the_parsed_model():
 
 
 def test_non_colliding_parameter_ids_are_unaffected():
-    """No collision means no remap, so the rates must be exactly the values."""
+    """No collision means no remap, so the rates keep their canonical ids and values."""
 
-    rates = _rates(_model(("k-1", "k_2"), ("k-1", "k_2")))
-    assert rates == {"R0": "1", "R1": "7"}
+    sbml = _model(("k-1", "k_2"), ("k-1", "k_2"))
+    rates = _rates(sbml)
+    params = _parameters(sbml)
+    assert rates == {"R0": "k_1", "R1": "k_2"}
+    assert float(params[rates["R0"]]) == 1.0
+    assert float(params[rates["R1"]]) == 7.0
 
 
 def test_colliding_local_parameter_ids_keep_their_own_rate():

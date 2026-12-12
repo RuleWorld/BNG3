@@ -185,6 +185,7 @@ struct RuntimeObservable {
     std::size_t observableIndex = 0;
     bool isSpeciesObservable = false;
     bool speciesCountUnique = false;
+    bool moleculesCountUnique = false;
     std::string localScopeName;
   compile::PatternSide side = compile::PatternSide::Reactant;
   std::size_t patternIndex = 0;
@@ -193,23 +194,36 @@ struct RuntimeObservable {
     std::optional<std::size_t> inputPatternIndex;
   std::optional<std::size_t> inputMoleculeOccurrence;
   std::vector<ast::SpeciesGraph> patterns;
+  std::vector<std::size_t> patternAutomorphisms;
   std::optional<ast::SpeciesGraph> scopePattern;
 };
 
 std::size_t evaluateRuntimeObservableCount(
     const RuntimeObservable& observable,
-    const BNGcore::PatternGraph& graph,
+    const ast::SpeciesGraph& species,
     const BNGcore::Node* scopedMolecule) {
     std::size_t count = 0;
-    for (const auto& pattern : observable.patterns) {
+    for (std::size_t idx = 0; idx < observable.patterns.size(); ++idx) {
+        const auto& pattern = observable.patterns[idx];
         const std::size_t raw = (observable.scopeKind == compile::LocalScopeKind::Species)
-            ? core::countPatternMatches(pattern.getGraph(), graph)
-            : core::countPatternMatchesForScopedMolecule(pattern, graph, scopedMolecule);
+            ? core::countPatternMatches(pattern, species)
+            : core::countPatternMatchesForScopedMolecule(pattern, species, scopedMolecule);
         if (observable.isSpeciesObservable) {
             if (raw > 0) {
                 ++count;
                 if (observable.speciesCountUnique) break;
             }
+        } else if (observable.moleculesCountUnique &&
+                   observable.scopeKind == compile::LocalScopeKind::Species) {
+            const std::size_t automorphisms = observable.patternAutomorphisms[idx];
+            if (raw % automorphisms != 0) {
+                throw std::runtime_error(
+                    "observable '" + observable.name + "': match count " +
+                    std::to_string(raw) + " is not divisible by the pattern's "
+                    "automorphism count " + std::to_string(automorphisms) +
+                    "; CountUnique cannot produce an exact value");
+            }
+            count += raw / automorphisms;
         } else {
             count += raw;
         }
@@ -223,6 +237,26 @@ std::vector<RuntimeFilter> lowerFilters(
     std::vector<RuntimeFilter> result;
     result.reserve(direction.filters.size());
     for (const auto& filter : direction.filters) {
+        if (filter.include) {
+            // Multiple include_reactants / include_products clauses on the same
+            // (side, patternIndex) are disjunctive (logical OR), matching BNG2.pl
+            // RxnRule.pm. Merge them into one RuntimeFilter entry.
+            auto existing = std::find_if(
+                result.begin(), result.end(), [&](const RuntimeFilter& entry) {
+                    return entry.include &&
+                           entry.products == filter.products &&
+                           entry.patternIndex == filter.patternIndex;
+                });
+            if (existing != result.end()) {
+                existing->patterns.reserve(
+                    existing->patterns.size() + filter.patterns.size());
+                for (const auto& pattern : filter.patterns) {
+                    existing->patterns.push_back(
+                        compile::lowerPatternToSpeciesGraph(pattern, context));
+                }
+                continue;
+            }
+        }
         RuntimeFilter runtime;
         runtime.include = filter.include;
         runtime.products = filter.products;
@@ -260,9 +294,18 @@ std::vector<RuntimeObservable> lowerLocalObservableDependencies(
         runtime.name = observable->name;
         runtime.observableIndex = key.observableIndex;
         runtime.isSpeciesObservable = (observable->kind == compile::ObservableKind::Species);
-        const auto spOpt = model.metadata().options.find("SpeciesObservables");
-        runtime.speciesCountUnique =
-            (spOpt != model.metadata().options.end() && spOpt->second == "CountUnique");
+        const auto readCountUnique = [&model](const std::string& optionKey) {
+            const auto found = model.metadata().options.find(optionKey);
+            if (found == model.metadata().options.end() || found->second == "CountAll") {
+                return false;
+            }
+            if (found->second == "CountUnique") return true;
+            throw std::runtime_error(
+                "unsupported " + optionKey + " value '" + found->second +
+                "' (expected 'CountUnique' or 'CountAll')");
+        };
+        runtime.speciesCountUnique = readCountUnique("SpeciesObservables");
+        runtime.moleculesCountUnique = readCountUnique("MoleculesObservables");
         runtime.localScopeName = key.localScopeName;
     runtime.side = key.side;
     runtime.patternIndex = key.patternIndex;
@@ -297,6 +340,7 @@ std::vector<RuntimeObservable> lowerLocalObservableDependencies(
           direction.productPatterns[key.patternIndex], context);
     }
     runtime.patterns.reserve(observable->terms.size());
+    runtime.patternAutomorphisms.reserve(observable->terms.size());
         for (const auto& term : observable->terms) {
             // Local functions evaluate ordinary pattern counts. Stoichiometric
             // comparison terms (R==2, R>=3, ...) require separate boolean/count
@@ -308,8 +352,20 @@ std::vector<RuntimeObservable> lowerLocalObservableDependencies(
                     "', which is not yet representable by the compiled network "
                     "local-rate fingerprint");
             }
-            runtime.patterns.push_back(
-                compile::lowerPatternToSpeciesGraph(term.pattern, context));
+            auto lowered = compile::lowerPatternToSpeciesGraph(term.pattern, context);
+            std::size_t automorphisms = 1;
+            if (!runtime.isSpeciesObservable && runtime.moleculesCountUnique &&
+                runtime.scopeKind == compile::LocalScopeKind::Species) {
+                automorphisms = core::countExactPatternAutomorphisms(lowered.getGraph());
+                if (automorphisms == 0) {
+                    throw std::runtime_error(
+                        "observable '" + observable->name +
+                        "': pattern has no self-embedding, so its automorphism "
+                        "count cannot be established for CountUnique");
+                }
+            }
+            runtime.patterns.push_back(std::move(lowered));
+            runtime.patternAutomorphisms.push_back(automorphisms);
         }
         result.push_back(std::move(runtime));
     }
@@ -318,6 +374,243 @@ std::vector<RuntimeObservable> lowerLocalObservableDependencies(
                std::tie(rhs.side, rhs.patternIndex, rhs.localScopeName, rhs.name);
     });
     return result;
+}
+
+bool scopeEmbeddingCompatible(const BNGcore::PatternGraph& pattern,
+                              const BNGcore::Map& map) {
+    for (auto nodeIter = pattern.begin(); nodeIter != pattern.end(); ++nodeIter) {
+        auto* target = map.mapf(*nodeIter);
+        if (target == nullptr) return false;
+        if (!((*nodeIter)->get_type() == target->get_type())) return false;
+        if (!((*nodeIter)->get_state() == target->get_state())) return false;
+        const bool pMol = isUnaryMoleculeNode(**nodeIter);
+        const bool tMol = isUnaryMoleculeNode(*target);
+        if (pMol != tMol) return false;
+        if (pMol) {
+            const auto& pComp = (*nodeIter)->get_compartment();
+            if (!pComp.empty() && pComp != target->get_compartment()) return false;
+        }
+        if (isUnaryComponentNode(**nodeIter)) {
+            std::size_t pBonds = 0;
+            std::size_t tBonds = 0;
+            bool hasAnyWild = false;
+            bool hasBoundWild = false;
+            for (auto edge = (*nodeIter)->edges_out_begin();
+                 edge != (*nodeIter)->edges_out_end(); ++edge) {
+                if (!isUnaryBondNode(**edge)) continue;
+                ++pBonds;
+                if ((*edge)->in_degree() == 1) {
+                    const auto s = (*edge)->get_state().get_BNG2_string();
+                    if (s == "!?") hasAnyWild = true;
+                    else if (s == "!+") hasBoundWild = true;
+                }
+            }
+            for (auto edge = target->edges_out_begin();
+                 edge != target->edges_out_end(); ++edge) {
+                if (isUnaryBondNode(**edge)) ++tBonds;
+            }
+            if (!hasAnyWild) {
+                if (hasBoundWild) {
+                    if (tBonds < pBonds) return false;
+                } else if (tBonds != pBonds) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Resolve the exact product-graph molecule node for a product-scoped molecule
+// local function (%x). When multiple embeddings of scopePattern exist in the
+// product complex (e.g., A(b!1,b!2).B(a!1,c,s~p).B(a!2,c!3,s~p).C(b!3)),
+// use reactant provenance (the intact spectator subgraph attached to the
+// mapped reactant molecule) to disambiguate instead of blindly taking maps.begin().
+std::vector<const BNGcore::Node*> resolveProductScopedMolecules(
+    const RuntimeObservable& observable,
+    const BNGcore::Node* scopePatternMolecule,
+    const ast::SpeciesGraph& productSpecies,
+    const compile::CompiledModel& model,
+    const compile::CompiledRuleDirection& direction,
+    const ast::RateCandidateContext* candidate) {
+    std::vector<const BNGcore::Node*> candidates;
+    if (!observable.scopePattern.has_value() || scopePatternMolecule == nullptr) {
+        return candidates;
+    }
+    const auto& scopeGraph = observable.scopePattern->getGraph();
+    const auto& productGraph = productSpecies.getGraph();
+    BNGcore::UllmannSGIso matcher(scopeGraph, productGraph);
+    BNGcore::List<BNGcore::Map> maps;
+    matcher.find_maps(maps);
+    std::set<const BNGcore::Node*> seen;
+    for (auto map = maps.begin(); map != maps.end(); ++map) {
+        if (!scopeEmbeddingCompatible(scopeGraph, *map)) continue;
+        const auto* mol = map->mapf(const_cast<BNGcore::Node*>(scopePatternMolecule));
+        if (mol != nullptr && seen.insert(mol).second) {
+            candidates.push_back(mol);
+        }
+    }
+    if (candidates.size() <= 1 || candidate == nullptr ||
+        !observable.inputPatternIndex.has_value() ||
+        !observable.inputMoleculeOccurrence.has_value()) {
+        return candidates;
+    }
+
+    const std::size_t rPatIdx = *observable.inputPatternIndex;
+    const std::size_t rMolIdx = *observable.inputMoleculeOccurrence;
+    if (rPatIdx >= candidate->speciesGraphs.size() ||
+        candidate->speciesGraphs[rPatIdx] == nullptr ||
+        rPatIdx >= candidate->mappedMolecules.size() ||
+        rMolIdx >= candidate->mappedMolecules[rPatIdx].size()) {
+        return candidates;
+    }
+    const BNGcore::Node* reactantMol = candidate->mappedMolecules[rPatIdx][rMolIdx];
+    if (reactantMol == nullptr) return candidates;
+
+    // Identify mutated components and deleted molecules within reactant rPatIdx.
+    std::set<const BNGcore::Node*> deletedMols;
+    std::map<const BNGcore::Node*, std::set<std::string>> mutatedCompNames;
+    const auto markSiteMutated = [&](const compile::PatternSiteRef& siteRef) {
+        if (siteRef.side != compile::PatternSide::Reactant ||
+            siteRef.patternIndex != rPatIdx ||
+            siteRef.patternIndex >= direction.reactantPatterns.size()) {
+            return;
+        }
+        const auto& pat = direction.reactantPatterns[siteRef.patternIndex];
+        if (siteRef.moleculeIndex >= pat.molecules().size() ||
+            siteRef.moleculeIndex >= candidate->mappedMolecules[rPatIdx].size()) {
+            return;
+        }
+        const auto* molNode = candidate->mappedMolecules[rPatIdx][siteRef.moleculeIndex];
+        if (molNode == nullptr) return;
+        const auto& patMol = pat.molecules()[siteRef.moleculeIndex];
+        if (siteRef.siteIndex >= patMol.sites.size() ||
+            !patMol.sites[siteRef.siteIndex].componentType.has_value()) {
+            return;
+        }
+        if (const auto* comp = model.component(*patMol.sites[siteRef.siteIndex].componentType)) {
+            mutatedCompNames[molNode].insert(comp->name);
+        }
+    };
+    for (const auto& mut : direction.mutations) {
+        if (mut.kind == compile::MutationKind::DeleteMolecule) {
+            if (mut.molecule.side == compile::PatternSide::Reactant &&
+                mut.molecule.patternIndex == rPatIdx &&
+                mut.molecule.moleculeIndex < candidate->mappedMolecules[rPatIdx].size()) {
+                deletedMols.insert(candidate->mappedMolecules[rPatIdx][mut.molecule.moleculeIndex]);
+            }
+        } else if (mut.kind == compile::MutationKind::AddBond ||
+                   mut.kind == compile::MutationKind::DeleteBond) {
+            markSiteMutated(mut.source);
+            markSiteMutated(mut.partner);
+        } else if (mut.kind == compile::MutationKind::ChangeState) {
+            markSiteMutated(mut.source);
+        }
+    }
+    if (deletedMols.count(reactantMol) > 0) return candidates;
+
+    // Collect the connected subgraph of the reactant species reachable from
+    // reactantMol through untouched components/bonds (preserving unbound
+    // markers on untouched components so both bound and unbound spectators
+    // discriminate candidate product molecules).
+    std::set<const BNGcore::Node*> keepNodes;
+    std::vector<const BNGcore::Node*> worklist;
+    keepNodes.insert(reactantMol);
+    worklist.push_back(reactantMol);
+    while (!worklist.empty()) {
+        const auto* curr = worklist.back();
+        worklist.pop_back();
+        if (isUnaryMoleculeNode(*curr)) {
+            const auto mutIt = mutatedCompNames.find(curr);
+            for (auto edge = curr->edges_out_begin(); edge != curr->edges_out_end(); ++edge) {
+                const auto* comp = *edge;
+                if (!isUnaryComponentNode(*comp)) continue;
+                if (mutIt != mutatedCompNames.end() &&
+                    mutIt->second.count(comp->get_type().get_type_name()) > 0) {
+                    continue;
+                }
+                if (keepNodes.insert(comp).second) worklist.push_back(comp);
+            }
+        } else if (isUnaryComponentNode(*curr)) {
+            for (auto edge = curr->edges_out_begin(); edge != curr->edges_out_end(); ++edge) {
+                const auto* bond = *edge;
+                if (!isUnaryBondNode(*bond)) continue;
+                bool touchesForbidden = false;
+                for (auto inEdge = bond->edges_in_begin(); inEdge != bond->edges_in_end(); ++inEdge) {
+                    const auto* otherComp = *inEdge;
+                    if (otherComp == curr) continue;
+                    for (auto molEdge = otherComp->edges_in_begin();
+                         molEdge != otherComp->edges_in_end(); ++molEdge) {
+                        const auto* otherMol = *molEdge;
+                        if (isUnaryMoleculeNode(*otherMol)) {
+                            if (deletedMols.count(otherMol) > 0) {
+                                touchesForbidden = true;
+                            } else {
+                                const auto mIt = mutatedCompNames.find(otherMol);
+                                if (mIt != mutatedCompNames.end() &&
+                                    mIt->second.count(otherComp->get_type().get_type_name()) > 0) {
+                                    touchesForbidden = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (touchesForbidden) continue;
+                if (keepNodes.insert(bond).second) worklist.push_back(bond);
+            }
+            for (auto edge = curr->edges_in_begin(); edge != curr->edges_in_end(); ++edge) {
+                const auto* mol = *edge;
+                if (isUnaryMoleculeNode(*mol) && deletedMols.count(mol) == 0 &&
+                    keepNodes.insert(mol).second) {
+                    worklist.push_back(mol);
+                }
+            }
+        } else if (isUnaryBondNode(*curr)) {
+            for (auto edge = curr->edges_in_begin(); edge != curr->edges_in_end(); ++edge) {
+                const auto* comp = *edge;
+                if (isUnaryComponentNode(*comp) && keepNodes.insert(comp).second) {
+                    worklist.push_back(comp);
+                }
+            }
+        }
+    }
+
+    // Clone the intact spectator subgraph into a PatternGraph and match it
+    // against productGraph.
+    BNGcore::PatternGraph intactGraph;
+    std::map<const BNGcore::Node*, BNGcore::Node*> clones;
+    for (const auto* n : keepNodes) {
+        auto* clone = n->clone();
+        // Clear compartment on intact subgraph nodes so transport rules do not
+        // spuriously fail spectator matching; scopePattern already checks compartments.
+        clone->set_compartment("");
+        intactGraph.add_node(clone);
+        clones[n] = clone;
+    }
+    for (const auto* n : keepNodes) {
+        for (auto edge = n->edges_out_begin(); edge != n->edges_out_end(); ++edge) {
+            if (clones.count(*edge) > 0) {
+                intactGraph.add_edge(clones.at(n), clones.at(*edge));
+            }
+        }
+    }
+    BNGcore::Node* clonedAnchor = clones.at(reactantMol);
+    BNGcore::UllmannSGIso intactMatcher(intactGraph, productGraph);
+    BNGcore::List<BNGcore::Map> intactMaps;
+    intactMatcher.find_maps(intactMaps);
+    std::set<const BNGcore::Node*> provenMols;
+    for (auto map = intactMaps.begin(); map != intactMaps.end(); ++map) {
+        if (!scopeEmbeddingCompatible(intactGraph, *map)) continue;
+        const auto* mapped = map->mapf(clonedAnchor);
+        if (mapped != nullptr) provenMols.insert(mapped);
+    }
+    if (provenMols.empty()) return candidates;
+
+    std::vector<const BNGcore::Node*> filtered;
+    for (const auto* cand : candidates) {
+        if (provenMols.count(cand) > 0) filtered.push_back(cand);
+    }
+    return filtered.empty() ? candidates : filtered;
 }
 
 bool passesFilterPatterns(const RuntimeFilter& filter, const ast::SpeciesGraph& species) {
@@ -364,6 +657,7 @@ std::optional<double> evaluateStructuralExpression(
 
 std::optional<double> evaluateLocalObservable(
     const compile::ResolvedExpression& expression,
+    const compile::CompiledModel& model,
     const compile::CompiledRuleDirection& direction,
     const std::vector<RuntimeObservable>& localObservables,
     const ast::RateCandidateContext& candidate) {
@@ -438,23 +732,21 @@ std::optional<double> evaluateLocalObservable(
             continue;
         }
         foundProduct = true;
-        const auto* productGraph = candidate.productSpeciesGraphs[productIndex];
+        const auto* productSpecies = candidate.productSpeciesGraphs[productIndex];
         if (scope->kind == compile::LocalScopeKind::Molecule) {
-            BNGcore::UllmannSGIso matcher(
-                observable->scopePattern->getGraph(), *productGraph);
-            BNGcore::List<BNGcore::Map> maps;
-            matcher.find_maps(maps);
-            if (maps.begin() == maps.end()) return std::nullopt;
+            const auto resolvedMols = resolveProductScopedMolecules(
+                *observable, scopePatternMolecule, *productSpecies, model,
+                direction, &candidate);
+            if (resolvedMols.empty()) return std::nullopt;
 
-            // A molecule-local scope may map onto more than one product
-            // molecule. Only use its count when every embedding agrees.
+            // A molecule-local scope may still map onto more than one
+            // indistinguishable product molecule. Only use its count when every
+            // provenance-consistent candidate agrees.
             std::optional<std::size_t> commonMappedCount;
-            for (auto map = maps.begin(); map != maps.end(); ++map) {
-                const auto* scopedMolecule = map->mapf(
-                    const_cast<BNGcore::Node*>(scopePatternMolecule));
+            for (const auto* scopedMolecule : resolvedMols) {
                 if (scopedMolecule == nullptr) return std::nullopt;
                 const std::size_t mappedCount = evaluateRuntimeObservableCount(
-                    *observable, *productGraph, scopedMolecule);
+                    *observable, *productSpecies, scopedMolecule);
                 if (commonMappedCount.has_value() &&
                     *commonMappedCount != mappedCount) {
                     return std::nullopt;
@@ -465,7 +757,7 @@ std::optional<double> evaluateLocalObservable(
             count += *commonMappedCount;
             continue;
         }
-        count += evaluateRuntimeObservableCount(*observable, *productGraph, nullptr);
+        count += evaluateRuntimeObservableCount(*observable, *productSpecies, nullptr);
     }
     if (!foundProduct) return std::nullopt;
     return static_cast<double>(count);
@@ -488,7 +780,7 @@ std::optional<double> evaluateStructuralExpression(
         return finiteValue(expression.numberValue);
     case ExpressionKind::ObservableRef:
         return evaluateLocalObservable(
-            expression, direction, localObservables, candidate);
+            expression, model, direction, localObservables, candidate);
     case ExpressionKind::FunctionRef: {
         if (!expression.symbol.has_value()) return std::nullopt;
         const auto functionIndex = expression.symbol->index;
@@ -1242,7 +1534,8 @@ struct NetworkRulePlan::Impl {
     std::vector<RuntimeFilter> filters;
     std::vector<RuntimeObservable> localObservables;
     LegacyNetworkRuleHooks hooks;
-  bool functionProductRate = false;
+    std::optional<ast::RateCandidateContext> lastCandidate;
+    bool functionProductRate = false;
 
   Impl(const compile::CompiledRule& compiledRule,
          const compile::CompiledRuleDirection& direction,
@@ -1398,144 +1691,191 @@ struct NetworkRulePlan::Impl {
         for (const auto& observable : localObservables) {
             localScopeNames.insert(observable.localScopeName);
         }
+        std::set<std::string> declaredLocalScopeNames;
+        for (const auto& scope : direction.localScopes) {
+            declaredLocalScopeNames.insert(scope.name);
+        }
         const bool qualifyLocalScope =
-            functionProductRate || localScopeNames.size() > 1;
-        if (!localObservables.empty()) {
-            hooks.localRateFingerprint = [this, qualifyLocalScope](
+            functionProductRate || localScopeNames.size() > 1 ||
+            declaredLocalScopeNames.size() > 1;
+        const bool hasProductLocalObservables =
+            std::any_of(localObservables.begin(), localObservables.end(),
+                        [](const auto& observable) {
+                            return observable.side == compile::PatternSide::Product;
+                        });
+        const bool hasProductLocalScopes =
+            std::any_of(direction.localScopes.begin(), direction.localScopes.end(),
+                        [](const auto& scope) {
+                            return scope.side == compile::PatternSide::Product;
+                        });
+        if (!localObservables.empty() || !direction.localScopes.empty()) {
+            hooks.localRateFingerprint = [this, qualifyLocalScope, localScopeNames](
                 std::size_t patternIndex,
                 std::size_t moleculeIndex,
                 const BNGcore::Node* scopedMolecule,
-                const BNGcore::PatternGraph& speciesGraph) {
+                const ast::SpeciesGraph& speciesGraph) {
                 std::ostringstream out;
                 for (const auto& observable : localObservables) {
                     if (observable.side != compile::PatternSide::Reactant)
-                continue;
-              if (observable.patternIndex != patternIndex) continue;
+                        continue;
+                    if (observable.patternIndex != patternIndex) continue;
                     if (observable.scopeKind == compile::LocalScopeKind::Molecule &&
                         observable.moleculeOccurrence.has_value() &&
                         *observable.moleculeOccurrence != moleculeIndex) continue;
                     const std::size_t count = evaluateRuntimeObservableCount(
                         observable, speciesGraph, scopedMolecule);
-              if (qualifyLocalScope) {
-                out << observable.localScopeName << "::" << observable.name
-                    << '=' << count << ';';
-              } else {
-                out << observable.name << '=' << count << ';';
-              }
-            }
-            return out.str();
-          };
-
-      const bool hasProductLocalObservables =
-          std::any_of(localObservables.begin(), localObservables.end(),
-                      [](const auto &observable) {
-                        return observable.side == compile::PatternSide::Product;
-                      });
-      if (hasProductLocalObservables) {
-        hooks.productScopeMatchSignature =
-            [this](std::size_t patternIndex, std::size_t moleculeIndex,
-                   const BNGcore::Node *scopedMolecule,
-                   const BNGcore::PatternGraph &) {
-              std::ostringstream out;
-              for (const auto &observable : localObservables) {
-                if (observable.side != compile::PatternSide::Product ||
-                    !observable.inputPatternIndex.has_value() ||
-                    !observable.inputMoleculeOccurrence.has_value()) {
-                  continue;
-                }
-                if (*observable.inputPatternIndex != patternIndex ||
-                    *observable.inputMoleculeOccurrence != moleculeIndex) {
-                  continue;
-                }
-                out << observable.localScopeName << '@'
-                    << reinterpret_cast<std::uintptr_t>(scopedMolecule) << ';';
-              }
-              return out.str();
-            };
-
-        hooks.productLocalRateFingerprint =
-            [this](const std::vector<ast::SpeciesGraph> &products,
-                   const std::vector<std::size_t> &productPatternIndices) {
-              std::ostringstream out;
-              for (const auto &observable : localObservables) {
-                if (observable.side != compile::PatternSide::Product)
-                  continue;
-                if (observable.scopeKind == compile::LocalScopeKind::Molecule &&
-                    (!observable.scopePattern ||
-                     !observable.moleculeOccurrence.has_value())) {
-                  throw std::runtime_error("product local function scope '" +
-                                           observable.localScopeName +
-                                           "' has no compiled molecule anchor");
-                }
-
-                const BNGcore::Node *scopePatternMolecule = nullptr;
-                if (observable.scopePattern &&
-                    observable.moleculeOccurrence.has_value()) {
-                  std::size_t moleculeIndex = 0;
-                  for (auto node = observable.scopePattern->getGraph().begin();
-                       node != observable.scopePattern->getGraph().end();
-                       ++node) {
-                    if (!isPatternMoleculeNode(**node))
-                      continue;
-                    if (moleculeIndex++ == *observable.moleculeOccurrence) {
-                      scopePatternMolecule = *node;
-                      break;
+                    if (qualifyLocalScope) {
+                        out << observable.localScopeName << "::" << observable.name
+                            << '=' << count << ';';
+                    } else {
+                        out << observable.name << '=' << count << ';';
                     }
-                  }
-                  if (scopePatternMolecule == nullptr) {
-                    throw std::runtime_error(
-                        "product local function scope '" +
-                        observable.localScopeName +
-                        "' refers to a missing product molecule");
-                  }
                 }
-
-                bool foundScopeProduct = false;
-                std::size_t count = 0;
-                for (std::size_t productIndex = 0;
-                     productIndex < products.size() &&
-                     productIndex < productPatternIndices.size();
-                     ++productIndex) {
-                  if (productPatternIndices[productIndex] !=
-                      observable.patternIndex) {
-                    continue;
-                  }
-                  foundScopeProduct = true;
-                  const auto &productGraph = products[productIndex].getGraph();
-                  if (observable.scopeKind ==
-                      compile::LocalScopeKind::Species) {
-                    count += evaluateRuntimeObservableCount(
-                        observable, productGraph, nullptr);
-                    continue;
-                  }
-
-                  BNGcore::UllmannSGIso matcher(
-                      observable.scopePattern->getGraph(), productGraph);
-                  BNGcore::List<BNGcore::Map> maps;
-                  matcher.find_maps(maps);
-                  if (maps.begin() == maps.end())
-                    continue;
-                  auto *scopedMolecule = maps.begin()->mapf(
-                      const_cast<BNGcore::Node *>(scopePatternMolecule));
-                  if (scopedMolecule == nullptr)
-                    continue;
-                  count += evaluateRuntimeObservableCount(
-                      observable, productGraph, scopedMolecule);
-                }
-                if (!foundScopeProduct) {
-                  throw std::runtime_error(
-                      "product local function scope '" +
-                      observable.localScopeName +
-                      "' has no generated product species");
-                }
-                out << observable.localScopeName << "::" << observable.name << '=' << count << ';';
+                for (const auto& scope : this->direction.localScopes) {
+                    if (scope.side != compile::PatternSide::Reactant ||
+                        scope.patternIndex != patternIndex ||
+                        localScopeNames.count(scope.name) > 0) {
+                        continue;
+                    }
+                    if (scope.kind == compile::LocalScopeKind::Molecule) {
+                        if (scope.moleculeOccurrence.has_value() &&
+                            *scope.moleculeOccurrence != moleculeIndex) {
+                            continue;
+                        }
+                    } else if (moleculeIndex != 0) {
+                        continue;
+                    }
+                    // Register unused declared scope names so downstream scoped
+                    // rate evaluators recognize them as scope identifiers rather
+                    // than missing parameters.
+                    out << scope.name << "::__scope=0;";
                 }
                 return out.str();
             };
-      }
-    }
-        if (pruneZeroRates && direction.rateLaw.has_value()) {
-            hooks.rejectZeroRate = [this](const ast::RateCandidateContext& candidate) {
+
+            if (hasProductLocalObservables || hasProductLocalScopes) {
+                hooks.productScopeMatchSignature =
+                    [this](std::size_t patternIndex, std::size_t moleculeIndex,
+                           const BNGcore::Node* scopedMolecule,
+                           const BNGcore::PatternGraph&) {
+                        std::ostringstream out;
+                        for (const auto& observable : localObservables) {
+                            if (observable.side != compile::PatternSide::Product ||
+                                !observable.inputPatternIndex.has_value() ||
+                                !observable.inputMoleculeOccurrence.has_value()) {
+                                continue;
+                            }
+                            if (*observable.inputPatternIndex != patternIndex ||
+                                *observable.inputMoleculeOccurrence != moleculeIndex) {
+                                continue;
+                            }
+                            out << observable.localScopeName << '@'
+                                << reinterpret_cast<std::uintptr_t>(scopedMolecule) << ';';
+                        }
+                        return out.str();
+                    };
+
+                hooks.productLocalRateFingerprint =
+                    [this, localScopeNames](
+                        const std::vector<ast::SpeciesGraph>& products,
+                        const std::vector<std::size_t>& productPatternIndices) {
+                        const auto candidateSnapshot = lastCandidate;
+                        lastCandidate.reset();
+                        const ast::RateCandidateContext* candidatePtr =
+                            candidateSnapshot.has_value() ? &*candidateSnapshot : nullptr;
+                        std::ostringstream out;
+                        for (const auto& observable : localObservables) {
+                            if (observable.side != compile::PatternSide::Product)
+                                continue;
+                            if (observable.scopeKind == compile::LocalScopeKind::Molecule &&
+                                (!observable.scopePattern ||
+                                 !observable.moleculeOccurrence.has_value())) {
+                                throw std::runtime_error(
+                                    "product local function scope '" +
+                                    observable.localScopeName +
+                                    "' has no compiled molecule anchor");
+                            }
+
+                            const BNGcore::Node* scopePatternMolecule = nullptr;
+                            if (observable.scopePattern &&
+                                observable.moleculeOccurrence.has_value()) {
+                                std::size_t moleculeIndex = 0;
+                                for (auto node = observable.scopePattern->getGraph().begin();
+                                     node != observable.scopePattern->getGraph().end();
+                                     ++node) {
+                                    if (!isPatternMoleculeNode(**node)) continue;
+                                    if (moleculeIndex++ == *observable.moleculeOccurrence) {
+                                        scopePatternMolecule = *node;
+                                        break;
+                                    }
+                                }
+                                if (scopePatternMolecule == nullptr) {
+                                    throw std::runtime_error(
+                                        "product local function scope '" +
+                                        observable.localScopeName +
+                                        "' refers to a missing product molecule");
+                                }
+                            }
+
+                            bool foundScopeProduct = false;
+                            std::size_t count = 0;
+                            for (std::size_t productIndex = 0;
+                                 productIndex < products.size() &&
+                                 productIndex < productPatternIndices.size();
+                                 ++productIndex) {
+                                if (productPatternIndices[productIndex] !=
+                                    observable.patternIndex) {
+                                    continue;
+                                }
+                                foundScopeProduct = true;
+                                const auto& productSpecies = products[productIndex];
+                                if (observable.scopeKind ==
+                                    compile::LocalScopeKind::Species) {
+                                    count += evaluateRuntimeObservableCount(
+                                        observable, productSpecies, nullptr);
+                                    continue;
+                                }
+
+                                const auto resolvedMols = resolveProductScopedMolecules(
+                                    observable, scopePatternMolecule, productSpecies,
+                                    this->model, this->direction, candidatePtr);
+                                if (resolvedMols.empty() || resolvedMols.front() == nullptr) {
+                                    continue;
+                                }
+                                count += evaluateRuntimeObservableCount(
+                                    observable, productSpecies, resolvedMols.front());
+                            }
+                            if (!foundScopeProduct) {
+                                throw std::runtime_error(
+                                    "product local function scope '" +
+                                    observable.localScopeName +
+                                    "' has no generated product species");
+                            }
+                            out << observable.localScopeName << "::" << observable.name
+                                << '=' << count << ';';
+                        }
+                        for (const auto& scope : this->direction.localScopes) {
+                            if (scope.side != compile::PatternSide::Product ||
+                                localScopeNames.count(scope.name) > 0) {
+                                continue;
+                            }
+                            out << scope.name << "::__scope=0;";
+                        }
+                        return out.str();
+                    };
+            }
+        }
+        if ((pruneZeroRates && direction.rateLaw.has_value()) ||
+            hasProductLocalObservables) {
+            hooks.rejectZeroRate = [this, hasProductLocalObservables](
+                const ast::RateCandidateContext& candidate) {
+                if (hasProductLocalObservables &&
+                    !candidate.productSpeciesGraphs.empty()) {
+                    lastCandidate = candidate;
+                }
+                if (!this->pruneZeroRates || !this->direction.rateLaw.has_value()) {
+                    return false;
+                }
                 std::set<std::size_t> activeFunctions;
                 const auto value = evaluateStructuralExpression(
                     this->direction.rateLaw->resolvedExpression(), this->model,
@@ -1616,7 +1956,7 @@ struct NetworkRulePlan::Impl {
             if (productFilter && !productFilter(productGraph)) continue;
             if (hooks.rejectZeroRate) {
                 ast::RateCandidateContext candidate;
-                candidate.productSpeciesGraphs.push_back(&productGraph.getGraph());
+                candidate.productSpeciesGraphs.push_back(&productGraph);
                 candidate.productPatternIndices.push_back(0);
                 if (hooks.rejectZeroRate(candidate)) continue;
             }
@@ -1676,7 +2016,7 @@ struct NetworkRulePlan::Impl {
 
             if (hooks.rejectZeroRate) {
                 ast::RateCandidateContext candidate;
-                candidate.speciesGraphs.push_back(&sourceGraph.getGraph());
+                candidate.speciesGraphs.push_back(&sourceGraph);
                 if (hooks.rejectZeroRate(candidate)) continue;
             }
 
@@ -1731,8 +2071,8 @@ struct NetworkRulePlan::Impl {
 
                 if (hooks.rejectZeroRate) {
                     ast::RateCandidateContext candidate;
-                    candidate.speciesGraphs.push_back(&graphA);
-                    candidate.speciesGraphs.push_back(&graphB);
+                    candidate.speciesGraphs.push_back(&species.get(i).getSpeciesGraph());
+                    candidate.speciesGraphs.push_back(&species.get(j).getSpeciesGraph());
                     if (hooks.rejectZeroRate(candidate)) continue;
                 }
 
@@ -1854,7 +2194,7 @@ struct NetworkRulePlan::Impl {
 
             if (hooks.rejectZeroRate) {
                 ast::RateCandidateContext candidate;
-                candidate.speciesGraphs.push_back(&sourceGraph);
+                candidate.speciesGraphs.push_back(&species.get(i).getSpeciesGraph());
                 if (hooks.rejectZeroRate(candidate)) continue;
             }
 
@@ -2035,7 +2375,7 @@ std::size_t NetworkRulePlan::expand(
             ast::RateCandidateContext candidate;
             candidate.productSpeciesGraphs.reserve(productGraphs.size());
             for (const auto& product : productGraphs) {
-                candidate.productSpeciesGraphs.push_back(&product.getGraph());
+                candidate.productSpeciesGraphs.push_back(&product);
             }
             for (std::size_t index = 0; index < productGraphs.size(); ++index) {
                 candidate.productPatternIndices.push_back(index);

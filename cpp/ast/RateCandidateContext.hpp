@@ -5,19 +5,21 @@
 
 namespace BNGcore {
 class Node;
-class PatternGraph;
 }
 
 namespace bng::ast {
 
+class SpeciesGraph;
+
 // Structural information available for one candidate reaction. Mapped
 // molecules follow compiled reactant-pattern order; product graphs and their
 // pattern indices appear once the transformation is constructed. This context
-// contains graph structure only, never populations or state.
+// contains graph structure and whole-species compartment metadata only, never
+// populations or state.
 struct RateCandidateContext {
-    std::vector<const BNGcore::PatternGraph *> speciesGraphs;
+    std::vector<const SpeciesGraph *> speciesGraphs;
     std::vector<std::vector<const BNGcore::Node *>> mappedMolecules;
-    std::vector<const BNGcore::PatternGraph *> productSpeciesGraphs;
+    std::vector<const SpeciesGraph *> productSpeciesGraphs;
     std::vector<std::size_t> productPatternIndices;
 };
 

@@ -241,7 +241,8 @@ class ParameterBlock(ModelBlock):
                         )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -308,9 +309,9 @@ class CompartmentBlock(ModelBlock):
                     changed = True
                     self.items[name] = value
                 elif isinstance(value, str):
-                    if self.items[name]["name"] != value:
+                    if self.items[name]["size"] != value:
                         changed = True
-                        self.items[name]["name"] = value
+                        self.items[name]["size"] = value
                 else:
                     try:
                         value = float(value)
@@ -325,7 +326,8 @@ class CompartmentBlock(ModelBlock):
                         )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -370,7 +372,8 @@ class ObservableBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -415,7 +418,8 @@ class SpeciesBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -467,7 +471,8 @@ class MoleculeTypeBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -512,7 +517,8 @@ class FunctionBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -562,7 +568,8 @@ class RuleBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -605,21 +612,23 @@ class RuleBlock(ModelBlock):
         delete_list = []
         for item_key in self.items:
             rxn_obj = self.items[item_key]
+            candidates = []
+            if item_key.startswith("_reverse__"):
+                candidates.append(item_key[len("_reverse__") :])
             if item_key.startswith("_reverse_"):
-                # this is the reverse of another reaction
-                reverse_of = item_key.replace("_reverse_", "")
-                # ensure we have the original
-                if reverse_of in self.items:
-                    # make bidirectional and add rate law
-                    r1 = self.items[reverse_of].rate_constants[0]
-                    r2 = rxn_obj.rate_constants[0]
-                    if r1.startswith("Arrhenius"):
-                        self.items[reverse_of].set_rate_constants([r1])
-                        self.items[reverse_of].bidirectional = True
-                    else:
-                        self.items[reverse_of].set_rate_constants((r1, r2))
-                    # mark reverse for deletion
-                    delete_list.append(item_key)
+                candidates.append(item_key[len("_reverse_") :])
+            reverse_of = next((cand for cand in candidates if cand in self.items), None)
+            if reverse_of is not None:
+                # this is the reverse of another reaction; make bidirectional and add rate law
+                r1 = self.items[reverse_of].rate_constants[0]
+                r2 = rxn_obj.rate_constants[0]
+                if r1.startswith("Arrhenius"):
+                    self.items[reverse_of].set_rate_constants([r1])
+                    self.items[reverse_of].bidirectional = True
+                else:
+                    self.items[reverse_of].set_rate_constants((r1, r2))
+                # mark reverse for deletion
+                delete_list.append(item_key)
         # delete items marked for deletion
         for del_item in delete_list:
             self.items.pop(del_item)
@@ -774,7 +783,8 @@ class EnergyPatternBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:
@@ -833,7 +843,8 @@ class PopulationMapBlock(ModelBlock):
                     )
                 if changed:
                     self._changes[name] = value
-                    self.__dict__[name] = value
+                    self._recompile = True
+                    self.__dict__[name] = self.items[name]
             else:
                 self.__dict__[name] = value
         else:

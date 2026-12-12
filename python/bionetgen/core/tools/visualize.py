@@ -58,9 +58,15 @@ class VisResult:
             "Writing graphml/gml files", loc=f"{__file__} : VisResult._dump_files()"
         )
         os.chdir(folder)
+        folder_root = os.path.realpath(folder)
         for gfile in self.files:
-            g_name = os.path.split(gfile)[-1]
-            with open(g_name, "w") as f:
+            g_name = os.path.basename(str(gfile).replace("\\", "/"))
+            if not g_name or g_name in {".", ".."}:
+                continue
+            dest = os.path.realpath(os.path.join(folder_root, g_name))
+            if os.path.commonpath([folder_root, dest]) != folder_root:
+                raise ValueError(f"Unsafe visualization output path: {gfile!r}")
+            with open(dest, "w") as f:
                 f.write(self.file_strs[gfile])
 
 
@@ -141,6 +147,11 @@ class BNGVisualize:
             loc=f"{__file__} : BNGVisualize._normal_mode()",
         )
         model = bionetgen.modelapi.bngmodel(self.input)
+        raw_name = str(getattr(model, "model_name", "") or "model").strip()
+        safe_name = os.path.basename(raw_name.replace("\\", "/").replace("\x00", ""))
+        if not safe_name or safe_name in {".", ".."}:
+            safe_name = "model"
+        model.model_name = safe_name
         model.actions.clear_actions()
         if self.vtype == "all":
             for valid_type in self.valid_types:

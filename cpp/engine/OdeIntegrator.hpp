@@ -166,6 +166,16 @@ public:
         tfunFileStepKnots_.insert(
             tfunFileStepKnots_.end(), table.times.begin(), table.times.end());
         tfunFileStepKnotsByName_[name] = table.times;
+        for (const auto& spec : clockExprFileTfunSpecs_) {
+            if (spec.tableKey == name || spec.tablePath == name || spec.tablePath == filePath) {
+                for (double k : table.times) {
+                    if (std::isfinite(k)) {
+                        clockComparisonSurfaces_.push_back(ast::Expression::binary(
+                            "-", spec.counter, ast::Expression::number(k)));
+                    }
+                }
+            }
+        }
         tfunRegistry_.addTable(name, std::move(table));
     }
     io::TfunRegistry& getTfunRegistry() { return tfunRegistry_; }
@@ -185,7 +195,7 @@ public:
         // rateConstant. Delayed completion may evaluate this expression at a
         // historical parameter snapshot after a continuation intervention.
         std::optional<ast::Expression> sourceRateExpr;
-        bool isTotalRate = false;     // no statistical/unit conversion factor
+        bool isTotalRate = false;     // no statistical/symmetry factor (compartment unit conversion preserved unless isAbsoluteFlux)
         bool isAbsoluteFlux = false;  // source law already includes reactant dependence
         bool isRateRuleChannel = false; // Atomizer continuous SBML rateRule channel
         double delay = 0.0;           // constant reaction delay (0 = ordinary reaction)
@@ -250,6 +260,8 @@ private:
     std::vector<double> tfunFileStepKnots_;                        // knot times of file-backed tfuns
     std::unordered_map<std::string, std::vector<double>> tfunFileStepKnotsByName_;
     std::unordered_set<std::string> timeIndexedTfunKeys_;
+    std::vector<ast::Expression> clockComparisonSurfaces_;
+    std::vector<const ast::Expression*> unresolvedClockComparisonRoots_;
     mutable std::exception_ptr solverCallbackException_;
     struct StateTfunStepSpec {
         ast::Expression counter;
@@ -258,6 +270,7 @@ private:
         std::string tablePath;
     };
     std::vector<StateTfunStepSpec> stateTfunStepSpecs_;
+    std::vector<StateTfunStepSpec> clockExprFileTfunSpecs_;
     struct StateTfunKnotRoot {
         ast::Expression counter;
         double knot = 0.0;
@@ -268,6 +281,10 @@ private:
     };
     std::vector<StateTfunKnotRoot> stateTfunKnotRoots_;
     std::vector<StateTfunSortedKnots> stateTfunSortedKnots_;
+    std::vector<std::size_t> hillSubstrateSpeciesRoots_;
+    std::vector<bool> hillSubstrateExhausted_;
+    bool hillExhaustionModeActive_ = false;
+    bool hasPiecewiseUndefined_ = false;
     const std::vector<double>* interventionPreState_ = nullptr;    // pre-intervention state on continue=>1
     const std::unordered_map<std::string, double>* interventionPreParameters_ = nullptr;
     std::vector<std::size_t> constantRxnIndices_;              // Fallback indices for small networks
@@ -343,6 +360,10 @@ private:
     // holds.  A conjunction is the conjunction of its conjuncts, so its root
     // function is the smallest of the conjunct root functions.
     double eventRootValue(const ast::Expression& trigger, double time,
+                          const double* state) const;
+    // Scale-homogeneous magnitude (|lhs| + |rhs|) of a single comparison
+    // conjunct for scale-invariant root tolerances.
+    double eventRootScale(const ast::Expression& conjunct, double time,
                           const double* state) const;
     // The conjuncts of a trigger; a single inequality is one conjunct.
     static std::vector<const ast::Expression*> triggerConjuncts(
@@ -453,6 +474,7 @@ private:
     bool isDiscreteConjunct(const ast::Expression& conjunct) const;
     void pruneDiscreteEventRoots();
     std::vector<PendingEvent> pendingEvents_;
+    std::size_t totalEventExecutions_ = 0;
     // The root function value of every group at the last instant the events
     // were processed.  A group whose value changed its sign since then
     // crossed its trigger in the meantime.
@@ -489,8 +511,19 @@ private:
     bool isClockSymbol(const std::string& name) const {
         return name == "time" || (name == "t" && !tIsUserSymbol_);
     }
+    // Seconds per declared model time unit (1.0 when unset/second or units off).
+    double modelTimeScale_ = 1.0;
+    double expressionClock(double solverTime) const {
+        return solverTime / modelTimeScale_;
+    }
     bool resolveTfunEntry(const std::string& tfunName, double value, double& out) const;
-    void scanExpressionDelaysAndTfun(const ast::Expression& root);
+    void scanExpressionDelaysAndTfun(const ast::Expression& root,
+                                     bool scanClockComparisons = false);
+    bool solveClockComparisonCrossings(const ast::Expression& surface,
+                                       double tMin, double tMax,
+                                       std::vector<double>& outKnots) const;
+    std::vector<double> collectClockComparisonKnots(double tMin, double tMax) const;
+    void buildUnresolvedClockComparisonRoots(double tMin, double tMax);
     bool expressionDependsOnClock(const ast::Expression& expression) const;
     void buildStateTfunKnotRoots();
     double capTargetForStateTfun(double t, double target,

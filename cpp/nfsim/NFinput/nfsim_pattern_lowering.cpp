@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "../NFcore/NFcore.hh"
+#include "../NFcore/compartment.hh"
 #include "../NFcore/templateMolecule.hh"
 
 namespace NFcore2 {
@@ -175,6 +176,18 @@ bool lowerPatternToNFsim(
         return false;
     }
 
+    NFcore::Compartment* prefixSpeciesCompartment = nullptr;
+    if (pattern.compartmentIsPrefix() && !pattern.compartment().empty()) {
+        if (!resolveCompartment(system, pattern.compartment(), prefixSpeciesCompartment, diagnostic)) {
+            return false;
+        }
+    }
+    const bool stampPrefixOnMolecules =
+        !pattern.compartmentIsPrefix() ||
+        (applyPrefixCompartmentToMolecules &&
+         (prefixSpeciesCompartment == nullptr ||
+          prefixSpeciesCompartment->getSpatialDimensions() != 2));
+
     std::vector<std::vector<ResolvedSite>> resolvedSites(pattern.molecules().size());
     for (std::size_t moleculeIndex = 0;
          moleculeIndex < pattern.molecules().size(); ++moleculeIndex) {
@@ -185,9 +198,7 @@ bool lowerPatternToNFsim(
         const std::string compartmentName =
             !molecule.compartment.empty()
                 ? molecule.compartment
-                : ((!pattern.compartmentIsPrefix() || applyPrefixCompartmentToMolecules)
-                       ? pattern.compartment()
-                       : std::string{});
+                : (stampPrefixOnMolecules ? pattern.compartment() : std::string{});
         if (!resolveCompartment(system, compartmentName, compartment, diagnostic)) {
             return false;
         }
@@ -265,13 +276,16 @@ bool lowerPatternToNFsim(
         const std::string compartmentName =
             !molecule.compartment.empty()
                 ? molecule.compartment
-                : ((!pattern.compartmentIsPrefix() || applyPrefixCompartmentToMolecules)
-                       ? pattern.compartment()
-                       : std::string{});
+                : (stampPrefixOnMolecules ? pattern.compartment() : std::string{});
         if (!resolveCompartment(system, compartmentName, compartment, diagnostic)) {
             return false;
         }
         templateMolecule->setCompartment(compartment);
+        if (moleculeIndex == 0 && applyPrefixCompartmentToMolecules &&
+            prefixSpeciesCompartment != nullptr) {
+            templateMolecule->setSpeciesCompartment(prefixSpeciesCompartment);
+            system.setUsingComplex(true);
+        }
         lowered.push_back(templateMolecule);
         for (std::size_t siteIndex = 0; siteIndex < molecule.sites.size(); ++siteIndex) {
             applyBondConstraint(templateMolecule, molecule.sites[siteIndex],
@@ -491,6 +505,18 @@ bool lowerPatternToNFsimPermutations(
         }
     };
 
+    NFcore::Compartment* prefixSpeciesCompartment = nullptr;
+    if (pattern.compartmentIsPrefix() && !pattern.compartment().empty()) {
+        if (!resolveCompartment(system, pattern.compartment(), prefixSpeciesCompartment, diagnostic)) {
+            return false;
+        }
+    }
+    const bool stampPrefixOnMolecules =
+        !pattern.compartmentIsPrefix() ||
+        (applyPrefixCompartmentToMolecules &&
+         (prefixSpeciesCompartment == nullptr ||
+          prefixSpeciesCompartment->getSpatialDimensions() != 2));
+
     for (const auto& runtimeNames : assignments) {
         std::vector<NFcore::TemplateMolecule*> templates;
         templates.reserve(pattern.molecules().size());
@@ -504,12 +530,15 @@ bool lowerPatternToNFsimPermutations(
             const std::string compartmentName =
                 !molecule.compartment.empty()
                     ? molecule.compartment
-                    : ((!pattern.compartmentIsPrefix() || applyPrefixCompartmentToMolecules)
-                           ? pattern.compartment()
-                           : std::string{});
+                    : (stampPrefixOnMolecules ? pattern.compartment() : std::string{});
             if (!resolveCompartment(system, compartmentName, compartment, diagnostic))
                 return false;
             templateMolecule->setCompartment(compartment);
+            if (moleculeIndex == 0 && applyPrefixCompartmentToMolecules &&
+                prefixSpeciesCompartment != nullptr) {
+                templateMolecule->setSpeciesCompartment(prefixSpeciesCompartment);
+                system.setUsingComplex(true);
+            }
             templates.push_back(templateMolecule);
         }
 

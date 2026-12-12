@@ -296,9 +296,15 @@ __device__ float evalVmCuda(
         } else if (op == 14u) {
             stack[top - 1u] = fabsf(stack[top - 1u]);
         } else if (op == 15u) {
-            float b = stack[--top]; stack[top - 1u] = fminf(stack[top - 1u], b);
+            float b = stack[--top];
+            float a = stack[top - 1u];
+            if (!isfinite(a) || !isfinite(b)) { ok = false; return 0.0f; }
+            stack[top - 1u] = fminf(a, b);
         } else if (op == 16u) {
-            float b = stack[--top]; stack[top - 1u] = fmaxf(stack[top - 1u], b);
+            float b = stack[--top];
+            float a = stack[top - 1u];
+            if (!isfinite(a) || !isfinite(b)) { ok = false; return 0.0f; }
+            stack[top - 1u] = fmaxf(a, b);
         } else if (op == 17u) {
             float b = stack[--top]; stack[top - 1u] = (stack[top - 1u] < b) ? 1.0f : 0.0f;
         } else if (op == 18u) {
@@ -312,7 +318,8 @@ __device__ float evalVmCuda(
         } else if (op == 22u) {
             float b = stack[--top]; stack[top - 1u] = (stack[top - 1u] != b) ? 1.0f : 0.0f;
         } else if (op == 23u) {
-            if (stack[--top] == 0.0f) pc = ins.index;
+            float cond = stack[--top];
+            if (cond == 0.0f || isnan(cond)) pc = ins.index;
         } else if (op == 24u) {
             pc = ins.index;
         } else if (op == 25u) {
@@ -454,6 +461,12 @@ __global__ void cuda_batch_direct_ssa(
     double t = 0.0;
     unsigned int nextOutputTime = 0;
     unsigned int ssaStepCount = 0;
+    unsigned int stagnantTimeSteps = 0;
+    unsigned int stagnantProgressWindows = 0;
+    double lastProgressT = 0.0;
+    const bool hasExplicitStepCap =
+        (params.maxSimStepsSpecified != 0u || params.maxSimSteps > 0u);
+    const unsigned int kDefaultGpuMaxSimSteps = 50000000u;
 
     // Initial state output
     while (nextOutputTime < params.numOutputPoints &&
@@ -472,9 +485,13 @@ __global__ void cuda_batch_direct_ssa(
             ++nextOutputTime;
         }
 
-        if ((params.maxSimStepsSpecified != 0u || params.maxSimSteps > 0u) &&
-            ssaStepCount >= params.maxSimSteps) {
+        if (hasExplicitStepCap && ssaStepCount >= params.maxSimSteps) {
             break;
+        }
+        if (!hasExplicitStepCap && ssaStepCount >= kDefaultGpuMaxSimSteps) {
+            errorFlags[trajId] = 5u;
+            trajectoryEventCounts[trajId] = ssaStepCount;
+            return;
         }
 
         bool precisionOk = true;
@@ -545,6 +562,28 @@ __global__ void cuda_batch_direct_ssa(
         }
 
         const double eventTime = t + tau;
+        if (eventTime <= t) {
+            if (++stagnantTimeSteps >= 1024u) {
+                errorFlags[trajId] = 5u;
+                trajectoryEventCounts[trajId] = ssaStepCount;
+                return;
+            }
+        } else {
+            stagnantTimeSteps = 0u;
+        }
+        if (!hasExplicitStepCap && ssaStepCount > 0u && (ssaStepCount & 0xFFFFu) == 0u) {
+            const double progress = eventTime - lastProgressT;
+            lastProgressT = eventTime;
+            if (progress <= 0.0 || (duration > 0.0 && progress < duration * 1e-12)) {
+                if (++stagnantProgressWindows >= 8u) {
+                    errorFlags[trajId] = 5u;
+                    trajectoryEventCounts[trajId] = ssaStepCount;
+                    return;
+                }
+            } else {
+                stagnantProgressWindows = 0u;
+            }
+        }
         while (nextOutputTime < params.numOutputPoints &&
                static_cast<double>(outputTimes[nextOutputTime]) < eventTime - timeTol) {
             recordObservables(trajId, nextOutputTime, params, obsOffsets, obsSpecies, obsWeights,
@@ -933,6 +972,11 @@ BatchSsaMetrics CudaSsaBackend::simulate(const FlattenedReactionNetwork& net,
                 "float32 exact integer range (2^24) in trajectory " +
                 std::to_string(b) + "; falling back to CPU");
         }
+        if (hErrorFlags[b] == 5u) {
+            throw std::runtime_error(
+                "CUDA backend: SSA time/progress stagnation or event budget exceeded in trajectory " +
+                std::to_string(b) + " (reaction rate too stiff for GPU SSA)");
+        }
         if (hErrorFlags[b] == 3u) {
             throw std::runtime_error(
                 "CUDA backend: population overflowed int32 range in trajectory " +
@@ -987,10 +1031,10 @@ BatchSsaMetrics CudaSsaBackend::simulate(const FlattenedReactionNetwork& net,
     }
     metrics.totalEvents = totalEvents;
 
-    metrics.trajectoriesPerSecSim = (options.batchSize / (metrics.simulationTimeMs / 1000.0));
-    metrics.trajectoriesPerSecTotal = (options.batchSize / (metrics.totalWallTimeMs / 1000.0));
-    metrics.eventsPerSecSim = (totalEvents / (metrics.simulationTimeMs / 1000.0));
-    metrics.eventsPerSecTotal = (totalEvents / (metrics.totalWallTimeMs / 1000.0));
+    metrics.trajectoriesPerSecSim = (metrics.simulationTimeMs > 0.0) ? (options.batchSize / (metrics.simulationTimeMs / 1000.0)) : 0.0;
+    metrics.trajectoriesPerSecTotal = (metrics.totalWallTimeMs > 0.0) ? (options.batchSize / (metrics.totalWallTimeMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecSim = (metrics.simulationTimeMs > 0.0) ? (totalEvents / (metrics.simulationTimeMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecTotal = (metrics.totalWallTimeMs > 0.0) ? (totalEvents / (metrics.totalWallTimeMs / 1000.0)) : 0.0;
 
     metrics.observableMeans.resize(numPoints, std::vector<float>(numObs, 0.0f));
     metrics.observableStdDevs.resize(numPoints, std::vector<float>(numObs, 0.0f));

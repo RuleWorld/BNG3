@@ -110,6 +110,8 @@ def test_xml_wellformed(model_name, api, work_dir):
 def test_sbml_valid(model_name, api, work_dir):
     out = runner.export(model_name, "sbml", work_dir / f"{model_name}.xml")
     ok, msg = compare.check_sbml(out)
+    if ok is None:
+        require_oracle(False, f"SBML validation unavailable [{model_name}]: {msg}")
     assert ok, f"SBML invalid [{model_name}]: {msg}"
 
 
@@ -122,12 +124,16 @@ def test_net_roundtrip_idempotent(model_name, bng_cpp, work_dir):
 
     # Follow BNG2's michment/michment_cont contract: the second pass must read
     # the first pass's .net file, not regenerate the BNGL model.
-    roundtrip_source = work_dir / f"{model_name}_roundtrip.bngl"
+    roundtrip_dir = work_dir / "pass2"
+    inputs = roundtrip_dir / "inputs"
+    inputs.mkdir(parents=True)
+    shutil.copy2(net1, inputs / net1.name)
+    roundtrip_source = roundtrip_dir / f"{model_name}_roundtrip.bngl"
     roundtrip_source.write_text(
-        f'readFile({{file=>"{net1.as_posix()}"}})\nwriteNetwork({{overwrite=>1}})\n',
+        f'readFile({{file=>"inputs/{net1.name}"}})\nwriteNetwork({{overwrite=>1}})\n',
         encoding="utf-8",
     )
-    net2, _, err2 = runner.run_cli_path(bng_cpp, roundtrip_source, work_dir / "pass2")
+    net2, _, err2 = runner.run_cli_path(bng_cpp, roundtrip_source, roundtrip_dir)
     assert net2 is not None, f"second generation failed: {err2}"
     n1, n2 = compare.parse_net(net1), compare.parse_net(net2)
     diff = compare.compare_net(n1, n2)
@@ -150,7 +156,10 @@ def test_hybrid_authored_xml_action_does_not_expand_original_network(bng_cpp, tm
 @pytest.mark.export
 def test_net_reload_preserves_outer_species_compartment(bng_cpp, work_dir):
     """A canonical @comp:: NET species keeps its compartment on rewrite."""
-    net_input = work_dir / "compartmented.net"
+    roundtrip_dir = work_dir / "roundtrip"
+    inputs = roundtrip_dir / "inputs"
+    inputs.mkdir(parents=True)
+    net_input = inputs / "compartmented.net"
     net_input.write_text(
         """begin species
     1 @cyto::A() 7
@@ -160,7 +169,7 @@ end reactions
 """,
         encoding="utf-8",
     )
-    source = work_dir / "compartment_roundtrip.bngl"
+    source = roundtrip_dir / "compartment_roundtrip.bngl"
     source.write_text(
         f"""begin compartments
     cyto 3 1.0
@@ -169,14 +178,14 @@ begin molecule types
     A()
 end molecule types
 begin actions
-    readFile({{file=>\"{net_input.as_posix()}\"}})
+    readFile({{file=>\"inputs/{net_input.name}\"}})
     writeNetwork({{overwrite=>1}})
 end actions
 """,
         encoding="utf-8",
     )
 
-    net, _, err = runner.run_cli_path(bng_cpp, source, work_dir / "roundtrip")
+    net, _, err = runner.run_cli_path(bng_cpp, source, roundtrip_dir)
     assert net is not None, f"NET compartment reload failed: {err}"
     parsed = compare.parse_net(net)
     assert parsed.species_by_index == {1: "@cyto::A()"}
@@ -311,6 +320,7 @@ end actions
         rtol=1e-10,
         atol=1e-12,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         f"{load_action} changed compartment-scaled imported NET dynamics: "
@@ -321,7 +331,10 @@ end actions
 @pytest.mark.export
 def test_net_reload_indexes_group_weights_by_species_row(bng_cpp, work_dir):
     """A numeric NET group selects its exact species row, not graph matches."""
-    net_input = work_dir / "indexed_group.net"
+    roundtrip_dir = work_dir / "roundtrip"
+    inputs = roundtrip_dir / "inputs"
+    inputs.mkdir(parents=True)
+    net_input = inputs / "indexed_group.net"
     net_input.write_text(
         """begin species
     1 A() 3
@@ -335,14 +348,14 @@ end groups
 """,
         encoding="utf-8",
     )
-    source = work_dir / "indexed_group_roundtrip.bngl"
+    source = roundtrip_dir / "indexed_group_roundtrip.bngl"
     source.write_text(
         f"""begin molecule types
     A()
     B()
 end molecule types
 begin actions
-    readFile({{file=>\"{net_input.as_posix()}\"}})
+    readFile({{file=>\"inputs/{net_input.name}\"}})
     simulate({{method=>\"ode\",t_end=>1,n_steps=>1,prefix=>\"trajectory\"}})
     writeNetwork({{overwrite=>1}})
 end actions
@@ -350,9 +363,9 @@ end actions
         encoding="utf-8",
     )
 
-    net, _, err = runner.run_cli_path(bng_cpp, source, work_dir / "roundtrip")
+    net, _, err = runner.run_cli_path(bng_cpp, source, roundtrip_dir)
     assert net is not None, f"NET indexed-group simulation failed: {err}"
-    gdat = work_dir / "roundtrip" / "trajectory.gdat"
+    gdat = roundtrip_dir / "trajectory.gdat"
     assert gdat.is_file(), f"NET indexed-group simulation produced no gdat: {err}"
     lines = [line.strip() for line in gdat.read_text(encoding="utf-8").splitlines()]
     header = next(line.lstrip("# ").split() for line in lines if line.startswith("#"))
@@ -461,6 +474,7 @@ generate_network({overwrite=>1})
         rtol=1e-6,
         atol=1e-9,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "Network3 trajectory disagrees with analytic A -> B solution: "
@@ -568,6 +582,7 @@ generate_network({overwrite=>1})
         rtol=1e-6,
         atol=1e-9,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "Network3 trajectory disagrees with analytic A -> B solution: "

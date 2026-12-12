@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -22,6 +23,7 @@
 #include "ast/Model.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
 #include "engine/NetworkGenerator.hpp"
+#include "engine/ObservableProjection.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "engine/PlaSimulator.hpp"
 #include "engine/PsaSimulator.hpp"
@@ -93,16 +95,24 @@ std::filesystem::path resolveTfunSourceDir(
 
 std::string resolveTfunPath(const std::string& rawPath,
                             const std::filesystem::path& baseDir) {
-    const std::filesystem::path p(rawPath);
-    if (p.is_absolute() || baseDir.empty()) {
-        return rawPath;
+    return bng::actions::resolveConfinedModelTfunPath(rawPath, baseDir).string();
+}
+
+unsigned int requireValidSeed(std::int64_t seed) {
+    if (seed < 0) {
+        throw std::invalid_argument("seed must be non-negative");
     }
-    const auto candidate = (baseDir / p).lexically_normal();
-    std::error_code ec;
-    if (std::filesystem::exists(candidate, ec) && !ec) {
-        return candidate.string();
+    if (seed > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        throw std::invalid_argument("seed exceeds maximum supported uint32 value");
     }
-    return rawPath;
+    return static_cast<unsigned int>(seed);
+}
+
+void requireFiniteTimeSpan(double t_start, double t_end) {
+    if (std::isfinite(t_start) && std::isfinite(t_end) &&
+        !std::isfinite(t_end - t_start)) {
+        throw std::invalid_argument("t_end - t_start must be finite");
+    }
 }
 
 std::size_t requireNonNegativeSteps(int n_steps) {
@@ -474,14 +484,34 @@ py::dict metrics_to_dict(const BatchSsaMetrics& m) {
     if (!m.finalSpecies.empty() && m.batchSize > 0) {
         size_t B = m.batchSize;
         size_t S = m.finalSpecies.size() / B;
-        py::array_t<int32_t> f_spec({B, S});
-        auto sb = f_spec.mutable_unchecked<2>();
-        for (size_t b = 0; b < B; ++b) {
-            for (size_t s = 0; s < S; ++s) {
-                sb(b, s) = m.finalSpecies[b * S + s];
+        bool hasFractional = false;
+        if (m.finalSpeciesDouble.size() == m.finalSpecies.size()) {
+            for (double v : m.finalSpeciesDouble) {
+                if (std::isfinite(v) && std::trunc(v) != v) {
+                    hasFractional = true;
+                    break;
+                }
             }
         }
-        d["final_species"] = f_spec;
+        if (hasFractional) {
+            py::array_t<double> f_spec({B, S});
+            auto sb = f_spec.mutable_unchecked<2>();
+            for (size_t b = 0; b < B; ++b) {
+                for (size_t s = 0; s < S; ++s) {
+                    sb(b, s) = m.finalSpeciesDouble[b * S + s];
+                }
+            }
+            d["final_species"] = f_spec;
+        } else {
+            py::array_t<int32_t> f_spec({B, S});
+            auto sb = f_spec.mutable_unchecked<2>();
+            for (size_t b = 0; b < B; ++b) {
+                for (size_t s = 0; s < S; ++s) {
+                    sb(b, s) = m.finalSpecies[b * S + s];
+                }
+            }
+            d["final_species"] = f_spec;
+        }
     }
 
     py::array_t<uint32_t> ev_counts(m.trajectoryEventCounts.size());
@@ -559,6 +589,68 @@ void bind_engine(py::module_& m) {
             }
             return rules;
         }, "Origin rule name for each generated reaction, in network order")
+        .def_property_readonly("reaction_origin_rules", [](const GeneratedNetwork& gn) {
+            std::vector<std::vector<std::string>> origins;
+            origins.reserve(gn.reactions.size());
+            for (const auto& rxn : gn.reactions.all()) {
+                const auto& names = rxn.getOriginRuleNames();
+                if (!names.empty()) {
+                    origins.push_back(names);
+                } else if (!rxn.getOriginRuleName().empty()) {
+                    origins.push_back({rxn.getOriginRuleName()});
+                } else {
+                    origins.emplace_back();
+                }
+            }
+            return origins;
+        }, "All contributing origin rule names for each generated reaction, preserving merged rules")
+        .def_property_readonly("reaction_flags", [](const GeneratedNetwork& gn) {
+            std::vector<std::tuple<bool, bool, bool, bool>> flags;
+            flags.reserve(gn.reactions.size());
+            for (const auto& rxn : gn.reactions.all()) {
+                flags.emplace_back(
+                    rxn.isNonConsuming(),
+                    rxn.isAbsoluteFlux(),
+                    rxn.isTotalRate(),
+                    rxn.getDelayExpression().has_value());
+            }
+            return flags;
+        }, "Per-reaction flags (is_non_consuming, is_absolute_flux, is_total_rate, has_delay)")
+        .def_property_readonly("species_compartments", [](const GeneratedNetwork& gn) {
+            std::vector<std::string> comps;
+            comps.reserve(gn.species.size());
+            for (const auto& sp : gn.species.all()) {
+                comps.push_back(sp.getCompartment());
+            }
+            return comps;
+        }, "Compartment name (empty string if none) for each generated species")
+        .def_property_readonly("species_is_constant", [](const GeneratedNetwork& gn) {
+            std::vector<bool> flags;
+            flags.reserve(gn.species.size());
+            for (const auto& sp : gn.species.all()) {
+                flags.push_back(sp.isConstant());
+            }
+            return flags;
+        }, "Whether each generated species is a constant/clamped species ($X)")
+        .def_property_readonly("species_initial_amounts", [](const GeneratedNetwork& gn) {
+            std::vector<double> amounts;
+            amounts.reserve(gn.species.size());
+            for (const auto& sp : gn.species.all()) {
+                amounts.push_back(sp.getAmount());
+            }
+            return amounts;
+        }, "Initial amount for each generated species")
+        .def_property_readonly("species_molecule_stoichiometry", [](const GeneratedNetwork& gn) {
+            std::vector<std::map<std::string, std::size_t>> stoich;
+            stoich.reserve(gn.species.size());
+            for (const auto& sp : gn.species.all()) {
+                stoich.push_back(sp.getSpeciesGraph().stoichiometry());
+            }
+            return stoich;
+        }, "Molecule-type stoichiometry map {molecule_name: count} for each generated species")
+        .def_property_readonly("seed_species_indices", [](const GeneratedNetwork& gn) {
+            return gn.seedSpeciesIndices;
+        }, "Generated species index corresponding to each model seed species")
         .def_property_readonly("stoichiometric_matrix", [](const GeneratedNetwork& gn) {
             const auto speciesCount = static_cast<py::ssize_t>(gn.species.size());
             const auto reactionCount = static_cast<py::ssize_t>(gn.reactions.size());
@@ -627,6 +719,57 @@ void bind_engine(py::module_& m) {
         return gen.generateNative(max_iter);
     }, py::arg("model"), py::arg("max_iter") = 100,
        "Generate the reaction network from a model");
+
+    m.def("observable_species_weights", [](const Model& model, const GeneratedNetwork& network) {
+        const bng::compile::CompiledModel compiledModel(model);
+        const ObservableProjection projection(compiledModel);
+        std::vector<std::tuple<std::string, std::string, std::vector<std::pair<std::size_t, int>>>> result;
+        result.reserve(projection.size());
+        const auto& modelObservables = model.getObservables();
+        for (std::size_t obsIdx = 0; obsIdx < projection.size(); ++obsIdx) {
+            const auto& sourceObs = modelObservables.at(obsIdx);
+            const auto& indexedWeights = sourceObs.getIndexedSpeciesWeights();
+            std::vector<int> directWeights;
+            if (indexedWeights.has_value()) {
+                directWeights.resize(network.species.size(), 0);
+                for (const auto& [speciesIndex, weight] : *indexedWeights) {
+                    if (speciesIndex >= network.species.size()) {
+                        throw std::runtime_error(
+                            "Indexed observable '" + sourceObs.getName() +
+                            "' references species index " + std::to_string(speciesIndex) +
+                            " outside the generated network");
+                    }
+                    if (!std::isfinite(weight) || weight < 0.0 ||
+                        std::floor(weight) != weight ||
+                        weight > static_cast<double>(std::numeric_limits<int>::max())) {
+                        throw std::runtime_error(
+                            "Indexed observable '" + sourceObs.getName() +
+                            "' has a weight that is not a nonnegative integer");
+                    }
+                    const auto intWeight = static_cast<int>(weight);
+                    if (intWeight > std::numeric_limits<int>::max() - directWeights[speciesIndex]) {
+                        throw std::runtime_error(
+                            "Indexed observable '" + sourceObs.getName() +
+                            "' has a combined weight outside the supported range");
+                    }
+                    directWeights[speciesIndex] += intWeight;
+                }
+            }
+            std::vector<std::pair<std::size_t, int>> weights;
+            for (std::size_t spIdx = 0; spIdx < network.species.size(); ++spIdx) {
+                const auto& sp = network.species.get(spIdx);
+                const int w = indexedWeights.has_value()
+                    ? directWeights[spIdx]
+                    : projection.weight(obsIdx, sp.getSpeciesGraph().getGraph(), sp.getCompartment());
+                if (w != 0) {
+                    weights.emplace_back(spIdx, w);
+                }
+            }
+            result.emplace_back(sourceObs.getName(), sourceObs.getType(), std::move(weights));
+        }
+        return result;
+    }, py::arg("model"), py::arg("network"),
+       "Compute exact (name, type, [(species_index, weight), ...]) observable projections for a generated network");
 
     m.def("reset_simulation", [](GeneratedNetwork& network) {
         network.resetSimulationSession();
@@ -829,9 +972,10 @@ void bind_engine(py::module_& m) {
                              bool continue_simulation,
                              bool fresh_from_initial_state,
                              const std::vector<std::pair<std::string, std::string>>& algebraic_rules,
-                             int seed,
+                             std::int64_t seed,
                              const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
         if (const auto decision = bng::compile::positiveToleranceError(rtol)) {
             throw std::invalid_argument("rtol " + *decision);
         }
@@ -844,9 +988,7 @@ void bind_engine(py::module_& m) {
         if (!std::isfinite(max_step) || max_step < 0.0) {
             throw std::invalid_argument("max_step must be finite and non-negative");
         }
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        const unsigned int validatedSeed = requireValidSeed(seed);
         if (max_sim_steps > 0 || output_step_interval > 0) {
             throw std::runtime_error(
                 "max_sim_steps and output_step_interval are supported only "
@@ -863,7 +1005,7 @@ void bind_engine(py::module_& m) {
         opts.rtol = rtol;
         opts.atol = atol;
         opts.method = method;
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.maxStep = max_step;
         opts.steadyState = steady_state;
         opts.steadyStateTol = steady_state_tol;
@@ -938,7 +1080,7 @@ void bind_engine(py::module_& m) {
         "Run ODE simulation on a generated network");
 
     m.def("simulate_ssa", [](Model& model, GeneratedNetwork& network,
-                             double t_end, int n_steps, double t_start, int seed,
+                             double t_end, int n_steps, double t_start, std::int64_t seed,
                              const std::string& stop_if,
                              const std::vector<double>& sample_times,
                              std::size_t max_sim_steps,
@@ -950,15 +1092,13 @@ void bind_engine(py::module_& m) {
                              bool fresh_from_initial_state,
                              const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
         validateBatchSize(batch_size);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        unsigned int effectiveSeed = requireValidSeed(seed);
         if (batch_size > 0 && output_step_interval > 0) {
             throw std::invalid_argument(
                 "output_step_interval is not supported in batch SSA mode (batch_size > 0)");
         }
-        unsigned int effectiveSeed = static_cast<unsigned int>(seed);
         if (batch_size > 0 && effectiveSeed == 0u) {
             std::random_device rd;
             effectiveSeed = rd();
@@ -1030,22 +1170,22 @@ void bind_engine(py::module_& m) {
 
     m.def("simulate_pla", [](Model& model, GeneratedNetwork& network,
                              double t_end, int n_steps, const std::string& config_str,
-                             double t_start, int seed,
+                             double t_start, std::int64_t seed,
                              const std::vector<double>& sample_times,
                              const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        requireFiniteTimeSpan(t_start, t_end);
+        const unsigned int validatedSeed = requireValidSeed(seed);
         const std::filesystem::path sourceDir =
             resolveTfunSourceDir(model, source_path);
+        bng::actions::validateConfinedModelTfunPaths(model, sourceDir);
         py::gil_scoped_release release;
 
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
         opts.nSteps = validatedSteps;
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.sampleTimes = sample_times;
 
         PlaConfig config;
@@ -1072,14 +1212,13 @@ void bind_engine(py::module_& m) {
 
     m.def("simulate_psa", [](Model& model, GeneratedNetwork& network,
                              double t_end, int n_steps, double poplevel,
-                             double t_start, int seed,
+                             double t_start, std::int64_t seed,
                              const std::vector<double>& sample_times,
                              py::object check_product_scale,
                              const std::string& source_path) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        requireFiniteTimeSpan(t_start, t_end);
+        const unsigned int validatedSeed = requireValidSeed(seed);
         if (!std::isfinite(poplevel) || poplevel < 0.0) {
             throw std::invalid_argument("poplevel must be finite and non-negative");
         }
@@ -1098,13 +1237,14 @@ void bind_engine(py::module_& m) {
         }
         const std::filesystem::path sourceDir =
             resolveTfunSourceDir(model, source_path);
+        bng::actions::validateConfinedModelTfunPaths(model, sourceDir);
         py::gil_scoped_release release;
 
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
         opts.nSteps = validatedSteps;
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.sampleTimes = sample_times;
 
         PsaSimulator simulator(model, network, sourceDir);
@@ -1159,6 +1299,9 @@ void bind_engine(py::module_& m) {
                                      std::size_t output_step_interval, bool sparse,
                                      double check_product_scale) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
+        bng::actions::validateConfinedModelTfunPaths(
+            model, resolveTfunSourceDir(model));
         if (const auto decision = bng::compile::positiveToleranceError(rtol)) {
             throw std::invalid_argument("rtol " + *decision);
         }
@@ -1203,21 +1346,22 @@ void bind_engine(py::module_& m) {
        py::arg("sparse") = false, py::arg("check_product_scale") = 0.0,
        "Run ODE via the BNGsim backend (fails closed if model not lowerable)");
     m.def("simulate_ssa_bngsim", [](Model& model, GeneratedNetwork& network,
-                                     double t_end, int n_steps, double t_start, int seed,
+                                     double t_end, int n_steps, double t_start, std::int64_t seed,
                                      const std::string& stop_if,
                                      const std::vector<double>& sample_times,
                                      std::size_t max_sim_steps,
                                      std::size_t output_step_interval) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        requireFiniteTimeSpan(t_start, t_end);
+        const unsigned int validatedSeed = requireValidSeed(seed);
+        bng::actions::validateConfinedModelTfunPaths(
+            model, resolveTfunSourceDir(model));
         OdeOptions opts;
         opts.tStart = t_start;
         opts.tEnd = t_end;
         opts.nSteps = validatedSteps;
         opts.method = "ssa";
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.stopIf = stop_if;
         opts.sampleTimes = sample_times;
         opts.maxSimSteps = max_sim_steps;
@@ -1236,15 +1380,16 @@ void bind_engine(py::module_& m) {
        "Run SSA via the BNGsim backend (fails closed if not lowerable or not wired)");
     m.def("simulate_psa_bngsim", [](Model& model, GeneratedNetwork& network,
                                      double t_end, int n_steps, double poplevel,
-                                     double t_start, int seed,
+                                     double t_start, std::int64_t seed,
                                      const std::string& stop_if,
                                      const std::vector<double>& sample_times,
                                      std::size_t max_sim_steps,
                                      std::size_t output_step_interval) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
-        if (seed < 0) {
-            throw std::invalid_argument("seed must be non-negative");
-        }
+        requireFiniteTimeSpan(t_start, t_end);
+        const unsigned int validatedSeed = requireValidSeed(seed);
+        bng::actions::validateConfinedModelTfunPaths(
+            model, resolveTfunSourceDir(model));
         if (!std::isfinite(poplevel) || poplevel < 0.0) {
             throw std::invalid_argument("poplevel must be finite and non-negative");
         }
@@ -1253,7 +1398,7 @@ void bind_engine(py::module_& m) {
         opts.tEnd = t_end;
         opts.nSteps = validatedSteps;
         opts.method = "psa";
-        opts.seed = static_cast<unsigned int>(seed);
+        opts.seed = validatedSeed;
         opts.stopIf = stop_if;
         opts.sampleTimes = sample_times;
         opts.maxSimSteps = max_sim_steps;
@@ -1316,6 +1461,7 @@ void bind_engine(py::module_& m) {
                                        double t_start, uint64_t base_seed, unsigned int threads,
                                        std::size_t max_sim_steps) {
         (void)requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
         validateBatchSize(batch_size);
         py::gil_scoped_release release;
 
@@ -1361,6 +1507,7 @@ void bind_engine(py::module_& m) {
                                        std::size_t max_sim_steps,
                                        const std::string& backend) {
         (void)requireNonNegativeSteps(n_steps);
+        requireFiniteTimeSpan(t_start, t_end);
         validateBatchSize(batch_size);
         py::gil_scoped_release release;
 

@@ -152,6 +152,7 @@ if direct is not None:
             rtol=0.0,
             atol=0.0,
             columns=compare.COLUMNS_EXACT,
+            times=compare.TIMES_EXACT,
         )
         record["xml_construction_path"] = xml_path
         record["max_rel_err"] = float(diff.max_rel_err)
@@ -279,6 +280,7 @@ def test_nf_vs_native(model_name, api, work_dir):
         min_ref_runs=n_runs,
         min_test_runs=n_runs,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, f"NF vs native mismatch [{model_name}]: {diff.summary()}"
 
@@ -328,6 +330,7 @@ def test_nf_fixed_seed_direct_matches_native_at_final_endpoint(api, work_dir):
         rtol=0.0,
         atol=0.0,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert (
         diff.ok or diff.max_rel_err == 0.0
@@ -367,6 +370,7 @@ def test_nf_ast_direct_matches_xml(model_name, api, work_dir, monkeypatch):
         rtol=0.0,
         atol=0.0,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert (
         diff.ok or diff.max_rel_err == 0.0
@@ -487,6 +491,7 @@ def test_nf_seed_site_state_is_resolved_by_name(
         rtol=0.0,
         atol=0.0,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert (
         diff.ok or diff.max_rel_err == 0.0

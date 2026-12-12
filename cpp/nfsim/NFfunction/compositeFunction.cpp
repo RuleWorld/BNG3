@@ -588,7 +588,7 @@ void CompositeFunction::prepareForSimulation(System *s)
 		}
 
 		std::string expression = this->parsedExpression;
-		if (this->ctrType == "System") {
+		if (this->ctrType == "System" || this->usesExpressionTime) {
 			double *currentTime = s->getCurrentTimePtr();
 			p->DefineVar("time", currentTime);
 			const bool tIsUserSymbol =
@@ -710,9 +710,10 @@ void CompositeFunction::addTypeIMoleculeDependency(MoleculeType *mt) {
 }
 
 bool CompositeFunction::hasTimeDependentLocalFunction() const {
-	if (this->ctrType == "System") return true;
+	if (this->ctrType == "System" || this->usesExpressionTime) return true;
 	for (int i = 0; i < n_gfs; ++i) {
-		if (gfs[i] != nullptr && gfs[i]->getCtrType() == "System") {
+		if (gfs[i] != nullptr &&
+		    (gfs[i]->getCtrType() == "System" || gfs[i]->getUsesExpressionTime())) {
 			return true;
 		}
 	}
@@ -727,7 +728,8 @@ bool CompositeFunction::hasTimeDependentLocalFunction() const {
 		}
 	}
 	for (int i = 0; i < n_lfs; ++i) {
-		if (lfs[i] != nullptr && lfs[i]->getTimeDependent() && lfs[i]->p != nullptr) {
+		if (lfs[i] != nullptr && lfs[i]->p != nullptr &&
+		    (lfs[i]->getTimeDependent() || lfs[i]->getCtrType() == "System")) {
 			return true;
 		}
 	}

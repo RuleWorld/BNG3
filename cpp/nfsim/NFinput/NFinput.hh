@@ -161,7 +161,8 @@ namespace NFinput {
 			int &suggestedTraversalLimit,
 			vector <int> *termGroupIds = nullptr,
 			vector <int> *templateAutomorphisms = nullptr,
-			vector <Compartment *> *termSpeciesCompartments = nullptr);
+			vector <Compartment *> *termSpeciesCompartments = nullptr,
+			vector <int> *templateRootStabilizerAuts = nullptr);
 
 
 

@@ -4708,7 +4708,7 @@ def test_rate_rule_driven_stoichiometry_lowers_to_ode_flux_rules():
     )
 
     assert "r_produce_X" in bngl
-    assert "p_amt" in bngl and "(2) TotalRate" in bngl
+    assert "p_amt" in bngl and "(k) TotalRate" in bngl
     assert "r:" not in bngl
     assert not any(
         warning.get("category") == "stoichiometry"

@@ -3,6 +3,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "ast/Expression.hpp"
@@ -675,4 +676,81 @@ TEST_CASE("if() treats any nonzero numeric condition as true") {
     CHECK_THAT(bng::parser::parseExpression("if(kD-0.2, kA, kB)").evaluate(resolve), WithinAbs(2.0, 1e-12));
     CHECK_THAT(bng::parser::parseExpression("if(kD-0.7, kA, kB)").evaluate(resolve), WithinAbs(3.0, 1e-12));
     CHECK_THAT(bng::parser::parseExpression("if(kD-0.5 > 0, kA, kB)").evaluate(resolve), WithinAbs(2.0, 1e-12));
+}
+
+TEST_CASE("quotient, rem, piecewise_undefined, Sat, and MM4 preserve exact boundaries and scale invariance",
+          "[Expression][builtins][followup]") {
+    const auto evaluate = [](const std::string& source) {
+        return bng::parser::parseExpression(source).evaluate(noResolver);
+    };
+
+    // FU-02: exact truncating quotient and remainder
+    CHECK(evaluate("rem(10000000000000000, 3)") == 1.0);
+    CHECK(evaluate("rem(-10000000000000000, 3)") == -1.0);
+    CHECK(evaluate("rem(10000000000000000, -3)") == 1.0);
+    CHECK(std::isnan(evaluate("rem(5, 0)")));
+    CHECK(evaluate("quotient(18000000000000002, 3)") == 6000000000000000.0);
+    CHECK(evaluate("quotient(-18000000000000002, 3)") == -6000000000000000.0);
+    CHECK(evaluate("quotient(18000000000000002, -3)") == -6000000000000000.0);
+    CHECK(evaluate("quotient(18000000000000004, 3)") == 6000000000000001.0);
+    // Above 2^53, the exact truncated integer can be a midpoint. Ties
+    // must round to even, whether that is above or below the midpoint.
+    CHECK(evaluate("quotient(72057594037927616, 5)") == 14411518807585524.0);
+    CHECK(evaluate("quotient(72057594037917968, 3)") == 24019198012639320.0);
+    CHECK(evaluate("quotient(-72057594037917968, 3)") == -24019198012639320.0);
+    CHECK(evaluate("quotient(72057594037927616, -5)") == -14411518807585524.0);
+    CHECK(evaluate("quotient(-7.5, 2)") == -3.0);
+    CHECK(evaluate("quotient(7.5, -2)") == -3.0);
+    CHECK(std::isnan(evaluate("quotient(5, 0)")));
+
+    // FU-03: lazy piecewise_undefined throws only when reached
+    CHECK(evaluate("if(1, 42, piecewise_undefined())") == 42.0);
+    CHECK_THROWS_AS(evaluate("if(0, 42, piecewise_undefined())"), std::runtime_error);
+
+    // FU-04: scale-invariant 4-arg Michaelis-Menten
+    const double golden = (3.0 - std::sqrt(5.0)) / 2.0;
+    CHECK_THAT(evaluate("MM(1, 1, 1, 1)"), WithinRel(golden, 1e-12));
+    CHECK_THAT(evaluate("MM(1e200, 1e-200, 1e-200, 1e-200)"), WithinRel(golden, 1e-12));
+    CHECK_THAT(evaluate("MM(1e300, 1e-300, 1e-300, 1e-300)"), WithinRel(golden, 1e-12));
+    CHECK_THAT(evaluate("MM(1e300, 1e100, 1e-100, 1e-100)"), WithinRel(1.0, 1e-12));
+    CHECK_THAT(evaluate("MM(1e200, 0, 2e-200, 5e-200)"), WithinRel(2.0, 1e-12));
+    CHECK(evaluate("MM(1e200, 1e-200, 0, 1e-200)") == 0.0);
+
+    // FU-05: overflow- and underflow-safe Saturation
+    CHECK_THAT(evaluate("1e200 * Sat(1e-200, 1e-200, 1e-200)"), WithinRel(0.5, 1e-12));
+    CHECK_THAT(evaluate("1e300 * Sat(1e-300, 1e-300, 1e-300)"), WithinRel(0.5, 1e-12));
+    CHECK_THAT(evaluate("Sat(1.0, 1e308, 1e308)"), WithinRel(0.5, 1e-12));
+    CHECK_THAT(evaluate("Sat(1e250, 1e150, 1e-200) * 1e100"), WithinRel(1.0, 1e-12));
+    CHECK(evaluate("Sat(5.0, 1.0, 0.0)") == 0.0);
+}
+
+TEST_CASE("Expression handles sign(NaN), -0.0 parenthesization, user sign() partialEvaluate, and _pi/_e parameter fallback",
+          "[Expression][builtins][Parameters]") {
+    // 1. sign(NaN) must return NaN, not 0.0
+    const double nanVal = std::numeric_limits<double>::quiet_NaN();
+    CHECK(std::isnan(Expression::function("sign", {Expression::number(nanVal)}).evaluate(noResolver)));
+
+    // 2. User-defined function shadowing a Bng3Extension builtin (ObservableRef) expands in partialEvaluate
+    const Function userSign(
+        "sign", {"x"},
+        Expression::binary("+", Expression::identifier("x"), Expression::number(10.0)));
+    const std::vector<Function> fns{userSign};
+    const auto callRef = Expression::observableRef("sign", {Expression::number(2.0)});
+    CHECK(partialEvaluate(callRef, fns).toString() == "12");
+
+    // 3. Negative zero -0.0 renders with parentheses in Unary and Binary("^", ...)
+    const double negZero = -0.0;
+    const auto unaryNegZero = Expression::unary("-", Expression::number(negZero));
+    CHECK(unaryNegZero.toString().rfind("--", 0) != 0);
+    CHECK(unaryNegZero.toString().find("-(") == 0);
+    const auto powNegZero = Expression::binary("^", Expression::number(negZero), Expression::identifier("k"));
+    CHECK(powNegZero.toString().find("((-") == 0);
+
+    // 4. ParameterList resolves _pi / _PI / _e fallback unless overridden
+    ParameterList params;
+    params.add(Parameter("area", Expression::binary("*", Expression::identifier("_pi"), Expression::number(4.0))));
+    params.add(Parameter("euler", Expression::identifier("_e")));
+    params.evaluateAll();
+    CHECK_THAT(params.evaluate("area"), WithinRel(4.0 * 3.14159265358979323846, 1e-12));
+    CHECK_THAT(params.evaluate("euler"), WithinRel(2.71828182845904523536, 1e-12));
 }

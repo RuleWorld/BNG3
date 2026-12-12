@@ -759,3 +759,77 @@ def test_dynamic_rate_literals_keep_adjacent_binary64_values_distinct():
 def test_dynamic_rate_constant_arithmetic_matches_binary64_evaluation():
     assert _canon_expr("(0.19*6.022e23)*1e-21+x") == _canon_expr("114.41799999999999+x")
     assert _canon_expr("(153.0*6.022e23)*1e-21*x") == _canon_expr("92136.59999999999*x")
+
+
+def test_absolute_flux_option_distinguished_in_exact_and_tolerant_rate_compare(
+    tmp_path,
+):
+    from tests.validation.contracts import network_contracts, strict_network
+
+    def _write(name: str, rate: str, *, absolute: bool) -> Path:
+        prefix = (
+            'setOption("BNG3AbsoluteFluxReactionIndices","1")\n' if absolute else ""
+        )
+        p = tmp_path / f"{name}.net"
+        p.write_text(
+            prefix
+            + "begin species\n"
+            + "    1 A() 2\n"
+            + "    2 B() 0\n"
+            + "end species\n"
+            + "begin reactions\n"
+            + f"    1 1,1 2 {rate}\n"
+            + "end reactions\n",
+            encoding="utf-8",
+        )
+        return p
+
+    abs_net = _write("abs", "1", absolute=True)
+    abs_near = _write("abs_near", "1.0000000001", absolute=True)
+    mass_net = _write("mass", "1", absolute=False)
+
+    assert not compare_net(strict_network(abs_net), strict_network(mass_net)).ok
+    for rtol in (0, 1e-8):
+        rows = network_contracts(abs_net, mass_net, numeric_rate_rtol=rtol)
+        status = {r["check"]: r["status"] for r in rows}
+        assert status["reaction-stoichiometry"] == "PASS"
+        assert status["reaction-rates"] == "FAIL"
+
+    # Both marked absolute-flux within tolerance pass tolerant comparison.
+    rows_ok = network_contracts(abs_net, abs_near, numeric_rate_rtol=1e-8)
+    assert (
+        next(r["status"] for r in rows_ok if r["check"] == "reaction-rates") == "PASS"
+    )
+
+
+@pytest.mark.parametrize("law", ["Sat 1 4 7", "MM 1 4", "Hill 1 4 2"])
+def test_positional_rate_laws_preserve_reactant_order(tmp_path, law):
+    from tests.validation.contracts import network_contracts, strict_network
+
+    def _write(name: str, reactants: str, rate_spec: str) -> Path:
+        p = tmp_path / f"{name}.net"
+        p.write_text(
+            "begin species\n"
+            "    1 A() 2\n"
+            "    2 B() 5\n"
+            "    3 C() 0\n"
+            "end species\n"
+            "begin reactions\n"
+            f"    1 {reactants} 3 {rate_spec}\n"
+            "end reactions\n",
+            encoding="utf-8",
+        )
+        return p
+
+    left = _write("left", "1,2", law)
+    right = _write("right", "2,1", law)
+    assert not compare_net(strict_network(left), strict_network(right)).ok
+    rows = network_contracts(left, right)
+    status = {r["check"]: r["status"] for r in rows}
+    assert status["reaction-stoichiometry"] == "PASS"
+    assert status["reaction-rates"] == "FAIL"
+
+    # Control: mass-action operand permutation remains equivalent.
+    ma_left = _write("ma_left", "1,2", "1")
+    ma_right = _write("ma_right", "2,1", "1")
+    assert compare_net(strict_network(ma_left), strict_network(ma_right)).ok

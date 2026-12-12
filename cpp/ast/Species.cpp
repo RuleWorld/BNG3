@@ -13,6 +13,12 @@ Species::Species(SpeciesGraph graph, double amount, bool constant, std::string c
     if (!compartment_.empty() && graph_.getCompartment().empty()) {
         graph_.setCompartment(compartment_);
     }
+    // Concrete species never carry rule-correspondence %tag labels.
+    for (auto node = graph_.getGraph().begin(); node != graph_.getGraph().end(); ++node) {
+        if (!(*node)->get_label_tag().empty()) {
+            (*node)->set_label_tag("");
+        }
+    }
 }
 
 const SpeciesGraph& Species::getSpeciesGraph() const {
@@ -46,6 +52,7 @@ const std::string& Species::getCompartment() const {
 
 void Species::setCompartment(std::string compartment) {
     compartment_ = std::move(compartment);
+    graph_.setCompartment(compartment_);
 }
 
 std::string Species::canonicalName() const {

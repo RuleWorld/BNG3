@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <vector>
 #include "ast/Model.hpp"
@@ -36,6 +37,7 @@ public:
         double maxStep = 0.0;
         bool stiff = true;       // true = CV_BDF/CV_NEWTON, false = CV_ADAMS/CV_FUNCTIONAL
         bool sparse = false;
+        std::filesystem::path tfunBaseDir;
     };
 
     static std::string write(

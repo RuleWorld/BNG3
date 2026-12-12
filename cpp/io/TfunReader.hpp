@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -126,6 +127,53 @@ public:
         }
 
         return table;
+    }
+
+    static std::filesystem::path resolvePathForModel(
+        const std::string& rawPathStr,
+        const std::filesystem::path& modelSourcePath,
+        const std::filesystem::path& explicitBaseDir = {}) {
+        const std::filesystem::path rawPath(rawPathStr);
+        if (rawPath.empty()) {
+            throw std::runtime_error("tfun: input path must not be empty");
+        }
+        std::filesystem::path baseDir;
+        if (!explicitBaseDir.empty()) {
+            baseDir = explicitBaseDir;
+        } else if (!modelSourcePath.empty()) {
+            baseDir = modelSourcePath.has_parent_path()
+                ? modelSourcePath.parent_path()
+                : std::filesystem::path(".");
+        }
+        if (rawPath.is_absolute() || baseDir.empty()) {
+            return rawPath;
+        }
+        std::error_code ec;
+        auto canonicalBase = std::filesystem::weakly_canonical(baseDir, ec);
+        if (ec || canonicalBase.empty()) {
+            canonicalBase = std::filesystem::absolute(baseDir, ec).lexically_normal();
+        }
+        const auto combined = (baseDir / rawPath).lexically_normal();
+        std::error_code targetEc;
+        auto canonicalTarget = std::filesystem::weakly_canonical(combined, targetEc);
+        if (targetEc || canonicalTarget.empty()) {
+            canonicalTarget = std::filesystem::absolute(combined, targetEc).lexically_normal();
+        }
+        const auto rel = canonicalTarget.lexically_relative(canonicalBase);
+        if (rel.empty() || rel.is_absolute() || *rel.begin() == "..") {
+            throw std::runtime_error(
+                "tfun: input path '" + rawPathStr + "' escapes model directory '" +
+                baseDir.string() + "'");
+        }
+        return combined;
+    }
+
+    static TfunTable readForModel(
+        const std::string& rawPathStr,
+        const std::filesystem::path& modelSourcePath,
+        const std::filesystem::path& explicitBaseDir = {}) {
+        const auto resolved = resolvePathForModel(rawPathStr, modelSourcePath, explicitBaseDir);
+        return read(resolved.string());
     }
 };
 

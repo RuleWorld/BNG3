@@ -228,16 +228,13 @@ def test_simultaneous_species_and_compartment_assignment_reproduces_reference(
     assert_matches_reference(samples, REFERENCE_01506)
 
 
-def test_event_driven_compartment_without_a_rate_rule_rescales_amount(tmp_path):
-    """An event-driven compartment size has no continuous derivative.
+def test_event_driven_compartment_without_a_rate_rule_preserves_amount(tmp_path):
+    """An event-driven compartment size preserves species amount across the jump.
 
-    SBML Level 3 Version 2 Core Sec. 4.6 ties a concentration-valued species
-    amount to compartment size, and Sec. 4.9.4 makes a rate rule set the rate of
-    change of the named symbol. When the compartment size changes only by
-    discrete event assignments, dV/dt is zero between events, so the continuous
-    amount-rate form is dN/dt = V(t) * dC/dt while V(t) follows the
-    event-updated compartment size. A volume-only event must preserve the
-    species concentration and rescale its amount at the event boundary.
+    SBML Level 3 Version 2 Core Sec. 4.6.5/4.12.5 and SBML Test Suite 01505
+    preserve a species' amount when only its compartment size is assigned by an
+    event (so concentration jumps from N/V_old to N/V_new), matching RoadRunner
+    and BNG3's native-event path (``from_sbml``).
     """
 
     from bionetgen.atomizer.modern import Atomizer
@@ -256,11 +253,11 @@ def test_event_driven_compartment_without_a_rate_rule_rescales_amount(tmp_path):
     assert "__rate_rule__C1()" not in bngl
     assert 'setParameter("__compartment_C1__", "0.2")' in bngl
     assert "M___rate_rule_state__C1" not in bngl
-    assert 'setConcentration("@C1:M_S1()", "0.036")' in bngl
+    assert 'setConcentration("@C1:M_S1()"' not in bngl
 
-    # Analytic trajectory (independent derivation): C(t)=0.4*t (continuous),
-    # V=0.5 for t<0.45 and V=0.2 for t>=0.45, N(t)=V(t)*C(t) with
-    # concentration preserved across the volume-only event.
+    # Analytic / RoadRunner trajectory: V=0.5 for t<0.45 and V=0.2 for t>=0.45,
+    # dN/dt = V*0.4, with N preserved at 0.09 across t=0.45 so [S1] jumps
+    # from 0.18 to 0.45 and grows at 0.4/s thereafter.
     grid = [0.0, 0.1, 0.2, 0.3, 0.4, 0.45, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
     samples = run_actions(sample_on_reference_grid(bngl, grid), tmp_path)
     expected = [
@@ -269,13 +266,13 @@ def test_event_driven_compartment_without_a_rate_rule_rescales_amount(tmp_path):
         (0.2, 0.5, 0.04, 0.08),
         (0.3, 0.5, 0.06, 0.12),
         (0.4, 0.5, 0.08, 0.16),
-        (0.45, 0.2, 0.036, 0.18),
-        (0.5, 0.2, 0.04, 0.2),
-        (0.6, 0.2, 0.048, 0.24),
-        (0.7, 0.2, 0.056, 0.28),
-        (0.8, 0.2, 0.064, 0.32),
-        (0.9, 0.2, 0.072, 0.36),
-        (1.0, 0.2, 0.08, 0.4),
+        (0.45, 0.2, 0.09, 0.45),
+        (0.5, 0.2, 0.094, 0.47),
+        (0.6, 0.2, 0.102, 0.51),
+        (0.7, 0.2, 0.110, 0.55),
+        (0.8, 0.2, 0.118, 0.59),
+        (0.9, 0.2, 0.126, 0.63),
+        (1.0, 0.2, 0.134, 0.67),
     ]
     for time, compartment, amount, concentration in expected:
         row = samples[round(time, 9)]

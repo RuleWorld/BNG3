@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import math
 from typing import Iterable, Optional, Sequence
 
 import numpy as np
@@ -58,10 +59,19 @@ def _line_chart_svg(
             f'<text x="20" y="30">{_escape(title)}: no data</text></svg>'
         )
 
-    x_min = float(np.min(x))
-    x_max = float(np.max(x))
-    y_min = float(min(np.min(values) for values in y_series))
-    y_max = float(max(np.max(values) for values in y_series))
+    finite_x = x[np.isfinite(x)]
+    finite_y_parts = [values[np.isfinite(values)] for values in y_series]
+    finite_y_parts = [part for part in finite_y_parts if part.size > 0]
+    if finite_x.size == 0 or not finite_y_parts:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">'
+            f'<text x="20" y="30">{_escape(title)}: no data</text></svg>'
+        )
+
+    x_min = float(np.min(finite_x))
+    x_max = float(np.max(finite_x))
+    y_min = float(min(np.min(part) for part in finite_y_parts))
+    y_max = float(max(np.max(part) for part in finite_y_parts))
     if np.isclose(x_min, x_max):
         x_max = x_min + 1.0
     if np.isclose(y_min, y_max):
@@ -122,12 +132,29 @@ def _line_chart_svg(
     legend_y = margin_top + 10
     for index, (values, label) in enumerate(zip(y_series, labels)):
         color = colors[index % len(colors)]
-        coords = " ".join(
-            f"{x_map(xv):.2f},{y_map(yv):.2f}" for xv, yv in zip(x, values)
-        )
-        parts.append(
-            f'<polyline fill="none" stroke="{color}" stroke-width="2" points="{coords}" />'
-        )
+        segments: list[list[tuple[float, float]]] = []
+        current: list[tuple[float, float]] = []
+        for xv, yv in zip(x, values):
+            xf = float(xv)
+            yf = float(yv)
+            if math.isfinite(xf) and math.isfinite(yf):
+                current.append((x_map(xf), y_map(yf)))
+            elif current:
+                segments.append(current)
+                current = []
+        if current:
+            segments.append(current)
+        for seg in segments:
+            if len(seg) >= 2:
+                coords = " ".join(f"{px:.2f},{py:.2f}" for px, py in seg)
+                parts.append(
+                    f'<polyline fill="none" stroke="{color}" stroke-width="2" points="{coords}" />'
+                )
+            else:
+                px, py = seg[0]
+                parts.append(
+                    f'<circle cx="{px:.2f}" cy="{py:.2f}" r="2.5" fill="{color}" />'
+                )
         parts.append(
             f'<rect x="{legend_x - 12}" y="{legend_y + index * 18 - 9}" width="10" height="10" fill="{color}" />'
         )
@@ -159,10 +186,17 @@ def _heatmap_svg(
 
     x = np.asarray(x_values, dtype=float)
     y = np.asarray(y_values, dtype=float)
-    x_min = float(np.min(x))
-    x_max = float(np.max(x))
-    y_min = float(np.min(y))
-    y_max = float(np.max(y))
+    finite_x = x[np.isfinite(x)]
+    finite_y = y[np.isfinite(y)]
+    if finite_x.size == 0 or finite_y.size == 0:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">'
+            f'<text x="20" y="30">{_escape(title)}: no data</text></svg>'
+        )
+    x_min = float(np.min(finite_x))
+    x_max = float(np.max(finite_x))
+    y_min = float(np.min(finite_y))
+    y_max = float(np.max(finite_y))
     if np.isclose(x_min, x_max):
         x_max = x_min + 1.0
     if np.isclose(y_min, y_max):
@@ -185,13 +219,21 @@ def _heatmap_svg(
             - (float(value) - y_min) / (y_max - y_min) * plot_height
         )
 
-    min_value = float(np.min(values))
-    max_value = float(np.max(values))
+    finite_values = values[np.isfinite(values)]
+    if finite_values.size > 0:
+        min_value = float(np.min(finite_values))
+        max_value = float(np.max(finite_values))
+    else:
+        min_value = 0.0
+        max_value = 1.0
     if np.isclose(min_value, max_value):
         max_value = min_value + 1.0
 
     def color(value: float) -> str:
-        fraction = (float(value) - min_value) / (max_value - min_value)
+        val = float(value)
+        if not math.isfinite(val):
+            return "#ccc"
+        fraction = (val - min_value) / (max_value - min_value)
         fraction = min(max(fraction, 0.0), 1.0)
         red = int(33 + fraction * 180)
         green = int(102 + (1.0 - fraction) * 120)
@@ -215,18 +257,22 @@ def _heatmap_svg(
     for row_index in range(rows):
         for col_index in range(cols):
             x_pos = margin_left + col_index * cell_width
-            y_pos = margin_top + row_index * cell_height
+            y_pos = margin_top + (rows - 1 - row_index) * cell_height
             parts.append(
                 f'<rect x="{x_pos:.2f}" y="{y_pos:.2f}" width="{cell_width + 0.5:.2f}" height="{cell_height + 0.5:.2f}" fill="{color(values[row_index, col_index])}" />'
             )
 
     for value in x:
+        if not math.isfinite(float(value)):
+            continue
         x_pos = x_map(value)
         parts.append(
             f'<text x="{x_pos:.2f}" y="{margin_top + plot_height + 18}" text-anchor="middle" font-size="10">{value:.3g}</text>'
         )
 
     for value in y:
+        if not math.isfinite(float(value)):
+            continue
         y_pos = y_map(value)
         parts.append(
             f'<text x="{margin_left - 8}" y="{y_pos + 3:.2f}" text-anchor="end" font-size="10">{value:.3g}</text>'

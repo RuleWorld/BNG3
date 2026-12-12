@@ -1,5 +1,7 @@
 #include "nfnext/generic_matcher.hpp"
 
+#include "ternary_match_count.hpp"
+
 #include "nfnext/validator.hpp"
 
 #include <algorithm>
@@ -18,6 +20,8 @@
 
 namespace nfnext {
 namespace {
+
+using detail::TernaryMatchCount;
 
 const MoleculeTypeIR* findType(const ModelIR& model, TypeId id) {
     if (id < model.molecule_types.size() && model.molecule_types[id].id == id) {
@@ -478,35 +482,127 @@ bool embeddingEqual(const Embedding& a, const Embedding& b) { return a == b; }
 std::vector<Embedding> canonicalizeForPattern(const PatternIR& pattern,
                                                const std::vector<Embedding>& embeddings) {
     if (pattern.interchangeable.empty()) return embeddings;
+    const std::size_t nNodes = pattern.nodes.size();
+
+    // Group interchangeable node slots that span the same set of connected
+    // pattern components into coupled copy-tuples, so swapping duplicate
+    // multi-molecule reactant patterns permutes whole complexes together
+    // instead of sorting individual molecule slots independently across complexes.
+    std::vector<std::size_t> parent(nNodes);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto findRoot = [&](std::size_t x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+    auto unite = [&](std::size_t a, std::size_t b) {
+        if (a >= nNodes || b >= nNodes) return;
+        const std::size_t ra = findRoot(a);
+        const std::size_t rb = findRoot(b);
+        if (ra != rb) parent[rb] = ra;
+    };
+    for (const auto& bond : pattern.bonds) {
+        unite(bond.first, bond.second);
+    }
+    for (const auto& conn : pattern.connected_to) {
+        unite(conn.first, conn.second);
+    }
+    for (const auto& mol : pattern.molecularity) {
+        if (mol.kind == MolecularityKind::SameComplex) {
+            unite(mol.left, mol.right);
+        }
+    }
+
+    struct CoupledBundle {
+        // tuples[copyIdx] lists the pattern nodes belonging to copy `copyIdx`,
+        // in matched slot order across all copies.
+        std::vector<std::vector<std::size_t>> tuples;
+    };
+    std::vector<CoupledBundle> bundles;
+    std::map<std::vector<std::size_t>, std::size_t> compKeyToBundle;
+    for (const auto& group : pattern.interchangeable) {
+        if (group.size() <= 1) continue;
+        std::vector<std::pair<std::size_t, std::size_t>> compNodes;
+        compNodes.reserve(group.size());
+        std::set<std::size_t> distinctComps;
+        for (const auto node : group) {
+            const std::size_t root = node < nNodes ? findRoot(node) : nNodes;
+            compNodes.emplace_back(root, node);
+            distinctComps.insert(root);
+        }
+        if (distinctComps.size() == group.size()) {
+            std::sort(compNodes.begin(), compNodes.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::vector<std::size_t> compKey;
+            compKey.reserve(compNodes.size());
+            for (const auto& cn : compNodes) compKey.push_back(cn.first);
+            auto [it, inserted] = compKeyToBundle.emplace(compKey, bundles.size());
+            if (inserted) {
+                CoupledBundle b;
+                b.tuples.resize(compNodes.size());
+                bundles.push_back(std::move(b));
+            }
+            auto& bundle = bundles[it->second];
+            for (std::size_t r = 0; r < compNodes.size(); ++r) {
+                bundle.tuples[r].push_back(compNodes[r].second);
+            }
+        } else {
+            CoupledBundle b;
+            b.tuples.reserve(group.size());
+            for (const auto node : group) {
+                b.tuples.push_back({node});
+            }
+            bundles.push_back(std::move(b));
+        }
+    }
+
+    struct Entry {
+        ParticleId particle;
+        TypeId type;
+        std::vector<std::uint16_t> site_map;
+    };
+
     std::vector<Embedding> canonical;
     canonical.reserve(embeddings.size());
     for (const auto& original : embeddings) {
         Embedding embedding = original;
         const bool hasMaps = embedding.hasSiteMaps();
-        for (const auto& group : pattern.interchangeable) {
-            struct Entry {
-                ParticleId particle;
-                TypeId type;
-                std::vector<std::uint16_t> site_map;
-            };
-            std::vector<Entry> values;
-            values.reserve(group.size());
-            for (const auto node : group) {
-                Entry e;
-                e.particle = embedding.particle(node);
-                e.type = embedding.typeSignature()[node];
-                if (hasMaps && node < embedding.siteMaps().size()) {
-                    e.site_map = embedding.siteMaps()[node];
+        for (const auto& bundle : bundles) {
+            const std::size_t k = bundle.tuples.size();
+            std::vector<std::vector<Entry>> copyTuples(k);
+            for (std::size_t r = 0; r < k; ++r) {
+                copyTuples[r].reserve(bundle.tuples[r].size());
+                for (const auto node : bundle.tuples[r]) {
+                    Entry e;
+                    e.particle = embedding.particle(node);
+                    e.type = embedding.typeSignature()[node];
+                    if (hasMaps && node < embedding.siteMaps().size()) {
+                        e.site_map = embedding.siteMaps()[node];
+                    }
+                    copyTuples[r].push_back(std::move(e));
                 }
-                values.push_back(std::move(e));
             }
-            std::sort(values.begin(), values.end(), [](const Entry& left, const Entry& right) {
-                if (!(left.particle == right.particle)) return idLess(left.particle, right.particle);
-                return left.site_map < right.site_map;
-            });
-            for (std::size_t i = 0; i < group.size(); ++i) {
-                embedding.setNode(group[i], values[i].particle, values[i].type);
-                if (hasMaps) embedding.setSiteMap(group[i], std::move(values[i].site_map));
+            std::sort(copyTuples.begin(), copyTuples.end(),
+                      [](const std::vector<Entry>& left, const std::vector<Entry>& right) {
+                          const std::size_t len = std::min(left.size(), right.size());
+                          for (std::size_t i = 0; i < len; ++i) {
+                              if (!(left[i].particle == right[i].particle)) {
+                                  return idLess(left[i].particle, right[i].particle);
+                              }
+                              if (left[i].site_map != right[i].site_map) {
+                                  return left[i].site_map < right[i].site_map;
+                              }
+                          }
+                          return left.size() < right.size();
+                      });
+            for (std::size_t r = 0; r < k; ++r) {
+                for (std::size_t j = 0; j < bundle.tuples[r].size(); ++j) {
+                    const auto node = bundle.tuples[r][j];
+                    embedding.setNode(node, copyTuples[r][j].particle, copyTuples[r][j].type);
+                    if (hasMaps) embedding.setSiteMap(node, std::move(copyTuples[r][j].site_map));
+                }
             }
         }
         canonical.push_back(std::move(embedding));
@@ -1266,6 +1362,96 @@ std::size_t GenericMatcher::fullAutomorphismCount(const PatternIR& pattern) cons
     return fullPatternAutomorphismCount(pattern, *model_);
 }
 
+bool GenericMatcher::collectSingleNodeCandidates(
+    const PatternIR& pattern,
+    std::size_t nodeIdx,
+    const GenericGraphState& state,
+    const std::vector<std::uint16_t>* relPtr,
+    NodeCandidatePool& out) const {
+    out.particles.clear();
+    out.site_maps.clear();
+    out.single_mentioned_site = 0xFFFFu;
+    out.concrete_sites.clear();
+    if (nodeIdx >= pattern.nodes.size()) return false;
+    const auto& node = pattern.nodes[nodeIdx];
+    const auto* type = findType(*model_, node.molecule_type);
+    if (!type) return false;
+    const bool dupSites = typeHasDuplicateSiteNames(*type);
+    const auto& slots = state.liveSlotsOfType(node.molecule_type);
+    if (!dupSites) {
+        out.particles.reserve(slots.size());
+        for (const auto slot : slots) {
+            const auto p = state.particleAtSlot(slot);
+            if (nodeMatchesDirect(node, p, state)) out.particles.push_back(p);
+        }
+        return true;
+    }
+    const NodeSiteSpec spec = buildNodeSiteSpec(pattern, nodeIdx, *type);
+    if (spec.mentioned.size() == 1) {
+        const std::uint16_t pat_site = spec.mentioned[0];
+        out.single_mentioned_site = pat_site;
+        const bool siteIsRelevant = (relPtr == nullptr) ||
+            std::find(relPtr->begin(), relPtr->end(), pat_site) != relPtr->end();
+        const auto& same_sites = spec.same_name_sites[pat_site];
+        out.particles.reserve(slots.size() * (siteIsRelevant ? same_sites.size() : 1));
+        out.concrete_sites.reserve(slots.size() * (siteIsRelevant ? same_sites.size() : 1));
+        const bool has_comp = node.compartment.has_value();
+        const CompartmentId req_comp = has_comp ? *node.compartment : 0;
+        for (const auto slot : slots) {
+            const auto p = state.particleAtSlot(slot);
+            if (has_comp && state.compartment(p) != req_comp) continue;
+            for (const std::uint16_t conc : same_sites) {
+                if (concreteSiteSatisfies(node, spec, pat_site, conc, p, state)) {
+                    out.particles.push_back(p);
+                    out.concrete_sites.push_back(conc);
+                    if (!siteIsRelevant) break;
+                }
+            }
+        }
+        return true;
+    }
+    out.particles.reserve(slots.size());
+    std::vector<std::vector<std::uint16_t>> seenRelForP;
+    for (const auto slot : slots) {
+        const auto p = state.particleAtSlot(slot);
+        if (relPtr != nullptr && relPtr->empty()) {
+            bool foundForP = false;
+            enumerateNodeSiteMapsWithSpec(
+                node, spec, p, state, std::nullopt,
+                [&](const std::uint16_t* smap, std::size_t smap_len) {
+                    if (foundForP) return;
+                    foundForP = true;
+                    out.particles.push_back(p);
+                    out.site_maps.emplace_back(smap, smap + smap_len);
+                });
+        } else if (relPtr != nullptr) {
+            seenRelForP.clear();
+            enumerateNodeSiteMapsWithSpec(
+                node, spec, p, state, std::nullopt,
+                [&](const std::uint16_t* smap, std::size_t smap_len) {
+                    std::vector<std::uint16_t> key;
+                    key.reserve(relPtr->size());
+                    for (const auto rs : *relPtr) {
+                        key.push_back(rs < smap_len ? smap[rs] : rs);
+                    }
+                    if (std::find(seenRelForP.begin(), seenRelForP.end(), key) == seenRelForP.end()) {
+                        seenRelForP.push_back(std::move(key));
+                        out.particles.push_back(p);
+                        out.site_maps.emplace_back(smap, smap + smap_len);
+                    }
+                });
+        } else {
+            enumerateNodeSiteMapsWithSpec(
+                node, spec, p, state, std::nullopt,
+                [&](const std::uint16_t* smap, std::size_t smap_len) {
+                    out.particles.push_back(p);
+                    out.site_maps.emplace_back(smap, smap + smap_len);
+                });
+        }
+    }
+    return true;
+}
+
 std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
     const PatternIR& pattern, const GenericGraphState& state,
     const std::vector<std::vector<std::uint16_t>>* relevant_sites) const {
@@ -1280,14 +1466,34 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
 
     const std::size_t n = pattern.nodes.size();
     const bool has_interchangeable = !pattern.interchangeable.empty();
+    std::size_t interchangeable_divisor = 1;
+    std::vector<std::size_t> copy_from_node(n, n);
     if (has_interchangeable) {
-        if (n != 2 || pattern.interchangeable.size() != 1 ||
-            pattern.interchangeable[0].size() != 2) {
+        if (n == 2) {
+            if (pattern.interchangeable.size() != 1 ||
+                pattern.interchangeable[0].size() != 2) {
+                return std::nullopt;
+            }
+            const auto a = pattern.interchangeable[0][0];
+            const auto b = pattern.interchangeable[0][1];
+            if (!((a == 0 && b == 1) || (a == 1 && b == 0))) return std::nullopt;
+            interchangeable_divisor = 2;
+        } else if (n == 3) {
+            std::vector<bool> seen(n, false);
+            for (const auto& group : pattern.interchangeable) {
+                if (group.size() < 2 || group.size() > n) return std::nullopt;
+                std::size_t rep = n;
+                for (const auto idx : group) {
+                    if (idx >= n || seen[idx]) return std::nullopt;
+                    seen[idx] = true;
+                    if (rep == n) rep = idx;
+                    else copy_from_node[idx] = rep;
+                }
+                for (std::size_t f = 2; f <= group.size(); ++f) interchangeable_divisor *= f;
+            }
+        } else {
             return std::nullopt;
         }
-        const auto a = pattern.interchangeable[0][0];
-        const auto b = pattern.interchangeable[0][1];
-        if (!((a == 0 && b == 1) || (a == 1 && b == 0))) return std::nullopt;
     }
 
     auto collectNodeCandidates = [&](std::size_t nodeIdx,
@@ -1508,10 +1714,119 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
         }
         const std::size_t ordered = (c0 * c1 >= invalid_pairs) ? (c0 * c1 - invalid_pairs) : 0;
         result.count = has_interchangeable ? (ordered / 2) : ordered;
+        result.interchangeable_divisor = has_interchangeable ? 2 : 1;
         return result;
     }
 
-    // 3+ node independent patterns: require distinct molecule types and isolated
+    // 3-node independent pattern (A02-10 / BUG-A20-04): exact O(N) inclusion-exclusion
+    // for pairwise DifferentComplex or same-type 3-body rules (including A+A+A, A+A+B,
+    // and duplicate-site trimolecular rules) without materializing O(N^3) triples.
+    if (n == 3) {
+        auto hasDiffPair = [&](std::size_t a, std::size_t b) -> bool {
+            for (const auto& mc : pattern.molecularity) {
+                if (mc.kind == MolecularityKind::DifferentComplex &&
+                    ((mc.left == a && mc.right == b) || (mc.left == b && mc.right == a))) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const bool allPairwiseDiff =
+            hasDiffPair(0, 1) && hasDiffPair(0, 2) && hasDiffPair(1, 2);
+        const bool anySameType =
+            (pattern.nodes[0].molecule_type == pattern.nodes[1].molecule_type) ||
+            (pattern.nodes[0].molecule_type == pattern.nodes[2].molecule_type) ||
+            (pattern.nodes[1].molecule_type == pattern.nodes[2].molecule_type);
+        const bool allSameType =
+            (pattern.nodes[0].molecule_type == pattern.nodes[1].molecule_type) &&
+            (pattern.nodes[0].molecule_type == pattern.nodes[2].molecule_type);
+        const bool canUse3WayIE =
+            allPairwiseDiff || (pattern.molecularity.empty() && (!anySameType || allSameType));
+        if (canUse3WayIE) {
+            IndependentMatchCount result;
+            result.candidates.resize(3);
+            result.candidate_site_maps.resize(3);
+            result.single_mentioned_site.assign(3, 0xFFFFu);
+            result.candidate_concrete_sites.resize(3);
+            result.different_complex = allPairwiseDiff;
+            result.same_type_pair = anySameType;
+            result.interchangeable_divisor = interchangeable_divisor;
+
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (copy_from_node[i] < i) {
+                    const std::size_t src = copy_from_node[i];
+                    result.candidates[i] = result.candidates[src];
+                    result.candidate_site_maps[i] = result.candidate_site_maps[src];
+                    result.single_mentioned_site[i] = result.single_mentioned_site[src];
+                    result.candidate_concrete_sites[i] = result.candidate_concrete_sites[src];
+                } else {
+                    if (!collectNodeCandidates(i, result.candidates[i], result.candidate_site_maps[i],
+                                               result.single_mentioned_site[i],
+                                               result.candidate_concrete_sites[i]))
+                        return std::nullopt;
+                }
+                if (result.candidates[i].empty()) {
+                    result.count = 0;
+                    return result;
+                }
+            }
+            if (!model_->compartments.empty()) {
+                const CompartmentId refComp = state.compartment(result.candidates[0].front());
+                for (std::size_t i = 0; i < 3; ++i) {
+                    for (const auto p : result.candidates[i]) {
+                        if (state.compartment(p) != refComp) return std::nullopt;
+                    }
+                }
+            }
+
+            const std::size_t count0 = result.candidates[0].size();
+            const std::size_t count1 = result.candidates[1].size();
+            const std::size_t count2 = result.candidates[2].size();
+            if (!detail::ternaryMatchCountFits(count0, count1, count2)) {
+                return std::nullopt;
+            }
+            const auto n0 = static_cast<TernaryMatchCount>(count0);
+            const auto n1 = static_cast<TernaryMatchCount>(count1);
+            const auto n2 = static_cast<TernaryMatchCount>(count2);
+            TernaryMatchCount ordered = 0;
+            if (!allPairwiseDiff && !anySameType) {
+                ordered = n0 * n1 * n2;
+            } else {
+                const bool use_complex = allPairwiseDiff;
+                std::unordered_map<std::uint32_t, std::array<std::size_t, 3>> freq;
+                freq.reserve(std::max({result.candidates[0].size(),
+                                       result.candidates[1].size(),
+                                       result.candidates[2].size()}));
+                for (std::size_t i = 0; i < 3; ++i) {
+                    for (const auto p : result.candidates[i]) {
+                        const std::uint32_t k = use_complex ? state.complexId(p) : p.index;
+                        ++freq[k][i];
+                    }
+                }
+                TernaryMatchCount sum01 = 0, sum02 = 0, sum12 = 0, sum012 = 0;
+                for (const auto& [_, f] : freq) {
+                    const auto f0 = static_cast<TernaryMatchCount>(f[0]);
+                    const auto f1 = static_cast<TernaryMatchCount>(f[1]);
+                    const auto f2 = static_cast<TernaryMatchCount>(f[2]);
+                    sum01 += f0 * f1;
+                    sum02 += f0 * f2;
+                    sum12 += f1 * f2;
+                    sum012 += f0 * f1 * f2;
+                }
+                const TernaryMatchCount pos = n0 * n1 * n2 + 2 * sum012;
+                const TernaryMatchCount neg = n2 * sum01 + n1 * sum02 + n0 * sum12;
+                ordered = (pos >= neg) ? (pos - neg) : 0;
+            }
+            const TernaryMatchCount finalCount = ordered / static_cast<TernaryMatchCount>(interchangeable_divisor);
+            if (finalCount > static_cast<TernaryMatchCount>(std::numeric_limits<std::size_t>::max())) {
+                return std::nullopt;
+            }
+            result.count = static_cast<std::size_t>(finalCount);
+            return result;
+        }
+    }
+
+    // 4+ node independent patterns: require distinct molecule types and isolated
     // particles when DifferentComplex molecularity is present.
     std::set<TypeId> types;
     for (const auto& node : pattern.nodes)
@@ -1573,6 +1888,11 @@ std::size_t GenericMatcher::countMatches(const PatternIR& pattern,
                 [&](const std::uint16_t*, std::size_t) { ++total; });
         }
         return total;
+    }
+    if (pattern.bonds.empty() && pattern.nodes.size() >= 2) {
+        if (const auto independent = countIndependent(pattern, state)) {
+            return independent->count;
+        }
     }
     if (pattern.interchangeable.empty()) {
         std::size_t count = 0;

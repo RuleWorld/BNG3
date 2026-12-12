@@ -73,6 +73,39 @@ void collectMutationContacts(const compile::CompiledRuleDirection& direction,
     }
 }
 
+std::string escapeGmlString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '"') {
+            out += "&quot;";
+        } else if (c == '&') {
+            out += "&amp;";
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+std::string escapeDotString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '\\' || c == '"') {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(c));
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 ContactMapWriter::ContactMap ContactMapWriter::buildContactMap(
@@ -115,7 +148,7 @@ std::string ContactMapWriter::toGML(const ContactMap& contactMap) {
     for (const auto& molType : contactMap.moleculeTypes) {
         gml << "  node [\n";
         gml << "    id " << nodeId << "\n";
-        gml << "    label \"" << molType << "\"\n";
+        gml << "    label \"" << escapeGmlString(molType) << "\"\n";
         gml << "  ]\n";
         nodeIds[molType] = nodeId++;
     }
@@ -125,7 +158,7 @@ std::string ContactMapWriter::toGML(const ContactMap& contactMap) {
         gml << "  edge [\n";
         gml << "    source " << nodeIds[edge.mol1] << "\n";
         gml << "    target " << nodeIds[edge.mol2] << "\n";
-        gml << "    label \"" << edge.comp1 << "--" << edge.comp2 << "\"\n";
+        gml << "    label \"" << escapeGmlString(edge.comp1) << "--" << escapeGmlString(edge.comp2) << "\"\n";
         gml << "  ]\n";
     }
 
@@ -141,19 +174,52 @@ std::string ContactMapWriter::toDOT(const ContactMap& contactMap) {
 
     // Write nodes
     for (const auto& molType : contactMap.moleculeTypes) {
-        dot << "  \"" << molType << "\";\n";
+        dot << "  \"" << escapeDotString(molType) << "\";\n";
     }
 
     dot << "\n";
 
     // Write edges
     for (const auto& edge : contactMap.edges) {
-        dot << "  \"" << edge.mol1 << "\" -- \"" << edge.mol2
-            << "\" [label=\"" << edge.comp1 << "--" << edge.comp2 << "\"];\n";
+        dot << "  \"" << escapeDotString(edge.mol1) << "\" -- \"" << escapeDotString(edge.mol2)
+            << "\" [label=\"" << escapeDotString(edge.comp1) << "--" << escapeDotString(edge.comp2) << "\"];\n";
     }
 
     dot << "}\n";
     return dot.str();
+}
+
+std::string escapeGmlString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '"') {
+            out += "&quot;";
+        } else if (c == '&') {
+            out += "&amp;";
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+std::string escapeDotString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '\\' || c == '"') {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(c));
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
 }
 
 } // namespace bng::io

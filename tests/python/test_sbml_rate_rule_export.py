@@ -146,3 +146,57 @@ def test_biomodels_atomizer_readback_rejects_a_dropped_native_reaction(
             1e-9,
             1e-12,
         )
+
+
+@pytest.mark.parametrize("volume_rate", [1, 0])
+def test_rate_ruled_compartment_reexport_preserves_dynamic_size(tmp_path, volume_rate):
+    """Re-exported SBML links a rate-ruled compartment to its synthetic volume species."""
+    libsbml = pytest.importorskip("libsbml")
+    roadrunner = pytest.importorskip("roadrunner")
+    import numpy as np
+    import bionetgen
+
+    doc = libsbml.SBMLDocument(3, 2)
+    model = doc.createModel()
+    model.setId("volume_rate_rule")
+    comp = model.createCompartment()
+    comp.setId("V")
+    comp.setSize(1)
+    comp.setSpatialDimensions(3)
+    comp.setConstant(False)
+    sp = model.createSpecies()
+    sp.setId("S")
+    sp.setCompartment("V")
+    sp.setInitialConcentration(1)
+    sp.setHasOnlySubstanceUnits(False)
+    sp.setBoundaryCondition(False)
+    sp.setConstant(False)
+    for var, val in (("S", 1), ("V", volume_rate)):
+        rule = model.createRateRule()
+        rule.setVariable(var)
+        rule.setMath(libsbml.parseL3Formula(str(val)))
+
+    source = tmp_path / f"source_{volume_rate}.xml"
+    exported = tmp_path / f"exported_{volume_rate}.xml"
+    libsbml.writeSBMLToFile(doc, str(source))
+    bionetgen.from_sbml(str(source)).write_sbml(str(exported))
+
+    out_doc = libsbml.readSBML(str(exported))
+    out_doc.checkConsistency()
+    errors = [
+        out_doc.getError(i).getMessage()
+        for i in range(out_doc.getNumErrors())
+        if out_doc.getError(i).getSeverity() >= libsbml.LIBSBML_SEV_ERROR
+    ]
+    assert not errors, errors
+
+    rr = roadrunner.RoadRunner(str(exported))
+    rr.integrator.relative_tolerance = 1e-11
+    rr.integrator.absolute_tolerance = 1e-12
+    end = rr.simulate(0, 1, 3, ["time", "V", "S1", "[S1]", "_c_S", "V_amt"])[-1, 1:]
+    np.testing.assert_allclose(
+        end,
+        [1 + volume_rate, 2 * (1 + volume_rate), 2.0, 2.0, 1 + volume_rate],
+        rtol=1e-8,
+        atol=1e-9,
+    )

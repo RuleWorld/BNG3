@@ -237,14 +237,20 @@ void Model::setUnitDefault(std::string role, std::string unit) {
 }
 
 void Model::setParameterUnit(std::string parameter, std::string unit) {
-    if (unitSystem_.find(unit) == nullptr && !unitSystem_.parse(unit)) {
-        throw std::runtime_error("Unknown unit '" + unit + "' for parameter '" + parameter + "'");
+    units::Unit resolvedUnit;
+    if (const auto* existing = unitSystem_.find(unit); existing != nullptr) {
+        resolvedUnit = *existing;
+    } else {
+        const auto parsed = unitSystem_.parse(unit);
+        if (!parsed) {
+            throw std::runtime_error("Unknown unit '" + unit + "' for parameter '" + parameter + "'");
+        }
+        resolvedUnit = *parsed.unit;
     }
-    const auto parsed = unitSystem_.parse(unit);
     parameterUnits_[parameter] = unit;
     for (auto& candidate : parameters_.all()) {
         if (candidate.getName() == parameter) {
-            candidate.setUnit(*parsed.unit, unit);
+            candidate.setUnit(resolvedUnit, unit);
             break;
         }
     }
@@ -255,27 +261,39 @@ void Model::setParameterComment(std::string parameter, std::string comment) {
 }
 
 void Model::setCompartmentUnit(std::string compartment, std::string unit) {
-    if (unitSystem_.find(unit) == nullptr && !unitSystem_.parse(unit)) {
-        throw std::runtime_error("Unknown unit '" + unit + "' for compartment '" + compartment + "'");
+    units::Unit resolvedUnit;
+    if (const auto* existing = unitSystem_.find(unit); existing != nullptr) {
+        resolvedUnit = *existing;
+    } else {
+        const auto parsed = unitSystem_.parse(unit);
+        if (!parsed) {
+            throw std::runtime_error("Unknown unit '" + unit + "' for compartment '" + compartment + "'");
+        }
+        resolvedUnit = *parsed.unit;
     }
-    const auto parsed = unitSystem_.parse(unit);
     compartmentUnits_[compartment] = unit;
     for (auto& candidate : compartments) {
         if (candidate.getName() == compartment) {
-            candidate.setUnit(*parsed.unit, unit);
+            candidate.setUnit(resolvedUnit, unit);
             break;
         }
     }
 }
 
 void Model::setSeedUnit(std::size_t index, std::string unit) {
-    if (unitSystem_.find(unit) == nullptr && !unitSystem_.parse(unit)) {
-        throw std::runtime_error("Unknown unit '" + unit + "' for seed species");
+    units::Unit resolvedUnit;
+    if (const auto* existing = unitSystem_.find(unit); existing != nullptr) {
+        resolvedUnit = *existing;
+    } else {
+        const auto parsed = unitSystem_.parse(unit);
+        if (!parsed) {
+            throw std::runtime_error("Unknown unit '" + unit + "' for seed species");
+        }
+        resolvedUnit = *parsed.unit;
     }
-    const auto parsed = unitSystem_.parse(unit);
     seedUnits_[index] = unit;
     if (index < seedSpecies_.size()) {
-        seedSpecies_[index].setUnit(*parsed.unit, unit);
+        seedSpecies_[index].setUnit(resolvedUnit, unit);
     }
 }
 
@@ -293,13 +311,12 @@ void Model::merge(Model& other) {
     // declarations so attached unit names resolve in the destination model.
     for (const auto& definition : other.getUnitSystem().definitions()) {
         if (definition.builtin) continue;
-        if (unitSystem_.find(definition.id) == nullptr) {
+        if (const auto* existing = unitSystem_.find(definition.id); existing == nullptr) {
             defineUnit(definition.id, definition.expression);
         } else {
-            const auto existing = unitSystem_.parse(definition.id);
-            if (!existing || existing.unit->dimension != definition.unit.dimension ||
-                existing.unit->baseExponents != definition.unit.baseExponents ||
-                std::abs(existing.unit->factor - definition.unit.factor) > 1e-15) {
+            if (existing->dimension != definition.unit.dimension ||
+                existing->baseExponents != definition.unit.baseExponents ||
+                std::abs(existing->factor - definition.unit.factor) > 1e-15) {
                 throw std::runtime_error(
                     "cannot merge conflicting unit definition '" + definition.id + "'");
             }
@@ -315,10 +332,16 @@ void Model::merge(Model& other) {
     }
     parameterComments_.insert(other.parameterComments_.begin(),
                               other.parameterComments_.end());
+    for (const auto& [paramName, unitName] : other.parameterUnits_) {
+        parameterUnits_[paramName] = unitName;
+    }
 
     // Merge compartments
     for (const auto& comp : other.getCompartments()) {
         compartments.push_back(comp);
+    }
+    for (const auto& [compName, unitName] : other.compartmentUnits_) {
+        compartmentUnits_[compName] = unitName;
     }
 
     // Merge molecule types
@@ -327,8 +350,12 @@ void Model::merge(Model& other) {
     }
 
     // Merge seed species
+    const std::size_t seedOffset = seedSpecies_.size();
     for (const auto& ss : other.getSeedSpecies()) {
         seedSpecies_.push_back(ss);
+    }
+    for (const auto& [seedIdx, unitName] : other.seedUnits_) {
+        seedUnits_[seedOffset + seedIdx] = unitName;
     }
 
     // Merge observables
@@ -339,6 +366,11 @@ void Model::merge(Model& other) {
     // Merge reaction rules (move since ReactionRule has unique_ptr member)
     for (auto& rule : other.getReactionRules()) {
         reactionRules_.push_back(std::move(rule));
+    }
+
+    // Merge population maps
+    for (const auto& pm : other.getPopulationMaps()) {
+        populationMaps_.push_back(pm);
     }
 
     // Merge functions
@@ -362,15 +394,15 @@ void Model::merge(Model& other) {
     }
 
     if (other.getEventFormatVersion().has_value()) {
-        eventFormatVersion_ = other.getEventFormatVersion();
+        setEventFormatVersion(*other.getEventFormatVersion());
     }
     for (const auto& event : other.getEvents()) {
-        events_.push_back(event);
+        addEvent(event);
     }
 
     // Merge options (other's options override if keys conflict)
     for (const auto& [key, value] : other.getOptions()) {
-        options_[key] = value;
+        setOption(key, value);
     }
     if (sourcePath_.empty() && !other.getSourcePath().empty()) {
         sourcePath_ = other.getSourcePath();

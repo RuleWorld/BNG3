@@ -29,6 +29,11 @@ std::string lowercase(std::string s) {
     return s;
 }
 
+struct ActionClearGuard {
+    ast::Model& model;
+    ~ActionClearGuard() { model.getActions().clear(); }
+};
+
 } // namespace
 
 void Console::printHelp() {
@@ -121,7 +126,11 @@ void Console::showObservables(const ast::Model& model) {
 
 bool Console::handleCommand(const std::string& line,
                             std::unique_ptr<ast::Model>& model,
-                            const std::filesystem::path& sourcePath, bool verbose) {
+                            std::filesystem::path& sourcePath,
+                            actions::ActionSession& session,
+                            bool verbose,
+                            const std::filesystem::path& outputDirectory,
+                            bool allowExternalReads) {
     const std::string trimmed = trim(line);
     if (trimmed.empty()) return true;
 
@@ -162,7 +171,10 @@ bool Console::handleCommand(const std::string& line,
         try {
             auto loaded = parser::parseModelFromFile(filePath);
             if (loaded) {
+                loaded->getActions().clear();
                 model = std::move(loaded);
+                sourcePath = filePath;
+                session.reset();
                 std::cout << "Model loaded from " << filePath << "\n";
                 std::cout << "  parameters=" << model->getParameters().size()
                           << ", molecule_types=" << model->getMoleculeTypes().size()
@@ -185,13 +197,16 @@ bool Console::handleCommand(const std::string& line,
         const std::string wrappedBngl = "begin actions\n" + trimmed + "\n" + "end actions\n";
         auto tempModel = parser::parseModel(wrappedBngl);
         if (tempModel && !tempModel->getActions().empty()) {
-            // Transfer actions to the real model temporarily
+            // Isolate this console command from any pre-existing file actions
+            // and always clear the queue even if execution throws.
+            model->getActions().clear();
+            ActionClearGuard clearGuard{*model};
             for (auto& act : tempModel->getActions()) {
                 model->addAction(std::move(act));
             }
-            actions::ActionDispatch::execute(*model, sourcePath, verbose);
-            // Actions are consumed during execute, so just clear them
-            model->getActions().clear();
+            actions::ActionDispatch::execute(
+                *model, sourcePath, session, verbose, outputDirectory,
+                allowExternalReads, /*confineExternalAbsoluteReads=*/true);
         } else {
             std::cerr << "ERROR: Could not parse command: " << trimmed << "\n";
         }
@@ -203,7 +218,15 @@ bool Console::handleCommand(const std::string& line,
 }
 
 void Console::run(std::unique_ptr<ast::Model> model,
-                  const std::filesystem::path& sourcePath, bool verbose) {
+                  const std::filesystem::path& sourcePath,
+                  bool verbose,
+                  const std::filesystem::path& outputDirectory,
+                  bool allowExternalReads) {
+    if (model) {
+        model->getActions().clear();
+    }
+    std::filesystem::path currentSourcePath = sourcePath;
+    actions::ActionSession session;
     std::cout << "BioNetGen C++ Interactive Console\n";
     std::cout << "Type 'help' for available commands, 'quit' to exit.\n\n";
 
@@ -224,7 +247,8 @@ void Console::run(std::unique_ptr<ast::Model> model,
             std::cout << "\n";
             break;
         }
-        if (!handleCommand(line, model, sourcePath, verbose)) {
+        if (!handleCommand(line, model, currentSourcePath, session, verbose,
+                           outputDirectory, allowExternalReads)) {
             break;
         }
     }

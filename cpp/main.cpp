@@ -131,6 +131,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
             parallelDirectory = argv[++i];
+            if (parallelDirectory.empty()) {
+                std::cerr << "error: --parallel-dir requires a directory\n";
+                return 1;
+            }
             continue;
         }
         if (arg.rfind("--parallel-dir=", 0) == 0) {
@@ -173,6 +177,10 @@ int main(int argc, char** argv) {
         std::cerr << "error: --parallel-dir requires --parallel\n";
         return 1;
     }
+    if (parallelJobs != 0 && !outputDirectory.empty()) {
+        std::cerr << "error: --outdir cannot be combined with --parallel; use --parallel-dir instead\n";
+        return 1;
+    }
 
     // Console mode: optionally load a model, then enter REPL
     if (consoleMode) {
@@ -190,7 +198,11 @@ int main(int argc, char** argv) {
         if (!model) {
             model = std::make_unique<bng::ast::Model>();
         }
-        bng::console::Console::run(std::move(model), sourcePath, verbose);
+        if (!outputDirectory.empty()) {
+            std::filesystem::create_directories(outputDirectory);
+        }
+        bng::console::Console::run(
+            std::move(model), sourcePath, verbose, outputDirectory, allowExternalReads);
         return 0;
     }
 

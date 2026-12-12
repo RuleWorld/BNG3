@@ -5,6 +5,7 @@
 // pin that down, because an earlier implementation let the cycle-affinity sign
 // depend on insertion order.
 #include <cmath>
+#include <limits>
 #include <vector>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -201,4 +202,17 @@ TEST_CASE("an empty graph is equilibrium compatible and cycle free") {
     CHECK(a.connectedComponents == 0);
     CHECK(a.cycleRank == 0);
     CHECK(a.isEquilibriumCompatible);
+}
+
+TEST_CASE("ThermodynamicConstraints marks NaN cycle affinity and edge residuals incompatible") {
+    ThermodynamicGraph graph;
+    const double nanVal = std::numeric_limits<double>::quiet_NaN();
+    graph.addReversibleEdge("A", "B", 1.0, 0.0);
+    graph.addReversibleEdge("B", "C", 2.0, 0.0);
+    graph.addReversibleEdge("C", "A", nanVal, 0.0);
+
+    const auto analysis = analyzeThermodynamics(graph, 1e-9);
+    CHECK_FALSE(analysis.isEquilibriumCompatible);
+    CHECK(analysis.drivenCycleIndices.size() == 1);
+    CHECK(std::isnan(analysis.maxEdgeResidual));
 }

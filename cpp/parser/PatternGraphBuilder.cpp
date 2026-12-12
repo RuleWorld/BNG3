@@ -1,6 +1,7 @@
 ﻿#include "PatternGraphBuilder.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -102,9 +103,11 @@ const bng::ast::MoleculeType& ensureInferredMoleculeType(BNGParser::Molecule_pat
 BNGcore::PatternGraph buildPatternGraph(
     BNGParser::Species_defContext* ctx,
     ast::Model& model,
-    bool treatUnspecifiedBondAsWildcard) {
+    bool treatUnspecifiedBondAsWildcard,
+    bool validateExplicitBondDegree) {
     BNGcore::PatternGraph graph;
     std::unordered_map<std::string, BNGcore::Node*> bondNodesById;
+    std::vector<std::string> bondIdOrder;
 
     // Collect per-molecule compartments from the species_def level. These are
     // sparse direct children: molecules without suffix compartments do not
@@ -116,6 +119,13 @@ BNGcore::PatternGraph buildPatternGraph(
     for (std::size_t mi = 0; mi < moleculePatterns.size(); ++mi) {
         auto* moleculePattern = moleculePatterns[mi];
         const auto& moleculeType = ensureInferredMoleculeType(moleculePattern, model);
+        if (moleculePattern->pattern_bond_wildcard() != nullptr) {
+            throw std::runtime_error(
+                "Molecule-level bond wildcard '" +
+                moleculePattern->pattern_bond_wildcard()->getText() +
+                "' on molecule '" + moleculeType.getName() +
+                "' is not supported; specify bond wildcards on individual components");
+        }
         BNGcore::Node moleculeNodeValue(model.getGraphTypeRegistry().ensureMoleculeType(moleculeType));
         auto* moleculeNode = graph.add_node(moleculeNodeValue);
 
@@ -153,12 +163,30 @@ BNGcore::PatternGraph buildPatternGraph(
             moleculeNode->set_compartment(molComp);
         }
 
+        // Extract molecule-level correspondence tag (e.g., A(x)%1 or A%1(x)).
+        // Leading %x: / %x:: scope prefixes belong to species-level local function
+        // scopes and must not be duplicated onto molecule nodes.
+        if (!moleculePattern->molecule_tag().empty()) {
+            auto* tagCtx = moleculePattern->molecule_tag().front();
+            if (tagCtx != nullptr) {
+                std::string tag = tagCtx->getText();
+                if (!tag.empty() && tag[0] == '%') {
+                    tag = tag.substr(1);
+                }
+                if (!tag.empty()) {
+                    moleculeNode->set_label_tag(unmangleKeywordIdent(tag));
+                }
+            }
+        }
+
         if (auto* componentList = moleculePattern->component_pattern_list()) {
             for (auto* componentPattern : componentList->component_pattern()) {
                 const auto componentName = componentPatternName(componentPattern);
                 const auto* componentType = findComponentType(moleculeType, componentName);
                 if (componentType == nullptr) {
-                    continue;
+                    throw std::runtime_error(
+                        "Undeclared component '" + componentName + "' on molecule type '" +
+                        moleculeType.getName() + "'");
                 }
 
                 BNGcore::Node componentNodeValue(model.getGraphTypeRegistry().ensureComponentType(moleculeType, *componentType));
@@ -168,10 +196,13 @@ BNGcore::PatternGraph buildPatternGraph(
                 const auto& runtimeStateType = componentNode->get_type().get_state_type();
                 if (const auto* labelStateType = dynamic_cast<const BNGcore::LabelStateType*>(&runtimeStateType)) {
                     if (!componentPattern->state_value().empty()) {
-                        BNGcore::LabelState state(
-                            *labelStateType,
-                            unmangleKeywordIdent(componentPattern->state_value().front()->getText()));
+                        const std::string stateText =
+                            unmangleKeywordIdent(componentPattern->state_value().front()->getText());
+                        BNGcore::LabelState state(*labelStateType, stateText);
                         componentNode->set_state(state);
+                        if (stateText == "?") {
+                            componentNode->set_explicit_state_wildcard(true);
+                        }
                     } else {
                         // No state specified in pattern → wildcard (matches any state)
                         // Use "?" which LabelState::operator== treats as wildcard
@@ -190,6 +221,7 @@ BNGcore::PatternGraph buildPatternGraph(
                             bondNode = graph.add_node(bondNodeValue);
                             bondNode->set_state(BNGcore::BOUND_STATE);
                             bondNodesById[bondId] = bondNode;
+                            bondIdOrder.push_back(bondId);
                         }
                         graph.add_edge(componentNode, bondNode);
                         handledBond = true;
@@ -237,6 +269,21 @@ BNGcore::PatternGraph buildPatternGraph(
                     }
                     componentNode->set_label_tag(unmangleKeywordIdent(tag));
                 }
+            }
+        }
+    }
+
+    if (validateExplicitBondDegree) {
+        for (const auto& bondId : bondIdOrder) {
+            const auto* bondNode = bondNodesById.at(bondId);
+            const auto endpoints = bondNode->in_degree();
+            // Reject 3-way+ hyperedge bonds (more than 2 binding sites on one
+            // bond label). Single-ended seed bond metadata (in_degree == 1) is
+            // preserved for legacy NFsim AST adapter compatibility.
+            if (endpoints > 2) {
+                throw std::runtime_error(
+                    "Invalid bond '!" + bondId + "' binds more than 2 components (" +
+                    std::to_string(endpoints) + ") in species graph");
             }
         }
     }

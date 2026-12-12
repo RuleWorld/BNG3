@@ -84,7 +84,15 @@ std::string wrapIfNeeded(const std::string& s) {
 
 struct MexExportHelpers {
     bool needMratio = false;
+    bool needHill = false;
+    bool needSat = false;
+    bool needTruthy = false;
+    bool needQuotient = false;
+    bool needRem = false;
+    bool needArrhenius = false;
     std::vector<std::pair<std::vector<double>, std::vector<double>>> tfunTables;
+    std::filesystem::path modelSourcePath;
+    std::filesystem::path tfunBaseDir;
 };
 
 std::string renderExprToC(
@@ -110,10 +118,10 @@ std::string renderExprToC(
         if (auto it = obsIndex.find(name); it != obsIndex.end()) {
             return "observables[" + std::to_string(it->second) + "]";
         }
-        if (name == "time") return "t";
+        if (name == "time" || name == "t") return "t";
         if (name == "_pi" || name == "pi" || name == "_PI") return "M_PI";
         if (name == "_e" || name == "e") return "M_E";
-        return name;
+        throw std::runtime_error("MEX export: unresolved identifier '" + name + "'");
     }
     case Kind::Unary: {
         const auto arg = renderExprToC(expr.args().front(), paramIndex, obsIndex, helpers);
@@ -121,7 +129,8 @@ std::string renderExprToC(
             return "(" + expr.name() + "(" + arg + "))";
         }
         if (expr.name() == "!" || expr.name() == "~") {
-            return "((" + arg + ") == 0.0 ? 1.0 : 0.0)";
+            helpers.needTruthy = true;
+            return "(bng_truthy(" + arg + ") ? 0.0 : 1.0)";
         }
         return arg;
     }
@@ -136,10 +145,19 @@ std::string renderExprToC(
             return "fmod(" + lhs + ", " + rhs + ")";
         }
         if (op == "~=") {
-            return "(" + lhs + " != " + rhs + ")";
+            return "((" + lhs + ") != (" + rhs + ") ? 1.0 : 0.0)";
+        }
+        if (op == "&&") {
+            helpers.needTruthy = true;
+            return "((bng_truthy(" + lhs + ") && bng_truthy(" + rhs + ")) ? 1.0 : 0.0)";
+        }
+        if (op == "||") {
+            helpers.needTruthy = true;
+            return "((bng_truthy(" + lhs + ") || bng_truthy(" + rhs + ")) ? 1.0 : 0.0)";
         }
         if (op == "^^") {
-            return "(((" + lhs + ") != 0.0) != ((" + rhs + ") != 0.0) ? 1.0 : 0.0)";
+            helpers.needTruthy = true;
+            return "((bng_truthy(" + lhs + ") != bng_truthy(" + rhs + ")) ? 1.0 : 0.0)";
         }
         return "(" + lhs + " " + op + " " + rhs + ")";
     }
@@ -153,7 +171,11 @@ std::string renderExprToC(
             if (auto it = paramIndex.find(name); it != paramIndex.end()) {
                 return "expressions[" + std::to_string(it->second) + "]";
             }
-            if (name == "time") return "t";
+            if (name == "time" || name == "t") return "t";
+            const std::string lowerZero = toLowerAscii(name);
+            if (lowerZero == "_pi" || lowerZero == "pi") return "M_PI";
+            if (lowerZero == "_e" || lowerZero == "e") return "M_E";
+            if (lowerZero == "piecewise_undefined") return "NAN";
         }
         std::vector<std::string> rendered;
         rendered.reserve(expr.args().size());
@@ -162,7 +184,8 @@ std::string renderExprToC(
         }
         const std::string lowerName = toLowerAscii(name);
         if ((lowerName == "sat" || lowerName == "mm") && rendered.size() == 3) {
-            return "((" + rendered[0] + ") * (" + rendered[2] + ") / ((" + rendered[1] + ") + (" + rendered[2] + ")))";
+            helpers.needSat = true;
+            return "bng_sat(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
         if (lowerName == "mm" && rendered.size() == 4) {
             const auto& kcat = rendered[0];
@@ -173,60 +196,81 @@ std::string renderExprToC(
                    ")) + sqrt(pow((" + st + ") - (" + km + ") - (" + et + "), 2.0) + 4.0 * (" + st + ") * (" + km + "))))";
         }
         if (lowerName == "hill" && rendered.size() == 4) {
-            const auto& vmax = rendered[0];
-            const auto& kh = rendered[1];
-            const auto& n = rendered[2];
-            const auto& s = rendered[3];
-            return "((" + vmax + ") * pow(" + s + ", " + n + ") / (pow(" + kh + ", " + n + ") + pow(" + s + ", " + n + ")))";
+            helpers.needHill = true;
+            return "bng_hill(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ", " + rendered[3] + ")";
         }
         if (lowerName == "mratio" && rendered.size() == 3) {
             helpers.needMratio = true;
             return "bng_mratio(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
-        if (name == "if" && rendered.size() == 3) {
-            return "((" + rendered[0] + ") != 0.0 ? (" + rendered[1] + ") : (" + rendered[2] + "))";
+        if (lowerName == "quotient" && rendered.size() == 2) {
+            helpers.needQuotient = true;
+            return "bng_quotient(" + rendered[0] + ", " + rendered[1] + ")";
         }
-        if (name == "ln" && rendered.size() == 1) return "log(" + rendered[0] + ")";
-        if (name == "abs" && rendered.size() == 1) return "fabs(" + rendered[0] + ")";
-        if (name == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
-        if (name == "sign" && rendered.size() == 1) {
-            return "((" + rendered[0] + ") > 0.0 ? 1.0 : ((" + rendered[0] + ") < 0.0 ? -1.0 : 0.0))";
+        if (lowerName == "rem" && rendered.size() == 2) {
+            helpers.needRem = true;
+            return "bng_rem(" + rendered[0] + ", " + rendered[1] + ")";
         }
-        if ((name == "min" || name == "max") && !rendered.empty()) {
-            const std::string fn = (name == "min") ? "fmin" : "fmax";
+        if (lowerName == "arrhenius" && rendered.size() == 2) {
+            helpers.needArrhenius = true;
+            return "bng_arrhenius(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "functionproduct" && rendered.size() == 2) {
+            return "((" + rendered[0] + ") * (" + rendered[1] + "))";
+        }
+        if (lowerName == "if" && rendered.size() == 3) {
+            helpers.needTruthy = true;
+            return "(bng_truthy(" + rendered[0] + ") ? (" + rendered[1] + ") : (" + rendered[2] + "))";
+        }
+        if ((lowerName == "ln" || lowerName == "log") && rendered.size() == 1) return "log(" + rendered[0] + ")";
+        if (lowerName == "abs" && rendered.size() == 1) return "fabs(" + rendered[0] + ")";
+        if (lowerName == "ceiling" && rendered.size() == 1) return "ceil(" + rendered[0] + ")";
+        if (lowerName == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
+        if (lowerName == "sign" && rendered.size() == 1) {
+            return "(isnan(" + rendered[0] + ") ? (" + rendered[0] + ") : ((" + rendered[0] +
+                   ") > 0.0 ? 1.0 : ((" + rendered[0] + ") < 0.0 ? -1.0 : 0.0)))";
+        }
+        if ((lowerName == "min" || lowerName == "max") && !rendered.empty()) {
+            const std::string fn = (lowerName == "min") ? "fmin" : "fmax";
             std::string acc = rendered[0];
             for (std::size_t i = 1; i < rendered.size(); ++i) {
                 acc = fn + "(" + acc + ", " + rendered[i] + ")";
             }
             return acc;
         }
-        if (name == "sum") {
+        if (lowerName == "sum") {
             if (rendered.empty()) return "0.0";
             std::string acc = "(" + rendered[0];
             for (std::size_t i = 1; i < rendered.size(); ++i) acc += " + " + rendered[i];
             return acc + ")";
         }
-        if (name == "avg" && !rendered.empty()) {
+        if (lowerName == "avg" && !rendered.empty()) {
             std::string acc = "((" + rendered[0];
             for (std::size_t i = 1; i < rendered.size(); ++i) acc += " + " + rendered[i];
             return acc + ") / " + std::to_string(rendered.size()) + ".0)";
         }
-        std::string cName = name;
-        if (name == "ceiling") cName = "ceil";
-        std::ostringstream call;
-        call << cName << "(";
-        for (std::size_t i = 0; i < rendered.size(); ++i) {
-            if (i > 0) call << ", ";
-            call << rendered[i];
+        if (lowerName == "factorial" && rendered.size() == 1) {
+            return "tgamma((" + rendered[0] + ") + 1.0)";
         }
-        call << ")";
-        return call.str();
+        static const std::unordered_set<std::string> kCMathFuncs = {
+            "exp", "log10", "log2", "sqrt",
+            "sin", "cos", "tan", "asin", "acos", "atan",
+            "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+            "floor", "ceil", "fabs"
+        };
+        if (kCMathFuncs.count(lowerName) > 0 && rendered.size() == 1) {
+            return lowerName + "(" + rendered[0] + ")";
+        }
+        throw std::runtime_error(
+            "MEX export: unsupported function '" + name + "' with " +
+            std::to_string(rendered.size()) + " argument(s)");
     }
     case Kind::TableFunction: {
         std::vector<double> xs = expr.tableXValues();
         std::vector<double> ys = expr.tableYValues();
         if (xs.empty() && !expr.tableFilePath().empty()) {
-            const auto table = TfunReader::read(expr.tableFilePath());
+            const auto table = TfunReader::readForModel(
+                expr.tableFilePath(), helpers.modelSourcePath, helpers.tfunBaseDir);
             xs = table.times;
             ys = table.values;
         }
@@ -425,6 +469,8 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
     // ===== calc_expressions, calc_observables, calc_ratelaws =====
     const auto derivedRateParams = NetWriter::buildDerivedRateParams(model, network);
     MexExportHelpers helpers;
+    helpers.modelSourcePath = model.getSourcePath();
+    helpers.tfunBaseDir = opts.tfunBaseDir;
     std::ostringstream funcsOut;
 
     funcsOut << "/* Calculate expressions */\n";
@@ -533,11 +579,23 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
             compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
             absoluteFlux;
         double statFactor = totalRate ? 1.0 : rxn.getFactor();
+        std::optional<ast::Expression> dynUnitExpr;
         if (!totalRate && !absoluteFlux) {
-            if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
-                unitFactor.has_value()) {
-                statFactor *= *unitFactor;
+            dynUnitExpr = NetWriter::dynamicUnitConversionExpression(rxn, model, network);
+            if (!dynUnitExpr.has_value()) {
+                if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
+                    unitFactor.has_value()) {
+                    statFactor *= *unitFactor;
+                }
             }
+        }
+        std::string dynUnitRef;
+        if (dynUnitExpr.has_value()) {
+            const auto expandedUnit = ast::partialEvaluate(
+                inlineModelFunctions(*dynUnitExpr, model.getFunctions(), paramIndex, obsIndex),
+                model.getFunctions());
+            dynUnitRef = wrapIfNeeded(
+                renderExprToC(expandedUnit, paramIndex, obsIndex, helpers));
         }
 
         bool consumedReactants = false;
@@ -578,6 +636,7 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
                 const std::string rateRef = renderExprToC(expanded, paramIndex, obsIndex, helpers);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -599,9 +658,15 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
                 double combined = statFactor * rateVal;
                 funcsOut << std::setprecision(17) << combined;
             } else {
-                std::string rateRef = convertRateToC(cleanRate, paramNames);
+                const auto paramIt = paramIndex.find(cleanRate);
+                if (paramIt == paramIndex.end()) {
+                    throw std::runtime_error(
+                        "MEX export: unresolved reaction rate expression '" + cleanRate + "'");
+                }
+                const std::string rateRef = "expressions[" + std::to_string(paramIt->second) + "]";
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -610,6 +675,10 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
                     funcsOut << safeRef;
                 }
             }
+        }
+
+        if (!dynUnitRef.empty()) {
+            funcsOut << "*" << dynUnitRef;
         }
 
         // Multiply by reactant concentrations (unless absoluteFlux or special rate law already includes them)
@@ -623,6 +692,85 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
     }
     funcsOut << "}\n\n";
 
+    if (helpers.needTruthy) {
+        out << "static int bng_truthy(double v) {\n"
+            << "    return (v != 0.0 && !isnan(v)) ? 1 : 0;\n"
+            << "}\n\n";
+    }
+    if (helpers.needSat) {
+        out << "static double bng_sat(double vmax, double km, double s) {\n"
+            << "    double denom;\n"
+            << "    if (isnan(vmax) || isnan(km) || isnan(s)) return NAN;\n"
+            << "    if (km >= 0.0 && s <= 0.0) return 0.0;\n"
+            << "    denom = km + s;\n"
+            << "    return (denom != 0.0) ? (vmax * s / denom) : 0.0;\n"
+            << "}\n\n";
+    }
+    if (helpers.needHill) {
+        out << "static double bng_hill(double vmax, double kh, double n, double s) {\n"
+            << "    if (isnan(vmax) || isnan(kh) || isnan(n) || isnan(s)) return NAN;\n"
+            << "    if (s <= 0.0) {\n"
+            << "        if (kh > 0.0) {\n"
+            << "            if (n < 0.0) return vmax;\n"
+            << "            if (n == 0.0) return 0.5 * vmax;\n"
+            << "        }\n"
+            << "        return 0.0;\n"
+            << "    }\n"
+            << "    if (kh > 0.0) {\n"
+            << "        double u, e;\n"
+            << "        if (n == 0.0) return 0.5 * vmax;\n"
+            << "        u = n * (log(s) - log(kh));\n"
+            << "        if (isnan(u)) return u;\n"
+            << "        if (u >= 0.0) return vmax / (1.0 + exp(-u));\n"
+            << "        e = exp(u);\n"
+            << "        return vmax * (e / (1.0 + e));\n"
+            << "    }\n"
+            << "    if (kh == 0.0) {\n"
+            << "        if (n > 0.0) return vmax;\n"
+            << "        if (n == 0.0) return 0.5 * vmax;\n"
+            << "        return 0.0;\n"
+            << "    }\n"
+            << "    { double sn = pow(s, n); double den = pow(kh, n) + sn;\n"
+            << "      return (den != 0.0) ? (vmax * sn / den) : 0.0; }\n"
+            << "}\n\n";
+    }
+    if (helpers.needQuotient) {
+        out << "static double bng_quotient(double a, double b) {\n"
+            << "    double dividend, divisor, q;\n"
+            << "    if (!isfinite(a) || isnan(b) || b == 0.0) return NAN;\n"
+            << "    if (isinf(b) || a == 0.0) return 0.0;\n"
+            << "    dividend = fabs(a);\n"
+            << "    divisor = fabs(b);\n"
+            << "    q = trunc(dividend / divisor);\n"
+            << "    if (isfinite(q) && q != 0.0) {\n"
+            << "        if (q <= ldexp(1.0, 53)) {\n"
+            << "            int odd = (fmod(dividend, 2.0 * divisor) >= divisor) ? 1 : 0;\n"
+            << "            if (odd != (fmod(q, 2.0) != 0.0 ? 1 : 0)) q -= 1.0;\n"
+            << "        } else {\n"
+            << "            int shift = ilogb(q) - 52;\n"
+            << "            double step = ldexp(1.0, shift);\n"
+            << "            if (fmod(q / step, 2.0) != 0.0) {\n"
+            << "                double stride = ldexp(divisor, shift);\n"
+            << "                double offset = fmod(dividend, 2.0 * stride) - 0.5 * stride;\n"
+            << "                if (offset >= 0.0 && offset < divisor) q -= step;\n"
+            << "            }\n"
+            << "        }\n"
+            << "    }\n"
+            << "    return (q == 0.0 || signbit(a) == signbit(b)) ? q : -q;\n"
+            << "}\n\n";
+    }
+    if (helpers.needRem) {
+        out << "static double bng_rem(double a, double b) {\n"
+            << "    if (!isfinite(a) || !isfinite(b) || b == 0.0) return NAN;\n"
+            << "    return fmod(a, b);\n"
+            << "}\n\n";
+    }
+    if (helpers.needArrhenius) {
+        out << "static double bng_arrhenius(double phi, double ea) {\n"
+            << "    if (isnan(phi)) return NAN;\n"
+            << "    return exp(-ea);\n"
+            << "}\n\n";
+    }
     if (helpers.needMratio) {
         out << "static double bng_mratio(double a, double b, double z) {\n"
             << "    const double eps = 1e-16;\n"
@@ -759,8 +907,146 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
 
     out << "}\n\n";
 
-    // ===== RK4 integrator =====
-    out << "/* Built-in RK4 integrator */\n";
+    // ===== Built-in adaptive ODE integrators (L-stable ROS2 for stiff, adaptive RK4 for non-stiff) =====
+    out << "/* Dense linear solve A * x = b with partial pivoting (in-place on A and b) */\n";
+    out << "static int bng_solve_linear(int n, double *A, double *b) {\n";
+    out << "    int i, j, k, piv;\n";
+    out << "    for (k = 0; k < n; ++k) {\n";
+    out << "        double max_val = fabs(A[k * n + k]);\n";
+    out << "        piv = k;\n";
+    out << "        for (i = k + 1; i < n; ++i) {\n";
+    out << "            double v = fabs(A[i * n + k]);\n";
+    out << "            if (v > max_val) { max_val = v; piv = i; }\n";
+    out << "        }\n";
+    out << "        if (!(max_val > 0.0) || !isfinite(max_val)) return -1;\n";
+    out << "        if (piv != k) {\n";
+    out << "            double tmp;\n";
+    out << "            for (j = k; j < n; ++j) {\n";
+    out << "                tmp = A[k * n + j]; A[k * n + j] = A[piv * n + j]; A[piv * n + j] = tmp;\n";
+    out << "            }\n";
+    out << "            tmp = b[k]; b[k] = b[piv]; b[piv] = tmp;\n";
+    out << "        }\n";
+    out << "        for (i = k + 1; i < n; ++i) {\n";
+    out << "            double factor = A[i * n + k] / A[k * n + k];\n";
+    out << "            A[i * n + k] = 0.0;\n";
+    out << "            for (j = k + 1; j < n; ++j) A[i * n + j] -= factor * A[k * n + j];\n";
+    out << "            b[i] -= factor * b[k];\n";
+    out << "        }\n";
+    out << "    }\n";
+    out << "    for (i = n - 1; i >= 0; --i) {\n";
+    out << "        double sum = b[i];\n";
+    out << "        for (j = i + 1; j < n; ++j) sum -= A[i * n + j] * b[j];\n";
+    out << "        b[i] = sum / A[i * n + i];\n";
+    out << "        if (!isfinite(b[i])) return -1;\n";
+    out << "    }\n";
+    out << "    return 0;\n";
+    out << "}\n\n";
+
+    out << "/* L-stable 2-stage adaptive Rosenbrock-2(1) integrator for stiff ODEs */\n";
+    out << "static void integrate_ros2(double t0, double tf, double *y, int n,\n";
+    out << "                           const double *expressions, double atol, double rtol,\n";
+    out << "                           double max_step, int max_steps)\n";
+    out << "{\n";
+    out << "    const double gamma = 0.29289321881345248; /* 1 - 1/sqrt(2) */\n";
+    out << "    double t = t0;\n";
+    out << "    double span = tf - t0;\n";
+    out << "    double h;\n";
+    out << "    int step = 0, i, j;\n";
+    out << "    double *f0, *f1, *ft, *J, *W, *W2, *k1, *k2, *y1, *y2, *ytmp;\n";
+    out << "    if (n <= 0 || span <= 0.0) return;\n";
+    out << "    f0   = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    f1   = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    ft   = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    J    = (double *)mxMalloc((size_t)n * (size_t)n * sizeof(double));\n";
+    out << "    W    = (double *)mxMalloc((size_t)n * (size_t)n * sizeof(double));\n";
+    out << "    W2   = (double *)mxMalloc((size_t)n * (size_t)n * sizeof(double));\n";
+    out << "    k1   = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    k2   = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    y1   = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    y2   = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    ytmp = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    h = span * 1e-3;\n";
+    out << "    if (max_step > 0.0 && h > max_step) h = max_step;\n";
+    out << "    if (h < 1e-12 * span) h = 1e-12 * span;\n";
+    out << "    while (t < tf - 1e-15 * fmax(1.0, fabs(tf))) {\n";
+    out << "        double h_eff, err, err_sum;\n";
+    out << "        int ok;\n";
+    out << "        if (max_steps > 0 && step >= max_steps * 50) {\n";
+    out << "            mexErrMsgTxt(\"Stiff ODE integrator exceeded maximum step budget.\");\n";
+    out << "        }\n";
+    out << "        h_eff = h;\n";
+    out << "        if (max_step > 0.0 && h_eff > max_step) h_eff = max_step;\n";
+    out << "        if (t + h_eff > tf) h_eff = tf - t;\n";
+    out << "        calc_species_deriv(t, y, f0, expressions);\n";
+    out << "        /* Finite-difference time derivative */\n";
+    out << "        { double dt_t = 1e-7 * fmax(1.0, fabs(t));\n";
+    out << "          calc_species_deriv(t + dt_t, y, f1, expressions);\n";
+    out << "          for (i = 0; i < n; ++i) ft[i] = (f1[i] - f0[i]) / dt_t; }\n";
+    out << "        /* Finite-difference Jacobian J[i, j] = df_i / dy_j */\n";
+    out << "        memcpy(ytmp, y, n * sizeof(double));\n";
+    out << "        for (j = 0; j < n; ++j) {\n";
+    out << "            double eps_j = 1e-7 * fmax(1.0, fabs(y[j]));\n";
+    out << "            ytmp[j] = y[j] + eps_j;\n";
+    out << "            calc_species_deriv(t, ytmp, f1, expressions);\n";
+    out << "            ytmp[j] = y[j];\n";
+    out << "            for (i = 0; i < n; ++i) J[i * n + j] = (f1[i] - f0[i]) / eps_j;\n";
+    out << "        }\n";
+    out << "        /* Form W = I - gamma * h * J */\n";
+    out << "        for (i = 0; i < n; ++i) {\n";
+    out << "            for (j = 0; j < n; ++j) {\n";
+    out << "                W[i * n + j] = (i == j ? 1.0 : 0.0) - gamma * h_eff * J[i * n + j];\n";
+    out << "            }\n";
+    out << "        }\n";
+    out << "        memcpy(W2, W, (size_t)n * (size_t)n * sizeof(double));\n";
+    out << "        for (i = 0; i < n; ++i) k1[i] = f0[i] + gamma * h_eff * ft[i];\n";
+    out << "        ok = (bng_solve_linear(n, W, k1) == 0);\n";
+    out << "        if (ok) {\n";
+    out << "            for (i = 0; i < n; ++i) y1[i] = y[i] + h_eff * k1[i];\n";
+    out << "            calc_species_deriv(t + h_eff, y1, f1, expressions);\n";
+    out << "            for (i = 0; i < n; ++i) k2[i] = f1[i] - 2.0 * k1[i] - gamma * h_eff * ft[i];\n";
+    out << "            ok = (bng_solve_linear(n, W2, k2) == 0);\n";
+    out << "        }\n";
+    out << "        if (!ok) {\n";
+    out << "            h = h_eff * 0.25;\n";
+    out << "            if (h <= 1e-16 * fmax(1.0, fabs(tf))) mexErrMsgTxt(\"Stiff ODE step size underflow.\");\n";
+    out << "            continue;\n";
+    out << "        }\n";
+    out << "        err_sum = 0.0;\n";
+    out << "        for (i = 0; i < n; ++i) {\n";
+    out << "            double sc, diff;\n";
+    out << "            y2[i] = y[i] + 1.5 * h_eff * k1[i] + 0.5 * h_eff * k2[i];\n";
+    out << "            if (!isfinite(y2[i])) { ok = 0; break; }\n";
+    out << "            sc = atol + rtol * fmax(fabs(y[i]), fabs(y2[i]));\n";
+    out << "            diff = (y2[i] - y1[i]) / sc;\n";
+    out << "            err_sum += diff * diff;\n";
+    out << "        }\n";
+    out << "        if (!ok) {\n";
+    out << "            h = h_eff * 0.25;\n";
+    out << "            continue;\n";
+    out << "        }\n";
+    out << "        err = sqrt(err_sum / (double)n);\n";
+    out << "        if (err <= 1.0 || h_eff <= 1e-15 * fmax(1.0, fabs(tf))) {\n";
+    out << "            double fac;\n";
+    out << "            memcpy(y, y2, n * sizeof(double));\n";
+    out << "            t += h_eff;\n";
+    out << "            ++step;\n";
+    out << "            fac = (err > 1e-16) ? (0.9 / sqrt(err)) : 5.0;\n";
+    out << "            if (fac > 5.0) fac = 5.0;\n";
+    out << "            if (fac < 0.2) fac = 0.2;\n";
+    out << "            h = h_eff * fac;\n";
+    out << "            if (max_step > 0.0 && h > max_step) h = max_step;\n";
+    out << "        } else {\n";
+    out << "            double fac = 0.9 / sqrt(err);\n";
+    out << "            if (fac < 0.1) fac = 0.1;\n";
+    out << "            if (fac > 0.5) fac = 0.5;\n";
+    out << "            h = h_eff * fac;\n";
+    out << "        }\n";
+    out << "    }\n";
+    out << "    mxFree(f0); mxFree(f1); mxFree(ft); mxFree(J); mxFree(W); mxFree(W2);\n";
+    out << "    mxFree(k1); mxFree(k2); mxFree(y1); mxFree(y2); mxFree(ytmp);\n";
+    out << "}\n\n";
+
+    out << "/* Built-in RK4 step */\n";
     out << "static void rk4_step(double t, double dt, double *y, double *y_out,\n";
     out << "                     int n, const double *expressions)\n";
     out << "{\n";
@@ -771,44 +1057,68 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
     out << "    k3   = (double *)mxMalloc(n * sizeof(double));\n";
     out << "    k4   = (double *)mxMalloc(n * sizeof(double));\n";
     out << "    ytmp = (double *)mxMalloc(n * sizeof(double));\n\n";
-    out << "    /* k1 */\n";
-    out << "    calc_species_deriv(t, y, k1, expressions);\n\n";
-    out << "    /* k2 */\n";
+    out << "    calc_species_deriv(t, y, k1, expressions);\n";
     out << "    for (i = 0; i < n; i++) ytmp[i] = y[i] + 0.5 * dt * k1[i];\n";
-    out << "    calc_species_deriv(t + 0.5 * dt, ytmp, k2, expressions);\n\n";
-    out << "    /* k3 */\n";
+    out << "    calc_species_deriv(t + 0.5 * dt, ytmp, k2, expressions);\n";
     out << "    for (i = 0; i < n; i++) ytmp[i] = y[i] + 0.5 * dt * k2[i];\n";
-    out << "    calc_species_deriv(t + 0.5 * dt, ytmp, k3, expressions);\n\n";
-    out << "    /* k4 */\n";
+    out << "    calc_species_deriv(t + 0.5 * dt, ytmp, k3, expressions);\n";
     out << "    for (i = 0; i < n; i++) ytmp[i] = y[i] + dt * k3[i];\n";
-    out << "    calc_species_deriv(t + dt, ytmp, k4, expressions);\n\n";
-    out << "    /* combine */\n";
+    out << "    calc_species_deriv(t + dt, ytmp, k4, expressions);\n";
     out << "    for (i = 0; i < n; i++)\n";
     out << "        y_out[i] = y[i] + (dt / 6.0) * (k1[i] + 2.0*k2[i] + 2.0*k3[i] + k4[i]);\n\n";
-    out << "    mxFree(k1);\n";
-    out << "    mxFree(k2);\n";
-    out << "    mxFree(k3);\n";
-    out << "    mxFree(k4);\n";
-    out << "    mxFree(ytmp);\n";
+    out << "    mxFree(k1); mxFree(k2); mxFree(k3); mxFree(k4); mxFree(ytmp);\n";
     out << "}\n\n";
 
-    // ===== Adaptive RK4 driver =====
-    out << "/* Adaptive RK4 driver: integrate from t0 to tf with sub-stepping */\n";
+    out << "/* Adaptive RK4 driver with step-doubling error control */\n";
     out << "static void integrate_rk4(double t0, double tf, double *y, int n,\n";
-    out << "                          const double *expressions, int max_steps)\n";
+    out << "                          const double *expressions, double atol, double rtol,\n";
+    out << "                          double max_step, int max_steps)\n";
     out << "{\n";
-    out << "    double dt = (tf - t0) / (double)max_steps;\n";
-    out << "    double t  = t0;\n";
-    out << "    double *y_new = (double *)mxMalloc(n * sizeof(double));\n";
-    out << "    int step;\n\n";
-    out << "    for (step = 0; step < max_steps; step++) {\n";
-    out << "        if (t + dt > tf) dt = tf - t;\n";
-    out << "        rk4_step(t, dt, y, y_new, n, expressions);\n";
-    out << "        memcpy(y, y_new, n * sizeof(double));\n";
-    out << "        t += dt;\n";
-    out << "        if (t >= tf) break;\n";
-    out << "    }\n\n";
-    out << "    mxFree(y_new);\n";
+    out << "    double t = t0, span = tf - t0, h;\n";
+    out << "    double *y_full, *y_half, *y_two;\n";
+    out << "    int step = 0, i;\n";
+    out << "    if (n <= 0 || span <= 0.0) return;\n";
+    out << "    y_full = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    y_half = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    y_two  = (double *)mxMalloc(n * sizeof(double));\n";
+    out << "    h = span / (double)(max_steps > 0 ? max_steps : 200);\n";
+    out << "    if (max_step > 0.0 && h > max_step) h = max_step;\n";
+    out << "    while (t < tf - 1e-15 * fmax(1.0, fabs(tf))) {\n";
+    out << "        double h_eff = h, err_sum = 0.0, err;\n";
+    out << "        int ok = 1;\n";
+    out << "        if (max_steps > 0 && step >= max_steps * 50) {\n";
+    out << "            mexErrMsgTxt(\"RK4 integrator exceeded maximum step budget.\");\n";
+    out << "        }\n";
+    out << "        if (max_step > 0.0 && h_eff > max_step) h_eff = max_step;\n";
+    out << "        if (t + h_eff > tf) h_eff = tf - t;\n";
+    out << "        rk4_step(t, h_eff, y, y_full, n, expressions);\n";
+    out << "        rk4_step(t, 0.5 * h_eff, y, y_half, n, expressions);\n";
+    out << "        rk4_step(t + 0.5 * h_eff, 0.5 * h_eff, y_half, y_two, n, expressions);\n";
+    out << "        for (i = 0; i < n; ++i) {\n";
+    out << "            double sc, diff;\n";
+    out << "            if (!isfinite(y_two[i]) || !isfinite(y_full[i])) { ok = 0; break; }\n";
+    out << "            sc = atol + rtol * fmax(fabs(y[i]), fabs(y_two[i]));\n";
+    out << "            diff = (y_two[i] - y_full[i]) / (15.0 * sc);\n";
+    out << "            err_sum += diff * diff;\n";
+    out << "        }\n";
+    out << "        if (!ok) { h = h_eff * 0.25; continue; }\n";
+    out << "        err = sqrt(err_sum / (double)n);\n";
+    out << "        if (err <= 1.0 || h_eff <= 1e-15 * fmax(1.0, fabs(tf))) {\n";
+    out << "            double fac = (err > 1e-16) ? (0.9 * pow(err, -0.2)) : 5.0;\n";
+    out << "            for (i = 0; i < n; ++i) y[i] = y_two[i] + (y_two[i] - y_full[i]) / 15.0;\n";
+    out << "            t += h_eff; ++step;\n";
+    out << "            if (fac > 5.0) fac = 5.0;\n";
+    out << "            if (fac < 0.2) fac = 0.2;\n";
+    out << "            h = h_eff * fac;\n";
+    out << "            if (max_step > 0.0 && h > max_step) h = max_step;\n";
+    out << "        } else {\n";
+    out << "            double fac = 0.9 * pow(err, -0.25);\n";
+    out << "            if (fac < 0.1) fac = 0.1;\n";
+    out << "            if (fac > 0.5) fac = 0.5;\n";
+    out << "            h = h_eff * fac;\n";
+    out << "        }\n";
+    out << "    }\n";
+    out << "    mxFree(y_full); mxFree(y_half); mxFree(y_two);\n";
     out << "}\n\n";
 
     // ===== mexFunction gateway =====
@@ -883,12 +1193,23 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
     out << "    }\n\n";
 
     // Integration loop
-    out << "    /* Number of RK4 sub-steps per output interval */\n";
-    out << "    n_substeps = " << opts.maxNumSteps << ";\n\n";
+    out << "    /* Solver options */\n";
+    out << "    n_substeps = " << opts.maxNumSteps << ";\n";
     out << "    /* Integrate to each timepoint */\n";
     out << "    for (j = 1; j < n_timepoints; j++) {\n";
-    out << "        integrate_rk4(timepoints[j-1], timepoints[j], y, N_SPECIES,\n";
-    out << "                      expressions, n_substeps);\n\n";
+    if (opts.stiff) {
+        out << std::scientific << std::setprecision(15)
+            << "        integrate_ros2(timepoints[j-1], timepoints[j], y, N_SPECIES,\n"
+            << "                       expressions, " << opts.atol << ", " << opts.rtol
+            << ", " << opts.maxStep << ", n_substeps);\n\n"
+            << std::defaultfloat;
+    } else {
+        out << std::scientific << std::setprecision(15)
+            << "        integrate_rk4(timepoints[j-1], timepoints[j], y, N_SPECIES,\n"
+            << "                      expressions, " << opts.atol << ", " << opts.rtol
+            << ", " << opts.maxStep << ", n_substeps);\n\n"
+            << std::defaultfloat;
+    }
     out << "        /* Store species (column-major: row i, col j -> index j*N_SPECIES + i) */\n";
     out << "        for (i = 0; i < N_SPECIES; i++)\n";
     out << "            species_out[j * N_SPECIES + i] = y[i];\n\n";

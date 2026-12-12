@@ -201,6 +201,7 @@ bool applyConstraintsToTemplates(
     std::set<std::pair<int, std::string>> appliedExactState;
     std::map<std::pair<int, std::string>, TemplateMolecule*> boundPartners;
     std::map<std::pair<int, std::string>, std::set<std::pair<std::string, std::string>>> boundPartnerAppliedStates;
+    std::map<std::pair<int, std::string>, std::set<std::string>> boundPartnerAppliedEmpty;
 
     for (const auto &cc : rule.constraints) {
         if (cc.kind == ContextCondition::Kind::SpeciesCompartment) {
@@ -329,6 +330,13 @@ bool applyConstraintsToTemplates(
                             partnerTM->addComponentConstraint(ps.first, ps.second);
                         }
                     }
+                    auto &pEmpty = boundPartnerAppliedEmpty[siteKey];
+                    for (const auto &ec : cc.partnerEmptyComps) {
+                        if (partnerMT->isEquivalentComponent(ec)) return false;
+                        if (pEmpty.insert(ec).second) {
+                            partnerTM->addEmptyComponent(ec);
+                        }
+                    }
                 }
             } else {
                 if (cc.partnerType.empty()) {
@@ -341,7 +349,7 @@ bool applyConstraintsToTemplates(
                     Compartment *partnerComp = cc.partnerCompartment.empty()
                         ? nullptr : s->getCompartment(cc.partnerCompartment);
                     if (!cc.partnerCompartment.empty() && partnerComp == nullptr) return false;
-                    target->addBondExclusion(compName, partnerMT, cc.partnerComp, cc.partnerStates, partnerComp);
+                    target->addBondExclusion(compName, partnerMT, cc.partnerComp, cc.partnerStates, partnerComp, cc.partnerEmptyComps);
                 }
             }
         }
@@ -422,6 +430,150 @@ void attachLiveArrheniusRateExpression(
 /*
  * Parse <ListOfEnergyPatterns> from the XML model element.
  */
+void addSymmetricExpandedEnergyPattern(
+    EnergyFunction *ef,
+    const EnergyPatternInfo &baseInfo,
+    System *s)
+{
+    if (!ef) return;
+    if (!s) {
+        ef->addEnergyPattern(baseInfo);
+        return;
+    }
+
+    struct SiteSlotChoices {
+        std::size_t molIdx = 0;
+        std::size_t compIdx = 0;
+        std::vector<std::string> choices;
+    };
+    std::vector<SiteSlotChoices> siteChoices;
+    bool hasAnyMultiSlot = false;
+
+    for (std::size_t mi = 0; mi < baseInfo.molecules.size(); ++mi) {
+        const auto &mol = baseInfo.molecules[mi];
+        MoleculeType *mt = s->getMoleculeTypeByName(mol.typeName);
+        for (std::size_t ci = 0; ci < mol.components.size(); ++ci) {
+            const auto &comp = mol.components[ci];
+            std::vector<std::string> choices;
+            if (mt != nullptr) {
+                std::string eqClassName;
+                if (mt->isEquivalentComponent(comp.name)) {
+                    eqClassName = comp.name;
+                } else {
+                    try {
+                        const int idx = mt->getCompIndexFromName(comp.name);
+                        if (idx >= 0 && mt->isEquivalentComponent(idx)) {
+                            eqClassName = mt->getEquivalenceClassComponentNameFromComponentIndex(idx);
+                        }
+                    } catch (...) {
+                    }
+                }
+                if (!eqClassName.empty()) {
+                    int *eqIndices = nullptr;
+                    int eqCount = 0;
+                    mt->getEquivalencyClass(eqIndices, eqCount, eqClassName);
+                    if (eqIndices != nullptr && eqCount > 0) {
+                        choices.reserve(static_cast<std::size_t>(eqCount));
+                        for (int k = 0; k < eqCount; ++k) {
+                            choices.push_back(mt->getComponentName(eqIndices[k]));
+                        }
+                    }
+                }
+            }
+            if (choices.empty()) choices.push_back(comp.name);
+            if (choices.size() > 1) hasAnyMultiSlot = true;
+            siteChoices.push_back(SiteSlotChoices{mi, ci, std::move(choices)});
+        }
+    }
+
+    if (!hasAnyMultiSlot) {
+        ef->addEnergyPattern(baseInfo);
+        return;
+    }
+
+    // Build canonical signature for deduplicating automorphism-equivalent
+    // concrete slot assignments (e.g. P(s1!1,s2!2).L.L == P(s2!1,s1!2).L.L).
+    auto makeCanonicalSignature = [](const EnergyPatternInfo &ep) -> std::string {
+        std::vector<std::string> molSigs;
+        molSigs.reserve(ep.molecules.size());
+        for (std::size_t mi = 0; mi < ep.molecules.size(); ++mi) {
+            const auto &mol = ep.molecules[mi];
+            std::vector<std::string> compSigs;
+            compSigs.reserve(mol.components.size());
+            for (std::size_t ci = 0; ci < mol.components.size(); ++ci) {
+                const auto &c = mol.components[ci];
+                std::string sig = c.name + "~" + c.stateConstraint + ":" +
+                    (c.isBound ? "B" : "0") + (c.isWildcardBound ? "W" : "0") +
+                    (c.isUnbound ? "U" : "0");
+                for (const auto &bond : ep.bonds) {
+                    if (bond.mol1 == static_cast<int>(mi) && bond.comp1 == static_cast<int>(ci) &&
+                        bond.mol2 >= 0 && static_cast<std::size_t>(bond.mol2) < ep.molecules.size()) {
+                        const auto &pm = ep.molecules[static_cast<std::size_t>(bond.mol2)];
+                        sig += "->" + pm.typeName + "@" + pm.compartment + "." +
+                               pm.components[static_cast<std::size_t>(bond.comp2)].name +
+                               "~" + pm.components[static_cast<std::size_t>(bond.comp2)].stateConstraint;
+                    } else if (bond.mol2 == static_cast<int>(mi) && bond.comp2 == static_cast<int>(ci) &&
+                               bond.mol1 >= 0 && static_cast<std::size_t>(bond.mol1) < ep.molecules.size()) {
+                        const auto &pm = ep.molecules[static_cast<std::size_t>(bond.mol1)];
+                        sig += "->" + pm.typeName + "@" + pm.compartment + "." +
+                               pm.components[static_cast<std::size_t>(bond.comp1)].name +
+                               "~" + pm.components[static_cast<std::size_t>(bond.comp1)].stateConstraint;
+                    }
+                }
+                compSigs.push_back(std::move(sig));
+            }
+            std::sort(compSigs.begin(), compSigs.end());
+            std::string ms = mol.typeName + "@" + mol.compartment + "(";
+            for (const auto &cs : compSigs) ms += cs + ";";
+            ms += ")";
+            molSigs.push_back(std::move(ms));
+        }
+        std::sort(molSigs.begin(), molSigs.end());
+        std::string out = ep.speciesCompartment + "|";
+        for (const auto &ms : molSigs) out += ms + ".";
+        return out;
+    };
+
+    std::vector<EnergyPatternInfo> expanded;
+    std::set<std::string> seenSignatures;
+    std::vector<std::set<std::string>> usedSlotsPerMol(baseInfo.molecules.size());
+    EnergyPatternInfo working = baseInfo;
+    constexpr std::size_t kMaxSymmetricPatternExpansions = 256;
+
+    std::function<void(std::size_t)> dfs = [&](std::size_t depth) {
+        if (expanded.size() > kMaxSymmetricPatternExpansions) {
+            throw std::runtime_error(
+                "NFcore energy pattern '" + baseInfo.id +
+                "' symmetric-site expansion exceeds limit of " +
+                std::to_string(kMaxSymmetricPatternExpansions) +
+                "; use method=>'nfnext' or network generation");
+        }
+        if (depth == siteChoices.size()) {
+            const std::string sig = makeCanonicalSignature(working);
+            if (seenSignatures.insert(sig).second) {
+                expanded.push_back(working);
+            }
+            return;
+        }
+        const auto &sc = siteChoices[depth];
+        auto &used = usedSlotsPerMol[sc.molIdx];
+        for (const auto &slotName : sc.choices) {
+            if (!used.insert(slotName).second) continue;
+            working.molecules[sc.molIdx].components[sc.compIdx].name = slotName;
+            dfs(depth + 1);
+            used.erase(slotName);
+        }
+    };
+    dfs(0);
+
+    for (std::size_t idx = 0; idx < expanded.size(); ++idx) {
+        if (expanded.size() > 1) {
+            expanded[idx].id = baseInfo.id + "_sym" + std::to_string(idx + 1);
+        }
+        ef->addEnergyPattern(expanded[idx]);
+    }
+}
+
 bool parseEnergyPatterns(
     TiXmlElement *pModel,
     System *s,
@@ -541,7 +693,7 @@ bool parseEnergyPatterns(
                 }
             }
         }
-        ef->addEnergyPattern(epInfo);
+        addSymmetricExpandedEnergyPattern(ef, epInfo, s);
     }
 
     if (pBarrierList) {
@@ -648,6 +800,42 @@ bool createExpandedBindingReactions(
     string mt2Name = molType2->getName();
     const string energyBindSite1 = energySite1.empty() ? bindSite1 : energySite1;
     const string energyBindSite2 = energySite2.empty() ? bindSite2 : energySite2;
+
+    // A04-05: Reject binding/unbinding rules that can change the species
+    // compartment of passenger/spectator molecules when an energy pattern
+    // carries a nonlocal speciesCompartment constraint not anchored at the center.
+    {
+        bool systemHas2D = false;
+        for (const auto &entry : s->getCompartments()) {
+            if (entry.second != nullptr && entry.second->getSpatialDimensions() == 2) {
+                systemHas2D = true;
+                break;
+            }
+        }
+        if (systemHas2D) {
+            Compartment *c0 = ruleContext.reactantCompartments[0];
+            Compartment *c1 = ruleContext.reactantCompartments[1];
+            const bool canChangeSpeciesCompartment =
+                (c0 == nullptr || c1 == nullptr || c0 != c1 ||
+                 c0->getSpatialDimensions() == 3);
+            if (canChangeSpeciesCompartment) {
+                const auto relevant = ef->findRelevantPatternsForBinding(
+                    mt1Name, energyBindSite1, mt2Name, energyBindSite2);
+                std::set<int> relevantSet(relevant.begin(), relevant.end());
+                for (int pi = 0; pi < ef->getNumPatterns(); ++pi) {
+                    const auto &ep = ef->getPattern(pi);
+                    if (!ep.speciesCompartment.empty() && relevantSet.count(pi) == 0) {
+                        throw std::runtime_error(
+                            "NFcore energy binding rule '" + rxnName +
+                            "' cannot evaluate nonlocal species-compartment energy pattern '" +
+                            ep.id + "' (@" + ep.speciesCompartment +
+                            ") on passenger molecules; use method=>'nfnext' or network generation");
+                    }
+                }
+            }
+        }
+    }
+
     const double barrier = ef->barrierForBinding(mt1Name, energyBindSite1, mt2Name, energyBindSite2);
     auto barrierLookup = [mt1Name, energyBindSite1, mt2Name, energyBindSite2](EnergyFunction *curEf) -> double {
         return curEf ? curEf->barrierForBinding(mt1Name, energyBindSite1, mt2Name, energyBindSite2) : 0.0;
@@ -684,6 +872,10 @@ bool createExpandedBindingReactions(
         for (const auto &condition : compactContext.conditions) {
             if (contextReactant < 0) contextReactant = condition.reactantIdx;
             if (condition.reactantIdx != contextReactant) {
+                useCompact = false;
+                break;
+            }
+            if (molType1->isEquivalentComponent(condition.compName)) {
                 useCompact = false;
                 break;
             }
@@ -938,9 +1130,14 @@ bool createExpandedStateChangeReactions(
         return cName;
     };
 
+    const bool centerIsUnbound = std::any_of(
+        ruleContext.siteConstraints.begin(), ruleContext.siteConstraints.end(),
+        [&](const ArrheniusRuleSiteConstraint& site) {
+            return site.reactantIdx == 0 && site.compName == component && site.requireEmpty;
+        });
     vector<ExpandedRuleInfo> expanded = ef->expandStateChangeRule(
         rxnName, Ea0, phi_val, molType->getName(), energyStateComponent,
-        stateFrom, stateTo, drivingWork);
+        stateFrom, stateTo, drivingWork, centerIsUnbound);
 
     bool createdAny = false;
     for (const auto &rule : expanded) {

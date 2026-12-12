@@ -199,7 +199,8 @@ namespace NFcore
 				specified compartment.
 				@author Achyudhan
 			*/
-			bool addMoveTransform(TemplateMolecule *t, Compartment *c, bool moveConnected = false);
+			bool addMoveTransform(TemplateMolecule *t, Compartment *c, bool moveConnected = false,
+				bool speciesLevelSurfaceTransport = false);
 
 			/*!
 				Adds a create species transform (this was formerly "addAddMolecule")
@@ -538,6 +539,7 @@ namespace NFcore
 
 			/*! Whether any transformation moves a molecule between compartments. */
 			bool hasMoveTransformFlag;
+			bool hasBindingTransformFlag;
 
 			/*! One molecule left behind by a molecule this rule deletes; see
 			    addSurvivorOfDeletedMolecule(). */

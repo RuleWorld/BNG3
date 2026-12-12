@@ -866,3 +866,78 @@ def test_rewrite_mass_action_symbols_preserves_semantics_and_scales_linearly():
         )
     elapsed = time.perf_counter() - t0
     assert elapsed < 2.0, f"_rewrite_mass_action_symbols regressed: {elapsed:.2f}s"
+
+
+def test_writer_model_cache_is_scoped_and_preserves_protected_and_amt_collisions():
+    from bionetgen.atomizer.modern.types import (
+        SBMLFunctionDefinition,
+        SBMLModel,
+        SBMLParameter,
+        SBMLSpecies,
+    )
+    from bionetgen.atomizer.modern.writer import (
+        _ACTIVE_MODEL_CACHE,
+        _amt_collision_names,
+        _protected_math_names,
+        _reserved_model_names,
+        extend_function,
+    )
+
+    model = SBMLModel(
+        id="cache_scope",
+        species={"S0": SBMLSpecies(id="S0", compartment="C", initial_amount=1.0)},
+        parameters={"k1": SBMLParameter(id="k1", value=1.0)},
+        function_definitions={
+            "f1": SBMLFunctionDefinition(id="f1", arguments=["x"], math="x + 1")
+        },
+    )
+    assert _ACTIVE_MODEL_CACHE.get() is None
+    assert _protected_math_names(model) == frozenset()
+    assert "S0_amt" not in _reserved_model_names(model)
+    assert extend_function("f1(S0)", {}, model.function_definitions) == "((S0) + 1)"
+
+    # Outside generate_bngl, direct model mutations must be observed immediately.
+    model.parameters["TRUE"] = SBMLParameter(id="TRUE", value=2.0)
+    model.parameters["S0_amt"] = SBMLParameter(id="S0_amt", value=3.0)
+    model.function_definitions["f1"].math = "x + 2"
+    assert _protected_math_names(model) == frozenset({"TRUE"})
+    assert "S0_amt" in _reserved_model_names(model)
+    assert "S0_amt" in _amt_collision_names(
+        _reserved_model_names(model),
+        {"S0": "S0"},
+        model.parameters,
+        (),
+        (),
+        (),
+    )
+    assert extend_function("f1(S0)", {}, model.function_definitions) == "((S0) + 2)"
+
+    # Full atomization activates the scoped cache and always clears it on exit,
+    # while still protecting case-variant MathML names and *_amt collisions.
+    xml = """<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="protected_and_amt">
+    <listOfCompartments><compartment id="C" size="1" constant="true"/></listOfCompartments>
+    <listOfSpecies>
+      <species id="S0" compartment="C" initialAmount="10" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+      <species id="S1" compartment="C" initialAmount="0" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfParameters>
+      <parameter id="TRUE" value="2.0" constant="true"/>
+      <parameter id="S0_amt" value="5.0" constant="true"/>
+    </listOfParameters>
+    <listOfReactions>
+      <reaction id="R1" reversible="false">
+        <listOfReactants><speciesReference species="S0" stoichiometry="1" constant="true"/></listOfReactants>
+        <listOfProducts><speciesReference species="S1" stoichiometry="1" constant="true"/></listOfProducts>
+        <kineticLaw><math xmlns="http://www.w3.org/1998/Math/MathML">
+          <apply><divide/><apply><times/><ci>TRUE</ci><ci>S0</ci></apply><apply><plus/><ci>S0_amt</ci><ci>S0</ci></apply></apply>
+        </math></kineticLaw>
+      </reaction>
+    </listOfReactions>
+  </model>
+</sbml>"""
+    result = _atomize(xml)
+    assert result.success, result.error
+    assert _ACTIVE_MODEL_CACHE.get() is None
+    assert "TRUE" in result.bngl
+    assert "S0_amt" in result.bngl

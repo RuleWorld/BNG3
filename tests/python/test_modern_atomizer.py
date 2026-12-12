@@ -1438,7 +1438,7 @@ def test_playground_math_rewrites_match_writer_contract():
     assert convert_math_expression("abs(x)") == "if(x>=0,x,-(x))"
     assert (
         convert_math_expression("piecewise(v1, c1, v2, c2)")
-        == "if(c1, v1, if(c2, v2, 0))"
+        == "if(c1, v1, if(c2, v2, piecewise_undefined()))"
     )
     assert convert_math_expression("gt(a, b)") == "(a > b)"
     assert convert_math_expression("pi * exponentiale * true * false") == (
@@ -1942,7 +1942,7 @@ def test_playground_bngl_function_maps_species_compartments_and_saturation_rates
     )
     assert (
         bngl_function("piecewise(v1, c1, v2, c2)", "rxn", [])
-        == "if(c1, v1, if(c2, v2, 0))"
+        == "if(c1, v1, if(c2, v2, piecewise_undefined()))"
     )
 
 
@@ -2071,7 +2071,7 @@ def test_playground_writer_strips_leading_compartment_factor_from_mass_action():
     )
 
     reaction_line = next(line for line in bngl.splitlines() if line.startswith("  r:"))
-    assert reaction_line.endswith(" 3")
+    assert reaction_line.endswith(" k")
     assert "__compartment_cell__ * k" not in reaction_line
     cpp = pytest.importorskip("bionetgen._bionetgen_cpp")
     cpp.parse_string(bngl)
@@ -2084,10 +2084,10 @@ def test_playground_writer_strips_leading_compartment_factor_from_mass_action():
         # dependence of one that divides by it.  ``A`` is concentration-valued,
         # so the concentration reading contributes one ``1/V`` and the law's
         # own ``V`` cancels it: the constant is the source's.
-        ("k * A * cell", " 3"),
+        ("k * A * cell", " k"),
         # A law that divides by the compartment carries one more ``1/V`` than
         # the concentration reading needs.
-        ("k * A / cell", " (3) * (__compartment_cell__)**-2"),
+        ("k * A / cell", " (k) * (__compartment_cell__)**-2"),
     ],
 )
 def test_playground_writer_strips_internal_compartment_factor_from_mass_action(
@@ -2204,7 +2204,7 @@ def test_playground_writer_splits_reversible_net_rates_by_direction():
         model, sct, get_molecule_types(sct), get_seed_species(sct, model)
     )
 
-    assert "r: M_A() <-> M_B() 0.5, 0.25" in bngl
+    assert "r: M_A() <-> M_B() kf, kr" in bngl
     cpp = pytest.importorskip("bionetgen._bionetgen_cpp")
     cpp.parse_string(bngl)
 
@@ -2482,7 +2482,7 @@ def test_playground_writer_removes_repeated_site_statistical_factors():
     )
 
     reaction_line = next(line for line in bngl.splitlines() if line.startswith("  r:"))
-    assert reaction_line.endswith(" 1")
+    assert reaction_line.endswith(" k")
     assert "2 * k" not in reaction_line
     cpp = pytest.importorskip("bionetgen._bionetgen_cpp")
     cpp.parse_string(bngl)
@@ -2527,7 +2527,7 @@ def test_playground_writer_renames_keyword_colliding_parameters_in_rates():
     )
 
     assert "max_id 2" in bngl
-    assert "r: M_A() -> 0 2" in bngl
+    assert "r: M_A() -> 0 max_id" in bngl
     cpp = pytest.importorskip("bionetgen._bionetgen_cpp")
     cpp.parse_string(bngl)
 

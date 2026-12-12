@@ -15,6 +15,7 @@
 
 #include "compile/LegacyAstLowering.hpp"
 #include "compile/PatternLowering.hpp"
+#include "compile/UnitAnalysis.hpp"
 #include "engine/NetworkRulePlan.hpp"
 #include "io/NetWriter.hpp"
 
@@ -246,14 +247,11 @@ units::Unit itemUnit() {
 units::ConversionContext conversionContext(const compile::CompiledModel& model,
                                            const compile::CompiledSeed& seed) {
     units::ConversionContext context;
-    const auto numberPerQuantity = model.metadata().options.find("NumberPerQuantityUnit");
-    if (numberPerQuantity != model.metadata().options.end()) {
-        try {
-            context.numberPerQuantityUnit = std::stod(numberPerQuantity->second);
-        } catch (...) {
-            throw std::runtime_error(
-                "NumberPerQuantityUnit must be numeric for unit-aware seed conversion");
-        }
+    std::string npqError;
+    if (const auto resolved = compile::resolveNumberPerQuantityUnit(model, &npqError)) {
+        context.numberPerQuantityUnit = *resolved;
+    } else if (!npqError.empty()) {
+        throw std::runtime_error(npqError);
     }
     if (seed.compartmentId.has_value()) {
         const auto& compartment = model.compartments()[seed.compartmentId->value()];
@@ -376,6 +374,7 @@ GeneratedNetwork NetworkGenerator::generateNative(std::size_t maxIter) {
     if (ngTiming) { const auto m = clock::now(); tPlans = us(ngMark, m); ngMark = m; }
 
     network.species.setCheckIso(checkIso);
+    network.seedSpeciesIndices.reserve(compiled.seeds().size());
     for (const auto& seed : compiled.seeds()) {
         if (!seed.evaluatedAmount.has_value()) {
             throw std::runtime_error(
@@ -395,12 +394,18 @@ GeneratedNetwork NetworkGenerator::generateNative(std::size_t maxIter) {
         const double normalizedAmount = NetworkGenerator::normalizeSeedAmount(compiled, seed);
         const auto [existingIndex, inserted] = network.species.add(ast::Species(
             std::move(seedGraph), normalizedAmount, seed.constant, seedComp));
-        if (!inserted && network.species.get(existingIndex).isConstant() == seed.constant) {
+        network.seedSpeciesIndices.push_back(existingIndex);
+        if (!inserted) {
+            auto& existing = network.species.get(existingIndex);
+            if (existing.isConstant() != seed.constant) {
+                throw std::runtime_error(
+                    "conflicting fixed ($) and free seed species declarations for "
+                    "isomorphic species '" + seed.sourcePattern + "'");
+            }
             // Merge isomorphic seed species with matching constancy by
             // accumulating their initial amounts so mass is never silently
             // dropped (L3-03-08) while preserving Issue #142 / #167
             // species-identity deduplication and #272 constant-seed semantics.
-            auto& existing = network.species.get(existingIndex);
             existing.setAmount(existing.getAmount() + normalizedAmount);
         }
     }

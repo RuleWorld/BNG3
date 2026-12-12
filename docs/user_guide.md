@@ -6,7 +6,7 @@ For support boundaries see the [Capability Guide](capabilities.md) (and traceabl
 
 ## 1. Install
 
-> **Important:** The latest published BNG3 release is the **`v3.0.0a1`** pre-release on [GitHub Releases](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1). Running `pip install bionetgen` from PyPI currently installs legacy PyBioNetGen `0.8.7`, not BNG3.
+> **Important:** The latest published BNG3 release is the **`3.0.0a1`** alpha pre-release on [PyPI](https://pypi.org/project/bionetgen/3.0.0a1/) and [GitHub Releases (`v3.0.0a1`)](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1). Because `3.0.0a1` is a pre-release, plain `pip install bionetgen` still resolves to legacy PyBioNetGen `0.8.7`; use `pip install --pre "bionetgen>=3.0.0a1"` to install BNG3 from PyPI.
 
 Follow the verified platform wheel, standalone CLI archive, or source-checkout instructions in [README.md#installation](../README.md#installation). Confirm you have BNG3 active with:
 
@@ -85,6 +85,14 @@ Update parameter values in place with `model.set_parameter("k_on", 0.05)` (which
 ```python
 result = model.simulate(method="ode", t_end=10.0, n_steps=20)
 ```
+
+The native solver splits at time-indexed TFUN knots and at rate comparisons
+that are affine in the clock with static coefficients. For example, a rate
+guarded by `time() >= onset` and `time() < offset` uses the current parameter
+values to schedule both edges, even when both edges fall between output
+samples. This does not guarantee detection for arbitrary nonlinear,
+state-dependent, or very narrow smooth pulses; set `max_step` appropriately
+when no breakpoint can be determined.
 
 ### SSA (Finite-Network Stochastic)
 

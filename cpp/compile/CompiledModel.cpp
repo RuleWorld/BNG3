@@ -118,7 +118,19 @@ void validateFunctionExpressions(
                             directConstraints);
             return;
         }
-        if (expression.kind == ExpressionKind::FunctionRef) return;
+        if (expression.kind == ExpressionKind::FunctionRef) {
+            // A bare LocalRef actual may be either a scope or a number
+            // depending on the callee's signature (resolved in inferCalls).
+            // Any non-LocalRef actual (such as `Ap(x)` or `x + 1`) is
+            // unambiguously a numeric expression whose subexpressions
+            // constrain caller formals independently of the callee.
+            for (const auto& argument : expression.arguments) {
+                if (argument.kind != ExpressionKind::LocalRef) {
+                    inferDirect(functionIndex, argument);
+                }
+            }
+            return;
+        }
         if (expression.kind == ExpressionKind::ObservableRef &&
             !expression.arguments.empty()) {
             for (const auto& argument : expression.arguments) {
@@ -240,6 +252,12 @@ void validateFunctionExpressions(
                                 if (!current.has_value()) current = *callerConstraint;
                             }
                         }
+                    } else {
+                        // Non-LocalRef actuals (e.g. `Ap(x)` or `h(x)`) are
+                        // numeric expressions even when the callee formal is
+                        // unused; recurse so nested calls and local
+                        // observables still constrain the caller's formals.
+                        inferCalls(functionIndex, actual);
                     }
                 }
                 return;
@@ -683,6 +701,14 @@ CompiledModel::CompiledModel(const ast::Model& model)
         compiled.parentName = compartment.getParent();
         if (const auto& expression = compartment.getVolumeExpression();
             expression.has_value()) {
+            for (const auto& dep : expression->getDependencies()) {
+                if (symbols_.resolveParameter(dep).has_value() &&
+                    symbols_.resolveObservable(dep).has_value()) {
+                    addDiagnostic(diagnostics_, ValidationCategory::Symbols, dep,
+                                  "ambiguous reference to '" + dep +
+                                      "': parameter collides with observable of the same name");
+                }
+            }
             if (expression->kind() == ast::ExpressionKind::Identifier &&
                 model.getParameters().contains(expression->name())) {
                 compiled.volumeParameterName = expression->name();
@@ -767,6 +793,33 @@ CompiledModel::CompiledModel(const ast::Model& model)
             compiled.resolvedExpression()});
     }
 
+    const auto isStaticEnergyExpr =
+        [&](const auto& self, const ResolvedExpression& node) -> bool {
+            using Kind = ResolvedExpressionKind;
+            if (node.kind == Kind::TimeRef || node.kind == Kind::ObservableRef ||
+                node.kind == Kind::FunctionRef || node.kind == Kind::LocalRef ||
+                node.kind == Kind::ReactantCountRef ||
+                node.kind == Kind::TableFunction || node.kind == Kind::Unresolved) {
+                return false;
+            }
+            if (node.kind == Kind::ParameterRef) {
+                const std::string& paramName =
+                    !node.operation.empty() ? node.operation : node.source;
+                if (model.getParameters().isTimeDependent(paramName)) {
+                    return false;
+                }
+            }
+            if (node.kind == Kind::BuiltinCall && node.builtin.has_value()) {
+                if (*node.builtin == BuiltinFunction::Time ||
+                    *node.builtin == BuiltinFunction::Delay ||
+                    *node.builtin == BuiltinFunction::TableFunction) {
+                    return false;
+                }
+            }
+            return std::all_of(node.arguments.begin(), node.arguments.end(),
+                               [&](const auto& child) { return self(self, child); });
+        };
+
     energyFactors_.reserve(model.getEnergyPatterns().size());
     for (std::size_t index = 0; index < model.getEnergyPatterns().size(); ++index) {
         const auto& factor = model.getEnergyPatterns()[index];
@@ -784,15 +837,8 @@ CompiledModel::CompiledModel(const ast::Model& model)
         // Preserve a pre-evaluated value for static energy factors so backend
         // adapters do not need an AST expression evaluator. Dynamic references
         // remain explicit in the resolved expression and fail closed below.
-        const auto isStatic = [&](const auto& self, const ResolvedExpression& node) -> bool {
-            using Kind = ResolvedExpressionKind;
-            if (node.kind == Kind::TimeRef || node.kind == Kind::ObservableRef ||
-                node.kind == Kind::FunctionRef || node.kind == Kind::LocalRef ||
-                node.kind == Kind::TableFunction || node.kind == Kind::Unresolved) return false;
-            return std::all_of(node.arguments.begin(), node.arguments.end(),
-                               [&](const auto& child) { return self(self, child); });
-        };
-        if (isStatic(isStatic, compiled.expression)) {
+        if (isStaticEnergyExpr(isStaticEnergyExpr, compiled.expression) &&
+            !model.getParameters().expressionIsTimeDependent(factor.getExpression())) {
             try {
                 compiled.evaluatedValue = factor.getExpression().evaluate(
                     [&](const std::string& name) -> double {
@@ -809,6 +855,91 @@ CompiledModel::CompiledModel(const ast::Model& model)
             factor.getGraph(), model, symbols_, &diagnostics_);
         energyFactors_.push_back(std::move(compiled));
     }
+
+    const auto graphHasBoundSite = [](const BNGcore::PatternGraph& graph,
+                                      const std::string& molType,
+                                      const std::string& compName) -> bool {
+        const auto& bondTypeName = BNGcore::BOND_NODE_TYPE.get_type_name();
+        for (auto node = graph.begin(); node != graph.end(); ++node) {
+            if ((*node)->get_type().get_type_name() == bondTypeName) continue;
+            bool hasIncomingEntity = false;
+            for (auto in = (*node)->edges_in_begin(); in != (*node)->edges_in_end(); ++in) {
+                if ((*in)->get_type().get_type_name() != bondTypeName) {
+                    hasIncomingEntity = true;
+                    break;
+                }
+            }
+            if (hasIncomingEntity || (*node)->get_type().get_type_name() != molType) {
+                continue;
+            }
+            for (auto comp = (*node)->edges_out_begin(); comp != (*node)->edges_out_end(); ++comp) {
+                if ((*comp)->get_type().get_type_name() != compName) continue;
+                for (auto bond = (*comp)->edges_out_begin(); bond != (*comp)->edges_out_end(); ++bond) {
+                    if ((*bond)->get_type().get_type_name() != bondTypeName) continue;
+                    const std::string bondState = (*bond)->get_state().get_BNG2_string();
+                    if (bondState != "!-" && bondState != "!?") return true;
+                }
+            }
+        }
+        return false;
+    };
+    const auto modelHasBoundSite = [&](const std::string& molType,
+                                       const std::string& compName) -> bool {
+        for (const auto& seed : model.getSeedSpecies()) {
+            if (graphHasBoundSite(seed.getGraph(), molType, compName)) return true;
+        }
+        for (const auto& rule : model.getReactionRules()) {
+            for (const auto& pat : rule.getReactantPatterns()) {
+                if (graphHasBoundSite(pat.getGraph(), molType, compName)) return true;
+            }
+            for (const auto& pat : rule.getProductPatterns()) {
+                if (graphHasBoundSite(pat.getGraph(), molType, compName)) return true;
+            }
+        }
+        return false;
+    };
+    const auto barrierStateCenterIsUnbound = [](const ast::ReactionRule& transition) -> bool {
+        const auto& ops = transition.getOperations();
+        if (ops.size() != 1 ||
+            ops.front().type != ast::ReactionRule::TransformOp::Type::ChangeState) {
+            return false;
+        }
+        const auto& op = ops.front();
+        const auto& reactants = transition.getReactantPatterns();
+        if (op.source.patternIndex >= reactants.size()) return false;
+        const auto& graph = reactants[op.source.patternIndex].getGraph();
+        const auto& bondTypeName = BNGcore::BOND_NODE_TYPE.get_type_name();
+        std::size_t molIdx = 0;
+        for (auto node = graph.begin(); node != graph.end(); ++node) {
+            if ((*node)->get_type().get_type_name() == bondTypeName) continue;
+            bool hasIncomingEntity = false;
+            for (auto in = (*node)->edges_in_begin(); in != (*node)->edges_in_end(); ++in) {
+                if ((*in)->get_type().get_type_name() != bondTypeName) {
+                    hasIncomingEntity = true;
+                    break;
+                }
+            }
+            if (hasIncomingEntity) continue;
+            if (molIdx == op.source.moleculeIndex) {
+                std::size_t compIdx = 0;
+                for (auto comp = (*node)->edges_out_begin(); comp != (*node)->edges_out_end(); ++comp) {
+                    if ((*comp)->get_type().get_type_name() == bondTypeName) continue;
+                    if (compIdx == op.source.componentIndex) {
+                        for (auto bond = (*comp)->edges_out_begin();
+                             bond != (*comp)->edges_out_end(); ++bond) {
+                            if ((*bond)->get_type().get_type_name() != bondTypeName) continue;
+                            if ((*bond)->get_state().get_BNG2_string() == "!-") return true;
+                        }
+                        return false;
+                    }
+                    ++compIdx;
+                }
+                return false;
+            }
+            ++molIdx;
+        }
+        return false;
+    };
 
     // Barrier factors: a transition-state energy plus the canonical reaction
     // center its transition lowers to. A barrier whose transition cannot be
@@ -835,16 +966,8 @@ CompiledModel::CompiledModel(const ast::Model& model)
         compiled.energyExpression = barrier.expression().toString();
         compiled.expression = expression.resolvedExpression();
 
-        const auto isStaticBarrier =
-            [&](const auto& self, const ResolvedExpression& node) -> bool {
-            using Kind = ResolvedExpressionKind;
-            if (node.kind == Kind::TimeRef || node.kind == Kind::ObservableRef ||
-                node.kind == Kind::FunctionRef || node.kind == Kind::LocalRef ||
-                node.kind == Kind::TableFunction || node.kind == Kind::Unresolved) return false;
-            return std::all_of(node.arguments.begin(), node.arguments.end(),
-                               [&](const auto& child) { return self(self, child); });
-        };
-        if (isStaticBarrier(isStaticBarrier, compiled.expression)) {
+        if (isStaticEnergyExpr(isStaticEnergyExpr, compiled.expression) &&
+            !model.getParameters().expressionIsTimeDependent(barrier.expression())) {
             try {
                 compiled.evaluatedValue = barrier.expression().evaluate(
                     [&](const std::string& name) -> double {
@@ -866,8 +989,20 @@ CompiledModel::CompiledModel(const ast::Model& model)
 
         energy::ReactionCenterKey key;
         std::string diagnostic;
-        if (energy::compileBarrierCenter(barrier.transition(), key, diagnostic) &&
-            energy::validateUnconditionalBarrierTransition(barrier.transition(), diagnostic)) {
+        bool centerOk =
+            energy::compileBarrierCenter(barrier.transition(), key, diagnostic) &&
+            energy::validateUnconditionalBarrierTransition(barrier.transition(), diagnostic);
+        if (centerOk && key.kind == energy::ReactionCenterKind::StateChange &&
+            barrierStateCenterIsUnbound(barrier.transition())) {
+            const std::string compName =
+                key.firstName.substr(0, key.firstName.find('~'));
+            if (modelHasBoundSite(key.firstType, compName)) {
+                diagnostic = "barrier state transition with bond constraint on '" +
+                             key.firstType + "." + compName + "' is not supported";
+                centerOk = false;
+            }
+        }
+        if (centerOk) {
             compiled.reactionCenter = key;
             compiled.reactionCenterKey = key.toString();
             compiled.centerResolved = true;

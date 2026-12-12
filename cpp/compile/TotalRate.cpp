@@ -112,6 +112,16 @@ bool isAbsoluteFluxReaction(const ast::Model& model, const ast::Rxn& reaction) {
            isAbsoluteFluxReaction(model, reaction.getOriginRuleName());
 }
 
+bool suppressesCompartmentUnitConversion(const ast::Model& model,
+                                         const std::string& originRuleName) {
+    return isAbsoluteFluxReaction(model, originRuleName);
+}
+
+bool suppressesCompartmentUnitConversion(const ast::Model& model,
+                                         const ast::Rxn& reaction) {
+    return isAbsoluteFluxReaction(model, reaction);
+}
+
 std::string absoluteFluxRuleNames(const ast::Model& model) {
     std::string names;
     for (const auto& rule : model.getReactionRules()) {

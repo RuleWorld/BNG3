@@ -4,6 +4,25 @@
 
 namespace bng::io {
 
+namespace {
+std::string escapeGmlString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '"') {
+            out += "&quot;";
+        } else if (c == '&') {
+            out += "&amp;";
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+} // namespace
+
 ProcessGraphWriter::ProcessGraph ProcessGraphWriter::build(
     const engine::GeneratedNetwork& network) {
 
@@ -60,7 +79,7 @@ std::string ProcessGraphWriter::toGML(const ProcessGraph& graph) {
     for (const auto& sn : graph.speciesNodes) {
         gml << "  node [\n";
         gml << "    id " << sn.id << "\n";
-        gml << "    label \"" << sn.label << "\"\n";
+        gml << "    label \"" << escapeGmlString(sn.label) << "\"\n";
         gml << "    type \"species\"\n";
         gml << "    graphics [\n";
         gml << "      type \"ellipse\"\n";
@@ -73,7 +92,7 @@ std::string ProcessGraphWriter::toGML(const ProcessGraph& graph) {
     for (const auto& rn : graph.reactionNodes) {
         gml << "  node [\n";
         gml << "    id " << rn.id << "\n";
-        gml << "    label \"" << rn.label << "\"\n";
+        gml << "    label \"" << escapeGmlString(rn.label) << "\"\n";
         gml << "    type \"reaction\"\n";
         gml << "    graphics [\n";
         gml << "      type \"rectangle\"\n";
@@ -87,7 +106,7 @@ std::string ProcessGraphWriter::toGML(const ProcessGraph& graph) {
         gml << "  edge [\n";
         gml << "    source " << edge.sourceId << "\n";
         gml << "    target " << edge.targetId << "\n";
-        gml << "    label \"" << edge.role << "\"\n";
+        gml << "    label \"" << escapeGmlString(edge.role) << "\"\n";
         gml << "    graphics [\n";
         if (edge.role == "reactant") {
             gml << "      fill \"#CC0000\"\n";

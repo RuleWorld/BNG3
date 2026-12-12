@@ -24,6 +24,22 @@ const char* kindName(SymbolKind kind) {
     return "symbol";
 }
 
+void addCollisionDiagnostic(std::vector<Diagnostic>& diagnostics,
+                            const std::string& name,
+                            SymbolKind kind,
+                            SymbolKind existingKind,
+                            Severity severity = Severity::Error) {
+    Diagnostic diagnostic;
+    diagnostic.code = DiagnosticCode::InvalidModel;
+    diagnostic.severity = severity;
+    diagnostic.category = ValidationCategory::Symbols;
+    diagnostic.entity = name;
+    diagnostic.message = std::string(kindName(kind)) + " '" + name +
+                         "' collides with " + std::string(kindName(existingKind)) +
+                         " of the same name";
+    diagnostics.push_back(std::move(diagnostic));
+}
+
 } // namespace
 
 SymbolTable SymbolTable::fromModel(const ast::Model& model) {
@@ -71,15 +87,16 @@ void SymbolTable::add(SymbolKind kind, const std::string& name) {
     if (name.empty()) return;
     auto& indices = namespaces_[static_cast<std::size_t>(kind)].indices;
     const auto [found, inserted] = indices.emplace(name, indices.size());
-    if (inserted) return;
-
-    Diagnostic diagnostic;
-    diagnostic.code = DiagnosticCode::InvalidModel;
-    diagnostic.severity = Severity::Error;
-    diagnostic.category = ValidationCategory::Symbols;
-    diagnostic.entity = name;
-    diagnostic.message = "duplicate " + std::string(kindName(kind)) + " declaration: " + name;
-    diagnostics_.push_back(std::move(diagnostic));
+    if (!inserted) {
+        Diagnostic diagnostic;
+        diagnostic.code = DiagnosticCode::InvalidModel;
+        diagnostic.severity = Severity::Error;
+        diagnostic.category = ValidationCategory::Symbols;
+        diagnostic.entity = name;
+        diagnostic.message = "duplicate " + std::string(kindName(kind)) + " declaration: " + name;
+        diagnostics_.push_back(std::move(diagnostic));
+        return;
+    }
 }
 
 std::optional<SymbolRef> SymbolTable::resolve(SymbolKind kind, std::string_view name) const {

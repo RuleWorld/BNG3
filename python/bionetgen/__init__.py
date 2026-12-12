@@ -23,8 +23,23 @@ else:
         load,
         run as _modern_run,
     )
+    from bionetgen.crnt import (
+        CRNComplexProvenance,
+        CRNObservableLink,
+        CRNProvenance,
+        CRNProvenanceError,
+        CRNReactionProvenance,
+        CRNRuleOrigin,
+        CRNSpeciesProvenance,
+        CRNTAnalysisResult,
+        CRNTEligibility,
+        CRNTLeanCertificate,
+        CRNTLeanNetworkPayload,
+        CRNTProjectionMap,
+        CRNTUnsupportedSemanticsError,
+    )
 
-    _MODERN_METHODS = frozenset({"ode", "ssa", "nf", "pla", "psa"})
+    _MODERN_METHODS = frozenset({"ode", "ssa", "nf", "nfcore", "nfnext", "pla", "psa"})
 
     def gpu_backend_capabilities():
         """Report compiled GPU routes and whether their devices are available.
@@ -170,7 +185,7 @@ else:
         else:
             raise ValueError(
                 f"unsupported simulation method {method!r}; use "
-                "ode, ssa, nf, pla, or psa"
+                "ode, ssa, nf, nfcore, nfnext, pla, or psa"
             )
 
         if t_end is _RUN_ARGUMENT_MISSING:
@@ -370,6 +385,19 @@ if not _USE_LEGACY:
             "CRNComplex",
             "CRNRateLaw",
             "CRNReaction",
+            "CRNProvenance",
+            "CRNSpeciesProvenance",
+            "CRNComplexProvenance",
+            "CRNReactionProvenance",
+            "CRNRuleOrigin",
+            "CRNObservableLink",
+            "CRNTEligibility",
+            "CRNTProjectionMap",
+            "CRNTLeanNetworkPayload",
+            "CRNTAnalysisResult",
+            "CRNTLeanCertificate",
+            "CRNProvenanceError",
+            "CRNTUnsupportedSemanticsError",
             "GpuBatchSimResult",
             "bngsim_available",
             "bngsim_capabilities",

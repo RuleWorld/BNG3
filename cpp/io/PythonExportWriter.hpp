@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <vector>
 #include "ast/Model.hpp"
@@ -33,6 +34,10 @@ public:
         std::size_t nSteps = 20;
         double atol = 1e-6;
         double rtol = 1e-8;
+        double maxStep = 0.0;
+        int maxNumSteps = 2000;
+        bool stiff = true;
+        std::filesystem::path tfunBaseDir;
     };
 
     static std::string write(

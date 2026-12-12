@@ -1,6 +1,10 @@
 #include "ParameterList.hpp"
 
+#include "ExpressionBuiltins.hpp"
+
+#include <algorithm>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -15,6 +19,9 @@ void ParameterList::add(Parameter parameter) {
     const auto existing = indexByName_.find(name);
     if (existing != indexByName_.end()) {
         parameters_[existing->second] = std::move(parameter);
+        if (existing->second < versions_.size()) {
+            ++versions_[existing->second];
+        }
         if (existing->second < valuesStale_.size()) {
             valuesStale_[existing->second] = true;
         }
@@ -23,6 +30,7 @@ void ParameterList::add(Parameter parameter) {
 
     indexByName_[name] = parameters_.size();
     parameters_.push_back(std::move(parameter));
+    versions_.push_back(1);
     timeDependent_.push_back(kUnknown);
     valuesStale_.push_back(true);
 }
@@ -45,22 +53,45 @@ bool ParameterList::hasFreshValue(std::size_t index) const {
 
 namespace {
 
-// True when the expression reads the simulation clock. `time` (and `time()`)
-// always reads the simulation clock, while bare `t` is treated as the
-// simulation clock ONLY when no user parameter named `t` is declared.
-bool referencesTime(const Expression& expression, bool tIsUserParameter) {
+// True when the expression reads the simulation clock. `time()` and `t()`
+// always read the simulation clock, while bare `time` and `t` read the
+// simulation clock ONLY when no user parameter of that name is declared.
+bool referencesTime(const Expression& expression,
+                    bool tIsUserParameter,
+                    bool timeIsUserParameter) {
     if (expression.kind() == ExpressionKind::Identifier) {
-        if (expression.name() == "time") return true;
+        if (expression.name() == "time" && !timeIsUserParameter) return true;
         if (expression.name() == "t" && !tIsUserParameter) return true;
     } else if (expression.kind() == ExpressionKind::Function) {
         if (expression.name() == "time" || expression.name() == "t") return true;
     }
     for (const auto& child : expression.args()) {
-        if (referencesTime(child, tIsUserParameter)) {
+        if (referencesTime(child, tIsUserParameter, timeIsUserParameter)) {
             return true;
         }
     }
     return false;
+}
+
+void validateNoParameterCallArgs(const Expression& expression,
+                                 const std::string& ownerParam) {
+    const Expression* current = &expression;
+    while (current->kind() == ExpressionKind::Function &&
+           current->name() == "if" && current->args().size() == 3) {
+        validateNoParameterCallArgs(current->args()[0], ownerParam);
+        validateNoParameterCallArgs(current->args()[1], ownerParam);
+        current = &current->args()[2];
+    }
+    if (current->kind() == ExpressionKind::ObservableRef &&
+        !current->args().empty()) {
+        throw std::runtime_error(
+            "Unsupported function '" + current->name() + "' called with " +
+            std::to_string(current->args().size()) +
+            " argument(s) in parameter '" + ownerParam + "'");
+    }
+    for (const auto& child : current->args()) {
+        validateNoParameterCallArgs(child, ownerParam);
+    }
 }
 
 bool referencesIdentifier(const Expression& expression, const std::string& target) {
@@ -75,6 +106,13 @@ bool referencesIdentifier(const Expression& expression, const std::string& targe
     return false;
 }
 
+bool isPureMathBuiltin(std::string_view name) {
+    return builtins::isSharedEvaluable(name) ||
+           name == "factorial" || name == "mratio" ||
+           name == "ceiling" || name == "round" || name == "pow" ||
+           name == "_pi" || name == "_PI" || name == "_e";
+}
+
 } // namespace
 bool ParameterList::isTimeDependent(const std::string& name) const {
     const auto it = indexByName_.find(name);
@@ -83,9 +121,10 @@ bool ParameterList::isTimeDependent(const std::string& name) const {
 
 bool ParameterList::expressionIsTimeDependent(const Expression& expression) const {
     const bool tIsUserParameter = indexByName_.find("t") != indexByName_.end();
+    const bool timeIsUserParameter = indexByName_.find("time") != indexByName_.end();
     std::unordered_set<std::string> visiting;
     const auto mayDependOnTime = [&](const auto& self, const Expression& candidate) -> bool {
-        if (referencesTime(candidate, tIsUserParameter)) return true;
+        if (referencesTime(candidate, tIsUserParameter, timeIsUserParameter)) return true;
 
         switch (candidate.kind()) {
         case ExpressionKind::Number:
@@ -99,7 +138,16 @@ bool ParameterList::expressionIsTimeDependent(const Expression& expression) cons
             visiting.erase(candidate.name());
             return dependent;
         }
-        case ExpressionKind::Function:
+        case ExpressionKind::Function: {
+            if (!isPureMathBuiltin(candidate.name())) {
+                // Non-pure / user / stochastic / delay call: cannot prove static.
+                return true;
+            }
+            for (const auto& child : candidate.args()) {
+                if (self(self, child)) return true;
+            }
+            return false;
+        }
         case ExpressionKind::ObservableRef:
         case ExpressionKind::TableFunction:
             // A non-clock call can still resolve to a user function or table
@@ -146,7 +194,8 @@ bool ParameterList::computeTimeDependent(std::size_t index, std::vector<bool>& v
 
     const auto& expression = parameters_[index].getExpression();
     const bool tIsUserParameter = indexByName_.find("t") != indexByName_.end();
-    bool dependent = referencesTime(expression, tIsUserParameter);
+    const bool timeIsUserParameter = indexByName_.find("time") != indexByName_.end();
+    bool dependent = referencesTime(expression, tIsUserParameter, timeIsUserParameter);
     if (!dependent) {
         for (const auto& dependency : expression.getDependencies()) {
             const auto iter = indexByName_.find(dependency);
@@ -156,10 +205,16 @@ bool ParameterList::computeTimeDependent(std::size_t index, std::vector<bool>& v
             }
         }
     }
-    // Expression::getDependencies() omits "t" for legacy time-alias callers;
-    // when "t" is declared as a user parameter, follow its dependency edge here.
+    // Expression::getDependencies() omits "t" and "time" for legacy time-alias
+    // callers; when declared as a user parameter, follow its dependency edge here.
     if (!dependent && tIsUserParameter && referencesIdentifier(expression, "t")) {
         const auto iter = indexByName_.find("t");
+        if (iter != indexByName_.end() && computeTimeDependent(iter->second, visiting)) {
+            dependent = true;
+        }
+    }
+    if (!dependent && timeIsUserParameter && referencesIdentifier(expression, "time")) {
+        const auto iter = indexByName_.find("time");
         if (iter != indexByName_.end() && computeTimeDependent(iter->second, visiting)) {
             dependent = true;
         }
@@ -180,6 +235,24 @@ const Parameter& ParameterList::get(const std::string& name) const {
         throw std::runtime_error("Unknown parameter '" + name + "'");
     }
     return parameters_[iter->second];
+}
+
+std::uint64_t ParameterList::version(const std::string& name) const {
+    const auto iter = indexByName_.find(name);
+    if (iter == indexByName_.end() || iter->second >= versions_.size()) {
+        return 0;
+    }
+    return versions_[iter->second];
+}
+
+void ParameterList::bumpVersionsAtLeast(const ParameterList& baseline) {
+    if (versions_.size() < parameters_.size()) {
+        versions_.resize(parameters_.size(), 1);
+    }
+    for (std::size_t i = 0; i < parameters_.size(); ++i) {
+        const std::uint64_t baseVer = baseline.version(parameters_[i].getName());
+        versions_[i] = std::max(versions_[i], baseVer) + 1;
+    }
 }
 
 const std::vector<Parameter>& ParameterList::all() const {
@@ -235,10 +308,17 @@ double ParameterList::evaluateIndex(std::size_t index, std::unordered_map<std::s
     }
 
     visiting[name] = true;
+    validateNoParameterCallArgs(parameter.getExpression(), name);
     const double value = parameter.getExpression().evaluate(
         [&](const std::string& dependency) {
             const auto iter = indexByName_.find(dependency);
             if (iter == indexByName_.end()) {
+                if (dependency == "_pi" || dependency == "_PI") {
+                    return 3.14159265358979323846;
+                }
+                if (dependency == "_e") {
+                    return 2.71828182845904523536;
+                }
                 throw std::runtime_error(
                     "Unknown parameter dependency '" + dependency + "' referenced by '" + name + "'");
             }

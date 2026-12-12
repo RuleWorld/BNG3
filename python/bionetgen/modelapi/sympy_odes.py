@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import glob
 import os
 from pathlib import Path
@@ -45,6 +46,17 @@ _PARAM_ARRAY_PATTERNS = [
 ]
 
 
+def _sanitize_filename_component(raw: str, default: str = "model") -> str:
+    """Return a single safe filename component without directory traversal."""
+    normalized = str(raw or "").strip().replace("\\", "/")
+    if "\x00" in normalized:
+        normalized = normalized.replace("\x00", "")
+    base = Path(normalized).name
+    if not base or base in {".", ".."}:
+        return default
+    return base
+
+
 def _export_modern_sympy_odes(
     model_or_path,
     out_dir: Optional[str],
@@ -59,6 +71,8 @@ def _export_modern_sympy_odes(
     else:
         model = load(model_or_path)
 
+    model._require_no_algebraic_rules("SymPy ODE export")
+
     try:
         from bionetgen import _bionetgen_cpp as cpp
     except ImportError as exc:  # pragma: no cover - guarded by package setup
@@ -66,9 +80,10 @@ def _export_modern_sympy_odes(
 
     network = model.generate_network()
     if model.source_path:
-        model_stem = Path(model.source_path).stem
+        raw_stem = Path(model.source_path).stem
     else:
-        model_stem = model.name or "model"
+        raw_stem = model.name or "model"
+    model_stem = _sanitize_filename_component(raw_stem, default="model")
     output_root = (
         Path(out_dir)
         if out_dir is not None
@@ -78,8 +93,14 @@ def _export_modern_sympy_odes(
     output_root.mkdir(parents=True, exist_ok=True)
     output_name = model_stem
     if mex_suffix:
-        output_name += f"_{mex_suffix}"
-    output_path = output_root / f"{output_name}_mex.c"
+        safe_suffix = _sanitize_filename_component(mex_suffix, default="mex")
+        output_name += f"_{safe_suffix}"
+    resolved_root = output_root.resolve()
+    output_path = (output_root / f"{output_name}_mex.c").resolve()
+    if not output_path.is_relative_to(resolved_root):
+        raise ValueError(
+            f"Refusing to write MEX output outside target directory: {output_path}"
+        )
 
     try:
         output_path.write_text(
@@ -132,9 +153,12 @@ def export_sympy_odes(
 
         model.add_action("generate_network", {"overwrite": 1})
         if mex_suffix:
+            safe_suffix = _sanitize_filename_component(mex_suffix, default="mex")
+            if any(ch in safe_suffix for ch in ('"', "'", "\n", "\r")):
+                raise ValueError(f"Unsafe mex_suffix: {mex_suffix!r}")
             # Action printing doesn't automatically quote strings; BNGL expects
             # suffix to be a quoted string literal.
-            model.add_action("writeMexfile", {"suffix": f'"{mex_suffix}"'})
+            model.add_action("writeMexfile", {"suffix": f'"{safe_suffix}"'})
         else:
             model.add_action("writeMexfile", {})
 
@@ -209,9 +233,7 @@ def extract_odes_from_mexfile(mex_c_path: str) -> SympyOdes:
         cleaned = _replace_indexed_symbols(
             cleaned, species_symbol_names, param_symbol_names
         )
-        odes[idx] = parse_expr(
-            cleaned, local_dict=local_dict, transformations=standard_transformations
-        )
+        odes[idx] = _safe_parse_mex_expr(cleaned, local_dict)
 
     return SympyOdes(
         t=t,
@@ -288,14 +310,7 @@ def _extract_odes_from_cvode_mex(text: str, mex_c_path: str) -> SympyOdes:
         cleaned = _replace_nv_ith_s(
             cleaned, species_symbol_names, expr_syms, obs_syms, rate_syms
         )
-        return cast(
-            sp.Expr,
-            parse_expr(
-                cleaned,
-                local_dict=local_dict,
-                transformations=standard_transformations,
-            ),
-        )
+        return _safe_parse_mex_expr(cleaned, local_dict)
 
     # Build expressions with intra-expression substitution (expressions can depend on earlier entries)
     expr_exprs: List[sp.Expr] = [sp.Integer(0) for _ in range(n_expr)]
@@ -397,14 +412,7 @@ def _extract_odes_from_cpp_mex(text: str, mex_c_path: str) -> SympyOdes:
             obs_syms,
             rate_syms,
         )
-        return cast(
-            sp.Expr,
-            parse_expr(
-                cleaned,
-                local_dict=local_dict,
-                transformations=standard_transformations,
-            ),
-        )
+        return _safe_parse_mex_expr(cleaned, local_dict)
 
     expr_exprs: List[sp.Expr] = [sp.Integer(0) for _ in range(n_expr)]
     for idx in sorted(expr_map):
@@ -647,6 +655,361 @@ def _bng_ne(lhs: Any, rhs: Any) -> Any:
     return sp.Ne(lhs, rhs)
 
 
+def _bng_fmod(a: Any, b: Any) -> Any:
+    """Truncating floating-point remainder matching C std::fmod / BNGL '%'."""
+    quotient = a / b
+    return a - b * sp.Piecewise(
+        (sp.floor(quotient), quotient >= 0),
+        (sp.ceiling(quotient), True),
+    )
+
+
+def _bng_sat(vmax: Any, km: Any, s: Any) -> Any:
+    return vmax * s / (km + s)
+
+
+def _bng_hill(vmax: Any, kh: Any, n: Any, s: Any) -> Any:
+    sn = sp.Pow(s, n)
+    return vmax * sn / (sp.Pow(kh, n) + sn)
+
+
+def _bng_quotient(a: Any, b: Any) -> Any:
+    quotient = a / b
+    return sp.Piecewise(
+        (sp.floor(quotient), quotient >= 0),
+        (sp.ceiling(quotient), True),
+    )
+
+
+def _bng_arrhenius(phi: Any, ea: Any) -> Any:
+    del phi
+    return sp.exp(-ea)
+
+
+def _bng_mratio(a: Any, b: Any, z: Any) -> Any:
+    return sp.hyper([a + 1], [b + 1], z) / sp.hyper([a], [b], z)
+
+
+_FORBIDDEN_MEX_NAMES = frozenset(
+    {
+        "__import__",
+        "__builtins__",
+        "__loader__",
+        "__spec__",
+        "__subclasses__",
+        "__globals__",
+        "__code__",
+        "__class__",
+        "__bases__",
+        "__mro__",
+        "__dict__",
+        "__init__",
+        "__new__",
+        "__reduce__",
+        "__reduce_ex__",
+        "__getattribute__",
+        "eval",
+        "exec",
+        "compile",
+        "open",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "dir",
+        "type",
+        "breakpoint",
+        "input",
+        "exit",
+        "quit",
+        "help",
+        "memoryview",
+        "object",
+        "super",
+        "classmethod",
+        "staticmethod",
+        "property",
+        "len",
+        "ord",
+        "chr",
+        "repr",
+        "str",
+        "bytes",
+        "bytearray",
+        "print",
+    }
+)
+
+_ALLOWED_MEX_FUNCS = frozenset(
+    {
+        "Pow",
+        "Abs",
+        "Max",
+        "Min",
+        "Piecewise",
+        "And",
+        "Or",
+        "Not",
+        "Eq",
+        "Ne",
+        "Lt",
+        "Le",
+        "Gt",
+        "Ge",
+        "_bng_cond",
+        "_bng_eq",
+        "_bng_ne",
+        "bng_truthy",
+        "bng_sat",
+        "bng_hill",
+        "bng_quotient",
+        "bng_rem",
+        "bng_arrhenius",
+        "bng_mratio",
+        "tgamma",
+        "exp",
+        "log",
+        "ln",
+        "log10",
+        "log2",
+        "sqrt",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "sinh",
+        "cosh",
+        "tanh",
+        "asinh",
+        "acosh",
+        "atanh",
+        "floor",
+        "ceil",
+        "rint",
+        "fmod",
+        "Integer",
+        "Float",
+        "Rational",
+        "Mod",
+    }
+)
+
+
+def _safe_parse_mex_expr(expr: str, local_dict: Dict[str, object]) -> sp.Expr:
+    """Validate a C-derived math expression AST strictly before SymPy parsing."""
+    from sympy.core.sympify import SympifyError
+
+    if not isinstance(expr, str):
+        raise SympifyError(f"Unsupported expression type: {type(expr).__name__}")
+    text = expr.strip()
+    if not text:
+        raise SympifyError("Empty mathematical expression")
+    if len(text) > 100_000:
+        raise SympifyError("Mathematical expression exceeds maximum allowed length")
+
+    try:
+        tree = ast.parse(text, mode="eval")
+    except SyntaxError as exc:
+        raise SympifyError(f"Invalid mathematical expression syntax: {exc}") from exc
+
+    allowed_binops = (
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.Div,
+        ast.FloorDiv,
+        ast.Mod,
+        ast.Pow,
+    )
+    allowed_unaryops = (ast.UAdd, ast.USub, ast.Not)
+    allowed_boolops = (ast.And, ast.Or)
+    allowed_cmpops = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+
+    node_count = 0
+    for node in ast.walk(tree):
+        node_count += 1
+        if node_count > 20_000:
+            raise SympifyError("Mathematical expression exceeds maximum AST complexity")
+        if isinstance(node, (ast.Expression, ast.Load, ast.Tuple)):
+            continue
+        if isinstance(node, ast.BinOp):
+            if not isinstance(node.op, allowed_binops):
+                raise SympifyError(
+                    f"Disallowed binary operator: {type(node.op).__name__}"
+                )
+            continue
+        if isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, allowed_unaryops):
+                raise SympifyError(
+                    f"Disallowed unary operator: {type(node.op).__name__}"
+                )
+            continue
+        if isinstance(node, ast.BoolOp):
+            if not isinstance(node.op, allowed_boolops):
+                raise SympifyError(
+                    f"Disallowed boolean operator: {type(node.op).__name__}"
+                )
+            continue
+        if isinstance(node, ast.Compare):
+            if not all(isinstance(op, allowed_cmpops) for op in node.ops):
+                raise SympifyError("Disallowed comparison operator")
+            continue
+        if isinstance(node, ast.Constant):
+            if not isinstance(node.value, (int, float, complex, bool)):
+                raise SympifyError(
+                    f"Disallowed literal type in mathematical expression: {type(node.value).__name__}"
+                )
+            continue
+        if isinstance(node, ast.Name):
+            if node.id in _FORBIDDEN_MEX_NAMES or (
+                node.id.startswith("__") and node.id.endswith("__")
+            ):
+                raise SympifyError(
+                    f"Disallowed identifier in mathematical expression: {node.id}"
+                )
+            continue
+        if isinstance(node, ast.Call):
+            if node.keywords:
+                raise SympifyError(
+                    "Keyword arguments are not allowed in mathematical expressions"
+                )
+            if not isinstance(node.func, ast.Name):
+                raise SympifyError("Dynamic or attribute call targets are not allowed")
+            func_name = node.func.id
+            if func_name in _FORBIDDEN_MEX_NAMES or func_name not in _ALLOWED_MEX_FUNCS:
+                raise SympifyError(
+                    f"Disallowed function call in mathematical expression: {func_name}"
+                )
+            continue
+        if isinstance(
+            node, (allowed_binops, allowed_unaryops, allowed_boolops, allowed_cmpops)
+        ):
+            continue
+        raise SympifyError(
+            f"Disallowed syntax construct in mathematical expression: {type(node).__name__}"
+        )
+
+    class _NormalizeCompareAST(ast.NodeTransformer):
+        _CMP_MAP = {
+            ast.Eq: "Eq",
+            ast.NotEq: "Ne",
+            ast.Lt: "Lt",
+            ast.LtE: "Le",
+            ast.Gt: "Gt",
+            ast.GtE: "Ge",
+        }
+        _BOOL_CALLS = frozenset({"And", "Or", "Not", "_bng_cond", "bng_truthy"})
+
+        def visit_in_bool_ctx(self, node: ast.AST) -> ast.AST:
+            if isinstance(node, ast.Compare):
+                return self._compare_to_sympy_bool(node)
+            if isinstance(node, ast.BoolOp):
+                fn = "And" if isinstance(node.op, ast.And) else "Or"
+                return ast.Call(
+                    func=ast.Name(id=fn, ctx=ast.Load()),
+                    args=[self.visit_in_bool_ctx(v) for v in node.values],
+                    keywords=[],
+                )
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                return ast.Call(
+                    func=ast.Name(id="Not", ctx=ast.Load()),
+                    args=[self.visit_in_bool_ctx(node.operand)],
+                    keywords=[],
+                )
+            return self.visit(node)
+
+        def _compare_to_sympy_bool(self, node: ast.Compare) -> ast.AST:
+            left_val = self.visit(node.left)
+            parts: list[ast.AST] = []
+            prev = left_val
+            for op, comp in zip(node.ops, node.comparators):
+                comp_val = self.visit(comp)
+                fn_name = self._CMP_MAP[type(op)]
+                parts.append(
+                    ast.Call(
+                        func=ast.Name(id=fn_name, ctx=ast.Load()),
+                        args=[prev, comp_val],
+                        keywords=[],
+                    )
+                )
+                prev = comp_val
+            if len(parts) == 1:
+                return parts[0]
+            return ast.Call(
+                func=ast.Name(id="And", ctx=ast.Load()),
+                args=parts,
+                keywords=[],
+            )
+
+        def visit_Compare(self, node: ast.Compare) -> ast.AST:
+            cond = self._compare_to_sympy_bool(node)
+            return ast.Call(
+                func=ast.Name(id="Piecewise", ctx=ast.Load()),
+                args=[
+                    ast.Tuple(
+                        elts=[ast.Constant(value=1), cond],
+                        ctx=ast.Load(),
+                    ),
+                    ast.Tuple(
+                        elts=[ast.Constant(value=0), ast.Constant(value=True)],
+                        ctx=ast.Load(),
+                    ),
+                ],
+                keywords=[],
+            )
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            if isinstance(node.func, ast.Name):
+                fname = node.func.id
+                if fname == "Piecewise":
+                    new_args: list[ast.AST] = []
+                    for arg in node.args:
+                        if isinstance(arg, ast.Tuple) and len(arg.elts) == 2:
+                            val_node = self.visit(arg.elts[0])
+                            cond_node = self.visit_in_bool_ctx(arg.elts[1])
+                            new_args.append(
+                                ast.Tuple(elts=[val_node, cond_node], ctx=ast.Load())
+                            )
+                        else:
+                            new_args.append(self.visit(arg))
+                    return ast.Call(func=node.func, args=new_args, keywords=[])
+                if fname in self._BOOL_CALLS:
+                    return ast.Call(
+                        func=node.func,
+                        args=[self.visit_in_bool_ctx(a) for a in node.args],
+                        keywords=[],
+                    )
+            return self.generic_visit(node)
+
+    tree = ast.fix_missing_locations(_NormalizeCompareAST().visit(tree))
+    text = ast.unparse(tree)
+
+    global_dict: Dict[str, object] = {
+        "__builtins__": {},
+        "Symbol": sp.Symbol,
+        "Integer": sp.Integer,
+        "Float": sp.Float,
+        "Rational": sp.Rational,
+        "Number": sp.Number,
+        "Mod": sp.Mod,
+        "True": True,
+        "False": False,
+    }
+    return cast(
+        sp.Expr,
+        parse_expr(
+            text,
+            local_dict=local_dict,
+            global_dict=global_dict,
+            transformations=standard_transformations,
+        ),
+    )
+
+
 def _math_local_dict(t: sp.Symbol) -> Dict[str, object]:
     return {
         "t": t,
@@ -661,9 +1024,22 @@ def _math_local_dict(t: sp.Symbol) -> Dict[str, object]:
         "Not": sp.Not,
         "Eq": sp.Eq,
         "Ne": sp.Ne,
+        "Lt": sp.Lt,
+        "Le": sp.Le,
+        "Gt": sp.Gt,
+        "Ge": sp.Ge,
         "_bng_cond": _bng_cond,
         "_bng_eq": _bng_eq,
         "_bng_ne": _bng_ne,
+        "bng_truthy": _bng_cond,
+        "bng_sat": _bng_sat,
+        "bng_hill": _bng_hill,
+        "bng_quotient": _bng_quotient,
+        "bng_rem": _bng_fmod,
+        "bng_arrhenius": _bng_arrhenius,
+        "bng_mratio": _bng_mratio,
+        "tgamma": sp.gamma,
+        "NAN": sp.nan,
         "exp": sp.exp,
         "log": sp.log,
         "ln": sp.log,
@@ -685,7 +1061,7 @@ def _math_local_dict(t: sp.Symbol) -> Dict[str, object]:
         "floor": sp.floor,
         "ceil": sp.ceiling,
         "rint": lambda x: sp.floor(x + sp.Rational(1, 2)),
-        "fmod": sp.Mod,
+        "fmod": _bng_fmod,
         "pi": sp.pi,
         "E": sp.E,
     }

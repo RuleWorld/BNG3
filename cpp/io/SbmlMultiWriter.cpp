@@ -3,6 +3,8 @@
 #include "EnergyExportGuard.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <functional>
 #include <iomanip>
 #include <numeric>
 #include <sstream>
@@ -18,6 +20,7 @@
 #include "SbmlWriter.hpp"
 #include "io/NetWriter.hpp"
 #include "compile/TotalRate.hpp"
+#include "compile/UnitAnalysis.hpp"
 #include "compile/Pattern.hpp"
 #include <map>
 #include <set>
@@ -161,6 +164,11 @@ MultiMassActionVolume multiMassActionVolume(const bng::ast::Model& model,
     return {common, -static_cast<int>(activeReactants - 1)};
 }
 
+double resolveMultiNumberPerQuantityUnit(const bng::ast::Model& model) {
+    const auto resolved = bng::compile::resolveNumberPerQuantityUnit(model);
+    return resolved.value_or(1.0);
+}
+
 std::string multiObservableSpeciesId(std::size_t observable, std::size_t pattern) {
     return "O" + std::to_string(observable + 1) + "_P" + std::to_string(pattern + 1);
 }
@@ -250,7 +258,12 @@ std::size_t multiFactorial(std::size_t n) {
 
 std::size_t multiPatternAutomorphismCount(const MultiPattern& pattern) {
     const std::size_t n = pattern.moleculeCount();
-    if (n == 0 || n > 8) return 1;
+    if (n == 0) return 1;
+    if (n > 8) {
+        throw std::invalid_argument(
+            "SBML-Multi writer cannot compute observable automorphism multiplicity "
+            "for patterns with more than 8 molecules");
+    }
 
     using SiteSig = std::tuple<std::string, std::string, int>;
     using EdgeEndpoint = std::tuple<std::size_t, std::string, std::string>;
@@ -466,9 +479,7 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
     }
 
     auto formatSingleMolPattern = [](const MultiPattern& pat,
-                                     const std::string& repeatedComp,
-                                     const std::string& repeatedState,
-                                     std::size_t targetCount) -> std::string {
+                                     const std::map<std::string, std::pair<std::string, std::size_t>>& groupCounts) -> std::string {
         const auto& mol = pat.molecules().front();
         std::ostringstream oss;
         if (!pat.compartment().empty()) {
@@ -476,17 +487,17 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
         }
         oss << mol.moleculeType << "(";
         bool first = true;
-        bool emittedRepeated = false;
+        std::set<std::string> emittedGroups;
         for (const auto& site : mol.sites) {
-            if (site.componentName == repeatedComp && site.stateConstraint == repeatedState &&
+            const auto git = groupCounts.find(site.componentName);
+            if (git != groupCounts.end() && site.stateConstraint == git->second.first &&
                 (site.bondKind == BondKind::Unspecified || site.bondKind == BondKind::Unbound)) {
-                if (!emittedRepeated) {
-                    for (std::size_t k = 0; k < targetCount; ++k) {
+                if (emittedGroups.insert(site.componentName).second) {
+                    for (std::size_t k = 0; k < git->second.second; ++k) {
                         if (!first) oss << ",";
                         first = false;
-                        oss << repeatedComp << "~" << repeatedState;
+                        oss << git->first << "~" << git->second.first;
                     }
-                    emittedRepeated = true;
                 }
                 continue;
             }
@@ -569,6 +580,7 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
                                 (seedRuleBinding.count(mol.moleculeType) != 0 &&
                                  seedRuleBinding.at(mol.moleculeType).count(component.name) != 0);
                             if (isBind &&
+                                site.bondKind != BondKind::Unspecified &&
                                 site.bondKind != BondKind::Unbound &&
                                 site.bondKind != BondKind::Exact) {
                                 return false;
@@ -585,6 +597,50 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
                 }
             }
             bool expandedRepeatedSite = false;
+            auto collectMolRepeatedPartial = [&](const bng::compile::PatternMoleculeDescriptor& mol,
+                                                 const bng::ast::MoleculeType& molDecl) {
+                std::vector<std::string> bindingFlags(molDecl.getComponents().size());
+                for (std::size_t c = 0; c < molDecl.getComponents().size(); ++c) {
+                    const auto& comp = molDecl.getComponents()[c];
+                    const bool isBind = comp.allowedStates.empty() ||
+                        (seedRuleBinding.count(mol.moleculeType) != 0 &&
+                         seedRuleBinding.at(mol.moleculeType).count(comp.name) != 0);
+                    if (isBind) bindingFlags[c] = "1";
+                }
+                const auto groups = collectMultiStateFeatureGroups(molDecl, bindingFlags);
+                struct RepeatedGroupSpec {
+                    std::string compName;
+                    std::string state;
+                    std::size_t specified = 0;
+                    std::size_t totalOccur = 0;
+                };
+                std::vector<RepeatedGroupSpec> specs;
+                for (const auto& group : groups) {
+                    if (group.componentIndexes.size() <= 1) continue;
+                    std::map<std::string, std::size_t> stateCounts;
+                    std::size_t totalSpecified = 0;
+                    for (const auto& site : mol.sites) {
+                        if (site.componentName == group.name &&
+                            !site.stateConstraint.empty() &&
+                            site.stateConstraint != "?" &&
+                            site.stateConstraint != "*") {
+                            ++stateCounts[site.stateConstraint];
+                            ++totalSpecified;
+                        }
+                    }
+                    if (totalSpecified >= 1 && totalSpecified < group.componentIndexes.size()) {
+                        if (stateCounts.size() != 1) {
+                            throw std::invalid_argument(
+                                "SBML-Multi writer cannot represent Molecules observable '" +
+                                observable.getName() + "' pattern '" + patterns[p] +
+                                "' with partial multi-state repeated components");
+                        }
+                        const auto& [st, cnt] = *stateCounts.begin();
+                        specs.push_back({group.name, st, cnt, group.componentIndexes.size()});
+                    }
+                }
+                return specs;
+            };
             if (isMolecules && pat.moleculeCount() == 1) {
                 const auto& mol = pat.molecules().front();
                 const auto* molDecl = [&]() -> const bng::ast::MoleculeType* {
@@ -594,61 +650,72 @@ MultiObservableSpecies multiObservableSpecies(const bng::ast::Model& model) {
                     return nullptr;
                 }();
                 if (molDecl != nullptr) {
-                    std::vector<std::string> bindingFlags(molDecl->getComponents().size());
-                    for (std::size_t c = 0; c < molDecl->getComponents().size(); ++c) {
-                        const auto& comp = molDecl->getComponents()[c];
-                        const bool isBind = comp.allowedStates.empty() ||
-                            (seedRuleBinding.count(mol.moleculeType) != 0 &&
-                             seedRuleBinding.at(mol.moleculeType).count(comp.name) != 0);
-                        if (isBind) bindingFlags[c] = "1";
-                    }
-                    const auto groups = collectMultiStateFeatureGroups(*molDecl, bindingFlags);
-                    std::string targetComp;
-                    std::string targetState;
-                    std::size_t totalOccur = 0;
-                    std::size_t specifiedCount = 0;
-                    std::size_t repeatedPartialGroups = 0;
-                    for (const auto& group : groups) {
-                        if (group.componentIndexes.size() <= 1) continue;
-                        std::map<std::string, std::size_t> stateCounts;
-                        for (const auto& site : mol.sites) {
-                            if (site.componentName == group.name &&
-                                !site.stateConstraint.empty() &&
-                                site.stateConstraint != "?" &&
-                                site.stateConstraint != "*") {
-                                ++stateCounts[site.stateConstraint];
+                    const auto specs = collectMolRepeatedPartial(mol, *molDecl);
+                    if (!specs.empty()) {
+                        std::size_t termBudget = 1;
+                        for (const auto& spec : specs) {
+                            const std::size_t choices = spec.totalOccur - spec.specified + 1;
+                            if (termBudget > 64 / std::max<std::size_t>(1, choices)) {
+                                throw std::invalid_argument(
+                                    "SBML-Multi writer repeated-site expansion exceeds limit for observable '" +
+                                    observable.getName() + "'");
                             }
+                            termBudget *= choices;
                         }
-                        if (stateCounts.size() == 1) {
-                            const auto& [st, cnt] = *stateCounts.begin();
-                            if (cnt >= 1 && cnt < group.componentIndexes.size()) {
-                                ++repeatedPartialGroups;
-                                targetComp = group.name;
-                                targetState = st;
-                                totalOccur = group.componentIndexes.size();
-                                specifiedCount = cnt;
-                            }
-                        }
-                    }
-                    if (repeatedPartialGroups == 1) {
                         expandedRepeatedSite = true;
-                        // Identity: k! * C(m, k) = sum_{j=k}^{N} (k! * C(j - 1, k - 1)) * I(m >= j)
-                        const std::size_t k = specifiedCount;
-                        const std::size_t kFact = multiFactorial(k);
-                        for (std::size_t j = k; j <= totalOccur; ++j) {
-                            const std::string patJ = (j == k)
-                                ? patterns[p]
-                                : formatSingleMolPattern(pat, targetComp, targetState, j);
-                            const std::string idJ = (j == k)
-                                ? multiObservableSpeciesId(index, p)
-                                : multiObservableSpeciesId(index, p) + "_occ" + std::to_string(j);
-                            // C(j - 1, k - 1) * k!
-                            std::size_t binom = 1;
-                            for (std::size_t t = 1; t < k; ++t) {
-                                binom = (binom * (j - t)) / t;
+                        std::vector<std::size_t> counts(specs.size(), 0);
+                        std::function<void(std::size_t)> emitCombo = [&](std::size_t g) {
+                            if (g == specs.size()) {
+                                bool isBase = true;
+                                std::size_t totalWeight = 1;
+                                std::map<std::string, std::pair<std::string, std::size_t>> groupCounts;
+                                std::string occSuffix;
+                                for (std::size_t i = 0; i < specs.size(); ++i) {
+                                    const std::size_t k = specs[i].specified;
+                                    const std::size_t j = counts[i];
+                                    if (j != k) isBase = false;
+                                    std::size_t binom = 1;
+                                    for (std::size_t t = 1; t < k; ++t) {
+                                        binom = (binom * (j - t)) / t;
+                                    }
+                                    totalWeight *= multiFactorial(k) * binom;
+                                    groupCounts[specs[i].compName] = {specs[i].state, j};
+                                    if (specs.size() == 1) {
+                                        occSuffix = "_occ" + std::to_string(j);
+                                    } else {
+                                        occSuffix += "_occ" + std::to_string(i + 1) + "_" + std::to_string(j);
+                                    }
+                                }
+                                const std::string patJ = isBase
+                                    ? patterns[p]
+                                    : formatSingleMolPattern(pat, groupCounts);
+                                const std::string idJ = isBase
+                                    ? multiObservableSpeciesId(index, p)
+                                    : multiObservableSpeciesId(index, p) + occSuffix;
+                                emitPatternForCompartments(patJ, idJ, totalWeight);
+                                return;
                             }
-                            emitPatternForCompartments(patJ, idJ, kFact * binom);
+                            for (std::size_t j = specs[g].specified; j <= specs[g].totalOccur; ++j) {
+                                counts[g] = j;
+                                emitCombo(g + 1);
+                            }
+                        };
+                        emitCombo(0);
+                    }
+                }
+            } else if (isMolecules && pat.moleculeCount() > 1) {
+                for (const auto& mol : pat.molecules()) {
+                    const auto* molDecl = [&]() -> const bng::ast::MoleculeType* {
+                        for (const auto& mt : model.getMoleculeTypes()) {
+                            if (mt.getName() == mol.moleculeType) return &mt;
                         }
+                        return nullptr;
+                    }();
+                    if (molDecl != nullptr && !collectMolRepeatedPartial(mol, *molDecl).empty()) {
+                        throw std::invalid_argument(
+                            "SBML-Multi writer cannot represent multi-molecule Molecules observable '" +
+                            observable.getName() + "' pattern '" + patterns[p] +
+                            "' with partial repeated components");
                     }
                 }
             }
@@ -783,6 +850,34 @@ std::string multiRoleId(const std::string& base, const std::string& roleType) {
 
 using ExtraGlobalMap = std::unordered_map<std::string, std::vector<std::string>>;
 
+bool isMultiClockTimeName(
+    const std::string& name,
+    const std::set<std::string>& knownGlobals,
+    const std::set<std::string>& boundArgs = {}) {
+    if (boundArgs.count(name) != 0) return false;
+    if (name == "time") return true;
+    return (name == "t" || name == "TIME") && knownGlobals.count(name) == 0;
+}
+
+std::set<std::string> collectKnownMultiGlobals(const bng::ast::Model& model) {
+    std::set<std::string> knownGlobals;
+    for (const auto& param : model.getParameters().all()) {
+        knownGlobals.insert(param.getName());
+    }
+    for (const auto& comp : model.getCompartments()) {
+        knownGlobals.insert(comp.getName());
+    }
+    for (const auto& obs : model.getObservables()) {
+        knownGlobals.insert(obs.getName());
+    }
+    for (const auto& func : model.getFunctions()) {
+        if (func.getArgs().empty()) {
+            knownGlobals.insert(func.getName());
+        }
+    }
+    return knownGlobals;
+}
+
 void collectExprGlobals(
     const bng::ast::Expression& expr,
     const std::set<std::string>& boundArgs,
@@ -795,8 +890,9 @@ void collectExprGlobals(
         return;
     case Kind::Identifier: {
         const auto& name = expr.name();
-        if (boundArgs.count(name) == 0 &&
-            (name == "time" || knownGlobals.count(name) != 0)) {
+        if (isMultiClockTimeName(name, knownGlobals, boundArgs)) {
+            out.insert("time");
+        } else if (boundArgs.count(name) == 0 && knownGlobals.count(name) != 0) {
             out.insert(name);
         }
         return;
@@ -812,9 +908,12 @@ void collectExprGlobals(
     case Kind::ObservableRef: {
         const auto& name = expr.name();
         if (expr.args().empty()) {
-            if (boundArgs.count(name) == 0 && paramFuncNames.count(name) == 0 &&
-                (name == "time" || knownGlobals.count(name) != 0)) {
-                out.insert(name);
+            if (paramFuncNames.count(name) == 0) {
+                if (isMultiClockTimeName(name, knownGlobals, boundArgs)) {
+                    out.insert("time");
+                } else if (boundArgs.count(name) == 0 && knownGlobals.count(name) != 0) {
+                    out.insert(name);
+                }
             }
             return;
         }
@@ -843,41 +942,32 @@ void collectCalledParamFuncs(
 
 ExtraGlobalMap computeParameterizedFunctionExtraGlobals(const bng::ast::Model& model) {
     std::set<std::string> paramFuncNames;
-    std::set<std::string> knownGlobals;
-    for (const auto& param : model.getParameters().all()) {
-        knownGlobals.insert(param.getName());
-    }
-    for (const auto& obs : model.getObservables()) {
-        knownGlobals.insert(obs.getName());
-    }
     for (const auto& func : model.getFunctions()) {
-        if (func.getArgs().empty()) {
-            knownGlobals.insert(func.getName());
-        } else {
+        if (!func.getArgs().empty()) {
             paramFuncNames.insert(func.getName());
         }
     }
+    const auto knownGlobals = collectKnownMultiGlobals(model);
     std::unordered_map<std::string, std::set<std::string>> globalSets;
     std::unordered_map<std::string, std::set<std::string>> callees;
-    std::unordered_map<std::string, std::set<std::string>> boundMap;
     for (const auto& func : model.getFunctions()) {
         if (func.getArgs().empty()) continue;
         std::set<std::string> bound(func.getArgs().begin(), func.getArgs().end());
-        boundMap[func.getName()] = bound;
         collectExprGlobals(func.getExpression(), bound, paramFuncNames, knownGlobals,
                            globalSets[func.getName()]);
         collectCalledParamFuncs(func.getExpression(), paramFuncNames, callees[func.getName()]);
     }
-    // Transitive closure for nested parameterized function calls
+    // Transitive closure for nested parameterized function calls: callees'
+    // captured globals are propagated even when shadowed by a caller's own
+    // formal parameter so the caller forwards the true global binding.
     bool changed = true;
     for (std::size_t iter = 0; changed && iter <= paramFuncNames.size(); ++iter) {
         changed = false;
         for (const auto& [fn, calls] : callees) {
-            const auto& bound = boundMap[fn];
             auto& target = globalSets[fn];
             for (const auto& callee : calls) {
                 for (const auto& g : globalSets[callee]) {
-                    if (bound.count(g) == 0 && target.insert(g).second) {
+                    if (target.insert(g).second) {
                         changed = true;
                     }
                 }
@@ -896,40 +986,66 @@ ExtraGlobalMap computeParameterizedFunctionExtraGlobals(const bng::ast::Model& m
 bng::ast::Expression rewriteMultiExprCalls(
     const bng::ast::Expression& expr,
     const ExtraGlobalMap& extraGlobals,
-    bool replaceTimeWithParam) {
+    bool replaceTimeWithParam,
+    const std::unordered_map<std::string, std::string>& extraBvarIds = {},
+    const std::set<std::string>& boundArgs = {},
+    const std::set<std::string>& knownGlobals = {}) {
     using Kind = bng::ast::ExpressionKind;
+    const auto timeBvarId = [&]() -> std::string {
+        if (const auto it = extraBvarIds.find("time"); it != extraBvarIds.end()) {
+            return it->second;
+        }
+        return "__bng_time";
+    };
     switch (expr.kind()) {
     case Kind::Number:
         return expr;
     case Kind::Identifier:
-        if (replaceTimeWithParam && expr.name() == "time") {
-            return bng::ast::Expression::identifier("__bng_time");
+        if (replaceTimeWithParam &&
+            isMultiClockTimeName(expr.name(), knownGlobals, boundArgs)) {
+            return bng::ast::Expression::identifier(timeBvarId());
         }
         return expr;
     case Kind::Unary:
         return bng::ast::Expression::unary(
             expr.name(),
-            rewriteMultiExprCalls(expr.args().front(), extraGlobals, replaceTimeWithParam));
+            rewriteMultiExprCalls(expr.args().front(), extraGlobals, replaceTimeWithParam,
+                                  extraBvarIds, boundArgs, knownGlobals));
     case Kind::Binary:
         return bng::ast::Expression::binary(
             expr.name(),
-            rewriteMultiExprCalls(expr.args()[0], extraGlobals, replaceTimeWithParam),
-            rewriteMultiExprCalls(expr.args()[1], extraGlobals, replaceTimeWithParam));
+            rewriteMultiExprCalls(expr.args()[0], extraGlobals, replaceTimeWithParam,
+                                  extraBvarIds, boundArgs, knownGlobals),
+            rewriteMultiExprCalls(expr.args()[1], extraGlobals, replaceTimeWithParam,
+                                  extraBvarIds, boundArgs, knownGlobals));
     case Kind::Function:
     case Kind::ObservableRef: {
+        if (expr.args().empty()) {
+            if (replaceTimeWithParam &&
+                isMultiClockTimeName(expr.name(), knownGlobals, boundArgs)) {
+                return bng::ast::Expression::identifier(timeBvarId());
+            }
+            if (const auto it = extraBvarIds.find(expr.name());
+                it != extraBvarIds.end() && boundArgs.count(expr.name()) != 0) {
+                return bng::ast::Expression::identifier(it->second);
+            }
+            return expr;
+        }
         std::vector<bng::ast::Expression> newArgs;
         newArgs.reserve(expr.args().size());
         for (const auto& arg : expr.args()) {
-            newArgs.push_back(rewriteMultiExprCalls(arg, extraGlobals, replaceTimeWithParam));
+            newArgs.push_back(rewriteMultiExprCalls(arg, extraGlobals, replaceTimeWithParam,
+                                                    extraBvarIds, boundArgs, knownGlobals));
         }
-        if (!expr.args().empty()) {
-            if (const auto it = extraGlobals.find(expr.name()); it != extraGlobals.end()) {
-                for (const auto& globalName : it->second) {
-                    if (replaceTimeWithParam && globalName == "time") {
-                        newArgs.push_back(bng::ast::Expression::identifier("__bng_time"));
-                    } else {
-                        newArgs.push_back(bng::ast::Expression::identifier(globalName));
-                    }
+        if (const auto it = extraGlobals.find(expr.name()); it != extraGlobals.end()) {
+            for (const auto& globalName : it->second) {
+                if (const auto bvarIt = extraBvarIds.find(globalName);
+                    bvarIt != extraBvarIds.end()) {
+                    newArgs.push_back(bng::ast::Expression::identifier(bvarIt->second));
+                } else if (replaceTimeWithParam && globalName == "time") {
+                    newArgs.push_back(bng::ast::Expression::identifier(timeBvarId()));
+                } else {
+                    newArgs.push_back(bng::ast::Expression::identifier(globalName));
                 }
             }
         }
@@ -942,7 +1058,8 @@ bng::ast::Expression rewriteMultiExprCalls(
         if (expr.args().empty()) return expr;
         return bng::ast::Expression::tableFunction(
             expr.tableXValues(), expr.tableYValues(), expr.tableFilePath(),
-            rewriteMultiExprCalls(expr.args().front(), extraGlobals, replaceTimeWithParam),
+            rewriteMultiExprCalls(expr.args().front(), extraGlobals, replaceTimeWithParam,
+                                  extraBvarIds, boundArgs, knownGlobals),
             expr.tableMethod());
     }
     }
@@ -1075,6 +1192,58 @@ bng::ast::Expression substituteMultiSpeciesRefs(
     }
     }
     return expr;
+}
+
+void rejectScopedObservableCalls(
+    const bng::ast::Expression& expr,
+    const std::unordered_set<std::string>& observableNames) {
+    using Kind = bng::ast::ExpressionKind;
+    if ((expr.kind() == Kind::Function || expr.kind() == Kind::ObservableRef) &&
+        !expr.args().empty() &&
+        observableNames.count(expr.name()) != 0) {
+        throw std::invalid_argument(
+            "SBML-Multi cannot represent BNGL local-scope observable reference '" +
+            expr.toString() + "'");
+    }
+    for (const auto& child : expr.args()) {
+        rejectScopedObservableCalls(child, observableNames);
+    }
+}
+
+void rejectUnsupportedMultiRuleFeatures(const bng::ast::Model& model) {
+    std::unordered_set<std::string> observableNames;
+    for (const auto& obs : model.getObservables()) {
+        observableNames.insert(obs.getName());
+    }
+    for (const auto& func : model.getFunctions()) {
+        rejectScopedObservableCalls(func.getExpression(), observableNames);
+    }
+    for (const auto& rule : model.getReactionRules()) {
+        for (const auto& modifier : rule.getModifiers()) {
+            if (!bng::compile::isTotalRateModifier(modifier)) {
+                throw std::invalid_argument(
+                    "SBML-Multi cannot represent BNGL reaction rule modifier '" +
+                    modifier + "'");
+            }
+        }
+        for (const auto& pattern : rule.getReactants()) {
+            if (pattern.find('%') != std::string::npos) {
+                throw std::invalid_argument(
+                    "SBML-Multi cannot represent BNGL local function scope labels "
+                    "in reaction rule pattern '" + pattern + "'");
+            }
+        }
+        for (const auto& pattern : rule.getProducts()) {
+            if (pattern.find('%') != std::string::npos) {
+                throw std::invalid_argument(
+                    "SBML-Multi cannot represent BNGL local function scope labels "
+                    "in reaction rule pattern '" + pattern + "'");
+            }
+        }
+        for (const auto& rate : rule.getRates()) {
+            rejectScopedObservableCalls(rate, observableNames);
+        }
+    }
 }
 
 } // namespace
@@ -1218,6 +1387,8 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
             "the writer emits authored rate expressions without converting them "
             "to the exported item/time basis");
     }
+    rejectUnsupportedMultiRuleFeatures(model);
+    SbmlWriter::ScopedSbmlTarget scopedTarget(options.level, options.version);
     std::ostringstream sbml;
 
     // SBML L3V1 header with Multi package namespace
@@ -1243,11 +1414,14 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
         }
         if (hasParameterizedFunctions) {
             const auto extraGlobals = computeParameterizedFunctionExtraGlobals(model);
+            const auto knownGlobals = collectKnownMultiGlobals(model);
             auto symbols = computeMultiSymbolIds(model);
             sbml << "    <listOfFunctionDefinitions>\n";
             for (const auto& func : model.getFunctions()) {
                 if (func.getArgs().empty()) continue;
                 auto localSymbols = symbols;
+                std::set<std::string> boundArgs(func.getArgs().begin(), func.getArgs().end());
+                std::unordered_set<std::string> usedBvars(func.getArgs().begin(), func.getArgs().end());
                 for (const auto& arg : func.getArgs()) {
                     localSymbols.compartments.erase(arg);
                     localSymbols.parameters.erase(arg);
@@ -1266,28 +1440,43 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
                 for (const auto& arg : func.getArgs()) {
                     sbml << "            <bvar><ci> " << escapeXml(arg) << " </ci></bvar>\n";
                 }
+                std::unordered_map<std::string, std::string> extraBvarIds;
                 if (hasExtra) {
                     for (const auto& globalName : extraIt->second) {
                         std::string bvarId = globalName == "time" ? "__bng_time" : globalName;
                         if (globalName != "time") {
-                            if (const auto it = localSymbols.parameters.find(globalName);
-                                it != localSymbols.parameters.end()) {
+                            if (const auto it = symbols.parameters.find(globalName);
+                                it != symbols.parameters.end()) {
                                 bvarId = it->second;
-                            } else if (const auto it = localSymbols.observables.find(globalName);
-                                       it != localSymbols.observables.end()) {
+                            } else if (const auto it = symbols.observables.find(globalName);
+                                       it != symbols.observables.end()) {
                                 bvarId = it->second;
-                            } else if (const auto it = localSymbols.functions.find(globalName);
-                                       it != localSymbols.functions.end()) {
+                            } else if (const auto it = symbols.functions.find(globalName);
+                                       it != symbols.functions.end()) {
                                 bvarId = it->second;
-                            } else if (const auto it = localSymbols.compartments.find(globalName);
-                                       it != localSymbols.compartments.end()) {
+                            } else if (const auto it = symbols.compartments.find(globalName);
+                                       it != symbols.compartments.end()) {
                                 bvarId = it->second;
                             }
+                        }
+                        if (usedBvars.count(bvarId) != 0) {
+                            const std::string base = "__bng_global_" + makeValidSBMLId(globalName);
+                            bvarId = base;
+                            std::size_t suffix = 2;
+                            while (usedBvars.count(bvarId) != 0 || knownGlobals.count(bvarId) != 0) {
+                                bvarId = base + "_" + std::to_string(suffix++);
+                            }
+                        }
+                        usedBvars.insert(bvarId);
+                        extraBvarIds.emplace(globalName, bvarId);
+                        if (globalName != "time" && boundArgs.count(globalName) == 0) {
+                            localSymbols.parameters[globalName] = bvarId;
                         }
                         sbml << "            <bvar><ci> " << escapeXml(bvarId) << " </ci></bvar>\n";
                     }
                 }
-                const auto bodyExpr = rewriteMultiExprCalls(func.getExpression(), extraGlobals, true);
+                const auto bodyExpr = rewriteMultiExprCalls(
+                    func.getExpression(), extraGlobals, true, extraBvarIds, boundArgs, knownGlobals);
                 sbml << SbmlWriter::exprToMathML(bodyExpr, "            ", localSymbols)
                      << "          </lambda>\n"
                      << "        </math>\n"
@@ -1309,13 +1498,13 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
     sbml << writeCompartments(model, compiled);
 
     // Parameters
-    sbml << writeParameters(model, compiled);
+    sbml << writeParameters(model, compiled, options.algebraicRules);
 
     // Seed species with multi:speciesType references
     sbml << writeSeedSpecies(model, compiled);
 
-    // Observable projections as Core assignment rules
-    sbml << writeObservableRules(model);
+    // Observable projections as Core assignment rules (plus algebraic rules)
+    sbml << writeObservableRules(model, options.algebraicRules);
 
     // Reaction rules with pattern matching
     sbml << writeReactionRules(model);
@@ -1329,6 +1518,7 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
 std::string SbmlMultiWriter::writeCompartments(
     const ast::Model& model, const compile::CompiledModel& compiled) {
     std::ostringstream sbml;
+    sbml << std::setprecision(17);
     const auto symbols = computeMultiSymbolIds(model);
     const auto compartmentId = [&](const std::string& name) -> std::string {
         if (const auto it = symbols.compartments.find(name);
@@ -1671,10 +1861,14 @@ std::string SbmlMultiWriter::writeSpeciesTypes(const ast::Model& model) {
 }
 
 std::string SbmlMultiWriter::writeParameters(
-    const ast::Model& model, const compile::CompiledModel& compiled) {
+    const ast::Model& model, const compile::CompiledModel& compiled,
+    const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
+    const auto algebraicResidualFns =
+        SbmlWriter::collectAlgebraicResidualFunctionNames(model, algebraicRules);
     bool hasZeroArgFunctions = false;
     for (const auto& func : model.getFunctions()) {
         if (func.getArgs().empty() &&
+            algebraicResidualFns.count(func.getName()) == 0 &&
             !expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             hasZeroArgFunctions = true;
             break;
@@ -1713,6 +1907,7 @@ std::string SbmlMultiWriter::writeParameters(
     // assignmentRules (matching SbmlWriter).
     for (const auto& func : model.getFunctions()) {
         if (!func.getArgs().empty() ||
+            algebraicResidualFns.count(func.getName()) != 0 ||
             expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             continue;
         }
@@ -1886,10 +2081,15 @@ std::string SbmlMultiWriter::writeSeedSpecies(
     return sbml.str();
 }
 
-std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
+std::string SbmlMultiWriter::writeObservableRules(
+    const ast::Model& model,
+    const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
+    const auto algebraicResidualFns =
+        SbmlWriter::collectAlgebraicResidualFunctionNames(model, algebraicRules);
     bool hasZeroArgFunctions = false;
     for (const auto& func : model.getFunctions()) {
         if (func.getArgs().empty() &&
+            algebraicResidualFns.count(func.getName()) == 0 &&
             !expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             hasZeroArgFunctions = true;
             break;
@@ -1907,7 +2107,8 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
             return model.getParameters().isTimeDependent(param.getName());
         });
     if (model.getObservables().empty() && !hasZeroArgFunctions &&
-        !hasDynamicCompartment && !hasTimeDependentParam) {
+        !hasDynamicCompartment && !hasTimeDependentParam &&
+        algebraicRules.empty()) {
         return {};
     }
     auto symbols = computeMultiSymbolIds(model);
@@ -1920,6 +2121,7 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
     };
     const auto extraGlobals = computeParameterizedFunctionExtraGlobals(model);
     std::ostringstream sbml;
+    sbml << std::setprecision(17);
     sbml << "    <listOfRules>\n";
     for (const auto& comp : model.getCompartments()) {
         if (!NetWriter::isDynamicCompartment(comp, model) ||
@@ -1980,6 +2182,7 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
     }
     for (const auto& func : model.getFunctions()) {
         if (!func.getArgs().empty() ||
+            algebraicResidualFns.count(func.getName()) != 0 ||
             expressionContainsImplicitSaturatingMacroMulti(func.getExpression(), model)) {
             continue;
         }
@@ -1992,6 +2195,25 @@ std::string SbmlMultiWriter::writeObservableRules(const ast::Model& model) {
              << SbmlWriter::exprToMathML(expr, "          ", symbols)
              << "        </math>\n"
              << "      </assignmentRule>\n";
+    }
+    if (!algebraicRules.empty()) {
+        auto algSymbols = symbols;
+        for (std::size_t index = 0; index < model.getObservables().size(); ++index) {
+            const auto& terms = species.terms[index];
+            if (terms.size() == 1 && terms.front().weight == 1) {
+                algSymbols.observableSpecies[model.getObservables()[index].getName()] =
+                    terms.front().speciesId;
+            }
+        }
+        for (const auto& expanded :
+             SbmlWriter::expandAlgebraicResiduals(model, algebraicRules)) {
+            const auto expr = rewriteMultiExprCalls(expanded, extraGlobals, false);
+            sbml << "      <algebraicRule>\n"
+                 << "        <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n"
+                 << SbmlWriter::exprToMathML(expr, "          ", algSymbols, /*preferSpecies=*/true)
+                 << "        </math>\n"
+                 << "      </algebraicRule>\n";
+        }
     }
     sbml << "    </listOfRules>\n";
     return sbml.str();
@@ -2109,6 +2331,24 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
             }();
             const bool multiplyVolume = !volumeId.empty() && volume.exponent > 0;
             const bool divideVolume = !volumeId.empty() && volume.exponent < 0;
+            const double npq = resolveMultiNumberPerQuantityUnit(model);
+            const auto emitVolumeDivisor = [&](int divExp) {
+                if (npq != 1.0) {
+                    if (divExp == 1) {
+                        sbml << "              <apply><times/><cn> " << std::setprecision(17)
+                             << npq << " </cn><ci>" << volumeId << "</ci></apply>\n";
+                    } else {
+                        sbml << "              <apply><power/><apply><times/><cn> "
+                             << std::setprecision(17) << npq << " </cn><ci>" << volumeId
+                             << "</ci></apply><cn>" << divExp << "</cn></apply>\n";
+                    }
+                } else if (divExp == 1) {
+                    sbml << "              <ci>" << volumeId << "</ci>\n";
+                } else {
+                    sbml << "              <apply><power/><ci>" << volumeId
+                         << "</ci><cn>" << divExp << "</cn></apply>\n";
+                }
+            };
             const auto& rawRuleRate = rule.getRates()[rateIndex];
             if (!absolute && expressionContainsAnySaturatingMacroMulti(rawRuleRate, model)) {
                 std::vector<std::size_t> dummyReactants(reactantIds.size());
@@ -2147,13 +2387,7 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
                     sbml << "            </apply>\n";
                 }
                 if (divideVolume) {
-                    const int divExp = -volume.exponent;
-                    if (divExp == 1) {
-                        sbml << "              <ci>" << volumeId << "</ci>\n";
-                    } else {
-                        sbml << "              <apply><power/><ci>" << volumeId
-                             << "</ci><cn>" << divExp << "</cn></apply>\n";
-                    }
+                    emitVolumeDivisor(-volume.exponent);
                     sbml << "            </apply>\n";
                 }
             } else {
@@ -2181,13 +2415,7 @@ std::string SbmlMultiWriter::writeReactionRules(const ast::Model& model) {
                     sbml << "            </apply>\n";
                 }
                 if (divideVolume) {
-                    const int divExp = -volume.exponent;
-                    if (divExp == 1) {
-                        sbml << "              <ci>" << volumeId << "</ci>\n";
-                    } else {
-                        sbml << "              <apply><power/><ci>" << volumeId
-                             << "</ci><cn>" << divExp << "</cn></apply>\n";
-                    }
+                    emitVolumeDivisor(-volume.exponent);
                     sbml << "            </apply>\n";
                 }
             }

@@ -47,9 +47,10 @@ py::array_t<T> as_array(const std::vector<T>& values) {
 BNG_EXPORT void bind_jax_ssa(py::module_& m) {
     m.def(
         "jax_ssa_flatten",
-        [](const bng::ast::Model& model, const GeneratedNetwork& network) {
+        [](const bng::ast::Model& model, const GeneratedNetwork& network, bool float64) {
             FlattenedReactionNetwork flat =
-                FlattenedReactionNetwork::fromModelAndNetwork(model, network);
+                FlattenedReactionNetwork::fromModelAndNetwork(
+                    model, network, /*requireNormalFloat32Rates=*/!float64);
 
             if (flat.hasFunctional) {
                 throw std::runtime_error(
@@ -70,7 +71,11 @@ BNG_EXPORT void bind_jax_ssa(py::module_& m) {
             out["num_reactions"] = flat.numReactions;
             out["num_observables"] = flat.numObservables;
             out["initial_species"] = as_array(flat.initialSpecies);
-            out["rate_constants"] = as_array(flat.rateConstants);
+            if (float64) {
+                out["rate_constants"] = as_array(flat.rateConstantsF64);
+            } else {
+                out["rate_constants"] = as_array(flat.rateConstants);
+            }
             out["reactant_offsets"] = as_array(flat.reactantOffsets);
             out["reactant_species"] = as_array(flat.reactantSpecies);
             out["reactant_stoich_offsets"] = as_array(flat.reactantStoichOffsets);
@@ -89,7 +94,7 @@ BNG_EXPORT void bind_jax_ssa(py::module_& m) {
             out["observable_names"] = names;
             return out;
         },
-        py::arg("model"), py::arg("network"),
+        py::arg("model"), py::arg("network"), py::arg("float64") = false,
         "Flatten a generated network into the CSR arrays the direct batched-SSA "
         "kernels consume (the same structure the Metal/CUDA backends use). "
         "Raises on models the direct method cannot reproduce exactly.");

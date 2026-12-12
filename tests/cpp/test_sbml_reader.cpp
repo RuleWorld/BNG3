@@ -310,3 +310,85 @@ TEST_CASE("SBML readFile preserves observable trajectories", "[SbmlReader][Actio
     output.close();
     std::filesystem::remove_all(directory);
 }
+
+TEST_CASE("SBML reader substitutes stripped concentration reactant inside compound denominator",
+          "[SbmlReader]") {
+    const auto path = std::filesystem::temp_directory_path() /
+        "bng3_sbml_poststrip_conc_test.xml";
+    {
+        std::ofstream out(path);
+        out << R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="poststrip">
+    <listOfCompartments><compartment id="cell" size="2" constant="true"/></listOfCompartments>
+    <listOfSpecies>
+      <species id="S1" compartment="cell" initialConcentration="5" hasOnlySubstanceUnits="false"
+               boundaryCondition="false" constant="false" name="A()"/>
+    </listOfSpecies>
+    <listOfParameters>
+      <parameter id="vmax" value="1" constant="true"/>
+      <parameter id="km" value="2" constant="true"/>
+    </listOfParameters>
+    <listOfReactions>
+      <reaction id="R1" reversible="false">
+        <listOfReactants><speciesReference species="S1" stoichiometry="1" constant="true"/></listOfReactants>
+        <listOfProducts/>
+        <kineticLaw><math xmlns="http://www.w3.org/1998/Math/MathML">
+          <apply><times/>
+            <apply><divide/>
+              <ci>vmax</ci>
+              <apply><plus/><ci>km</ci><ci>S1</ci></apply>
+            </apply>
+            <ci>S1</ci>
+          </apply>
+        </math></kineticLaw>
+      </reaction>
+    </listOfReactions>
+  </model>
+</sbml>)xml";
+    }
+    const auto parsed = bng::io::SbmlReader::parse(path);
+    std::filesystem::remove(path);
+
+    INFO("SbmlReader error: " << parsed.error);
+    REQUIRE(parsed.success);
+    REQUIRE(parsed.reactions.size() == 1);
+    const std::string& rate = parsed.reactions.front();
+    CHECK(rate.find("S1") != std::string::npos);
+    CHECK(rate.find("/2)") != std::string::npos);
+}
+
+TEST_CASE("SBML reader rejects invalid SIds and trailing parameter garbage",
+          "[SbmlReader][security]") {
+    const auto badSidPath = std::filesystem::temp_directory_path() /
+        "bng3_sbml_bad_sid_test.xml";
+    {
+        std::ofstream out(badSidPath);
+        out << R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="bad_sid">
+    <listOfCompartments><compartment id="1bad" size="1" constant="true"/></listOfCompartments>
+  </model>
+</sbml>)xml";
+    }
+    const auto badSidRes = bng::io::SbmlReader::parse(badSidPath);
+    std::filesystem::remove(badSidPath);
+    CHECK_FALSE(badSidRes.success);
+    CHECK(badSidRes.error.find("invalid SId") != std::string::npos);
+
+    const auto badParamPath = std::filesystem::temp_directory_path() /
+        "bng3_sbml_bad_param_test.xml";
+    {
+        std::ofstream out(badParamPath);
+        out << R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="bad_param">
+    <listOfParameters><parameter id="k" value="1.5abc" constant="true"/></listOfParameters>
+  </model>
+</sbml>)xml";
+    }
+    const auto badParamRes = bng::io::SbmlReader::parse(badParamPath);
+    std::filesystem::remove(badParamPath);
+    CHECK_FALSE(badParamRes.success);
+    CHECK(badParamRes.error.find("invalid numeric value") != std::string::npos);
+}

@@ -121,6 +121,82 @@ bool hasBoundConstraintOnStateCenter(const BNGcore::Node& componentNode) {
     return false;
 }
 
+bool hasUnboundConstraintOnStateCenter(const BNGcore::Node& componentNode) {
+    for (auto edge = componentNode.edges_out_begin();
+         edge != componentNode.edges_out_end(); ++edge) {
+        if (!isBondNode(**edge)) continue;
+        const std::string bondState = (*edge)->get_state().get_BNG2_string();
+        if (bondState == "!-") return true;
+    }
+    return false;
+}
+
+bool graphHasBoundSite(const BNGcore::PatternGraph& graph,
+                       const std::string& molType,
+                       const std::string& compName) {
+    for (auto node = graph.begin(); node != graph.end(); ++node) {
+        if (!isMoleculeNode(**node)) continue;
+        if ((*node)->get_type().get_type_name() != molType) continue;
+        for (auto edge = (*node)->edges_out_begin(); edge != (*node)->edges_out_end(); ++edge) {
+            if (!isComponentNode(**edge)) continue;
+            if ((*edge)->get_type().get_type_name() != compName) continue;
+            for (auto bond = (*edge)->edges_out_begin(); bond != (*edge)->edges_out_end(); ++bond) {
+                if (!isBondNode(**bond)) continue;
+                const std::string bondState = (*bond)->get_state().get_BNG2_string();
+                if (bondState != "!-" && bondState != "!?") return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool modelHasBoundSite(const ast::Model& model,
+                       const std::string& molType,
+                       const std::string& compName) {
+    for (const auto& seed : model.getSeedSpecies()) {
+        if (graphHasBoundSite(seed.getGraph(), molType, compName)) return true;
+    }
+    for (const auto& rule : model.getReactionRules()) {
+        for (const auto& pat : rule.getReactantPatterns()) {
+            if (graphHasBoundSite(pat.getGraph(), molType, compName)) return true;
+        }
+        for (const auto& pat : rule.getProductPatterns()) {
+            if (graphHasBoundSite(pat.getGraph(), molType, compName)) return true;
+        }
+    }
+    return false;
+}
+
+bool transitionStateCenterIsUnbound(const ast::ReactionRule& transition) {
+    const auto& ops = transition.getOperations();
+    if (ops.size() != 1 || ops.front().type != ast::ReactionRule::TransformOp::Type::ChangeState) {
+        return false;
+    }
+    const auto& op = ops.front();
+    const auto& reactants = transition.getReactantPatterns();
+    if (op.source.patternIndex >= reactants.size()) return false;
+    const auto molecules = flattenMolecules(reactants[op.source.patternIndex].getGraph());
+    if (op.source.moleculeIndex >= molecules.size()) return false;
+    const auto& mol = molecules[op.source.moleculeIndex];
+    if (op.source.componentIndex >= mol.components.size()) return false;
+    return hasUnboundConstraintOnStateCenter(*mol.components[op.source.componentIndex].node);
+}
+
+bool findMappedProductComponent(
+    const ast::ReactionRule& transition,
+    const ast::ReactionRule::ComponentRef& reactantRef,
+    ast::ReactionRule::ComponentRef& productRef) {
+    for (const auto& [prod, reac] : transition.getComponentMappings()) {
+        if (reac.patternIndex == reactantRef.patternIndex &&
+            reac.moleculeIndex == reactantRef.moleculeIndex &&
+            reac.componentIndex == reactantRef.componentIndex) {
+            productRef = prod;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool patternListHasCompartment(const std::vector<ast::SpeciesGraph>& patterns) {
     for (const auto& pat : patterns) {
         if (!pat.getCompartment().empty()) return true;
@@ -151,24 +227,34 @@ bool validateUnconditionalBarrierTransition(
         return false;
     }
 
-    std::size_t totalMolecules = 0;
+    std::size_t totalReactantMolecules = 0;
     std::vector<std::vector<FlatMolecule>> flatReactants;
     flatReactants.reserve(reactants.size());
     for (const auto& reactant : reactants) {
         auto molecules = flattenMolecules(reactant.getGraph());
-        totalMolecules += molecules.size();
+        totalReactantMolecules += molecules.size();
         flatReactants.push_back(std::move(molecules));
+    }
+
+    std::size_t totalProductMolecules = 0;
+    std::vector<std::vector<FlatMolecule>> flatProducts;
+    flatProducts.reserve(products.size());
+    for (const auto& product : products) {
+        auto molecules = flattenMolecules(product.getGraph());
+        totalProductMolecules += molecules.size();
+        flatProducts.push_back(std::move(molecules));
     }
 
     using Type = ast::ReactionRule::TransformOp::Type;
     switch (operation.type) {
     case Type::ChangeState: {
-        if (totalMolecules != 1) {
+        if (totalReactantMolecules != 1 || totalProductMolecules != 1) {
             diagnostic = "barrier state transition with extra context molecules is not supported";
             return false;
         }
         const auto& molecule =
             flatReactants[operation.source.patternIndex][operation.source.moleculeIndex];
+        bool reactantCenterUnbound = false;
         for (std::size_t ci = 0; ci < molecule.components.size(); ++ci) {
             const auto& comp = molecule.components[ci];
             if (ci == operation.source.componentIndex) {
@@ -177,12 +263,41 @@ bool validateUnconditionalBarrierTransition(
                                  molecule.name + "." + comp.name + "' is not supported";
                     return false;
                 }
+                reactantCenterUnbound = hasUnboundConstraintOnStateCenter(*comp.node);
                 continue;
             }
             if (hasConcreteStateConstraint(*comp.node) ||
                 hasNonWildcardBondConstraint(*comp.node)) {
                 diagnostic = "barrier pattern with context constraint on '" +
                              molecule.name + "." + comp.name + "' is not supported";
+                return false;
+            }
+        }
+
+        ast::ReactionRule::ComponentRef prodCenter;
+        if (!findMappedProductComponent(transition, operation.source, prodCenter) ||
+            prodCenter.patternIndex >= flatProducts.size() ||
+            prodCenter.moleculeIndex >= flatProducts[prodCenter.patternIndex].size()) {
+            diagnostic = "barrier state transition product center could not be mapped";
+            return false;
+        }
+        const auto& prodMolecule =
+            flatProducts[prodCenter.patternIndex][prodCenter.moleculeIndex];
+        for (std::size_t ci = 0; ci < prodMolecule.components.size(); ++ci) {
+            const auto& comp = prodMolecule.components[ci];
+            if (ci == prodCenter.componentIndex) {
+                if (hasBoundConstraintOnStateCenter(*comp.node) ||
+                    hasUnboundConstraintOnStateCenter(*comp.node) != reactantCenterUnbound) {
+                    diagnostic = "barrier state transition with bond constraint on '" +
+                                 prodMolecule.name + "." + comp.name + "' is not supported";
+                    return false;
+                }
+                continue;
+            }
+            if (hasConcreteStateConstraint(*comp.node) ||
+                hasNonWildcardBondConstraint(*comp.node)) {
+                diagnostic = "barrier pattern with context constraint on '" +
+                             prodMolecule.name + "." + comp.name + "' is not supported";
                 return false;
             }
         }
@@ -199,7 +314,8 @@ bool validateUnconditionalBarrierTransition(
             return false;
         }
         const std::size_t expectedMolecules = 2;
-        if (totalMolecules != expectedMolecules) {
+        if (totalReactantMolecules != expectedMolecules ||
+            totalProductMolecules != expectedMolecules) {
             diagnostic = "barrier bond transition with extra context molecules is not supported";
             return false;
         }
@@ -214,6 +330,41 @@ bool validateUnconditionalBarrierTransition(
                         (pi == operation.partner.patternIndex &&
                          mi == operation.partner.moleculeIndex &&
                          ci == operation.partner.componentIndex);
+                    const auto& comp = molecule.components[ci];
+                    if (isCenter) {
+                        if (hasConcreteStateConstraint(*comp.node)) {
+                            diagnostic = "barrier bond transition with state constraint on '" +
+                                         molecule.name + "." + comp.name + "' is not supported";
+                            return false;
+                        }
+                    } else if (hasConcreteStateConstraint(*comp.node) ||
+                               hasNonWildcardBondConstraint(*comp.node)) {
+                        diagnostic = "barrier pattern with context constraint on '" +
+                                     molecule.name + "." + comp.name + "' is not supported";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        ast::ReactionRule::ComponentRef prodSource;
+        ast::ReactionRule::ComponentRef prodPartner;
+        if (!findMappedProductComponent(transition, operation.source, prodSource) ||
+            !findMappedProductComponent(transition, operation.partner, prodPartner)) {
+            diagnostic = "barrier bond transition product center could not be mapped";
+            return false;
+        }
+        for (std::size_t pi = 0; pi < flatProducts.size(); ++pi) {
+            for (std::size_t mi = 0; mi < flatProducts[pi].size(); ++mi) {
+                const auto& molecule = flatProducts[pi][mi];
+                for (std::size_t ci = 0; ci < molecule.components.size(); ++ci) {
+                    const bool isCenter =
+                        (pi == prodSource.patternIndex &&
+                         mi == prodSource.moleculeIndex &&
+                         ci == prodSource.componentIndex) ||
+                        (pi == prodPartner.patternIndex &&
+                         mi == prodPartner.moleculeIndex &&
+                         ci == prodPartner.componentIndex);
                     const auto& comp = molecule.components[ci];
                     if (isCenter) {
                         if (hasConcreteStateConstraint(*comp.node)) {
@@ -343,6 +494,19 @@ bool buildBarrierTable(
             diagnostics.push_back("barrier pattern '" + label + "': " + diagnostic);
             ok = false;
             continue;
+        }
+        if (key.kind == ReactionCenterKind::StateChange &&
+            transitionStateCenterIsUnbound(pattern.transition())) {
+            const std::string compName =
+                key.firstName.substr(0, key.firstName.find('~'));
+            if (modelHasBoundSite(model, key.firstType, compName)) {
+                diagnostics.push_back(
+                    "barrier pattern '" + label +
+                    "': barrier state transition with bond constraint on '" +
+                    key.firstType + "." + compName + "' is not supported");
+                ok = false;
+                continue;
+            }
         }
 
         double barrier = 0.0;

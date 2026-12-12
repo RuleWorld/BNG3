@@ -12,6 +12,18 @@
 using namespace std;
 using namespace NFcore;
 
+namespace {
+void validateDorRateFactor(const string &rxnName, double value) {
+	if (!std::isfinite(value) || value < 0.0) {
+		throw std::domain_error(
+			"NFsim local function reaction '" + rxnName +
+			"' produced a negative or non-finite propensity factor (here " +
+			std::to_string(value) +
+			"); reaction propensities must be finite and non-negative");
+	}
+}
+} // namespace
+
 
 //should also accept list of local functions and list of PointerNames for each of the functions...
 DORRxnClass::DORRxnClass(
@@ -729,6 +741,7 @@ double DORRxnClass::evaluateLocalFunctions(MappingSet *ms)
 	endloop:
 	delete [] reactantCounts;
 	//cout<<"\t\t\t\t\t"<<"composite function value="<<value<<endl;
+	validateDorRateFactor(name, value);
 
 	return value;
 
@@ -1119,6 +1132,11 @@ EnergyRxnClass::EnergyRxnClass(
 			     << name << endl;
 			throw std::runtime_error("NFsim runtime error in NFreactions/reactions/DORreaction.cpp:1060");
 		}
+		if (weightedType->isEquivalentComponent(condition.compName)) {
+			throw std::runtime_error(
+				"Compact EnergyRxnClass cannot bind unexpanded equivalent component '" +
+				condition.compName + "' on " + weightedType->getName() + " for " + name);
+		}
 		int componentIndex = weightedType->getCompIndexFromName(condition.compName);
 		if (componentIndex < 0) {
 			cerr << "Compact energy reaction context component is not present in "
@@ -1309,39 +1327,45 @@ void EnergyRxnClass::resetBaseRateFromSystemParamter()
 	bool changed = false;
 	if (phiExpression) {
 		const double newPhi = phiExpression();
-		if (std::isfinite(newPhi)) {
-			phi = newPhi;
-			changed = true;
+		if (!std::isfinite(newPhi)) {
+			throw std::runtime_error("NFsim Arrhenius phi must remain finite: " + name);
 		}
+		phi = newPhi;
+		changed = true;
 	}
 	EnergyFunction *ef = (system != 0) ? system->getEnergyFunction() : 0;
 	if (ef != 0 && barrierExpression) {
 		const double newBarrier = barrierExpression(ef);
-		if (std::isfinite(newBarrier) && newBarrier != barrierEnergy) {
+		if (!std::isfinite(newBarrier)) {
+			throw std::runtime_error("NFsim Arrhenius barrier must remain finite: " + name);
+		}
+		if (newBarrier != barrierEnergy) {
 			barrierEnergy = newBarrier;
 			changed = true;
 		}
 	}
 	if (ea0Expression || barrierExpression) {
 		const double newEa0 = ea0Expression ? ea0Expression() : staticEa0;
-		if (std::isfinite(newEa0)) {
-			double updatedBaseRate = std::exp(-(newEa0 + barrierEnergy) / RT);
-			if (!this->totalRateFlag) {
-				if (transformationSet->usingSymmetryFactor()) {
-					updatedBaseRate *= transformationSet->getSymmetryFactor();
-				} else if (isDimerStyle) {
-					updatedBaseRate *= 0.5;
-				}
-			}
-			if (reactantVolumeScaling && n_reactants > 0) {
-				reactantUnscaledBaseRate = updatedBaseRate;
-				updatedBaseRate *= reactantVolumeConversionFactor;
-			}
-			if (std::isfinite(updatedBaseRate) && updatedBaseRate >= 0.0) {
-				this->baseRate = updatedBaseRate;
-				changed = true;
+		if (!std::isfinite(newEa0)) {
+			throw std::runtime_error("NFsim Arrhenius activation energy must remain finite: " + name);
+		}
+		double updatedBaseRate = std::exp(-(newEa0 + barrierEnergy) / RT);
+		if (!this->totalRateFlag) {
+			if (transformationSet->usingSymmetryFactor()) {
+				updatedBaseRate *= transformationSet->getSymmetryFactor();
+			} else if (isDimerStyle) {
+				updatedBaseRate *= 0.5;
 			}
 		}
+		if (reactantVolumeScaling && n_reactants > 0) {
+			reactantUnscaledBaseRate = updatedBaseRate;
+			updatedBaseRate *= reactantVolumeConversionFactor;
+		}
+		if (!std::isfinite(updatedBaseRate) || updatedBaseRate < 0.0) {
+			throw std::runtime_error("NFsim Arrhenius base rate must remain finite and nonnegative: " + name);
+		}
+		this->baseRate = updatedBaseRate;
+		changed = true;
 	}
 	if (ef != 0) {
 		if (!basePatternIndices.empty()) {
@@ -2193,7 +2217,7 @@ DOR2RxnClass::DOR2RxnClass(
 	// DOR reactant2
 	//Array to double check that we have used all pointer references we have created
 	bool *hasMatched2 = new bool [transformationSet->getNumOfTransformations(DORreactantIndex2)];
-	for (int i=0; i<transformationSet->getNumOfTransformations(DORreactantIndex1); i++) hasMatched2[i]=false;
+	for (int i=0; i<transformationSet->getNumOfTransformations(DORreactantIndex2); i++) hasMatched2[i]=false;
 
 	//make sure that we have the right number of functions and argument names
 	if((unsigned)function2->getNumOfArgs()!=lfArgumentPointerNameList2.size()) {
@@ -2596,6 +2620,7 @@ double DOR2RxnClass::evaluateLocalFunctions1(MappingSet *ms)
 	//cout << "return value=" << value << endl;
 
 	delete [] reactantCounts;
+	validateDorRateFactor(name, value);
 	return value;
 }
 
@@ -2623,6 +2648,7 @@ double DOR2RxnClass::evaluateLocalFunctions2(MappingSet *ms)
 	//cout << "return value=" << value << endl;
 
 	delete [] reactantCounts;
+	validateDorRateFactor(name, value);
 	return value;
 }
 

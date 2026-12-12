@@ -56,7 +56,13 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .math_builtins import evaluate_math_builtin, format_number
-from .types import SBMLModel, SBMLReaction, SBMLSpecies, standardize_name
+from .types import (
+    SBMLModel,
+    SBMLReaction,
+    SBMLSpecies,
+    is_ghost_empty_set,
+    standardize_name,
+)
 from .helpers import clone_ast
 
 
@@ -99,14 +105,16 @@ def lower_fast_reactions(model: SBMLModel) -> Dict[str, FastReactionOutcome]:
         return {}
     outcomes: Dict[str, FastReactionOutcome] = {}
     reduced: List[str] = []
-    shared = _shared_fast_species(fast)
+    shared = _shared_fast_species(fast, model)
 
     # First attempt coupled reversible linear fast subsystems (connected
     # components of >= 2 fast reactions sharing species).
     handled_coupled: set[str] = set()
     if shared:
-        for component in _fast_reaction_components(fast):
+        for component in _fast_reaction_components(fast, model):
             if len(component) < 2:
+                continue
+            if any(_reaction_id_is_referenced(model, rxn.id) for rxn in component):
                 continue
             coupled_outcomes = _reduce_coupled_linear_fast_component(model, component)
             if coupled_outcomes is not None:
@@ -132,13 +140,14 @@ def lower_fast_reactions(model: SBMLModel) -> Dict[str, FastReactionOutcome]:
 
 def _fast_reaction_components(
     fast: Sequence[SBMLReaction],
+    model: Optional[SBMLModel] = None,
 ) -> List[List[SBMLReaction]]:
     """Partition fast reactions into connected components by shared species."""
 
     by_id = {reaction.id: reaction for reaction in fast}
     species_to_rxns: Dict[str, List[str]] = {}
     for reaction in fast:
-        for sid in _reaction_species_ids(reaction):
+        for sid in _reaction_species_ids(reaction, model):
             species_to_rxns.setdefault(sid, []).append(reaction.id)
     visited: set[str] = set()
     components: List[List[SBMLReaction]] = []
@@ -151,7 +160,7 @@ def _fast_reaction_components(
         while queue:
             current = queue.pop(0)
             comp_ids.append(current)
-            for sid in _reaction_species_ids(by_id[current]):
+            for sid in _reaction_species_ids(by_id[current], model):
                 for neighbor in species_to_rxns.get(sid, ()):
                     if neighbor not in visited:
                         visited.add(neighbor)
@@ -160,7 +169,10 @@ def _fast_reaction_components(
     return components
 
 
-def _shared_fast_species(fast: Sequence[SBMLReaction]) -> Dict[str, List[str]]:
+def _shared_fast_species(
+    fast: Sequence[SBMLReaction],
+    model: Optional[SBMLModel] = None,
+) -> Dict[str, List[str]]:
     """Return the species more than one fast reaction converts.
 
     Two fast reactions that share a species describe one fast subsystem, and
@@ -170,7 +182,7 @@ def _shared_fast_species(fast: Sequence[SBMLReaction]) -> Dict[str, List[str]]:
 
     owners: Dict[str, List[str]] = {}
     for reaction in fast:
-        for identifier in _reaction_species_ids(reaction):
+        for identifier in _reaction_species_ids(reaction, model):
             owners.setdefault(identifier, []).append(reaction.id)
     return {
         identifier: reactions
@@ -179,12 +191,69 @@ def _shared_fast_species(fast: Sequence[SBMLReaction]) -> Dict[str, List[str]]:
     }
 
 
-def _reaction_species_ids(reaction: SBMLReaction) -> Tuple[str, ...]:
+def _reaction_species_ids(
+    reaction: SBMLReaction, model: Optional[SBMLModel] = None
+) -> Tuple[str, ...]:
     return tuple(
         reference.species
         for reference in [*reaction.reactants, *reaction.products]
-        if reference.species and reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     )
+
+
+def _reaction_id_is_referenced(model: SBMLModel, reaction_id: str) -> bool:
+    """Return True when *reaction_id* appears as a symbol in model math."""
+    rid = str(reaction_id or "").strip()
+    if not rid:
+        return False
+    pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(rid)}(?![A-Za-z0-9_])(?!\s*\()")
+    for rule in model.rules:
+        if rule.math and pattern.search(str(rule.math)):
+            return True
+    for assignment in model.initial_assignments:
+        if assignment.math and pattern.search(str(assignment.math)):
+            return True
+    for event in model.events:
+        for expr in (event.trigger, event.delay, event.priority):
+            if expr and pattern.search(str(expr)):
+                return True
+        for assign in event.assignments:
+            expr = (
+                assign.get("math", "")
+                if isinstance(assign, Mapping)
+                else getattr(assign, "math", "")
+            )
+            if expr and pattern.search(str(expr)):
+                return True
+    for fn in model.function_definitions.values():
+        args = {str(arg) for arg in (getattr(fn, "arguments", None) or ())}
+        if rid in args:
+            continue
+        expr = str(getattr(fn, "math", "") or "")
+        if expr and pattern.search(expr):
+            return True
+    for other in model.reactions.values():
+        if other.id == rid:
+            continue
+        law = other.kinetic_law
+        local_params = (
+            law.get("localParameters", [])
+            if isinstance(law, Mapping)
+            else getattr(law, "local_parameters", [])
+        ) or ()
+        local_ids = {
+            str(p.get("id", "") if isinstance(p, Mapping) else getattr(p, "id", ""))
+            for p in local_params
+        }
+        if rid not in local_ids:
+            math_text = _kinetic_law_math(other)
+            if math_text and pattern.search(math_text):
+                return True
+        for ref in (*other.reactants, *other.products):
+            smath = str(getattr(ref, "stoichiometry_math", "") or "")
+            if smath and pattern.search(smath):
+                return True
+    return False
 
 
 def _reduce_fast_reaction(
@@ -197,22 +266,26 @@ def _reduce_fast_reaction(
     def refuse(reason: str) -> FastReactionOutcome:
         return FastReactionOutcome(reaction.id, False, reason=reason)
 
+    if _reaction_id_is_referenced(model, reaction.id):
+        return refuse(
+            f'fast reaction "{reaction.id}" is referenced by id in a model expression'
+        )
     if reaction.multi_intra_species:
         return refuse("the fast reaction is an intra-species reaction")
     reactants = [
         reference
         for reference in reaction.reactants
-        if reference.species and reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     ]
     products = [
         reference
         for reference in reaction.products
-        if reference.species and reference.species != "EmptySet"
+        if not is_ghost_empty_set(reference.species, model)
     ]
     if (len(reactants) == 2 and len(products) == 1) or (
         len(reactants) == 1 and len(products) == 2
     ):
-        for identifier in _reaction_species_ids(reaction):
+        for identifier in _reaction_species_ids(reaction, model):
             owners = shared.get(identifier)
             if owners:
                 others = ", ".join(f'"{owner}"' for owner in owners)
@@ -228,7 +301,7 @@ def _reduce_fast_reaction(
             model, reaction, products, reactants[0], dissociation=True
         )
     if len(reactants) == 2 and len(products) == 2:
-        for identifier in _reaction_species_ids(reaction):
+        for identifier in _reaction_species_ids(reaction, model):
             owners = shared.get(identifier)
             if owners:
                 others = ", ".join(f'"{owner}"' for owner in owners)
@@ -514,20 +587,31 @@ def _reduce_bimolecular_equilibrium(
             )
 
     # Reject initial pools outside the real, nonnegative equilibrium branch.
-    discriminant = (
-        pool_a0 + pool_b0 + equilibrium_constant
-    ) ** 2 - 4 * pool_a0 * pool_b0
-    if pool_a0 < 0 or pool_b0 < 0 or discriminant < 0:
+    sum_abk = pool_a0 + pool_b0 + equilibrium_constant
+    discriminant = (pool_a0 - pool_b0) ** 2 + equilibrium_constant * (
+        equilibrium_constant + 2.0 * (pool_a0 + pool_b0)
+    )
+    if (
+        pool_a0 < 0
+        or pool_b0 < 0
+        or not math.isfinite(discriminant)
+        or discriminant < 0
+    ):
         return refuse("the initial pools have no real nonnegative fast equilibrium")
-    c0 = (pool_a0 + pool_b0 + equilibrium_constant - math.sqrt(discriminant)) / 2
-    if c0 < 0 or c0 > min(pool_a0, pool_b0):
+    denom = sum_abk + math.sqrt(discriminant)
+    if not math.isfinite(denom) or denom <= 0:
+        return refuse("the initial fast equilibrium is outside the nonnegative branch")
+    c0 = (2.0 * pool_a0 * pool_b0) / denom
+    if not math.isfinite(c0) or c0 < 0 or c0 > min(pool_a0, pool_b0):
         return refuse("the initial fast equilibrium is outside the nonnegative branch")
 
     pool_a_expr, pool_b_expr = pool_a, pool_b
+    kd_text = format_number(equilibrium_constant)
     c_expr = (
-        f"(({pool_a_expr} + {pool_b_expr} + {format_number(equilibrium_constant)}) "
-        f"- sqrt(({pool_a_expr} + {pool_b_expr} + {format_number(equilibrium_constant)})^2 "
-        f"- 4 * {pool_a_expr} * {pool_b_expr})) / 2"
+        f"((2 * {pool_a_expr} * {pool_b_expr}) "
+        f"/ (({pool_a_expr} + {pool_b_expr} + {kd_text}) "
+        f"+ sqrt(({pool_a_expr} - {pool_b_expr})^2 "
+        f"+ ({kd_text}) * ({kd_text} + 2 * ({pool_a_expr} + {pool_b_expr})))))"
     )
     reconstructed = {
         a_species.id: f"{pool_a_expr} - {c_expr}",
@@ -669,9 +753,12 @@ def _reduce_homodimer_equilibrium(
         return refuse("the initial pool has no real nonnegative fast equilibrium")
 
     kd = equilibrium_constant
-    a0 = (-kd + math.sqrt(kd * kd + 8.0 * kd * pool0)) / 4.0
+    ratio = 8.0 * (pool0 / kd)
+    if not math.isfinite(ratio) or ratio < 0.0:
+        return refuse("the initial fast equilibrium is outside the nonnegative branch")
+    a0 = (2.0 * pool0) / (1.0 + math.sqrt(1.0 + ratio))
     c0 = (pool0 - a0) / 2.0
-    if a0 < -1e-12 or c0 < -1e-12:
+    if not math.isfinite(a0) or not math.isfinite(c0) or a0 < -1e-12 or c0 < -1e-12:
         return refuse("the initial fast equilibrium is outside the nonnegative branch")
     a0 = max(0.0, a0)
     c0 = max(0.0, c0)
@@ -706,7 +793,7 @@ def _reduce_homodimer_equilibrium(
             pool_rates.append(f"({format_number(symbol_scale * net)}) * ({rate})")
 
     kd_text = format_number(kd)
-    a_expr = f"((-({kd_text}) + sqrt(({kd_text})^2 + ({format_number(8.0 * kd)}) * {pool_name})) / 4)"
+    a_expr = f"((2 * {pool_name}) / (1 + sqrt(1 + (8 * {pool_name}) / ({kd_text}))))"
     c_expr = f"(({pool_name} - ({a_expr})) / 2)"
     _set_species_amount(
         model, a_species, a0 if a_species.has_only_substance_units else a0 * volume
@@ -887,12 +974,20 @@ def _reduce_bimolecular_exchange_equilibrium(
     else:
         quad_a = k_eq - 1.0
         quad_b = k_eq * (p0 + q0) + (r0 - p0)
-        disc = quad_b * quad_b - 4.0 * quad_a * k_eq * p0 * q0
-        if disc < -1e-12:
+        four_a_k = 4.0 * quad_a * k_eq
+        disc = quad_b * quad_b - four_a_k * p0 * q0
+        if not math.isfinite(four_a_k) or not math.isfinite(disc) or disc < -1e-12:
             return refuse("the initial pools have no real fast exchange equilibrium")
-        c0 = (quad_b - math.sqrt(max(0.0, disc))) / (2.0 * quad_a)
+        sqrt_disc = math.sqrt(max(0.0, disc))
+        if quad_b > 0.0:
+            c0 = (2.0 * k_eq * p0 * q0) / (quad_b + sqrt_disc)
+        else:
+            c0 = (quad_b - sqrt_disc) / (2.0 * quad_a)
     a0, b0, d0 = p0 - c0, q0 - c0, r0 - p0 + c0
-    if min(a0, b0, c0, d0) < -1e-10:
+    if (
+        not all(math.isfinite(v) for v in (a0, b0, c0, d0))
+        or min(a0, b0, c0, d0) < -1e-10
+    ):
         return refuse(
             "the initial fast exchange equilibrium is outside the nonnegative branch"
         )
@@ -942,10 +1037,15 @@ def _reduce_bimolecular_exchange_equilibrium(
         quad_a = k_eq - 1.0
         k_text = format_number(k_eq)
         b_expr = f"({k_text} * ({pool_p} + {pool_q}) + ({pool_r} - {pool_p}))"
+        disc_expr = (
+            f"max(0, ({b_expr})^2 - "
+            f"({format_number(4.0 * quad_a * k_eq)}) * {pool_p} * {pool_q})"
+        )
         c_expr = (
-            f"(({b_expr} - sqrt(({b_expr})^2 - "
-            f"({format_number(4.0 * quad_a * k_eq)}) * {pool_p} * {pool_q})) "
-            f"/ ({format_number(2.0 * quad_a)}))"
+            f"if(({b_expr}) > 0, "
+            f"((({format_number(2.0 * k_eq)}) * {pool_p} * {pool_q}) "
+            f"/ (({b_expr}) + sqrt({disc_expr}))), "
+            f"((({b_expr}) - sqrt({disc_expr})) / ({format_number(2.0 * quad_a)})))"
         )
     reconstructed = {
         a_sp.id: f"{pool_p} - {c_expr}",
@@ -1054,10 +1154,10 @@ def _reduce_coupled_linear_fast_component(
         if rxn.multi_intra_species:
             return None
         reactants = [
-            ref for ref in rxn.reactants if ref.species and ref.species != "EmptySet"
+            ref for ref in rxn.reactants if not is_ghost_empty_set(ref.species, model)
         ]
         products = [
-            ref for ref in rxn.products if ref.species and ref.species != "EmptySet"
+            ref for ref in rxn.products if not is_ghost_empty_set(ref.species, model)
         ]
         if len(reactants) != 1 or len(products) != 1:
             return None
@@ -1123,8 +1223,16 @@ def _reduce_coupled_linear_fast_component(
     index_of = {sid: idx for idx, sid in enumerate(species_ids)}
     generator = [[0.0] * n for _ in range(n)]
     for rxn in component:
-        r_sid = next(ref.species for ref in rxn.reactants if ref.species != "EmptySet")
-        p_sid = next(ref.species for ref in rxn.products if ref.species != "EmptySet")
+        r_sid = next(
+            ref.species
+            for ref in rxn.reactants
+            if not is_ghost_empty_set(ref.species, model)
+        )
+        p_sid = next(
+            ref.species
+            for ref in rxn.products
+            if not is_ghost_empty_set(ref.species, model)
+        )
         expr = _parse_expression(_kinetic_law_math(rxn))
         if expr is None:
             return None
@@ -1299,107 +1407,281 @@ def _reduce_zero_switch(
     """Lower a fast reaction that is inactive until its rate constant turns on.
 
     While the coefficient is zero the fast reaction carries no flux and the
-    converted species follows the slow reactions. Once it is positive the fast
-    reaction holds the reactant at zero and the conserved pool puts the added
-    amount entirely into the product. An event that turns the coefficient on
-    transfers the reactant's amount at that instant.
+    converted species follow the slow reactions. Once it is positive the fast
+    reaction holds the reactant at zero and the conserved pool
+    ``T = nu_P * n_R + nu_R * n_P`` places the balance entirely in the product.
+    Every event that sets the coefficient positive also resets the reactant to
+    zero while leaving ``T`` continuous.
     """
+
+    def refuse(reason: str) -> FastReactionOutcome:
+        return FastReactionOutcome(reaction.id, False, reason=reason)
+
     reactant_id, product_id = reactant.species, product.species
     reactant_species = model.species.get(reactant_id)
     product_species = model.species.get(product_id)
     if reactant_species is None or product_species is None:
-        return FastReactionOutcome(reaction.id, False, reason="undefined fast species")
-    if reactant_species.has_only_substance_units is not True:
-        return FastReactionOutcome(
-            reaction.id, False, reason="the zero-switch reduction needs substance units"
-        )
-    for species in (reactant_species, product_species):
-        if species.compartment != reactant_species.compartment:
-            return FastReactionOutcome(
-                reaction.id,
-                False,
-                reason="the fast species are in different compartments",
+        return refuse("undefined fast species")
+    if reactant_id == product_id:
+        return refuse("the fast reaction converts a species into itself")
+    for modifier in reaction.modifiers:
+        name = _modifier_species(modifier)
+        if name in {reactant_id, product_id}:
+            return refuse(
+                f'species "{name}" is a modifier of the fast reaction, so the '
+                "reaction does not change it"
             )
+    if reactant_species.compartment != product_species.compartment:
+        return refuse("the fast species are in different compartments")
+    if (
+        reactant_species.has_only_substance_units
+        != product_species.has_only_substance_units
+    ):
+        return refuse(
+            "the fast reaction's two species do not carry the same kind of "
+            "quantity, so their steady state is not a single algebraic condition"
+        )
+    controlled = _controlled_symbols(model)
+    delayed = _delayed_species(model)
+    for species in (reactant_species, product_species):
+        if species.constant:
+            return refuse(f'species "{species.id}" is constant')
+        if species.boundary_condition:
+            return refuse(f'species "{species.id}" has boundaryCondition=true')
+        if species.conversion_factor or getattr(model, "conversion_factor", None):
+            return refuse(f'species "{species.id}" declares a conversion factor')
+        if not (species.initial_amount_set or species.initial_concentration_set):
+            return refuse(f'species "{species.id}" has no initial value')
+        if standardize_name(species.id) in controlled:
+            return refuse(
+                f'species "{species.id}" is reassigned by a rule, an initial '
+                "assignment, or an event"
+            )
+        if standardize_name(species.id) in delayed:
+            return refuse(
+                f'species "{species.id}" is read by a delay expression, whose '
+                "value before the delay elapses is the species' declared "
+                "initial value"
+            )
+    compartment = model.compartments.get(reactant_species.compartment or "")
+    if compartment is not None:
+        if not compartment.constant:
+            return refuse(f'compartment "{compartment.id}" is not constant')
+        if standardize_name(compartment.id) in controlled:
+            return refuse(
+                f'compartment "{compartment.id}" is reassigned by a rule, an '
+                "initial assignment, or an event"
+            )
+    volume = _compartment_volume(model, reactant_species)
+    if not math.isfinite(volume) or volume <= 0:
+        return refuse("the fast reaction's compartment has no usable volume")
+    if reactant.variable_stoichiometry or product.variable_stoichiometry:
+        return refuse("the fast reaction's stoichiometry is not a constant")
+
+    nu_r_value = float(reactant.stoichiometry)
+    nu_p_value = float(product.stoichiometry)
+    if (
+        not math.isfinite(nu_r_value)
+        or not math.isfinite(nu_p_value)
+        or nu_r_value <= 0
+        or nu_p_value <= 0
+    ):
+        return refuse("invalid stoichiometry")
+    nu_r_text = format_number(nu_r_value)
+    nu_p_text = format_number(nu_p_value)
+
+    for expression in _model_expressions(model):
+        names = set(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", expression))
+        if reaction.id in names:
+            return refuse(
+                f'an expression reads the fast reaction "{reaction.id}"\'s rate, '
+                "which its steady state does not define"
+            )
+        if "rateOf" in names and names & {reactant_id, product_id}:
+            return refuse(
+                "an expression reads the rate of change of a species the fast "
+                "reaction converts"
+            )
+
     amount_r = _species_amount(model, reactant_species)
     amount_p = _species_amount(model, product_species)
     if amount_r is None or amount_p is None:
-        return FastReactionOutcome(
-            reaction.id, False, reason="no usable initial amount"
-        )
-    pool = amount_r + amount_p
-    numerator_r = abs(float(reactant.stoichiometry))
-    numerator_p = abs(float(product.stoichiometry))
-    if numerator_r <= 0 or numerator_p <= 0:
-        return FastReactionOutcome(reaction.id, False, reason="invalid stoichiometry")
+        return refuse("no usable initial amount")
 
-    slow = 0.0
+    slow_entries: List[Tuple[float, float, str]] = []
+    constant_slow_r: Optional[float] = 0.0
     for other in model.reactions.values():
-        if other.id == reaction.id or other.fast:
+        if other.id == reaction.id:
             continue
-        sigma = _signed_stoichiometry(other, reactant_id)
-        if sigma == 0:
+        if other.fast:
+            continue
+        for identifier in (reactant_id, product_id):
+            for reference in [*other.reactants, *other.products]:
+                if reference.species == identifier and reference.variable_stoichiometry:
+                    return refuse(
+                        f'reaction "{other.id}" changes species "{identifier}" '
+                        "with a stoichiometry that is not a constant"
+                    )
+        sigma_r = _signed_stoichiometry(other, reactant_id)
+        sigma_p = _signed_stoichiometry(other, product_id)
+        if sigma_r == 0 and sigma_p == 0:
             continue
         law = _global_kinetic_law(other)
         if law is None:
-            return FastReactionOutcome(
-                reaction.id, False, reason="a slow reaction has no reducible rate"
-            )
-        constant = _constant_value(law, _ConstantResolver(model, other))
-        if constant is None:
-            return FastReactionOutcome(
-                reaction.id, False, reason="a slow reaction rate is not constant"
-            )
-        slow += sigma * constant
+            return refuse("a slow reaction has no reducible rate")
+        slow_entries.append((sigma_r, sigma_p, law))
+        if sigma_r != 0 and constant_slow_r is not None:
+            constant_val = _constant_value(law, _ConstantResolver(model, other))
+            if constant_val is None:
+                constant_slow_r = None
+            else:
+                constant_slow_r += sigma_r * constant_val
 
-    from .types import SBMLRule
+    target_coeff_norm = standardize_name(coefficient)
+    positive_events: List[Any] = []
+    for event in model.events:
+        for assignment in event.assignments:
+            variable = getattr(assignment, "variable", None)
+            expression = getattr(assignment, "math", "")
+            if variable is None or standardize_name(str(variable)) != target_coeff_norm:
+                continue
+            value = _fast_number(expression)
+            if value is None:
+                return refuse("an event assigns a non-constant fast coefficient")
+            if value > 0:
+                positive_events.append(event)
+    if not positive_events:
+        return refuse("no event turns the fast coefficient on")
 
-    reduced_state = pool / numerator_p
-    # Before the fast coefficient turns on, the source trajectory of the held
-    # species is affine. Record it so the event lowering can prove the first
-    # trigger crossing on the exact source dynamics.
-    model.event_affine_source_trajectory = {reactant_id: (0.0, slow)}
+    from .types import (
+        SBMLEventAssignment,
+        SBMLModifierSpeciesReference,
+        SBMLParameter,
+        SBMLRule,
+    )
+
+    initial_pool = nu_p_value * amount_r + nu_r_value * amount_p
+    pool = _unique_identifier(model, f"__fast_pool_{standardize_name(reaction.id)}")
+
+    def weighted(weight_r: str, weight_p: str) -> str:
+        pieces = []
+        for sigma_r, sigma_p, law in slow_entries:
+            weight = _weight_text(weight_r, sigma_r, weight_p, sigma_p)
+            if weight != "0":
+                pieces.append(f"({weight}) * ({law})")
+        return " + ".join(pieces) if pieces else "0"
+
+    slow_r_pieces: List[str] = []
+    for sigma_r, _sigma_p, law in slow_entries:
+        if sigma_r == 0:
+            continue
+        if sigma_r == 1:
+            slow_r_pieces.append(f"({law})")
+        elif sigma_r == -1:
+            slow_r_pieces.append(f"-({law})")
+        else:
+            slow_r_pieces.append(f"({format_number(sigma_r)}) * ({law})")
+    slow_r_expr = " + ".join(slow_r_pieces) if slow_r_pieces else "0"
+
+    substance_units = bool(reactant_species.has_only_substance_units)
+    if not substance_units:
+        slow_r_rule_expr = f"({slow_r_expr}) / {format_number(volume)}"
+        product_expr = (
+            f"((({pool}) - ({nu_p_text}) * ({_amount_symbol(reactant_species, volume)})) "
+            f"/ ({nu_r_text})) / {format_number(volume)}"
+        )
+    else:
+        slow_r_rule_expr = slow_r_expr
+        product_expr = (
+            f"(({pool}) - ({nu_p_text}) * ({_amount_symbol(reactant_species, 1.0)})) "
+            f"/ ({nu_r_text})"
+        )
+
+    coeff_param = next(
+        (
+            p
+            for pid, p in model.parameters.items()
+            if standardize_name(str(pid)) == target_coeff_norm
+        ),
+        None,
+    )
+    has_coeff_ia = any(
+        standardize_name(str(a.symbol or "")) == target_coeff_norm
+        for a in model.initial_assignments
+    )
+    coeff_starts_zero = (
+        not has_coeff_ia and coeff_param is not None and float(coeff_param.value) == 0.0
+    )
+    if constant_slow_r is not None and coeff_starts_zero and len(positive_events) == 1:
+        # Before the fast coefficient turns on for the first time, the source
+        # trajectory of the held species is affine. Record it so the event
+        # lowering can prove the first trigger crossing on the exact source.
+        slope_val = constant_slow_r if substance_units else (constant_slow_r / volume)
+        model.event_affine_source_trajectory = {reactant_id: (0.0, slope_val)}
+
+    model.parameters[pool] = SBMLParameter(
+        id=pool,
+        name=pool,
+        value=initial_pool,
+        constant=False,
+        value_set=True,
+    )
     _set_species_amount(model, reactant_species, 0.0)
-    _set_species_amount(model, product_species, reduced_state)
+    _set_species_amount(model, product_species, initial_pool / nu_r_value)
+    model.rules.append(
+        SBMLRule(type="rate", variable=pool, math=weighted(nu_p_text, nu_r_text))
+    )
     model.rules.append(
         SBMLRule(
             type="rate",
             variable=reactant_id,
-            math=f"if(gt({coefficient}, 0), 0, {format_number(slow)})",
+            math=f"if(gt({coefficient}, 0), 0, {slow_r_rule_expr})",
         )
     )
     model.rules.append(
         SBMLRule(
             type="assignment",
             variable=product_id,
-            math=(
-                f"(({format_number(pool)}) - "
-                f"({_amount_symbol(reactant_species, 1.0)})) * "
-                f"{format_number(numerator_r / numerator_p)}"
-            ),
+            math=product_expr,
         )
     )
-    transferred = False
-    for event in model.events:
-        for assignment in event.assignments:
-            variable = getattr(assignment, "variable", None)
-            expression = getattr(assignment, "math", "")
-            if variable is None or standardize_name(str(variable)) != standardize_name(
-                coefficient
-            ):
-                continue
-            value = _fast_number(expression)
-            if value is None or value <= 0:
-                continue
-            from .types import SBMLEventAssignment
-
+    for event in positive_events:
+        if not any(
+            standardize_name(str(getattr(a, "variable", "") or ""))
+            == standardize_name(reactant_id)
+            for a in event.assignments
+        ):
             event.assignments.append(
                 SBMLEventAssignment(variable=reactant_id, math="0")
             )
-            transferred = True
-    if not transferred:
-        return FastReactionOutcome(
-            reaction.id, False, reason="no event turns the fast coefficient on"
-        )
+
+    participants = {reactant_id, product_id}
+    for other in model.reactions.values():
+        if other.id == reaction.id:
+            continue
+        moved = [
+            reference
+            for reference in [*other.reactants, *other.products]
+            if reference.species in participants
+        ]
+        if not moved:
+            continue
+        other.reactants = [
+            reference
+            for reference in other.reactants
+            if reference.species not in participants
+        ]
+        other.products = [
+            reference
+            for reference in other.products
+            if reference.species not in participants
+        ]
+        present = {_modifier_species(modifier) for modifier in other.modifiers}
+        for reference in moved:
+            if reference.species not in present:
+                other.modifiers.append(SBMLModifierSpeciesReference(reference.species))
+                present.add(reference.species)
+
     return FastReactionOutcome(
         reaction.id,
         True,
@@ -1534,6 +1816,20 @@ def _reduce_to_completion(
     produced_amount = _species_amount(model, produced_species)
     if consumed_amount is None or produced_amount is None:
         return refuse("the fast reaction's species have no usable initial amount")
+    for factor_sid in term.species_ids:
+        if factor_sid == consumed:
+            continue
+        factor_species = model.species.get(factor_sid)
+        factor_amount = (
+            _species_amount(model, factor_species)
+            if factor_species is not None
+            else None
+        )
+        if factor_amount is None or factor_amount <= 0:
+            return refuse(
+                f'the fast reaction\'s rate vanishes because species "{factor_sid}" '
+                "starts at zero"
+            )
     # The reaction's extent follows from the consumed species' amount and its
     # own conversion factor, and the produced species' amount follows from the
     # extent and *its* conversion factor (SBML Level 3 Version 2 Core,
@@ -1663,7 +1959,7 @@ def _reduce_to_balance(
     for species in (pinned_species, other_species):
         if species.constant:
             return refuse(f'species "{species.id}" is constant')
-        if species.conversion_factor:
+        if species.conversion_factor or getattr(model, "conversion_factor", None):
             return refuse(f'species "{species.id}" declares a conversion factor')
         if not (species.initial_amount_set or species.initial_concentration_set):
             return refuse(f'species "{species.id}" has no initial value')
@@ -1742,12 +2038,30 @@ def _reduce_to_balance(
     substance_units = pinned_species.has_only_substance_units
 
     # The slow reactions' contribution to the fast subsystem's conserved
-    # combination, scaled by the balance's stiffness.
+    # combination, scaled by the balance's stiffness.  ``stiffness / volume``
+    # is the Jacobian eigenvalue dv/d(extent) along the fast reaction coordinate;
+    # pseudo steady state requires a strictly attracting equilibrium (< 0).
     stiffness = pinned_coefficient * pinned_signed - other_coefficient * other_signed
     if stiffness == 0:
         return refuse(
             "the fast reaction's balance does not constrain the slow dynamics"
         )
+    if stiffness > 0:
+        return refuse(
+            "the fast reaction's algebraic balance is unstable (repelling eigenvalue)"
+        )
+    for other in model.reactions.values():
+        if other.id == reaction.id:
+            continue
+        for reference in (*other.reactants, *other.products):
+            if (
+                reference.species in {pinned_id, other_id}
+                and reference.variable_stoichiometry
+            ):
+                return refuse(
+                    f'slow reaction "{other.id}" has variable stoichiometry for '
+                    f'"{reference.species}"'
+                )
     terms_expression = _slow_invariant_expression(
         model,
         reaction,
@@ -1795,7 +2109,7 @@ def _reduce_to_balance(
         participants = [
             reference.species
             for reference in [*other.reactants, *other.products]
-            if reference.species and reference.species != "EmptySet"
+            if not is_ghost_empty_set(reference.species, model)
         ]
         if not participants or not set(participants) <= {pinned_id, other_id}:
             continue
@@ -1840,6 +2154,12 @@ def _slow_invariant_expression(
     for other in model.reactions.values():
         if other.id == reaction.id:
             continue
+        for reference in (*other.reactants, *other.products):
+            if (
+                reference.species in {pinned_id, other_id}
+                and reference.variable_stoichiometry
+            ):
+                return None
         pinned_coefficient = _signed_stoichiometry(other, pinned_id)
         other_coefficient = _signed_stoichiometry(other, other_id)
         weight = pinned_signed * other_coefficient - other_signed * pinned_coefficient

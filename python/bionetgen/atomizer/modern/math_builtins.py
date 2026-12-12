@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Callable, Dict, Optional, Sequence, Tuple
 
 
@@ -143,6 +144,10 @@ def _exp(values: Sequence[float]) -> float:
 
 
 def _log(values: Sequence[float]) -> float:
+    if len(values) == 1:
+        return math.log(values[0])
+    if len(values) != 2:
+        raise ValueError("log expects 1 or 2 arguments")
     # ``log(base, value)`` lowers to ``(ln(value)/ln(base))``.
     return math.log(values[1]) / math.log(values[0])
 
@@ -152,10 +157,101 @@ def _log10(values: Sequence[float]) -> float:
     return math.log(values[0]) / TRUNCATED_LN10
 
 
+def _strip_outer_parens(text: str) -> str:
+    stripped = text.strip()
+    while len(stripped) >= 2 and stripped[0] == "(" and stripped[-1] == ")":
+        depth = 0
+        balanced = True
+        for index, ch in enumerate(stripped):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            if depth == 0 and index + 1 < len(stripped):
+                balanced = False
+                break
+        if not balanced or depth != 0:
+            break
+        stripped = stripped[1:-1].strip()
+    return stripped
+
+
+def _parse_numeric_literal(text: str) -> Optional[float]:
+    candidate = _strip_outer_parens(text)
+    if not candidate:
+        return None
+    try:
+        value = float(candidate)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def evaluate_real_root(degree: float, radicand: float) -> float:
+    """Evaluate MathML ``root(degree, radicand)`` on the real domain.
+
+    Negative radicands have a real principal root when ``degree`` is a finite
+    odd integer (SBML L3V2 Core §3.4.10). Invalid real domains (zero degree or
+    negative radicand with an even/non-integer degree) return ``NaN``.
+    """
+
+    d = float(degree)
+    x = float(radicand)
+    if not math.isfinite(d) or not math.isfinite(x) or d == 0.0:
+        return math.nan
+    if x < 0.0:
+        if d == math.floor(d) and abs(d) < 9007199254740992.0 and (abs(d) % 2.0 == 1.0):
+            if d == 3.0 and hasattr(math, "cbrt"):
+                return float(math.cbrt(x))
+            return -((-x) ** (1.0 / d))
+        return math.nan
+    if x == 0.0:
+        return 0.0 if d > 0.0 else math.nan
+    if d == 3.0 and hasattr(math, "cbrt"):
+        return float(math.cbrt(x))
+    return x ** (1.0 / d)
+
+
 def _root(values: Sequence[float]) -> float:
-    # MathML's ``root`` takes the degree first and the radicand second, and
-    # the lowering is ``((radicand)^(1/(degree)))``.
-    return values[1] ** (1.0 / values[0])
+    # MathML's ``root`` takes the degree first and the radicand second
+    # (or a single radicand for the default degree 2).
+    if len(values) == 1:
+        return evaluate_real_root(2.0, values[0])
+    return evaluate_real_root(values[0], values[1])
+
+
+def _lower_root(arguments: Sequence[str]) -> str:
+    """Lower ``root(degree, radicand)`` preserving real odd-root branches."""
+
+    if len(arguments) == 1:
+        return f"(({arguments[0]})^(1/2))"
+    if len(arguments) != 2:
+        return f"root({', '.join(arguments)})"
+    degree, radicand = arguments[0], arguments[1]
+    literal_degree = _parse_numeric_literal(degree)
+    if literal_degree is not None:
+        if literal_degree == 0.0:
+            return "(0/0)"
+        if (
+            literal_degree == math.floor(literal_degree)
+            and abs(literal_degree) < 9007199254740992.0
+            and (abs(literal_degree) % 2.0 == 1.0)
+        ):
+            return (
+                f"if(({radicand})<0,"
+                f"-((abs({radicand}))^(1/({degree}))),"
+                f"((abs({radicand}))^(1/({degree}))))"
+            )
+        return f"(({radicand})^(1/({degree})))"
+    return (
+        f"if(({degree})==0,(0/0),"
+        f"if(({radicand})<0,"
+        f"if((floor({degree})==({degree}))&&"
+        f"((abs({degree})-2*floor(abs({degree})/2))==1),"
+        f"-((abs({radicand}))^(1/({degree}))),"
+        f"(({radicand})^(1/({degree})))),"
+        f"(({radicand})^(1/({degree})))))"
+    )
 
 
 def _power(values: Sequence[float]) -> float:
@@ -205,16 +301,43 @@ def _lower_abs(arguments: Sequence[str]) -> str:
     return f"if({arg}>=0,{arg},-({arg}))"
 
 
+def _arccot(values: Sequence[float]) -> float:
+    # Lowered expression is ``atan(1/(x))``: at x == 0 IEEE-754 gives atan(+inf) = pi/2.
+    x = values[0]
+    if x == 0.0:
+        return math.pi / 2.0
+    return math.atan(1.0 / x)
+
+
 def _quotient(values: Sequence[float]) -> float:
     # SBML Level 3 Version 2 Core Sec. 3.4.1 defines quotient as integer
     # division truncating toward zero (MathML / OpenMath integer1#quotient).
-    return float(math.trunc(values[0] / values[1]))
+    # Use exact rational division so representable operands never cross an
+    # integer threshold due to intermediate floating-point rounding.
+    if len(values) != 2:
+        raise ValueError("quotient expects 2 arguments")
+    a, b = float(values[0]), float(values[1])
+    if not math.isfinite(a) or math.isnan(b) or b == 0.0:
+        return math.nan
+    if math.isinf(b) or a == 0.0:
+        return 0.0
+    exact_q = math.trunc(Fraction(a) / Fraction(b))
+    try:
+        return float(exact_q)
+    except OverflowError:
+        return math.inf if exact_q > 0 else -math.inf
 
 
 def _remainder(values: Sequence[float]) -> float:
     # SBML Level 3 Version 2 Core Sec. 3.4.1 defines rem as the truncating
     # remainder ``a - b * trunc(a / b)`` (same sign as dividend ``a``).
-    return values[0] - values[1] * math.trunc(values[0] / values[1])
+    # ``math.fmod`` is IEEE-754 exact for finite operands with nonzero divisor.
+    if len(values) != 2:
+        raise ValueError("rem expects 2 arguments")
+    a, b = float(values[0]), float(values[1])
+    if not (math.isfinite(a) and math.isfinite(b)) or b == 0.0:
+        return math.nan
+    return math.fmod(a, b)
 
 
 def _native(name: str, function: Callable[[float], float], *mathml: str) -> MathBuiltin:
@@ -315,7 +438,7 @@ MATH_BUILTINS: "Tuple[MathBuiltin, ...]" = (
         ("arccot",),
         _call("arccot"),
         _lower_unary("arccot", "atan(1/({0}))"),
-        _inverse_reciprocal(math.atan),
+        _arccot,
     ),
     MathBuiltin(
         "asinh",
@@ -401,7 +524,7 @@ MATH_BUILTINS: "Tuple[MathBuiltin, ...]" = (
         "root",
         ("root",),
         _call("root"),
-        _lower_binary("root", "(({1})^(1/({0})))", single="(({0})^(1/2))"),
+        _lower_root,
         _root,
     ),
     MathBuiltin(
@@ -421,30 +544,19 @@ MATH_BUILTINS: "Tuple[MathBuiltin, ...]" = (
     MathBuiltin(
         "quotient",
         ("quotient",),
-        lambda arguments: (
-            f"if((({arguments[0]}) / ({arguments[1]})) >= 0, "
-            f"floor(({arguments[0]}) / ({arguments[1]})), "
-            f"ceil(({arguments[0]}) / ({arguments[1]})))"
-            if len(arguments) >= 2
-            else ""
-        ),
+        _call("quotient"),
         None,
         _quotient,
     ),
     MathBuiltin(
         # SBML Level 3 Version 2 Core defines ``rem`` as truncating remainder
-        # ``a - b * trunc(a / b)`` (same sign as dividend ``a``).
+        # ``a - b * trunc(a / b)`` (same sign as dividend ``a``), evaluated via
+        # BNGL's native ``rem(a, b)`` builtin (IEEE-754 ``fmod``) without
+        # floating-point cancellation or grammar collisions with ``%`` labels.
         "rem",
-        ("rem",),
-        lambda arguments: (
-            f"(({arguments[0]}) - ({arguments[1]}) * "
-            f"if((({arguments[0]}) / ({arguments[1]})) >= 0, "
-            f"floor(({arguments[0]}) / ({arguments[1]})), "
-            f"ceil(({arguments[0]}) / ({arguments[1]}))))"
-            if len(arguments) >= 2
-            else ""
-        ),
-        None,
+        ("rem", "remainder"),
+        _call("rem"),
+        _call("rem"),
         _remainder,
     ),
     MathBuiltin(
@@ -528,6 +640,7 @@ __all__ = [
     "TRUNCATED_E",
     "TRUNCATED_LN10",
     "evaluate_math_builtin",
+    "evaluate_real_root",
     "format_number",
     "lower_math_builtin",
     "math_builtin_formula",

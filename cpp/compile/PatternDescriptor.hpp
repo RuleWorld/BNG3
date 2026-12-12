@@ -81,6 +81,7 @@ struct PatternMoleculeDescriptor {
     PatternMoleculeOccurrenceId occurrence;
     std::string moleculeType;
     std::string compartment;
+    std::string label;
     std::vector<PatternSiteDescriptor> sites;
     std::optional<MoleculeTypeId> moleculeTypeId;
     std::optional<CompartmentId> compartmentId;
@@ -131,6 +132,8 @@ public:
     const std::string& compartment() const noexcept { return compartment_; }
     std::optional<CompartmentId> compartmentId() const noexcept { return compartmentId_; }
     bool compartmentIsPrefix() const noexcept { return compartmentIsPrefix_; }
+    bool isMatchOnce() const noexcept { return matchOnce_; }
+    void setMatchOnce(bool value) noexcept { matchOnce_ = value; }
 
     bool semanticEqual(const Pattern& other) const noexcept;
     bool operator==(const Pattern& other) const noexcept { return semanticEqual(other); }
@@ -142,6 +145,7 @@ private:
     std::string compartment_;
     std::optional<CompartmentId> compartmentId_;
     bool compartmentIsPrefix_ = false;
+    bool matchOnce_ = false;
     bool resolved_ = false;
 };
 

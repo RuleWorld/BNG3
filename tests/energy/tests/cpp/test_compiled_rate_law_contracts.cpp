@@ -2,6 +2,7 @@
 #include <catch2/catch_approx.hpp>
 
 #include <cmath>
+#include <limits>
 
 #include "compile/CompiledRateLaw.hpp"
 #include "compile/CompiledModel.hpp"
@@ -419,6 +420,7 @@ TEST_CASE("Shared evaluateRateString evaluates nested expressions, unary signs, 
     CHECK(bng::compile::evaluateRateString(" sign(42) ", resolver) == Catch::Approx(1.0));
     CHECK(bng::compile::evaluateRateString(" sign(-0.5) ", resolver) == Catch::Approx(-1.0));
     CHECK(bng::compile::evaluateRateString(" sign(0) ", resolver) == Catch::Approx(0.0));
+    CHECK(std::isnan(bng::compile::evaluateRateString(" sign(0 / 0) ", resolver)));
     CHECK(bng::compile::evaluateRateString(" floor(2.7) ", resolver) == Catch::Approx(2.0));
     CHECK(bng::compile::evaluateRateString(" ceil(2.1) ", resolver) == Catch::Approx(3.0));
     CHECK(bng::compile::evaluateRateString(" rint(2.5) ", resolver) == Catch::Approx(3.0));
@@ -498,4 +500,37 @@ end molecule types
 
     // Sat(10, 2, 3) = 10 * 3 / (2 + 3) = 30 / 5 = 6.0
     CHECK(rate.evaluate(ctx) == Catch::Approx(6.0));
+}
+
+TEST_CASE("3-arg MM propagates NaN at Km == 0 in both AST Expression and CompiledRateLaw") {
+    const auto expr = bng::parser::parseExpression("MM(vmax, km, s)");
+    const double nanVal = std::numeric_limits<double>::quiet_NaN();
+
+    bng::compile::SymbolTable symbols;
+    const auto compiled = bng::compile::CompiledRateLaw::compile(expr, symbols, {"vmax", "km", "s"});
+    REQUIRE(compiled.diagnostics().empty());
+
+    const auto evalBoth = [&](double vmax, double km, double s) {
+        auto resolver = [&](const std::string& name) {
+            if (name == "vmax") return vmax;
+            if (name == "km") return km;
+            if (name == "s") return s;
+            return 0.0;
+        };
+        bng::compile::RateEvaluationContext ctx;
+        ctx.resolveLocal = resolver;
+        return std::make_pair(expr.evaluate(resolver), compiled.evaluate(ctx));
+    };
+
+    const auto [astNanS, compNanS] = evalBoth(10.0, 0.0, nanVal);
+    CHECK(std::isnan(astNanS));
+    CHECK(std::isnan(compNanS));
+
+    const auto [astNanV, compNanV] = evalBoth(nanVal, 0.0, 0.0);
+    CHECK(std::isnan(astNanV));
+    CHECK(std::isnan(compNanV));
+
+    const auto [astPos, compPos] = evalBoth(10.0, 0.0, 3.0);
+    CHECK(astPos == Catch::Approx(10.0));
+    CHECK(compPos == Catch::Approx(10.0));
 }

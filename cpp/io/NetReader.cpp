@@ -49,6 +49,41 @@ std::vector<std::string> splitWhitespace(const std::string& str) {
     return tokens;
 }
 
+bool isValidNetIdentifier(const std::string& name) {
+    if (name.empty()) return false;
+    const unsigned char first = static_cast<unsigned char>(name[0]);
+    if (std::isalpha(first) == 0 && first != '_') return false;
+    return std::all_of(name.begin() + 1, name.end(), [](unsigned char c) {
+        return std::isalnum(c) != 0 || c == '_';
+    });
+}
+
+void validateNetFunctionSignature(const std::string& signature) {
+    const auto lparen = signature.find('(');
+    if (lparen == std::string::npos) {
+        if (!isValidNetIdentifier(signature)) {
+            throw std::runtime_error("Invalid function identifier in .net file: " + signature);
+        }
+        return;
+    }
+    if (signature.back() != ')') {
+        throw std::runtime_error("Invalid function signature in .net file: " + signature);
+    }
+    const std::string baseName = signature.substr(0, lparen);
+    if (!isValidNetIdentifier(baseName)) {
+        throw std::runtime_error("Invalid function identifier in .net file: " + baseName);
+    }
+    const std::string argList = trim(signature.substr(lparen + 1, signature.size() - lparen - 2));
+    if (!argList.empty()) {
+        for (const auto& rawArg : split(argList, ',')) {
+            const std::string arg = trim(rawArg);
+            if (!isValidNetIdentifier(arg)) {
+                throw std::runtime_error("Invalid function argument identifier in .net file: " + arg);
+            }
+        }
+    }
+}
+
 std::pair<std::string, std::string> extractParameterNameAndExpression(const std::string& line) {
     // Format: <index> <name> <expression...>
     const std::size_t n = line.size();
@@ -66,6 +101,9 @@ std::pair<std::string, std::string> extractParameterNameAndExpression(const std:
         throw std::runtime_error("Invalid parameter format: " + line);
     }
     std::string name = line.substr(nameStart, pos - nameStart);
+    if (!isValidNetIdentifier(name)) {
+        throw std::runtime_error("Invalid parameter identifier in .net file: " + name);
+    }
     std::string exprText = trim(line.substr(pos));
     if (exprText.empty()) {
         throw std::runtime_error("Invalid parameter format: " + line);
@@ -84,6 +122,13 @@ public:
             throw std::runtime_error("Unexpected trailing token in parameter expression: " + text_);
         }
         return expr;
+    }
+
+    std::pair<ast::Expression, std::string> parseWithRemainder() {
+        ast::Expression expr = parseExpr(0);
+        skipWs();
+        std::string remainder = trim(text_.substr(pos_));
+        return {std::move(expr), std::move(remainder)};
     }
 
 private:
@@ -202,7 +247,7 @@ private:
 
     ast::Expression parseMulDiv(int depth) {
         if (depth > kMaxDepth) throw std::runtime_error("Expression depth limit exceeded");
-        auto lhs = parseUnary(depth + 1);
+        auto lhs = parsePower(depth + 1);
         for (;;) {
             skipWs();
             if (pos_ < text_.size() &&
@@ -211,13 +256,34 @@ private:
                     break;
                 }
                 const std::string op(1, text_[pos_++]);
-                auto rhs = parseUnary(depth + 1);
+                auto rhs = parsePower(depth + 1);
                 lhs = ast::Expression::binary(op, std::move(lhs), std::move(rhs));
             } else {
                 break;
             }
         }
         return lhs;
+    }
+
+    ast::Expression parsePower(int depth) {
+        if (depth > kMaxDepth) throw std::runtime_error("Expression depth limit exceeded");
+        // Match BNGParser.g4 / BNG2.pl: unary binds tighter than ^, and ^ is left-associative.
+        auto base = parseUnary(depth + 1);
+        for (;;) {
+            skipWs();
+            if (match("**")) {
+                auto exp = parseUnary(depth + 1);
+                base = ast::Expression::binary("^", std::move(base), std::move(exp));
+            } else if (pos_ < text_.size() && text_[pos_] == '^' &&
+                       !(pos_ + 1 < text_.size() && text_[pos_ + 1] == '^')) {
+                ++pos_;
+                auto exp = parseUnary(depth + 1);
+                base = ast::Expression::binary("^", std::move(base), std::move(exp));
+            } else {
+                break;
+            }
+        }
+        return base;
     }
 
     ast::Expression parseUnary(int depth) {
@@ -229,23 +295,159 @@ private:
             // Do not treat "!=" or "~=" as unary operators.
             if ((text_[pos_] == '!' || text_[pos_] == '~') &&
                 pos_ + 1 < text_.size() && text_[pos_ + 1] == '=') {
-                return parsePower(depth + 1);
+                return parsePrimary(depth + 1);
             }
             const std::string op(1, text_[pos_++]);
             return ast::Expression::unary(op, parseUnary(depth + 1));
         }
-        return parsePower(depth + 1);
+        return parsePrimary(depth + 1);
     }
 
-    ast::Expression parsePower(int depth) {
-        if (depth > kMaxDepth) throw std::runtime_error("Expression depth limit exceeded");
-        auto base = parsePrimary(depth + 1);
+    std::string parseQuotedString() {
         skipWs();
-        if (match("**") || match("^")) {
-            auto exp = parseUnary(depth + 1);
-            return ast::Expression::binary("^", std::move(base), std::move(exp));
+        if (pos_ >= text_.size() || (text_[pos_] != '\'' && text_[pos_] != '"')) {
+            throw std::runtime_error("Expected quoted string in TFUN expression: " + text_);
         }
-        return base;
+        const char quote = text_[pos_++];
+        std::string value;
+        while (pos_ < text_.size() && text_[pos_] != quote) {
+            if (text_[pos_] == '\\' && pos_ + 1 < text_.size()) {
+                ++pos_;
+            }
+            value.push_back(text_[pos_++]);
+        }
+        if (pos_ >= text_.size() || text_[pos_] != quote) {
+            throw std::runtime_error("Unterminated string literal in TFUN expression: " + text_);
+        }
+        ++pos_;
+        return value;
+    }
+
+    std::vector<double> parseNumericList(int depth) {
+        if (depth > kMaxDepth) throw std::runtime_error("Expression depth limit exceeded");
+        if (!match("[")) {
+            throw std::runtime_error("Expected '[' in TFUN array: " + text_);
+        }
+        std::vector<double> values;
+        if (!match("]")) {
+            do {
+                const auto elem = parseExpr(depth + 1);
+                const double val = elem.evaluate([](const std::string& id) -> double {
+                    throw std::runtime_error(
+                        "TFUN array elements must be constant numeric values, got '" + id + "'");
+                });
+                if (!std::isfinite(val)) {
+                    throw std::runtime_error("TFUN arrays must contain finite numeric values");
+                }
+                values.push_back(val);
+            } while (match(","));
+            if (!match("]")) {
+                throw std::runtime_error("Missing ']' in TFUN array: " + text_);
+            }
+        }
+        return values;
+    }
+
+    bool tryParseMethodOption(std::string& methodOut) {
+        const std::size_t saved = pos_;
+        skipWs();
+        const std::size_t start = pos_;
+        while (pos_ < text_.size() &&
+               (std::isalnum(static_cast<unsigned char>(text_[pos_])) != 0 || text_[pos_] == '_')) {
+            ++pos_;
+        }
+        std::string key = text_.substr(start, pos_ - start);
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (key != "method" || !match("=>")) {
+            pos_ = saved;
+            return false;
+        }
+        skipWs();
+        std::string val;
+        if (pos_ < text_.size() && (text_[pos_] == '\'' || text_[pos_] == '"')) {
+            val = parseQuotedString();
+        } else {
+            const std::size_t vStart = pos_;
+            while (pos_ < text_.size() &&
+                   (std::isalnum(static_cast<unsigned char>(text_[pos_])) != 0 || text_[pos_] == '_')) {
+                ++pos_;
+            }
+            val = text_.substr(vStart, pos_ - vStart);
+        }
+        std::transform(val.begin(), val.end(), val.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (val != "linear" && val != "step") {
+            throw std::runtime_error("TFUN method must be linear or step");
+        }
+        methodOut = std::move(val);
+        return true;
+    }
+
+    ast::Expression parseTfunCall(int depth) {
+        if (depth > kMaxDepth) throw std::runtime_error("Expression depth limit exceeded");
+        std::vector<std::vector<double>> lists;
+        std::vector<std::string> files;
+        std::vector<ast::Expression> counters;
+        std::string method = "linear";
+
+        if (!match(")")) {
+            do {
+                skipWs();
+                if (pos_ >= text_.size()) {
+                    throw std::runtime_error("Unexpected end of TFUN arguments: " + text_);
+                }
+                std::string parsedMethod;
+                if (tryParseMethodOption(parsedMethod)) {
+                    method = std::move(parsedMethod);
+                } else if (text_[pos_] == '[') {
+                    lists.push_back(parseNumericList(depth + 1));
+                } else if (text_[pos_] == '\'' || text_[pos_] == '"') {
+                    files.push_back(parseQuotedString());
+                } else {
+                    counters.push_back(parseExpr(depth + 1));
+                }
+            } while (match(","));
+            if (!match(")")) {
+                throw std::runtime_error("Missing ')' after TFUN arguments: " + text_);
+            }
+        }
+
+        if (!lists.empty()) {
+            if (lists.size() != 2 || !files.empty() || counters.size() != 1) {
+                throw std::runtime_error(
+                    "inline TFUN requires x data, y data, and a counter: " + text_);
+            }
+            auto& xVals = lists[0];
+            auto& yVals = lists[1];
+            if (xVals.empty() || xVals.size() != yVals.size()) {
+                throw std::runtime_error("TFUN arrays must have equal, non-zero lengths");
+            }
+            for (std::size_t i = 1; i < xVals.size(); ++i) {
+                if (xVals[i] < xVals[i - 1]) {
+                    throw std::runtime_error("TFUN x-values must be monotonically non-decreasing");
+                }
+            }
+            return ast::Expression::tableFunction(
+                std::move(xVals), std::move(yVals), {}, std::move(counters.front()),
+                std::move(method));
+        }
+
+        if (files.size() == 1 && counters.size() <= 1) {
+            if (files.front().empty()) {
+                throw std::runtime_error("TFUN file path cannot be empty");
+            }
+            ast::Expression counter = counters.empty()
+                ? ast::Expression::identifier("time")
+                : std::move(counters.front());
+            return ast::Expression::tableFunction(
+                {}, {}, std::move(files.front()), std::move(counter), std::move(method));
+        }
+
+        throw std::runtime_error(
+            "TFUN requires inline numeric arrays or a quoted file path, plus a counter: " + text_);
     }
 
     ast::Expression parsePrimary(int depth) {
@@ -281,6 +483,12 @@ private:
             }
             std::string ident = text_.substr(start, pos_ - start);
             if (match("(")) {
+                std::string lowerIdent = ident;
+                std::transform(lowerIdent.begin(), lowerIdent.end(), lowerIdent.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (lowerIdent == "tfun") {
+                    return parseTfunCall(depth + 1);
+                }
                 std::vector<ast::Expression> args;
                 if (!match(")")) {
                     do {
@@ -332,8 +540,22 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
         while (std::getline(infile, line)) {
             lineNum++;
 
-            // Remove comments (everything after #)
-            auto commentPos = line.find('#');
+            // Remove comments (everything after '#' outside quoted strings)
+            std::size_t commentPos = std::string::npos;
+            {
+                char quote = '\0';
+                for (std::size_t i = 0; i < line.size(); ++i) {
+                    const char ch = line[i];
+                    if (quote != '\0') {
+                        if (ch == quote) quote = '\0';
+                    } else if (ch == '\'' || ch == '"') {
+                        quote = ch;
+                    } else if (ch == '#') {
+                        commentPos = i;
+                        break;
+                    }
+                }
+            }
             const auto inlineComment = commentPos == std::string::npos
                 ? std::string() : trim(line.substr(commentPos));
             if (commentPos != std::string::npos) {
@@ -443,6 +665,7 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
                 }
                 if (pos > nameStart && pos < n) {
                     auto name = line.substr(nameStart, pos - nameStart);
+                    validateNetFunctionSignature(name);
                     auto expr = trim(line.substr(pos));
                     if (!expr.empty()) {
                         result.functions.emplace_back(std::move(name), std::move(expr));
@@ -460,7 +683,9 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
             parsedParameters.evaluateAll();
             result.parameterAsts.reserve(parsedParameters.size());
             for (const auto& param : parsedParameters.all()) {
-                const double val = param.getValue();
+                const double val = parsedParameters.isTimeDependent(param.getName())
+                    ? parsedParameters.evaluate(param.getName(), 0.0)
+                    : param.getValue();
                 if (!std::isfinite(val)) {
                     throw std::runtime_error(
                         "Non-finite parameter value for '" + param.getName() + "'");
@@ -511,10 +736,13 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
                 compName = dimTok;
                 dimTok = nextToken();
             }
-            const std::string volTok = nextToken();
-            const std::string parentTok = nextToken();
-            if (compName.empty() || dimTok.empty() || volTok.empty()) {
+            const std::string rest = trim(rawComp.substr(pos));
+            if (compName.empty() || dimTok.empty() || rest.empty()) {
                 throw std::runtime_error("Invalid compartment format in .net file: " + rawComp);
+            }
+            if (!isValidNetIdentifier(compName)) {
+                throw std::runtime_error(
+                    "Invalid compartment identifier '" + compName + "' in .net file: " + rawComp);
             }
             std::size_t dimConsumed = 0;
             const int dim = std::stoi(dimTok, &dimConsumed);
@@ -522,14 +750,27 @@ NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
                 throw std::runtime_error(
                     "Invalid compartment dimension '" + dimTok + "' in .net file: " + rawComp);
             }
-            const ast::Expression volExpr = parseNetParameterExpression(volTok);
+            // Parse the full volume expression (which may contain whitespace
+            // such as "2 * V0" or "(a + b) * V0") and treat any single trailing
+            // identifier token as the optional parent compartment name.
+            auto [volExpr, parentTok] = SimpleNetExprParser(rest).parseWithRemainder();
+            if (!parentTok.empty() && !isValidNetIdentifier(parentTok)) {
+                throw std::runtime_error(
+                    "Invalid compartment parent '" + parentTok + "' in .net file: " + rawComp);
+            }
             const double volVal = volExpr.evaluate([&](const std::string& dep) {
                 const auto it = result.parameters.find(dep);
-                if (it == result.parameters.end()) {
-                    throw std::runtime_error(
-                        "Unknown parameter '" + dep + "' in compartment volume: " + rawComp);
+                if (it != result.parameters.end()) {
+                    return it->second;
                 }
-                return it->second;
+                if (dep == "_pi" || dep == "_PI") {
+                    return 3.14159265358979323846;
+                }
+                if (dep == "_e") {
+                    return 2.71828182845904523536;
+                }
+                throw std::runtime_error(
+                    "Unknown parameter '" + dep + "' in compartment volume: " + rawComp);
             }, 0.0);
             if (!std::isfinite(volVal) || volVal <= 0.0) {
                 throw std::runtime_error(
@@ -574,10 +815,16 @@ void NetReader::parseParameterLine(const std::string& line, ParseResult& result)
     const auto expr = parseNetParameterExpression(exprText);
     const double value = expr.evaluate([&](const std::string& dep) {
         const auto it = result.parameters.find(dep);
-        if (it == result.parameters.end()) {
-            throw std::runtime_error("Unknown parameter '" + dep + "' in .net file");
+        if (it != result.parameters.end()) {
+            return it->second;
         }
-        return it->second;
+        if (dep == "_pi" || dep == "_PI") {
+            return 3.14159265358979323846;
+        }
+        if (dep == "_e") {
+            return 2.71828182845904523536;
+        }
+        throw std::runtime_error("Unknown parameter '" + dep + "' in .net file");
     }, 0.0);
     if (!std::isfinite(value)) {
         throw std::runtime_error("Non-finite parameter value for '" + name + "'");
@@ -644,6 +891,9 @@ void NetReader::parseGroupLine(const std::string& line, ParseResult& result) {
     }
 
     std::string name = filtered[1];
+    if (!isValidNetIdentifier(name)) {
+        throw std::runtime_error("Invalid group identifier in .net file: " + name);
+    }
 
     if (filtered.size() == 2) {
         // Empty observables have a name but no species weights in .net files.

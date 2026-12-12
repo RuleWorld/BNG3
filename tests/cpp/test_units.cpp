@@ -138,3 +138,11 @@ TEST_CASE("bimolecular count-rate conversion rejects incompatible dimensions") {
     CHECK_FALSE(result);
     CHECK(result.error.find("incompatible dimensions") != std::string::npos);
 }
+
+TEST_CASE("overflowing unit exponent fails cleanly without integer UB") {
+    UnitSystem units;
+    const auto huge = units.parse("s^99999999999999999999");
+    CHECK_FALSE(huge);
+    const auto hugeNeg = units.parse("s^-99999999999999999999");
+    CHECK_FALSE(hugeNeg);
+}

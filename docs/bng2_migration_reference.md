@@ -6,7 +6,7 @@ This is the searchable, family-by-family reference of user-visible differences, 
 
 | Reference / Target | Exact Revision / Version | Source Pin |
 | --- | --- | --- |
-| **BNG2 (`RuleWorld/bionetgen`)** | `740006ff3cfa0b6d5445e10367c9f2fcd0f75d67` (v2.9.5, on `main`); `9601746f8884ed19ab2acea49fe87fc4660ace46` (at `v3.0.0a1`) | [`provenance/upstreams.lock.yml`](../provenance/upstreams.lock.yml) |
+| **BNG2 (`RuleWorld/bionetgen`)** | `68afd078d30585e5ea025a04c5f67bf0231dfbea` (v2.9.5 + #364–#375, on `main`); `9601746f8884ed19ab2acea49fe87fc4660ace46` (at `v3.0.0a1`) | [`provenance/upstreams.lock.yml`](../provenance/upstreams.lock.yml) |
 | **NFsim (`RuleWorld/NFsim`)** | `d45b7d99cf1905199911a3187edbba585fad56ba` (v2.0.1 + `#160`, on `main`); `8c449bbccc4a0c54586ae562f46f4955e65fe876` (at `v3.0.0a1`) | [`provenance/upstreams.lock.yml`](../provenance/upstreams.lock.yml) |
 | **PyBioNetGen (`RuleWorld/PyBioNetGen`)** | `28bf351a9bbfc197e19487c26dedda683716bb64` (v0.8.7 lineage) | [`provenance/upstreams.lock.yml`](../provenance/upstreams.lock.yml) |
 | **BNG3 published pre-release** | `v3.0.0a1` (commit `8482215cf0117895f792b1be7d8cf14d2dcb1fcc`) | [GitHub Release `v3.0.0a1`](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1) |

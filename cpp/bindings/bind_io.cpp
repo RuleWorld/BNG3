@@ -4,6 +4,7 @@
 #include <fstream>
 #include <string>
 
+#include "actions/ActionDispatch.hpp"
 #include "ast/Model.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "io/XmlWriter.hpp"
@@ -19,6 +20,19 @@ namespace py = pybind11;
 using namespace bng::ast;
 using namespace bng::engine;
 using namespace bng::io;
+
+namespace {
+
+void validateExportTfunPaths(const Model& model) {
+    const auto& modelSource = model.getSourcePath();
+    if (!modelSource.empty() && modelSource != "<string>" &&
+        modelSource.has_parent_path()) {
+        bng::actions::validateConfinedModelTfunPaths(
+            model, modelSource.parent_path());
+    }
+}
+
+} // namespace
 
 void bind_io(py::module_& m) {
     auto io = m.def_submodule("io", "I/O writers for various output formats");
@@ -66,6 +80,7 @@ void bind_io(py::module_& m) {
                             double start_time,
                             int level,
                             const std::vector<std::pair<std::string, std::string>>& algebraic_rules) {
+        validateExportTfunPaths(model);
         SbmlWriter::Options options;
         options.sourceMetadata = source_metadata;
         options.startTime = start_time;
@@ -91,12 +106,19 @@ void bind_io(py::module_& m) {
         value["reaction_count"] = result.reactions.size();
         value["absolute_flux_reaction_count"] =
             result.absoluteFluxReactionIndices.size();
+        if (const auto& structure = result.sbmlDocumentStructure) {
+            py::dict document;
+            document["species_count"] = structure->speciesCount;
+            document["reaction_count"] = structure->reactionCount;
+            value["document_structure"] = std::move(document);
+        }
         return value;
     }, py::arg("path"), py::arg("atomize") = false,
        "Read flattened SBML and return native parser status and network counts");
 
     io.def("write_matlab", [](const Model& model, const GeneratedNetwork& network,
                               const std::string& path) {
+        validateExportTfunPaths(model);
         std::string content = MatlabWriter::write(model, network);
         std::ofstream out(path);
         if (!out) throw std::runtime_error("Cannot open file: " + path);
@@ -117,6 +139,7 @@ void bind_io(py::module_& m) {
                                    double t_start, double t_end, std::size_t n_steps,
                                    double atol, double rtol, int max_num_steps,
                                    double max_step, bool sparse) {
+        validateExportTfunPaths(model);
         MexWriter::Options options;
         options.tStart = t_start;
         options.tEnd = t_end;

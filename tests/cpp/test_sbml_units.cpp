@@ -987,3 +987,76 @@ end model
         bng::io::SbmlWriter::write(*model, &network),
         Catch::Matchers::ContainsSubstring("event-dependent parameter 'dependent'"));
 }
+
+TEST_CASE("SBML-Multi preserves 17-digit compartment volume precision and expands multiple repeated site groups",
+          "[sbml][multi]") {
+    const auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin compartments
+  c 3 1/3
+end compartments
+begin molecule types
+  A(p~0~1, p~0~1, q~0~1, q~0~1)
+end molecule types
+begin seed species
+  @c:A(p~0,p~1,q~0,q~1) 10
+  @c:A(p~1,p~1,q~1,q~1) 5
+end seed species
+begin observables
+  Molecules ObsPQ @c:A(p~1,q~1)
+end observables
+begin reaction rules
+  @c:A(p~0) -> @c:A(p~1) 1
+end reaction rules
+end model
+)BNGL");
+    REQUIRE(model != nullptr);
+    const auto xml = bng::io::SbmlMultiWriter::write(*model);
+    CHECK(xml.find("size=\"0.33333333333333331\"") != std::string::npos);
+    CHECK(xml.find("<species id=\"O1_P1\"") != std::string::npos);
+    CHECK(xml.find("<species id=\"O1_P1_occ1_1_occ2_2\"") != std::string::npos);
+    CHECK(xml.find("<species id=\"O1_P1_occ1_2_occ2_1\"") != std::string::npos);
+    const auto ruleStart = xml.find("<assignmentRule variable=\"ObsPQ\">");
+    REQUIRE(ruleStart != std::string::npos);
+    const auto ruleEnd = xml.find("</assignmentRule>", ruleStart);
+    const auto rule = xml.substr(ruleStart, ruleEnd - ruleStart);
+    CHECK(rule.find("<ci> O1_P1 </ci>") != std::string::npos);
+    CHECK(rule.find("<ci> O1_P1_occ1_1_occ2_2 </ci>") != std::string::npos);
+    CHECK(rule.find("<ci> O1_P1_occ1_2_occ2_1 </ci>") != std::string::npos);
+    CHECK(rule.find("<ci> S2 </ci>") != std::string::npos);
+}
+
+TEST_CASE("SBML-Multi refuses unrepresentable partial multi-state repeated components and >8-molecule observables",
+          "[sbml][multi]") {
+    const auto multiStateModel = bng::parser::parseModel(R"BNGL(
+begin model
+begin molecule types
+  A(p~0~1, p~0~1, p~0~1)
+end molecule types
+begin seed species
+  A(p~0,p~0,p~1) 5
+end seed species
+begin observables
+  Molecules Obs01 A(p~0,p~1)
+end observables
+end model
+)BNGL");
+    REQUIRE(multiStateModel != nullptr);
+    CHECK_THROWS_AS(bng::io::SbmlMultiWriter::write(*multiStateModel), std::invalid_argument);
+
+    const auto largePatModel = bng::parser::parseModel(R"BNGL(
+begin model
+begin molecule types
+  A(x)
+end molecule types
+begin seed species
+  A(x) 10
+end seed species
+begin observables
+  Molecules NineA A(x).A(x).A(x).A(x).A(x).A(x).A(x).A(x).A(x)
+end observables
+end model
+)BNGL");
+    REQUIRE(largePatModel != nullptr);
+    CHECK_THROWS_AS(bng::io::SbmlMultiWriter::write(*largePatModel), std::invalid_argument);
+}

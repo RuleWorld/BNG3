@@ -437,6 +437,32 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
     };
     const bool moleculesCountUnique = readCountUnique("MoleculesObservables");
     const bool speciesCountUnique = readCountUnique("SpeciesObservables");
+    std::unordered_set<std::string> populationTypeNames;
+    for (const auto& mt : model.getMoleculeTypes()) {
+        if (mt.isPopulation()) {
+            populationTypeNames.insert(mt.getName());
+        }
+    }
+    const auto graphHasPopulationMolecule = [&](const BNGcore::PatternGraph& g) -> bool {
+        if (populationTypeNames.empty()) return false;
+        const auto& bondTypeName = BNGcore::BOND_NODE_TYPE.get_type_name();
+        for (auto it = g.begin(); it != g.end(); ++it) {
+            const auto& node = **it;
+            if (node.get_type().get_type_name() == bondTypeName) continue;
+            bool isComp = false;
+            for (auto edge = node.edges_in_begin(); edge != node.edges_in_end(); ++edge) {
+                if ((*edge)->get_type().get_type_name() != bondTypeName) {
+                    isComp = true;
+                    break;
+                }
+            }
+            if (isComp) continue;
+            if (populationTypeNames.count(node.get_type().get_type_name()) > 0) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     struct CompiledBngsimPattern {
         BNGcore::PatternGraph pattern;
@@ -448,6 +474,7 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
         int quantifierThreshold = 0;
         bool hasQuantifier = false;
         std::size_t automorphisms = 1;
+        bool targetsPopulation = false;
     };
 
     std::vector<CompiledBngsimPattern> compiledPatterns;
@@ -541,10 +568,11 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
                 if (!surfaceCompartment.empty()) break;
             }
         }
+        const bool targetsPopulation = graphHasPopulationMolecule(pattern);
         compiledPatterns.push_back(CompiledBngsimPattern{
             std::move(pattern), patternCompartment, std::move(surfaceCompartment),
             hasMoleculeCompartment, isCompPrefix, std::move(quantifier),
-            quantifierThreshold, hasQuantifier, automorphisms});
+            quantifierThreshold, hasQuantifier, automorphisms, targetsPopulation});
     }
 
     std::vector<std::pair<int, double>> entries;
@@ -552,8 +580,14 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
         std::size_t weight = 0;
         const auto& targetSpecies = network.species.get(speciesIndex);
         const auto& targetGraph = targetSpecies.getSpeciesGraph().getGraph();
+        const bool speciesIsPopulation =
+            observable.getType() == "Species" &&
+            graphHasPopulationMolecule(targetGraph);
 
         for (const auto& cp : compiledPatterns) {
+            if (speciesIsPopulation && !cp.targetsPopulation) {
+                continue;
+            }
             bool compartmentMatches = true;
             if (!cp.compartment.empty() &&
                 (cp.isCompartmentPrefix || !cp.hasMoleculeCompartment) &&

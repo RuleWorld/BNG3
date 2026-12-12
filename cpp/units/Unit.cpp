@@ -148,9 +148,12 @@ public:
     }
 
 private:
+    static constexpr std::size_t kMaxDepth = 256;
+
     std::string_view source_;
     const UnitSystem& system_;
     std::size_t position_ = 0;
+    std::size_t depth_ = 0;
     std::string error_;
     bool composed_ = false;
 
@@ -181,7 +184,7 @@ private:
             advance();
         }
         const auto start = position_;
-        long value = 0;
+        long long value = 0;
         while (!atEnd() && std::isdigit(static_cast<unsigned char>(peek()))) {
             value = value * 10 + (peek() - '0');
             if (value > std::numeric_limits<int>::max()) return std::nullopt;
@@ -238,6 +241,17 @@ private:
     }
 
     std::optional<Unit> parseFactor() {
+        if (depth_ >= kMaxDepth) {
+            fail("maximum unit expression nesting depth (" +
+                 std::to_string(kMaxDepth) + ") exceeded");
+            return std::nullopt;
+        }
+        ++depth_;
+        struct DepthGuard {
+            std::size_t& depth;
+            ~DepthGuard() { --depth; }
+        } depthGuard{depth_};
+
         skipSpace();
         Unit result;
         if (peek() == '(') {
@@ -392,6 +406,21 @@ UnitParseResult UnitSystem::parse(std::string_view expression) const {
 
 UnitParseResult UnitSystem::define(std::string id, std::string expression) {
     if (id.empty()) return {std::nullopt, "unit name cannot be empty"};
+    const auto isValidIdent = [](std::string_view name) {
+        if (name.empty()) return false;
+        const unsigned char first = static_cast<unsigned char>(name.front());
+        if (!(std::isalpha(first) || name.front() == '_')) return false;
+        for (std::size_t i = 1; i < name.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(name[i]);
+            if (!(std::isalnum(ch) || name[i] == '_')) return false;
+        }
+        return true;
+    };
+    if (!isValidIdent(id)) {
+        return {std::nullopt,
+                "invalid unit name '" + id +
+                    "' (must be an identifier matching [A-Za-z_][A-Za-z0-9_]*)"};
+    }
     if (find(id) != nullptr) return {std::nullopt, "unit '" + id + "' is already defined"};
     auto parsed = parse(expression);
     if (!parsed) return parsed;
@@ -442,10 +471,13 @@ ConversionResult conversionFactor(const Unit& from, const Unit& to,
     }
 
     const double bridge = context.numberPerQuantityUnit.value_or(1.0);
-    const double fromToMole = std::pow(bridge, -static_cast<double>(fromItem));
-    const double toToMole = std::pow(bridge, -static_cast<double>(toItem));
-    const double factor = (from.factor * fromToMole) / (to.factor * toToMole);
-    if (!std::isfinite(factor)) return {std::nullopt, "unit conversion factor is not finite"};
+    const double itemRatio = (fromItem == toItem)
+        ? 1.0
+        : std::pow(bridge, static_cast<double>(toItem) - static_cast<double>(fromItem));
+    const double factor = (from.factor / to.factor) * itemRatio;
+    if (!std::isfinite(factor) || factor <= 0.0) {
+        return {std::nullopt, "unit conversion factor is not finite"};
+    }
     return {factor, {}};
 }
 

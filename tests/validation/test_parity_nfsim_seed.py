@@ -297,6 +297,7 @@ def test_fixed_seed_reproduces_the_same_trajectory_on_both_legs(
         rtol=0.0,
         atol=0.0,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert (
         diff.ok or diff.max_rel_err == 0.0
@@ -442,6 +443,7 @@ def test_seed_state_order_matches_native_nfsim(block_order, api, work_dir, monke
         rtol=0.0,
         atol=0.0,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     report = _identity_report(native, direct)
     assert report is None, (
@@ -500,6 +502,7 @@ def test_an_family_seed_state_order_matches_native_nfsim(model_name, api, work_d
         rtol=0.0,
         atol=0.0,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
 
     report = _identity_report(native, (direct.data, direct.columns))

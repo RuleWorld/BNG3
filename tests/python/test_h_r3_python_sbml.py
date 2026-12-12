@@ -254,6 +254,74 @@ def test_r3_sbml_02_assignment_rule_non_arithmetic_triggers(tmp_path: Path) -> N
         bionetgen.from_sbml(p_bad.as_posix())
 
 
+@pytest.mark.parametrize(
+    ("expression", "time_lower", "expected"),
+    [
+        ("gt(exp(plus(time, 1)), 0.5)", 0.0, True),
+        ("gt(ln(plus(time, 1)), 0.5)", 10.0, True),
+        ("gt(ln(plus(time, 1)), 0.5)", 0.0, None),
+        ("lt(ln(plus(time, 1)), 4)", 10.0, None),
+        ("lt(time, 3)", 10.0, False),
+        ("gt(sin(time), 0.5)", 10.0, None),
+        ("gt(abs(minus(time, 20)), 1)", 10.0, None),
+        ("and(gt(time, 2), lt(divide(1, plus(time, 1)), 0.5))", 10.0, True),
+    ],
+)
+def test_r3_sbml_02_pure_time_tail_truth_is_proven_or_unknown(
+    expression: str, time_lower: float, expected
+) -> None:
+    from bionetgen.atomizer.modern.events import _pure_time_trigger_truth_on_tail
+
+    truth = _pure_time_trigger_truth_on_tail(
+        expression, lambda name: name == "time", lambda _name: None, time_lower
+    )
+    assert truth is expected
+
+
+def test_r3_sbml_02_no_horizon_late_crossing_is_rejected_not_truncated(
+    tmp_path: Path,
+) -> None:
+    """Without ``t_end`` a crossing past the default window is not baked in.
+
+    ``ln(time + 1) > 4`` first holds at ``t = e**4 - 1`` (about 53.6).  With no
+    horizon the import must refuse rather than drop the event; with an explicit
+    horizon covering the crossing it must match libRoadRunner.
+    """
+
+    body = f"""
+    <listOfParameters><parameter id="x" value="0" constant="false"/><parameter id="cnt" value="0" constant="false"/></listOfParameters>
+    <listOfRules>
+      <assignmentRule variable="x"><math xmlns="{MML_NS}"><apply><ln/><apply><plus/>{TIME_CSYMBOL}<cn>1</cn></apply></apply></math></assignmentRule>
+    </listOfRules>
+    <listOfEvents>
+      <event id="ev" useValuesFromTriggerTime="true">
+        <trigger initialValue="false" persistent="true">
+          <math xmlns="{MML_NS}"><apply><gt/><ci>x</ci><cn>4</cn></apply></math>
+        </trigger>
+        <listOfEventAssignments><eventAssignment variable="cnt"><math xmlns="{MML_NS}"><apply><plus/><ci>cnt</ci><cn>1</cn></apply></math></eventAssignment></listOfEventAssignments>
+      </event>
+    </listOfEvents>"""
+    path = tmp_path / "late_crossing.xml"
+    path.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="m">{body}</model>
+</sbml>""",
+        encoding="utf-8",
+    )
+    with pytest.raises(bionetgen.sbml.BioNetGenError, match="untranslated"):
+        bionetgen.from_sbml(path.as_posix())
+
+    rr = roadrunner.RoadRunner(path.as_posix())
+    rr.selections = ["time", "cnt"]
+    r_val = float(rr.simulate(0.0, 60.0, 61)["cnt"][-1])
+    model = bionetgen.from_sbml(path.as_posix(), t_end=60.0)
+    result = model.simulate("ode", t_end=60.0, n_steps=60, atol=1e-10, rtol=1e-8)
+    b_val = float(result.observables["cnt"][-1])
+    assert math.isclose(r_val, 1.0, abs_tol=1e-9)
+    assert math.isclose(b_val, r_val, abs_tol=1e-9)
+
+
 def test_r3_sbml_03_delayed_use_trigger_time_assignment_rule_compartment(
     tmp_path: Path,
 ) -> None:

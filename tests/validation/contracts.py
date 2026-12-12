@@ -134,15 +134,17 @@ def _numeric_rates_equal(ref, test, ref_identity, test_identity, rtol):
     def buckets(net, identity):
         view, _ = compare._reaction_view(net, identity, compare_rates=True)
         numeric, symbolic = {}, Counter()
-        for (reactants, products, rate), count in view.items():
+        for (reactants, products, rate, is_abs, pos_reactants), count in view.items():
             try:
                 value = float(rate)
             except ValueError:
-                symbolic[(reactants, products, rate)] += count
+                symbolic[(reactants, products, rate, is_abs, pos_reactants)] += count
             else:
                 if not np.isfinite(value):
                     return None, None
-                numeric.setdefault((reactants, products), []).extend([value] * count)
+                numeric.setdefault(
+                    (reactants, products, is_abs, pos_reactants), []
+                ).extend([value] * count)
         return numeric, symbolic
 
     left, ls = buckets(ref, ref_identity)

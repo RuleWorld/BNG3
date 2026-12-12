@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -126,7 +127,7 @@ def main(require):
     "-l", "--log", "log_file", default=None, type=click.Path(), help="Log file path."
 )
 @click.option(
-    "--traceback-depth", default=0, type=int, help="Traceback depth (legacy)."
+    "--traceback-depth", default=None, type=int, help="Traceback depth (legacy)."
 )
 @click.option(
     "--format",
@@ -172,7 +173,60 @@ def run(
     timeout,
 ):
     """Run a BNGL model simulation."""
-    sys.tracebacklimit = traceback_depth
+    had_tracebacklimit = hasattr(sys, "tracebacklimit")
+    prev_tracebacklimit = getattr(sys, "tracebacklimit", None)
+    if traceback_depth is not None:
+        sys.tracebacklimit = traceback_depth
+    try:
+        return _run_cli_impl(
+            model=model,
+            input_path=input_path,
+            method=method,
+            t_start=t_start,
+            t_end=t_end,
+            n_steps=n_steps,
+            rtol=rtol,
+            atol=atol,
+            seed=seed,
+            pla_config=pla_config,
+            psa_poplevel=psa_poplevel,
+            output=output,
+            verbose=verbose,
+            log_file=log_file,
+            format_hint=format_hint,
+            backend=backend,
+            no_bngsim=no_bngsim,
+            timeout=timeout,
+        )
+    finally:
+        if traceback_depth is not None:
+            if had_tracebacklimit:
+                sys.tracebacklimit = prev_tracebacklimit
+            elif hasattr(sys, "tracebacklimit"):
+                delattr(sys, "tracebacklimit")
+
+
+def _run_cli_impl(
+    *,
+    model,
+    input_path,
+    method,
+    t_start,
+    t_end,
+    n_steps,
+    rtol,
+    atol,
+    seed,
+    pla_config,
+    psa_poplevel,
+    output,
+    verbose,
+    log_file,
+    format_hint,
+    backend,
+    no_bngsim,
+    timeout,
+):
     selected_backend = backend.lower() if backend is not None else None
     if no_bngsim and selected_backend == "bngsim":
         raise click.UsageError("--no-bngsim cannot be combined with --backend bngsim")
@@ -195,7 +249,7 @@ def run(
                 input_path,
                 out=output or ".",
                 suppress=not verbose,
-                method=method,
+                method=method.lower() if method is not None else None,
                 t_start=t_start,
                 t_end=t_end,
                 n_steps=n_steps,
@@ -265,6 +319,7 @@ def run(
         obs = result.observables
         header = "time\t" + "\t".join(obs.keys()) if obs else "time"
         data = [time] + list(obs.values())
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
         np.savetxt(
             output, np.column_stack(data), header=header, delimiter="\t", comments="#"
         )
@@ -291,17 +346,20 @@ def _find_undeclared_molecule_types(source_text: str, cpp_model) -> list[str]:
     """Return molecule type names used in the model but absent from an explicit molecule types block."""
     import re
 
+    uncommented = "\n".join(
+        raw_line.split("#", 1)[0] for raw_line in source_text.splitlines()
+    )
     mt_blocks = re.findall(
-        r"begin\s+molecule\s+types\b(.*?)end\s+molecule\s+types\b",
-        source_text,
-        flags=re.DOTALL | re.IGNORECASE,
+        r"^\s*begin\s+molecule\s+types\b(.*?)^\s*end\s+molecule\s+types\b",
+        uncommented,
+        flags=re.DOTALL | re.IGNORECASE | re.MULTILINE,
     )
     if not mt_blocks:
         return []
     declared: set[str] = set()
     for block in mt_blocks:
         for raw_line in block.splitlines():
-            line = raw_line.split("#", 1)[0].strip()
+            line = raw_line.strip()
             if not line:
                 continue
             match = re.match(
@@ -311,12 +369,12 @@ def _find_undeclared_molecule_types(source_text: str, cpp_model) -> list[str]:
             if match:
                 declared.add(match.group(1))
     for pop_block in re.findall(
-        r"begin\s+population\s+types\b(.*?)end\s+population\s+types\b",
-        source_text,
-        flags=re.DOTALL | re.IGNORECASE,
+        r"^\s*begin\s+population\s+types\b(.*?)^\s*end\s+population\s+types\b",
+        uncommented,
+        flags=re.DOTALL | re.IGNORECASE | re.MULTILINE,
     ):
         for raw_line in pop_block.splitlines():
-            line = raw_line.split("#", 1)[0].strip()
+            line = raw_line.strip()
             if not line:
                 continue
             match = re.match(
@@ -377,6 +435,7 @@ def export(model, fmt, output):
 
     path = str(Path(model).resolve())
     cpp_model = _cpp.parse_file(path)
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
 
     if fmt == "xml":
         _cpp.io.write_xml(cpp_model, output)
@@ -511,12 +570,43 @@ def notebook(input_path, output_path, open_notebook):
         output = output / default_output.name
     output.parent.mkdir(parents=True, exist_ok=True)
     content = template.read_text(encoding="utf-8")
-    if input_path:
-        content = content.replace(
-            "INPUT_ARG", str(Path(input_path).resolve()).replace("\\", "/")
-        )
     notebook_data = json.loads(content)
+    resolved_input = (
+        str(Path(input_path).resolve()).replace("\\", "/") if input_path else None
+    )
     for cell in notebook_data.get("cells", []):
+        if resolved_input is not None and isinstance(cell, dict) and "source" in cell:
+            escaped_literal = json.dumps(resolved_input)
+            inner_escaped = escaped_literal[1:-1]
+            is_code = cell.get("cell_type") == "code"
+            code_pattern = re.compile(r'"INPUT_ARG"|\'INPUT_ARG\'|INPUT_ARG')
+
+            def _sub_code(text: str) -> str:
+                return code_pattern.sub(
+                    lambda m: (
+                        escaped_literal
+                        if m.group(0)[0] in ('"', "'")
+                        else inner_escaped
+                    ),
+                    text,
+                )
+
+            source = cell["source"]
+            if isinstance(source, list):
+                cell["source"] = [
+                    (
+                        _sub_code(line)
+                        if is_code
+                        else line.replace("INPUT_ARG", resolved_input)
+                    )
+                    for line in source
+                ]
+            elif isinstance(source, str):
+                cell["source"] = (
+                    _sub_code(source)
+                    if is_code
+                    else source.replace("INPUT_ARG", resolved_input)
+                )
         if cell.get("cell_type") == "code":
             cell["execution_count"] = None
             cell["outputs"] = []
@@ -676,6 +766,16 @@ def atomize(
     ):
         options["atomizer_backend"] = "legacy"
 
+    if output_path is None:
+        output_path = output_file
+
+    if output_path is None:
+        output = Path(source).with_suffix(".bngl")
+    else:
+        output = Path(output_path)
+        if output.exists() and output.is_dir():
+            output = output / (Path(source).stem + ".bngl")
+
     try:
         if write_scts:
             from bionetgen.sbml import atomize_sbml_with_sct
@@ -683,10 +783,9 @@ def atomize(
             text, sct_tables = atomize_sbml_with_sct(
                 source, atomize=atomize, annotation=annotation, quiet_mode=quiet_mode
             )
+            output.parent.mkdir(parents=True, exist_ok=True)
             stem = Path(input_path or input_file or source).stem
-            sct_path = (
-                Path(output_path or output_file or source).parent
-            ) / f"{stem}_scts.json"
+            sct_path = output.parent / f"{stem}_scts.json"
             sct_path.write_text(
                 json.dumps(sct_tables, indent=2) + "\n", encoding="utf-8"
             )
@@ -711,15 +810,6 @@ def atomize(
             text = sbml_to_bngl(source, atomize=atomize, **options)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
-    if output_path is None:
-        output_path = output_file
-
-    if output_path is None:
-        output = Path(source).with_suffix(".bngl")
-    else:
-        output = Path(output_path)
-        if output.exists() and output.is_dir():
-            output = output / (Path(source).stem + ".bngl")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(text, encoding="utf-8")
     click.echo(f"BNGL written to {output}")
@@ -741,7 +831,10 @@ def atomize(
 @click.option(
     "--method",
     default="ode",
-    type=click.Choice(["ode", "ssa", "nf", "pla", "psa"]),
+    type=click.Choice(
+        ["ode", "ssa", "nf", "nfcore", "nfnext", "pla", "psa"],
+        case_sensitive=False,
+    ),
     show_default=True,
     help="Simulation method.",
 )
@@ -807,7 +900,7 @@ def scan(
             max=max_value,
             n_points=n_points,
             log_scale=log_scale,
-            method=method,
+            method=method.lower(),
             t_start=t_start,
             t_end=t_end,
             n_steps=n_steps,
@@ -863,7 +956,10 @@ def scan(
 @click.option(
     "--method",
     default="ode",
-    type=click.Choice(["ode", "ssa", "nf", "pla", "psa"]),
+    type=click.Choice(
+        ["ode", "ssa", "nf", "nfcore", "nfnext", "pla", "psa"],
+        case_sensitive=False,
+    ),
     show_default=True,
 )
 @click.option("--t-end", default=100.0, type=float, show_default=True)
@@ -922,7 +1018,7 @@ def sensitivity(
         result = bng_model.sensitivity_analysis(
             parameters=list(parameter_names) or None,
             observables=list(observable_names) or None,
-            method=method,
+            method=method.lower(),
             t_start=t_start,
             t_end=t_end,
             n_steps=n_steps,
@@ -1025,11 +1121,14 @@ def visualize(model, input_path, viz_type, output):
     destination = None
     if output:
         destination = Path(output)
+        default_suffix = ".xml" if canonical == "sbml_multi" else ".graphml"
         if destination.exists() and destination.is_dir():
-            destination = destination / f"{canonical}.graphml"
+            destination = destination / f"{canonical}{default_suffix}"
         elif not destination.exists() and not destination.suffix:
             destination.mkdir(parents=True, exist_ok=True)
-            destination = destination / f"{canonical}.graphml"
+            destination = destination / f"{canonical}{default_suffix}"
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
     graph_text = getattr(bng_model, canonical)(
         None if destination is None else str(destination)
     )

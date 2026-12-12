@@ -2,6 +2,8 @@ from bionetgen.network.networkparser import BNGNetworkParser
 from bionetgen.core.exc import BNGModelError
 from bionetgen.core.utils.logging import BNGLogger
 from bionetgen.network.blocks import (
+    NetworkCompartmentBlock,
+    NetworkFunctionBlock,
     NetworkGroupBlock,
     NetworkParameterBlock,
     NetworkReactionBlock,
@@ -16,7 +18,14 @@ class Network:
 
     def __init__(self, bngl_model, BNGPATH=None):
         self.active_blocks = []
-        self.block_order = ["parameters", "species", "reactions", "groups"]
+        self.block_order = [
+            "parameters",
+            "compartments",
+            "functions",
+            "species",
+            "reactions",
+            "groups",
+        ]
         self.network_name = ""
         self.bngnetworkparser = BNGNetworkParser(bngl_model)
         self.bngnetworkparser.parse_network(self)
@@ -64,6 +73,8 @@ class Network:
         normalized_name = block_name.replace(" ", "_")
         block_adders = {
             "parameters": self.add_parameters_block,
+            "compartments": self.add_compartments_block,
+            "functions": self.add_functions_block,
             "species": self.add_species_block,
             "reactions": self.add_reactions_block,
             "groups": self.add_groups_block,
@@ -112,6 +123,32 @@ class Network:
                 self.active_blocks.append("groups")
         else:
             self.groups = NetworkGroupBlock()
+
+    def add_compartments_block(self, block=None):
+        if block is not None:
+            if not isinstance(block, NetworkCompartmentBlock):
+                err_msg = "The given block is not a NetworkCompartmentBlock"
+                logger.error(
+                    err_msg, loc=f"{__file__} : Network.add_compartments_block()"
+                )
+                raise BNGModelError(self, message=err_msg)
+            self.compartments = block
+            if "compartments" not in self.active_blocks:
+                self.active_blocks.append("compartments")
+        else:
+            self.compartments = NetworkCompartmentBlock()
+
+    def add_functions_block(self, block=None):
+        if block is not None:
+            if not isinstance(block, NetworkFunctionBlock):
+                err_msg = "The given block is not a NetworkFunctionBlock"
+                logger.error(err_msg, loc=f"{__file__} : Network.add_functions_block()")
+                raise BNGModelError(self, message=err_msg)
+            self.functions = block
+            if "functions" not in self.active_blocks:
+                self.active_blocks.append("functions")
+        else:
+            self.functions = NetworkFunctionBlock()
 
     def add_reactions_block(self, block=None):
         if block is not None:

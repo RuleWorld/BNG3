@@ -68,20 +68,15 @@ inline void validateNativeEventSubset(const Model& model) {
         }
         return false;
     };
+    std::function<bool(const Expression&)> dynamicSide;
     const auto dynamicDelayedExpression = [&](const Expression& expression) {
         if (expression.kind() != ExpressionKind::Function ||
             expression.name() != "delay" || expression.args().size() != 2) {
             return false;
         }
-        for (const auto& dependency : expression.args()[0].getDependencies()) {
-            if (dependency == "time") return true;
-            for (const auto& observable : model.getObservables()) {
-                if (observable.getName() == dependency) return true;
-            }
-        }
-        return false;
+        return dynamicSide(expression.args()[0]);
     };
-    std::function<bool(const Expression&)> dynamicSide = [&](const Expression& expression) {
+    dynamicSide = [&](const Expression& expression) {
         if (dynamicIdentifier(expression) || dynamicDelayedExpression(expression)) {
             return true;
         }
@@ -183,6 +178,9 @@ inline void validateNativeEventSubset(const Model& model) {
             return;
         }
         if (dynamicDelayedExpression(expression)) {
+            if (dynamicSide(expression.args()[1])) {
+                fail("delay expression duration must be static");
+            }
             for (const auto& name : expression.args()[1].getDependencies()) {
                 if (name == "time") fail("delay expression duration must be static");
                 for (const auto& observable : model.getObservables()) {
@@ -253,7 +251,7 @@ inline void validateNativeEventSubset(const Model& model) {
         fail("only continuous arithmetic event expressions are supported");
     };
     if (event.priority) {
-        const auto& priority = *event.priority;
+        const auto priority = functionEvaluator.expandFunctions(*event.priority);
         bool dynamic = false;
         std::function<void(const Expression&)> inspectPriority = [&](const Expression& expression) {
             if (expression.kind() == ExpressionKind::ObservableRef) dynamic = true;
@@ -323,7 +321,7 @@ inline void validateNativeEventSubset(const Model& model) {
     if (event.delay) {
         // SBML evaluates the delay when the trigger fires. The ODE event
         // runtime evaluates this expression against that trigger-time state.
-        continuous(*event.delay);
+        continuous(functionEvaluator.expandFunctions(*event.delay));
     }
     const auto isStaticNonfinite = [&](const Expression& expression) {
         std::function<bool(const Expression&)> referencesDynamicValue =

@@ -94,6 +94,9 @@ _KNOWN_BUILTINS = frozenset(
         "min",
         "mratio",
         "pi",
+        "piecewise_undefined",
+        "quotient",
+        "rem",
         "rint",
         "saturation",
         "sin",
@@ -162,14 +165,15 @@ def _compartment_volume_expressions(native: Any) -> dict[str, str]:
         comp = by_name.get(name)
         if comp is None:
             continue
-        if comp.unit:
-            unit_suffix = f"[{comp.unit}]"
-            if rest.endswith(unit_suffix):
+        if comp.unit or comp.parent:
+            unit_suffix = f"[{comp.unit}]" if comp.unit else ""
+            parent_suffix = f" {comp.parent}" if comp.parent else ""
+            if unit_suffix and rest.endswith(unit_suffix):
                 rest = rest[: -len(unit_suffix)].rstrip()
-        if comp.parent:
-            parent_suffix = f" {comp.parent}"
-            if rest.endswith(parent_suffix):
+            if parent_suffix and rest.endswith(parent_suffix):
                 rest = rest[: -len(parent_suffix)].rstrip()
+            if unit_suffix and rest.endswith(unit_suffix):
+                rest = rest[: -len(unit_suffix)].rstrip()
         vol_expr = rest.strip()
         if vol_expr and not re.fullmatch(
             r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", vol_expr
@@ -546,6 +550,12 @@ def _payload_v02(model: Any, provenance: Mapping[str, Any] | None) -> dict[str, 
                 else:
                     updated_comps.append(comp)
             model_snapshot["compartments"] = updated_comps
+    source_path = getattr(model, "source_path", None)
+    if not source_path:
+        native_source = getattr(native, "source_path", None)
+        if native_source and str(native_source) != "<string>":
+            source_path = str(native_source)
+    model_snapshot = _inline_tfun_files_strict(model_snapshot, source_path)
     result = {
         "format": FORMAT,
         "version": STRUCTURAL_VERSION,
@@ -664,8 +674,14 @@ def _load_document_v01(document: str | Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _quote_action_value(value: Any) -> str:
-    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    text = str(value)
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        raise ValueError("BNGL string literal cannot contain newline or NUL characters")
+    if '"' not in text:
+        return f'"{text}"'
+    if "'" not in text:
+        return f"'{text}'"
+    raise ValueError("BNGL string literal cannot contain both single and double quotes")
 
 
 _UNQUOTED_EXPR_FUNCS = frozenset(
@@ -685,6 +701,9 @@ _UNQUOTED_EXPR_FUNCS = frozenset(
         "log2",
         "max",
         "min",
+        "piecewise_undefined",
+        "quotient",
+        "rem",
         "rint",
         "sin",
         "sqrt",
@@ -736,8 +755,11 @@ def _is_unquoted_bngl_expr(raw: str) -> bool:
 
 def _action_value(value: Any) -> str:
     raw = str(value).strip()
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ValueError("BNGL action value cannot contain newline or NUL characters")
     if (
-        (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"')
+        (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"' and '"' not in raw[1:-1])
+        or (len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'" and "'" not in raw[1:-1])
         or (len(raw) >= 2 and raw[0] == "{" and raw[-1] == "}")
         or (len(raw) >= 2 and raw[0] == "[" and raw[-1] == "]")
         or re.fullmatch(r"[A-Za-z0-9_+./:-]+", raw)
@@ -748,8 +770,14 @@ def _action_value(value: Any) -> str:
 
 
 def _quote_string(value: Any) -> str:
-    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    return _quote_action_value(value)
+
+
+def _no_ctrl_chars(value: Any, where: str) -> str:
+    text = str(value)
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"BNGIR {where} cannot contain newline or NUL characters")
+    return text
 
 
 _POSITIONAL_TWO_ARG_ACTIONS = {
@@ -761,7 +789,7 @@ _POSITIONAL_TWO_ARG_ACTIONS = {
 
 def _action_lines(action: Mapping[str, Any]) -> str:
     arguments = action.get("arguments", {})
-    name = str(action["name"])
+    name = _no_ctrl_chars(action["name"], "action name")
     if not arguments:
         return f"  {name}()"
     canonical = _POSITIONAL_TWO_ARG_ACTIONS.get(name.lower())
@@ -769,10 +797,11 @@ def _action_lines(action: Mapping[str, Any]) -> str:
         target_raw = str(arguments["target"])
         if len(target_raw) >= 2 and target_raw[0] == '"' and target_raw[-1] == '"':
             target_raw = target_raw[1:-1]
-        value_raw = str(arguments["value"])
+        value_raw = _no_ctrl_chars(arguments["value"], f"action {name} value")
         return f"  {canonical}({_quote_string(target_raw)}, {value_raw})"
     pairs = ", ".join(
-        f"{key}=>{_action_value(value)}" for key, value in arguments.items()
+        f"{_no_ctrl_chars(key, 'action argument key')}=>{_action_value(value)}"
+        for key, value in arguments.items()
     )
     return f"  {name}({{{pairs}}})"
 
@@ -795,20 +824,31 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
     if unit_defaults or unit_definitions:
         lines += ["begin units"]
         for role in sorted(unit_defaults):
-            lines.append(f"  {role} = {unit_defaults[role]}")
+            lines.append(
+                f"  {_no_ctrl_chars(role, 'unit_defaults key')} = "
+                f"{_no_ctrl_chars(unit_defaults[role], f'unit_defaults[{role}]')}"
+            )
         for defn in unit_definitions:
             if isinstance(defn, Mapping):
                 name = defn.get("name", defn.get("id"))
                 expression = defn.get("expression")
                 if isinstance(name, str) and name and isinstance(expression, str):
-                    lines.append(f"  unit {name} = {expression}")
+                    lines.append(
+                        f"  unit {_no_ctrl_chars(name, 'unit_definition id')} = "
+                        f"{_no_ctrl_chars(expression, 'unit_definition expression')}"
+                    )
         lines += ["end units"]
     parameters = model.get("parameters", [])
     if parameters:
         lines += ["begin parameters"]
         lines += [
-            f"  {item['name']} {item['expression']}"
-            + (f" [{item['unit']}]" if item.get("unit") else "")
+            f"  {_no_ctrl_chars(item['name'], 'parameter name')} "
+            f"{_no_ctrl_chars(item['expression'], 'parameter expression')}"
+            + (
+                f" [{_no_ctrl_chars(item['unit'], 'parameter unit')}]"
+                if item.get("unit")
+                else ""
+            )
             for item in parameters
         ]
         lines += ["end parameters"]
@@ -816,11 +856,23 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
     if compartments:
         lines += ["begin compartments"]
         for item in compartments:
-            suffix = f" {item.get('parent', '')}" if item.get("parent") else ""
-            unit_suffix = f" [{item['unit']}]" if item.get("unit") else ""
-            vol_text = item.get("volume_expression") or item["volume"]
+            suffix = (
+                f" {_no_ctrl_chars(item.get('parent', ''), 'compartment parent')}"
+                if item.get("parent")
+                else ""
+            )
+            unit_suffix = (
+                f" [{_no_ctrl_chars(item['unit'], 'compartment unit')}]"
+                if item.get("unit")
+                else ""
+            )
+            vol_text = _no_ctrl_chars(
+                item.get("volume_expression") or item["volume"],
+                "compartment volume_expression",
+            )
             lines.append(
-                f"  {item['name']} {int(item['dimension'])} {vol_text}{suffix}{unit_suffix}"
+                f"  {_no_ctrl_chars(item['name'], 'compartment name')} "
+                f"{int(item['dimension'])} {vol_text}{suffix}{unit_suffix}"
             )
         lines += ["end compartments"]
     molecule_types = model.get("molecule_types", [])
@@ -830,47 +882,75 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
             components = []
             for component in item.get("components", []):
                 states = "".join(
-                    f"~{state}" for state in component.get("allowed_states", [])
+                    f"~{_no_ctrl_chars(state, 'component state')}"
+                    for state in component.get("allowed_states", [])
                 )
-                components.append(f"{component['name']}{states}")
+                components.append(
+                    f"{_no_ctrl_chars(component['name'], 'component name')}{states}"
+                )
             suffix = f"({','.join(components)})" if components else "()"
             population = " population" if item.get("population") else ""
-            lines.append(f"  {item['name']}{suffix}{population}")
+            lines.append(
+                f"  {_no_ctrl_chars(item['name'], 'molecule type name')}{suffix}{population}"
+            )
         lines += ["end molecule types"]
     seeds = model.get("seeds", [])
     if seeds:
         lines += ["begin seed species"]
         for item in seeds:
-            pattern = item["pattern"]
-            compartment = item.get("compartment", "")
+            pattern = _no_ctrl_chars(item["pattern"], "seed pattern")
+            compartment = _no_ctrl_chars(
+                item.get("compartment", ""), "seed compartment"
+            )
             if compartment and "@" not in pattern:
                 pattern = f"@{compartment}:{pattern}"
             if item.get("constant") and not pattern.startswith("$"):
                 pattern = "$" + pattern
-            unit_suffix = f" [{item['unit']}]" if item.get("unit") else ""
-            lines.append(f"  {pattern} {item['amount']}{unit_suffix}")
+            unit_suffix = (
+                f" [{_no_ctrl_chars(item['unit'], 'seed unit')}]"
+                if item.get("unit")
+                else ""
+            )
+            amount_text = _no_ctrl_chars(item["amount"], "seed amount")
+            lines.append(f"  {pattern} {amount_text}{unit_suffix}")
         lines += ["end seed species"]
     observables = model.get("observables", [])
     if observables:
         lines += ["begin observables"]
         for item in observables:
+            patterns_text = ",".join(
+                _no_ctrl_chars(pat, "observable pattern") for pat in item["patterns"]
+            )
             lines.append(
-                f"  {item['type']} {item['name']} {','.join(item['patterns'])}"
+                f"  {_no_ctrl_chars(item['type'], 'observable type')} "
+                f"{_no_ctrl_chars(item['name'], 'observable name')} {patterns_text}"
             )
         lines += ["end observables"]
     functions = model.get("functions", [])
     if functions:
         lines += ["begin functions"]
         for item in functions:
-            args = ",".join(item.get("args", []))
-            lines.append(f"  {item['name']}({args}) = {item['expression']}")
+            args = ",".join(
+                _no_ctrl_chars(arg, "function argument") for arg in item.get("args", [])
+            )
+            lines.append(
+                f"  {_no_ctrl_chars(item['name'], 'function name')}({args}) = "
+                f"{_no_ctrl_chars(item['expression'], 'function expression')}"
+            )
         lines += ["end functions"]
     energy_patterns = model.get("energy_patterns", [])
     if energy_patterns:
         lines += ["begin energy patterns"]
         for item in energy_patterns:
-            label = f"{item['label']}: " if item.get("label") else ""
-            lines.append(f"  {label}{item['pattern']} {item['expression']}")
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'energy pattern label')}: "
+                if item.get("label")
+                else ""
+            )
+            lines.append(
+                f"  {label}{_no_ctrl_chars(item['pattern'], 'energy pattern')} "
+                f"{_no_ctrl_chars(item['expression'], 'energy expression')}"
+            )
         lines += ["end energy patterns"]
     barrier_patterns = model.get("barrier_patterns", [])
     if barrier_patterns:
@@ -878,12 +958,29 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
         # has a dG for it to modify.
         lines += ["begin barrier patterns"]
         for item in barrier_patterns:
-            label = f"{item['label']}: " if item.get("label") else ""
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'barrier pattern label')}: "
+                if item.get("label")
+                else ""
+            )
             arrow = "<->" if item.get("bidirectional") else "->"
-            reactants = " + ".join(item.get("reactants", [])) or "0"
-            products = " + ".join(item.get("products", [])) or "0"
+            reactants = (
+                " + ".join(
+                    _no_ctrl_chars(r, "barrier reactant")
+                    for r in item.get("reactants", [])
+                )
+                or "0"
+            )
+            products = (
+                " + ".join(
+                    _no_ctrl_chars(p, "barrier product")
+                    for p in item.get("products", [])
+                )
+                or "0"
+            )
             lines.append(
-                f"  {label}{reactants} {arrow} {products} {item['expression']}"
+                f"  {label}{reactants} {arrow} {products} "
+                f"{_no_ctrl_chars(item['expression'], 'barrier expression')}"
             )
         lines += ["end barrier patterns"]
     population_maps = model.get("population_maps", [])
@@ -895,10 +992,20 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
                     "BNGIR v0.1 population map is missing rate; "
                     "lossless population map deserialization requires an explicit rate"
                 )
-            label = f"{item['label']}: " if item.get("label") else ""
-            args = ",".join(item.get("args", []))
-            rate = item["rate"]
-            line = f"  {label}{item['pattern']} -> {item['function']}({args}) {rate}"
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'population map label')}: "
+                if item.get("label")
+                else ""
+            )
+            args = ",".join(
+                _no_ctrl_chars(arg, "population map argument")
+                for arg in item.get("args", [])
+            )
+            rate = _no_ctrl_chars(item["rate"], "population map rate")
+            line = (
+                f"  {label}{_no_ctrl_chars(item['pattern'], 'population map pattern')} -> "
+                f"{_no_ctrl_chars(item['function'], 'population map function')}({args}) {rate}"
+            )
             if item.get("total_rate", False):
                 line += " TotalRate"
             lines.append(line)
@@ -908,7 +1015,7 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
     if rules:
         lines += ["begin reaction rules"]
         for item in rules:
-            raw_label = str(item.get("label", "")).strip()
+            raw_label = _no_ctrl_chars(item.get("label", ""), "rule label").strip()
             if not raw_label:
                 name = ""
             elif raw_label.isdigit():
@@ -916,22 +1023,37 @@ def _as_bngl_v01(root: Mapping[str, Any]) -> str:
             else:
                 name = f"{raw_label.rstrip(':')}: "
             arrow = "<->" if item.get("bidirectional") else "->"
-            rate = ", ".join(item.get("rates", []))
-            reactants = " + ".join(item["reactants"]) or "0"
-            products = " + ".join(item["products"]) or "0"
+            rate = ", ".join(
+                _no_ctrl_chars(r, "rule rate") for r in item.get("rates", [])
+            )
+            reactants = (
+                " + ".join(
+                    _no_ctrl_chars(r, "rule reactant") for r in item["reactants"]
+                )
+                or "0"
+            )
+            products = (
+                " + ".join(_no_ctrl_chars(p, "rule product") for p in item["products"])
+                or "0"
+            )
             line = f"  {name}{reactants} {arrow} {products}"
             if rate:
                 line += f" {rate}"
             if item.get("delay"):
-                line += f" delay={item['delay']}"
+                line += f" delay={_no_ctrl_chars(item['delay'], 'rule delay')}"
             if item.get("non_consuming"):
                 line += " NonConsuming"
             if item.get("modifiers"):
-                line += " " + " ".join(item["modifiers"])
+                line += " " + " ".join(
+                    _no_ctrl_chars(m, "rule modifier") for m in item["modifiers"]
+                )
             # Reservoir work is kinetics, not annotation: dropping it would
             # silently turn a driven model into an equilibrium one.
             if item.get("driving_work"):
-                line += f" driven_by({item['driving_work']})"
+                line += (
+                    " driven_by("
+                    f"{_no_ctrl_chars(item['driving_work'], 'rule driving_work')})"
+                )
             lines.append(line)
         lines += ["end reaction rules"]
     actions = list(
@@ -2820,6 +2942,24 @@ def _validate_native_v02(root: Mapping[str, Any]) -> None:
         molecule_names.add(name)
         molecule_types_by_id[index] = molecule
 
+    if not isinstance(model["compartments"], list):
+        raise ValueError("native BNGIR model.compartments must be an array")
+    for index, raw in enumerate(model["compartments"]):
+        comp = _require_mapping(raw, f"model.compartments[{index}]")
+        if "volume" not in comp or not _is_native_finite_number(comp["volume"]):
+            raise ValueError(
+                f"native BNGIR model.compartments[{index}].volume must be finite"
+            )
+        if float(comp["volume"]) <= 0.0:
+            raise ValueError("native BNGIR compartment volume must be positive")
+        if "volume_expression" in comp and comp["volume_expression"] is not None:
+            if not isinstance(comp["volume_expression"], str) or any(
+                ch in comp["volume_expression"] for ch in ("\n", "\r", "\x00")
+            ):
+                raise ValueError(
+                    f"native BNGIR model.compartments[{index}].volume_expression is invalid"
+                )
+
     if not model["seeds"]:
         raise ValueError("native BNGIR requires at least one seed")
     for index, raw in enumerate(model["seeds"]):
@@ -3425,6 +3565,7 @@ _BINARY_TOKENS = {
     "subtract": "-",
     "multiply": "*",
     "divide": "/",
+    "modulo": "%",
     "power": "^",
     "less": "<",
     "less_equal": "<=",
@@ -3434,6 +3575,7 @@ _BINARY_TOKENS = {
     "not_equal": "!=",
     "and": "&&",
     "or": "||",
+    "xor": "^^",
 }
 _UNARY_TOKENS = {"plus": "+", "negate": "-", "not": "!"}
 # BNGL keyword spellings for builtins whose identifier differs from the wire
@@ -3695,18 +3837,27 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
         # through the same block normalizeUnitSyntax() consumes on read-back.
         lines.append("begin units")
         for role in sorted(unit_defaults):
-            lines.append(f"  {role} = {unit_defaults[role]}")
+            lines.append(
+                f"  {_no_ctrl_chars(role, 'unit_defaults key')} = "
+                f"{_no_ctrl_chars(unit_defaults[role], f'unit_defaults[{role}]')}"
+            )
         for definition in unit_definitions:
-            lines.append(f"  unit {definition['id']} = {definition['expression']}")
+            lines.append(
+                f"  unit {_no_ctrl_chars(definition['id'], 'unit_definition id')} = "
+                f"{_no_ctrl_chars(definition['expression'], 'unit_definition expression')}"
+            )
         lines.append("end units")
 
     parameters = model.get("parameters", [])
     if parameters:
         lines.append("begin parameters")
         for item in parameters:
-            line = f"  {item['name']} {_expression_v02(item['expression'], model)}"
+            line = (
+                f"  {_no_ctrl_chars(item['name'], 'parameter name')} "
+                f"{_expression_v02(item['expression'], model)}"
+            )
             if item.get("unit"):
-                line += f" [{item['unit']}]"
+                line += f" [{_no_ctrl_chars(item['unit'], 'parameter unit')}]"
             lines.append(line)
         lines.append("end parameters")
 
@@ -3714,11 +3865,23 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
     if compartments:
         lines.append("begin compartments")
         for item in compartments:
-            suffix = f" {item['parent']}" if item.get("parent") else ""
-            unit = f" [{item['unit']}]" if item.get("unit") else ""
-            vol_text = item.get("volume_expression") or item["volume"]
+            suffix = (
+                f" {_no_ctrl_chars(item['parent'], 'compartment parent')}"
+                if item.get("parent")
+                else ""
+            )
+            unit = (
+                f" [{_no_ctrl_chars(item['unit'], 'compartment unit')}]"
+                if item.get("unit")
+                else ""
+            )
+            vol_text = _no_ctrl_chars(
+                item.get("volume_expression") or item["volume"],
+                "compartment volume_expression",
+            )
             lines.append(
-                f"  {item['name']} {int(item['dimension'])} {vol_text}"
+                f"  {_no_ctrl_chars(item['name'], 'compartment name')} "
+                f"{int(item['dimension'])} {vol_text}"
                 f"{suffix}{unit}"
             )
         lines.append("end compartments")
@@ -3728,24 +3891,29 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
         lines.append("begin molecule types")
         for item in molecule_types:
             components = [
-                component["name"]
-                + "".join(f"~{state}" for state in component.get("states", []))
+                _no_ctrl_chars(component["name"], "component name")
+                + "".join(
+                    f"~{_no_ctrl_chars(state, 'component state')}"
+                    for state in component.get("states", [])
+                )
                 for component in item.get("components", [])
             ]
             population = " population" if item.get("population") else ""
-            lines.append(f"  {item['name']}({','.join(components)}){population}")
+            lines.append(
+                f"  {_no_ctrl_chars(item['name'], 'molecule type name')}({','.join(components)}){population}"
+            )
         lines.append("end molecule types")
 
     seeds = model.get("seeds", [])
     if seeds:
         lines.append("begin seed species")
         for item in seeds:
-            pattern = _pattern_v02(item["pattern"])
+            pattern = _no_ctrl_chars(_pattern_v02(item["pattern"]), "seed pattern")
             if item.get("constant") and not pattern.startswith("$"):
                 pattern = "$" + pattern
             line = f"  {pattern} {_expression_v02(item['amount'], model)}"
             if item.get("unit"):
-                line += f" [{item['unit']}]"
+                line += f" [{_no_ctrl_chars(item['unit'], 'seed unit')}]"
             lines.append(line)
         lines.append("end seed species")
 
@@ -3759,18 +3927,25 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
                 else ("Species" if item.get("kind") == "species" else "Counter")
             )
             rendered_terms = [
-                _observable_term_v02(term) for term in item.get("terms", [])
+                _no_ctrl_chars(_observable_term_v02(term), "observable term")
+                for term in item.get("terms", [])
             ]
-            lines.append(f"  {kind} {item['name']} {','.join(rendered_terms)}")
+            lines.append(
+                f"  {kind} {_no_ctrl_chars(item['name'], 'observable name')} {','.join(rendered_terms)}"
+            )
         lines.append("end observables")
 
     functions = model.get("functions", [])
     if functions:
         lines.append("begin functions")
         for item in functions:
-            args = ",".join(item.get("arguments", []))
+            args = ",".join(
+                _no_ctrl_chars(arg, "function argument")
+                for arg in item.get("arguments", [])
+            )
             lines.append(
-                f"  {item['name']}({args}) = {_expression_v02(item['expression'], model)}"
+                f"  {_no_ctrl_chars(item['name'], 'function name')}({args}) = "
+                f"{_expression_v02(item['expression'], model)}"
             )
         lines.append("end functions")
 
@@ -3778,9 +3953,14 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
     if energy_patterns:
         lines.append("begin energy patterns")
         for item in energy_patterns:
-            label = f"{item['label']}: " if item.get("label") else ""
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'energy pattern label')}: "
+                if item.get("label")
+                else ""
+            )
             lines.append(
-                f"  {label}{_pattern_v02(item['pattern'])} {_expression_v02(item['expression'], model)}"
+                f"  {label}{_no_ctrl_chars(_pattern_v02(item['pattern']), 'energy pattern')} "
+                f"{_expression_v02(item['expression'], model)}"
             )
         lines.append("end energy patterns")
 
@@ -3792,20 +3972,29 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
             # The wire transition is BarrierPattern::toString(): it already
             # carries the label prefix, the arrow, and the energy expression,
             # so it is the whole line. Validation guaranteed it is present.
-            lines.append(f"  {item['transition']}")
+            lines.append(
+                f"  {_no_ctrl_chars(item['transition'], 'barrier transition')}"
+            )
         lines.append("end barrier patterns")
 
     population_maps = model.get("population_maps", [])
     if population_maps:
         lines.append("begin population maps")
         for item in population_maps:
-            label = f"{item['label']}: " if item.get("label") else ""
-            args = ",".join(item.get("arguments", []))
+            label = (
+                f"{_no_ctrl_chars(item['label'], 'population map label')}: "
+                if item.get("label")
+                else ""
+            )
+            args = ",".join(
+                _no_ctrl_chars(arg, "population map argument")
+                for arg in item.get("arguments", [])
+            )
             rate = _expression_v02(item["rate"], model)
             modifier = " TotalRate" if item.get("total_rate", False) else ""
             lines.append(
-                f"  {label}{_pattern_v02(item['pattern'])} -> "
-                f"{item['population']}({args}) {rate}{modifier}"
+                f"  {label}{_no_ctrl_chars(_pattern_v02(item['pattern']), 'population map pattern')} -> "
+                f"{_no_ctrl_chars(item['population'], 'population map target')}({args}) {rate}{modifier}"
             )
         lines.append("end population maps")
 
@@ -3815,10 +4004,18 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
         for item in rules:
             forward = _require_mapping(item["forward"], "rule.forward")
             reactants = (
-                " + ".join(_direction_pattern_strings_v02(forward, "reactants")) or "0"
+                " + ".join(
+                    _no_ctrl_chars(p, "rule reactant")
+                    for p in _direction_pattern_strings_v02(forward, "reactants")
+                )
+                or "0"
             )
             products = (
-                " + ".join(_direction_pattern_strings_v02(forward, "products")) or "0"
+                " + ".join(
+                    _no_ctrl_chars(p, "rule product")
+                    for p in _direction_pattern_strings_v02(forward, "products")
+                )
+                or "0"
             )
             arrow = "<->" if item.get("bidirectional") else "->"
             rates = []
@@ -3838,7 +4035,7 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
                 )
                 if not is_single_arrhenius:
                     rates.append(_expression_v02(rev_expr, model))
-            raw_label = str(item.get("label", "")).strip()
+            raw_label = _no_ctrl_chars(item.get("label", ""), "rule label").strip()
             if not raw_label:
                 prefix = ""
             elif raw_label.isdigit():
@@ -3859,7 +4056,7 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
                 if isinstance(delay_val, Mapping):
                     line += f" delay={_expression_v02(delay_val, model)}"
                 else:
-                    line += f" delay={delay_val}"
+                    line += f" delay={_no_ctrl_chars(delay_val, 'rule delay')}"
             if item.get("non_consuming"):
                 line += " NonConsuming"
             # driven_by() follows the rate law and any modifiers, which is
@@ -3867,7 +4064,10 @@ def _as_bngl_v02(root: Mapping[str, Any]) -> str:
             driving_work = item.get("driving_work")
             if driving_work:
                 if isinstance(driving_work, str):
-                    line += f" driven_by({driving_work})"
+                    line += (
+                        " driven_by("
+                        f"{_no_ctrl_chars(driving_work, 'rule driving_work')})"
+                    )
                 else:
                     line += f" driven_by({_expression_v02(driving_work, model)})"
             lines.append(line)
@@ -3907,6 +4107,22 @@ def from_bngir(document: str | Mapping[str, Any], *, native: bool = False):
         root = _load_document_v02(root)
         _validate_native_v02(root)
         model_data = _require_mapping(root["model"], "model")
+        metadata = _require_mapping(model_data.get("metadata", {}), "model.metadata")
+        for meta_key in ("name", "version", "substance_units"):
+            meta_val = metadata.get(meta_key)
+            if meta_val is not None and any(
+                ch in str(meta_val) for ch in ("\n", "\r", "\x00")
+            ):
+                raise ValueError(
+                    f"BNGIR model.metadata.{meta_key} cannot contain newline or NUL characters"
+                )
+        for opt_k, opt_v in (metadata.get("options") or {}).items():
+            if any(ch in str(opt_k) for ch in ("\n", "\r", "\x00")) or any(
+                ch in str(opt_v) for ch in ("\n", "\r", "\x00")
+            ):
+                raise ValueError(
+                    "BNGIR model.metadata.options cannot contain newline or NUL characters"
+                )
         native_data = dict(model_data)
         # The observables stay in the C++ input. A model function may name an
         # observable, and the native importer resolves that name against the
@@ -3989,7 +4205,24 @@ def from_bngir(document: str | Mapping[str, Any], *, native: bool = False):
             "name"
         )
 
+    expected_actions = list(
+        _require_mapping(root.get("protocol", {}), "protocol").get("actions", [])
+    )
+    expected_protocol_count = sum(
+        1 for a in expected_actions if a.get("scope") == "simulation_protocol"
+    )
+    expected_model_count = sum(
+        1 for a in expected_actions if a.get("scope", "model") == "model"
+    )
+
     native = _cpp.parse_string(source)
+    if (
+        len(getattr(native, "actions", [])) != expected_model_count
+        or len(getattr(native, "protocol_actions", [])) != expected_protocol_count
+    ):
+        raise ValueError(
+            "Unexpected action(s) parsed from BNGIR document; refusing potential action injection"
+        )
     raw_provenance = root.get("provenance")
     source_metadata = ""
     if isinstance(raw_provenance, Mapping):
@@ -4569,45 +4802,126 @@ def _strip_and_bind_local_suffix(expr: str) -> str:
     return body
 
 
-def _read_tfun_file_knots(
-    file_path: str, source_path: str | None
-) -> tuple[list[float], list[float]] | None:
-    """Load sorted (x, y) knots from a .tfun file relative to source_path."""
+def _resolve_tfun_file_path(
+    file_path: str, source_path: str | None, *, allow_cwd_when_no_source: bool = False
+) -> Path | None:
+    """Resolve a TFUN file path matching C++ runtime conventions without CWD shadowing."""
     raw = str(file_path or "").strip()
     if not raw:
         return None
     candidate = Path(raw)
-    if not candidate.is_absolute():
-        if not source_path:
-            return None
-        candidate = Path(source_path).parent / candidate
+    if candidate.is_absolute():
+        return candidate
+    if source_path and str(source_path) != "<string>":
+        sp = Path(source_path)
+        base_dir = sp if sp.is_dir() else sp.parent
+        return base_dir / candidate
+    if allow_cwd_when_no_source:
+        return candidate
+    return None
+
+
+def _parse_tfun_file_knots_strict(
+    file_path: str, source_path: str | None, *, allow_cwd_when_no_source: bool = False
+) -> tuple[list[float], list[float]]:
+    """Load sorted (x, y) knots from a TFUN file, raising ValueError on any error.
+
+    Follows the same parsing and monotonicity rules as ``cpp/io/TfunReader.hpp``:
+    strips ``#`` comments, skips blank lines, requires exactly 2 finite numeric
+    columns per row, monotonically non-decreasing x-values, and at least 1 row.
+    """
+    raw = str(file_path or "").strip()
+    if not raw:
+        raise ValueError(
+            "BNGIR v0.2 cannot serialize table_function with empty file path"
+        )
+    candidate = _resolve_tfun_file_path(
+        raw, source_path, allow_cwd_when_no_source=allow_cwd_when_no_source
+    )
+    if candidate is None:
+        raise ValueError(
+            f"BNGIR v0.2 cannot serialize relative file-backed tfun {raw!r}: "
+            "model has no source_path to resolve external table data"
+        )
     try:
         text = candidate.read_text(encoding="utf-8")
-    except OSError:
-        return None
+    except OSError as exc:
+        raise ValueError(
+            f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+            f"cannot read {candidate} ({exc})"
+        ) from exc
     xs: list[float] = []
     ys: list[float] = []
-    for line in text.splitlines():
+    for line_no, line in enumerate(text.splitlines(), start=1):
         clean = line.split("#", 1)[0].strip()
         if not clean:
             continue
         parts = clean.split()
         if len(parts) != 2:
-            return None
+            raise ValueError(
+                f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+                f"expected 2 numeric columns at line {line_no} of {candidate}"
+            )
         try:
             xv = float(parts[0])
             yv = float(parts[1])
-        except ValueError:
-            return None
+        except ValueError as exc:
+            raise ValueError(
+                f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+                f"invalid numeric token at line {line_no} of {candidate}"
+            ) from exc
         if not (math.isfinite(xv) and math.isfinite(yv)):
-            return None
+            raise ValueError(
+                f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+                f"non-finite value at line {line_no} of {candidate}"
+            )
         if xs and xv < xs[-1]:
-            return None
+            raise ValueError(
+                f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+                f"x-values must be monotonically non-decreasing at line {line_no} of {candidate}"
+            )
         xs.append(xv)
         ys.append(yv)
     if not xs:
-        return None
+        raise ValueError(
+            f"BNGIR v0.2 cannot serialize file-backed tfun {raw!r}: "
+            f"empty table in {candidate}"
+        )
     return xs, ys
+
+
+def _read_tfun_file_knots(
+    file_path: str, source_path: str | None
+) -> tuple[list[float], list[float]] | None:
+    """Load sorted (x, y) knots from a .tfun file relative to source_path."""
+    try:
+        return _parse_tfun_file_knots_strict(
+            file_path, source_path, allow_cwd_when_no_source=False
+        )
+    except ValueError:
+        return None
+
+
+def _inline_tfun_files_strict(node: Any, source_path: str | None) -> Any:
+    """Inline file-backed table_function nodes for self-contained BNGIR v0.2 export.
+
+    Raises ValueError if any referenced table file cannot be located or parsed.
+    """
+    if isinstance(node, list):
+        return [_inline_tfun_files_strict(item, source_path) for item in node]
+    if isinstance(node, Mapping):
+        out_dict = {
+            k: _inline_tfun_files_strict(v, source_path) for k, v in node.items()
+        }
+        if out_dict.get("kind") == "table_function" and out_dict.get("file"):
+            xs, ys = _parse_tfun_file_knots_strict(
+                str(out_dict["file"]), source_path, allow_cwd_when_no_source=True
+            )
+            out_dict["x"] = xs
+            out_dict["y"] = ys
+            out_dict["file"] = ""
+        return out_dict
+    return node
 
 
 def _resolve_tfun_files_in_doc(node: Any, source_path: str | None) -> tuple[Any, bool]:
@@ -4638,7 +4952,7 @@ def _resolve_tfun_files_in_doc(node: Any, source_path: str | None) -> tuple[Any,
                 xs, ys = knots
                 out_dict["x"] = xs
                 out_dict["y"] = ys
-                out_dict.pop("file", None)
+                out_dict["file"] = ""
             else:
                 unresolved = True
         return out_dict, unresolved
@@ -5717,21 +6031,58 @@ def _poly_exp_scale(a: _PolyExp, factor: Fraction) -> _PolyExp:
     return tuple((e, c * factor) for e, c in a)
 
 
+def _rational_from_const(value: Fraction) -> _RationalExpr:
+    return _RationalExpr(_poly_const(value), _poly_const(Fraction(1)), frozenset())
+
+
+def _rational_mul(a: _RationalExpr, b: _RationalExpr) -> _RationalExpr:
+    return _RationalExpr(
+        _poly_mul(a.num, b.num),
+        _poly_mul(a.den, b.den),
+        a.poles | b.poles,
+    )
+
+
+def _rational_div(a: _RationalExpr, b: _RationalExpr) -> _RationalExpr:
+    if _poly_is_zero(b.num):
+        raise ValueError("zero compartment volume")
+    extra_poles = set(a.poles | b.poles)
+    if not _poly_is_const(b.num):
+        sf = _poly_squarefree_pole(b.num)
+        if sf:
+            extra_poles.add(sf)
+    return _RationalExpr(
+        _poly_mul(a.num, b.den),
+        _poly_mul(a.den, b.num),
+        frozenset(extra_poles),
+    )
+
+
+def _hazard_as_rational(h: tuple[Any, ...]) -> _RationalExpr | None:
+    if h[0] == "rational":
+        return h[1]
+    c_val = _poly_exp_constant(h)
+    if c_val is not None:
+        return _rational_from_const(c_val)
+    return None
+
+
 def _hazard_add(h1: tuple[Any, ...], h2: tuple[Any, ...]) -> tuple[Any, ...] | None:
     if h1[0] == "poly_exp" and h2[0] == "poly_exp":
         return ("poly_exp", _poly_exp_add(h1[1], h2[1]))
     if h1[0] == "tfun" and h2[0] == "tfun" and h1[1] == h2[1]:
         s = h1[2] + h2[2]
         return ("poly_exp", ()) if s == 0 else ("tfun", h1[1], s)
-    if h1[0] == "rational" and h2[0] == "rational":
-        r1: _RationalExpr = h1[1]
-        r2: _RationalExpr = h2[1]
-        summed = _RationalExpr(
-            _poly_add(_poly_mul(r1.num, r2.den), _poly_mul(r2.num, r1.den)),
-            _poly_mul(r1.den, r2.den),
-            r1.poles | r2.poles,
-        )
-        return ("rational", summed)
+    if h1[0] == "rational" or h2[0] == "rational":
+        r1 = _hazard_as_rational(h1)
+        r2 = _hazard_as_rational(h2)
+        if r1 is not None and r2 is not None:
+            summed = _RationalExpr(
+                _poly_add(_poly_mul(r1.num, r2.den), _poly_mul(r2.num, r1.den)),
+                _poly_mul(r1.den, r2.den),
+                r1.poles | r2.poles,
+            )
+            return ("rational", summed)
     return None
 
 
@@ -5761,23 +6112,206 @@ def _hazard_scale(h: tuple[Any, ...], factor: Fraction) -> tuple[Any, ...]:
 
 def _hazard_key(h: tuple[Any, ...]) -> Any:
     if h[0] == "rational":
-        return ("rational", h[1].key())
+        r: _RationalExpr = h[1]
+        if _poly_is_const(r.num) and _poly_is_const(r.den) and not r.poles:
+            c_val = Fraction(0) if _poly_is_zero(r.num) else r.num[0][1] / r.den[0][1]
+            return ("poly_exp", ((Fraction(0), c_val),) if c_val != 0 else ())
+        return ("rational", r.key())
     return h
+
+
+def _exact_parameter_tables(
+    model: Any,
+) -> tuple[
+    dict[str, Fraction],
+    dict[str, Fraction],
+    dict[str, str],
+    dict[str, str],
+    frozenset[str],
+    frozenset[str],
+]:
+    """Separate provably static rational parameters from dynamic expressions.
+
+    Returns (exact_static_params, all_static_params, dynamic_param_exprs,
+    zero_arg_fn_bodies, obs_names, clock_names).
+    """
+    zero_arg_fn_bodies = {
+        f.name: f.expression.to_string() for f in model._model.functions if not f.args
+    }
+    obs_names = frozenset(o.name for o in model._model.observables)
+    param_exprs = {p.name: p.expression.to_string() for p in model._model.parameters}
+    fn_names = {f.name for f in model._model.functions}
+    user_symbols = set(param_exprs) | fn_names | set(obs_names)
+    clock_names = frozenset({"time"} if "t" in user_symbols else {"time", "t"})
+
+    event_targets: set[str] = set()
+    for ev in getattr(model._model, "events", []):
+        for assign in getattr(ev, "assignments", []):
+            target = getattr(assign, "variable", None) or getattr(
+                assign, "target", None
+            )
+            if target:
+                event_targets.add(str(target))
+
+    exact_static: dict[str, Fraction] = {}
+    remaining = [p for p in model._model.parameters if p.name not in event_targets]
+    changed = True
+    while changed:
+        changed = False
+        next_remaining = []
+        for p in remaining:
+            try:
+                val = _evaluate_model_expression_exact(
+                    param_exprs[p.name], exact_static, zero_arg_fn_bodies
+                )
+            except (ValueError, TypeError):
+                next_remaining.append(p)
+            else:
+                exact_static[p.name] = val
+                changed = True
+        remaining = next_remaining
+
+    dynamic_markers = (
+        set(clock_names) | set(obs_names) | {"tfun", "TFUN"} | event_targets
+    )
+    all_static: dict[str, Fraction] = dict(exact_static)
+    dynamic_param_exprs: dict[str, str] = {}
+    combined_lookup = {**zero_arg_fn_bodies, **param_exprs}
+    for p in model._model.parameters:
+        if p.name in exact_static:
+            continue
+        expr_str = param_exprs[p.name]
+        refs = _referenced_identifiers(expr_str, combined_lookup)
+        if p.name in event_targets or (refs & dynamic_markers):
+            dynamic_param_exprs[p.name] = expr_str
+        else:
+            all_static[p.name] = Fraction(str(p.value))
+
+    return (
+        exact_static,
+        all_static,
+        dynamic_param_exprs,
+        zero_arg_fn_bodies,
+        obs_names,
+        clock_names,
+    )
+
+
+def _compartment_volume_specs(
+    model: Any,
+    *,
+    obs_renaming: Mapping[str, str] | None = None,
+) -> dict[str, tuple[str, Any]]:
+    """Return canonical volume specs for each compartment in model.
+
+    Each entry is one of:
+      - ("const", Fraction)
+      - ("rational", _RationalExpr)
+      - ("expr", str)  (opaque dynamic/non-rational expression)
+    """
+    comp_vol_exprs = _compartment_volume_expressions(model._model)
+    preserved = getattr(model, "_compartment_volume_expressions", None)
+    if isinstance(preserved, Mapping):
+        for k, v in preserved.items():
+            comp_vol_exprs.setdefault(str(k), str(v))
+    (
+        exact_static,
+        _all_static,
+        dynamic_param_exprs,
+        zero_arg_fn_bodies,
+        obs_names,
+        clock_names,
+    ) = _exact_parameter_tables(model)
+
+    rename_map = dict(obs_renaming or {})
+    if "t" in clock_names:
+        rename_map["t"] = "time"
+    inline_fns = {**zero_arg_fn_bodies, **dynamic_param_exprs}
+
+    specs: dict[str, tuple[str, Any]] = {}
+    for c in model._model.compartments:
+        vol_expr = comp_vol_exprs.get(c.name)
+        if not vol_expr:
+            specs[c.name] = ("const", Fraction(str(float(c.volume))))
+            continue
+        try:
+            exact_val = _evaluate_model_expression_exact(
+                vol_expr, exact_static, zero_arg_fn_bodies
+            )
+            specs[c.name] = ("const", exact_val)
+            continue
+        except (ValueError, TypeError):
+            pass
+        rat = _parse_rational_expr(
+            vol_expr,
+            allowed_vars=clock_names | obs_names,
+            zero_arg_functions=inline_fns,
+            var_renaming=rename_map,
+            bound_values=exact_static,
+        )
+        if rat is not None:
+            if _poly_is_const(rat.num) and _poly_is_const(rat.den) and not rat.poles:
+                c_val = (
+                    Fraction(0)
+                    if _poly_is_zero(rat.num)
+                    else rat.num[0][1] / rat.den[0][1]
+                )
+                specs[c.name] = ("const", c_val)
+            else:
+                specs[c.name] = ("rational", rat)
+        else:
+            specs[c.name] = ("expr", vol_expr)
+    return specs
+
+
+def _rational_rate_counterexample(
+    rate_l: tuple[Any, ...],
+    rate_r: tuple[Any, ...],
+    init_obs: Mapping[str, Fraction] | None,
+    *,
+    allow_positive_time: bool,
+) -> dict[str, str] | None:
+    """Return an exact witness when two rational/constant hazards disagree."""
+    rat_l = _hazard_as_rational(rate_l)
+    rat_r = _hazard_as_rational(rate_r)
+    if rat_l is None or rat_r is None:
+        return None
+    req_vars = rat_l.variables() | rat_r.variables()
+    base_assignment: dict[str, Fraction] = dict(init_obs or {})
+    if not (req_vars - {"time"}) <= base_assignment.keys():
+        return None
+    time_points = (
+        (Fraction(0), Fraction(1), Fraction(2), Fraction(1, 2), Fraction(3))
+        if allow_positive_time
+        else (Fraction(0),)
+    )
+    for t in time_points:
+        assignment = {**base_assignment, "time": t}
+        l_val = rat_l.eval_at(assignment)
+        r_val = rat_r.eval_at(assignment)
+        if l_val != r_val:
+            return {
+                "time": str(t),
+                "left_rate": str(l_val),
+                "right_rate": str(r_val),
+            }
+    return None
 
 
 def _compartment_unit_conversion_exact(
     reactants: tuple[str, ...],
     products: tuple[str, ...],
-    compartments: Mapping[str, tuple[int, Fraction]],
+    compartments: Mapping[str, tuple[int, tuple[str, Any]]],
     is_total_rate: bool,
-) -> tuple[Fraction, bool]:
+) -> tuple[tuple[str, Any], bool]:
     """Compute exact BNG2/BNG3 compartment unit-conversion factor.
 
-    Returns (factor, scaled_by_volume) where scaled_by_volume is True when a
-    compartment volume non-trivially enters the propensity.
+    Returns (factor_spec, scaled_by_volume) where factor_spec is
+    ("const", Fraction) or ("rational", _RationalExpr) and scaled_by_volume is
+    True when a compartment volume non-trivially enters the propensity.
     """
     if is_total_rate or not compartments:
-        return Fraction(1), False
+        return ("const", Fraction(1)), False
 
     def species_comp(sp: str) -> str:
         g = _parse_graph_pattern(sp)
@@ -5791,13 +6325,13 @@ def _compartment_unit_conversion_exact(
         return ""
 
     if reactants:
-        rc: list[tuple[int, Fraction]] = []
+        rc: list[tuple[int, tuple[str, Any]]] = []
         for sp in reactants:
             cname = species_comp(sp)
             if cname in compartments:
                 rc.append(compartments[cname])
         if len(rc) <= 1:
-            return Fraction(1), False
+            return ("const", Fraction(1)), False
         # Anchor first 2D surface, else first 3D volume, else first reactant.
         anchor = None
         for idx, (dim, _) in enumerate(rc):
@@ -5811,27 +6345,51 @@ def _compartment_unit_conversion_exact(
                     break
         if anchor is None:
             anchor = 0
-        factor = Fraction(1)
-        for idx, (_, vol) in enumerate(rc):
-            if idx != anchor:
-                if vol == 0:
+        const_factor = Fraction(1)
+        rat_factor: _RationalExpr | None = None
+        for idx, (_, vol_spec) in enumerate(rc):
+            if idx == anchor:
+                continue
+            kind, val = vol_spec
+            if kind == "expr":
+                raise EqualityUndecided(
+                    "Dynamic non-rational compartment volume scaling requires a dedicated certificate",
+                    {"volume_expression": val},
+                )
+            if kind == "const":
+                if val == 0:
                     raise ValueError("zero compartment volume")
-                factor /= vol
-        return factor, True
+                if rat_factor is None:
+                    const_factor /= val
+                else:
+                    rat_factor = _rational_div(rat_factor, _rational_from_const(val))
+            elif kind == "rational":
+                if rat_factor is None:
+                    rat_factor = _rational_from_const(const_factor)
+                rat_factor = _rational_div(rat_factor, val)
+        if rat_factor is not None:
+            return ("rational", rat_factor), True
+        return ("const", const_factor), True
 
     if products:
         prod_comp: str | None = None
         for sp in products:
             cname = species_comp(sp)
             if not cname or cname not in compartments:
-                return Fraction(1), False
+                return ("const", Fraction(1)), False
             if prod_comp is None:
                 prod_comp = cname
             elif prod_comp != cname:
-                return Fraction(1), False
+                return ("const", Fraction(1)), False
         if prod_comp is not None:
-            return compartments[prod_comp][1], True
-    return Fraction(1), False
+            vol_spec = compartments[prod_comp][1]
+            if vol_spec[0] == "expr":
+                raise EqualityUndecided(
+                    "Dynamic non-rational compartment volume scaling requires a dedicated certificate",
+                    {"compartment": prod_comp, "volume_expression": vol_spec[1]},
+                )
+            return vol_spec, True
+    return ("const", Fraction(1)), False
 
 
 def _rename_reaction_center_key(
@@ -5992,6 +6550,386 @@ def _canonical_seed_identity(model: Any, seed: Any) -> str | None:
     return canonical[0] if len(canonical) == 1 else None
 
 
+class _ExactUnit:
+    """Exact rational physical unit matching cpp/units/Unit.cpp."""
+
+    __slots__ = ("substance", "length", "time", "item", "mole", "factor")
+
+    def __init__(
+        self,
+        substance: int = 0,
+        length: int = 0,
+        time: int = 0,
+        item: int = 0,
+        mole: int = 0,
+        factor: Fraction = Fraction(1),
+    ) -> None:
+        self.substance = substance
+        self.length = length
+        self.time = time
+        self.item = item
+        self.mole = mole
+        self.factor = factor
+
+    def mul(self, other: "_ExactUnit", sign: int = 1) -> "_ExactUnit":
+        if sign == 1:
+            factor = self.factor * other.factor
+        else:
+            if other.factor <= 0:
+                raise EqualityUndecided("Non-positive unit scale factor", {})
+            factor = self.factor / other.factor
+        return _ExactUnit(
+            substance=self.substance + sign * other.substance,
+            length=self.length + sign * other.length,
+            time=self.time + sign * other.time,
+            item=self.item + sign * other.item,
+            mole=self.mole + sign * other.mole,
+            factor=factor,
+        )
+
+    def power(self, exponent: int) -> "_ExactUnit":
+        if exponent == 0:
+            return _ExactUnit()
+        if exponent > 0:
+            factor = self.factor**exponent
+        else:
+            factor = Fraction(1) / (self.factor ** (-exponent))
+        return _ExactUnit(
+            substance=self.substance * exponent,
+            length=self.length * exponent,
+            time=self.time * exponent,
+            item=self.item * exponent,
+            mole=self.mole * exponent,
+            factor=factor,
+        )
+
+    def same_scale(self, other: "_ExactUnit") -> bool:
+        return (
+            self.substance == other.substance
+            and self.length == other.length
+            and self.time == other.time
+            and self.item == other.item
+            and self.mole == other.mole
+            and self.factor == other.factor
+        )
+
+
+_EXACT_ITEM_UNIT = _ExactUnit(substance=1, item=1, factor=Fraction(1))
+_EXACT_SECOND_UNIT = _ExactUnit(time=1, factor=Fraction(1))
+
+_BUILTIN_EXACT_UNITS: dict[str, _ExactUnit] = {
+    "dimensionless": _ExactUnit(),
+    "mole": _ExactUnit(substance=1, mole=1, factor=Fraction(1)),
+    "mol": _ExactUnit(substance=1, mole=1, factor=Fraction(1)),
+    "item": _EXACT_ITEM_UNIT,
+    "molecule": _EXACT_ITEM_UNIT,
+    "metre": _ExactUnit(length=1, factor=Fraction(1)),
+    "meter": _ExactUnit(length=1, factor=Fraction(1)),
+    "cm": _ExactUnit(length=1, factor=Fraction(1, 100)),
+    "mm": _ExactUnit(length=1, factor=Fraction(1, 1000)),
+    "um": _ExactUnit(length=1, factor=Fraction(1, 10**6)),
+    "nm": _ExactUnit(length=1, factor=Fraction(1, 10**9)),
+    "second": _EXACT_SECOND_UNIT,
+    "s": _EXACT_SECOND_UNIT,
+    "min": _ExactUnit(time=1, factor=Fraction(60)),
+    "minute": _ExactUnit(time=1, factor=Fraction(60)),
+    "hr": _ExactUnit(time=1, factor=Fraction(3600)),
+    "hour": _ExactUnit(time=1, factor=Fraction(3600)),
+    "litre": _ExactUnit(length=3, factor=Fraction(1, 1000)),
+    "liter": _ExactUnit(length=3, factor=Fraction(1, 1000)),
+    "L": _ExactUnit(length=3, factor=Fraction(1, 1000)),
+    "mL": _ExactUnit(length=3, factor=Fraction(1, 10**6)),
+    "uL": _ExactUnit(length=3, factor=Fraction(1, 10**9)),
+    "nL": _ExactUnit(length=3, factor=Fraction(1, 10**12)),
+    "pL": _ExactUnit(length=3, factor=Fraction(1, 10**15)),
+    "fL": _ExactUnit(length=3, factor=Fraction(1, 10**18)),
+    "M": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1000)),
+    "mM": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1)),
+    "uM": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1, 1000)),
+    "nM": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1, 10**6)),
+    "pM": _ExactUnit(substance=1, length=-3, mole=1, factor=Fraction(1, 10**9)),
+}
+
+
+def _parse_exact_unit(expr: str, unit_table: Mapping[str, _ExactUnit]) -> _ExactUnit:
+    text = str(expr or "").strip()
+    if not text:
+        return _ExactUnit()
+    # Handle leading '/' (e.g. '/s') as '1/s'
+    if text.startswith("/"):
+        text = "1" + text
+    # Normalize '60 second' style whitespace multiplication to '*'
+    norm = re.sub(r"(\d(?:\.\d*)?(?:[eE][+-]?\d+)?)\s+([A-Za-z_])", r"\1*\2", text)
+    norm = norm.replace("^", "**")
+    try:
+        tree = ast.parse(norm, mode="eval").body
+    except SyntaxError as exc:
+        raise EqualityUndecided(
+            f"Unit expression {expr!r} could not be parsed for exact conversion",
+            {"unit": expr},
+        ) from exc
+
+    def _eval(node: ast.AST) -> _ExactUnit:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            val = Fraction(str(node.value))
+            if val <= 0:
+                raise EqualityUndecided(
+                    f"Non-positive numeric unit factor in {expr!r}", {"unit": expr}
+                )
+            return _ExactUnit(factor=val)
+        if isinstance(node, ast.Name):
+            found = unit_table.get(node.id)
+            if found is None:
+                raise EqualityUndecided(
+                    f"Unknown unit identifier {node.id!r} in {expr!r}",
+                    {"unit": expr, "identifier": node.id},
+                )
+            return found
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Mult):
+                return _eval(node.left).mul(_eval(node.right), 1)
+            if isinstance(node.op, ast.Div):
+                return _eval(node.left).mul(_eval(node.right), -1)
+            if isinstance(node.op, ast.Pow):
+                base = _eval(node.left)
+                exp_node = node.right
+                exp_val: int | None = None
+                if isinstance(exp_node, ast.Constant) and isinstance(
+                    exp_node.value, int
+                ):
+                    exp_val = exp_node.value
+                elif (
+                    isinstance(exp_node, ast.UnaryOp)
+                    and isinstance(exp_node.op, (ast.UAdd, ast.USub))
+                    and isinstance(exp_node.operand, ast.Constant)
+                    and isinstance(exp_node.operand.value, int)
+                ):
+                    exp_val = (
+                        -exp_node.operand.value
+                        if isinstance(exp_node.op, ast.USub)
+                        else exp_node.operand.value
+                    )
+                if exp_val is None:
+                    raise EqualityUndecided(
+                        f"Non-integer unit exponent in {expr!r}", {"unit": expr}
+                    )
+                return base.power(exp_val)
+        raise EqualityUndecided(
+            f"Unsupported syntax in unit expression {expr!r}", {"unit": expr}
+        )
+
+    return _eval(tree)
+
+
+def _build_model_unit_table(model: Any) -> dict[str, _ExactUnit]:
+    table = dict(_BUILTIN_EXACT_UNITS)
+    for udef in getattr(model._model, "unit_definitions", []) or []:
+        if isinstance(udef, Mapping):
+            uid = udef.get("id") or udef.get("name")
+            uexpr = udef.get("expression")
+        else:
+            uid = getattr(udef, "id", None) or getattr(udef, "name", None)
+            uexpr = getattr(udef, "expression", None)
+        if uid and uexpr:
+            table[str(uid)] = _parse_exact_unit(str(uexpr), table)
+    return table
+
+
+def _model_number_per_quantity(model: Any) -> Fraction | None:
+    options = getattr(model._model, "options", {}) or {}
+    raw = options.get("NumberPerQuantityUnit")
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().strip("'\"")
+    if not cleaned:
+        return None
+    try:
+        val = Fraction(cleaned)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise EqualityUndecided(
+            f"Non-rational NumberPerQuantityUnit option {raw!r}", {"value": raw}
+        ) from exc
+    if val <= 0:
+        raise EqualityUndecided(
+            f"Non-positive NumberPerQuantityUnit option {raw!r}", {"value": raw}
+        )
+    return val
+
+
+def _exact_unit_conversion_factor(
+    from_u: _ExactUnit, to_u: _ExactUnit, npq: Fraction | None
+) -> Fraction:
+    if (from_u.substance, from_u.length, from_u.time) != (
+        to_u.substance,
+        to_u.length,
+        to_u.time,
+    ):
+        raise EqualityUndecided(
+            "Dimensionally incompatible units during exact conversion", {}
+        )
+    if from_u.item != to_u.item or from_u.mole != to_u.mole:
+        if npq is None or npq <= 0:
+            raise EqualityUndecided(
+                "Conversion between mole and item requires a positive NumberPerQuantityUnit",
+                {},
+            )
+        if from_u.item + from_u.mole != to_u.item + to_u.mole:
+            raise EqualityUndecided("Unit conversion changes substance exponent", {})
+        from_to_mole = (
+            npq ** (-from_u.item)
+            if -from_u.item >= 0
+            else Fraction(1) / (npq**from_u.item)
+        )
+        to_to_mole = (
+            npq ** (-to_u.item) if -to_u.item >= 0 else Fraction(1) / (npq**to_u.item)
+        )
+        return (from_u.factor * from_to_mole) / (to_u.factor * to_to_mole)
+    return from_u.factor / to_u.factor
+
+
+def _infer_expr_exact_unit(
+    expr_str: str,
+    param_units: Mapping[str, _ExactUnit | None],
+    param_exprs: Mapping[str, str],
+    fn_bodies: Mapping[str, str],
+    _visiting: frozenset[str] = frozenset(),
+) -> _ExactUnit | None:
+    """Infer exact physical unit of a rate expression if any referenced term has units."""
+    norm = str(expr_str).strip().replace("^", "**")
+    if not norm:
+        return None
+    try:
+        tree = ast.parse(norm, mode="eval").body
+    except SyntaxError:
+        # If the model carries parameter units and we cannot inspect this expr,
+        # fail closed rather than silently dropping units.
+        raise EqualityUndecided(
+            f"Cannot infer physical unit for rate expression {expr_str!r}",
+            {"expression": expr_str},
+        )
+
+    def _is_zero_literal(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, (int, float))
+            and node.value == 0
+        )
+
+    def _eval(node: ast.AST) -> _ExactUnit | None:
+        if isinstance(node, ast.Constant):
+            return None
+        if isinstance(node, ast.Name):
+            name = node.id
+            if name in param_units and param_units[name] is not None:
+                return param_units[name]
+            if name in param_exprs and name not in _visiting:
+                return _infer_expr_exact_unit(
+                    param_exprs[name],
+                    param_units,
+                    param_exprs,
+                    fn_bodies,
+                    _visiting | {name},
+                )
+            if name in fn_bodies and name not in _visiting:
+                return _infer_expr_exact_unit(
+                    fn_bodies[name],
+                    param_units,
+                    param_exprs,
+                    fn_bodies,
+                    _visiting | {name},
+                )
+            return None
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and not node.args
+                and node.func.id in fn_bodies
+                and node.func.id not in _visiting
+            ):
+                return _infer_expr_exact_unit(
+                    fn_bodies[node.func.id],
+                    param_units,
+                    param_exprs,
+                    fn_bodies,
+                    _visiting | {node.func.id},
+                )
+            for arg in node.args:
+                arg_u = _eval(arg)
+                if arg_u is not None and not arg_u.same_scale(_ExactUnit()):
+                    raise EqualityUndecided(
+                        f"Unit-annotated argument inside function call in {expr_str!r}",
+                        {"expression": expr_str},
+                    )
+            return None
+        if isinstance(node, ast.UnaryOp):
+            return _eval(node.operand)
+        if isinstance(node, ast.BinOp):
+            lu = _eval(node.left)
+            ru = _eval(node.right)
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                if lu is None and ru is None:
+                    return None
+                if lu is not None and ru is not None:
+                    if not lu.same_scale(ru):
+                        raise EqualityUndecided(
+                            f"Incompatible unit scales combined in {expr_str!r}",
+                            {"expression": expr_str},
+                        )
+                    return lu
+                if lu is not None and _is_zero_literal(node.right):
+                    return lu
+                if ru is not None and _is_zero_literal(node.left):
+                    return ru
+                raise EqualityUndecided(
+                    f"Unit-annotated and dimensionless terms added in {expr_str!r}",
+                    {"expression": expr_str},
+                )
+            if isinstance(node.op, ast.Mult):
+                if lu is None:
+                    return ru
+                if ru is None:
+                    return lu
+                return lu.mul(ru, 1)
+            if isinstance(node.op, ast.Div):
+                if lu is None and ru is None:
+                    return None
+                return (lu or _ExactUnit()).mul(ru or _ExactUnit(), -1)
+            if isinstance(node.op, ast.Pow):
+                if ru is not None and not ru.same_scale(_ExactUnit()):
+                    raise EqualityUndecided(
+                        f"Unit-annotated exponent in {expr_str!r}",
+                        {"expression": expr_str},
+                    )
+                if lu is None:
+                    return None
+                exp_node = node.right
+                exp_val: int | None = None
+                if isinstance(exp_node, ast.Constant) and isinstance(
+                    exp_node.value, int
+                ):
+                    exp_val = exp_node.value
+                elif (
+                    isinstance(exp_node, ast.UnaryOp)
+                    and isinstance(exp_node.op, (ast.UAdd, ast.USub))
+                    and isinstance(exp_node.operand, ast.Constant)
+                    and isinstance(exp_node.operand.value, int)
+                ):
+                    exp_val = (
+                        -exp_node.operand.value
+                        if isinstance(exp_node.op, ast.USub)
+                        else exp_node.operand.value
+                    )
+                if exp_val is None:
+                    raise EqualityUndecided(
+                        f"Non-integer exponent on unit-annotated base in {expr_str!r}",
+                        {"expression": expr_str},
+                    )
+                return lu.power(exp_val)
+        return None
+
+    return _eval(tree)
+
+
 def _extract_jump_hazards(
     model: Any,
     *,
@@ -6014,11 +6952,18 @@ def _extract_jump_hazards(
     omitted.  Returns (jumps, init_counts, species_names, converged, pruned,
     any_volume_scaled).
     """
-    param_dict = {p.name: Fraction(str(p.value)) for p in model.parameters}
-    zero_arg_fn_bodies = {
-        f.name: f.expression.to_string() for f in model._model.functions if not f.args
-    }
-    obs_names = frozenset(o.name for o in model._model.observables)
+    (
+        _exact_static_params,
+        param_dict,
+        dynamic_param_exprs,
+        zero_arg_fn_bodies,
+        obs_names,
+        clock_names,
+    ) = _exact_parameter_tables(model)
+    inline_rational_fns = {**zero_arg_fn_bodies, **dynamic_param_exprs}
+    rational_var_renaming = dict(obs_renaming or {})
+    if "t" in clock_names:
+        rational_var_renaming["t"] = "time"
 
     # Index inline TFUN nullary functions from the v0.2 structural snapshot.
     tfun_fn_map: dict[
@@ -6061,11 +7006,101 @@ def _extract_jump_hazards(
         if is_const:
             constant_species.add(norm_sp)
 
+    comp_vol_specs = _compartment_volume_specs(model, obs_renaming=obs_renaming)
+    compartments_map: dict[str, tuple[int, tuple[str, Any]]] = {
+        c.name: (int(c.dimension), comp_vol_specs[c.name])
+        for c in model._model.compartments
+    }
+
+    # Exact physical unit tables for seed and rate normalization.
+    unit_table = _build_model_unit_table(model)
+    model_npq = _model_number_per_quantity(model)
+    comp_units_map: dict[str, _ExactUnit | None] = {}
+    for c in model._model.compartments:
+        raw_cu = str(getattr(c, "unit", "") or "").strip()
+        comp_units_map[c.name] = (
+            _parse_exact_unit(raw_cu, unit_table) if raw_cu else None
+        )
+    param_units_map: dict[str, _ExactUnit | None] = {}
+    param_exprs_map: dict[str, str] = {}
+    any_param_unit = False
+    for p in model._model.parameters:
+        raw_pu = str(getattr(p, "unit", "") or "").strip()
+        if raw_pu:
+            param_units_map[p.name] = _parse_exact_unit(raw_pu, unit_table)
+            any_param_unit = True
+        else:
+            param_units_map[p.name] = None
+        param_exprs_map[p.name] = p.expression.to_string()
+
     init_counts: dict[str, Fraction] = {sp: Fraction(0) for sp in species_names}
     for seed in model._model.seed_species:
         amount_val = _evaluate_model_expression_exact(
             seed.amount.to_string(), param_dict, zero_arg_fn_bodies
         )
+        raw_seed_unit = str(getattr(seed, "unit", "") or "").strip()
+        if raw_seed_unit:
+            seed_unit = _parse_exact_unit(raw_seed_unit, unit_table)
+            if (
+                seed_unit.substance == 1
+                and seed_unit.time == 0
+                and -3 <= seed_unit.length < 0
+            ):
+                comp_name = str(getattr(seed, "compartment", "") or "").strip()
+                if not comp_name:
+                    m_comp = re.match(
+                        r"^(?:\$)?@([A-Za-z_][A-Za-z0-9_]*)::?",
+                        str(seed.pattern).strip(),
+                    )
+                    if m_comp:
+                        comp_name = m_comp.group(1)
+                    else:
+                        m_suf = re.search(
+                            r"@([A-Za-z_][A-Za-z0-9_]*)$",
+                            str(seed.pattern).strip(),
+                        )
+                        if m_suf:
+                            comp_name = m_suf.group(1)
+                if not comp_name or comp_name not in compartments_map:
+                    raise EqualityUndecided(
+                        "Concentration seed unit requires a declared compartment",
+                        {"seed_pattern": seed.pattern, "unit": raw_seed_unit},
+                    )
+                _, vol_spec = compartments_map[comp_name]
+                comp_u = comp_units_map.get(comp_name)
+                if vol_spec[0] != "const" or comp_u is None:
+                    raise EqualityUndecided(
+                        "Concentration seed unit requires constant compartment volume and unit",
+                        {"compartment": comp_name, "unit": raw_seed_unit},
+                    )
+                if (
+                    comp_u.substance != 0
+                    or comp_u.time != 0
+                    or comp_u.length != -seed_unit.length
+                ):
+                    raise EqualityUndecided(
+                        "Compartment unit dimension does not match seed concentration unit",
+                        {"compartment": comp_name, "unit": raw_seed_unit},
+                    )
+                combined_u = seed_unit.mul(comp_u, 1)
+                conv = _exact_unit_conversion_factor(
+                    combined_u, _EXACT_ITEM_UNIT, model_npq
+                )
+                amount_val = amount_val * vol_spec[1] * conv
+            elif (
+                seed_unit.substance == 1
+                and seed_unit.time == 0
+                and seed_unit.length == 0
+            ):
+                conv = _exact_unit_conversion_factor(
+                    seed_unit, _EXACT_ITEM_UNIT, model_npq
+                )
+                amount_val = amount_val * conv
+            else:
+                raise EqualityUndecided(
+                    f"Unsupported physical seed unit {raw_seed_unit!r}",
+                    {"seed_pattern": seed.pattern, "unit": raw_seed_unit},
+                )
         identity = _canonical_seed_identity(model, seed)
         if identity is None or identity not in raw_to_norm:
             raise EqualityUndecided(
@@ -6137,11 +7172,6 @@ def _extract_jump_hazards(
                 barrier_by_center.get(center, Fraction(0)) + b_val
             )
 
-    compartments_map: dict[str, tuple[int, Fraction]] = {
-        c.name: (int(c.dimension), Fraction(str(float(c.volume))))
-        for c in model._model.compartments
-    }
-
     jump_hazards: dict[tuple[Any, ...], tuple[Any, ...]] = {}
     rxn_participants = net.reaction_participants
     rate_laws = net.reaction_rate_laws
@@ -6153,11 +7183,15 @@ def _extract_jump_hazards(
         products = tuple(sorted(species_names[i] for i in products_idx))
 
         raw_rule_name = rxn_rule_names[idx] if idx < len(rxn_rule_names) else ""
-        is_reverse = raw_rule_name.startswith("_reverse__")
-        base_rule_name = (
-            raw_rule_name[len("_reverse__") :] if is_reverse else raw_rule_name
-        )
-        rule_obj = rules_by_name.get(base_rule_name)
+        if raw_rule_name in rules_by_name:
+            is_reverse = False
+            rule_obj = rules_by_name[raw_rule_name]
+        else:
+            is_reverse = raw_rule_name.startswith("_reverse__")
+            base_rule_name = (
+                raw_rule_name[len("_reverse__") :] if is_reverse else raw_rule_name
+            )
+            rule_obj = rules_by_name.get(base_rule_name)
 
         delay_spec: Fraction | None = None
         non_consuming = False
@@ -6205,9 +7239,69 @@ def _extract_jump_hazards(
         rate_law_str = _strip_and_bind_local_suffix(rate_laws[idx])
         factor = Fraction(str(factors[idx]))
 
-        vol_factor = Fraction(1)
-        if apply_volume_scaling:
-            vol_factor, was_scaled = _compartment_unit_conversion_exact(
+        inferred_rate_unit: _ExactUnit | None = None
+        if any_param_unit and _parse_arrhenius_args(rate_law_str) is None:
+            inferred_rate_unit = _infer_expr_exact_unit(
+                rate_law_str,
+                param_units_map,
+                param_exprs_map,
+                zero_arg_fn_bodies,
+            )
+
+        vol_factor_spec: tuple[str, Any] = ("const", Fraction(1))
+        if inferred_rate_unit is not None:
+            if is_total_rate:
+                raise EqualityUndecided(
+                    "Combining TotalRate with unit-annotated rates is not certified",
+                    {"reactants": reactants, "products": products},
+                )
+            molecularity = len(reactants)
+            exp_sub = 1 - molecularity
+            target_unit = _EXACT_ITEM_UNIT.power(exp_sub).mul(
+                _EXACT_SECOND_UNIT.power(-1), 1
+            )
+            if inferred_rate_unit.length == 0:
+                unit_factor = _exact_unit_conversion_factor(
+                    inferred_rate_unit, target_unit, model_npq
+                )
+                vol_factor_spec = ("const", unit_factor)
+            else:
+                # Concentration-based rate unit: resolve compartment volume & unit.
+                rxn_comps: set[str] = set()
+                for sp_name in reactants or products:
+                    m_c = re.match(r"^@([A-Za-z_][A-Za-z0-9_]*)::?", sp_name)
+                    if m_c:
+                        rxn_comps.add(m_c.group(1))
+                if len(rxn_comps) != 1:
+                    raise EqualityUndecided(
+                        "Concentration-based rate unit requires a single compartment context",
+                        {"reactants": reactants, "products": products},
+                    )
+                comp_name = next(iter(rxn_comps))
+                if comp_name not in compartments_map:
+                    raise EqualityUndecided(
+                        "Unknown compartment for concentration-based rate unit",
+                        {"compartment": comp_name},
+                    )
+                _, c_vol_spec = compartments_map[comp_name]
+                comp_u = comp_units_map.get(comp_name)
+                if c_vol_spec[0] != "const" or comp_u is None or c_vol_spec[1] <= 0:
+                    raise EqualityUndecided(
+                        "Concentration-based rate unit requires constant positive compartment volume and unit",
+                        {"compartment": comp_name},
+                    )
+                adjusted = inferred_rate_unit.mul(comp_u.power(exp_sub), 1)
+                conv = _exact_unit_conversion_factor(adjusted, target_unit, model_npq)
+                v_frac = c_vol_spec[1]
+                v_scale = (
+                    v_frac**exp_sub
+                    if exp_sub >= 0
+                    else Fraction(1) / (v_frac ** (-exp_sub))
+                )
+                vol_factor_spec = ("const", v_scale * conv)
+                any_volume_scaled = True
+        elif apply_volume_scaling:
+            vol_factor_spec, was_scaled = _compartment_unit_conversion_exact(
                 reactants, products, compartments_map, is_total_rate
             )
             if was_scaled:
@@ -6224,6 +7318,12 @@ def _extract_jump_hazards(
         hazard: tuple[Any, ...] | None = None
         work_key = directed_work
         if arr_args is not None:
+            if vol_factor_spec[0] != "const":
+                raise EqualityUndecided(
+                    "Combining dynamic compartment volume with Arrhenius rate is not certified",
+                    {"reactants": reactants, "products": products},
+                )
+            vol_factor = vol_factor_spec[1]
             phi_val = _evaluate_model_expression_exact(
                 arr_args[0], param_dict, zero_arg_fn_bodies
             )
@@ -6257,14 +7357,23 @@ def _extract_jump_hazards(
             if bare_fn in tfun_fn_map:
                 tfun_norm = tfun_fn_map[bare_fn]
                 if tfun_norm[1] == "const":
-                    c_val = tfun_norm[2][0][1] * factor * vol_factor
-                    hazard = (
-                        ("poly_exp", ((Fraction(0), c_val),))
-                        if c_val != 0
-                        else ("poly_exp", ())
-                    )
+                    c_val = tfun_norm[2][0][1] * factor
+                    if vol_factor_spec[0] == "const":
+                        scaled_c = c_val * vol_factor_spec[1]
+                        hazard = (
+                            ("poly_exp", ((Fraction(0), scaled_c),))
+                            if scaled_c != 0
+                            else ("poly_exp", ())
+                        )
+                    else:
+                        hazard = _hazard_scale(("rational", vol_factor_spec[1]), c_val)
                 else:
-                    hazard = ("tfun", tfun_norm, factor * vol_factor)
+                    if vol_factor_spec[0] != "const":
+                        raise EqualityUndecided(
+                            "Combining dynamic compartment volume with TFUN rate is not certified",
+                            {"reactants": reactants, "products": products},
+                        )
+                    hazard = ("tfun", tfun_norm, factor * vol_factor_spec[1])
             else:
                 try:
                     rate_val = (
@@ -6272,28 +7381,36 @@ def _extract_jump_hazards(
                             rate_law_str, param_dict, zero_arg_fn_bodies
                         )
                         * factor
-                        * vol_factor
                     )
-                    hazard = (
-                        ("poly_exp", ((Fraction(0), rate_val),))
-                        if rate_val != 0
-                        else ("poly_exp", ())
-                    )
-                except ValueError:
-                    # Try exact rational expression over observables, substituting
-                    # bound parameter values so differing parameter values are never conflated.
-                    if obs_names:
-                        rat = _parse_rational_expr(
-                            rate_law_str,
-                            allowed_vars=obs_names,
-                            zero_arg_functions=zero_arg_fn_bodies,
-                            var_renaming=obs_renaming,
-                            bound_values=param_dict,
+                    if vol_factor_spec[0] == "const":
+                        scaled_val = rate_val * vol_factor_spec[1]
+                        hazard = (
+                            ("poly_exp", ((Fraction(0), scaled_val),))
+                            if scaled_val != 0
+                            else ("poly_exp", ())
                         )
-                        if rat is not None:
+                    else:
+                        hazard = _hazard_scale(
+                            ("rational", vol_factor_spec[1]), rate_val
+                        )
+                except ValueError:
+                    # Try exact rational expression over observables/clock, substituting
+                    # bound parameter values so differing parameter values are never conflated.
+                    rat = _parse_rational_expr(
+                        rate_law_str,
+                        allowed_vars=obs_names | clock_names,
+                        zero_arg_functions=inline_rational_fns,
+                        var_renaming=rational_var_renaming,
+                        bound_values=param_dict,
+                    )
+                    if rat is not None:
+                        if vol_factor_spec[0] == "const":
                             hazard = _hazard_scale(
-                                ("rational", rat), factor * vol_factor
+                                ("rational", rat), factor * vol_factor_spec[1]
                             )
+                        else:
+                            combined_rat = _rational_mul(rat, vol_factor_spec[1])
+                            hazard = _hazard_scale(("rational", combined_rat), factor)
                     if hazard is None:
                         raise
 
@@ -6515,7 +7632,7 @@ def _initial_state_counterexample(
                     "left_rate": str(left_rate),
                     "right_rate": str(right_rate),
                 }
-            if left_rate[0] == "rational" and right_rate[0] == "rational":
+            if left_rate[0] == "rational" or right_rate[0] == "rational":
                 left_init_obs = _eval_initial_observables_exact(left_model, left_init)
                 right_init_obs = _eval_initial_observables_exact(
                     right_model, right_init
@@ -6524,14 +7641,22 @@ def _initial_state_counterexample(
                     left_init_obs is not None
                     and right_init_obs is not None
                     and left_init_obs == right_init_obs
+                    and left_init == right_init
                 ):
-                    l_val = left_rate[1].eval_at(left_init_obs)
-                    r_val = right_rate[1].eval_at(right_init_obs)
-                    if l_val != r_val:
+                    allow_pos_t = not (
+                        getattr(left_model._model, "events", None)
+                        or getattr(right_model._model, "events", None)
+                    )
+                    rat_w = _rational_rate_counterexample(
+                        left_rate,
+                        right_rate,
+                        left_init_obs,
+                        allow_positive_time=allow_pos_t,
+                    )
+                    if rat_w is not None:
                         return {
                             "jump": [list(key[0]), list(key[1])],
-                            "left_rate": str(l_val),
-                            "right_rate": str(r_val),
+                            **rat_w,
                         }
             tfun_w = _tfun_rate_counterexample(left_rate, right_rate)
             if tfun_w is not None:
@@ -6849,16 +7974,23 @@ def _normalized_metadata(model_doc: Mapping[str, Any]) -> dict[str, Any]:
     return raw
 
 
-def _normalized_compartments(model: Any) -> list[tuple[str, int, str, Fraction, str]]:
+def _normalized_compartments(
+    model: Any,
+) -> list[tuple[str, int, str, tuple[str, Any], str]]:
     """Order-independent canonical compartment descriptors."""
+    vol_specs = _compartment_volume_specs(model)
     out = []
     for c in model._model.compartments:
+        kind, val = vol_specs[c.name]
+        vol_key: tuple[str, Any] = (
+            ("rational", val.key()) if kind == "rational" else (kind, val)
+        )
         out.append(
             (
                 str(c.name),
                 int(c.dimension),
                 str(c.parent),
-                Fraction(str(float(c.volume))),
+                vol_key,
                 str(c.unit or ""),
             )
         )
@@ -7242,13 +8374,24 @@ def exact_process_equal(
             {"left_actions": left_actions, "right_actions": right_actions},
         )
 
-    for m in (left_model, right_model):
-        for f in m._model.functions:
-            body = f.expression.to_string()
-            if "unknown" in body or "undecided" in body:
+    def _expr_has_unresolved(node: Any) -> bool:
+        if isinstance(node, Mapping):
+            kind = node.get("kind")
+            if kind in {"unresolved", "unknown"}:
+                return True
+            return any(_expr_has_unresolved(v) for v in node.values())
+        if isinstance(node, list):
+            return any(_expr_has_unresolved(item) for item in node)
+        return False
+
+    for structural_doc in (left_structural, right_structural):
+        for fn_doc in structural_doc.get("functions", []) or []:
+            if isinstance(fn_doc, Mapping) and _expr_has_unresolved(
+                fn_doc.get("expression")
+            ):
                 raise EqualityUndecided(
-                    f"Symbolic function {f.name} requires proof certificate not decidable algebraically",
-                    {"function": f.name, "expression": body},
+                    f"Symbolic function {fn_doc.get('name', '')} requires proof certificate not decidable algebraically",
+                    {"function": fn_doc.get("name", "")},
                 )
 
     if any(
@@ -7439,14 +8582,24 @@ def exact_process_equal(
                 ):
                     if rate_l[0] == "poly_exp" and rate_r[0] == "poly_exp":
                         return False
-                    if rate_l[0] == "rational" and rate_r[0] == "rational":
+                    if rate_l[0] == "rational" or rate_r[0] == "rational":
                         init_obs_r = _eval_initial_observables_exact(
                             right_model, init_r
                         )
                         if init_obs_r is not None and obs_ok:
-                            l_val = rate_l[1].eval_at(init_obs_r)
-                            r_val = rate_r[1].eval_at(init_obs_r)
-                            if l_val != r_val:
+                            allow_pos_t = not (
+                                getattr(left_model._model, "events", None)
+                                or getattr(right_model._model, "events", None)
+                            )
+                            if (
+                                _rational_rate_counterexample(
+                                    rate_l,
+                                    rate_r,
+                                    init_obs_r,
+                                    allow_positive_time=allow_pos_t,
+                                )
+                                is not None
+                            ):
                                 return False
                     if _tfun_rate_counterexample(rate_l, rate_r) is not None:
                         return False

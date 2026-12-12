@@ -171,15 +171,19 @@ class Observable(ModelObj):
         for this observable
     """
 
-    def __init__(self, name, otype, patterns=[]):
+    _DEFAULT_PATTERNS: list = []
+
+    def __init__(self, name, otype, patterns=_DEFAULT_PATTERNS):
         super().__init__()
         self.name = name
         self.type = otype
+        self.patterns = (
+            [] if (patterns is None or patterns is self._DEFAULT_PATTERNS) else patterns
+        )
         if self.type == "Species":
-            for pat in patterns:
+            for pat in self.patterns:
                 if pat.MatchOnce:
                     pat.MatchOnce = False
-        self.patterns = patterns
 
     def gen_string(self) -> str:
         s = "{} {} ".format(self.type, self.name)
@@ -217,8 +221,11 @@ class MoleculeType(ModelObj):
         super().__init__()
         self.name = name
         self.molecule = Molecule(name=name, components=components)
+        self.population = False
 
     def gen_string(self) -> str:
+        if self.population:
+            return "{} population".format(self.molecule)
         return str(self.molecule)
 
 
@@ -239,9 +246,15 @@ class Species(ModelObj):
         starting value of the seed species
     """
 
-    def __init__(self, pattern=Pattern(), count=0):
+    _DEFAULT_PATTERN = Pattern()
+
+    def __init__(self, pattern=_DEFAULT_PATTERN, count=0):
         super().__init__()
-        self.pattern = pattern
+        self.pattern = (
+            Pattern()
+            if (pattern is None or pattern is self._DEFAULT_PATTERN)
+            else pattern
+        )
         self.count = count
         self.name = str(self.pattern)
 
@@ -312,6 +325,7 @@ class Action(ModelObj):
         self.name = action_type
         self.type = action_type
         self.args = {} if action_args is None else action_args
+        self._use_square_braces = self.type in self.square_braces
         AList.validate_action(self.type, self.args)
 
     def gen_string(self) -> str:
@@ -319,11 +333,14 @@ class Action(ModelObj):
         # requirements, e.g. method requires the value to
         # be a string
         action_str = "{}(".format(self.type)
+        use_square_braces = bool(
+            getattr(self, "_use_square_braces", self.type in self.square_braces)
+        )
         # we can skip curly if we don't have arguments
         # and we NEED to skip it for some actions
         if self.type in self.normal_types and not len(self.args) == 0:
             action_str += "{"
-        elif self.type in self.square_braces:
+        elif use_square_braces:
             action_str += "["
         # add arguments
         for iarg, arg in enumerate(self.args):
@@ -339,7 +356,7 @@ class Action(ModelObj):
         # and we NEED to skip it for some actions
         if self.type in self.normal_types and not len(self.args) == 0:
             action_str += "}"
-        elif self.type in self.square_braces:
+        elif use_square_braces:
             action_str += "]"
         # close up the action
         action_str += ")"
@@ -385,24 +402,39 @@ class Rule(ModelObj):
         on one side of a rule definition
     """
 
+    _DEFAULT_REACTANTS: list = []
+    _DEFAULT_PRODUCTS: list = []
+    _DEFAULT_RULE_MOD = RuleMod()
+    _DEFAULT_OPERATIONS: list = []
+
     def __init__(
         self,
         name,
-        reactants=[],
-        products=[],
+        reactants=_DEFAULT_REACTANTS,
+        products=_DEFAULT_PRODUCTS,
         rate_constants=(),
-        rule_mod=RuleMod(),
-        operations=[],
+        rule_mod=_DEFAULT_RULE_MOD,
+        operations=_DEFAULT_OPERATIONS,
     ) -> None:
         super().__init__()
         self.name = name
-        self.reactants = reactants
-        self.products = products
-        if rule_mod is None:
+        self.reactants = (
+            []
+            if (reactants is None or reactants is self._DEFAULT_REACTANTS)
+            else reactants
+        )
+        self.products = (
+            [] if (products is None or products is self._DEFAULT_PRODUCTS) else products
+        )
+        if rule_mod is None or rule_mod is self._DEFAULT_RULE_MOD:
             self.rule_mod = RuleMod()
         else:
             self.rule_mod = rule_mod
-        self.operations = operations
+        self.operations = (
+            []
+            if (operations is None or operations is self._DEFAULT_OPERATIONS)
+            else operations
+        )
         self.set_rate_constants(rate_constants)
 
     def set_rate_constants(self, rate_cts):
@@ -418,13 +450,23 @@ class Rule(ModelObj):
     def gen_string(self):
         arrow = "<->" if self.bidirectional else "->"
         rates_str = ",".join(str(r) for r in self.rate_constants)
+        suffix_parts = []
+        delay_expr = getattr(self, "_delay_expression", None)
+        if delay_expr:
+            suffix_parts.append(f"delay={delay_expr}")
+        if getattr(self, "_is_non_consuming", False):
+            suffix_parts.append("NonConsuming")
+        mod_str = str(self.rule_mod)
+        if mod_str:
+            suffix_parts.append(mod_str)
+        suffix = " ".join(suffix_parts)
         return "{}: {} {} {} {} {}".format(
             self.name,
             self.side_string(self.reactants),
             arrow,
             self.side_string(self.products),
             rates_str,
-            str(self.rule_mod),
+            suffix,
         )
 
     def side_string(self, patterns):

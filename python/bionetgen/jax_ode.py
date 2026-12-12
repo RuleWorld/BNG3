@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import ast
 import contextlib
+from fractions import Fraction
 import functools
 import math
 import operator
 import os
 import sys
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 _USER_EXPLICIT_BACKEND = (
     "JAX_PLATFORMS" in os.environ or "JAX_PLATFORM_NAME" in os.environ
@@ -122,6 +123,579 @@ def _resolve_seed_species_indices(
     return pairs
 
 
+def _is_truthy_f64(val: float) -> bool:
+    """Match C++ Expression::isTruthy(v): NaN is falsy."""
+    return (val != 0.0) and (not math.isnan(val))
+
+
+def _is_truthy_jax(val: Any) -> Any:
+    """Return JAX boolean truthiness matching C++ Expression::isTruthy (NaN is falsy)."""
+    arr = jnp.asarray(val)
+    if jnp.issubdtype(arr.dtype, jnp.floating):
+        return jnp.where(jnp.isnan(arr), False, arr != 0.0)
+    return arr != 0
+
+
+if _JAX_AVAILABLE:
+
+    @jax.custom_jvp
+    def _safe_pow_jax(x: Any, y: Any) -> Any:
+        """Compute x**y with NaN-free forward/reverse AD for x <= 0 and constant exponents."""
+        return jnp.power(x, y)
+
+    @_safe_pow_jax.defjvp
+    def _safe_pow_jax_jvp(primals, tangents):
+        x, y = primals
+        dx, dy = tangents
+        z = _safe_pow_jax(x, y)
+        dtype = z.dtype
+        zero = jnp.asarray(0.0, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+        y_zero = y == zero
+        x_zero = x == zero
+        # Guard x == 0 for y >= 1 and y == 0 so x**(y - 1) never produces inf*0 or NaN.
+        safe_x_dx = jnp.where(y_zero | (x_zero & (y >= one)), one, x)
+        dx_coeff = jnp.where(
+            y_zero,
+            zero,
+            jnp.where(
+                x_zero & (y == one),
+                one,
+                jnp.where(
+                    x_zero & (y > one),
+                    zero,
+                    y * _safe_pow_jax(safe_x_dx, y - one),
+                ),
+            ),
+        )
+        # For x <= 0, real log(x) is undefined (or -inf at 0 where lim_{x->0+} x^y log(x) = 0
+        # for y > 0). Masking x <= 0 prevents NaN * 0.0 poisoning in forward-mode AD (jacfwd)
+        # when differentiating w.r.t. x with a constant integer exponent y.
+        x_pos = x > zero
+        safe_x_log = jnp.where(x_pos, x, one)
+        dy_coeff = jnp.where(x_pos, z * jnp.log(safe_x_log), zero)
+        return z, dx_coeff * dx + dy_coeff * dy
+
+else:
+
+    def _safe_pow_jax(x: Any, y: Any) -> Any:  # pragma: no cover
+        return x**y
+
+
+def _eval_snapshot_expr_f64(
+    node: Any,
+    param_vals: Dict[int, float],
+    functions_by_id: Dict[int, Any],
+    locals_dict: Optional[Dict[str, float]] = None,
+) -> float:
+    """Evaluate a compiled snapshot expression tree in plain Python float64."""
+    if not isinstance(node, dict):
+        return float(node)
+    kind = node.get("kind")
+    if kind == "number":
+        return float(node["value"])
+    if kind == "time_ref":
+        return 0.0
+    if kind == "parameter_ref":
+        return float(param_vals[int(node["symbol"]["index"])])
+    if kind == "local_ref":
+        name = node.get("name")
+        if locals_dict is not None and name in locals_dict:
+            return float(locals_dict[name])
+        raise ValueError(f"unbound local_ref {name!r}")
+    if kind == "unary":
+        val = _eval_snapshot_expr_f64(
+            node["arguments"][0], param_vals, functions_by_id, locals_dict
+        )
+        op = node.get("operator")
+        if op in ("-", "negate"):
+            return -val
+        if op in ("+", "plus"):
+            return +val
+        if op == "not":
+            return 0.0 if _is_truthy_f64(val) else 1.0
+        raise ValueError(f"unsupported unary op {op!r}")
+    if kind == "binary":
+        args = node["arguments"]
+        op = node.get("operator")
+        lhs = _eval_snapshot_expr_f64(args[0], param_vals, functions_by_id, locals_dict)
+        if op == "and":
+            if not _is_truthy_f64(lhs):
+                return 0.0
+            rhs = _eval_snapshot_expr_f64(
+                args[1], param_vals, functions_by_id, locals_dict
+            )
+            return 1.0 if _is_truthy_f64(rhs) else 0.0
+        if op == "or":
+            if _is_truthy_f64(lhs):
+                return 1.0
+            rhs = _eval_snapshot_expr_f64(
+                args[1], param_vals, functions_by_id, locals_dict
+            )
+            return 1.0 if _is_truthy_f64(rhs) else 0.0
+        rhs = _eval_snapshot_expr_f64(args[1], param_vals, functions_by_id, locals_dict)
+        if op in ("+", "add"):
+            return lhs + rhs
+        if op in ("-", "subtract"):
+            return lhs - rhs
+        if op in ("*", "multiply"):
+            return lhs * rhs
+        if op in ("/", "divide"):
+            if rhs == 0.0:
+                if lhs == 0.0 or math.isnan(lhs):
+                    return math.nan
+                return math.copysign(math.inf, lhs) * math.copysign(1.0, rhs)
+            return lhs / rhs
+        if op in ("^", "**", "power"):
+            if lhs == 0.0 and rhs < 0.0:
+                odd_int = (
+                    math.isfinite(rhs)
+                    and rhs == math.floor(rhs)
+                    and abs(rhs) < 9007199254740992.0
+                    and (int(rhs) & 1) == 1
+                )
+                return math.copysign(math.inf, lhs) if odd_int else math.inf
+            try:
+                return math.pow(lhs, rhs)
+            except ValueError:
+                return math.nan
+            except OverflowError:
+                odd_int = (
+                    math.isfinite(rhs)
+                    and rhs == math.floor(rhs)
+                    and abs(rhs) < 9007199254740992.0
+                    and (int(rhs) & 1) == 1
+                )
+                return -math.inf if (lhs < 0.0 and odd_int) else math.inf
+        if op == "less":
+            return 1.0 if lhs < rhs else 0.0
+        if op == "less_equal":
+            return 1.0 if lhs <= rhs else 0.0
+        if op == "greater":
+            return 1.0 if lhs > rhs else 0.0
+        if op == "greater_equal":
+            return 1.0 if lhs >= rhs else 0.0
+        if op == "equal":
+            return 1.0 if lhs == rhs else 0.0
+        if op == "not_equal":
+            return 1.0 if lhs != rhs else 0.0
+        if op == "xor":
+            return 1.0 if (_is_truthy_f64(lhs) != _is_truthy_f64(rhs)) else 0.0
+        if op == "modulo":
+            if not math.isfinite(lhs) or math.isnan(rhs) or rhs == 0.0:
+                return math.nan
+            return math.fmod(lhs, rhs)
+        raise ValueError(f"unsupported binary op {op!r}")
+    if kind == "builtin_call":
+        builtin = node.get("builtin")
+        arg_nodes = node.get("arguments", [])
+        if builtin == "if":
+            cond = _eval_snapshot_expr_f64(
+                arg_nodes[0], param_vals, functions_by_id, locals_dict
+            )
+            branch = arg_nodes[1] if _is_truthy_f64(cond) else arg_nodes[2]
+            return _eval_snapshot_expr_f64(
+                branch, param_vals, functions_by_id, locals_dict
+            )
+        if builtin == "piecewise_undefined":
+            raise RuntimeError(
+                "SBML piecewise expression is undefined: no branch condition "
+                "matched and no otherwise branch was provided"
+            )
+        args = [
+            _eval_snapshot_expr_f64(arg, param_vals, functions_by_id, locals_dict)
+            for arg in arg_nodes
+        ]
+        if builtin == "time":
+            return 0.0
+        if builtin == "abs":
+            return abs(args[0])
+        if builtin == "acos":
+            try:
+                return math.acos(args[0])
+            except ValueError:
+                return math.nan
+        if builtin == "acosh":
+            try:
+                return math.acosh(args[0])
+            except ValueError:
+                return math.nan
+        if builtin == "asin":
+            try:
+                return math.asin(args[0])
+            except ValueError:
+                return math.nan
+        if builtin == "asinh":
+            return math.asinh(args[0])
+        if builtin == "atan":
+            return math.atan(args[0])
+        if builtin == "atanh":
+            x = args[0]
+            if x == 1.0:
+                return math.inf
+            if x == -1.0:
+                return -math.inf
+            try:
+                return math.atanh(x)
+            except ValueError:
+                return math.nan
+        if builtin == "ceil":
+            return float(math.ceil(args[0])) if math.isfinite(args[0]) else args[0]
+        if builtin == "cos":
+            return math.cos(args[0])
+        if builtin == "cosh":
+            try:
+                return math.cosh(args[0])
+            except OverflowError:
+                return math.inf
+        if builtin == "e":
+            return math.e
+        if builtin == "exp":
+            try:
+                return math.exp(args[0])
+            except OverflowError:
+                return math.inf
+        if builtin == "floor":
+            return float(math.floor(args[0])) if math.isfinite(args[0]) else args[0]
+        if builtin == "ln":
+            x = args[0]
+            if x == 0.0:
+                return -math.inf
+            if x < 0.0:
+                return math.nan
+            return math.log(x)
+        if builtin == "log10":
+            x = args[0]
+            if x == 0.0:
+                return -math.inf
+            if x < 0.0:
+                return math.nan
+            return math.log10(x)
+        if builtin == "log2":
+            x = args[0]
+            if x == 0.0:
+                return -math.inf
+            if x < 0.0:
+                return math.nan
+            return math.log2(x)
+        if builtin == "max":
+            return math.nan if any(math.isnan(v) for v in args) else max(args)
+        if builtin == "min":
+            return math.nan if any(math.isnan(v) for v in args) else min(args)
+        if builtin == "pi":
+            return math.pi
+        if builtin == "quotient":
+            a, b = args[0], args[1]
+            if not math.isfinite(a) or math.isnan(b) or b == 0.0:
+                return math.nan
+            if math.isinf(b) or a == 0.0:
+                return 0.0
+            exact_q = math.trunc(Fraction(a) / Fraction(b))
+            try:
+                return float(exact_q)
+            except OverflowError:
+                return math.inf if exact_q > 0 else -math.inf
+        if builtin == "rem":
+            a, b = args[0], args[1]
+            if not (math.isfinite(a) and math.isfinite(b)) or b == 0.0:
+                return math.nan
+            return math.fmod(a, b)
+        if builtin == "rint":
+            x = args[0]
+            return float(math.floor(x + 0.5)) if math.isfinite(x) else x
+        if builtin == "sign":
+            if math.isnan(args[0]):
+                return math.nan
+            return 1.0 if args[0] > 0.0 else (-1.0 if args[0] < 0.0 else 0.0)
+        if builtin == "sin":
+            return math.sin(args[0])
+        if builtin == "sinh":
+            try:
+                return math.sinh(args[0])
+            except OverflowError:
+                return math.copysign(math.inf, args[0])
+        if builtin == "sqrt":
+            x = args[0]
+            return math.nan if x < 0.0 else math.sqrt(x)
+        if builtin == "tan":
+            return math.tan(args[0])
+        if builtin == "tanh":
+            return math.tanh(args[0])
+        raise ValueError(f"unsupported snapshot builtin {builtin!r}")
+    if kind == "function_ref":
+        fn = functions_by_id[int(node["symbol"]["index"])]
+        call_args = [
+            _eval_snapshot_expr_f64(arg, param_vals, functions_by_id, locals_dict)
+            for arg in node.get("arguments", [])
+        ]
+        fn_param_names = fn.get("arguments", [])
+        if call_args and fn_param_names:
+            new_locals = dict(locals_dict) if locals_dict else {}
+            for p_name, p_val in zip(fn_param_names, call_args):
+                new_locals[p_name] = p_val
+        else:
+            new_locals = locals_dict
+        return _eval_snapshot_expr_f64(
+            fn["expression"], param_vals, functions_by_id, new_locals
+        )
+    raise ValueError(f"unsupported snapshot expr kind {kind!r}")
+
+
+@functools.lru_cache(maxsize=256)
+def _probe_seed_unit_conversion(
+    options_items: tuple[tuple[str, str], ...],
+    unit_defaults_items: tuple[tuple[str, str], ...],
+    unit_defs_items: tuple[tuple[str, str], ...],
+    decl_unit: str,
+    comp_dim: Optional[int],
+    comp_unit: str,
+) -> tuple[float, bool]:
+    """Ask C++'s own unit converter for exact (scale_per_unit_vol_or_item, is_concentration)."""
+    lines = ["begin model"]
+    for key, val in options_items:
+        lines.append(f'  setOption("{key}", "{val}")')
+    if unit_defaults_items or unit_defs_items:
+        lines.append("  begin units")
+        for role, expr in unit_defaults_items:
+            lines.append(f"    {role} = {expr}")
+        for name, expr in unit_defs_items:
+            lines.append(f"    unit {name} = {expr}")
+        lines.append("  end units")
+    if comp_dim is not None:
+        c_unit_sfx = f" [{comp_unit}]" if comp_unit else ""
+        lines.extend(
+            [
+                "  begin compartments",
+                f"    __c1 {comp_dim} 1.0{c_unit_sfx}",
+                f"    __c2 {comp_dim} 2.0{c_unit_sfx}",
+                "  end compartments",
+                "  begin molecule types",
+                "    __S1()",
+                "    __S2()",
+                "  end molecule types",
+                "  begin seed species",
+                f"    __S1()@__c1 1.0 [{decl_unit}]",
+                f"    __S2()@__c2 1.0 [{decl_unit}]",
+                "  end seed species",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "  begin molecule types",
+                "    __S1()",
+                "  end molecule types",
+                "  begin seed species",
+                f"    __S1() 1.0 [{decl_unit}]",
+                "  end seed species",
+            ]
+        )
+    lines.append("end model")
+    probe_model = cpp.parse_string("\n".join(lines))
+    probe_net = cpp.generate_network(probe_model)
+    probe_flat = cpp.jax_ode_flatten(probe_model, probe_net)
+    init = np.asarray(probe_flat["initial_state"], dtype=np.float64)
+    v1 = float(init[0])
+    if comp_dim is not None and init.shape[0] >= 2:
+        v2 = float(init[1])
+        is_conc = v1 != 0.0 and abs(v2 - 2.0 * v1) <= 1e-9 * max(1.0, abs(v2))
+        return (v1, is_conc)
+    return (v1, False)
+
+
+def _remap_ast_refs(
+    node: Any,
+    param_idx_map: Dict[int, int],
+    obs_idx_map: Optional[Dict[int, int]] = None,
+    fn_idx_map: Optional[Dict[int, int]] = None,
+) -> Any:
+    """Remap parameter_ref, observable_ref, and function_ref indices in an expression AST."""
+    if not isinstance(node, dict):
+        return node
+    out = dict(node)
+    kind = out.get("kind")
+    idx_map = (
+        param_idx_map
+        if kind == "parameter_ref"
+        else (
+            obs_idx_map
+            if kind == "observable_ref"
+            else (fn_idx_map if kind == "function_ref" else None)
+        )
+    )
+    if idx_map is not None:
+        sym = out.get("symbol")
+        if isinstance(sym, dict) and "index" in sym:
+            old_idx = int(sym["index"])
+            if old_idx in idx_map:
+                new_sym = dict(sym)
+                new_sym["index"] = idx_map[old_idx]
+                out["symbol"] = new_sym
+    if "arguments" in out and isinstance(out["arguments"], list):
+        out["arguments"] = [
+            _remap_ast_refs(a, param_idx_map, obs_idx_map, fn_idx_map)
+            for a in out["arguments"]
+        ]
+    return out
+
+
+def _compile_compartment_volume_asts(
+    comp_vol_exprs: Dict[str, str],
+    snapshot: Dict[str, Any],
+    native_model: Any = None,
+) -> Dict[str, Any]:
+    """Compile symbolic BNGL compartment volume expressions using BNG3's native parser."""
+    if not comp_vol_exprs:
+        return {}
+    param_defs = snapshot.get("parameters", [])
+    existing_names = {p["name"] for p in param_defs if "name" in p}
+    prefix = "__bng3_comp_vol_"
+    while any(name.startswith(prefix) for name in existing_names):
+        prefix = "_" + prefix
+
+    lines = ["begin model", "begin parameters"]
+    ordered_params = sorted(
+        ((int(p.get("id", i)), p) for i, p in enumerate(param_defs)),
+        key=lambda item: item[0],
+    )
+    name_to_real_pid: Dict[str, int] = {}
+    for real_pid, p in ordered_params:
+        pname = p["name"]
+        name_to_real_pid[pname] = real_pid
+        cval = p.get("constant_value", 1.0)
+        try:
+            fval = float(cval)
+            val_str = repr(fval) if math.isfinite(fval) else "1.0"
+        except (TypeError, ValueError):
+            val_str = "1.0"
+        lines.append(f"  {pname} {val_str}")
+
+    cname_to_synth: Dict[str, str] = {}
+    for idx, (cname, expr_text) in enumerate(comp_vol_exprs.items()):
+        synth = f"{prefix}{idx}"
+        cname_to_synth[cname] = synth
+        lines.append(f"  {synth} {expr_text}")
+    lines.append("end parameters")
+
+    if native_model is not None:
+        comps = list(getattr(native_model, "compartments", []))
+        if comps:
+            lines.append("begin compartments")
+            for comp in comps:
+                cvol = float(getattr(comp, "volume", 1.0))
+                cvol_str = repr(cvol) if math.isfinite(cvol) and cvol > 0.0 else "1.0"
+                parent = f" {comp.parent}" if getattr(comp, "parent", "") else ""
+                lines.append(f"  {comp.name} {int(comp.dimension)} {cvol_str}{parent}")
+            lines.append("end compartments")
+
+        mtypes = list(getattr(native_model, "molecule_types", []))
+        if mtypes:
+            lines.append("begin molecule types")
+            for mt in mtypes:
+                comps = []
+                for comp in getattr(mt, "components", []):
+                    states = list(getattr(comp, "allowed_states", []))
+                    comps.append(
+                        comp.name + (("~" + "~".join(states)) if states else "")
+                    )
+                pop = " population" if getattr(mt, "is_population", False) else ""
+                lines.append(f"  {mt.name}({','.join(comps)}){pop}")
+            lines.append("end molecule types")
+
+        obs_list = list(getattr(native_model, "observables", []))
+        if obs_list:
+            lines.append("begin observables")
+            for obs in obs_list:
+                lines.append(f"  {obs.type} {obs.name} {','.join(obs.patterns)}")
+            lines.append("end observables")
+
+        fn_list = list(getattr(native_model, "functions", []))
+        if fn_list:
+            lines.append("begin functions")
+            for fn in fn_list:
+                args_str = ",".join(getattr(fn, "args", []))
+                lines.append(f"  {fn.name}({args_str}) = {fn.expression.to_string()}")
+            lines.append("end functions")
+
+    lines.append("end model")
+
+    name_to_real_oid = {
+        obs["name"]: int(obs.get("id", i))
+        for i, obs in enumerate(snapshot.get("observables", []))
+        if "name" in obs
+    }
+    name_to_real_fid = {
+        fn["name"]: int(fn.get("id", i))
+        for i, fn in enumerate(snapshot.get("functions", []))
+        if "name" in fn
+    }
+
+    probe_snap = cpp._compiled_snapshot(cpp.parse_string("\n".join(lines)))
+    probe_params = probe_snap.get("parameters", [])
+    param_idx_map: Dict[int, int] = {}
+    synth_exprs: Dict[str, Any] = {}
+    for i, p in enumerate(probe_params):
+        pname = p.get("name", "")
+        probe_pid = int(p.get("id", i))
+        if pname in name_to_real_pid:
+            param_idx_map[probe_pid] = name_to_real_pid[pname]
+        elif pname.startswith(prefix):
+            synth_exprs[pname] = p.get("expression")
+
+    obs_idx_map: Dict[int, int] = {}
+    for i, obs in enumerate(probe_snap.get("observables", [])):
+        oname = obs.get("name", "")
+        if oname in name_to_real_oid:
+            obs_idx_map[int(obs.get("id", i))] = name_to_real_oid[oname]
+
+    fn_idx_map: Dict[int, int] = {}
+    for i, fn in enumerate(probe_snap.get("functions", [])):
+        fname = fn.get("name", "")
+        if fname in name_to_real_fid:
+            fn_idx_map[int(fn.get("id", i))] = name_to_real_fid[fname]
+
+    result: Dict[str, Any] = {}
+    for cname, synth in cname_to_synth.items():
+        expr = synth_exprs.get(synth)
+        if expr is not None:
+            result[cname] = _remap_ast_refs(
+                expr, param_idx_map, obs_idx_map, fn_idx_map
+            )
+    return result
+
+
+def _parse_local_rate_bindings(rate_law: str) -> Dict[str, float]:
+    """Extract local observable counts from a reaction's '|local:k=v;...' suffix."""
+    marker = "|local:"
+    idx = rate_law.find(marker)
+    if idx < 0:
+        return {}
+    bindings: Dict[str, float] = {}
+    for token in rate_law[idx + len(marker) :].split(";"):
+        entry = token.strip()
+        if not entry or "=" not in entry:
+            continue
+        key, raw_val = entry.split("=", 1)
+        try:
+            bindings[key.strip()] = float(raw_val.strip())
+        except ValueError:
+            continue
+    return bindings
+
+
+def _lookup_snapshot_rule(
+    r_name: str,
+    rules_by_name: Dict[str, Dict[str, Any]],
+) -> tuple[Dict[str, Any], bool]:
+    """Resolve (rule_dict, is_reverse) respecting exact rule names before _reverse__."""
+    if r_name in rules_by_name:
+        return rules_by_name[r_name], False
+    if r_name.startswith("_reverse__"):
+        base_name = r_name[len("_reverse__") :]
+        return rules_by_name.get(base_name, {}), True
+    return {}, False
+
+
 def _extract_ode_data(model: Any) -> Dict[str, Any]:
     """Return the ODE compiler's reaction data for a parsed or loaded model."""
     native_model = getattr(model, "_model", model)
@@ -144,6 +718,7 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
     species_names = list(network.species_names)
     data["snapshot"] = snapshot
     data["reaction_rules"] = list(network.reaction_rules)
+    data["reaction_rate_laws"] = list(getattr(network, "reaction_rate_laws", []))
     data["reaction_factors"] = list(network.reaction_factors)
     data["species_names"] = species_names
     data["species_compartments"] = [
@@ -154,7 +729,12 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
     )
     compartments = list(getattr(native_model, "compartments", []))
     if compartments:
-        from bionetgen.bngir import _compartment_volume_expressions
+        from bionetgen.bngir import (
+            _build_model_unit_table,
+            _compartment_volume_expressions,
+            _parse_exact_unit,
+        )
+        from bionetgen.model import BioNetGenModel
 
         comp_vol_exprs = _compartment_volume_expressions(native_model)
         preserved = getattr(model, "_compartment_volume_expressions", None)
@@ -162,6 +742,9 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
             for k, v in preserved.items():
                 comp_vol_exprs.setdefault(str(k), str(v))
         data["compartment_volume_expressions"] = comp_vol_exprs
+        data["compartment_volume_asts"] = _compile_compartment_volume_asts(
+            comp_vol_exprs, snapshot, native_model=native_model
+        )
         data["compartment_dims"] = {c.name: int(c.dimension) for c in compartments}
         data["compartment_nominal_volumes"] = {
             c.name: float(c.volume) for c in compartments
@@ -169,11 +752,117 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
         opts = getattr(native_model, "options", {}) or {}
         npq_raw = opts.get("NumberPerQuantityUnit")
         data["compartment_npq"] = float(npq_raw) if npq_raw is not None else None
+
+        unit_mode_on = (
+            str(opts.get("units", "off")).strip().lower() != "off"
+            or bool(getattr(native_model, "unit_defaults", {}))
+            or bool(getattr(native_model, "unit_definitions", []))
+            or any(
+                getattr(p, "unit", "") for p in getattr(native_model, "parameters", [])
+            )
+            or any(getattr(c, "unit", "") for c in compartments)
+            or any(
+                getattr(s, "unit", "")
+                for s in getattr(native_model, "seed_species", [])
+            )
+        )
+        n_rxns = len(data["reaction_rules"])
+        vol_scale_eligible = [True] * n_rxns
+        if unit_mode_on:
+            wrapped_for_units = (
+                model
+                if isinstance(model, BioNetGenModel)
+                else BioNetGenModel(native_model)
+            )
+            try:
+                unit_table = _build_model_unit_table(wrapped_for_units)
+            except Exception:
+                unit_table = {}
+            rules_by_name = {
+                r["name"]: r for r in snapshot.get("rules", []) if "name" in r
+            }
+            lbl_counts: Dict[str, int] = {}
+            for r in snapshot.get("rules", []):
+                lbl = str(r.get("label", "")).rstrip(":")
+                if lbl:
+                    lbl_counts[lbl] = lbl_counts.get(lbl, 0) + 1
+            for r in snapshot.get("rules", []):
+                lbl = str(r.get("label", "")).rstrip(":")
+                if lbl and lbl_counts.get(lbl) == 1 and lbl not in rules_by_name:
+                    rules_by_name[lbl] = r
+            for rxn_idx, r_name in enumerate(data["reaction_rules"]):
+                rule_dict, is_rev = _lookup_snapshot_rule(r_name, rules_by_name)
+                dir_key = "reverse" if is_rev else "forward"
+                rate_info = (rule_dict.get(dir_key) or {}).get("rate") or {}
+                rate_u_str = str(
+                    rate_info.get("resolved_unit") or rate_info.get("unit") or ""
+                ).strip()
+                if rate_u_str and unit_table:
+                    try:
+                        parsed_u = _parse_exact_unit(rate_u_str, unit_table)
+                        if parsed_u.length == 0:
+                            vol_scale_eligible[rxn_idx] = False
+                    except Exception:
+                        pass
+        data["compartment_vol_scale_eligible"] = vol_scale_eligible
     else:
         data["compartment_volume_expressions"] = {}
+        data["compartment_volume_asts"] = {}
         data["compartment_dims"] = {}
         data["compartment_nominal_volumes"] = {}
         data["compartment_npq"] = None
+        data["compartment_vol_scale_eligible"] = []
+
+    # Compute exact per-seed unit/compartment conversion scales using C++'s own
+    # unit converter so zero-valued seeds and mixed-unit duplicate seeds preserve
+    # exact unit scaling and compartment-volume dependence under parameter
+    # overrides and jax.grad.
+    seeds = snapshot.get("seeds", [])
+    seed_unit_scales: list[float] = [1.0] * len(seeds)
+    seed_volume_comps: list[str] = [""] * len(seeds)
+    if seeds and any(s.get("declared_unit") or s.get("unit") for s in seeds):
+        raw_opts = getattr(native_model, "options", {}) or {}
+        options_items = tuple(
+            (str(k), str(raw_opts[k]))
+            for k in ("units", "NumberPerQuantityUnit")
+            if k in raw_opts
+        )
+        raw_defaults = getattr(native_model, "unit_defaults", {}) or {}
+        unit_defaults_items = tuple(
+            sorted((str(k), str(v)) for k, v in raw_defaults.items())
+        )
+        raw_defs = getattr(native_model, "unit_definitions", []) or []
+        unit_defs_items = tuple(
+            (str(d["name"]), str(d["expression"]))
+            for d in raw_defs
+            if isinstance(d, dict) and "name" in d and "expression" in d
+        )
+        comp_by_name = {c.name: c for c in compartments}
+        for si, seed in enumerate(seeds):
+            decl_unit = str(seed.get("declared_unit") or seed.get("unit") or "").strip()
+            if not decl_unit:
+                continue
+            comp = str(
+                seed.get("compartment")
+                or (seed.get("pattern") or {}).get("compartment")
+                or ""
+            ).strip()
+            comp_obj = comp_by_name.get(comp) if comp else None
+            comp_dim = int(comp_obj.dimension) if comp_obj is not None else None
+            comp_unit = str(comp_obj.unit or "").strip() if comp_obj is not None else ""
+            scale, is_conc = _probe_seed_unit_conversion(
+                options_items,
+                unit_defaults_items,
+                unit_defs_items,
+                decl_unit,
+                comp_dim,
+                comp_unit,
+            )
+            seed_unit_scales[si] = scale
+            if is_conc and comp:
+                seed_volume_comps[si] = comp
+    data["seed_unit_scales"] = seed_unit_scales
+    data["seed_volume_compartments"] = seed_volume_comps
     return data
 
 
@@ -191,6 +880,133 @@ def _as_jax_float(values: Any, name: str, dtype: Any) -> jax.Array:
         ):
             raise ValueError(f"{name} lie outside JAX {dtype} normal dtype range")
     return jnp.asarray(values, dtype=dtype)
+
+
+def _as_jax_override(
+    values: Any, name: str, dtype: Any, expected_shape: tuple[int, ...]
+) -> jax.Array:
+    """Validate concrete overrides before casting; keep traced values differentiable."""
+    leaves = jax.tree_util.tree_leaves(values)
+    if any(isinstance(leaf, jax.core.Tracer) for leaf in leaves):
+        # Shape is static even under jit/grad. Traced numerical values are not;
+        # the caller must keep them in range when optimizing transformed code.
+        for leaf in leaves:
+            if not isinstance(leaf, jax.core.Tracer):
+                _as_jax_float(leaf, name, dtype)
+        array = jnp.asarray(values, dtype=dtype)
+    else:
+        array = _as_jax_float(values, name, dtype)
+    if array.shape != expected_shape:
+        raise ValueError(
+            f"{name} must have shape {expected_shape}; received {array.shape}"
+        )
+    return array
+
+
+def _expr_contains_time_ref(
+    node: Any,
+    functions: Dict[int, Any],
+    parameters: Dict[int, Any],
+    _seen_fns: frozenset[int] = frozenset(),
+    _seen_params: frozenset[int] = frozenset(),
+) -> bool:
+    """Check whether a resolved expression tree references the simulation clock."""
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("kind")
+    if kind == "time_ref" or (kind == "builtin_call" and node.get("builtin") == "time"):
+        return True
+    if kind == "function_ref":
+        fn_idx = node.get("symbol", {}).get("index")
+        if fn_idx in functions and fn_idx not in _seen_fns:
+            if _expr_contains_time_ref(
+                functions[fn_idx].get("expression", {}),
+                functions,
+                parameters,
+                _seen_fns | {fn_idx},
+                _seen_params,
+            ):
+                return True
+    elif kind == "parameter_ref":
+        param_idx = node.get("symbol", {}).get("index")
+        if param_idx in parameters and param_idx not in _seen_params:
+            if _expr_contains_time_ref(
+                parameters[param_idx].get("expression", {}),
+                functions,
+                parameters,
+                _seen_fns,
+                _seen_params | {param_idx},
+            ):
+                return True
+    for arg in node.get("arguments", []):
+        if _expr_contains_time_ref(arg, functions, parameters, _seen_fns, _seen_params):
+            return True
+    return False
+
+
+def _model_is_time_dependent(data: Dict[str, Any]) -> bool:
+    """Return True if the compiled JAX ODE RHS depends on absolute simulation time."""
+    if np.any(np.asarray(data.get("time_dependent_rates", []), dtype=bool)):
+        return True
+    snapshot = data.get("snapshot") or {}
+    functions = {int(f["id"]): f for f in snapshot.get("functions", []) if "id" in f}
+    parameters = {int(p["id"]): p for p in snapshot.get("parameters", []) if "id" in p}
+    for vol_ast in (data.get("compartment_volume_asts") or {}).values():
+        if _expr_contains_time_ref(vol_ast, functions, parameters):
+            return True
+    for rule in snapshot.get("rules", []):
+        for direction_key in ("forward", "reverse"):
+            direction = rule.get(direction_key)
+            if isinstance(direction, dict):
+                rate_obj = direction.get("rate")
+                rate_expr = (
+                    rate_obj.get("expression")
+                    if isinstance(rate_obj, dict) and "expression" in rate_obj
+                    else rate_obj
+                )
+                if rate_expr is not None and _expr_contains_time_ref(
+                    rate_expr, functions, parameters
+                ):
+                    return True
+    return False
+
+
+def _validate_rk4_clock_precision(
+    time_points: np.ndarray,
+    start_time: float,
+    final_time: float,
+    n_steps: int,
+    dtype: Any,
+) -> None:
+    """Reject time schedules whose RK4 grid, midpoint, or endpoint times collapse in dtype."""
+    np_dtype = np.dtype(dtype)
+    if not np.issubdtype(np_dtype, np.floating):
+        return
+    scalar = np_dtype.type
+    t_grid = np.asarray(time_points, dtype=np_dtype)
+    dt = scalar((final_time - start_time) / n_steps)
+    mid = scalar(dt * scalar(0.5))
+    t0 = t_grid[:-1]
+    t_mid = np.asarray(t0 + mid, dtype=np_dtype)
+    t1 = np.asarray(t0 + dt, dtype=np_dtype)
+    grid_collapsed = bool(np.any(t_grid[1:] <= t_grid[:-1]))
+    endpoint_collapsed = bool(np.any(t1 <= t0))
+    midpoint_collapsed = bool(np.any((t_mid <= t0) | (t_mid >= t1)))
+    if grid_collapsed or endpoint_collapsed or midpoint_collapsed:
+        reasons = []
+        if grid_collapsed:
+            reasons.append("grid points")
+        if midpoint_collapsed:
+            reasons.append("RK4 midpoint stages")
+        if endpoint_collapsed:
+            reasons.append("RK4 endpoint stages")
+        detail = ", ".join(reasons)
+        raise ValueError(
+            f"JAX {np_dtype} clock precision cannot resolve the requested time "
+            f"schedule [{start_time}, {final_time}] with n_steps={n_steps} "
+            f"(distinct {detail} collapse to identical values); "
+            f"enable jax_enable_x64=True or adjust the time schedule"
+        )
 
 
 def _expr_contains_observable(node: Any, functions: Dict[int, Any]) -> bool:
@@ -248,6 +1064,58 @@ def _is_special_rate_law_expr(node: Any) -> bool:
     )
 
 
+def _is_implicit_saturating_macro(node: Any, n_reactants: int) -> bool:
+    """Match C++ OdeIntegrator::isImplicitSaturatingMacro."""
+    if not isinstance(node, dict) or node.get("kind") != "builtin_call":
+        return False
+    builtin = node.get("builtin")
+    nargs = len(node.get("arguments", []))
+    if builtin in ("sat", "saturation"):
+        return nargs == 1 or (n_reactants > 0 and 2 <= nargs <= n_reactants + 1)
+    if builtin in ("michaelis_menten", "mm"):
+        return nargs == 2 and n_reactants > 0
+    if builtin in ("hill", "Hill"):
+        return nargs in (2, 3) and n_reactants > 0
+    return False
+
+
+def _contains_implicit_saturating_macro(
+    node: Any,
+    n_reactants: int,
+    functions: Optional[Dict[int, Any]] = None,
+    _visiting: Optional[set[int]] = None,
+    local_consumed: Optional[Dict[str, bool]] = None,
+) -> bool:
+    """Match C++ OdeIntegrator::containsImplicitSaturatingMacro across functions."""
+    if not isinstance(node, dict):
+        return False
+    if _is_implicit_saturating_macro(node, n_reactants):
+        return True
+    kind = node.get("kind")
+    if kind == "local_ref" and local_consumed is not None:
+        if local_consumed.get(node.get("name", ""), False):
+            return True
+    if kind == "function_ref" and functions is not None:
+        sym = node.get("symbol", {})
+        if isinstance(sym, dict) and "index" in sym:
+            fn_idx = sym["index"]
+            seen = _visiting if _visiting is not None else set()
+            if fn_idx in functions and fn_idx not in seen:
+                if _contains_implicit_saturating_macro(
+                    functions[fn_idx].get("expression", {}),
+                    n_reactants,
+                    functions,
+                    seen | {fn_idx},
+                ):
+                    return True
+    for arg in node.get("arguments", []):
+        if _contains_implicit_saturating_macro(
+            arg, n_reactants, functions, _visiting, local_consumed
+        ):
+            return True
+    return False
+
+
 def _has_special_rate_law_expr(
     node: Any,
     functions: Optional[Dict[int, Any]] = None,
@@ -276,6 +1144,104 @@ def _has_special_rate_law_expr(
     return False
 
 
+def _safe_div_jax(num: Any, denom: Any, dtype: Any) -> Any:
+    """Divide num by denom, returning 0.0 where denom == 0.0 without NaN gradients."""
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    nonzero = denom != zero
+    safe_denom = jnp.where(nonzero, denom, one)
+    return jnp.where(nonzero, num / safe_denom, zero)
+
+
+def _safe_mul3_jax(a: Any, b: Any, c: Any) -> Any:
+    """Multiply three values in ``(min * max) * mid`` magnitude order without overflow/underflow."""
+    t0, t1, t2 = a, b, c
+    swap01 = lax.stop_gradient(jnp.abs(t0) > jnp.abs(t1))
+    t0, t1 = jnp.where(swap01, t1, t0), jnp.where(swap01, t0, t1)
+    swap12 = lax.stop_gradient(jnp.abs(t1) > jnp.abs(t2))
+    t1, t2 = jnp.where(swap12, t2, t1), jnp.where(swap12, t1, t2)
+    swap01 = lax.stop_gradient(jnp.abs(t0) > jnp.abs(t1))
+    t0, t1 = jnp.where(swap01, t1, t0), jnp.where(swap01, t0, t1)
+    return (t0 * t2) * t1
+
+
+def _eval_sat_jax(Vmax: Any, Km: Any, S: Any, dtype: Any) -> Any:
+    """Evaluate saturation rate ``Vmax * S / (Km + S)`` without intermediate underflow/overflow."""
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    abs_k = jnp.abs(Km)
+    abs_s = jnp.abs(S)
+    scale = lax.stop_gradient(jnp.maximum(abs_k, abs_s))
+    pos_scale = scale > zero
+    safe_scale = jnp.where(pos_scale, scale, one)
+    k_hat = Km / safe_scale
+    s_hat = S / safe_scale
+    denom = k_hat + s_hat
+    nonzero = pos_scale & (denom != zero)
+    safe_denom = jnp.where(nonzero, denom, one)
+    s_dom = lax.stop_gradient(abs_s >= abs_k)
+    use_vm_s = lax.stop_gradient((~s_dom) & (scale <= one) & (jnp.abs(Vmax) > one))
+    use_vm_div = lax.stop_gradient((~s_dom) & (scale > one) & (jnp.abs(Vmax) >= abs_s))
+    res = lax.cond(
+        s_dom,
+        lambda: Vmax * (s_hat / safe_denom),
+        lambda: lax.cond(
+            use_vm_s,
+            lambda: ((Vmax * S) / safe_scale) / safe_denom,
+            lambda: lax.cond(
+                use_vm_div,
+                lambda: ((Vmax / safe_scale) * S) / safe_denom,
+                lambda: (Vmax * s_hat) / safe_denom,
+            ),
+        ),
+    )
+    any_nan = jnp.isnan(Vmax) | jnp.isnan(Km) | jnp.isnan(S)
+    clamped_zero = (Km >= zero) & (S < zero)
+    return jnp.where(
+        any_nan,
+        jnp.asarray(jnp.nan, dtype=dtype),
+        jnp.where(nonzero & (~clamped_zero), res, zero),
+    )
+
+
+def _eval_mm_tight_binding(kcat: Any, Km: Any, St: Any, Et: Any, dtype: Any) -> Any:
+    """Evaluate tight-binding Michaelis-Menten rate ``kcat * C`` scale-invariantly."""
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    two = jnp.asarray(2.0, dtype=dtype)
+    four = jnp.asarray(4.0, dtype=dtype)
+    active = (St >= zero) & (Et >= zero)
+    M = lax.stop_gradient(jnp.maximum(jnp.maximum(Km, St), Et))
+    pos_M = active & (M > zero)
+    safe_M = jnp.where(pos_M, M, one)
+    k_hat = Km / safe_M
+    s_hat = St / safe_M
+    e_hat = Et / safe_M
+    b_hat = s_hat - k_hat - e_hat
+    disc = b_hat * b_hat + four * s_hat * k_hat
+    pos_disc = disc > zero
+    safe_disc = jnp.where(pos_disc, disc, one)
+    q_hat = jnp.where(pos_disc, jnp.sqrt(safe_disc), zero)
+    sigma = s_hat + e_hat + k_hat + q_hat
+    pos_sigma = pos_M & (sigma > zero)
+    safe_sigma = jnp.where(pos_sigma, sigma, one)
+    lo_is_st = lax.stop_gradient(St <= Et)
+    lo = jnp.where(lo_is_st, St, Et)
+    hi = jnp.where(lo_is_st, Et, St)
+    use_hi_div = lax.stop_gradient((safe_M <= one) | (jnp.abs(kcat) < hi))
+    scaled_prod = lax.cond(
+        use_hi_div,
+        lambda: _safe_mul3_jax(kcat, lo, hi / safe_M),
+        lambda: _safe_mul3_jax(kcat / safe_M, lo, hi),
+    )
+    any_nan = jnp.isnan(kcat) | jnp.isnan(Km) | jnp.isnan(St) | jnp.isnan(Et)
+    return jnp.where(
+        any_nan,
+        jnp.asarray(jnp.nan, dtype=dtype),
+        jnp.where(pos_sigma, (two / safe_sigma) * scaled_prod, zero),
+    )
+
+
 def _eval_expr(
     node: Dict[str, Any],
     time: Any,
@@ -287,6 +1253,9 @@ def _eval_expr(
     dtype: Any,
     locals_dict: Optional[Dict[str, Any]] = None,
     rxn_reactant_vals: Optional[list[Any]] = None,
+    top_level_special: bool = False,
+    local_counts: Optional[Dict[str, float]] = None,
+    obs_id_to_name: Optional[Dict[int, str]] = None,
 ) -> Any:
     """Recursively evaluate a resolved expression using JAX primitives."""
     if not isinstance(node, dict):
@@ -298,8 +1267,10 @@ def _eval_expr(
         return time
     elif kind == "builtin_call":
         builtin = node.get("builtin")
-        args = [
-            _eval_expr(
+        arg_nodes = node.get("arguments", [])
+
+        def evaluate_arg(arg: Dict[str, Any]) -> Any:
+            return _eval_expr(
                 arg,
                 time,
                 params,
@@ -310,9 +1281,22 @@ def _eval_expr(
                 dtype,
                 locals_dict,
                 rxn_reactant_vals=rxn_reactant_vals,
+                top_level_special=False,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
             )
-            for arg in node.get("arguments", [])
-        ]
+
+        if builtin == "if":
+            # Eager select can backpropagate through an inactive singularity
+            # (for example log(0) or 1/0). BNGL conditionals are scalar and
+            # lazy; normalize both results to the BNGL numeric dtype.
+            predicate = _is_truthy_jax(evaluate_arg(arg_nodes[0]))
+            return lax.cond(
+                predicate,
+                lambda: jnp.asarray(evaluate_arg(arg_nodes[1]), dtype=dtype),
+                lambda: jnp.asarray(evaluate_arg(arg_nodes[2]), dtype=dtype),
+            )
+        args = [evaluate_arg(arg) for arg in arg_nodes]
         if builtin == "time":
             return time
         elif builtin == "abs":
@@ -341,8 +1325,6 @@ def _eval_expr(
             return jnp.exp(args[0])
         elif builtin == "floor":
             return jnp.floor(args[0])
-        elif builtin == "if":
-            return jnp.where(args[0], args[1], args[2])
         elif builtin == "ln":
             return jnp.log(args[0])
         elif builtin == "log10":
@@ -365,6 +1347,48 @@ def _eval_expr(
             return acc
         elif builtin == "pi":
             return jnp.asarray(math.pi, dtype=dtype)
+        elif builtin == "piecewise_undefined":
+            return jnp.asarray(jnp.nan, dtype=dtype)
+        elif builtin == "quotient":
+            a, b = args[0], args[1]
+            zero = jnp.asarray(0.0, dtype=dtype)
+            one = jnp.asarray(1.0, dtype=dtype)
+            two = jnp.asarray(2.0, dtype=dtype)
+            dividend = jnp.abs(a)
+            divisor = jnp.where(b != zero, jnp.abs(b), one)
+            q = jnp.trunc(dividend / divisor)
+            digits = jnp.finfo(dtype).nmant + 1
+            small = q <= jnp.asarray(2**digits, dtype=dtype)
+            _, exponent = jnp.frexp(q)
+            shift = jnp.where(small | ~jnp.isfinite(q), 0, exponent - digits)
+            step = jnp.ldexp(one, shift)
+            stride = jnp.ldexp(divisor, shift)
+            residue = jnp.fmod(dividend, two * stride)
+            odd = jnp.fmod(q / step, two) != zero
+            # Below the precision limit the exact quotient's parity detects
+            # an integer overshoot. Above it, only an odd rounded result can
+            # fall to its even predecessor when truncation lands on a tie.
+            offset = residue - stride / two
+            correct = jnp.where(
+                small,
+                odd != (residue >= divisor),
+                odd & (offset >= zero) & (offset < divisor),
+            )
+            magnitude = jnp.where(jnp.isfinite(q) & correct, q - step, q)
+            signed = jnp.where(jnp.signbit(a) != jnp.signbit(b), -magnitude, magnitude)
+            return jnp.where(
+                jnp.isfinite(a) & (b != zero), signed, jnp.asarray(jnp.nan, dtype=dtype)
+            )
+        elif builtin == "rem":
+            a, b = args[0], args[1]
+            zero = jnp.asarray(0.0, dtype=dtype)
+            one = jnp.asarray(1.0, dtype=dtype)
+            valid = jnp.isfinite(a) & jnp.isfinite(b) & (b != zero)
+            return jnp.where(
+                valid,
+                jnp.fmod(a, jnp.where(valid, b, one)),
+                jnp.asarray(jnp.nan, dtype=dtype),
+            )
         elif builtin == "rint":
             if len(args) != 1:
                 raise ValueError(f"Function 'rint' expects 1 argument, got {len(args)}")
@@ -385,17 +1409,20 @@ def _eval_expr(
         elif builtin in ("michaelis_menten", "mm"):
             if len(args) == 4:
                 kcat, Km, St, Et = args[0], args[1], args[2], args[3]
-                b = St - Km - Et
-                q = jnp.sqrt(b * b + 4.0 * St * Km)
-                S = jnp.where(b >= 0.0, 0.5 * (b + q), 2.0 * St * Km / (q - b))
-                return jnp.where(Km + S != 0.0, (kcat * Et * S) / (Km + S), 0.0)
+                return _eval_mm_tight_binding(kcat, Km, St, Et, dtype)
             elif len(args) == 3:
                 Vmax, Km, S = args[0], args[1], args[2]
-                val = jnp.where(Km + S != 0.0, (Vmax * S) / (Km + S), 0.0)
-                if rxn_reactant_vals is not None and len(rxn_reactant_vals) > 1:
-                    for extra_r in rxn_reactant_vals[1:]:
-                        val = val * extra_r
-                return val
+                zero = jnp.asarray(0.0, dtype=dtype)
+                any_nan = jnp.isnan(Vmax) | jnp.isnan(Km) | jnp.isnan(S)
+                return jnp.where(
+                    any_nan,
+                    jnp.asarray(jnp.nan, dtype=dtype),
+                    jnp.where(
+                        Km == zero,
+                        jnp.where(S > zero, Vmax, zero),
+                        _eval_sat_jax(Vmax, Km, S, dtype),
+                    ),
+                )
             elif len(args) == 2 and rxn_reactant_vals:
                 kcat, Km = args[0], args[1]
                 if len(rxn_reactant_vals) >= 2:
@@ -403,35 +1430,67 @@ def _eval_expr(
                     Et = rxn_reactant_vals[1]
                     for extra_enzyme in rxn_reactant_vals[2:]:
                         Et = Et + extra_enzyme
-                    b = St - Km - Et
-                    q = jnp.sqrt(b * b + 4.0 * St * Km)
-                    S = jnp.where(b >= 0.0, 0.5 * (b + q), 2.0 * St * Km / (q - b))
-                    return jnp.where(Km + S != 0.0, (kcat * Et * S) / (Km + S), 0.0)
+                    return _eval_mm_tight_binding(kcat, Km, St, Et, dtype)
                 S = rxn_reactant_vals[0]
-                return jnp.where(Km + S != 0.0, (kcat * S) / (Km + S), 0.0)
+                return _eval_sat_jax(kcat, Km, S, dtype)
             else:
                 raise ValueError(
                     "michaelis_menten requires at least 2 arguments with substrate"
                 )
         elif builtin in ("hill", "Hill"):
+
+            def _eval_hill(Vmax, Kh, n, S):
+                zero = jnp.asarray(0.0, dtype=dtype)
+                half = jnp.asarray(0.5, dtype=dtype)
+                one = jnp.asarray(1.0, dtype=dtype)
+                s_pos = S > zero
+                kh_pos = Kh > zero
+                kh_zero = Kh == zero
+                kh_neg = Kh < zero
+                safe_S = jnp.where(s_pos, S, one)
+                safe_Kh = jnp.where(kh_pos, Kh, one)
+                log_ratio = n * (jnp.log(safe_S) - jnp.log(safe_Kh))
+                # sigmoid(0) == 0.5 exactly, preserving d/dn at n == 0.
+                pos_kh_val = Vmax * jax.nn.sigmoid(log_ratio)
+                zero_kh_val = jnp.where(
+                    n > zero, Vmax, jnp.where(n == zero, half * Vmax, zero)
+                )
+                # Sanitize untaken Kh < 0 branch operands so S**n overflow cannot
+                # leak NaN gradients through jnp.where (including under vmap).
+                safe_S_neg = jnp.where(kh_neg, safe_S, one)
+                safe_neg_Kh = jnp.where(kh_neg, Kh, one)
+                safe_n_neg = jnp.where(kh_neg, n, zero)
+                Sn = _safe_pow_jax(safe_S_neg, safe_n_neg)
+                Khn = _safe_pow_jax(safe_neg_Kh, safe_n_neg)
+                neg_kh_val = _safe_div_jax(Vmax * Sn, Khn + Sn, dtype)
+                val = jnp.where(
+                    kh_pos, pos_kh_val, jnp.where(kh_zero, zero_kh_val, neg_kh_val)
+                )
+                # At S == 0 with n == 1 and Kh > 0, Hill(Vmax, Kh, 1, S) = Vmax*S/(Kh+S)
+                # has smooth right-hand derivative Vmax/Kh; evaluate via _eval_sat_jax
+                # without disturbing d/dn when S > 0.
+                at_zero_n1 = (S == zero) & (n == one) & kh_pos
+                sat_at_zero = _eval_sat_jax(
+                    Vmax,
+                    jnp.where(at_zero_n1, Kh, one),
+                    jnp.where(at_zero_n1, S, zero),
+                    dtype,
+                )
+                any_nan = jnp.isnan(Vmax) | jnp.isnan(Kh) | jnp.isnan(n) | jnp.isnan(S)
+                return jnp.where(
+                    any_nan,
+                    jnp.asarray(jnp.nan, dtype=dtype),
+                    jnp.where(s_pos, val, jnp.where(at_zero_n1, sat_at_zero, zero)),
+                )
+
             if len(args) >= 4:
-                Vmax, Kh, n, S = args[0], args[1], args[2], args[3]
-                safe_S = jnp.where(S > 0.0, S, jnp.ones_like(S))
-                Sn = safe_S**n
-                Khn = Kh**n
-                raw = jnp.where(Khn + Sn != 0.0, (Vmax * Sn) / (Khn + Sn), 0.0)
-                return jnp.where(S > 0.0, raw, 0.0)
+                return _eval_hill(args[0], args[1], args[2], args[3])
             elif len(args) in (2, 3) and rxn_reactant_vals:
                 Vmax = args[0]
                 Kh = args[1]
                 n = args[2] if len(args) >= 3 else jnp.asarray(1.0, dtype=dtype)
                 S = rxn_reactant_vals[0]
-                safe_S = jnp.where(S > 0.0, S, jnp.ones_like(S))
-                Sn = safe_S**n
-                Khn = Kh**n
-                raw = jnp.where(Khn + Sn != 0.0, (Vmax * Sn) / (Khn + Sn), 0.0)
-                smooth = jnp.where(n <= 0.0, S / (S + 1e-9), 1.0)
-                val = jnp.where(S > 0.0, smooth * raw, 0.0)
+                val = _eval_hill(Vmax, Kh, n, S)
                 for extra_r in rxn_reactant_vals[1:]:
                     val = val * extra_r
                 return val
@@ -445,7 +1504,7 @@ def _eval_expr(
             elif len(args) == 2 and rxn_reactant_vals:
                 k_val, Km = args[0], args[1]
                 S = rxn_reactant_vals[0]
-                val = jnp.where(Km + S != 0.0, (k_val * S) / (Km + S), 0.0)
+                val = _eval_sat_jax(k_val, Km, S, dtype)
                 for extra_r in rxn_reactant_vals[1:]:
                     val = val * extra_r
                 return val
@@ -457,18 +1516,17 @@ def _eval_expr(
                 ):
                     n_denom = min(len(args) - 1, len(rxn_reactant_vals))
                     S0 = rxn_reactant_vals[0]
-                    val = jnp.where(
-                        args[1] + S0 != 0.0, (args[0] * S0) / (args[1] + S0), 0.0
-                    )
+                    val = _eval_sat_jax(args[0], args[1], S0, dtype)
                     for ri in range(1, n_denom):
                         Si = rxn_reactant_vals[ri]
-                        denom = args[ri + 1] + Si
-                        val = val * jnp.where(denom != 0.0, Si / denom, 0.0)
+                        val = val * _eval_sat_jax(
+                            jnp.asarray(1.0, dtype=dtype), args[ri + 1], Si, dtype
+                        )
                     for ri in range(n_denom, len(rxn_reactant_vals)):
                         val = val * rxn_reactant_vals[ri]
                     return val
                 Vmax, Km, S = args[0], args[1], args[2]
-                return jnp.where(Km + S != 0.0, (Vmax * S) / (Km + S), 0.0)
+                return _eval_sat_jax(Vmax, Km, S, dtype)
             else:
                 raise ValueError(
                     "saturation requires at least 2 arguments (with reactant) or 3 arguments"
@@ -481,13 +1539,47 @@ def _eval_expr(
         idx = node["symbol"]["index"]
         return params[idx]
     elif kind == "observable_ref":
+        obs_arg_nodes = node.get("arguments", [])
+        obs_name = node.get("name")
+        if obs_name is None and obs_id_to_name is not None:
+            sym = node.get("symbol")
+            if isinstance(sym, dict) and sym.get("index") in obs_id_to_name:
+                obs_name = obs_id_to_name[sym["index"]]
+        if obs_arg_nodes and local_counts is not None and obs_name is not None:
+            arg0 = _eval_expr(
+                obs_arg_nodes[0],
+                time,
+                params,
+                observables,
+                functions,
+                obs_id_to_idx,
+                obs_name_to_idx,
+                dtype,
+                locals_dict,
+                rxn_reactant_vals=rxn_reactant_vals,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
+            )
+            scope_name = (
+                arg0[1]
+                if isinstance(arg0, tuple)
+                and len(arg0) == 2
+                and arg0[0] == "__bng_local_scope__"
+                else obs_arg_nodes[0].get("name")
+            )
+            if isinstance(scope_name, str) and scope_name:
+                scoped_key = f"{scope_name}::{obs_name}"
+                if scoped_key in local_counts:
+                    return jnp.asarray(local_counts[scoped_key], dtype=dtype)
+            if obs_name in local_counts:
+                return jnp.asarray(local_counts[obs_name], dtype=dtype)
         g_idx = None
         if "symbol" in node and isinstance(node["symbol"], dict):
             sym_idx = node["symbol"].get("index")
             if sym_idx in obs_id_to_idx:
                 g_idx = obs_id_to_idx[sym_idx]
-        if g_idx is None and "name" in node:
-            g_idx = obs_name_to_idx.get(node["name"])
+        if g_idx is None and obs_name is not None:
+            g_idx = obs_name_to_idx.get(obs_name)
         if g_idx is None:
             raise NotImplementedError(
                 f"Observable '{node.get('name', node)}' not found in compiled groups"
@@ -514,6 +1606,8 @@ def _eval_expr(
                     dtype,
                     locals_dict,
                     rxn_reactant_vals=rxn_reactant_vals,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
                 )
                 for arg in node.get("arguments", [])
             ]
@@ -535,6 +1629,8 @@ def _eval_expr(
                 dtype,
                 new_locals,
                 rxn_reactant_vals=rxn_reactant_vals,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
             )
         raise NotImplementedError(f"Function index {idx} not found in model functions")
     elif kind == "unary":
@@ -550,13 +1646,15 @@ def _eval_expr(
             dtype,
             locals_dict,
             rxn_reactant_vals=rxn_reactant_vals,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
         )
         if op == "plus":
             return +arg
         elif op == "negate":
             return -arg
         elif op == "not":
-            return jnp.logical_not(arg)
+            return jnp.asarray(~_is_truthy_jax(arg), dtype=dtype)
         else:
             raise NotImplementedError(f"JAX ODE does not support unary operator '{op}'")
     elif kind == "binary":
@@ -572,19 +1670,39 @@ def _eval_expr(
             dtype,
             locals_dict,
             rxn_reactant_vals=rxn_reactant_vals,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
         )
-        right = _eval_expr(
-            node["arguments"][1],
-            time,
-            params,
-            observables,
-            functions,
-            obs_id_to_idx,
-            obs_name_to_idx,
-            dtype,
-            locals_dict,
-            rxn_reactant_vals=rxn_reactant_vals,
-        )
+
+        def _eval_right() -> Any:
+            return _eval_expr(
+                node["arguments"][1],
+                time,
+                params,
+                observables,
+                functions,
+                obs_id_to_idx,
+                obs_name_to_idx,
+                dtype,
+                locals_dict,
+                rxn_reactant_vals=rxn_reactant_vals,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
+            )
+
+        if op == "and":
+            return lax.cond(
+                _is_truthy_jax(left),
+                lambda: jnp.asarray(_is_truthy_jax(_eval_right()), dtype=dtype),
+                lambda: jnp.asarray(0.0, dtype=dtype),
+            )
+        if op == "or":
+            return lax.cond(
+                _is_truthy_jax(left),
+                lambda: jnp.asarray(1.0, dtype=dtype),
+                lambda: jnp.asarray(_is_truthy_jax(_eval_right()), dtype=dtype),
+            )
+        right = _eval_right()
         if op == "add":
             return left + right
         elif op == "subtract":
@@ -593,30 +1711,325 @@ def _eval_expr(
             return left * right
         elif op == "divide":
             return left / right
+        elif op == "modulo":
+            return jnp.fmod(left, right)
         elif op == "power":
-            return left**right
+            return _safe_pow_jax(left, right)
         elif op == "less":
-            return left < right
+            return jnp.asarray(left < right, dtype=dtype)
         elif op == "less_equal":
-            return left <= right
+            return jnp.asarray(left <= right, dtype=dtype)
         elif op == "greater":
-            return left > right
+            return jnp.asarray(left > right, dtype=dtype)
         elif op == "greater_equal":
-            return left >= right
+            return jnp.asarray(left >= right, dtype=dtype)
         elif op == "equal":
-            return left == right
+            return jnp.asarray(left == right, dtype=dtype)
         elif op == "not_equal":
-            return left != right
-        elif op == "and":
-            return jnp.logical_and(left, right)
-        elif op == "or":
-            return jnp.logical_or(left, right)
+            return jnp.asarray(left != right, dtype=dtype)
+        elif op == "xor":
+            return jnp.asarray(
+                _is_truthy_jax(left) ^ _is_truthy_jax(right), dtype=dtype
+            )
         else:
             raise NotImplementedError(
                 f"JAX ODE does not support binary operator '{op}'"
             )
     else:
         raise NotImplementedError(f"JAX ODE does not support expression kind '{kind}'")
+
+
+def _eval_compound_implicit_rate(
+    node: Dict[str, Any],
+    time: Any,
+    params: Any,
+    observables: Any,
+    functions: Dict[int, Any],
+    obs_id_to_idx: Dict[int, int],
+    obs_name_to_idx: Dict[str, int],
+    dtype: Any,
+    rxn_reactant_vals: list[Any],
+    mass_action_factor: Any,
+    locals_dict: Optional[Dict[str, Any]] = None,
+    local_consumed: Optional[Dict[str, bool]] = None,
+    local_counts: Optional[Dict[str, float]] = None,
+    obs_id_to_name: Optional[Dict[int, str]] = None,
+) -> tuple[Any, bool]:
+    """Evaluate a compound rate expression containing implicit-reactant Sat/MM/Hill.
+
+    Mirrors C++ OdeIntegrator::lowerCompound so non-macro additive/conditional
+    terms retain full reactant mass-action scaling while implicit macros supply
+    their own reactant scaling.
+    """
+    n_reactants = len(rxn_reactant_vals)
+
+    def _eval_plain(sub: Dict[str, Any]) -> Any:
+        return _eval_expr(
+            sub,
+            time,
+            params,
+            observables,
+            functions,
+            obs_id_to_idx,
+            obs_name_to_idx,
+            dtype,
+            locals_dict=locals_dict,
+            rxn_reactant_vals=None,
+            top_level_special=False,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
+        )
+
+    if not _contains_implicit_saturating_macro(
+        node, n_reactants, functions, local_consumed=local_consumed
+    ):
+        return _eval_plain(node), False
+
+    if _is_implicit_saturating_macro(node, n_reactants):
+        val = _eval_expr(
+            node,
+            time,
+            params,
+            observables,
+            functions,
+            obs_id_to_idx,
+            obs_name_to_idx,
+            dtype,
+            locals_dict=locals_dict,
+            rxn_reactant_vals=rxn_reactant_vals,
+            top_level_special=True,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
+        )
+        return val, True
+
+    kind = node.get("kind")
+    if kind == "local_ref":
+        name = node.get("name", "")
+        if locals_dict is not None and name in locals_dict:
+            return locals_dict[name], bool(
+                local_consumed is not None and local_consumed.get(name, False)
+            )
+        raise NotImplementedError(f"Local reference '{name}' not found in local scope")
+
+    if kind == "function_ref":
+        idx = node["symbol"]["index"]
+        if idx not in functions:
+            raise NotImplementedError(
+                f"Function index {idx} not found in model functions"
+            )
+        fn = functions[idx]
+        arg_nodes = node.get("arguments", [])
+        fn_param_names = fn.get("arguments", [])
+        new_locals = dict(locals_dict) if locals_dict else {}
+        new_local_consumed = dict(local_consumed) if local_consumed else {}
+        for p_name, arg_node in zip(fn_param_names, arg_nodes):
+            arg_val, arg_cons = _eval_compound_implicit_rate(
+                arg_node,
+                time,
+                params,
+                observables,
+                functions,
+                obs_id_to_idx,
+                obs_name_to_idx,
+                dtype,
+                rxn_reactant_vals,
+                mass_action_factor,
+                locals_dict=locals_dict,
+                local_consumed=local_consumed,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
+            )
+            new_locals[p_name] = arg_val
+            new_local_consumed[p_name] = arg_cons
+        return _eval_compound_implicit_rate(
+            fn["expression"],
+            time,
+            params,
+            observables,
+            functions,
+            obs_id_to_idx,
+            obs_name_to_idx,
+            dtype,
+            rxn_reactant_vals,
+            mass_action_factor,
+            locals_dict=new_locals,
+            local_consumed=new_local_consumed,
+            local_counts=local_counts,
+            obs_id_to_name=obs_id_to_name,
+        )
+
+    if kind == "unary":
+        op = node.get("operator")
+        if op in ("plus", "negate"):
+            val, consumed = _eval_compound_implicit_rate(
+                node["arguments"][0],
+                time,
+                params,
+                observables,
+                functions,
+                obs_id_to_idx,
+                obs_name_to_idx,
+                dtype,
+                rxn_reactant_vals,
+                mass_action_factor,
+                locals_dict=locals_dict,
+                local_consumed=local_consumed,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
+            )
+            return (+val if op == "plus" else -val), consumed
+
+    if kind == "binary":
+        op = node.get("operator")
+        lhs_node, rhs_node = node["arguments"][0], node["arguments"][1]
+        lhs_macro = _contains_implicit_saturating_macro(
+            lhs_node, n_reactants, functions, local_consumed=local_consumed
+        )
+        rhs_macro = _contains_implicit_saturating_macro(
+            rhs_node, n_reactants, functions, local_consumed=local_consumed
+        )
+        if op == "multiply":
+            if lhs_macro and not rhs_macro:
+                lv, lc = _eval_compound_implicit_rate(
+                    lhs_node,
+                    time,
+                    params,
+                    observables,
+                    functions,
+                    obs_id_to_idx,
+                    obs_name_to_idx,
+                    dtype,
+                    rxn_reactant_vals,
+                    mass_action_factor,
+                    locals_dict=locals_dict,
+                    local_consumed=local_consumed,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
+                )
+                return lv * _eval_plain(rhs_node), lc
+            if rhs_macro and not lhs_macro:
+                rv, rc = _eval_compound_implicit_rate(
+                    rhs_node,
+                    time,
+                    params,
+                    observables,
+                    functions,
+                    obs_id_to_idx,
+                    obs_name_to_idx,
+                    dtype,
+                    rxn_reactant_vals,
+                    mass_action_factor,
+                    locals_dict=locals_dict,
+                    local_consumed=local_consumed,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
+                )
+                return _eval_plain(lhs_node) * rv, rc
+            raise ValueError(
+                "Unsupported product of multiple implicit-reactant Sat/MM/Hill expressions"
+            )
+        if op == "divide":
+            if lhs_macro and not rhs_macro:
+                lv, lc = _eval_compound_implicit_rate(
+                    lhs_node,
+                    time,
+                    params,
+                    observables,
+                    functions,
+                    obs_id_to_idx,
+                    obs_name_to_idx,
+                    dtype,
+                    rxn_reactant_vals,
+                    mass_action_factor,
+                    locals_dict=locals_dict,
+                    local_consumed=local_consumed,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
+                )
+                return lv / _eval_plain(rhs_node), lc
+            raise ValueError(
+                "Unsupported implicit-reactant Sat/MM/Hill expression in divisor"
+            )
+        if op in ("add", "subtract"):
+            lv, lc = _eval_compound_implicit_rate(
+                lhs_node,
+                time,
+                params,
+                observables,
+                functions,
+                obs_id_to_idx,
+                obs_name_to_idx,
+                dtype,
+                rxn_reactant_vals,
+                mass_action_factor,
+                locals_dict=locals_dict,
+                local_consumed=local_consumed,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
+            )
+            rv, rc = _eval_compound_implicit_rate(
+                rhs_node,
+                time,
+                params,
+                observables,
+                functions,
+                obs_id_to_idx,
+                obs_name_to_idx,
+                dtype,
+                rxn_reactant_vals,
+                mass_action_factor,
+                locals_dict=locals_dict,
+                local_consumed=local_consumed,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
+            )
+            if not lc:
+                lv = lv * mass_action_factor
+            if not rc:
+                rv = rv * mass_action_factor
+            return (lv + rv if op == "add" else lv - rv), True
+
+    if kind == "builtin_call" and node.get("builtin") == "if":
+        arg_nodes = node.get("arguments", [])
+        if len(arg_nodes) == 3 and not _contains_implicit_saturating_macro(
+            arg_nodes[0], n_reactants, functions, local_consumed=local_consumed
+        ):
+            predicate = _is_truthy_jax(_eval_plain(arg_nodes[0]))
+
+            def _eval_branch(branch_node: Dict[str, Any]) -> Any:
+                bval, bcons = _eval_compound_implicit_rate(
+                    branch_node,
+                    time,
+                    params,
+                    observables,
+                    functions,
+                    obs_id_to_idx,
+                    obs_name_to_idx,
+                    dtype,
+                    rxn_reactant_vals,
+                    mass_action_factor,
+                    locals_dict=locals_dict,
+                    local_consumed=local_consumed,
+                    local_counts=local_counts,
+                    obs_id_to_name=obs_id_to_name,
+                )
+                if not bcons:
+                    bval = bval * mass_action_factor
+                return jnp.asarray(bval, dtype=dtype)
+
+            return (
+                lax.cond(
+                    predicate,
+                    lambda: _eval_branch(arg_nodes[1]),
+                    lambda: _eval_branch(arg_nodes[2]),
+                ),
+                True,
+            )
+
+    raise ValueError(
+        "Unsupported compound rate expression containing implicit-reactant Sat/MM/Hill"
+    )
 
 
 def _compile_mass_action_rhs(
@@ -675,7 +2088,9 @@ def _compile_mass_action_rhs(
                 change_stoichiometry.append(coefficient)
 
     if custom_rate_constants is not None:
-        rate_constants_jax = jnp.asarray(custom_rate_constants)
+        rate_constants_jax = _as_jax_override(
+            custom_rate_constants, "rate_constants", initial_state.dtype, (n_reactions,)
+        )
     else:
         rate_constants_jax = _as_jax_float(
             rate_constants, "mass-action rate constants", initial_state.dtype
@@ -701,17 +2116,22 @@ def _compile_mass_action_rhs(
         if state.ndim != 1 or state.shape[0] != n_species:
             raise ValueError("state length must match generated network species count")
 
-        reactant_values = jnp.where(
-            reactant_mask_jax,
-            state[reactants_jax],
-            jnp.ones((), dtype=state.dtype),
-        )
+        if n_species == 0:
+            reactant_values = jnp.ones(reactant_mask_jax.shape, dtype=state.dtype)
+        else:
+            reactant_values = jnp.where(
+                reactant_mask_jax,
+                state[reactants_jax],
+                jnp.ones((), dtype=state.dtype),
+            )
         mass_action_factors = jnp.prod(reactant_values, axis=1)
         fluxes = rate_constants_jax * jnp.where(
             absolute_flux_jax,
             jnp.ones_like(mass_action_factors),
             mass_action_factors,
         )
+        if n_species == 0 or not change_species:
+            return jnp.zeros((n_species,), dtype=state.dtype)
         derivative = (
             jnp.zeros((n_species,), dtype=state.dtype)
             .at[change_species_jax]
@@ -720,6 +2140,75 @@ def _compile_mass_action_rhs(
         return jnp.where(clamped_mask, 0.0, derivative)
 
     return rhs
+
+
+def _dynamic_param_order(
+    snapshot: Dict[str, Any],
+    custom_parameters: Optional[Any],
+) -> list[int]:
+    """Return topologically ordered parameter IDs that must be evaluated at each RHS time."""
+    if custom_parameters is not None and not isinstance(custom_parameters, dict):
+        if _dynamic_param_order(snapshot, None):
+            raise ValueError(
+                "Positional 'parameters' overrides cannot be used on models with "
+                "time- or observable-dependent parameters; pass a dict override instead"
+            )
+        return []
+    param_defs = snapshot.get("parameters", [])
+    if not param_defs:
+        return []
+    param_by_id = {int(p.get("id", i)): p for i, p in enumerate(param_defs)}
+    param_name_to_idx = {
+        p["name"]: int(p.get("id", i)) for i, p in enumerate(param_defs)
+    }
+    functions_by_id = {f["id"]: f for f in snapshot.get("functions", []) if "id" in f}
+
+    overridden_ids: set[int] = set()
+    if isinstance(custom_parameters, dict):
+        for k in custom_parameters:
+            if isinstance(k, int) and not isinstance(k, bool) and k in param_by_id:
+                overridden_ids.add(k)
+            elif isinstance(k, str) and k in param_name_to_idx:
+                overridden_ids.add(param_name_to_idx[k])
+
+    direct_deps: Dict[int, set[int]] = {}
+    for pid, pdef in param_by_id.items():
+        if pid in overridden_ids:
+            direct_deps[pid] = set()
+        else:
+            direct_deps[pid] = _expr_param_deps(pdef.get("expression"), functions_by_id)
+
+    topo_order: list[int] = []
+    visit_state: Dict[int, int] = {}
+
+    def _dfs(pid: int) -> None:
+        if visit_state.get(pid, 0) != 0:
+            return
+        visit_state[pid] = 1
+        for dep in direct_deps.get(pid, ()):
+            if dep in param_by_id:
+                _dfs(dep)
+        visit_state[pid] = 2
+        topo_order.append(pid)
+
+    for pid in sorted(param_by_id):
+        _dfs(pid)
+
+    dynamic_ids: set[int] = set()
+    for pid in topo_order:
+        if pid in overridden_ids:
+            continue
+        expr = param_by_id[pid].get("expression")
+        if expr is None:
+            continue
+        if (
+            _expr_contains_time_ref(expr, functions_by_id, {})
+            or _expr_contains_observable(expr, functions_by_id)
+            or any(dep in dynamic_ids for dep in direct_deps.get(pid, ()))
+        ):
+            dynamic_ids.add(pid)
+
+    return [pid for pid in topo_order if pid in dynamic_ids]
 
 
 def _resolve_params_jax(
@@ -741,12 +2230,11 @@ def _resolve_params_jax(
         param_list = [p.get("constant_value", 0.0) for p in param_defs]
         return _as_jax_float(param_list, "parameters", dtype)
 
-    if not isinstance(custom_parameters, dict):
-        return jnp.asarray(custom_parameters, dtype=dtype)
-
     n_params = (
         max((int(p.get("id", i)) for i, p in enumerate(param_defs)), default=-1) + 1
     )
+    if not isinstance(custom_parameters, dict):
+        return _as_jax_override(custom_parameters, "parameters", dtype, (n_params,))
     param_by_id = {int(p.get("id", i)): p for i, p in enumerate(param_defs)}
     overridden_ids: Dict[int, Any] = {}
     for k, v in custom_parameters.items():
@@ -796,7 +2284,12 @@ def _resolve_params_jax(
     empty_obs = jnp.zeros((n_groups,), dtype=dtype)
     for pid in topo_order:
         if pid in overridden_ids:
-            evaluated_params[pid] = jnp.asarray(overridden_ids[pid], dtype=dtype)
+            evaluated_params[pid] = _as_jax_override(
+                overridden_ids[pid],
+                f"parameter {param_by_id[pid]['name']!r}",
+                dtype,
+                (),
+            )
         elif pid in depends_on_override and param_by_id[pid].get("expression"):
             evaluated_params[pid] = jnp.asarray(
                 _eval_expr(
@@ -897,45 +2390,162 @@ def _eval_text_expr_jax(
     return _visit(tree)
 
 
+def _raw_geometric_compartment_scale(
+    r_indices: Any,
+    p_indices: Any,
+    species_comps: list[str],
+    comp_dims: Dict[str, int],
+    comp_sizes: Mapping[str, Any],
+    npq_val: Any,
+    one: Any,
+) -> Any:
+    """Pure geometric compartment volume scale (without unit-to-liter conversion factors)."""
+    if len(r_indices) > 0:
+        r_comps: list[tuple[int, Any]] = []
+        for sp_idx in r_indices:
+            idx_i = int(sp_idx)
+            cname = species_comps[idx_i] if idx_i < len(species_comps) else ""
+            if cname and cname in comp_dims:
+                size = comp_sizes[cname]
+                if npq_val is not None:
+                    size = size * npq_val
+                r_comps.append((comp_dims[cname], size))
+        if len(r_comps) <= 1:
+            return one
+        anchor = -1
+        for j, (dim, _) in enumerate(r_comps):
+            if dim == 2:
+                anchor = j
+                break
+        if anchor < 0:
+            for j, (dim, _) in enumerate(r_comps):
+                if dim == 3:
+                    anchor = j
+                    break
+        if anchor < 0:
+            anchor = 0
+        scale = one
+        for j, (_, size) in enumerate(r_comps):
+            if j != anchor:
+                scale = scale / size
+        return scale
+    if len(p_indices) > 0:
+        prod_comp: str | None = None
+        uniform = True
+        for sp_idx in p_indices:
+            idx_i = int(sp_idx)
+            cname = species_comps[idx_i] if idx_i < len(species_comps) else ""
+            if not cname or cname not in comp_sizes:
+                uniform = False
+                break
+            if prod_comp is None:
+                prod_comp = cname
+            elif prod_comp != cname:
+                uniform = False
+                break
+        if uniform and prod_comp is not None:
+            return comp_sizes[prod_comp]
+    return one
+
+
+def _compartment_vols_dynamic_in_time_or_obs(data: Dict[str, Any]) -> bool:
+    """Return True if any compartment volume AST references simulation time or observables."""
+    comp_vol_asts: Dict[str, Any] = data.get("compartment_volume_asts") or {}
+    if not comp_vol_asts:
+        return False
+    snapshot = data.get("snapshot") or {}
+    functions = {int(f["id"]): f for f in snapshot.get("functions", []) if "id" in f}
+    parameters = {int(p["id"]): p for p in snapshot.get("parameters", []) if "id" in p}
+    for vol_ast in comp_vol_asts.values():
+        if _expr_contains_time_ref(
+            vol_ast, functions, parameters
+        ) or _expr_contains_observable(vol_ast, functions):
+            return True
+    return False
+
+
 def _compute_dynamic_volume_scales_jax(
     data: Dict[str, Any],
-    params_jax: jax.Array,
+    params_jax: Any,
     reactant_offsets: np.ndarray,
     reactant_species: np.ndarray,
     product_offsets: np.ndarray,
     product_species: np.ndarray,
     n_reactions: int,
     dtype: Any,
+    *,
+    time: Any = None,
+    obs_values: Any = None,
+    obs_id_to_idx: Optional[Dict[int, int]] = None,
+    obs_name_to_idx: Optional[Dict[str, int]] = None,
 ) -> list[Any] | None:
-    """Recompute compartment unit-conversion volume scales differentiably from params_jax."""
+    """Recompute compartment unit-conversion volume scales differentiably from params/time/obs."""
     comp_dims: Dict[str, int] = data.get("compartment_dims") or {}
     if not comp_dims:
         return None
+    comp_vol_asts: Dict[str, Any] = data.get("compartment_volume_asts") or {}
     comp_vol_exprs: Dict[str, str] = data.get("compartment_volume_expressions") or {}
     comp_nom_vols: Dict[str, float] = data.get("compartment_nominal_volumes") or {}
     species_comps: list[str] = data.get("species_compartments") or []
+    volume_scales = data.get("volume_scales")
+    vol_scale_eligible: list[bool] = data.get("compartment_vol_scale_eligible") or []
     npq = data.get("compartment_npq")
     snapshot = data.get("snapshot", {})
+    functions_by_id = {f["id"]: f for f in snapshot.get("functions", []) if "id" in f}
     param_defs = snapshot.get("parameters", [])
     param_vals_by_name: Dict[str, Any] = {}
+    n_params = len(params_jax) if isinstance(params_jax, list) else params_jax.shape[0]
     for i, p in enumerate(param_defs):
         pid = int(p.get("id", i))
-        if pid < params_jax.shape[0]:
+        if pid < n_params:
             param_vals_by_name[p["name"]] = params_jax[pid]
+
+    eval_time = jnp.asarray(0.0, dtype=dtype) if time is None else time
+    eval_obs = (
+        jnp.zeros((len(data.get("group_names", [])),), dtype=dtype)
+        if obs_values is None
+        else obs_values
+    )
+    obs_id_map = obs_id_to_idx or {}
+    obs_name_map = obs_name_to_idx or {}
 
     comp_sizes_jax: Dict[str, Any] = {}
     for cname, nom_vol in comp_nom_vols.items():
-        expr_text = comp_vol_exprs.get(cname)
-        if expr_text:
+        vol_ast = comp_vol_asts.get(cname)
+        if vol_ast is not None:
+            comp_sizes_jax[cname] = jnp.asarray(
+                _eval_expr(
+                    vol_ast,
+                    eval_time,
+                    params_jax,
+                    eval_obs,
+                    functions_by_id,
+                    obs_id_map,
+                    obs_name_map,
+                    dtype,
+                ),
+                dtype=dtype,
+            )
+        elif comp_vol_exprs.get(cname):
             comp_sizes_jax[cname] = _eval_text_expr_jax(
-                expr_text, param_vals_by_name, dtype
+                comp_vol_exprs[cname], param_vals_by_name, dtype
             )
         else:
             comp_sizes_jax[cname] = jnp.asarray(nom_vol, dtype=dtype)
 
     one = jnp.asarray(1.0, dtype=dtype)
+    npq_jax = jnp.asarray(npq, dtype=dtype) if npq is not None else None
     scales: list[Any] = []
     for rxn_idx in range(n_reactions):
+        if rxn_idx < len(vol_scale_eligible) and not vol_scale_eligible[rxn_idx]:
+            nom_vs = (
+                float(volume_scales[rxn_idx])
+                if volume_scales is not None and rxn_idx < len(volume_scales)
+                else 1.0
+            )
+            scales.append(jnp.asarray(nom_vs, dtype=dtype))
+            continue
+
         r_start = int(reactant_offsets[rxn_idx])
         r_end = int(reactant_offsets[rxn_idx + 1])
         r_indices = reactant_species[r_start:r_end]
@@ -943,56 +2553,34 @@ def _compute_dynamic_volume_scales_jax(
         p_end = int(product_offsets[rxn_idx + 1])
         p_indices = product_species[p_start:p_end]
 
-        if len(r_indices) > 0:
-            r_comps: list[tuple[int, Any]] = []
-            for sp_idx in r_indices:
-                idx_i = int(sp_idx)
-                cname = species_comps[idx_i] if idx_i < len(species_comps) else ""
-                if cname and cname in comp_dims:
-                    size = comp_sizes_jax[cname]
-                    if npq is not None:
-                        size = size * jnp.asarray(npq, dtype=dtype)
-                    r_comps.append((comp_dims[cname], size))
-            if len(r_comps) <= 1:
-                scales.append(one)
+        raw_curr = _raw_geometric_compartment_scale(
+            r_indices,
+            p_indices,
+            species_comps,
+            comp_dims,
+            comp_sizes_jax,
+            npq_jax,
+            one,
+        )
+        if volume_scales is not None and rxn_idx < len(volume_scales):
+            raw_nom = float(
+                _raw_geometric_compartment_scale(
+                    r_indices,
+                    p_indices,
+                    species_comps,
+                    comp_dims,
+                    comp_nom_vols,
+                    npq,
+                    1.0,
+                )
+            )
+            nom_vs = float(volume_scales[rxn_idx])
+            if raw_nom != 0.0:
+                scales.append(jnp.asarray(nom_vs / raw_nom, dtype=dtype) * raw_curr)
             else:
-                anchor = -1
-                for j, (dim, _) in enumerate(r_comps):
-                    if dim == 2:
-                        anchor = j
-                        break
-                if anchor < 0:
-                    for j, (dim, _) in enumerate(r_comps):
-                        if dim == 3:
-                            anchor = j
-                            break
-                if anchor < 0:
-                    anchor = 0
-                scale = one
-                for j, (_, size) in enumerate(r_comps):
-                    if j != anchor:
-                        scale = scale / size
-                scales.append(scale)
-        elif len(p_indices) > 0:
-            prod_comp: str | None = None
-            uniform = True
-            for sp_idx in p_indices:
-                idx_i = int(sp_idx)
-                cname = species_comps[idx_i] if idx_i < len(species_comps) else ""
-                if not cname or cname not in comp_sizes_jax:
-                    uniform = False
-                    break
-                if prod_comp is None:
-                    prod_comp = cname
-                elif prod_comp != cname:
-                    uniform = False
-                    break
-            if uniform and prod_comp is not None:
-                scales.append(comp_sizes_jax[prod_comp])
-            else:
-                scales.append(one)
+                scales.append(jnp.asarray(nom_vs, dtype=dtype))
         else:
-            scales.append(one)
+            scales.append(raw_curr)
     return scales
 
 
@@ -1023,6 +2611,17 @@ def _eval_initial_state_from_params(
     functions_by_id = {f["id"]: f for f in snapshot.get("functions", []) if "id" in f}
     seeds = snapshot.get("seeds", [])
     seed_pairs = data.get("seed_species_indices") or []
+    seed_unit_scales = data.get("seed_unit_scales") or []
+    seed_volume_comps = data.get("seed_volume_compartments") or []
+    comp_vol_asts: Dict[str, Any] = data.get("compartment_volume_asts") or {}
+    comp_vol_exprs: Dict[str, str] = data.get("compartment_volume_expressions") or {}
+    comp_nom_vols: Dict[str, float] = data.get("compartment_nominal_volumes") or {}
+    param_vals_by_name: Dict[str, Any] = {}
+    if comp_vol_exprs and any(seed_volume_comps):
+        for i, p in enumerate(snapshot.get("parameters", [])):
+            pid = int(p.get("id", i))
+            if pid < params_jax.shape[0]:
+                param_vals_by_name[p["name"]] = params_jax[pid]
     zero_time = jnp.asarray(0.0, dtype=dtype)
     empty_obs = jnp.zeros((n_groups,), dtype=dtype)
     totals: list[Any] = [jnp.asarray(0.0, dtype=dtype) for _ in range(n_species)]
@@ -1043,6 +2642,40 @@ def _eval_initial_state_from_params(
                     ),
                     dtype=dtype,
                 )
+                unit_scale = (
+                    seed_unit_scales[seed_idx]
+                    if seed_idx < len(seed_unit_scales)
+                    else 1.0
+                )
+                vcomp = (
+                    seed_volume_comps[seed_idx]
+                    if seed_idx < len(seed_volume_comps)
+                    else ""
+                )
+                if vcomp:
+                    if vcomp in comp_vol_asts:
+                        v_curr = jnp.asarray(
+                            _eval_expr(
+                                comp_vol_asts[vcomp],
+                                zero_time,
+                                params_jax,
+                                empty_obs,
+                                functions_by_id,
+                                obs_id_to_idx,
+                                obs_name_to_idx,
+                                dtype,
+                            ),
+                            dtype=dtype,
+                        )
+                    elif vcomp in comp_vol_exprs:
+                        v_curr = _eval_text_expr_jax(
+                            comp_vol_exprs[vcomp], param_vals_by_name, dtype
+                        )
+                    else:
+                        v_curr = jnp.asarray(comp_nom_vols.get(vcomp, 1.0), dtype=dtype)
+                    val = val * jnp.asarray(unit_scale, dtype=dtype) * v_curr
+                elif unit_scale != 1.0:
+                    val = val * jnp.asarray(unit_scale, dtype=dtype)
                 totals[sp_idx] = totals[sp_idx] + val
     return jnp.stack(totals)
 
@@ -1103,7 +2736,9 @@ def _compile_dynamic_rhs(
                 change_stoichiometry.append(coefficient)
 
     if custom_rate_constants is not None:
-        rate_constants_jax = jnp.asarray(custom_rate_constants)
+        rate_constants_jax = _as_jax_override(
+            custom_rate_constants, "rate_constants", initial_state.dtype, (n_reactions,)
+        )
     else:
         rate_constants_jax = _as_jax_float(
             rate_constants, "mass-action rate constants", initial_state.dtype
@@ -1132,9 +2767,12 @@ def _compile_dynamic_rhs(
 
     obs_name_to_idx = {name: i for i, name in enumerate(group_names)}
     obs_id_to_idx = {}
+    obs_id_to_name = {}
     for obs in snapshot.get("observables", []):
-        if "id" in obs and "name" in obs and obs["name"] in obs_name_to_idx:
-            obs_id_to_idx[obs["id"]] = obs_name_to_idx[obs["name"]]
+        if "id" in obs and "name" in obs:
+            obs_id_to_name[obs["id"]] = obs["name"]
+            if obs["name"] in obs_name_to_idx:
+                obs_id_to_idx[obs["id"]] = obs_name_to_idx[obs["name"]]
 
     params_jax = _resolve_params_jax(
         snapshot,
@@ -1144,6 +2782,11 @@ def _compile_dynamic_rhs(
         obs_id_to_idx=obs_id_to_idx,
         obs_name_to_idx=obs_name_to_idx,
     )
+    dynamic_param_order = _dynamic_param_order(snapshot, custom_parameters)
+    dynamic_param_set = set(dynamic_param_order)
+    param_by_id = {
+        int(p.get("id", i)): p for i, p in enumerate(snapshot.get("parameters", []))
+    }
 
     rules_by_name = {r["name"]: r for r in snapshot.get("rules", []) if "name" in r}
     label_counts: Dict[str, int] = {}
@@ -1157,6 +2800,7 @@ def _compile_dynamic_rhs(
             rules_by_name[lbl] = r
 
     reaction_rules = data.get("reaction_rules", [])
+    reaction_rate_laws = data.get("reaction_rate_laws", [])
     reaction_factors = data.get("reaction_factors", [1.0] * n_reactions)
     effective_stat_factors = data.get("effective_stat_factors")
     volume_scales = data.get("volume_scales")
@@ -1166,6 +2810,7 @@ def _compile_dynamic_rhs(
     )
     is_dynamic = functional | time_dependent
 
+    comp_vols_need_runtime_eval = _compartment_vols_dynamic_in_time_or_obs(data)
     dynamic_vol_scales = (
         _compute_dynamic_volume_scales_jax(
             data,
@@ -1177,7 +2822,7 @@ def _compile_dynamic_rhs(
             n_reactions,
             initial_state.dtype,
         )
-        if custom_parameters is not None
+        if custom_parameters is not None and not comp_vols_need_runtime_eval
         else None
     )
 
@@ -1191,25 +2836,66 @@ def _compile_dynamic_rhs(
         change_stoichiometry, dtype=initial_state.dtype
     )
 
-    # Pre-extract expressions, reactant index lists, and effective stat*volume factors
+    # Pre-extract expressions, reactant index lists, local scopes/counts,
+    # and effective stat*volume factors.
     rxn_exprs = []
     rxn_stat_factors = []
+    rxn_base_stat_factors = []
+    rxn_is_special_flags = []
+    rxn_authored_total_flags = []
+    rxn_local_scopes: list[Dict[str, Any]] = []
+    rxn_local_counts: list[Dict[str, float]] = []
     rxn_reactant_indices: list[list[int]] = []
     one_scalar = jnp.asarray(1.0, dtype=initial_state.dtype)
+
+    def _base_stat_for_rxn(
+        rxn_idx: int, r_factor: float, authored_total_rate: bool, has_special: bool
+    ) -> Any:
+        if has_special:
+            return (
+                one_scalar
+                if authored_total_rate
+                else jnp.asarray(r_factor, dtype=initial_state.dtype)
+            )
+        if bool(absolute_flux[rxn_idx]) or bool(total_rate[rxn_idx]):
+            return one_scalar
+        nom_v = (
+            float(volume_scales[rxn_idx])
+            if volume_scales is not None and rxn_idx < len(volume_scales)
+            else 1.0
+        )
+        if (
+            effective_stat_factors is not None
+            and rxn_idx < len(effective_stat_factors)
+            and nom_v != 0.0
+        ):
+            return jnp.asarray(
+                float(effective_stat_factors[rxn_idx]) / nom_v,
+                dtype=initial_state.dtype,
+            )
+        return jnp.asarray(r_factor, dtype=initial_state.dtype)
+
     for rxn_idx in range(n_reactions):
         start = int(reactant_offsets[rxn_idx])
         end = int(reactant_offsets[rxn_idx + 1])
         rxn_reactant_indices.append([int(x) for x in reactant_species[start:end]])
 
         r_name = reaction_rules[rxn_idx] if rxn_idx < len(reaction_rules) else ""
-        if r_name.startswith("_reverse__"):
-            base_name = r_name[len("_reverse__") :]
-            rule = rules_by_name.get(base_name, {})
-            expr = rule.get("reverse", {}).get("rate", {}).get("expression")
-        else:
-            rule = rules_by_name.get(r_name, {})
-            expr = rule.get("forward", {}).get("rate", {}).get("expression")
+        rule, is_rev = _lookup_snapshot_rule(r_name, rules_by_name)
+        dir_dict = rule.get("reverse" if is_rev else "forward", {})
+        expr = dir_dict.get("rate", {}).get("expression")
         rxn_exprs.append(expr)
+
+        scope_map: Dict[str, Any] = {}
+        for scope_entry in dir_dict.get("local_scopes", []):
+            sname = scope_entry.get("name")
+            if isinstance(sname, str) and sname:
+                scope_map[sname] = ("__bng_local_scope__", sname)
+        rxn_local_scopes.append(scope_map)
+        raw_rl = (
+            reaction_rate_laws[rxn_idx] if rxn_idx < len(reaction_rate_laws) else ""
+        )
+        rxn_local_counts.append(_parse_local_rate_bindings(raw_rl))
 
         r_factor = (
             float(reaction_factors[rxn_idx]) if rxn_idx < len(reaction_factors) else 1.0
@@ -1218,32 +2904,26 @@ def _compile_dynamic_rhs(
             isinstance(m, dict) and m.get("kind") == "total_rate"
             for m in rule.get("modifiers", [])
         )
+        has_special = _has_special_rate_law_expr(expr, functions_by_id)
+        rxn_is_special_flags.append(has_special)
+        rxn_authored_total_flags.append(authored_total_rate)
+
+        base_stat = _base_stat_for_rxn(
+            rxn_idx, r_factor, authored_total_rate, has_special
+        )
+        rxn_base_stat_factors.append(base_stat)
+
         if dynamic_vol_scales is not None:
             dyn_v = dynamic_vol_scales[rxn_idx]
-            if _has_special_rate_law_expr(expr, functions_by_id):
+            if bool(absolute_flux[rxn_idx]) or bool(total_rate[rxn_idx]):
                 stat_f = (
                     one_scalar
-                    if authored_total_rate
-                    else jnp.asarray(r_factor, dtype=initial_state.dtype) * dyn_v
+                    if (not has_special or authored_total_rate)
+                    else base_stat * dyn_v
                 )
-            elif bool(absolute_flux[rxn_idx]) or bool(total_rate[rxn_idx]):
-                stat_f = one_scalar
             else:
-                nom_v = (
-                    float(volume_scales[rxn_idx])
-                    if volume_scales is not None and rxn_idx < len(volume_scales)
-                    else 1.0
-                )
-                if (
-                    effective_stat_factors is not None
-                    and rxn_idx < len(effective_stat_factors)
-                    and nom_v != 0.0
-                ):
-                    base_stat = float(effective_stat_factors[rxn_idx]) / nom_v
-                else:
-                    base_stat = r_factor
-                stat_f = jnp.asarray(base_stat, dtype=initial_state.dtype) * dyn_v
-        elif _has_special_rate_law_expr(expr, functions_by_id):
+                stat_f = base_stat * dyn_v
+        elif has_special:
             v_scale = (
                 float(volume_scales[rxn_idx])
                 if volume_scales is not None and rxn_idx < len(volume_scales)
@@ -1279,6 +2959,43 @@ def _compile_dynamic_rhs(
         else jnp.zeros((0,), dtype=initial_state.dtype)
     )
 
+    rxn_uses_dynamic_param = [
+        bool(
+            rxn_exprs[i] is not None
+            and dynamic_param_set
+            and (_expr_param_deps(rxn_exprs[i], functions_by_id) & dynamic_param_set)
+        )
+        for i in range(n_reactions)
+    ]
+
+    if custom_rate_constants is not None and any(
+        bool(is_dynamic[i]) or rxn_uses_dynamic_param[i] for i in range(n_reactions)
+    ):
+        raise ValueError(
+            "Cannot override 'rate_constants' on models with functional, "
+            "time-dependent, or dynamic-parameter reactions; use 'parameters' instead"
+        )
+
+    rxn_is_top_level_special = [
+        bool(
+            rxn_exprs[i] is not None
+            and bool(absolute_flux[i])
+            and _is_special_rate_law_expr(rxn_exprs[i])
+        )
+        for i in range(n_reactions)
+    ]
+    rxn_is_compound_implicit = [
+        bool(
+            rxn_exprs[i] is not None
+            and bool(absolute_flux[i])
+            and not rxn_is_top_level_special[i]
+            and _contains_implicit_saturating_macro(
+                rxn_exprs[i], len(rxn_reactant_indices[i]), functions_by_id
+            )
+        )
+        for i in range(n_reactions)
+    ]
+
     _rhs_jit = (
         functools.partial(jit, device=_execution_device())
         if _execution_device() is not None
@@ -1290,11 +3007,14 @@ def _compile_dynamic_rhs(
         if state.ndim != 1 or state.shape[0] != n_species:
             raise ValueError("state length must match generated network species count")
 
-        reactant_values = jnp.where(
-            reactant_mask_jax,
-            state[reactants_jax],
-            jnp.ones((), dtype=state.dtype),
-        )
+        if n_species == 0:
+            reactant_values = jnp.ones(reactant_mask_jax.shape, dtype=state.dtype)
+        else:
+            reactant_values = jnp.where(
+                reactant_mask_jax,
+                state[reactants_jax],
+                jnp.ones((), dtype=state.dtype),
+            )
         mass_action_factors = jnp.prod(reactant_values, axis=1)
 
         if n_groups > 0:
@@ -1302,27 +3022,138 @@ def _compile_dynamic_rhs(
         else:
             obs_values = jnp.zeros((0,), dtype=state.dtype)
 
+        if dynamic_param_order:
+            eval_params: Any = [
+                params_jax[p_idx] for p_idx in range(params_jax.shape[0])
+            ]
+            for pid in dynamic_param_order:
+                p_expr = param_by_id[pid].get("expression")
+                if p_expr is not None:
+                    eval_params[pid] = jnp.asarray(
+                        _eval_expr(
+                            p_expr,
+                            time,
+                            eval_params,
+                            obs_values,
+                            functions_by_id,
+                            obs_id_to_idx,
+                            obs_name_to_idx,
+                            state.dtype,
+                            obs_id_to_name=obs_id_to_name,
+                        ),
+                        dtype=state.dtype,
+                    )
+        else:
+            eval_params = params_jax
+
+        runtime_dyn_vols = (
+            _compute_dynamic_volume_scales_jax(
+                data,
+                eval_params,
+                reactant_offsets,
+                reactant_species,
+                product_offsets,
+                product_species,
+                n_reactions,
+                state.dtype,
+                time=time,
+                obs_values=obs_values,
+                obs_id_to_idx=obs_id_to_idx,
+                obs_name_to_idx=obs_name_to_idx,
+            )
+            if comp_vols_need_runtime_eval
+            else None
+        )
+
         rate_list = []
         for i in range(n_reactions):
-            if (is_dynamic[i] or custom_parameters is not None) and rxn_exprs[
-                i
-            ] is not None:
-                r_vals = (
-                    [state[sp_i] for sp_i in rxn_reactant_indices[i]]
-                    if _has_special_rate_law_expr(rxn_exprs[i], functions_by_id)
-                    else None
+            stat_f_i = stat_factors_jax[i]
+            if runtime_dyn_vols is not None:
+                dyn_v_i = runtime_dyn_vols[i]
+                if bool(absolute_flux[i]) or bool(total_rate[i]):
+                    stat_f_i = (
+                        one_scalar
+                        if (not rxn_is_special_flags[i] or rxn_authored_total_flags[i])
+                        else rxn_base_stat_factors[i] * dyn_v_i
+                    )
+                else:
+                    stat_f_i = rxn_base_stat_factors[i] * dyn_v_i
+            if (
+                is_dynamic[i]
+                or rxn_uses_dynamic_param[i]
+                or custom_parameters is not None
+            ) and rxn_exprs[i] is not None:
+                loc_scopes = rxn_local_scopes[i] or None
+                loc_counts = rxn_local_counts[i] or None
+                if rxn_is_top_level_special[i]:
+                    r_vals = [state[sp_i] for sp_i in rxn_reactant_indices[i]]
+                    raw_val = _eval_expr(
+                        rxn_exprs[i],
+                        time,
+                        eval_params,
+                        obs_values,
+                        functions_by_id,
+                        obs_id_to_idx,
+                        obs_name_to_idx,
+                        state.dtype,
+                        locals_dict=loc_scopes,
+                        rxn_reactant_vals=r_vals,
+                        top_level_special=True,
+                        local_counts=loc_counts,
+                        obs_id_to_name=obs_id_to_name,
+                    )
+                elif rxn_is_compound_implicit[i]:
+                    r_vals = [state[sp_i] for sp_i in rxn_reactant_indices[i]]
+                    raw_val, consumed = _eval_compound_implicit_rate(
+                        rxn_exprs[i],
+                        time,
+                        eval_params,
+                        obs_values,
+                        functions_by_id,
+                        obs_id_to_idx,
+                        obs_name_to_idx,
+                        state.dtype,
+                        rxn_reactant_vals=r_vals,
+                        mass_action_factor=mass_action_factors[i],
+                        locals_dict=loc_scopes,
+                        local_counts=loc_counts,
+                        obs_id_to_name=obs_id_to_name,
+                    )
+                    if not consumed:
+                        raw_val = raw_val * mass_action_factors[i]
+                else:
+                    raw_val = _eval_expr(
+                        rxn_exprs[i],
+                        time,
+                        eval_params,
+                        obs_values,
+                        functions_by_id,
+                        obs_id_to_idx,
+                        obs_name_to_idx,
+                        state.dtype,
+                        locals_dict=loc_scopes,
+                        rxn_reactant_vals=None,
+                        top_level_special=False,
+                        local_counts=loc_counts,
+                        obs_id_to_name=obs_id_to_name,
+                    )
+                rate_val = stat_f_i * raw_val
+            elif runtime_dyn_vols is not None:
+                nom_v_i = (
+                    float(volume_scales[i])
+                    if volume_scales is not None and i < len(volume_scales)
+                    else 1.0
                 )
-                rate_val = stat_factors_jax[i] * _eval_expr(
-                    rxn_exprs[i],
-                    time,
-                    params_jax,
-                    obs_values,
-                    functions_by_id,
-                    obs_id_to_idx,
-                    obs_name_to_idx,
-                    state.dtype,
-                    rxn_reactant_vals=r_vals,
-                )
+                if (
+                    nom_v_i != 0.0
+                    and not bool(absolute_flux[i])
+                    and not bool(total_rate[i])
+                ):
+                    rate_val = rate_constants_jax[i] * (
+                        runtime_dyn_vols[i] / jnp.asarray(nom_v_i, dtype=state.dtype)
+                    )
+                else:
+                    rate_val = rate_constants_jax[i]
             else:
                 rate_val = rate_constants_jax[i]
             rate_list.append(rate_val)
@@ -1337,6 +3168,8 @@ def _compile_dynamic_rhs(
             jnp.ones_like(mass_action_factors),
             mass_action_factors,
         )
+        if n_species == 0 or not change_species:
+            return jnp.zeros((n_species,), dtype=state.dtype)
         derivative = (
             jnp.zeros((n_species,), dtype=state.dtype)
             .at[change_species_jax]
@@ -1352,9 +3185,22 @@ def _compile_rhs_from_data(
     custom_rate_constants: Optional[Any] = None,
     custom_parameters: Optional[Any] = None,
 ) -> Callable:
+    if custom_rate_constants is not None and custom_parameters is not None:
+        raise ValueError(
+            "Cannot specify both 'rate_constants' and 'parameters' overrides; "
+            "use one override mechanism at a time"
+        )
     functional = np.asarray(data.get("functional_rates", []), dtype=bool)
     time_dependent = np.asarray(data.get("time_dependent_rates", []), dtype=bool)
-    if np.any(functional) or np.any(time_dependent) or custom_parameters is not None:
+    snapshot = data.get("snapshot") or {}
+    has_dynamic_params = bool(_dynamic_param_order(snapshot, custom_parameters))
+    if (
+        np.any(functional)
+        or np.any(time_dependent)
+        or custom_parameters is not None
+        or has_dynamic_params
+        or _compartment_vols_dynamic_in_time_or_obs(data)
+    ):
         return _compile_dynamic_rhs(
             data,
             custom_rate_constants=custom_rate_constants,
@@ -1372,7 +3218,11 @@ def compile_rhs(
 
     Supports static mass-action, dynamic time-dependent, and observable-dependent functional rate laws.
     The configured JAX floating dtype is used (normally float32); coefficients
-    and initial amounts outside its normal finite range are rejected.
+    and initial amounts outside its normal finite range are rejected when
+    concrete. Under JAX transformations, callers must keep traced overrides
+    in range; override shapes are always validated. A positional parameters
+    array must supply all compiled parameters; use a dict for partial overrides.
+    A rate_constants array must supply one coefficient per generated reaction.
     """
     _check_jax()
     with _execution_device_context():
@@ -1399,7 +3249,8 @@ def simulate_jax_ode(
     The returned ``time`` and ``concentrations`` arrays use the same keys and
     axis order as :func:`bionetgen._bionetgen_cpp.simulate_ode`.
     This fixed-step solver has no adaptive error control. It uses the configured
-    JAX floating dtype and rejects inputs outside its normal finite range.
+    JAX floating dtype and rejects concrete inputs outside its normal finite
+    range. Callers must keep traced overrides in range.
     """
     _check_jax()
     if method != "rk4":
@@ -1436,7 +3287,12 @@ def simulate_jax_ode(
         )
         float_dtype = jnp.asarray(0.0).dtype
         if initial_state is not None:
-            init_state = jnp.asarray(initial_state, dtype=float_dtype)
+            init_state = _as_jax_override(
+                initial_state,
+                "initial_state",
+                float_dtype,
+                np.shape(data["initial_state"]),
+            )
         elif parameters is not None and data.get("seed_species_indices") is not None:
             init_state = _eval_initial_state_from_params(data, parameters, float_dtype)
         else:
@@ -1447,6 +3303,10 @@ def simulate_jax_ode(
             (final_time - start_time) / n_steps, "time step", init_state.dtype
         )
         mid_dt = step_size * 0.5
+        if _model_is_time_dependent(data):
+            _validate_rk4_clock_precision(
+                time_points, start_time, final_time, n_steps, init_state.dtype
+            )
 
         def rk4_step(state, time):
             k1 = rhs(time, state)

@@ -57,6 +57,7 @@ def test_ode_parity(model_name, bng_cpp, work_dir):
         test_cols,
         rtol=1e-6,
         columns=compare.COLUMNS_INTERSECT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, f"ODE mismatch [{model_name}] (ref={ref_src}): {diff.summary()}"
 
@@ -156,6 +157,7 @@ end actions
         rtol=1e-6,
         atol=1e-12,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "pruned reachable trajectory differs from locked BNG2 despite the "
@@ -188,14 +190,19 @@ def test_python_api_ode_parity(
         atol=solver_atol,
         sparse=sparse,
     )
+    # Restrict reference to the requested single-phase horizon [0, t_end]
+    # (for example, michment appends a second continuation phase [10.2..20],
+    # which test_ode_parity above already verifies on the full grid).
+    ref_phase = ref_data[ref_data[:, 0] <= t_end + 1e-12]
     diff = compare.compare_trajectories(
-        ref_data,
+        ref_phase,
         ref_cols,
         test.data,
         test.columns,
         rtol=1e-6,
         atol=1e-9,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert (
         diff.ok
@@ -245,6 +252,7 @@ def test_action_explicit_ode_tolerances_override_bng2_compatible_default(
         rtol=1e-10,
         atol=1e-12,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "action path did not preserve explicit tight rtol/atol against the direct API: "
@@ -279,6 +287,7 @@ def test_python_api_ode_defaults_remain_independent_of_action_defaults(api):
         rtol=0.0,
         atol=0.0,
         columns=compare.COLUMNS_EXACT,
+        times=compare.TIMES_EXACT,
     )
     assert diff.ok, (
         "direct Python API defaults changed from rtol=1e-8/atol=1e-12: "

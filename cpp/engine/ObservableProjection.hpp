@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "compile/CompiledModel.hpp"
@@ -42,6 +43,10 @@ private:
         // depends only on the pattern. Used by the Molecules CountUnique mode;
         // 1 for an asymmetric pattern, which makes that mode a no-op.
         std::size_t automorphisms = 1;
+        // True when `pattern` references at least one population molecule type.
+        // Particle-only Species terms must not evaluate against or terminate
+        // CountUnique on population proxy species.
+        bool targetsPopulation = false;
     };
     struct Observable {
         std::string name;
@@ -70,6 +75,7 @@ private:
 
     compile::BNGcoreLoweringContext loweringContext_;
     std::map<std::string, compile::CompartmentId, std::less<>> compartmentIds_;
+    std::unordered_set<std::string> populationTypeNames_;
     std::vector<Observable> observables_;
 };
 

@@ -5,6 +5,8 @@
 #include <cctype>
 #include <cmath>
 #include <algorithm>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -14,14 +16,26 @@ namespace bng::io {
 
 namespace {
 
-std::string escapeBnglString(const std::string& text) {
-    std::string out;
-    out.reserve(text.size());
+// BNGLexer terminates QUOTED_STRING at the first matching quote character
+// without recognizing backslash escapes, so `\"` closes a double-quoted
+// string and allows trailing text/newlines to inject top-level BNGL actions.
+// Always pick a quote delimiter not present in `text` and reject control
+// newlines or strings containing both quote delimiters.
+std::string quoteBnglString(const std::string& text) {
     for (const char c : text) {
-        if (c == '\\' || c == '"') out.push_back('\\');
-        out.push_back(c);
+        if (c == '\r' || c == '\n' || c == '\0') {
+            throw std::runtime_error(
+                "BNGL string literal cannot contain newline or NUL characters");
+        }
     }
-    return out;
+    if (text.find('"') == std::string::npos) {
+        return "\"" + text + "\"";
+    }
+    if (text.find('\'') == std::string::npos) {
+        return "'" + text + "'";
+    }
+    throw std::runtime_error(
+        "BNGL string literal cannot contain both single and double quotes");
 }
 
 std::string stripOuterQuotes(const std::string& text) {
@@ -37,9 +51,19 @@ bool isNumericOrStructuredActionValue(const std::string& value) {
     if (value.empty()) return false;
     const char first = value.front();
     const char last = value.back();
-    if ((first == '"' && last == '"') || (first == '\'' && last == '\'') ||
-        (first == '[' && last == ']') || (first == '{' && last == '}')) {
+    if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+        if (value.size() < 2) return false;
+        const std::string inner = value.substr(1, value.size() - 2);
+        for (const char c : inner) {
+            if (c == first || c == '\r' || c == '\n' || c == '\0') {
+                return false;
+            }
+        }
         return true;
+    }
+    if ((first == '[' && last == ']') || (first == '{' && last == '}')) {
+        return value.find('\r') == std::string::npos &&
+               value.find('\n') == std::string::npos;
     }
     try {
         std::size_t consumed = 0;
@@ -48,6 +72,29 @@ bool isNumericOrStructuredActionValue(const std::string& value) {
     } catch (...) {
         return false;
     }
+}
+
+std::string formatNetworkSpeciesPattern(const ast::Species& sp, bool includeConstantMarker = true) {
+    std::string pat = sp.getSpeciesGraph().toString();
+    if (!pat.empty() && pat.front() == '$') {
+        pat.erase(pat.begin());
+    }
+    const bool hasPrefix = !pat.empty() && pat.front() == '@' && pat.find(':') != std::string::npos;
+    std::ostringstream out;
+    if (!sp.getCompartment().empty() && !hasPrefix) {
+        out << "@" << sp.getCompartment() << ":";
+        if (includeConstantMarker && sp.isConstant()) out << "$";
+        out << pat;
+    } else if (includeConstantMarker && sp.isConstant() && hasPrefix) {
+        const auto colon = pat.find(':');
+        std::size_t insertPos = colon + 1;
+        if (insertPos < pat.size() && pat[insertPos] == ':') ++insertPos;
+        out << pat.substr(0, insertPos) << "$" << pat.substr(insertPos);
+    } else {
+        if (includeConstantMarker && sp.isConstant()) out << "$";
+        out << pat;
+    }
+    return out.str();
 }
 
 std::string canonicalActionName(const std::string& name) {
@@ -103,16 +150,8 @@ std::string writeObservablesWithNetwork(const ast::Model& model,
                 for (const auto& [speciesIndex, weight] : *indexed) {
                     if (speciesIndex >= network->species.size() || weight <= 0.0) continue;
                     const auto& sp = network->species.get(speciesIndex);
-                    std::string pat = sp.getSpeciesGraph().toString();
-                    if (!pat.empty() && pat.front() == '$') {
-                        pat.erase(pat.begin());
-                    }
-                    if (!sp.getCompartment().empty() && pat.find('@') == std::string::npos) {
-                        pat = "@" + sp.getCompartment() + ":" + pat;
-                    }
-                    if (!pat.empty()) {
-                        patterns.push_back(std::move(pat));
-                    }
+                    const std::string pat = formatNetworkSpeciesPattern(sp, false);
+                    if (!pat.empty()) patterns.push_back(pat);
                 }
             }
         }
@@ -162,25 +201,25 @@ std::string BnglWriter::write(const ast::Model& model, const engine::GeneratedNe
 
     bool emittedHeaderDirective = false;
     if (!model.getVersion().empty()) {
-        bngl << "version(\"" << escapeBnglString(model.getVersion()) << "\")\n";
+        bngl << "version(" << quoteBnglString(model.getVersion()) << ")\n";
         emittedHeaderDirective = true;
     }
     if (!model.getSubstanceUnits().empty()) {
-        bngl << "substanceUnits(\"" << escapeBnglString(model.getSubstanceUnits()) << "\")\n";
+        bngl << "substanceUnits(" << quoteBnglString(model.getSubstanceUnits()) << ")\n";
         emittedHeaderDirective = true;
     }
     for (const auto& [key, value] : model.getOptions()) {
         if (key == "BNG3AbsoluteFluxRules") continue;
-        bngl << "setOption(\"" << escapeBnglString(key) << "\",\""
-             << escapeBnglString(value) << "\")\n";
+        bngl << "setOption(" << quoteBnglString(key) << ","
+             << quoteBnglString(value) << ")\n";
         emittedHeaderDirective = true;
     }
     // Preserve source-law provenance across BNGL export/reparse. BNG2 stores
     // the unknown option without changing authored TotalRate semantics.
     const auto absoluteFluxRules = compile::absoluteFluxRuleNames(model);
     if (!absoluteFluxRules.empty()) {
-        bngl << "setOption(\"BNG3AbsoluteFluxRules\",\""
-             << absoluteFluxRules << "\")\n";
+        bngl << "setOption(\"BNG3AbsoluteFluxRules\","
+             << quoteBnglString(absoluteFluxRules) << ")\n";
         emittedHeaderDirective = true;
     }
     if (emittedHeaderDirective) {
@@ -223,12 +262,13 @@ std::string BnglWriter::write(const ast::Model& model, const engine::GeneratedNe
 
     // Molecule types
     if (!model.getMoleculeTypes().empty()) {
-        bngl << writeMoleculeTypes(model);
+        bngl << writeMoleculeTypes(model, network);
     }
 
     // Seed species
-    if (!model.getSeedSpecies().empty()) {
-        bngl << writeSeedSpecies(model);
+    if (!model.getSeedSpecies().empty() ||
+        (network != nullptr && network->species.size() > 0)) {
+        bngl << writeSeedSpecies(model, network, options);
     }
 
     // Observables
@@ -252,8 +292,9 @@ std::string BnglWriter::write(const ast::Model& model, const engine::GeneratedNe
     }
 
     // Reaction rules
-    if (!model.getReactionRules().empty()) {
-        bngl << writeReactionRules(model);
+    if (!model.getReactionRules().empty() ||
+        (network != nullptr && network->reactions.size() > 0)) {
+        bngl << writeReactionRules(model, network);
     }
     if (!model.getPopulationMaps().empty()) {
         bngl << "begin population maps\n";
@@ -310,8 +351,12 @@ std::string BnglWriter::writeParameters(const ast::Model& model, const Options& 
     for (const auto& param : model.getParameters().all()) {
         bngl << "  " << param.getName() << " ";
 
-        if (opts.evaluateExpressions) {
-            bngl << formatNumber(param.getValue());
+        const bool isTimeDep = model.getParameters().isTimeDependent(param.getName());
+        if (opts.evaluateExpressions && !isTimeDep) {
+            const double val = param.hasValue()
+                ? param.getValue()
+                : model.getParameters().evaluate(param.getName(), 0.0);
+            bngl << formatNumber(val);
         } else {
             bngl << param.getExpression().toBnglString();
         }
@@ -333,7 +378,8 @@ std::string BnglWriter::writeCompartments(const ast::Model& model,
         bngl << "  " << comp.getName()
              << " " << comp.getDimension() << " ";
 
-        if (!opts.evaluateExpressions && comp.getVolumeExpression().has_value()) {
+        if (comp.getVolumeExpression().has_value() &&
+            (!opts.evaluateExpressions || comp.isVolumeTimeDependent())) {
             bngl << comp.getVolumeExpression()->toBnglString();
         } else {
             bngl << formatNumber(comp.getVolume());
@@ -352,9 +398,75 @@ std::string BnglWriter::writeCompartments(const ast::Model& model,
     return bngl.str();
 }
 
-std::string BnglWriter::writeMoleculeTypes(const ast::Model& model) {
+std::string BnglWriter::writeMoleculeTypes(const ast::Model& model,
+                                           const engine::GeneratedNetwork* network) {
     std::ostringstream bngl;
     bngl << "begin molecule types\n";
+
+    // When exporting a model loaded from a .net file, collect any component
+    // states present across network species so none are omitted from the
+    // molecule type declaration.
+    std::map<std::pair<std::string, std::string>, std::vector<std::string>> observedStates;
+    if (network != nullptr) {
+        auto recordState = [&](const std::string& molName,
+                               const std::string& compName,
+                               const std::string& stateName) {
+            if (molName.empty() || compName.empty() || stateName.empty()) return;
+            auto& vec = observedStates[{molName, compName}];
+            if (std::find(vec.begin(), vec.end(), stateName) == vec.end()) {
+                vec.push_back(stateName);
+            }
+        };
+        for (const auto& sp : network->species.all()) {
+            const std::string text = sp.getSpeciesGraph().toString();
+            std::size_t pos = 0;
+            // Strip optional prefix compartment and '$'
+            if (pos < text.size() && text[pos] == '@') {
+                const auto colon = text.find(':', pos + 1);
+                if (colon != std::string::npos) {
+                    pos = colon + 1;
+                    if (pos < text.size() && text[pos] == ':') ++pos;
+                }
+            }
+            if (pos < text.size() && text[pos] == '$') ++pos;
+            while (pos < text.size()) {
+                const std::size_t molStart = pos;
+                while (pos < text.size() && text[pos] != '(' && text[pos] != '.' && text[pos] != '@') {
+                    ++pos;
+                }
+                const std::string molName = text.substr(molStart, pos - molStart);
+                if (pos < text.size() && text[pos] == '(') {
+                    ++pos;
+                    const std::size_t closePos = text.find(')', pos);
+                    if (closePos == std::string::npos) break;
+                    const std::string comps = text.substr(pos, closePos - pos);
+                    std::size_t cPos = 0;
+                    while (cPos < comps.size()) {
+                        const std::size_t comma = comps.find(',', cPos);
+                        const std::string tok = (comma == std::string::npos)
+                            ? comps.substr(cPos)
+                            : comps.substr(cPos, comma - cPos);
+                        const std::size_t tilde = tok.find('~');
+                        if (tilde != std::string::npos) {
+                            const std::string compName = tok.substr(0, tilde);
+                            const std::size_t bang = tok.find('!', tilde + 1);
+                            const std::string stateName = (bang == std::string::npos)
+                                ? tok.substr(tilde + 1)
+                                : tok.substr(tilde + 1, bang - tilde - 1);
+                            recordState(molName, compName, stateName);
+                        }
+                        if (comma == std::string::npos) break;
+                        cPos = comma + 1;
+                    }
+                    pos = closePos + 1;
+                }
+                if (pos < text.size() && text[pos] == '@') {
+                    while (pos < text.size() && text[pos] != '.') ++pos;
+                }
+                if (pos < text.size() && text[pos] == '.') ++pos;
+            }
+        }
+    }
 
     std::vector<const ast::MoleculeType*> moleculeTypes;
     moleculeTypes.reserve(model.getMoleculeTypes().size());
@@ -377,8 +489,17 @@ std::string BnglWriter::writeMoleculeTypes(const ast::Model& model) {
                 if (i > 0) bngl << ",";
                 bngl << components[i].name;  // ComponentType is a struct with public fields
 
-                if (!components[i].allowedStates.empty()) {
-                    for (const auto& state : components[i].allowedStates) {
+                std::vector<std::string> mergedStates = components[i].allowedStates;
+                if (const auto it = observedStates.find({mt.getName(), components[i].name});
+                    it != observedStates.end()) {
+                    for (const auto& st : it->second) {
+                        if (std::find(mergedStates.begin(), mergedStates.end(), st) == mergedStates.end()) {
+                            mergedStates.push_back(st);
+                        }
+                    }
+                }
+                if (!mergedStates.empty()) {
+                    for (const auto& state : mergedStates) {
                         bngl << "~" << state;
                     }
                 }
@@ -395,9 +516,36 @@ std::string BnglWriter::writeMoleculeTypes(const ast::Model& model) {
     return bngl.str();
 }
 
-std::string BnglWriter::writeSeedSpecies(const ast::Model& model) {
+std::string BnglWriter::writeSeedSpecies(const ast::Model& model,
+                                         const engine::GeneratedNetwork* network,
+                                         const Options& opts) {
     std::ostringstream bngl;
     bngl << "begin seed species\n";
+
+    auto evalSeedAmount = [&](const ast::Expression& expr) -> std::optional<double> {
+        try {
+            const double val = expr.evaluate(
+                [&](const std::string& dep) {
+                    return model.getParameters().evaluate(dep, 0.0);
+                },
+                0.0);
+            if (std::isfinite(val)) return val;
+        } catch (...) {
+        }
+        return std::nullopt;
+    };
+
+    if (model.getSeedSpecies().empty() && network != nullptr) {
+        for (const auto& sp : network->species.all()) {
+            bngl << "  " << formatNetworkSpeciesPattern(sp, true)
+                 << " " << formatNumber(sp.getAmount()) << "\n";
+        }
+        bngl << "end seed species\n\n";
+        return bngl.str();
+    }
+
+    std::vector<bool> matchedNetworkSpecies(
+        network != nullptr ? network->species.size() : 0, false);
 
     for (const auto& seed : model.getSeedSpecies()) {
         // Prefix compartments are stored separately from the seed pattern.
@@ -432,7 +580,41 @@ std::string BnglWriter::writeSeedSpecies(const ast::Model& model) {
             if (seed.isConstant()) bngl << "$";
             bngl << pattern;
         }
-        bngl << " " << seed.getAmount().toString()
+
+        // Reflect live network species concentrations (e.g. from setConcentration())
+        // when a network is active, and honor evaluateExpressions.
+        std::optional<double> liveAmount;
+        if (network != nullptr) {
+            for (std::size_t si = 0; si < network->species.size(); ++si) {
+                if (matchedNetworkSpecies[si]) continue;
+                const auto& sp = network->species.get(si);
+                if (seed.getCanonicalLabel() == sp.getSpeciesGraph().canonicalLabel() &&
+                    seed.isConstant() == sp.isConstant() &&
+                    seed.getCompartment() == sp.getCompartment() &&
+                    sp.getSpeciesGraph().graphIsomorphicTo(seed.getGraph())) {
+                    matchedNetworkSpecies[si] = true;
+                    liveAmount = sp.getAmount();
+                    break;
+                }
+            }
+        }
+        const auto origEvaluated = evalSeedAmount(seed.getAmount());
+        std::string amountText;
+        if (liveAmount.has_value() &&
+            (!origEvaluated.has_value() || *liveAmount != *origEvaluated)) {
+            amountText = formatNumber(*liveAmount);
+        } else if (opts.evaluateExpressions) {
+            if (liveAmount.has_value()) {
+                amountText = formatNumber(*liveAmount);
+            } else if (origEvaluated.has_value()) {
+                amountText = formatNumber(*origEvaluated);
+            } else {
+                amountText = seed.getAmount().toBnglString();
+            }
+        } else {
+            amountText = seed.getAmount().toBnglString();
+        }
+        bngl << " " << amountText
              << (seed.hasUnit() ? " [" + seed.getUnitName() + "]" : "")
              << "\n";
     }
@@ -516,9 +698,56 @@ std::string BnglWriter::writeBarrierPatterns(const ast::Model& model) {
     return bngl.str();
 }
 
-std::string BnglWriter::writeReactionRules(const ast::Model& model) {
+std::string BnglWriter::writeReactionRules(const ast::Model& model,
+                                           const engine::GeneratedNetwork* network) {
     std::ostringstream bngl;
     bngl << "begin reaction rules\n";
+
+    if (model.getReactionRules().empty() && network != nullptr) {
+        std::size_t idx = 1;
+        for (const auto& rxn : network->reactions.all()) {
+            bngl << "  _R" << idx++ << ": ";
+            if (rxn.getReactants().empty()) {
+                bngl << "0";
+            } else {
+                for (std::size_t i = 0; i < rxn.getReactants().size(); ++i) {
+                    if (i > 0) bngl << " + ";
+                    bngl << formatNetworkSpeciesPattern(
+                        network->species.get(rxn.getReactants()[i]), false);
+                }
+            }
+            bngl << " -> ";
+            if (rxn.getProducts().empty()) {
+                bngl << "0";
+            } else {
+                for (std::size_t i = 0; i < rxn.getProducts().size(); ++i) {
+                    if (i > 0) bngl << " + ";
+                    bngl << formatNetworkSpeciesPattern(
+                        network->species.get(rxn.getProducts()[i]), false);
+                }
+            }
+            bngl << " ";
+            if (std::abs(rxn.getFactor() - 1.0) >= 1e-12) {
+                bngl << formatNumber(rxn.getFactor()) << "*";
+            }
+            if (rxn.getRateExpression().has_value()) {
+                bngl << rxn.getRateExpression()->toBnglString();
+            } else {
+                bngl << rxn.getRateLaw();
+            }
+            bngl << "\n";
+        }
+        bngl << "end reaction rules\n\n";
+        return bngl.str();
+    }
+
+    auto isMatchOnceModifier = [](const std::string& mod) {
+        std::string lo = mod;
+        std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return lo == "matchonce";
+    };
 
     for (const auto& rule : model.getReactionRules()) {
         bngl << "  ";
@@ -531,13 +760,21 @@ std::string BnglWriter::writeReactionRules(const ast::Model& model) {
             bngl << " ";
         }
 
-        // Reactants (these are pattern strings)
+        const bool hasLegacyRuleMatchOnce =
+            !rule.hasAnyPatternMatchOnce() &&
+            std::any_of(rule.getModifiers().begin(), rule.getModifiers().end(),
+                        isMatchOnceModifier);
+
+        // Reactants (emit per-pattern {MatchOnce} prefix when annotated)
         const auto& reactants = rule.getReactants();
         if (reactants.empty()) {
             bngl << "0";
         } else {
             for (std::size_t i = 0; i < reactants.size(); ++i) {
                 if (i > 0) bngl << " + ";
+                if (rule.isReactantMatchOnce(i) || hasLegacyRuleMatchOnce) {
+                    bngl << "{MatchOnce}";
+                }
                 bngl << reactants[i];  // Already strings
             }
         }
@@ -549,13 +786,16 @@ std::string BnglWriter::writeReactionRules(const ast::Model& model) {
             bngl << " -> ";
         }
 
-        // Products (these are pattern strings)
+        // Products (emit per-pattern {MatchOnce} prefix when annotated)
         const auto& products = rule.getProducts();
         if (products.empty()) {
             bngl << "0";
         } else {
             for (std::size_t i = 0; i < products.size(); ++i) {
                 if (i > 0) bngl << " + ";
+                if (rule.isProductMatchOnce(i)) {
+                    bngl << "{MatchOnce}";
+                }
                 bngl << products[i];  // Already strings
             }
         }
@@ -570,6 +810,9 @@ std::string BnglWriter::writeReactionRules(const ast::Model& model) {
         }
 
         for (const auto& modifier : rule.getModifiers()) {
+            // {MatchOnce} is serialized as a per-pattern prefix above, never
+            // as an invalid trailing rule modifier.
+            if (isMatchOnceModifier(modifier)) continue;
             bngl << " " << modifier;
         }
 
@@ -602,9 +845,15 @@ std::string BnglWriter::writeActions(const ast::Model& model) {
             const auto target = action.arguments.find("target");
             const auto value = action.arguments.find("value");
             if (target != action.arguments.end() && value != action.arguments.end()) {
-                bngl << "  " << actionName << "(\""
-                     << escapeBnglString(stripOuterQuotes(target->second))
-                     << "\", " << value->second << ")\n";
+                if (value->second.find('\r') != std::string::npos ||
+                    value->second.find('\n') != std::string::npos ||
+                    value->second.find('\0') != std::string::npos) {
+                    throw std::runtime_error(
+                        "BNGL action value cannot contain newline or NUL characters");
+                }
+                bngl << "  " << actionName << "("
+                     << quoteBnglString(stripOuterQuotes(target->second))
+                     << ", " << value->second << ")\n";
                 continue;
             }
         }
@@ -621,7 +870,7 @@ std::string BnglWriter::writeActions(const ast::Model& model) {
             if (isNumericOrStructuredActionValue(value)) {
                 bngl << value;
             } else {
-                bngl << "\"" << escapeBnglString(value) << "\"";
+                bngl << quoteBnglString(value);
             }
         }
         bngl << "})\n";
@@ -635,7 +884,7 @@ std::string BnglWriter::writeEvents(const ast::Model& model) {
     std::ostringstream bngl;
     bngl << "begin bng3_events version " << *model.getEventFormatVersion() << "\n";
     for (const auto& event : model.getEvents()) {
-        bngl << "  event \"" << event.id << "\"\n"
+        bngl << "  event " << quoteBnglString(event.id) << "\n"
              << "    trigger: " << event.trigger.toBnglString() << "\n"
              << "    initial_value: " << (event.initialValue ? "true" : "false") << "\n"
              << "    persistent: " << (event.persistent ? "true" : "false") << "\n"
@@ -682,7 +931,7 @@ std::string BnglWriter::writeProtocol(const ast::Model& model) {
             return action.name;
         }();
         if (action.name == "setparameter" || action.name == "setconcentration" ||
-            action.name == "addconcentration") {
+            action.name == "addconcentration" || action.name == "setvolume") {
             const auto target = action.arguments.find("target");
             const auto value = action.arguments.find("value");
             if (target == action.arguments.end() || value == action.arguments.end()) {
@@ -690,8 +939,19 @@ std::string BnglWriter::writeProtocol(const ast::Model& model) {
                     "Cannot serialize protocol action without target and value: " +
                     action.name);
             }
-            bngl << "  " << protocolActionName << "(\"" << target->second << "\", "
+            if (value->second.find('\r') != std::string::npos ||
+                value->second.find('\n') != std::string::npos ||
+                value->second.find('\0') != std::string::npos) {
+                throw std::runtime_error(
+                    "BNGL action value cannot contain newline or NUL characters");
+            }
+            bngl << "  " << protocolActionName << "("
+                 << quoteBnglString(stripOuterQuotes(target->second)) << ", "
                  << value->second << ")\n";
+            continue;
+        }
+        if (action.arguments.empty()) {
+            bngl << "  " << protocolActionName << "()\n";
             continue;
         }
         bngl << "  " << protocolActionName << "({";
@@ -699,7 +959,12 @@ std::string BnglWriter::writeProtocol(const ast::Model& model) {
         for (const auto& [key, value] : action.arguments) {
             if (!first) bngl << ", ";
             first = false;
-            bngl << key << "=>" << value;
+            bngl << key << "=>";
+            if (isNumericOrStructuredActionValue(value)) {
+                bngl << value;
+            } else {
+                bngl << quoteBnglString(value);
+            }
         }
         bngl << "})\n";
     }

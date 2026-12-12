@@ -147,6 +147,8 @@ def _manifest_sbml_locations(
         except (ET.ParseError, KeyError, RuntimeError, zipfile.BadZipFile):
             continue
         base = posixpath.dirname(manifest_name)
+        master_locations: list[str] = []
+        non_master_locations: list[str] = []
         for content in root.iter():
             if _local_name(content.tag) != "content":
                 continue
@@ -164,27 +166,41 @@ def _manifest_sbml_locations(
                 "",
             )
             normalised_location = _normalise_member_name(posixpath.join(base, location))
+            master_value = (
+                str(
+                    next(
+                        (
+                            value
+                            for key, value in content.attrib.items()
+                            if key.rsplit("}", 1)[-1] == "master"
+                        ),
+                        "",
+                    )
+                )
+                .strip()
+                .lower()
+            )
             entries.append(
                 {
                     "location": normalised_location,
                     "format": format_value,
-                    "master": str(
-                        next(
-                            (
-                                value
-                                for key, value in content.attrib.items()
-                                if key.rsplit("}", 1)[-1] == "master"
-                            ),
-                            "",
-                        )
-                    ).lower(),
+                    "master": master_value,
                 }
             )
             if "sbml" not in format_value or not location:
                 continue
             location = normalised_location
-            if location in members and location not in locations:
-                locations.append(location)
+            if location not in members:
+                continue
+            if master_value in {"true", "1"}:
+                if location not in master_locations:
+                    master_locations.append(location)
+            elif location not in non_master_locations:
+                non_master_locations.append(location)
+        locations = [
+            *master_locations,
+            *(loc for loc in non_master_locations if loc not in master_locations),
+        ]
         if locations:
             manifest_member = manifest_name
             break

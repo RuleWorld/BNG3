@@ -38,19 +38,20 @@ struct ConditionKey {
     std::string partnerType;
     std::string partnerComp;
     std::vector<std::pair<std::string, std::string>> partnerStates;
+    std::vector<std::string> partnerEmptyComps;
     std::string partnerCompartment;
 
     bool operator<(const ConditionKey &o) const {
         return std::tie(reactantIdx, kind, isCenterSite, molType, compName, stateValue,
-                        partnerType, partnerComp, partnerStates, partnerCompartment) <
+                        partnerType, partnerComp, partnerStates, partnerEmptyComps, partnerCompartment) <
                std::tie(o.reactantIdx, o.kind, o.isCenterSite, o.molType, o.compName, o.stateValue,
-                        o.partnerType, o.partnerComp, o.partnerStates, o.partnerCompartment);
+                        o.partnerType, o.partnerComp, o.partnerStates, o.partnerEmptyComps, o.partnerCompartment);
     }
     bool operator==(const ConditionKey &o) const {
         return std::tie(reactantIdx, kind, isCenterSite, molType, compName, stateValue,
-                        partnerType, partnerComp, partnerStates, partnerCompartment) ==
+                        partnerType, partnerComp, partnerStates, partnerEmptyComps, partnerCompartment) ==
                std::tie(o.reactantIdx, o.kind, o.isCenterSite, o.molType, o.compName, o.stateValue,
-                        o.partnerType, o.partnerComp, o.partnerStates, o.partnerCompartment);
+                        o.partnerType, o.partnerComp, o.partnerStates, o.partnerEmptyComps, o.partnerCompartment);
     }
 };
 
@@ -65,10 +66,14 @@ ConditionKey makeConditionKey(const ContextCondition &cc) {
     key.partnerType = cc.partnerType;
     key.partnerComp = cc.partnerComp;
     key.partnerStates = cc.partnerStates;
+    key.partnerEmptyComps = cc.partnerEmptyComps;
     key.partnerCompartment = cc.partnerCompartment;
     std::sort(key.partnerStates.begin(), key.partnerStates.end());
+    std::sort(key.partnerEmptyComps.begin(), key.partnerEmptyComps.end());
     return key;
 }
+
+constexpr int kMaxEnergyExpansionConditions = 20;
 
 // Validate that `ep` is faithfully representable by 1-hop context conditions
 // around `centerMols` (and optional `centerBondIdx`). Rejects multi-hop chains
@@ -130,13 +135,44 @@ bool isEnergyPattern1HopAcyclicForCenter(
         }
         const auto &mol = ep.molecules[static_cast<std::size_t>(mi)];
         for (const auto &comp : mol.components) {
-            if (comp.isWildcardBound || (comp.isUnbound && comp.stateConstraint.empty())) {
-                if (reason) *reason = "bond/unbound constraint on non-center neighbor molecule";
+            if (comp.isWildcardBound) {
+                if (reason) *reason = "wildcard bond constraint on non-center neighbor molecule";
                 return false;
             }
         }
     }
     return true;
+}
+
+bool isEnergyPatternBondConnected(const EnergyPatternInfo &ep) {
+    const std::size_t n = ep.molecules.size();
+    if (n <= 1) return true;
+    std::vector<std::vector<int>> adj(n);
+    for (const auto &bond : ep.bonds) {
+        if (bond.mol1 < 0 || bond.mol2 < 0 ||
+            static_cast<std::size_t>(bond.mol1) >= n ||
+            static_cast<std::size_t>(bond.mol2) >= n) {
+            continue;
+        }
+        adj[static_cast<std::size_t>(bond.mol1)].push_back(bond.mol2);
+        adj[static_cast<std::size_t>(bond.mol2)].push_back(bond.mol1);
+    }
+    std::vector<bool> visited(n, false);
+    std::vector<int> stack{0};
+    visited[0] = true;
+    std::size_t seen = 1;
+    while (!stack.empty()) {
+        const int u = stack.back();
+        stack.pop_back();
+        for (int v : adj[static_cast<std::size_t>(u)]) {
+            if (!visited[static_cast<std::size_t>(v)]) {
+                visited[static_cast<std::size_t>(v)] = true;
+                ++seen;
+                stack.push_back(v);
+            }
+        }
+    }
+    return seen == n;
 }
 
 void requireEnergyPattern1HopAcyclicForCenter(
@@ -241,15 +277,22 @@ void extractMoleculeContextConditions(
                             if (!pComp.stateConstraint.empty()) {
                                 bc.partnerStates.emplace_back(pComp.name, pComp.stateConstraint);
                             }
+                            if (pComp.isUnbound && !pComp.isBound) {
+                                bc.partnerEmptyComps.push_back(pComp.name);
+                            }
                         }
                         std::sort(bc.partnerStates.begin(), bc.partnerStates.end());
+                        std::sort(bc.partnerEmptyComps.begin(), bc.partnerEmptyComps.end());
+                        bc.partnerEmptyComps.erase(
+                            std::unique(bc.partnerEmptyComps.begin(), bc.partnerEmptyComps.end()),
+                            bc.partnerEmptyComps.end());
                     } else if (partnerMolIdx == otherCenterMolIdx) {
                         // Bond connects the two reaction-center molecules directly; skip here.
                         continue;
                     }
                 }
                 out.push_back(std::move(bc));
-            } else if (comp.isUnbound && !isCenter) {
+            } else if (comp.isUnbound) {
                 ContextCondition uc;
                 uc.kind = ContextCondition::Kind::Unbound;
                 uc.molType = mol.typeName;
@@ -268,6 +311,15 @@ bool isPartnerStateSubset(
     const std::vector<std::pair<std::string, std::string>> &sup) {
     for (const auto &kv : sub) {
         if (std::find(sup.begin(), sup.end(), kv) == sup.end()) return false;
+    }
+    return true;
+}
+
+bool isStringSubset(
+    const std::vector<std::string> &sub,
+    const std::vector<std::string> &sup) {
+    for (const auto &s : sub) {
+        if (std::find(sup.begin(), sup.end(), s) == sup.end()) return false;
     }
     return true;
 }
@@ -345,9 +397,13 @@ bool isComboContradictory(std::uint64_t combo, const std::vector<ContextConditio
                         ci.partnerCompartment == cj.partnerCompartment;
                     const bool compJImpliesI = ci.partnerCompartment.empty() ||
                         cj.partnerCompartment == ci.partnerCompartment;
-                    if (metI && !metJ && compIImpliesJ && isPartnerStateSubset(cj.partnerStates, ci.partnerStates))
+                    if (metI && !metJ && compIImpliesJ &&
+                        isPartnerStateSubset(cj.partnerStates, ci.partnerStates) &&
+                        isStringSubset(cj.partnerEmptyComps, ci.partnerEmptyComps))
                         return true;
-                    if (metJ && !metI && compJImpliesI && isPartnerStateSubset(ci.partnerStates, cj.partnerStates))
+                    if (metJ && !metI && compJImpliesI &&
+                        isPartnerStateSubset(ci.partnerStates, cj.partnerStates) &&
+                        isStringSubset(ci.partnerEmptyComps, cj.partnerEmptyComps))
                         return true;
                 }
             }
@@ -374,6 +430,7 @@ std::vector<ExpandedRuleInfo::ContextConstraint> buildConstraintsForCombo(
         cc.partnerType = cond.partnerType;
         cc.partnerComp = cond.partnerComp;
         cc.partnerStates = cond.partnerStates;
+        cc.partnerEmptyComps = cond.partnerEmptyComps;
         cc.partnerCompartment = cond.partnerCompartment;
         constraints.push_back(std::move(cc));
     }
@@ -492,6 +549,12 @@ bng::compile::energy::EnergyDeltaPlan EnergyFunction::compileBindingDeltaPlan(
 
     if (molType1 == molType2) return EnergyDeltaPlan::materializedFallback();
 
+    for (const auto &ep : patterns) {
+        if (!isEnergyPatternBondConnected(ep)) {
+            return EnergyDeltaPlan::materializedFallback();
+        }
+    }
+
     const vector<int> relevant = findRelevantPatternsForBinding(
         molType1, bindSite1, molType2, bindSite2);
     if (relevant.empty()) return EnergyDeltaPlan::constant(0.0);
@@ -551,9 +614,9 @@ bng::compile::energy::EnergyDeltaPlan EnergyFunction::compileBindingDeltaPlan(
                 mol.typeName == molType1 || mol.typeName == molType2;
             if (!isReactantType) {
                 hasExtraContext = true;
-                // Partner state constraints require materialized template matching.
+                // Partner state or unbound constraints require materialized template matching.
                 for (const auto &comp : mol.components) {
-                    if (!comp.stateConstraint.empty())
+                    if (!comp.stateConstraint.empty() || comp.isUnbound)
                         return EnergyDeltaPlan::materializedFallback();
                 }
                 continue;
@@ -745,7 +808,7 @@ bng::compile::energy::EnergyDeltaPlan EnergyFunction::compileStateChangeDeltaPla
             if (mol.typeName != molType) {
                 hasExtraContext = true;
                 for (const auto &c : mol.components) {
-                    if (!c.stateConstraint.empty())
+                    if (!c.stateConstraint.empty() || c.isUnbound)
                         return EnergyDeltaPlan::materializedFallback();
                 }
                 continue;
@@ -968,6 +1031,15 @@ vector<ExpandedRuleInfo> EnergyFunction::expandBindingRule(
              << " (k_fwd/k_rev = exp(-(dG-W)/RT))" << endl;
     }
 
+    for (const auto &ep : patterns) {
+        if (!isEnergyPatternBondConnected(ep)) {
+            throw std::runtime_error(
+                "NFcore energy rule expansion cannot represent energy pattern '" +
+                ep.id + "' (disconnected multi-molecule energy pattern on binding/unbinding); "
+                "use method=>'nfnext' or network generation");
+        }
+    }
+
     vector<int> relevant = findRelevantPatternsForBinding(
         molType1, bindSite1, molType2, bindSite2);
 
@@ -1103,7 +1175,14 @@ vector<ExpandedRuleInfo> EnergyFunction::expandBindingRule(
                 idx = it->second;
                 conditions[static_cast<std::size_t>(idx)].gatedPatternIndices.push_back(emb.patternIndex);
             }
-            if (idx < 64) emb.requiredMask |= (std::uint64_t{1} << idx);
+            if (idx >= kMaxEnergyExpansionConditions) {
+                throw std::runtime_error(
+                    "NFcore energy binding expansion for '" + rxnName +
+                    "' requires too many context conditions (limit " +
+                    std::to_string(kMaxEnergyExpansionConditions - 1) +
+                    "); use method=>'nfnext' or network generation");
+            }
+            emb.requiredMask |= (std::uint64_t{1} << idx);
         }
     }
 
@@ -1131,6 +1210,13 @@ vector<ExpandedRuleInfo> EnergyFunction::expandBindingRule(
     }
 
     const int nCond = static_cast<int>(conditions.size());
+    if (nCond >= kMaxEnergyExpansionConditions) {
+        throw std::runtime_error(
+            "NFcore energy binding expansion for '" + rxnName + "' requires " +
+            std::to_string(nCond) + " context conditions (exceeds limit of " +
+            std::to_string(kMaxEnergyExpansionConditions - 1) +
+            "); use method=>'nfnext' or network generation");
+    }
     const std::uint64_t nCombinations = std::uint64_t{1} << nCond;
 
     cout << "  Expanding " << rxnName << " with " << nCond
@@ -1193,7 +1279,7 @@ vector<ExpandedRuleInfo> EnergyFunction::expandStateChangeRule(
     double phi,
     const string &molType, const string &comp,
     const string &stateFrom, const string &stateTo,
-    double drivingWork
+    double drivingWork, bool centerIsUnbound
 ) const {
     vector<ExpandedRuleInfo> expanded;
 
@@ -1235,6 +1321,16 @@ vector<ExpandedRuleInfo> EnergyFunction::expandStateChangeRule(
                 emb.sign = sign;
                 extractMoleculeContextConditions(ep, mi, 0, ci, -1, true, true, emb.rawConditions);
 
+                if (centerIsUnbound) {
+                    // The reactant template already enforces this constraint.
+                    auto& conditions = emb.rawConditions;
+                    conditions.erase(std::remove_if(conditions.begin(), conditions.end(),
+                        [](const ContextCondition& condition) {
+                            return condition.isCenterSite &&
+                                condition.kind == ContextCondition::Kind::Unbound;
+                        }), conditions.end());
+                }
+
                 std::vector<ConditionKey> sig;
                 for (const auto &cond : emb.rawConditions) sig.push_back(makeConditionKey(cond));
                 std::sort(sig.begin(), sig.end());
@@ -1273,7 +1369,14 @@ vector<ExpandedRuleInfo> EnergyFunction::expandStateChangeRule(
                 idx = it->second;
                 conditions[static_cast<std::size_t>(idx)].gatedPatternIndices.push_back(emb.patternIndex);
             }
-            if (idx < 64) emb.requiredMask |= (std::uint64_t{1} << idx);
+            if (idx >= kMaxEnergyExpansionConditions) {
+                throw std::runtime_error(
+                    "NFcore energy state-change expansion for '" + rxnName +
+                    "' requires too many context conditions (limit " +
+                    std::to_string(kMaxEnergyExpansionConditions - 1) +
+                    "); use method=>'nfnext' or network generation");
+            }
+            emb.requiredMask |= (std::uint64_t{1} << idx);
         }
     }
 
@@ -1301,6 +1404,13 @@ vector<ExpandedRuleInfo> EnergyFunction::expandStateChangeRule(
     }
 
     const int nCond = static_cast<int>(conditions.size());
+    if (nCond >= kMaxEnergyExpansionConditions) {
+        throw std::runtime_error(
+            "NFcore energy state-change expansion for '" + rxnName + "' requires " +
+            std::to_string(nCond) + " context conditions (exceeds limit of " +
+            std::to_string(kMaxEnergyExpansionConditions - 1) +
+            "); use method=>'nfnext' or network generation");
+    }
     const std::uint64_t nCombinations = std::uint64_t{1} << nCond;
 
     cout << "  Expanding state-change " << rxnName << " with " << nCond

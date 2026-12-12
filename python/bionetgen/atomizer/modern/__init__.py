@@ -312,6 +312,15 @@ class Atomizer:
     def _should_use_large_flat_fast_path(self, sbml_string: str) -> bool:
         if self.options.get("atomize"):
             return False
+        if self.model is not None and (
+            getattr(self.model, "multi_executable", False)
+            or getattr(self.model, "multi_molecule_types", None)
+            or getattr(self.model, "multi_species_patterns", None)
+            or getattr(self.model, "multi_complex_patterns", None)
+            or getattr(self.model, "multi_seed_patterns", None)
+            or getattr(self.model, "multi_reaction_mappings", None)
+        ):
+            return False
         if os.environ.get("ATOMIZER_LARGE_FASTPATH", "1") == "0":
             return False
         min_species = self._threshold("ATOMIZER_FASTPATH_MIN_SPECIES", 1500)
@@ -329,14 +338,24 @@ class Atomizer:
             amount = float(species.initial_amount)
         except (TypeError, ValueError):
             amount = float("nan")
-        if math.isfinite(amount) and amount > 0:
+        amount_set = (
+            species.initial_amount_set
+            if species.initial_amount_set is not None
+            else (math.isfinite(amount) and amount != 0)
+        )
+        if amount_set and math.isfinite(amount) and amount != 0:
             return str(int(amount)) if amount.is_integer() else format(amount, ".15g")
 
         try:
             concentration = float(species.initial_concentration)
         except (TypeError, ValueError):
             concentration = float("nan")
-        if math.isfinite(concentration) and concentration > 0:
+        concentration_set = (
+            species.initial_concentration_set
+            if species.initial_concentration_set is not None
+            else (math.isfinite(concentration) and concentration != 0)
+        )
+        if concentration_set and math.isfinite(concentration) and concentration != 0:
             compartment = standardizeName(species.compartment or "Compartment")
             value = (
                 str(int(concentration))
@@ -356,7 +375,6 @@ class Atomizer:
         sorted_species = []
         weights = []
         molecule_types: Dict[str, Molecule] = OrderedDict()
-        seed_species = []
         used_molecule_names = set()
 
         def unique_molecule_name(base: str, index: int) -> str:
@@ -393,23 +411,17 @@ class Atomizer:
             sorted_species.append(species_id)
             weights.append((species_id, 0))
             molecule_types.setdefault(molecule_name, Molecule(molecule_name))
-            seed_species.append(
-                SeedSpeciesEntry(
-                    species=structure.copy(),
-                    concentration=Atomizer._initial_amount_expression(source_species),
-                    compartment=source_species.compartment,
-                    sbml_id=species_id,
-                )
-            )
 
+        sct = SpeciesCompositionTable(
+            entries=entries,
+            dependencies=dependencies,
+            reverse_dependencies=reverse_dependencies,
+            sorted_species=sorted_species,
+            weights=weights,
+        )
+        seed_species = get_seed_species(sct, model)
         return (
-            SpeciesCompositionTable(
-                entries=entries,
-                dependencies=dependencies,
-                reverse_dependencies=reverse_dependencies,
-                sorted_species=sorted_species,
-                weights=weights,
-            ),
+            sct,
             list(molecule_types.values()),
             seed_species,
         )
@@ -417,6 +429,7 @@ class Atomizer:
     def atomize(
         self, sbml_string: str, source_path: Optional[Path] = None
     ) -> AtomizerResult:
+        logger.clear()
         try:
             logger.info("ATM003", "Parsing SBML model...")
             self.model = self.parser.parse(

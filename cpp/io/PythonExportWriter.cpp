@@ -1,4 +1,5 @@
 #include "compile/CompiledModel.hpp"
+#include "compile/LegacyAstLowering.hpp"
 #include "compile/TotalRate.hpp"
 #include "PythonExportWriter.hpp"
 
@@ -92,9 +93,41 @@ std::string wrapIfNeeded(const std::string& s) {
     return needsOuterParens(s) ? ("(" + s + ")") : s;
 }
 
+std::string sanitizeOutputStem(const std::string& rawName) {
+    if (rawName.empty()) return {};
+    const std::size_t sep = rawName.find_last_of("/\\");
+    std::string base = (sep == std::string::npos) ? rawName : rawName.substr(sep + 1);
+    std::string clean;
+    clean.reserve(base.size());
+    for (unsigned char c : base) {
+        if (std::isalnum(c) != 0 || c == '_' || c == '-' || c == '.') {
+            clean.push_back(static_cast<char>(c));
+        } else {
+            clean.push_back('_');
+        }
+    }
+    while (!clean.empty() && clean.front() == '.') {
+        clean.erase(clean.begin());
+    }
+    if (clean.empty() || clean == "." || clean == ".." ||
+        clean.find("..") != std::string::npos) {
+        return {};
+    }
+    return clean;
+}
+
 struct PythonExportHelpers {
     bool needMratio = false;
     bool needTfun = false;
+    bool needHill = false;
+    bool needSat = false;
+    bool needTruthy = false;
+    bool needQuotient = false;
+    bool needRem = false;
+    bool needArrhenius = false;
+    std::vector<std::size_t> hillSubstrateSpecies;
+    std::filesystem::path modelSourcePath;
+    std::filesystem::path tfunBaseDir;
 };
 
 std::string renderExprToPython(
@@ -120,10 +153,10 @@ std::string renderExprToPython(
         if (auto it = obsIndex.find(name); it != obsIndex.end()) {
             return "observables[" + std::to_string(it->second) + "]";
         }
-        if (name == "time") return "t";
+        if (name == "time" || name == "t") return "t";
         if (name == "_pi" || name == "pi" || name == "_PI") return "math.pi";
         if (name == "_e" || name == "e") return "math.e";
-        return name;
+        throw std::runtime_error("Python export: unresolved identifier '" + name + "'");
     }
     case Kind::Unary: {
         const auto arg = renderExprToPython(expr.args().front(), paramIndex, obsIndex, helpers);
@@ -131,7 +164,8 @@ std::string renderExprToPython(
             return "(" + expr.name() + "(" + arg + "))";
         }
         if (expr.name() == "!" || expr.name() == "~") {
-            return "(1.0 if (" + arg + ") == 0.0 else 0.0)";
+            helpers.needTruthy = true;
+            return "(0.0 if _bng_truthy(" + arg + ") else 1.0)";
         }
         return arg;
     }
@@ -149,13 +183,16 @@ std::string renderExprToPython(
             return "(1.0 if (" + lhs + ") != (" + rhs + ") else 0.0)";
         }
         if (op == "&&") {
-            return "(1.0 if ((" + lhs + ") != 0.0 and (" + rhs + ") != 0.0) else 0.0)";
+            helpers.needTruthy = true;
+            return "(1.0 if (_bng_truthy(" + lhs + ") and _bng_truthy(" + rhs + ")) else 0.0)";
         }
         if (op == "||") {
-            return "(1.0 if ((" + lhs + ") != 0.0 or (" + rhs + ") != 0.0) else 0.0)";
+            helpers.needTruthy = true;
+            return "(1.0 if (_bng_truthy(" + lhs + ") or _bng_truthy(" + rhs + ")) else 0.0)";
         }
         if (op == "^^") {
-            return "(1.0 if (((" + lhs + ") != 0.0) != ((" + rhs + ") != 0.0)) else 0.0)";
+            helpers.needTruthy = true;
+            return "(1.0 if (_bng_truthy(" + lhs + ") != _bng_truthy(" + rhs + ")) else 0.0)";
         }
         if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") {
             return "(1.0 if ((" + lhs + ") " + op + " (" + rhs + ")) else 0.0)";
@@ -172,7 +209,43 @@ std::string renderExprToPython(
             if (auto it = paramIndex.find(name); it != paramIndex.end()) {
                 return "expressions[" + std::to_string(it->second) + "]";
             }
-            if (name == "time") return "t";
+            if (name == "time" || name == "t") return "t";
+            const std::string lowerZero = toLowerAscii(name);
+            if (lowerZero == "_pi" || lowerZero == "pi") return "math.pi";
+            if (lowerZero == "_e" || lowerZero == "e") return "math.e";
+            if (lowerZero == "piecewise_undefined") return "float('nan')";
+        }
+        if (name == "if" && expr.args().size() == 3) {
+            const auto& cond = expr.args()[0];
+            const auto& thenExpr = expr.args()[1];
+            const auto& elseExpr = expr.args()[2];
+            if (cond.kind() == Kind::Binary && cond.name() == ">" &&
+                cond.args().size() == 2 &&
+                cond.args()[0].kind() == Kind::Identifier &&
+                cond.args()[0].name().rfind("__bng_sp_", 0) == 0 &&
+                cond.args()[1].kind() == Kind::Number &&
+                cond.args()[1].numberValue() == 0.0 &&
+                elseExpr.kind() == Kind::Number &&
+                elseExpr.numberValue() == 0.0 &&
+                (thenExpr.kind() == Kind::Function || thenExpr.kind() == Kind::ObservableRef) &&
+                toLowerAscii(thenExpr.name()) == "hill" &&
+                thenExpr.args().size() == 4 &&
+                thenExpr.args()[3].kind() == Kind::Identifier &&
+                thenExpr.args()[3].name() == cond.args()[0].name()) {
+                const std::string spStr = cond.args()[0].name().substr(9);
+                const std::size_t spIdx = static_cast<std::size_t>(std::stoul(spStr));
+                if (std::find(helpers.hillSubstrateSpecies.begin(),
+                              helpers.hillSubstrateSpecies.end(),
+                              spIdx) == helpers.hillSubstrateSpecies.end()) {
+                    helpers.hillSubstrateSpecies.push_back(spIdx);
+                }
+                helpers.needHill = true;
+                const auto vmax = renderExprToPython(thenExpr.args()[0], paramIndex, obsIndex, helpers);
+                const auto kh = renderExprToPython(thenExpr.args()[1], paramIndex, obsIndex, helpers);
+                const auto n = renderExprToPython(thenExpr.args()[2], paramIndex, obsIndex, helpers);
+                const auto s = renderExprToPython(thenExpr.args()[3], paramIndex, obsIndex, helpers);
+                return "_bng_hill(" + vmax + ", " + kh + ", " + n + ", " + s + ", " + spStr + ")";
+            }
         }
         std::vector<std::string> rendered;
         rendered.reserve(expr.args().size());
@@ -181,7 +254,8 @@ std::string renderExprToPython(
         }
         const std::string lowerName = toLowerAscii(name);
         if ((lowerName == "sat" || lowerName == "mm") && rendered.size() == 3) {
-            return "((" + rendered[0] + ") * (" + rendered[2] + ") / ((" + rendered[1] + ") + (" + rendered[2] + ")))";
+            helpers.needSat = true;
+            return "_bng_sat(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
         if (lowerName == "mm" && rendered.size() == 4) {
             const auto& kcat = rendered[0];
@@ -192,15 +266,31 @@ std::string renderExprToPython(
                    ")) + math.sqrt((((" + st + ") - (" + km + ") - (" + et + ")) ** 2.0) + 4.0 * (" + st + ") * (" + km + "))))";
         }
         if (lowerName == "hill" && rendered.size() == 4) {
+            helpers.needHill = true;
             const auto& vmax = rendered[0];
             const auto& kh = rendered[1];
             const auto& n = rendered[2];
             const auto& s = rendered[3];
-            return "((" + vmax + ") * ((" + s + ") ** (" + n + ")) / (((" + kh + ") ** (" + n + ")) + ((" + s + ") ** (" + n + "))))";
+            return "_bng_hill(" + vmax + ", " + kh + ", " + n + ", " + s + ")";
         }
         if (lowerName == "mratio" && rendered.size() == 3) {
             helpers.needMratio = true;
             return "_bng_mratio(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
+        }
+        if (lowerName == "quotient" && rendered.size() == 2) {
+            helpers.needQuotient = true;
+            return "_bng_quotient(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "rem" && rendered.size() == 2) {
+            helpers.needRem = true;
+            return "_bng_rem(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "arrhenius" && rendered.size() == 2) {
+            helpers.needArrhenius = true;
+            return "_bng_arrhenius(" + rendered[0] + ", " + rendered[1] + ")";
+        }
+        if (lowerName == "functionproduct" && rendered.size() == 2) {
+            return "((" + rendered[0] + ") * (" + rendered[1] + "))";
         }
         auto joinArgs = [&]() {
             std::ostringstream oss;
@@ -210,34 +300,39 @@ std::string renderExprToPython(
             }
             return oss.str();
         };
-        if (name == "if" && rendered.size() == 3) {
-            return "((" + rendered[1] + ") if ((" + rendered[0] + ") != 0.0) else (" + rendered[2] + "))";
+        if (lowerName == "if" && rendered.size() == 3) {
+            helpers.needTruthy = true;
+            return "((" + rendered[1] + ") if _bng_truthy(" + rendered[0] + ") else (" + rendered[2] + "))";
         }
-        if ((name == "ln" || name == "log") && rendered.size() == 1) {
+        if ((lowerName == "ln" || lowerName == "log") && rendered.size() == 1) {
             return "math.log(" + rendered[0] + ")";
         }
-        if (name == "ceiling" && rendered.size() == 1) {
+        if (lowerName == "ceiling" && rendered.size() == 1) {
             return "math.ceil(" + rendered[0] + ")";
         }
-        if (name == "abs" && rendered.size() == 1) {
+        if (lowerName == "abs" && rendered.size() == 1) {
             return "abs(" + rendered[0] + ")";
         }
-        if (name == "rint" && rendered.size() == 1) {
+        if (lowerName == "rint" && rendered.size() == 1) {
             return "math.floor((" + rendered[0] + ") + 0.5)";
         }
-        if (name == "sign" && rendered.size() == 1) {
-            return "(1.0 if (" + rendered[0] + ") > 0.0 else (-1.0 if (" + rendered[0] + ") < 0.0 else 0.0))";
+        if (lowerName == "sign" && rendered.size() == 1) {
+            return "(float('nan') if math.isnan(" + rendered[0] + ") else (1.0 if (" + rendered[0] +
+                   ") > 0.0 else (-1.0 if (" + rendered[0] + ") < 0.0 else 0.0)))";
         }
-        if ((name == "min" || name == "max") && !rendered.empty()) {
+        if ((lowerName == "min" || lowerName == "max") && !rendered.empty()) {
             if (rendered.size() == 1) return rendered[0];
-            return name + "(" + joinArgs() + ")";
+            return lowerName + "(" + joinArgs() + ")";
         }
-        if (name == "sum") {
+        if (lowerName == "sum") {
             if (rendered.empty()) return "0.0";
             return "sum([" + joinArgs() + "])";
         }
-        if (name == "avg" && !rendered.empty()) {
+        if (lowerName == "avg" && !rendered.empty()) {
             return "(sum([" + joinArgs() + "]) / " + std::to_string(rendered.size()) + ".0)";
+        }
+        if (lowerName == "factorial" && rendered.size() == 1) {
+            return "math.gamma((" + rendered[0] + ") + 1.0)";
         }
         static const std::set<std::string> kMathFuncs = {
             "exp", "log10", "log2", "sqrt",
@@ -245,16 +340,19 @@ std::string renderExprToPython(
             "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
             "floor", "ceil", "fabs"
         };
-        if (kMathFuncs.count(name) > 0) {
-            return "math." + name + "(" + joinArgs() + ")";
+        if (kMathFuncs.count(lowerName) > 0 && rendered.size() == 1) {
+            return "math." + lowerName + "(" + rendered[0] + ")";
         }
-        return name + "(" + joinArgs() + ")";
+        throw std::runtime_error(
+            "Python export: unsupported function '" + name + "' with " +
+            std::to_string(rendered.size()) + " argument(s)");
     }
     case Kind::TableFunction: {
         std::vector<double> loadedX;
         std::vector<double> loadedY;
         if (expr.tableXValues().empty() && !expr.tableFilePath().empty()) {
-            const auto table = TfunReader::read(expr.tableFilePath());
+            const auto table = TfunReader::readForModel(
+                expr.tableFilePath(), helpers.modelSourcePath, helpers.tfunBaseDir);
             loadedX = table.times;
             loadedY = table.values;
         }
@@ -292,8 +390,20 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
 
 std::string PythonExportWriter::write(const ast::Model& model, const engine::GeneratedNetwork& network, const Options& opts) {
     const auto rxnDelays = engine::collectConstantReactionDelays(model, network, "Python export");
+    std::vector<bool> rxnHasDelaySlot(network.reactions.size(), false);
+    for (std::size_t r = 0; r < network.reactions.size(); ++r) {
+        if (rxnDelays[r] > 0.0) {
+            rxnHasDelaySlot[r] = true;
+        } else if (network.reactions.all()[r].getDelayExpression()) {
+            const auto expandedDelay = ast::partialEvaluate(
+                *network.reactions.all()[r].getDelayExpression(), model.getFunctions());
+            if (!expandedDelay.getDependencies().empty()) {
+                rxnHasDelaySlot[r] = true;
+            }
+        }
+    }
     const bool hasDelayedRxns = std::any_of(
-        rxnDelays.begin(), rxnDelays.end(), [](double d) { return d > 0.0; });
+        rxnHasDelaySlot.begin(), rxnHasDelaySlot.end(), [](bool v) { return v; });
     requireNoEnergySemantics(model, "Python export");
     compile::requireNoNativeEvents(model, "Python export");
     std::ostringstream py;
@@ -338,7 +448,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     // ===== Imports =====
     py << "import math\n";
     py << "import numpy as np\n";
-    if (hasDelayedRxns) {
+    if (hasDelayedRxns || !opts.stiff) {
         py << "from scipy.integrate import solve_ivp\n";
     } else {
         py << "from scipy.integrate import odeint\n";
@@ -366,7 +476,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    " << std::setprecision(17) << paramValues[i] << ",";
         py << "  # " << sanitizePyComment(paramNames[i]) << "\n";
     }
-    py << "])\n\n";
+    py << "], dtype=float)\n\n";
 
     // ===== Species names and initial conditions =====
     py << "# Species names\n";
@@ -384,7 +494,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    " << std::setprecision(17) << sp.getAmount() << ",";
         py << "  # " << sanitizePyComment(sp.getSpeciesGraph().toString()) << "\n";
     }
-    py << "])\n\n";
+    py << "], dtype=float)\n\n";
 
     // ===== Observable names =====
     py << "# Observable names\n";
@@ -406,6 +516,8 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     // ===== calc_expressions, calc_observables, calc_ratelaws =====
     const auto derivedRateParams = NetWriter::buildDerivedRateParams(model, network);
     PythonExportHelpers helpers;
+    helpers.modelSourcePath = model.getSourcePath();
+    helpers.tfunBaseDir = opts.tfunBaseDir;
     std::ostringstream pyFuncs;
 
     pyFuncs << "def calc_expressions(parameters, t=0.0):\n";
@@ -454,6 +566,149 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     }
     pyFuncs << "    return expressions\n\n";
 
+    // ===== calc_species_init =====
+    // Recompute parameter-dependent seed species initial populations when the
+    // caller supplies custom parameters without an explicit species_init vector.
+    pyFuncs << "def calc_species_init(expressions):\n";
+    pyFuncs << "    \"\"\"Calculate initial species populations from expressions.\"\"\"\n";
+    pyFuncs << "    y0 = np.array(default_y0, dtype=float, copy=True)\n";
+    {
+        const compile::CompiledModel compiledModel(model);
+        std::shared_ptr<compile::BNGcoreLoweringContext> ownedLoweringContext;
+        compile::BNGcoreLoweringContext* loweringContextPtr = network.loweringContext.get();
+        if (!loweringContextPtr) {
+            ownedLoweringContext = std::make_shared<compile::BNGcoreLoweringContext>(compiledModel);
+            loweringContextPtr = ownedLoweringContext.get();
+        }
+        std::vector<ast::SpeciesGraph> normalizedSeedGraphs;
+        std::vector<std::string> normalizedSeedLabels;
+        normalizedSeedGraphs.reserve(compiledModel.seeds().size());
+        normalizedSeedLabels.reserve(compiledModel.seeds().size());
+        for (const auto& compiledSeed : compiledModel.seeds()) {
+            auto seedGraph = compile::lowerPatternToSpeciesGraph(
+                compiledSeed.pattern, *loweringContextPtr);
+            if (!compiledSeed.compartment.empty()) {
+                for (auto it = seedGraph.getGraph().begin(); it != seedGraph.getGraph().end(); ++it) {
+                    if ((*it)->in_degree() == 0 && (*it)->get_compartment().empty()) {
+                        (*it)->set_compartment(compiledSeed.compartment);
+                    }
+                }
+            }
+            normalizedSeedLabels.push_back(seedGraph.canonicalLabel());
+            normalizedSeedGraphs.push_back(std::move(seedGraph));
+        }
+
+        for (std::size_t i = 0; i < nSpecies; ++i) {
+            const auto& sp = network.species.get(i);
+            const auto speciesLabel = sp.getSpeciesGraph().canonicalLabel();
+            std::vector<std::string> renderedTerms;
+            double matchedNormalizedSum = 0.0;
+            bool hasParamDep = false;
+            bool allRenderable = true;
+            for (std::size_t sIdx = 0; sIdx < model.getSeedSpecies().size(); ++sIdx) {
+                const auto& seed = model.getSeedSpecies()[sIdx];
+                const auto& compiledSeed = compiledModel.seeds().at(sIdx);
+                if (normalizedSeedLabels[sIdx] == speciesLabel &&
+                    compiledSeed.constant == sp.isConstant() &&
+                    compiledSeed.compartment == sp.getCompartment() &&
+                    sp.getSpeciesGraph().graphIsomorphicTo(
+                        normalizedSeedGraphs[sIdx].getGraph())) {
+                    try {
+                        const double normalized = engine::NetworkGenerator::normalizeSeedAmount(
+                            compiledModel, compiledSeed);
+                        matchedNormalizedSum += normalized;
+                        const auto expanded = inlineModelFunctions(
+                            seed.getAmount(), model.getFunctions(), paramIndex, obsIndex);
+                        const auto deps = expanded.getDependencies();
+                        bool depsKnown = true;
+                        for (const auto& dep : deps) {
+                            if (paramIndex.find(dep) == paramIndex.end()) {
+                                depsKnown = false;
+                                break;
+                            }
+                        }
+                        if (!depsKnown) {
+                            allRenderable = false;
+                            break;
+                        }
+                        if (!deps.empty()) {
+                            hasParamDep = true;
+                        }
+                        std::string term = renderExprToPython(expanded, paramIndex, obsIndex, helpers);
+                        if (compiledSeed.declaredUnit.has_value()) {
+                            auto unitSeed = compiledSeed;
+                            unitSeed.evaluatedAmount = 1.0;
+                            const double unitScale = engine::NetworkGenerator::normalizeSeedAmount(
+                                compiledModel, unitSeed);
+                            std::string scaleExpr;
+                            const auto& unit = *compiledSeed.declaredUnit;
+                            if (unit.dimension.length < 0 && unit.dimension.length >= -3 &&
+                                unit.dimension.substance == 1 && unit.dimension.time == 0 &&
+                                compiledSeed.compartmentId.has_value()) {
+                                const auto compIdx = compiledSeed.compartmentId->value();
+                                const auto& comp = compiledModel.compartments()[compIdx];
+                                if (comp.volume != 0.0 && compIdx < model.getCompartments().size()) {
+                                    const auto& astComp = model.getCompartments()[compIdx];
+                                    if (astComp.getVolumeExpression().has_value()) {
+                                        const auto expandedVol = inlineModelFunctions(
+                                            *astComp.getVolumeExpression(),
+                                            model.getFunctions(),
+                                            paramIndex,
+                                            obsIndex);
+                                        const auto volDeps = expandedVol.getDependencies();
+                                        bool volDepsKnown = true;
+                                        for (const auto& dep : volDeps) {
+                                            if (paramIndex.find(dep) == paramIndex.end()) {
+                                                volDepsKnown = false;
+                                                break;
+                                            }
+                                        }
+                                        if (volDepsKnown && !volDeps.empty()) {
+                                            hasParamDep = true;
+                                            const double perUnitVol = unitScale / comp.volume;
+                                            const std::string volPy = renderExprToPython(
+                                                expandedVol, paramIndex, obsIndex, helpers);
+                                            if (std::abs(perUnitVol - 1.0) > 1e-12) {
+                                                std::ostringstream perVolSs;
+                                                perVolSs << std::setprecision(17) << perUnitVol;
+                                                scaleExpr = "(" + volPy + " * " + perVolSs.str() + ")";
+                                            } else {
+                                                scaleExpr = "(" + volPy + ")";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (scaleExpr.empty() && std::abs(unitScale - 1.0) > 1e-12) {
+                                std::ostringstream scaleSs;
+                                scaleSs << std::setprecision(17) << unitScale;
+                                scaleExpr = scaleSs.str();
+                            }
+                            if (!scaleExpr.empty()) {
+                                term = "(" + term + " * " + scaleExpr + ")";
+                            }
+                        }
+                        renderedTerms.push_back(std::move(term));
+                    } catch (const std::exception&) {
+                        allRenderable = false;
+                        break;
+                    }
+                }
+            }
+            if (allRenderable && hasParamDep && !renderedTerms.empty() &&
+                std::abs(sp.getAmount() - matchedNormalizedSum) <=
+                    1e-12 * std::max(1.0, std::abs(sp.getAmount()))) {
+                pyFuncs << "    y0[" << i << "] = ";
+                for (std::size_t tIdx = 0; tIdx < renderedTerms.size(); ++tIdx) {
+                    if (tIdx > 0) pyFuncs << " + ";
+                    pyFuncs << renderedTerms[tIdx];
+                }
+                pyFuncs << "  # " << sanitizePyComment(sp.getSpeciesGraph().toString()) << "\n";
+            }
+        }
+    }
+    pyFuncs << "    return y0\n\n";
+
     // ===== calc_observables =====
     pyFuncs << "def calc_observables(species, expressions):\n";
     pyFuncs << "    \"\"\"Calculate observables from species concentrations.\"\"\"\n";
@@ -497,11 +752,23 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
             compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
             absoluteFlux;
         double statFactor = totalRate ? 1.0 : rxn.getFactor();
+        std::optional<ast::Expression> dynUnitExpr;
         if (!totalRate && !absoluteFlux) {
-            if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
-                unitFactor.has_value()) {
-                statFactor *= *unitFactor;
+            dynUnitExpr = NetWriter::dynamicUnitConversionExpression(rxn, model, network);
+            if (!dynUnitExpr.has_value()) {
+                if (const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
+                    unitFactor.has_value()) {
+                    statFactor *= *unitFactor;
+                }
             }
+        }
+        std::string dynUnitRef;
+        if (dynUnitExpr.has_value()) {
+            const auto expandedUnit = ast::partialEvaluate(
+                inlineModelFunctions(*dynUnitExpr, model.getFunctions(), paramIndex, obsIndex),
+                model.getFunctions());
+            dynUnitRef = wrapIfNeeded(
+                renderExprToPython(expandedUnit, paramIndex, obsIndex, helpers));
         }
 
         bool consumedReactants = false;
@@ -542,6 +809,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
                 const std::string rateRef = renderExprToPython(expanded, paramIndex, obsIndex, helpers);
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -563,9 +831,15 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
                 double combined = statFactor * rateVal;
                 pyFuncs << std::setprecision(17) << combined;
             } else {
-                std::string rateRef = convertRateToPython(cleanRate, paramNames);
+                const auto paramIt = paramIndex.find(cleanRate);
+                if (paramIt == paramIndex.end()) {
+                    throw std::runtime_error(
+                        "Python export: unresolved reaction rate expression '" + cleanRate + "'");
+                }
+                const std::string rateRef = "expressions[" + std::to_string(paramIt->second) + "]";
                 const bool willMultiply =
                     (std::abs(statFactor - 1.0) > 1e-12) ||
+                    !dynUnitRef.empty() ||
                     (!absoluteFlux && !consumedReactants && !rxn.getReactants().empty());
                 const std::string safeRef = willMultiply ? wrapIfNeeded(rateRef) : rateRef;
                 if (std::abs(statFactor - 1.0) > 1e-12) {
@@ -574,6 +848,10 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
                     pyFuncs << safeRef;
                 }
             }
+        }
+
+        if (!dynUnitRef.empty()) {
+            pyFuncs << "*" << dynUnitRef;
         }
 
         // Multiply by reactant concentrations (unless absoluteFlux or special rate law already includes them)
@@ -587,6 +865,112 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     }
     pyFuncs << "    return ratelaws\n\n";
 
+    if (helpers.needHill) {
+        if (!hasDelayedRxns && opts.stiff && !helpers.hillSubstrateSpecies.empty()) {
+            py << "from scipy.integrate import solve_ivp\n\n";
+        }
+        py << "_HILL_SUBSTRATE_SPECIES = (";
+        for (std::size_t i = 0; i < helpers.hillSubstrateSpecies.size(); ++i) {
+            py << helpers.hillSubstrateSpecies[i] << ",";
+        }
+        py << ")\n"
+           << "_hill_mode_active = False\n"
+           << "_hill_exhausted = set()\n\n"
+           << "def _bng_hill(vmax, kh, n, s, sp_idx=-1):\n"
+           << "    if math.isnan(vmax) or math.isnan(kh) or math.isnan(n) or math.isnan(s):\n"
+           << "        return float('nan')\n"
+           << "    if sp_idx >= 0 and _hill_mode_active:\n"
+           << "        if sp_idx in _hill_exhausted:\n"
+           << "            return 0.0\n"
+           << "        if s <= 0.0:\n"
+           << "            if n < 0.0:\n"
+           << "                return vmax\n"
+           << "            if n == 0.0:\n"
+           << "                return 0.5 * vmax\n"
+           << "            return 0.0\n"
+           << "    elif s <= 0.0:\n"
+           << "        return 0.0\n"
+           << "    if kh > 0.0:\n"
+           << "        if n == 0.0:\n"
+           << "            return 0.5 * vmax\n"
+           << "        u = n * (math.log(s) - math.log(kh))\n"
+           << "        if u >= 0.0:\n"
+           << "            return vmax / (1.0 + math.exp(-u))\n"
+           << "        e = math.exp(u)\n"
+           << "        return vmax * (e / (1.0 + e))\n"
+           << "    if kh == 0.0:\n"
+           << "        if n > 0.0:\n"
+           << "            return vmax\n"
+           << "        if n == 0.0:\n"
+           << "            return 0.5 * vmax\n"
+           << "        return 0.0\n"
+           << "    if not math.isfinite(n) or n != math.floor(n):\n"
+           << "        return float('nan')\n"
+           << "    try:\n"
+           << "        sn = math.pow(s, n)\n"
+           << "        khn = math.pow(kh, n)\n"
+           << "    except OverflowError:\n"
+           << "        if abs(s) > abs(kh):\n"
+           << "            return vmax if n > 0.0 else 0.0\n"
+           << "        if abs(s) < abs(kh):\n"
+           << "            return 0.0 if n > 0.0 else vmax\n"
+           << "        return float('nan')\n"
+           << "    den = khn + sn\n"
+           << "    return (vmax * sn / den) if den != 0.0 else 0.0\n\n";
+    }
+
+    if (helpers.needTruthy) {
+        py << "def _bng_truthy(v):\n"
+           << "    return (v != 0.0) and (not math.isnan(v))\n\n";
+    }
+    if (helpers.needSat) {
+        py << "def _bng_sat(vmax, km, s):\n"
+           << "    if math.isnan(vmax) or math.isnan(km) or math.isnan(s):\n"
+           << "        return float('nan')\n"
+           << "    if km >= 0.0 and s <= 0.0:\n"
+           << "        return 0.0\n"
+           << "    denom = km + s\n"
+           << "    return (vmax * s / denom) if denom != 0.0 else 0.0\n\n";
+    }
+    if (helpers.needQuotient) {
+        py << "def _bng_quotient(a, b):\n"
+           << "    if not math.isfinite(a) or math.isnan(b) or b == 0.0:\n"
+           << "        return float('nan')\n"
+           << "    if math.isinf(b) or a == 0.0:\n"
+           << "        return 0.0\n"
+           << "    dividend = abs(a)\n"
+           << "    divisor = abs(b)\n"
+           << "    raw = dividend / divisor\n"
+           << "    q = float(math.trunc(raw)) if math.isfinite(raw) else raw\n"
+           << "    if math.isfinite(q) and q != 0.0:\n"
+           << "        if q <= float(1 << 53):\n"
+           << "            odd = math.fmod(dividend, 2.0 * divisor) >= divisor\n"
+           << "            if odd != (math.fmod(q, 2.0) != 0.0):\n"
+           << "                q -= 1.0\n"
+           << "        else:\n"
+           << "            _, exp_q = math.frexp(q)\n"
+           << "            shift = exp_q - 53\n"
+           << "            step = math.ldexp(1.0, shift)\n"
+           << "            if math.fmod(q / step, 2.0) != 0.0:\n"
+           << "                stride = math.ldexp(divisor, shift)\n"
+           << "                offset = math.fmod(dividend, 2.0 * stride) - 0.5 * stride\n"
+           << "                if 0.0 <= offset < divisor:\n"
+           << "                    q -= step\n"
+           << "    same_sign = (math.copysign(1.0, a) == math.copysign(1.0, b))\n"
+           << "    return q if (q == 0.0 or same_sign) else -q\n\n";
+    }
+    if (helpers.needRem) {
+        py << "def _bng_rem(a, b):\n"
+           << "    if not math.isfinite(a) or not math.isfinite(b) or b == 0.0:\n"
+           << "        return float('nan')\n"
+           << "    return math.fmod(a, b)\n\n";
+    }
+    if (helpers.needArrhenius) {
+        py << "def _bng_arrhenius(phi, ea):\n"
+           << "    if math.isnan(phi):\n"
+           << "        return float('nan')\n"
+           << "    return math.exp(-ea)\n\n";
+    }
     if (helpers.needMratio) {
         py << "def _bng_mratio(a, b, z):\n"
            << "    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(z)):\n"
@@ -660,7 +1044,7 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         std::vector<int> rxnLagIdx(nRxns, -1);
         std::map<std::string, int> lagExprMap;
         for (std::size_t r = 0; r < nRxns; ++r) {
-            if (rxnDelays[r] > 0.0) {
+            if (rxnHasDelaySlot[r]) {
                 const auto& rxn = network.reactions.all()[r];
                 std::string exprPy;
                 if (rxn.getDelayExpression()) {
@@ -721,11 +1105,14 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    delayed_ratelaws = []\n";
         py << "    for lag, is_active in zip(lags, active_lags):\n";
         py << "        if is_active:\n";
-        py << "            t_del = t - lag\n";
-        py << "            expr_del = calc_expressions(parameters, t_del)\n";
-        py << "            y_del = history_fn(t_del)\n";
-        py << "            obs_del = calc_observables(y_del, expr_del)\n";
-        py << "            delayed_ratelaws.append(calc_ratelaws(y_del, expr_del, obs_del, t_del))\n";
+        py << "            if lag <= 0.0:\n";
+        py << "                delayed_ratelaws.append(ratelaws)\n";
+        py << "            else:\n";
+        py << "                t_del = t - lag\n";
+        py << "                expr_del = calc_expressions(parameters, t_del)\n";
+        py << "                y_del = history_fn(t_del)\n";
+        py << "                obs_del = calc_observables(y_del, expr_del)\n";
+        py << "                delayed_ratelaws.append(calc_ratelaws(y_del, expr_del, obs_del, t_del))\n";
         py << "        else:\n";
         py << "            delayed_ratelaws.append(np.zeros(N_REACTIONS))\n";
         py << "\n";
@@ -797,15 +1184,15 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    if timepoints is None:\n";
         py << "        timepoints = np.linspace(" << opts.tStart << ", " << opts.tEnd << ", " << (opts.nSteps + 1) << ")\n";
         py << "    timepoints = np.asarray(timepoints, dtype=float)\n";
-        py << "    if species_init is None:\n";
-        py << "        species_init = default_y0.copy()\n";
-        py << "    else:\n";
-        py << "        species_init = np.asarray(species_init, dtype=float).copy()\n";
         py << "    if parameters is None:\n";
         py << "        parameters = default_parameters.copy()\n";
         py << "    else:\n";
-        py << "        parameters = np.asarray(parameters, dtype=float).copy()\n\n";
-        py << "    expressions = calc_expressions(parameters)\n";
+        py << "        parameters = np.asarray(parameters, dtype=float).copy()\n";
+        py << "    expressions = calc_expressions(parameters, float(timepoints[0]))\n";
+        py << "    if species_init is None:\n";
+        py << "        species_init = calc_species_init(expressions)\n";
+        py << "    else:\n";
+        py << "        species_init = np.asarray(species_init, dtype=float).copy()\n\n";
         py << "    lags = calc_lags(expressions)\n";
         py << "    if not np.all(np.isfinite(lags)) or np.any(lags < 0.0):\n";
         py << "        raise ValueError('Delayed reaction times must be finite and nonnegative')\n\n";
@@ -833,6 +1220,9 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "                dense_output=True,\n";
         py << "                atol=" << std::scientific << opts.atol << ",\n";
         py << "                rtol=" << opts.rtol << ",\n";
+        if (opts.maxStep > 0.0) {
+            py << "                max_step=" << opts.maxStep << ",\n";
+        }
         py << std::defaultfloat;
         py << "            )\n";
         py << "            if not sol.success:\n";
@@ -907,20 +1297,124 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
         py << "    \"\"\"Run ODE simulation and return (timepoints, species_out, observables_out).\"\"\"\n";
         py << "    if timepoints is None:\n";
         py << "        timepoints = np.linspace(" << opts.tStart << ", " << opts.tEnd << ", " << (opts.nSteps + 1) << ")\n";
-        py << "    if species_init is None:\n";
-        py << "        species_init = default_y0.copy()\n";
+        py << "    timepoints = np.asarray(timepoints, dtype=float)\n";
         py << "    if parameters is None:\n";
         py << "        parameters = default_parameters.copy()\n";
+        py << "    else:\n";
+        py << "        parameters = np.asarray(parameters, dtype=float).copy()\n";
+        py << "    if species_init is None:\n";
+        py << "        species_init = calc_species_init(calc_expressions(parameters, float(timepoints[0])))\n";
+        py << "    else:\n";
+        py << "        species_init = np.asarray(species_init, dtype=float).copy()\n";
         py << "\n";
         py << "    # Integrate ODEs\n";
-        py << "    species_out = odeint(dydt, species_init, timepoints, args=(parameters,),\n";
-        py << "                        atol=" << std::scientific << opts.atol << ", rtol=" << opts.rtol << ")\n";
-        py << std::defaultfloat;
+        if (!helpers.hillSubstrateSpecies.empty()) {
+            const std::string ivpMethod = opts.stiff ? "BDF" : "RK45";
+            py << "    global _hill_mode_active, _hill_exhausted\n";
+            py << "    species_out = np.zeros((len(timepoints), N_SPECIES))\n";
+            py << "    if len(timepoints) > 0:\n";
+            py << "        species_out[0, :] = species_init\n";
+            py << "    t_curr = float(timepoints[0]) if len(timepoints) > 0 else 0.0\n";
+            py << "    y_curr = species_init.copy()\n";
+            py << "    _hill_exhausted = {sp for sp in _HILL_SUBSTRATE_SPECIES if y_curr[sp] <= 0.0}\n";
+            py << "    _hill_mode_active = True\n";
+            py << "    try:\n";
+            py << "        idx = 1\n";
+            py << "        n_times = len(timepoints)\n";
+            py << "        t_end_seg = float(timepoints[-1]) if n_times > 0 else t_curr\n";
+            py << "        while idx < n_times:\n";
+            py << "            active_events = []\n";
+            py << "            active_sp = []\n";
+            py << "            for sp in _HILL_SUBSTRATE_SPECIES:\n";
+            py << "                if sp not in _hill_exhausted:\n";
+            py << "                    def _ev(t, y, _sp=sp):\n";
+            py << "                        return y[_sp]\n";
+            py << "                    _ev.terminal = True\n";
+            py << "                    _ev.direction = -1\n";
+            py << "                    active_events.append(_ev)\n";
+            py << "                    active_sp.append(sp)\n";
+            py << "            sol = solve_ivp(\n";
+            py << "                lambda t, y: dydt(y, t, parameters),\n";
+            py << "                (t_curr, t_end_seg),\n";
+            py << "                y_curr,\n";
+            py << "                method='" << ivpMethod << "',\n";
+            py << "                t_eval=timepoints[idx:],\n";
+            py << "                events=active_events if active_events else None,\n";
+            py << "                atol=" << std::scientific << opts.atol << ",\n";
+            py << "                rtol=" << opts.rtol << ",\n";
+            if (opts.maxStep > 0.0) {
+                py << "                max_step=" << opts.maxStep << ",\n";
+            }
+            py << std::defaultfloat;
+            py << "            )\n";
+            py << "            if not sol.success:\n";
+            py << "                raise RuntimeError(f'ODE integration failed: {sol.message}')\n";
+            py << "            n_got = sol.y.shape[1]\n";
+            py << "            if n_got > 0:\n";
+            py << "                species_out[idx:idx + n_got, :] = sol.y.T\n";
+            py << "                idx += n_got\n";
+            py << "            if sol.status == 1 and idx < n_times:\n";
+            py << "                t_ev = None\n";
+            py << "                y_ev = None\n";
+            py << "                for ev_i, sp in enumerate(active_sp):\n";
+            py << "                    if len(sol.t_events[ev_i]) > 0:\n";
+            py << "                        t_cand = float(sol.t_events[ev_i][0])\n";
+            py << "                        if t_ev is None or t_cand < t_ev:\n";
+            py << "                            t_ev = t_cand\n";
+            py << "                            y_ev = sol.y_events[ev_i][0].copy()\n";
+            py << "                if t_ev is None or y_ev is None:\n";
+            py << "                    raise RuntimeError('ODE integration failed: unexpected terminal event')\n";
+            py << "                ev_tol = 1e-12 * max(1.0, abs(t_ev))\n";
+            py << "                for ev_i, sp in enumerate(active_sp):\n";
+            py << "                    if (len(sol.t_events[ev_i]) > 0 and abs(float(sol.t_events[ev_i][0]) - t_ev) <= ev_tol) or y_ev[sp] <= 0.0:\n";
+            py << "                        y_ev[sp] = 0.0\n";
+            py << "                        _hill_exhausted.add(sp)\n";
+            py << "                t_curr = t_ev\n";
+            py << "                y_curr = y_ev\n";
+            py << "                while idx < n_times and float(timepoints[idx]) <= t_curr:\n";
+            py << "                    species_out[idx, :] = y_curr\n";
+            py << "                    idx += 1\n";
+            py << "            else:\n";
+            py << "                break\n";
+            py << "    finally:\n";
+            py << "        _hill_mode_active = False\n";
+            py << "        _hill_exhausted = set()\n";
+        } else if (!opts.stiff) {
+            py << "    sol = solve_ivp(\n";
+            py << "        lambda t, y: dydt(y, t, parameters),\n";
+            py << "        (float(timepoints[0]), float(timepoints[-1])),\n";
+            py << "        species_init,\n";
+            py << "        method='RK45',\n";
+            py << "        t_eval=timepoints,\n";
+            py << "        atol=" << std::scientific << opts.atol << ",\n";
+            py << "        rtol=" << opts.rtol << ",\n";
+            if (opts.maxStep > 0.0) {
+                py << "        max_step=" << opts.maxStep << ",\n";
+            }
+            py << std::defaultfloat;
+            py << "    )\n";
+            py << "    if not sol.success:\n";
+            py << "        raise RuntimeError(f'ODE integration failed: {sol.message}')\n";
+            py << "    species_out = sol.y.T\n";
+        } else {
+            py << "    species_out, infodict = odeint(dydt, species_init, timepoints, args=(parameters,),\n";
+            py << "                        atol=" << std::scientific << opts.atol << ", rtol=" << opts.rtol;
+            if (opts.maxStep > 0.0) {
+                py << ", hmax=" << opts.maxStep;
+            }
+            if (opts.maxNumSteps > 0) {
+                py << ", mxstep=" << opts.maxNumSteps;
+            }
+            py << ", full_output=True)\n";
+            py << std::defaultfloat;
+            py << "    if infodict.get('message', '') != 'Integration successful.':\n";
+            py << "        raise RuntimeError(f\"ODE integration failed: {infodict.get('message', 'unknown error')}\")\n";
+        }
         py << "\n";
         py << "    # Calculate observables at each timepoint\n";
-        py << "    expressions = calc_expressions(parameters)\n";
         py << "    observables_out = np.zeros((len(timepoints), N_OBSERVABLES))\n";
         py << "    for i in range(len(timepoints)):\n";
+        py << "        expressions = calc_expressions(parameters, float(timepoints[i]))\n";
         py << "        observables_out[i, :] = calc_observables(species_out[i, :], expressions)\n";
         py << "\n";
         py << "    return timepoints, species_out, observables_out\n\n";
@@ -940,12 +1434,13 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
     py << "    timepoints_sim, species_out, observables_out = simulate(timepoints)\n";
     py << "\n";
     py << "    # Write .cdat file (time + species concentrations)\n";
-    if (modelName.empty()) {
+    const std::string safeModelStem = sanitizeOutputStem(modelName);
+    if (safeModelStem.empty()) {
         py << "    model_name = os.path.splitext(os.path.basename(__file__))[0]\n";
         py << "    if model_name.endswith('_pyode'):\n";
         py << "        model_name = model_name[:-len('_pyode')]\n";
     } else {
-        py << "    model_name = '" << escapePyString(modelName) << "'\n";
+        py << "    model_name = '" << escapePyString(safeModelStem) << "'\n";
     }
     py << "    cdat_path = model_name + '.cdat'\n";
     py << "    with open(cdat_path, 'w') as f:\n";

@@ -6,6 +6,10 @@
 
 #include "ast/Model.hpp"
 
+namespace bng::actions {
+class ActionSession;
+}
+
 namespace bng::console {
 
 /**
@@ -32,10 +36,14 @@ public:
      *              Ownership is taken; the pointer may be replaced on "load".
      * @param sourcePath Optional source path for output file naming
      * @param verbose Enable verbose output
+     * @param outputDirectory Optional output directory (--outdir)
+     * @param allowExternalReads Allow reading input files outside model directory
      */
     static void run(std::unique_ptr<ast::Model> model,
                     const std::filesystem::path& sourcePath,
-                    bool verbose = false);
+                    bool verbose = false,
+                    const std::filesystem::path& outputDirectory = {},
+                    bool allowExternalReads = false);
 
 private:
     static void printHelp();
@@ -46,7 +54,11 @@ private:
 
     static bool handleCommand(const std::string& line,
                               std::unique_ptr<ast::Model>& model,
-                              const std::filesystem::path& sourcePath, bool verbose);
+                              std::filesystem::path& sourcePath,
+                              actions::ActionSession& session,
+                              bool verbose,
+                              const std::filesystem::path& outputDirectory,
+                              bool allowExternalReads);
 };
 
 } // namespace bng::console

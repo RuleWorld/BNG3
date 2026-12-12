@@ -29,7 +29,7 @@ struct LegacyNetworkRuleHooks {
     std::function<bool(std::size_t, const ast::SpeciesGraph&)> reactantFilter;
     std::function<bool(const std::vector<ast::SpeciesGraph>&)> productFilter;
     std::function<std::string(std::size_t, std::size_t, const BNGcore::Node*,
-                              const BNGcore::PatternGraph&)> localRateFingerprint;
+                              const ast::SpeciesGraph&)> localRateFingerprint;
   std::function<std::string(std::size_t, std::size_t, const BNGcore::Node *,
                             const BNGcore::PatternGraph &)>
       productScopeMatchSignature;

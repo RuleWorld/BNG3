@@ -9,7 +9,9 @@
 
 #include "CompiledModel.hpp"
 #include "CompiledRateLaw.hpp"
+#include "UnitAnalysis.hpp"
 #include "ast/Expression.hpp"
+#include "ast/ExpressionBuiltins.hpp"
 #include "ast/Model.hpp"
 #include "energy/DrivenEnergy.hpp"
 
@@ -180,8 +182,21 @@ std::optional<double> evaluateStaticRateExpression(
         if (!expression.binaryOp.has_value() || expression.arguments.size() != 2)
             return std::nullopt;
         const auto lhs = evaluateStaticRateExpression(model, expression.arguments[0]);
+        if (!lhs.has_value()) return std::nullopt;
+        if (*expression.binaryOp == BinaryOp::LogicalAnd) {
+            if (*lhs == 0.0) return 0.0;
+            const auto rhs = evaluateStaticRateExpression(model, expression.arguments[1]);
+            if (!rhs.has_value()) return std::nullopt;
+            return *rhs != 0.0 ? 1.0 : 0.0;
+        }
+        if (*expression.binaryOp == BinaryOp::LogicalOr) {
+            if (*lhs != 0.0) return 1.0;
+            const auto rhs = evaluateStaticRateExpression(model, expression.arguments[1]);
+            if (!rhs.has_value()) return std::nullopt;
+            return *rhs != 0.0 ? 1.0 : 0.0;
+        }
         const auto rhs = evaluateStaticRateExpression(model, expression.arguments[1]);
-        if (!lhs.has_value() || !rhs.has_value()) return std::nullopt;
+        if (!rhs.has_value()) return std::nullopt;
         double out = 0.0;
         switch (*expression.binaryOp) {
         case BinaryOp::Add: out = *lhs + *rhs; break;
@@ -211,6 +226,13 @@ std::optional<double> evaluateStaticRateExpression(
     }
     case Kind::BuiltinCall: {
         if (!expression.builtin.has_value()) return std::nullopt;
+        if (*expression.builtin == BuiltinFunction::If) {
+            if (expression.arguments.size() != 3) return std::nullopt;
+            const auto cond = evaluateStaticRateExpression(model, expression.arguments[0]);
+            if (!cond.has_value()) return std::nullopt;
+            return evaluateStaticRateExpression(
+                model, expression.arguments[*cond != 0.0 ? 1 : 2]);
+        }
         std::vector<double> args;
         args.reserve(expression.arguments.size());
         for (const auto& argument : expression.arguments) {
@@ -238,6 +260,10 @@ std::optional<double> evaluateStaticRateExpression(
             case BuiltinFunction::Ceil: out = std::ceil(args[0]); break;
             default: return std::nullopt;
             }
+        } else if (*expression.builtin == BuiltinFunction::Quotient && args.size() == 2) {
+            out = ast::builtins::evaluateQuotient(args[0], args[1]);
+        } else if (*expression.builtin == BuiltinFunction::Rem && args.size() == 2) {
+            out = ast::builtins::evaluateRemainder(args[0], args[1]);
         } else if (*expression.builtin == BuiltinFunction::Min && !args.empty()) {
             out = *std::min_element(args.begin(), args.end());
         } else if (*expression.builtin == BuiltinFunction::Max && !args.empty()) {
@@ -282,16 +308,9 @@ std::optional<std::string> nfSimPhysicalUnitBridgeRejection(
     if (const auto rejection = invalidTimeBasisRejection(model)) return rejection;
 
     units::ConversionContext baseContext;
-    if (const auto option = model.metadata().options.find("NumberPerQuantityUnit");
-        option != model.metadata().options.end()) {
-        try {
-            std::size_t consumed = 0;
-            const double value = std::stod(option->second, &consumed);
-            if (consumed == option->second.size() && std::isfinite(value) && value > 0.0)
-                baseContext.numberPerQuantityUnit = value;
-        } catch (...) {
-            // Conversion will fail closed if this bridge is needed.
-        }
+    if (const auto resolvedNpq = resolveNumberPerQuantityUnit(model);
+        resolvedNpq.has_value()) {
+        baseContext.numberPerQuantityUnit = *resolvedNpq;
     }
 
     const auto validStaticVolume = [&](CompartmentId id) {
@@ -699,10 +718,16 @@ CapabilityReport capabilitiesFor(const ast::Model& model, BackendKind backend,
         // A driving reservoir only has meaning for an Arrhenius rate law: it
         // shifts dG, and a plain rate constant has no dG to shift. Treating it
         // as a no-op would silently discard the user's thermodynamics.
-        for (const auto& rule : model.getReactionRules()) {
+        for (std::size_t idx = 0; idx < model.getReactionRules().size(); ++idx) {
+            const auto& rule = model.getReactionRules()[idx];
             if (!rule.hasDrivingWork()) continue;
-            const bool arrhenius =
+            bool arrhenius =
                 !rule.getRates().empty() && isArrheniusRateLaw(rule.getRates().front());
+            if (!arrhenius && semanticModel != nullptr && idx < semanticModel->rules().size()) {
+                const auto& compiledRule = semanticModel->rules()[idx];
+                arrhenius = compiledRule.forward().rateLaw.has_value() &&
+                            compiledRule.forward().rateLaw->kind == RateLawKind::ArrheniusEnergy;
+            }
             if (!arrhenius) {
                 addUnsupported(report, Feature::DrivenReservoirs,
                                backend == BackendKind::NFsim ? "NFsim" : "the network compiler",

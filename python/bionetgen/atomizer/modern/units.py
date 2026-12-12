@@ -10,16 +10,28 @@ from __future__ import annotations
 
 import math
 import re
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, DecimalException, localcontext
 from typing import Any, Dict, Iterable, Mapping, Optional
 
-from .types import SBMLModel, standardize_name
+from .types import SBMLModel, is_ghost_empty_set, standardize_name
 
 # The number of significant digits used while a scaled value is computed.
 # A double carries at most seventeen, and a conversion factor adds a handful
 # more, so this is enough to round the product to the nearest double exactly
 # once.
 _SCALING_PRECISION = 60
+
+_MULTI_SUM_TOKEN = re.compile(r"__SBML_MULTI_SUM__([A-Za-z_][A-Za-z0-9_]*)__")
+_MULTI_SUMREF_TOKEN = re.compile(
+    r"__SBML_MULTI_SUMREF__([A-Za-z_][A-Za-z0-9_]*)__([A-Za-z_][A-Za-z0-9_]*)__"
+)
+_MULTI_NUMERIC_TOKEN = re.compile(r"__SBML_MULTI_NUMERIC__([A-Za-z_][A-Za-z0-9_]*)__")
+_MULTI_NUMREF_TOKEN = re.compile(
+    r"__SBML_MULTI_NUMREF__([A-Za-z_][A-Za-z0-9_]*)__([A-Za-z_][A-Za-z0-9_]*)__"
+)
+_MULTI_SREF_TOKEN = re.compile(
+    r"__SBML_MULTI_SREF__([A-Za-z_][A-Za-z0-9_]*)__([A-Za-z_][A-Za-z0-9_]*)__"
+)
 
 
 def _term_value(term: Any, key: str, index: int, default: float) -> float:
@@ -71,8 +83,12 @@ def decimal_conversion_factor(terms: Iterable[Any]) -> Optional[Decimal]:
 
     factor = Decimal(1)
     for term in terms:
-        scale = int(_term_value(term, "scale", 1, 0.0))
-        exponent = int(_term_value(term, "exponent", 2, 1.0))
+        scale_val = _term_value(term, "scale", 1, 0.0)
+        exponent_val = _term_value(term, "exponent", 2, 1.0)
+        if not scale_val.is_integer() or not exponent_val.is_integer():
+            return None
+        scale = int(scale_val)
+        exponent = int(exponent_val)
         multiplier = _term_value(term, "multiplier", 3, 1.0)
         if multiplier < 0:
             return None
@@ -81,7 +97,7 @@ def decimal_conversion_factor(terms: Iterable[Any]) -> Optional[Decimal]:
             factor *= (
                 base**exponent if exponent >= 0 else Decimal(1) / base ** (-exponent)
             )
-        except (InvalidOperation, OverflowError, ValueError, ZeroDivisionError):
+        except (DecimalException, OverflowError, ValueError, ZeroDivisionError):
             return None
     if not factor.is_finite() or factor == 0:
         return None
@@ -133,7 +149,7 @@ def scaled_value(
         with localcontext() as context:
             context.prec = _SCALING_PRECISION
             return float(Decimal(value) * factor)
-    except (InvalidOperation, OverflowError, ValueError):
+    except (DecimalException, OverflowError, ValueError):
         return value * fallback
 
 
@@ -241,7 +257,7 @@ def _source_coordinate_expression(
                 actual_text = " ".join(actuals)
                 if any(
                     re.search(
-                        rf"(?<![A-Za-z0-9_.$]){re.escape(symbol)}(?![A-Za-z0-9_])",
+                        rf"(?<![A-Za-z0-9_.$]){re.escape(symbol)}(?![A-Za-z0-9_])(?!\s*\()",
                         actual_text,
                     )
                     for symbol in factors
@@ -257,7 +273,7 @@ def _source_coordinate_expression(
         pattern = re.compile(
             r"(?<![A-Za-z0-9_.$])(?:"
             + "|".join(re.escape(symbol) for symbol in identifiers)
-            + r")(?![A-Za-z0-9_])"
+            + r")(?![A-Za-z0-9_])(?!\s*\()"
         )
 
         def source_coordinate(match: re.Match[str]) -> str:
@@ -468,26 +484,67 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
                 )
             )
 
+    def _coordinate_factor(symbol: str) -> float:
+        if not symbol:
+            return 1.0
+        if symbol in coordinate_factors:
+            return coordinate_factors[symbol]
+        return coordinate_factors.get(standardize_name(symbol), 1.0)
+
+    dynamic_sref_ids: set[str] = set()
+    for initial_assignment in getattr(model, "initial_assignments", ()) or ():
+        if getattr(initial_assignment, "symbol", None):
+            dynamic_sref_ids.add(str(initial_assignment.symbol))
+    for rule in getattr(model, "rules", ()) or ():
+        if getattr(rule, "variable", None):
+            dynamic_sref_ids.add(str(rule.variable))
+    for event in getattr(model, "events", ()) or ():
+        for assignment in getattr(event, "assignments", ()) or ():
+            variable = (
+                assignment.get("variable")
+                if isinstance(assignment, Mapping)
+                else getattr(assignment, "variable", None)
+            )
+            if variable:
+                dynamic_sref_ids.add(str(variable))
+
+    def _is_dynamic_stoich_reference(reference: Any) -> bool:
+        if bool(getattr(reference, "variable_stoichiometry", False)):
+            return True
+        if bool(getattr(reference, "stoichiometry_math", "")):
+            return True
+        if not bool(getattr(reference, "constant", True)):
+            return True
+        ref_id = getattr(reference, "id", None)
+        if ref_id and str(ref_id) in dynamic_sref_ids:
+            return True
+        return False
+
     reaction_rate_factors: Dict[str, float] = {}
     for reaction_id, reaction in model.reactions.items():
         participants: Dict[str, float] = {}
         net_stoichiometry: Dict[str, float] = {}
+        dynamic_stoich_species: set[str] = set()
         for reference in reaction.reactants:
             species_id = str(reference.species)
-            if species_id == "EmptySet":
+            if is_ghost_empty_set(species_id, model):
                 continue
             net_stoichiometry[species_id] = net_stoichiometry.get(
                 species_id, 0
             ) - float(reference.stoichiometry)
+            if _is_dynamic_stoich_reference(reference):
+                dynamic_stoich_species.add(species_id)
         for reference in reaction.products:
             species_id = str(reference.species)
-            if species_id == "EmptySet":
+            if is_ghost_empty_set(species_id, model):
                 continue
             net_stoichiometry[species_id] = net_stoichiometry.get(
                 species_id, 0
             ) + float(reference.stoichiometry)
+            if _is_dynamic_stoich_reference(reference):
+                dynamic_stoich_species.add(species_id)
         for species_id, coefficient in net_stoichiometry.items():
-            if coefficient == 0:
+            if coefficient == 0 and species_id not in dynamic_stoich_species:
                 continue
             species = model.species.get(species_id)
             if species is None or species.boundary_condition or species.constant:
@@ -495,8 +552,8 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
             conversion_factor_id = (
                 getattr(species, "conversion_factor", None) or model.conversion_factor
             )
-            conversion_factor_scale = coordinate_factors.get(
-                str(conversion_factor_id), 1.0
+            conversion_factor_scale = _coordinate_factor(
+                str(conversion_factor_id or "")
             )
             participants[species_id] = (
                 species_amount_factors.get(species_id, 1.0) / conversion_factor_scale
@@ -515,6 +572,72 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
         reaction_rate_factors[str(reaction_id)] = rate_factor
         coordinate_factors[str(reaction_id)] = rate_factor
 
+    multi_numeric_values = getattr(model, "multi_numeric_values", None) or {}
+    multi_species_ref_observables = (
+        getattr(model, "multi_species_ref_observables", None) or {}
+    )
+    multi_feature_count_specs = getattr(model, "multi_feature_count_specs", None) or {}
+
+    def _sref_species_factor(ref_species_id: str, ref_comp_id: str) -> float:
+        sf = species_amount_factors.get(str(ref_species_id), 1.0)
+        sp_obj = model.species.get(str(ref_species_id))
+        if sp_obj is None or bool(getattr(sp_obj, "has_only_substance_units", False)):
+            return sf
+        comp_obj = model.compartments.get(str(ref_comp_id))
+        raw_dim = getattr(comp_obj, "spatial_dimensions", 3) if comp_obj else 3
+        dim = 3.0 if raw_dim is None else float(raw_dim)
+        if dim == 0:
+            return sf
+        vf = compartment_factors.get(str(ref_comp_id), 1.0)
+        return sf / (vf or 1.0)
+
+    def _multi_token_factors(
+        expression: str,
+        base_factors: Mapping[str, float],
+        reaction_id: str = "",
+    ) -> Dict[str, float]:
+        if "__SBML_MULTI_" not in expression:
+            return {}
+        extra: Dict[str, float] = {}
+        for match in _MULTI_SUM_TOKEN.finditer(expression):
+            sp_id = match.group(1)
+            extra[match.group(0)] = base_factors.get(sp_id, 1.0)
+        for match in _MULTI_SUMREF_TOKEN.finditer(expression):
+            sref_id, sp_id = match.group(1), match.group(2)
+            sref_entry = multi_species_ref_observables.get((reaction_id, sref_id))
+            if sref_entry is not None:
+                extra[match.group(0)] = _sref_species_factor(
+                    sref_entry[0], sref_entry[1]
+                )
+            else:
+                extra[match.group(0)] = base_factors.get(sp_id, 1.0)
+        for match in _MULTI_NUMERIC_TOKEN.finditer(expression):
+            val_id = match.group(1)
+            param_id = str(multi_numeric_values.get(val_id, "") or "")
+            if param_id:
+                extra[match.group(0)] = base_factors.get(
+                    param_id, base_factors.get(standardize_name(param_id), 1.0)
+                )
+        for match in _MULTI_NUMREF_TOKEN.finditer(expression):
+            val_id = match.group(2)
+            param_id = str(multi_numeric_values.get(val_id, "") or "")
+            if param_id:
+                extra[match.group(0)] = base_factors.get(
+                    param_id, base_factors.get(standardize_name(param_id), 1.0)
+                )
+        for match in _MULTI_SREF_TOKEN.finditer(expression):
+            sref_id, content = match.group(1), match.group(2)
+            if (reaction_id, sref_id, content) in multi_feature_count_specs:
+                continue
+            sref_entry = multi_species_ref_observables.get((reaction_id, sref_id))
+            if sref_entry is not None:
+                extra[match.group(0)] = _sref_species_factor(
+                    sref_entry[0], sref_entry[1]
+                )
+            elif content in base_factors:
+                extra[match.group(0)] = base_factors[content]
+        return extra
+
     for reaction_id, reaction in model.reactions.items():
         kinetic_law = getattr(reaction, "kinetic_law", None)
         if kinetic_law is None:
@@ -523,6 +646,7 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
         factors = dict(coordinate_factors)
         factors.update(local_coordinate_factors.get(str(reaction_id), {}))
         expression = _kinetic_law_math(kinetic_law)
+        factors.update(_multi_token_factors(expression, factors, str(reaction_id)))
         _set_kinetic_law_math(
             kinetic_law,
             _source_coordinate_expression(
@@ -533,12 +657,18 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
     def rewrite_owner(owner: Any, field: str, result_factor: float) -> None:
         expression = _expression_value(owner, field)
         if expression:
+            extra_factors = _multi_token_factors(expression, coordinate_factors)
+            factors = (
+                {**coordinate_factors, **extra_factors}
+                if extra_factors
+                else coordinate_factors
+            )
             _set_expression_value(
                 owner,
                 field,
                 _source_coordinate_expression(
                     expression,
-                    coordinate_factors,
+                    factors,
                     result_factor,
                     model.function_definitions,
                 ),
@@ -546,18 +676,15 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
 
     for rule in model.rules:
         # A source symbol that collides with a BNGL lexer keyword is renamed
-        # (e.g. "abs" -> "abs_id") in the parameter map but the rule keeps its
-        # source identifier. Look up the factor under both spellings so the
-        # rule's result coordinate is scaled consistently with the kinetic
-        # laws that reference the renamed symbol.
-        result_factor = coordinate_factors.get(
-            str(rule.variable),
-            coordinate_factors.get(standardize_name(str(rule.variable)), 1.0),
-        )
+        # (e.g. "abs" -> "abs_id") in the parameter map but rules, initial
+        # assignments, and event assignments keep the source identifier. Look
+        # up the factor under both spellings so result coordinates are scaled
+        # consistently with the kinetic laws that reference the renamed symbol.
+        result_factor = _coordinate_factor(str(rule.variable))
         rewrite_owner(rule, "math", result_factor if rule.type != "algebraic" else 1.0)
     for assignment in model.initial_assignments:
         symbol = str(assignment.symbol)
-        result_factor = coordinate_factors.get(symbol, 1.0)
+        result_factor = _coordinate_factor(symbol)
         rewrite_owner(assignment, "math", result_factor)
     for event in model.events:
         rewrite_owner(event, "trigger", 1.0)
@@ -567,7 +694,7 @@ def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:
             rewrite_owner(
                 assignment,
                 "math",
-                coordinate_factors.get(str(assignment.variable), 1.0),
+                _coordinate_factor(str(assignment.variable)),
             )
 
     if warnings:

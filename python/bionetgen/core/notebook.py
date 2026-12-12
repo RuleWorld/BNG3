@@ -1,3 +1,4 @@
+import json
 import re
 
 
@@ -30,18 +31,65 @@ class BNGNotebook:
         for key in kwargs:
             self.odict[key] = kwargs[key]
 
+    @staticmethod
+    def _replace_in_source_line(line: str, odict: dict, *, is_code: bool) -> str:
+        if not odict:
+            return line
+        if not is_code:
+            pattern = re.compile(
+                "|".join(re.escape(key) for key in sorted(odict, key=len, reverse=True))
+            )
+            return pattern.sub(lambda m: str(odict[m.group(0)]), line)
+        tokens: list[str] = []
+        replacements: dict[str, str] = {}
+        for key in sorted(odict, key=len, reverse=True):
+            escaped_literal = json.dumps(str(odict[key]))
+            inner_escaped = escaped_literal[1:-1]
+            for quoted in (f'"{key}"', f"'{key}'"):
+                tokens.append(re.escape(quoted))
+                replacements[quoted] = escaped_literal
+            tokens.append(re.escape(key))
+            replacements[key] = inner_escaped
+        pattern = re.compile("|".join(tokens))
+        return pattern.sub(lambda m: replacements[m.group(0)], line)
+
     def write(self, outfile):
         """
         This method will overwrite the given arguments
         """
-        with open(self.template, "r") as f:
-            temp_lines = f.readlines()
+        with open(self.template, "r", encoding="utf-8") as f:
+            raw_content = f.read()
 
-        new_lines = []
-        for line in temp_lines:
-            for key in self.odict:
-                line = re.sub(key, self.odict[key], line)
-            new_lines.append(line)
+        try:
+            notebook_data = json.loads(raw_content)
+        except json.JSONDecodeError:
+            updated = raw_content
+            for key, raw_value in self.odict.items():
+                updated = updated.replace(key, str(raw_value))
+            with open(outfile, "w", encoding="utf-8") as f:
+                f.write(updated)
+            return
 
-        with open(outfile, "w") as f:
-            f.writelines(new_lines)
+        if isinstance(notebook_data, dict) and isinstance(
+            notebook_data.get("cells"), list
+        ):
+            for cell in notebook_data["cells"]:
+                if not isinstance(cell, dict) or "source" not in cell:
+                    continue
+                is_code = cell.get("cell_type") == "code"
+                source = cell["source"]
+                if isinstance(source, list):
+                    cell["source"] = [
+                        self._replace_in_source_line(
+                            str(line), self.odict, is_code=is_code
+                        )
+                        for line in source
+                    ]
+                elif isinstance(source, str):
+                    cell["source"] = self._replace_in_source_line(
+                        source, self.odict, is_code=is_code
+                    )
+
+        with open(outfile, "w", encoding="utf-8") as f:
+            json.dump(notebook_data, f, indent=1)
+            f.write("\n")

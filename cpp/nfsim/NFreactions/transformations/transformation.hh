@@ -466,9 +466,11 @@ namespace NFcore
 
 	class MoveTransformation : public Transformation {
 		public:
-			MoveTransformation(Compartment * newCompartment, bool moveConnected = false);
+			MoveTransformation(Compartment * newCompartment, bool moveConnected = false,
+				bool speciesLevelSurfaceTransport = false);
 			MoveTransformation(Compartment * newCompartment, TemplateMolecule * tm, bool moveConnected = false,
-				int reactantIndex = -1, const vector<int> &excludedMappingIndices = vector<int>());
+				int reactantIndex = -1, const vector<int> &excludedMappingIndices = vector<int>(),
+				bool speciesLevelSurfaceTransport = false);
 			virtual ~MoveTransformation() {};
 			virtual void apply(Mapping *m, MappingSet **ms);
 			// AS2023 - alternative call sig to store a log of the transform
@@ -477,6 +479,7 @@ namespace NFcore
 			virtual TemplateMolecule * getTemplateMolecule() const {return this->tm;};
 
 			bool isMoveConnected() const { return moveConnected; }
+			bool isSpeciesLevelSurfaceTransport() const { return speciesLevelSurfaceTransport; }
 			int getReactantIndex() const { return reactantIndex; }
 			Compartment * getNewCompartment() const { return newCompartment; }
 			string getNewCompartmentId() const;
@@ -488,6 +491,7 @@ namespace NFcore
 			Compartment * newCompartment;
 			TemplateMolecule * tm;
 			bool moveConnected;
+			bool speciesLevelSurfaceTransport;
 			int reactantIndex;
 			vector<int> excludedMappingIndices;
 	};

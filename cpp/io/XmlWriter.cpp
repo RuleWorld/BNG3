@@ -1,3 +1,4 @@
+#include "compile/Capabilities.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/TotalRate.hpp"
 #include "XmlWriter.hpp"
@@ -238,45 +239,31 @@ ParsedPattern parsePattern(const std::string& text) {
 
     // Strip a leading compartment prefix. BNGL source spells this either with
     // the legacy double-colon '@Comp::M()' or the source single-colon
-    // '@Comp:M()'. Parse "::" first so a double colon is not mistaken for two
-    // single-colon separators.
+    // '@Comp:M()'. Find the first ':' right after @Comp so a later '%x::'
+    // molecule scope is never mistaken for the compartment delimiter.
     if (!input.empty() && input[0] == '@') {
-        auto colonPos = input.find("::");
-        std::size_t separatorLength = 2;
-        if (colonPos == std::string::npos) {
-            colonPos = input.find(':');
-            separatorLength = 1;
-        }
+        const auto colonPos = input.find(':');
         if (colonPos != std::string::npos && colonPos > 1) {
-            pattern.compartment = input.substr(1, colonPos - 1);
-            input = input.substr(colonPos + separatorLength);
-            hadLeadingCompartmentPrefix = true;
-        } else {
-            // BNGL source spells the species-level compartment with a single
-            // colon (`@EC:A()`). Accept it when the colon precedes any
-            // molecule text; otherwise leave the input untouched.
-            const auto single = input.find(':');
-            if (single != std::string::npos) {
-                const std::string candidate = input.substr(1, single - 1);
-                const bool plausible = !candidate.empty() &&
-                    std::all_of(candidate.begin(), candidate.end(),
-                        [](unsigned char ch) {
-                            return std::isalnum(ch) || ch == '_';
-                        });
-                if (plausible) {
-                    pattern.compartment = candidate;
-                    input = input.substr(single + 1);
-                    hadLeadingCompartmentPrefix = true;
-                }
+            const std::string candidate = input.substr(1, colonPos - 1);
+            const bool plausible = std::all_of(
+                candidate.begin(), candidate.end(),
+                [](unsigned char ch) {
+                    return std::isalnum(ch) || ch == '_';
+                });
+            if (plausible) {
+                const std::size_t separatorLength =
+                    (colonPos + 1 < input.size() && input[colonPos + 1] == ':') ? 2 : 1;
+                pattern.compartment = candidate;
+                input = input.substr(colonPos + separatorLength);
+                hadLeadingCompartmentPrefix = true;
             }
         }
     }
 
-    // A single-colon %label: is a SpeciesGraph label only at the raw pattern
-    // start. Do not promote it after the compartment header; that spelling is
-    // outside the source-compatible form handled here.
-    // Keep recognized labels on ParsedPattern so XML puts them on
-    // ReactantPattern or ProductPattern, rather than on the first molecule.
+    // Keep recognized leading %label: / %label:: scope labels on ParsedPattern
+    // (including after a leading @COMP: compartment prefix) so XML places them
+    // on ReactantPattern or ProductPattern rather than on the first molecule.
+    (void)hadLeadingCompartmentPrefix;
     const auto leading = input.find_first_not_of(" \t\r\n");
     if (leading != std::string::npos && input[leading] == '%') {
         std::size_t labelEnd = leading + 1;
@@ -291,17 +278,22 @@ ParsedPattern parsePattern(const std::string& text) {
             }
             const bool doubleColon = labelEnd + 1 < input.size() &&
                                      input[labelEnd + 1] == ':';
-            if (labelEnd < input.size() && input[labelEnd] == ':' &&
-                (!hadLeadingCompartmentPrefix || doubleColon)) {
-                const auto colonEnd = labelEnd +
-                    (doubleColon ? 2 : 1);
+            if (labelEnd < input.size() && input[labelEnd] == ':') {
+                const auto colonEnd = labelEnd + (doubleColon ? 2 : 1);
                 pattern.scopeLabel = input.substr(leading + 1, labelEnd - leading - 1);
                 input.erase(leading, colonEnd - leading);
             }
         }
     }
 
-    // Track bond endpoints: bondId -> list of (molIdx, compIdx)
+    // Track bond endpoints: bondToken -> list of (molIdx, compIdx)
+    struct RawBondEndpoint {
+        int molIdx = 0;
+        int compIdx = 0;
+        std::size_t bondPos = 0;
+        std::string token;
+    };
+    std::vector<RawBondEndpoint> rawBondEndpoints;
     std::map<int, std::vector<std::pair<int, int>>> bondEndpoints;
 
     // Split by '.' at top level (not inside parentheses)
@@ -410,16 +402,36 @@ ParsedPattern parsePattern(const std::string& text) {
                         bondStr = afterBang.substr(0, bondEnd);
                         rem = beforeBang + afterBang.substr(bondEnd);
 
-                        if (bondStr == "?") {
+                        if (bondStr.empty()) {
+                            throw std::runtime_error(
+                                "Invalid empty bond specification in pattern '" + text + "'");
+                        }
+                        if (bondStr == "-") {
+                            // Explicit unbound marker (!-) leaves zero bonds on this site.
+                        } else if (bondStr == "?") {
                             comp.bonds.push_back(-1);
                         } else if (bondStr == "+") {
                             comp.bonds.push_back(-2);
                         } else {
-                            try {
+                            const bool isDigits = std::all_of(
+                                bondStr.begin(), bondStr.end(),
+                                [](unsigned char ch) { return std::isdigit(ch) != 0; });
+                            if (isDigits) {
                                 comp.bonds.push_back(std::stoi(bondStr));
-                            } catch (...) {}
+                            } else {
+                                const std::size_t placeholderIdx = comp.bonds.size();
+                                comp.bonds.push_back(0);
+                                rawBondEndpoints.push_back(RawBondEndpoint{
+                                    static_cast<int>(pattern.molecules.size()),
+                                    static_cast<int>(mol.components.size()),
+                                    placeholderIdx,
+                                    bondStr});
+                            }
                         }
                     }
+
+                    // Strip unbound DOT markers (e.g., A(b.) -> component name 'b').
+                    rem.erase(std::remove(rem.begin(), rem.end(), '.'), rem.end());
 
                     // Parse state (~)
                     auto tildePos = rem.find('~');
@@ -445,15 +457,23 @@ ParsedPattern parsePattern(const std::string& text) {
                         }
                     }
 
-                    // Record bond endpoints
+                    // Record numeric bond endpoints immediately; named bonds are
+                    // assigned collision-free integer IDs below.
                     int molIdx = static_cast<int>(pattern.molecules.size());
                     int compIdx = static_cast<int>(mol.components.size());
-                    for (int bondId : comp.bonds) {
-                        // BNGL bond identifiers are zero-based.  Preserve
-                        // bond 0; it is the first explicit bond in most
-                        // two-molecule patterns.
+                    for (std::size_t bIdx = 0; bIdx < comp.bonds.size(); ++bIdx) {
+                        const int bondId = comp.bonds[bIdx];
                         if (bondId >= 0) {
-                            bondEndpoints[bondId].push_back({molIdx, compIdx});
+                            const bool isNamedPlaceholder = std::any_of(
+                                rawBondEndpoints.begin(), rawBondEndpoints.end(),
+                                [&](const RawBondEndpoint& ep) {
+                                    return ep.molIdx == molIdx &&
+                                           ep.compIdx == compIdx &&
+                                           ep.bondPos == bIdx;
+                                });
+                            if (!isNamedPlaceholder) {
+                                bondEndpoints[bondId].push_back({molIdx, compIdx});
+                            }
                         }
                     }
 
@@ -492,6 +512,23 @@ ParsedPattern parsePattern(const std::string& text) {
         }
 
         pattern.molecules.push_back(std::move(mol));
+    }
+
+    // Assign deterministic collision-free integer IDs for named bonds (e.g. !x)
+    if (!rawBondEndpoints.empty()) {
+        int nextBondId = bondEndpoints.empty() ? 1 : (bondEndpoints.rbegin()->first + 1);
+        if (nextBondId < 0) nextBondId = 0;
+        std::unordered_map<std::string, int> namedBondIds;
+        for (const auto& ep : rawBondEndpoints) {
+            auto [it, inserted] = namedBondIds.emplace(ep.token, nextBondId);
+            if (inserted) {
+                while (bondEndpoints.count(nextBondId) != 0) ++nextBondId;
+                it->second = nextBondId++;
+            }
+            const int assignedId = it->second;
+            pattern.molecules[ep.molIdx].components[ep.compIdx].bonds[ep.bondPos] = assignedId;
+            bondEndpoints[assignedId].push_back({ep.molIdx, ep.compIdx});
+        }
     }
 
     // Build bond list from endpoints
@@ -1067,7 +1104,8 @@ std::string formatXmlUnary(const std::string& op, const ast::Expression& child,
     }
     if ((op == "-" || op == "+") &&
         (child.kind() == ast::ExpressionKind::Unary ||
-         (child.kind() == ast::ExpressionKind::Number && child.numberValue() < 0.0))) {
+         (child.kind() == ast::ExpressionKind::Number &&
+          (child.numberValue() < 0.0 || std::signbit(child.numberValue()))))) {
         return op + "(" + operand + ")";
     }
     return op + operand;
@@ -1084,16 +1122,24 @@ std::string formatXmlBinary(const std::string& op, const ast::Expression& lhsExp
                "==0) and (" + rhs + "!=0)))";
     }
     if (op == "%") {
+        // Native NFsim (muParser) provides rint() but not floor()/ceil().
+        // Exact truncation via rint(), invariant under half-rounding mode:
+        //   floor(q) = if(rint(q) > q, rint(q) - 1, rint(q))
+        //   ceil(q)  = if(rint(q) < q, rint(q) + 1, rint(q))
         const std::string q = "((" + lhs + ") / (" + rhs + "))";
-        return "((" + lhs + ") - (" + rhs + ") * if(" + q + " >= 0, floor(" + q +
-               "), ceil(" + q + ")))";
+        const std::string floorQ =
+            "if(rint(" + q + ") > " + q + ", rint(" + q + ") - 1, rint(" + q + "))";
+        const std::string ceilQ =
+            "if(rint(" + q + ") < " + q + ", rint(" + q + ") + 1, rint(" + q + "))";
+        return "((" + lhs + ") - (" + rhs + ") * if(" + q + " >= 0, " + floorQ +
+               ", " + ceilQ + "))";
     }
     const std::string xmlOp =
         (op == "**") ? "^" : ((op == "~=") ? "!=" : op);
     if ((xmlOp == "^") &&
         (lhsExpr.kind() == ast::ExpressionKind::Unary ||
          (lhsExpr.kind() == ast::ExpressionKind::Number &&
-          lhsExpr.numberValue() < 0.0))) {
+          (lhsExpr.numberValue() < 0.0 || std::signbit(lhsExpr.numberValue()))))) {
         lhs = "(" + lhs + ")";
     }
     return "(" + lhs + " " + xmlOp + " " + rhs + ")";
@@ -1203,6 +1249,12 @@ std::string expressionForXml(const ast::Expression& expression) {
             expressionForXml(expression.args()[0]),
             expressionForXml(expression.args()[1]));
     case ExpressionKind::Function:
+        if (expression.args().empty() &&
+            (expression.name() == "time" || expression.name() == "_pi" ||
+             expression.name() == "_e")) {
+            return expression.name();
+        }
+        [[fallthrough]];
     case ExpressionKind::ObservableRef: {
         std::ostringstream output;
         output << expression.name() << '(';
@@ -1217,6 +1269,70 @@ std::string expressionForXml(const ast::Expression& expression) {
         return "__TFUN_VAL__";
     }
     return {};
+}
+
+ast::Expression expandTimeDependentParameters(
+    const ast::Expression& expression,
+    const ast::Model& model,
+    const std::set<std::string>& localNames,
+    std::set<std::string>& visiting) {
+    using ast::ExpressionKind;
+    switch (expression.kind()) {
+    case ExpressionKind::Number:
+        return expression;
+    case ExpressionKind::Identifier: {
+        const auto& name = expression.name();
+        if (localNames.count(name) == 0 &&
+            model.getParameters().contains(name) &&
+            model.getParameters().isTimeDependent(name)) {
+            if (!visiting.insert(name).second) {
+                throw std::runtime_error(
+                    "dynamic rate references recursive time-dependent parameter '" +
+                    name + "'");
+            }
+            auto expanded = expandTimeDependentParameters(
+                model.getParameters().get(name).getExpression(),
+                model, localNames, visiting);
+            visiting.erase(name);
+            return expanded;
+        }
+        return expression;
+    }
+    case ExpressionKind::Unary:
+        return ast::Expression::unary(
+            expression.name(),
+            expandTimeDependentParameters(
+                expression.args().front(), model, localNames, visiting));
+    case ExpressionKind::Binary:
+        return ast::Expression::binary(
+            expression.name(),
+            expandTimeDependentParameters(
+                expression.args()[0], model, localNames, visiting),
+            expandTimeDependentParameters(
+                expression.args()[1], model, localNames, visiting));
+    case ExpressionKind::Function:
+    case ExpressionKind::ObservableRef: {
+        std::vector<ast::Expression> newArgs;
+        newArgs.reserve(expression.args().size());
+        for (const auto& arg : expression.args()) {
+            newArgs.push_back(
+                expandTimeDependentParameters(arg, model, localNames, visiting));
+        }
+        return expression.kind() == ExpressionKind::Function
+            ? ast::Expression::function(expression.name(), std::move(newArgs))
+            : ast::Expression::observableRef(expression.name(), std::move(newArgs));
+    }
+    case ExpressionKind::TableFunction: {
+        if (expression.args().empty()) return expression;
+        return ast::Expression::tableFunction(
+            expression.tableXValues(), expression.tableYValues(),
+            expression.tableFilePath(),
+            expandTimeDependentParameters(
+                expression.args().front(), model, localNames, visiting),
+            expression.tableMethod());
+    }
+    }
+    return expression;
 }
 
 bool expandDynamicRateExpression(
@@ -1290,11 +1406,27 @@ bool expandDynamicRateExpression(
         }
         const auto& name = expression.name();
         if (model.getParameters().contains(name)) {
+            if (model.getParameters().isTimeDependent(name)) {
+                const std::string paramGuard = "__param__:" + name;
+                if (!activeFunctions.insert(paramGuard).second) {
+                    diagnostic = "dynamic rate references recursive time-dependent parameter '" +
+                                 name + "'";
+                    return false;
+                }
+                std::string body;
+                const bool ok = expandDynamicRateExpression(
+                    model.getParameters().get(name).getExpression(), model,
+                    references, tableFunctions, activeFunctions, body, diagnostic);
+                activeFunctions.erase(paramGuard);
+                if (!ok) return false;
+                expanded = "(" + body + ")";
+                return true;
+            }
             addFunctionReference(references, name, "Constant");
             expanded = name;
             return true;
         }
-        if (name == "_PI" || name == "_e" || name == "_Na") {
+        if (name == "_PI" || name == "_pi" || name == "_e" || name == "_Na") {
             expanded = name;
             return true;
         }
@@ -1384,6 +1516,11 @@ bool expandDynamicRateExpression(
             expanded = name;
             return true;
         }
+        if (expression.args().empty() &&
+            (name == "_pi" || name == "_e")) {
+            expanded = name;
+            return true;
+        }
         if (expression.args().empty() && hasObservable(name)) {
             addFunctionReference(references, name, "Observable");
             expanded = name + "()";
@@ -1457,6 +1594,11 @@ bool expandDynamicRateExpression(
         const auto counterName = counter.name();
         if (counter.kind() == ExpressionKind::Identifier &&
             model.getParameters().contains(counterName)) {
+            if (model.getParameters().isTimeDependent(counterName)) {
+                diagnostic = "TFUN counter cannot be a time-dependent parameter '" +
+                             counterName + "'";
+                return false;
+            }
             addFunctionReference(references, counterName, "Constant");
         } else if (counter.args().empty() && hasObservable(counterName)) {
             addFunctionReference(references, counterName, "Observable");
@@ -1514,26 +1656,38 @@ std::string lowercaseName(std::string value) {
     return value;
 }
 
-bool expressionUsesTimeReference(const ast::Expression& expression,
-                                 const ast::Model& model) {
-    if ((expression.kind() == ast::ExpressionKind::Identifier ||
-         (expression.kind() == ast::ExpressionKind::Function &&
-          expression.args().empty())) &&
-        isTimeSymbolReference(expression.name(), model)) {
+bool expressionHasDynamicDependency(const ast::Expression& expression,
+                                    const ast::Model& model) {
+    using ast::ExpressionKind;
+    if (expression.kind() == ExpressionKind::TableFunction) {
+        return true;
+    }
+    if (expression.kind() == ExpressionKind::Identifier) {
+        if (model.getParameters().contains(expression.name()) &&
+            model.getParameters().isTimeDependent(expression.name())) {
+            return true;
+        }
+        if (isTimeSymbolReference(expression.name(), model)) {
+            return true;
+        }
+    } else if (expression.kind() == ExpressionKind::Function &&
+               expression.args().empty() &&
+               isTimeSymbolReference(expression.name(), model)) {
         return true;
     }
     return std::any_of(expression.args().begin(), expression.args().end(),
                        [&](const auto& child) {
-                           return expressionUsesTimeReference(child, model);
+                           return expressionHasDynamicDependency(child, model);
                        });
 }
 
 bool expressionCanEvaluateStatically(const ast::Expression& expression,
                                       const ast::Model& model,
                                       double& value) {
-    if (expressionUsesTimeReference(expression, model)) return false;
+    if (expressionHasDynamicDependency(expression, model)) return false;
     for (const auto& dependency : expression.getDependencies()) {
         if (!model.getParameters().contains(dependency)) return false;
+        if (model.getParameters().isTimeDependent(dependency)) return false;
     }
     try {
         value = expression.evaluate([&](const std::string& name) {
@@ -1664,6 +1818,11 @@ std::string XmlWriter::write(const ast::Model& model, const engine::GeneratedNet
         engine::requireNoDelayedRuleSemantics(model, "BNG-XML export");
     }
     compile::requireNoNativeEvents(model, "BNG-XML export");
+    if (compile::featuresUsed(model).contains(compile::Feature::Units)) {
+        throw std::runtime_error(
+            "BNG-XML export cannot preserve physical unit annotations; "
+            "unit-aware models are unsupported by BNG-XML");
+    }
     std::ostringstream xml;
 
     xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
@@ -1731,9 +1890,17 @@ std::string XmlWriter::writeParameters(const ast::Model& model) {
     xml << "    <ListOfParameters>\n";
 
     for (const auto& param : model.getParameters().all()) {
+        double value = param.getValue();
+        if (model.getParameters().isTimeDependent(param.getName())) {
+            try {
+                value = model.getParameters().evaluate(param.getName(), 0.0);
+            } catch (...) {
+                value = param.getValue();
+            }
+        }
         xml << "      <Parameter id=\"" << escapeXml(param.getName())
             << "\" type=\"Constant\""
-            << " value=\"" << param.getValue()
+            << " value=\"" << value
             << "\" expr=\"" << escapeXml(param.getExpression().toString()) << "\"/>\n";
     }
 
@@ -2123,6 +2290,12 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
                     double staticValue = 0.0;
                     const bool staticallyEvaluable =
                         expressionCanEvaluateStatically(argument, model, staticValue);
+                    if (!staticallyEvaluable) {
+                        throw std::runtime_error(
+                            "BNG-XML export cannot represent non-static " + type +
+                            " rate law argument '" + argument.toString() +
+                            "' in rule '" + diagnosticRuleName + "'");
+                    }
                     const bool numericConstant =
                         argument.kind() != ast::ExpressionKind::Identifier &&
                         staticallyEvaluable;
@@ -2183,58 +2356,6 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
         if (!xmlRuleName.empty() && xmlRuleName.back() == ':') xmlRuleName.pop_back();
         xml << "      <ReactionRule id=\"" << rrId
             << "\" name=\"" << escapeXml(xmlRuleName) << "\"";
-        const auto intraSelfBondSymmetryFactor =
-            [&](const compile::CompiledRuleDirection& dir) -> double {
-                double factor = 1.0;
-                for (const auto& mutation : dir.mutations) {
-                    if (mutation.kind != compile::MutationKind::AddBond &&
-                        mutation.kind != compile::MutationKind::DeleteBond) {
-                        continue;
-                    }
-                    if (mutation.source.side != compile::PatternSide::Reactant ||
-                        mutation.partner.side != compile::PatternSide::Reactant ||
-                        mutation.source.patternIndex != mutation.partner.patternIndex ||
-                        mutation.source.moleculeIndex != mutation.partner.moleculeIndex ||
-                        mutation.source.siteIndex == mutation.partner.siteIndex) {
-                        continue;
-                    }
-                    const std::size_t pi = mutation.source.patternIndex;
-                    const std::size_t mi = mutation.source.moleculeIndex;
-                    if (pi >= dir.reactantPatterns.size() ||
-                        mi >= dir.reactantPatterns[pi].molecules().size()) {
-                        continue;
-                    }
-                    const auto& mol = dir.reactantPatterns[pi].molecules()[mi];
-                    const std::size_t s1 = mutation.source.siteIndex;
-                    const std::size_t s2 = mutation.partner.siteIndex;
-                    if (s1 >= mol.sites.size() || s2 >= mol.sites.size()) {
-                        continue;
-                    }
-                    const auto& siteA = mol.sites[s1];
-                    const auto& siteB = mol.sites[s2];
-                    if (siteA.componentName != siteB.componentName ||
-                        siteA.stateConstraint != siteB.stateConstraint ||
-                        siteA.bondKind != siteB.bondKind) {
-                        continue;
-                    }
-                    std::string stateChangeA;
-                    std::string stateChangeB;
-                    for (const auto& other : dir.mutations) {
-                        if (other.kind != compile::MutationKind::ChangeState) continue;
-                        if (other.source.side != compile::PatternSide::Reactant ||
-                            other.source.patternIndex != pi ||
-                            other.source.moleculeIndex != mi) {
-                            continue;
-                        }
-                        if (other.source.siteIndex == s1) stateChangeA = other.newState;
-                        if (other.source.siteIndex == s2) stateChangeB = other.newState;
-                    }
-                    if (stateChangeA == stateChangeB) {
-                        factor *= 0.5;
-                    }
-                }
-                return factor;
-            };
         const bool isTotalRate = compile::isTotalRateRule(rule);
         bool hasAsymmetricReactantFilter = false;
         if (!isTotalRate && direction.reactantPatterns.size() > 1) {
@@ -2249,10 +2370,13 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
                     }
                 }
             }
-            if (!reactantFilterSets.empty()) {
-                for (std::size_t i = 0; i < direction.reactantPatterns.size(); ++i) {
-                    for (std::size_t j = i + 1; j < direction.reactantPatterns.size(); ++j) {
-                        if (direction.reactantPatterns[i] == direction.reactantPatterns[j]) {
+            for (std::size_t i = 0; i < direction.reactantPatterns.size(); ++i) {
+                for (std::size_t j = i + 1; j < direction.reactantPatterns.size(); ++j) {
+                    if (direction.reactantPatterns[i] == direction.reactantPatterns[j]) {
+                        if (rule.isReactantMatchOnce(i) != rule.isReactantMatchOnce(j)) {
+                            hasAsymmetricReactantFilter = true;
+                        }
+                        if (!reactantFilterSets.empty()) {
                             const auto itI = reactantFilterSets.find(i);
                             const auto itJ = reactantFilterSets.find(j);
                             const bool emptyI = itI == reactantFilterSets.end();
@@ -2265,145 +2389,464 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
                 }
             }
         }
-        const auto interMoleculeUnbindingSymmetryFactor =
-            [&](const compile::CompiledRuleDirection& dir) -> double {
-                if (dir.reactantPatterns.size() != 1) return 1.0;
-                const auto& pattern = dir.reactantPatterns.front();
+        // Compute exact intra-pattern rule automorphism symmetry factor
+        // |Stab(RxnCenter)| / |RuleGroup| across all mutation kinds
+        // (multi-bond cleavage, cyclic rings, symmetric DeleteMolecules,
+        // disjoint homodimerization/state-change, and identical-site mutations).
+        const auto computeIntraPatternSymmetryFactor =
+            [&](const compile::CompiledRuleDirection& dir, std::size_t pi) -> double {
+                if (pi >= dir.reactantPatterns.size()) return 1.0;
+                const auto& pattern = dir.reactantPatterns[pi];
                 const std::size_t n = pattern.molecules().size();
-                if (n < 2 || n > 8) return 1.0;
+                if (n == 0 || n > 8) return 1.0;
 
-                const compile::MutationSignature* deleteBond = nullptr;
-                for (const auto& mutation : dir.mutations) {
-                    if (mutation.kind == compile::MutationKind::DeleteBond) {
-                        if (deleteBond != nullptr) return 1.0;
-                        deleteBond = &mutation;
-                    } else if (mutation.kind != compile::MutationKind::ChangeState) {
-                        return 1.0;
+                using SiteCoord = std::pair<std::size_t, std::size_t>;
+                using SiteSig = std::tuple<std::string, std::string, int>;
+                using SiteEdge = std::pair<SiteCoord, SiteCoord>;
+                using ExtRef = std::tuple<int, std::size_t, std::size_t, std::size_t>;
+                using CrossEdge = std::pair<SiteCoord, ExtRef>;
+                using StateMut = std::tuple<std::size_t, std::size_t, std::string>;
+                using CompMut = std::pair<std::size_t, std::string>;
+
+                auto canonEdge = [](SiteCoord a, SiteCoord b) -> SiteEdge {
+                    return a <= b ? SiteEdge{a, b} : SiteEdge{b, a};
+                };
+
+                std::set<std::size_t> rxnCenterMols;
+                std::set<SiteCoord> rxnCenterSites;
+                std::vector<SiteEdge> baseAddBonds;
+                std::vector<SiteEdge> baseDeleteBonds;
+                std::vector<CrossEdge> baseCrossAddBonds;
+                std::vector<CrossEdge> baseCrossDeleteBonds;
+                std::vector<StateMut> baseStateMuts;
+                std::set<std::size_t> baseDeletedMols;
+                std::vector<CompMut> baseCompMuts;
+
+                auto inThisPattern = [&](const compile::PatternSiteRef& ref) {
+                    return ref.side == compile::PatternSide::Reactant &&
+                           ref.patternIndex == pi &&
+                           ref.moleculeIndex < n &&
+                           ref.siteIndex < pattern.molecules()[ref.moleculeIndex].sites.size();
+                };
+                auto makeExtRef = [](const compile::PatternSiteRef& ref) -> ExtRef {
+                    return ExtRef{static_cast<int>(ref.side), ref.patternIndex,
+                                  ref.moleculeIndex, ref.siteIndex};
+                };
+
+                for (const auto& mut : dir.mutations) {
+                    switch (mut.kind) {
+                    case compile::MutationKind::AddBond: {
+                        const bool srcIn = inThisPattern(mut.source);
+                        const bool dstIn = inThisPattern(mut.partner);
+                        if (srcIn && dstIn) {
+                            const SiteCoord a{mut.source.moleculeIndex, mut.source.siteIndex};
+                            const SiteCoord b{mut.partner.moleculeIndex, mut.partner.siteIndex};
+                            baseAddBonds.push_back(canonEdge(a, b));
+                            rxnCenterSites.insert(a);
+                            rxnCenterSites.insert(b);
+                        } else if (srcIn) {
+                            const SiteCoord a{mut.source.moleculeIndex, mut.source.siteIndex};
+                            baseCrossAddBonds.emplace_back(a, makeExtRef(mut.partner));
+                            rxnCenterSites.insert(a);
+                        } else if (dstIn) {
+                            const SiteCoord b{mut.partner.moleculeIndex, mut.partner.siteIndex};
+                            baseCrossAddBonds.emplace_back(b, makeExtRef(mut.source));
+                            rxnCenterSites.insert(b);
+                        }
+                        break;
+                    }
+                    case compile::MutationKind::DeleteBond: {
+                        const bool srcIn = inThisPattern(mut.source);
+                        const bool dstIn = inThisPattern(mut.partner);
+                        if (srcIn && dstIn) {
+                            const SiteCoord a{mut.source.moleculeIndex, mut.source.siteIndex};
+                            const SiteCoord b{mut.partner.moleculeIndex, mut.partner.siteIndex};
+                            baseDeleteBonds.push_back(canonEdge(a, b));
+                            rxnCenterSites.insert(a);
+                            rxnCenterSites.insert(b);
+                        } else if (srcIn) {
+                            const SiteCoord a{mut.source.moleculeIndex, mut.source.siteIndex};
+                            baseCrossDeleteBonds.emplace_back(a, makeExtRef(mut.partner));
+                            rxnCenterSites.insert(a);
+                        } else if (dstIn) {
+                            const SiteCoord b{mut.partner.moleculeIndex, mut.partner.siteIndex};
+                            baseCrossDeleteBonds.emplace_back(b, makeExtRef(mut.source));
+                            rxnCenterSites.insert(b);
+                        }
+                        break;
+                    }
+                    case compile::MutationKind::ChangeState: {
+                        if (inThisPattern(mut.source)) {
+                            const SiteCoord a{mut.source.moleculeIndex, mut.source.siteIndex};
+                            baseStateMuts.emplace_back(a.first, a.second, mut.newState);
+                            rxnCenterSites.insert(a);
+                        }
+                        break;
+                    }
+                    case compile::MutationKind::DeleteMolecule: {
+                        if (mut.source.side == compile::PatternSide::Reactant &&
+                            mut.source.patternIndex == pi &&
+                            mut.source.moleculeIndex < n) {
+                            baseDeletedMols.insert(mut.source.moleculeIndex);
+                            rxnCenterMols.insert(mut.source.moleculeIndex);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
                     }
                 }
-                if (deleteBond == nullptr) return 1.0;
-                if (deleteBond->source.side != compile::PatternSide::Reactant ||
-                    deleteBond->partner.side != compile::PatternSide::Reactant ||
-                    deleteBond->source.patternIndex != 0 ||
-                    deleteBond->partner.patternIndex != 0 ||
-                    deleteBond->source.moleculeIndex == deleteBond->partner.moleculeIndex) {
-                    return 1.0;
+                // Pure degradation with DeleteMolecules deletes every molecule
+                // in the pattern even though ReactionRule::initialize() leaves
+                // mutations empty.
+                if (rule.getProducts().empty() && dir.mutations.empty() &&
+                    hasModifier(rule.getModifiers(), "DeleteMolecules")) {
+                    for (std::size_t m = 0; m < n; ++m) {
+                        baseDeletedMols.insert(m);
+                        rxnCenterMols.insert(m);
+                    }
                 }
-                const std::size_t m1 = deleteBond->source.moleculeIndex;
-                const std::size_t m2 = deleteBond->partner.moleculeIndex;
-                const std::size_t s1 = deleteBond->source.siteIndex;
-                const std::size_t s2 = deleteBond->partner.siteIndex;
-                if (m1 >= n || m2 >= n ||
-                    s1 >= pattern.molecules()[m1].sites.size() ||
-                    s2 >= pattern.molecules()[m2].sites.size()) {
-                    return 1.0;
+                // Cross-bonds between reactant sites and newly synthesized
+                // product molecules also pin their reactant endpoint.
+                for (const auto& [rRef, pRef] : rule.getCrossBonds()) {
+                    if (rRef.patternIndex == pi && rRef.moleculeIndex < n &&
+                        rRef.componentIndex < pattern.molecules()[rRef.moleculeIndex].sites.size()) {
+                        const SiteCoord a{rRef.moleculeIndex, rRef.componentIndex};
+                        baseCrossAddBonds.emplace_back(
+                            a, ExtRef{static_cast<int>(compile::PatternSide::Product),
+                                      pRef.patternIndex, pRef.moleculeIndex, pRef.componentIndex});
+                        rxnCenterSites.insert(a);
+                    }
                 }
-                const auto& site1 = pattern.molecules()[m1].sites[s1];
-                const auto& site2 = pattern.molecules()[m2].sites[s2];
-                if (site1.componentName != site2.componentName ||
-                    site1.stateConstraint != site2.stateConstraint) {
-                    return 1.0;
-                }
-
-                using SiteSig = std::tuple<std::string, std::string, int>;
-                using EdgeEndpoint = std::tuple<std::size_t, std::string, std::string>;
-                using Edge = std::pair<EdgeEndpoint, EdgeEndpoint>;
-                using StateMut = std::tuple<std::size_t, std::string, std::string>;
-
-                std::vector<std::vector<SiteSig>> nonExactSites(n);
-                std::map<std::size_t, std::vector<EdgeEndpoint>> bondGroups;
-                for (std::size_t m = 0; m < n; ++m) {
-                    const auto& mol = pattern.molecules()[m];
-                    for (const auto& site : mol.sites) {
-                        if (site.bondKind == compile::BondConstraintKind::Exact) {
-                            bondGroups[site.bondGroup.value].emplace_back(
-                                m, site.componentName, site.stateConstraint);
-                        } else {
-                            nonExactSites[m].emplace_back(
-                                site.componentName, site.stateConstraint,
-                                static_cast<int>(site.bondKind));
+                // Molecule compartment transport.
+                if (pi < rule.getReactants().size()) {
+                    const auto parsedReact = parsePattern(rule.getReactants()[pi]);
+                    for (const auto& [pRef, rRef] : rule.getMoleculeMappings()) {
+                        if (rRef.patternIndex != pi || rRef.moleculeIndex >= n) continue;
+                        if (pRef.patternIndex >= rule.getProducts().size()) continue;
+                        const auto parsedProd = parsePattern(rule.getProducts()[pRef.patternIndex]);
+                        const auto getComp = [](const ParsedPattern& p, std::size_t mi) {
+                            if (mi < p.molecules.size() && !p.molecules[mi].compartment.empty()) {
+                                return p.molecules[mi].compartment;
+                            }
+                            return p.compartment;
+                        };
+                        const std::string fromC = getComp(parsedReact, rRef.moleculeIndex);
+                        const std::string toC = getComp(parsedProd, pRef.moleculeIndex);
+                        if (!toC.empty() && fromC != toC) {
+                            baseCompMuts.emplace_back(rRef.moleculeIndex, toC);
+                            rxnCenterMols.insert(rRef.moleculeIndex);
                         }
                     }
-                    std::sort(nonExactSites[m].begin(), nonExactSites[m].end());
                 }
-                std::vector<Edge> baseEdges;
-                for (const auto& [group, endpoints] : bondGroups) {
-                    (void)group;
-                    if (endpoints.size() != 2) continue;
-                    baseEdges.push_back(endpoints[0] <= endpoints[1]
-                        ? Edge{endpoints[0], endpoints[1]}
-                        : Edge{endpoints[1], endpoints[0]});
-                }
-                std::sort(baseEdges.begin(), baseEdges.end());
+                if (rxnCenterMols.empty() && rxnCenterSites.empty()) return 1.0;
 
-                std::vector<StateMut> baseStateMuts;
-                for (const auto& mut : dir.mutations) {
-                    if (mut.kind != compile::MutationKind::ChangeState) continue;
-                    if (mut.source.side != compile::PatternSide::Reactant ||
-                        mut.source.patternIndex != 0 ||
-                        mut.source.moleculeIndex >= n ||
-                        mut.source.siteIndex >= pattern.molecules()[mut.source.moleculeIndex].sites.size()) {
-                        return 1.0;
+                // Preserve per-molecule scope labels if present.
+                std::vector<std::string> molLabels(n);
+                if (pi < rule.getReactants().size()) {
+                    const auto parsedReact = parsePattern(rule.getReactants()[pi]);
+                    for (std::size_t m = 0; m < n && m < parsedReact.molecules.size(); ++m) {
+                        molLabels[m] = parsedReact.molecules[m].label;
                     }
-                    baseStateMuts.emplace_back(
-                        mut.source.moleculeIndex,
-                        pattern.molecules()[mut.source.moleculeIndex].sites[mut.source.siteIndex].componentName,
-                        mut.newState);
                 }
-                std::sort(baseStateMuts.begin(), baseStateMuts.end());
 
-                std::vector<std::size_t> perm(n);
-                std::iota(perm.begin(), perm.end(), 0);
+                // Partition each molecule's sites into active (bonded or in
+                // rxnCenterSites) vs pure-context unbonded sites. Pure-context
+                // unbonded sites permute identically in RuleGroup and
+                // Stab(RxnCenter), so they cancel in the ratio and only need
+                // multiset equality across mapped molecules.
+                std::map<std::size_t, std::vector<SiteCoord>> bondGroups;
+                std::vector<std::vector<SiteSig>> pureContextSigs(n);
+                std::vector<std::vector<std::size_t>> activeSites(n);
+                std::vector<std::vector<SiteSig>> activeSiteSigs(n);
+                for (std::size_t m = 0; m < n; ++m) {
+                    const auto& mol = pattern.molecules()[m];
+                    for (std::size_t s = 0; s < mol.sites.size(); ++s) {
+                        const auto& site = mol.sites[s];
+                        const SiteSig sig{site.componentName, site.stateConstraint,
+                                          static_cast<int>(site.bondKind)};
+                        if (site.bondKind == compile::BondConstraintKind::Exact) {
+                            bondGroups[site.bondGroup.value].emplace_back(m, s);
+                            activeSites[m].push_back(s);
+                            activeSiteSigs[m].push_back(sig);
+                        } else if (rxnCenterSites.count({m, s}) != 0) {
+                            activeSites[m].push_back(s);
+                            activeSiteSigs[m].push_back(sig);
+                        } else {
+                            pureContextSigs[m].push_back(sig);
+                        }
+                    }
+                    std::sort(pureContextSigs[m].begin(), pureContextSigs[m].end());
+                }
+                std::vector<SiteEdge> baseBonds;
+                for (const auto& [group, eps] : bondGroups) {
+                    (void)group;
+                    if (eps.size() != 2) continue;
+                    baseBonds.push_back(canonEdge(eps[0], eps[1]));
+                }
+                std::sort(baseBonds.begin(), baseBonds.end());
+                std::sort(baseAddBonds.begin(), baseAddBonds.end());
+                std::sort(baseDeleteBonds.begin(), baseDeleteBonds.end());
+                std::sort(baseCrossAddBonds.begin(), baseCrossAddBonds.end());
+                std::sort(baseCrossDeleteBonds.begin(), baseCrossDeleteBonds.end());
+                std::sort(baseStateMuts.begin(), baseStateMuts.end());
+                std::sort(baseCompMuts.begin(), baseCompMuts.end());
+
+                // Safety bound on total active site permutations.
+                std::size_t maxSiteBranches = 1;
+                for (std::size_t m = 0; m < n; ++m) {
+                    std::map<SiteSig, std::size_t> counts;
+                    for (const auto& sig : activeSiteSigs[m]) ++counts[sig];
+                    for (const auto& [sig, c] : counts) {
+                        (void)sig;
+                        for (std::size_t k = 2; k <= c; ++k) {
+                            maxSiteBranches *= k;
+                            if (maxSiteBranches > 4096) return 1.0;
+                        }
+                    }
+                }
+
+                std::size_t ruleGroupCount = 0;
+                std::size_t stabCount = 0;
+                std::vector<std::size_t> molPerm(n);
+                std::iota(molPerm.begin(), molPerm.end(), 0);
+                std::vector<std::vector<std::size_t>> siteMap(n);
+
+                auto checkCompleteAutomorphism = [&]() {
+                    auto mapCoord = [&](SiteCoord c) -> SiteCoord {
+                        return {molPerm[c.first], siteMap[c.first][c.second]};
+                    };
+                    if (!baseBonds.empty()) {
+                        std::vector<SiteEdge> mapped;
+                        mapped.reserve(baseBonds.size());
+                        for (const auto& e : baseBonds) {
+                            mapped.push_back(canonEdge(mapCoord(e.first), mapCoord(e.second)));
+                        }
+                        std::sort(mapped.begin(), mapped.end());
+                        if (mapped != baseBonds) return;
+                    }
+                    if (!baseAddBonds.empty()) {
+                        std::vector<SiteEdge> mapped;
+                        mapped.reserve(baseAddBonds.size());
+                        for (const auto& e : baseAddBonds) {
+                            mapped.push_back(canonEdge(mapCoord(e.first), mapCoord(e.second)));
+                        }
+                        std::sort(mapped.begin(), mapped.end());
+                        if (mapped != baseAddBonds) return;
+                    }
+                    if (!baseDeleteBonds.empty()) {
+                        std::vector<SiteEdge> mapped;
+                        mapped.reserve(baseDeleteBonds.size());
+                        for (const auto& e : baseDeleteBonds) {
+                            mapped.push_back(canonEdge(mapCoord(e.first), mapCoord(e.second)));
+                        }
+                        std::sort(mapped.begin(), mapped.end());
+                        if (mapped != baseDeleteBonds) return;
+                    }
+                    if (!baseCrossAddBonds.empty()) {
+                        std::vector<CrossEdge> mapped;
+                        mapped.reserve(baseCrossAddBonds.size());
+                        for (const auto& ce : baseCrossAddBonds) {
+                            mapped.emplace_back(mapCoord(ce.first), ce.second);
+                        }
+                        std::sort(mapped.begin(), mapped.end());
+                        if (mapped != baseCrossAddBonds) return;
+                    }
+                    if (!baseCrossDeleteBonds.empty()) {
+                        std::vector<CrossEdge> mapped;
+                        mapped.reserve(baseCrossDeleteBonds.size());
+                        for (const auto& ce : baseCrossDeleteBonds) {
+                            mapped.emplace_back(mapCoord(ce.first), ce.second);
+                        }
+                        std::sort(mapped.begin(), mapped.end());
+                        if (mapped != baseCrossDeleteBonds) return;
+                    }
+                    if (!baseStateMuts.empty()) {
+                        std::vector<StateMut> mapped;
+                        mapped.reserve(baseStateMuts.size());
+                        for (const auto& sm : baseStateMuts) {
+                            const auto mc = mapCoord({std::get<0>(sm), std::get<1>(sm)});
+                            mapped.emplace_back(mc.first, mc.second, std::get<2>(sm));
+                        }
+                        std::sort(mapped.begin(), mapped.end());
+                        if (mapped != baseStateMuts) return;
+                    }
+                    ++ruleGroupCount;
+                    bool fixesCenter = true;
+                    for (const std::size_t m : rxnCenterMols) {
+                        if (molPerm[m] != m) {
+                            fixesCenter = false;
+                            break;
+                        }
+                    }
+                    if (fixesCenter) {
+                        for (const auto& sc : rxnCenterSites) {
+                            if (molPerm[sc.first] != sc.first ||
+                                siteMap[sc.first][sc.second] != sc.second) {
+                                fixesCenter = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (fixesCenter) ++stabCount;
+                };
+
+                std::function<void(std::size_t)> enumerateSiteMappings = [&](std::size_t m) {
+                    if (m == n) {
+                        checkCompleteAutomorphism();
+                        return;
+                    }
+                    const std::size_t tm = molPerm[m];
+                    const auto& srcActive = activeSites[m];
+                    const auto& dstActive = activeSites[tm];
+                    if (srcActive.size() != dstActive.size()) return;
+                    if (srcActive.empty()) {
+                        enumerateSiteMappings(m + 1);
+                        return;
+                    }
+                    // Group active sites on m and tm by SiteSig and enumerate
+                    // all signature-preserving bijections between them.
+                    std::map<SiteSig, std::vector<std::size_t>> srcBySig;
+                    std::map<SiteSig, std::vector<std::size_t>> dstBySig;
+                    for (std::size_t i = 0; i < srcActive.size(); ++i) {
+                        srcBySig[activeSiteSigs[m][i]].push_back(srcActive[i]);
+                    }
+                    for (std::size_t i = 0; i < dstActive.size(); ++i) {
+                        dstBySig[activeSiteSigs[tm][i]].push_back(dstActive[i]);
+                    }
+                    if (srcBySig.size() != dstBySig.size()) return;
+                    std::vector<std::pair<std::vector<std::size_t>, std::vector<std::size_t>>> groups;
+                    for (const auto& [sig, sVec] : srcBySig) {
+                        const auto dIt = dstBySig.find(sig);
+                        if (dIt == dstBySig.end() || dIt->second.size() != sVec.size()) return;
+                        auto dSorted = dIt->second;
+                        std::sort(dSorted.begin(), dSorted.end());
+                        groups.emplace_back(sVec, std::move(dSorted));
+                    }
+                    siteMap[m].assign(pattern.molecules()[m].sites.size(), 0);
+                    std::function<void(std::size_t)> enumGroup = [&](std::size_t gi) {
+                        if (gi == groups.size()) {
+                            enumerateSiteMappings(m + 1);
+                            return;
+                        }
+                        const auto& sVec = groups[gi].first;
+                        auto dPerm = groups[gi].second;
+                        do {
+                            for (std::size_t k = 0; k < sVec.size(); ++k) {
+                                siteMap[m][sVec[k]] = dPerm[k];
+                            }
+                            enumGroup(gi + 1);
+                        } while (std::next_permutation(dPerm.begin(), dPerm.end()));
+                    };
+                    enumGroup(0);
+                };
+
                 do {
-                    if (perm[m1] != m2 || perm[m2] != m1) continue;
                     bool ok = true;
                     for (std::size_t m = 0; m < n; ++m) {
                         const auto& a = pattern.molecules()[m];
-                        const auto& b = pattern.molecules()[perm[m]];
+                        const auto& b = pattern.molecules()[molPerm[m]];
                         if (a.moleculeType != b.moleculeType ||
                             a.compartment != b.compartment ||
-                            nonExactSites[m] != nonExactSites[perm[m]]) {
+                            molLabels[m] != molLabels[molPerm[m]] ||
+                            pureContextSigs[m] != pureContextSigs[molPerm[m]] ||
+                            activeSites[m].size() != activeSites[molPerm[m]].size()) {
                             ok = false;
                             break;
                         }
                     }
                     if (!ok) continue;
-                    std::vector<Edge> mappedEdges;
-                    mappedEdges.reserve(baseEdges.size());
-                    for (const auto& e : baseEdges) {
-                        EdgeEndpoint p0{perm[std::get<0>(e.first)], std::get<1>(e.first), std::get<2>(e.first)};
-                        EdgeEndpoint p1{perm[std::get<0>(e.second)], std::get<1>(e.second), std::get<2>(e.second)};
-                        mappedEdges.push_back(p0 <= p1 ? Edge{p0, p1} : Edge{p1, p0});
+                    if (!baseDeletedMols.empty()) {
+                        std::set<std::size_t> mappedDel;
+                        for (const std::size_t m : baseDeletedMols) mappedDel.insert(molPerm[m]);
+                        if (mappedDel != baseDeletedMols) continue;
                     }
-                    std::sort(mappedEdges.begin(), mappedEdges.end());
-                    if (mappedEdges != baseEdges) continue;
-                    if (!baseStateMuts.empty()) {
-                        std::vector<StateMut> mappedMuts;
-                        mappedMuts.reserve(baseStateMuts.size());
-                        for (const auto& sm : baseStateMuts) {
-                            mappedMuts.emplace_back(
-                                perm[std::get<0>(sm)], std::get<1>(sm), std::get<2>(sm));
+                    if (!baseCompMuts.empty()) {
+                        std::vector<CompMut> mappedComp;
+                        mappedComp.reserve(baseCompMuts.size());
+                        for (const auto& cm : baseCompMuts) {
+                            mappedComp.emplace_back(molPerm[cm.first], cm.second);
                         }
-                        std::sort(mappedMuts.begin(), mappedMuts.end());
-                        if (mappedMuts != baseStateMuts) continue;
+                        std::sort(mappedComp.begin(), mappedComp.end());
+                        if (mappedComp != baseCompMuts) continue;
                     }
-                    return 0.5;
-                } while (std::next_permutation(perm.begin(), perm.end()));
-                return 1.0;
+                    enumerateSiteMappings(0);
+                } while (std::next_permutation(molPerm.begin(), molPerm.end()));
+
+                if (ruleGroupCount == 0 || stabCount == 0 || stabCount == ruleGroupCount) {
+                    return 1.0;
+                }
+                return static_cast<double>(stabCount) / static_cast<double>(ruleGroupCount);
             };
         const double wholeFactor = (!isTotalRate && !hasAsymmetricReactantFilter)
             ? direction.wholeReactantPermutationFactor() : 1.0;
-        const double intraFactor = isTotalRate
-            ? 1.0 : intraSelfBondSymmetryFactor(direction);
-        const double unbindingFactor = isTotalRate
-            ? 1.0 : interMoleculeUnbindingSymmetryFactor(direction);
-        const double permutationFactor = wholeFactor * intraFactor * unbindingFactor;
+        double intraPatternFactor = 1.0;
+        if (!isTotalRate) {
+            for (std::size_t pi = 0; pi < direction.reactantPatterns.size(); ++pi) {
+                intraPatternFactor *= computeIntraPatternSymmetryFactor(direction, pi);
+            }
+        }
+        const double permutationFactor = wholeFactor * intraPatternFactor;
+        // Emit explicit symmetry_factor="1" only when an asymmetric multi-reactant
+        // rule has an AddBond connecting the same moleculeType and componentName
+        // across two reactant patterns (where NFsim's legacy TemplateMolecule::checkSymmetry
+        // could falsely apply 0.5, e.g. A(a) + A(a,b!?) -> A(a!1).A(a!1,b!?)).
+        bool emitExplicitUnitSymmetry = false;
+        if (!isTotalRate && permutationFactor == 1.0 &&
+            direction.reactantPatterns.size() >= 2) {
+            for (const auto& mut : direction.mutations) {
+                if (mut.kind != compile::MutationKind::AddBond) continue;
+                if (mut.source.side != compile::PatternSide::Reactant ||
+                    mut.partner.side != compile::PatternSide::Reactant ||
+                    mut.source.patternIndex == mut.partner.patternIndex) {
+                    continue;
+                }
+                const auto pi1 = mut.source.patternIndex;
+                const auto pi2 = mut.partner.patternIndex;
+                if (pi1 >= direction.reactantPatterns.size() ||
+                    pi2 >= direction.reactantPatterns.size()) {
+                    continue;
+                }
+                const auto& pat1 = direction.reactantPatterns[pi1];
+                const auto& pat2 = direction.reactantPatterns[pi2];
+                if (mut.source.moleculeIndex >= pat1.molecules().size() ||
+                    mut.partner.moleculeIndex >= pat2.molecules().size()) {
+                    continue;
+                }
+                const auto& m1 = pat1.molecules()[mut.source.moleculeIndex];
+                const auto& m2 = pat2.molecules()[mut.partner.moleculeIndex];
+                if (m1.moleculeType != m2.moleculeType ||
+                    m1.compartment != m2.compartment ||
+                    mut.source.siteIndex >= m1.sites.size() ||
+                    mut.partner.siteIndex >= m2.sites.size()) {
+                    continue;
+                }
+                if (m1.sites[mut.source.siteIndex].componentName ==
+                    m2.sites[mut.partner.siteIndex].componentName) {
+                    emitExplicitUnitSymmetry = true;
+                    break;
+                }
+            }
+        }
         if (permutationFactor != 1.0) {
             xml << " symmetry_factor=\"" << std::setprecision(17)
                 << permutationFactor << "\"";
+        } else if (emitExplicitUnitSymmetry) {
+            xml << " symmetry_factor=\"1\"";
         }
         const bool matchOnceRule = hasModifier(rule.getModifiers(), "MatchOnce");
-        if (matchOnceRule) {
+        const bool hasPerPatternMatchOnce = rule.hasAnyPatternMatchOnce();
+        bool allReactantsMatchOnce = false;
+        if (hasPerPatternMatchOnce && !rule.getReactants().empty()) {
+            allReactantsMatchOnce = true;
+            for (std::size_t idx = 0; idx < rule.getReactants().size(); ++idx) {
+                if (!rule.isReactantMatchOnce(idx)) {
+                    allReactantsMatchOnce = false;
+                    break;
+                }
+            }
+        }
+        if ((matchOnceRule && !hasPerPatternMatchOnce) || allReactantsMatchOnce) {
             xml << " matchOnce=\"1\"";
         }
         if (isArrheniusRate) {
@@ -2426,7 +2869,10 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
             if (!parsed.compartment.empty()) {
                 xml << " compartment=\"" << escapeXml(parsed.compartment) << "\"";
             }
-            if (matchOnceRule) {
+            const bool reactantMatchOnce = hasPerPatternMatchOnce
+                ? rule.isReactantMatchOnce(index)
+                : matchOnceRule;
+            if (reactantMatchOnce) {
                 xml << " matchOnce=\"1\"";
             }
             xml << ">\n" << patternToXml(parsed, patternId, "            ")
@@ -2555,12 +3001,23 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
                 << componentId(rrId, false, operation.source)
                 << "\" finalState=\"" << escapeXml(operation.newState) << "\"/>\n";
         }
+        // Never emit DeleteBond when either endpoint molecule is deleted
+        // (matching canonical BNG2 RxnRule.pm:2161).
+        std::set<std::pair<std::size_t, std::size_t>> deletedMoleculeKeys;
+        for (const auto& operation : rule.getOperations()) {
+            if (operation.type == Type::DeleteMolecule) {
+                deletedMoleculeKeys.insert({operation.patternIndex, operation.moleculeIndex});
+            }
+        }
         for (const auto& operation : rule.getOperations()) {
             if (operation.type != Type::DeleteBond) continue;
             // Keep whole-species deletion connected until the XML loader
             // traverses it; removing these bonds first strands context.
             if (rule.deletesWholeReactantPattern(operation.source.patternIndex) ||
                 rule.deletesWholeReactantPattern(operation.partner.patternIndex))
+                continue;
+            if (deletedMoleculeKeys.count({operation.source.patternIndex, operation.source.moleculeIndex}) != 0 ||
+                deletedMoleculeKeys.count({operation.partner.patternIndex, operation.partner.moleculeIndex}) != 0)
                 continue;
             xml << "          <DeleteBond site1=\""
                 << componentId(rrId, false, operation.source)
@@ -2685,6 +3142,13 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
         xml << "      </ReactionRule>\n";
     };
 
+    std::unordered_set<std::string> usedRuleNames;
+    for (const auto& r : model.getReactionRules()) {
+        std::string xmlName = r.getLabel().empty() ? r.getRuleName() : r.getLabel();
+        if (!xmlName.empty() && xmlName.back() == ':') xmlName.pop_back();
+        usedRuleNames.insert(xmlName);
+    }
+
     for (std::size_t i = 0; i < model.getReactionRules().size(); ++i) {
         const auto& rule = model.getReactionRules()[i];
         const auto rrId = "RR" + std::to_string(i + 1);
@@ -2695,7 +3159,17 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
         writeRule(rule, rule.getRuleName(), rrId, forwardRate,
                   compiledRule.forward(), scopeDiagnostics);
 
-        if (rule.isBidirectional() && rule.getRates().size() >= 2) {
+        const bool forwardIsArrhenius =
+            forwardRate != nullptr &&
+            forwardRate->kind() == ast::ExpressionKind::Function &&
+            lowercase(forwardRate->name()) == "arrhenius" &&
+            forwardRate->args().size() >= 2;
+        const bool identicalDuplicateArrhenius =
+            forwardIsArrhenius && rule.getRates().size() >= 2 &&
+            rule.getRates()[0].toBnglString() == rule.getRates()[1].toBnglString();
+
+        if (rule.isBidirectional() && rule.getRates().size() >= 2 &&
+            !identicalDuplicateArrhenius) {
             if (!compiledRule.reverse().has_value()) {
                 throw std::runtime_error(
                     "bidirectional reaction rule has no compiled reverse direction");
@@ -2714,23 +3188,43 @@ std::string XmlWriter::writeReactionRules(const ast::Model& model, bool retainRa
                 }
                 reverseModifiers.push_back(std::move(transformed));
             }
+            std::string revRuleName = "_reverse__" + rule.getRuleName();
+            std::string revLabel = rule.getLabel().empty()
+                ? ""
+                : "_reverse__" + rule.getLabel();
+            auto stripColon = [](std::string s) {
+                if (!s.empty() && s.back() == ':') s.pop_back();
+                return s;
+            };
+            std::string effectiveRevXmlName =
+                stripColon(revLabel.empty() ? revRuleName : revLabel);
+            if (usedRuleNames.count(effectiveRevXmlName) != 0) {
+                std::size_t suffix = 2;
+                std::string candidate;
+                do {
+                    candidate = effectiveRevXmlName + "_" + std::to_string(suffix++);
+                } while (usedRuleNames.count(candidate) != 0);
+                if (!revLabel.empty()) {
+                    revLabel = candidate;
+                } else {
+                    revRuleName = candidate;
+                }
+                effectiveRevXmlName = candidate;
+            }
+            usedRuleNames.insert(effectiveRevXmlName);
             ast::ReactionRule reverse(
-                "_reverse__" + rule.getRuleName(),
-                rule.getLabel().empty() ? "" : "_reverse__" + rule.getLabel(),
+                std::move(revRuleName),
+                std::move(revLabel),
                 rule.getProducts(), rule.getReactants(),
                 std::vector<ast::Expression>{rule.getRates()[1]},
                 std::move(reverseModifiers), false,
                 rule.getProductPatterns(), rule.getReactantPatterns());
             // The reverse direction is a freshly constructed rule, so rule-level
-            // metadata does not come along automatically. driven_by() is only
-            // legal on an Arrhenius rate law, and a bidirectional Arrhenius rule
-            // is serialized as a single rate law rather than a rule pair, so
-            // this branch is not reachable for a currently-legal driven model.
-            // Propagate it anyway: if the two-rate path ever admits a driven
-            // rule, silently dropping the work would make the reverse direction
-            // undriven with no diagnostic.
+            // metadata does not come along automatically. Negate drivingWork on
+            // the reverse direction so k_f / k_r = exp[-(dG - W)/RT] holds.
             if (rule.hasDrivingWork()) {
-                reverse.setDrivingWorkExpression(rule.drivingWorkExpression());
+                reverse.setDrivingWorkExpression(
+                    ast::Expression::unary("-", rule.drivingWorkExpression()));
             }
             writeRule(reverse, rule.getRuleName(), rrId + "r",
                       &reverse.getRates().front(), *compiledRule.reverse(),
@@ -2784,7 +3278,7 @@ std::string XmlWriter::writeObservables(const ast::Model& model) {
             xml << "          <Pattern id=\"" << patId << "\"";
             xml << " automorphisms=\"" << automorphisms << "\"";
             if (!parsed.compartment.empty()) {
-                xml << " compartment=\"" << parsed.compartment << "\"";
+                xml << " compartment=\"" << escapeXml(parsed.compartment) << "\"";
             }
             if (hasQuantifier) {
                 xml << " relation=\"" << escapeXml(relation) << "\" quantity=\""
@@ -2873,6 +3367,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
         std::vector<ast::Expression> tableFunctions;
         const std::set<std::string> localNames(
             generated.arguments.begin(), generated.arguments.end());
+        ast::Expression expandedLocalExpr = expression;
         if (generated.arguments.empty()) {
             if (!expandDynamicRateExpression(
                     expression, model, generated.references, tableFunctions,
@@ -2880,13 +3375,16 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
                 throw std::runtime_error(diagnostic);
             }
         } else {
-            collectTableFunctions(expression, tableFunctions);
+            std::set<std::string> visitingParams;
+            expandedLocalExpr = expandTimeDependentParameters(
+                expression, model, localNames, visitingParams);
+            collectTableFunctions(expandedLocalExpr, tableFunctions);
             for (const auto& argument : generated.arguments) {
                 addFunctionReference(generated.references, argument, "Local");
             }
             collectFunctionReferences(
-                expression, model, localNames, generated.references);
-            generated.expandedExpression = expressionForXml(expression);
+                expandedLocalExpr, model, localNames, generated.references);
+            generated.expandedExpression = expressionForXml(expandedLocalExpr);
         }
         if (tableFunctions.size() > 1) {
             throw std::runtime_error(
@@ -2907,7 +3405,7 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
                     if (referenceType == "Observable") globalObs.insert(referenceName);
                 }
             } else {
-                collectGlobalObservables(expression, localNames, globalObs, collectGlobalObservables);
+                collectGlobalObservables(expandedLocalExpr, localNames, globalObs, collectGlobalObservables);
             }
             std::size_t aliasIndex = 1;
             for (const auto& obsName : globalObs) {
@@ -2979,20 +3477,23 @@ std::string XmlWriter::writeFunctions(const ast::Model& model) {
                 throw std::runtime_error(diagnostic);
             }
         } else {
-            collectTableFunctions(func.getExpression(), tableFunctions);
             const std::set<std::string> localNames(func.getArgs().begin(), func.getArgs().end());
+            std::set<std::string> visitingParams;
+            const ast::Expression expandedFuncExpr = expandTimeDependentParameters(
+                func.getExpression(), model, localNames, visitingParams);
+            collectTableFunctions(expandedFuncExpr, tableFunctions);
             for (const auto& argument : func.getArgs()) {
                 addFunctionReference(references, argument, "Local");
             }
-            collectFunctionReferences(func.getExpression(), model, localNames, references);
-            functionExpression = expressionForXml(func.getExpression());
+            collectFunctionReferences(expandedFuncExpr, model, localNames, references);
+            functionExpression = expressionForXml(expandedFuncExpr);
             const bool hasModelFunctionRef = std::any_of(
                 references.begin(), references.end(),
                 [](const auto& ref) { return ref.second == "Function"; });
             if (hasModelFunctionRef) {
                 std::set<std::string> globalObs;
                 collectGlobalObservables(
-                    func.getExpression(), localNames, globalObs, collectGlobalObservables);
+                    expandedFuncExpr, localNames, globalObs, collectGlobalObservables);
                 std::size_t aliasIndex = 1;
                 for (const auto& obsName : globalObs) {
                     const std::string aliasBase =

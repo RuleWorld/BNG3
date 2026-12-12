@@ -346,3 +346,47 @@ end model
     np.testing.assert_allclose(
         result["concentrations"], native["concentrations"], rtol=1e-3, atol=1e-3
     )
+
+
+def test_named_time_dependent_parameters_and_overrides():
+    """Named parameters depending on time evaluate dynamically unless explicitly overridden."""
+    import math
+
+    def _run(parameters_block, rate_expr, expected, overrides=None):
+        source = f"""begin model
+begin parameters
+{parameters_block}
+end parameters
+begin molecule types
+A()
+B()
+end molecule types
+begin seed species
+A() 1
+end seed species
+begin reaction rules
+A() -> B() {rate_expr}
+end reaction rules
+end model
+"""
+        model = cpp.parse_string(source)
+        result = jax_ode.simulate_jax_ode(
+            model,
+            t_end=1.0,
+            n_steps=100,
+            return_jax=True,
+            parameters=overrides,
+        )
+        np.testing.assert_allclose(
+            float(result["concentrations"][-1, 0]), expected, rtol=1e-5, atol=1e-6
+        )
+
+    _run("k time", "k", math.exp(-0.5))
+    _run("clockCoef 2\nk clockCoef * time\nq k", "q", math.exp(-1.0))
+    _run(
+        "clockCoef 2\nk clockCoef * time\nq k",
+        "q",
+        math.exp(-1.5),
+        overrides={"clockCoef": 3.0},
+    )
+    _run("k time", "k", math.exp(-0.25), overrides={"k": 0.25})

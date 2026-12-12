@@ -89,6 +89,11 @@ std::string MdlWriter::write(const ast::Model& model, const engine::GeneratedNet
     if (!model.getParameters().all().empty()) {
         out << "/* Model parameters */\n";
         for (const auto& param : model.getParameters().all()) {
+            if (model.getParameters().isTimeDependent(param.getName())) {
+                throw std::runtime_error(
+                    "MCell MDL export does not support time-dependent parameter '" +
+                    param.getName() + "'");
+            }
             out << param.getName() << " = " << std::setprecision(15) << param.getValue() << "\n";
         }
         out << "\n";
@@ -107,6 +112,10 @@ std::string MdlWriter::write(const ast::Model& model, const engine::GeneratedNet
     out << "{\n";
     for (std::size_t r = 0; r < nRxns; ++r) {
         const auto& rxn = network.reactions.all()[r];
+        if (NetWriter::dynamicUnitConversionExpression(rxn, model, network).has_value()) {
+            throw std::runtime_error(
+                "MCell MDL export does not support dynamic compartment volumes");
+        }
         const auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
         const auto spec = detail::lowerParticleReaction(
             rxn, model, network, unitFactor, "MCell MDL");

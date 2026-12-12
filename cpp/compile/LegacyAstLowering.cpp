@@ -67,6 +67,9 @@ std::string builtinName(BuiltinFunction function) {
     case BuiltinFunction::Min: return "min";
     case BuiltinFunction::MRatio: return "mratio";
     case BuiltinFunction::Pi: return "_pi";
+    case BuiltinFunction::PiecewiseUndefined: return "piecewise_undefined";
+    case BuiltinFunction::Quotient: return "quotient";
+    case BuiltinFunction::Rem: return "rem";
     case BuiltinFunction::Rint: return "rint";
     case BuiltinFunction::Sign: return "sign";
     case BuiltinFunction::Sin: return "sin";
@@ -193,6 +196,7 @@ ast::SpeciesGraph lowerPatternToSpeciesGraph(
     auto graph = lowerPatternToBNGcore(pattern, context);
     ast::SpeciesGraph result(std::move(graph), pattern.compartment());
     result.setCompartmentIsPrefix(pattern.compartmentIsPrefix());
+    result.setMatchOnce(pattern.isMatchOnce());
     return result;
 }
 

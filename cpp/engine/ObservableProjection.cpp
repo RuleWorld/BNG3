@@ -1,58 +1,35 @@
 #include "engine/ObservableProjection.hpp"
 
-#include "core/List.hpp"
 #include "core/PatternMatching.hpp"
-#include "core/Ullmann.hpp"
 
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace bng::engine {
 namespace {
 
-bool isExactPatternAutomorphism(const BNGcore::PatternGraph& pattern,
-                                const BNGcore::Map& map) {
-    std::unordered_set<const BNGcore::Node*> mappedNodes;
-    for (auto node = pattern.begin(); node != pattern.end(); ++node) {
-        const auto* mapped = map.mapf(*node);
-        if (mapped == nullptr ||
-            !((*node)->get_type() == mapped->get_type()) ||
-            (*node)->get_state().get_BNG2_string() !=
-                mapped->get_state().get_BNG2_string() ||
-            (*node)->get_compartment() != mapped->get_compartment() ||
-            (*node)->in_degree() != mapped->in_degree() ||
-            (*node)->out_degree() != mapped->out_degree() ||
-            !mappedNodes.insert(mapped).second) {
-            return false;
-        }
-        std::unordered_map<const BNGcore::Node*, std::size_t> expectedEdges;
-        for (auto edge = (*node)->edges_out_begin();
-             edge != (*node)->edges_out_end(); ++edge) {
-            const auto* mappedTarget = map.mapf(*edge);
-            if (mappedTarget == nullptr) return false;
-            ++expectedEdges[mappedTarget];
-        }
-        std::unordered_map<const BNGcore::Node*, std::size_t> actualEdges;
-        for (auto edge = mapped->edges_out_begin();
-             edge != mapped->edges_out_end(); ++edge) {
-            ++actualEdges[*edge];
-        }
-        if (expectedEdges != actualEdges) return false;
-    }
-    return mappedNodes.size() == pattern.size();
+bool isBondNode(const BNGcore::Node& node) {
+    return node.get_type().get_type_name() == BNGcore::BOND_NODE_TYPE.get_type_name();
 }
 
-std::size_t countExactPatternAutomorphisms(const BNGcore::PatternGraph& pattern) {
-    if (pattern.empty()) return 0;
-    BNGcore::UllmannSGIso matcher(pattern, pattern);
-    BNGcore::List<BNGcore::Map> maps;
-    matcher.find_maps(maps);
-    std::size_t count = 0;
-    for (auto it = maps.begin(); it != maps.end(); ++it) {
-        if (isExactPatternAutomorphism(pattern, *it)) ++count;
+bool isComponentNode(const BNGcore::Node& node) {
+    if (isBondNode(node)) return false;
+    for (auto edge = node.edges_in_begin(); edge != node.edges_in_end(); ++edge) {
+        if (!isBondNode(**edge)) return true;
     }
-    return count;
+    return false;
+}
+
+bool containsPopulationMolecule(
+    const BNGcore::PatternGraph& graph,
+    const std::unordered_set<std::string>& populationTypeNames) {
+    if (populationTypeNames.empty()) return false;
+    for (auto node = graph.begin(); node != graph.end(); ++node) {
+        if (isBondNode(**node) || isComponentNode(**node)) continue;
+        if (populationTypeNames.count((*node)->get_type().get_type_name()) > 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -62,6 +39,11 @@ ObservableProjection::ObservableProjection(const compile::CompiledModel& model)
     for (const auto& compartment : model.compartments()) {
         if (compartment.id.valid() && model.compartment(compartment.id) != nullptr)
             compartmentIds_.emplace(compartment.name, compartment.id);
+    }
+    for (const auto& mt : model.moleculeTypes()) {
+        if (mt.population) {
+            populationTypeNames_.insert(mt.name);
+        }
     }
 
     // Counting modes. BNG2 restricts the value to CountUnique|CountAll and
@@ -114,7 +96,7 @@ ObservableProjection::ObservableProjection(const compile::CompiledModel& model)
             std::size_t automorphisms = 1;
             if (source.kind == compile::ObservableKind::Molecules &&
                 moleculesMode_ == CountMode::CountUnique) {
-                automorphisms = countExactPatternAutomorphisms(lowered);
+                automorphisms = core::countExactPatternAutomorphisms(lowered);
                 if (automorphisms == 0) {
                     // A pattern always embeds into itself at least once, so
                     // zero means the matcher disagrees with itself. Fail
@@ -126,8 +108,11 @@ ObservableProjection::ObservableProjection(const compile::CompiledModel& model)
                         "count cannot be established for CountUnique");
                 }
             }
+            const bool targetsPopulation =
+                containsPopulationMolecule(lowered, populationTypeNames_);
             observable.terms.push_back(Term{std::move(lowered), compartmentPrefix,
-                                            term.relation, term.quantity, automorphisms});
+                                            term.relation, term.quantity, automorphisms,
+                                            targetsPopulation});
         }
         observables_.push_back(std::move(observable));
     }
@@ -137,8 +122,19 @@ int ObservableProjection::weight(std::size_t observableIndex,
                                  const BNGcore::PatternGraph& species,
                                  std::string_view speciesCompartment) const {
     const auto& observable = observables_.at(observableIndex);
+    const bool speciesIsPopulation =
+        observable.kind == compile::ObservableKind::Species &&
+        containsPopulationMolecule(species, populationTypeNames_);
     int total = 0;
     for (const auto& term : observable.terms) {
+        // A population species is an opaque proxy for a physical particle
+        // species. Particle-only Species terms (such as A()==0 or A()==1)
+        // must not evaluate zero structural matches against the proxy graph or
+        // short-circuit CountUnique before population proxy terms added by
+        // hybrid generation.
+        if (speciesIsPopulation && !term.targetsPopulation) {
+            continue;
+        }
         bool compartmentMatches = true;
         if (term.compartmentPrefix.has_value()) {
             const auto candidate = compartmentIds_.find(speciesCompartment);

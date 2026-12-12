@@ -321,10 +321,10 @@ def test_amount_based_law_that_names_the_compartment_keeps_its_own_volume_factor
         for line in result.bngl.splitlines()
         if line.strip().startswith("dimerize:")
     )
-    # The rate law keeps the constant it was derived from; no compartment
-    # factor is added to it.
+    # The rate law preserves the symbolic parameter and symmetry factor; no
+    # compartment factor is added to it.
     assert "__compartment_cell__" not in rule
-    assert rule.endswith("0.8")
+    assert rule.endswith(" 2 * k")
 
 
 def _multiplicative_compartment_model() -> str:
@@ -391,7 +391,7 @@ def test_multiplicative_compartment_factor_gains_one_more_volume_factor():
         for line in result.bngl.splitlines()
         if line.strip().startswith("dimerize:")
     )
-    assert "(0.8) * (__compartment_cell__)**2" in rule
+    assert "(2 * k) * (__compartment_cell__)**2" in rule
 
 
 def test_multiplicative_compartment_factor_reproduces_the_extent_rate_reading():

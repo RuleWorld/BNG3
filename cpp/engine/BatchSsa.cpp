@@ -84,17 +84,9 @@ void validateInitialSpeciesPopulations(const GeneratedNetwork& network) {
     }
 }
 
-int32_t recordFinalSpeciesPopulation(double value, bool allowContinuousEventRange) {
+int32_t recordFinalSpeciesPopulation(double value, bool /*allowContinuousEventRange*/) {
     const double rounded = std::round(value);
-    if (!allowContinuousEventRange) {
-        return checkedPopulation(rounded);
-    }
-    if (!std::isfinite(rounded)) {
-        throw std::runtime_error("Batch SSA: non-finite final state value");
-    }
-    constexpr double kMin = static_cast<double>(std::numeric_limits<int32_t>::min());
-    constexpr double kMax = static_cast<double>(std::numeric_limits<int32_t>::max());
-    return static_cast<int32_t>(std::clamp(rounded, kMin, kMax));
+    return checkedPopulation(rounded);
 }
 
 uint64_t resolveBatchBaseSeed(uint64_t baseSeed) {
@@ -111,7 +103,9 @@ std::vector<double> batchOutputTimesDouble(const BatchSsaOptions& options) {
         ? (options.tEnd - options.tStart) / static_cast<double>(options.nSteps)
         : 0.0;
     for (std::size_t i = 0; i < numPoints; ++i) {
-        times[i] = options.tStart + static_cast<double>(i) * step;
+        times[i] = (i == numPoints - 1 && options.nSteps > 0)
+            ? options.tEnd
+            : (options.tStart + static_cast<double>(i) * step);
     }
     return times;
 }
@@ -127,7 +121,10 @@ std::vector<float> batchOutputTimes(const BatchSsaOptions& options) {
         ? (options.tEnd - options.tStart) / options.nSteps
         : 0.0;
     for (std::size_t i = 0; i < numPoints; ++i) {
-        times[i] = static_cast<float>(options.tStart + static_cast<double>(i) * step);
+        times[i] = static_cast<float>(
+            (i == numPoints - 1 && options.nSteps > 0)
+                ? options.tEnd
+                : (options.tStart + static_cast<double>(i) * step));
     }
     return times;
 }
@@ -171,13 +168,17 @@ void fillDoubleFields(BatchSsaMetrics& m) {
     // grid for backends that expose finalSpecies alone.
     if (m.meanSpecies.empty() && !m.finalSpecies.empty() && m.batchSize > 0) {
         const std::size_t S = m.finalSpecies.size() / m.batchSize;
+        const bool useDoubleFinal = m.finalSpeciesDouble.size() == m.finalSpecies.size();
         // We only have final-state species — build a single time-point vector.
         m.meanSpecies.assign(1, std::vector<double>(S, 0.0));
         m.stdSpecies.assign(1, std::vector<double>(S, 0.0));
         std::vector<RunningMoments> moments(S);
         for (std::size_t b = 0; b < m.batchSize; ++b)
             for (std::size_t s = 0; s < S; ++s) {
-                moments[s].add(static_cast<double>(m.finalSpecies[b * S + s]));
+                const double val = useDoubleFinal
+                    ? m.finalSpeciesDouble[b * S + s]
+                    : static_cast<double>(m.finalSpecies[b * S + s]);
+                moments[s].add(val);
             }
         for (std::size_t s = 0; s < S; ++s) {
             m.meanSpecies[0][s] = moments[s].average();
@@ -355,6 +356,17 @@ struct BatchVmCompiler {
                 emitOp(kBatchVmSpeciesCount, +1, sIdx, offset);
                 return;
             }
+            if (expr.localName.rfind("__hill_active_", 0) == 0) {
+                try {
+                    const unsigned long parsedIdx = std::stoul(expr.localName.substr(14));
+                    if (parsedIdx < numSpecies) {
+                        emitOp(kBatchVmSpeciesCount, +1, static_cast<uint32_t>(parsedIdx), 0.0f);
+                        emitConst(0.0);
+                        emitOp(kBatchVmGreater, -1);
+                        return;
+                    }
+                } catch (...) {}
+            }
             throw std::runtime_error(
                 "Batch SSA: unsupported local reference '" + expr.localName +
                 "' in functional rate of reaction " + std::to_string(reactionIndex) +
@@ -371,12 +383,10 @@ struct BatchVmCompiler {
             if (sIdx >= numSpecies) {
                 throw std::runtime_error("Batch SSA: reactant species index out of range");
             }
-            const std::size_t priorCount = static_cast<std::size_t>(std::count(
-                reactantIndices.begin(),
-                reactantIndices.begin() + static_cast<std::ptrdiff_t>(expr.reactantIndex),
-                sIdx));
-            emitOp(kBatchVmSpeciesCount, +1, static_cast<uint32_t>(sIdx),
-                   static_cast<float>(priorCount));
+            // Match OdeIntegrator::resolveReactantCount: reactant_N evaluates to
+            // the raw population of reactant N (discrete combinatorics offsets
+            // for __substrate_N_offK are handled by LocalRef above).
+            emitOp(kBatchVmSpeciesCount, +1, static_cast<uint32_t>(sIdx), 0.0f);
             return;
         }
 
@@ -519,7 +529,7 @@ struct BatchVmCompiler {
                 emitOp(kBatchVmAbs, 0);
                 return;
             case B::Min:
-                if (expr.arguments.size() < 2) throw std::runtime_error("Batch SSA: min() expects >=2 arguments");
+                if (expr.arguments.empty()) throw std::runtime_error("Batch SSA: min() expects >=1 argument");
                 compileExpr(expr.arguments[0]);
                 for (std::size_t i = 1; i < expr.arguments.size(); ++i) {
                     compileExpr(expr.arguments[i]);
@@ -527,7 +537,7 @@ struct BatchVmCompiler {
                 }
                 return;
             case B::Max:
-                if (expr.arguments.size() < 2) throw std::runtime_error("Batch SSA: max() expects >=2 arguments");
+                if (expr.arguments.empty()) throw std::runtime_error("Batch SSA: max() expects >=1 argument");
                 compileExpr(expr.arguments[0]);
                 for (std::size_t i = 1; i < expr.arguments.size(); ++i) {
                     compileExpr(expr.arguments[i]);
@@ -579,11 +589,11 @@ struct BatchVmCompiler {
                     const int32_t stackBefore = curStack;
                     compileExpr(expr.arguments[0]);
                     compileExpr(expr.arguments[2]);
-                    emitOp(kBatchVmMul, -1);
                     compileExpr(expr.arguments[1]);
                     compileExpr(expr.arguments[2]);
                     emitOp(kBatchVmAdd, -1);
                     emitOp(kBatchVmDiv, -1);
+                    emitOp(kBatchVmMul, -1);
                     const uint32_t jmpPc = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
@@ -594,17 +604,117 @@ struct BatchVmCompiler {
                 throw std::runtime_error("Batch SSA: Sat() requires 3 arguments; failing closed.");
             }
             case B::Hill: {
-                // Hill(Vmax, Kh, n, S):
-                // if S <= 0 -> 0; else den = Kh^n + S^n; (den != 0) ? Vmax * S^n / den : 0
+                // Hill(Vmax, Kh, n, S) -> Vmax * S^n / (Kh^n + S^n).
+                // For positive S and Kh, compute the bounded Hill fraction in
+                // log-space via sigmoid(n * (log(S) - log(Kh))) so S^n and Kh^n
+                // never underflow or overflow in float32/float64.
                 if (expr.arguments.size() >= 4) {
+                    const int32_t stackBefore = curStack;
                     compileExpr(expr.arguments[3]);
                     emitConst(0.0);
                     emitOp(kBatchVmLessEq, -1);
                     const uint32_t jzSPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
-                    const int32_t stackBefore = curStack;
                     emitConst(0.0);
                     const uint32_t jmpSNonPos = emitOp(kBatchVmJump, 0, 0u);
-                    out[baseOffset + jzSPos].index = static_cast<uint32_t>(out.size()) - baseOffset;
+
+                    out[baseOffset + jzSPos].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    compileExpr(expr.arguments[1]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzKhNotPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    // Kh > 0: if n == 0 -> 0.5 * Vmax
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmEqual, -1);
+                    const uint32_t jzNNotZero = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[0]);
+                    emitConst(0.5);
+                    emitOp(kBatchVmMul, -1);
+                    const uint32_t jmpNZeroDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    // Kh > 0, n != 0: u = n * (log(S) - log(Kh))
+                    out[baseOffset + jzNNotZero].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    auto emitLogRatio = [&]() {
+                        compileExpr(expr.arguments[2]);
+                        compileExpr(expr.arguments[3]);
+                        emitOp(kBatchVmLog, 0);
+                        compileExpr(expr.arguments[1]);
+                        emitOp(kBatchVmLog, 0);
+                        emitOp(kBatchVmSub, -1);
+                        emitOp(kBatchVmMul, -1);
+                    };
+                    emitLogRatio();
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreaterEq, -1);
+                    const uint32_t jzUNeg = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    // u >= 0: Vmax / (1 + exp(-u))
+                    compileExpr(expr.arguments[0]);
+                    emitConst(1.0);
+                    emitLogRatio();
+                    emitOp(kBatchVmNeg, 0);
+                    emitOp(kBatchVmExp, 0);
+                    emitOp(kBatchVmAdd, -1);
+                    emitOp(kBatchVmDiv, -1);
+                    const uint32_t jmpUPosDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    // u < 0: Vmax * exp(u) / (1 + exp(u))
+                    out[baseOffset + jzUNeg].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    compileExpr(expr.arguments[0]);
+                    emitLogRatio();
+                    emitOp(kBatchVmExp, 0);
+                    emitOp(kBatchVmMul, -1);
+                    emitConst(1.0);
+                    emitLogRatio();
+                    emitOp(kBatchVmExp, 0);
+                    emitOp(kBatchVmAdd, -1);
+                    emitOp(kBatchVmDiv, -1);
+                    const uint32_t jmpKhPosDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    // Kh <= 0: handle Kh == 0 explicitly
+                    out[baseOffset + jzKhNotPos].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    compileExpr(expr.arguments[1]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmEqual, -1);
+                    const uint32_t jzKhNeg = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzKh0NNotPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[0]);
+                    const uint32_t jmpKh0NPosDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    out[baseOffset + jzKh0NNotPos].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmEqual, -1);
+                    const uint32_t jzKh0NNeg = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[0]);
+                    emitConst(0.5);
+                    emitOp(kBatchVmMul, -1);
+                    const uint32_t jmpKh0NZeroDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    out[baseOffset + jzKh0NNeg].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackBefore;
+                    emitConst(0.0);
+                    const uint32_t jmpKh0Done = emitOp(kBatchVmJump, 0, 0u);
+
+                    // Kh < 0 fallback: direct powers
+                    out[baseOffset + jzKhNeg].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
                     compileExpr(expr.arguments[1]);
                     compileExpr(expr.arguments[2]);
@@ -630,17 +740,51 @@ struct BatchVmCompiler {
                     emitOp(kBatchVmAdd, -1);
                     emitOp(kBatchVmDiv, -1);
                     const uint32_t jmpPc = emitOp(kBatchVmJump, 0, 0u);
-                    out[baseOffset + jzPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    out[baseOffset + jzPc].index =
+                        static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
                     emitConst(0.0);
+
                     const uint32_t endPc = static_cast<uint32_t>(out.size()) - baseOffset;
                     out[baseOffset + jmpSNonPos].index = endPc;
+                    out[baseOffset + jmpNZeroDone].index = endPc;
+                    out[baseOffset + jmpUPosDone].index = endPc;
+                    out[baseOffset + jmpKhPosDone].index = endPc;
+                    out[baseOffset + jmpKh0NPosDone].index = endPc;
+                    out[baseOffset + jmpKh0NZeroDone].index = endPc;
+                    out[baseOffset + jmpKh0Done].index = endPc;
                     out[baseOffset + jmpPc].index = endPc;
+                    curStack = stackBefore + 1;
                     return;
                 }
                 throw std::runtime_error("Batch SSA: Hill() requires 4 arguments; failing closed.");
             }
             case B::MichaelisMenten: {
+                // Emit 0.0 if every expression in `args` is non-NaN; otherwise
+                // propagate the NaN so GPU eval_vm fails closed instead of
+                // silently swallowing NaN into 0.0.
+                auto emitZeroOrPropagateNaN =
+                    [&](std::initializer_list<const compile::ResolvedExpression*> args) {
+                        const int32_t baseStack = curStack;
+                        std::vector<uint32_t> doneJumps;
+                        for (const auto* arg : args) {
+                            compileExpr(*arg);
+                            compileExpr(*arg);
+                            emitOp(kBatchVmNotEqual, -1); // 1.0 iff isnan(*arg)
+                            const uint32_t jzNotNaN = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                            compileExpr(*arg);
+                            doneJumps.push_back(emitOp(kBatchVmJump, 0, 0u));
+                            out[baseOffset + jzNotNaN].index =
+                                static_cast<uint32_t>(out.size()) - baseOffset;
+                            curStack = baseStack;
+                        }
+                        emitConst(0.0);
+                        const uint32_t endPc = static_cast<uint32_t>(out.size()) - baseOffset;
+                        for (const uint32_t jmp : doneJumps) {
+                            out[baseOffset + jmp].index = endPc;
+                        }
+                        curStack = baseStack + 1;
+                    };
                 if (expr.arguments.size() == 3) {
                     // MM(Vmax, Km, S): if Km == 0 -> (S > 0 ? Vmax : 0), else Sat(Vmax, Km, S)
                     compileExpr(expr.arguments[1]);
@@ -656,7 +800,7 @@ struct BatchVmCompiler {
                     const uint32_t jmpKmZeroDone = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzSNonPos].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackKm;
-                    emitConst(0.0);
+                    emitZeroOrPropagateNaN({&expr.arguments[0], &expr.arguments[2]});
                     const uint32_t jmpKmBranchDone = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzKmNotZero].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackKm;
@@ -669,15 +813,15 @@ struct BatchVmCompiler {
                     const int32_t stackBefore = curStack;
                     compileExpr(expr.arguments[0]);
                     compileExpr(expr.arguments[2]);
-                    emitOp(kBatchVmMul, -1);
                     compileExpr(expr.arguments[1]);
                     compileExpr(expr.arguments[2]);
                     emitOp(kBatchVmAdd, -1);
                     emitOp(kBatchVmDiv, -1);
+                    emitOp(kBatchVmMul, -1);
                     const uint32_t jmpPc = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzPc].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackBefore;
-                    emitConst(0.0);
+                    emitZeroOrPropagateNaN({&expr.arguments[0]});
                     const uint32_t endPc = static_cast<uint32_t>(out.size()) - baseOffset;
                     out[baseOffset + jmpPc].index = endPc;
                     out[baseOffset + jmpKmZeroDone].index = endPc;
@@ -715,9 +859,105 @@ struct BatchVmCompiler {
                     out[baseOffset + jzStNonPos].index = kmZeroElsePc;
                     out[baseOffset + jzEtNonPos].index = kmZeroElsePc;
                     curStack = stackKm;
-                    emitConst(0.0);
+                    emitZeroOrPropagateNaN(
+                        {&expr.arguments[0], &expr.arguments[2], &expr.arguments[3]});
                     const uint32_t jmpKmBranchDone = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzKmNotZero].index = static_cast<uint32_t>(out.size()) - baseOffset;
+                    curStack = stackKm;
+                    // If Km > 0, normalize by M = max(Km, St, Et) so bHat^2 + 4*sHat*kHat
+                    // never overflows float32 when Km, St, or Et are large.
+                    compileExpr(expr.arguments[1]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzKmNotPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    // Km > 0: if St <= 0 || Et <= 0 -> 0
+                    compileExpr(expr.arguments[2]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzPosStNonPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+                    compileExpr(expr.arguments[3]);
+                    emitConst(0.0);
+                    emitOp(kBatchVmGreater, -1);
+                    const uint32_t jzPosEtNonPos = emitOp(kBatchVmJumpIfZero, -1, 0u);
+
+                    auto emitM = [&]() {
+                        compileExpr(expr.arguments[1]);
+                        compileExpr(expr.arguments[2]);
+                        compileExpr(expr.arguments[3]);
+                        emitOp(kBatchVmMax, -1);
+                        emitOp(kBatchVmMax, -1);
+                    };
+                    auto emitSHat = [&]() {
+                        compileExpr(expr.arguments[2]);
+                        emitM();
+                        emitOp(kBatchVmDiv, -1);
+                    };
+                    auto emitEHat = [&]() {
+                        compileExpr(expr.arguments[3]);
+                        emitM();
+                        emitOp(kBatchVmDiv, -1);
+                    };
+                    auto emitKHat = [&]() {
+                        compileExpr(expr.arguments[1]);
+                        emitM();
+                        emitOp(kBatchVmDiv, -1);
+                    };
+                    auto emitBHat = [&]() {
+                        emitSHat();
+                        emitKHat();
+                        emitOp(kBatchVmSub, -1);
+                        emitEHat();
+                        emitOp(kBatchVmSub, -1);
+                    };
+                    auto emitSigma = [&]() {
+                        // sigma = sHat + eHat + kHat + sqrt((sHat - kHat - eHat)^2 + 4*sHat*kHat)
+                        emitSHat();
+                        emitEHat();
+                        emitOp(kBatchVmAdd, -1);
+                        emitKHat();
+                        emitOp(kBatchVmAdd, -1);
+                        emitBHat();
+                        emitBHat();
+                        emitOp(kBatchVmMul, -1);
+                        emitConst(4.0);
+                        emitSHat();
+                        emitOp(kBatchVmMul, -1);
+                        emitKHat();
+                        emitOp(kBatchVmMul, -1);
+                        emitOp(kBatchVmAdd, -1);
+                        emitOp(kBatchVmSqrt, 0);
+                        emitOp(kBatchVmAdd, -1);
+                    };
+
+                    // rate = (2 / sigma) * (kcat * (max(St, Et) / M)) * min(St, Et)
+                    emitConst(2.0);
+                    emitSigma();
+                    emitOp(kBatchVmDiv, -1);
+                    compileExpr(expr.arguments[0]);
+                    compileExpr(expr.arguments[2]);
+                    compileExpr(expr.arguments[3]);
+                    emitOp(kBatchVmMax, -1);
+                    emitM();
+                    emitOp(kBatchVmDiv, -1);
+                    emitOp(kBatchVmMul, -1);
+                    emitOp(kBatchVmMul, -1);
+                    compileExpr(expr.arguments[2]);
+                    compileExpr(expr.arguments[3]);
+                    emitOp(kBatchVmMin, -1);
+                    emitOp(kBatchVmMul, -1);
+                    const uint32_t jmpKmPosDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    const uint32_t kmPosZeroPc = static_cast<uint32_t>(out.size()) - baseOffset;
+                    out[baseOffset + jzPosStNonPos].index = kmPosZeroPc;
+                    out[baseOffset + jzPosEtNonPos].index = kmPosZeroPc;
+                    curStack = stackKm;
+                    emitZeroOrPropagateNaN(
+                        {&expr.arguments[0], &expr.arguments[2], &expr.arguments[3]});
+                    const uint32_t jmpKmPosZeroDone = emitOp(kBatchVmJump, 0, 0u);
+
+                    // Km < 0 fallback
+                    out[baseOffset + jzKmNotPos].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackKm;
                     auto emitB = [&]() {
                         compileExpr(expr.arguments[2]);
@@ -728,8 +968,8 @@ struct BatchVmCompiler {
                     };
                     auto emitQ = [&]() {
                         emitB();
-                        emitConst(2.0);
-                        emitOp(kBatchVmPow, -1);
+                        emitB();
+                        emitOp(kBatchVmMul, -1);
                         emitConst(4.0);
                         compileExpr(expr.arguments[2]);
                         emitOp(kBatchVmMul, -1);
@@ -782,9 +1022,12 @@ struct BatchVmCompiler {
                     const uint32_t jmpDen = emitOp(kBatchVmJump, 0, 0u);
                     out[baseOffset + jzDen].index = static_cast<uint32_t>(out.size()) - baseOffset;
                     curStack = stackDen;
-                    emitConst(0.0);
+                    emitZeroOrPropagateNaN(
+                        {&expr.arguments[0], &expr.arguments[1], &expr.arguments[2], &expr.arguments[3]});
                     const uint32_t endMmPc = static_cast<uint32_t>(out.size()) - baseOffset;
                     out[baseOffset + jmpDen].index = endMmPc;
+                    out[baseOffset + jmpKmPosDone].index = endMmPc;
+                    out[baseOffset + jmpKmPosZeroDone].index = endMmPc;
                     out[baseOffset + jmpKmZeroDone].index = endMmPc;
                     out[baseOffset + jmpKmBranchDone].index = endMmPc;
                     return;
@@ -856,7 +1099,8 @@ struct BatchVmCompiler {
 
 FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
     const ast::Model& model,
-    const GeneratedNetwork& network
+    const GeneratedNetwork& network,
+    bool requireNormalFloat32Rates
 ) {
     compile::requireNoNativeEvents(model, "batch SSA/JAX flattening");
     requireNoDelayedSemantics(model, network, "batch SSA/JAX flattening");
@@ -875,11 +1119,29 @@ FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
     flat.numReactions = static_cast<uint32_t>(compiledRxns.size());
     flat.numObservables = static_cast<uint32_t>(compiledGroups.size());
 
-    // Initial species populations (exact integers)
+    // Initial species populations (exact integers).
+    // Fail closed to CPU if any non-participating/constant spectator species
+    // carries a fractional amount that int32 rounding would silently distort
+    // (matching OdeIntegrator::integrateSSA's selective rounding contract).
     validateInitialSpeciesPopulations(network);
+    std::vector<bool> participatesInSsa(flat.numSpecies, false);
+    for (const auto& rxn : compiledRxns) {
+        for (const auto idx : rxn.reactantIndices) {
+            if (idx < flat.numSpecies) participatesInSsa[idx] = true;
+        }
+        for (const auto idx : rxn.productIndices) {
+            if (idx < flat.numSpecies) participatesInSsa[idx] = true;
+        }
+    }
     flat.initialSpecies.resize(flat.numSpecies);
     for (std::size_t i = 0; i < flat.numSpecies; ++i) {
         double amt = network.species.get(i).getAmount();
+        if (!participatesInSsa[i] && amt != std::round(amt)) {
+            throw std::runtime_error(
+                "Batch SSA/JAX flattening does not support fractional non-participating "
+                "species (species " + std::to_string(i + 1) + " has amount " +
+                std::to_string(amt) + "); falling back to CPU");
+        }
         flat.initialSpecies[i] = checkedPopulation(std::round(amt));
     }
 
@@ -920,6 +1182,7 @@ FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
 
     // Reaction arrays
     flat.rateConstants.resize(flat.numReactions, 0.0f);
+    flat.rateConstantsF64.resize(flat.numReactions, 0.0);
     flat.reactionFlags.resize(flat.numReactions, 0u);
     flat.rxnVmOffsets.resize(flat.numReactions, 0u);
     flat.rxnVmLens.resize(flat.numReactions, 0u);
@@ -986,18 +1249,22 @@ FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
                     "); failing closed.");
             }
 
-            if (rxn.rateConstant > std::numeric_limits<float>::max()) {
-                throw std::runtime_error(
-                    "Batch SSA: rate constant for reaction " + std::to_string(r)
-                    + " is outside float32 range");
+            if (requireNormalFloat32Rates) {
+                if (rxn.rateConstant > std::numeric_limits<float>::max()) {
+                    throw std::runtime_error(
+                        "Batch SSA: rate constant for reaction " + std::to_string(r)
+                        + " is outside normal float32 range");
+                }
+                if (rxn.rateConstant > 0.0 &&
+                    rxn.rateConstant < static_cast<double>(std::numeric_limits<float>::min())) {
+                    throw std::runtime_error(
+                        "Batch SSA: rate constant for reaction " + std::to_string(r)
+                        + " is subnormal or outside normal float32 range "
+                        "(GPU/XLA float32 kernels flush subnormals to zero)");
+                }
             }
-            const float storedRate = static_cast<float>(rxn.rateConstant);
-            if (rxn.rateConstant > 0.0 && storedRate == 0.0f) {
-                throw std::runtime_error(
-                    "Batch SSA: rate constant for reaction " + std::to_string(r)
-                    + " is outside float32 range");
-            }
-            flat.rateConstants[r] = storedRate;
+            flat.rateConstantsF64[r] = rxn.rateConstant;
+            flat.rateConstants[r] = static_cast<float>(rxn.rateConstant);
         }
         flat.reactionFlags[r] = flags;
 
@@ -1081,6 +1348,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     }
     metrics.trajectoryEventCounts.resize(options.batchSize, 0);
     metrics.finalSpecies.resize(options.batchSize * numSpecies, 0);
+    metrics.finalSpeciesDouble.resize(options.batchSize * numSpecies, 0.0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
     constexpr std::size_t kMomentTileSize = 64;
@@ -1125,19 +1393,44 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
                 for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
                     metrics.finalSpecies[b * numSpecies + s] =
                         recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
+                    metrics.finalSpeciesDouble[b * numSpecies + s] = finalConc[s];
                 }
             }
 
             // Sample observables onto the uniform batch grid, holding the frozen
             // final state through tEnd when max_sim_steps terminates a trajectory early.
+            // Use exact sample-index alignment when res.timePoints matches a prefix
+            // of metrics.timePointsDouble so large t_start offsets (dt < ulp(t_start))
+            // never pull future decayed states backward onto step 0.
             if (!res.observables.empty()) {
+                bool alignedPrefix = res.timePoints.size() <= numPoints;
+                if (alignedPrefix) {
+                    for (std::size_t k = 0; k < res.timePoints.size(); ++k) {
+                        if (res.timePoints[k] != metrics.timePointsDouble[k]) {
+                            alignedPrefix = false;
+                            break;
+                        }
+                    }
+                }
                 std::size_t srcStep = 0;
                 for (std::size_t step = 0; step < numPoints; ++step) {
-                    const double gridTime = metrics.timePointsDouble[step];
-                    while (srcStep + 1 < res.observables.size() &&
-                           srcStep + 1 < res.timePoints.size() &&
-                           res.timePoints[srcStep + 1] <= gridTime + timeTol) {
-                        ++srcStep;
+                    if (alignedPrefix) {
+                        srcStep = std::min(step, res.observables.size() - 1);
+                    } else if (step == 0 && !res.timePoints.empty() &&
+                               res.timePoints[0] == metrics.timePointsDouble[0]) {
+                        srcStep = 0;
+                    } else {
+                        const double gridTime = metrics.timePointsDouble[step];
+                        if (gridTime <= options.tStart && step < res.timePoints.size() &&
+                            res.timePoints[step] == options.tStart) {
+                            srcStep = std::min(step, res.observables.size() - 1);
+                        } else {
+                            while (srcStep + 1 < res.observables.size() &&
+                                   srcStep + 1 < res.timePoints.size() &&
+                                   res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                                ++srcStep;
+                            }
+                        }
                     }
                     const std::size_t rowOffset = step * numObs;
                     for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {
@@ -1169,10 +1462,10 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     metrics.totalWallTimeMs = totalMs;
     metrics.totalEvents = totalEvents;
 
-    metrics.trajectoriesPerSecSim = (options.batchSize / (simMs / 1000.0));
-    metrics.trajectoriesPerSecTotal = (options.batchSize / (totalMs / 1000.0));
-    metrics.eventsPerSecSim = (totalEvents / (simMs / 1000.0));
-    metrics.eventsPerSecTotal = (totalEvents / (totalMs / 1000.0));
+    metrics.trajectoriesPerSecSim = (simMs > 0.0) ? (options.batchSize / (simMs / 1000.0)) : 0.0;
+    metrics.trajectoriesPerSecTotal = (totalMs > 0.0) ? (options.batchSize / (totalMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecSim = (simMs > 0.0) ? (totalEvents / (simMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecTotal = (totalMs > 0.0) ? (totalEvents / (totalMs / 1000.0)) : 0.0;
     metrics.memoryUsageBytes = sizeof(OdeIntegrator) + options.batchSize * (numSpecies * sizeof(int32_t) + numObs * sizeof(float));
 
     // Compute means and standard deviations in full double precision
@@ -1229,6 +1522,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     }
     metrics.trajectoryEventCounts.resize(options.batchSize, 0);
     metrics.finalSpecies.resize(options.batchSize * numSpecies, 0);
+    metrics.finalSpeciesDouble.resize(options.batchSize * numSpecies, 0.0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
     auto tStartSim = std::chrono::high_resolution_clock::now();
@@ -1283,17 +1577,39 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
                         for (std::size_t s = 0; s < numSpecies && s < finalConc.size(); ++s) {
                             metrics.finalSpecies[b * numSpecies + s] =
                                 recordFinalSpeciesPopulation(finalConc[s], hasNativeEvents);
+                            metrics.finalSpeciesDouble[b * numSpecies + s] = finalConc[s];
                         }
                     }
 
                     if (!res.observables.empty()) {
+                        bool alignedPrefix = res.timePoints.size() <= numPoints;
+                        if (alignedPrefix) {
+                            for (std::size_t k = 0; k < res.timePoints.size(); ++k) {
+                                if (res.timePoints[k] != metrics.timePointsDouble[k]) {
+                                    alignedPrefix = false;
+                                    break;
+                                }
+                            }
+                        }
                         std::size_t srcStep = 0;
                         for (std::size_t step = 0; step < numPoints; ++step) {
-                            const double gridTime = metrics.timePointsDouble[step];
-                            while (srcStep + 1 < res.observables.size() &&
-                                   srcStep + 1 < res.timePoints.size() &&
-                                   res.timePoints[srcStep + 1] <= gridTime + timeTol) {
-                                ++srcStep;
+                            if (alignedPrefix) {
+                                srcStep = std::min(step, res.observables.size() - 1);
+                            } else if (step == 0 && !res.timePoints.empty() &&
+                                       res.timePoints[0] == metrics.timePointsDouble[0]) {
+                                srcStep = 0;
+                            } else {
+                                const double gridTime = metrics.timePointsDouble[step];
+                                if (gridTime <= options.tStart && step < res.timePoints.size() &&
+                                    res.timePoints[step] == options.tStart) {
+                                    srcStep = std::min(step, res.observables.size() - 1);
+                                } else {
+                                    while (srcStep + 1 < res.observables.size() &&
+                                           srcStep + 1 < res.timePoints.size() &&
+                                           res.timePoints[srcStep + 1] <= gridTime + timeTol) {
+                                        ++srcStep;
+                                    }
+                                }
                             }
                             const std::size_t rowOffset = step * numObs;
                             for (std::size_t g = 0; g < numObs && g < res.observables[srcStep].size(); ++g) {
@@ -1333,10 +1649,10 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
     metrics.totalWallTimeMs = totalMs;
     metrics.totalEvents = totalEvents;
 
-    metrics.trajectoriesPerSecSim = (options.batchSize / (simMs / 1000.0));
-    metrics.trajectoriesPerSecTotal = (options.batchSize / (totalMs / 1000.0));
-    metrics.eventsPerSecSim = (totalEvents / (simMs / 1000.0));
-    metrics.eventsPerSecTotal = (totalEvents / (totalMs / 1000.0));
+    metrics.trajectoriesPerSecSim = (simMs > 0.0) ? (options.batchSize / (simMs / 1000.0)) : 0.0;
+    metrics.trajectoriesPerSecTotal = (totalMs > 0.0) ? (options.batchSize / (totalMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecSim = (simMs > 0.0) ? (totalEvents / (simMs / 1000.0)) : 0.0;
+    metrics.eventsPerSecTotal = (totalMs > 0.0) ? (totalEvents / (totalMs / 1000.0)) : 0.0;
     // One compiled model backs the whole pool, not one per worker.
     metrics.memoryUsageBytes = sizeof(OdeIntegrator) +
                               options.batchSize * (numSpecies * sizeof(int32_t) + numObs * sizeof(float));

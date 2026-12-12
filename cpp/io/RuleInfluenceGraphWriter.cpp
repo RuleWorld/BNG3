@@ -4,6 +4,25 @@
 
 namespace bng::io {
 
+namespace {
+std::string escapeGmlString(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '"') {
+            out += "&quot;";
+        } else if (c == '&') {
+            out += "&amp;";
+        } else if (c == '\r' || c == '\n' || c == '\0') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+} // namespace
+
 RuleInfluenceGraphWriter::RuleInfluenceGraph RuleInfluenceGraphWriter::build(
     const engine::GeneratedNetwork& network) {
 
@@ -77,7 +96,7 @@ std::string RuleInfluenceGraphWriter::toGML(const RuleInfluenceGraph& graph) {
     for (std::size_t i = 0; i < graph.ruleNames.size(); ++i) {
         gml << "  node [\n";
         gml << "    id " << i << "\n";
-        gml << "    label \"" << graph.ruleNames[i] << "\"\n";
+        gml << "    label \"" << escapeGmlString(graph.ruleNames[i]) << "\"\n";
         gml << "    type \"rule\"\n";
         gml << "    graphics [\n";
         gml << "      type \"roundrectangle\"\n";
@@ -91,7 +110,7 @@ std::string RuleInfluenceGraphWriter::toGML(const RuleInfluenceGraph& graph) {
         gml << "  edge [\n";
         gml << "    source " << edge.sourceRule << "\n";
         gml << "    target " << edge.targetRule << "\n";
-        gml << "    label \"" << edge.mediatingSpecies << "\"\n";
+        gml << "    label \"" << escapeGmlString(edge.mediatingSpecies) << "\"\n";
         gml << "    graphics [\n";
         gml << "      fill \"#6666CC\"\n";
         gml << "      targetArrow \"standard\"\n";

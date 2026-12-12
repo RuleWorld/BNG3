@@ -10,6 +10,7 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_set>
 
 #include "SymbolTable.hpp"
@@ -81,6 +82,9 @@ BuiltinFunction builtinFunction(const std::string& rawName) {
     if (name == "min") return BuiltinFunction::Min;
     if (name == "mratio") return BuiltinFunction::MRatio;
     if (name == "pi" || name == "_pi") return BuiltinFunction::Pi;
+    if (name == "piecewise_undefined") return BuiltinFunction::PiecewiseUndefined;
+    if (name == "quotient") return BuiltinFunction::Quotient;
+    if (name == "rem") return BuiltinFunction::Rem;
     if (name == "rint") return BuiltinFunction::Rint;
     if (name == "sign") return BuiltinFunction::Sign;
     if (name == "sin") return BuiltinFunction::Sin;
@@ -166,6 +170,20 @@ void unresolved(std::vector<Diagnostic>& diagnostics, const std::string& name) {
     diagnostics.push_back(std::move(diagnostic));
 }
 
+void ambiguousReference(std::vector<Diagnostic>& diagnostics,
+                        const std::string& name,
+                        const char* kindA,
+                        const char* kindB) {
+    Diagnostic diagnostic;
+    diagnostic.code = DiagnosticCode::InvalidModel;
+    diagnostic.severity = Severity::Error;
+    diagnostic.category = ValidationCategory::Symbols;
+    diagnostic.entity = name;
+    diagnostic.message = "ambiguous reference to '" + name + "': " +
+                         kindA + " collides with " + kindB + " of the same name";
+    diagnostics.push_back(std::move(diagnostic));
+}
+
 ResolvedExpression resolveExpression(const ast::Expression& expression,
                                      const SymbolTable& symbols,
                                      std::vector<SymbolRef>& references,
@@ -186,6 +204,7 @@ ResolvedExpression resolveExpression(const ast::Expression& expression,
             return resolved;
         }
         if (expression.name().rfind("__substrate_", 0) == 0 ||
+            expression.name().rfind("__hill_active_", 0) == 0 ||
             (expression.name().rfind("__tfun_", 0) == 0 && expression.name().size() > 9 &&
              expression.name().substr(expression.name().size() - 2) == "__")) {
             resolved.kind = ResolvedExpressionKind::LocalRef;
@@ -370,7 +389,8 @@ void collectDependencies(const ResolvedExpression& expression,
         break;
     case ResolvedExpressionKind::LocalRef:
         dependencies.local = true;
-        if (expression.localName.rfind("__substrate_", 0) == 0) {
+        if (expression.localName.rfind("__substrate_", 0) == 0 ||
+            expression.localName.rfind("__hill_active_", 0) == 0) {
             dependencies.reactantCount = true;
         } else if (expression.localName.rfind("__tfun_", 0) == 0) {
             dependencies.tableFunction = true;
@@ -412,6 +432,56 @@ void collectDependencies(const ResolvedExpression& expression,
 
     for (const auto& argument : expression.arguments) {
         collectDependencies(argument, dependencies);
+    }
+}
+
+std::string tableFileKey(const std::string& tableFile, const std::string& tableMethod) {
+    const std::string base = "file_hex_" + encodeHex(tableFile);
+    const std::string method = lower(tableMethod);
+    if (method.empty() || method == "linear") {
+        return base;
+    }
+    return base + "_" + encodeHex(method);
+}
+
+std::optional<ast::Expression> expandZeroArgArrhenius(
+    const ast::Expression& expression,
+    const SymbolTable& symbols,
+    const std::unordered_set<std::string>& localNames,
+    const std::vector<ast::Function>& functions) {
+    if (functions.empty()) return std::nullopt;
+    std::unordered_set<std::string> visited;
+    const ast::Expression* current = &expression;
+    while (true) {
+        if (current->kind() != ast::ExpressionKind::Function &&
+            current->kind() != ast::ExpressionKind::ObservableRef &&
+            current->kind() != ast::ExpressionKind::Identifier) {
+            return std::nullopt;
+        }
+        if (!current->args().empty()) return std::nullopt;
+        const std::string& name = current->name();
+        if (localNames.count(name) != 0) return std::nullopt;
+        if (current->kind() == ast::ExpressionKind::Identifier &&
+            symbols.resolveParameter(name).has_value()) {
+            return std::nullopt;
+        }
+        if (symbols.resolveObservable(name).has_value()) return std::nullopt;
+        if (!visited.insert(name).second) return std::nullopt;
+
+        const auto fnIt = std::find_if(
+            functions.begin(), functions.end(), [&](const ast::Function& fn) {
+                return fn.getName() == name && fn.getArgs().empty();
+            });
+        if (fnIt == functions.end()) return std::nullopt;
+        const auto& body = fnIt->getExpression();
+        if ((body.kind() == ast::ExpressionKind::Function ||
+             body.kind() == ast::ExpressionKind::ObservableRef) &&
+            classifyFunction(body.name()) == RateLawKind::ArrheniusEnergy &&
+            !symbols.resolveFunction(body.name()).has_value() &&
+            !symbols.resolveObservable(body.name()).has_value()) {
+            return body;
+        }
+        current = &body;
     }
 }
 
@@ -465,12 +535,17 @@ CompiledRateLaw CompiledRateLaw::compile(
     const SymbolTable& symbols,
     const std::vector<std::string>& localNames,
     const std::vector<ast::Function>& functions) {
-    const auto simplified = ast::partialEvaluate(expression, functions);
+    const std::unordered_set<std::string> lexicalNames(
+        localNames.begin(), localNames.end());
+    auto simplified = ast::partialEvaluate(expression, functions);
+    if (const auto expandedArrhenius =
+            expandZeroArgArrhenius(simplified, symbols, lexicalNames, functions);
+        expandedArrhenius.has_value()) {
+        simplified = ast::partialEvaluate(*expandedArrhenius, functions);
+    }
     auto compiled = compile(simplified);
     compiled.sourceExpression = expression.toString();
     compiled.dependencies_ = {};
-    const std::unordered_set<std::string> lexicalNames(
-        localNames.begin(), localNames.end());
     compiled.resolved_ = resolveExpression(
         simplified, symbols, compiled.references_, compiled.diagnostics_, lexicalNames);
     collectDependencies(compiled.resolved_, compiled.dependencies_);
@@ -614,9 +689,16 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         case BuiltinFunction::Floor:
             return std::floor(evalArg(0));
         case BuiltinFunction::Factorial: {
+            if (arguments.size() != 1) {
+                throw std::runtime_error("Function 'factorial' expects 1 argument(s)");
+            }
             const double val = evalArg(0);
-            if (!std::isfinite(val) || val < 0.0) return 0.0;
-            if (val > 170.0) return std::numeric_limits<double>::infinity();
+            if (!std::isfinite(val) || val < 0.0 || std::floor(val) != val) {
+                throw std::domain_error("Function 'factorial' expects a non-negative integer");
+            }
+            if (val > 170.0) {
+                throw std::overflow_error("Function 'factorial' overflows double precision");
+            }
             double res = 1.0;
             for (double i = 2.0; i <= val; i += 1.0) res *= i;
             return res;
@@ -630,15 +712,29 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         case BuiltinFunction::Log2:
             return std::log2(evalArg(0));
         case BuiltinFunction::Max: {
-            if (arguments.empty()) return 0.0;
+            if (arguments.empty()) {
+                throw std::runtime_error("Function 'max' expects at least one argument");
+            }
             double m = evalArg(0);
-            for (std::size_t i = 1; i < arguments.size(); ++i) m = std::max(m, evalArg(i));
+            for (std::size_t i = 1; i < arguments.size(); ++i) {
+                const double next = evalArg(i);
+                m = (std::isnan(m) || std::isnan(next))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::max(m, next);
+            }
             return m;
         }
         case BuiltinFunction::Min: {
-            if (arguments.empty()) return 0.0;
+            if (arguments.empty()) {
+                throw std::runtime_error("Function 'min' expects at least one argument");
+            }
             double m = evalArg(0);
-            for (std::size_t i = 1; i < arguments.size(); ++i) m = std::min(m, evalArg(i));
+            for (std::size_t i = 1; i < arguments.size(); ++i) {
+                const double next = evalArg(i);
+                m = (std::isnan(m) || std::isnan(next))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::min(m, next);
+            }
             return m;
         }
         case BuiltinFunction::MRatio:
@@ -646,10 +742,17 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
                 evalArg(0), evalArg(1), evalArg(2));
         case BuiltinFunction::Pi:
             return 3.141592653589793238462643383279502884;
+        case BuiltinFunction::PiecewiseUndefined:
+            throw std::runtime_error(bng::ast::builtins::kPiecewiseUndefinedMessage);
+        case BuiltinFunction::Quotient:
+            return bng::ast::builtins::evaluateQuotient(evalArg(0), evalArg(1));
+        case BuiltinFunction::Rem:
+            return bng::ast::builtins::evaluateRemainder(evalArg(0), evalArg(1));
         case BuiltinFunction::Rint:
             return std::floor(evalArg(0) + 0.5);
         case BuiltinFunction::Sign: {
             const double val = evalArg(0);
+            if (std::isnan(val)) return val;
             return (val > 0.0) ? 1.0 : ((val < 0.0) ? -1.0 : 0.0);
         }
         case BuiltinFunction::Sin:
@@ -673,62 +776,49 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             return std::tan(evalArg(0));
         case BuiltinFunction::Tanh:
             return std::tanh(evalArg(0));
-        case BuiltinFunction::Delay:
-            if (context.resolveDelay && arguments.size() >= 2) {
-                const double tau = evalArg(1);
-                return context.resolveDelay(arguments[0], context.time - tau);
+        case BuiltinFunction::Delay: {
+            if (arguments.size() != 2) {
+                throw std::runtime_error("Function 'delay' expects 2 argument(s)");
             }
-            return evalArg(0);
+            const double tau = evalArg(1);
+            if (!std::isfinite(tau) || tau < 0.0) {
+                throw std::runtime_error(
+                    "delay duration must be finite and nonnegative");
+            }
+            if (tau == 0.0) return evalArg(0);
+            if (!context.resolveDelay) {
+                throw std::runtime_error(
+                    "delay(expr, tau) requires a historical-state evaluator");
+            }
+            return context.resolveDelay(arguments[0], context.time - tau);
+        }
         case BuiltinFunction::Saturation: {
-            if (arguments.size() >= 3) {
-                const double k0 = evalArg(0);
-                const double K = evalArg(1);
-                const double S = evalArg(2);
-                return (K + S != 0.0) ? (k0 * S / (K + S)) : 0.0;
+            if (arguments.size() != 3) {
+                throw std::runtime_error("Function 'Sat' expects 3 argument(s)");
             }
-            if (arguments.size() == 2) {
-                return evalArg(0);
-            }
-            return 0.0;
+            return bng::ast::builtins::evaluateSaturation(
+                evalArg(0), evalArg(1), evalArg(2));
         }
         case BuiltinFunction::MichaelisMenten: {
             if (arguments.size() == 4) {
-                const double kcat = evalArg(0);
-                const double Km = evalArg(1);
-                const double St = evalArg(2);
-                const double Et = evalArg(3);
-                if (Km == 0.0) {
-                    return (St > 0.0 && Et > 0.0) ? (kcat * std::min(St, Et)) : 0.0;
-                }
-                const double b = St - Km - Et;
-                const double q = std::sqrt(b * b + 4.0 * St * Km);
-                const double S = (b >= 0.0) ? 0.5 * (b + q)
-                                            : 2.0 * St * Km / (q - b);
-                return (Km + S != 0.0) ? (kcat * Et * S / (Km + S)) : 0.0;
+                return bng::ast::builtins::evaluateMichaelisMenten4(
+                    evalArg(0), evalArg(1), evalArg(2), evalArg(3));
             }
-            if (arguments.size() >= 3) {
-                const double Vmax = evalArg(0);
-                const double Km = evalArg(1);
-                const double S = evalArg(2);
-                if (Km == 0.0) {
-                    return (S > 0.0) ? Vmax : 0.0;
-                }
-                return (Km + S != 0.0) ? (Vmax * S / (Km + S)) : 0.0;
+            if (arguments.size() != 3) {
+                throw std::runtime_error("Function 'MM' expects 3 argument(s)");
             }
-            return 0.0;
+            return bng::ast::builtins::evaluateSaturation(
+                evalArg(0), evalArg(1), evalArg(2));
         }
         case BuiltinFunction::Hill: {
-            if (arguments.size() >= 4) {
-                const double Vmax = evalArg(0);
-                const double Kh = evalArg(1);
-                const double n = evalArg(2);
-                const double S = evalArg(3);
-                if (S <= 0.0) return 0.0;
-                const double Sn = std::pow(S, n);
-                const double den = std::pow(Kh, n) + Sn;
-                return (den != 0.0) ? (Vmax * Sn / den) : 0.0;
+            if (arguments.size() != 4) {
+                throw std::runtime_error("Function 'Hill' expects 4 argument(s)");
             }
-            return 0.0;
+            const double Vmax = evalArg(0);
+            const double Kh = evalArg(1);
+            const double n = evalArg(2);
+            const double S = evalArg(3);
+            return ast::builtins::evaluateHillRate(Vmax, Kh, n, S);
         }
         case BuiltinFunction::Arrhenius: {
             if (arguments.size() >= 2) {
@@ -748,34 +838,54 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             return prod;
         }
         case BuiltinFunction::TableFunction: {
-            const double counter = evalArg(0);
+            const double counter =
+                (!arguments.empty()) ? evalArg(0) : context.time;
             if (!tableX.empty() && tableX.size() == tableY.size()) {
                 if (std::isnan(counter)) return counter;
                 if (tableX.size() == 1) return tableY.front();
-                if (counter <= tableX.front()) return tableY.front();
+                if (counter < tableX.front()) return tableY.front();
                 if (counter >= tableX.back()) return tableY.back();
                 const auto upper = std::upper_bound(tableX.begin(), tableX.end(), counter);
                 if (upper == tableX.begin()) return tableY.front();
                 if (upper == tableX.end()) return tableY.back();
                 const std::size_t right = static_cast<std::size_t>(upper - tableX.begin());
                 const std::size_t left = right - 1;
-                if (tableMethod == "step") return tableY[left];
+                if (tableMethod == "step" || tableX[right] == tableX[left]) return tableY[left];
                 const double fraction = (counter - tableX[left]) / (tableX[right] - tableX[left]);
                 return tableY[left] + fraction * (tableY[right] - tableY[left]);
             }
-            if (context.resolveTable && !tableFile.empty()) {
-                return context.resolveTable(tableFile, counter);
-            }
-            if (context.resolveIdentifier && !tableFile.empty()) {
-                std::ostringstream val;
-                val << std::scientific << std::setprecision(17) << counter;
-                return context.resolveIdentifier(
-                    "__tfun_file_hex_" + encodeHex(tableFile) + "_AT_" + val.str() + "__");
+            if (!tableFile.empty()) {
+                const std::string key = tableFileKey(tableFile, tableMethod);
+                if (context.resolveTable) {
+                    return context.resolveTable(key, counter);
+                }
+                if (context.resolveIdentifier) {
+                    std::ostringstream val;
+                    val << std::scientific << std::setprecision(17) << counter;
+                    return context.resolveIdentifier(
+                        "__tfun_" + key + "_AT_" + val.str() + "__");
+                }
             }
             return 0.0;
         }
+        case BuiltinFunction::Hybrid:
+        case BuiltinFunction::DistribBernoulli:
+        case BuiltinFunction::DistribBinomial:
+        case BuiltinFunction::DistribCauchy:
+        case BuiltinFunction::DistribChisquare:
+        case BuiltinFunction::DistribExponential:
+        case BuiltinFunction::DistribGamma:
+        case BuiltinFunction::DistribLaplace:
+        case BuiltinFunction::DistribLognormal:
+        case BuiltinFunction::DistribNormal:
+        case BuiltinFunction::DistribPoisson:
+        case BuiltinFunction::DistribRayleigh:
+        case BuiltinFunction::DistribUniform:
+        case BuiltinFunction::Unknown:
         default:
-            return 0.0;
+            throw std::runtime_error(
+                "Unsupported function '" +
+                (!operation.empty() ? operation : source) + "' in expression");
         }
     }
 
@@ -800,25 +910,28 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
         if (!tableX.empty() && tableX.size() == tableY.size()) {
             if (std::isnan(counter)) return counter;
             if (tableX.size() == 1) return tableY.front();
-            if (counter <= tableX.front()) return tableY.front();
+            if (counter < tableX.front()) return tableY.front();
             if (counter >= tableX.back()) return tableY.back();
             const auto upper = std::upper_bound(tableX.begin(), tableX.end(), counter);
             if (upper == tableX.begin()) return tableY.front();
             if (upper == tableX.end()) return tableY.back();
             const std::size_t right = static_cast<std::size_t>(upper - tableX.begin());
             const std::size_t left = right - 1;
-            if (tableMethod == "step") return tableY[left];
+            if (tableMethod == "step" || tableX[right] == tableX[left]) return tableY[left];
             const double fraction = (counter - tableX[left]) / (tableX[right] - tableX[left]);
             return tableY[left] + fraction * (tableY[right] - tableY[left]);
         }
-        if (context.resolveTable && !tableFile.empty()) {
-            return context.resolveTable(tableFile, counter);
-        }
-        if (context.resolveIdentifier && !tableFile.empty()) {
-            std::ostringstream val;
-            val << std::scientific << std::setprecision(17) << counter;
-            return context.resolveIdentifier(
-                "__tfun_file_hex_" + encodeHex(tableFile) + "_AT_" + val.str() + "__");
+        if (!tableFile.empty()) {
+            const std::string key = tableFileKey(tableFile, tableMethod);
+            if (context.resolveTable) {
+                return context.resolveTable(key, counter);
+            }
+            if (context.resolveIdentifier) {
+                std::ostringstream val;
+                val << std::scientific << std::setprecision(17) << counter;
+                return context.resolveIdentifier(
+                    "__tfun_" + key + "_AT_" + val.str() + "__");
+            }
         }
         return 0.0;
     }
@@ -925,11 +1038,11 @@ double evaluateRateString(
     const std::string& rateStr,
     const std::function<double(const std::string&)>& resolver) {
     std::string s = rateStr;
-    const auto first = s.find_first_not_of(" \t");
+    const auto first = s.find_first_not_of(" \t\r\n");
     if (first != std::string::npos) s.erase(0, first);
     else s.clear();
     if (!s.empty()) {
-        const auto last = s.find_last_not_of(" \t");
+        const auto last = s.find_last_not_of(" \t\r\n");
         s.erase(last + 1);
     }
     if (s.empty()) return 0.0;
@@ -948,6 +1061,44 @@ double evaluateRateString(
         }
         if (outermost) return evaluateRateString(s.substr(1, s.size() - 2), resolver);
     }
+    const auto isScientificExponentSign = [&](size_t idx) -> bool {
+        if (idx < 2 || idx + 1 >= s.size()) return false;
+        if (s[idx - 1] != 'e' && s[idx - 1] != 'E') return false;
+        if (!std::isdigit(static_cast<unsigned char>(s[idx + 1]))) return false;
+        size_t pos = idx - 1;
+        bool hasDigit = false;
+        bool hasDot = false;
+        while (pos > 0) {
+            const char prev = s[pos - 1];
+            if (std::isdigit(static_cast<unsigned char>(prev))) {
+                hasDigit = true;
+                --pos;
+            } else if (prev == '.' && !hasDot) {
+                hasDot = true;
+                --pos;
+            } else {
+                break;
+            }
+        }
+        if (!hasDigit) return false;
+        if (pos > 0) {
+            const unsigned char before = static_cast<unsigned char>(s[pos - 1]);
+            if (std::isalnum(before) || before == '_') return false;
+        }
+        return true;
+    };
+    const auto prevNonSpace = [&](size_t idx) -> char {
+        while (idx > 0) {
+            --idx;
+            if (!std::isspace(static_cast<unsigned char>(s[idx]))) return s[idx];
+        }
+        return '\0';
+    };
+    const auto isUnarySign = [&](size_t idx) -> bool {
+        const char prev = prevNonSpace(idx);
+        return prev == '\0' || prev == '+' || prev == '-' || prev == '*' ||
+               prev == '/' || prev == '^' || prev == '(' || prev == ',';
+    };
     int depth = 0;
     int lastAddSub = -1;
     int lastMulDiv = -1;
@@ -956,10 +1107,10 @@ double evaluateRateString(
         if (s[i] == '(') depth++;
         else if (s[i] == ')') depth--;
         else if (depth == 0) {
-            if (s[i] == '+' || (s[i] == '-' && i > 0 && s[i - 1] != '*' &&
-                                s[i - 1] != '/' && s[i - 1] != '+' && s[i - 1] != '-' &&
-                                s[i - 1] != '^')) {
-                lastAddSub = static_cast<int>(i);
+            if (s[i] == '+' || s[i] == '-') {
+                if (!isUnarySign(i) && !isScientificExponentSign(i)) {
+                    lastAddSub = static_cast<int>(i);
+                }
             } else if (s[i] == '*' || s[i] == '/') {
                 if (i + 1 < s.size() && s[i] == '*' && s[i + 1] == '*') {
                     lastPower = static_cast<int>(i);
@@ -980,7 +1131,7 @@ double evaluateRateString(
     if (lastMulDiv >= 0) {
         double l = evaluateRateString(s.substr(0, lastMulDiv), resolver);
         double r = evaluateRateString(s.substr(lastMulDiv + 1), resolver);
-        return (s[lastMulDiv] == '*') ? (l * r) : ((r != 0.0) ? (l / r) : 0.0);
+        return (s[lastMulDiv] == '*') ? (l * r) : (l / r);
     }
     if (lastPower >= 0) {
         const size_t opLen = (s[lastPower] == '*' && lastPower + 1 < static_cast<int>(s.size()) && s[lastPower + 1] == '*') ? 2 : 1;
@@ -989,6 +1140,7 @@ double evaluateRateString(
         return std::pow(l, r);
     }
     if (s.front() == '-') return -evaluateRateString(s.substr(1), resolver);
+    if (s.front() == '+') return evaluateRateString(s.substr(1), resolver);
 
     const auto openParen = s.find('(');
     if (openParen != std::string::npos && s.back() == ')') {
@@ -1014,10 +1166,23 @@ double evaluateRateString(
         if (func == "rint") return std::floor(evaluateRateString(inside, resolver) + 0.5);
         if (func == "sign") {
             const double val = evaluateRateString(inside, resolver);
+            if (std::isnan(val)) return val;
             return (val > 0.0) ? 1.0 : ((val < 0.0) ? -1.0 : 0.0);
         }
     }
     return resolver ? resolver(s) : 0.0;
+}
+
+double evaluateQuotient(double a, double b) {
+    return ast::builtins::evaluateQuotient(a, b);
+}
+
+double evaluateRemainder(double a, double b) {
+    return ast::builtins::evaluateRemainder(a, b);
+}
+
+const char* piecewiseUndefinedMessage() noexcept {
+    return ast::builtins::kPiecewiseUndefinedMessage;
 }
 
 } // namespace bng::compile

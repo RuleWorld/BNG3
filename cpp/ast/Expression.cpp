@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -253,11 +254,20 @@ bool containsScopedObservableRef(const Expression& expression, std::size_t depth
     if (depth > kMaxPartialEvalDepth) {
         return true;
     }
-    if (expression.kind() == ExpressionKind::ObservableRef &&
-        !expression.args().empty()) {
+    const Expression* current = &expression;
+    while (current->kind() == ExpressionKind::Function &&
+           current->name() == "if" && current->args().size() == 3) {
+        if (containsScopedObservableRef(current->args()[0], depth + 1) ||
+            containsScopedObservableRef(current->args()[1], depth + 1)) {
+            return true;
+        }
+        current = &current->args()[2];
+    }
+    if (current->kind() == ExpressionKind::ObservableRef &&
+        !current->args().empty()) {
         return true;
     }
-    for (const auto& arg : expression.args()) {
+    for (const auto& arg : current->args()) {
         if (containsScopedObservableRef(arg, depth + 1)) {
             return true;
         }
@@ -271,8 +281,19 @@ std::size_t countExpressionNodesCapped(const Expression& expression,
     if (depth > kMaxPartialEvalDepth) {
         return limit;
     }
-    std::size_t total = 1;
-    for (const auto& arg : expression.args()) {
+    std::size_t total = 0;
+    const Expression* current = &expression;
+    while (current->kind() == ExpressionKind::Function &&
+           current->name() == "if" && current->args().size() == 3) {
+        if (++total >= limit) return limit;
+        total += countExpressionNodesCapped(current->args()[0], limit - total, depth + 1);
+        if (total >= limit) return limit;
+        total += countExpressionNodesCapped(current->args()[1], limit - total, depth + 1);
+        if (total >= limit) return limit;
+        current = &current->args()[2];
+    }
+    if (++total >= limit) return limit;
+    for (const auto& arg : current->args()) {
         if (total >= limit) return limit;
         total += countExpressionNodesCapped(arg, limit - total, depth + 1);
     }
@@ -312,6 +333,24 @@ Expression substituteIdentifiers(
             substituteIdentifiers(expression.args()[1], substitutions, depth + 1));
     case ExpressionKind::Function:
     case ExpressionKind::ObservableRef: {
+        if (expression.kind() == ExpressionKind::Function &&
+            expression.name() == "if" && expression.args().size() == 3) {
+            std::vector<std::pair<Expression, Expression>> branches;
+            const Expression* current = &expression;
+            while (current->kind() == ExpressionKind::Function &&
+                   current->name() == "if" && current->args().size() == 3) {
+                branches.emplace_back(
+                    substituteIdentifiers(current->args()[0], substitutions, depth + 1),
+                    substituteIdentifiers(current->args()[1], substitutions, depth + 1));
+                current = &current->args()[2];
+            }
+            Expression result = substituteIdentifiers(*current, substitutions, depth + 1);
+            for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
+                result = Expression::function(
+                    "if", {std::move(it->first), std::move(it->second), std::move(result)});
+            }
+            return result;
+        }
         std::vector<Expression> arguments;
         arguments.reserve(expression.args().size());
         for (const auto& argument : expression.args()) {
@@ -452,20 +491,42 @@ Expression partialEvaluateImpl(const Expression& expression,
     }
     case ExpressionKind::Function: {
         if (expression.name() == "if" && expression.args().size() == 3) {
-            const auto condition = partialEvaluateImpl(
-                expression.args()[0], expandFunction, state, depth + 1, folded);
-            double value = 0.0;
-            if (numericValue(condition, value)) {
-                folded = true;
-                const auto branch = isTruthy(value) ? 1u : 2u;
-                return partialEvaluateImpl(expression.args()[branch],
-                                           expandFunction, state, depth + 1, folded);
+            std::vector<std::pair<Expression, Expression>> branches;
+            const Expression* current = &expression;
+            std::optional<Expression> resolvedTail;
+            while (current->kind() == ExpressionKind::Function &&
+                   current->name() == "if" && current->args().size() == 3) {
+                if (current != &expression && ++state.visitedNodes > kMaxPartialEvalNodes) {
+                    throw std::runtime_error(
+                        "Maximum expression expansion node budget (" +
+                        std::to_string(kMaxPartialEvalNodes) + ") exceeded");
+                }
+                const auto condition = partialEvaluateImpl(
+                    current->args()[0], expandFunction, state, depth + 1, folded);
+                double value = 0.0;
+                if (numericValue(condition, value)) {
+                    folded = true;
+                    if (isTruthy(value)) {
+                        resolvedTail = partialEvaluateImpl(
+                            current->args()[1], expandFunction, state, depth + 1, folded);
+                        break;
+                    }
+                    current = &current->args()[2];
+                    continue;
+                }
+                auto thenBranch = partialEvaluateImpl(
+                    current->args()[1], expandFunction, state, depth + 1, folded);
+                branches.emplace_back(condition, std::move(thenBranch));
+                current = &current->args()[2];
             }
-            return Expression::function(
-                expression.name(),
-                {condition,
-                 partialEvaluateImpl(expression.args()[1], expandFunction, state, depth + 1, folded),
-                 partialEvaluateImpl(expression.args()[2], expandFunction, state, depth + 1, folded)});
+            Expression result = resolvedTail.has_value()
+                ? std::move(*resolvedTail)
+                : partialEvaluateImpl(*current, expandFunction, state, depth + 1, folded);
+            for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
+                result = Expression::function(
+                    "if", {std::move(it->first), std::move(it->second), std::move(result)});
+            }
+            return result;
         }
 
         std::vector<Expression> arguments;
@@ -556,8 +617,7 @@ Expression partialEvaluateImpl(const Expression& expression,
         }
         const auto rebuilt =
             Expression::observableRef(expression.name(), arguments);
-        if (expandFunction && !builtins::isBuiltin(expression.name()) &&
-            !isSpecialFunction(expression.name()) &&
+        if (expandFunction && !isSpecialFunction(expression.name()) &&
             state.expanding.count(expression.name()) == 0) {
             if (arguments.empty()) {
                 const auto cached = state.nullaryMemo.find(expression.name());
@@ -732,15 +792,14 @@ double Expression::evaluateWithFunctions(
                 try {
                     return resolveIdentifier(text_);
                 } catch (const std::exception& error) {
-                    // Fall back to simulation time ONLY when 't' itself is not
-                    // a declared user symbol. Propagate cycles and transitive
-                    // dependency errors inside a declared parameter 't'.
                     const std::string msg = error.what();
+                    const std::string selfRef = "referenced by '" + text_ + "'";
                     const bool unresolvedSelf =
                         (msg.find("Unknown") != std::string::npos ||
+                         msg.find("unknown") != std::string::npos ||
                          msg.find("Cannot resolve") != std::string::npos ||
                          msg.find("unresolved") != std::string::npos) &&
-                        msg.find("referenced by 't'") == std::string::npos;
+                        msg.find(selfRef) == std::string::npos;
                     if (!unresolvedSelf) throw;
                     return t;
                 }
@@ -889,18 +948,29 @@ double Expression::evaluateWithFunctions(
         if (text_ == "sign") {
             requireArity(text_, children_, 1);
             const double value = evalArg(0);
+            if (std::isnan(value)) return value;
             return (value > 0.0) ? 1.0 : ((value < 0.0) ? -1.0 : 0.0);
         }
         if (text_ == "min") {
             if (children_.empty()) throw std::runtime_error("Function 'min' expects at least one argument");
             double value = evalArg(0);
-            for (std::size_t i = 1; i < children_.size(); ++i) value = std::min(value, evalArg(i));
+            for (std::size_t i = 1; i < children_.size(); ++i) {
+                const double next = evalArg(i);
+                value = (std::isnan(value) || std::isnan(next))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::min(value, next);
+            }
             return value;
         }
         if (text_ == "max") {
             if (children_.empty()) throw std::runtime_error("Function 'max' expects at least one argument");
             double value = evalArg(0);
-            for (std::size_t i = 1; i < children_.size(); ++i) value = std::max(value, evalArg(i));
+            for (std::size_t i = 1; i < children_.size(); ++i) {
+                const double next = evalArg(i);
+                value = (std::isnan(value) || std::isnan(next))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::max(value, next);
+            }
             return value;
         }
         if (text_ == "sum") {
@@ -933,50 +1003,33 @@ double Expression::evaluateWithFunctions(
             requireArity(text_, children_, 3);
             return builtins::evaluateMratio(evalArg(0), evalArg(1), evalArg(2));
         }
+        if (text_ == "quotient") {
+            requireArity(text_, children_, 2);
+            return builtins::evaluateQuotient(evalArg(0), evalArg(1));
+        }
+        if (text_ == "rem") {
+            requireArity(text_, children_, 2);
+            return builtins::evaluateRemainder(evalArg(0), evalArg(1));
+        }
+        if (text_ == "piecewise_undefined") {
+            requireArity(text_, children_, 0);
+            throw std::runtime_error(builtins::kPiecewiseUndefinedMessage);
+        }
         // Rate law functions: Sat/MM/Hill/Arrhenius/FunctionProduct
         // Sat(Vmax, Km, S) -> Vmax * S / (Km + S)
         if (text_ == "Sat" || text_ == "sat") {
             requireArity(text_, children_, 3);
-            const double Vmax = evalArg(0);
-            const double Km = evalArg(1);
-            const double S = evalArg(2);
-            return (Km + S != 0.0) ? (Vmax * S / (Km + S)) : 0.0;
+            return builtins::evaluateSaturation(evalArg(0), evalArg(1), evalArg(2));
         }
         // MM(kcat, Km, St, Et) -> self-consistent Michaelis-Menten (BNG2 parity)
-        // The free substrate is the positive root of
-        //     S^2 + (Km + Et - St)*S - St*Km = 0,
-        // i.e. the exact binding equilibrium S*E = Km*C with C = St - S and
-        // E = Et - C.  With b = St - Km - Et that root is 0.5*(b + q), where
-        // q = sqrt(b*b + 4*St*Km).  When Et >> St + Km, b < 0 and |b| >> q, so
-        // b + q cancels catastrophically and the positive root collapses to 0,
-        // which silently zeroes the entire rate law.  BNG2
-        // (Network3/src/util/misc.cpp, Util::mm_free_substrate) switches to the
-        // algebraically identical 2*St*Km/(q - b) in exactly that case; both
-        // branches are kept so the two implementations agree.
         if (text_ == "MM" || text_ == "mm") {
             if (children_.size() == 4) {
-                const double kcat = evalArg(0);
-                const double Km   = evalArg(1);
-                const double St   = evalArg(2);  // total substrate
-                const double Et   = evalArg(3);  // total enzyme
-                if (Km == 0.0) {
-                    return (St > 0.0 && Et > 0.0) ? (kcat * std::min(St, Et)) : 0.0;
-                }
-                const double b = St - Km - Et;
-                const double q = std::sqrt(b * b + 4.0 * St * Km);
-                const double S = (b >= 0.0) ? 0.5 * (b + q)
-                                             : 2.0 * St * Km / (q - b);
-                return (Km + S != 0.0) ? (kcat * Et * S / (Km + S)) : 0.0;
+                return builtins::evaluateMichaelisMenten4(
+                    evalArg(0), evalArg(1), evalArg(2), evalArg(3));
             }
             // Fallback for 3-arg form (legacy): Vmax * S / (Km + S)
             requireArity(text_, children_, 3);
-            const double Vmax = evalArg(0);
-            const double Km = evalArg(1);
-            const double S = evalArg(2);
-            if (Km == 0.0) {
-                return (S > 0.0) ? Vmax : 0.0;
-            }
-            return (Km + S != 0.0) ? (Vmax * S / (Km + S)) : 0.0;
+            return builtins::evaluateSaturation(evalArg(0), evalArg(1), evalArg(2));
         }
         // Hill(Vmax, Kh, n, S) -> Vmax * S^n / (Kh^n + S^n)
         if (text_ == "Hill" || text_ == "hill") {
@@ -985,10 +1038,7 @@ double Expression::evaluateWithFunctions(
             const double Kh = evalArg(1);
             const double n = evalArg(2);
             const double S = evalArg(3);
-            if (S <= 0.0) return 0.0;
-            const double Sn = std::pow(S, n);
-            const double den = std::pow(Kh, n) + Sn;
-            return (den != 0.0) ? (Vmax * Sn / den) : 0.0;
+            return builtins::evaluateHillRate(Vmax, Kh, n, S);
         }
         // Arrhenius(phi, Ea0) -> exp(-Ea0) in dimensionless RT units (dG = 0)
         if (text_ == "Arrhenius" || text_ == "arrhenius") {
@@ -1019,7 +1069,7 @@ double Expression::evaluateWithFunctions(
             // Try to resolve via special key that the ODE integrator sets up
             if (children_[1].kind() == ExpressionKind::Identifier) {
                 std::ostringstream valStr;
-                valStr << std::scientific << indexVal;
+                valStr << std::scientific << std::setprecision(17) << indexVal;
                 std::string tfunKey = "__tfun_" + children_[1].name() + "_AT_" + valStr.str() + "__";
                 try { return resolveIdentifier(tfunKey); } catch (...) {}
                 
@@ -1067,6 +1117,12 @@ double Expression::evaluateWithFunctions(
             }
             return resolveFunction(text_, values);
         }
+        if (!children_.empty() &&
+            !(children_.size() == 1 && children_[0].kind() == ExpressionKind::Identifier)) {
+            throw std::runtime_error(
+                "Unsupported function '" + text_ + "' called with " +
+                std::to_string(children_.size()) + " argument(s)");
+        }
         return resolveIdentifier(text_);
     case ExpressionKind::TableFunction: {
         if (children_.size() != 1) {
@@ -1107,7 +1163,9 @@ bool Expression::checkLocalDependency(const std::set<std::string>& localNames) c
 
 std::set<std::string> Expression::getDependencies() const {
     std::set<std::string> deps;
-    if (kind_ == ExpressionKind::Identifier && text_ != "time" && text_ != "t") {
+    if ((kind_ == ExpressionKind::Identifier ||
+         kind_ == ExpressionKind::ObservableRef) &&
+        text_ != "time" && text_ != "t") {
         deps.insert(text_);
     }
     for (const auto& child : children_) {
@@ -1149,7 +1207,8 @@ std::string Expression::renderExpression(bool canonicalFunctionNames) const {
         std::string operand = children_.front().renderExpression(canonicalFunctionNames);
         if (children_.front().kind() == ExpressionKind::Unary ||
             (children_.front().kind() == ExpressionKind::Number &&
-             children_.front().numberValue() < 0.0)) {
+             (children_.front().numberValue() < 0.0 ||
+              std::signbit(children_.front().numberValue())))) {
             operand = "(" + operand + ")";
         }
         return text_ + operand;
@@ -1158,7 +1217,7 @@ std::string Expression::renderExpression(bool canonicalFunctionNames) const {
         std::string lhs = children_[0].renderExpression(canonicalFunctionNames);
         const auto needsPowerBaseParens = [](const Expression& expr) {
             if (expr.kind() == ExpressionKind::Number) {
-                return expr.numberValue() < 0.0;
+                return expr.numberValue() < 0.0 || std::signbit(expr.numberValue());
             }
             return expr.kind() == ExpressionKind::Unary;
         };
@@ -1181,7 +1240,8 @@ std::string Expression::renderExpression(bool canonicalFunctionNames) const {
         std::ostringstream out;
         out << "tfun(";
         if (!tableFilePath_.empty()) {
-            out << '\'' << tableFilePath_ << '\'';
+            const char quote = (tableFilePath_.find('\'') == std::string::npos) ? '\'' : '"';
+            out << quote << tableFilePath_ << quote;
         } else {
             const auto writeValues = [&](const std::vector<double>& values) {
                 out << '[';

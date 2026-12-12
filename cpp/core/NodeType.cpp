@@ -83,7 +83,15 @@ NodeType::operator== ( const NodeType & type2 ) const
 bool
 NodeType::less ( const NodeType & type2 ) const
 {
-    return ( type_name < type2.type_name );
+    if ( type_name != type2.type_name )
+        return ( type_name < type2.type_name );
+    if ( parent_type == 0 && type2.parent_type == 0 )
+        return false;
+    if ( parent_type == 0 )
+        return true;
+    if ( type2.parent_type == 0 )
+        return false;
+    return ( parent_type->type_name < type2.parent_type->type_name );
 }
 
 

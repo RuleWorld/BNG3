@@ -2,7 +2,7 @@
 
 Welcome to the BioNetGen 3 (BNG3) documentation. BNG3 unifies the BioNetGen rule-based modeling engine (C++17), network-free simulation (**NFnext** and embedded **NFcore/NFsim**), SBML Atomizer, and Python/CLI workflows into a single in-process package that requires no Perl on the default path.
 
-> **Release status:** The latest published pre-release is **`v3.0.0a1`** on [GitHub Releases](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1) (commit `8482215c`). BNG3 is not yet on PyPI—running `pip install bionetgen` today installs legacy PyBioNetGen `0.8.7`. See the [Installation section in the README](../README.md#installation) for verified wheel, standalone CLI, and source-checkout commands.
+> **Release status:** The latest published pre-release is **`3.0.0a1`**, available on [PyPI](https://pypi.org/project/bionetgen/3.0.0a1/) and [GitHub Releases (`v3.0.0a1`)](https://github.com/RuleWorld/BNG3/releases/tag/v3.0.0a1) (tag commit `40df7068`). Because `3.0.0a1` is a pre-release, plain `pip install bionetgen` still resolves to legacy PyBioNetGen `0.8.7`; install BNG3 from PyPI with `pip install --pre "bionetgen>=3.0.0a1"` (or pin `bionetgen<3` to stay on PyBioNetGen). See the [Installation section in the README](../README.md#installation) for PyPI, GitHub Release wheel, standalone CLI, and source-checkout commands.
 
 ## Start Here
 

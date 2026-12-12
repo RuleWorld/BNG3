@@ -3,7 +3,7 @@
   "schema_version": 1,
   "source": "bionetgen",
   "represented_revision": "e0a5c6d9e6c4730f66102e48d0d0a598337083e7",
-  "cutoff_revision": "740006ff3cfa0b6d5445e10367c9f2fcd0f75d67",
+  "cutoff_revision": "68afd078d30585e5ea025a04c5f67bf0231dfbea",
   "owner": "akutuva21",
   "entries": [
     {
@@ -588,6 +588,262 @@
       "tests": [],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "Merge commit recording BioNetGen 2.9.5 release prep; parent commits are classified individually."
+    },
+    {
+      "source_revision": "4eecfdb756b4fad43d91163178d7a457fb0424d7",
+      "capability": "Docs: install the VS Code extension from the GitHub release",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Upstream VS Code extension installation documentation only."
+    },
+    {
+      "source_revision": "184e8a5e19385b88127ab035fd97ee6eb98e9c98",
+      "capability": "Merge pull request #364 from RuleWorld/docs/vscode-install-from-vsix",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #364; its parent commit is classified individually."
+    },
+    {
+      "source_revision": "3358e6915cf6f0f1c3ef95d50a9935d051315481",
+      "capability": "Fix #365: anchor '=' removal in Function::readString",
+      "classification": "already-in-bng3",
+      "bng3_reference": "cpp/parser/BNGParser.g4; legacy/perl/Perl2/Function.pm",
+      "tests": [
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Native BNG3 ANTLR grammar already uses BECOMES? before expression so 'f() A == B' preserves '=='; retained legacy/perl/Perl2/Function.pm synced with upstream.",
+      "issue": "#365"
+    },
+    {
+      "source_revision": "32e9ee92f80e7e0f0ef21d9a43b9467b3e8c7f87",
+      "capability": "Fix #368: reject product state wildcard '~?' without matching reactant '~?'",
+      "classification": "implemented-in-bng3",
+      "bng3_reference": "cpp/core/BNGcore.hpp; cpp/core/Node.cpp; cpp/parser/PatternGraphBuilder.cpp; cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm",
+      "tests": [
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3 tracks explicit '~?' state wildcards on component nodes and rejects product '~?' without matching reactant '~?' (both defined and unspecified reactant states) while keeping matching '~? -> ~?' valid; retained legacy/perl synced.",
+      "issue": "#368"
+    },
+    {
+      "source_revision": "c6886e1b276fc517dec6dc4b0fa5db095b955dc8",
+      "capability": "Fix #369: reject unmapped components on mapped product molecules",
+      "classification": "implemented-in-bng3",
+      "bng3_reference": "cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm",
+      "tests": [
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3 rejects mapped product molecules introducing bound components with no matching component in the reactant pattern; retained legacy/perl synced.",
+      "issue": "#369"
+    },
+    {
+      "source_revision": "b160a272d34735f56e408b8275db923c03095ca0",
+      "capability": "Merge pull request #370 from RuleWorld/fix/365-368-369-perl-fixes",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #370; parent commits are classified individually."
+    },
+    {
+      "source_revision": "3e8527809864f290f0109e796186e8627e05b08f",
+      "capability": "Fix #367: use a portable generator for run_network's SSA random numbers",
+      "classification": "already-in-bng3",
+      "bng3_reference": "cpp/engine/OdeIntegrator.cpp; cpp/engine/PsaSimulator.cpp; cpp/engine/PlaSimulator.cpp",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3 stochastic engines already use std::mt19937_64 rather than platform rand().",
+      "issue": "#367"
+    },
+    {
+      "source_revision": "c06311b7129c7566267b8e8a4b198b97195a30ea",
+      "capability": "Fix #366: refresh tfun values wherever run_network evaluates functions",
+      "classification": "already-in-bng3",
+      "bng3_reference": "cpp/engine/OdeIntegrator.cpp; cpp/engine/PsaSimulator.cpp; cpp/compile/CompiledRateLaw.cpp",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3 evaluates TFUN nodes directly against live time/observable/function values during ODE, SSA, and PSA execution.",
+      "issue": "#366"
+    },
+    {
+      "source_revision": "47170e0dc3725fd1974183146761fd1f68e75832",
+      "capability": "Write a function used as a tfun index before the function that reads it",
+      "classification": "implemented-in-bng3",
+      "bng3_reference": "cpp/io/NetWriter.cpp; legacy/perl/Perl2/Expression.pm",
+      "tests": [
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "NetWriter now emits model functions in topological dependency order so a function referenced as a TFUN index is written before the function that reads it; retained legacy/perl synced.",
+      "issue": "#366"
+    },
+    {
+      "source_revision": "659ebbbef496ef230c0ca3f0a25cd33f59f4f951",
+      "capability": "Name PSA in the time-indexed tfun error; forward-reference only named tfun indexes",
+      "classification": "implemented-in-bng3",
+      "bng3_reference": "cpp/io/NetWriter.cpp; legacy/perl/Perl2/Expression.pm",
+      "tests": [
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "NetWriter dependency ordering only follows named model functions; retained legacy/perl synced.",
+      "issue": "#366"
+    },
+    {
+      "source_revision": "4bc176012d919461085757a92a6e87ef551a700b",
+      "capability": "Merge pull request #371 from RuleWorld/fix/367-portable-rng",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #371; parent commit is classified individually."
+    },
+    {
+      "source_revision": "f88f3226bb7c6d6309b5e053bc56a82267af5b69",
+      "capability": "Merge pull request #372 from RuleWorld/fix/366-ssa-psa-tfun",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #372; parent commits are classified individually."
+    },
+    {
+      "source_revision": "3047f83f7e9a4850cba8046e4bfe3fd49616e429",
+      "capability": "Fix #373: preserve network.time_pointer across init_network()",
+      "classification": "already-in-bng3",
+      "bng3_reference": "cpp/engine/OdeIntegrator.cpp",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Network3-specific pointer reset bug; BNG3 passes simulation time directly into expression evaluation.",
+      "issue": "#373"
+    },
+    {
+      "source_revision": "098a2af7ad0bac5e412e61bb32b6db277801a7b8",
+      "capability": "Fix #361: guard NULL from get_line(stdin) on edgepop EOF in SSA and PSA",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Network3 stdin edgepop pipe guard; BNG3 executes SSA/PSA in-process without stdin edgepop IPC.",
+      "issue": "#361"
+    },
+    {
+      "source_revision": "e3e2ab85097695774f241c71d1d7b912017b01c4",
+      "capability": "Fix #265: bubble chosen fast reaction forward in SSA select_next_rxn()",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Network3 linked-list reaction-selection optimization; BNG3 uses contiguous array/tree SSA storage.",
+      "issue": "#265"
+    },
+    {
+      "source_revision": "721857b305bad754a19fc7dc8991230ce58435af",
+      "capability": "Fix #260: reject labeled bond followed by wildcard on same component",
+      "classification": "superseded-by-bng3",
+      "bng3_reference": "legacy/perl/Perl2/Component.pm; cpp/parser/PatternGraphBuilder.cpp",
+      "tests": [
+        "tests/python/test_audit_loop3_core_hybrid.py::test_l3_03_01_mixed_explicit_and_optional_wildcard_bond"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Retained legacy/perl/Perl2/Component.pm is synced with BNG2 #260; native BNG3 intentionally supports polyvalent mixed explicit+wildcard bonds (!1!+, !1!?) as a BNG3 extension covered by existing regression tests.",
+      "issue": "#260"
+    },
+    {
+      "source_revision": "19de43ac6d7bab0e54b98b59895d227083a50cba",
+      "capability": "Fix #344: reclassify forward-referenced parameters in ParamList::check()",
+      "classification": "already-in-bng3",
+      "bng3_reference": "cpp/ast/ParameterList.cpp; legacy/perl/Perl2/ParamList.pm",
+      "tests": [
+        "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3 ParameterList already resolves forward-referenced constant parameters without reclassifying them as functions; retained legacy/perl synced.",
+      "issue": "#344"
+    },
+    {
+      "source_revision": "8c27ed576b16a497b5ac041abdb12a4fe339f1ed",
+      "capability": "Fix #216: preserve inline parameter comments from BNGL to NET",
+      "classification": "not-applicable",
+      "bng3_reference": "legacy/perl/Perl2/BNGModel.pm; legacy/perl/Perl2/Param.pm; legacy/perl/Perl2/ParamList.pm",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Cosmetic inline comment preservation in .net output; retained legacy/perl synced.",
+      "issue": "#216"
+    },
+    {
+      "source_revision": "b0ed4ec3b1e05d6f8c48bed3f5e680132a970dff",
+      "capability": "Fix #214: verify product automorphisms directly in O(|V|+|E|) time",
+      "classification": "already-in-bng3",
+      "bng3_reference": "cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm; legacy/perl/Perl2/SpeciesGraph.pm",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3 computes reaction symmetry directly in native C++ without Perl2 O(N!) product automorphism enumeration; retained legacy/perl synced.",
+      "issue": "#214"
+    },
+    {
+      "source_revision": "a3a471f22a77be78b8090b6b04d70c28ad01b675",
+      "capability": "Fix #232: warn when multi-reactant rules have incompatible compartments",
+      "classification": "already-in-bng3",
+      "bng3_reference": "cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3 enforces interacting-set compartment compatibility during rule expansion; retained legacy/perl synced with warning.",
+      "issue": "#232"
+    },
+    {
+      "source_revision": "eb5892bcfcfaccc93893980e9decc5ec0b5a4514",
+      "capability": "Autoflush OTF pipe Writer and add OTF SSA regression test (refs #292)",
+      "classification": "not-applicable",
+      "bng3_reference": "legacy/perl/Perl2/BNGAction.pm",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Perl2 open3 OTF pipe buffering fix; retained legacy/perl synced.",
+      "issue": "#292"
+    },
+    {
+      "source_revision": "3721ccdace5d2918a2a492503e93c388c2e55f0b",
+      "capability": "Add validation tests for output_step_interval (#160), boolean logic and parameter_scan (#175)",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Upstream CTest fixtures covering already-supported BNG3 capabilities.",
+      "issue": "#160"
+    },
+    {
+      "source_revision": "17ab566a04d34669fff02ea831e593a5e67e6429",
+      "capability": "Skip run_network-dependent BNG2 CTests when run_network is not built",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Upstream CMake test harness gating only."
+    },
+    {
+      "source_revision": "1c797976796ac9e76b20a580ca51eb87d7549f32",
+      "capability": "Merge pull request #374 from RuleWorld/fix/network3-373-361-265",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #374; parent commits are classified individually."
+    },
+    {
+      "source_revision": "68afd078d30585e5ea025a04c5f67bf0231dfbea",
+      "capability": "Merge pull request #375 from RuleWorld/fix/perl2-344-260-214-232-216-tests",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #375; parent commits are classified individually."
     }
   ]
 }

@@ -36,7 +36,7 @@ public:
         std::function<bool(std::size_t, const SpeciesGraph&)> reactantFilter;
         std::function<bool(const std::vector<SpeciesGraph>&)> productFilter;
         std::function<std::string(
-            std::size_t, std::size_t, const BNGcore::Node*, const BNGcore::PatternGraph&)>
+            std::size_t, std::size_t, const BNGcore::Node*, const SpeciesGraph&)>
             localRateFingerprint;
     std::function<std::string(std::size_t, std::size_t, const BNGcore::Node *,
                               const BNGcore::PatternGraph &)>
@@ -179,6 +179,9 @@ public:
 
     const std::vector<SpeciesGraph>& getReactantPatterns() const;
     const std::vector<SpeciesGraph>& getProductPatterns() const;
+    bool hasAnyPatternMatchOnce() const;
+    bool isReactantMatchOnce(std::size_t patternIndex) const;
+    bool isProductMatchOnce(std::size_t patternIndex) const;
     const std::vector<TransformOp>& getOperations() const;
     // Default deletion of every molecule in a pattern removes its entire
     // matched species, including context absent from the pattern (BNG2 MolDel).
@@ -221,6 +224,9 @@ public:
     // find_embeddings).  A pattern without a reaction center keeps the first
     // map only.  Maps that differ elsewhere describe the same transition.
     std::vector<BNGcore::Map> filterIdenticalByReactionCenter(
+        std::size_t patternIndex, std::vector<BNGcore::Map> maps) const;
+    std::vector<std::pair<BNGcore::Map, std::size_t>>
+    filterIdenticalByReactionCenterWithCounts(
         std::size_t patternIndex, std::vector<BNGcore::Map> maps) const;
     std::vector<EmbeddingResult> findEmbeddings(std::size_t patternIndex, const SpeciesList& speciesList) const;
     std::vector<EmbeddingResult> findEmbeddings(
