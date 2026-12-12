@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -664,7 +665,12 @@ begin reaction rules
   A() -> 0 1.0
 end reaction rules
 )BNGL";
-    for (const std::string badIdx : {"-1", "0", "1abc"}) {
+    for (const std::string badMod : {
+             "include_reactants(-1,B())",
+             "include_reactants(0,B())",
+             "include_reactants(1abc,B())",
+             "include_reactants)junk(1,B",
+         }) {
         const auto parsed = bng::parser::parseModel(baseSource);
         REQUIRE(parsed != nullptr);
         REQUIRE(parsed->getReactionRules().size() == 1);
@@ -675,7 +681,7 @@ end reaction rules
             baseRule.getReactants(),
             baseRule.getProducts(),
             baseRule.getRates(),
-            {"include_reactants(" + badIdx + ",B())"},
+            {badMod},
             baseRule.isBidirectional(),
             baseRule.getReactantPatterns(),
             baseRule.getProductPatterns());
@@ -683,7 +689,9 @@ end reaction rules
 
         const bng::compile::CompiledModel compiled(*parsed);
         CHECK_FALSE(compiled.valid());
-        CHECK_THROWS(bng::io::XmlWriter::write(*parsed));
+        if (badMod.rfind("include_reactants(", 0) == 0) {
+            CHECK_THROWS(bng::io::XmlWriter::write(*parsed));
+        }
 
         // Verify ReactionRule::parseFilterModifiers did not install a filter at index 0
         // (for "1abc", std::stoul previously ignored trailing "abc" and installed index 0).
@@ -721,12 +729,37 @@ end seed species
 setOption("__bng3_unit_seed:-1","item")
 )BNGL";
     CHECK_THROWS_AS(bng::parser::parseModel(badSeedOpt), std::runtime_error);
+
+    const std::string badObsMatchOnce = R"BNGL(
+setOption("__bng3_matchonce_obs:0","-1")
+begin molecule types
+  A()
+end molecule types
+begin observables
+  Molecules obsA A()
+end observables
+)BNGL";
+    CHECK_THROWS_AS(bng::parser::parseModel(badObsMatchOnce), std::runtime_error);
+
+    const std::string badRuleMatchOnce = R"BNGL(
+setOption("__bng3_matchonce_rule:0","R-1")
+begin molecule types
+  A()
+end molecule types
+begin reaction rules
+  A() -> 0 1.0
+end reaction rules
+)BNGL";
+    CHECK_THROWS_AS(bng::parser::parseModel(badRuleMatchOnce), std::runtime_error);
 }
 
-TEST_CASE("RefineRule factorial computes iteratively for small and zero inputs") {
+TEST_CASE("RefineRule factorial computes iteratively and short-circuits overflow safely") {
     CHECK(bng::ast::factorial(-3) == 1.0);
     CHECK(bng::ast::factorial(0) == 1.0);
     CHECK(bng::ast::factorial(1) == 1.0);
     CHECK(bng::ast::factorial(5) == 120.0);
     CHECK(bng::ast::factorial(10) == 3628800.0);
+    CHECK(std::isfinite(bng::ast::factorial(170)));
+    CHECK(std::isinf(bng::ast::factorial(171)));
+    CHECK(std::isinf(bng::ast::factorial(std::numeric_limits<int>::max())));
 }

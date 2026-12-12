@@ -16,12 +16,14 @@
 #include <cmath>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <queue>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -591,6 +593,7 @@ std::string hybridRuleBaseName(const ReactionRule& rule) {
 // Perl lines 756-761
 double factorial(int n) {
     if (n <= 1) return 1.0;
+    if (n > 170) return std::numeric_limits<double>::infinity();
     double result = 1.0;
     for (int i = 2; i <= n; ++i) {
         result *= static_cast<double>(i);

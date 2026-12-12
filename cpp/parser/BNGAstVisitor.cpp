@@ -41,6 +41,22 @@ std::string toLower(std::string value) {
     return value;
 }
 
+std::size_t parseStrictUnsignedIndex(const std::string& raw) {
+    if (raw.empty() ||
+        !std::all_of(raw.begin(), raw.end(), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+        })) {
+        throw std::invalid_argument("index");
+    }
+    std::size_t consumed = 0;
+    const auto parsed = std::stoull(raw, &consumed);
+    if (consumed != raw.size() ||
+        parsed > static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max())) {
+        throw std::out_of_range("index");
+    }
+    return static_cast<std::size_t>(parsed);
+}
+
 std::string stripQuotes(const std::string& value) {
     if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"') || (value.front() == '\'' && value.back() == '\''))) {
         return value.substr(1, value.size() - 2);
@@ -4860,21 +4876,6 @@ std::any BNGAstVisitor::visitSet_option(BNGParser::Set_optionContext* ctx) {
         constexpr std::string_view parameterPrefix = "__bng3_unit_parameter:";
         constexpr std::string_view compartmentPrefix = "__bng3_unit_compartment:";
         constexpr std::string_view seedPrefix = "__bng3_unit_seed:";
-        const auto parseStrictUnsignedIndex = [](const std::string& raw) -> std::size_t {
-            if (raw.empty() ||
-                !std::all_of(raw.begin(), raw.end(), [](unsigned char c) {
-                    return std::isdigit(c) != 0;
-                })) {
-                throw std::invalid_argument("index");
-            }
-            std::size_t consumed = 0;
-            const auto parsed = std::stoull(raw, &consumed);
-            if (consumed != raw.size() ||
-                parsed > static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max())) {
-                throw std::out_of_range("index");
-            }
-            return static_cast<std::size_t>(parsed);
-        };
         if (key.compare(0, definitionPrefix.size(), definitionPrefix) == 0) {
             currentModel_->defineUnit(key.substr(definitionPrefix.size()), value);
         } else if (key.compare(0, defaultPrefix.size(), defaultPrefix) == 0) {
@@ -5199,7 +5200,12 @@ std::any BNGAstVisitor::visitObservable_def(BNGParser::Observable_defContext* ct
         std::string item;
         while (std::getline(ss, item, ',')) {
             if (item.empty()) continue;
-            const std::size_t pIdx = static_cast<std::size_t>(std::stoull(item));
+            std::size_t pIdx = 0;
+            try {
+                pIdx = parseStrictUnsignedIndex(item);
+            } catch (const std::exception&) {
+                throw std::runtime_error("invalid synthetic observable MatchOnce annotation");
+            }
             if (pIdx < patMatchOnce.size()) patMatchOnce[pIdx] = true;
         }
     }
@@ -5336,9 +5342,17 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
         std::istringstream ss(moIt->second);
         std::string item;
         while (std::getline(ss, item, ',')) {
-            if (item.size() < 2) continue;
+            if (item.empty()) continue;
+            if (item.size() < 2 || (item[0] != 'R' && item[0] != 'P')) {
+                throw std::runtime_error("invalid synthetic rule MatchOnce annotation");
+            }
             const char side = item[0];
-            const std::size_t idx = static_cast<std::size_t>(std::stoull(item.substr(1)));
+            std::size_t idx = 0;
+            try {
+                idx = parseStrictUnsignedIndex(item.substr(1));
+            } catch (const std::exception&) {
+                throw std::runtime_error("invalid synthetic rule MatchOnce annotation");
+            }
             if (side == 'R' && idx < reactantPatterns.size()) {
                 reactantPatterns[idx].setMatchOnce(true);
             } else if (side == 'P' && idx < productPatterns.size()) {

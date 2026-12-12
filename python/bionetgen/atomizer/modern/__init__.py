@@ -434,7 +434,7 @@ class Atomizer:
             raise ValueError("t_end must be a non-negative number")
         try:
             value = float(raw)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("t_end must be a non-negative number") from exc
         if math.isnan(value) or value < 0.0:
             raise ValueError("t_end must be a non-negative number")
@@ -446,9 +446,13 @@ class Atomizer:
             return 100
         if isinstance(raw, bool):
             raise ValueError("n_steps must be a non-negative integer")
+        if isinstance(raw, int):
+            if raw < 0:
+                raise ValueError("n_steps must be a non-negative integer")
+            return raw
         try:
             numeric = float(raw)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("n_steps must be a non-negative integer") from exc
         if not math.isfinite(numeric) or numeric < 0.0 or not numeric.is_integer():
             raise ValueError("n_steps must be a non-negative integer")

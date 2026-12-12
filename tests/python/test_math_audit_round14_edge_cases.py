@@ -55,8 +55,12 @@ class TestModernAtomizerTimeOptions:
         assert Atomizer._parse_n_steps_option(0.0) == 0
         assert Atomizer._parse_n_steps_option(None) == 100
         assert Atomizer._parse_n_steps_option(25) == 25
+        # Exact Python integers > 2**53 must not lose precision via float().
+        assert Atomizer._parse_n_steps_option(10**20 + 1) == 10**20 + 1
 
-    @pytest.mark.parametrize("bad_t_end", [float("nan"), -1.0, -math.inf, True, "abc"])
+    @pytest.mark.parametrize(
+        "bad_t_end", [float("nan"), -1.0, -math.inf, True, "abc", 10**400]
+    )
     def test_invalid_t_end_rejected(self, bad_t_end):
         with pytest.raises(ValueError, match="t_end"):
             Atomizer._parse_t_end_option(bad_t_end)
@@ -87,6 +91,8 @@ class TestBngsimBackendHelperValidation:
         for bad in (float("nan"), float("inf"), float("-inf"), "nan", "inf", True):
             assert _as_number(bad, -1.0) == -1.0
             assert _as_int(bad, -1) == -1
+        assert _as_number(10**400, -1.0) == -1.0
+        assert _as_int(10**20 + 1, -1) == 10**20 + 1
         assert _as_int(1.5, -1) == -1
         assert _as_int(3.0, -1) == 3
         assert _as_number(0.0, -1.0) == 0.0
@@ -118,11 +124,21 @@ class TestBngsimBackendHelperValidation:
             {"n_steps": 1.25},
             {"sample_times": [1.0, float("nan"), 3.0]},
             {"sample_times": [1.0, float("inf")]},
+            {"sample_times": [1.0, None, 3.0]},
+            {"sample_times": "123"},
+            {"sample_times": 42},
+            {"t_start": 10**400, "t_end": 10.0},
         ],
     )
     def test_direct_job_rejects_invalid_numeric_options(self, opts):
         with pytest.raises(BNGSimError):
             direct_job_from_backend_job(self._make_job(opts))
+
+    def test_direct_job_rejects_nf_shift_overflow(self):
+        with pytest.raises(BNGSimError, match="shifted t_end"):
+            direct_job_from_backend_job(
+                self._make_job({"t_start": -1e308, "t_end": 1e308}, method="nf")
+            )
 
     def test_direct_job_accepts_zero_span_and_zero_steps(self):
         direct = direct_job_from_backend_job(

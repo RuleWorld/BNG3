@@ -50,7 +50,7 @@ def _as_number(value: Any, default: float | None = None):
         return default
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if not math.isfinite(number):
         return default
@@ -58,20 +58,26 @@ def _as_number(value: Any, default: float | None = None):
 
 
 def _as_int(value: Any, default: int | None = None):
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
     number = _as_number(value)
     if number is None or not number.is_integer():
         return default
     return int(number)
 
 
-def _require_finite_number(name: str, raw: Any, default: float) -> float:
+def _require_finite_number(name: str, raw: Any, default: float | None = None) -> float:
     if raw is None:
-        return default
+        if default is not None:
+            return default
+        raise BNGSimError(f"Invalid {name}: expected a finite number, got None")
     if isinstance(raw, bool):
         raise BNGSimError(f"Invalid {name}: expected a finite number, got {raw!r}")
     try:
         value = float(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise BNGSimError(
             f"Invalid {name}: expected a finite number, got {raw!r}"
         ) from exc
@@ -85,9 +91,15 @@ def _require_int_option(name: str, raw: Any, minimum: int) -> int:
         raise BNGSimError(
             f"Invalid {name}: expected an integer >= {minimum}, got {raw!r}"
         )
+    if isinstance(raw, int):
+        if raw < minimum:
+            raise BNGSimError(
+                f"Invalid {name}: expected an integer >= {minimum}, got {raw!r}"
+            )
+        return raw
     try:
         value = float(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise BNGSimError(
             f"Invalid {name}: expected an integer >= {minimum}, got {raw!r}"
         ) from exc
@@ -200,7 +212,12 @@ def direct_job_from_backend_job(job: BackendHelperJob) -> BngsimDirectJob:
             f"Invalid time span: t_end ({t_end}) must be >= t_start ({t_start})"
         )
     if job.method in NETWORK_FREE_METHODS and t_start != 0.0:
-        t_end = t_end - t_start
+        shifted_t_end = t_end - t_start
+        if not math.isfinite(shifted_t_end):
+            raise BNGSimError(
+                f"Invalid time span: shifted t_end ({shifted_t_end}) is not finite"
+            )
+        t_end = shifted_t_end
         t_start = 0.0
     sample_times = opts.pop("sample_times", None)
     raw_n_points = opts.pop("n_points", None)
@@ -214,8 +231,18 @@ def direct_job_from_backend_job(job: BackendHelperJob) -> BngsimDirectJob:
         None if raw_n_steps is None else _require_int_option("n_steps", raw_n_steps, 0)
     )
     if sample_times:
+        if isinstance(sample_times, (str, bytes)):
+            raise BNGSimError(
+                f"Invalid sample_times: expected a sequence of finite numbers, got {sample_times!r}"
+            )
+        try:
+            raw_times = list(sample_times)
+        except TypeError as exc:
+            raise BNGSimError(
+                f"Invalid sample_times: expected a sequence of finite numbers, got {sample_times!r}"
+            ) from exc
         validated_times = [
-            _require_finite_number("sample_times entry", t, 0.0) for t in sample_times
+            _require_finite_number("sample_times entry", t) for t in raw_times
         ]
         sample_times = [float(t_start)] + validated_times
         opts["sample_times"] = sample_times
