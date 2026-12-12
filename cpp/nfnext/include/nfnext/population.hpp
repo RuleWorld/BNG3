@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -81,6 +82,7 @@ public:
 
     double propensity(const PopulationState& s) const {
         if (std::isnan(rate)) return rate;
+        if (rate == 0.0) return 0.0;
         std::unordered_map<SpeciesId, std::uint64_t> totalConsumed;
         totalConsumed.reserve(consumed.size());
         for (const auto& [sp, stoich] : consumed) {
@@ -95,8 +97,11 @@ public:
         for (const auto& [sp, stoich] : totalConsumed) {
             std::uint64_t n = s.count(sp);
             if (n < stoich) return 0.0;
+            // Use C(n, k) = C(n, min(k, n - k)) to prevent intermediate overflow
+            // when stoich is close to n (e.g. C(1100, 1099) == 1100).
+            const std::uint64_t k = std::min(stoich, n - stoich);
             double comb = 1.0;
-            for (std::uint64_t i = 0; i < stoich; ++i) {
+            for (std::uint64_t i = 0; i < k; ++i) {
                 comb *= static_cast<double>(n - i);
                 comb /= static_cast<double>(i + 1);
             }
@@ -109,6 +114,7 @@ public:
         std::unordered_map<SpeciesId, std::uint64_t> totalConsumed;
         totalConsumed.reserve(consumed.size());
         for (const auto& [sp, stoich] : consumed) {
+            if (stoich == 0) continue;
             auto& acc = totalConsumed[sp];
             if (acc > std::numeric_limits<std::uint64_t>::max() - stoich) {
                 throw PopulationError("population underflow");
@@ -123,6 +129,7 @@ public:
         std::unordered_map<SpeciesId, std::uint64_t> totalProduced;
         totalProduced.reserve(produced.size());
         for (const auto& [sp, stoich] : produced) {
+            if (stoich == 0) continue;
             auto& acc = totalProduced[sp];
             if (acc > std::numeric_limits<std::uint64_t>::max() - stoich) {
                 throw PopulationOverflow("population overflow");

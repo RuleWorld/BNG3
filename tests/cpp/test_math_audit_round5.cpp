@@ -72,6 +72,21 @@ TEST_CASE("NFsim tfun_interpolate_value handles NaN, mismatched lengths, exact k
         const std::vector<double> decY{30.0, 10.0};
         CHECK(tfun_interpolate_value(decX, decY, "linear", 0.0) == Approx(20.0));
     }
+
+    SECTION("Flat y segments stay exact and underflowing alpha avoids 0 * inf = NaN") {
+        const std::vector<double> flatX{0.0, 3.0};
+        const std::vector<double> flatY{0.1, 0.1};
+        CHECK(tfun_interpolate_value(flatX, flatY, "linear", 1.0) == 0.1);
+
+        const double inf = std::numeric_limits<double>::infinity();
+        const std::vector<double> infX{0.0, 1.0};
+        const std::vector<double> infY{2.0, inf};
+        // q = 1e-320 is distinct from x0 = 0.0, alpha = 1e-320 / 1.0 != 0,
+        // while for huge span [0, 1e308] and q = 1e-20, alpha underflows to 0.0.
+        const std::vector<double> hugeSpanX{0.0, 1e308};
+        CHECK(tfun_interpolate_value(hugeSpanX, infY, "linear", 1e-20) == 2.0);
+        CHECK(tfun_interpolate_value(infX, std::vector<double>{inf, inf}, "linear", 0.5) == inf);
+    }
 }
 
 TEST_CASE("SbmlWriter 4-arg MM MathML lowering handles Km==0 and non-positive St/Et without NaN",
@@ -154,6 +169,14 @@ TEST_CASE("SbmlWriter 4-arg MM MathML lowering handles Km==0 and non-positive St
     // Positive Km matches exact equilibrium complex rate.
     const double expected = bng::ast::builtins::evaluateMichaelisMenten4(2.0, 1.5, 3.0, 5.0);
     CHECK(evalAt(2.0, 1.5, 3.0, 5.0) == Approx(expected).epsilon(1e-12));
+
+    // Negative Km branches match evaluateMichaelisMenten4 (disc < 0, b >= 0, b < 0).
+    CHECK(evalAt(2.0, -0.5, 3.0, 5.0) ==
+          Approx(bng::ast::builtins::evaluateMichaelisMenten4(2.0, -0.5, 3.0, 5.0)));
+    CHECK(evalAt(2.0, -0.5, 10.0, 1.0) ==
+          Approx(bng::ast::builtins::evaluateMichaelisMenten4(2.0, -0.5, 10.0, 1.0)).epsilon(1e-12));
+    CHECK(evalAt(2.0, -0.5, 1.0, 10.0) ==
+          Approx(bng::ast::builtins::evaluateMichaelisMenten4(2.0, -0.5, 1.0, 10.0)).epsilon(1e-12));
 }
 
 TEST_CASE("nfnext PopulationReaction handles duplicate species entries and NaN rates safely",
@@ -217,5 +240,36 @@ TEST_CASE("nfnext PopulationReaction handles duplicate species entries and NaN r
         rxn.rate = std::numeric_limits<double>::quiet_NaN();
         rxn.consume(A, 1);
         CHECK(std::isnan(rxn.propensity(state)));
+    }
+
+    SECTION("Large stoichiometry near n uses binomial symmetry without intermediate overflow") {
+        PopulationState state;
+        const auto A = state.addSpecies("A", 1100);
+        PopulationReaction rxn;
+        rxn.rate = 2.0;
+        rxn.consume(A, 1099);
+        // C(1100, 1099) == 1100; naive loop through i=550 overflows double to +inf.
+        CHECK(rxn.propensity(state) == Approx(2200.0));
+    }
+
+    SECTION("Zero rate returns 0 even when combinatorial factor overflows double") {
+        PopulationState state;
+        const auto A = state.addSpecies("A", 2000);
+        PopulationReaction rxn;
+        rxn.rate = 0.0;
+        rxn.consume(A, 1000);
+        // Must not compute 0.0 * (+inf) = NaN.
+        CHECK(rxn.propensity(state) == 0.0);
+    }
+
+    SECTION("Zero-stoichiometry entries in fire do not resize PopulationState") {
+        PopulationState state;
+        const auto A = state.addSpecies("A", 5);
+        PopulationReaction rxn;
+        rxn.consume(A, 0);
+        rxn.produce(99, 0);
+        rxn.fire(state);
+        CHECK(state.numSpecies() == 1);
+        CHECK(state.count(A) == 5);
     }
 }

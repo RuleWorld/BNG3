@@ -75,6 +75,7 @@ double tfun_interpolate_value(
 		if (x1 == x0) return y1;
 		if (q == x0) return y0;
 		if (q == x1) return y1;
+		if (y0 == y1) return y0;
 		const double span = x1 - x0;
 		double alpha = 0.0;
 		if (std::isfinite(span)) {
@@ -83,6 +84,8 @@ double tfun_interpolate_value(
 			const double halfSpan = 0.5 * x1 - 0.5 * x0;
 			alpha = (0.5 * q - 0.5 * x0) / halfSpan;
 		}
+		if (alpha <= 0.0) return y0;
+		if (alpha >= 1.0) return y1;
 		return (1.0 - alpha) * y0 + alpha * y1;
 	};
 
@@ -96,6 +99,8 @@ double tfun_interpolate_value(
 		// Right-continuous lookup matching TfunReader.hpp / Expression.cpp.
 		auto endIt = xs.begin() + static_cast<std::ptrdiff_t>(n);
 		auto it = std::upper_bound(xs.begin(), endIt, x);
+		if (it == xs.begin()) return ys.front();
+		if (it == endIt) return ys[n - 1];
 		size_t i = static_cast<size_t>((it - xs.begin()) - 1);
 		if (method == "step") {
 			return ys[i];

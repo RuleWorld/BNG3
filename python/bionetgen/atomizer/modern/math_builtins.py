@@ -127,12 +127,16 @@ def _evaluate_unary(
     function: Callable[[float], float],
 ) -> Callable[[Sequence[float]], float]:
     def evaluate(values: Sequence[float]) -> float:
+        if len(values) != 1:
+            raise ValueError("unary builtin expects 1 argument")
         return float(function(values[0]))
 
     return evaluate
 
 
 def _abs(values: Sequence[float]) -> float:
+    if len(values) != 1:
+        raise ValueError("abs expects 1 argument")
     # The BNGL lowering is ``if(x>=0,x,-(x))``, so a negative zero keeps its
     # sign and a NaN stays a NaN.
     value = values[0]
@@ -140,15 +144,23 @@ def _abs(values: Sequence[float]) -> float:
 
 
 def _exp(values: Sequence[float]) -> float:
+    if len(values) != 1:
+        raise ValueError("exp expects 1 argument")
     return TRUNCATED_E ** values[0]
 
 
 def _log(values: Sequence[float]) -> float:
+    if len(values) == 1:
+        return math.log(values[0])
+    if len(values) != 2:
+        raise ValueError("log expects 1 or 2 arguments")
     # ``log(base, value)`` lowers to ``(ln(value)/ln(base))``.
     return math.log(values[1]) / math.log(values[0])
 
 
 def _log10(values: Sequence[float]) -> float:
+    if len(values) != 1:
+        raise ValueError("log10 expects 1 argument")
     # ``log10(value)`` lowers to ``(ln(value)/2.302585093)``.
     return math.log(values[0]) / TRUNCATED_LN10
 
@@ -213,6 +225,8 @@ def _root(values: Sequence[float]) -> float:
     # (or a single radicand for the default degree 2).
     if len(values) == 1:
         return evaluate_real_root(2.0, values[0])
+    if len(values) != 2:
+        raise ValueError("root expects 1 or 2 arguments")
     return evaluate_real_root(values[0], values[1])
 
 
@@ -251,10 +265,14 @@ def _lower_root(arguments: Sequence[str]) -> str:
 
 
 def _power(values: Sequence[float]) -> float:
+    if len(values) != 2:
+        raise ValueError("power expects 2 arguments")
     return values[0] ** values[1]
 
 
 def _factorial(values: Sequence[float]) -> float:
+    if len(values) != 1:
+        raise ValueError("factorial expects 1 argument")
     value = values[0]
     if not math.isfinite(value) or value < 0.0 or math.floor(value) != value:
         raise ValueError("factorial expects a non-negative integer")
@@ -272,7 +290,14 @@ def _reciprocal(
     function: Callable[[float], float],
 ) -> Callable[[Sequence[float]], float]:
     def evaluate(values: Sequence[float]) -> float:
-        return 1.0 / function(values[0])
+        if len(values) != 1:
+            raise ValueError("unary builtin expects 1 argument")
+        try:
+            denom = function(values[0])
+        except OverflowError:
+            # Matches IEEE-754 1.0 / (+-inf) == 0.0 for large-argument sech/csch.
+            return 0.0
+        return 1.0 / denom
 
     return evaluate
 
@@ -281,9 +306,26 @@ def _inverse_reciprocal(
     function: Callable[[float], float],
 ) -> Callable[[Sequence[float]], float]:
     def evaluate(values: Sequence[float]) -> float:
+        if len(values) != 1:
+            raise ValueError("unary builtin expects 1 argument")
         return function(1.0 / values[0])
 
     return evaluate
+
+
+def _cot(values: Sequence[float]) -> float:
+    if len(values) != 1:
+        raise ValueError("cot expects 1 argument")
+    return math.cos(values[0]) / math.sin(values[0])
+
+
+def _coth(values: Sequence[float]) -> float:
+    if len(values) != 1:
+        raise ValueError("coth expects 1 argument")
+    x = values[0]
+    if abs(x) > 700.0:
+        return 1.0 / math.tanh(x)
+    return math.cosh(x) / math.sinh(x)
 
 
 def _lower_abs(arguments: Sequence[str]) -> str:
@@ -402,7 +444,7 @@ MATH_BUILTINS: "Tuple[MathBuiltin, ...]" = (
         ("cot",),
         _call("cot"),
         _lower_unary("cot", "(cos({0})/sin({0}))"),
-        lambda values: math.cos(values[0]) / math.sin(values[0]),
+        _cot,
     ),
     MathBuiltin(
         "arcsec",
@@ -489,7 +531,7 @@ MATH_BUILTINS: "Tuple[MathBuiltin, ...]" = (
         ("coth",),
         _call("coth"),
         _lower_unary("coth", "(cosh({0})/sinh({0}))"),
-        lambda values: math.cosh(values[0]) / math.sinh(values[0]),
+        _coth,
     ),
     MathBuiltin(
         "log",

@@ -211,12 +211,7 @@ def factorial(value: float) -> int:
         raise ValueError("factorial requires a finite argument")
     if value <= 1:
         return 1
-    result = 1
-    current = 2
-    while current <= value:
-        result *= current
-        current += 1
-    return result
+    return math.factorial(math.floor(value))
 
 
 def comb(n: float, k: float) -> float:
