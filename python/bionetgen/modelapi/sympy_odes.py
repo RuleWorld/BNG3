@@ -615,7 +615,9 @@ def _extract_ode_assignments(text: str) -> Dict[int, str]:
 
 def _bng_is_bool(val: Any) -> bool:
     return isinstance(val, bool) or (
-        _SympyBoolean is not None and isinstance(val, _SympyBoolean)
+        _SympyBoolean is not None
+        and isinstance(val, _SympyBoolean)
+        and not isinstance(val, sp.Symbol)
     )
 
 
@@ -631,27 +633,57 @@ def _bng_cond(cond: Any) -> Any:
     return sp.Ne(cond, 0)
 
 
+def _bng_is_one(val: Any) -> bool:
+    if isinstance(val, bool) or _bng_is_bool(val):
+        return False
+    if isinstance(val, (int, float)):
+        return val == 1
+    if isinstance(val, sp.Expr):
+        return (val - 1).is_zero is True
+    return False
+
+
+def _bng_not(val: Any) -> Any:
+    return sp.Piecewise((1, sp.Not(_bng_cond(val))), (0, True))
+
+
 def _bng_eq(lhs: Any, rhs: Any) -> Any:
     lhs_bool = _bng_is_bool(lhs)
     rhs_bool = _bng_is_bool(rhs)
+    if lhs_bool and rhs_bool:
+        return sp.Equivalent(lhs, rhs)
     if lhs_bool and _bng_is_zero(rhs):
         return sp.Not(lhs)
     if rhs_bool and _bng_is_zero(lhs):
         return sp.Not(rhs)
-    if lhs_bool and rhs_bool:
-        return sp.Equivalent(lhs, rhs)
+    if lhs_bool and _bng_is_one(rhs):
+        return lhs
+    if rhs_bool and _bng_is_one(lhs):
+        return rhs
+    if lhs_bool:
+        return sp.Eq(sp.Piecewise((1, lhs), (0, True)), rhs)
+    if rhs_bool:
+        return sp.Eq(lhs, sp.Piecewise((1, rhs), (0, True)))
     return sp.Eq(lhs, rhs)
 
 
 def _bng_ne(lhs: Any, rhs: Any) -> Any:
     lhs_bool = _bng_is_bool(lhs)
     rhs_bool = _bng_is_bool(rhs)
+    if lhs_bool and rhs_bool:
+        return sp.Xor(lhs, rhs)
     if lhs_bool and _bng_is_zero(rhs):
         return lhs
     if rhs_bool and _bng_is_zero(lhs):
         return rhs
-    if lhs_bool and rhs_bool:
-        return sp.Xor(lhs, rhs)
+    if lhs_bool and _bng_is_one(rhs):
+        return sp.Not(lhs)
+    if rhs_bool and _bng_is_one(lhs):
+        return sp.Not(rhs)
+    if lhs_bool:
+        return sp.Ne(sp.Piecewise((1, lhs), (0, True)), rhs)
+    if rhs_bool:
+        return sp.Ne(lhs, sp.Piecewise((1, rhs), (0, True)))
     return sp.Ne(lhs, rhs)
 
 
@@ -761,6 +793,7 @@ _ALLOWED_MEX_FUNCS = frozenset(
         "_bng_cond",
         "_bng_eq",
         "_bng_ne",
+        "_bng_not",
         "bng_truthy",
         "bng_sat",
         "bng_hill",
@@ -1031,6 +1064,7 @@ def _math_local_dict(t: sp.Symbol) -> Dict[str, object]:
         "_bng_cond": _bng_cond,
         "_bng_eq": _bng_eq,
         "_bng_ne": _bng_ne,
+        "_bng_not": _bng_not,
         "bng_truthy": _bng_cond,
         "bng_sat": _bng_sat,
         "bng_hill": _bng_hill,
@@ -1107,12 +1141,102 @@ def _split_top_level_ops(
     return None
 
 
+def _find_c_unary_operand_end(expr: str, start: int) -> int:
+    n = len(expr)
+    i = start
+    while i < n and expr[i].isspace():
+        i += 1
+    while i < n:
+        if expr[i] == "!" and not expr.startswith("!=", i):
+            i += 1
+        elif expr[i] in "+-":
+            i += 1
+        else:
+            break
+        while i < n and expr[i].isspace():
+            i += 1
+    if i >= n:
+        return -1
+    if expr[i] == "(":
+        depth = 1
+        i += 1
+        while i < n and depth > 0:
+            if expr[i] == "(":
+                depth += 1
+            elif expr[i] == ")":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            return -1
+    elif expr[i].isalpha() or expr[i] == "_":
+        while i < n and (expr[i].isalnum() or expr[i] == "_"):
+            i += 1
+    elif expr[i].isdigit() or expr[i] == ".":
+        while i < n and (expr[i].isdigit() or expr[i] == "."):
+            i += 1
+        if i < n and expr[i] in "eE":
+            exp_pos = i + 1
+            if exp_pos < n and expr[exp_pos] in "+-":
+                exp_pos += 1
+            if exp_pos < n and expr[exp_pos].isdigit():
+                i = exp_pos
+                while i < n and expr[i].isdigit():
+                    i += 1
+    else:
+        return -1
+    while i < n and expr[i] in "([":
+        open_ch = expr[i]
+        close_ch = ")" if open_ch == "(" else "]"
+        depth = 1
+        i += 1
+        while i < n and depth > 0:
+            if expr[i] == open_ch:
+                depth += 1
+            elif expr[i] == close_ch:
+                depth -= 1
+            i += 1
+        if depth != 0:
+            return -1
+    return i
+
+
+def _split_leading_unary_not(expr: str) -> Optional[str]:
+    if not (expr.startswith("!") and not expr.startswith("!=")):
+        return None
+    end = _find_c_unary_operand_end(expr, 1)
+    if end == -1 or expr[end:].strip():
+        return None
+    return expr[1:end].strip()
+
+
+def _rewrite_c_unary_not(expr: str) -> str:
+    if "!" not in expr:
+        return expr
+    out: List[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        if expr[i] == "!" and not expr.startswith("!=", i):
+            end = _find_c_unary_operand_end(expr, i + 1)
+            if end != -1:
+                operand = expr[i + 1 : end].strip()
+                out.append(f"_bng_not({_rewrite_c_bool(operand)})")
+                i = end
+                continue
+        out.append(expr[i])
+        i += 1
+    return "".join(out)
+
+
 def _rewrite_c_bool_operand(expr: str) -> str:
     text = _rewrite_c_ternary(expr.strip())
     inner = _strip_outer_parens(text)
-    if _split_top_level_ops(inner, ("||", "&&", "==", "!=")) is not None:
+    if (
+        _split_top_level_ops(inner, ("||", "&&", "==", "!=")) is not None
+        or _split_leading_unary_not(inner) is not None
+    ):
         return _rewrite_c_bool(inner)
-    return text
+    return _rewrite_c_unary_not(text)
 
 
 def _rewrite_c_bool(expr: str) -> str:
@@ -1131,12 +1255,34 @@ def _rewrite_c_bool(expr: str) -> str:
         lhs, op, rhs = split
         fn = "_bng_eq" if op == "==" else "_bng_ne"
         return f"{fn}({_rewrite_c_bool_operand(lhs)}, {_rewrite_c_bool_operand(rhs)})"
-    return f"_bng_cond({inner})"
+    unary_operand = _split_leading_unary_not(inner)
+    if unary_operand is not None:
+        return f"Not({_rewrite_c_bool(unary_operand)})"
+    return f"_bng_cond({_rewrite_c_unary_not(inner)})"
+
+
+def _split_top_level_commas(expr: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(expr):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(expr[start:i])
+            start = i + 1
+    parts.append(expr[start:])
+    return parts
 
 
 def _rewrite_c_ternary(expr: str) -> str:
     if "?" not in expr:
         return expr
+    comma_parts = _split_top_level_commas(expr)
+    if len(comma_parts) > 1:
+        return ", ".join(_rewrite_c_ternary(part.strip()) for part in comma_parts)
     n = len(expr)
     depth = 0
     q_pos = -1
@@ -1206,6 +1352,7 @@ def _normalize_expr(expr: str) -> str:
     expr = re.sub(r"\bM_PI\b", "pi", expr)
     expr = re.sub(r"\bM_E\b", "E", expr)
     expr = _rewrite_c_ternary(expr)
+    expr = _rewrite_c_unary_not(expr)
     return expr
 
 

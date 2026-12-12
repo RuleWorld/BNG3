@@ -8703,3 +8703,58 @@ end reaction rules
     std::filesystem::remove(xmlOut, error);
     std::filesystem::remove(directOut, error);
 }
+
+TEST_CASE("DOR RuleMonkey selection never fires zero-weight reactants") {
+    auto model = bng::parser::parseModel(R"(
+begin model
+begin parameters
+    k_on 1.0
+end parameters
+begin molecule types
+    A(b, tag~0~1)
+    B(a)
+end molecule types
+begin seed species
+    A(b, tag~0) 5
+    A(b, tag~1) 5
+    B(a) 5
+end seed species
+begin observables
+    Molecules Tag1 A(tag~1)
+    Molecules Bound0 A(b!+, tag~0)
+    Molecules Bound1 A(b!+, tag~1)
+end observables
+begin functions
+    active(x) = if(Tag1(x) > 0, k_on, 0)
+end functions
+begin reaction rules
+    %x::A(b) + B(a) -> %x::A(b!1).B(a!1) active(x)
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    int limit = NFcore::ReactionClass::NO_LIMIT;
+    auto* system = NFinput::buildSystemFromAst(*model, false, 100000, false, limit);
+    REQUIRE(system != nullptr);
+    system->prepareForSimulation();
+    REQUIRE(system->getNumOfReactions() >= 1);
+    auto* rxn = system->getReaction(0);
+    REQUIRE(rxn != nullptr);
+    rxn->setUseRuleMonkey(true);
+    CHECK(rxn->update_a() == Catch::Approx(25.0));
+
+    // Fire all 5 possible reactions through RuleMonkey weighted selection.
+    for (int step = 0; step < 5; ++step) {
+        REQUIRE(rxn->update_a() > 0.0);
+        rxn->fire(0.0);
+    }
+    CHECK(rxn->update_a() == Catch::Approx(0.0));
+    // Verify no tag~0 molecule was ever selected to bind.
+    auto* obsBound0 = system->getObservableByName("Bound0");
+    auto* obsBound1 = system->getObservableByName("Bound1");
+    REQUIRE(obsBound0 != nullptr);
+    REQUIRE(obsBound1 != nullptr);
+    CHECK(obsBound0->getCount() == 0);
+    CHECK(obsBound1->getCount() == 5);
+    delete system;
+}

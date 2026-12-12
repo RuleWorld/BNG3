@@ -2248,3 +2248,100 @@ end seed species
             Catch::Matchers::ContainsSubstring("unsupported interpolation method"));
     }
 }
+
+TEST_CASE("BNGsim adapter preserves Km=0/Kh=0 zero-denominator limits for MM, Sat, and Hill",
+          "[bngsim]") {
+    SECTION("functional MM(kcat, 0) with St < Et preserves kcat * St limit") {
+        auto model = parser::parseModel(R"(
+begin model
+begin parameters
+    kcat 2.0
+    km 0.0
+end parameters
+begin molecule types
+    S()
+    E()
+    P()
+end molecule types
+begin seed species
+    S() 3
+    E() 10
+    P() 0
+end seed species
+begin observables
+    Molecules S_obs S()
+    Molecules P_obs P()
+end observables
+begin reaction rules
+    S() + E() -> P() + E() MM(kcat + 0.0, km + 0.0)
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        engine::NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        engine::OdeOptions opts;
+        opts.method = "cvode";
+        opts.tStart = 0.0;
+        opts.tEnd = 0.2;
+        opts.nSteps = 4;
+        const auto res = engine::simulateFiniteOde(
+            *model, network, opts, engine::FiniteBackend::Bngsim);
+        REQUIRE(res.timePoints.size() == 5);
+        // At Km=0 with St(0)=3 < Et=10, dS/dt = -kcat * S, so S(0.2) = 3 * exp(-0.4).
+        const double expectedS = 3.0 * std::exp(-2.0 * 0.2);
+        CHECK_THAT(res.observables.back()[0], Catch::Matchers::WithinRel(expectedS, 1e-3));
+        CHECK_THAT(res.observables.back()[1], Catch::Matchers::WithinRel(3.0 - expectedS, 1e-3));
+    }
+
+    SECTION("Sat(kcat, 0) and Hill(Vmax, 0, n) at S=0 stay finite zero") {
+        auto model = parser::parseModel(R"(
+begin model
+begin parameters
+    kcat 2.0
+    km 0.0
+    vmax 3.0
+    kh 0.0
+    n 2.0
+end parameters
+begin molecule types
+    A()
+    B()
+    C()
+end molecule types
+begin seed species
+    A() 0
+    B() 0
+    C() 0
+end seed species
+begin observables
+    Molecules A_obs A()
+    Molecules B_obs B()
+    Molecules C_obs C()
+end observables
+begin reaction rules
+    A() -> 0 Sat(kcat, km)
+    B() -> 0 Hill(vmax, kh, n)
+    C() -> 0 MM(vmax, km, C_obs)
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        engine::NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        engine::OdeOptions opts;
+        opts.method = "cvode";
+        opts.tStart = 0.0;
+        opts.tEnd = 1.0;
+        opts.nSteps = 4;
+        const auto res = engine::simulateFiniteOde(
+            *model, network, opts, engine::FiniteBackend::Bngsim);
+        REQUIRE(res.timePoints.size() == 5);
+        for (const auto& row : res.observables) {
+            for (double v : row) {
+                CHECK(std::isfinite(v));
+                CHECK(v == 0.0);
+            }
+        }
+    }
+}

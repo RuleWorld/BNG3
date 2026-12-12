@@ -1521,8 +1521,14 @@ detail::NfnextGraphPlan compileGraphPlan(
                 detail::GpuVmInstr g{};
                 switch (ins.op) {
                 case Op::Constant:
+                    if (!std::isfinite(ins.value)) {
+                        refuse("dynamic rate constant is not finite");
+                    }
                     g.op = detail::kGpuVmConst;
                     g.value = static_cast<float>(ins.value);
+                    if (!std::isfinite(g.value) || (ins.value != 0.0 && g.value == 0.0f)) {
+                        refuse("dynamic rate constant is not representable in float32");
+                    }
                     break;
                 case Op::Symbol: {
                     const auto* obsBind = ruleFuncEnv.observableBinding(ins.symbol);
