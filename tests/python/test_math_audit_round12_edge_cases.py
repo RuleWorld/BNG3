@@ -6,6 +6,7 @@ import math
 import re
 
 import numpy as np
+import pytest
 
 import bionetgen
 from bionetgen.display import (
@@ -105,8 +106,9 @@ def test_display_small_magnitude_line_chart_uses_full_plot_height() -> None:
     assert abs(y0 - y1) > 200.0
 
 
-def test_nfsim_uniform_grid_no_ulp_stalling_or_drift(tmp_path) -> None:
-    """bind_nfsim uniform time grid must not stall when dt < 0.5 * ULP(t_start)."""
+@pytest.mark.parametrize("n_steps", [10000, 20000])
+def test_nfsim_uniform_grid_no_ulp_stalling_or_drift(tmp_path, n_steps) -> None:
+    """Sub-ULP steps must stay near the intended sampling phase."""
     bngl_path = tmp_path / "ulp_grid.bngl"
     bngl_path.write_text("""
 begin model
@@ -130,17 +132,17 @@ end model
     model = bionetgen.load(bngl_path)
     t_start = 1e8
     t_end = 1e8 + 1e-4
-    # dt = 1e-8 < ULP(1e8) ~= 1.49e-8; repeated t_current += dt stalled at t_start.
+    # The two grids step by about 2/3 and 1/3 of a representable spacing.
     res = model.simulate(
-        method="nfcore", t_start=t_start, t_end=t_end, n_steps=10000, seed=1
+        method="nfcore", t_start=t_start, t_end=t_end, n_steps=n_steps, seed=1
     )
     times = np.asarray(res.time, dtype=float)
-    assert len(times) == 10001
+    assert len(times) == n_steps + 1
     assert times[0] == t_start
     assert times[-1] == t_end
     assert np.all(np.diff(times) >= 0.0)
     # Interior midpoint must advance near the true midpoint rather than stalling at t_start.
-    mid = times[5000]
+    mid = times[n_steps // 2]
     expected_mid = t_start + 0.5 * (t_end - t_start)
     assert math.isclose(mid, expected_mid, rel_tol=0.0, abs_tol=1e-6)
 

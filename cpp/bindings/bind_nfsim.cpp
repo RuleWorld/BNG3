@@ -464,19 +464,30 @@ void bind_nfsim(py::module_& m) {
 
             if (output_times.empty()) {
                 const double span = t_end - t_start;
-                if (!std::isfinite(span) ||
-                    !std::isfinite(span / static_cast<double>(n_steps))) {
+                const double step_count = static_cast<double>(n_steps);
+                const double dt = span / step_count;
+                if (!std::isfinite(dt)) {
                     throw std::invalid_argument("t_end - t_start step size must be finite");
                 }
+                // Keep the canonical NFsim accumulation unless the nominal step
+                // is at or below the largest representable spacing in this range.
+                const double max_abs_time = std::max(std::abs(t_start), std::abs(t_end));
+                const double time_spacing = max_abs_time - std::nextafter(max_abs_time, 0.0);
+                const bool use_indexed_grid = dt <= time_spacing;
+                double checkpoint = t_start;
                 time_points.reserve(static_cast<std::size_t>(n_steps) + 1);
                 time_points.push_back(t_start);
                 record_observables();
-                for (int step = 1; step <= n_steps; ++step) {
-                    const double frac =
-                        static_cast<double>(step) / static_cast<double>(n_steps);
-                    const double checkpoint = step == n_steps
-                        ? t_end
-                        : std::clamp(std::fma(frac, span, t_start), t_start, t_end);
+                for (int index = 0; index < n_steps; ++index) {
+                    const int step = index + 1;
+                    if (step == n_steps) {
+                        checkpoint = t_end;
+                    } else if (use_indexed_grid) {
+                        const double fraction = static_cast<double>(step) / step_count;
+                        checkpoint = std::clamp(std::fma(fraction, span, t_start), t_start, t_end);
+                    } else {
+                        checkpoint = std::min(checkpoint + dt, t_end);
+                    }
                     system->stepTo(checkpoint);
                     time_points.push_back(checkpoint);
                     record_observables();
