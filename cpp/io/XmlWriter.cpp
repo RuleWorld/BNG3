@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <deque>
 #include <map>
 #include <numeric>
@@ -206,14 +207,22 @@ bool parseReactionFilterModifier(const std::string& modifier,
         return false;
     }
     try {
-        std::size_t consumed = 0;
-        const auto rawIndex = std::stoul(parts.front(), &consumed);
-        if (consumed != parts.front().size() || rawIndex == 0) {
+        if (!std::all_of(parts.front().begin(), parts.front().end(), [](unsigned char c) {
+                return std::isdigit(c) != 0;
+            })) {
             diagnostic = "reaction filter index must be a positive integer: '" +
                          modifier + "'";
             return false;
         }
-        result.patternIndex = rawIndex - 1;
+        std::size_t consumed = 0;
+        const auto rawIndex = std::stoull(parts.front(), &consumed);
+        if (consumed != parts.front().size() || rawIndex == 0 ||
+            rawIndex > static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max())) {
+            diagnostic = "reaction filter index must be a positive integer: '" +
+                         modifier + "'";
+            return false;
+        }
+        result.patternIndex = static_cast<std::size_t>(rawIndex - 1);
     } catch (const std::exception&) {
         diagnostic = "reaction filter index must be a positive integer: '" +
                      modifier + "'";

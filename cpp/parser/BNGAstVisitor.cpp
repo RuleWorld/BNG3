@@ -41,6 +41,22 @@ std::string toLower(std::string value) {
     return value;
 }
 
+std::size_t parseStrictUnsignedIndex(const std::string& raw) {
+    if (raw.empty() ||
+        !std::all_of(raw.begin(), raw.end(), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+        })) {
+        throw std::invalid_argument("index");
+    }
+    std::size_t consumed = 0;
+    const auto parsed = std::stoull(raw, &consumed);
+    if (consumed != raw.size() ||
+        parsed > static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max())) {
+        throw std::out_of_range("index");
+    }
+    return static_cast<std::size_t>(parsed);
+}
+
 std::string stripQuotes(const std::string& value) {
     if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"') || (value.front() == '\'' && value.back() == '\''))) {
         return value.substr(1, value.size() - 2);
@@ -4871,39 +4887,39 @@ std::any BNGAstVisitor::visitSet_option(BNGParser::Set_optionContext* ctx) {
         } else if (key.compare(0, std::string_view(kBarrierLabelOptionPrefix).size(),
                                kBarrierLabelOptionPrefix) == 0) {
             try {
-                pendingBarrierLabels_[static_cast<std::size_t>(std::stoull(
-                    key.substr(std::string_view(kBarrierLabelOptionPrefix).size())))] = value;
+                pendingBarrierLabels_[parseStrictUnsignedIndex(
+                    key.substr(std::string_view(kBarrierLabelOptionPrefix).size()))] = value;
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic barrier-pattern label annotation");
             }
         } else if (key.compare(0, std::string_view(kDrivingWorkOptionPrefix).size(),
                                kDrivingWorkOptionPrefix) == 0) {
             try {
-                pendingDrivingWork_[static_cast<std::size_t>(std::stoull(
-                    key.substr(std::string_view(kDrivingWorkOptionPrefix).size())))] = value;
+                pendingDrivingWork_[parseStrictUnsignedIndex(
+                    key.substr(std::string_view(kDrivingWorkOptionPrefix).size()))] = value;
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic driving-work annotation");
             }
         } else if (key.compare(0, kRuleMatchOnceOptionPrefix.size(),
                                kRuleMatchOnceOptionPrefix) == 0) {
             try {
-                pendingRuleMatchOnce_[static_cast<std::size_t>(std::stoull(
-                    key.substr(kRuleMatchOnceOptionPrefix.size())))] = value;
+                pendingRuleMatchOnce_[parseStrictUnsignedIndex(
+                    key.substr(kRuleMatchOnceOptionPrefix.size()))] = value;
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic rule MatchOnce annotation");
             }
         } else if (key.compare(0, kObservableMatchOnceOptionPrefix.size(),
                                kObservableMatchOnceOptionPrefix) == 0) {
             try {
-                pendingObservableMatchOnce_[static_cast<std::size_t>(std::stoull(
-                    key.substr(kObservableMatchOnceOptionPrefix.size())))] = value;
+                pendingObservableMatchOnce_[parseStrictUnsignedIndex(
+                    key.substr(kObservableMatchOnceOptionPrefix.size()))] = value;
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic observable MatchOnce annotation");
             }
         } else if (key.compare(0, seedPrefix.size(), seedPrefix) == 0) {
             try {
                 currentModel_->setSeedUnit(
-                    static_cast<std::size_t>(std::stoull(key.substr(seedPrefix.size()))), value);
+                    parseStrictUnsignedIndex(key.substr(seedPrefix.size())), value);
             } catch (const std::exception&) {
                 throw std::runtime_error("invalid synthetic seed unit annotation");
             }
@@ -5184,7 +5200,12 @@ std::any BNGAstVisitor::visitObservable_def(BNGParser::Observable_defContext* ct
         std::string item;
         while (std::getline(ss, item, ',')) {
             if (item.empty()) continue;
-            const std::size_t pIdx = static_cast<std::size_t>(std::stoull(item));
+            std::size_t pIdx = 0;
+            try {
+                pIdx = parseStrictUnsignedIndex(item);
+            } catch (const std::exception&) {
+                throw std::runtime_error("invalid synthetic observable MatchOnce annotation");
+            }
             if (pIdx < patMatchOnce.size()) patMatchOnce[pIdx] = true;
         }
     }
@@ -5321,9 +5342,17 @@ std::any BNGAstVisitor::visitReaction_rule_def(BNGParser::Reaction_rule_defConte
         std::istringstream ss(moIt->second);
         std::string item;
         while (std::getline(ss, item, ',')) {
-            if (item.size() < 2) continue;
+            if (item.empty()) continue;
+            if (item.size() < 2 || (item[0] != 'R' && item[0] != 'P')) {
+                throw std::runtime_error("invalid synthetic rule MatchOnce annotation");
+            }
             const char side = item[0];
-            const std::size_t idx = static_cast<std::size_t>(std::stoull(item.substr(1)));
+            std::size_t idx = 0;
+            try {
+                idx = parseStrictUnsignedIndex(item.substr(1));
+            } catch (const std::exception&) {
+                throw std::runtime_error("invalid synthetic rule MatchOnce annotation");
+            }
             if (side == 'R' && idx < reactantPatterns.size()) {
                 reactantPatterns[idx].setMatchOnce(true);
             } else if (side == 'P' && idx < productPatterns.size()) {

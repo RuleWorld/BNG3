@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -140,9 +141,17 @@ void parseFilter(const std::string& modifier,
     std::size_t consumed = 0;
     std::size_t patternIndex = 0;
     try {
-        const auto rawIndex = std::stoul(parts.front(), &consumed);
-        if (consumed != parts.front().size() || rawIndex == 0) throw std::invalid_argument("index");
-        patternIndex = rawIndex - 1;
+        if (!std::all_of(parts.front().begin(), parts.front().end(), [](unsigned char c) {
+                return std::isdigit(c) != 0;
+            })) {
+            throw std::invalid_argument("index");
+        }
+        const auto rawIndex = std::stoull(parts.front(), &consumed);
+        if (consumed != parts.front().size() || rawIndex == 0 ||
+            rawIndex > static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max())) {
+            throw std::invalid_argument("index");
+        }
+        patternIndex = static_cast<std::size_t>(rawIndex - 1);
     } catch (const std::exception&) {
         addRuleDiagnostic(diagnostics, ruleName,
                           "reaction filter index must be a positive integer: '" +

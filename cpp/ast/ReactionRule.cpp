@@ -3,6 +3,7 @@
 #include "core/PatternMatching.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -4964,7 +4965,7 @@ void ReactionRule::parseReactantFilters() {
         // Parse: prefix(INT,PATTERN)
         const auto lparen = mod.find('(');
         const auto rparen = mod.rfind(')');
-        if (lparen == std::string::npos || rparen == std::string::npos) continue;
+        if (lparen == std::string::npos || rparen == std::string::npos || rparen <= lparen) continue;
         const auto inner = mod.substr(lparen + 1, rparen - lparen - 1);
         const auto comma = inner.find(',');
         if (comma == std::string::npos) continue;
@@ -4988,7 +4989,24 @@ void ReactionRule::parseReactantFilters() {
             }
         }
         try {
-            const std::size_t idx = std::stoul(indexStr) - 1; // Convert 1-based to 0-based
+            std::string trimmedIndex = indexStr;
+            const auto idxFirst = trimmedIndex.find_first_not_of(" \t\r\n");
+            if (idxFirst == std::string::npos) continue;
+            trimmedIndex.erase(0, idxFirst);
+            trimmedIndex.erase(trimmedIndex.find_last_not_of(" \t\r\n") + 1);
+            if (trimmedIndex.empty() ||
+                !std::all_of(trimmedIndex.begin(), trimmedIndex.end(), [](unsigned char c) {
+                    return std::isdigit(c) != 0;
+                })) {
+                continue;
+            }
+            std::size_t consumed = 0;
+            const unsigned long long rawIdx = std::stoull(trimmedIndex, &consumed);
+            if (consumed != trimmedIndex.size() || rawIdx == 0 ||
+                rawIdx > static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max())) {
+                continue;
+            }
+            const std::size_t idx = static_cast<std::size_t>(rawIdx - 1); // Convert 1-based to 0-based
             for (auto molName : patternParts) {
                 const auto first = molName.find_first_not_of(" \t");
                 if (first == std::string::npos) continue;
