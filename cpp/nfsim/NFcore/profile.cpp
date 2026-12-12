@@ -1,5 +1,6 @@
 #include "profile.hh"
 
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -28,6 +29,48 @@ unsigned int profileHistogramBucket(unsigned long long value)
     return bucket + 1;
 }
 
+// Exact portable ceil(a * b / d) saturated to uint64_t::max() for a, b, d > 0.
+std::uint64_t mulDivCeilU64(std::uint64_t a, std::uint64_t b, std::uint64_t d)
+{
+    constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+    constexpr std::uint64_t kLow32 = 0xFFFFFFFFULL;
+
+    const std::uint64_t aLo = a & kLow32;
+    const std::uint64_t aHi = a >> 32;
+    const std::uint64_t bLo = b & kLow32;
+    const std::uint64_t bHi = b >> 32;
+
+    const std::uint64_t p0 = aLo * bLo;
+    const std::uint64_t p1 = aLo * bHi;
+    const std::uint64_t p2 = aHi * bLo;
+    const std::uint64_t p3 = aHi * bHi;
+
+    const std::uint64_t mid = (p0 >> 32) + (p1 & kLow32) + (p2 & kLow32);
+    const std::uint64_t lo = (p0 & kLow32) | (mid << 32);
+    const std::uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+
+    if (hi >= d) {
+        return kMaxU64;
+    }
+
+    std::uint64_t quotient = 0;
+    std::uint64_t rem = hi;
+    for (int bit = 63; bit >= 0; --bit) {
+        const bool carry = (rem >> 63) != 0;
+        rem = (rem << 1) | ((lo >> bit) & 1ULL);
+        if (carry || rem >= d) {
+            rem -= d;
+            quotient |= (1ULL << bit);
+        }
+    }
+    if (rem != 0 && quotient != kMaxU64) {
+        ++quotient;
+    }
+    return quotient;
+}
+
+}
+
 unsigned long long profileHistogramQuantile(
     const unsigned long long *hist,
     unsigned long long samples,
@@ -40,47 +83,11 @@ unsigned long long profileHistogramQuantile(
     // Compute ceil(samples * numerator / denominator) without overflowing
     // or wrapping unsigned long long.
     constexpr unsigned long long kMaxUll = std::numeric_limits<unsigned long long>::max();
-    unsigned long long rank = 0;
-#if defined(__SIZEOF_INT128__)
-    const unsigned __int128 prod =
-        static_cast<unsigned __int128>(samples) * static_cast<unsigned __int128>(numerator);
-    const unsigned __int128 q = prod / denominator + (prod % denominator != 0 ? 1 : 0);
-    rank = (q > static_cast<unsigned __int128>(kMaxUll))
-        ? kMaxUll
-        : static_cast<unsigned long long>(q);
-#else
-    unsigned long long whole = samples / denominator;
-    unsigned long long remainder = samples % denominator;
-    rank = whole > kMaxUll / numerator ? kMaxUll : whole * numerator;
-    unsigned long long remWhole = 0;
-    bool remHasFrac = false;
-    if (remainder != 0) {
-        if (remainder <= kMaxUll / numerator) {
-            const unsigned long long remainderProduct = remainder * numerator;
-            remWhole = remainderProduct / denominator;
-            remHasFrac = (remainderProduct % denominator) != 0;
-        } else {
-            // Fallback using long double when remainder * numerator exceeds ULLONG_MAX.
-            const long double scaled =
-                (static_cast<long double>(remainder) * static_cast<long double>(numerator)) /
-                static_cast<long double>(denominator);
-            if (scaled >= static_cast<long double>(kMaxUll)) {
-                rank = kMaxUll;
-            } else {
-                remWhole = static_cast<unsigned long long>(scaled);
-                remHasFrac = scaled > static_cast<long double>(remWhole);
-            }
-        }
-    }
-    if (rank >= kMaxUll - remWhole) {
-        rank = kMaxUll;
-    } else {
-        rank += remWhole;
-    }
-    if (remHasFrac && rank != kMaxUll) {
-        ++rank;
-    }
-#endif
+    unsigned long long rank = static_cast<unsigned long long>(
+        mulDivCeilU64(
+            static_cast<std::uint64_t>(samples),
+            static_cast<std::uint64_t>(numerator),
+            static_cast<std::uint64_t>(denominator)));
     if (rank == 0) rank = 1;
 
     unsigned long long cumulative = 0;
@@ -99,8 +106,6 @@ unsigned long long profileHistogramQuantile(
         }
     }
     return kMaxUll;
-}
-
 }
 
 bool ProfileConnectivityKey::operator<(

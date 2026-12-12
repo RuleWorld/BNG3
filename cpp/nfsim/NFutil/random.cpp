@@ -115,15 +115,21 @@ int NFutil::RANDOM_INT(unsigned long min, unsigned long max)
 	if (max <= min) {
 		return static_cast<int>(min > maxInt ? maxInt : min);
 	}
+	if (min >= maxInt) {
+		return static_cast<int>(maxInt);
+	}
 	const unsigned long span = max - min;
 	const double scaled = static_cast<double>(span) * getDRand()();
-	unsigned long offset = (scaled >= static_cast<double>(span))
-		? (span - 1UL)
-		: static_cast<unsigned long>(scaled);
+	unsigned long offset = 0UL;
+	if (scaled >= static_cast<double>(span)) {
+		offset = span - 1UL;
+	} else if (scaled > 0.0) {
+		offset = static_cast<unsigned long>(scaled);
+	}
 	if (offset >= span) {
 		offset = span - 1UL;
 	}
-	const unsigned long result = (min > maxInt - offset) ? maxInt : (min + offset);
+	const unsigned long result = (offset >= maxInt - min) ? maxInt : (min + offset);
 	return static_cast<int>(result);
 }
 

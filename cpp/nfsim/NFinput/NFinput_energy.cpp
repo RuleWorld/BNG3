@@ -934,7 +934,7 @@ bool createExpandedBindingReactions(
             string directionName = rxnName + (isForward ? "_fwd" : "_rev");
             EnergyRxnClass *r = new EnergyRxnClass(
                 directionName, activationRate, "", ts, 0, compactContext,
-                phi_val, ef->getRT(), isForward, s);
+                phi_val, rtScale, isForward, s);
             r->setLiveEnergyExpressions(ruleContext.phiExpr, ruleContext.ea0Expr, barrier, Ea0, barrierLookup);
             if (isForward && !ruleContext.volumeCompartments.empty()) {
                 r->setReactantVolumeCompartments(ruleContext.volumeCompartments);

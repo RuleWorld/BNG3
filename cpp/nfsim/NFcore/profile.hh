@@ -35,6 +35,12 @@ inline double profileElapsedSeconds(const ProfileTime &start)
 
 const char *profileConnectivityContextName(ProfileConnectivityContext context);
 
+unsigned long long profileHistogramQuantile(
+    const unsigned long long *hist,
+    unsigned long long samples,
+    unsigned long long numerator,
+    unsigned long long denominator);
+
 struct ProfileConnectivityKey {
     unsigned long long topologyGeneration;
     unsigned long long moleculeCount;
