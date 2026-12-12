@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from decimal import Decimal, DecimalException, localcontext
 from typing import Any, Dict, Iterable, Mapping, Optional
 
@@ -52,8 +53,11 @@ def _term_value(term: Any, key: str, index: int, default: float) -> float:
 def unit_conversion_factor(terms: Iterable[Any]) -> float:
     """Return ``Π (multiplier * 10**scale)**exponent`` for one unit definition."""
 
+    direct = 1.0
+    direct_ok = True
     log10_sum = 0.0
     zero_factor = False
+    min_normal = sys.float_info.min
     for term in terms:
         scale = _term_value(term, "scale", 1, 0.0)
         exponent = _term_value(term, "exponent", 2, 1.0)
@@ -70,8 +74,24 @@ def unit_conversion_factor(terms: Iterable[Any]) -> float:
         log10_sum += exponent * (math.log10(multiplier) + scale)
         if not math.isfinite(log10_sum):
             return 1.0
+        if direct_ok:
+            try:
+                term_factor = math.pow(multiplier * math.pow(10.0, scale), exponent)
+                direct *= term_factor
+            except (OverflowError, ValueError, ZeroDivisionError):
+                direct_ok = False
+            else:
+                if (
+                    not math.isfinite(term_factor)
+                    or term_factor < min_normal
+                    or not math.isfinite(direct)
+                    or direct < min_normal
+                ):
+                    direct_ok = False
     if zero_factor:
         return 0.0
+    if direct_ok:
+        return direct
     try:
         factor = math.pow(10.0, log10_sum)
     except (OverflowError, ValueError):

@@ -168,6 +168,18 @@ TEST_CASE("conversionFactor avoids premature intermediate overflow via log-space
     const auto converted = conversionFactor(from, to, context);
     REQUIRE(converted);
     CHECK(*converted.factor == Catch::Approx(1e-200).epsilon(1e-12));
+
+    // Subnormal intermediate (from.factor / to.factor = 1e-320) must also fall
+    // back to log-space rather than losing ~40 bits of mantissa precision.
+    bng::units::Unit subFrom = from;
+    subFrom.factor = 1e-200;
+    bng::units::Unit subTo = to;
+    subTo.factor = 1e120;
+    ConversionContext subCtx;
+    subCtx.numberPerQuantityUnit = 1e300;
+    const auto subConverted = conversionFactor(subFrom, subTo, subCtx);
+    REQUIRE(subConverted);
+    CHECK(*subConverted.factor == Catch::Approx(1e-20).epsilon(1e-12));
 }
 
 TEST_CASE("concentrationToItemAmount handles extreme cancelling factors without throwing") {
@@ -189,6 +201,14 @@ TEST_CASE("concentrationToItemAmount handles extreme cancelling factors without 
         0.0, *molar.unit, 1.0, *litre.unit, context);
     REQUIRE(zeroConverted);
     CHECK(*zeroConverted.factor == 0.0);
+
+    // value * volume = 1e-400 underflows to 0.0, but multiplied by factor (1e200) is 1e-200.
+    ConversionContext underflowCancelCtx;
+    underflowCancelCtx.numberPerQuantityUnit = 1e200;
+    const auto underflowCancel = bng::units::concentrationToItemAmount(
+        1e-200, *molar.unit, 1e-200, *litre.unit, underflowCancelCtx);
+    REQUIRE(underflowCancel);
+    CHECK(*underflowCancel.factor == Catch::Approx(1e-200).epsilon(1e-12));
 }
 
 TEST_CASE("stochasticRateFactor combines volume scale before exponentiation and reports underflow") {
@@ -216,4 +236,18 @@ TEST_CASE("stochasticRateFactor combines volume scale before exponentiation and 
     underflowCtx.numberPerQuantityUnit = 1e100;
     const auto underflow = bng::units::stochasticRateFactor(*highOrderRate.unit, 20, underflowCtx);
     CHECK_FALSE(underflow);
+
+    // Zeroth-order concentration rate (M/s -> item/s) with subnormal physicalVolume
+    // (1e-300 * 1e-18 = 1e-318) must use log-space to retain full double precision.
+    const auto zeroOrderRate = units.parse("M/s");
+    REQUIRE(zeroOrderRate);
+    ConversionContext subnormalVolCtx;
+    subnormalVolCtx.compartmentVolume = 1e-300;
+    subnormalVolCtx.volumeUnit = *volume.unit;
+    subnormalVolCtx.numberPerQuantityUnit = 1e300;
+    const auto zeroOrderResult =
+        bng::units::stochasticRateFactor(*zeroOrderRate.unit, 0, subnormalVolCtx);
+    REQUIRE(zeroOrderResult);
+    // M/s = 1e3 mol/(m^3*s), volume = 1e-318 m^3, bridge = 1e300 item/mol -> 1e-15 item/s.
+    CHECK(*zeroOrderResult.factor == Catch::Approx(1e-15).epsilon(1e-12));
 }

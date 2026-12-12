@@ -182,6 +182,16 @@ def _as_float(value):
 
 def _as_int(value):
     """Parse a BNGL integer action argument without silent float truncation."""
+    if isinstance(value, bool):
+        raise ValueError(f"non-integer option: {value!r}")
+    if isinstance(value, int):
+        return value
+    text = _unquote(value)
+    if isinstance(text, str):
+        try:
+            return int(text)
+        except ValueError:
+            pass
     parsed = _as_float(value)
     if not parsed.is_integer():
         raise ValueError(f"non-integer option: {value!r}")

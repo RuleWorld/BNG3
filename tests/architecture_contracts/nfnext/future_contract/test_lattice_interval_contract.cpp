@@ -152,6 +152,20 @@ CONTRACT_CASE("lattice rejects negative or non-finite rates and overflowing tota
     REQUIRE_THROWS_AS(s.selectByUnit(0.5), std::overflow_error);
 }
 
+CONTRACT_CASE("periodic sparse lattice avoids unsigned wraparound in canHop near Position max") {
+    TranslationLatticeConfig c;
+    c.length = std::numeric_limits<Position>::max() - 1;
+    c.footprint = 5;
+    c.periodic = true;
+    c.storage = LatticeStorage::Sparse;
+    TranslationLattice s(c);
+    const Position head = c.length - 1;
+    REQUIRE(s.placeRibosome(head));
+    REQUIRE(s.canHop(head));
+    REQUIRE(s.hop(head));
+    REQUIRE(s.isHead(0));
+}
+
 CONTRACT_MAIN("lattice-interval")
 #else
 #error "RED CONTRACT: implement sparse interval genome and production lattice kernel"

@@ -479,12 +479,16 @@ ConversionResult conversionFactor(const Unit& from, const Unit& to,
     const double bridge = context.numberPerQuantityUnit.value_or(1.0);
     const double deltaItem =
         static_cast<double>(toItem) - static_cast<double>(fromItem);
+    const double baseRatio = from.factor / to.factor;
     const double itemRatio =
         (fromItem == toItem) ? 1.0 : std::pow(bridge, deltaItem);
-    double factor = (from.factor / to.factor) * itemRatio;
-    if (!std::isfinite(factor) || factor <= 0.0) {
-        // Avoid premature intermediate overflow/underflow when the combined
-        // ratio is representable in double precision.
+    double factor = baseRatio * itemRatio;
+    const double minNormal = std::numeric_limits<double>::min();
+    if (!std::isfinite(baseRatio) || baseRatio < minNormal ||
+        !std::isfinite(itemRatio) || itemRatio < minNormal ||
+        !std::isfinite(factor) || factor <= 0.0) {
+        // Avoid premature intermediate overflow/underflow or subnormal
+        // precision loss when the combined ratio is representable in double.
         const double logFactor =
             (std::log(from.factor) - std::log(to.factor)) +
             ((fromItem == toItem) ? 0.0 : deltaItem * std::log(bridge));
@@ -536,8 +540,11 @@ ConversionResult concentrationToItemAmount(double value, const Unit& concentrati
     if (value == 0.0 || volume == 0.0) {
         return {0.0, {}};
     }
-    double converted = value * volume * *factor.factor;
-    if (!std::isfinite(converted)) {
+    const double scaled = value * volume;
+    double converted = scaled * *factor.factor;
+    const double minNormal = std::numeric_limits<double>::min();
+    if (!std::isfinite(scaled) || std::abs(scaled) < minNormal ||
+        !std::isfinite(converted) || converted == 0.0) {
         const double logAbs =
             std::log(std::abs(value)) + std::log(volume) + std::log(*factor.factor);
         if (std::isfinite(logAbs)) {
@@ -593,7 +600,8 @@ ConversionResult stochasticRateFactor(const Unit& rateUnit, std::size_t molecula
     // molecularity) do not spuriously overflow intermediate powers.
     Unit scaledVolumeUnit = *context.volumeUnit;
     const double physicalVolume = *context.compartmentVolume * scaledVolumeUnit.factor;
-    if (std::isfinite(physicalVolume) && physicalVolume > 0.0) {
+    if (std::isfinite(physicalVolume) &&
+        physicalVolume >= std::numeric_limits<double>::min()) {
         scaledVolumeUnit.factor = physicalVolume;
         try {
             const auto adjusted = multiplyUnits(

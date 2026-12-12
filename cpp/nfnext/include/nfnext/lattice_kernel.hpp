@@ -94,10 +94,10 @@ public:
 
     bool canHop(Position head) const {
         if (!isHead(head)) return false;
-        const auto entering = config_.periodic ?
-            (head + static_cast<Position>(config_.footprint)) % config_.length :
-            head + static_cast<Position>(config_.footprint);
-        if (!config_.periodic && entering >= config_.length) return false;
+        const auto delta = static_cast<Position>(config_.footprint);
+        const auto rem = config_.length - head;
+        if (!config_.periodic && delta >= rem) return false;
+        const auto entering = (delta < rem) ? (head + delta) : ((delta - rem) % config_.length);
         return !blocked(entering) && !occupied(entering);
     }
     bool hop(Position head) {
@@ -209,7 +209,7 @@ private:
     static constexpr Position invalid_position() noexcept { return std::numeric_limits<Position>::max(); }
 
     Position next(Position coordinate) const noexcept {
-        if (coordinate + 1 < config_.length) return coordinate + 1;
+        if (coordinate < config_.length - 1) return coordinate + 1;
         return config_.periodic ? 0 : config_.length;
     }
     std::vector<Position> span(Position head) const {

@@ -50,6 +50,15 @@ class TestAtomizerUnitConversionFactor:
             == 1.0
         )
 
+    def test_exact_multipliers_have_zero_ulp_drift(self):
+        for multiplier in (5.0, 60.0, 86400.0, 6.02214076e23):
+            assert (
+                unit_conversion_factor(
+                    [{"scale": 0, "exponent": 1, "multiplier": multiplier}]
+                )
+                == multiplier
+            )
+
     def test_decimal_conversion_factor_preserves_60_digit_precision_for_reciprocals(
         self,
     ):
@@ -99,6 +108,15 @@ class TestBngsimParameterScanEdgeCases:
             args = self._base_args()
             args[key] = bad_val
             assert detect_inprocess_scan(self._make_actions(args)) is None
+
+    def test_detect_inprocess_scan_preserves_exact_64bit_integer_seed(self):
+        args = self._base_args()
+        args["seed"] = (
+            "9007199254740993"  # 2**53 + 1, not exactly representable in float64
+        )
+        req = detect_inprocess_scan(self._make_actions(args))
+        assert req is not None
+        assert req.seed == 9007199254740993
 
     def test_as_truthy_rejects_nan_and_inf(self):
         with pytest.raises(ValueError):
@@ -236,3 +254,38 @@ LinearParameterSensitivity({t_end=>1,n_steps=>2,init_equil=>0,re_equil=>0,bump=>
         bad_atol_bngl = tiny_bump_bngl.replace("bump=>1e-18", "bump=>5,atol=>-1")
         with pytest.raises(RuntimeError, match="finite positive atol and rtol"):
             self._execute_bngl(tmp_path, bad_atol_bngl)
+
+    def test_bifurcate_constant_log_range_has_no_ulp_drift(self, tmp_path: Path):
+        bngl = """
+begin model
+begin parameters
+  k 0.3
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin reaction rules
+  A() -> 0 k
+end reaction rules
+end model
+generate_network({overwrite=>1})
+bifurcate({method=>"ode",parameter=>"k",par_min=>0.3,par_max=>0.3,n_scan_pts=>5,log_scale=>1,t_end=>1,n_steps=>2})
+"""
+        self._execute_bngl(tmp_path, bngl)
+        scan_files = sorted(tmp_path.glob("*.scan"))
+        assert scan_files
+        for scan_file in scan_files:
+            rows = [
+                line.split()
+                for line in scan_file.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            assert len(rows) == 5
+            for row in rows:
+                assert float(row[0]) == 0.3
