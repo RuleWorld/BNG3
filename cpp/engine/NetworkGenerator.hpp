@@ -25,6 +25,8 @@ struct GeneratedNetwork {
     bool generationConverged = false;
     // True when max_agg or max_stoich rejected any candidate product species.
     bool generationPrunedSpecies = false;
+    // Exact species index in `species` for each model seed species (in seed order).
+    std::vector<std::size_t> seedSpeciesIndices;
 
     // A network carries one continuation trajectory shared by its integrators.
     // Keep the lock shared when a GeneratedNetwork is copied so session

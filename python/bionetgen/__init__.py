@@ -23,6 +23,21 @@ else:
         load,
         run as _modern_run,
     )
+    from bionetgen.crnt import (
+        CRNComplexProvenance,
+        CRNObservableLink,
+        CRNProvenance,
+        CRNProvenanceError,
+        CRNReactionProvenance,
+        CRNRuleOrigin,
+        CRNSpeciesProvenance,
+        CRNTAnalysisResult,
+        CRNTEligibility,
+        CRNTLeanCertificate,
+        CRNTLeanNetworkPayload,
+        CRNTProjectionMap,
+        CRNTUnsupportedSemanticsError,
+    )
 
     _MODERN_METHODS = frozenset({"ode", "ssa", "nf", "nfcore", "nfnext", "pla", "psa"})
 
@@ -332,6 +347,19 @@ if not _USE_LEGACY:
             "CRNComplex",
             "CRNRateLaw",
             "CRNReaction",
+            "CRNProvenance",
+            "CRNSpeciesProvenance",
+            "CRNComplexProvenance",
+            "CRNReactionProvenance",
+            "CRNRuleOrigin",
+            "CRNObservableLink",
+            "CRNTEligibility",
+            "CRNTProjectionMap",
+            "CRNTLeanNetworkPayload",
+            "CRNTAnalysisResult",
+            "CRNTLeanCertificate",
+            "CRNProvenanceError",
+            "CRNTUnsupportedSemanticsError",
             "GpuBatchSimResult",
             "bngsim_available",
             "bngsim_capabilities",

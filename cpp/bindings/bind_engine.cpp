@@ -23,6 +23,7 @@
 #include "ast/Model.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
 #include "engine/NetworkGenerator.hpp"
+#include "engine/ObservableProjection.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "engine/PlaSimulator.hpp"
 #include "engine/PsaSimulator.hpp"
@@ -588,6 +589,68 @@ void bind_engine(py::module_& m) {
             }
             return rules;
         }, "Origin rule name for each generated reaction, in network order")
+        .def_property_readonly("reaction_origin_rules", [](const GeneratedNetwork& gn) {
+            std::vector<std::vector<std::string>> origins;
+            origins.reserve(gn.reactions.size());
+            for (const auto& rxn : gn.reactions.all()) {
+                const auto& names = rxn.getOriginRuleNames();
+                if (!names.empty()) {
+                    origins.push_back(names);
+                } else if (!rxn.getOriginRuleName().empty()) {
+                    origins.push_back({rxn.getOriginRuleName()});
+                } else {
+                    origins.emplace_back();
+                }
+            }
+            return origins;
+        }, "All contributing origin rule names for each generated reaction, preserving merged rules")
+        .def_property_readonly("reaction_flags", [](const GeneratedNetwork& gn) {
+            std::vector<std::tuple<bool, bool, bool, bool>> flags;
+            flags.reserve(gn.reactions.size());
+            for (const auto& rxn : gn.reactions.all()) {
+                flags.emplace_back(
+                    rxn.isNonConsuming(),
+                    rxn.isAbsoluteFlux(),
+                    rxn.isTotalRate(),
+                    rxn.getDelayExpression().has_value());
+            }
+            return flags;
+        }, "Per-reaction flags (is_non_consuming, is_absolute_flux, is_total_rate, has_delay)")
+        .def_property_readonly("species_compartments", [](const GeneratedNetwork& gn) {
+            std::vector<std::string> comps;
+            comps.reserve(gn.species.size());
+            for (const auto& sp : gn.species.all()) {
+                comps.push_back(sp.getCompartment());
+            }
+            return comps;
+        }, "Compartment name (empty string if none) for each generated species")
+        .def_property_readonly("species_is_constant", [](const GeneratedNetwork& gn) {
+            std::vector<bool> flags;
+            flags.reserve(gn.species.size());
+            for (const auto& sp : gn.species.all()) {
+                flags.push_back(sp.isConstant());
+            }
+            return flags;
+        }, "Whether each generated species is a constant/boundary species ($X)")
+        .def_property_readonly("species_initial_amounts", [](const GeneratedNetwork& gn) {
+            std::vector<double> amounts;
+            amounts.reserve(gn.species.size());
+            for (const auto& sp : gn.species.all()) {
+                amounts.push_back(sp.getAmount());
+            }
+            return amounts;
+        }, "Initial amount for each generated species")
+        .def_property_readonly("species_molecule_stoichiometry", [](const GeneratedNetwork& gn) {
+            std::vector<std::map<std::string, std::size_t>> stoich;
+            stoich.reserve(gn.species.size());
+            for (const auto& sp : gn.species.all()) {
+                stoich.push_back(sp.getSpeciesGraph().stoichiometry());
+            }
+            return stoich;
+        }, "Molecule-type stoichiometry map {molecule_name: count} for each generated species")
+        .def_property_readonly("seed_species_indices", [](const GeneratedNetwork& gn) {
+            return gn.seedSpeciesIndices;
+        }, "Generated species index corresponding to each model seed species")
         .def_property_readonly("stoichiometric_matrix", [](const GeneratedNetwork& gn) {
             const auto speciesCount = static_cast<py::ssize_t>(gn.species.size());
             const auto reactionCount = static_cast<py::ssize_t>(gn.reactions.size());
@@ -656,6 +719,57 @@ void bind_engine(py::module_& m) {
         return gen.generateNative(max_iter);
     }, py::arg("model"), py::arg("max_iter") = 100,
        "Generate the reaction network from a model");
+
+    m.def("observable_species_weights", [](const Model& model, const GeneratedNetwork& network) {
+        const bng::compile::CompiledModel compiledModel(model);
+        const ObservableProjection projection(compiledModel);
+        std::vector<std::tuple<std::string, std::string, std::vector<std::pair<std::size_t, int>>>> result;
+        result.reserve(projection.size());
+        const auto& modelObservables = model.getObservables();
+        for (std::size_t obsIdx = 0; obsIdx < projection.size(); ++obsIdx) {
+            const auto& sourceObs = modelObservables.at(obsIdx);
+            const auto& indexedWeights = sourceObs.getIndexedSpeciesWeights();
+            std::vector<int> directWeights;
+            if (indexedWeights.has_value()) {
+                directWeights.resize(network.species.size(), 0);
+                for (const auto& [speciesIndex, weight] : *indexedWeights) {
+                    if (speciesIndex >= network.species.size()) {
+                        throw std::runtime_error(
+                            "Indexed observable '" + sourceObs.getName() +
+                            "' references species index " + std::to_string(speciesIndex) +
+                            " outside the generated network");
+                    }
+                    if (!std::isfinite(weight) || weight < 0.0 ||
+                        std::floor(weight) != weight ||
+                        weight > static_cast<double>(std::numeric_limits<int>::max())) {
+                        throw std::runtime_error(
+                            "Indexed observable '" + sourceObs.getName() +
+                            "' has a weight that is not a nonnegative integer");
+                    }
+                    const auto intWeight = static_cast<int>(weight);
+                    if (intWeight > std::numeric_limits<int>::max() - directWeights[speciesIndex]) {
+                        throw std::runtime_error(
+                            "Indexed observable '" + sourceObs.getName() +
+                            "' has a combined weight outside the supported range");
+                    }
+                    directWeights[speciesIndex] += intWeight;
+                }
+            }
+            std::vector<std::pair<std::size_t, int>> weights;
+            for (std::size_t spIdx = 0; spIdx < network.species.size(); ++spIdx) {
+                const auto& sp = network.species.get(spIdx);
+                const int w = indexedWeights.has_value()
+                    ? directWeights[spIdx]
+                    : projection.weight(obsIdx, sp.getSpeciesGraph().getGraph(), sp.getCompartment());
+                if (w != 0) {
+                    weights.emplace_back(spIdx, w);
+                }
+            }
+            result.emplace_back(sourceObs.getName(), sourceObs.getType(), std::move(weights));
+        }
+        return result;
+    }, py::arg("model"), py::arg("network"),
+       "Compute exact (name, type, [(species_index, weight), ...]) observable projections for a generated network");
 
     m.def("reset_simulation", [](GeneratedNetwork& network) {
         network.resetSimulationSession();

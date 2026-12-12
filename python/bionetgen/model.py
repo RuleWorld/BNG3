@@ -66,6 +66,8 @@ class CRNSpecies:
     index: int
     name: str
     is_constant: bool = False
+    crn_id: str = ""
+    provenance: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,8 @@ class CRNComplex:
 
     index: int
     species: tuple[int, ...]
+    crn_id: str = ""
+    provenance: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,9 @@ class CRNReaction:
     reactant_complex: int = -1
     product_complex: int = -1
     rate_law: Optional[CRNRateLaw] = None
+    crn_id: str = ""
+    origin_rules: tuple[str, ...] = ()
+    provenance: Optional[Any] = None
 
 
 class BioNetGenModel:
@@ -122,6 +129,7 @@ class BioNetGenModel:
         self._source_metadata = source_metadata or ""
         self._algebraic_rules = list(algebraic_rules or [])
         self._network: Optional[_cpp.GeneratedNetwork] = None
+        self._crn_bundle_cache: Optional[tuple[Any, Any]] = None
         self._continuation_network: Optional[_cpp.GeneratedNetwork] = None
         self._network_from_continuation = False
         self._simulation_has_run = False
@@ -147,43 +155,48 @@ class BioNetGenModel:
             self.generate_network()
         return self._network
 
-    @property
-    def species(self) -> tuple[CRNSpecies, ...]:
-        """Generated network species in native network order."""
+    def _build_crn_bundle(self):
+        """Build and cache provenance-linked (species, complexes, reactions, provenance)."""
         network = self._get_crn_network()
-        return tuple(
+        if (
+            self._crn_bundle_cache is not None
+            and self._crn_bundle_cache[0] is network
+        ):
+            return self._crn_bundle_cache[1]
+
+        from bionetgen.crnt import build_crn_provenance
+
+        raw_const = getattr(network, "species_is_constant", None)
+        base_species = tuple(
             CRNSpecies(
                 index,
                 name,
-                is_constant=_is_constant_species_name(name),
+                is_constant=(
+                    bool(raw_const[index])
+                    if raw_const is not None and index < len(raw_const)
+                    else _is_constant_species_name(name)
+                ),
+                crn_id=f"S{index}",
             )
             for index, name in enumerate(network.species_names)
         )
 
-    @property
-    def complexes(self) -> tuple[CRNComplex, ...]:
-        """Unique reaction complexes (multisets of species) in network order."""
-        network = self._get_crn_network()
         complex_map: dict[tuple[int, ...], int] = {}
-        complex_list: list[CRNComplex] = []
+        base_complexes_list: list[CRNComplex] = []
         for reactants, products in network.reaction_participants:
             for multiset in (tuple(sorted(reactants)), tuple(sorted(products))):
                 if multiset not in complex_map:
-                    idx = len(complex_list)
+                    idx = len(base_complexes_list)
                     complex_map[multiset] = idx
-                    complex_list.append(CRNComplex(idx, multiset))
-        return tuple(complex_list)
-
-    @property
-    def reactions(self) -> tuple[CRNReaction, ...]:
-        """Generated reactions in native network order."""
-        network = self._get_crn_network()
-        complexes = self.complexes
-        complex_map = {c.species: c.index for c in complexes}
+                    base_complexes_list.append(
+                        CRNComplex(idx, multiset, crn_id=f"C{idx}")
+                    )
+        base_complexes = tuple(base_complexes_list)
 
         rate_laws = getattr(network, "reaction_rate_laws", None)
         factors = getattr(network, "reaction_factors", None)
         rule_names = getattr(network, "reaction_rules", None)
+        origin_rules_all = getattr(network, "reaction_origin_rules", None)
 
         volume_scales: Optional[list[float]] = None
         effective_stat_factors: Optional[list[float]] = None
@@ -485,7 +498,13 @@ class BioNetGenModel:
                 return "functional"
             return "mass_action"
 
-        result = []
+        def format_rule_display(raw_name: str) -> str:
+            if raw_name not in rule_labels and raw_name.startswith("_reverse__"):
+                base_rname = raw_name[len("_reverse__") :]
+                return f"_reverse__{rule_labels.get(base_rname, base_rname)}"
+            return rule_labels.get(raw_name, raw_name)
+
+        base_reactions_list: list[CRNReaction] = []
         for index, (label, (reactants, products)) in enumerate(
             zip(network.reaction_strings, network.reaction_participants)
         ):
@@ -509,11 +528,15 @@ class BioNetGenModel:
                 if rule_names is not None and index < len(rule_names)
                 else ""
             )
-            if raw_rname not in rule_labels and raw_rname.startswith("_reverse__"):
-                base_rname = raw_rname[len("_reverse__") :]
-                rname = f"_reverse__{rule_labels.get(base_rname, base_rname)}"
+            rname = format_rule_display(raw_rname)
+            if origin_rules_all is not None and index < len(origin_rules_all):
+                origin_display = tuple(
+                    format_rule_display(name) for name in origin_rules_all[index]
+                )
+            elif rname:
+                origin_display = (rname,)
             else:
-                rname = rule_labels.get(raw_rname, raw_rname)
+                origin_display = ()
 
             (
                 referenced_params,
@@ -550,7 +573,7 @@ class BioNetGenModel:
                     if model_params[name].unit
                 ),
             )
-            result.append(
+            base_reactions_list.append(
                 CRNReaction(
                     index=index,
                     label=label,
@@ -559,9 +582,79 @@ class BioNetGenModel:
                     reactant_complex=r_c,
                     product_complex=p_c,
                     rate_law=rate_law,
+                    crn_id=f"R{index}",
+                    origin_rules=origin_display,
                 )
             )
-        return tuple(result)
+        base_reactions = tuple(base_reactions_list)
+
+        provenance = build_crn_provenance(
+            self,
+            network,
+            base_species,
+            base_complexes,
+            base_reactions,
+            volume_scales=volume_scales,
+        )
+
+        linked_species = tuple(
+            CRNSpecies(
+                index=sp.index,
+                name=sp.name,
+                is_constant=sp.is_constant,
+                crn_id=sp_prov.crn_id,
+                provenance=sp_prov,
+            )
+            for sp, sp_prov in zip(base_species, provenance.species)
+        )
+        linked_complexes = tuple(
+            CRNComplex(
+                index=comp.index,
+                species=comp.species,
+                crn_id=comp_prov.crn_id,
+                provenance=comp_prov,
+            )
+            for comp, comp_prov in zip(base_complexes, provenance.complexes)
+        )
+        linked_reactions = tuple(
+            CRNReaction(
+                index=rxn.index,
+                label=rxn.label,
+                reactants=rxn.reactants,
+                products=rxn.products,
+                reactant_complex=rxn.reactant_complex,
+                product_complex=rxn.product_complex,
+                rate_law=rxn.rate_law,
+                crn_id=rxn_prov.crn_id,
+                origin_rules=rxn.origin_rules,
+                provenance=rxn_prov,
+            )
+            for rxn, rxn_prov in zip(base_reactions, provenance.reactions)
+        )
+
+        bundle = (linked_species, linked_complexes, linked_reactions, provenance)
+        self._crn_bundle_cache = (network, bundle)
+        return bundle
+
+    @property
+    def species(self) -> tuple[CRNSpecies, ...]:
+        """Generated network species in native network order."""
+        return self._build_crn_bundle()[0]
+
+    @property
+    def complexes(self) -> tuple[CRNComplex, ...]:
+        """Unique reaction complexes (multisets of species) in network order."""
+        return self._build_crn_bundle()[1]
+
+    @property
+    def reactions(self) -> tuple[CRNReaction, ...]:
+        """Generated reactions in native network order."""
+        return self._build_crn_bundle()[2]
+
+    @property
+    def crn_provenance(self):
+        """Strict bidirectional BNGL <-> CRN provenance graph."""
+        return self._build_crn_bundle()[3]
 
     @property
     def stoichiometric_matrix(self):
@@ -579,9 +672,13 @@ class BioNetGenModel:
         return matrix
 
     def to_crn(self) -> dict:
-        """Export the chemical reaction network as a portable dictionary."""
+        """Export the chemical reaction network as a portable dictionary with provenance."""
+        from bionetgen.crnt import CRN_PROVENANCE_VERSION
+
+        species, complexes, reactions, provenance = self._build_crn_bundle()
         return {
             "version": "1.0",
+            "provenance_version": CRN_PROVENANCE_VERSION,
             "name": self.name,
             "units": {
                 "substance": self._model.substance_units,
@@ -607,21 +704,98 @@ class BioNetGenModel:
                 }
                 for p in self.parameters
             ],
+            "molecule_types": [
+                {
+                    "index": idx,
+                    "name": mt.name,
+                    "components": [
+                        {
+                            "name": comp.name,
+                            "allowed_states": list(comp.allowed_states),
+                        }
+                        for comp in mt.components
+                    ],
+                    "is_population": bool(mt.is_population),
+                }
+                for idx, mt in enumerate(self.molecule_types)
+            ],
+            "seed_species": [
+                {
+                    "index": idx,
+                    "pattern": s.pattern,
+                    "amount": s.amount.to_string(),
+                    "is_constant": bool(s.is_constant),
+                    "compartment": s.compartment or None,
+                    "unit": s.unit or None,
+                    "species_index": provenance.seed_species_to_species.get(idx),
+                }
+                for idx, s in enumerate(self.seed_species)
+            ],
+            "observables": [
+                {
+                    "index": idx,
+                    "name": o.name,
+                    "type": o.type,
+                    "patterns": list(o.patterns),
+                }
+                for idx, o in enumerate(self.observables)
+            ],
+            "functions": [
+                {
+                    "index": idx,
+                    "name": f.name,
+                    "args": list(f.args),
+                    "expression": f.expression.to_string(),
+                }
+                for idx, f in enumerate(self.functions)
+            ],
+            "reaction_rules": [
+                {
+                    "index": idx,
+                    "label": (r.label or "").rstrip(":") or f"R{idx + 1}",
+                    "rule_name": getattr(r, "rule_name", "") or f"R{idx + 1}",
+                    "is_bidirectional": bool(r.is_bidirectional),
+                    "has_delay": bool(getattr(r, "has_delay", False)),
+                    "reactant_patterns": list(r.reactant_patterns),
+                    "product_patterns": list(r.product_patterns),
+                    "rates": list(r.rates),
+                    "modifiers": list(r.modifiers),
+                }
+                for idx, r in enumerate(self.reaction_rules)
+            ],
             "species": [
-                {"index": s.index, "name": s.name, "is_constant": s.is_constant}
-                for s in self.species
+                {
+                    "index": s.index,
+                    "crn_id": s.crn_id,
+                    "name": s.name,
+                    "is_constant": s.is_constant,
+                    "provenance": (
+                        s.provenance.to_dict() if s.provenance is not None else None
+                    ),
+                }
+                for s in species
             ],
             "complexes": [
-                {"index": c.index, "species": list(c.species)} for c in self.complexes
+                {
+                    "index": c.index,
+                    "crn_id": c.crn_id,
+                    "species": list(c.species),
+                    "provenance": (
+                        c.provenance.to_dict() if c.provenance is not None else None
+                    ),
+                }
+                for c in complexes
             ],
             "reactions": [
                 {
                     "index": r.index,
+                    "crn_id": r.crn_id,
                     "label": r.label,
                     "reactants": list(r.reactants),
                     "products": list(r.products),
                     "reactant_complex": r.reactant_complex,
                     "product_complex": r.product_complex,
+                    "origin_rules": list(r.origin_rules),
                     "rate_law": (
                         {
                             "type": r.rate_law.type,
@@ -636,10 +810,14 @@ class BioNetGenModel:
                         if r.rate_law is not None
                         else None
                     ),
+                    "provenance": (
+                        r.provenance.to_dict() if r.provenance is not None else None
+                    ),
                 }
-                for r in self.reactions
+                for r in reactions
             ],
             "stoichiometric_matrix": self.stoichiometric_matrix.tolist(),
+            "provenance": provenance.to_dict(),
         }
 
     def write_crn(self, path: Union[str, Path]) -> None:
@@ -648,6 +826,81 @@ class BioNetGenModel:
 
         p = Path(path)
         p.write_text(json.dumps(self.to_crn(), indent=2), encoding="utf-8")
+
+    def to_crnt_lean_data(self, *, include_constant_species: bool = False):
+        """Export the CRN to ``marpaia/crnt-lean`` ``NetworkData`` payload + provenance."""
+        from bionetgen.crnt import export_crnt_lean_network_data
+
+        return export_crnt_lean_network_data(
+            self, include_constant_species=include_constant_species
+        )
+
+    def analyze_crnt(
+        self,
+        *,
+        crnt_lean_root: Optional[Union[str, Path]] = None,
+        analyze_bin: Optional[Union[str, Path]] = None,
+        include_constant_species: bool = False,
+        allow_non_mass_action: bool = False,
+        allow_incomplete: bool = False,
+        timeout: float = 60.0,
+    ):
+        """Run ``marpaia/crnt-lean`` analyzer (v19) with strict soundness & provenance."""
+        from bionetgen.crnt import analyze_with_crnt_lean
+
+        return analyze_with_crnt_lean(
+            self,
+            crnt_lean_root=crnt_lean_root,
+            analyze_bin=analyze_bin,
+            include_constant_species=include_constant_species,
+            allow_non_mass_action=allow_non_mass_action,
+            allow_incomplete=allow_incomplete,
+            timeout=timeout,
+        )
+
+    def to_crnt_lean_certificate(
+        self,
+        *,
+        namespace: str = "CRNT.Generated.BNG3",
+        include_constant_species: bool = False,
+        include_weak_reversibility_proof: bool = True,
+    ):
+        """Emit a kernel-checkable ``marpaia/crnt-lean`` Lean 4 certificate."""
+        from bionetgen.crnt import generate_crnt_lean_certificate
+
+        return generate_crnt_lean_certificate(
+            self,
+            namespace=namespace,
+            include_constant_species=include_constant_species,
+            include_weak_reversibility_proof=include_weak_reversibility_proof,
+        )
+
+    def write_crnt_lean_certificate(
+        self,
+        path: Union[str, Path],
+        *,
+        namespace: str = "CRNT.Generated.BNG3",
+        include_constant_species: bool = False,
+        include_weak_reversibility_proof: bool = True,
+        write_sidecar: bool = True,
+    ) -> tuple[Path, Optional[Path]]:
+        """Write a Lean 4 certificate file and optional ``.provenance.json`` sidecar."""
+        import json
+
+        cert = self.to_crnt_lean_certificate(
+            namespace=namespace,
+            include_constant_species=include_constant_species,
+            include_weak_reversibility_proof=include_weak_reversibility_proof,
+        )
+        lean_path = Path(path)
+        lean_path.write_text(cert.lean_source, encoding="utf-8")
+        sidecar_path: Optional[Path] = None
+        if write_sidecar:
+            sidecar_path = lean_path.with_suffix(".provenance.json")
+            sidecar_path.write_text(
+                json.dumps(cert.sidecar_dict(), indent=2) + "\n", encoding="utf-8"
+            )
+        return lean_path, sidecar_path
 
     @property
     def observables(self) -> list:
