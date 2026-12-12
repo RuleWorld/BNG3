@@ -779,10 +779,17 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
                 values.push_back(v);
                 sum += v;
             }
-            if (allFinite && !std::isfinite(sum)) {
-                double scaledSum = 0.0;
-                for (const double v : values) scaledSum += v / count;
-                return scaledSum;
+            if (!std::isfinite(sum)) {
+                double halfScaledSum = 0.0;
+                for (const double v : values) {
+                    halfScaledSum += (v * 0.5) / count;
+                }
+                const double result = halfScaledSum * 2.0;
+                if (allFinite && !std::isfinite(result)) {
+                    return std::copysign(
+                        std::numeric_limits<double>::max(), halfScaledSum);
+                }
+                return result;
             }
             return sum / count;
         }
@@ -871,7 +878,7 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
                 const double fraction = std::isfinite(dx)
                     ? ((counter - x0) / dx)
                     : ((counter * 0.5 - x0 * 0.5) / (x1 * 0.5 - x0 * 0.5));
-                if (fraction <= 0.0) return tableY[left];
+                if (fraction <= 0.0 || tableY[left] == tableY[right]) return tableY[left];
                 if (fraction >= 1.0) return tableY[right];
                 return (1.0 - fraction) * tableY[left] + fraction * tableY[right];
             }
@@ -945,7 +952,7 @@ double ResolvedExpression::evaluate(const RateEvaluationContext& context) const 
             const double fraction = std::isfinite(dx)
                 ? ((counter - x0) / dx)
                 : ((counter * 0.5 - x0 * 0.5) / (x1 * 0.5 - x0 * 0.5));
-            if (fraction <= 0.0) return tableY[left];
+            if (fraction <= 0.0 || tableY[left] == tableY[right]) return tableY[left];
             if (fraction >= 1.0) return tableY[right];
             return (1.0 - fraction) * tableY[left] + fraction * tableY[right];
         }

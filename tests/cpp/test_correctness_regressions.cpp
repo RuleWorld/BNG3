@@ -408,6 +408,26 @@ TEST_CASE("CompiledRateLaw avg and TableFunction avoid wide-span overflow",
     CHECK(std::isfinite(avgVal));
     CHECK_THAT(avgVal, Catch::Matchers::WithinRel(1e308, 1e-12));
 
+    // Three copies of DBL_MAX overflow naive sum(v / 3) due to upward rounding.
+    const double dblMax = std::numeric_limits<double>::max();
+    const auto avgMax3 = ast::Expression::function(
+        "avg", {ast::Expression::number(dblMax),
+                ast::Expression::number(dblMax),
+                ast::Expression::number(dblMax)});
+    const double avgMax3Val = compile::CompiledRateLaw::compile(avgMax3, symbols).evaluate(ctx);
+    CHECK(std::isfinite(avgMax3Val));
+    CHECK_THAT(avgMax3Val, Catch::Matchers::WithinRel(dblMax, 1e-12));
+
+    // Finite prefix overflow before -inf must yield -inf, not NaN.
+    const auto avgFiniteInf = ast::Expression::function(
+        "avg", {ast::Expression::number(1e308),
+                ast::Expression::number(1e308),
+                ast::Expression::number(-std::numeric_limits<double>::infinity())});
+    const double avgFiniteInfVal =
+        compile::CompiledRateLaw::compile(avgFiniteInf, symbols).evaluate(ctx);
+    CHECK(std::isinf(avgFiniteInfVal));
+    CHECK(avgFiniteInfVal < 0.0);
+
     const auto tfunExpr = ast::Expression::tableFunction(
         {-1e308, 1e308}, {-1e308, 1e308}, "",
         ast::Expression::identifier("time"), "linear");
@@ -508,6 +528,51 @@ end model
     // |dy/dt| = 1e-200 >> steadyStateTol (1e-250); must not falsely stop at t=1.
     REQUIRE(result.timePoints.size() == 3);
     CHECK_THAT(result.timePoints.back(), Catch::Matchers::WithinAbs(2.0, 1e-12));
+
+    // 4 species each with derivative 1e308 => true dx = 5e307 < 1e308; must not
+    // overflow maxAbs * sqrt(4) to +inf before dividing by nSpecies.
+    auto modelLarge = parse(R"(
+begin model
+begin parameters
+  k 1e308
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+  D()
+end molecule types
+begin seed species
+  A() 1
+  B() 1
+  C() 1
+  D() 1
+end seed species
+begin observables
+  Molecules Aobs A()
+end observables
+begin reaction rules
+  r1: 0 -> A() k
+  r2: 0 -> B() k
+  r3: 0 -> C() k
+  r4: 0 -> D() k
+end reaction rules
+end model
+)");
+    REQUIRE(modelLarge != nullptr);
+    engine::NetworkGenerator genLarge(*modelLarge);
+    auto netLarge = genLarge.generateNative();
+    engine::OdeIntegrator intLarge(*modelLarge, netLarge);
+    engine::OdeOptions optsLarge;
+    optsLarge.method = "euler";
+    optsLarge.tStart = 0.0;
+    optsLarge.tEnd = 2e-308;
+    optsLarge.nSteps = 2;
+    optsLarge.steadyState = true;
+    optsLarge.steadyStateTol = 1e308;
+    const auto resLarge = intLarge.integrate(optsLarge);
+    // True dx = 5e307 < steadyStateTol (1e308), so it must stop at the first step.
+    REQUIRE(resLarge.timePoints.size() == 2);
 }
 
 TEST_CASE("eventAssignmentValue treats NaN if-condition as falsy and handles wide distrib_uniform",

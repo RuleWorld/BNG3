@@ -1285,7 +1285,9 @@ def _reduce_coupled_linear_fast_component(
     if pi is None or any(val <= 1e-12 for val in pi):
         return None
     # Verify all rows of Q * pi = 0.
-    q_norm = max(1.0, max(abs(x) for row in generator for x in row))
+    q_norm = max((abs(x) for row in generator for x in row), default=0.0)
+    if q_norm == 0.0 or not math.isfinite(q_norm):
+        return None
     for row in generator:
         residual = sum(row[j] * pi[j] for j in range(n))
         if abs(residual) > 1e-10 * q_norm:

@@ -5445,7 +5445,7 @@ bool OdeIntegrator::steadyStateReached(
         scaledSumSq += scaled * scaled;
     }
     const double dx =
-        (maxAbs * std::sqrt(scaledSumSq)) / static_cast<double>(nSpecies_);
+        maxAbs * (std::sqrt(scaledSumSq) / static_cast<double>(nSpecies_));
     return dx < options.steadyStateTol;
 }
 

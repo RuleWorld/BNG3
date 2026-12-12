@@ -72,3 +72,89 @@ def test_jax_ode_mm_tight_binding_negative_km_matches_cpp_semantics():
     )
     assert math.isfinite(val_huge_neg)
     assert val_huge_neg == 0.0
+
+
+def test_jax_ode_hill_negative_kh_log_ratio_avoids_overflow():
+    """JAX Hill with Kh < 0 evaluates integer exponents in log-ratio space without NaN."""
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    from bionetgen.jax_ode import _eval_expr
+
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    big_even = 200.0 if dtype == jnp.float64 else 30.0
+    big_odd = 201.0 if dtype == jnp.float64 else 31.0
+
+    def eval_hill(vmax, kh, n, s):
+        node = {
+            "kind": "builtin_call",
+            "builtin": "hill",
+            "arguments": [
+                {"kind": "number", "value": vmax},
+                {"kind": "number", "value": kh},
+                {"kind": "number", "value": n},
+                {"kind": "number", "value": s},
+            ],
+        }
+        return float(
+            _eval_expr(
+                node,
+                jnp.asarray(0.0, dtype=dtype),
+                jnp.asarray([], dtype=dtype),
+                jnp.asarray([], dtype=dtype),
+                {},
+                {},
+                {},
+                dtype,
+            )
+        )
+
+    assert math.isclose(eval_hill(2.0, -10.0, big_even, 100.0), 2.0, rel_tol=1e-6)
+    assert math.isclose(eval_hill(2.0, -10.0, big_odd, 100.0), 2.0, rel_tol=1e-6)
+    assert eval_hill(2.0, -10.0, big_odd, 10.0) == 0.0
+    assert math.isnan(eval_hill(2.0, -10.0, 2.5, 100.0))
+
+    # Gradient on Kh > 0 branch must remain finite (no NaN leak from Kh < 0 branch).
+    def pos_hill(kh_val):
+        node = {
+            "kind": "builtin_call",
+            "builtin": "hill",
+            "arguments": [
+                {"kind": "number", "value": 2.0},
+                {"kind": "parameter_ref", "symbol": {"index": 0}},
+                {"kind": "number", "value": 2.0},
+                {"kind": "number", "value": 3.0},
+            ],
+        }
+        return _eval_expr(
+            node,
+            jnp.asarray(0.0, dtype=dtype),
+            jnp.asarray([kh_val], dtype=dtype),
+            jnp.asarray([], dtype=dtype),
+            {},
+            {},
+            {},
+            dtype,
+        )
+
+    grad_val = float(jax.grad(pos_hill)(jnp.asarray(2.0, dtype=dtype)))
+    assert math.isfinite(grad_val)
+
+
+def test_sensitivity_relative_central_difference_avoids_denom_and_diff_overflow():
+    """Scale-invariant central sensitivity avoids denom underflow/overflow and diff overflow."""
+    from bionetgen.sensitivity import _relative_central_sensitivity
+
+    # 2 * delta * y0 = 2e-325 underflows to 0.0, yet sensitivity is 1e5.
+    s_small = _relative_central_sensitivity(1.0, 1e-320, 2e-320, 0.0, 1e-5)
+    assert math.isfinite(s_small)
+    assert math.isclose(s_small, 1e5, rel_tol=1e-12)
+
+    # 2 * delta * y0 = 1.8e308 overflows to +inf, yet relative sensitivity is finite.
+    s_large = _relative_central_sensitivity(1.0, 1.5e308, 1.6e308, 1.4e308, 0.6)
+    assert math.isfinite(s_large)
+    assert math.isclose(s_large, (0.2 / 1.5) / 1.2, rel_tol=1e-12)
+
+    # plus - minus = 2e308 overflows to +inf, yet (plus/y0 - minus/y0)/(2*delta) is finite.
+    s_wide = _relative_central_sensitivity(1.0, 1e308, 1e308, -1e308, 0.5)
+    assert math.isfinite(s_wide)
+    assert math.isclose(s_wide, 2.0, rel_tol=1e-12)

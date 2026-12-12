@@ -1455,14 +1455,40 @@ def _eval_expr(
                 zero_kh_val = jnp.where(
                     n > zero, Vmax, jnp.where(n == zero, half * Vmax, zero)
                 )
-                # Sanitize untaken Kh < 0 branch operands so S**n overflow cannot
-                # leak NaN gradients through jnp.where (including under vmap).
-                safe_S_neg = jnp.where(kh_neg, safe_S, one)
-                safe_neg_Kh = jnp.where(kh_neg, Kh, one)
-                safe_n_neg = jnp.where(kh_neg, n, zero)
-                Sn = _safe_pow_jax(safe_S_neg, safe_n_neg)
-                Khn = _safe_pow_jax(safe_neg_Kh, safe_n_neg)
-                neg_kh_val = _safe_div_jax(Vmax * Sn, Khn + Sn, dtype)
+                # Kh < 0: work in log-ratio space for integer exponents to avoid
+                # S**n / Kh**n overflow/underflow; non-integer exponents yield NaN.
+                two = jnp.asarray(2.0, dtype=dtype)
+                abs_kh_neg = jnp.where(kh_neg, -Kh, one)
+                neg_log_ratio = n * (jnp.log(safe_S) - jnp.log(abs_kh_neg))
+                is_int_n = jnp.isfinite(n) & (jnp.trunc(n) == n)
+                abs_n = jnp.abs(n)
+                even_threshold = jnp.asarray(
+                    2 ** (jnp.finfo(dtype).nmant + 1), dtype=dtype
+                )
+                is_even_n = (abs_n >= even_threshold) | (jnp.fmod(abs_n, two) == zero)
+                neg_even_val = Vmax * jax.nn.sigmoid(neg_log_ratio)
+                pos_lr = neg_log_ratio > zero
+                neg_lr = neg_log_ratio < zero
+                safe_pos_lr = jnp.where(pos_lr, neg_log_ratio, one)
+                safe_neg_lr = jnp.where(neg_lr, neg_log_ratio, -one)
+                neg_odd_val = jnp.where(
+                    pos_lr,
+                    -Vmax / jnp.expm1(-safe_pos_lr),
+                    jnp.where(
+                        neg_lr,
+                        Vmax * (jnp.exp(safe_neg_lr) / jnp.expm1(safe_neg_lr)),
+                        zero,
+                    ),
+                )
+                neg_kh_val = jnp.where(
+                    is_int_n,
+                    jnp.where(
+                        n == zero,
+                        half * Vmax,
+                        jnp.where(is_even_n, neg_even_val, neg_odd_val),
+                    ),
+                    jnp.asarray(jnp.nan, dtype=dtype),
+                )
                 val = jnp.where(
                     kh_pos, pos_kh_val, jnp.where(kh_zero, zero_kh_val, neg_kh_val)
                 )
