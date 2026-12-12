@@ -1651,9 +1651,7 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
 
         const std::size_t c0 = result.candidates[0].size();
         const std::size_t c1 = result.candidates[1].size();
-        const double raw_prod = static_cast<double>(c0) * static_cast<double>(c1);
-        if (!std::isfinite(raw_prod) ||
-            raw_prod > static_cast<double>(std::numeric_limits<std::size_t>::max())) {
+        if (c0 != 0 && c1 > std::numeric_limits<std::size_t>::max() / c0) {
             return std::nullopt;
         }
         std::size_t invalid_pairs = 0;
@@ -1840,7 +1838,7 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
     result.single_mentioned_site.assign(n, 0xFFFFu);
     result.candidate_concrete_sites.resize(n);
     result.different_complex = !pattern.molecularity.empty();
-    double product = 1.0;
+    std::size_t product = 1;
     for (std::size_t i = 0; i < n; ++i) {
         if (!collectNodeCandidates(i, result.candidates[i], result.candidate_site_maps[i],
                                    result.single_mentioned_site[i], result.candidate_concrete_sites[i]))
@@ -1850,16 +1848,16 @@ std::optional<IndependentMatchCount> GenericMatcher::countIndependent(
                 if (state.anySiteBound(p)) return std::nullopt;
             }
         }
-        if (result.candidates[i].empty()) {
+        const std::size_t candidate_count = result.candidates[i].size();
+        if (candidate_count == 0) {
             result.count = 0;
             return result;
         }
-        product *= static_cast<double>(result.candidates[i].size());
-        if (!std::isfinite(product) ||
-            product > static_cast<double>(std::numeric_limits<std::size_t>::max()))
+        if (candidate_count > std::numeric_limits<std::size_t>::max() / product)
             return std::nullopt;
+        product *= candidate_count;
     }
-    result.count = static_cast<std::size_t>(product);
+    result.count = product;
     return result;
 }
 
@@ -1998,8 +1996,15 @@ std::optional<std::pair<std::size_t, Embedding>> GenericMatcher::countAndSampleS
     if (count == 0) {
         return std::make_pair(std::size_t{0}, Embedding{});
     }
-    std::size_t pick = static_cast<std::size_t>(u01 * static_cast<double>(count));
-    if (pick >= count) pick = count - 1;
+    std::size_t pick = 0;
+    if (!(u01 >= 0.0)) {
+        pick = 0;
+    } else if (!(u01 < 1.0)) {
+        pick = count - 1;
+    } else {
+        pick = static_cast<std::size_t>(u01 * static_cast<double>(count));
+        if (pick >= count) pick = count - 1;
+    }
     const auto& chosen = hits[pick];
 
     std::vector<ParticleId> particles(2);

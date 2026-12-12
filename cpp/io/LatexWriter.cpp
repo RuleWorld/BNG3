@@ -12,6 +12,7 @@
 #include <cmath>
 #include <map>
 #include <set>
+#include <string_view>
 
 #include "parser/antlr_compat.hpp"
 #include <antlr4-runtime.h>
@@ -21,6 +22,82 @@
 #include "core/Ullmann.hpp"
 
 namespace bng::io {
+
+namespace {
+
+bool latexRateNeedsParens(const std::string& raw) {
+    const auto first = raw.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return false;
+    const auto last = raw.find_last_not_of(" \t\r\n");
+    const std::string_view expr(raw.data() + first, last - first + 1);
+    if (expr.front() == '(' && expr.back() == ')') {
+        int depth = 0;
+        bool singleOuter = true;
+        for (std::size_t i = 0; i < expr.size(); ++i) {
+            if (expr[i] == '(') ++depth;
+            else if (expr[i] == ')') {
+                --depth;
+                if (depth == 0 && i + 1 < expr.size()) {
+                    singleOuter = false;
+                    break;
+                }
+            }
+        }
+        if (singleOuter && depth == 0) return false;
+    }
+    if (expr.front() == '+' || expr.front() == '-' ||
+        expr.front() == '!' || expr.front() == '~') {
+        return true;
+    }
+    int depth = 0;
+    for (std::size_t i = 0; i < expr.size(); ++i) {
+        const char ch = expr[i];
+        if (ch == '(' || ch == '[') { ++depth; continue; }
+        if (ch == ')' || ch == ']') { if (depth > 0) --depth; continue; }
+        if (depth != 0) continue;
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (std::isdigit(uch) != 0 ||
+            (ch == '.' && i + 1 < expr.size() &&
+             std::isdigit(static_cast<unsigned char>(expr[i + 1])) != 0)) {
+            while (i + 1 < expr.size() &&
+                   (std::isdigit(static_cast<unsigned char>(expr[i + 1])) != 0 ||
+                    expr[i + 1] == '.')) {
+                ++i;
+            }
+            if (i + 1 < expr.size() && (expr[i + 1] == 'e' || expr[i + 1] == 'E')) {
+                std::size_t expPos = i + 2;
+                if (expPos < expr.size() && (expr[expPos] == '+' || expr[expPos] == '-')) {
+                    ++expPos;
+                }
+                if (expPos < expr.size() &&
+                    std::isdigit(static_cast<unsigned char>(expr[expPos])) != 0) {
+                    i = expPos;
+                    while (i + 1 < expr.size() &&
+                           std::isdigit(static_cast<unsigned char>(expr[i + 1])) != 0) {
+                        ++i;
+                    }
+                }
+            }
+            continue;
+        }
+        if (std::isalpha(uch) != 0 || ch == '_') {
+            while (i + 1 < expr.size() &&
+                   (std::isalnum(static_cast<unsigned char>(expr[i + 1])) != 0 ||
+                    expr[i + 1] == '_')) {
+                ++i;
+            }
+            continue;
+        }
+        if (ch == '+' || ch == '-' || ch == '%' || ch == '=' || ch == '<' ||
+            ch == '>' || ch == '&' || ch == '|' || ch == '!' || ch == '~' ||
+            ch == ',' || ch == '?') {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 std::string LatexWriter::escapeLatex(const std::string& text) {
     std::string result;
@@ -183,17 +260,24 @@ std::string LatexWriter::write(const ast::Model& model, const engine::GeneratedN
             try {
                 std::size_t pos = 0;
                 rateVal = std::stod(cleanRate, &pos);
-                if (pos == cleanRate.size()) isNumeric = true;
+                if (pos == cleanRate.size() && std::isfinite(rateVal)) isNumeric = true;
             } catch (...) {}
 
             if (isNumeric) {
                 double combined = statFactor * rateVal;
                 out << std::setprecision(15) << combined;
             } else {
-                if (std::abs(statFactor - 1.0) > 1e-12) {
+                const bool emitFactor = !std::isfinite(statFactor) || std::abs(statFactor - 1.0) > 1e-12;
+                if (emitFactor) {
                     out << std::setprecision(15) << statFactor << " \\cdot ";
+                    if (latexRateNeedsParens(cleanRate)) {
+                        out << "(\\text{" << escapeLatex(cleanRate) << "})";
+                    } else {
+                        out << "\\text{" << escapeLatex(cleanRate) << "}";
+                    }
+                } else {
+                    out << "\\text{" << escapeLatex(cleanRate) << "}";
                 }
-                out << "\\text{" << escapeLatex(cleanRate) << "}";
             }
 
             out << "} ";

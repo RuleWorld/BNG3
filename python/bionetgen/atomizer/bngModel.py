@@ -375,15 +375,13 @@ class Function:
                     )
                 elif argList[idx] in optionList:
                     if argList[idx] == "ceil":
-                        parsedString += "min(rint(({0}) + 0.5),rint(({0}) + 1))".format(
+                        parsedString += "ceil(({0}))".format(
                             constructFromList(argList[idx + 1], optionList)
                         )
                         idx += 1
                     elif argList[idx] == "floor":
-                        parsedString += (
-                            "min(rint(({0}) -0.5),rint(({0}) + 0.5))".format(
-                                constructFromList(argList[idx + 1], optionList)
-                            )
+                        parsedString += "floor(({0}))".format(
+                            constructFromList(argList[idx + 1], optionList)
                         )
                         idx += 1
                     elif argList[idx] in ["pow"]:
@@ -413,9 +411,9 @@ class Function:
                     elif argList[idx] == "root":
                         index = rindex(argList[idx + 1], ",")
                         tmp = (
-                            "1/("
+                            "(1/("
                             + constructFromList(argList[idx + 1][0:index], optionList)
-                            + "))"
+                            + ")))"
                         )
                         parsedString += (
                             "(("

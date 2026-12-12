@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "compile/TotalRate.hpp"
@@ -170,6 +171,101 @@ std::string writeObservablesWithNetwork(const ast::Model& model,
 
     bngl << "end observables\n\n";
     return bngl.str();
+}
+
+bool rateNeedsParenthesesForScaling(const std::string& raw) {
+    const auto first = raw.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return false;
+    const auto last = raw.find_last_not_of(" \t\r\n");
+    const std::string_view expr(raw.data() + first, last - first + 1);
+
+    // Already wrapped in a single matching outer pair of parentheses.
+    if (expr.front() == '(' && expr.back() == ')') {
+        int depth = 0;
+        bool singleOuter = true;
+        for (std::size_t i = 0; i < expr.size(); ++i) {
+            if (expr[i] == '(') ++depth;
+            else if (expr[i] == ')') {
+                --depth;
+                if (depth == 0 && i + 1 < expr.size()) {
+                    singleOuter = false;
+                    break;
+                }
+            }
+        }
+        if (singleOuter && depth == 0) return false;
+    }
+
+    if (expr.front() == '+' || expr.front() == '-' ||
+        expr.front() == '!' || expr.front() == '~') {
+        return true;
+    }
+
+    int parenDepth = 0;
+    int bracketDepth = 0;
+    char quote = '\0';
+    for (std::size_t i = 0; i < expr.size(); ++i) {
+        const char ch = expr[i];
+        if (quote != '\0') {
+            if (ch == '\\' && i + 1 < expr.size()) {
+                ++i;
+            } else if (ch == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
+        if (ch == '\'' || ch == '"') {
+            quote = ch;
+            continue;
+        }
+        if (ch == '(') { ++parenDepth; continue; }
+        if (ch == ')') { if (parenDepth > 0) --parenDepth; continue; }
+        if (ch == '[') { ++bracketDepth; continue; }
+        if (ch == ']') { if (bracketDepth > 0) --bracketDepth; continue; }
+        if (parenDepth != 0 || bracketDepth != 0) continue;
+
+        // Skip numeric literals (including scientific notation like 1e-5 or 2.5E+3)
+        // so the exponent sign is not mistaken for a binary +/- operator.
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (std::isdigit(uch) != 0 ||
+            (ch == '.' && i + 1 < expr.size() &&
+             std::isdigit(static_cast<unsigned char>(expr[i + 1])) != 0)) {
+            while (i + 1 < expr.size() &&
+                   (std::isdigit(static_cast<unsigned char>(expr[i + 1])) != 0 ||
+                    expr[i + 1] == '.')) {
+                ++i;
+            }
+            if (i + 1 < expr.size() && (expr[i + 1] == 'e' || expr[i + 1] == 'E')) {
+                std::size_t expPos = i + 2;
+                if (expPos < expr.size() && (expr[expPos] == '+' || expr[expPos] == '-')) {
+                    ++expPos;
+                }
+                if (expPos < expr.size() &&
+                    std::isdigit(static_cast<unsigned char>(expr[expPos])) != 0) {
+                    i = expPos;
+                    while (i + 1 < expr.size() &&
+                           std::isdigit(static_cast<unsigned char>(expr[i + 1])) != 0) {
+                        ++i;
+                    }
+                }
+            }
+            continue;
+        }
+        if (std::isalpha(uch) != 0 || ch == '_') {
+            while (i + 1 < expr.size() &&
+                   (std::isalnum(static_cast<unsigned char>(expr[i + 1])) != 0 ||
+                    expr[i + 1] == '_')) {
+                ++i;
+            }
+            continue;
+        }
+        if (ch == '+' || ch == '-' || ch == '%' || ch == '=' || ch == '<' ||
+            ch == '>' || ch == '&' || ch == '|' || ch == '!' || ch == '~' ||
+            ch == ',' || ch == '?') {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -727,13 +823,20 @@ std::string BnglWriter::writeReactionRules(const ast::Model& model,
                 }
             }
             bngl << " ";
-            if (std::abs(rxn.getFactor() - 1.0) >= 1e-12) {
-                bngl << formatNumber(rxn.getFactor()) << "*";
-            }
-            if (rxn.getRateExpression().has_value()) {
-                bngl << rxn.getRateExpression()->toBnglString();
+            const std::string rateStr = rxn.getRateExpression().has_value()
+                ? rxn.getRateExpression()->toBnglString()
+                : rxn.getRateLaw();
+            const double factor = rxn.getFactor();
+            const bool emitFactor = !std::isfinite(factor) || std::abs(factor - 1.0) >= 1e-12;
+            if (emitFactor) {
+                bngl << formatNumber(factor) << "*";
+                if (rateNeedsParenthesesForScaling(rateStr)) {
+                    bngl << "(" << rateStr << ")";
+                } else {
+                    bngl << rateStr;
+                }
             } else {
-                bngl << rxn.getRateLaw();
+                bngl << rateStr;
             }
             bngl << "\n";
         }

@@ -3,8 +3,10 @@
 #include "nfnext/population.hpp"
 #include "nfnext/types.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -294,7 +296,12 @@ public:
     }
 
     std::uint64_t totalCopies(TypeId type) const {
-        return particleCount(type) + population(type);
+        const std::uint64_t particles = particleCount(type);
+        const std::uint64_t pop = population(type);
+        if (pop > std::numeric_limits<std::uint64_t>::max() - particles) {
+            throw PopulationError("population overflow in totalCopies");
+        }
+        return particles + pop;
     }
 
     void particleize(TypeId type, std::uint64_t count) {
@@ -335,10 +342,15 @@ public:
             }
             if (default_states) eligible.push_back(id);
         }
+        const std::uint64_t current_pop = population(type);
+        const std::uint64_t added = static_cast<std::uint64_t>(eligible.size());
+        if (current_pop > std::numeric_limits<std::uint64_t>::max() - added) {
+            throw PopulationError("population overflow in departicleizeEligible");
+        }
         for (const auto id : eligible) {
             particles_[id].alive = false;
         }
-        setPopulation(type, population(type) + eligible.size());
+        setPopulation(type, current_pop + added);
     }
 
     const std::map<ParticleId, Particle>& particles() const noexcept { return particles_; }
@@ -354,9 +366,18 @@ private:
 inline void HybridEvent::fire(HybridState& s) {
     auto before = s.snapshot();
     try {
-        // Check underflow
+        // Aggregate required consumption per species so duplicate entries in
+        // consumed_pop cannot bypass the underflow check and wrap uint64_t.
+        std::map<SpeciesId, std::uint64_t> total_consumed;
         for (const auto& [sp, count] : consumed_pop) {
-            if (s.population(sp) < count) throw PopulationError("population underflow");
+            auto& required = total_consumed[sp];
+            if (required > std::numeric_limits<std::uint64_t>::max() - count) {
+                throw PopulationError("population underflow");
+            }
+            required += count;
+        }
+        for (const auto& [sp, required] : total_consumed) {
+            if (s.population(sp) < required) throw PopulationError("population underflow");
         }
         // Mutate particles
         for (const auto& [idx, mutation] : state_mutations) {
@@ -366,12 +387,16 @@ inline void HybridEvent::fire(HybridState& s) {
             s.bind(matched_particles.at(bond.first_reactant), bond.first_site,
                    matched_particles.at(bond.second_reactant), bond.second_site);
         }
-        // Update population
-        for (const auto& [sp, count] : consumed_pop) {
-            s.setPopulation(sp, s.population(sp) - count);
+        // Update population with overflow protection
+        for (const auto& [sp, required] : total_consumed) {
+            s.setPopulation(sp, s.population(sp) - required);
         }
         for (const auto& [sp, count] : produced_pop) {
-            s.setPopulation(sp, s.population(sp) + count);
+            const std::uint64_t current_pop = s.population(sp);
+            if (current_pop > std::numeric_limits<std::uint64_t>::max() - count) {
+                throw PopulationError("population overflow");
+            }
+            s.setPopulation(sp, current_pop + count);
         }
     } catch (...) {
         s.restore(before);
@@ -380,14 +405,30 @@ inline void HybridEvent::fire(HybridState& s) {
 }
 
 inline double CompiledHybridRule::propensity(const HybridState& s) const {
-    double pop_factor = 1.0;
+    if (!std::isfinite(rule.rate) || rule.rate < 0.0) {
+        throw HybridValidationError("hybrid rule rate must be finite and non-negative");
+    }
+    if (rule.rate == 0.0) return 0.0;
+
+    std::map<SpeciesId, std::uint64_t> total_consumed;
     for (const auto& [sp, count] : rule.consumed_pop) {
+        auto& required = total_consumed[sp];
+        if (required > std::numeric_limits<std::uint64_t>::max() - count) {
+            return 0.0;
+        }
+        required += count;
+    }
+
+    double pop_factor = 1.0;
+    for (const auto& [sp, count] : total_consumed) {
         std::uint64_t n = s.population(sp);
         if (n < count) return 0.0;
+        const std::uint64_t k = std::min(count, n - count);
         double comb = 1.0;
-        for (std::uint64_t i = 0; i < count; ++i) {
+        for (std::uint64_t i = 0; i < k; ++i) {
             comb *= static_cast<double>(n - i);
             comb /= static_cast<double>(i + 1);
+            if (!std::isfinite(comb)) break;
         }
         pop_factor *= comb;
     }
@@ -436,6 +477,7 @@ inline double CompiledHybridRule::propensity(const HybridState& s) const {
     };
     backtrack(backtrack, 0);
 
+    if (match_count == 0) return 0.0;
     return static_cast<double>(match_count) * pop_factor * rule.rate;
 }
 
