@@ -497,3 +497,239 @@ end model
         assert elig_nc.all_mass_action is False
         assert elig_nc.non_mass_action_reactions == (0,)
         assert elig_nc.dynamical_claims_valid is False
+
+
+class TestMathAuditRound15Followup:
+    def test_sat_and_hill_preserve_authored_total_rate_stat_and_volume_scale(self):
+        """Sat/Hill without TotalRate must keep stat*vol_scale; Sat with TotalRate must omit it."""
+        bngl_sat = """
+begin model
+begin parameters
+  Vmax 10.0
+  Km 2.0
+  V 5.0
+end parameters
+begin compartments
+  c 3 V
+end compartments
+begin molecule types
+  A(a)
+  B(b)
+  C()
+end molecule types
+begin seed species
+  A(a)@c 10
+  B(b)@c 5
+end seed species
+begin observables
+  Molecules C_obs C()
+end observables
+begin reaction rules
+  A(a)@c + B(b)@c -> C()@c Sat(Vmax, Km)
+end reaction rules
+end model
+"""
+        m_sat = _model_from_bngl(bngl_sat)
+        ode_sat = extract_symbolic_ode_system(m_sat)
+        res_sat = m_sat.simulate(method="ode", t_end=1e-5, n_steps=1)
+        native_sat = (
+            res_sat.observables["C_obs"][-1] - res_sat.observables["C_obs"][0]
+        ) / 1e-5
+        sym_sat = float(
+            ode_sat.odes[2].subs(
+                {
+                    ode_sat.states[0]: 10,
+                    ode_sat.states[1]: 5,
+                    sp.Symbol("Vmax"): 10,
+                    sp.Symbol("Km"): 2,
+                    sp.Symbol("V"): 5,
+                }
+            )
+        )
+        assert math.isclose(sym_sat, native_sat, rel_tol=1e-3)
+        assert sp.Symbol("V") in ode_sat.odes[2].free_symbols
+
+        bngl_hill = """
+begin model
+begin parameters
+  Vmax 10.0
+  Kh 2.0
+  V 5.0
+end parameters
+begin compartments
+  c 3 V
+end compartments
+begin molecule types
+  A(a)
+  C()
+end molecule types
+begin seed species
+  A(a)@c 10
+end seed species
+begin observables
+  Molecules C_obs C()
+end observables
+begin reaction rules
+  A(a)@c + A(a)@c -> C()@c Hill(Vmax, Kh, 2)
+end reaction rules
+end model
+"""
+        m_hill = _model_from_bngl(bngl_hill)
+        ode_hill = extract_symbolic_ode_system(m_hill)
+        res_hill = m_hill.simulate(method="ode", t_end=1e-5, n_steps=1)
+        native_hill = (
+            res_hill.observables["C_obs"][-1] - res_hill.observables["C_obs"][0]
+        ) / 1e-5
+        sym_hill = float(
+            ode_hill.odes[1].subs(
+                {
+                    ode_hill.states[0]: 10,
+                    sp.Symbol("Vmax"): 10,
+                    sp.Symbol("Kh"): 2,
+                    sp.Symbol("V"): 5,
+                }
+            )
+        )
+        assert math.isclose(sym_hill, native_hill, rel_tol=1e-3)
+        assert sp.Symbol("V") in ode_hill.odes[1].free_symbols
+
+        bngl_sat_tr = """
+begin model
+begin parameters
+  Vmax 10.0
+  Km 2.0
+end parameters
+begin molecule types
+  A(a)
+  C()
+end molecule types
+begin seed species
+  A(a) 10
+end seed species
+begin observables
+  Molecules C_obs C()
+end observables
+begin reaction rules
+  A(a) + A(a) -> C() Sat(Vmax, Km) TotalRate
+end reaction rules
+end model
+"""
+        m_tr = _model_from_bngl(bngl_sat_tr)
+        ode_tr = extract_symbolic_ode_system(m_tr)
+        res_tr = m_tr.simulate(method="ode", t_end=1e-5, n_steps=1)
+        native_tr = (
+            res_tr.observables["C_obs"][-1] - res_tr.observables["C_obs"][0]
+        ) / 1e-5
+        sym_tr = float(
+            ode_tr.odes[1].subs(
+                {
+                    ode_tr.states[0]: 10,
+                    sp.Symbol("Vmax"): 10,
+                    sp.Symbol("Km"): 2,
+                }
+            )
+        )
+        assert math.isclose(sym_tr, native_tr, rel_tol=1e-3)
+
+    def test_sign_symmetric_non_identifiable_product_excludes_non_invariant_combo(self):
+        """(c*d)^2 must not emit sign-flipping c*d either standalone or alongside a^2."""
+        x, x1, x2, a, c, d = sp.symbols("x x1 x2 a c d")
+
+        res_standalone = structural_identifiability_ode(
+            [x],
+            [-((c * d) ** 2) * x],
+            {"y": x},
+            [c, d],
+            initial_conditions={x: 1},
+            known_initial_conditions=True,
+            backend="native",
+        )
+        assert len(res_standalone.identifiable_combinations) == 1
+        for combo in res_standalone.identifiable_combinations:
+            assert sp.simplify(combo - combo.subs(d, -d)) == 0
+
+        res_mixed = structural_identifiability_ode(
+            [x1, x2],
+            [-(a**2) * x1, -((c * d) ** 2) * x2],
+            {"y1": x1, "y2": x2},
+            [a, c, d],
+            initial_conditions={x1: 1, x2: 1},
+            known_initial_conditions=True,
+            backend="native",
+        )
+        assert len(res_mixed.identifiable_combinations) == 2
+        for combo in res_mixed.identifiable_combinations:
+            assert sp.simplify(combo - combo.subs(d, -d)) == 0
+            assert sp.simplify(combo - combo.subs(a, -a)) == 0
+
+    def test_dgsm_sobol_fast_scale_invariant_at_extreme_magnitudes(self):
+        """DGSM at 1e200/1e-200/1e307 and Sobol/FAST at 1e307 must match 1e0 without warnings."""
+        bounds = {"a": (0.0, 1.0), "b": (0.0, 1.0)}
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            ref_dgsm = global_sensitivity_callable(
+                lambda X: 2.0 * X[:, 0] + X[:, 1],
+                bounds,
+                method="dgsm",
+                n_samples=64,
+                backend="native",
+                seed=42,
+            )
+            for scale in (1e200, 1e-200, 1e307):
+                res_d = global_sensitivity_callable(
+                    lambda X, s=scale: s * (2.0 * X[:, 0] + X[:, 1]),
+                    bounds,
+                    method="dgsm",
+                    n_samples=64,
+                    backend="native",
+                    seed=42,
+                )
+                assert np.allclose(
+                    res_d.indices["dgsm"], ref_dgsm.indices["dgsm"], rtol=1e-12
+                )
+                assert np.allclose(
+                    res_d.indices["dgsm_conf"],
+                    ref_dgsm.indices["dgsm_conf"],
+                    rtol=1e-12,
+                )
+
+            ref_sobol = global_sensitivity_callable(
+                lambda X: 2.0 * X[:, 0] + X[:, 1],
+                bounds,
+                method="sobol",
+                n_samples=64,
+                backend="native",
+                seed=42,
+            )
+            res_s = global_sensitivity_callable(
+                lambda X: 1e307 * (2.0 * X[:, 0] + X[:, 1]),
+                bounds,
+                method="sobol",
+                n_samples=64,
+                backend="native",
+                seed=42,
+            )
+            assert np.allclose(res_s.indices["S1"], ref_sobol.indices["S1"], rtol=1e-12)
+            assert np.allclose(res_s.indices["ST"], ref_sobol.indices["ST"], rtol=1e-12)
+
+            ref_fast = global_sensitivity_callable(
+                lambda X: 2.0 * X[:, 0] + X[:, 1],
+                bounds,
+                method="fast",
+                n_samples=128,
+                backend="native",
+                seed=42,
+            )
+            res_f = global_sensitivity_callable(
+                lambda X: 1e307 * (2.0 * X[:, 0] + X[:, 1]),
+                bounds,
+                method="fast",
+                n_samples=128,
+                backend="native",
+                seed=42,
+            )
+            assert np.allclose(res_f.indices["S1"], ref_fast.indices["S1"], rtol=1e-12)
+            assert np.allclose(res_f.indices["ST"], ref_fast.indices["ST"], rtol=1e-12)
+
+        runtime_warns = [w for w in rec if issubclass(w.category, RuntimeWarning)]
+        assert not runtime_warns, f"Unexpected RuntimeWarnings: {runtime_warns}"

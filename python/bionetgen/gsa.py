@@ -531,6 +531,19 @@ def _native_sample_sobol(
     return U
 
 
+def _center_and_scale(arr: np.ndarray) -> Optional[np.ndarray]:
+    """Center and normalize a finite array to [-1, 1] without overflow/underflow."""
+    scale = float(np.max(np.abs(arr)))
+    if scale == 0.0:
+        return None
+    unit = arr / scale
+    centered = unit - float(np.mean(unit))
+    max_abs = float(np.max(np.abs(centered)))
+    if max_abs == 0.0:
+        return None
+    return centered / max_abs
+
+
 def _native_analyze_sobol_1d(
     Y: np.ndarray,
     D: int,
@@ -554,9 +567,8 @@ def _native_analyze_sobol_1d(
             res["S2_conf"] = np.full((D, D), np.nan)
         return res
 
-    Y_centered = Y_reshaped - float(np.mean(Y_reshaped))
-    max_abs = float(np.max(np.abs(Y_centered)))
-    if max_abs == 0.0:
+    Y_scaled = _center_and_scale(Y_reshaped)
+    if Y_scaled is None:
         res = {
             "S1": np.zeros(D),
             "S1_conf": np.zeros(D),
@@ -568,7 +580,6 @@ def _native_analyze_sobol_1d(
             res["S2_conf"] = np.full((D, D), np.nan)
         return res
 
-    Y_scaled = Y_centered / max_abs
     std_scaled = float(np.std(Y_scaled))
     if std_scaled == 0.0:
         res = {
@@ -784,11 +795,10 @@ def _native_sample_fast(
 def _fast_compute_orders(
     outputs: np.ndarray, N: int, M_eff: int, omega_i: int
 ) -> tuple[float, float]:
-    y_centered = outputs - float(np.mean(outputs))
-    max_abs = float(np.max(np.abs(y_centered)))
-    if max_abs == 0.0:
+    y_scaled = _center_and_scale(outputs)
+    if y_scaled is None:
         return 0.0, 0.0
-    f = np.fft.fft(y_centered / max_abs)
+    f = np.fft.fft(y_scaled)
     half = math.ceil(N / 2)
     sp_arr = np.power(np.abs(f[1:half]) / N, 2)
     V = float(2.0 * np.sum(sp_arr))
@@ -922,15 +932,14 @@ def _native_analyze_dgsm_1d(
             else (high - low)
         )
 
-    deriv = (y_pert - y_base[:, None]) / (steps * spans[None, :])
-    d2 = deriv**2
-    vi = np.mean(d2, axis=0)
-    vi_std = np.std(d2, axis=0) if N > 1 else np.zeros(D)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        deriv = (y_pert - y_base[:, None]) / (steps * spans[None, :])
+        d2 = deriv**2
+        vi = np.mean(d2, axis=0)
+        vi_std = np.std(d2, axis=0) if N > 1 else np.zeros(D)
 
-    var_y = float(np.var(y_base)) if N > 1 else 0.0
-    # Sobol & Kucherenko (2009) Poincare upper bound for Uniform[a, b]: (b - a)^2 / pi^2
-    param_vars = (spans**2) / (math.pi**2)
-    if var_y <= 0.0:
+    Y_scaled = _center_and_scale(Y_mat)
+    if Y_scaled is None or N <= 1:
         return {
             "vi": vi,
             "vi_std": vi_std,
@@ -938,17 +947,34 @@ def _native_analyze_dgsm_1d(
             "dgsm_conf": np.zeros(D),
         }
 
-    dgsm = vi * param_vars / var_y
+    y_base_s = Y_scaled[:, 0]
+    y_pert_s = Y_scaled[:, 1:]
+    var_y_s = float(np.var(y_base_s))
+    if var_y_s <= 0.0:
+        return {
+            "vi": vi,
+            "vi_std": vi_std,
+            "dgsm": np.zeros(D),
+            "dgsm_conf": np.zeros(D),
+        }
+
+    # Sobol & Kucherenko (2009) Poincare upper bound for Uniform[a, b]: (b - a)^2 / pi^2.
+    # In the dimensionless ratio dgsm = vi * (span^2 / pi^2) / var(y_base), both span^2 and
+    # the output scale cancel algebraically; evaluating in centered/scaled unit-step space
+    # prevents float64 overflow/underflow on extreme output or parameter scales.
+    u_d2_s = ((y_pert_s - y_base_s[:, None]) / steps) ** 2
+    inv_pi2 = 1.0 / (math.pi**2)
+    dgsm = np.mean(u_d2_s, axis=0) * inv_pi2 / var_y_s
     Z = _norm_ppf(0.5 + conf_level / 2.0)
     dgsm_conf = np.zeros(D, dtype=float)
     if N > 1 and num_resamples > 1:
         boot_idx = rng.integers(0, N, size=(num_resamples, N))
-        var_boot = np.var(y_base[boot_idx], axis=1)
-        safe_var_boot = np.where(var_boot > 0.0, var_boot, 1.0)
+        var_boot_s = np.var(y_base_s[boot_idx], axis=1)
+        safe_var_boot_s = np.where(var_boot_s > 0.0, var_boot_s, 1.0)
         for i in range(D):
-            vi_boot = np.mean(d2[:, i][boot_idx], axis=1)
+            u_vi_boot = np.mean(u_d2_s[:, i][boot_idx], axis=1)
             ratio = np.where(
-                var_boot > 0.0, vi_boot * param_vars[i] / safe_var_boot, 0.0
+                var_boot_s > 0.0, u_vi_boot * inv_pi2 / safe_var_boot_s, 0.0
             )
             dgsm_conf[i] = Z * float(np.std(ratio, ddof=1))
 

@@ -774,6 +774,14 @@ def extract_symbolic_ode_system(
         )
         for i in range(len(participants))
     ]
+    authored_total_rate_flags = [
+        (
+            bool(raw_rxn_flags[i][2])
+            if raw_rxn_flags is not None and i < len(raw_rxn_flags)
+            else False
+        )
+        for i in range(len(participants))
+    ]
 
     allowed_syms = set(state_syms) | {all_param_syms[n] for n in target_param_names}
 
@@ -843,7 +851,11 @@ def extract_symbolic_ode_system(
             other_prod = sp.Integer(1)
             for s_idx in reactants[1:]:
                 other_prod *= state_syms[s_idx]
-            prefix = sp.Integer(1) if total_rate_flags[rxn_idx] else stat * vol_scale
+            prefix = (
+                sp.Integer(1)
+                if authored_total_rate_flags[rxn_idx]
+                else stat * vol_scale
+            )
             flux = prefix * k_expr * s_expr * other_prod / (km_expr + s_expr)
         elif hill_match:
             args = _split_top_level_args(hill_match.group(1))
@@ -865,7 +877,11 @@ def extract_symbolic_ode_system(
             other_prod = sp.Integer(1)
             for s_idx in reactants[1:]:
                 other_prod *= state_syms[s_idx]
-            prefix = sp.Integer(1) if total_rate_flags[rxn_idx] else stat * vol_scale
+            prefix = (
+                sp.Integer(1)
+                if authored_total_rate_flags[rxn_idx]
+                else stat * vol_scale
+            )
             flux = (
                 prefix
                 * vmax_e
@@ -1468,42 +1484,33 @@ def _assess_global_identifiability(
 
     deadline = time.monotonic() + 3.0
 
-    if not local_params:
-        # Still compute small-order Taylor coeffs for combination extraction if tiny
-        coeffs: list[sp.Expr] = []
-        if len(ode_sys.states) <= 5 and k_eff <= 5:
-            try:
-                coeffs, _ = _symbolic_taylor_outputs(
-                    ode_sys,
-                    unknown_ic_indices,
-                    min(k_eff + 1, 5),
-                    max_ops=800,
-                    deadline=deadline,
-                )
-            except Exception:
-                coeffs = []
-        return classifications, coeffs, "exact", []
+    def _inconclusive_or_non_id_fallback(
+        cur_coeffs: list[sp.Expr],
+    ) -> tuple[dict[str, str], list[sp.Expr], str, list[dict[sp.Symbol, sp.Expr]]]:
+        if not local_params:
+            return classifications, cur_coeffs, "exact", []
+        for p in local_params:
+            classifications[p] = LOCALLY_IDENTIFIABLE
+        return classifications, cur_coeffs, "inconclusive", []
 
     # Limit symbolic Lie derivative order for tractability
     n_states = len(ode_sys.states)
-    if n_states > 6 or k_eff > 6:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, [], "inconclusive", []
+    max_states = 6 if local_params else 5
+    max_k = 6 if local_params else 5
+    if n_states > max_states or k_eff > max_k:
+        return _inconclusive_or_non_id_fallback([])
 
     try:
-        taylor_order = min(k_eff + 1, 6)
+        taylor_order = min(k_eff + 1, max_k)
         coeffs, x0_syms = _symbolic_taylor_outputs(
             ode_sys,
             unknown_ic_indices,
             taylor_order,
-            max_ops=1200,
+            max_ops=1200 if local_params else 800,
             deadline=deadline,
         )
     except Exception:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, [], "inconclusive", []
+        return _inconclusive_or_non_id_fallback([])
 
     all_unk_syms = list(x0_syms) + list(ode_sys.parameters)
 
@@ -1537,9 +1544,7 @@ def _assess_global_identifiability(
     total_poly_ops = 0
     for c_expr in coeffs:
         if time.monotonic() > deadline:
-            for p in local_params:
-                classifications[p] = LOCALLY_IDENTIFIABLE
-            return classifications, coeffs, "inconclusive", []
+            return _inconclusive_or_non_id_fallback(coeffs)
         c_sub = sp.cancel(c_expr.subs(fixed_trbasis_subs))
         if not c_sub.free_symbols:
             continue
@@ -1552,17 +1557,13 @@ def _assess_global_identifiability(
         if eq != 0:
             total_poly_ops += int(sp.count_ops(eq))
             if total_poly_ops > 800:
-                for p in local_params:
-                    classifications[p] = LOCALLY_IDENTIFIABLE
-                return classifications, coeffs, "inconclusive", []
+                return _inconclusive_or_non_id_fallback(coeffs)
             poly_eqs.append(eq)
             if den.free_symbols:
                 denoms.append(den)
 
     if not poly_eqs or not active_syms or len(active_syms) > 10:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, coeffs, "inconclusive", []
+        return _inconclusive_or_non_id_fallback(coeffs)
 
     # Solve the 0-dimensional polynomial system over Q/C using SymPy
     try:
@@ -1571,9 +1572,7 @@ def _assess_global_identifiability(
         sols = None
 
     if sols is None:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, coeffs, "inconclusive", []
+        return _inconclusive_or_non_id_fallback(coeffs)
 
     # Filter out spurious solutions where any denominator vanishes identically.
     # If any remaining solution is positive-dimensional/parametric, the system is
@@ -1588,15 +1587,11 @@ def _assess_global_identifiability(
             isinstance(v, sp.Expr) and bool(v.free_symbols & active_sym_set)
             for v in sol.values()
         ):
-            for p in local_params:
-                classifications[p] = LOCALLY_IDENTIFIABLE
-            return classifications, coeffs, "inconclusive", []
-        valid_sols.append(sol)
+            return _inconclusive_or_non_id_fallback(coeffs)
+        valid_sols.append({**fixed_trbasis_subs, **sol})
 
     if not valid_sols:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, coeffs, "inconclusive", []
+        return _inconclusive_or_non_id_fallback(coeffs)
 
     for pname in local_params:
         psym = sp.Symbol(pname)
@@ -1665,8 +1660,7 @@ def _is_globally_invariant_on_sols(
     ref_val: Optional[sp.Expr] = None
     for sol in valid_sols:
         if not expr.free_symbols.issubset(sol.keys()):
-            # Only verify symbols that are constrained by valid_sols
-            return True
+            return False
         val = sp.simplify(expr.subs(sol))
         if ref_val is None:
             ref_val = val
