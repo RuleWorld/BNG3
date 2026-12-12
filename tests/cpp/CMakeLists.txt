@@ -600,3 +600,15 @@ target_include_directories(test_xml_writer PRIVATE
 target_link_libraries(test_xml_writer PRIVATE
     Catch2::Catch2WithMain Catch2::Catch2 bng_engine bng_ast bng_parser bng_compile)
 catch_discover_tests(test_xml_writer)
+
+add_executable(test_math_audit_round5 test_math_audit_round5.cpp)
+target_include_directories(test_math_audit_round5 PRIVATE
+    ${CMAKE_SOURCE_DIR}/cpp
+    ${CMAKE_SOURCE_DIR}/cpp/nfsim
+    ${CMAKE_SOURCE_DIR}/cpp/nfsim/NFinput
+    ${CMAKE_SOURCE_DIR}/cpp/nfsim/NFinput/TinyXML
+    ${CMAKE_SOURCE_DIR}/cpp/nfnext/include
+)
+target_link_libraries(test_math_audit_round5 PRIVATE
+    Catch2::Catch2WithMain Catch2::Catch2 bionetgen_core)
+catch_discover_tests(test_math_audit_round5)
