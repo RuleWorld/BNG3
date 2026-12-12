@@ -339,9 +339,8 @@ def _lower_abs(arguments: Sequence[str]) -> str:
     return f"if({arg}>=0,{arg},-({arg}))"
 
 
-def _arccot(values: Sequence[float]) -> float:
+def _arccot(x: float) -> float:
     # Lowered expression is ``atan(1/(x))``: at x == 0 IEEE-754 gives atan(+inf) = pi/2.
-    x = values[0]
     if x == 0.0:
         return math.pi / 2.0
     return math.atan(1.0 / x)
@@ -476,7 +475,7 @@ MATH_BUILTINS: "Tuple[MathBuiltin, ...]" = (
         ("arccot",),
         _call("arccot"),
         _lower_unary("arccot", "atan(1/({0}))"),
-        _arccot,
+        _evaluate_unary(_arccot),
     ),
     MathBuiltin(
         "asinh",
