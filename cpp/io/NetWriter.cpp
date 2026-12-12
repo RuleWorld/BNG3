@@ -202,12 +202,28 @@ double evaluateScopedRateExpression(
     if (expression.args().size() != 2) {
       throw std::runtime_error("malformed binary expression in local rate");
     }
-    const double lhs = evaluateScopedRateExpression(
-        expression.args()[0], model, localCounts, environment, activeFunctions);
-    const double rhs = evaluateScopedRateExpression(
-        expression.args()[1], model, localCounts, environment, activeFunctions);
     const auto isTruthy = [](double v) { return !std::isnan(v) && v != 0.0; };
     const auto &op = expression.name();
+    const double lhs = evaluateScopedRateExpression(
+        expression.args()[0], model, localCounts, environment, activeFunctions);
+    if (op == "&&") {
+      if (!isTruthy(lhs))
+        return 0.0;
+      const double rhs = evaluateScopedRateExpression(
+          expression.args()[1], model, localCounts, environment,
+          activeFunctions);
+      return isTruthy(rhs) ? 1.0 : 0.0;
+    }
+    if (op == "||") {
+      if (isTruthy(lhs))
+        return 1.0;
+      const double rhs = evaluateScopedRateExpression(
+          expression.args()[1], model, localCounts, environment,
+          activeFunctions);
+      return isTruthy(rhs) ? 1.0 : 0.0;
+    }
+    const double rhs = evaluateScopedRateExpression(
+        expression.args()[1], model, localCounts, environment, activeFunctions);
     if (op == "+")
       return lhs + rhs;
     if (op == "-")
@@ -422,6 +438,25 @@ double evaluateScopedRateExpression(
       for (std::size_t index = 0; index < args.size(); ++index) total += eval(index);
       return total / static_cast<double>(args.size());
     }
+    if (lowerName == "quotient" && args.size() == 2)
+      return ast::builtins::evaluateQuotient(eval(0), eval(1));
+    if (lowerName == "rem" && args.size() == 2)
+      return ast::builtins::evaluateRemainder(eval(0), eval(1));
+    if (lowerName == "piecewise_undefined" && args.empty())
+      throw std::runtime_error(ast::builtins::kPiecewiseUndefinedMessage);
+    if (lowerName == "mratio" && args.size() == 3)
+      return ast::builtins::evaluateMratio(eval(0), eval(1), eval(2));
+    if (lowerName == "sat" && args.size() == 3)
+      return ast::builtins::evaluateSaturation(eval(0), eval(1), eval(2));
+    if (lowerName == "mm") {
+      if (args.size() == 4)
+        return ast::builtins::evaluateMichaelisMenten4(
+            eval(0), eval(1), eval(2), eval(3));
+      if (args.size() == 3)
+        return ast::builtins::evaluateSaturation(eval(0), eval(1), eval(2));
+    }
+    if (lowerName == "hill" && args.size() == 4)
+      return ast::builtins::evaluateHillRate(eval(0), eval(1), eval(2), eval(3));
     throw std::runtime_error("unsupported function '" + name +
                              "' in a local finite-network rate");
   }

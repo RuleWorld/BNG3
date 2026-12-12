@@ -587,20 +587,31 @@ def _reduce_bimolecular_equilibrium(
             )
 
     # Reject initial pools outside the real, nonnegative equilibrium branch.
-    discriminant = (
-        pool_a0 + pool_b0 + equilibrium_constant
-    ) ** 2 - 4 * pool_a0 * pool_b0
-    if pool_a0 < 0 or pool_b0 < 0 or discriminant < 0:
+    sum_abk = pool_a0 + pool_b0 + equilibrium_constant
+    discriminant = (pool_a0 - pool_b0) ** 2 + equilibrium_constant * (
+        equilibrium_constant + 2.0 * (pool_a0 + pool_b0)
+    )
+    if (
+        pool_a0 < 0
+        or pool_b0 < 0
+        or not math.isfinite(discriminant)
+        or discriminant < 0
+    ):
         return refuse("the initial pools have no real nonnegative fast equilibrium")
-    c0 = (pool_a0 + pool_b0 + equilibrium_constant - math.sqrt(discriminant)) / 2
-    if c0 < 0 or c0 > min(pool_a0, pool_b0):
+    denom = sum_abk + math.sqrt(discriminant)
+    if not math.isfinite(denom) or denom <= 0:
+        return refuse("the initial fast equilibrium is outside the nonnegative branch")
+    c0 = (2.0 * pool_a0 * pool_b0) / denom
+    if not math.isfinite(c0) or c0 < 0 or c0 > min(pool_a0, pool_b0):
         return refuse("the initial fast equilibrium is outside the nonnegative branch")
 
     pool_a_expr, pool_b_expr = pool_a, pool_b
+    kd_text = format_number(equilibrium_constant)
     c_expr = (
-        f"(({pool_a_expr} + {pool_b_expr} + {format_number(equilibrium_constant)}) "
-        f"- sqrt(({pool_a_expr} + {pool_b_expr} + {format_number(equilibrium_constant)})^2 "
-        f"- 4 * {pool_a_expr} * {pool_b_expr})) / 2"
+        f"((2 * {pool_a_expr} * {pool_b_expr}) "
+        f"/ (({pool_a_expr} + {pool_b_expr} + {kd_text}) "
+        f"+ sqrt(({pool_a_expr} - {pool_b_expr})^2 "
+        f"+ ({kd_text}) * ({kd_text} + 2 * ({pool_a_expr} + {pool_b_expr})))))"
     )
     reconstructed = {
         a_species.id: f"{pool_a_expr} - {c_expr}",
@@ -742,9 +753,12 @@ def _reduce_homodimer_equilibrium(
         return refuse("the initial pool has no real nonnegative fast equilibrium")
 
     kd = equilibrium_constant
-    a0 = (-kd + math.sqrt(kd * kd + 8.0 * kd * pool0)) / 4.0
+    ratio = 8.0 * (pool0 / kd)
+    if not math.isfinite(ratio) or ratio < 0.0:
+        return refuse("the initial fast equilibrium is outside the nonnegative branch")
+    a0 = (2.0 * pool0) / (1.0 + math.sqrt(1.0 + ratio))
     c0 = (pool0 - a0) / 2.0
-    if a0 < -1e-12 or c0 < -1e-12:
+    if not math.isfinite(a0) or not math.isfinite(c0) or a0 < -1e-12 or c0 < -1e-12:
         return refuse("the initial fast equilibrium is outside the nonnegative branch")
     a0 = max(0.0, a0)
     c0 = max(0.0, c0)
@@ -779,7 +793,7 @@ def _reduce_homodimer_equilibrium(
             pool_rates.append(f"({format_number(symbol_scale * net)}) * ({rate})")
 
     kd_text = format_number(kd)
-    a_expr = f"((-({kd_text}) + sqrt(({kd_text})^2 + ({format_number(8.0 * kd)}) * {pool_name})) / 4)"
+    a_expr = f"((2 * {pool_name}) / (1 + sqrt(1 + (8 * {pool_name}) / ({kd_text}))))"
     c_expr = f"(({pool_name} - ({a_expr})) / 2)"
     _set_species_amount(
         model, a_species, a0 if a_species.has_only_substance_units else a0 * volume
@@ -960,12 +974,20 @@ def _reduce_bimolecular_exchange_equilibrium(
     else:
         quad_a = k_eq - 1.0
         quad_b = k_eq * (p0 + q0) + (r0 - p0)
-        disc = quad_b * quad_b - 4.0 * quad_a * k_eq * p0 * q0
-        if disc < -1e-12:
+        four_a_k = 4.0 * quad_a * k_eq
+        disc = quad_b * quad_b - four_a_k * p0 * q0
+        if not math.isfinite(four_a_k) or not math.isfinite(disc) or disc < -1e-12:
             return refuse("the initial pools have no real fast exchange equilibrium")
-        c0 = (quad_b - math.sqrt(max(0.0, disc))) / (2.0 * quad_a)
+        sqrt_disc = math.sqrt(max(0.0, disc))
+        if quad_b > 0.0:
+            c0 = (2.0 * k_eq * p0 * q0) / (quad_b + sqrt_disc)
+        else:
+            c0 = (quad_b - sqrt_disc) / (2.0 * quad_a)
     a0, b0, d0 = p0 - c0, q0 - c0, r0 - p0 + c0
-    if min(a0, b0, c0, d0) < -1e-10:
+    if (
+        not all(math.isfinite(v) for v in (a0, b0, c0, d0))
+        or min(a0, b0, c0, d0) < -1e-10
+    ):
         return refuse(
             "the initial fast exchange equilibrium is outside the nonnegative branch"
         )
@@ -1015,10 +1037,15 @@ def _reduce_bimolecular_exchange_equilibrium(
         quad_a = k_eq - 1.0
         k_text = format_number(k_eq)
         b_expr = f"({k_text} * ({pool_p} + {pool_q}) + ({pool_r} - {pool_p}))"
+        disc_expr = (
+            f"max(0, ({b_expr})^2 - "
+            f"({format_number(4.0 * quad_a * k_eq)}) * {pool_p} * {pool_q})"
+        )
         c_expr = (
-            f"(({b_expr} - sqrt(({b_expr})^2 - "
-            f"({format_number(4.0 * quad_a * k_eq)}) * {pool_p} * {pool_q})) "
-            f"/ ({format_number(2.0 * quad_a)}))"
+            f"if(({b_expr}) > 0, "
+            f"((({format_number(2.0 * k_eq)}) * {pool_p} * {pool_q}) "
+            f"/ (({b_expr}) + sqrt({disc_expr}))), "
+            f"((({b_expr}) - sqrt({disc_expr})) / ({format_number(2.0 * quad_a)})))"
         )
     reconstructed = {
         a_sp.id: f"{pool_p} - {c_expr}",

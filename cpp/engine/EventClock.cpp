@@ -211,7 +211,8 @@ void OdeIntegrator::advancePeriodicEventClocks(std::size_t eventIndex, double ti
         // summation error and eventually lose endpoint events.
         clock.next = std::fma(static_cast<double>(clock.ticks + 1),
                               clock.period, clock.origin);
-        if (!(clock.next > time) || clock.ticks >= (std::uint64_t{1} << 53)) {
+        if (!std::isfinite(clock.next) || !(clock.next > time) ||
+            clock.ticks >= (std::uint64_t{1} << 53)) {
             throw std::runtime_error("periodic event interval is below time precision");
         }
         clock.armed = true;

@@ -471,10 +471,13 @@ ConversionResult conversionFactor(const Unit& from, const Unit& to,
     }
 
     const double bridge = context.numberPerQuantityUnit.value_or(1.0);
-    const double fromToMole = std::pow(bridge, -static_cast<double>(fromItem));
-    const double toToMole = std::pow(bridge, -static_cast<double>(toItem));
-    const double factor = (from.factor * fromToMole) / (to.factor * toToMole);
-    if (!std::isfinite(factor)) return {std::nullopt, "unit conversion factor is not finite"};
+    const double itemRatio = (fromItem == toItem)
+        ? 1.0
+        : std::pow(bridge, static_cast<double>(toItem) - static_cast<double>(fromItem));
+    const double factor = (from.factor / to.factor) * itemRatio;
+    if (!std::isfinite(factor) || factor <= 0.0) {
+        return {std::nullopt, "unit conversion factor is not finite"};
+    }
     return {factor, {}};
 }
 
