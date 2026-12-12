@@ -1273,6 +1273,9 @@ double psaScaling(const std::vector<std::size_t>& reactants,
     if (scaling > maxAllowedScaling) {
         scaling = maxAllowedScaling;
     }
+    if (!std::isfinite(scaling)) {
+        throw std::runtime_error("PSA scaling factor overflowed finite double range");
+    }
     return scaling < 1.0 ? 1.0 : scaling;
 }
 
@@ -1291,6 +1294,9 @@ double computeScaledElementaryPropensity(double baseRate,
         if (nReactants == 1) {
             const double x = state[reactants[0]];
             const double rate = (x > 0.0) ? (baseRate * x) : 0.0;
+            if (!std::isfinite(rate)) {
+                throw std::runtime_error("PSA produced a non-finite elementary reaction propensity");
+            }
             return rate < 0.0 ? 0.0 : rate;
         }
         double rate = baseRate;
@@ -1298,6 +1304,9 @@ double computeScaledElementaryPropensity(double baseRate,
             const double eff = state[reactants[i]] - reactantOffsets[i];
             if (eff <= 0.0) return 0.0;
             rate *= eff;
+        }
+        if (!std::isfinite(rate)) {
+            throw std::runtime_error("PSA produced a non-finite elementary reaction propensity");
         }
         return rate < 0.0 ? 0.0 : rate;
     }
@@ -1314,12 +1323,13 @@ double computeScaledElementaryPropensity(double baseRate,
     }
     if (nReactants == 0) {
         rate *= invScaling;
-    } else if (nReactants == 2) {
-        rate *= scaling;
-    } else if (nReactants == 3) {
-        rate *= scaling * scaling;
-    } else if (nReactants > 3) {
-        rate *= std::pow(scaling, static_cast<double>(nReactants - 1));
+    } else {
+        for (std::size_t k = 1; k < nReactants; ++k) {
+            rate *= scaling;
+        }
+    }
+    if (!std::isfinite(rate)) {
+        throw std::runtime_error("PSA produced a non-finite elementary reaction propensity");
     }
     return rate < 0.0 ? 0.0 : rate;
 }
@@ -1829,6 +1839,9 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         a[i] = evalPropensity(i, s[i]);
         aTot += a[i];
     }
+    if (!std::isfinite(aTot)) {
+        throw std::runtime_error("PSA produced non-finite total propensity");
+    }
     PropensityTree propensityTree;
     propensityTree.assign(a);
 
@@ -1838,8 +1851,14 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
     auto rebuildPropensityTotals = [&]() {
         double exactTotal = 0.0;
         for (std::size_t i = 0; i < nReactions_; ++i) {
-            if (!std::isfinite(a[i]) || a[i] < 0.0) a[i] = 0.0;
+            if (!std::isfinite(a[i])) {
+                throw std::runtime_error("PSA produced a non-finite reaction propensity");
+            }
+            if (a[i] < 0.0) a[i] = 0.0;
             exactTotal += a[i];
+        }
+        if (!std::isfinite(exactTotal)) {
+            throw std::runtime_error("PSA produced non-finite total propensity");
         }
         aTot = exactTotal;
         propensityTree.assign(a);
@@ -1913,6 +1932,9 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
                 break;
             }
 
+            if (!std::isfinite(aTot)) {
+                throw std::runtime_error("PSA produced non-finite total propensity");
+            }
             if (aTot <= 0.0) {
                 if (stepsSinceRebuild > 0) {
                     rebuildPropensityTotals();

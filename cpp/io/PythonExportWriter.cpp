@@ -1031,9 +1031,16 @@ std::string PythonExportWriter::write(const ast::Model& model, const engine::Gen
            << "    if lo >= n:\n"
            << "        return ys[-1]\n"
            << "    i = lo - 1\n"
-           << "    if is_step or xs[lo] == xs[i]:\n"
+           << "    if is_step or xs[lo] == xs[i] or x == xs[i] or ys[i] == ys[lo]:\n"
            << "        return ys[i]\n"
-           << "    return ys[i] + ((x - xs[i]) / (xs[lo] - xs[i])) * (ys[lo] - ys[i])\n\n";
+           << "    dx = xs[lo] - xs[i]\n"
+           << "    if math.isfinite(dx):\n"
+           << "        alpha = (x - xs[i]) / dx\n"
+           << "    else:\n"
+           << "        half_lo = 0.5 * xs[i]\n"
+           << "        half_hi = 0.5 * xs[lo]\n"
+           << "        alpha = (0.5 * x - half_lo) / (half_hi - half_lo)\n"
+           << "    return (1.0 - alpha) * ys[i] + alpha * ys[lo]\n\n";
     }
     py << pyFuncs.str();
 

@@ -232,3 +232,124 @@ end reaction rules
     CHECK(std::abs(mean - discreteExpected) <= 4.0 * standardError);
     CHECK(std::abs(mean - continuousExpected) > 4.0 * standardError);
 }
+
+TEST_CASE("PLA computeTau avoids bound*bound overflow for huge populations", "[pla][math-audit-round6]") {
+    // Reversible pair with equal huge populations (1e200) and rate k = 1e-100:
+    //   a = {1e100, 1e100}, mu = 0, sigma2 = 2e100, bound = 0.1 * 1e200 = 1e199.
+    // Previously (bound * bound) / sigma2 overflowed bound*bound to +inf, so
+    // computeTau fell back to 1 / a0 = 5e-101 (forcing ExactStochastic on 1e200
+    // molecules and crashing). With (bound / sqrt(sigma2))^2, tau = 5e297 is
+    // finite, capped to tEnd = 1e100 (a*tau = 1e200 -> Deterministic), and
+    // completes cleanly in one leap.
+    auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin parameters
+  k 1e-100
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 1e200
+  B() 1e200
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() <-> B() k, k
+end reaction rules
+end model
+)BNGL");
+    REQUIRE(model != nullptr);
+    NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+    PlaSimulator simulator(*model, network);
+
+    OdeOptions options;
+    options.method = "pla";
+    options.tEnd = 1e100;
+    options.nSteps = 1;
+    options.seed = 42;
+    const PlaConfig config = PlaConfig::parse("||eps=0.1");
+    const auto result = simulator.simulate(options, config);
+    REQUIRE(result.observables.size() == 2);
+    const double finalA = result.observables.back()[0];
+    const double finalB = result.observables.back()[1];
+    CHECK(std::isfinite(finalA));
+    CHECK(std::isfinite(finalB));
+    CHECK(std::abs((finalA + finalB) - 2e200) <= 1e188);
+}
+
+TEST_CASE("PLA fails closed on drift/variance overflow and classifies overflowing a*tau as Deterministic", "[pla][math-audit-round6]") {
+    SECTION("computeTau throws when c*c*a[r] overflows instead of returning tau=0 and marking inactive") {
+        auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin parameters
+  k 1e308
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  0 -> A() + A() k
+end reaction rules
+end model
+)BNGL");
+        REQUIRE(model != nullptr);
+        NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        PlaSimulator simulator(*model, network);
+
+        OdeOptions options;
+        options.method = "pla";
+        options.tEnd = 1.0;
+        options.nSteps = 1;
+        options.seed = 1;
+        const PlaConfig config = PlaConfig::parse("||eps=0.1");
+        CHECK_THROWS_AS(simulator.simulate(options, config), std::runtime_error);
+    }
+
+    SECTION("Fixed tau with overflowing a*tau fails closed in Euler firing instead of classifying as ExactStochastic") {
+        auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin parameters
+  k 1e200
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  0 -> A() k
+end reaction rules
+end model
+)BNGL");
+        REQUIRE(model != nullptr);
+        NetworkGenerator generator(*model);
+        const auto network = generator.generateNative();
+        PlaSimulator simulator(*model, network);
+
+        OdeOptions options;
+        options.method = "pla";
+        options.tEnd = 1e200;
+        options.nSteps = 1;
+        options.seed = 1;
+        PlaConfig config = PlaConfig::parse("||eps=0.1");
+        config.fixedTau = 1e200;
+        CHECK_THROWS_AS(simulator.simulate(options, config), std::runtime_error);
+    }
+}

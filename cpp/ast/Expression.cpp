@@ -229,11 +229,20 @@ double interpolateTable(const std::vector<double>& xs,
     if (upper == xs.end()) return ys.back();
     const std::size_t right = static_cast<std::size_t>(upper - xs.begin());
     const std::size_t left = right - 1;
-    if (method == "step") return ys[left];
-    if (xs[right] == xs[left]) return ys[left];
+    if (method == "step" || xs[right] == xs[left] || x == xs[left] || ys[left] == ys[right]) {
+        return ys[left];
+    }
 
-    const double fraction = (x - xs[left]) / (xs[right] - xs[left]);
-    return ys[left] + fraction * (ys[right] - ys[left]);
+    const double dx = xs[right] - xs[left];
+    double fraction = 0.0;
+    if (std::isfinite(dx)) {
+        fraction = (x - xs[left]) / dx;
+    } else {
+        const double halfLeft = 0.5 * xs[left];
+        const double halfRight = 0.5 * xs[right];
+        fraction = (0.5 * x - halfLeft) / (halfRight - halfLeft);
+    }
+    return (1.0 - fraction) * ys[left] + fraction * ys[right];
 }
 
 bool numericValue(const Expression& expression, double& value) {
@@ -980,9 +989,33 @@ double Expression::evaluateWithFunctions(
         }
         if (text_ == "avg") {
             if (children_.empty()) throw std::runtime_error("Function 'avg' expects at least one argument");
+            std::vector<double> values;
+            values.reserve(children_.size());
             double total = 0.0;
-            for (std::size_t i = 0; i < children_.size(); ++i) total += evalArg(i);
-            return total / static_cast<double>(children_.size());
+            bool allFinite = true;
+            for (std::size_t i = 0; i < children_.size(); ++i) {
+                const double v = evalArg(i);
+                values.push_back(v);
+                total += v;
+                if (!std::isfinite(v)) allFinite = false;
+            }
+            const double count = static_cast<double>(values.size());
+            if (std::isfinite(total) || !allFinite) {
+                return total / count;
+            }
+            double maxAbs = 0.0;
+            for (const double v : values) {
+                maxAbs = std::max(maxAbs, std::abs(v));
+            }
+            if (maxAbs == 0.0) {
+                return 0.0;
+            }
+            double normalizedTotal = 0.0;
+            for (const double v : values) {
+                normalizedTotal += v / maxAbs;
+            }
+            const double normalizedAvg = std::clamp(normalizedTotal / count, -1.0, 1.0);
+            return normalizedAvg * maxAbs;
         }
         if (text_ == "if") {
             const Expression* current = this;

@@ -323,7 +323,9 @@ std::vector<RxnClass> classifyReactionsForTau(const std::vector<double>& a,
     std::vector<RxnClass> classes(a.size(), RxnClass::ExactStochastic);
     for (std::size_t r = 0; r < a.size(); ++r) {
         const double expectedFirings = a[r] * tau;
-        if (!std::isfinite(expectedFirings) || expectedFirings <= 0.0) {
+        if (std::isinf(expectedFirings) && expectedFirings > 0.0) {
+            classes[r] = RxnClass::Deterministic;
+        } else if (!std::isfinite(expectedFirings) || expectedFirings <= 0.0) {
             classes[r] = RxnClass::ExactStochastic;
         } else if (std::sqrt(expectedFirings) > config.gg1) {
             classes[r] = RxnClass::Deterministic;
@@ -894,6 +896,9 @@ double PlaSimulator::computeTau(const std::vector<double>& state, const std::vec
     if (config.fixedTau > 0.0) return config.fixedTau;
 
     double a0 = computeTotalPropensity(a);
+    if (!std::isfinite(a0)) {
+        throw std::runtime_error("PLA produced non-finite total propensity");
+    }
     if (a0 <= 0.0) return std::numeric_limits<double>::infinity();
 
     // Adaptive tau calculation (Cao et al. 2006) in O(R + S) via scatter-accumulation
@@ -909,6 +914,9 @@ double PlaSimulator::computeTau(const std::vector<double>& state, const std::vec
                 const double c = static_cast<double>(coeff);
                 mu[idx] += c * ar;
                 sigma2[idx] += c * c * ar;
+                if (!std::isfinite(mu[idx]) || !std::isfinite(sigma2[idx])) {
+                    throw std::runtime_error("PLA produced non-finite tau-leaping drift or variance");
+                }
             }
         }
     }
@@ -929,7 +937,10 @@ double PlaSimulator::computeTau(const std::vector<double>& state, const std::vec
             ? (bound / absMu)
             : std::numeric_limits<double>::infinity();
         const double bound_sigma = (sigma2[s] > 0.0)
-            ? ((bound * bound) / sigma2[s])
+            ? [&]() {
+                  const double ratio = bound / std::sqrt(sigma2[s]);
+                  return ratio * ratio;
+              }()
             : std::numeric_limits<double>::infinity();
 
         const double tau_s = std::min(bound_mu, bound_sigma);
@@ -1478,7 +1489,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 accT += seg.dT;
                 continue;
             }
-            const double u1 = seg.dT * (1.0 - std::pow(drawOpenUnit(), 1.0 / seg.dK));
+            const double u1 = seg.dT * (-std::expm1(std::log(drawOpenUnit()) / seg.dK));
             const double remDT = std::max(0.0, seg.dT - u1);
             const double remDK = std::max(0.0, seg.dK - 1.0);
             q[j] = BridgeSegment{u1, 0.0, false};

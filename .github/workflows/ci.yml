@@ -305,7 +305,8 @@ jobs:
     needs: [lint, harness]
     name: C++ ASan (Ubuntu)
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    # A cold instrumented build can consume nearly 30 minutes on its own.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
