@@ -136,7 +136,7 @@ struct SimParams {
 };
 static_assert(sizeof(SimParams) == 40, "SimParams ABI mismatch");
 
-__device__ void scheduleForState(
+__device__ bool scheduleForState(
     std::uint32_t index,
     std::int32_t state,
     float now,
@@ -157,11 +157,17 @@ __device__ void scheduleForState(
     for (std::uint32_t i = begin; i < end; ++i) {
         total += transitionRates[i];
     }
+    if (!isfinite(total)) {
+        nextTimes[index] = INFINITY;
+        nextDestinations[index] = -1;
+        rngStates[index] = rng.state;
+        return false;
+    }
     if (!(total > 0.0f)) {
         nextTimes[index] = INFINITY;
         nextDestinations[index] = -1;
         rngStates[index] = rng.state;
-        return;
+        return true;
     }
     const float waitDraw = rng.nextFloat01();
     const float target = rng.nextFloat01() * total;
@@ -185,6 +191,7 @@ __device__ void scheduleForState(
     nextTimes[index] = now + wait;
     nextDestinations[index] = destination;
     rngStates[index] = rng.state;
+    return true;
 }
 
 __global__ void nfnextUnaryStateBatchKernel(
@@ -220,9 +227,13 @@ __global__ void nfnextUnaryStateBatchKernel(
         rng.init(splitmix64(key), splitmix64(key + 1ULL));
         rngStates[index] = rng.state;
         rngIncrements[index] = rng.inc;
-        scheduleForState(index, particleStates[index], 0.0f,
-                         transitionOffsets, transitionDestinations, transitionRates,
-                         nextTimes, nextDestinations, rngStates, rngIncrements);
+        if (!scheduleForState(index, particleStates[index], 0.0f,
+                              transitionOffsets, transitionDestinations, transitionRates,
+                              nextTimes, nextDestinations, rngStates, rngIncrements)) {
+            errorFlags[trajectory] = 3U;
+            eventCounts[trajectory] = 0ULL;
+            return;
+        }
     }
 
     unsigned long long events = 0ULL;
@@ -247,9 +258,13 @@ __global__ void nfnextUnaryStateBatchKernel(
             const std::uint32_t index = particleBase + static_cast<std::uint32_t>(selected);
             particleStates[index] = nextDestinations[index];
             ++events;
-            scheduleForState(index, particleStates[index], earliest,
-                             transitionOffsets, transitionDestinations, transitionRates,
-                             nextTimes, nextDestinations, rngStates, rngIncrements);
+            if (!scheduleForState(index, particleStates[index], earliest,
+                                  transitionOffsets, transitionDestinations, transitionRates,
+                                  nextTimes, nextDestinations, rngStates, rngIncrements)) {
+                errorFlags[trajectory] = 3U;
+                eventCounts[trajectory] = events;
+                return;
+            }
         }
         for (std::uint32_t observable = 0; observable < params.numObservables; ++observable) {
             std::uint32_t count = 0U;
@@ -394,6 +409,11 @@ NfnextDeviceOutput simulateNfnextUnaryStateCuda(
     std::vector<std::uint32_t> flags(request.batchSize, 0u);
     dErrorFlags.download(flags.data(), flagBytes);
     for (std::size_t trajectory = 0; trajectory < request.batchSize; ++trajectory) {
+        if (flags[trajectory] == 3u) {
+            throw std::runtime_error(
+                "NFnext CUDA backend: non-finite total transition rate in trajectory " +
+                std::to_string(trajectory));
+        }
         if (flags[trajectory] != 0u) {
             throw std::runtime_error("NFnext CUDA backend: max_events exceeded in trajectory " +
                                      std::to_string(trajectory));
@@ -955,6 +975,10 @@ __device__ float evalVmCuda(
         } else if (op == 24u) {
             pc = ins.index;
         }
+        if (op <= 22u && top > 0u && !isfinite(stack[top - 1u])) {
+            ok = false;
+            return 0.0f;
+        }
     }
     if (top != 1u || !isfinite(stack[0]) || stack[0] < 0.0f) {
         ok = false;
@@ -1108,8 +1132,18 @@ __global__ void nfnextGraphBatchKernel(
                     }
                 }
                 const float prop = (rule.isTotalRate != 0u) ? rate : (rate * countF);
+                if (!isfinite(prop) || prop < 0.0f) {
+                    errorFlags[trajectory] = 3u;
+                    eventCounts[trajectory] = events;
+                    return;
+                }
                 ruleProps[r] = prop;
                 total += prop;
+            }
+            if (!isfinite(total)) {
+                errorFlags[trajectory] = 3u;
+                eventCounts[trajectory] = events;
+                return;
             }
             if (!(total > 0.0f)) {
                 t_hi = targetTime;

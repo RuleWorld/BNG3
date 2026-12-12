@@ -52,20 +52,31 @@ def _term_value(term: Any, key: str, index: int, default: float) -> float:
 def unit_conversion_factor(terms: Iterable[Any]) -> float:
     """Return ``Π (multiplier * 10**scale)**exponent`` for one unit definition."""
 
-    factor = 1.0
+    log10_sum = 0.0
+    zero_factor = False
     for term in terms:
         scale = _term_value(term, "scale", 1, 0.0)
         exponent = _term_value(term, "exponent", 2, 1.0)
         multiplier = _term_value(term, "multiplier", 3, 1.0)
         if multiplier < 0:
             return 1.0
-        try:
-            factor *= math.pow(multiplier * math.pow(10.0, scale), exponent)
-        except (OverflowError, ValueError, ZeroDivisionError):
+        if exponent == 0.0:
+            continue
+        if multiplier == 0.0:
+            if exponent < 0.0:
+                return 1.0
+            zero_factor = True
+            continue
+        log10_sum += exponent * (math.log10(multiplier) + scale)
+        if not math.isfinite(log10_sum):
             return 1.0
-        if not math.isfinite(factor):
-            return 1.0
-    return factor
+    if zero_factor:
+        return 0.0
+    try:
+        factor = math.pow(10.0, log10_sum)
+    except (OverflowError, ValueError):
+        return 1.0
+    return factor if math.isfinite(factor) else 1.0
 
 
 def decimal_conversion_factor(terms: Iterable[Any]) -> Optional[Decimal]:
@@ -81,27 +92,31 @@ def decimal_conversion_factor(terms: Iterable[Any]) -> Optional[Decimal]:
     trajectory of a stiff model.
     """
 
-    factor = Decimal(1)
-    for term in terms:
-        scale_val = _term_value(term, "scale", 1, 0.0)
-        exponent_val = _term_value(term, "exponent", 2, 1.0)
-        if not scale_val.is_integer() or not exponent_val.is_integer():
+    with localcontext() as context:
+        context.prec = _SCALING_PRECISION
+        factor = Decimal(1)
+        for term in terms:
+            scale_val = _term_value(term, "scale", 1, 0.0)
+            exponent_val = _term_value(term, "exponent", 2, 1.0)
+            if not scale_val.is_integer() or not exponent_val.is_integer():
+                return None
+            scale = int(scale_val)
+            exponent = int(exponent_val)
+            multiplier = _term_value(term, "multiplier", 3, 1.0)
+            if multiplier < 0:
+                return None
+            try:
+                base = Decimal(repr(multiplier)) * (Decimal(10) ** scale)
+                factor *= (
+                    base**exponent
+                    if exponent >= 0
+                    else Decimal(1) / base ** (-exponent)
+                )
+            except (DecimalException, OverflowError, ValueError, ZeroDivisionError):
+                return None
+        if not factor.is_finite() or factor == 0:
             return None
-        scale = int(scale_val)
-        exponent = int(exponent_val)
-        multiplier = _term_value(term, "multiplier", 3, 1.0)
-        if multiplier < 0:
-            return None
-        try:
-            base = Decimal(repr(multiplier)) * (Decimal(10) ** scale)
-            factor *= (
-                base**exponent if exponent >= 0 else Decimal(1) / base ** (-exponent)
-            )
-        except (DecimalException, OverflowError, ValueError, ZeroDivisionError):
-            return None
-    if not factor.is_finite() or factor == 0:
-        return None
-    return factor
+        return factor
 
 
 def resolve_unit_factor(unit_id: str, model: SBMLModel) -> float:

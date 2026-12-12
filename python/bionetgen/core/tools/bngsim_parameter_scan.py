@@ -173,13 +173,34 @@ def _unquote(value):
 
 
 def _as_float(value):
-    """Parse a BNGL numeric action argument as a float (raises on failure)."""
-    return float(_unquote(value))
+    """Parse a BNGL numeric action argument as a finite float (raises on failure)."""
+    parsed = float(_unquote(value))
+    if not math.isfinite(parsed):
+        raise ValueError(f"non-finite numeric option: {value!r}")
+    return parsed
+
+
+def _as_int(value):
+    """Parse a BNGL integer action argument without silent float truncation."""
+    parsed = _as_float(value)
+    if not parsed.is_integer():
+        raise ValueError(f"non-integer option: {value!r}")
+    return int(parsed)
 
 
 def _as_truthy(value):
     """Parse a BNGL boolean-ish action argument (``0``/``1``)."""
     return _as_float(value) != 0.0
+
+
+def _round_half_up(value):
+    """Round a finite float to the nearest integer with ties rounded up.
+
+    Avoids the IEEE-754 ``math.floor(x + 0.5)`` edge cases at
+    ``nextafter(0.5, 0.0)`` and ``|x| >= 2**52``.
+    """
+    floored = math.floor(value)
+    return floored + 1 if (value - floored) >= 0.5 else floored
 
 
 def detect_inprocess_scan(actions_items, bngl_text=None):
@@ -269,14 +290,14 @@ def detect_inprocess_scan(actions_items, bngl_text=None):
             return None
         par_min = _as_float(args["par_min"])
         par_max = _as_float(args["par_max"])
-        n_scan_pts = int(_as_float(args["n_scan_pts"]))
+        n_scan_pts = _as_int(args["n_scan_pts"])
         log_scale = _as_truthy(args["log_scale"]) if "log_scale" in args else False
         t_start = _as_float(args["t_start"]) if "t_start" in args else 0.0
         t_end = _as_float(args["t_end"])
-        n_steps = int(_as_float(args["n_steps"]))
+        n_steps = _as_int(args["n_steps"])
         suffix = _unquote(args["suffix"]) if "suffix" in args else None
         prefix = _unquote(args["prefix"]) if "prefix" in args else None
-        seed = int(_as_float(args["seed"])) if "seed" in args else None
+        seed = _as_int(args["seed"]) if "seed" in args else None
         atol = _as_float(args["atol"]) if "atol" in args else None
         rtol = _as_float(args["rtol"]) if "rtol" in args else None
         print_cdat = True
@@ -285,7 +306,7 @@ def detect_inprocess_scan(actions_items, bngl_text=None):
         print_functions = False
         if "print_functions" in args:
             print_functions = _as_truthy(args["print_functions"])
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         logger.debug("scan fast path declined: unparseable option (%s)", exc)
         return None
 
@@ -297,6 +318,8 @@ def detect_inprocess_scan(actions_items, bngl_text=None):
     if log_scale and (par_min <= 0.0 or par_max <= 0.0):
         return None
     if n_steps < 1 or t_end <= t_start:
+        return None
+    if (atol is not None and atol <= 0.0) or (rtol is not None and rtol <= 0.0):
         return None
 
     return ScanRequest(
@@ -342,6 +365,8 @@ def scan_values(request):
         lo, hi = par_min, par_max
     if n == 1:
         return [par_min]
+    if par_min == par_max:
+        return [par_min] * n
     out = []
     for k in range(n):
         if k == 0:
@@ -546,7 +571,7 @@ def _run_scan_loop(
                     # counts; round so bngsim SSA gets the same input
                     # (a fractional count rides the whole trajectory —
                     # bngsim issue #43).
-                    conc = math.floor(conc + 0.5)
+                    conc = _round_half_up(conc)
                 model.set_concentration(sp_name, conc)
         # else: species hold the prior scan point's end state, which
         # sim.run already left in the model; the explicit carry-over

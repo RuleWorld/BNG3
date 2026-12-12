@@ -1,6 +1,9 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
+#include <limits>
+
 #include "units/Unit.hpp"
 
 using bng::units::BaseUnit;
@@ -145,4 +148,72 @@ TEST_CASE("overflowing unit exponent fails cleanly without integer UB") {
     CHECK_FALSE(huge);
     const auto hugeNeg = units.parse("s^-99999999999999999999");
     CHECK_FALSE(hugeNeg);
+}
+
+TEST_CASE("conversionFactor avoids premature intermediate overflow via log-space fallback") {
+    bng::units::Unit from;
+    from.dimension = {1, 0, 0};
+    from.baseExponents[BaseUnit::Mole] = 1;
+    from.factor = 1e-200;
+
+    bng::units::Unit to;
+    to.dimension = {1, 0, 0};
+    to.baseExponents[BaseUnit::Item] = 1;
+    to.factor = 1e200;
+
+    // Direct (from.factor / to.factor) underflows to 0.0 while bridge = 1e200
+    // leaves a finite combined factor 1e-200 (wait: 1e-400 * 1e200 = 1e-200).
+    ConversionContext context;
+    context.numberPerQuantityUnit = 1e200;
+    const auto converted = conversionFactor(from, to, context);
+    REQUIRE(converted);
+    CHECK(*converted.factor == Catch::Approx(1e-200).epsilon(1e-12));
+}
+
+TEST_CASE("concentrationToItemAmount handles extreme cancelling factors without throwing") {
+    UnitSystem units;
+    const auto molar = units.parse("M");
+    const auto litre = units.parse("litre");
+    REQUIRE(molar);
+    REQUIRE(litre);
+
+    ConversionContext context;
+    context.numberPerQuantityUnit = 1e-200;
+    // value * volume = 1e400 overflows double, but multiplied by factor (1e-200) is 1e200.
+    const auto converted = bng::units::concentrationToItemAmount(
+        1e200, *molar.unit, 1e200, *litre.unit, context);
+    REQUIRE(converted);
+    CHECK(*converted.factor == Catch::Approx(1e200).epsilon(1e-12));
+
+    const auto zeroConverted = bng::units::concentrationToItemAmount(
+        0.0, *molar.unit, 1.0, *litre.unit, context);
+    REQUIRE(zeroConverted);
+    CHECK(*zeroConverted.factor == 0.0);
+}
+
+TEST_CASE("stochasticRateFactor combines volume scale before exponentiation and reports underflow") {
+    UnitSystem units;
+    const auto volume = units.parse("fL");  // factor = 1e-18 m^3
+    REQUIRE(volume);
+
+    // 20-molecular concentration rate unit: M^-19 * s^-1.
+    // Physical volume = 1e15 fL = 1e-3 m^3 = 1 L, so (1e15 * 1e-18)^-19 = 1e57 is finite,
+    // even though (1e-18)^-19 = 1e342 would overflow double on its own.
+    const auto highOrderRate = units.parse("M^-19*s^-1");
+    REQUIRE(highOrderRate);
+
+    ConversionContext context;
+    context.numberPerQuantityUnit = 1.0;
+    context.compartmentVolume = 1e15;
+    context.volumeUnit = *volume.unit;
+
+    const auto result = bng::units::stochasticRateFactor(*highOrderRate.unit, 20, context);
+    REQUIRE(result);
+    CHECK(*result.factor == Catch::Approx(1.0).epsilon(1e-11));
+
+    // Extreme bridge causing underflow to 0.0 must fail closed instead of returning 0.0.
+    ConversionContext underflowCtx = context;
+    underflowCtx.numberPerQuantityUnit = 1e100;
+    const auto underflow = bng::units::stochasticRateFactor(*highOrderRate.unit, 20, underflowCtx);
+    CHECK_FALSE(underflow);
 }
