@@ -1440,7 +1440,10 @@ def parse_crnt_lean_analysis(
     from bionetgen.model import CRNSpecies
 
     version = raw_json.get("version")
-    if isinstance(version, bool) or version not in CRNT_LEAN_SUPPORTED_CONTRACT_VERSIONS:
+    if (
+        isinstance(version, bool)
+        or version not in CRNT_LEAN_SUPPORTED_CONTRACT_VERSIONS
+    ):
         raise ValueError(
             f"Unsupported crnt-lean Analysis contract version {version!r}; "
             f"expected one of {CRNT_LEAN_SUPPORTED_CONTRACT_VERSIONS}"
@@ -1826,7 +1829,8 @@ def build_crnt_simulation_advisory(
         else result.weakly_reversible
     )
     bounded_and_persistent = bool(
-        result.dynamical_claims_valid and (wr_persistent or result.persistence_certified)
+        result.dynamical_claims_valid
+        and (wr_persistent or result.persistence_certified)
     )
     monostable = bool(
         result.dynamical_claims_valid
@@ -1866,7 +1870,9 @@ def build_crnt_simulation_advisory(
             "Deficiency >= 1 without structural monostability proof; screen for multistationarity."
         )
     if non_osc:
-        notes.append("Positive periodic orbits are structurally excluded for all rate constants.")
+        notes.append(
+            "Positive periodic orbits are structurally excluded for all rate constants."
+        )
 
     if high_copy and low_copy:
         backends: Tuple[str, ...] = ("hybrid", "pla", "ssa")
@@ -2191,7 +2197,9 @@ def generate_crnt_lean_certificate(
             lines.append(
                 "        (∀ t : ℝ, 0 ≤ t → HasDerivAt γ (N.massActionVectorField (κ t) (γ t)) t) →"
             )
-            lines.append("        ∀ t : ℝ, 0 ≤ t → ∀ s : Species, η ≤ γ t s ∧ γ t s ≤ M :=")
+            lines.append(
+                "        ∀ t : ℝ, 0 ≤ t → ∀ s : Species, η ≤ γ t s ∧ γ t s ≤ M :="
+            )
             lines.append(
                 "  N.weaklyReversible_confined_varK_uniform weaklyReversible hρ hx₀"
             )

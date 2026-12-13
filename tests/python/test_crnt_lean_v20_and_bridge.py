@@ -222,7 +222,9 @@ def test_parse_v20_and_v19_backward_compatibility(tmp_path):
 
     # Unsupported versions and invalid v20 field types must fail closed.
     bad_ver = dict(raw_v20, version=21)
-    with pytest.raises(ValueError, match="Unsupported crnt-lean Analysis contract version"):
+    with pytest.raises(
+        ValueError, match="Unsupported crnt-lean Analysis contract version"
+    ):
         parse_crnt_lean_analysis(bad_ver, payload, model.crn_provenance)
 
     bad_bool = dict(raw_v20, isConservative="false")
@@ -238,7 +240,9 @@ def test_certificate_emits_unconditional_d12_persistence_proofs(tmp_path):
     assert "theorem weaklyReversible : N.WeaklyReversible := by" in src
     assert "theorem structurallyPersistent : N.StructurallyPersistent :=" in src
     assert "N.weaklyReversible_structurallyPersistent weaklyReversible" in src
-    assert "theorem persistenceConjectureStrong : N.PersistenceConjectureStrong :=" in src
+    assert (
+        "theorem persistenceConjectureStrong : N.PersistenceConjectureStrong :=" in src
+    )
     assert "N.persistenceConjectureStrong_unconditional" in src
     assert "N.weaklyReversible_confined_varK_uniform weaklyReversible" in src
 
@@ -247,7 +251,10 @@ def test_certificate_emits_unconditional_d12_persistence_proofs(tmp_path):
         namespace="CRNT.Generated.SchloglWROnly",
         include_unconditional_persistence_proof=False,
     )
-    assert "theorem weaklyReversible : N.WeaklyReversible := by" in cert_wr_only.lean_source
+    assert (
+        "theorem weaklyReversible : N.WeaklyReversible := by"
+        in cert_wr_only.lean_source
+    )
     assert "structurallyPersistent" not in cert_wr_only.lean_source
 
     # Non-weakly-reversible network emits neither weaklyReversible nor D12 proofs.
@@ -279,7 +286,9 @@ def test_e3_delay_mass_action_eligibility(tmp_path):
     assert elig_delay.to_dict()["delay_mass_action_eligible"] is True
 
     # Strict guard refuses delays unless allow_delays=True.
-    with pytest.raises(bionetgen.CRNTUnsupportedSemanticsError, match="allow_delays=True"):
+    with pytest.raises(
+        bionetgen.CRNTUnsupportedSemanticsError, match="allow_delays=True"
+    ):
         crnt_module._check_crnt_eligibility_guards(
             delayed_proxy,
             elig_delay,
@@ -468,7 +477,9 @@ def test_formal_lean_crnt_export_bridge():
         timeout=120,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
-    records = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+    records = [
+        json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()
+    ]
     assert len(records) >= 2
 
     for rec in records:
