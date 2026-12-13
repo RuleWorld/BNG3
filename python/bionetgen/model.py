@@ -840,9 +840,10 @@ class BioNetGenModel:
         include_constant_species: bool = False,
         allow_non_mass_action: bool = False,
         allow_incomplete: bool = False,
+        allow_delays: bool = False,
         timeout: float = 60.0,
     ):
-        """Run ``marpaia/crnt-lean`` analyzer (v19) with strict soundness & provenance."""
+        """Run ``marpaia/crnt-lean`` analyzer (v19/v20) with strict soundness & provenance."""
         from bionetgen.crnt import analyze_with_crnt_lean
 
         return analyze_with_crnt_lean(
@@ -852,7 +853,30 @@ class BioNetGenModel:
             include_constant_species=include_constant_species,
             allow_non_mass_action=allow_non_mass_action,
             allow_incomplete=allow_incomplete,
+            allow_delays=allow_delays,
             timeout=timeout,
+        )
+
+    def crnt_simulation_advisory(
+        self,
+        result=None,
+        *,
+        copy_number_threshold: float = 100.0,
+        crnt_lean_root: Optional[Union[str, Path]] = None,
+        analyze_bin: Optional[Union[str, Path]] = None,
+        include_constant_species: bool = False,
+    ):
+        """Build a structural simulation advisory from a CRNT analysis result."""
+        from bionetgen.crnt import build_crnt_simulation_advisory
+
+        if result is None:
+            result = self.analyze_crnt(
+                crnt_lean_root=crnt_lean_root,
+                analyze_bin=analyze_bin,
+                include_constant_species=include_constant_species,
+            )
+        return build_crnt_simulation_advisory(
+            result, self, copy_number_threshold=copy_number_threshold
         )
 
     def to_crnt_lean_certificate(
@@ -861,6 +885,7 @@ class BioNetGenModel:
         namespace: str = "CRNT.Generated.BNG3",
         include_constant_species: bool = False,
         include_weak_reversibility_proof: bool = True,
+        include_unconditional_persistence_proof: bool = True,
     ):
         """Emit a kernel-checkable ``marpaia/crnt-lean`` Lean 4 certificate."""
         from bionetgen.crnt import generate_crnt_lean_certificate
@@ -870,6 +895,7 @@ class BioNetGenModel:
             namespace=namespace,
             include_constant_species=include_constant_species,
             include_weak_reversibility_proof=include_weak_reversibility_proof,
+            include_unconditional_persistence_proof=include_unconditional_persistence_proof,
         )
 
     def write_crnt_lean_certificate(
@@ -879,6 +905,7 @@ class BioNetGenModel:
         namespace: str = "CRNT.Generated.BNG3",
         include_constant_species: bool = False,
         include_weak_reversibility_proof: bool = True,
+        include_unconditional_persistence_proof: bool = True,
         write_sidecar: bool = True,
     ) -> tuple[Path, Optional[Path]]:
         """Write a Lean 4 certificate file and optional ``.provenance.json`` sidecar."""
@@ -888,6 +915,7 @@ class BioNetGenModel:
             namespace=namespace,
             include_constant_species=include_constant_species,
             include_weak_reversibility_proof=include_weak_reversibility_proof,
+            include_unconditional_persistence_proof=include_unconditional_persistence_proof,
         )
         lean_path = Path(path)
         lean_path.write_text(cert.lean_source, encoding="utf-8")

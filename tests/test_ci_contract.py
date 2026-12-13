@@ -1170,7 +1170,7 @@ def test_formal_workflow_runs_pinned_kernel_and_nfnext_contracts():
     assert "auto-config: false" in formal
     assert (REPO / "formal" / "lean" / "lean-toolchain").read_text(
         encoding="utf-8"
-    ).strip() == ("leanprover/lean4:v4.33.1")
+    ).strip() == ("leanprover/lean4:v4.36.0")
     assert "scripts/static_validate.py" in formal
     assert "scripts/run_nfnext_contract.sh" in formal
     assert "lake build" in formal
