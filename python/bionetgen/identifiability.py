@@ -165,7 +165,17 @@ class SymbolicODESystem:
             isinstance(known_initial_conditions, (list, tuple, set))
             and known_initial_conditions
         ):
-            known_str = ", ".join(str(x) for x in known_initial_conditions)
+            name_to_sym = {
+                sname: sym.name for sname, sym in zip(self.state_names, self.states)
+            }
+            sym_names = {sym.name for sym in self.states}
+            resolved_known: list[str] = []
+            for raw in known_initial_conditions:
+                key = str(raw)
+                mapped = name_to_sym.get(key, key if key in sym_names else key)
+                if mapped not in resolved_known:
+                    resolved_known.append(mapped)
+            known_str = ", ".join(resolved_known)
             lines.append(
                 f"res = assess_identifiability(ode, funcs_to_check=[{funcs_str}], "
                 f"known_ic=[{known_str}], prob_threshold={prob_threshold})"
@@ -389,15 +399,10 @@ def _assert_rational_expr(
     for pow_node in expr.atoms(sp.Pow):
         base, exp = pow_node.as_base_exp()
         if not exp.is_Integer:
-            # Allow constant numeric powers only if base has no free symbols
-            if (
-                base.free_symbols & allowed_symbols
-                or exp.free_symbols & allowed_symbols
-            ):
-                raise UnsupportedModelError(
-                    f"Non-integer exponent {pow_node!r} in {context}; "
-                    "only rational/polynomial rate laws are supported"
-                )
+            raise UnsupportedModelError(
+                f"Non-integer exponent {pow_node!r} in {context}; "
+                "only rational/polynomial rate laws are supported"
+            )
     unknown_syms = expr.free_symbols - allowed_symbols
     if unknown_syms:
         names = ", ".join(sorted(s.name for s in unknown_syms))
@@ -447,6 +452,10 @@ def extract_symbolic_ode_system(
     if getattr(model, "_algebraic_rules", None):
         raise UnsupportedModelError(
             "Algebraic rules (DAE models) are not supported for structural identifiability"
+        )
+    if getattr(model._model, "num_events", 0) > 0:
+        raise UnsupportedModelError(
+            "Discrete events are not supported for structural identifiability"
         )
     for rule in model.reaction_rules:
         if getattr(rule, "has_delay", False):
@@ -756,6 +765,23 @@ def extract_symbolic_ode_system(
     total_rate_flags = [bool(f) for f in flat["total_rate"]]
     abs_flux_flags = [bool(f) for f in flat["absolute_flux"]]
     time_dep_flags = [bool(f) for f in flat["time_dependent_rates"]]
+    raw_rxn_flags = getattr(network, "reaction_flags", None)
+    non_consuming_flags = [
+        (
+            bool(raw_rxn_flags[i][0])
+            if raw_rxn_flags is not None and i < len(raw_rxn_flags)
+            else False
+        )
+        for i in range(len(participants))
+    ]
+    authored_total_rate_flags = [
+        (
+            bool(raw_rxn_flags[i][2])
+            if raw_rxn_flags is not None and i < len(raw_rxn_flags)
+            else False
+        )
+        for i in range(len(participants))
+    ]
 
     allowed_syms = set(state_syms) | {all_param_syms[n] for n in target_param_names}
 
@@ -825,7 +851,12 @@ def extract_symbolic_ode_system(
             other_prod = sp.Integer(1)
             for s_idx in reactants[1:]:
                 other_prod *= state_syms[s_idx]
-            flux = stat * vol_scale * k_expr * s_expr * other_prod / (km_expr + s_expr)
+            prefix = (
+                sp.Integer(1)
+                if authored_total_rate_flags[rxn_idx]
+                else stat * vol_scale
+            )
+            flux = prefix * k_expr * s_expr * other_prod / (km_expr + s_expr)
         elif hill_match:
             args = _split_top_level_args(hill_match.group(1))
             if len(args) != 3:
@@ -846,9 +877,13 @@ def extract_symbolic_ode_system(
             other_prod = sp.Integer(1)
             for s_idx in reactants[1:]:
                 other_prod *= state_syms[s_idx]
+            prefix = (
+                sp.Integer(1)
+                if authored_total_rate_flags[rxn_idx]
+                else stat * vol_scale
+            )
             flux = (
-                stat
-                * vol_scale
+                prefix
                 * vmax_e
                 * (s_expr**n_int)
                 * other_prod
@@ -874,9 +909,10 @@ def extract_symbolic_ode_system(
 
         _assert_rational_expr(flux, allowed_syms, f"reaction {rxn_idx} ({rate_str})")
 
-        for s_idx in reactants:
-            if not fixed_flags[s_idx]:
-                odes[s_idx] -= flux
+        if not non_consuming_flags[rxn_idx]:
+            for s_idx in reactants:
+                if not fixed_flags[s_idx]:
+                    odes[s_idx] -= flux
         for s_idx in products:
             if not fixed_flags[s_idx]:
                 odes[s_idx] += flux
@@ -1007,6 +1043,10 @@ def _eval_expr_mod_scalar(expr: sp.Expr, env: dict[sp.Symbol, int], p: int) -> i
         return acc
     if expr.is_Pow:
         base, exp = expr.as_base_exp()
+        if not exp.is_Integer:
+            raise UnsupportedModelError(
+                f"Non-integer exponent {expr!r} in modular evaluation"
+            )
         b_val = _eval_expr_mod_scalar(base, env, p)
         e_int = int(exp)
         if e_int < 0:
@@ -1052,6 +1092,10 @@ def _eval_expr_mod_jet(
         return acc
     if expr.is_Pow:
         base, exp = expr.as_base_exp()
+        if not exp.is_Integer:
+            raise UnsupportedModelError(
+                f"Non-integer exponent {expr!r} in jet evaluation"
+            )
         b_jet = _eval_expr_mod_jet(base, jet_env, order, p)
         return _jet_pow(b_jet, int(exp), p)
     raise UnsupportedModelError(
@@ -1343,11 +1387,13 @@ def _assess_local_identifiability_modular(
             "Model denominators vanish identically at generic parameter values"
         )
     # Conservative agreement across primes: locally identifiable if locally identifiable in any prime
-    # (a prime can only accidentally drop rank, never artificially inflate it)
+    # (a prime can only accidentally drop rank, never artificially inflate it).
+    # Select the prime with maximum Jacobian rank (smallest nullspace dimension)
+    # so downstream global check and combination extraction use the full-rank nullspace.
     merged = {}
     for pname in ode_sys.parameter_names:
         merged[pname] = any(r[0][pname] for r in results_by_prime)
-    best = results_by_prime[0]
+    best = min(results_by_prime, key=lambda r: len(r[2]))
     return merged, best[1], best[2], best[3], best[4], best[5]
 
 
@@ -1423,10 +1469,10 @@ def _assess_global_identifiability(
     local_flags: dict[str, bool],
     nullspace_mod: list[list[int]],
     k_eff: int,
-) -> tuple[dict[str, str], list[sp.Expr], str]:
+) -> tuple[dict[str, str], list[sp.Expr], str, list[dict[sp.Symbol, sp.Expr]]]:
     """Distinguish globally vs locally identifiable parameters using exact algebra.
 
-    Returns (classifications, symbolic_taylor_coeffs, status).
+    Returns (classifications, symbolic_taylor_coeffs, status, valid_sols).
     """
     import time
 
@@ -1438,42 +1484,33 @@ def _assess_global_identifiability(
 
     deadline = time.monotonic() + 3.0
 
-    if not local_params:
-        # Still compute small-order Taylor coeffs for combination extraction if tiny
-        coeffs: list[sp.Expr] = []
-        if len(ode_sys.states) <= 5 and k_eff <= 5:
-            try:
-                coeffs, _ = _symbolic_taylor_outputs(
-                    ode_sys,
-                    unknown_ic_indices,
-                    min(k_eff + 1, 5),
-                    max_ops=800,
-                    deadline=deadline,
-                )
-            except Exception:
-                coeffs = []
-        return classifications, coeffs, "exact"
+    def _inconclusive_or_non_id_fallback(
+        cur_coeffs: list[sp.Expr],
+    ) -> tuple[dict[str, str], list[sp.Expr], str, list[dict[sp.Symbol, sp.Expr]]]:
+        if not local_params:
+            return classifications, cur_coeffs, "exact", []
+        for p in local_params:
+            classifications[p] = LOCALLY_IDENTIFIABLE
+        return classifications, cur_coeffs, "inconclusive", []
 
     # Limit symbolic Lie derivative order for tractability
     n_states = len(ode_sys.states)
-    if n_states > 6 or k_eff > 6:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, [], "inconclusive"
+    max_states = 6 if local_params else 5
+    max_k = 6 if local_params else 5
+    if n_states > max_states or k_eff > max_k:
+        return _inconclusive_or_non_id_fallback([])
 
     try:
-        taylor_order = min(k_eff + 1, 6)
+        taylor_order = min(k_eff + 1, max_k)
         coeffs, x0_syms = _symbolic_taylor_outputs(
             ode_sys,
             unknown_ic_indices,
             taylor_order,
-            max_ops=1200,
+            max_ops=1200 if local_params else 800,
             deadline=deadline,
         )
     except Exception:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, [], "inconclusive"
+        return _inconclusive_or_non_id_fallback([])
 
     all_unk_syms = list(x0_syms) + list(ode_sys.parameters)
 
@@ -1507,9 +1544,7 @@ def _assess_global_identifiability(
     total_poly_ops = 0
     for c_expr in coeffs:
         if time.monotonic() > deadline:
-            for p in local_params:
-                classifications[p] = LOCALLY_IDENTIFIABLE
-            return classifications, coeffs, "inconclusive"
+            return _inconclusive_or_non_id_fallback(coeffs)
         c_sub = sp.cancel(c_expr.subs(fixed_trbasis_subs))
         if not c_sub.free_symbols:
             continue
@@ -1517,22 +1552,18 @@ def _assess_global_identifiability(
         den_val = den.subs(z_star)
         if den_val == 0:
             continue
-        target_val = sp.Rational(num.subs(z_star), den_val)
+        target_val = sp.cancel(num.subs(z_star) / den_val)
         eq = sp.expand(num - target_val * den)
         if eq != 0:
             total_poly_ops += int(sp.count_ops(eq))
             if total_poly_ops > 800:
-                for p in local_params:
-                    classifications[p] = LOCALLY_IDENTIFIABLE
-                return classifications, coeffs, "inconclusive"
+                return _inconclusive_or_non_id_fallback(coeffs)
             poly_eqs.append(eq)
             if den.free_symbols:
                 denoms.append(den)
 
     if not poly_eqs or not active_syms or len(active_syms) > 10:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, coeffs, "inconclusive"
+        return _inconclusive_or_non_id_fallback(coeffs)
 
     # Solve the 0-dimensional polynomial system over Q/C using SymPy
     try:
@@ -1541,27 +1572,26 @@ def _assess_global_identifiability(
         sols = None
 
     if sols is None:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, coeffs, "inconclusive"
+        return _inconclusive_or_non_id_fallback(coeffs)
 
-    # Filter out spurious solutions where any denominator vanishes
-    valid_sols = []
+    # Filter out spurious solutions where any denominator vanishes identically.
+    # If any remaining solution is positive-dimensional/parametric, the system is
+    # not 0-dimensional on the valid domain: do NOT drop it and falsely declare
+    # global identifiability; mark inconclusive instead.
+    valid_sols: list[dict[sp.Symbol, sp.Expr]] = []
+    active_sym_set = set(active_syms)
     for sol in sols:
-        # Skip positive-dimensional / parametric solutions if any remain
-        if any(
-            isinstance(v, sp.Expr) and (v.free_symbols & set(active_syms))
-            for v in sol.values()
-        ):
-            continue
         if any(sp.simplify(d.subs(sol)) == 0 for d in denoms):
             continue
-        valid_sols.append(sol)
+        if any(
+            isinstance(v, sp.Expr) and bool(v.free_symbols & active_sym_set)
+            for v in sol.values()
+        ):
+            return _inconclusive_or_non_id_fallback(coeffs)
+        valid_sols.append({**fixed_trbasis_subs, **sol})
 
     if not valid_sols:
-        for p in local_params:
-            classifications[p] = LOCALLY_IDENTIFIABLE
-        return classifications, coeffs, "inconclusive"
+        return _inconclusive_or_non_id_fallback(coeffs)
 
     for pname in local_params:
         psym = sp.Symbol(pname)
@@ -1576,10 +1606,15 @@ def _assess_global_identifiability(
                 distinct_vals.append(val)
         if unconstrained or len(distinct_vals) != 1:
             classifications[pname] = LOCALLY_IDENTIFIABLE
+        elif psym in z_star and sp.simplify(distinct_vals[0] - z_star[psym]) != 0:
+            # Ground-truth generic point missing from solve() output -> do not claim exact
+            for p in local_params:
+                classifications[p] = LOCALLY_IDENTIFIABLE
+            return classifications, coeffs, "inconclusive", []
         else:
             classifications[pname] = GLOBALLY_IDENTIFIABLE
 
-    return classifications, coeffs, "exact"
+    return classifications, coeffs, "exact", valid_sols
 
 
 # ---------------------------------------------------------------------------
@@ -1615,6 +1650,25 @@ def _verify_combination_identifiable_mod(
     return True
 
 
+def _is_globally_invariant_on_sols(
+    expr: sp.Expr,
+    valid_sols: Sequence[Mapping[sp.Symbol, sp.Expr]],
+) -> bool:
+    """Return True iff expr takes the exact same value on every solution in valid_sols."""
+    if len(valid_sols) <= 1:
+        return True
+    ref_val: Optional[sp.Expr] = None
+    for sol in valid_sols:
+        if not expr.free_symbols.issubset(sol.keys()):
+            return False
+        val = sp.simplify(expr.subs(sol))
+        if ref_val is None:
+            ref_val = val
+        elif sp.simplify(val - ref_val) != 0:
+            return False
+    return True
+
+
 def _extract_identifiable_combinations(
     ode_sys: SymbolicODESystem,
     classifications: dict[str, str],
@@ -1624,6 +1678,7 @@ def _extract_identifiable_combinations(
     prime: int,
     taylor_coeffs: list[sp.Expr],
     global_check_status: str = "exact",
+    valid_sols: Optional[Sequence[Mapping[sp.Symbol, sp.Expr]]] = None,
 ) -> list[sp.Expr]:
     """Discover a minimal algebraically independent set of identifiable combinations."""
     param_syms = ode_sys.parameters
@@ -1763,6 +1818,13 @@ def _extract_identifiable_combinations(
             continue
         if not _verify_combination_identifiable_mod(
             cand, ode_sys, unknown_ic_indices, nullspace_mod, point_mod, prime
+        ):
+            continue
+        if (
+            global_check_status == "exact"
+            and valid_sols
+            and len(valid_sols) > 1
+            and not _is_globally_invariant_on_sols(cand, valid_sols)
         ):
             continue
         # Check algebraic independence from already-accepted combinations via Jacobian rank over GF(p)
@@ -1922,8 +1984,14 @@ def structural_identifiability_ode(
 
     ics = {s: sp.Integer(0) for s in state_list}
     if initial_conditions:
+        state_set = set(state_list)
+        param_set = set(param_list)
         for s, val in initial_conditions.items():
-            ics[s] = sp.sympify(val)
+            if s not in state_set:
+                raise ValueError(f"Unknown state symbol {s!r} in initial_conditions")
+            ic_expr = sp.sympify(val)
+            _assert_rational_expr(ic_expr, param_set, f"initial condition for {s.name}")
+            ics[s] = ic_expr
 
     ode_sys = SymbolicODESystem(
         states=state_list,
@@ -1946,7 +2014,7 @@ def structural_identifiability_ode(
     local_flags, _, nullspace_mod, point_mod, prime, k_eff = (
         _assess_local_identifiability_modular(ode_sys, unknown_ic_indices)
     )
-    classifications, taylor_coeffs, status = _assess_global_identifiability(
+    classifications, taylor_coeffs, status, valid_sols = _assess_global_identifiability(
         ode_sys, unknown_ic_indices, local_flags, nullspace_mod, k_eff
     )
     combos = _extract_identifiable_combinations(
@@ -1958,6 +2026,7 @@ def structural_identifiability_ode(
         prime,
         taylor_coeffs,
         global_check_status=status,
+        valid_sols=valid_sols,
     )
 
     return StructuralIdentifiabilityResult(
@@ -2004,7 +2073,7 @@ def structural_identifiability(
     local_flags, _, nullspace_mod, point_mod, prime, k_eff = (
         _assess_local_identifiability_modular(ode_sys, unknown_ic_indices)
     )
-    classifications, taylor_coeffs, status = _assess_global_identifiability(
+    classifications, taylor_coeffs, status, valid_sols = _assess_global_identifiability(
         ode_sys, unknown_ic_indices, local_flags, nullspace_mod, k_eff
     )
     combos = _extract_identifiable_combinations(
@@ -2016,6 +2085,7 @@ def structural_identifiability(
         prime,
         taylor_coeffs,
         global_check_status=status,
+        valid_sols=valid_sols,
     )
 
     return StructuralIdentifiabilityResult(
