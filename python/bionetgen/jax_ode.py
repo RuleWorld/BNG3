@@ -143,7 +143,6 @@ if _JAX_AVAILABLE:
         """Compute x**y with NaN-free forward/reverse AD for x <= 0 and constant exponents."""
         return jnp.power(x, y)
 
-    @_safe_pow_jax.defjvp
     def _safe_pow_jax_jvp(primals, tangents):
         x, y = primals
         dx, dy = tangents
@@ -151,30 +150,45 @@ if _JAX_AVAILABLE:
         dtype = z.dtype
         zero = jnp.asarray(0.0, dtype=dtype)
         one = jnp.asarray(1.0, dtype=dtype)
-        y_zero = y == zero
-        x_zero = x == zero
-        # Guard x == 0 for y >= 1 and y == 0 so x**(y - 1) never produces inf*0 or NaN.
-        safe_x_dx = jnp.where(y_zero | (x_zero & (y >= one)), one, x)
-        dx_coeff = jnp.where(
-            y_zero,
-            zero,
-            jnp.where(
-                x_zero & (y == one),
-                one,
+        symbolic_zero_cls = jax.custom_derivatives.SymbolicZero
+        dx_zero = isinstance(dx, symbolic_zero_cls)
+        dy_zero = isinstance(dy, symbolic_zero_cls)
+        if dx_zero and dy_zero:
+            return z, symbolic_zero_cls(z.aval)
+        if not dx_zero:
+            y_zero = y == zero
+            x_zero = x == zero
+            # Guard x == 0 for y >= 1 and y == 0 so x**(y - 1) never produces inf*0 or NaN.
+            safe_x_dx = jnp.where(y_zero | (x_zero & (y >= one)), one, x)
+            dx_coeff = jnp.where(
+                y_zero,
+                zero,
                 jnp.where(
-                    x_zero & (y > one),
-                    zero,
-                    y * _safe_pow_jax(safe_x_dx, y - one),
+                    x_zero & (y == one),
+                    one,
+                    jnp.where(
+                        x_zero & (y > one),
+                        zero,
+                        y * _safe_pow_jax(safe_x_dx, y - one),
+                    ),
                 ),
-            ),
-        )
-        # For x <= 0, real log(x) is undefined (or -inf at 0 where lim_{x->0+} x^y log(x) = 0
-        # for y > 0). Masking x <= 0 prevents NaN * 0.0 poisoning in forward-mode AD (jacfwd)
-        # when differentiating w.r.t. x with a constant integer exponent y.
-        x_pos = x > zero
-        safe_x_log = jnp.where(x_pos, x, one)
-        dy_coeff = jnp.where(x_pos, z * jnp.log(safe_x_log), zero)
-        return z, dx_coeff * dx + dy_coeff * dy
+            )
+            dx_term = dx_coeff * dx
+        if not dy_zero:
+            # For x <= 0, real log(x) is undefined (or -inf at 0 where lim_{x->0+} x^y log(x) = 0
+            # for y > 0). Masking x <= 0 prevents NaN * 0.0 poisoning in forward-mode AD (jacfwd)
+            # when differentiating w.r.t. x with a constant integer exponent y.
+            x_pos = x > zero
+            safe_x_log = jnp.where(x_pos, x, one)
+            dy_coeff = jnp.where(x_pos, z * jnp.log(safe_x_log), zero)
+            dy_term = dy_coeff * dy
+        if dx_zero:
+            return z, dy_term
+        if dy_zero:
+            return z, dx_term
+        return z, dx_term + dy_term
+
+    _safe_pow_jax.defjvp(_safe_pow_jax_jvp, symbolic_zeros=True)
 
 else:
 
@@ -402,7 +416,10 @@ def _eval_snapshot_expr_f64(
             return math.fmod(a, b)
         if builtin == "rint":
             x = args[0]
-            return float(math.floor(x + 0.5)) if math.isfinite(x) else x
+            if not math.isfinite(x):
+                return x
+            fl = float(math.floor(x))
+            return (fl + 1.0) if (x - fl) >= 0.5 else fl
         if builtin == "sign":
             if math.isnan(args[0]):
                 return math.nan
@@ -1392,8 +1409,15 @@ def _eval_expr(
         elif builtin == "rint":
             if len(args) != 1:
                 raise ValueError(f"Function 'rint' expects 1 argument, got {len(args)}")
-            # Match canonical BNG2 / C++ Expression.cpp round-half-up semantics: floor(x + 0.5).
-            return jnp.floor(args[0] + jnp.asarray(0.5, dtype=dtype))
+            # Match canonical BNG2 / C++ Expression.cpp exact round-half-up semantics
+            # without IEEE-754 double-rounding at 0.5 - 2^-p or odd integers in [2^(p-1), 2^p).
+            x = args[0]
+            fl = jnp.floor(x)
+            half = jnp.asarray(0.5, dtype=dtype)
+            one = jnp.asarray(1.0, dtype=dtype)
+            return jnp.where(
+                jnp.isfinite(x), jnp.where((x - fl) >= half, fl + one, fl), x
+            )
         elif builtin == "sign":
             return jnp.sign(args[0])
         elif builtin == "sin":

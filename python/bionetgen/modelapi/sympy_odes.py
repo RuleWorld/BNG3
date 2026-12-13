@@ -700,6 +700,16 @@ def _bng_sat(vmax: Any, km: Any, s: Any) -> Any:
     return vmax * s / (km + s)
 
 
+def _bng_mm4(kcat: Any, km: Any, st: Any, et: Any) -> Any:
+    return (
+        2
+        * kcat
+        * st
+        * et
+        / ((st + km + et) + sp.sqrt((st - km - et) ** 2 + 4 * st * km))
+    )
+
+
 def _bng_hill(vmax: Any, kh: Any, n: Any, s: Any) -> Any:
     sn = sp.Pow(s, n)
     return vmax * sn / (sp.Pow(kh, n) + sn)
@@ -796,6 +806,10 @@ _ALLOWED_MEX_FUNCS = frozenset(
         "_bng_not",
         "bng_truthy",
         "bng_sat",
+        "bng_mm4",
+        "bng_rint",
+        "bng_min",
+        "bng_max",
         "bng_hill",
         "bng_quotient",
         "bng_rem",
@@ -1067,6 +1081,10 @@ def _math_local_dict(t: sp.Symbol) -> Dict[str, object]:
         "_bng_not": _bng_not,
         "bng_truthy": _bng_cond,
         "bng_sat": _bng_sat,
+        "bng_mm4": _bng_mm4,
+        "bng_rint": lambda x: sp.floor(x + sp.Rational(1, 2)),
+        "bng_min": sp.Min,
+        "bng_max": sp.Max,
         "bng_hill": _bng_hill,
         "bng_quotient": _bng_quotient,
         "bng_rem": _bng_fmod,

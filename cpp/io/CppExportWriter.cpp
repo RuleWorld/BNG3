@@ -83,6 +83,9 @@ struct CppExportHelpers {
     bool needMratio = false;
     bool needHill = false;
     bool needSat = false;
+    bool needMm4 = false;
+    bool needRint = false;
+    bool needMinMax = false;
     bool needTruthy = false;
     bool needQuotient = false;
     bool needRem = false;
@@ -185,12 +188,8 @@ std::string renderExprToCVode(
             return "bng_sat(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ")";
         }
         if (lowerName == "mm" && rendered.size() == 4) {
-            const auto& kcat = rendered[0];
-            const auto& km = rendered[1];
-            const auto& st = rendered[2];
-            const auto& et = rendered[3];
-            return "(2.0 * (" + kcat + ") * (" + st + ") * (" + et + ") / (((" + st + ") + (" + km + ") + (" + et +
-                   ")) + sqrt(pow((" + st + ") - (" + km + ") - (" + et + "), 2.0) + 4.0 * (" + st + ") * (" + km + "))))";
+            helpers.needMm4 = true;
+            return "bng_mm4(" + rendered[0] + ", " + rendered[1] + ", " + rendered[2] + ", " + rendered[3] + ")";
         }
         if (lowerName == "hill" && rendered.size() == 4) {
             helpers.needHill = true;
@@ -222,13 +221,18 @@ std::string renderExprToCVode(
         if ((lowerName == "ln" || lowerName == "log") && rendered.size() == 1) return "log(" + rendered[0] + ")";
         if (lowerName == "abs" && rendered.size() == 1) return "fabs(" + rendered[0] + ")";
         if (lowerName == "ceiling" && rendered.size() == 1) return "ceil(" + rendered[0] + ")";
-        if (lowerName == "rint" && rendered.size() == 1) return "floor((" + rendered[0] + ") + 0.5)";
+        if (lowerName == "rint" && rendered.size() == 1) {
+            helpers.needRint = true;
+            return "bng_rint(" + rendered[0] + ")";
+        }
         if (lowerName == "sign" && rendered.size() == 1) {
             return "(isnan(" + rendered[0] + ") ? (" + rendered[0] + ") : ((" + rendered[0] +
                    ") > 0.0 ? 1.0 : ((" + rendered[0] + ") < 0.0 ? -1.0 : 0.0)))";
         }
         if ((lowerName == "min" || lowerName == "max") && !rendered.empty()) {
-            const std::string fn = (lowerName == "min") ? "fmin" : "fmax";
+            if (rendered.size() == 1) return rendered[0];
+            helpers.needMinMax = true;
+            const std::string fn = (lowerName == "min") ? "bng_min" : "bng_max";
             std::string acc = rendered[0];
             for (std::size_t i = 1; i < rendered.size(); ++i) {
                 acc = fn + "(" + acc + ", " + rendered[i] + ")";
@@ -751,8 +755,70 @@ using namespace std;
         out << "static inline double bng_sat(double vmax, double km, double s) {\n"
             << "    if (isnan(vmax) || isnan(km) || isnan(s)) return NAN;\n"
             << "    if (km >= 0.0 && s <= 0.0) return 0.0;\n"
-            << "    double denom = km + s;\n"
-            << "    return (denom != 0.0) ? (vmax * s / denom) : 0.0;\n"
+            << "    double abs_k = fabs(km), abs_s = fabs(s);\n"
+            << "    double scale = (abs_k >= abs_s) ? abs_k : abs_s;\n"
+            << "    if (scale == 0.0) return 0.0;\n"
+            << "    if (abs_s >= abs_k) {\n"
+            << "        double s_hat = copysign(1.0, s), k_hat = km / scale, denom = k_hat + s_hat;\n"
+            << "        return (denom != 0.0) ? (vmax * (s_hat / denom)) : 0.0;\n"
+            << "    }\n"
+            << "    double k_hat = copysign(1.0, km), s_hat = s / scale, denom = k_hat + s_hat;\n"
+            << "    if (denom == 0.0) return 0.0;\n"
+            << "    if (scale <= 1.0) {\n"
+            << "        if (fabs(vmax) > 1.0) return ((vmax * s) / scale) / denom;\n"
+            << "        return (vmax * s_hat) / denom;\n"
+            << "    }\n"
+            << "    if (fabs(vmax) >= abs_s) return ((vmax / scale) * s) / denom;\n"
+            << "    return (vmax * s_hat) / denom;\n"
+            << "}\n\n";
+    }
+    if (helpers.needMm4) {
+        out << "static inline double bng_mm4(double kcat, double km, double st, double et) {\n"
+            << "    if (isnan(kcat) || isnan(km) || isnan(st) || isnan(et)) return NAN;\n"
+            << "    if (st <= 0.0 || et <= 0.0) return 0.0;\n"
+            << "    if (km == 0.0) return kcat * (st < et ? st : et);\n"
+            << "    if (isinf(km) && km > 0.0) return (isfinite(kcat) && isfinite(st) && isfinite(et)) ? 0.0 : NAN;\n"
+            << "    if (km > 0.0 && (isinf(st) || isinf(et))) return kcat * (st < et ? st : et);\n"
+            << "    if (km < 0.0) {\n"
+            << "        double b = st - km - et, disc = b * b + 4.0 * st * km;\n"
+            << "        if (disc < 0.0) return 0.0;\n"
+            << "        double q = sqrt(disc);\n"
+            << "        double s = (b >= 0.0) ? (0.5 * (b + q)) : ((q - b) != 0.0 ? (2.0 * st * km / (q - b)) : 0.0);\n"
+            << "        return (km + s != 0.0) ? (kcat * et * s / (km + s)) : 0.0;\n"
+            << "    }\n"
+            << "    double m = km; if (st > m) m = st; if (et > m) m = et;\n"
+            << "    if (m == 0.0) return 0.0;\n"
+            << "    double k_hat = km / m, s_hat = st / m, e_hat = et / m;\n"
+            << "    double b_hat = s_hat - k_hat - e_hat;\n"
+            << "    double disc = b_hat * b_hat + 4.0 * s_hat * k_hat;\n"
+            << "    double q_hat = (disc > 0.0) ? sqrt(disc) : 0.0;\n"
+            << "    double sigma = s_hat + e_hat + k_hat + q_hat;\n"
+            << "    if (sigma == 0.0) return 0.0;\n"
+            << "    double lo = (st < et) ? st : et, hi = (st > et) ? st : et;\n"
+            << "    if (hi == m) return (2.0 / sigma) * (kcat * lo);\n"
+            << "    double t0 = (km <= 1.0 || fabs(kcat) < hi) ? kcat : (kcat / km);\n"
+            << "    double t1 = lo;\n"
+            << "    double t2 = (km <= 1.0 || fabs(kcat) < hi) ? (hi / km) : hi;\n"
+            << "    double tmp;\n"
+            << "    if (fabs(t0) > fabs(t1)) { tmp = t0; t0 = t1; t1 = tmp; }\n"
+            << "    if (fabs(t1) > fabs(t2)) { tmp = t1; t1 = t2; t2 = tmp; }\n"
+            << "    if (fabs(t0) > fabs(t1)) { tmp = t0; t0 = t1; t1 = tmp; }\n"
+            << "    return (2.0 / sigma) * ((t0 * t2) * t1);\n"
+            << "}\n\n";
+    }
+    if (helpers.needRint) {
+        out << "static inline double bng_rint(double x) {\n"
+            << "    if (!isfinite(x)) return x;\n"
+            << "    double fl = floor(x);\n"
+            << "    return (x - fl >= 0.5) ? (fl + 1.0) : fl;\n"
+            << "}\n\n";
+    }
+    if (helpers.needMinMax) {
+        out << "static inline double bng_min(double a, double b) {\n"
+            << "    return (isnan(a) || isnan(b)) ? NAN : (a < b ? a : b);\n"
+            << "}\n"
+            << "static inline double bng_max(double a, double b) {\n"
+            << "    return (isnan(a) || isnan(b)) ? NAN : (a > b ? a : b);\n"
             << "}\n\n";
     }
     if (helpers.needHill) {

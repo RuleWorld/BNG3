@@ -3,6 +3,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <vector>
 
@@ -775,4 +776,26 @@ TEST_CASE("ExpressionBuiltins: negative-Kh Hill overflow/underflow and +inf Km M
     CHECK_THAT(bng::ast::builtins::evaluateMichaelisMenten4(3.0, 2.0, inf, 5.0), WithinRel(15.0, 1e-12));
     CHECK_THAT(bng::ast::builtins::evaluateMichaelisMenten4(3.0, 2.0, 10.0, inf), WithinRel(30.0, 1e-12));
     CHECK(std::isinf(bng::ast::builtins::evaluateMichaelisMenten4(3.0, 2.0, inf, inf)));
+}
+
+TEST_CASE("ExpressionBuiltins: exact round-half-up rint without IEEE-754 double rounding",
+          "[Expression][builtins][MathAuditRound16]") {
+    const double halfMinusUlp = std::nextafter(0.5, 0.0);
+    const double oddBig = static_cast<double>((std::uint64_t{1} << 52) + 1);
+    const double negOddBig = -oddBig;
+    const double nanVal = std::numeric_limits<double>::quiet_NaN();
+    const double infVal = std::numeric_limits<double>::infinity();
+
+    CHECK(bng::ast::builtins::evaluateRintHalfUp(halfMinusUlp) == 0.0);
+    CHECK(bng::ast::builtins::evaluateRintHalfUp(oddBig) == oddBig);
+    CHECK(bng::ast::builtins::evaluateRintHalfUp(negOddBig) == negOddBig);
+    CHECK(bng::ast::builtins::evaluateRintHalfUp(2.5) == 3.0);
+    CHECK(bng::ast::builtins::evaluateRintHalfUp(-1.5) == -1.0);
+    CHECK(bng::ast::builtins::evaluateRintHalfUp(-0.5) == 0.0);
+    CHECK(std::isnan(bng::ast::builtins::evaluateRintHalfUp(nanVal)));
+    CHECK(bng::ast::builtins::evaluateRintHalfUp(infVal) == infVal);
+    CHECK(bng::ast::builtins::evaluateRintHalfUp(-infVal) == -infVal);
+
+    CHECK(Expression::function("rint", {Expression::number(halfMinusUlp)}).evaluate(noResolver) == 0.0);
+    CHECK(Expression::function("rint", {Expression::number(oddBig)}).evaluate(noResolver) == oddBig);
 }

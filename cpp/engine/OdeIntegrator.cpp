@@ -929,7 +929,8 @@ double OdeIntegrator::capTargetForStateTfunExplicit(
     if (stateTfunSortedKnots_.empty() || target <= t) return target;
     double capped = target;
     const double minDtTol =
-        64.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(t));
+        64.0 * std::numeric_limits<double>::epsilon() *
+        std::max(std::abs(t), std::abs(target));
     for (const auto& group : stateTfunSortedKnots_) {
         if (group.knots.empty()) continue;
         const double c = evaluateExpressionWithHistory(group.counter, t, state.data());
@@ -8031,7 +8032,7 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
     std::size_t nextStepKnotIdx = 0;
     const double knotTol =
         64.0 * std::numeric_limits<double>::epsilon() *
-        std::max(1.0, std::max(std::abs(opts.tStart), std::abs(opts.tEnd)));
+        std::max(std::abs(opts.tStart), std::abs(opts.tEnd));
 
     OdeResult result;
     result.timePoints.reserve(times.size());
@@ -8042,7 +8043,7 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
     for (std::size_t step = 0; step < times.size(); ++step) {
         const double targetTime = times[step];
         bool prevEndedAtStepKnot = false;
-        while (currentTime < targetTime - knotTol) {
+        while (currentTime < targetTime) {
             bool startsAtStepKnot = prevEndedAtStepKnot;
             while (nextStepKnotIdx < stepKnots.size() &&
                    stepKnots[nextStepKnotIdx] <= currentTime + knotTol) {
@@ -8165,7 +8166,7 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
     std::size_t nextStepKnotIdx = 0;
     const double knotTol =
         64.0 * std::numeric_limits<double>::epsilon() *
-        std::max(1.0, std::max(std::abs(opts.tStart), std::abs(opts.tEnd)));
+        std::max(std::abs(opts.tStart), std::abs(opts.tEnd));
 
     OdeResult result;
     result.timePoints.reserve(times.size());
@@ -8180,7 +8181,7 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
         const double outputDt = targetT - t;
         if (outputDt > 0.0) {
             bool prevEndedAtStepKnot = false;
-            while (t < targetT - knotTol) {
+            while (t < targetT) {
                 bool startsAtStepKnot = prevEndedAtStepKnot;
                 while (nextStepKnotIdx < stepKnots.size() &&
                        stepKnots[nextStepKnotIdx] <= t + knotTol) {

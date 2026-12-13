@@ -245,7 +245,7 @@ std::optional<double> evaluateBuiltin(const CompiledModel& model,
     case Fn::Ln: return unary([](double x) { return std::log(x); });
     case Fn::Log10: return unary([](double x) { return std::log10(x); });
     case Fn::Log2: return unary([](double x) { return std::log2(x); });
-    case Fn::Rint: return unary([](double x) { return std::floor(x + 0.5); });
+    case Fn::Rint: return unary([](double x) { return bng::compile::evaluateRintHalfUp(x); });
     case Fn::Sin: return unary([](double x) { return std::sin(x); });
     case Fn::Sinh: return unary([](double x) { return std::sinh(x); });
     case Fn::Sqrt: return unary([](double x) { return std::sqrt(x); });

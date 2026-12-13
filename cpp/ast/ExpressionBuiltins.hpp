@@ -314,6 +314,17 @@ inline double evaluateRemainder(double a, double b) {
     return std::fmod(a, b);
 }
 
+/// Exact round-half-up (towards +infinity), matching BNG2's `floor(x + 0.5)`
+/// in real arithmetic without IEEE-754 double-rounding at `0.5 - 2^-54` or
+/// odd integers in `[2^52, 2^53)`.
+inline double evaluateRintHalfUp(double x) {
+    if (!std::isfinite(x)) {
+        return x;
+    }
+    const double fl = std::floor(x);
+    return (x - fl >= 0.5) ? (fl + 1.0) : fl;
+}
+
 /// Multiply three finite values in `(min * max) * mid` magnitude order so
 /// intermediate overflow or underflow cannot occur when the final product is
 /// representable.

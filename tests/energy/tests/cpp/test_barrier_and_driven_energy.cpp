@@ -1,6 +1,7 @@
 // Barrier reaction-center keying and the shared driven-Arrhenius rate math.
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 #include <catch2/catch_approx.hpp>
@@ -245,4 +246,29 @@ TEST_CASE("BarrierTable rejects accumulated overflow without mutating entry") {
     const auto* entry = table.find(key);
     REQUIRE(entry != nullptr);
     CHECK(entry->contributingPatterns == 1);
+}
+
+TEST_CASE("ThermodynamicRate rejects negative/non-finite RT and analyzeThermodynamics rejects NaN tolerance") {
+    ThermodynamicRate negRt;
+    negRt.activationBarrier = 1.0;
+    negRt.stateDeltaG = 2.0;
+    negRt.RT = -1.0;
+    const auto negPair = negRt.rates();
+    CHECK(std::isnan(negPair.forward));
+    CHECK(std::isnan(negPair.reverse));
+
+    ThermodynamicRate infRt = negRt;
+    infRt.RT = std::numeric_limits<double>::infinity();
+    const auto infPair = infRt.rates();
+    CHECK(std::isnan(infPair.forward));
+    CHECK(std::isnan(infPair.reverse));
+
+    ThermodynamicGraph graph;
+    graph.addReversibleEdge("A", "B", 1.0, 0.0);
+    graph.addReversibleEdge("B", "C", 1.0, 0.0);
+    graph.addReversibleEdge("C", "A", 1.0, 0.0);
+    const auto analysis = analyzeThermodynamics(
+        graph, std::numeric_limits<double>::quiet_NaN());
+    CHECK_FALSE(analysis.isEquilibriumCompatible);
+    CHECK(analysis.drivenCycleIndices.size() == 1);
 }

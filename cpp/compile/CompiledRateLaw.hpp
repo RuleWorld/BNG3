@@ -295,6 +295,7 @@ double evaluateRateString(
 // NFinput_fromCompiled) so those backends do not need direct AST includes.
 double evaluateQuotient(double a, double b);
 double evaluateRemainder(double a, double b);
+double evaluateRintHalfUp(double x);
 const char* piecewiseUndefinedMessage() noexcept;
 
 } // namespace bng::compile

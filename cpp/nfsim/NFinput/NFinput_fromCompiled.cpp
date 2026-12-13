@@ -741,7 +741,7 @@ struct LiveCompiledExprNode {
             case Fn::Ln: return args.size() == 1 ? std::log(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Log10: return args.size() == 1 ? std::log10(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Log2: return args.size() == 1 ? std::log2(args[0]) : std::numeric_limits<double>::quiet_NaN();
-            case Fn::Rint: return args.size() == 1 ? std::floor(args[0] + 0.5) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Rint: return args.size() == 1 ? bng::compile::evaluateRintHalfUp(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Sin: return args.size() == 1 ? std::sin(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Sinh: return args.size() == 1 ? std::sinh(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Sqrt: return args.size() == 1 ? std::sqrt(args[0]) : std::numeric_limits<double>::quiet_NaN();
