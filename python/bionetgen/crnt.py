@@ -42,7 +42,8 @@ if TYPE_CHECKING:
 
 
 CRN_PROVENANCE_VERSION = "1.0"
-CRNT_LEAN_CONTRACT_VERSION = 19
+CRNT_LEAN_CONTRACT_VERSION = 20
+CRNT_LEAN_SUPPORTED_CONTRACT_VERSIONS: Tuple[int, ...] = (19, 20)
 
 _LEAN_KEYWORDS = frozenset(
     {
@@ -1088,6 +1089,7 @@ class CRNTEligibility:
     has_events: bool
     warnings: Tuple[str, ...]
     dynamical_claims_valid: bool
+    delay_mass_action_eligible: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1099,6 +1101,7 @@ class CRNTEligibility:
             "has_events": self.has_events,
             "warnings": list(self.warnings),
             "dynamical_claims_valid": self.dynamical_claims_valid,
+            "delay_mass_action_eligible": self.delay_mass_action_eligible,
         }
 
 
@@ -1190,6 +1193,14 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
         and not has_events
         and not has_algebraic_rules
     )
+    delay_ma_eligible = (
+        prov.generation_converged
+        and not prov.generation_pruned_species
+        and not non_ma
+        and has_delays
+        and not has_events
+        and not has_algebraic_rules
+    )
     return CRNTEligibility(
         is_converged=prov.generation_converged,
         is_pruned=prov.generation_pruned_species,
@@ -1199,6 +1210,7 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
         has_events=has_events,
         warnings=tuple(warnings),
         dynamical_claims_valid=valid,
+        delay_mass_action_eligible=delay_ma_eligible,
     )
 
 
@@ -1301,6 +1313,10 @@ class CRNTAnalysisResult:
     provenance_digest: str
     crnt_lean_revision: Optional[str]
     raw: dict[str, Any]
+    unconditional_wr_persistence: Optional[bool] = None
+    is_conservative: Optional[bool] = None
+    one_terminal_slc_per_linkage_class: Optional[bool] = None
+    deficiency_one_hypotheses: Optional[bool] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1336,6 +1352,10 @@ class CRNTAnalysisResult:
             "gershgorin_stability_margin": self.gershgorin_stability_margin,
             "gershgorin_col_stability_margin": self.gershgorin_col_stability_margin,
             "hopf_boundary_margin": self.hopf_boundary_margin,
+            "unconditional_wr_persistence": self.unconditional_wr_persistence,
+            "is_conservative": self.is_conservative,
+            "one_terminal_slc_per_linkage_class": self.one_terminal_slc_per_linkage_class,
+            "deficiency_one_hypotheses": self.deficiency_one_hypotheses,
             "dynamical_claims_valid": self.dynamical_claims_valid,
             "provenance_digest": self.provenance_digest,
             "crnt_lean_revision": self.crnt_lean_revision,
@@ -1397,6 +1417,17 @@ def _optional_rational_float(val: Any, field_name: str) -> Optional[float]:
     )
 
 
+def _optional_strict_bool(raw_json: dict[str, Any], field_name: str) -> Optional[bool]:
+    if field_name not in raw_json or raw_json[field_name] is None:
+        return None
+    val = raw_json[field_name]
+    if not isinstance(val, bool):
+        raise ValueError(
+            f"crnt-lean Analysis {field_name} must be a boolean, got {val!r}"
+        )
+    return val
+
+
 def parse_crnt_lean_analysis(
     raw_json: dict[str, Any],
     payload: CRNTLeanNetworkPayload,
@@ -1405,14 +1436,14 @@ def parse_crnt_lean_analysis(
     species: Optional[Sequence["CRNSpecies"]] = None,
     crnt_lean_revision: Optional[str] = None,
 ) -> CRNTAnalysisResult:
-    """Validate a ``crnt-lean`` Analysis v19 JSON payload and map indices to BNGL."""
+    """Validate a ``crnt-lean`` Analysis v19/v20 JSON payload and map indices to BNGL."""
     from bionetgen.model import CRNSpecies
 
     version = raw_json.get("version")
-    if version != CRNT_LEAN_CONTRACT_VERSION:
+    if isinstance(version, bool) or version not in CRNT_LEAN_SUPPORTED_CONTRACT_VERSIONS:
         raise ValueError(
             f"Unsupported crnt-lean Analysis contract version {version!r}; "
-            f"expected {CRNT_LEAN_CONTRACT_VERSION}"
+            f"expected one of {CRNT_LEAN_SUPPORTED_CONTRACT_VERSIONS}"
         )
 
     expected_num_species = int(payload.network_data["numSpecies"])
@@ -1511,6 +1542,26 @@ def parse_crnt_lean_analysis(
         provenance_digest=payload.provenance_digest,
         crnt_lean_revision=crnt_lean_revision,
         raw=dict(raw_json),
+        unconditional_wr_persistence=(
+            _optional_strict_bool(raw_json, "unconditionalWRPersistence")
+            if int(version) >= 20
+            else None
+        ),
+        is_conservative=(
+            _optional_strict_bool(raw_json, "isConservative")
+            if int(version) >= 20
+            else None
+        ),
+        one_terminal_slc_per_linkage_class=(
+            _optional_strict_bool(raw_json, "oneTerminalSLCPerLinkageClass")
+            if int(version) >= 20
+            else None
+        ),
+        deficiency_one_hypotheses=(
+            _optional_strict_bool(raw_json, "deficiencyOneHypotheses")
+            if int(version) >= 20
+            else None
+        ),
     )
 
 
@@ -1577,23 +1628,15 @@ def _resolve_crnt_lean_analyzer(
     )
 
 
-def analyze_with_crnt_lean(
+def _check_crnt_eligibility_guards(
     model: "BioNetGenModel",
+    elig: CRNTEligibility,
     *,
-    crnt_lean_root: Optional[Union[str, Path]] = None,
-    analyze_bin: Optional[Union[str, Path]] = None,
-    include_constant_species: bool = False,
-    allow_non_mass_action: bool = False,
-    allow_incomplete: bool = False,
-    timeout: float = 60.0,
-) -> CRNTAnalysisResult:
-    """Run ``marpaia/crnt-lean`` analyzer on ``model`` with strict soundness guards."""
-    payload = export_crnt_lean_network_data(
-        model, include_constant_species=include_constant_species
-    )
-    elig = payload.eligibility
+    allow_non_mass_action: bool,
+    allow_incomplete: bool,
+    allow_delays: bool,
+) -> None:
     reactions = model.reactions
-
     if not allow_incomplete:
         if not elig.is_converged:
             raise CRNTUnsupportedSemanticsError(
@@ -1616,10 +1659,10 @@ def analyze_with_crnt_lean(
                 f"CRNT analysis refused: non-mass-action kinetics detected on {details} "
                 "(pass allow_non_mass_action=True for structural-only analysis)"
             )
-        if elig.has_delays:
+        if elig.has_delays and not allow_delays:
             raise CRNTUnsupportedSemanticsError(
-                "CRNT analysis refused: delayed reactions are not mass-action "
-                "(pass allow_non_mass_action=True for structural-only analysis)"
+                "CRNT analysis refused: delayed reactions require delay-mass-action semantics "
+                "(pass allow_delays=True or allow_non_mass_action=True)"
             )
         if elig.has_events:
             raise CRNTUnsupportedSemanticsError(
@@ -1631,6 +1674,30 @@ def analyze_with_crnt_lean(
                 "CRNT analysis refused: algebraic rules (DAE) violate autonomous mass-action CRNT "
                 "(pass allow_non_mass_action=True for structural-only analysis)"
             )
+
+
+def analyze_with_crnt_lean(
+    model: "BioNetGenModel",
+    *,
+    crnt_lean_root: Optional[Union[str, Path]] = None,
+    analyze_bin: Optional[Union[str, Path]] = None,
+    include_constant_species: bool = False,
+    allow_non_mass_action: bool = False,
+    allow_incomplete: bool = False,
+    allow_delays: bool = False,
+    timeout: float = 60.0,
+) -> CRNTAnalysisResult:
+    """Run ``marpaia/crnt-lean`` analyzer on ``model`` with strict soundness guards."""
+    payload = export_crnt_lean_network_data(
+        model, include_constant_species=include_constant_species
+    )
+    _check_crnt_eligibility_guards(
+        model,
+        payload.eligibility,
+        allow_non_mass_action=allow_non_mass_action,
+        allow_incomplete=allow_incomplete,
+        allow_delays=allow_delays,
+    )
 
     cmd, cwd, revision = _resolve_crnt_lean_analyzer(
         crnt_lean_root=crnt_lean_root, analyze_bin=analyze_bin
@@ -1654,6 +1721,180 @@ def analyze_with_crnt_lean(
         model.crn_provenance,
         species=model.species,
         crnt_lean_revision=revision,
+    )
+
+
+def analyze_crnt_batch(
+    models: Sequence["BioNetGenModel"],
+    *,
+    crnt_lean_root: Optional[Union[str, Path]] = None,
+    analyze_bin: Optional[Union[str, Path]] = None,
+    include_constant_species: bool = False,
+    allow_non_mass_action: bool = False,
+    allow_incomplete: bool = False,
+    allow_delays: bool = False,
+    timeout: float = 120.0,
+) -> List[CRNTAnalysisResult]:
+    """Run ``marpaia/crnt-lean`` analyzer in a single native batch call over ``models``."""
+    if not models:
+        return []
+    payloads: List[CRNTLeanNetworkPayload] = []
+    for model in models:
+        payload = export_crnt_lean_network_data(
+            model, include_constant_species=include_constant_species
+        )
+        _check_crnt_eligibility_guards(
+            model,
+            payload.eligibility,
+            allow_non_mass_action=allow_non_mass_action,
+            allow_incomplete=allow_incomplete,
+            allow_delays=allow_delays,
+        )
+        payloads.append(payload)
+
+    cmd, cwd, revision = _resolve_crnt_lean_analyzer(
+        crnt_lean_root=crnt_lean_root, analyze_bin=analyze_bin
+    )
+    proc = subprocess.run(
+        cmd,
+        cwd=cwd,
+        input=json.dumps([p.network_data for p in payloads]) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"crnt-lean analyze batch failed (exit {proc.returncode}): {proc.stderr.strip()}"
+        )
+    raw_list = json.loads(proc.stdout)
+    if not isinstance(raw_list, list) or len(raw_list) != len(models):
+        raise ValueError(
+            f"crnt-lean analyze batch returned {type(raw_list).__name__} of invalid length; "
+            f"expected list of length {len(models)}"
+        )
+    return [
+        parse_crnt_lean_analysis(
+            raw_item,
+            payload,
+            model.crn_provenance,
+            species=model.species,
+            crnt_lean_revision=revision,
+        )
+        for model, payload, raw_item in zip(models, payloads, raw_list)
+    ]
+
+
+@dataclass(frozen=True)
+class CRNTSimulationAdvisory:
+    """Structural simulation and model-reduction advisory derived from CRNT analysis."""
+
+    guaranteed_bounded_and_persistent: bool
+    guaranteed_monostable_structural: bool
+    multistationarity_screening_needed: bool
+    non_oscillatory_certified: bool
+    stochastic_to_ode_lna_candidates: Tuple[str, ...]
+    low_copy_stochastic_species: Tuple[str, ...]
+    recommended_backends: Tuple[str, ...]
+    notes: Tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "guaranteed_bounded_and_persistent": self.guaranteed_bounded_and_persistent,
+            "guaranteed_monostable_structural": self.guaranteed_monostable_structural,
+            "multistationarity_screening_needed": self.multistationarity_screening_needed,
+            "non_oscillatory_certified": self.non_oscillatory_certified,
+            "stochastic_to_ode_lna_candidates": list(
+                self.stochastic_to_ode_lna_candidates
+            ),
+            "low_copy_stochastic_species": list(self.low_copy_stochastic_species),
+            "recommended_backends": list(self.recommended_backends),
+            "notes": list(self.notes),
+        }
+
+
+def build_crnt_simulation_advisory(
+    result: CRNTAnalysisResult,
+    model: "BioNetGenModel",
+    *,
+    copy_number_threshold: float = 100.0,
+) -> CRNTSimulationAdvisory:
+    """Derive structural simulation and backend recommendations from CRNT invariants."""
+    wr_persistent = (
+        result.unconditional_wr_persistence
+        if result.unconditional_wr_persistence is not None
+        else result.weakly_reversible
+    )
+    bounded_and_persistent = bool(
+        result.dynamical_claims_valid and (wr_persistent or result.persistence_certified)
+    )
+    monostable = bool(
+        result.dynamical_claims_valid
+        and (
+            (result.deficiency == 0 and result.weakly_reversible)
+            or (result.sr_p_matrix_point_indep and result.conservation_law_dim == 0)
+        )
+    )
+    multistationarity_needed = bool(result.deficiency >= 1 and not monostable)
+    non_osc = bool(
+        result.dynamical_claims_valid and result.no_positive_periodic_orbit_certified
+    )
+
+    high_copy: List[str] = []
+    low_copy: List[str] = []
+    prov_by_idx = {sp.species_index: sp for sp in model.crn_provenance.species}
+    for bngl_idx in result.projection.crnt_to_bngl_species:
+        sp_prov = prov_by_idx.get(bngl_idx)
+        if sp_prov is None:
+            continue
+        if sp_prov.initial_amount >= copy_number_threshold:
+            high_copy.append(sp_prov.canonical_name)
+        elif sp_prov.initial_amount > 0.0:
+            low_copy.append(sp_prov.canonical_name)
+
+    notes: List[str] = []
+    if bounded_and_persistent:
+        notes.append(
+            "Unconditionally bounded and persistent for positive starts (including bounded time-varying rates)."
+        )
+    if monostable:
+        notes.append(
+            "Structurally monostable within each positive stoichiometric compatibility class."
+        )
+    elif multistationarity_needed:
+        notes.append(
+            "Deficiency >= 1 without structural monostability proof; screen for multistationarity."
+        )
+    if non_osc:
+        notes.append("Positive periodic orbits are structurally excluded for all rate constants.")
+
+    if high_copy and low_copy:
+        backends: Tuple[str, ...] = ("hybrid", "pla", "ssa")
+        notes.append(
+            f"Mixed copy-number regime (threshold={copy_number_threshold:g}): "
+            "high-copy species are ODE/LNA candidates while low-copy species require discrete SSA."
+        )
+    elif low_copy and not high_copy:
+        backends = ("ssa", "nfsim")
+        notes.append(
+            f"Low-copy regime (all initialized species < {copy_number_threshold:g}): "
+            "prefer discrete stochastic simulation."
+        )
+    else:
+        backends = ("ode",)
+        notes.append(
+            "High-copy regime: deterministic ODE / Kurtz LNA approximation is appropriate."
+        )
+
+    return CRNTSimulationAdvisory(
+        guaranteed_bounded_and_persistent=bounded_and_persistent,
+        guaranteed_monostable_structural=monostable,
+        multistationarity_screening_needed=multistationarity_needed,
+        non_oscillatory_certified=non_osc,
+        stochastic_to_ode_lna_candidates=tuple(high_copy),
+        low_copy_stochastic_species=tuple(low_copy),
+        recommended_backends=backends,
+        notes=tuple(notes),
     )
 
 
@@ -1752,6 +1993,7 @@ def generate_crnt_lean_certificate(
     namespace: str = "CRNT.Generated.BNG3",
     include_constant_species: bool = False,
     include_weak_reversibility_proof: bool = True,
+    include_unconditional_persistence_proof: bool = True,
 ) -> CRNTLeanCertificate:
     """Emit a kernel-checkable ``marpaia/crnt-lean`` Lean 4 certificate."""
     payload = export_crnt_lean_network_data(
@@ -1912,7 +2154,7 @@ def generate_crnt_lean_certificate(
     lines.append("")
 
     if return_walks is not None:
-        lines.append("example : N.WeaklyReversible := by")
+        lines.append("theorem weaklyReversible : N.WeaklyReversible := by")
         lines.append("  intro r")
         lines.append("  cases r with")
         for r_idx, walk in enumerate(return_walks):
@@ -1925,6 +2167,35 @@ def generate_crnt_lean_certificate(
                 f"[{walk_expr}] (by decide) (by decide)"
             )
         lines.append("")
+        if include_unconditional_persistence_proof:
+            lines.append("theorem structurallyPersistent : N.StructurallyPersistent :=")
+            lines.append("  N.weaklyReversible_structurallyPersistent weaklyReversible")
+            lines.append("")
+            lines.append(
+                "theorem persistenceConjectureStrong : N.PersistenceConjectureStrong :="
+            )
+            lines.append("  N.persistenceConjectureStrong_unconditional")
+            lines.append("")
+            lines.append(
+                "theorem confinedVarKUniform {ρ : ℝ} (hρ : 0 < ρ) "
+                "{x₀ : Concentration Species} (hx₀ : x₀.Positive) :"
+            )
+            lines.append("    ∃ η M : ℝ, 0 < η ∧ η ≤ M ∧")
+            lines.append(
+                "      ∀ (κ : ℝ → N.RateConstants) (γ : ℝ → Concentration Species),"
+            )
+            lines.append(
+                "        (∀ t : ℝ, 0 ≤ t → ∀ r : N.R, ρ ≤ (κ t).k r ∧ (κ t).k r ≤ 1 / ρ) →"
+            )
+            lines.append("        γ 0 = x₀ →")
+            lines.append(
+                "        (∀ t : ℝ, 0 ≤ t → HasDerivAt γ (N.massActionVectorField (κ t) (γ t)) t) →"
+            )
+            lines.append("        ∀ t : ℝ, 0 ≤ t → ∀ s : Species, η ≤ γ t s ∧ γ t s ≤ M :=")
+            lines.append(
+                "  N.weaklyReversible_confined_varK_uniform weaklyReversible hρ hx₀"
+            )
+            lines.append("")
 
     lines.append(f"end {namespace}")
     lines.append("")

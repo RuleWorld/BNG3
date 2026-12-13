@@ -40,6 +40,7 @@ import BNG.Species
 
 import BNG.Network
 import BNG.ReactionNetwork
+import BNG.CRNTExport
 
 import BNG.Evaluation
 

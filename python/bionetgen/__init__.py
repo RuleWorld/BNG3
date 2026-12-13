@@ -36,7 +36,9 @@ else:
         CRNTLeanCertificate,
         CRNTLeanNetworkPayload,
         CRNTProjectionMap,
+        CRNTSimulationAdvisory,
         CRNTUnsupportedSemanticsError,
+        analyze_crnt_batch,
     )
 
     _MODERN_METHODS = frozenset({"ode", "ssa", "nf", "nfcore", "nfnext", "pla", "psa"})
@@ -396,6 +398,8 @@ if not _USE_LEGACY:
             "CRNTLeanNetworkPayload",
             "CRNTAnalysisResult",
             "CRNTLeanCertificate",
+            "CRNTSimulationAdvisory",
+            "analyze_crnt_batch",
             "CRNProvenanceError",
             "CRNTUnsupportedSemanticsError",
             "GpuBatchSimResult",

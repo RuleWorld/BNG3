@@ -36,7 +36,7 @@ if ! command -v lake >/dev/null 2>&1; then
   echo
   echo "  'lake' is not on PATH, so the pinned kernel check and both Lean test"
   echo "  files were skipped.  This is a FAILURE, not a skip: the project pins"
-  echo "  leanprover/lean4:v4.33.1 in formal/lean/lean-toolchain, and these gates"
+  echo "  leanprover/lean4:v4.36.0 in formal/lean/lean-toolchain, and these gates"
   echo "  are the only ones that actually check the theorems."
   echo
   echo "  Install it with:"
@@ -60,6 +60,10 @@ lake env lean tests/Coverage.lean
 echo
 echo "== Lean test: tests/Issue167Proofs.lean =="
 lake env lean tests/Issue167Proofs.lean
+
+echo
+echo "== Lean test: tests/CRNTExportTests.lean =="
+lake env lean tests/CRNTExportTests.lean
 
 echo
 echo "== axiom dependency audit =="

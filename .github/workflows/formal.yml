@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   lean-kernel:
-    name: Lean 4.33.1 kernel and NFnext contracts
+    name: Lean 4.36.0 kernel and NFnext contracts
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
