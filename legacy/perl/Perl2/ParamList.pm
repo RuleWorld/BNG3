@@ -249,7 +249,7 @@ sub readString
     # Convert non assignment format to assignment
     unless ( $$sptr =~ /^\w+\s*=/ )
     {
-        unless ( $$sptr =~ s/^(\w+)\s*(.+)/$1=$2/ )
+        unless ( $$sptr =~ s/^(\w+)\s+(\S.*)/$1=$2/ )
         {
             return "Invalid parameter declaration $$sptr: format is [index] name[=]Expression";
         }
@@ -429,6 +429,7 @@ sub set
     my $type         = @_ ? shift @_ : '';    # Overrides derived type of rhs
     my $ref          = @_ ? shift @_ : '';    # Reference to Function or Observable
     my $global       = @_ ? shift @_ : 0;     # add parameter to top plist
+    my $local_only   = @_ ? shift @_ : 0;     # look up only in this plist so child args can shadow parent (issue #376)
 
     if ($global)
     {   # find top plist
@@ -438,8 +439,10 @@ sub set
         }
     }
 
-    # Find existing parameter
-    my ($param,$err)= $plist->lookup($name);
+    # Find existing parameter (in this plist only if $local_only is set)
+    my ($param, $err) = $local_only
+        ? ( exists $plist->Hash->{$name} ? $plist->Hash->{$name} : undef, '' )
+        : $plist->lookup($name);
     # or add new parameter to array
     unless (defined $param)
     {

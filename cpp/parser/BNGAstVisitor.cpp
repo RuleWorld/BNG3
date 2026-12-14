@@ -4937,8 +4937,13 @@ std::any BNGAstVisitor::visitSet_model_name(BNGParser::Set_model_nameContext* ct
 
 std::any BNGAstVisitor::visitParameter_def(BNGParser::Parameter_defContext* ctx) {
     const auto names = ctx->param_name();
-    if (names.empty() || ctx->expression() == nullptr) {
+    if (names.empty()) {
         return {};
+    }
+    if (ctx->expression() == nullptr) {
+        throw std::runtime_error(
+            "Invalid parameter declaration '" + names.back()->getText() +
+            "': missing value expression");
     }
 
     ast::Parameter parameter(unmangleKeywordIdent(names.back()->getText()), buildExpression(ctx->expression()));

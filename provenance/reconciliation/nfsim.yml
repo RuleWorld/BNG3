@@ -3,7 +3,7 @@
   "schema_version": 1,
   "source": "nfsim",
   "represented_revision": "a6f9fa945c9d6e1e122e789c952260112c93f157",
-  "cutoff_revision": "d45b7d99cf1905199911a3187edbba585fad56ba",
+  "cutoff_revision": "a0a586be736afdeca8c47318066fe3125a68b586",
   "owner": "akutuva21",
   "entries": [
     {
@@ -1002,6 +1002,270 @@
       "tests": [],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "The merge records the upstream source history. The changes carried by its parent commits are mapped individually."
+    },
+    {
+      "source_revision": "783d09eb334f275b3def6a383953b7662e50b4ed",
+      "capability": "Count a {MatchOnce} Molecules observable pattern once per complex (#163)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/observable.cpp; cpp/nfsim/NFcore/observable.hh; cpp/nfsim/NFcore/molecule.cpp; cpp/nfsim/NFcore/system.cpp; cpp/nfsim/NFfunction/localFunction.cpp; cpp/nfsim/NFinput/NFinput.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported {MatchOnce} per-complex counting for Molecules observables, fixed-species/addConcentration per-complex updates, -notf dirty tracking, and binary output header fix."
+    },
+    {
+      "source_revision": "5aa64f76fae702359b0872f0b55d9e30b6e31f93",
+      "capability": "Merge pull request #169 from RuleWorld/fix/163-matchonce-observables",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #169; parent commit is classified individually."
+    },
+    {
+      "source_revision": "39071e0251efc0b40859a9b6b9058dcafa608754",
+      "capability": "Match every choice at a repeated site, and leave tags out of match equality (#164, #165)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/templateMolecule.cpp; cpp/nfsim/NFcore/templateMolecule.hh; cpp/nfsim/NFcore/reactionClass.cpp; cpp/nfsim/NFreactions/mappings/mappingSet.cpp; cpp/nfsim/NFreactions/reactions/reaction.cpp; cpp/nfsim/NFreactions/reactions/DORreaction.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported TemplateMolecule::compareAll() symmetric-site enumeration and tag-insensitive MappingSet::checkForEquality()."
+    },
+    {
+      "source_revision": "261512b8a0fbc7dafc81f3eb1a127ccb4092f339",
+      "capability": "Make no choice on molecules a rule leaves as they are (#164)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/templateMolecule.cpp; cpp/nfsim/NFcore/reactionClass.cpp; cpp/nfsim/NFreactions/mappings/mapping.cpp; cpp/nfsim/NFreactions/mappings/mappingSet.cpp; cpp/nfsim/NFreactions/transformations/transformationSet.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported context-only mapping exclusion in compareAll() and MappingSet::checkForEquality() so unchanged context molecules do not fork matches."
+    },
+    {
+      "source_revision": "6e97328be037cd826156eb0a85609c5eb31c71a8",
+      "capability": "Merge pull request #171 from RuleWorld/fix/164-165-symmetric-matches",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #171; parent commits are classified individually."
+    },
+    {
+      "source_revision": "d8f7947354b1b9b4e3913aeb1c69a2d2d3cc25e4",
+      "capability": "Hold rates that read an observable while setup counts molecules (#162)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/system.cpp; cpp/nfsim/NFcore/systemSnapshot.cpp; cpp/nfsim/NFcore/NFcore.hh",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported deferred propensity hold during setup and SystemSnapshot::restore() molecule teardown/counting."
+    },
+    {
+      "source_revision": "0b066946aa093e02162513ec61064b772178ceb6",
+      "capability": "Merge pull request #166 from RuleWorld/fix/162-hold-rates-during-setup",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #166; parent commit is classified individually."
+    },
+    {
+      "source_revision": "4c168606dc49e0fc08a51965c75b776039bdd15c",
+      "capability": "Load a function rate law on a bimolecular rule in a compartment, and exit 1 when an error stops the run (#168, #170)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/reactionClass.cpp; cpp/nfsim/NFinput/NFinput.cpp; cpp/nfsim/NFsim.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported deferred update_a() on setReactantVolumeScaling() and non-zero exit status handling on NFsim errors."
+    },
+    {
+      "source_revision": "4041fbdeede3002f2dac501c3afe778477fd4cd3",
+      "capability": "Merge pull request #172 from RuleWorld/fix/168-170-exit-status",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #172; parent commit is classified individually."
+    },
+    {
+      "source_revision": "111b325c2765ac63c6a334ff5aadaa6d25b368e0",
+      "capability": "Read a local function of species scope at the head molecule (#173)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFreactions/reactions/DORreaction.cpp; cpp/nfsim/NFinput/NFinput.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported head-molecule species-scope evaluation and guarded legacy composite DOR2 splitting to two distinct DOR reactants."
+    },
+    {
+      "source_revision": "e4afcfe92dec55168f3d72979246f770f881ef13",
+      "capability": "Mark the local function a rate law reads with species scope (#173)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFfunction/NFfunction.hh; cpp/nfsim/NFfunction/compositeFunction.cpp; cpp/nfsim/NFreactions/reactions/DORreaction.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported argScope propagation through CompositeFunction::addTypeIMoleculeDependency() so species-scope local functions enable complex-scope evaluation."
+    },
+    {
+      "source_revision": "1c45c85bb23b454faefcd022d3b643f475d6d707",
+      "capability": "Merge pull request #174 from RuleWorld/fix/173-species-tag-at-head",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #174; parent commits are classified individually."
+    },
+    {
+      "source_revision": "81a36fd1af4dcc7ee58e90fb21c4b64829932ff9",
+      "capability": "Resolve open NFsim issues (#178, #177, #176, #175, #167, #159, #156, #105, #116)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/system.cpp; cpp/nfsim/NFcore/reactionClass.cpp; cpp/nfsim/NFcore/templateMolecule.cpp; cpp/nfsim/NFcore/profile.cpp; cpp/nfsim/NFinput/NFinput.cpp; cpp/nfsim/NFreactions/reactions/reaction.cpp; cpp/nfsim/NFreactions/reactions/DORreaction.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported all nine fixes from upstream PR #180 into BNG3's embedded NFsim."
+    },
+    {
+      "source_revision": "55658a56a22bae9832be703be2dd0bf92c5f939f",
+      "capability": "Address review feedback on PR #180",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/system.cpp; cpp/nfsim/NFcore/reactionClass.cpp; cpp/nfsim/NFreactions/reactantLists/reactantTree.hh",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported PR #180 review refinements (deferred fixed-species replenish hold, mutationGen/topoGen caching)."
+    },
+    {
+      "source_revision": "067bcce9ec25e7414f81f84f0bda3c08a6eca083",
+      "capability": "Merge pull request #180 from akutuva21/fix/open-issues",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #180; parent commits are classified individually."
+    },
+    {
+      "source_revision": "afbc6b31f1bbde532ced1c61488c0b73e7262b67",
+      "capability": "Fix ASan heap-buffer-overflow in DOR2RxnClass and uninitialized System fields",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/system.cpp; cpp/nfsim/NFreactions/reactions/DORreaction.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported DOR2RxnClass buffer sizing and System field initialization ASan/UBSan fixes."
+    },
+    {
+      "source_revision": "8377117356b4b4017786679c3ff930d66539b714",
+      "capability": "Add PR/testing policy docs, cross-mode matrix, and Ubuntu ASan/UBSan CI job",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Upstream NFsim repository documentation and CI workflow only."
+    },
+    {
+      "source_revision": "02bbf39ae2eb4bfb6647d063f9b9a5bb36a27038",
+      "capability": "Fix ASan heap-buffer-overread in muParserTokenReader::IsBuiltIn",
+      "classification": "superseded-by-bng3",
+      "bng3_reference": "cpp/nfsim/NFfunction/funcParser.cpp; cpp/nfsim/NFfunction/nfsim_funcparser.h",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3 removed vendored muParser in favor of its native expression parser (funcParser / bng_expr), so the muParserTokenReader buffer overread cannot occur."
+    },
+    {
+      "source_revision": "b46001d1759204e23b1eed118b95a2b9b27aec27",
+      "capability": "Merge pull request #187 from RuleWorld/ci/testing-policy-and-sanitizers",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #187; parent commits are classified individually."
+    },
+    {
+      "source_revision": "e5b5d272c0c1e56f9fd31ff4ff70f5be34327639",
+      "capability": "Rewrite -rm/-rulemonkey mode to match RuleMonkey 3.x (issue #116)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/reactionClass.cpp; cpp/nfsim/NFreactions/reactions/reaction.cpp; cpp/nfsim/NFreactions/reactions/reaction.hh; cpp/nfsim/NFreactions/reactions/DORreaction.cpp; cpp/nfsim/NFsim.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported RuleMonkey 3.x propensity and reactant selection rewrite (homodimer deflation, N-ary Mobius inversion, DOR/Energy RuleMonkey paths)."
+    },
+    {
+      "source_revision": "9fd98a16b705caa380a9f5d82023272760f18c69",
+      "capability": "Address review feedback on PR #179",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/templateMolecule.cpp; cpp/nfsim/NFcore/templateMolecule.hh; cpp/nfsim/NFreactions/reactions/reaction.cpp; cpp/nfsim/NFreactions/reactions/reaction.hh",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Ported TemplateMolecule::hasIdenticalSingleMoleculePattern() and ruleMonkeyFastHomodimer guard for multi-site homodimers."
+    },
+    {
+      "source_revision": "ecdf168c3ba7495c3d8dd72033e0748b35c81d10",
+      "capability": "Refuse negative or NaN elementary rate constants at load and on parameter update (#181)",
+      "classification": "incorporated-equivalently",
+      "bng3_reference": "cpp/nfsim/NFcore/reactionClass.cpp; cpp/nfsim/NFinput/NFinput.cpp; cpp/nfsim/NFsim.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Refuses negative or NaN elementary rate constants at XML load and on parameter update (throwing in library mode and exiting 1 in CLI mode)."
+    },
+    {
+      "source_revision": "f687e52df258b73b5716679deb1371d6f333a327",
+      "capability": "Merge pull request #179 from akutuva21/feat/rulemonkey-v3-mode",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #179; parent commits are classified individually."
+    },
+    {
+      "source_revision": "bc15894aac7af2b73780ecec4db908f202cc024b",
+      "capability": "Merge pull request #182 from akutuva21/fix/181-refuse-negative-rate-constants",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #182; parent commit is classified individually."
+    },
+    {
+      "source_revision": "1b68748a31efc0590fdc071ac03df186cd319325",
+      "capability": "Fix zero-order synthesis compartment volume scaling (#185)",
+      "classification": "incorporated-identically",
+      "bng3_reference": "cpp/nfsim/NFcore/reactionClass.cpp; cpp/nfsim/NFinput/NFinput.cpp; tests/cpp/test_nfsim_ast_adapter.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Zero-order synthesis scales by product compartment size alone (without NumberPerQuantityUnit) and warns with no volume factor when products span multiple compartments."
+    },
+    {
+      "source_revision": "a0a586be736afdeca8c47318066fe3125a68b586",
+      "capability": "Merge pull request #191 from akutuva21/fix/185-zero-order-volume-scaling",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #191; parent commit is classified individually."
     }
   ]
 }

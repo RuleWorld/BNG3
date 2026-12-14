@@ -527,6 +527,7 @@ namespace NFcore
             // core methods of this class
 			int createComplex(Molecule * m);
 			Complex * getComplex(int ID_complex) const { return allComplexes.at(ID_complex); };
+			int getNumOfComplexes() const { return static_cast<int>(allComplexes.size()); };
 			Complex * getNextAvailableComplex();
 			void notifyThatComplexIsAvailable(int ID_complex);
 
@@ -800,6 +801,13 @@ namespace NFcore
 			int getNumOfSpeciesObs() const;
 			Observable * getSpeciesObs(int index) const;
 
+			// Count a complex into, or out of, the observables counted per
+			// complex (Species observables, and Molecules observables with a
+			// {MatchOnce} pattern), for a complex added or taken out between
+			// firings. A firing counts its own complexes.
+			void addComplexToSpeciesObservables(Complex *c);
+			void removeComplexFromSpeciesObservables(Complex *c);
+
 			void saveConcentrations();
 			void resetConcentrations();
 			void addConcentration(const string& speciesPattern, int count);
@@ -863,7 +871,10 @@ namespace NFcore
 			 * updateConnectedRxnMembership under -connect).
 			 *
 			 * A reaction whose rate reads no observable is updated as before, and
-			 * a system with no reaction that reads one has no such span. */
+			 * a system with no reaction that reads one has no such span.
+			 *
+			 * Setup and resetConcentrations use the same hold, and end it with
+			 * dropDeferredFiringPropensityUpdates() (issue #162). */
 			void noteObservableDependentReaction() { hasObservableDependentReactions = true; }
 			void beginDeferredFiringPropensityUpdates();
 			bool holdFiringPropensityUpdate(ReactionClass *r) {
@@ -871,6 +882,28 @@ namespace NFcore
 						&& noteHeldFiringPropensityUpdate(r);
 			}
 			void endDeferredFiringPropensityUpdates();
+			/* Setup counts the seed molecules into the observables one at a
+			 * time (MoleculeType::prepareForSimulation), and resetConcentrations
+			 * takes every molecule out of them one at a time before setup
+			 * counts the saved ones back (SystemSnapshot::restore). Those
+			 * counts are of no state the system is in either: kb*(A - thr) is
+			 * negative at A = 1, and a model that starts at A = 100 with
+			 * thr = 50 was refused at setup (issue #162). Both hold the same
+			 * updates, and end the hold here, without computing what it held.
+			 * Each held reaction keeps a stale propensity, and so does the
+			 * selector, until setup's recompute_A_tot() computes every rate
+			 * from the counted state; a restore reaches it through the setup
+			 * that follows. So this is safe only where a full recompute, or a
+			 * new selector, comes before the next reaction is selected. */
+			void dropDeferredFiringPropensityUpdates();
+
+			/* Complex topology generation counter: incremented whenever complexes
+			 * merge or split, invalidating cached distinct-complex counts (#156)
+			 * and triggering propensity updates for pure-context per-complex rules
+			 * after distant splits/joins (#116 part 1). */
+			uint64_t getComplexTopologyGeneration() const { return complexTopologyGeneration; }
+			void notifyComplexTopologyChanged() { ++complexTopologyGeneration; }
+			void updateComplexCountDependentReactions();
 
 
 
@@ -916,6 +949,7 @@ namespace NFcore
 
 			/* replenishes the system counts of fixed species molecules */
 			void replenishFixedSpecies();
+			bool replenishFixedSpeciesInFiring();
 
 
 			//For moleculeTypes to do a quick lookup and see where a particular reaction
@@ -1141,7 +1175,7 @@ namespace NFcore
 			// NETGEN -- is this needed?
 			bool useComplex;     /*!< sets whether or not to dynamically track complexes */
 			bool useBinaryOutput; /*!< set to true to turn on binary output of data */
-			bool evaluateComplexScopedLocalFunctions; /*!< set to true to turn on enable complex-scoped local functions */
+			bool evaluateComplexScopedLocalFunctions = true; /*!< set to true to turn on enable complex-scoped local functions */
 			int universalTraversalLimit; /*!< sets depth to traverse molecules when updating reactant lists */
 			bool onTheFlyObservables;    /*!< sets whether or not observables are calculated on the fly */
 		    bool outputGlobalFunctionValues; /*< set to true to output the value of all global functions at each output step */
@@ -1164,13 +1198,13 @@ namespace NFcore
 			vector<ReactionClass *> filteredNonlinearReactions;
 			void refreshFilteredNonlinearReactions();
 		    bool anyRxnTagged; /*< sets whether any reaction is tagged for output when it fires */
-		    bool connectivityFlag; /* Whether to infer and use reaction connectivity  for updating molecule rxn membership*/
+		    bool connectivityFlag = false; /* Whether to infer and use reaction connectivity  for updating molecule rxn membership*/
 		    bool trackConnected = false; /* Whether to track connected reactions after each reaction firing. Useful for debugging */
 		    bool printConnected = false; /* Whether to print connected reactions at the beginning of the simulation. Useful for debugging */
 			bool outputMoleculeTypesFile; /* Output molecule types (default: false) */
 			bool outputRxnFiringCountsFile; /* Output reaction firing counts (default: false) */
 		    bool trackRxnNumber = false; /* Whether to track reaction numbers instead of names for minimizing file size */
-		    double lastRxnTime; /* Time when the last reaction was fired */
+		    double lastRxnTime = 0.0; /* Time when the last reaction was fired */
 			bool reactionTrackingEnabled = false; /* tells if reaction tracking is on, for rxnlog argument */
 
 			double numberPerQuantityUnit;  // 0.0 means unset (no conversion)
@@ -1183,7 +1217,7 @@ namespace NFcore
 			
 			/* Compartments for cBNGL spatial models */
 			map<string, Compartment*> compartments;  // Map of compartment ID to Compartment object
-			mutable Compartment* defaultCompartment;  // Default compartment for backwards compatibility
+			mutable Compartment* defaultCompartment = nullptr;  // Default compartment for backwards compatibility
 
 			EnergyFunction *energyFunction;  /* Holds eBNGL energy patterns and expansion parameters */
 
@@ -1294,6 +1328,8 @@ namespace NFcore
 			vector<DeferredCompactPartnerPoolUpdate>
 					deferredCompactPartnerPoolUpdates;
 			unsigned long long deferredMembershipUpdateGeneration = 0;
+			uint64_t complexTopologyGeneration = 1;
+			vector<ReactionClass *> complexCountDependentReactions;
 
 
 			bool membershipMutationCaptureActive = false;
@@ -2129,7 +2165,7 @@ namespace NFcore
 			
 			/* Compartment accessors for cBNGL */
 			Compartment* getCompartment() const { return compartment; }
-			void setCompartment(Compartment* comp) { compartment = comp; }
+			void setCompartment(Compartment* comp);
 			string getCompartmentId() const;
 
 			////////////////////////////////////////////////////////////////////////
@@ -2813,6 +2849,13 @@ namespace NFcore
 			bool getCountsPerComplex(unsigned int reactantIndex) const {
 				return (reactantIndex < n_reactants) ? contextCountsPerComplex[reactantIndex] : false;
 			}
+			bool hasContextPerComplexReactant() const {
+				for (unsigned int i = 0; i < n_reactants; ++i) {
+					if (contextCountsPerComplex[i]) return true;
+				}
+				return false;
+			}
+			virtual void markContextReactantsMayShareComplexes() {}
 
 			/* How many of this reaction's matches for reactant `reactantIndex`
 			 * lie in the complex that holds molecule m; see deletesWholeComplex. */
@@ -3080,6 +3123,20 @@ namespace NFcore
 			*/
 			vector<MappingSet*> symmetricMappingSet;
 			bool comparisonResult;
+
+			/* Per reactant, whether a molecule can match its pattern in more than
+			 * one way that the rule tells apart, at a symmetric component (see
+			 * TemplateMolecule::compareAll()). */
+			vector<bool> reactantMayFork;
+
+			/* Maps m onto reactant reactantPos in every way the rule tells apart,
+			 * and leaves rl holding one mapping set per match: those m held
+			 * already are kept, and the rest go. */
+			void updateListMatches(Molecule *m, unsigned int reactantPos,
+					ReactantList *rl, int rxnIndex);
+
+			/* Takes every match m holds at rxnIndex out of rc. */
+			void removeAllMatches(Molecule *m, int rxnIndex, ReactantContainer *rc);
 			/* whether to use reaction connectivity for updating molecule
 			 * membership
 			 * Arvind Rasi Subramaniam
@@ -3153,6 +3210,10 @@ namespace NFcore
 			// unset canonical flag
 			void unsetCanonical ( ) { is_canonical = false; };
 
+			void setSpeciesObsDirty() { _speciesObsDirty = true; }
+			bool isSpeciesObsDirty() const { return _speciesObsDirty; }
+			void clearSpeciesObsDirty() { _speciesObsDirty = false; }
+
 			//This is public so that anybody can access the molecules quickly
 			list <Molecule *> complexMembers;
 			list <Molecule *>::iterator molIter;
@@ -3168,6 +3229,7 @@ namespace NFcore
 
 			bool    is_canonical;
 			string  canonical_label;
+			bool    _speciesObsDirty = true;
 
 		private:
 

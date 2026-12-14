@@ -388,12 +388,10 @@ void System::registerOutputFileLocation(string filename)
 		int tabCount=0;
 		headerFile.open((filename+".head").c_str());
 		headerFile<<"#\tTime"; tabCount++;
-		for(molTypeIter = allMoleculeTypes.begin(); molTypeIter != allMoleculeTypes.end(); molTypeIter++ ) {
-			int oTot = (*molTypeIter)->getNumOfMolObs();
-			for(int o=0; o<oTot; o++) {
-				headerFile<<"\t"<<(*molTypeIter)->getMolObs(o)->getName();
-				tabCount++;
-			}
+		// the observables in the order outputAllObservableCounts() writes them
+		for(obsIter = obsToOutput.begin(); obsIter != obsToOutput.end(); obsIter++) {
+			headerFile<<"\t"<<(*obsIter)->getName();
+			tabCount++;
 		}
 		if(outputGlobalFunctionValues)
 			for( functionIter = globalFunctions.begin(); functionIter != globalFunctions.end(); functionIter++ ) {
@@ -541,7 +539,7 @@ void System::tagReaction(unsigned int rID) {
 
 void System::addObservableForOutput(Observable *o) {
 	o->setSystem(this);
-	if(o->usesComplexTracking())
+	if(o->usesComplexTracking() || o->countsPerComplex())
 		this->speciesObservables.push_back(o);
 	this->obsToOutput.push_back(o);
 }
@@ -970,19 +968,26 @@ void System::prepareForSimulation()
 	//cout<<"here 6..."<<endl;
 
 
-  	//prep each molecule type for the simulation
-  	for( molTypeIter = allMoleculeTypes.begin(); molTypeIter != allMoleculeTypes.end(); molTypeIter++ ) {
-  		(*molTypeIter)->prepareForSimulation();
-  	}
-	
+	//prep each molecule type for the simulation
+	//
+	// Each molecule type counts its molecules into the observables one at a
+	// time, so every count but the last is of no state the system is in: no
+	// rate that reads an observable is computed from one. recompute_A_tot()
+	// below computes every rate from the counted state (issue #162).
+	beginDeferredFiringPropensityUpdates();
+	for( molTypeIter = allMoleculeTypes.begin(); molTypeIter != allMoleculeTypes.end(); molTypeIter++ ) {
+		(*molTypeIter)->prepareForSimulation();
+	}
+	dropDeferredFiringPropensityUpdates();
 
-  	//cout<<"here 7..."<<endl;
 
-  	//add all the molecules to the appropriate observables
-  	//NOT NECESSARY - molecules are added to observables when they are prepared
-  	//for(obsIter=obsToOutput.begin(); obsIter != obsToOutput.end(); obsIter++)
-  	//	(*obsIter)->clear();
-  	//for(molTypeIter = allMoleculeTypes.begin(); molTypeIter != allMoleculeTypes.end(); molTypeIter++ ) {
+	//cout<<"here 7..."<<endl;
+
+	//add all the molecules to the appropriate observables
+	//NOT NECESSARY - molecules are added to observables when they are prepared
+	//for(obsIter=obsToOutput.begin(); obsIter != obsToOutput.end(); obsIter++)
+	//	(*obsIter)->clear();
+	//for(molTypeIter = allMoleculeTypes.begin(); molTypeIter != allMoleculeTypes.end(); molTypeIter++ ) {
   	//	(*molTypeIter)->addAllToObservables();
   	//}
 
@@ -1053,6 +1058,15 @@ void System::prepareForSimulation()
 	}
 
 	this->evaluateAllLocalFunctions();
+
+	// Collect reactions whose propensity depends on per-complex reactant counts
+	// so distant complex splits/joins can refresh them (#116 part 1).
+	complexCountDependentReactions.clear();
+	for (rxnIter = allReactions.begin(); rxnIter != allReactions.end(); ++rxnIter) {
+		if ((*rxnIter)->hasContextPerComplexReactant()) {
+			complexCountDependentReactions.push_back(*rxnIter);
+		}
+	}
 
   	recompute_A_tot();
 
@@ -1184,6 +1198,22 @@ void System::endDeferredFiringPropensityUpdates()
 	if (!heldFiringReactions.empty())
 		a_tot = selector->updateBatch(heldFiringReactions);
 	heldFiringReactions.clear();
+}
+
+void System::dropDeferredFiringPropensityUpdates()
+{
+	deferringFiringPropensityUpdates = false;
+	heldFiringReactions.clear();
+}
+
+void System::updateComplexCountDependentReactions()
+{
+	if (complexCountDependentReactions.empty() || selector == 0)
+		return;
+	for (unsigned int i = 0; i < complexCountDependentReactions.size(); ++i) {
+		complexCountDependentReactions[i]->markContextReactantsMayShareComplexes();
+	}
+	a_tot = selector->updateBatch(complexCountDependentReactions);
 }
 
 void System::beginDeferredMembershipPropensityUpdates()
@@ -1629,8 +1659,8 @@ nextReaction->fire(randElement);
 		}
 		invalidatePendingEvent();
 
-		// Replenish fixed species after reaction fires
-		replenishFixedSpecies();
+		// Fixed species are replenished inside ReactionClass::fire() while
+		// deferred propensity updates are held (#167).
 		refreshFilteredNonlinearReactions();
 		if (hasContinuousTimeFunctions) {
 			recompute_A_tot();
@@ -1974,7 +2004,6 @@ double System::stepTo(double stoppingTime)
 			globalEventCounter++;
 			if (NFcore::shadowOn()) { NFcore::shadowEvent++; cout << "@EVT " << NFcore::shadowEvent << " " << nextReaction->getRxnId() << " " << nextReaction->getName() << endl; }
 			nextReaction->fire(randElement);
-			replenishFixedSpecies();
 			refreshFilteredNonlinearReactions();
 			recompute_A_tot();
 		}
@@ -2043,9 +2072,15 @@ if (NFcore::shadowOn()) { NFcore::shadowEvent++; cout << "@EVT " << NFcore::shad
 nextReaction->fire(randElement);
 		invalidatePendingEvent();
 
-		// Replenish fixed species after reaction fires
-		replenishFixedSpecies();
 		refreshFilteredNonlinearReactions();
+		// Recompute all propensities at each step to ensure time-dependent functions are updated correctly
+		if (hasTimeDependentFunctions) {
+			unsigned int n_rxns = allReactions.size();
+			for(unsigned int r=0; r<n_rxns; r++) {
+				allReactions.at(r)->update_a();
+			}
+			recompute_A_tot();
+		}
 	}
 
 	current_time = stoppingTime;
@@ -2105,8 +2140,6 @@ if (NFcore::shadowOn()) { NFcore::shadowEvent++; cout << "@EVT " << NFcore::shad
 nextReaction->fire(randElement);
 	cout<<"  -System time is now at time: "<<current_time<<endl;
 
-	// Replenish fixed species after reaction fires
-	replenishFixedSpecies();
 	refreshFilteredNonlinearReactions();
 
 	globalEventCounter++;
@@ -2149,7 +2182,27 @@ void System::equilibrate(double duration, int statusReports)
 
 }
 
-void System::replenishFixedSpecies() {
+void System::addComplexToSpeciesObservables(Complex *c) {
+	if (!useComplex || c == NULL) return;
+	// Without on-the-fly observables a firing counts nothing either: the
+	// counts are made afresh at each output, from the complexes marked here.
+	if (!onTheFlyObservables) { c->setSpeciesObsDirty(); return; }
+	for (unsigned int i = 0; i < speciesObservables.size(); i++) {
+		int matches = speciesObservables[i]->isObservable(c);
+		if (matches > 0) speciesObservables[i]->add(matches);
+	}
+}
+
+void System::removeComplexFromSpeciesObservables(Complex *c) {
+	if (!useComplex || c == NULL) return;
+	if (!onTheFlyObservables) { c->setSpeciesObsDirty(); return; }
+	for (unsigned int i = 0; i < speciesObservables.size(); i++) {
+		int matches = speciesObservables[i]->isObservable(c);
+		if (matches > 0) speciesObservables[i]->subtract(matches);
+	}
+}
+
+bool System::replenishFixedSpeciesInFiring() {
 	bool updated = false;
 	for (unsigned int i = 0; i < allMoleculeTypes.size(); i++) {
 		MoleculeType *mt = allMoleculeTypes[i];
@@ -2217,13 +2270,14 @@ void System::replenishFixedSpecies() {
 					}
 				}
 				mt->addMoleculeToRunningSystem(fresh);
-				if (onTheFlyObservables && isUsingComplex() && !speciesObservables.empty()) {
-					Complex *complex = fresh->getComplex();
-					if (complex != nullptr && complex->isAlive()) {
-						for (Observable *obs : speciesObservables) {
-							int m = obs->isObservable(complex);
-							if (m > 0) obs->add(m);
-						}
+				// a free molecule is a complex of its own (#178: guard with useComplex)
+				if (useComplex) addComplexToSpeciesObservables(fresh->getComplex());
+				// Initialize species-scope Type-I local functions on the new molecule (#175).
+				for (int f = 0; f < mt->getNumOfTypeIFunctions(); f++) {
+					LocalFunction *lf = mt->getTypeILocalFunction(f);
+					if (lf != 0 && lf->getEvaluateComplexScope()) {
+						if (useComplex) lf->evaluateOn(fresh->getComplex());
+						else lf->evaluateOn(fresh, LocalFunction::SPECIES);
 					}
 				}
 				updated = true;
@@ -2236,15 +2290,7 @@ void System::replenishFixedSpecies() {
 				for (int j = mt->getMoleculeCount() - 1; j >= 0; j--) {
 					Molecule *excess = mt->getMolecule(j);
 					if (matchesSpec(excess)) {
-						if (onTheFlyObservables && isUsingComplex() && !speciesObservables.empty()) {
-							Complex *complex = excess->getComplex();
-							if (complex != nullptr && complex->isAlive()) {
-								for (Observable *obs : speciesObservables) {
-									int m = obs->isObservable(complex);
-									if (m > 0) obs->subtract(m);
-								}
-							}
-						}
+						if (useComplex) removeComplexFromSpeciesObservables(excess->getComplex());
 						mt->removeMoleculeFromRunningSystem(excess);
 						removed = true;
 						updated = true;
@@ -2259,6 +2305,17 @@ void System::replenishFixedSpecies() {
 
 	if (updated) {
 		invalidatePendingEvent();
+	}
+	return updated;
+}
+
+void System::replenishFixedSpecies() {
+	bool startedHold = !deferringFiringPropensityUpdates;
+	if (startedHold) beginDeferredFiringPropensityUpdates();
+	bool updated = replenishFixedSpeciesInFiring();
+	if (startedHold) endDeferredFiringPropensityUpdates();
+
+	if (updated) {
 		// Replenishment updates observables, so system-observable-dependent
 		// local functions must be refreshed before propensities are rebuilt.
 		refreshDirtyGlobalLocalFunctions();
@@ -2496,6 +2553,8 @@ void System::addConcentration(const string& speciesPattern, int count) {
 			break;
 		}
 	}
+	bool startedHold = !deferringFiringPropensityUpdates;
+	if (startedHold) beginDeferredFiringPropensityUpdates();
 	if (anyPopulation) {
 		if (parsedMols.size() != 1 || !bondPairs.empty()) {
 			throw std::invalid_argument(
@@ -2605,15 +2664,25 @@ void System::addConcentration(const string& speciesPattern, int count) {
 				for (Molecule *mol : created) {
 					Complex *c = mol->getComplex();
 					if (c != nullptr && c->isAlive() && seenComplexes.insert(c).second) {
-						for (Observable *obs : speciesObservables) {
-							int m = obs->isObservable(c);
-							if (m > 0) obs->add(m);
-						}
+						addComplexToSpeciesObservables(c);
+					}
+				}
+			}
+			// Initialize species-scope Type-I local functions on the new molecules (#175).
+			for (size_t mi = 0; mi < parsedMols.size(); ++mi) {
+				MoleculeType *cmt = parsedMols[mi].mt;
+				Molecule *mol = created[mi];
+				for (int f = 0; f < cmt->getNumOfTypeIFunctions(); ++f) {
+					LocalFunction *lf = cmt->getTypeILocalFunction(f);
+					if (lf != 0 && lf->getEvaluateComplexScope()) {
+						if (useComplex) lf->evaluateOn(mol->getComplex());
+						else lf->evaluateOn(mol, LocalFunction::SPECIES);
 					}
 				}
 			}
 		}
 	}
+	if (startedHold) endDeferredFiringPropensityUpdates();
 	invalidatePendingEvent();
 	refreshDirtyGlobalLocalFunctions();
 	recompute_A_tot();
@@ -3260,12 +3329,20 @@ void System::evaluateAllLocalFunctions() {
 				//cout<<"in evaluate all local functions"<<endl;
 				mol->traverseBondedNeighborhood(molList,ReactionClass::NO_LIMIT);
 
-				//Evaluate all local functions on this complex
-				for(unsigned int l=0; l<localFunctions.size(); l++) {
-						//cout<<"--------------Evaluating local function on species..."<<endl;
+				//Evaluate all local functions on this complex (#176)
+				unsigned int n_lfuncs = localFunctions.size();
+				for(unsigned int l=0; l<n_lfuncs; l++) {
+					if (localFunctions.at(l)->getEvaluateComplexScope()) {
+						// Read with species scope: one evaluation sets the value
+						// on every molecule of the complex that keeps it.
 						localFunctions.at(l)->evaluateOn(mol,LocalFunction::SPECIES);
-						//cout<<"     value of function: "<<val<<endl;
-
+					} else {
+						// Read with molecule scope only: evaluate on every
+						// molecule of the complex so none keep stale rates.
+						for(molListIter=molList.begin(); molListIter!=molList.end(); molListIter++) {
+							localFunctions.at(l)->evaluateOn(*molListIter,LocalFunction::MOLECULE);
+						}
+					}
 				}
 
 				//Let those molecules know they've been visited

@@ -504,7 +504,9 @@ namespace NFcore {
 				string getParamName(int index) const { return paramNames[index]; }
 				const string& getOriginalExpression() const { return originalExpression; }
 
-				void addTypeIMoleculeDependency(MoleculeType *mt);
+				/* argScope[a] is the scope (LocalFunction::SPECIES or MOLECULE) the
+				 * rule reads argument a with. */
+				void addTypeIMoleculeDependency(MoleculeType *mt, const int *argScope = nullptr);
 				bool hasTimeDependentLocalFunction() const;
 
 				// AS-2021

@@ -456,6 +456,9 @@ MoleculesObservable::MoleculesObservable(string name, TemplateMolecule *tm) :
 	this->quantity = nullptr;
 	this->hasStoichiometricConstraints = false;
 
+	this->matchOnce = nullptr;
+	this->hasMatchOncePattern = false;
+
 	this->type=Observable::MOLECULES;
 }
 MoleculesObservable::MoleculesObservable(string name, vector <TemplateMolecule *> &tmList) :
@@ -470,6 +473,9 @@ MoleculesObservable::MoleculesObservable(string name, vector <TemplateMolecule *
 	this->relation = nullptr;
 	this->quantity = nullptr;
 	this->hasStoichiometricConstraints = false;
+
+	this->matchOnce = nullptr;
+	this->hasMatchOncePattern = false;
 
 	this->type=Observable::MOLECULES;
 
@@ -503,6 +509,9 @@ MoleculesObservable::MoleculesObservable(string name, vector <TemplateMolecule *
 	relation = new int [n_templates];
 	quantity = new int [n_templates];
 	hasStoichiometricConstraints = false;
+
+	matchOnce = nullptr;
+	hasMatchOncePattern = false;
 
 	for(int t=0; t<n_templates; t++) {
 		if(stochRelation.at(t).empty()) {
@@ -552,6 +561,32 @@ MoleculesObservable::~MoleculesObservable()
 {
 	if(relation) delete [] relation;
 	if(quantity) delete [] quantity;
+	if(matchOnce) delete [] matchOnce;
+}
+
+void MoleculesObservable::setMatchOnce(const vector <bool> &matchOncePerTemplate)
+{
+	if(matchOnce) delete [] matchOnce;
+	matchOnce = new bool [n_templates];
+	hasMatchOncePattern = false;
+	for(int t=0; t<n_templates; t++) {
+		matchOnce[t] = (t < (int)matchOncePerTemplate.size()) && matchOncePerTemplate.at(t);
+		if(matchOnce[t]) hasMatchOncePattern = true;
+	}
+}
+
+int MoleculesObservable::countMatches(const list <Molecule *> &members) const
+{
+	int total = 0;
+	for(int t=0; t<n_templates; t++) {
+		for(auto molIter=members.begin(); molIter!=members.end(); molIter++) {
+			if ( templateMolecules[t]->compare(*molIter) ) {
+				total += (*molIter)->getPopulation();
+				if(matchOnce && matchOnce[t]) break;
+			}
+		}
+	}
+	return total;
 }
 
 
@@ -585,6 +620,7 @@ Observable * MoleculesObservable::clone() {
 			stochQuantity.push_back(quantity[t]);
 		}
 		auto *cloned = new MoleculesObservable(obsName+"_clone", tmList, stochRelation, stochQuantity);
+		if(matchOnce) cloned->setMatchOnce(vector <bool> (matchOnce, matchOnce+n_templates));
 		cloned->setTermGroupIds(termGroupIds);
 		cloned->setCountUnique(countUnique);
 		cloned->setTemplateAutomorphisms(templateAutomorphisms);
@@ -594,6 +630,7 @@ Observable * MoleculesObservable::clone() {
 	}
 
 	auto *cloned = new MoleculesObservable(obsName+"_clone",tmList);
+	if(matchOnce) cloned->setMatchOnce(vector <bool> (matchOnce, matchOnce+n_templates));
 	cloned->setTermGroupIds(termGroupIds);
 	cloned->setCountUnique(countUnique);
 	cloned->setTemplateAutomorphisms(templateAutomorphisms);
@@ -604,6 +641,7 @@ Observable * MoleculesObservable::clone() {
 
 bool MoleculesObservable::usesComplexTracking() const
 {
+	if (hasMatchOncePattern) return true;
 	if (hasSpeciesCompartmentConstraints()) return true;
 	if (!countUnique) return false;
 	for (int aut : templateAutomorphisms) {
@@ -687,6 +725,9 @@ int MoleculesObservable::isObservableMembers(const list<Molecule *> &members) co
 {
 	const bool hasSpComps = hasSpeciesCompartmentConstraints();
 	const bool hasAuts = countUnique && (static_cast<int>(templateAutomorphisms.size()) == n_templates);
+	if (hasMatchOncePattern && !hasAuts && !hasSpComps) {
+		return countMatches(members);
+	}
 	if (!hasStoichiometricConstraints && !hasAuts && !hasSpComps) {
 		int total = 0;
 		for (auto molIter = members.begin(); molIter != members.end(); ++molIter) {

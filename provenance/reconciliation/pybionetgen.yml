@@ -3,7 +3,7 @@
   "schema_version": 1,
   "source": "pybionetgen",
   "represented_revision": "43b09a5346402986d48b1defba5eaec0ae2f7802",
-  "cutoff_revision": "28bf351a9bbfc197e19487c26dedda683716bb64",
+  "cutoff_revision": "cbfa145819765a9eb758bc4086576951d9a2e16b",
   "owner": "akutuva21",
   "entries": [
     {
@@ -25,6 +25,56 @@
       "tests": [],
       "reviewer": "Codex technical reconciliation; maintainer review pending",
       "rationale": "Release merge/versioning is specific to the PyBioNetGen repository; the material dependency declaration from the release is reconciled in the preceding entry."
+    },
+    {
+      "source_revision": "28c76444051b442ae80dbe5c6af41abce890603f",
+      "capability": "Stop evaluating model-file parameter expressions as Python (#118)",
+      "classification": "incorporated-equivalently",
+      "bng3_reference": "python/bionetgen/core/utils/safe_expr.py; python/bionetgen/modelapi/blocks.py; python/bionetgen/network/blocks.py",
+      "tests": [
+        "tests/python/test_safe_expr.py::test_xml_parameter_expression_is_not_executed",
+        "tests/python/test_safe_expr.py::test_import_payload_is_not_executed",
+        "tests/python/test_safe_expr.py::test_fold_numeric_arithmetic",
+        "tests/python/test_safe_expr.py::test_unsafe_or_non_arithmetic_is_left_as_text"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3's ModelBlock/ParameterBlock/NetworkParameterBlock never invoke sympy.sympify/eval on model-file parameter strings, and bionetgen.core.utils.safe_expr (fold_numeric, is_safe_expression) is ported for PyBioNetGen API parity."
+    },
+    {
+      "source_revision": "bb14deb1f1eebc4645e0cb5e5aa11e4152178503",
+      "capability": "CI: test Python 3.10-3.13; drop 3.8 and 3.9",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/pybionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Upstream PyBioNetGen GitHub Actions CI matrix update only; BNG3 maintains its own CI matrix."
+    },
+    {
+      "source_revision": "2fdc33dac01f771345c5986200dbf0e66de7146d",
+      "capability": "Merge pull request #120 from RuleWorld/ci/python-matrix-3.10-3.13",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/pybionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #120; parent commit is classified individually."
+    },
+    {
+      "source_revision": "64e280075463047b767901ef9e5312a12bc27baf",
+      "capability": "Merge branch 'main' into fix/118-no-eval-of-parameter-expressions",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/pybionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Branch sync merge commit; material change is classified under 28c76444."
+    },
+    {
+      "source_revision": "cbfa145819765a9eb758bc4086576951d9a2e16b",
+      "capability": "Merge pull request #119 from RuleWorld/fix/118-no-eval-of-parameter-expressions",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/pybionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #119; parent commits are classified individually."
     }
   ]
 }

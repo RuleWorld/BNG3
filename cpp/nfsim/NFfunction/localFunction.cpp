@@ -583,8 +583,8 @@ double LocalFunction::evaluateOn(Molecule *m, const list <Molecule *> &members) 
 	for(unsigned int i=0; i<n_varRefs; i++) {
 		if(varLocalObservables[i]==0) continue;
 		if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-			if (varLocalObservables[i]->usesComplexTracking()) {
-				auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+			auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+			if (molObs->usesComplexTracking() || molObs->countsPerComplex()) {
 				varLocalObservables[i]->straightAdd(molObs->isObservableMembers(members));
 			} else {
 				for(list<Molecule *>::const_iterator memberIter=members.begin();
@@ -645,8 +645,8 @@ double LocalFunction::evaluateOn(Complex *c) {
 	for(unsigned int i=0; i<n_varRefs; i++) {
 		if(varLocalObservables[i]==0) continue;
 		if(varLocalObservables[i]->getType()==Observable::MOLECULES) {
-			if (varLocalObservables[i]->usesComplexTracking()) {
-				auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+			auto *molObs = static_cast<MoleculesObservable *>(varLocalObservables[i]);
+			if (molObs->usesComplexTracking() || molObs->countsPerComplex()) {
 				varLocalObservables[i]->straightAdd(molObs->isObservableMembers(c->complexMembers));
 			} else {
 				for ( molIter = (c->complexMembers).begin(); molIter!=(c->complexMembers).end(); ++molIter) {

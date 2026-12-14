@@ -687,16 +687,22 @@ void CompositeFunction::printDetails(System *s) {
 
 
 
-void CompositeFunction::addTypeIMoleculeDependency(MoleculeType *mt) {
+void CompositeFunction::addTypeIMoleculeDependency(MoleculeType *mt, const int *argScope) {
 
 	for(int i=0; i<n_lfs; i++) {
 		// add typeI dependency, which means this local function influences
 		//  the propensity of some DOR reaction for which mt is the head template molecule.
 		lfs[i]->addTypeIMoleculeDependency(mt);
 	}
-	for (int i = 0; i < n_refLfs; ++i) {
-		if (refLfScopes[i] == LocalFunction::SPECIES) {
-			lfs[refLfInds[i]]->setEvaluateComplexScope(true);
+	// enable complex-scoped evaluation for each local function that is read
+	// with species scope.  refLfScopes[r] is the index of the argument that
+	// reference r reads, not a scope, and r is not an index into lfs.
+	for(int r=0; r<n_refLfs; r++) {
+		const bool isSpeciesScope = (argScope != nullptr)
+			? (argScope[refLfScopes[r]] == LocalFunction::SPECIES)
+			: (refLfScopes[r] == LocalFunction::SPECIES);
+		if (isSpeciesScope) {
+			lfs[refLfInds[r]]->setEvaluateComplexScope(true);
 		}
 	}
 	if (counterRefLfIndex >= 0 && counterRefLfIndex < n_lfs) {
@@ -704,7 +710,7 @@ void CompositeFunction::addTypeIMoleculeDependency(MoleculeType *mt) {
 	}
 	for (const auto &ref : refCfs) {
 		if (ref.cf != nullptr) {
-			ref.cf->addTypeIMoleculeDependency(mt);
+			ref.cf->addTypeIMoleculeDependency(mt, argScope);
 		}
 	}
 }

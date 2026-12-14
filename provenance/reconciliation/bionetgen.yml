@@ -3,7 +3,7 @@
   "schema_version": 1,
   "source": "bionetgen",
   "represented_revision": "e0a5c6d9e6c4730f66102e48d0d0a598337083e7",
-  "cutoff_revision": "68afd078d30585e5ea025a04c5f67bf0231dfbea",
+  "cutoff_revision": "a2770c3af8d249fec2ba0b4c99012c2049e8646b",
   "owner": "akutuva21",
   "entries": [
     {
@@ -290,7 +290,7 @@
         "tests/validation/test_reconciliation_bng2.py::test_native_arrhenius_normalization_separates_net_rounding"
       ],
       "reviewer": "Codex technical reconciliation; maintainer review pending",
-      "rationale": "The retained Perl check compares the complete generated network for the pinned energy_example1 model after staging network generation and removing the version metadata check from both inputs. It covers the shared normalization variable on this route (bngl.arrhenius). The corresponding pytest case is shared-arrhenius-normalization. The native check compares all unscaled network rates and verifies both serialized compartment conversion coefficients against the source formula at each writer’s declared precision.",
+      "rationale": "The retained Perl check compares the complete generated network for the pinned energy_example1 model after staging network generation and removing the version metadata check from both inputs. It covers the shared normalization variable on this route (bngl.arrhenius). The corresponding pytest case is shared-arrhenius-normalization. The native check compares all unscaled network rates and verifies both serialized compartment conversion coefficients against the source formula at each writer\u2019s declared precision.",
       "issue": "#340"
     },
     {
@@ -610,7 +610,7 @@
     {
       "source_revision": "3358e6915cf6f0f1c3ef95d50a9935d051315481",
       "capability": "Fix #365: anchor '=' removal in Function::readString",
-      "classification": "already-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/parser/BNGParser.g4; legacy/perl/Perl2/Function.pm",
       "tests": [
         "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
@@ -622,7 +622,7 @@
     {
       "source_revision": "32e9ee92f80e7e0f0ef21d9a43b9467b3e8c7f87",
       "capability": "Fix #368: reject product state wildcard '~?' without matching reactant '~?'",
-      "classification": "implemented-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/core/BNGcore.hpp; cpp/core/Node.cpp; cpp/parser/PatternGraphBuilder.cpp; cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm",
       "tests": [
         "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
@@ -634,7 +634,7 @@
     {
       "source_revision": "c6886e1b276fc517dec6dc4b0fa5db095b955dc8",
       "capability": "Fix #369: reject unmapped components on mapped product molecules",
-      "classification": "implemented-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm",
       "tests": [
         "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
@@ -655,7 +655,7 @@
     {
       "source_revision": "3e8527809864f290f0109e796186e8627e05b08f",
       "capability": "Fix #367: use a portable generator for run_network's SSA random numbers",
-      "classification": "already-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/engine/OdeIntegrator.cpp; cpp/engine/PsaSimulator.cpp; cpp/engine/PlaSimulator.cpp",
       "tests": [],
       "reviewer": "Antigravity technical reconciliation",
@@ -665,7 +665,7 @@
     {
       "source_revision": "c06311b7129c7566267b8e8a4b198b97195a30ea",
       "capability": "Fix #366: refresh tfun values wherever run_network evaluates functions",
-      "classification": "already-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/engine/OdeIntegrator.cpp; cpp/engine/PsaSimulator.cpp; cpp/compile/CompiledRateLaw.cpp",
       "tests": [],
       "reviewer": "Antigravity technical reconciliation",
@@ -675,7 +675,7 @@
     {
       "source_revision": "47170e0dc3725fd1974183146761fd1f68e75832",
       "capability": "Write a function used as a tfun index before the function that reads it",
-      "classification": "implemented-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/io/NetWriter.cpp; legacy/perl/Perl2/Expression.pm",
       "tests": [
         "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
@@ -687,7 +687,7 @@
     {
       "source_revision": "659ebbbef496ef230c0ca3f0a25cd33f59f4f951",
       "capability": "Name PSA in the time-indexed tfun error; forward-reference only named tfun indexes",
-      "classification": "implemented-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/io/NetWriter.cpp; legacy/perl/Perl2/Expression.pm",
       "tests": [
         "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
@@ -717,7 +717,7 @@
     {
       "source_revision": "3047f83f7e9a4850cba8046e4bfe3fd49616e429",
       "capability": "Fix #373: preserve network.time_pointer across init_network()",
-      "classification": "already-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/engine/OdeIntegrator.cpp",
       "tests": [],
       "reviewer": "Antigravity technical reconciliation",
@@ -759,7 +759,7 @@
     {
       "source_revision": "19de43ac6d7bab0e54b98b59895d227083a50cba",
       "capability": "Fix #344: reclassify forward-referenced parameters in ParamList::check()",
-      "classification": "already-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/ast/ParameterList.cpp; legacy/perl/Perl2/ParamList.pm",
       "tests": [
         "tests/cpp/test_reaction_rule_expansion.cpp::BNG2 upstream sync (#344, #365, #366, #368, #369)"
@@ -781,7 +781,7 @@
     {
       "source_revision": "b0ed4ec3b1e05d6f8c48bed3f5e680132a970dff",
       "capability": "Fix #214: verify product automorphisms directly in O(|V|+|E|) time",
-      "classification": "already-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm; legacy/perl/Perl2/SpeciesGraph.pm",
       "tests": [],
       "reviewer": "Antigravity technical reconciliation",
@@ -791,7 +791,7 @@
     {
       "source_revision": "a3a471f22a77be78b8090b6b04d70c28ad01b675",
       "capability": "Fix #232: warn when multi-reactant rules have incompatible compartments",
-      "classification": "already-in-bng3",
+      "classification": "incorporated-equivalently",
       "bng3_reference": "cpp/ast/ReactionRule.cpp; legacy/perl/Perl2/RxnRule.pm",
       "tests": [],
       "reviewer": "Antigravity technical reconciliation",
@@ -844,6 +844,69 @@
       "tests": [],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "Merge commit recording PR #375; parent commits are classified individually."
+    },
+    {
+      "source_revision": "c52ef9e2bd2d805c6002f5c0d40f55774040f98f",
+      "capability": "Bind local function arguments in child scope without parent collision (#376)",
+      "classification": "incorporated-equivalently",
+      "bng3_reference": "cpp/ast/ModelFunctionEvaluator.hpp; cpp/io/NetWriter.cpp; legacy/perl/Perl2/Function.pm; legacy/perl/Perl2/ParamList.pm",
+      "tests": [
+        "tests/python/test_bionetgen_upstream_sync_2026_12_14.py::test_local_function_argument_shadowing_and_swap_issue_376"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3's native evaluator creates fresh child argument environments evaluated in caller scope so formal arguments shadow outer names without collision; the Perl2 fix is also mirrored in legacy/perl/Perl2/{Function.pm,ParamList.pm}."
+    },
+    {
+      "source_revision": "4cda8e7486e27a0bfb79da07838b82bf1e3b6453",
+      "capability": "Evaluate logical && to 1 instead of last truthy operand (#377)",
+      "classification": "incorporated-equivalently",
+      "bng3_reference": "cpp/ast/Expression.cpp; legacy/perl/Perl2/Expression.pm",
+      "tests": [
+        "tests/python/test_bionetgen_upstream_sync_2026_12_14.py::test_logical_and_evaluates_to_one_issue_377"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3's Expression::evaluateWithFunctions already evaluates logical && to 1.0/0.0; the Perl2 fix is also mirrored in legacy/perl/Perl2/Expression.pm."
+    },
+    {
+      "source_revision": "56335f148ba233cb01324c4bf9887bb73c519b22",
+      "capability": "Normalize sample_times with t_end and check NFsim exit status in simulate_nf (#378)",
+      "classification": "incorporated-equivalently",
+      "bng3_reference": "cpp/actions/ActionDispatch.cpp; legacy/perl/Perl2/BNGAction.pm",
+      "tests": [
+        "tests/python/test_bionetgen_upstream_sync_2026_12_14.py::test_simulate_nf_sample_times_with_equal_t_end_issue_378",
+        "tests/python/test_bionetgen_upstream_sync_2026_12_14.py::test_perl2_prepare_nfsim_sample_times_issue_378"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3's ActionDispatch validates sample_times within [t_start, t_end] without duplicating t_end and propagates embedded NFsim errors as exceptions; _prepare_nfsim_sample_times and exit-status checks are also mirrored in legacy/perl/Perl2/BNGAction.pm."
+    },
+    {
+      "source_revision": "9f679cc01f4e484969e740c0407873ab1b7af7a4",
+      "capability": "Merge pull request #379 from RuleWorld/fix/376-377-378-perl-fixes",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #379; parent commits are classified individually."
+    },
+    {
+      "source_revision": "be35b3d055a20de788710f12e4f594acabdad9c7",
+      "capability": "Require whitespace before parameter value in non-assignment form (#380)",
+      "classification": "incorporated-equivalently",
+      "bng3_reference": "cpp/parser/BNGAstVisitor.cpp; legacy/perl/Perl2/ParamList.pm",
+      "tests": [
+        "tests/python/test_bionetgen_upstream_sync_2026_12_14.py::test_valueless_parameter_declaration_rejected_issue_380"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNGAstVisitor::visitParameter_def now rejects parameter declarations missing a value expression instead of silently ignoring them, and legacy/perl/Perl2/ParamList.pm mirrors the upstream whitespace requirement."
+    },
+    {
+      "source_revision": "a2770c3af8d249fec2ba0b4c99012c2049e8646b",
+      "capability": "Merge pull request #381 from RuleWorld/fix/380-param-missing-value",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/bionetgen.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #381; parent commit is classified individually."
     }
   ]
 }
