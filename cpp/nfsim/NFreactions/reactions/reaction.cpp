@@ -676,9 +676,8 @@ double MMRxnClass::exactRuleMonkey_a()
 		return 0.0;
 	}
 	if (!std::isfinite(Km) || Km < 0.0 || !std::isfinite(kcat) || kcat < 0.0) {
-		cerr<<"Error: RuleMonkey mode refused invalid Michaelis-Menten parameters (kcat="
-		    <<kcat<<", Km="<<Km<<") for rxn '"<<name<<"'."<<endl;
-		exit(1);
+		throw std::domain_error(
+			"RuleMonkey mode refused invalid Michaelis-Menten parameters for rxn '" + name + "'");
 	}
 	if (Km == 0.0) {
 		sFree = (S > E) ? (S - E) : 0.0;
@@ -701,9 +700,10 @@ double MMRxnClass::update_a()
 	// baseRate=1 and never calls setBaseRate(), so baseRate carries the reaction
 	// center symmetry correction.  BNG emits symmetry_factor with an MM rate law
 	// whenever the substrate pattern has a non-trivial automorphism.
-	double S = (double)getCorrectedReactantCount(0) * this->baseRate;
+	const double rawS = (double)getCorrectedReactantCount(0);
+	double S = rawS * this->baseRate;
 	double E = (double)getCorrectedReactantCount(1);
-	if (n_reactants == 2 && !isPopulationType[0] && !isPopulationType[1] && S > 0.0 && E > 0.0) {
+	if (n_reactants == 2 && !isPopulationType[0] && !isPopulationType[1] && rawS > 0.0 && E > 0.0) {
 		const double validPairs = countValidTwoReactantPairs(
 			transformationSet, reactantLists[0], reactantLists[1],
 			countsOncePerComplex(0), countsOncePerComplex(1));
@@ -711,7 +711,7 @@ double MMRxnClass::update_a()
 			a = 0.0;
 			return a;
 		}
-		E = validPairs / S;
+		E = validPairs / rawS;
 	}
 	a = bng::ast::builtins::evaluateMichaelisMenten4(kcat, Km, S, E);
 	if (!std::isfinite(a) || a < 0.0) {
@@ -722,12 +722,6 @@ double MMRxnClass::update_a()
 	// concentration-based law, so the count propensity needs the same
 	// 1/product(remaining sizes) factor as Basic/Sat/Hill.
 	a *= volumeConversionFactor;
-	// The statistical factor of identical reactants is a property of the
-	// rule's reactants, not of the rate law's shape.  The reaction-center
-	// constructor folds it into the base rate for every rate law type, and
-	// canonical BNG2 writes it as a prefix on the rate law for every rate
-	// law type as well, so the saturating builtins have to carry it too.
-	a *= baseRate;
 	a *= siblingComplexScaleFactor();
 	return a;
 }
