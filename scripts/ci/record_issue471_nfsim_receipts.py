@@ -90,8 +90,8 @@ CLI_OPTION_PROBES: tuple[NfsimCliProbe, ...] = (
     NfsimCliProbe("nf.option.version", ("-version",), mode="stdout"),
     NfsimCliProbe("nf.option.logo", ("-logo",), mode="stdout"),
     NfsimCliProbe("nf.option.agentcell", ("-agentcell",), mode="stdout"),
-    NfsimCliProbe("nf.option.rm", ("-rm",), mode="stdout"),
-    NfsimCliProbe("nf.option.rulemonkey", ("-rulemonkey",), mode="stdout"),
+    NfsimCliProbe("nf.option.rm", ("-rm",)),
+    NfsimCliProbe("nf.option.rulemonkey", ("-rulemonkey",)),
     NfsimCliProbe("nf.option.test", ("-test",), mode="stdout"),
     NfsimCliProbe(
         "nf.option.walk", ("-walk", "-seed", "1"), mode="stdout", stdin_text="5\n"
