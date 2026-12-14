@@ -119,7 +119,7 @@ namespace NFcore
 			// check if two mappingsets point to any common molecules
 			static bool checkForCollisions( MappingSet * ms1, MappingSet * ms2 );
 			// check if two mappingsets map each transformation to the same
-			// molecule.  Tags (local-function references) are left out: they
+			// molecule.  Tags (local function references) are left out: they
 			// mark a molecule that a local function reads, and two matches that
 			// differ only in which molecule carries a tag are one match, as in
 			// BioNetGen.

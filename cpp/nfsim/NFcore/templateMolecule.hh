@@ -128,7 +128,7 @@ namespace NFcore
 		int getN_mapGenerators() const { return n_mapGenerators; }
 		MapGenerator * getMapGenerator(int i) const { return mapGenerators[i]; }
 		/* true if one of this template's map generators is for something the
-		   rule does to the molecule: not a tag (a local-function reference),
+		   rule does to the molecule: not a tag (a local function reference),
 		   and not context (a molecule the rule leaves as it is, see
 		   Transformation::isContext()) */
 		bool hasChangeMapGenerator() const;

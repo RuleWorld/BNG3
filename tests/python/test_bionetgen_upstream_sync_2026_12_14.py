@@ -137,10 +137,12 @@ simulate_nf({t_end=>2,sample_times=>[0,1,2],seed=>1})
 
 def test_perl2_prepare_nfsim_sample_times_issue_378():
     """Issue #378: mirrored legacy/perl/Perl2/BNGAction.pm normalizes sample_times."""
+    perl_lib = REPO / "legacy" / "perl" / "Perl2"
+    bng_action_text = (perl_lib / "BNGAction.pm").read_text(encoding="utf-8")
+    assert "sub _prepare_nfsim_sample_times" in bng_action_text
     perl = shutil.which("perl")
     if perl is None:
-        pytest.skip("perl not available")
-    perl_lib = REPO / "legacy" / "perl" / "Perl2"
+        return
     script = (
         "use strict; use warnings; use BNGModel; "
         "my ($te, $rel, $err) = BNGModel::_prepare_nfsim_sample_times([0, 1, 2, 3, 2], 0, 2); "

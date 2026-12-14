@@ -37,7 +37,7 @@ namespace NFcore
 			 */
 			/*!
 			   What the Mapping is for: a change the rule makes (or the reactant
-			   it counts), a tag (TAG, a local-function reference such as B%x,
+			   it counts), a tag (TAG, a local function reference such as B%x,
 			   which marks the molecule a local function reads), or a molecule
 			   the rule leaves as it is (CONTEXT, see
 			   Transformation::isContext()).
