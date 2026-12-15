@@ -117,3 +117,82 @@ simulate_rm({t_end=>5,n_steps=>5,seed=>3})
     # Fixed $A(a,b) must stay clamped at 50 while self-bonded A(a!1,b!1) accumulates
     assert float(res[0]["A_open"][-1]) == pytest.approx(50.0)
     assert float(res[0]["A_closed"][-1]) > 0.0
+
+
+def test_rulemonkey_compartment_scaling_parity_with_nfcore(tmp_path):
+    """RuleMonkey preserves 1/V scaling for dynamic adjacent-membrane binding and compartmental MM."""
+    binding_bngl = """
+begin model
+begin parameters
+    kf 1.0
+end parameters
+begin compartments
+    EC 3 1000
+    PM 2 1 EC
+end compartments
+begin molecule types
+    A(b)
+    B(a)
+end molecule types
+begin seed species
+    A(b)@EC 100
+    B(a)@EC 100
+end seed species
+begin observables
+    Molecules AB A(b!1).B(a!1)
+end observables
+begin reaction rules
+    A(b)@EC + B(a)@EC -> A(b!1).B(a!1)@EC kf
+end reaction rules
+end model
+"""
+    rm_bind = _run_bngl(
+        tmp_path,
+        "rm_comp_bind",
+        binding_bngl + "simulate_rm({t_end=>0.1,n_steps=>5,seed=>42})\n",
+    )
+    nf_bind = _run_bngl(
+        tmp_path,
+        "nf_comp_bind",
+        binding_bngl + "simulate_nf({t_end=>0.1,n_steps=>5,seed=>42})\n",
+    )
+    assert float(rm_bind[0]["AB"][-1]) == pytest.approx(float(nf_bind[0]["AB"][-1]))
+    assert float(rm_bind[0]["AB"][-1]) < 10.0
+
+    mm_bngl = """
+begin model
+begin parameters
+    kcat 1.0
+    Km 50.0
+end parameters
+begin compartments
+    cell 3 1000
+end compartments
+begin molecule types
+    S(p~0~1)
+    E()
+end molecule types
+begin seed species
+    @cell:S(p~0) 100
+    @cell:E() 100
+end seed species
+begin observables
+    Molecules S1 S(p~1)
+end observables
+begin reaction rules
+    @cell:S(p~0) + @cell:E() -> @cell:S(p~1) + @cell:E() MM(kcat, Km)
+end reaction rules
+end model
+"""
+    rm_mm = _run_bngl(
+        tmp_path,
+        "rm_comp_mm",
+        mm_bngl + "simulate_rm({t_end=>1.0,n_steps=>5,seed=>42})\n",
+    )
+    nf_mm = _run_bngl(
+        tmp_path,
+        "nf_comp_mm",
+        mm_bngl + "simulate_nf({t_end=>1.0,n_steps=>5,seed=>42})\n",
+    )
+    assert float(rm_mm[0]["S1"][-1]) == pytest.approx(float(nf_mm[0]["S1"][-1]))
+    assert float(rm_mm[0]["S1"][-1]) < 5.0

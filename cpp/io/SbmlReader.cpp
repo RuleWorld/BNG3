@@ -838,8 +838,10 @@ void flattenMultiplicativeFactors(
     }
 }
 
-std::string stripReactantFactors(
-    const std::string& expression, const std::vector<std::string>& reactants) {
+bool tryStripReactantFactors(
+    const std::string& expression,
+    const std::vector<std::string>& reactants,
+    std::string& strippedOut) {
     std::vector<std::string> factors;
     flattenMultiplicativeFactors(expression, factors);
     std::map<std::string, std::size_t> required;
@@ -874,8 +876,7 @@ std::string stripReactantFactors(
     }
     for (const auto& [reactant, count] : required) {
         if (count != 0) {
-            throw std::runtime_error(
-                "kinetic law does not expose mass-action factor for " + reactant);
+            return false;
         }
     }
     std::vector<std::string> remaining;
@@ -884,7 +885,8 @@ std::string stripReactantFactors(
             remaining.push_back(factor);
         }
     }
-    return remaining.empty() ? "1" : join(remaining, "*");
+    strippedOut = remaining.empty() ? "1" : join(remaining, "*");
+    return true;
 }
 
 void collectIdentifiers(const TiXmlElement* element, std::vector<std::string>& ids,
@@ -1720,6 +1722,7 @@ std::string lowerStructuredSpecies(
             }
             std::unordered_set<std::string> reactantIdSet(reactantIds.begin(), reactantIds.end());
             struct PostStripReactantSub {
+                std::string rawId;
                 std::string stripToken;
                 std::string groupId;
                 int speciesIndex = 0;
@@ -1750,7 +1753,7 @@ std::string lowerStructuredSpecies(
                                 replacement = sub.str();
                             }
                             postStripReactantSubs.push_back(PostStripReactantSub{
-                                emitId(mathId), groupId, spIt->second, std::move(replacement)});
+                                mathId, emitId(mathId), groupId, spIt->second, std::move(replacement)});
                         }
                         continue;
                     }
@@ -1779,9 +1782,28 @@ std::string lowerStructuredSpecies(
                         localParams.find(rId) == localParams.end() ? emitId(rId) : rId);
                 }
             }
-            auto expression = (absoluteFlux || totalRate)
-                ? mathExpression(math, 0, &idSubs)
-                : stripReactantFactors(mathExpression(math, 0, &idSubs), stripReactantIds);
+            std::string expression;
+            if (absoluteFlux || totalRate) {
+                expression = mathExpression(math, 0, &idSubs);
+            } else {
+                const auto rawExpr = mathExpression(math, 0, &idSubs);
+                if (!tryStripReactantFactors(rawExpr, stripReactantIds, expression)) {
+                    // Non-mass-action SBML kinetic law (e.g. Michaelis-Menten,
+                    // Hill, Sat, or piecewise extent flux): preserve exact SBML
+                    // flux semantics by lowering as an absolute-flux reaction.
+                    absoluteFlux = true;
+                    totalRate = true;
+                    if (!forceAbsoluteFlux) {
+                        absoluteFluxReactionIndices.insert(static_cast<std::size_t>(index));
+                    }
+                    for (const auto& sub : postStripReactantSubs) {
+                        referencedSpeciesGroups.emplace_back(sub.groupId, sub.speciesIndex);
+                        idSubs[sub.rawId] = sub.replacement;
+                    }
+                    postStripReactantSubs.clear();
+                    expression = mathExpression(math, 0, &idSubs);
+                }
+            }
             if (!absoluteFlux && !totalRate && !postStripReactantSubs.empty()) {
                 const auto isIdentChar = [](unsigned char c) {
                     return std::isalnum(c) != 0 || c == '_';

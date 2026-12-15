@@ -658,7 +658,7 @@ double FunctionalRxnClass::exactRuleMonkey_a()
 		return rate;
 	}
 
-	return rate * ruleMonkeyCombinationCount();
+	return rate * ruleMonkeyCombinationCount() * siblingComplexScaleFactor();
 }
 
 double MMRxnClass::exactRuleMonkey_a()
@@ -667,7 +667,8 @@ double MMRxnClass::exactRuleMonkey_a()
 	//   - Apply symmetry_factor to the transformed reactant count (usually S).
 	//   - Refuse negative or non-finite Km / kcat.
 	//   - Handle the Km == 0 removable singularity as kcat * min(S, E).
-	//   - Use the conjugate quadratic form when S - Km - E < 0.
+	//   - Apply reactant compartment conversion (volumeConversionFactor) and
+	//     siblingComplexScaleFactor(), matching MMRxnClass::update_a().
 	bool symOnEnzyme = contextCountsPerComplex[0] && !contextCountsPerComplex[1];
 	double S = (double)getCorrectedReactantCount(0) * (symOnEnzyme ? 1.0 : this->baseRate);
 	double E = (double)getCorrectedReactantCount(1) * (symOnEnzyme ? this->baseRate : 1.0);
@@ -679,15 +680,21 @@ double MMRxnClass::exactRuleMonkey_a()
 		throw std::domain_error(
 			"RuleMonkey mode refused invalid Michaelis-Menten parameters for rxn '" + name + "'");
 	}
+	double rate = 0.0;
 	if (Km == 0.0) {
 		sFree = (S > E) ? (S - E) : 0.0;
-		return kcat * std::min(S, E);
+		rate = kcat * std::min(S, E);
+	} else {
+		double b = S - Km - E;
+		double q = std::sqrt(b*b + 4.0*Km*S);
+		sFree = (b >= 0.0) ? (0.5 * (b + q)) : ((2.0 * Km * S) / (q - b));
+		rate = bng::ast::builtins::evaluateMichaelisMenten4(kcat, Km, S, E);
 	}
-	double b = S - Km - E;
-	double q = std::sqrt(b*b + 4.0*Km*S);
-	sFree = (b >= 0.0) ? (0.5 * (b + q)) : ((2.0 * Km * S) / (q - b));
-	if (Km + sFree <= 0.0) return 0.0;
-	return kcat * sFree * E / (Km + sFree);
+	rate *= volumeConversionFactor * siblingComplexScaleFactor();
+	if (!std::isfinite(rate) || rate < 0.0) {
+		return 0.0;
+	}
+	return rate;
 }
 
 double MMRxnClass::update_a()
@@ -1365,19 +1372,6 @@ double BasicRxnClass::ruleMonkeyCombinationCount() const
 	return validCombinations;
 }
 
-double BasicRxnClass::exactRuleMonkey_a()
-{
-	if(this->totalRateFlag) {
-		double exact_a = baseRate;
-		for(unsigned int i=0; i<n_reactants; i++) {
-			if(getCorrectedReactantCount(i)==0) exact_a = 0.0;
-		}
-		return exact_a;
-	}
-
-	return ruleMonkeyCombinationCount() * baseRate;
-}
-
 namespace {
 Compartment *speciesCompartmentOfMapping(MappingSet *ms)
 {
@@ -1435,6 +1429,91 @@ double bimolecularPairVolumeDenom(Compartment *c0, Compartment *c1, double npqu)
 	return (std::isfinite(vol) && vol > 0.0) ? vol : 0.0;
 }
 } // namespace
+
+double BasicRxnClass::exactRuleMonkey_a()
+{
+	if(this->totalRateFlag) {
+		double exact_a = baseRate;
+		if (exact_a > 0.0) {
+			if (n_reactants >= 2) {
+				if (!hasValidMultiReactantTuple(
+						transformationSet, reactantLists, n_reactants,
+						isPopulationType, identicalPopCountCorrection)) {
+					exact_a = 0.0;
+				}
+			} else {
+				for(unsigned int i=0; i<n_reactants; i++)
+					if(getCorrectedReactantCount(i)==0) exact_a = 0.0;
+			}
+		}
+		return exact_a;
+	}
+
+	if (dynamicCompartmentVolumeScaling && n_reactants == 2) {
+		const bool sameCompHomodimer = isRuleMonkeySameComponents();
+		struct CompCount {
+			Compartment *comp = nullptr;
+			double weight = 0.0;
+			std::unordered_map<Molecule *, int> molCounts;
+		};
+		std::vector<CompCount> counts0, counts1;
+		auto accumulateSlot = [&](unsigned int slot, std::vector<CompCount> &counts) {
+			ReactantList *rl = reactantLists[slot];
+			const int sz = rl->size();
+			for (int i = 0; i < sz; ++i) {
+				MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+				if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+				Molecule *mol = (ms->get(0) != nullptr) ? ms->get(0)->getMolecule() : nullptr;
+				Compartment *spComp = speciesCompartmentOfMapping(ms);
+				const double weight = isPopulationType[slot]
+					? static_cast<double>(mol != nullptr ? mol->getPopulation() : 0)
+					: 1.0;
+				CompCount *target = nullptr;
+				for (auto &entry : counts) {
+					if (entry.comp == spComp) {
+						target = &entry;
+						break;
+					}
+				}
+				if (target == nullptr) {
+					counts.push_back(CompCount{spComp, 0.0, {}});
+					target = &counts.back();
+				}
+				target->weight += weight;
+				if (sameCompHomodimer && mol != nullptr) {
+					target->molCounts[mol] += 1;
+				}
+			}
+		};
+		accumulateSlot(0, counts0);
+		accumulateSlot(1, counts1);
+		const double npqu = (system != nullptr) ? system->getNumberPerQuantityUnit() : 0.0;
+		double weightedPairs = 0.0;
+		for (const auto &e0 : counts0) {
+			for (const auto &e1 : counts1) {
+				const double denom = bimolecularPairVolumeDenom(e0.comp, e1.comp, npqu);
+				if (denom <= 0.0) continue;
+				double pairs = e0.weight * e1.weight;
+				if (sameCompHomodimer && e0.comp == e1.comp) {
+					double sameMolPairs = 0.0;
+					for (const auto &kv : e0.molCounts) {
+						auto it = e1.molCounts.find(kv.first);
+						if (it != e1.molCounts.end()) {
+							sameMolPairs += static_cast<double>(kv.second) * static_cast<double>(it->second);
+						}
+					}
+					pairs = std::max(0.0, pairs - sameMolPairs);
+				}
+				if (pairs > 0.0) {
+					weightedPairs += pairs / denom;
+				}
+			}
+		}
+		return weightedPairs * baseRate * siblingComplexScaleFactor();
+	}
+
+	return ruleMonkeyCombinationCount() * baseRate * siblingComplexScaleFactor();
+}
 
 double BasicRxnClass::update_a()
 {
@@ -1633,6 +1712,128 @@ void BasicRxnClass::printFullDetails() const
 void BasicRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
 {
 	NfsimRNG& rng = system->getMappingRNG();
+	if (dynamicCompartmentVolumeScaling && n_reactants == 2 && !this->totalRateFlag) {
+		const bool sameCompHomodimer = isRuleMonkeySameComponents();
+		struct SlotBucket {
+			Compartment *comp = nullptr;
+			std::vector<MappingSet *> items;
+			double totalWeight = 0.0;
+			std::unordered_map<Molecule *, int> molCounts;
+		};
+		std::vector<SlotBucket> buckets0, buckets1;
+		auto collectSlot = [&](unsigned int slot, std::vector<SlotBucket> &buckets) {
+			ReactantList *rl = reactantLists[slot];
+			const int sz = rl->size();
+			for (int i = 0; i < sz; ++i) {
+				MappingSet *ms = rl->getMappingSetByIndex(static_cast<unsigned int>(i));
+				if (ms == nullptr || ms->getNumOfMappings() == 0) continue;
+				Molecule *mol = (ms->get(0) != nullptr) ? ms->get(0)->getMolecule() : nullptr;
+				Compartment *spComp = speciesCompartmentOfMapping(ms);
+				const double weight = isPopulationType[slot]
+					? static_cast<double>(mol != nullptr ? mol->getPopulation() : 0)
+					: 1.0;
+				SlotBucket *target = nullptr;
+				for (auto &b : buckets) {
+					if (b.comp == spComp) { target = &b; break; }
+				}
+				if (target == nullptr) {
+					buckets.push_back(SlotBucket{spComp, {}, 0.0, {}});
+					target = &buckets.back();
+				}
+				target->items.push_back(ms);
+				target->totalWeight += weight;
+				if (sameCompHomodimer && mol != nullptr) {
+					target->molCounts[mol] += 1;
+				}
+			}
+		};
+		collectSlot(0, buckets0);
+		collectSlot(1, buckets1);
+		const double npqu = (system != nullptr) ? system->getNumberPerQuantityUnit() : 0.0;
+		struct CompPair {
+			std::size_t idx0;
+			std::size_t idx1;
+			double weight;
+		};
+		std::vector<CompPair> pairs;
+		double totalWeight = 0.0;
+		for (std::size_t i = 0; i < buckets0.size(); ++i) {
+			for (std::size_t j = 0; j < buckets1.size(); ++j) {
+				const double denom = bimolecularPairVolumeDenom(
+					buckets0[i].comp, buckets1[j].comp, npqu);
+				if (denom <= 0.0) continue;
+				double validPairs = buckets0[i].totalWeight * buckets1[j].totalWeight;
+				if (sameCompHomodimer && buckets0[i].comp == buckets1[j].comp) {
+					double sameMolPairs = 0.0;
+					for (const auto &kv : buckets0[i].molCounts) {
+						auto it = buckets1[j].molCounts.find(kv.first);
+						if (it != buckets1[j].molCounts.end()) {
+							sameMolPairs += static_cast<double>(kv.second) * static_cast<double>(it->second);
+						}
+					}
+					validPairs = std::max(0.0, validPairs - sameMolPairs);
+				}
+				const double w = validPairs / denom;
+				if (w > 0.0) {
+					pairs.push_back(CompPair{i, j, w});
+					totalWeight += w;
+				}
+			}
+		}
+		if (pairs.empty() || totalWeight <= 0.0) {
+			mappingSet[0] = nullptr;
+			mappingSet[1] = nullptr;
+			return;
+		}
+		const CompPair *chosen = &pairs.back();
+		if (pairs.size() > 1) {
+			const double target = rng.random(totalWeight);
+			double acc = 0.0;
+			for (const auto &p : pairs) {
+				acc += p.weight;
+				if (target <= acc) {
+					chosen = &p;
+					break;
+				}
+			}
+		}
+		auto pickFromBucket = [&](unsigned int slot, const SlotBucket &bucket) -> MappingSet * {
+			if (bucket.items.empty()) return nullptr;
+			if (isPopulationType[slot] && bucket.totalWeight > 0.0) {
+				const double target = rng.random(bucket.totalWeight);
+				double acc = 0.0;
+				MappingSet *sel = bucket.items.back();
+				for (MappingSet *cand : bucket.items) {
+					Molecule *mol = (cand->get(0) != nullptr) ? cand->get(0)->getMolecule() : nullptr;
+					acc += static_cast<double>(mol != nullptr ? mol->getPopulation() : 0);
+					if (target <= acc) {
+						sel = cand;
+						break;
+					}
+				}
+				return sel;
+			}
+			return bucket.items[static_cast<std::size_t>(rng.random_int(0, bucket.items.size()))];
+		};
+		const auto &b0 = buckets0[chosen->idx0];
+		const auto &b1 = buckets1[chosen->idx1];
+		if (sameCompHomodimer && b0.comp == b1.comp) {
+			for (int retry = 0; retry < kRuleMonkeyMaxDistinctRetries; ++retry) {
+				mappingSet[0] = pickFromBucket(0, b0);
+				mappingSet[1] = pickFromBucket(1, b1);
+				Molecule *m0 = (mappingSet[0] && mappingSet[0]->getNumOfMappings() > 0 && mappingSet[0]->get(0))
+				                   ? mappingSet[0]->get(0)->getMolecule() : 0;
+				Molecule *m1 = (mappingSet[1] && mappingSet[1]->getNumOfMappings() > 0 && mappingSet[1]->get(0))
+				                   ? mappingSet[1]->get(0)->getMolecule() : 0;
+				if (m0 != 0 && m1 != 0 && m0 != m1) return;
+			}
+			return;
+		}
+		mappingSet[0] = pickFromBucket(0, b0);
+		mappingSet[1] = pickFromBucket(1, b1);
+		return;
+	}
+
 	auto pickSlot = [&](unsigned int i) {
 		if (isPopulationType[i]) {
 			reactantLists[i]->pickRandomFromPopulation(mappingSet[i], rng);

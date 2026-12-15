@@ -783,10 +783,27 @@ def _native_sample_fast(
         if D > 1:
             other_idx = [j for j in range(D) if j != i]
             omegas[other_idx] = omega_comp
-        phi = 2.0 * math.pi * float(rng.random())
+        phis = 2.0 * math.pi * rng.random(D)
+        if D > 1:
+            # When D - 1 > max_comp forces complementary inputs to share a
+            # frequency, stratify their phases uniformly across [0, pi) around
+            # a shared random offset so shared-frequency columns never collapse
+            # into identical or negated copies (exact orthogonality for pairs).
+            freq_groups: dict[int, list[int]] = {}
+            for j in range(D):
+                if j != i:
+                    freq_groups.setdefault(int(omegas[j]), []).append(j)
+            for idxs in freq_groups.values():
+                if len(idxs) > 1:
+                    base_phi = 2.0 * math.pi * float(rng.random())
+                    step = math.pi / len(idxs)
+                    for k, j in enumerate(idxs):
+                        phis[j] = (base_phi + k * step) % (2.0 * math.pi)
         block = np.empty((N, D), dtype=float)
         for j in range(D):
-            block[:, j] = 0.5 + (1.0 / math.pi) * np.arcsin(np.sin(omegas[j] * s + phi))
+            block[:, j] = 0.5 + (1.0 / math.pi) * np.arcsin(
+                np.sin(omegas[j] * s + phis[j])
+            )
         U[i * N : (i + 1) * N] = block
     np.clip(U, 0.0, 1.0, out=U)
     return U, omega_i, M_eff
@@ -1557,7 +1574,22 @@ def _extract_sim_outputs(
     summary: Union[str, Callable[[np.ndarray, np.ndarray], float]],
 ) -> np.ndarray:
     times = np.asarray(sim_result.time, dtype=float)
+    if times.size == 0:
+        raise RuntimeError("Simulation returned no timepoints")
     if timepoints is not None:
+        t_min = float(times[0])
+        t_max = float(times[-1])
+        req_lo = float(timepoints[0])
+        req_hi = float(timepoints[-1])
+        tol_lo = 1e-9 * max(1.0, abs(req_lo)) + 1e-12
+        tol_hi = 1e-9 * max(1.0, abs(req_hi)) + 1e-12
+        if req_lo < t_min - tol_lo or req_hi > t_max + tol_hi:
+            raise RuntimeError(
+                f"Simulation stopped early at t={t_max:g} (observed span "
+                f"[{t_min:g}, {t_max:g}]), before reaching requested GSA "
+                f"timepoints [{req_lo:g}, {req_hi:g}]"
+            )
+        clamped_tp = np.clip(timepoints, t_min, t_max)
         out = np.empty((len(output_names), len(timepoints)), dtype=float)
         for o_idx, name in enumerate(output_names):
             vals = np.asarray(sim_result.observables[name], dtype=float)
@@ -1566,7 +1598,9 @@ def _extract_sim_outputs(
             ):
                 out[o_idx] = vals
             else:
-                out[o_idx] = np.interp(timepoints, times, vals)
+                out[o_idx] = np.interp(
+                    clamped_tp, times, vals, left=np.nan, right=np.nan
+                )
         return out
 
     out = np.empty((len(output_names), 1), dtype=float)

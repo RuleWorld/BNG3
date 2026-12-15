@@ -4057,6 +4057,7 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             !model.compartments().empty()) {
             if (directionNeedsDynamicCompartmentVolume(model, direction, system)) {
                 if (reaction->getRxnType() == NFcore::ReactionClass::BASIC_RXN &&
+                    !reaction->isNonlinearRateLaw() &&
                     direction.reactantPatterns.size() == 2) {
                     reaction->setDynamicCompartmentVolumeScaling(true);
                     system.setUsingComplex(true);
@@ -4646,6 +4647,7 @@ bool lowerDirection(const CompiledModel& model,
                !model.compartments().empty()) {
         if (directionNeedsDynamicCompartmentVolume(model, direction, system)) {
             if (reaction->getRxnType() == NFcore::ReactionClass::BASIC_RXN &&
+                !reaction->isNonlinearRateLaw() &&
                 direction.reactantPatterns.size() == 2) {
                 reaction->setDynamicCompartmentVolumeScaling(true);
                 system.setUsingComplex(true);

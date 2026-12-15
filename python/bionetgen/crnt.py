@@ -1090,6 +1090,8 @@ class CRNTEligibility:
     warnings: Tuple[str, ...]
     dynamical_claims_valid: bool
     delay_mass_action_eligible: bool = False
+    all_positive_rates: bool = True
+    non_positive_rate_reactions: Tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1097,6 +1099,8 @@ class CRNTEligibility:
             "is_pruned": self.is_pruned,
             "all_mass_action": self.all_mass_action,
             "non_mass_action_reactions": list(self.non_mass_action_reactions),
+            "all_positive_rates": self.all_positive_rates,
+            "non_positive_rate_reactions": list(self.non_positive_rate_reactions),
             "has_delays": self.has_delays,
             "has_events": self.has_events,
             "warnings": list(self.warnings),
@@ -1145,12 +1149,59 @@ class CRNTLeanNetworkPayload:
         }
 
 
-def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
+def _evaluate_mass_action_effective_rates(
+    model: "BioNetGenModel",
+    *,
+    include_constant_species: bool = False,
+) -> Optional[Tuple[List[float], List[float]]]:
+    """Return ``(rate_constants, initial_state)`` from the compiled ODE network when available."""
+    try:
+        from bionetgen import _bionetgen_cpp as _cpp
+    except Exception:
+        return None
+    if _cpp is None or not hasattr(_cpp, "jax_ode_flatten"):
+        return None
+    get_net = getattr(model, "_get_crn_network", None)
+    if not callable(get_net):
+        return None
+    try:
+        network = get_net()
+    except Exception:
+        return None
+    alg_rules = list(getattr(model, "_algebraic_rules", None) or [])
+    try:
+        flat = _cpp.jax_ode_flatten(model._model, network, alg_rules)
+    except TypeError:
+        try:
+            flat = _cpp.jax_ode_flatten(model._model, network)
+        except Exception:
+            return None
+    except Exception:
+        return None
+    rate_constants = [float(v) for v in flat.get("rate_constants", ())]
+    initial_state = [float(v) for v in flat.get("initial_state", ())]
+    return rate_constants, initial_state
+
+
+def compute_crnt_eligibility(
+    model: "BioNetGenModel",
+    *,
+    include_constant_species: bool = False,
+) -> CRNTEligibility:
     """Assess whether the generated network satisfies mass-action CRNT assumptions."""
     prov = model.crn_provenance
+    species = getattr(model, "species", ())
     reactions = model.reactions
     non_ma: List[int] = []
+    non_pos_rates: List[int] = []
     has_delays = False
+
+    eval_rates = _evaluate_mass_action_effective_rates(
+        model, include_constant_species=include_constant_species
+    )
+    rate_constants = eval_rates[0] if eval_rates is not None else None
+    initial_state = eval_rates[1] if eval_rates is not None else None
+
     for rxn in reactions:
         rl_type = rxn.rate_law.type if rxn.rate_law is not None else "unknown"
         is_non_ma_flag = rxn.provenance is not None and (
@@ -1160,6 +1211,33 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
         )
         if rl_type != "mass_action" or is_non_ma_flag:
             non_ma.append(rxn.index)
+        else:
+            rate_ok = True
+            if rate_constants is not None and rxn.index < len(rate_constants):
+                k_eff = rate_constants[rxn.index]
+                if not math.isfinite(k_eff) or k_eff <= 0.0:
+                    rate_ok = False
+            elif rxn.rate_law is not None and hasattr(rxn.rate_law, "factor"):
+                factor = float(rxn.rate_law.factor)
+                if not math.isfinite(factor) or factor <= 0.0:
+                    rate_ok = False
+            if rate_ok and not include_constant_species:
+                prov_species = getattr(prov, "species", ())
+                for sp_idx in getattr(rxn, "reactants", ()):
+                    if sp_idx < len(species) and getattr(
+                        species[sp_idx], "is_constant", False
+                    ):
+                        if initial_state is not None and sp_idx < len(initial_state):
+                            init_val = initial_state[sp_idx]
+                        elif sp_idx < len(prov_species):
+                            init_val = float(prov_species[sp_idx].initial_amount)
+                        else:
+                            init_val = 1.0
+                        if not math.isfinite(init_val) or init_val <= 0.0:
+                            rate_ok = False
+                            break
+            if not rate_ok:
+                non_pos_rates.append(rxn.index)
         if rxn.provenance is not None and rxn.provenance.has_delay:
             has_delays = True
     if not has_delays:
@@ -1178,6 +1256,12 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
         )
     if non_ma:
         warnings.append(f"{len(non_ma)} reaction(s) are not pure mass-action: {non_ma}")
+    if non_pos_rates:
+        warnings.append(
+            f"{len(non_pos_rates)} reaction(s) have non-positive effective rate "
+            f"constants: {non_pos_rates} (mass-action CRNT theorems require "
+            f"strictly positive rates on every reaction)"
+        )
     if has_delays:
         warnings.append("model contains delayed reactions")
     if has_events:
@@ -1189,6 +1273,7 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
         prov.generation_converged
         and not prov.generation_pruned_species
         and not non_ma
+        and not non_pos_rates
         and not has_delays
         and not has_events
         and not has_algebraic_rules
@@ -1197,6 +1282,7 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
         prov.generation_converged
         and not prov.generation_pruned_species
         and not non_ma
+        and not non_pos_rates
         and has_delays
         and not has_events
         and not has_algebraic_rules
@@ -1211,6 +1297,8 @@ def compute_crnt_eligibility(model: "BioNetGenModel") -> CRNTEligibility:
         warnings=tuple(warnings),
         dynamical_claims_valid=valid,
         delay_mass_action_eligible=delay_ma_eligible,
+        all_positive_rates=not non_pos_rates,
+        non_positive_rate_reactions=tuple(non_pos_rates),
     )
 
 
@@ -1258,7 +1346,9 @@ def export_crnt_lean_network_data(
         excluded_constant_species=tuple(excluded_const),
         crnt_to_bngl_reactions=tuple(r.index for r in reactions),
     )
-    eligibility = compute_crnt_eligibility(model)
+    eligibility = compute_crnt_eligibility(
+        model, include_constant_species=include_constant_species
+    )
     network_data = {
         "numSpecies": num_crnt_species,
         "reactions": nd_reactions,
@@ -1662,6 +1752,13 @@ def _check_crnt_eligibility_guards(
                 f"CRNT analysis refused: non-mass-action kinetics detected on {details} "
                 "(pass allow_non_mass_action=True for structural-only analysis)"
             )
+        if not elig.all_positive_rates:
+            details = ", ".join(f"R{idx}" for idx in elig.non_positive_rate_reactions)
+            raise CRNTUnsupportedSemanticsError(
+                f"CRNT analysis refused: non-positive effective rate constant(s) detected on {details} "
+                "(mass-action CRNT theorems require strictly positive rates; "
+                "pass allow_non_mass_action=True for structural-only analysis)"
+            )
         if elig.has_delays and not allow_delays:
             raise CRNTUnsupportedSemanticsError(
                 "CRNT analysis refused: delayed reactions require delay-mass-action semantics "
@@ -1859,7 +1956,16 @@ def build_crnt_simulation_advisory(
     notes: List[str] = []
     if bounded_and_persistent:
         notes.append(
-            "Unconditionally bounded and persistent for positive starts (including bounded time-varying rates)."
+            "Unconditionally bounded and persistent for positive starts "
+            "(for strictly positive bounded rates on all active reactions, "
+            "including bounded time-varying rates)."
+        )
+    elif result.eligibility.non_positive_rate_reactions:
+        notes.append(
+            "Dynamical persistence and monostability claims withheld: "
+            f"reaction(s) {list(result.eligibility.non_positive_rate_reactions)} "
+            "have non-positive effective rate constants, so inactive edges cannot "
+            "support weak-reversibility or persistence guarantees."
         )
     if monostable:
         notes.append(
