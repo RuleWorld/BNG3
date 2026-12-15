@@ -122,10 +122,16 @@ def _run_nfsim(binary, args, cwd):
 
 
 def test_embedded_matches_upstream_rulemonkey_refusal(tmp_path, nfsim_binaries):
+    """RuleMonkey 3.x mode (-rm/-rulemonkey, upstream PR #179) runs in both oracle and embedded NFsim."""
     upstream, candidate = nfsim_binaries
     xml = upstream / "test" / "molecularity" / "ring_two_reactants.xml"
     for flag in ("-rm", "-rulemonkey"):
-        for binary in (upstream / "build" / "NFsim", candidate / "NFsim"):
+        oracle_out = tmp_path / f"oracle_{flag.lstrip('-')}.gdat"
+        embedded_out = tmp_path / f"embedded_{flag.lstrip('-')}.gdat"
+        for binary, out in (
+            (upstream / "build" / "NFsim", oracle_out),
+            (candidate / "NFsim", embedded_out),
+        ):
             proc = _run_nfsim(
                 binary,
                 [
@@ -139,12 +145,12 @@ def test_embedded_matches_upstream_rulemonkey_refusal(tmp_path, nfsim_binaries):
                     "1",
                     flag,
                     "-o",
-                    tmp_path / "out.gdat",
+                    out,
                 ],
                 tmp_path,
             )
-            assert proc.returncode != 0
-            assert "RuleMonkey mode" in (proc.stdout + proc.stderr)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert embedded_out.read_text() == oracle_out.read_text()
 
 
 def test_embedded_matches_upstream_single_rng_and_unseeded(tmp_path, nfsim_binaries):

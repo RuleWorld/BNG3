@@ -971,6 +971,7 @@ struct LegacyNfParamOptions {
     std::optional<unsigned long> seed;
     std::optional<double> equilibration;
     std::optional<std::string> rnfFile;
+    bool useRuleMonkey = false;
 };
 
 std::vector<std::string> tokenizeLegacyNfParams(const std::string& raw) {
@@ -1118,6 +1119,9 @@ LegacyNfParamOptions parseLegacyNfParams(const std::string& raw, ast::Model& mod
             options.equilibration = parsed;
         } else if (flag == "-rnf" || flag == "--rnf") {
             options.rnfFile = readValue(flag);
+        } else if (flag == "-rm" || flag == "--rm" ||
+                   flag == "-rulemonkey" || flag == "--rulemonkey") {
+            options.useRuleMonkey = true;
         } else {
             throw std::runtime_error(
                 "NFsim param flag '" + token +
@@ -1333,6 +1337,7 @@ LegacyNfParamOptions mergeRnfHeaderParams(
         merged.noOnTheFlyObservables || explicitOpts.noOnTheFlyObservables;
     merged.binaryOutput = merged.binaryOutput || explicitOpts.binaryOutput;
     merged.printFunctions = merged.printFunctions || explicitOpts.printFunctions;
+    merged.useRuleMonkey = merged.useRuleMonkey || explicitOpts.useRuleMonkey;
     merged.connectivity = merged.connectivity || explicitOpts.connectivity;
     if (explicitOpts.globalMoleculeLimit.has_value()) {
         merged.globalMoleculeLimit = explicitOpts.globalMoleculeLimit;
@@ -5422,6 +5427,18 @@ void executeActionsWithState(ast::Model& model,
             if (binaryOutput) {
                 nfSystem->setOutputToBinary();
             }
+            const auto nfActionName = lowercase(action.name);
+            const auto nfMethodArg = lowercase(stripQuotes(trim(readArgument(action, "method", ""))));
+            const bool useRuleMonkey =
+                nfActionName == "simulate_rm" ||
+                nfMethodArg == "rm" ||
+                nfMethodArg == "rulemonkey" ||
+                legacyParam.useRuleMonkey;
+            if (useRuleMonkey) {
+                for (auto* rxn : nfSystem->getAllReactions()) {
+                    rxn->setUseRuleMonkey(true);
+                }
+            }
 
             nfSystem->setCurrentTime(startTime);
         }
@@ -5532,10 +5549,11 @@ void executeActionsWithState(ast::Model& model,
             return;
         }
 
-        // Legacy `simulate_nf` without an explicit engine/backend selector
-        // retains NFcore semantics so existing BNG2/NFsim action scripts,
-        // RNF scripts, traversal limits, and XML/direct env controls stay exact.
-        if (actionName == "simulate_nf") {
+        // Legacy `simulate_nf` and RuleMonkey (`simulate_rm` / `method=>"rm"` /
+        // `method=>"rulemonkey"`) route directly to NFcore so existing BNG2/NFsim
+        // action scripts and RuleMonkey 3.x mode execute natively in-process.
+        if (actionName == "simulate_nf" || actionName == "simulate_rm" ||
+            methodArg == "rm" || methodArg == "rulemonkey") {
             runNfCoreSimulation(action);
             return;
         }

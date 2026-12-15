@@ -95,6 +95,10 @@ ReactantTree::ReactantTree(
 	this->singleMappingFastPath = false;
 	this->singleMappingId = 0;
 	this->singleMappingRateFactor = 0.0;
+	this->mutationGen = 1;
+	this->cachedDistinctComplexCount = -1;
+	this->cachedDistinctComplexMutationGen = 0;
+	this->cachedDistinctComplexTopologyGen = 0;
 
 	//cout<<"so setting a limit of " << this->maxElementCount <<" molecules. "<<endl;
 	//cout<<"  The depth of the tree will be "<< treeDepth << " and contain ";
@@ -267,6 +271,7 @@ MappingSet * ReactantTree::pushNextAvailableMappingSet()
 	}
 
 	n_mappingSets++;
+	++mutationGen;
 	return mappingSets[n_mappingSets-1];
 }
 
@@ -340,6 +345,7 @@ void ReactantTree::popLastMappingSet() {
 	unsigned int clone = mappingSets[n_mappingSets-1]->getClonedMapping();
 	mappingSets[n_mappingSets-1]->clear();
 	n_mappingSets--;
+	++mutationGen;
 
 	if(clone!=MappingSet::NO_CLONE) {
 		this->removeMappingSet(clone);
@@ -460,6 +466,7 @@ void ReactantTree::removeMappingSet(unsigned int mappingSetId)
 
 	//Remember to mark the removal on our counter...
 	n_mappingSets--;
+	++mutationGen;
 
 	//Remove all the clones as well
 	if(clone!=MappingSet::NO_CLONE) {

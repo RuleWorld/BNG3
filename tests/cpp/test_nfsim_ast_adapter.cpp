@@ -2785,7 +2785,9 @@ end reaction rules
     REQUIRE(direct != nullptr);
     REQUIRE(direct->getAllReactions().size() == 1);
     direct->prepareForSimulation();
-    CHECK(direct->getReaction(0)->get_a() == Catch::Approx(80.0));
+    // BioNetGen Rxn.pm / RuleWorld/nfsim#185: zero-order synthesis scales by
+    // product compartment size alone (k * V = 2 * 4 = 8), not by NumberPerQuantityUnit.
+    CHECK(direct->getReaction(0)->get_a() == Catch::Approx(8.0));
     delete direct;
 
     int xmlTraversalLimit = 0;
@@ -2794,7 +2796,7 @@ end reaction rules
     REQUIRE(xml != nullptr);
     REQUIRE(xml->getAllReactions().size() == 1);
     xml->prepareForSimulation();
-    CHECK(xml->getReaction(0)->get_a() == Catch::Approx(80.0));
+    CHECK(xml->getReaction(0)->get_a() == Catch::Approx(8.0));
     delete xml;
 }
 

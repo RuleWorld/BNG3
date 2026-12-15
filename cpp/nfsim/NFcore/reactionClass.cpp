@@ -84,13 +84,19 @@ ReactionClass::ReactionClass(string name, double baseRate, string baseRateParame
 		TemplateMolecule *curTemplate = transformationSet->getTemplateMolecule(r);
 		TemplateMolecule::traverse(curTemplate,tmList,TemplateMolecule::FIND_ALL);
 
-		//First, single out all the templates that have at least one map generator
-		for(unsigned int i=0; i<tmList.size(); i++) {
-			//cout<<"looking at:"<<endl;
-			//tmList.at(i)->printDetails();
-
-			if(tmList.at(i)->getN_mapGenerators()>0) {
-				hasMapGenerator.push_back(i);
+		//First, single out all the templates that have at least one map generator.
+		//A template whose map generators are all tags, or context (a molecule
+		//the rule leaves as it is), is passed over if another one is changed by
+		//the rule: matches are kept, and told apart, per head molecule, so a
+		//tagged molecule that two matches share, such as B in
+		//A(b!1,s~0).B%x(a!1) when A has two b sites, would hold each of them
+		//(#165).  Matches of a molecule the rule changes are told apart by it.
+		for(int pass=0; pass<2 && hasMapGenerator.empty(); pass++) {
+			for(unsigned int i=0, n=tmList.size(); i<n; i++) {
+				if(pass==0 ? tmList.at(i)->hasChangeMapGenerator()
+				           : tmList.at(i)->getN_mapGenerators()>0) {
+					hasMapGenerator.push_back(i);
+				}
 			}
 		}
 
@@ -104,6 +110,14 @@ ReactionClass::ReactionClass(string name, double baseRate, string baseRateParame
 		}
 
 		reactantTemplates[r] = curTemplate;
+
+		//compareAll() needs to know where a match can go more than one way
+		bool mayFork = false;
+		for(unsigned int i=0, n=tmList.size(); i<n; i++) {
+			tmList.at(i)->findSymCompForks();
+			if(tmList.at(i)->mayFork()) mayFork = true;
+		}
+		reactantMayFork.push_back(mayFork);
 		tmList.clear(); hasMapGenerator.clear();
 	}
 	mappingSet = new MappingSet *[n_mappingsets];
@@ -374,17 +388,13 @@ bool ReactionClass::dependsOnComplexMembership() const {
 	for (unsigned int i=0; i<n_reactants; i++) {
 		if (matchOncePerReactant[i] || contextCountsPerComplex[i] || deletesWholeComplex[i]) return true;
 	}
-	// RuleMonkey's exact propensity leaves out reactant pairs in one complex.
-	if (useRuleMonkey && n_reactants > 1) return true;
 	return false;
 }
 
 bool ReactionClass::dependsOnComplexTopology() const {
-	// RuleMonkey's exact propensity also runs the rule's product-side checks
-	// on each reactant pair, and whether a "+" separates its products depends
-	// on rings inside the complex, which any bond change can open or close.
-	return useRuleMonkey && n_reactants > 1 &&
-			transformationSet->hasProductSideChecks();
+	// RuleMonkey 3.x does not enumerate pair-level product-side topology checks
+	// inside update_a(); those are enforced at fire time via checkMolecularity().
+	return false;
 }
 
 bool ReactionClass::hasMoveConnectedTransform() const {
@@ -485,6 +495,60 @@ bool ReactionClass::isReactionConnectedDirect(ReactionClass * rxn) {
 	}
 	return false;
 }
+
+void ReactionClass::updateListMatches(Molecule *m, unsigned int reactantPos,
+		ReactantList *rl, int rxnIndex)
+{
+	uint64_t savedMutationGen = rl->getMutationGen();
+	bool anyRealChange = false;
+	MappingIdSet deleteMs = m->getRxnListMappingSet(rxnIndex);
+	comparisonResult = reactantTemplates[reactantPos]->compareAll(m,rl,symmetricMappingSet);
+	for(vector<MappingSet *>::iterator it=symmetricMappingSet.begin(); it!=symmetricMappingSet.end(); ++it) {
+		//If m already holds this match, keep that one
+		int held = -1;
+		for(MappingIdSet::iterator old=deleteMs.begin(); old!=deleteMs.end(); ++old) {
+			if(MappingSet::checkForEquality(*it,rl->getMappingSet(*old))) {
+				held = *old;
+				break;
+			}
+		}
+		if(held>=0) {
+			//The molecules its tags and context name may have changed since: take
+			//them from the match just found.  MoveConnected, for one, moves the
+			//molecules of the complex that the match does not name
+			MappingSet *keep = rl->getMappingSet(held);
+			for(unsigned int i=0; i<keep->getNumOfMappings(); i++) {
+				keep->set(i,(*it)->get(i)->getMolecule());
+			}
+			deleteMs.erase(held);
+			rl->removeMappingSet((*it)->getId());
+		} else {
+			m->setRxnListMappingId(rxnIndex,(*it)->getId());
+			anyRealChange = true;
+		}
+	}
+	for(MappingIdSet::iterator old=deleteMs.begin(); old!=deleteMs.end(); ++old) {
+		rl->removeMappingSet(*old);
+		m->deleteRxnListMappingId(rxnIndex,*old);
+		anyRealChange = true;
+	}
+	// If no match was added or removed, restore mutationGen so the cached
+	// distinct-complex count stays valid (#156).
+	if (!anyRealChange) {
+		rl->restoreMutationGen(savedMutationGen);
+	}
+}
+
+
+void ReactionClass::removeAllMatches(Molecule *m, int rxnIndex, ReactantContainer *rc)
+{
+	while(m->getRxnListMappingId(rxnIndex)>=0) {
+		int id = m->getRxnListMappingId(rxnIndex);
+		rc->removeMappingSet(id);
+		m->deleteRxnListMappingId(rxnIndex,id);
+	}
+}
+
 
 ReactionClass::~ReactionClass()
 {
@@ -603,12 +667,10 @@ void ReactionClass::applyZeroOrderVolumeScaling(Compartment *productCompartment)
 
 void ReactionClass::refreshZeroOrderVolumeFactor() {
 	if (!zeroOrderVolumeScaling || zeroOrderCompartment == 0) return;
-	double scaledVolume = zeroOrderCompartment->getSize();
-	if (!std::isfinite(scaledVolume) || !(scaledVolume > 0.0)) return;
-	if (system != 0) {
-		const double numberPerQuantity = system->getNumberPerQuantityUnit();
-		if (numberPerQuantity > 0.0) scaledVolume *= numberPerQuantity;
-	}
+	// BioNetGen's Rxn.pm (get_intensive_to_extensive_units_conversion) applies
+	// NumberPerQuantityUnit only to reactions of order >= 2; zero-order
+	// synthesis scales by the product compartment size alone (RuleWorld/nfsim#185).
+	const double scaledVolume = zeroOrderCompartment->getSize();
 	if (!std::isfinite(scaledVolume) || !(scaledVolume > 0.0)) return;
 	volumeConversionFactor = scaledVolume;
 }
@@ -619,7 +681,10 @@ void ReactionClass::resetBaseRateFromSystemParamter() {
         const double rawRate = baseRateExpression
             ? baseRateExpression() : system->getParameter(baseRateParameterName);
         if (!std::isfinite(rawRate) || rawRate < 0.0) {
-            throw std::runtime_error("NFsim rate must remain finite and nonnegative: " + name);
+            throw std::runtime_error(
+                "NFsim rate for reaction '" + name + "'" +
+                (baseRateParameterName.empty() ? "" : " (parameter '" + baseRateParameterName + "')") +
+                " cannot be negative or non-finite; must remain finite and nonnegative");
         }
         const double parameterRate = rawRate * baseRateParameterConversionFactor;
 		double updatedBaseRate = parameterRate;
@@ -692,7 +757,11 @@ void ReactionClass::refreshReactantVolumeFactor() {
 	// Basic/DOR classes fold it into baseRate.
 	if (appliesVolumeConversionFactor()) volumeConversionFactor = reactantVolumeConversionFactor;
 	else baseRate = reactantUnscaledBaseRate * reactantVolumeConversionFactor;
-	if (propensityUpdatesEnabled) update_a();
+	// The rate is not computed here.  When the model loads, this runs before
+	// the functions a rate law can read are prepared, and every rate is
+	// computed afterwards in both cases: a model that loads goes on to
+	// System::prepareForSimulation(), and that and the other caller,
+	// System::updateSystemWithNewParameters(), end in recompute_A_tot() (#168).
 }
 
 
@@ -1106,6 +1175,7 @@ string ReactionClass::fire(double random_A_number, bool track) {
 	this->system->beginMembershipMutationCapture();
 
 	// AS2023 - if tracking is turned on, transform needs a string to build up
+	uint64_t topoGenBefore = this->system->getComplexTopologyGeneration();
 	string logstr;
 	if (this->system->getReactionTrackingStatus()) {
 		logstr = this->transformationSet->transform(this->mappingSet, true);
@@ -1224,10 +1294,19 @@ string ReactionClass::fire(double random_A_number, bool track) {
 	if (deferMembershipPropensityUpdates)
 		this->system->endDeferredMembershipPropensityUpdates();
 	this->system->endMembershipMutationCapture();
+	// Replenish fixed species inside the firing's deferred-propensity hold so
+	// rates that read fixed species or multiple observables are evaluated once
+	// from the post-replenishment state (#167).
+	this->system->replenishFixedSpeciesInFiring();
 	// The products are counted again and are in their reactions: compute what
 	// was held, from this state.
 	if (this->onTheFlyObservables)
 		this->system->endDeferredFiringPropensityUpdates();
+	// If this firing split or merged any complexes, refresh rules with
+	// pure-context per-complex reactants even if they lie beyond UTL (#116 part 1).
+	if (this->system->getComplexTopologyGeneration() != topoGenBefore) {
+		this->system->updateComplexCountDependentReactions();
+	}
 	if (profileMembership)
 		system->recordProfileMembershipPhase(
 				profileElapsedSeconds(profileMembershipStart));
@@ -1306,6 +1385,52 @@ string ReactionClass::fire(double random_A_number, bool track) {
 						for (int i=0; i<mt->getNumOfTypeIIFunctions(); i++)
 							mt->getTypeIILocalFunction(i)->evaluateOn( mol, LocalFunction::SPECIES );
 					}
+				}
+			}
+		}
+	}
+
+	// Initialize species-scope Type-I local functions on newly synthesized
+	// molecules whose product complex holds no Type-II molecules of that
+	// function (#175).
+	if (this->transformationSet->getNumOfAddMoleculeTransforms() > 0) {
+		std::unordered_set<LocalFunction*> evaluatedTypeIIFunctions;
+		for (typeII_iter = typeII_products.begin(); typeII_iter != typeII_products.end(); ++typeII_iter) {
+			MoleculeType *mt = *typeII_iter;
+			for (int i = 0; i < mt->getNumOfTypeIIFunctions(); i++)
+				evaluatedTypeIIFunctions.insert(mt->getTypeIILocalFunction(i));
+		}
+
+		for (unsigned int r = this->transformationSet->getNreactants();
+				r < this->transformationSet->getNmappingSets(); ++r) {
+			if (mappingSet[r] == 0 || mappingSet[r]->getNumOfMappings() == 0)
+				continue;
+			Molecule *newMol = mappingSet[r]->get(0)->getMolecule();
+			if (newMol == 0 || !newMol->isAlive() || newMol->isPopulationType())
+				continue;
+			MoleculeType *mt = newMol->getMoleculeType();
+			int nTypeI = mt->getNumOfTypeIFunctions();
+			if (nTypeI == 0)
+				continue;
+
+			if (system->isUsingComplex()) {
+				Complex *c = newMol->getComplex();
+				for (int i = 0; i < nTypeI; ++i) {
+					LocalFunction *lf = mt->getTypeILocalFunction(i);
+					if (lf == 0 || !lf->getEvaluateComplexScope())
+						continue;
+					if (evaluatedTypeIIFunctions.find(lf) != evaluatedTypeIIFunctions.end())
+						continue;
+					lf->evaluateOn(c);
+				}
+			} else {
+				for (int i = 0; i < nTypeI; ++i) {
+					LocalFunction *lf = mt->getTypeILocalFunction(i);
+					if (lf == 0 || !lf->getEvaluateComplexScope())
+						continue;
+					if (evaluatedTypeIIFunctions.find(lf) != evaluatedTypeIIFunctions.end())
+						continue;
+					lf->evaluateOn(newMol, LocalFunction::SPECIES);
 				}
 			}
 		}

@@ -57,12 +57,12 @@ Owner: **@akutuva21**. These decisions were made by the maintainer in the Phase 
 
 | Source | Revision |
 |---|---|
-| RuleWorld/bionetgen | `68afd078d30585e5ea025a04c5f67bf0231dfbea` |
-| RuleWorld/NFsim | `d45b7d99cf1905199911a3187edbba585fad56ba` |
-| RuleWorld/PyBioNetGen | `28bf351a9bbfc197e19487c26dedda683716bb64` |
+| RuleWorld/bionetgen | `a2770c3af8d249fec2ba0b4c99012c2049e8646b` |
+| RuleWorld/NFsim | `a0a586be736afdeca8c47318066fe3125a68b586` |
+| RuleWorld/PyBioNetGen | `cbfa145819765a9eb758bc4086576951d9a2e16b` |
 
-The maintainer requested the NFsim source and oracle refresh on 2026-11-25 (previously refreshed 2026-11-18). The new pin is the NFsim `master` snapshot (`v2.0.1` plus `#160`) used to build the native oracle.
+The maintainer requested the combined upstream source and oracle refresh on 2026-12-14, advancing `RuleWorld/bionetgen` (`68afd078` → `a2770c3a`, 6 commits), `RuleWorld/NFsim` (`d45b7d99` → `a0a586be`, 26 commits), and `RuleWorld/PyBioNetGen` (`28bf351a` → `cbfa1458`, 5 commits), reconciling all commits in `provenance/reconciliation/`.
 
-The maintainer requested the BioNetGen source and oracle refresh on 2026-12-10 (previously refreshed 2026-11-25 to `740006ff3cfa0b6d5445e10367c9f2fcd0f75d67`). The new pin advances `RuleWorld/bionetgen` from `740006ff3cfa0b6d5445e10367c9f2fcd0f75d67` to `68afd078d30585e5ea025a04c5f67bf0231dfbea`, reconciling all 25 upstream commits in `provenance/reconciliation/bionetgen.yml`.
+Previously: on 2026-11-25 the NFsim pin was refreshed to `d45b7d99cf1905199911a3187edbba585fad56ba` (`v2.0.1` plus `#160`), and on 2026-12-10 the BioNetGen pin was refreshed from `740006ff3cfa0b6d5445e10367c9f2fcd0f75d67` to `68afd078d30585e5ea025a04c5f67bf0231dfbea`.
 
 All other existing lock entries retain their recorded values and are accepted too. Acceptance of a provenance input is distinct from a claim that BNG3 has passed a comparison against it. This review audits BNG3 `918a5fb1`; it does not silently replace the lock's historical baseline with that commit.

@@ -604,10 +604,20 @@ static bool anyPatternIsDisjoint(Element *pParent, const char *patternTag)
 }
 
 
+// Returns true if an observable pattern is marked {MatchOnce} (matchOnce="1").
+static bool patternIsMatchOnce(TiXmlElement *pPattern)
+{
+	const char *moVal = pPattern->Attribute("matchOnce");
+	if (moVal == NULL) return false;
+	string value = moVal;
+	return value == "1" || value == "true" || value == "True";
+}
+
+
 // Returns true if the model holds anything else that makes the reader ask for
 // complex bookkeeping while it is loading: a Molecules observable with a
-// stoichiometric constraint, or a disjoint pattern in an observable, a reactant
-// pattern or an include/exclude filter.
+// stoichiometric constraint or a {MatchOnce} pattern, or a disjoint pattern in
+// an observable, a reactant pattern or an include/exclude filter.
 //
 // The reader used to switch bookkeeping on at the point where it met one of
 // these, by which time the seed molecules already existed. System::setUsingComplex
@@ -648,6 +658,8 @@ bool NFinput::modelNeedsComplexBookkeeping(TiXmlElement *model)
             for (auto *pattern = patterns->FirstChildElement("Pattern"); pattern;
                     pattern = pattern->NextSiblingElement("Pattern")) {
                 if (pattern->Attribute("relation")) return true;
+                // counted per complex (issue #163)
+                if (patternIsMatchOnce(pattern)) return true;
             }
             if (anyPatternIsDisjoint(patterns, "Pattern")) return true;
         }
@@ -1281,22 +1293,14 @@ System * NFinput::initializeFromXML(
 		// set inferring and using reaction connectivity flag
 		s->useConnectivityFlag(connectivityFlag);
 
-		//Read the key lists needed for the simulation and make sure they exist...
+		// Read the key lists needed for the simulation and make sure they exist...
 		TiXmlElement *pListOfParameters = pModel->FirstChildElement("ListOfParameters");
 		if(!pListOfParameters) { cout<<"\tNo 'ListOfParameters' tag found.  Quitting."; delete s; return NULL; }
 		TiXmlElement *pListOfFunctions = pModel->FirstChildElement("ListOfFunctions");
 		//(we do not enforce that functions must exist... yet)  if(!pListOfFunctions) { cout<<"\tNo 'ListOfParameters' tag found.  Quitting."; delete s; return NULL; }
 		TiXmlElement *pListOfMoleculeTypes = pListOfParameters->NextSiblingElement("ListOfMoleculeTypes");
 		if(!pListOfMoleculeTypes) { cout<<"\tNo 'ListOfMoleculeTypes' tag found.  Quitting."; delete s; return NULL; }
-		// we need to parse if we have compartments
 		TiXmlElement *pListOfCompartments = pModel->FirstChildElement("ListOfCompartments");
-		if (pListOfCompartments) {
-			if (!initCompartments(pListOfCompartments, s, verbose)) {
-				cout << "\n\nI failed at parsing your Compartments. Quitting." << endl;
-				if (s != NULL) delete s;
-				return NULL;
-			}
-		}
 		TiXmlElement *pListOfSpecies = pListOfMoleculeTypes->NextSiblingElement("ListOfSpecies");
 		if(!pListOfSpecies) { cout<<"\tNo 'ListOfSpecies' tag found.  Quitting."; delete s; return NULL; }
 		TiXmlElement *pListOfReactionRules = pListOfSpecies->NextSiblingElement("ListOfReactionRules");
@@ -1305,8 +1309,8 @@ System * NFinput::initializeFromXML(
 		if(!pListOfObservables) { cout<<"\tNo 'ListOfObservables' tag found.  Quitting."; delete s; return NULL; }
 
 
-		//Now retrieve the parameters, so they are easy to look up in the future
-		//and save the parameters in a map we call parameter
+		//Now retrieve the parameters first so compartments can resolve
+		//sizeParameter references (#105), and save the parameters in a map.
 		if(!verbose) cout<<"-";
 		else cout<<"\n\tReading parameter list..."<<endl;
 		map<string, double> parameter;
@@ -1317,9 +1321,18 @@ System * NFinput::initializeFromXML(
 			return NULL;
 		}
 
+		// Parse compartments after parameters so sizeParameter resolves (#105).
+		if (pListOfCompartments) {
+			if (!initCompartments(pListOfCompartments, s, verbose)) {
+				cout << "\n\nI failed at parsing your Compartments. Quitting." << endl;
+				if (s != NULL) delete s;
+				return NULL;
+			}
+		}
+
 		/* A sizeParameter written by BNG3 XML must name a real System
 		 * parameter; otherwise later updates would silently leave the volume
-		 * stale.  Parameters are read after compartments, so validate here. */
+		 * stale. */
 		for (const auto& entry : s->getCompartments()) {
 			const string& tracked = entry.second->getSizeParameterName();
 			if (!tracked.empty() && !s->hasParameter(tracked)) {
@@ -3911,45 +3924,60 @@ static bool initReactionRulesBody(
 
 				double volumeConversion = 1.0;
 				Compartment *zeroOrderProductComp = NULL;
-				if (ts->getNreactants() == 0 && !productCompartments.empty()) {
-					Compartment *surfaceComp = NULL;
-					Compartment *volumeComp = NULL;
-					bool compatible = true;
-					for (size_t i = 0; i < productCompartments.size(); i++) {
-						Compartment *c = productCompartments[i];
-						if (c == NULL) {
-							compatible = false;
-							break;
-						}
-						if (c->getSpatialDimensions() == 2) {
-							if (surfaceComp != NULL && surfaceComp != c) {
-								compatible = false;
-								break;
+				if (ts->getNreactants() == 0) {
+					// Determine the species compartment of each ProductPattern,
+					// matching BioNetGen's Rxn.pm zero-order unit conversion
+					// (RuleWorld/nfsim#185): if all products share one compartment,
+					// scale by its size alone (without NumberPerQuantityUnit); if
+					// products span multiple compartments, warn and apply no factor.
+					vector<Compartment *> productPatternComps;
+					if (pListOfProductPatterns) {
+						for (auto *pProd = pListOfProductPatterns->FirstChildElement("ProductPattern");
+								pProd != 0; pProd = pProd->NextSiblingElement("ProductPattern")) {
+							auto *pListOfMols = pProd->FirstChildElement("ListOfMolecules");
+							if (!pListOfMols) continue;
+							bool hasRealMolecule = false;
+							Compartment *patternSpComp = NULL;
+							if (pProd->Attribute("compartment")) {
+								patternSpComp = s->getCompartment(pProd->Attribute("compartment"));
 							}
-							surfaceComp = c;
-						} else if (c->getSpatialDimensions() == 3) {
-							if (volumeComp != NULL && volumeComp != c) {
-								compatible = false;
-								break;
+							for (auto *pMol = pListOfMols->FirstChildElement("Molecule");
+									pMol != 0; pMol = pMol->NextSiblingElement("Molecule")) {
+								string mName = pMol->Attribute("name") ? pMol->Attribute("name") : "";
+								if (mName == "Null" || mName == "NULL" || mName == "null" ||
+										mName == "Trash" || mName == "TRASH" || mName == "trash") {
+									continue;
+								}
+								hasRealMolecule = true;
+								if (pMol->Attribute("compartment")) {
+									Compartment *mc = s->getCompartment(pMol->Attribute("compartment"));
+									if (mc != NULL && (patternSpComp == NULL ||
+											mc->getSpatialDimensions() < patternSpComp->getSpatialDimensions())) {
+										patternSpComp = mc;
+									}
+								}
 							}
-							volumeComp = c;
+							if (hasRealMolecule && patternSpComp != NULL) {
+								productPatternComps.push_back(patternSpComp);
+							}
 						}
 					}
-					if (compatible && surfaceComp != NULL && volumeComp != NULL &&
-						!surfaceComp->adjacent(volumeComp)) {
-						compatible = false;
-					}
-					Compartment *productComp = compatible
-						? (surfaceComp != NULL ? surfaceComp : volumeComp)
-						: NULL;
-
-					if (productComp != NULL) {
-						volumeConversion = productComp->getSize();
-						double npqu = s->getNumberPerQuantityUnit();
-						if (npqu > 0.0) {
-							volumeConversion *= npqu;
+					if (!productPatternComps.empty()) {
+						bool allSame = true;
+						for (size_t i = 1; i < productPatternComps.size(); ++i) {
+							if (productPatternComps[i] != productPatternComps[0]) {
+								allSame = false;
+								break;
+							}
 						}
-						zeroOrderProductComp = productComp;
+						if (allSame) {
+							zeroOrderProductComp = productPatternComps[0];
+							volumeConversion = zeroOrderProductComp->getSize();
+						} else {
+							cerr << "Warning: ReactionRule '" << rxnName
+							     << "' synthesizes products in multiple compartments; "
+							     << "applying no volume scaling factor (matching BioNetGen)." << endl;
+						}
 					}
 				}
 
@@ -4437,6 +4465,12 @@ static bool initReactionRulesBody(
 								usedParam = true;
 								rateValueParameterName = rateValue;
 							}
+							if(!(rate >= 0)) {
+								cerr<<"Elementary Rate Law definition for "<<rxnName<<" has a negative or non-numeric rate constant: "<<rateValue;
+								if(usedParam) cerr<<" (has value: "<<rate<<")";
+								cerr<<". Quitting"<<endl;
+								return false;
+							}
 							if(verbose) {
 								cout<<"\t\t\t\t...setting elementary rate to be: "<<rateValue;
 								if(usedParam) cout<<" (has value: "<<rate<<")";
@@ -4564,7 +4598,18 @@ static bool initReactionRulesBody(
 							s->useTimeTablesReadBy(functionName);
 							CompositeFunction *composite = s->getCompositeFunctionByName(functionName);
 							LegacyCompositeDOR2 legacyDOR2;
-							if (parseLegacyCompositeDOR2(composite, s, legacyDOR2)) {
+							int distinctLocalRefReactants = 0;
+							for (unsigned int rIdx = 0; rIdx < ts->getNreactants(); ++rIdx) {
+								for (int tIdx = 0; tIdx < ts->getNumOfTransformations(rIdx); ++tIdx) {
+									if ((unsigned)ts->getTransformation(rIdx, tIdx)->getType() ==
+											TransformationFactory::LOCAL_FUNCTION_REFERENCE) {
+										++distinctLocalRefReactants;
+										break;
+									}
+								}
+							}
+							if (distinctLocalRefReactants == 2 &&
+									parseLegacyCompositeDOR2(composite, s, legacyDOR2)) {
 								if (refuseReactantCountBeyondRule(s, rxnName, functionName, ts)) {
 									delete ts;
 									return false;
@@ -5574,6 +5619,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 		vector <TemplateMolecule *> &tmList,
 		vector <string> &stochRelation,
 		vector <int> &stochQuantity,
+		vector <bool> &matchOnce,
 		System *s,
 		map <string,double> &parameter,
 		map<string,int> &allowedStates,
@@ -5636,6 +5682,9 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 			(observablePatternCompartment != nullptr && observablePatternCompartment->getSpatialDimensions() == 2)
 			? nullptr
 			: observablePatternCompartment;
+		// A {MatchOnce} pattern counts a complex once, however many ways it
+		// matches there (issue #163).
+		bool patternMatchOnce = patternIsMatchOnce(pPattern);
 		TiXmlElement *pListOfMols = pPattern->FirstChildElement("ListOfMolecules");
 		Compartment *effectiveSpeciesCompartment = observablePatternCompartment;
 		if (effectiveSpeciesCompartment != nullptr &&
@@ -5674,9 +5723,10 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 				patternAut = computeXmlPatternAutomorphisms(pListOfMols, pPattern->FirstChildElement("ListOfBonds"), &patternRootStabAut);
 			}
 
-			// Expand equivalent-site permutations for Molecules observables and
-			// for quantified Species observables so all symmetric embeddings are counted.
-			if(obsType==Observable::MOLECULES || (obsType==Observable::SPECIES && !relation.empty()))
+			// Expand equivalent-site permutations for Molecules observables (when not
+			// {MatchOnce}) and for quantified Species observables so all symmetric
+			// embeddings are counted.
+			if((obsType==Observable::MOLECULES && !patternMatchOnce) || (obsType==Observable::SPECIES && !relation.empty()))
 			{
 				map <string, component> comps;
 				map <string, component> symComps;
@@ -5705,6 +5755,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 					if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
 					if (templateRootStabilizerAuts != nullptr) templateRootStabilizerAuts->push_back(patternRootStabAut);
 					if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(effectiveSpeciesCompartment);
+					matchOnce.push_back(false);
 					if(verbose && !relation.empty()) {
 						cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 					}
@@ -5712,7 +5763,8 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 			}
 
 			//Otherwise, we only have to match once, so we do this for species
-			else if(obsType==Observable::SPECIES) {
+			//and for a {MatchOnce} Molecules pattern
+			else if(obsType==Observable::SPECIES || obsType==Observable::MOLECULES) {
 
 				map <string,TemplateMolecule *> allTemplatesMap;
 				map <string, component> comps;
@@ -5727,6 +5779,7 @@ bool NFinput::readObservableForTemplateMolecules(TiXmlElement *pObs,
 				if (templateAutomorphisms != nullptr) templateAutomorphisms->push_back(patternAut);
 				if (templateRootStabilizerAuts != nullptr) templateRootStabilizerAuts->push_back(patternRootStabAut);
 				if (termSpeciesCompartments != nullptr) termSpeciesCompartments->push_back(effectiveSpeciesCompartment);
+				matchOnce.push_back(patternMatchOnce);
 				if(verbose && !relation.empty()) {
 					cout<<"\t\t\t\t\tHas stoichiometric constraint: '"<<relation<<" "<<quantity<<"'"<<endl;
 				}
@@ -5799,11 +5852,12 @@ bool NFinput::initObservables(
 				vector <TemplateMolecule *> tmList;
 				vector <string> stochRelation;
 				vector <int> stochQuantity;
+				vector <bool> matchOnce;
 				vector <int> termGroupIds;
 				vector <int> templateAutomorphisms;
 				vector <int> templateRootStabilizerAuts;
 				vector <Compartment *> termSpeciesCompartments;
-				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds,&templateAutomorphisms,&termSpeciesCompartments,&templateRootStabilizerAuts)) {return false;}
+				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,matchOnce,s,parameter,allowedStates,Observable::MOLECULES,verbose,suggestedTraversalLimit,&termGroupIds,&templateAutomorphisms,&termSpeciesCompartments,&templateRootStabilizerAuts)) {return false;}
 
 				//Check if there are stoichiometric constraints
 				bool hasStoichiometricConstraints = false;
@@ -5826,6 +5880,7 @@ bool NFinput::initObservables(
 				} else {
 					mo = new MoleculesObservable(observableName, tmList);
 				}
+				mo->setMatchOnce(matchOnce);
 				mo->setTermGroupIds(termGroupIds);
 				mo->setTermSpeciesCompartments(termSpeciesCompartments);
 				if (countUnique) {
@@ -5837,7 +5892,7 @@ bool NFinput::initObservables(
 				//Add the observable to each molecule type that will have to check in with this observable
 				//Generally, there is just one - but if there are multiple patterns, then we have to match
 				//each one separately...
-				if (mo->usesComplexTracking()) {
+				if (mo->usesComplexTracking() || mo->countsPerComplex()) {
 					if(!s->isUsingComplex()) {
 						s->setUsingComplex(true);
 					}
@@ -5877,9 +5932,10 @@ bool NFinput::initObservables(
 				vector <TemplateMolecule *> tmList;
 				vector <string> stochRelation;
 				vector <int> stochQuantity;
+				vector <bool> matchOnce;
 				vector <int> termGroupIds;
 				vector <Compartment *> termSpeciesCompartments;
-				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,s,parameter,allowedStates,Observable::SPECIES,verbose, suggestedTraversalLimit, &termGroupIds, nullptr, &termSpeciesCompartments)) {return false;}
+				if(!readObservableForTemplateMolecules(pObs,observableName,tmList,stochRelation,stochQuantity,matchOnce,s,parameter,allowedStates,Observable::SPECIES,verbose, suggestedTraversalLimit, &termGroupIds, nullptr, &termSpeciesCompartments)) {return false;}
 
 				SpeciesObservable *so = new SpeciesObservable(observableName,tmList,stochRelation,stochQuantity);
 				so->setTermGroupIds(termGroupIds);

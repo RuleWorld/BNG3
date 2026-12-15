@@ -320,6 +320,9 @@ int main(int argc, char *argv[])
     // Begin Execution
 	bool parsed = false;
 	bool verbose = false;
+	// 1 when an error stops the run, so that a caller such as BioNetGen can
+	// tell (#170)
+	int status = 0;
 	map<string,string> argMap;
 	if(NFinput::parseArguments(argc, const_cast<const char**>(argv), argMap))
 	{
@@ -352,7 +355,7 @@ int main(int argc, char *argv[])
 		//If we are running from a RNF script file...
 		else if(argMap.find("rnf")!=argMap.end()) {
 			cout<<" reading RNF file"<<endl;
-			runRNFscript(argMap,verbose);
+			if(!runRNFscript(argMap,verbose)) status = 1;
 			parsed = true;
 		}
 
@@ -366,27 +369,24 @@ int main(int argc, char *argv[])
 		//  Main entry point for a basic XML file...
 		else if (argMap.find("xml")!=argMap.end())
 		{
-			// RuleMonkey mode (-rm, -rulemonkey) gives wrong results and can crash
-			// (issue #116), so this release refuses it before loading the model.
-			// The implementation stays in the reaction classes for a later fix.
-			if (argMap.find("rulemonkey")!=argMap.end() || argMap.find("rm")!=argMap.end()) {
-				cerr<<"Error: RuleMonkey mode (-rm, -rulemonkey) is disabled in NFsim v"<<versionNumber<<"."<<endl;
-				cerr<<"  It gives wrong results and can crash; see"<<endl;
-				cerr<<"  https://github.com/RuleWorld/nfsim/issues/116"<<endl;
-				cerr<<"  Run without -rm to use the standard simulator."<<endl;
-				return 1;
-			}
 			System *s = initSystemFromFlags(argMap, verbose);
 			if(s!=NULL) {
 				s->seedRNG(static_cast<unsigned long>(chooseSeed(argMap)));
+				if (argMap.find("rulemonkey")!=argMap.end() || argMap.find("rm")!=argMap.end()) {
+					if(verbose) cout<<"\tRuleMonkey simulation mode (-rulemonkey) flag detected."<<endl<<endl;
+					for (auto* rxn : s->getAllReactions()) {
+						rxn->setUseRuleMonkey(true);
+					}
+				}
 				try {
-					runFromArgs(s,argMap,verbose);
+					if(!runFromArgs(s,argMap,verbose)) status = 1;
 				} catch (const std::exception &error) {
 					cerr << error.what() << endl;
 					delete s;
 					return 1;
 				}
 			}
+			else status = 1;
 			parsed = true;
 			delete s;
 		}
@@ -514,6 +514,7 @@ int main(int argc, char *argv[])
     // If we could not successfully parse the parameters, tell the user
 	if(!parsed) {
 		cout<<"   NFsim could not identify what you wanted to do.\n   Try running NFsim with the -help flag for advice."<<endl;
+		status = 1;
 	}
 
 
@@ -522,7 +523,7 @@ int main(int argc, char *argv[])
     finish = clock();
     time = (double(finish)-double(start))/CLOCKS_PER_SEC;
     cout<<endl<<"done.  Total CPU time: "<< time << "s"<<endl<<endl;
-    return 0;
+    return status;
 }
 
 
@@ -542,9 +543,22 @@ bool runRNFscript(map<string,string> argMap, bool verbose)
 	System *s=initSystemFromFlags(argMap,verbose);
 	if(s!=0) {
 		s->seedRNG(static_cast<unsigned long>(chooseSeed(argMap)));
-		s->prepareForSimulation();
-		//Step 3: provided the system is set up correctly, run the RNF script
-		bool output = NFinput::runRNFcommands(s,argMap,commands,verbose);
+		if (argMap.find("rulemonkey")!=argMap.end() || argMap.find("rm")!=argMap.end()) {
+			if(verbose) cout<<"\tRuleMonkey simulation mode (-rulemonkey) flag detected."<<endl<<endl;
+			for (auto* rxn : s->getAllReactions()) {
+				rxn->setUseRuleMonkey(true);
+			}
+		}
+		bool output = false;
+		try {
+			s->prepareForSimulation();
+			//Step 3: provided the system is set up correctly, run the RNF script
+			output = NFinput::runRNFcommands(s,argMap,commands,verbose);
+		} catch (const std::exception &error) {
+			cerr << "Error: " << error.what() << endl;
+			delete s;
+			return false;
+		}
 
 		//(s->allComplexes).printAllComplexes();
 		delete s;
@@ -985,7 +999,10 @@ bool runFromArgs(System *s, map<string,string> argMap, bool verbose)
 	/* NFSIM_MEMPROF=1 prints the membership-walk counters. */
 	NFcore::memprofReport();
 
-	if (s->isProfilingEnabled() && !s->writeProfile()) return false;
+	if (s->isProfilingEnabled() && !s->writeProfile()) {
+		cout<<"Error: could not write the profile to '"<<profileIt->second<<"'."<<endl;
+		return false;
+	}
 
 	// save the final list of species, if requested...
 	if (argMap.find("ss")!=argMap.end()) {

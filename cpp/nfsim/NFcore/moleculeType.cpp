@@ -427,17 +427,19 @@ Molecule *MoleculeType::genDefaultMolecule(Compartment *c)
 	Molecule *m;
 	mList->create(m);
 	m->setAlive(true);
-	m->setCompartment(c);
 	// MoleculeList preallocates inactive Molecule objects.  If complex
 	// bookkeeping was enabled after the MoleculeType was constructed (for
-	// example by a Species observable), those objects still carry the old
-	// per-molecule flag and no complex ID.
+	// example by a Species observable), or after destroyAllMolecules() cleared
+	// allComplexes, ensure the molecule owns a valid Complex before setting
+	// compartment/state (which marks the Complex dirty for -notf).
 	if (system->isUsingComplex()) {
 		m->setUseComplex(true);
-		if (m->getComplexID() == -1) {
+		const int cid = m->getComplexID();
+		if (cid < 0 || cid >= system->getAllComplexes().getNumOfComplexes()) {
 			m->setComplexID(createComplex(m));
 		}
 	}
+	m->setCompartment(c);
 	//cout<<"adding molecule: "<<m->getMoleculeTypeName()<<"_"<<m->getUniqueID()<<endl;
 
 	return m;

@@ -2,9 +2,9 @@
   "schema_version": 1,
   "source": {
     "repository": "RuleWorld/bionetgen",
-    "revision": "68afd078d30585e5ea025a04c5f67bf0231dfbea",
+    "revision": "a2770c3af8d249fec2ba0b4c99012c2049e8646b",
     "path": "bng2/Perl2/BNGAction.pm",
-    "sha256": "5dbea1a1ef6f9666a4e0d49589a47759e86765c64d49aed3984e39e327ae609e",
+    "sha256": "76e885e193d4e145d16be071e4e6f006f3de47bec172bae0eed3c4f45d5aed4d",
     "source_contract": "simulate defaults, validation, dispatch, and returned artifacts at the accepted BNG2 revision"
   },
   "product": {

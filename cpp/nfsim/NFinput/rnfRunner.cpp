@@ -438,6 +438,7 @@ bool NFinput::runRNFcommands(System *s, map<string,string> &argMap, vector<strin
 
 	}
 
-
-	return false;
+	// A command that cannot be run is reported and skipped, as above, and the
+	// script goes on: the script has run
+	return true;
 }
