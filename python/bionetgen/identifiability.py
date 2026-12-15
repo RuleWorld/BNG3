@@ -1541,7 +1541,7 @@ def _assess_global_identifiability(
         if not local_flags[p]:
             classifications[p] = NON_IDENTIFIABLE
 
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 10.0
 
     def _inconclusive_or_non_id_fallback(
         cur_coeffs: list[sp.Expr],
