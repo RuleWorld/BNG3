@@ -1469,15 +1469,43 @@ def _eval_expr(
                 one = jnp.asarray(1.0, dtype=dtype)
                 s_pos = S > zero
                 kh_pos = Kh > zero
+                kh_nonneg = Kh >= zero
                 kh_zero = Kh == zero
                 kh_neg = Kh < zero
                 safe_S = jnp.where(s_pos, S, one)
                 safe_Kh = jnp.where(kh_pos, Kh, one)
                 log_ratio = n * (jnp.log(safe_S) - jnp.log(safe_Kh))
+                # When Kh <= S and Kh >= 0 and n > 0, use direct ratio 1 / (1 + (Kh/S)^n)
+                # so d/dKh stays accurate at Kh = 0 (for n = 1) and very small Kh > 0
+                # (where sigmoid(log_ratio) saturates to 1.0 and loses its derivative).
+                # When Kh > S (log_ratio < 0), compute in log-space via
+                # sign(Vmax) * exp(log(|Vmax|) - softplus(-log_ratio)) so large Vmax
+                # multiplied by tiny sigmoid(log_ratio) does not prematurely underflow.
+                use_direct_ratio = s_pos & kh_nonneg & (Kh <= S) & (n > zero)
+                safe_ratio = jnp.where(use_direct_ratio, Kh / safe_S, zero)
+                direct_ratio_val = Vmax / (one + _safe_pow_jax(safe_ratio, n))
+
+                vmax_nonzero = Vmax != zero
+                safe_abs_vmax = jnp.where(vmax_nonzero, jnp.abs(Vmax), one)
+                log_space_val = jnp.where(
+                    vmax_nonzero,
+                    jnp.sign(Vmax)
+                    * jnp.exp(jnp.log(safe_abs_vmax) - jax.nn.softplus(-log_ratio)),
+                    zero,
+                )
+                use_log_space = kh_pos & (log_ratio < jnp.asarray(-20.0, dtype=dtype))
                 # sigmoid(0) == 0.5 exactly, preserving d/dn at n == 0.
-                pos_kh_val = Vmax * jax.nn.sigmoid(log_ratio)
+                pos_kh_val = jnp.where(
+                    use_direct_ratio,
+                    direct_ratio_val,
+                    jnp.where(
+                        use_log_space, log_space_val, Vmax * jax.nn.sigmoid(log_ratio)
+                    ),
+                )
                 zero_kh_val = jnp.where(
-                    n > zero, Vmax, jnp.where(n == zero, half * Vmax, zero)
+                    n > zero,
+                    jnp.where(use_direct_ratio, direct_ratio_val, Vmax),
+                    jnp.where(n == zero, half * Vmax, zero),
                 )
                 # Kh < 0: work in log-ratio space for integer exponents to avoid
                 # S**n / Kh**n overflow/underflow; non-integer exponents yield NaN.

@@ -1433,9 +1433,16 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 	unsigned long long subUlpEndSteps = 0;
 	static const unsigned long long kMaxConsecutiveStagnantTimeSteps = 1024ULL;
 	static const unsigned long long kMaxConsecutiveSubUlpHorizonSteps = 100000ULL;
-	while(current_time<end_time)
+	// Track elapsed time relative to startSimTime in the homogeneous path so
+	// large absolute start times (e.g. t_start=1e8 with small duration=2^-24)
+	// retain full double precision instead of rounding dtDraw against startSimTime.
+	double elapsed = 0.0;
+	double pendingElapsed = pendingEventValid ? (pendingEventTime - startSimTime) : 0.0;
+	double curSampleElapsed = curSampleTime - startSimTime;
+	while((!readsTimeTables && elapsed < duration) || (readsTimeTables && current_time < end_time))
 	{
 		const double stepStartTime = current_time;
+		const double stepStartElapsed = elapsed;
 		//this->printAllObservableCounts(current_time);
 		//2: Recompute a_tot for this time
 		//cout<<" a_tot was : " << a_tot<<endl;
@@ -1448,6 +1455,7 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 		//have a dt=0 or a dt=infinity
 		bool hasPendingEvent = false;
 		double nextEventTime = end_time;
+		double nextEventElapsed = duration;
 		if (readsTimeTables) {
 			// A rate law depends on time (either via a time table or an
 			// explicit time() expression): integrate the inhomogeneous hazard
@@ -1457,6 +1465,8 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 			hasPendingEvent = advanceTimeTables(end_time);
 			nextEventTime = current_time;
 			delta_t = nextEventTime - startTime;
+			elapsed = current_time - startSimTime;
+			nextEventElapsed = elapsed;
 		} else {
 			if (!pendingEventValid) {
 				// Any positive total can fire; a fixed threshold would be a rate in
@@ -1467,22 +1477,30 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 				}
 				if (a_tot > 0) {
 					const double dtDraw = -log(rng_.random_open()) / a_tot;
-					pendingEventTime = current_time + dtDraw;
+					pendingElapsed = elapsed + dtDraw;
+					pendingEventTime = startSimTime + pendingElapsed;
 					pendingEventValid = true;
 				} else {
+					elapsed = duration;
 					current_time = end_time;
 				}
 			}
 			hasPendingEvent = pendingEventValid;
 			if (hasPendingEvent) {
-				delta_t = pendingEventTime - current_time;
+				delta_t = pendingElapsed - elapsed;
+				nextEventElapsed = pendingElapsed;
+				nextEventTime = startSimTime + pendingElapsed;
 			} else {
 				delta_t = 0;
+				nextEventElapsed = duration;
+				nextEventTime = end_time;
 			}
-			nextEventTime = hasPendingEvent ? pendingEventTime : end_time;
 		}
-		if (hasPendingEvent && nextEventTime < end_time) {
-			if (nextEventTime <= stepStartTime) {
+		if (hasPendingEvent && (readsTimeTables ? (nextEventTime < end_time) : (nextEventElapsed < duration))) {
+			const bool stagnant = readsTimeTables
+				? (nextEventTime <= stepStartTime)
+				: (nextEventElapsed <= stepStartElapsed);
+			if (stagnant) {
 				if (++stagnantTimeSteps >= kMaxConsecutiveStagnantTimeSteps) {
 					throw std::runtime_error(
 						"NFsim floating-point time stagnation: waiting time underflows current_time ULP");
@@ -1490,7 +1508,8 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 			} else {
 				stagnantTimeSteps = 0;
 			}
-			if (delta_t >= 0.0 && (end_time - delta_t == end_time)) {
+			const double refHorizon = readsTimeTables ? end_time : duration;
+			if (delta_t >= 0.0 && (refHorizon - delta_t == refHorizon)) {
 				if (++subUlpEndSteps >= kMaxConsecutiveSubUlpHorizonSteps) {
 					throw std::runtime_error(
 						"NFsim floating-point time stagnation: waiting time is below double precision relative to simulation horizon");
@@ -1504,12 +1523,15 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 
 		//Report everything up until the next step if we have to
 		if(DEBUG) cout<<"  Current Sample Time: "<<curSampleTime<<endl;
-		if(nextEventTime>=curSampleTime)
+		const bool reachedSample = readsTimeTables
+			? (nextEventTime >= curSampleTime)
+			: (nextEventElapsed >= curSampleElapsed);
+		if(reachedSample)
 		{
 			const double eventTime = current_time;
-			while(nextEventTime>=curSampleTime)
+			while(readsTimeTables ? (nextEventTime >= curSampleTime) : (nextEventElapsed >= curSampleElapsed))
 			{
-				if(curSampleTime>end_time) break;
+				if(readsTimeTables ? (curSampleTime > end_time) : (curSampleElapsed > duration)) break;
 				current_time = curSampleTime;
 				try {
 					// Re-evaluate global functions depending on time so that they are accurate
@@ -1529,16 +1551,19 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 				//outputGroupData(curSampleTime);
 				if (sampleIntervalsWritten >= effectiveSampleTimes) {
 					curSampleTime = std::numeric_limits<double>::infinity();
+					curSampleElapsed = std::numeric_limits<double>::infinity();
 					break;
 				}
 				++sampleIntervalsWritten;
 				if (sampleIntervalsWritten >= effectiveSampleTimes) {
+					curSampleElapsed = duration;
 					curSampleTime = end_time;
 				} else {
 					const double alpha =
 						static_cast<double>(sampleIntervalsWritten) /
 						static_cast<double>(effectiveSampleTimes);
-					curSampleTime = startSimTime + alpha * duration;
+					curSampleElapsed = alpha * duration;
+					curSampleTime = startSimTime + curSampleElapsed;
 				}
 			}
 			// Output evaluation temporarily advances the clock. Restore system
@@ -1564,7 +1589,8 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 
 		// Match stepTo(): an event at the requested endpoint belongs to the
 		// next continuation interval. Keep its pending wait for that call.
-		if (!readsTimeTables && pendingEventTime >= end_time) {
+		if (!readsTimeTables && pendingElapsed >= duration) {
+			elapsed = duration;
 			current_time = end_time;
 			break;
 		}
@@ -1587,6 +1613,7 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 			// The pick found nothing to fire: the total the waiting time was
 			// drawn from was left over from rounding.  Let the time pass as a
 			// null event and draw again from the selector's new total.
+			elapsed = nextEventElapsed;
 			current_time = nextEventTime;
 			invalidatePendingEvent();
 			continue;
@@ -1609,6 +1636,7 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 			if(verbose) cout << "Iteration: " << iteration << " Time: " << current_time << " a_tot: " << a_tot << endl;
 		}
 		globalEventCounter++;
+		elapsed = nextEventElapsed;
 		current_time = nextEventTime;
 
 		// Recompute all propensities at each step to ensure time-dependent functions are updated correctly
@@ -3532,6 +3560,15 @@ bool System::functionReadsTimeTable(const string& name) const {
 		if (timeTables.count(*it)) return true;
 	}
 	return false;
+}
+
+void System::addTimeBreakpoint(double t) {
+	if (!std::isfinite(t)) return;
+	timeBreakpoints.push_back(t);
+	std::sort(timeBreakpoints.begin(), timeBreakpoints.end());
+	timeBreakpoints.erase(
+		std::unique(timeBreakpoints.begin(), timeBreakpoints.end()),
+		timeBreakpoints.end());
 }
 
 void System::useTimeTablesReadBy(const string& functionName) {
