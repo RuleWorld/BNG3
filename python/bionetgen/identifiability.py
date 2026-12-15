@@ -1745,7 +1745,7 @@ def _assess_global_identifiability(
                 break
 
     # Start with enough Taylor order beyond k_eff so discrete symmetry branches
-    # broken at higher derivatives (e.g. x'=(k-1)^2+k*x^2 at order 3) are resolved.
+    # broken at higher derivatives are resolved.
     initial_order = min(max(k_eff + 2, 4), max_k)
     orders_to_try = [initial_order]
     cur_ord = initial_order
@@ -1759,7 +1759,6 @@ def _assess_global_identifiability(
     last_denoms: list[sp.Expr] = []
     last_active_syms: list[sp.Symbol] = []
     last_fixed_subs: dict[sp.Symbol, sp.Rational] = {}
-    last_z_star: dict[sp.Symbol, sp.Rational] = {}
     target_param_syms = [param_by_name[pname] for pname in local_params]
 
     for taylor_order in orders_to_try:
@@ -1809,7 +1808,6 @@ def _assess_global_identifiability(
         last_denoms = denoms
         last_active_syms = active_syms
         last_fixed_subs = fixed_trbasis_subs
-        last_z_star = chosen_z_star
 
         # If every locally identifiable parameter is already certified degree 1
         # (unique complex root), verify at a second independent regular fiber to
@@ -1861,7 +1859,6 @@ def _assess_global_identifiability(
                 continue
             valid_sols.append({**last_fixed_subs, **sol})
 
-    all_global = True
     for pname in local_params:
         psym = param_by_name[pname]
         deg = last_degrees.get(psym, 0)
@@ -1869,7 +1866,6 @@ def _assess_global_identifiability(
             classifications[pname] = GLOBALLY_IDENTIFIABLE
         else:
             classifications[pname] = LOCALLY_IDENTIFIABLE
-            all_global = False
 
     # If no local parameters exist (only combinations), require valid_sols to be
     # populated before declaring "exact", otherwise return "inconclusive".

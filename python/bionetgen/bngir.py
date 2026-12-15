@@ -6174,10 +6174,10 @@ def _exact_parameter_tables(
     # Parameters targeted by protocol/model actions (e.g. setParameter,
     # parameter_scan, bifurcate, setVolume) are runtime interventions and must
     # NOT be folded into static constants.
-    all_actions = list(getattr(model._model, "actions", [])) + list(
+    model_and_protocol_actions = list(getattr(model._model, "actions", [])) + list(
         getattr(model._model, "protocol_actions", [])
     )
-    for act in all_actions:
+    for act in model_and_protocol_actions:
         act_name = str(getattr(act, "name", "")).lower()
         act_args = getattr(act, "arguments", None)
         if act_args is None:
