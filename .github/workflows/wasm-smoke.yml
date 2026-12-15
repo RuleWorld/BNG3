@@ -92,9 +92,11 @@ jobs:
         shell: bash
 
       - name: Upload ephemeral B0 smoke receipt (nonproduction)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bng3-host-b0-smoke-receipt
           path: |
             ${{ runner.temp }}/bng3-hosted-smoke/wasm/host-smoke-receipt.json
+          if-no-files-found: ignore
           retention-days: 7
