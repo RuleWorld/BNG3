@@ -7363,18 +7363,18 @@ void executeActionsWithState(ast::Model& model,
                     continue;
                 }
 
+                const double newValue = paramValue * (1.0 + bump / 100.0);
+                if (!std::isfinite(newValue) || newValue == paramValue) {
+                    throw std::runtime_error(
+                        "LinearParameterSensitivity: bump produced a non-finite or "
+                        "unresolvable perturbation for parameter '" + paramName + "'");
+                }
                 const double relBump = std::abs(bump / 100.0);
                 if (relBump < 1e-9) {
                     throw std::runtime_error(
                         "LinearParameterSensitivity: relative bump (" + std::to_string(bump) +
                         "%) is below finite-difference resolution (1e-7%) and causes "
                         "catastrophic cancellation; use a larger bump");
-                }
-                const double newValue = paramValue * (1.0 + bump / 100.0);
-                if (!std::isfinite(newValue) || newValue == paramValue) {
-                    throw std::runtime_error(
-                        "LinearParameterSensitivity: bump produced a non-finite or "
-                        "unresolvable perturbation for parameter '" + paramName + "'");
                 }
 
                 // Restore all original parameter ASTs before applying this single-parameter bump
