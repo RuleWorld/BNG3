@@ -174,7 +174,8 @@ private:
         const engine::GeneratedNetwork& network,
         const std::string& indent,
         const SymbolIds& symbolIds,
-        const std::optional<ast::Expression>& derivedRateOverride = std::nullopt);
+        const std::optional<ast::Expression>& derivedRateOverride = std::nullopt,
+        bool* outConsumedReactants = nullptr);
 };
 
 } // namespace bng::io

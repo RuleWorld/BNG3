@@ -130,7 +130,19 @@ class SymbolicODESystem:
     ) -> str:
         """Render a Julia script using StructuralIdentifiability.jl."""
         _require_sympy()
-        t = sp.Symbol("t")
+        t_name = "t"
+        reserved_jl = (
+            {s.name for s in self.states}
+            | {p.name for p in self.parameters}
+            | set(self.outputs.keys())
+        )
+        if t_name in reserved_jl:
+            t_name = "__bng_t"
+            suffix = 1
+            while t_name in reserved_jl:
+                t_name = f"__bng_t_{suffix}"
+                suffix += 1
+        t = sp.Symbol(t_name)
         state_map = {s: sp.Function(s.name)(t) for s in self.states}
 
         def _fmt(expr: sp.Expr) -> str:
@@ -139,11 +151,11 @@ class SymbolicODESystem:
 
         lines = ["using StructuralIdentifiability", "ode = @ODEmodel("]
         for s, rhs in zip(self.states, self.odes):
-            lines.append(f"    {s.name}'(t) = {_fmt(rhs)},")
+            lines.append(f"    {s.name}'({t_name}) = {_fmt(rhs)},")
         out_items = list(self.outputs.items())
         for idx, (out_name, out_expr) in enumerate(out_items):
             comma = "," if idx < len(out_items) - 1 else ""
-            lines.append(f"    {out_name}(t) = {_fmt(out_expr)}{comma}")
+            lines.append(f"    {out_name}({t_name}) = {_fmt(out_expr)}{comma}")
         lines.append(")")
         ode_out_syms: set[sp.Symbol] = set()
         for expr in self.odes:
@@ -596,7 +608,23 @@ def extract_symbolic_ode_system(
     n_species = int(network.num_species)
     species_names = list(network.species_names)
     fixed_flags = network.species_is_constant
-    state_syms = [sp.Symbol(f"x_{i}") for i in range(n_species)]
+    reserved_state_names = (
+        set(model_param_map.keys())
+        | set(flat["group_names"])
+        | {f.name for f in model.functions}
+        | {c.name for c in model.compartments}
+    )
+    state_syms: list[sp.Symbol] = []
+    for i in range(n_species):
+        cand = f"x_{i}"
+        if cand in reserved_state_names:
+            cand = f"__state_x_{i}"
+            suffix = 1
+            while cand in reserved_state_names:
+                cand = f"__state_x_{i}_{suffix}"
+                suffix += 1
+        reserved_state_names.add(cand)
+        state_syms.append(sp.Symbol(cand))
 
     # Observable linear combinations from flat["group_*"]
     group_names = list(flat["group_names"])
@@ -1422,9 +1450,20 @@ def _symbolic_taylor_outputs(
     x0_syms: list[sp.Symbol] = []
     # State Taylor coefficients X[i][k]
     X: list[list[sp.Expr]] = [[sp.Integer(0)] * (order + 1) for _ in range(n)]
+    reserved_ic_names = {s.name for s in ode_sys.states} | {
+        p.name for p in ode_sys.parameters
+    }
     for i in range(n):
         if i in unk_ic_set:
-            s0 = sp.Symbol(f"_x0_{i}")
+            cand = f"_x0_{i}"
+            if cand in reserved_ic_names:
+                cand = f"__ic_x0_{i}"
+                suffix = 1
+                while cand in reserved_ic_names:
+                    cand = f"__ic_x0_{i}_{suffix}"
+                    suffix += 1
+            reserved_ic_names.add(cand)
+            s0 = sp.Symbol(cand)
             x0_syms.append(s0)
             X[i][0] = s0
         else:
@@ -1761,7 +1800,17 @@ def _extract_identifiable_combinations(
                 [[sp.diff(ode, s) for s in ode_sys.states] for ode in ode_sys.odes]
             )
             if not (A_mat.free_symbols & state_set):
-                lam = sp.Symbol("_lam")
+                reserved_lam = {s.name for s in A_mat.free_symbols} | {
+                    p.name for p in param_syms
+                }
+                lam_name = "_lam"
+                if lam_name in reserved_lam:
+                    lam_name = "__bng_lam"
+                    suffix = 1
+                    while lam_name in reserved_lam:
+                        lam_name = f"__bng_lam_{suffix}"
+                        suffix += 1
+                lam = sp.Symbol(lam_name)
                 cp = sp.Poly(A_mat.charpoly(lam).as_expr(), lam)
                 for coeff in cp.all_coeffs()[1:]:
                     c_simp = sp.cancel(coeff)

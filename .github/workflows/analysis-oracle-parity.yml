@@ -9,6 +9,8 @@ on:
       - python/bionetgen/gsa.py
       - python/bionetgen/identifiability.py
       - tests/python/test_global_sensitivity.py
+      - tests/python/test_structural_identifiability.py
+      - tests/python/test_audit_2026_12_15_regressions.py
       - tests/python/live_structural_identifiability_julia.py
   workflow_dispatch:
 

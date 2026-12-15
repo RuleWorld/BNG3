@@ -156,23 +156,13 @@ if _JAX_AVAILABLE:
         if dx_zero and dy_zero:
             return z, symbolic_zero_cls(z.aval)
         if not dx_zero:
-            y_zero = y == zero
-            x_zero = x == zero
-            # Guard x == 0 for y >= 1 and y == 0 so x**(y - 1) never produces inf*0 or NaN.
-            safe_x_dx = jnp.where(y_zero | (x_zero & (y >= one)), one, x)
-            dx_coeff = jnp.where(
-                y_zero,
-                zero,
-                jnp.where(
-                    x_zero & (y == one),
-                    one,
-                    jnp.where(
-                        x_zero & (y > one),
-                        zero,
-                        y * _safe_pow_jax(safe_x_dx, y - one),
-                    ),
-                ),
-            )
+            # Guard x == 0 only when y == 0 (since d/dx(x^0) = 0, avoiding
+            # 0 * 0**(-1) = 0 * inf = NaN). For y >= 1, x**(y - 1) is finite at
+            # x == 0 and delegating directly to _safe_pow_jax(safe_x_dx, y - 1)
+            # preserves all higher-order derivatives recursively (e.g.
+            # d^2/dx^2(x^2)|_0 = 2 * 1 * 0^0 = 2, d^3/dx^3(x^2)|_0 = 0).
+            safe_x_dx = jnp.where((x == zero) & (y == zero), one, x)
+            dx_coeff = y * _safe_pow_jax(safe_x_dx, y - one)
             dx_term = dx_coeff * dx
         if not dy_zero:
             # For x <= 0, real log(x) is undefined (or -inf at 0 where lim_{x->0+} x^y log(x) = 0

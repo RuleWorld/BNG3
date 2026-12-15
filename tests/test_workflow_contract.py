@@ -598,3 +598,42 @@ def test_cuda_device_workflow_is_manual_and_retains_receipts():
     )
     assert upload["if"] == "always()"
     assert upload["with"]["retention-days"] == 90
+
+
+def test_jax_ci_job_covers_all_dedicated_jax_test_files():
+    """Every dedicated JAX test module must run in both float32 and float64 JAX CI steps.
+
+    ``python-test`` does not install JAX, so any ``test_*jax*.py`` file omitted
+    from ``jax-test`` is silently skipped in every PR check.
+    """
+    workflow = parse_workflow(REPO / ".github" / "workflows" / "ci.yml")
+    steps = workflow["jobs"]["python-jax"]["steps"]
+    expected = sorted(
+        str(p.relative_to(REPO))
+        for p in (REPO / "tests" / "python").glob("test_*jax*.py")
+    )
+    assert expected, "no dedicated JAX test files found"
+
+    for step_name in (
+        "Test JAX float32 ODE and vectorized SSA",
+        "Test JAX float64 ODE and vectorized SSA",
+    ):
+        step = next(item for item in steps if item.get("name") == step_name)
+        covered: set[str] = set()
+        for command in _logical_commands(step["run"]):
+            argv = _pytest_argv(command)
+            if argv is None:
+                continue
+            targets, _ = _collection_args(argv)
+            for target in targets:
+                path_part = target.split("::", 1)[0]
+                if any(ch in path_part for ch in "*?["):
+                    covered.update(
+                        str(p.relative_to(REPO)) for p in REPO.glob(path_part)
+                    )
+                else:
+                    covered.add(path_part)
+        missing = [p for p in expected if p not in covered]
+        assert (
+            not missing
+        ), f"ci.yml jax-test step {step_name!r} omits dedicated JAX test file(s): {missing}"

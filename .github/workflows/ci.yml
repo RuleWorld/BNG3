@@ -799,7 +799,7 @@ jobs:
         run: which cmake ninja > /dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y cmake ninja-build; }
 
       - name: Install package with optional JAX dependencies
-        run: python -m pip install '.[jax]' pytest
+        run: python -m pip install --prefer-binary '.[jax,dev]'
 
       - name: Verify installed package identity
         run: python scripts/ci/check_python_package_identity.py
@@ -812,12 +812,24 @@ jobs:
           python -c 'import jax, jaxlib; print(jax.__version__, jaxlib.__version__, jax.devices()); assert jax.default_backend() == "cpu"'
 
       - name: Test JAX float32 ODE and vectorized SSA
-        run: python -m pytest tests/python/test_jax_ode.py tests/python/test_jax_ssa.py tests/python/test_jax_dynamic_rates.py tests/python/test_jax_protocol_intervention.py tests/python/test_jax_ssa_immigration_death.py tests/python/test_jax_ssa_competing_decay.py tests/python/test_jax_release_interfaces.py tests/python/test_jax_install_diagnostics.py tests/python/test_audit_loop2_jax.py tests/python/test_audit_loop3_jax.py -q
+        run: >-
+          python -m pytest
+          tests/python/test_jax_*.py
+          tests/python/test_audit_*jax*.py
+          tests/python/test_math_audit_round16_edge_cases.py::TestJaxEdgeCases
+          tests/python/test_audit_2026_12_15_regressions.py::TestJAXPowerCurvatureAtZero
+          -q
         env:
           JAX_ENABLE_X64: "false"
 
       - name: Test JAX float64 ODE and vectorized SSA
-        run: python -m pytest tests/python/test_jax_ode.py tests/python/test_jax_ssa.py tests/python/test_jax_dynamic_rates.py tests/python/test_jax_protocol_intervention.py tests/python/test_jax_ssa_immigration_death.py tests/python/test_jax_ssa_competing_decay.py tests/python/test_jax_release_interfaces.py tests/python/test_jax_install_diagnostics.py tests/python/test_audit_loop2_jax.py tests/python/test_audit_loop3_jax.py -q
+        run: >-
+          python -m pytest
+          tests/python/test_jax_*.py
+          tests/python/test_audit_*jax*.py
+          tests/python/test_math_audit_round16_edge_cases.py::TestJaxEdgeCases
+          tests/python/test_audit_2026_12_15_regressions.py::TestJAXPowerCurvatureAtZero
+          -q
         env:
           JAX_ENABLE_X64: "true"
 
@@ -1080,7 +1092,14 @@ jobs:
           SYMPY_USE_GMPY: "0"
 
       - name: Run adversarial audit regression suites
-        run: pytest tests/python/test_audit_wave*.py tests/python/test_audit_loop2_*.py tests/python/test_audit_loop3_*.py -v --tb=short --maxfail=1 --junitxml=audit-results.xml
+        run: >-
+          pytest
+          tests/python/test_audit_wave*.py
+          tests/python/test_audit_loop2_*.py
+          tests/python/test_audit_loop3_*.py
+          tests/python/test_audit_2026_12_15_regressions.py
+          tests/python/test_rulemonkey_3x_parity.py
+          -v --tb=short --maxfail=1 --junitxml=audit-results.xml
         env:
           SYMPY_USE_GMPY: "0"
 

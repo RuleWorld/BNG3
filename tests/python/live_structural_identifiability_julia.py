@@ -93,6 +93,40 @@ end model
         assert jl["k1"] == NON_IDENTIFIABLE
         assert jl["volC"] == NON_IDENTIFIABLE
 
+    def test_bngl_parameter_named_x0_parity_with_julia(self, tmp_path):
+        bngl = """
+begin model
+begin parameters
+  x_0 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  A() -> 0 x_0
+end reaction rules
+end model
+"""
+        path = tmp_path / "param_x0.bngl"
+        path.write_text(bngl, encoding="utf-8")
+        model = bionetgen.load(path)
+        nat = model.structural_identifiability(
+            outputs=["A_obs"], parameters=["x_0"], backend="native"
+        )
+        jl = model.structural_identifiability(
+            outputs=["A_obs"],
+            parameters=["x_0"],
+            backend="structural_identifiability_jl",
+        )
+        assert nat.classifications == jl.classifications
+        assert jl["x_0"] == GLOBALLY_IDENTIFIABLE
+
     def test_julia_skips_ic_only_parameters_in_funcs_to_check(self, tmp_path):
         bngl = """
 begin model

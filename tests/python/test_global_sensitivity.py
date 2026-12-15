@@ -1665,6 +1665,29 @@ class TestLiveSALibParity:
         np.testing.assert_allclose(nat["S1"], sal["S1"], atol=1e-14, rtol=1e-14)
         np.testing.assert_allclose(nat["ST"], sal["ST"], atol=1e-14, rtol=1e-14)
 
+    def test_fast_5d_interaction_native_matches_salib_and_analytic(self):
+        """High-dimension FAST (D=5, N=256) must preserve (x0-x3)*x4 interaction."""
+        params = {f"x{i}": (0.0, 1.0) for i in range(5)}
+        fn = lambda X: (X[:, 0] - X[:, 3]) * X[:, 4]
+        nat = global_sensitivity_callable(
+            fn,
+            parameters=params,
+            method="fast",
+            n_samples=256,
+            backend="native",
+            seed=0,
+        )
+        sobol = global_sensitivity_callable(
+            fn,
+            parameters=params,
+            method="sobol",
+            n_samples=256,
+            backend="native",
+            seed=0,
+        )
+        assert nat.ST[0, 0, 4] == pytest.approx(0.25, abs=0.02)
+        assert sobol.ST[0, 0, 4] == pytest.approx(0.25, abs=0.02)
+
     def test_dgsm_exact_parity_with_salib(self):
         import bionetgen.gsa as gsa_mod
 

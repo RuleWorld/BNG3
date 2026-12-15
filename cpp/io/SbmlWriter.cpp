@@ -1698,12 +1698,22 @@ std::string SbmlWriter::writeReactions(
         // Kinetic law with MathML
         const bool totalRate =
             hasTotalRateModifier(model, rxn.getOriginRuleName());
+        bool consumedReactantsInMath = false;
+        const std::string kineticMath = (delayed && (completion || rxn.isNonConsuming()))
+            ? rateLawToMathML(
+                  rxn, model, network, "                  ", symbolIds,
+                  derivedRateOverride, &consumedReactantsInMath)
+            : rateLawToMathML(
+                  rxn, model, network, "            ", symbolIds,
+                  derivedRateOverride, &consumedReactantsInMath);
         // Every SBML kinetic law emitted here is a complete extent flux.  For
         // authored finite-network TotalRate, the writer explicitly adds the
         // reactant factors first; after serialization that product is part of
-        // the absolute SBML flux too.
+        // the absolute SBML flux too.  Saturating macros (MM/Sat/Hill) also
+        // fold reactants directly into their nonlinear flux expression.
         const bool absoluteFlux = totalRate ||
-            bng::compile::isAbsoluteFluxReaction(model, rxn);
+            bng::compile::isAbsoluteFluxReaction(model, rxn) ||
+            consumedReactantsInMath;
         if (totalRate || absoluteFlux) {
             sbml << "        <annotation>\n";
             // A single namespace may only contribute one top-level SBML
@@ -1720,13 +1730,11 @@ std::string SbmlWriter::writeReactions(
         sbml << "        <kineticLaw>\n";
         sbml << "          <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
         if (delayed && (completion || rxn.isNonConsuming())) {
-            const std::string propensity = rateLawToMathML(
-                rxn, model, network, "            ", symbolIds, derivedRateOverride);
             sbml << "            <piecewise>\n"
                  << "              <piece>\n"
                  << "                <apply>\n"
                  << "                  <csymbol encoding=\"text\" definitionURL=\"http://www.sbml.org/sbml/symbols/delay\"> delay </csymbol>\n"
-                 << propensity
+                 << kineticMath
                  << exprToMathML(*rxn.getDelayExpression(), "                  ", symbolIds)
                  << "                </apply>\n"
                  << "                <apply><geq/>\n"
@@ -1739,7 +1747,7 @@ std::string SbmlWriter::writeReactions(
                  << "              <otherwise><cn> 0 </cn></otherwise>\n"
                  << "            </piecewise>\n";
         } else {
-            sbml << rateLawToMathML(rxn, model, network, "            ", symbolIds, derivedRateOverride);
+            sbml << kineticMath;
         }
         sbml << "          </math>\n";
         sbml << "        </kineticLaw>\n";
@@ -2501,7 +2509,11 @@ std::string SbmlWriter::rateLawToMathML(
     const engine::GeneratedNetwork& network,
     const std::string& indent,
     const SymbolIds& symbolIds,
-    const std::optional<ast::Expression>& derivedRateOverride) {
+    const std::optional<ast::Expression>& derivedRateOverride,
+    bool* outConsumedReactants) {
+    if (outConsumedReactants != nullptr) {
+        *outConsumedReactants = false;
+    }
     std::ostringstream out;
     out << std::setprecision(17);
 
@@ -2584,6 +2596,9 @@ std::string SbmlWriter::rateLawToMathML(
                 *effectiveRateExpr, rxn, model.getFunctions(),
                 paramIndex, obsIndex, consumedReactants),
             model.getFunctions());
+        if (outConsumedReactants != nullptr) {
+            *outConsumedReactants = consumedReactants;
+        }
         const bool multiplyReactants = !absoluteFlux && !consumedReactants && !rxn.getReactants().empty();
         const bool hasCombinedFactor = std::abs(combinedFactor - 1.0) > 1e-12;
         if (!hasCombinedFactor && !multiplyReactants && !dynUnitExpr.has_value()) {
