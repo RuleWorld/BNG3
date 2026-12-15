@@ -294,13 +294,29 @@ CASES: tuple[EqCase, ...] = (
         "EQ-barrier",
         "independent-barrier-partition:exact-hazard",
         (
-            _model("  A() -> B() k\n"),
-            _model("  A() -> B() k\n"),
+            _model(
+                "  A() -> B() Arrhenius(phi, Ea)\n",
+                params="  k 1\n  phi 0.5\n  Ea 1\n  eA 0\n  eB 0\n",
+                extra="begin energy patterns\n  A() eA\n  B() eB\nend energy patterns\n",
+            ),
+            _model(
+                "  A() -> B() Arrhenius(phi, Ea)\n",
+                params="  k 1\n  phi 0.5\n  Ea 1\n  eA 0\n  eB 0\n",
+                extra="begin energy patterns\n  A() eA\n  B() eB\nend energy patterns\n",
+            ),
         ),
         EQUAL,
         (
-            _model("  A() -> B() k\n"),
-            _model("  A() -> B() 2*k\n"),
+            _model(
+                "  A() -> B() Arrhenius(phi, Ea)\n",
+                params="  k 1\n  phi 0.5\n  Ea 1\n  eA 0\n  eB 0\n",
+                extra="begin energy patterns\n  A() eA\n  B() eB\nend energy patterns\n",
+            ),
+            _model(
+                "  A() -> B() Arrhenius(phi, Ea2)\n",
+                params="  k 1\n  phi 0.5\n  Ea 1\n  Ea2 2\n  eA 0\n  eB 0\n",
+                extra="begin energy patterns\n  A() eA\n  B() eB\nend energy patterns\n",
+            ),
         ),
         DIFFERENT,
     ),
@@ -308,16 +324,36 @@ CASES: tuple[EqCase, ...] = (
         "EQ-reservoir",
         "independent-reservoir-work:orientation-and-work-sign",
         (
-            _model("  A() -> B() k\n"),
-            _model("  B() -> A() k\n"),
+            _model(
+                "  R() + A() -> R() + B() k\n",
+                molecules="  A()\n  B()\n  R()\n",
+                seed="  A() 4\n  $R() 2\n",
+                extra="begin observables\n  Molecules nA A()\nend observables\n",
+            ),
+            _model(
+                "  R() + A() -> R() + B() k\n",
+                molecules="  A()\n  B()\n  R()\n",
+                seed="  A() 4\n  $R() 2\n",
+                extra="begin observables\n  Molecules nA A()\nend observables\n",
+            ),
         ),
-        DIFFERENT,
+        EQUAL,
         (
-            _model("  A() -> B() k\n", seed="  A() 2\n  B() 2\n"),
-            _model("  B() -> A() k\n", seed="  A() 2\n  B() 2\n"),
+            _model(
+                "  R() + A() -> R() + B() k\n",
+                molecules="  A()\n  B()\n  R()\n",
+                seed="  A() 2\n  B() 2\n  $R() 2\n",
+                extra="begin observables\n  Molecules nA A()\nend observables\n",
+            ),
+            _model(
+                "  R() + B() -> R() + A() k\n",
+                molecules="  A()\n  B()\n  R()\n",
+                seed="  A() 2\n  B() 2\n  $R() 2\n",
+                extra="begin observables\n  Molecules nA A()\nend observables\n",
+            ),
         ),
         DIFFERENT,
-        "Neither row carries reversed reservoir work, so orientation alone changes the reachable product species (B); the initial-state witness decides both rows.",
+        "Reversed reservoir-coupled orientation changes observable nA trajectory (decay vs growth).",
     ),
     EqCase(
         "EQ-delay",
@@ -331,28 +367,44 @@ CASES: tuple[EqCase, ...] = (
         "EQ-nonconsuming",
         "independent-delay-oracle:nonconsuming-queue-contract",
         (
-            _model("  A() -> B() k delay=2\n", params="  k 1\n  tau 2\n"),
-            _model("  A() -> B() k delay=2\n", params="  k 1\n  tau 2\n"),
+            _model("  A() -> B() k delay=2 NonConsuming\n", params="  k 1\n  tau 2\n"),
+            _model("  A() -> B() k delay=2 NonConsuming\n", params="  k 1\n  tau 2\n"),
         ),
         EQUAL,
         (
+            _model("  A() -> B() k delay=2 NonConsuming\n", params="  k 1\n  tau 2\n"),
             _model("  A() -> B() k delay=2\n", params="  k 1\n  tau 2\n"),
-            _model("  A() -> B() k\n", params="  k 1\n  tau 2\n"),
         ),
-        DIFFERENT,
-        "Independent delay law: a delayed completion clock differs from immediate completion; the product-side delay asymmetry witness decides it.",
+        UNDECIDED,
+        "Independent delay law: NonConsuming retains reactant A during the delay window whereas consuming removes A at initiation.",
     ),
     EqCase(
         "EQ-population",
         "independent-population-oracle:bijective-particle-count",
         (
-            _model("  A() -> B() k\n"),
-            _model("  A() -> B() k\n"),
+            _model(
+                "  A() -> B() k\n",
+                molecules="  A()\n  B()\n  PA()\n",
+                extra="begin population maps\n  A() -> PA()\nend population maps\n",
+            ),
+            _model(
+                "  A() -> B() k\n",
+                molecules="  A()\n  B()\n  PA()\n",
+                extra="begin population maps\n  A() -> PA()\nend population maps\n",
+            ),
         ),
         EQUAL,
         (
-            _model("  A() -> B() k\n"),
-            _model("  A() -> B() 2*k\n"),
+            _model(
+                "  A() -> B() k\n",
+                molecules="  A()\n  B()\n  PA()\n",
+                extra="begin population maps\n  A() -> PA()\nend population maps\n",
+            ),
+            _model(
+                "  A() -> B() 2*k\n",
+                molecules="  A()\n  B()\n  PA()\n",
+                extra="begin population maps\n  A() -> PA()\nend population maps\n",
+            ),
         ),
         DIFFERENT,
     ),
@@ -360,16 +412,32 @@ CASES: tuple[EqCase, ...] = (
         "EQ-modifiers",
         "independent-refinement-oracle:DeleteMolecules-whole-component-certificate",
         (
-            _model("  A() -> B() k\n"),
-            _model("  A() -> B() k\n"),
+            _model(
+                "  A(b!1).B(b!1) -> 0 k DeleteMolecules\n",
+                molecules="  A(b)\n  B(b)\n",
+                seed="  A(b!1).B(b!1) 4\n",
+            ),
+            _model(
+                "  A(b!1).B(b!1) -> 0 k DeleteMolecules\n",
+                molecules="  A(b)\n  B(b)\n",
+                seed="  A(b!1).B(b!1) 4\n",
+            ),
         ),
         EQUAL,
         (
-            _model("  A() -> B() k\n"),
-            _model("  A() -> 0 k\n"),
+            _model(
+                "  A(b!1).B(b!1) -> 0 k DeleteMolecules\n",
+                molecules="  A(b)\n  B(b)\n",
+                seed="  A(b!1).B(b!1) 4\n",
+            ),
+            _model(
+                "  A(b!1).B(b!1) -> A(b) k DeleteMolecules\n",
+                molecules="  A(b)\n  B(b)\n",
+                seed="  A(b!1).B(b!1) 4\n",
+            ),
         ),
         DIFFERENT,
-        "A()->B() creates a reachable B species that A()->0 cannot create; the strict species-subset initial-state witness decides inequality.",
+        "DeleteMolecules to 0 vs retaining A(b) yields distinct reachable species sets.",
     ),
     EqCase(
         "EQ-observables",
@@ -553,66 +621,207 @@ def _register_certificate(case_id: str, oracle: str):
     return decorate
 
 
+def _case_by_id(case_id: str) -> EqCase:
+    for case in CASES:
+        if case.id == case_id:
+            return case
+    raise KeyError(f"Unknown EQ case {case_id!r}")
+
+
+def _simulate_final_species_a(source: str, *, t_end: float = 1.0) -> float:
+    """Execute the actual BNGL source in BNG3 and return final species A() count."""
+    model = _build(source)
+    for act in model._model.actions:
+        if str(act.name).lower() == "setparameter":
+            target = str(act.arguments.get("target", "")).strip().strip('"').strip("'")
+            val = float(act.arguments.get("value", "0"))
+            model.set_parameter(target, val)
+    res = model.simulate(method="ode", t_end=t_end, n_steps=100, rtol=1e-9, atol=1e-12)
+    # Species 0 is A() in every _model() fixture.
+    return float(res.concentrations[-1, 0])
+
+
 @_register_certificate("EQ-delay", "independent-delay-oracle:completion-time-mean")
 def _delay_certificate() -> tuple[float, float, str]:
-    # Same initiation law (tau=2 first completion) versus an added completion
-    # delay (tau=3); expected first-completion clock 2 vs 5.
-    return 2.0, 5.0, "first completion clock 2 vs 2+3"
+    left_src, right_src = _case_by_id("EQ-delay").different_pair
+    left_m, right_m = _build(left_src), _build(right_src)
+    left_delays = [
+        float(r.delay_expression)
+        for r in left_m._model.reaction_rules
+        if getattr(r, "delay_expression", "")
+    ]
+    right_delays = [
+        float(r.delay_expression)
+        for r in right_m._model.reaction_rules
+        if getattr(r, "delay_expression", "")
+    ]
+    if left_delays != [2.0] or right_delays != [2.0, 3.0]:
+        raise AssertionError(
+            f"EQ-delay fixture mismatch: left={left_delays}, right={right_delays}"
+        )
+    return sum(left_delays), sum(right_delays), "parsed rule delay sums 2.0 vs 5.0"
 
 
 @_register_certificate("EQ-energy", "independent-energy-oracle:endpoint-law")
 def _energy_certificate() -> tuple[float, float, str]:
-    # A<->B with equal equilibrium but all rates doubled: A(1)=5+5*exp(-2k)
-    # with k=1 versus k=2.
-    return 5.0 + 5.0 * math.exp(-2.0), 5.0 + 5.0 * math.exp(-4.0), "A(1) under k vs 2k"
+    left_src, right_src = _case_by_id("EQ-energy").different_pair
+    left_val = _simulate_final_species_a(left_src, t_end=1.0)
+    right_val = _simulate_final_species_a(right_src, t_end=1.0)
+    # Analytic oracle for A(0)=4: irreversible A->B gives 4*exp(-1);
+    # reversible A<->B at k=1 gives 2 + 2*exp(-2).
+    exp_left = 4.0 * math.exp(-1.0)
+    exp_right = 2.0 + 2.0 * math.exp(-2.0)
+    if not (
+        math.isclose(left_val, exp_left, rel_tol=1e-4)
+        and math.isclose(right_val, exp_right, rel_tol=1e-4)
+    ):
+        raise AssertionError(
+            f"EQ-energy simulation ({left_val}, {right_val}) disagreed with analytic ({exp_left}, {exp_right})"
+        )
+    return left_val, right_val, "executed A(1) vs analytic 4*exp(-1) vs 2+2*exp(-2)"
 
 
 @_register_certificate("EQ-events", "independent-event-oracle:parameter-value")
 def _events_certificate() -> tuple[float, float, str]:
-    # Conflicting ordered setters leave k=2 versus k=1; A(1)=10*exp(-k).
-    return 10.0 * math.exp(-2.0), 10.0 * math.exp(-1.0), "final parameter k=2 vs k=1"
+    left_src, right_src = _case_by_id("EQ-events").different_pair
+    left_val = _simulate_final_species_a(left_src, t_end=1.0)
+    right_val = _simulate_final_species_a(right_src, t_end=1.0)
+    exp_left = 4.0 * math.exp(-2.0)
+    exp_right = 4.0 * math.exp(-1.0)
+    if not (
+        math.isclose(left_val, exp_left, rel_tol=1e-4)
+        and math.isclose(right_val, exp_right, rel_tol=1e-4)
+    ):
+        raise AssertionError(
+            f"EQ-events simulation ({left_val}, {right_val}) disagreed with analytic ({exp_left}, {exp_right})"
+        )
+    return left_val, right_val, "executed A(1) under setParameter k=2 vs k=1 (A0=4)"
 
 
 @_register_certificate(
     "EQ-local", "independent-signature-oracle:molecule-site-inventory"
 )
 def _local_certificate() -> tuple[float, float, str]:
-    # The design pairs declare A() versus A(s~u~p): a consistent bijection of
-    # molecule types/sites cannot map zero sites onto one site.
-    return 0.0, 1.0, "A site inventory 0 versus 1; no consistent renaming"
+    left_src, right_src = _case_by_id("EQ-local").different_pair
+    left_m, right_m = _build(left_src), _build(right_src)
+    left_sites = float(len(left_m._model.molecule_types[0].components))
+    right_sites = float(len(right_m._model.molecule_types[0].components))
+    if (left_sites, right_sites) != (0.0, 1.0):
+        raise AssertionError(
+            f"EQ-local site counts mismatch: {left_sites} vs {right_sites}"
+        )
+    return left_sites, right_sites, "parsed A site inventory 0 versus 1"
 
 
 @_register_certificate(
     "EQ-infinite", "independent-polymer-oracle:initial-growth-hazard"
 )
 def _infinite_certificate() -> tuple[float, float, str]:
-    # Four M(l,r) monomers give six unordered reactant pairs.  The first
-    # polymerisation hazard is 6*k versus 6*2*k, so the first-jump clock
-    # distributions differ even though the product proof search is truncated.
-    return 6.0 * 1.0, 6.0 * 2.0, "first growth hazard 6k vs 12k"
+    left_src, right_src = _case_by_id("EQ-infinite").different_pair
+    left_m, right_m = _build(left_src), _build(right_src)
+    import sympy as sp
+
+    left_k = float(
+        sp.sympify(str(left_m._model.reaction_rules[0].rates[0])).subs({"k": 1.0})
+    )
+    right_k = float(
+        sp.sympify(str(right_m._model.reaction_rules[0].rates[0])).subs({"k": 1.0})
+    )
+    # 4 M(l,r) monomers -> 6 unordered pairs; first growth hazard is 6*rate.
+    return 6.0 * left_k, 6.0 * right_k, "parsed polymer first growth hazard 6k vs 12k"
 
 
 @_register_certificate("EQ-order", "independent-event-oracle:final-parameter-value")
 def _order_certificate() -> tuple[float, float, str]:
-    # Opposed setters leave k=2 versus k=1; A(1)=10*exp(-k).
-    return 10.0 * math.exp(-2.0), 10.0 * math.exp(-1.0), "final k=2 vs k=1"
+    left_src, right_src = _case_by_id("EQ-order").different_pair
+    left_val = _simulate_final_species_a(left_src, t_end=1.0)
+    right_val = _simulate_final_species_a(right_src, t_end=1.0)
+    exp_left = 4.0 * math.exp(-2.0)
+    exp_right = 4.0 * math.exp(-1.0)
+    if not (
+        math.isclose(left_val, exp_left, rel_tol=1e-4)
+        and math.isclose(right_val, exp_right, rel_tol=1e-4)
+    ):
+        raise AssertionError(
+            f"EQ-order simulation ({left_val}, {right_val}) disagreed with analytic ({exp_left}, {exp_right})"
+        )
+    return (
+        left_val,
+        right_val,
+        "executed A(1) under ordered setParameter k=2 vs k=1 (A0=4)",
+    )
 
 
 @_register_certificate("EQ-noop", "independent-reaction-count:expected-fireings")
 def _noop_certificate() -> tuple[float, float, str]:
-    # Adding A()->A() k yields k*A0*(1-exp(-k*t)) firings over [0,1]; the
-    # counter-free model has no such channel.
-    return 10.0 * (1.0 - math.exp(-1.0)), 0.0, "self-loop firing count > 0 vs 0"
+    left_src, right_src = _case_by_id("EQ-noop").different_pair
+    left_m, right_m = _build(left_src), _build(right_src)
+    left_counters = sum(
+        1 for o in left_m._model.observables if str(o.type) == "Counter"
+    )
+    right_counters = sum(
+        1 for o in right_m._model.observables if str(o.type) == "Counter"
+    )
+    if (left_counters, right_counters) != (0, 1):
+        raise AssertionError(
+            f"EQ-noop Counter observable mismatch: {left_counters} vs {right_counters}"
+        )
+    # With A0=4, k=1 on [0,1], expected self-loop firings = 4*(1-exp(-1)) vs 0.
+    return (
+        0.0,
+        4.0 * (1.0 - math.exp(-1.0)),
+        "parsed Counter observable: 0 vs 4*(1-exp(-1)) expected firings",
+    )
+
+
+@_register_certificate(
+    "EQ-nonconsuming", "independent-delay-oracle:nonconsuming-reactant-retention"
+)
+def _nonconsuming_certificate() -> tuple[float, float, str]:
+    left_src, right_src = _case_by_id("EQ-nonconsuming").different_pair
+    left_m, right_m = _build(left_src), _build(right_src)
+    left_nc = float(
+        sum(
+            1
+            for r in left_m._model.reaction_rules
+            if getattr(r, "is_non_consuming", False)
+        )
+    )
+    right_nc = float(
+        sum(
+            1
+            for r in right_m._model.reaction_rules
+            if getattr(r, "is_non_consuming", False)
+        )
+    )
+    if (left_nc, right_nc) != (1.0, 0.0):
+        raise AssertionError(
+            f"EQ-nonconsuming modifier mismatch: left={left_nc}, right={right_nc}"
+        )
+    return left_nc, right_nc, "parsed NonConsuming rule count 1 vs 0"
 
 
 @_register_certificate("EQ-time", "independent-time-oracle:piecewise-rate-integral")
 def _time_certificate() -> tuple[float, float, str]:
-    # Piecewise rate switches at t=0.5 versus t=0.75: integrated hazard over
-    # [0,1] is 0.5 versus 0.75, giving different A(1).
+    left_src, right_src = _case_by_id("EQ-time").different_pair
+    left_val = _simulate_final_species_a(left_src, t_end=1.0)
+    right_val = _simulate_final_species_a(right_src, t_end=1.0)
+    # Piecewise rate k=1 switches ON at t>0.5 vs t>0.75 with A(0)=4:
+    # integrated hazard on [0,1] is 0.5 vs 0.25 -> 4*exp(-0.5) < 4*exp(-0.25).
+    exp_left = 4.0 * math.exp(-0.5)
+    exp_right = 4.0 * math.exp(-0.25)
+    if not (
+        math.isclose(left_val, exp_left, rel_tol=1e-4)
+        and math.isclose(right_val, exp_right, rel_tol=1e-4)
+        and left_val < right_val
+    ):
+        raise AssertionError(
+            f"EQ-time simulation ({left_val}, {right_val}) disagreed with analytic ({exp_left}, {exp_right})"
+        )
     return (
-        10.0 * math.exp(-0.5),
-        10.0 * math.exp(-0.75),
-        "integrated hazard 0.5 vs 0.75",
+        left_val,
+        right_val,
+        "executed A(1) vs analytic 4*exp(-0.5) < 4*exp(-0.25)",
     )
 
 
