@@ -5926,11 +5926,16 @@ def _match_observables_exact(
     if any(p is None for p in l_parsed) or any(p is None for p in r_parsed):
         return False, {}
 
+    shared_names = {o.name for o in left_obs} & {o.name for o in right_obs}
     n = len(left_obs)
     adj: list[list[int]] = []
     for i, o_l in enumerate(left_obs):
         edges = []
         for j, o_r in enumerate(right_obs):
+            if (o_l.name in shared_names or o_r.name in shared_names) and (
+                o_l.name != o_r.name
+            ):
+                continue
             if o_l.type == o_r.type and patterns_bijective(l_parsed[i], r_parsed[j]):
                 edges.append(j)
         adj.append(edges)
@@ -6009,8 +6014,20 @@ def _match_observables_by_species_weights(
     if any(sig is None for sig in l_sigs) or any(sig is None for sig in r_sigs):
         return False, {}
 
+    shared_names = {o.name for o in left_obs} & {o.name for o in right_obs}
     n = len(left_obs)
-    adj = [[j for j in range(n) if l_sigs[i] == r_sigs[j]] for i in range(n)]
+    adj = [
+        [
+            j
+            for j in range(n)
+            if l_sigs[i] == r_sigs[j]
+            and not (
+                (left_obs[i].name in shared_names or right_obs[j].name in shared_names)
+                and left_obs[i].name != right_obs[j].name
+            )
+        ]
+        for i in range(n)
+    ]
     match_r = [-1] * n
 
     def dfs(u: int, visited: list[bool]) -> bool:
