@@ -1759,6 +1759,7 @@ def _assess_global_identifiability(
     last_denoms: list[sp.Expr] = []
     last_active_syms: list[sp.Symbol] = []
     last_fixed_subs: dict[sp.Symbol, sp.Rational] = {}
+    last_z_star: dict[sp.Symbol, sp.Rational] = {}
     target_param_syms = [param_by_name[pname] for pname in local_params]
 
     for taylor_order in orders_to_try:
@@ -1808,6 +1809,7 @@ def _assess_global_identifiability(
         last_denoms = denoms
         last_active_syms = active_syms
         last_fixed_subs = fixed_trbasis_subs
+        last_z_star = chosen_z_star
 
         # If every locally identifiable parameter is already certified degree 1
         # (unique complex root), verify at a second independent regular fiber to
@@ -1850,14 +1852,25 @@ def _assess_global_identifiability(
     if sols:
         active_sym_set = set(last_active_syms)
         for sol in sols:
-            if any(sp.simplify(d.subs(sol)) == 0 for d in last_denoms):
-                continue
             if any(
                 isinstance(v, sp.Expr) and bool(v.free_symbols & active_sym_set)
                 for v in sol.values()
             ):
+                return _inconclusive_or_non_id_fallback(last_coeffs)
+            if any(sp.simplify(d.subs(sol)) == 0 for d in last_denoms):
                 continue
             valid_sols.append({**last_fixed_subs, **sol})
+        if valid_sols and last_z_star:
+            has_ground_truth = any(
+                all(
+                    sp.simplify(sol.get(sym, sym) - last_z_star[sym]) == 0
+                    for sym in last_active_syms
+                    if sym in last_z_star
+                )
+                for sol in valid_sols
+            )
+            if not has_ground_truth:
+                return _inconclusive_or_non_id_fallback(last_coeffs)
 
     for pname in local_params:
         psym = param_by_name[pname]
