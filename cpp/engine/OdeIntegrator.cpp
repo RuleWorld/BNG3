@@ -193,26 +193,9 @@ bool isImplicitSaturatingMacro(
     return false;
 }
 
-bool isExplicitSaturatingMacro(const ast::Expression& expr) {
-    if (expr.kind() != ast::ExpressionKind::Function || expr.args().empty()) {
-        return false;
-    }
-    const std::string lower = toLowerAscii(expr.name());
-    const std::size_t nargs = expr.args().size();
-    if (lower == "mm") {
-        return nargs >= 3;
-    }
-    if (lower == "hill") {
-        return nargs >= 4;
-    }
-    return false;
-}
-
 bool containsImplicitSaturatingMacro(
     const ast::Expression& expr, const std::vector<std::size_t>& reactants) {
-    if (isImplicitSaturatingMacro(expr, reactants) || isExplicitSaturatingMacro(expr)) {
-        return true;
-    }
+    if (isImplicitSaturatingMacro(expr, reactants)) return true;
     for (const auto& child : expr.args()) {
         if (containsImplicitSaturatingMacro(child, reactants)) return true;
     }
@@ -3616,16 +3599,6 @@ void OdeIntegrator::compile() {
                     };
                     const auto expandImplicitMacro = [&](const ast::Expression& macroExpr,
                                                          bool& consumedReactants) -> std::optional<ast::Expression> {
-                        if (isExplicitSaturatingMacro(macroExpr)) {
-                            const std::string lower = toLowerAscii(macroExpr.name());
-                            const auto& argExprs = macroExpr.args();
-                            consumedReactants = true;
-                            if (lower == "hill" && argExprs.size() >= 4) {
-                                return buildHillExpr(
-                                    argExprs[0], argExprs[1], argExprs[2], argExprs[3]);
-                            }
-                            return macroExpr;
-                        }
                         if (!isImplicitSaturatingMacro(macroExpr, crxn.reactantIndices)) {
                             return std::nullopt;
                         }

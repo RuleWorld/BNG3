@@ -269,7 +269,7 @@ simulate_nf({{t_start=>{t0:.17g},t_end=>{t1:.17g},n_steps=>1,seed=>{seed},nf_eng
 
 
 # ---------------------------------------------------------------------------
-# D8: Nested / wrapped explicit MM / Hill rate laws must not get extra reactant factor
+# D8: Nested / wrapped implicit MM / Hill macros vs explicit functional rates
 # ---------------------------------------------------------------------------
 
 
@@ -302,19 +302,33 @@ simulate({{method=>"ode",t_end=>1,n_steps=>10,rtol=>1e-9,atol=>1e-12}})
         headers, rows = _read_table(tmp_path / f"{name}.gdat")
         return rows[-1][headers.index("nb")]
 
+    # Implicit saturating macros consume the reactant even when scaled or wrapped.
     direct = _run_rate("direct", "", "MM(1,1,na)")
-    scaled = _run_rate("scaled", "", "0.5*MM(2,1,na)")
-    wrapped = _run_rate(
-        "wrapped", "begin functions\n f() = MM(1,1,na)\nend functions", "f()"
+    imp_mm = _run_rate("imp_mm", "", "0.5*MM(2,1)")
+    imp_hill = _run_rate("imp_hill", "", "Hill(1,1,1)")
+    imp_hill_scaled = _run_rate("imp_hill_scaled", "", "0.5*Hill(2,1,1)")
+    imp_hill_wrapped = _run_rate(
+        "imp_hill_wrapped", "begin functions\n f() = Hill(1,1,1)\nend functions", "f()"
     )
-    hill_direct = _run_rate("hill_direct", "", "Hill(1,1,1,na)")
-    hill_scaled = _run_rate("hill_scaled", "", "0.5*Hill(2,1,1,na)")
-
     assert math.isclose(direct, 0.983473, rel_tol=1e-3)
-    assert math.isclose(scaled, direct, rel_tol=1e-5)
-    assert math.isclose(wrapped, direct, rel_tol=1e-5)
-    assert math.isclose(hill_direct, direct, rel_tol=1e-5)
-    assert math.isclose(hill_scaled, direct, rel_tol=1e-5)
+    assert math.isclose(imp_mm, direct, rel_tol=1e-5)
+    assert math.isclose(imp_hill, direct, rel_tol=1e-5)
+    assert math.isclose(imp_hill_scaled, direct, rel_tol=1e-5)
+    assert math.isclose(imp_hill_wrapped, direct, rel_tol=1e-5)
+
+    # Explicit 3-arg MM / 4-arg Hill inside compound expressions or functions
+    # act as mass-action rate constants (multiplied by reactant A), consistent
+    # with exhaustion_switch (kmem*Hill(1,THETA,n,S)) and JAX MM rate laws.
+    scaled_explicit = _run_rate("scaled_explicit", "", "0.5*MM(2,1,na)")
+    wrapped_explicit = _run_rate(
+        "wrapped_explicit",
+        "begin functions\n f() = MM(1,1,na)\nend functions",
+        "f()",
+    )
+    hill_scaled_explicit = _run_rate("hill_scaled_explicit", "", "0.5*Hill(2,1,1,na)")
+    assert math.isclose(scaled_explicit, wrapped_explicit, rel_tol=1e-5)
+    assert math.isclose(hill_scaled_explicit, wrapped_explicit, rel_tol=1e-5)
+    assert wrapped_explicit > 30.0
 
 
 # ---------------------------------------------------------------------------
