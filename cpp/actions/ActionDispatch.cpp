@@ -2043,6 +2043,9 @@ engine::GeneratedNetwork networkFromParsedData(
     const io::NetReader::ParseResult& parseResult, ast::Model& model,
     bool importStructuredObservables) {
     engine::GeneratedNetwork loadedNetwork;
+    // SBML kinetic laws already incorporate compartment volumes and unit scaling;
+    // mark the imported network so unit-aware rate conversion is never applied twice.
+    loadedNetwork.ratesIncludeUnitConversion = true;
     for (std::size_t index = 0; index < parseResult.species.size(); ++index) {
         const auto& [pattern, concStr] = parseResult.species[index];
         const auto speciesPrefix = splitSpeciesPrefix(pattern);
