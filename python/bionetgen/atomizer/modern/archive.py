@@ -138,18 +138,18 @@ def _manifest_sbml_locations(
         for name in members
         if name.lower().endswith(("manifest.xml", "omex-manifest.xml"))
     ]
-    # Prefer archive-level (root) manifests deterministically over nested manifests
+    # Prefer archive-level (root) entries deterministically over nested ones
     # so ZIP entry ordering cannot change model selection.
-    root_manifests = sorted(
+    root_entries = sorted(
         [n for n in manifest_names if posixpath.dirname(n) == ""],
-        key=lambda n: (0 if n.lower() == "manifest.xml" else 1, n.lower()),
+        key=lambda n: (len(n), n.lower()),
     )
-    nested_manifests = sorted(
+    nested_entries = sorted(
         [n for n in manifest_names if posixpath.dirname(n) != ""],
         key=lambda n: (n.count("/"), n.lower()),
     )
-    ordered_manifests = root_manifests if root_manifests else nested_manifests
-    for manifest_name in ordered_manifests:
+    ordered_entries = root_entries if root_entries else nested_entries
+    for manifest_name in ordered_entries:
         raw_manifest = _read_member_bounded(
             archive, members[manifest_name], budget, archive_label
         )
@@ -216,12 +216,12 @@ def _manifest_sbml_locations(
                 non_master_locations.append(location)
         if missing_master_locations:
             raise ValueError(
-                f"{archive_label} manifest {manifest_name!r} declares missing master "
+                f"{archive_label} descriptor {manifest_name!r} declares missing master "
                 f"SBML document(s): {', '.join(missing_master_locations)}"
             )
         if len(master_locations) > 1:
             raise ValueError(
-                f"{archive_label} manifest {manifest_name!r} declares ambiguous master "
+                f"{archive_label} descriptor {manifest_name!r} declares ambiguous master "
                 f"SBML documents: {', '.join(master_locations)}"
             )
         locations = [
