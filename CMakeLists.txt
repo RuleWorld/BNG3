@@ -2,7 +2,25 @@ cmake_minimum_required(VERSION 3.14)
 project(BioNetGen VERSION 3.0.0 LANGUAGES C CXX)
 set(BNG3_VERSION_STRING "3.0.0a1")
 
-find_package(Threads REQUIRED)
+option(BNG3_BUILD_HOSTED "Build hosted finite profile (native and Emscripten/WASM)" OFF)
+
+if(EMSCRIPTEN)
+    # Hosted Emscripten builds are single-threaded with explicit C++ exception
+    # handling and strict IEEE-754 floating-point semantics across all compiled
+    # dependencies (including ANTLR4 and SUNDIALS).
+    add_compile_options(-fno-fast-math)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fexceptions>)
+endif()
+
+if(BNG3_BUILD_HOSTED AND NOT BUILD_CLI AND NOT BUILD_PYTHON_BINDINGS AND NOT BUILD_TESTS AND NOT BUILD_NFSIM_CLI)
+    set(BNG3_HOSTED_ONLY TRUE)
+else()
+    set(BNG3_HOSTED_ONLY FALSE)
+endif()
+
+if(NOT BNG3_HOSTED_ONLY)
+    find_package(Threads REQUIRED)
+endif()
 
 if(MINGW OR CMAKE_COMPILER_IS_GNUCXX)
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static-libgcc -static-libstdc++" CACHE STRING "" FORCE)
@@ -115,7 +133,11 @@ FetchContent_Declare(
 
 set(BUILD_CVODE ON CACHE INTERNAL "")
 set(BUILD_CVODES OFF CACHE INTERNAL "")
-set(BUILD_IDA ON CACHE INTERNAL "")
+if(BNG3_HOSTED_ONLY)
+    set(BUILD_IDA OFF CACHE INTERNAL "")
+else()
+    set(BUILD_IDA ON CACHE INTERNAL "")
+endif()
 set(BUILD_IDAS OFF CACHE INTERNAL "")
 set(BUILD_KINSOL OFF CACHE INTERNAL "")
 set(BUILD_ARKODE OFF CACHE INTERNAL "")

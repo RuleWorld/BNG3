@@ -22,12 +22,14 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
-#include <future>
 #include <mutex>
 #include <string>
+#ifndef BNG3_HOSTED_PROFILE
+#include <future>
 #include <thread>
 #include "engine/BatchSsa.hpp"
 #include "engine/gpu/GpuSsaBackend.hpp"
+#endif
 
 #include "BNGLexer.h"
 #include "BNGParser.h"
@@ -47,7 +49,9 @@
 
 // SUNDIALS/CVODE includes (v7.x API)
 #include "cvode/cvode.h"
+#ifndef BNG3_HOSTED_PROFILE
 #include "ida/ida.h"
+#endif
 #include "nvector/nvector_serial.h"
 #include "sundials/sundials_context.h"
 #include "sundials/sundials_nonlinearsolver.h"
@@ -7663,6 +7667,22 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
     if (!std::isfinite(options.maxStep) || options.maxStep < 0.0) {
         throw std::runtime_error("max_step must be finite and nonnegative");
     }
+#ifdef BNG3_HOSTED_PROFILE
+    if (options.saveProgress || options.printNet || !options.netfile.empty() ||
+        options.binaryOutput) {
+        throw std::runtime_error(
+            "Unsupported in hosted profile: host filesystem I/O options "
+            "(save_progress, print_net, netfile, binary_output) are disabled");
+    }
+    if (options.batchSize > 0) {
+        throw std::runtime_error(
+            "Unsupported in hosted profile: batched SSA is not enabled");
+    }
+    if (!algebraicResiduals_.empty()) {
+        throw std::runtime_error(
+            "Unsupported in hosted profile: IDA DAE algebraic rules are not enabled");
+    }
+#endif
     if (!algebraicResiduals_.empty() && options.method != "cvode") {
         throw std::runtime_error(
             "DAE algebraic rules require the CVODE/IDA ODE method");
@@ -8727,6 +8747,11 @@ void OdeIntegrator::writeBinaryOutputFiles(const std::string& prefix, const OdeR
 // is large enough to pay for the launch; otherwise falls back to the CPU pool.
 // ---------------------------------------------------------------------------
 OdeResult OdeIntegrator::integrateBatchSSA(const OdeOptions& opts) {
+#ifdef BNG3_HOSTED_PROFILE
+    (void)opts;
+    throw std::runtime_error(
+        "Unsupported in hosted profile: batched SSA is not enabled");
+#else
     if (opts.outputStepInterval > 0) {
         throw std::runtime_error("batch SSA does not support output_step_interval");
     }
@@ -8938,6 +8963,7 @@ OdeResult OdeIntegrator::integrateBatchSSA(const OdeOptions& opts) {
         }
     }
     return result;
+#endif
 }
 
 void OdeIntegrator::writeBatchStdDevsFile(const std::string& prefix, const OdeResult& result) const {
@@ -8996,6 +9022,7 @@ static int cvodeCallbackWrapper(sunrealtype t, N_Vector y, N_Vector ydot, void* 
     }
 }
 
+#ifndef BNG3_HOSTED_PROFILE
 struct IdaUserData {
     OdeIntegrator* self = nullptr;
     double timeOffset = 0.0;
@@ -9053,6 +9080,7 @@ static int idaEventRootWrapper(sunrealtype time, N_Vector state, N_Vector,
         return -1;
     }
 }
+#endif // !BNG3_HOSTED_PROFILE
 
 static int cvodeEventRootWrapper(sunrealtype time, N_Vector state,
                                  sunrealtype* roots, void* userData) {
@@ -9102,6 +9130,7 @@ struct CvodeSession {
     }
 };
 
+#ifndef BNG3_HOSTED_PROFILE
 struct IdaSession {
     SUNContext sunctx = nullptr;
     N_Vector y = nullptr;
@@ -9126,6 +9155,7 @@ struct IdaSession {
         if (sunctx) SUNContext_Free(&sunctx);
     }
 };
+#endif // !BNG3_HOSTED_PROFILE
 
 }  // namespace
 
@@ -10498,6 +10528,12 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
 }
 
 OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
+#ifdef BNG3_HOSTED_PROFILE
+    (void)opts;
+    (void)forceDense;
+    throw std::runtime_error(
+        "Unsupported in hosted profile: IDA DAE solver is not enabled");
+#else
     if (hasPositiveExpressionDelay_ || !historyDelays_.empty()) {
         throw std::runtime_error(
             "DAE integration with delayed expressions is not supported");
@@ -11599,6 +11635,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         &result.concentrations[step]);
     }
     return result;
+#endif
 }
 
 double OdeIntegrator::computePropensity(const CompiledReaction& rxn,

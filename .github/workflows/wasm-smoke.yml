@@ -1,0 +1,100 @@
+name: Hosted WASM Smoke (B0)
+
+on:
+  pull_request:
+    paths:
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'cpp/CMakeLists.txt'
+      - 'cpp/host/**'
+      - 'cpp/engine/OdeIntegrator.*'
+      - 'cpp/engine/NetworkGenerator.*'
+      - 'cpp/engine/NetworkRulePlan.*'
+      - 'cpp/engine/LegacyNetworkRuleKernel.*'
+      - 'cpp/engine/ObservableProjection.*'
+      - 'cpp/engine/EventClock.*'
+      - 'cpp/io/NetWriter.*'
+      - 'cpp/compile/**'
+      - 'cpp/parser/**'
+      - 'cpp/ast/**'
+      - 'cpp/core/**'
+      - 'cpp/units/**'
+      - 'cpp/nauty/**'
+      - 'scripts/wasm/**'
+      - '.github/workflows/wasm-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-hosted-smoke:
+    name: Linux native hosted smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build and run native hosted smoke
+        env:
+          SKIP_WASM: "1"
+          OUT_DIR: ${{ runner.temp }}/bng3-hosted-smoke
+        run: bash scripts/wasm/build_host_smoke.sh
+
+  wasm-hosted-smoke:
+    name: Emscripten WASM + Node smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Read pinned Emscripten version
+        id: pins
+        run: |
+          EMSDK_VER=$(node -e "console.log(JSON.parse(require('fs').readFileSync('scripts/wasm/versions.json','utf8')).emscripten.ciPin)")
+          echo "emsdk=${EMSDK_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: ${{ steps.pins.outputs.emsdk }}
+
+      - name: Build and run WASM hosted smoke
+        env:
+          SKIP_NATIVE: "1"
+          OUT_DIR: ${{ runner.temp }}/bng3-hosted-smoke
+        run: bash scripts/wasm/build_host_smoke.sh
+
+      - name: Record toolchain and git provenance in receipt
+        env:
+          RECEIPT: ${{ runner.temp }}/bng3-hosted-smoke/wasm/host-smoke-receipt.json
+        run: |
+          EMCC_VER=$(emcc --version | head -n 1)
+          GIT_SHA=$(git rev-parse HEAD)
+          node -e '
+            const fs = require("fs");
+            const p = process.env.RECEIPT;
+            const r = JSON.parse(fs.readFileSync(p, "utf8"));
+            r.gitCommit = process.env.GIT_SHA;
+            r.emccVersion = process.env.EMCC_VER;
+            r.pins = JSON.parse(fs.readFileSync("scripts/wasm/versions.json", "utf8"));
+            fs.writeFileSync(p, JSON.stringify(r, null, 2) + "\n");
+          '
+        shell: bash
+
+      - name: Upload ephemeral B0 smoke receipt (nonproduction)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bng3-host-b0-smoke-receipt
+          path: |
+            ${{ runner.temp }}/bng3-hosted-smoke/wasm/host-smoke-receipt.json
+          retention-days: 7
