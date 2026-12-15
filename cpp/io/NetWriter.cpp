@@ -1393,7 +1393,10 @@ std::optional<units::Unit> annotatedRateUnit(const ast::Rxn& reaction,
             const auto parsedExpr = bng::parser::parseExpression(reaction.getRateLaw());
             if (const auto direct = compile::inferExpressionUnit(model, parsedExpr)) {
                 const auto& d = direct->dimension;
-                if (d.substance != 0 || d.length != 0 || d.time != 0) {
+                // For string-only imported rates (e.g. SBML kinetic laws), avoid
+                // re-inferring volumetric (length != 0) rate units from parameters
+                // whose compartment/Avogadro scaling is already baked into the law.
+                if (d.length == 0 && (d.substance != 0 || d.time != 0)) {
                     return direct;
                 }
             }
