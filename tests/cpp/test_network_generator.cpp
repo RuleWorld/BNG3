@@ -267,7 +267,7 @@ TEST_CASE("BnglWriter and LatexWriter parenthesize compound rates when scaled by
         bng::ast::Expression::identifier("k1"),
         bng::ast::Expression::identifier("k2"));
     network.reactions.add(bng::ast::Rxn(
-        "R1", {0, 0}, {1}, "k1 + k2", 0.5, "R1", sumExpr));
+        "R1", {0, 1}, {1}, "k1 + k2", 0.5, "R1", sumExpr));
     network.reactions.add(bng::ast::Rxn(
         "R2", {0}, {1}, "1e-5", 0.5, "R2", std::nullopt));
 
