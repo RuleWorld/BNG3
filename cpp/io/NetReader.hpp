@@ -31,6 +31,7 @@ class NetReader {
 public:
     struct ParseResult {
         bool success = false;
+        bool fromSbml = false;
         std::string error;
         // Parsed network data (if successful)
         std::vector<std::pair<std::string, std::string>> species;  // pattern, concentration (as string - can be number or parameter ref)

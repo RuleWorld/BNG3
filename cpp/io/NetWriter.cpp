@@ -1376,6 +1376,9 @@ std::optional<units::Unit> annotatedRateUnit(const ast::Rxn& reaction,
         const auto inferred = analysis.inferredExpressions.find(
             reaction.getRateExpression()->toString());
         if (inferred != analysis.inferredExpressions.end()) return inferred->second;
+        if (const auto direct = compile::inferExpressionUnit(model, *reaction.getRateExpression())) {
+            return direct;
+        }
     }
     auto rateName = compactExpression(reaction.getRateLaw());
     if (model.getParameters().contains(rateName)) {
@@ -1385,6 +1388,18 @@ std::optional<units::Unit> annotatedRateUnit(const ast::Rxn& reaction,
 
     const auto inferred = analysis.inferredParameters.find(rateName);
     if (inferred != analysis.inferredParameters.end()) return inferred->second;
+    if (!rateName.empty()) {
+        try {
+            const auto parsedExpr = bng::parser::parseExpression(reaction.getRateLaw());
+            if (const auto direct = compile::inferExpressionUnit(model, parsedExpr)) {
+                const auto& d = direct->dimension;
+                if (d.substance != 0 || d.length != 0 || d.time != 0) {
+                    return direct;
+                }
+            }
+        } catch (...) {
+        }
+    }
     return std::nullopt;
 }
 
