@@ -3998,6 +3998,7 @@ void OdeIntegrator::compile() {
     constantReactantIndices_.clear();
     constantProductIndices_.clear();
     useCompactConstantReactions_ = false;
+    ++reactionCompileGeneration_;
     functionalRxnIndices_.clear();
     delayedRxnIndices_.clear();
     hasTimeDependentReactionRate_ = false;
@@ -5268,6 +5269,516 @@ void OdeIntegrator::cvodeDerivs(double t, const double* y, double* dydt) const {
     derivs(t, cvodePhysicalState_.data(), cvodePhysicalDerivatives_.data());
     for (std::size_t i = 0; i < nSpecies_; ++i) {
         dydt[i] = cvodePhysicalDerivatives_[i] / cvodeStateScale_[i];
+    }
+}
+
+bool OdeIntegrator::canUseAnalyticalMassActionJacobian() const noexcept {
+    return nSpecies_ > 0 && !hasFunctionalRates_ &&
+           delayedRxnIndices_.empty() && algebraicResiduals_.empty();
+}
+
+bool OdeIntegrator::canUseSparseIluPreconditioner() const noexcept {
+    // ILU(0) left preconditioning only accelerates GMRES; when functional rates
+    // are present, CVODE retains its exact directional finite-difference Jv
+    // product so the Newton system remains exact while ILU(0) preconditions the
+    // dominant mass-action and instantaneous functional-rate terms.
+    // Skip when any functional reaction is an absolute-flux (e.g., arbitrary
+    // SBML kinetic law or rateRule) channel, because its state dependence lies
+    // inside the nonlinear expression rather than mass-action reactant slots.
+    if (nSpecies_ == 0 || !delayedRxnIndices_.empty() ||
+        !algebraicResiduals_.empty() || !hillSubstrateSpeciesRoots_.empty()) {
+        return false;
+    }
+    bool hasPreconditionedRxn = false;
+    if (hasFunctionalRates_) {
+        for (const auto idx : functionalRxnIndices_) {
+            const auto& rxn = compiledRxns_[idx];
+            if (rxn.delay > 0.0) continue;
+            if (rxn.isAbsoluteFlux) {
+                return false;
+            }
+            if (!rxn.reactantIndices.empty()) {
+                hasPreconditionedRxn = true;
+            }
+        }
+    }
+    if (hasPreconditionedRxn) return true;
+    if (useCompactConstantReactions_) {
+        for (const auto& rxn : constantReactions_) {
+            if (!rxn.isAbsoluteFlux && rxn.reactantCount > 0) return true;
+        }
+    } else {
+        for (const auto idx : constantRxnIndices_) {
+            const auto& rxn = compiledRxns_[idx];
+            if (!rxn.isAbsoluteFlux && !rxn.reactantIndices.empty()) return true;
+        }
+    }
+    return false;
+}
+
+void OdeIntegrator::cvodeDenseJacobian(double /*t*/, const double* yScaled,
+                                       double* jacColMajor) const {
+    const std::size_t n = nSpecies_;
+    std::fill(jacColMajor, jacColMajor + n * n, 0.0);
+
+    const bool hasScale = (cvodeStateScale_.size() == n && cvodeInvStateScale_.size() == n);
+    const double* yPhys = yScaled;
+    if (hasScale) {
+        cvodePhysicalState_.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            cvodePhysicalState_[i] = yScaled[i] * cvodeStateScale_[i];
+        }
+        yPhys = cvodePhysicalState_.data();
+    }
+
+    const auto accumulateReaction = [&](double k,
+                                        const std::size_t* reactants,
+                                        std::size_t reactantCount,
+                                        const std::size_t* products,
+                                        std::size_t productCount) {
+        if (k == 0.0 || reactantCount == 0) return;
+        for (std::size_t a = 0; a < reactantCount; ++a) {
+            const std::size_t j = reactants[a];
+            double dFlux = k;
+            if (reactantCount == 2) {
+                dFlux *= yPhys[reactants[1 - a]];
+            } else if (reactantCount > 2) {
+                for (std::size_t b = 0; b < reactantCount; ++b) {
+                    if (b != a) dFlux *= yPhys[reactants[b]];
+                }
+            }
+            if (dFlux == 0.0) continue;
+            const double scaledDFlux = hasScale ? (dFlux * cvodeStateScale_[j]) : dFlux;
+            double* col = jacColMajor + j * n;
+            for (std::size_t r = 0; r < reactantCount; ++r) {
+                const std::size_t p = reactants[r];
+                if (!fixedSpecies_[p]) {
+                    col[p] -= hasScale ? (scaledDFlux * cvodeInvStateScale_[p]) : scaledDFlux;
+                }
+            }
+            for (std::size_t q = 0; q < productCount; ++q) {
+                const std::size_t p = products[q];
+                if (!fixedSpecies_[p]) {
+                    col[p] += hasScale ? (scaledDFlux * cvodeInvStateScale_[p]) : scaledDFlux;
+                }
+            }
+        }
+    };
+
+    if (useCompactConstantReactions_) {
+        for (const auto& rxn : constantReactions_) {
+            if (rxn.isAbsoluteFlux || rxn.reactantCount == 0) continue;
+            accumulateReaction(
+                rxn.rateConstant,
+                constantReactantIndices_.data() + rxn.reactantOffset,
+                rxn.reactantCount,
+                constantProductIndices_.data() + rxn.productOffset,
+                rxn.productCount);
+        }
+    } else {
+        for (const auto idx : constantRxnIndices_) {
+            const auto& rxn = compiledRxns_[idx];
+            if (rxn.isAbsoluteFlux || rxn.reactantIndices.empty()) continue;
+            accumulateReaction(
+                rxn.rateConstant,
+                rxn.reactantIndices.data(),
+                rxn.reactantIndices.size(),
+                rxn.productIndices.data(),
+                rxn.productIndices.size());
+        }
+    }
+}
+
+void OdeIntegrator::cvodeJacTimesVec(const double* vScaled, double* jvScaled,
+                                     double /*t*/, const double* yScaled) const {
+    const std::size_t n = nSpecies_;
+    std::fill(jvScaled, jvScaled + n, 0.0);
+
+    const bool hasScale = (cvodeStateScale_.size() == n && cvodeInvStateScale_.size() == n);
+    const double* yPhys = yScaled;
+    const double* vPhys = vScaled;
+    if (hasScale) {
+        cvodePhysicalState_.resize(n);
+        cvodePhysicalVec_.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            cvodePhysicalState_[i] = yScaled[i] * cvodeStateScale_[i];
+            cvodePhysicalVec_[i] = vScaled[i] * cvodeStateScale_[i];
+        }
+        yPhys = cvodePhysicalState_.data();
+        vPhys = cvodePhysicalVec_.data();
+    }
+
+    const auto accumulateJv = [&](double k,
+                                  const std::size_t* reactants,
+                                  std::size_t reactantCount,
+                                  const std::size_t* products,
+                                  std::size_t productCount) {
+        if (k == 0.0 || reactantCount == 0) return;
+        double dFlux = 0.0;
+        if (reactantCount == 1) {
+            dFlux = k * vPhys[reactants[0]];
+        } else if (reactantCount == 2) {
+            dFlux = k * (yPhys[reactants[1]] * vPhys[reactants[0]] +
+                         yPhys[reactants[0]] * vPhys[reactants[1]]);
+        } else {
+            for (std::size_t a = 0; a < reactantCount; ++a) {
+                double prod = k * vPhys[reactants[a]];
+                for (std::size_t b = 0; b < reactantCount; ++b) {
+                    if (b != a) prod *= yPhys[reactants[b]];
+                }
+                dFlux += prod;
+            }
+        }
+        if (dFlux == 0.0) return;
+        for (std::size_t r = 0; r < reactantCount; ++r) {
+            jvScaled[reactants[r]] -= dFlux;
+        }
+        for (std::size_t q = 0; q < productCount; ++q) {
+            jvScaled[products[q]] += dFlux;
+        }
+    };
+
+    if (useCompactConstantReactions_) {
+        for (const auto& rxn : constantReactions_) {
+            if (rxn.isAbsoluteFlux || rxn.reactantCount == 0) continue;
+            accumulateJv(
+                rxn.rateConstant,
+                constantReactantIndices_.data() + rxn.reactantOffset,
+                rxn.reactantCount,
+                constantProductIndices_.data() + rxn.productOffset,
+                rxn.productCount);
+        }
+    } else {
+        for (const auto idx : constantRxnIndices_) {
+            const auto& rxn = compiledRxns_[idx];
+            if (rxn.isAbsoluteFlux || rxn.reactantIndices.empty()) continue;
+            accumulateJv(
+                rxn.rateConstant,
+                rxn.reactantIndices.data(),
+                rxn.reactantIndices.size(),
+                rxn.productIndices.data(),
+                rxn.productIndices.size());
+        }
+    }
+
+    for (std::size_t i = 0; i < n; ++i) {
+        if (fixedSpecies_[i]) {
+            jvScaled[i] = 0.0;
+        } else if (hasScale) {
+            jvScaled[i] *= cvodeInvStateScale_[i];
+        }
+    }
+}
+
+void OdeIntegrator::cvodePrepareIluPreconditioner() const {
+    const std::size_t n = nSpecies_;
+    auto& prec = iluPrec_;
+    if (prec.patternGeneration == reactionCompileGeneration_ &&
+        prec.rowPtr.size() == n + 1) {
+        prec.hasJacobianValues = false;
+        return;
+    }
+
+    // Collect CSR sparsity pattern of I - gamma * J, always including every
+    // diagonal entry (i, i).
+    std::vector<std::vector<std::size_t>> rowCols(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        rowCols[i].push_back(i);
+    }
+
+    const auto registerReaction = [&](const std::size_t* reactants,
+                                      std::size_t reactantCount,
+                                      const std::size_t* products,
+                                      std::size_t productCount) {
+        if (reactantCount == 0) return;
+        for (std::size_t a = 0; a < reactantCount; ++a) {
+            const std::size_t j = reactants[a];
+            for (std::size_t r = 0; r < reactantCount; ++r) {
+                const std::size_t p = reactants[r];
+                if (!fixedSpecies_[p]) rowCols[p].push_back(j);
+            }
+            for (std::size_t q = 0; q < productCount; ++q) {
+                const std::size_t p = products[q];
+                if (!fixedSpecies_[p]) rowCols[p].push_back(j);
+            }
+        }
+    };
+
+    if (useCompactConstantReactions_) {
+        for (const auto& rxn : constantReactions_) {
+            if (rxn.isAbsoluteFlux || rxn.reactantCount == 0) continue;
+            registerReaction(
+                constantReactantIndices_.data() + rxn.reactantOffset,
+                rxn.reactantCount,
+                constantProductIndices_.data() + rxn.productOffset,
+                rxn.productCount);
+        }
+    } else {
+        for (const auto idx : constantRxnIndices_) {
+            const auto& rxn = compiledRxns_[idx];
+            if (rxn.isAbsoluteFlux || rxn.reactantIndices.empty()) continue;
+            registerReaction(
+                rxn.reactantIndices.data(),
+                rxn.reactantIndices.size(),
+                rxn.productIndices.data(),
+                rxn.productIndices.size());
+        }
+    }
+
+    if (hasFunctionalRates_) {
+        for (const auto idx : functionalRxnIndices_) {
+            const auto& rxn = compiledRxns_[idx];
+            if (rxn.delay > 0.0 || rxn.isAbsoluteFlux || rxn.reactantIndices.empty()) continue;
+            registerReaction(
+                rxn.reactantIndices.data(),
+                rxn.reactantIndices.size(),
+                rxn.productIndices.data(),
+                rxn.productIndices.size());
+        }
+    }
+
+    prec.rowPtr.assign(n + 1, 0);
+    std::size_t totalNnz = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        auto& cols = rowCols[i];
+        std::sort(cols.begin(), cols.end());
+        cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+        totalNnz += cols.size();
+        prec.rowPtr[i + 1] = totalNnz;
+    }
+
+    prec.colIdx.resize(totalNnz);
+    prec.diagIdx.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t start = prec.rowPtr[i];
+        const auto& cols = rowCols[i];
+        for (std::size_t k = 0; k < cols.size(); ++k) {
+            prec.colIdx[start + k] = cols[k];
+            if (cols[k] == i) {
+                prec.diagIdx[i] = start + k;
+            }
+        }
+    }
+
+    prec.jacValues.assign(totalNnz, 0.0);
+    prec.iluValues.assign(totalNnz, 0.0);
+    prec.diagInv.assign(n, 1.0);
+    prec.colMarker.assign(n, -1);
+    prec.patternGeneration = reactionCompileGeneration_;
+    prec.jacGeneration = 0;
+    prec.hasJacobianValues = false;
+    prec.useDiagonalFallback = false;
+}
+
+void OdeIntegrator::assembleSparseJacobian(double t, const double* yScaled) const {
+    const std::size_t n = nSpecies_;
+    auto& prec = iluPrec_;
+    std::fill(prec.jacValues.begin(), prec.jacValues.end(), 0.0);
+
+    const bool hasScale = (cvodeStateScale_.size() == n && cvodeInvStateScale_.size() == n);
+    const double* yPhys = yScaled;
+    if (hasScale) {
+        cvodePhysicalState_.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            cvodePhysicalState_[i] = yScaled[i] * cvodeStateScale_[i];
+        }
+        yPhys = cvodePhysicalState_.data();
+    }
+
+    if (hasFunctionalRates_) {
+        evaluateFunctionalRateCoefficients(
+            t, yPhys, functionalRateCoefficients_.data(), groupValues_);
+    }
+
+    const auto addEntry = [&](std::size_t row, std::size_t col, double delta) {
+        const std::size_t begin = prec.rowPtr[row];
+        const std::size_t end = prec.rowPtr[row + 1];
+        const auto it = std::lower_bound(
+            prec.colIdx.begin() + static_cast<std::ptrdiff_t>(begin),
+            prec.colIdx.begin() + static_cast<std::ptrdiff_t>(end),
+            col);
+        if (it != prec.colIdx.begin() + static_cast<std::ptrdiff_t>(end) && *it == col) {
+            const std::size_t pos = static_cast<std::size_t>(it - prec.colIdx.begin());
+            prec.jacValues[pos] += delta;
+        }
+    };
+
+    const auto accumulateReaction = [&](double k,
+                                        const std::size_t* reactants,
+                                        std::size_t reactantCount,
+                                        const std::size_t* products,
+                                        std::size_t productCount) {
+        if (k == 0.0 || reactantCount == 0) return;
+        for (std::size_t a = 0; a < reactantCount; ++a) {
+            const std::size_t j = reactants[a];
+            double dFlux = k;
+            if (reactantCount == 2) {
+                dFlux *= yPhys[reactants[1 - a]];
+            } else if (reactantCount > 2) {
+                for (std::size_t b = 0; b < reactantCount; ++b) {
+                    if (b != a) dFlux *= yPhys[reactants[b]];
+                }
+            }
+            if (dFlux == 0.0) continue;
+            const double scaledDFlux = hasScale ? (dFlux * cvodeStateScale_[j]) : dFlux;
+            for (std::size_t r = 0; r < reactantCount; ++r) {
+                const std::size_t p = reactants[r];
+                if (!fixedSpecies_[p]) {
+                    addEntry(p, j, hasScale ? (-scaledDFlux * cvodeInvStateScale_[p]) : -scaledDFlux);
+                }
+            }
+            for (std::size_t q = 0; q < productCount; ++q) {
+                const std::size_t p = products[q];
+                if (!fixedSpecies_[p]) {
+                    addEntry(p, j, hasScale ? (scaledDFlux * cvodeInvStateScale_[p]) : scaledDFlux);
+                }
+            }
+        }
+    };
+
+    if (useCompactConstantReactions_) {
+        for (const auto& rxn : constantReactions_) {
+            if (rxn.isAbsoluteFlux || rxn.reactantCount == 0) continue;
+            accumulateReaction(
+                rxn.rateConstant,
+                constantReactantIndices_.data() + rxn.reactantOffset,
+                rxn.reactantCount,
+                constantProductIndices_.data() + rxn.productOffset,
+                rxn.productCount);
+        }
+    } else {
+        for (const auto idx : constantRxnIndices_) {
+            const auto& rxn = compiledRxns_[idx];
+            if (rxn.isAbsoluteFlux || rxn.reactantIndices.empty()) continue;
+            accumulateReaction(
+                rxn.rateConstant,
+                rxn.reactantIndices.data(),
+                rxn.reactantIndices.size(),
+                rxn.productIndices.data(),
+                rxn.productIndices.size());
+        }
+    }
+    if (hasFunctionalRates_) {
+        for (const auto idx : functionalRxnIndices_) {
+            const auto& rxn = compiledRxns_[idx];
+            if (rxn.delay > 0.0 || rxn.isAbsoluteFlux || rxn.reactantIndices.empty()) continue;
+            accumulateReaction(
+                functionalRateCoefficients_[idx],
+                rxn.reactantIndices.data(),
+                rxn.reactantIndices.size(),
+                rxn.productIndices.data(),
+                rxn.productIndices.size());
+        }
+    }
+}
+
+bool OdeIntegrator::cvodeSetupIluPreconditioner(double t, const double* yScaled,
+                                                bool jok, double gamma) const {
+    auto& prec = iluPrec_;
+    if (prec.patternGeneration != reactionCompileGeneration_ ||
+        prec.rowPtr.size() != nSpecies_ + 1) {
+        cvodePrepareIluPreconditioner();
+    }
+
+    bool jcur = false;
+    if (!jok || !prec.hasJacobianValues || prec.jacGeneration != reactionCompileGeneration_) {
+        assembleSparseJacobian(t, yScaled);
+        prec.jacGeneration = reactionCompileGeneration_;
+        prec.hasJacobianValues = true;
+        jcur = true;
+    }
+
+    const std::size_t n = nSpecies_;
+    const std::size_t nnz = prec.jacValues.size();
+    for (std::size_t k = 0; k < nnz; ++k) {
+        prec.iluValues[k] = -gamma * prec.jacValues[k];
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const double diag = 1.0 + prec.iluValues[prec.diagIdx[i]];
+        prec.iluValues[prec.diagIdx[i]] = diag;
+        const double safeDiag = (std::isfinite(diag) && std::abs(diag) >= 1e-15)
+            ? diag
+            : ((diag < 0.0) ? -1e-15 : 1e-15);
+        prec.diagInv[i] = 1.0 / safeDiag;
+    }
+
+    // In-place IKJ ILU(0) factorization of M = I - gamma * J.
+    constexpr double kPivotFloor = 1e-15;
+    bool iluOk = true;
+    for (std::size_t i = 0; i < n && iluOk; ++i) {
+        const std::size_t rowStart = prec.rowPtr[i];
+        const std::size_t rowEnd = prec.rowPtr[i + 1];
+        const std::size_t diagPos = prec.diagIdx[i];
+        for (std::size_t k = rowStart; k < rowEnd; ++k) {
+            prec.colMarker[prec.colIdx[k]] = static_cast<std::int64_t>(k);
+        }
+        for (std::size_t k = rowStart; k < diagPos; ++k) {
+            const std::size_t col = prec.colIdx[k];
+            const double pivot = prec.iluValues[prec.diagIdx[col]];
+            const double safePivot = (std::abs(pivot) >= kPivotFloor)
+                ? pivot
+                : ((pivot < 0.0) ? -kPivotFloor : kPivotFloor);
+            const double lik = prec.iluValues[k] / safePivot;
+            if (!std::isfinite(lik)) {
+                iluOk = false;
+                break;
+            }
+            prec.iluValues[k] = lik;
+            if (lik == 0.0) continue;
+            const std::size_t uEnd = prec.rowPtr[col + 1];
+            for (std::size_t m = prec.diagIdx[col] + 1; m < uEnd; ++m) {
+                const std::int64_t pos = prec.colMarker[prec.colIdx[m]];
+                if (pos >= 0) {
+                    prec.iluValues[static_cast<std::size_t>(pos)] -= lik * prec.iluValues[m];
+                }
+            }
+        }
+        if (iluOk) {
+            double& diagVal = prec.iluValues[diagPos];
+            if (!std::isfinite(diagVal)) {
+                iluOk = false;
+            } else if (std::abs(diagVal) < kPivotFloor) {
+                diagVal = (diagVal < 0.0) ? -kPivotFloor : kPivotFloor;
+            }
+        }
+        for (std::size_t k = rowStart; k < rowEnd; ++k) {
+            prec.colMarker[prec.colIdx[k]] = -1;
+        }
+    }
+
+    prec.useDiagonalFallback = !iluOk;
+    return jcur;
+}
+
+void OdeIntegrator::cvodeSolveIluPreconditioner(const double* r, double* z) const {
+    const std::size_t n = nSpecies_;
+    const auto& prec = iluPrec_;
+    if (prec.useDiagonalFallback) {
+        for (std::size_t i = 0; i < n; ++i) {
+            z[i] = r[i] * prec.diagInv[i];
+        }
+        return;
+    }
+
+    // Forward substitution: L y = r (L has unit diagonal)
+    for (std::size_t i = 0; i < n; ++i) {
+        double sum = r[i];
+        const std::size_t diagPos = prec.diagIdx[i];
+        for (std::size_t k = prec.rowPtr[i]; k < diagPos; ++k) {
+            sum -= prec.iluValues[k] * z[prec.colIdx[k]];
+        }
+        z[i] = sum;
+    }
+
+    // Backward substitution: U z = y
+    for (std::size_t i = n; i-- > 0;) {
+        double sum = z[i];
+        const std::size_t diagPos = prec.diagIdx[i];
+        const std::size_t rowEnd = prec.rowPtr[i + 1];
+        for (std::size_t k = diagPos + 1; k < rowEnd; ++k) {
+            sum -= prec.iluValues[k] * z[prec.colIdx[k]];
+        }
+        z[i] = sum / prec.iluValues[diagPos];
     }
 }
 
@@ -9000,6 +9511,65 @@ void OdeIntegrator::writeBatchStdDevsFile(const std::string& prefix, const OdeRe
 
 
 // Static C-style callback for CVODE (v7: sunrealtype instead of realtype)
+static int cvodeDenseJacWrapper(sunrealtype t, N_Vector y, N_Vector /*fy*/,
+                                SUNMatrix Jac, void* user_data,
+                                N_Vector /*tmp1*/, N_Vector /*tmp2*/, N_Vector /*tmp3*/) {
+    auto* self = static_cast<OdeIntegrator*>(user_data);
+    try {
+        self->cvodeDenseJacobian(
+            static_cast<double>(t), NV_DATA_S(y), SM_DATA_D(Jac));
+        return 0;
+    } catch (...) {
+        self->captureSolverCallbackException(std::current_exception());
+        return -1;
+    }
+}
+
+static int cvodeJacTimesWrapper(N_Vector v, N_Vector Jv, sunrealtype t,
+                                N_Vector y, N_Vector /*fy*/, void* user_data,
+                                N_Vector /*tmp*/) {
+    auto* self = static_cast<OdeIntegrator*>(user_data);
+    try {
+        self->cvodeJacTimesVec(
+            NV_DATA_S(v), NV_DATA_S(Jv), static_cast<double>(t), NV_DATA_S(y));
+        return 0;
+    } catch (...) {
+        self->captureSolverCallbackException(std::current_exception());
+        return -1;
+    }
+}
+
+static int cvodePrecSetupWrapper(sunrealtype t, N_Vector y, N_Vector /*fy*/,
+                                 sunbooleantype jok, sunbooleantype* jcurPtr,
+                                 sunrealtype gamma, void* user_data) {
+    auto* self = static_cast<OdeIntegrator*>(user_data);
+    try {
+        const bool jcur = self->cvodeSetupIluPreconditioner(
+            static_cast<double>(t), NV_DATA_S(y), jok == SUNTRUE,
+            static_cast<double>(gamma));
+        if (jcurPtr != nullptr) {
+            *jcurPtr = jcur ? SUNTRUE : SUNFALSE;
+        }
+        return 0;
+    } catch (...) {
+        self->captureSolverCallbackException(std::current_exception());
+        return -1;
+    }
+}
+
+static int cvodePrecSolveWrapper(sunrealtype /*t*/, N_Vector /*y*/, N_Vector /*fy*/,
+                                 N_Vector r, N_Vector z, sunrealtype /*gamma*/,
+                                 sunrealtype /*delta*/, int /*lr*/, void* user_data) {
+    auto* self = static_cast<OdeIntegrator*>(user_data);
+    try {
+        self->cvodeSolveIluPreconditioner(NV_DATA_S(r), NV_DATA_S(z));
+        return 0;
+    } catch (...) {
+        self->captureSolverCallbackException(std::current_exception());
+        return -1;
+    }
+}
+
 static int cvodeCallbackWrapper(sunrealtype t, N_Vector y, N_Vector ydot, void* user_data) {
     auto* self = static_cast<OdeIntegrator*>(user_data);
     try {
@@ -9469,6 +10039,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         ? maxInitialState * 100.0
         : 1e6;
     cvodeStateScale_.resize(nSpecies_);
+    cvodeInvStateScale_.resize(nSpecies_);
     for (std::size_t i = 0; i < nSpecies_; ++i) {
         double scale = std::abs(initialState[i]);
         if (std::isfinite(initialDerivatives[i]) &&
@@ -9487,6 +10058,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         // discrete counters and captured reset times on every assignment.
         if (!periodicEventClocks_.empty()) scale = 1.0;
         cvodeStateScale_[i] = scale;
+        cvodeInvStateScale_[i] = 1.0 / scale;
         NV_Ith_S(y, i) = initialState[i] / scale;
     }
 
@@ -9661,6 +10233,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     // Choose solver based on network size and sparse option
     // Dense for small networks, GMRES for large/sparse networks
     if (!useAdamsFallback) {
+        const bool useAnalyticalJac = canUseAnalyticalMassActionJacobian();
+        const bool useIluPrec = canUseSparseIluPreconditioner();
         if (forceDense || (!opts.sparse && nSpecies_ < 500)) {
             // Dense direct solver
             A = SUNDenseMatrix(static_cast<sunindextype>(nSpecies_),
@@ -9676,8 +10250,38 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
             if (flag != CV_SUCCESS) {
                 throw std::runtime_error("CVodeSetLinearSolver (dense) failed");
             }
+            if (useAnalyticalJac) {
+                flag = CVodeSetJacFn(cvode_mem, cvodeDenseJacWrapper);
+                if (flag != CV_SUCCESS) {
+                    throw std::runtime_error("CVodeSetJacFn (dense) failed");
+                }
+            }
+        } else if (useIluPrec) {
+            // ILU(0)-preconditioned GMRES; uses exact analytical Jv for pure
+            // mass-action networks and CVODE's directional FD Jv when
+            // functional rates are present.
+            cvodePrepareIluPreconditioner();
+            LS = SUNLinSol_SPGMR(y, SUN_PREC_LEFT, 30, sunctx);
+            if (LS == nullptr) {
+                throw std::runtime_error("SUNLinSol_SPGMR failed");
+            }
+            flag = CVodeSetLinearSolver(cvode_mem, LS, nullptr);
+            if (flag != CV_SUCCESS) {
+                throw std::runtime_error("CVodeSetLinearSolver (GMRES) failed");
+            }
+            if (useAnalyticalJac) {
+                flag = CVodeSetJacTimes(cvode_mem, nullptr, cvodeJacTimesWrapper);
+                if (flag != CV_SUCCESS) {
+                    throw std::runtime_error("CVodeSetJacTimes (GMRES) failed");
+                }
+            }
+            flag = CVodeSetPreconditioner(cvode_mem, cvodePrecSetupWrapper,
+                                          cvodePrecSolveWrapper);
+            if (flag != CV_SUCCESS) {
+                throw std::runtime_error("CVodeSetPreconditioner (GMRES) failed");
+            }
         } else {
-            // GMRES iterative solver (better for large sparse systems)
+            // GMRES iterative solver (fallback for delayed/DAE models)
             LS = SUNLinSol_SPGMR(y, SUN_PREC_NONE, 0, sunctx);
             if (LS == nullptr) {
                 throw std::runtime_error("SUNLinSol_SPGMR failed");
