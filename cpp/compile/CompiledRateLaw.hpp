@@ -296,6 +296,8 @@ double evaluateRateString(
 double evaluateQuotient(double a, double b);
 double evaluateRemainder(double a, double b);
 double evaluateRintHalfUp(double x);
+double evaluateMratio(double a, double b, double z);
+double evaluateFactorial(double x);
 const char* piecewiseUndefinedMessage() noexcept;
 
 } // namespace bng::compile
