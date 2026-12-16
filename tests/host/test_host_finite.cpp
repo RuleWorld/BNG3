@@ -241,3 +241,56 @@ TEST_CASE("bng3_finite parameter_scan 1D/2D, steady_state, eval_observable, and 
     REQUIRE(tfun.json.find("\"ok\":false") != std::string::npos);
     REQUIRE(tfun.json.find("\"HOST_FS_UNSUPPORTED\"") != std::string::npos);
 }
+
+TEST_CASE("bng3_finite session_update re-evaluates seed species after baseline reset and honors max_agg", "[host][finite]") {
+    HostTestClient client;
+
+    // B6: session_open (A0=100, A(b) A0) -> saveParameters/saveConcentrations -> run ->
+    //     session_update({actions:[resetParameters, resetConcentrations], parameter_overrides:{A0:250}})
+    auto opened = client.call(R"({
+        "op": "session_open",
+        "bngl_source": "begin model\nbegin parameters\n  A0 100\n  k 1.0\nend parameters\nbegin molecule types\n  A(b)\n  B()\nend molecule types\nbegin seed species\n  A(b) A0\n  B() 0\nend seed species\nbegin observables\n  Molecules A_obs A(b)\nend observables\nbegin reaction rules\n  A(b) -> B() k\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(opened.json.find("\"ok\":true") != std::string::npos);
+    const uint32_t sh = HostTestClient::extractSessionHandle(opened.json);
+
+    auto saved = client.call(
+        std::string("{\"op\":\"session_update\",\"session_handle\":") + std::to_string(sh) +
+        R"(,"actions":[{"op":"saveParameters","label":"__baseline__"},{"op":"saveConcentrations","label":"__baseline__"}]})");
+    REQUIRE(saved.json.find("\"ok\":true") != std::string::npos);
+
+    auto run1 = client.call(
+        std::string("{\"op\":\"session_run_actions\",\"session_handle\":") + std::to_string(sh) +
+        R"(,"mode":"one_phase","phase_options":{"solver":"cvode","t_end":1.0,"n_steps":5}})");
+    REQUIRE(run1.json.find("\"ok\":true") != std::string::npos);
+    const auto obs1 = HostTestClient::asDoubles(run1.rawBuffers[2]);
+    REQUIRE(obs1.front() == 100.0);
+
+    auto updated = client.call(
+        std::string("{\"op\":\"session_update\",\"session_handle\":") + std::to_string(sh) +
+        R"(,"actions":[{"op":"resetParameters","label":"__baseline__"},{"op":"resetConcentrations","label":"__baseline__"}],"parameter_overrides":{"A0":250}})");
+    REQUIRE(updated.json.find("\"ok\":true") != std::string::npos);
+
+    auto run2 = client.call(
+        std::string("{\"op\":\"session_run_actions\",\"session_handle\":") + std::to_string(sh) +
+        R"(,"mode":"one_phase","phase_options":{"solver":"cvode","t_end":1.0,"n_steps":5}})");
+    REQUIRE(run2.json.find("\"ok\":true") != std::string::npos);
+    const auto obs2 = HostTestClient::asDoubles(run2.rawBuffers[2]);
+    REQUIRE(obs2.front() == 250.0);
+    client.releaseSession(sh);
+
+    // B13: session_run_actions honors max_agg
+    auto polyOpened = client.call(R"({
+        "op": "session_open",
+        "bngl_source": "begin model\nbegin parameters\n  kp 0.01\nend parameters\nbegin molecule types\n  A(l,r)\nend molecule types\nbegin seed species\n  A(l,r) 10\nend seed species\nbegin observables\n  Molecules A_tot A()\nend observables\nbegin reaction rules\n  A(r) + A(l) -> A(r!1).A(l!1) kp\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(polyOpened.json.find("\"ok\":true") != std::string::npos);
+    const uint32_t polySh = HostTestClient::extractSessionHandle(polyOpened.json);
+
+    auto polyRun = client.call(
+        std::string("{\"op\":\"session_run_actions\",\"session_handle\":") + std::to_string(polySh) +
+        R"(,"mode":"one_phase","max_agg":2,"phase_options":{"solver":"cvode","t_end":1.0,"n_steps":5}})");
+    REQUIRE(polyRun.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(polyRun.json.find("\"species_count\":2") != std::string::npos);
+    client.releaseSession(polySh);
+}

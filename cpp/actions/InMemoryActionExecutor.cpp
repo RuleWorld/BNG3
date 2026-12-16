@@ -1311,14 +1311,25 @@ void InMemoryActionExecutor::ensureNetwork(const InMemoryExecutionOptions& opts)
                 if (gOpts.maxIterationsDiagnostic.has_value()) {
                     throw std::runtime_error(gOpts.maxIterationsDiagnostic->message);
                 }
+                if (gOpts.maxAggregateDiagnostic.has_value()) {
+                    throw std::runtime_error(gOpts.maxAggregateDiagnostic->message);
+                }
                 if (gOpts.maxIterations.has_value()) {
                     genOpts.maxIter = *gOpts.maxIterations;
-                    break;
                 }
+                if (gOpts.maxAggregate.has_value()) {
+                    genOpts.maxAgg = *gOpts.maxAggregate;
+                }
+                break;
             }
         }
         if (opts.maxIterationsBudget.has_value()) {
             genOpts.maxIter = std::min(genOpts.maxIter, *opts.maxIterationsBudget);
+        }
+        if (opts.maxAggBudget.has_value()) {
+            genOpts.maxAgg = genOpts.maxAgg.has_value()
+                ? std::min(*genOpts.maxAgg, *opts.maxAggBudget)
+                : *opts.maxAggBudget;
         }
         genOpts.maxSpecies = opts.maxSpeciesBudget;
         genOpts.maxReactions = opts.maxReactionsBudget;
@@ -1386,6 +1397,7 @@ void InMemoryActionExecutor::generateNetwork(const ast::Action& action,
         genOpts.maxIter = std::min(genOpts.maxIter, *opts.maxIterationsBudget);
     }
 
+    genOpts.maxAgg = opts.maxAggBudget;
     const auto maxAggText = stripQuotes(trim(readArgument(action, "max_agg", "")));
     if (!maxAggText.empty()) {
         const double maxAggVal = parseScalarValue(maxAggText, model_);
@@ -1393,7 +1405,9 @@ void InMemoryActionExecutor::generateNetwork(const ast::Action& action,
             throw std::runtime_error(
                 "generate_network: max_agg must be a finite non-negative number");
         }
-        genOpts.maxAgg = maxAggVal;
+        genOpts.maxAgg = genOpts.maxAgg.has_value()
+            ? std::min(*genOpts.maxAgg, maxAggVal)
+            : maxAggVal;
     }
 
     genOpts.maxSpecies = opts.maxSpeciesBudget;

@@ -1015,10 +1015,6 @@ std::unique_ptr<ResponseObject> handleSessionUpdate(HostContext& ctx, const Json
     execOpts.failClosedOnHostFs = true;
 
     try {
-        if (!paramOverrides.empty()) sess->executor->applyParameterOverrides(paramOverrides);
-        if (!compOverrides.empty()) sess->executor->applyCompartmentOverrides(compOverrides);
-        if (!speciesOverrides.empty()) sess->executor->applySpeciesOverrides(speciesOverrides);
-
         if (const JsonValue* actionsVal = getField(req, "actions");
             actionsVal && !actionsVal->isNull()) {
             if (!actionsVal->isArray()) {
@@ -1088,6 +1084,14 @@ std::unique_ptr<ResponseObject> handleSessionUpdate(HostContext& ctx, const Json
                 }
             }
         }
+
+        // Apply explicit overrides AFTER baseline/reset actions so e.g.
+        // resetParameters + resetConcentrations + parameter_overrides applies
+        // the new parameter overrides on top of the reset baseline and
+        // re-evaluates parameter-dependent seed species expressions.
+        if (!paramOverrides.empty()) sess->executor->applyParameterOverrides(paramOverrides);
+        if (!compOverrides.empty()) sess->executor->applyCompartmentOverrides(compOverrides);
+        if (!speciesOverrides.empty()) sess->executor->applySpeciesOverrides(speciesOverrides);
     } catch (const std::exception& ex) {
         const std::string msgStr = ex.what();
         const bool fsErr = msgStr.find("HOST_FS_UNSUPPORTED") != std::string::npos ||
@@ -1153,7 +1157,7 @@ std::unique_ptr<ResponseObject> handleSessionGenerateNetwork(HostContext& ctx, c
         execOpts.maxIterationsBudget = iters;
         genAction.arguments["max_iter"] = std::to_string(iters);
     }
-    if (getOptionalNumber(req, "max_agg", num) && std::isfinite(num) && num >= 1.0) {
+    if (getOptionalNumber(req, "max_agg", num) && std::isfinite(num) && num >= 0.0) {
         genAction.arguments["max_agg"] = std::to_string(static_cast<std::size_t>(num));
     }
     if (const JsonValue* maxStoichVal = getField(req, "max_stoich");
@@ -1652,6 +1656,9 @@ bng::actions::InMemoryExecutionOptions parseExecutionOptions(const JsonValue& re
     }
     if (getOptionalNumber(req, "max_iterations", num) && std::isfinite(num) && num >= 1.0) {
         opts.maxIterationsBudget = static_cast<std::size_t>(num);
+    }
+    if (getOptionalNumber(req, "max_agg", num) && std::isfinite(num) && num >= 0.0) {
+        opts.maxAggBudget = num;
     }
     return opts;
 }
