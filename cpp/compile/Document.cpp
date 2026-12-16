@@ -1085,6 +1085,37 @@ SimulationOptions compileSimulationOptions(
         options.suffix = unquoteActionValue(suffixFound->second);
     }
 
+    const auto maxNumStepsFound = arguments.find("max_num_steps");
+    if (maxNumStepsFound != arguments.end()) {
+        const auto& source = maxNumStepsFound->second;
+        const auto expressionSource = unquoteActionValue(source);
+        if (containsOnlyNumericActionSyntax(expressionSource)) {
+            try {
+                const auto expr = parser::parseExpression(expressionSource);
+                double val = 0.0;
+                if (!evaluateFiniteStaticExpression(expr, val)) {
+                    options.maxNumStepsDiagnostic = nStepsDiagnostic(
+                        source, "max_num_steps must evaluate to a finite number");
+                } else if (val < 0.0 || std::floor(val) != val) {
+                    options.maxNumStepsDiagnostic = nStepsDiagnostic(
+                        source, "max_num_steps must be a non-negative integer");
+                } else {
+                    const double firstUnsupportedValue =
+                        std::ldexp(1.0, std::numeric_limits<std::size_t>::digits);
+                    if (val >= firstUnsupportedValue) {
+                        options.maxNumStepsDiagnostic = nStepsDiagnostic(
+                            source, "max_num_steps exceeds the supported integer step-count range");
+                    } else {
+                        options.maxNumSteps = static_cast<std::size_t>(val);
+                    }
+                }
+            } catch (...) {
+                options.maxNumStepsDiagnostic = nStepsDiagnostic(
+                    source, "could not parse max_num_steps as a numeric expression");
+            }
+        }
+    }
+
     const auto sparseFound = arguments.find("sparse");
     if (sparseFound != arguments.end()) {
         const auto val = toLowerString(unquoteActionValue(sparseFound->second));

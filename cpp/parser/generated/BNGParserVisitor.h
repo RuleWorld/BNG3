@@ -5,8 +5,6 @@
 
 
 #include "../antlr_compat.hpp"
-
-#include "antlr4-runtime.h"
 #include "BNGParser.h"
 
 
@@ -62,6 +60,10 @@ public:
     virtual std::any visitState_name(BNGParser::State_nameContext *context) = 0;
 
     virtual std::any visitSeed_species_block(BNGParser::Seed_species_blockContext *context) = 0;
+
+    virtual std::any visitSpecies_compartment_prefix(BNGParser::Species_compartment_prefixContext *context) = 0;
+
+    virtual std::any visitSeed_species_prefix(BNGParser::Seed_species_prefixContext *context) = 0;
 
     virtual std::any visitSeed_species_def(BNGParser::Seed_species_defContext *context) = 0;
 

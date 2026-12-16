@@ -240,6 +240,7 @@ class OdeOptions:
     atol: float
     method: str
     max_step: float
+    max_num_steps: int
     steady_state: bool
     steady_state_tol: float
     stop_if: str
@@ -362,6 +363,8 @@ def simulate_ode(
     fresh_from_initial_state: bool = False,
     algebraic_rules: List[Tuple[str, str]] = [],
     seed: int = 0,
+    source_path: str = "",
+    max_num_steps: int = 0,
 ) -> Dict[str, object]:
     """Run ODE simulation on a generated network.
 
@@ -385,6 +388,9 @@ def simulate_ode(
         Integration method: "cvode", "euler", or "rk4".
     max_step : float
         Maximum internal CVODE step size; zero disables the limit.
+    max_num_steps : int
+        Maximum internal CVODE/IDA steps per output interval; zero uses the
+        default adaptive budget (2,000 up to 10,000).
     steady_state : bool
         Stop when the derivative norm is below ``steady_state_tol``.
     steady_state_tol : float
@@ -398,7 +404,8 @@ def simulate_ode(
     output_step_interval : int
         Stochastic-only option; must be zero for ``simulate_ode``.
     sparse : bool
-        Request the sparse CVODE linear solver.
+        Request the iterative sparse (GMRES) CVODE linear solver. When
+        ``False`` (default), uses the dense linear solver at any network size.
     check_product_scale : float
         Warn when a species exceeds this threshold.
     seed : int

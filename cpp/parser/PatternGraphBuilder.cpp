@@ -119,15 +119,20 @@ BNGcore::PatternGraph buildPatternGraph(
     for (std::size_t mi = 0; mi < moleculePatterns.size(); ++mi) {
         auto* moleculePattern = moleculePatterns[mi];
         const auto& moleculeType = ensureInferredMoleculeType(moleculePattern, model);
-        if (moleculePattern->pattern_bond_wildcard() != nullptr) {
+        const bool hasMolBondWildcard = (moleculePattern->pattern_bond_wildcard() != nullptr);
+        if (hasMolBondWildcard && validateExplicitBondDegree) {
             throw std::runtime_error(
                 "Molecule-level bond wildcard '" +
                 moleculePattern->pattern_bond_wildcard()->getText() +
-                "' on molecule '" + moleculeType.getName() +
-                "' is not supported; specify bond wildcards on individual components");
+                "' is not allowed on concrete seed species molecule '" +
+                moleculeType.getName() + "'");
         }
         BNGcore::Node moleculeNodeValue(model.getGraphTypeRegistry().ensureMoleculeType(moleculeType));
         auto* moleculeNode = graph.add_node(moleculeNodeValue);
+        if (hasMolBondWildcard &&
+            moleculePattern->pattern_bond_wildcard()->PLUS() != nullptr) {
+            moleculeNode->set_requires_any_bond(true);
+        }
 
         // Extract per-molecule compartment from two sources:
         // 1. Inside molecule_pattern: A@CYT(x) — compartment before parentheses
@@ -296,13 +301,10 @@ std::string extractSpeciesCompartment(BNGParser::Species_defContext* ctx) {
         return {};
     }
 
-    // First, check for explicit species-level prefix compartment: @COMP:
-    if (ctx->COLON() != nullptr && !ctx->AT().empty()) {
-        // There's a prefix compartment annotation (@COMP:)
-        const auto& strings = ctx->STRING();
-        if (!strings.empty()) {
-            return unmangleKeywordIdent(strings[0]->getText());
-        }
+    // First, check for explicit species-level prefix compartment: @COMP: or @COMP::
+    if (ctx->species_compartment_prefix() != nullptr &&
+        ctx->species_compartment_prefix()->STRING() != nullptr) {
+        return unmangleKeywordIdent(ctx->species_compartment_prefix()->STRING()->getText());
     }
 
     // Next, check for an explicit species-level suffix `(AT STRING)` token
@@ -311,9 +313,8 @@ std::string extractSpeciesCompartment(BNGParser::Species_defContext* ctx) {
     // `R(l,c!1)@PM.A(r!1)@CP`, the trailing `@CP` belongs to the last
     // `molecule_compartment` and must not be mistaken for a species-level
     // override.
-    const std::size_t prefixAtCount = (ctx->COLON() != nullptr) ? 1u : 0u;
-    if (ctx->AT().size() > prefixAtCount && !ctx->STRING().empty()) {
-        return unmangleKeywordIdent(ctx->STRING().back()->getText());
+    if (ctx->AT() != nullptr && ctx->STRING() != nullptr) {
+        return unmangleKeywordIdent(ctx->STRING()->getText());
     }
 
     // Finally, infer from per-molecule compartments (both `A@C(...)` and
@@ -365,7 +366,7 @@ std::string extractSpeciesCompartment(BNGParser::Species_defContext* ctx) {
 
 bool isSpeciesCompartmentPrefix(BNGParser::Species_defContext* ctx) {
     if (ctx == nullptr) return false;
-    return (ctx->COLON() != nullptr && !ctx->AT().empty());
+    return ctx->species_compartment_prefix() != nullptr;
 }
 
 } // namespace bng::parser

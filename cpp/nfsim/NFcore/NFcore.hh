@@ -645,6 +645,7 @@ namespace NFcore
 			void addTimeTable(const string& name, const vector<double>& xs, bool linear);
 			bool functionReadsTimeTable(const string& name) const;
 			void useTimeTablesReadBy(const string& functionName);
+			void addTimeBreakpoint(double t);
 
 			int getMolObsCount(int moleculeTypeIndex, int observableIndex) const;
 			Observable * getObservableByName(const string& obsName);

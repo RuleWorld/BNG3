@@ -29,6 +29,11 @@ namespace NFinput {
         std::string stateName;     // non-empty if rule requires exact state
         bool requireEmpty = false; // true if rule requires unbound site
         bool requireBound = false; // true if rule requires !+ bound site
+        // Optional explicit 1-hop spectator bond from the rule's own reactant pattern
+        std::string partnerType;
+        std::string partnerComp;
+        std::vector<std::pair<std::string, std::string>> partnerStates;
+        std::string partnerCompartment;
     };
 
     /*

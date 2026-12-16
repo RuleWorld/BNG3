@@ -13,10 +13,14 @@ Species::Species(SpeciesGraph graph, double amount, bool constant, std::string c
     if (!compartment_.empty() && graph_.getCompartment().empty()) {
         graph_.setCompartment(compartment_);
     }
-    // Concrete species never carry rule-correspondence %tag labels.
+    // Concrete species never carry rule-correspondence %tag labels or
+    // pattern-only molecule bond wildcards.
     for (auto node = graph_.getGraph().begin(); node != graph_.getGraph().end(); ++node) {
         if (!(*node)->get_label_tag().empty()) {
             (*node)->set_label_tag("");
+        }
+        if ((*node)->requires_any_bond()) {
+            (*node)->set_requires_any_bond(false);
         }
     }
 }

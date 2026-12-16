@@ -101,14 +101,34 @@ component_def
     : (STRING | INT | keyword_as_component_name) (TILDE state_list)?
     ;
 
-// Allow math function keywords to be used as component names (e.g., sin, max, exp)
-// Also allow action-related keywords that BNG2 permits as identifiers (e.g., type, method)
+// Allow any lexer keyword identifier to be used as a component name, state label, or bond ID.
+// BNG2 treats molecule component names and state labels as plain identifiers with no reserved words.
 keyword_as_component_name
-    : SIN | COS | TAN | ASIN | ACOS | ATAN | SINH | COSH | TANH
-    | ASINH | ACOSH | ATANH | EXP | LN | LOG10 | LOG2 | SQRT | ABS
-    | MIN | MAX | SUM | AVG | IF | TIME | SAT |  MM | HILL | ARRHENIUS
-    | MRATIO | TFUN | FUNCTIONPRODUCT
-    | TYPE | METHOD | PARAMETER | FILE | FORMAT | PREFIX | SUFFIX | DELAY | NONCONSUMING
+    : BEGIN | END | MODEL | PARAMETERS | COMPARTMENTS | MOLECULE | MOLECULES | COUNTER
+    | TYPES | SEED | SPECIES | OBSERVABLES | FUNCTIONS | REACTION | REACTIONS | RULES
+    | REACTION_RULES | MOLECULE_TYPES | GROUPS | ACTIONS | POPULATION | MAPS | ENERGY | PATTERNS
+    | MOLECULAR | MATCHONCE | DELETEMOLECULES | MOVECONNECTED | DELAY | NONCONSUMING | INCLUDE_REACTANTS | INCLUDE_PRODUCTS
+    | EXCLUDE_REACTANTS | EXCLUDE_PRODUCTS | TOTALRATE | VERSION | SET_OPTION | SET_MODEL_NAME | SUBSTANCEUNITS | PREFIX
+    | SUFFIX | GENERATENETWORK | OVERWRITE | MAX_AGG | MAX_ITER | MAX_STOICH | PRINT_ITER | CHECK_ISO
+    | GENERATEHYBRIDMODEL | SAFE | EXECUTE | SIMULATE | METHOD | ODE | SSA | PLA
+    | NF | VERBOSE | NETFILE | ARGFILE | CONTINUE | T_START | T_END | N_STEPS
+    | N_OUTPUT_STEPS | MAX_SIM_STEPS | OUTPUT_STEP_INTERVAL | SAMPLE_TIMES | SAVE_PROGRESS | PRINT_CDAT | PRINT_FUNCTIONS | PRINT_NET
+    | PRINT_END | STOP_IF | PRINT_ON_STOP | SIMULATE_ODE | ATOL | RTOL | STEADY_STATE | SPARSE
+    | SIMULATE_SSA | SIMULATE_PLA | PLA_CONFIG | PLA_OUTPUT | SIMULATE_NF | SIMULATE_RM | PARAM | COMPLEX
+    | GET_FINAL_STATE | GML | NOCSLF | NOTF | BINARY_OUTPUT | UTL | EQUIL | PARAMETER_SCAN
+    | BIFURCATE | LINEAR_PARAMETER_SENSITIVITY | PARAMETER | PAR_MIN | PAR_MAX | N_SCAN_PTS | LOG_SCALE | RESET_CONC
+    | READFILE | FILE | ATOMIZE | BLOCKS | SKIPACTIONS | VISUALIZE | TYPE | BACKGROUND
+    | COLLAPSE | OPTS | WRITESSC | WRITESSCCFG | FORMAT | WRITEFILE | WRITEMODEL | WRITEXML
+    | WRITENETWORK | WRITESBML | WRITESBMLMULTI | WRITEMDL | WRITELATEX | INCLUDE_MODEL | INCLUDE_NETWORK | PRETTY_FORMATTING
+    | EVALUATE_EXPRESSIONS | TEXTREACTION | TEXTSPECIES | WRITEMFILE | WRITEMEXFILE | WRITECPPFILE | WRITECPYFILE | BDF
+    | MAX_STEP | MAXORDER | STATS | MAX_NUM_STEPS | MAX_ERR_TEST_FAILS | MAX_CONV_FAILS | STIFF | SETCONCENTRATION
+    | ADDCONCENTRATION | SAVECONCENTRATIONS | RESETCONCENTRATIONS | SETPARAMETER | SAVEPARAMETERS | RESETPARAMETERS | SETVOLUME | SIMULATE_PSA
+    | SIMULATE_PROTOCOL | PROTOCOL | POPLEVEL | MOL_THRESHOLD | NFSIM_EXEC | QUIT | TRUE | FALSE
+    | SAT | MM | HILL | ARRHENIUS | MRATIO | TFUN | FUNCTIONPRODUCT | PRIORITY
+    | IF | EXP | LN | LOG10 | LOG2 | SQRT | RINT | ABS
+    | SIN | COS | TAN | ASIN | ACOS | ATAN | SINH | COSH
+    | TANH | ASINH | ACOSH | ATANH | PI | EULERIAN | MIN | MAX
+    | SUM | AVG | TIME
     ;
 
 // Allow block header keywords to be used as molecule names
@@ -127,10 +147,11 @@ state_list
     : state_name (TILDE state_name)*
     ;
 
-// State name can be: STRING, INT, or INT+STRING combined (like 2P, 10P)
+// State name can be: STRING, any keyword identifier, INT, or INT+STRING/keyword combined (like 2P, 10P, 2true)
 state_name
     : STRING
-    | INT STRING?
+    | keyword_as_component_name
+    | INT (STRING | keyword_as_component_name)?
     ;
 
 // Seed species block
@@ -139,9 +160,18 @@ seed_species_block
     : BEGIN (SEED SPECIES | SPECIES) LB+ (seed_species_def+ LB+)* END (SEED SPECIES | SPECIES) LB*
     ;
 
-// Support: "1 @c0:Species(...) concentration" or just species without concentration
+species_compartment_prefix
+    : AT STRING COLON COLON?
+    ;
+
+seed_species_prefix
+    : DOLLAR species_compartment_prefix?
+    | species_compartment_prefix DOLLAR?
+    ;
+
+// Support: "1 @c0:Species(...) concentration", "@CP::Species(...) 1", "@CP::$Species(...) 1"
 seed_species_def
-    : INT? (STRING COLON)? DOLLAR? (AT STRING COLON)? species_def expression? seed_amount_annotation?
+    : INT? (STRING COLON)? seed_species_prefix? species_def expression? seed_amount_annotation?
     ;
 
 // BNG2 parity: trailing %... annotation after a seed amount is accepted and ignored
@@ -150,9 +180,9 @@ seed_amount_annotation
     : MOD (~LB)*
     ;
 
-// Species can optionally have compartment annotation using @ (prefix @comp: or suffix @comp)
+// Species can optionally have compartment annotation using @ (prefix @comp: / @comp:: or suffix @comp)
 species_def
-    : (AT STRING COLON)? molecule_pattern molecule_compartment? (DOT molecule_pattern molecule_compartment?)* (AT STRING)?
+    : species_compartment_prefix? molecule_pattern molecule_compartment? (DOT molecule_pattern molecule_compartment?)* (AT STRING)?
     ;
 
 // CBNGL: allow compartment annotations on individual molecules in a complex
@@ -197,7 +227,10 @@ component_pattern
     ;
 
 state_value
-    : STRING | INT STRING? | QMARK
+    : STRING
+    | keyword_as_component_name
+    | INT (STRING | keyword_as_component_name)?
+    | QMARK
     ;
 
 bond_spec
@@ -212,7 +245,7 @@ component_label
     ;
 
 bond_id
-    : INT | STRING
+    : INT | STRING | keyword_as_component_name
     ;
 
 // Observables block

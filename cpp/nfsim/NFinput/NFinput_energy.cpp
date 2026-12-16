@@ -176,9 +176,64 @@ bool variantCompatibleWithRuleContext(
                 if (cc.kind == ContextCondition::Kind::Unbound && cc.mustBeBound)
                     return false;
             }
+            if (!rc.partnerType.empty()) {
+                if (cc.kind == ContextCondition::Kind::Unbound && cc.mustBeBound) return false;
+                if (cc.kind == ContextCondition::Kind::Bond) {
+                    if (cc.partnerType.empty()) {
+                        if (!cc.mustBeBound) return false;
+                    } else if (cc.mustBeBound) {
+                        if (cc.partnerType != rc.partnerType || cc.partnerComp != rc.partnerComp)
+                            return false;
+                        if (!cc.partnerCompartment.empty() && !rc.partnerCompartment.empty() &&
+                            cc.partnerCompartment != rc.partnerCompartment)
+                            return false;
+                        for (const auto &psR : rc.partnerStates) {
+                            for (const auto &psC : cc.partnerStates) {
+                                if (psR.first == psC.first && psR.second != psC.second)
+                                    return false;
+                            }
+                        }
+                    } else {
+                        if (cc.partnerType == rc.partnerType && cc.partnerComp == rc.partnerComp) {
+                            const bool compGuaranteed = cc.partnerCompartment.empty() ||
+                                cc.partnerCompartment == rc.partnerCompartment;
+                            bool statesSubset = true;
+                            for (const auto &psC : cc.partnerStates) {
+                                bool found = false;
+                                for (const auto &psR : rc.partnerStates) {
+                                    if (psR == psC) { found = true; break; }
+                                }
+                                if (!found) { statesSubset = false; break; }
+                            }
+                            if (compGuaranteed && statesSubset) return false;
+                        }
+                    }
+                }
+            }
         }
     }
     return true;
+}
+
+// Helper: bind a concrete site on `target` to `partnerTM` on `partnerComp`,
+// registering a symmetric component constraint on `partnerTM` first when
+// `partnerComp` is an equivalence-class name on `partnerMT`.
+void bindConcreteSiteToPartner(
+    TemplateMolecule *target,
+    const string &compName,
+    TemplateMolecule *partnerTM,
+    const string &partnerComp,
+    int &symUidCounter)
+{
+    MoleculeType *partnerMT = partnerTM->getMoleculeType();
+    if (partnerMT->isEquivalentComponent(partnerComp)) {
+        string symUid = "ep_partner_" + NFutil::toString(symUidCounter++);
+        partnerTM->addSymCompConstraint(
+            partnerComp, symUid, TemplateMolecule::OCCUPIED, TemplateMolecule::NO_CONSTRAINT);
+        TemplateMolecule::bind(target, compName, "", partnerTM, partnerComp, symUid);
+    } else {
+        TemplateMolecule::bind(target, compName, "", partnerTM, partnerComp, "");
+    }
 }
 
 // Apply energy-pattern context constraints AND rule-level site constraints to
@@ -202,6 +257,7 @@ bool applyConstraintsToTemplates(
     std::map<std::pair<int, std::string>, TemplateMolecule*> boundPartners;
     std::map<std::pair<int, std::string>, std::set<std::pair<std::string, std::string>>> boundPartnerAppliedStates;
     std::map<std::pair<int, std::string>, std::set<std::string>> boundPartnerAppliedEmpty;
+    int symUidCounter = 0;
 
     for (const auto &cc : rule.constraints) {
         if (cc.kind == ContextCondition::Kind::SpeciesCompartment) {
@@ -311,7 +367,7 @@ bool applyConstraintsToTemplates(
                     if (pIt == boundPartners.end()) {
                         partnerTM = new TemplateMolecule(partnerMT);
                         boundPartners.emplace(siteKey, partnerTM);
-                        TemplateMolecule::bind(target, compName, "", partnerTM, cc.partnerComp, "");
+                        bindConcreteSiteToPartner(target, compName, partnerTM, cc.partnerComp, symUidCounter);
                     } else {
                         partnerTM = pIt->second;
                     }
@@ -360,7 +416,7 @@ bool applyConstraintsToTemplates(
         TemplateMolecule *target = targetFor(rc.reactantIdx);
         if (target == nullptr) return false;
         if (target->getMoleculeType()->isEquivalentComponent(rc.compName)) return false;
-        if (rc.requireEmpty && rc.requireBound) return false;
+        if (rc.requireEmpty && (rc.requireBound || !rc.partnerType.empty())) return false;
         const auto siteKey = std::make_pair(rc.reactantIdx, rc.compName);
 
         if (!rc.stateName.empty() && appliedExactState.insert(siteKey).second) {
@@ -369,8 +425,38 @@ bool applyConstraintsToTemplates(
         if (rc.requireEmpty && appliedEmpty.insert(siteKey).second) {
             target->addEmptyComponent(rc.compName);
         }
-        if (rc.requireBound && boundPartners.count(siteKey) == 0 &&
-            appliedBound.insert(siteKey).second) {
+        if (!rc.partnerType.empty()) {
+            MoleculeType *partnerMT = s->getMoleculeTypeByName(rc.partnerType);
+            if (partnerMT == nullptr) return false;
+            TemplateMolecule *partnerTM = nullptr;
+            auto pIt = boundPartners.find(siteKey);
+            if (pIt == boundPartners.end()) {
+                partnerTM = new TemplateMolecule(partnerMT);
+                boundPartners.emplace(siteKey, partnerTM);
+                bindConcreteSiteToPartner(target, rc.compName, partnerTM, rc.partnerComp, symUidCounter);
+            } else {
+                partnerTM = pIt->second;
+            }
+            if (!rc.partnerCompartment.empty()) {
+                Compartment *partnerComp = s->getCompartment(rc.partnerCompartment);
+                if (partnerComp == nullptr) return false;
+                if (partnerTM->getCompartment() != nullptr &&
+                    partnerTM->getCompartment() != partnerComp) {
+                    return false;
+                }
+                partnerTM->setCompartment(partnerComp);
+            }
+            auto &pStates = boundPartnerAppliedStates[siteKey];
+            for (const auto &ps : rc.partnerStates) {
+                if (partnerMT->isEquivalentComponent(ps.first)) {
+                    return false;
+                }
+                if (pStates.insert(ps).second) {
+                    partnerTM->addComponentConstraint(ps.first, ps.second);
+                }
+            }
+        } else if (rc.requireBound && boundPartners.count(siteKey) == 0 &&
+                   appliedBound.insert(siteKey).second) {
             target->addBoundComponent(rc.compName);
         }
     }
