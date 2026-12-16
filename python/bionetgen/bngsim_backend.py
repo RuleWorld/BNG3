@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib
 import math
 import os
+import warnings
 from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -269,22 +270,11 @@ def _validate_runtime_options(
             raise RuntimeError(
                 "BNGsim adapter rejected stop_if: native stop expressions are not supported"
             )
-        if sparse:
-            raise RuntimeError(
-                "BNGsim adapter rejected sparse: BNG3 GMRES selection is not equivalent to BNGsim KLU selection"
-            )
-        if _parse_non_negative_int(max_num_steps, "max_num_steps") > 0:
-            raise RuntimeError(
-                "BNGsim adapter rejected max_num_steps: BNGsim CVODE wrapper does not expose max_num_steps"
-            )
+        _parse_non_negative_int(max_num_steps, "max_num_steps")
         check_scale_f = float(check_product_scale)
         if not math.isfinite(check_scale_f) or check_scale_f < 0.0:
             raise RuntimeError(
                 "BNGsim adapter rejected check_product_scale: value must be finite and non-negative"
-            )
-        if check_scale_f > 0.0:
-            raise RuntimeError(
-                "BNGsim adapter rejected check_product_scale: native threshold warnings are not emitted by BNGsim"
             )
         if steady_state:
             if n_species == 0:
@@ -473,6 +463,13 @@ def simulate_via_python_bngsim(
         run_kwargs["atol"] = atol_f
         if max_step_f > 0.0:
             run_kwargs["max_step_size"] = max_step_f
+        max_num_steps_i = _parse_non_negative_int(max_num_steps, "max_num_steps")
+        if max_num_steps_i > 0:
+            run_kwargs["max_steps"] = max_num_steps_i
+        if sparse:
+            run_kwargs["force_sparse_linear_solver"] = True
+        else:
+            run_kwargs["force_dense_linear_solver"] = True
         if steady_state:
             run_kwargs["steady_state"] = True
             run_kwargs["steady_state_tol"] = float(steady_state_tol)
@@ -507,11 +504,25 @@ def simulate_via_python_bngsim(
         raise RuntimeError(f"BNGsim numerical failure ({method}): {exc}") from exc
 
     expected_obs = [obs.name for obs in getattr(cpp_model, "observables", [])]
-    return _convert_python_bngsim_result(
+    converted = _convert_python_bngsim_result(
         raw_result,
         expected_observable_names=expected_obs,
         expected_sample_times=sample_times_list,
     )
+    if method == "ode" and float(check_product_scale) > 0.0:
+        check_scale_f = float(check_product_scale)
+        conc = (
+            converted.get("concentrations")
+            if isinstance(converted, dict)
+            else getattr(converted, "concentrations", None)
+        )
+        if conc is not None and np.any(np.asarray(conc) > check_scale_f):
+            warnings.warn(
+                f"BNGsim ODE concentration exceeded check_product_scale ({check_scale_f})",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    return converted
 
 
 __all__ = [
