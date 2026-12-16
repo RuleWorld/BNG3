@@ -77,6 +77,8 @@ private:
         double rateConstant = 0.0;
         double statFactor = 1.0;
         bool usesObservables = false;
+        double delay = 0.0;
+        bool nonConsuming = false;
         std::optional<ast::Expression> functionalExpr;
         // Stoichiometry: species_index -> coefficient
         std::vector<std::pair<std::size_t, int>> stoich;
