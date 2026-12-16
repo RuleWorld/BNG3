@@ -5,8 +5,6 @@
 
 
 #include "../antlr_compat.hpp"
-
-#include "antlr4-runtime.h"
 #include "BNGParserVisitor.h"
 
 
@@ -98,6 +96,14 @@ public:
   }
 
   virtual std::any visitSeed_species_block(BNGParser::Seed_species_blockContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
+  virtual std::any visitSpecies_compartment_prefix(BNGParser::Species_compartment_prefixContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
+  virtual std::any visitSeed_species_prefix(BNGParser::Seed_species_prefixContext *ctx) override {
     return visitChildren(ctx);
   }
 

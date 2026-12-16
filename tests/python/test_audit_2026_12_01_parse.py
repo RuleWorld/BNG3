@@ -233,20 +233,17 @@ end reaction rules
 end model
 """)
 
-    # 2. Molecule-level bond wildcards (!+ and !?)
+    # 2. Molecule-level bond wildcards (!+ and !?) are enforced on patterns
+    # and rejected on concrete seed species.
     for wc in ("!+", "!?"):
         with pytest.raises(Exception, match="Molecule-level bond wildcard"):
             cpp.parse_string(f"""begin model
 begin molecule types
   A(b, c)
-  B(a)
 end molecule types
 begin seed species
-  A(b, c) 100
+  A(b, c){wc} 100
 end seed species
-begin reaction rules
-  A(b){wc} -> 0 1.0 DeleteMolecules
-end reaction rules
 end model
 """)
 

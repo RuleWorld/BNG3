@@ -6,8 +6,6 @@
 
 #include "../antlr_compat.hpp"
 
-#include "antlr4-runtime.h"
-
 
 
 
@@ -75,36 +73,37 @@ public:
     RuleMolecule_type_def = 11, RuleMolecule_def = 12, RuleMolecule_attributes = 13,
     RuleComponent_def_list = 14, RuleComponent_def = 15, RuleKeyword_as_component_name = 16,
     RuleKeyword_as_mol_name = 17, RuleState_list = 18, RuleState_name = 19,
-    RuleSeed_species_block = 20, RuleSeed_species_def = 21, RuleSeed_amount_annotation = 22,
-    RuleSpecies_def = 23, RuleMolecule_compartment = 24, RuleMolecule_pattern = 25,
-    RuleScope_prefix = 26, RulePattern_bond_wildcard = 27, RuleMolecule_tag = 28,
-    RuleComponent_pattern_list = 29, RuleComponent_pattern = 30, RuleState_value = 31,
-    RuleBond_spec = 32, RuleComponent_label = 33, RuleBond_id = 34, RuleObservables_block = 35,
-    RuleObservable_def = 36, RuleObservable_type = 37, RuleObservable_pattern_list = 38,
-    RuleObservable_pattern = 39, RuleReaction_rules_block = 40, RuleReaction_rule_def = 41,
-    RuleLabel_token = 42, RuleLabel_def = 43, RuleReactant_patterns = 44,
-    RuleProduct_patterns = 45, RuleReaction_sign = 46, RuleRate_law = 47,
-    RuleRate_law_expr = 48, RuleRate_law_or_expr = 49, RuleRate_law_xor_expr = 50,
-    RuleRate_law_and_expr = 51, RuleRate_law_eq_expr = 52, RuleRate_law_add_expr = 53,
-    RuleRate_law_mul_expr = 54, RuleRate_law_pow_expr = 55, RuleRate_law_unary_expr = 56,
-    RuleRate_law_primary_expr = 57, RuleRule_modifiers = 58, RulePattern_list = 59,
-    RuleFunctions_block = 60, RuleFunction_def = 61, RuleFunction_name = 62,
-    RuleParam_list = 63, RuleCompartments_block = 64, RuleCompartment_def = 65,
-    RuleEnergy_patterns_block = 66, RuleEnergy_pattern_def = 67, RulePopulation_maps_block = 68,
-    RulePopulation_map_def = 69, RuleBng3_events_block = 70, RuleEvent_def = 71,
-    RuleEvent_delay = 72, RuleEvent_priority = 73, RuleEvent_assignment = 74,
-    RuleBoolean_literal = 75, RuleActions_block = 76, RuleWrapped_actions_block = 77,
-    RuleBegin_actions_block = 78, RuleProtocol_block = 79, RuleAction_command = 80,
-    RuleSimulate_protocol_cmd = 81, RuleGenerate_network_cmd = 82, RuleSimulate_cmd = 83,
-    RuleWrite_cmd = 84, RuleSet_cmd = 85, RuleOther_action_cmd = 86, RuleAction_args = 87,
-    RuleAction_arg_list = 88, RuleAction_arg = 89, RuleAction_arg_value = 90,
-    RuleQuoted_string = 91, RuleKeyword_as_value = 92, RuleNested_hash_list = 93,
-    RuleNested_hash_item = 94, RuleArg_name = 95, RuleExpression_list = 96,
-    RuleExpression = 97, RuleConditional_expr = 98, RuleOr_expr = 99, RuleXor_expr = 100,
-    RuleAnd_expr = 101, RuleEquality_expr = 102, RuleRelational_expr = 103,
-    RuleAdditive_expr = 104, RuleMultiplicative_expr = 105, RulePower_expr = 106,
-    RuleUnary_expr = 107, RulePrimary_expr = 108, RuleFunction_call = 109,
-    RuleObservable_ref = 110, RuleLiteral = 111, RuleObservable_name = 112
+    RuleSeed_species_block = 20, RuleSpecies_compartment_prefix = 21, RuleSeed_species_prefix = 22,
+    RuleSeed_species_def = 23, RuleSeed_amount_annotation = 24, RuleSpecies_def = 25,
+    RuleMolecule_compartment = 26, RuleMolecule_pattern = 27, RuleScope_prefix = 28,
+    RulePattern_bond_wildcard = 29, RuleMolecule_tag = 30, RuleComponent_pattern_list = 31,
+    RuleComponent_pattern = 32, RuleState_value = 33, RuleBond_spec = 34,
+    RuleComponent_label = 35, RuleBond_id = 36, RuleObservables_block = 37,
+    RuleObservable_def = 38, RuleObservable_type = 39, RuleObservable_pattern_list = 40,
+    RuleObservable_pattern = 41, RuleReaction_rules_block = 42, RuleReaction_rule_def = 43,
+    RuleLabel_token = 44, RuleLabel_def = 45, RuleReactant_patterns = 46,
+    RuleProduct_patterns = 47, RuleReaction_sign = 48, RuleRate_law = 49,
+    RuleRate_law_expr = 50, RuleRate_law_or_expr = 51, RuleRate_law_xor_expr = 52,
+    RuleRate_law_and_expr = 53, RuleRate_law_eq_expr = 54, RuleRate_law_add_expr = 55,
+    RuleRate_law_mul_expr = 56, RuleRate_law_pow_expr = 57, RuleRate_law_unary_expr = 58,
+    RuleRate_law_primary_expr = 59, RuleRule_modifiers = 60, RulePattern_list = 61,
+    RuleFunctions_block = 62, RuleFunction_def = 63, RuleFunction_name = 64,
+    RuleParam_list = 65, RuleCompartments_block = 66, RuleCompartment_def = 67,
+    RuleEnergy_patterns_block = 68, RuleEnergy_pattern_def = 69, RulePopulation_maps_block = 70,
+    RulePopulation_map_def = 71, RuleBng3_events_block = 72, RuleEvent_def = 73,
+    RuleEvent_delay = 74, RuleEvent_priority = 75, RuleEvent_assignment = 76,
+    RuleBoolean_literal = 77, RuleActions_block = 78, RuleWrapped_actions_block = 79,
+    RuleBegin_actions_block = 80, RuleProtocol_block = 81, RuleAction_command = 82,
+    RuleSimulate_protocol_cmd = 83, RuleGenerate_network_cmd = 84, RuleSimulate_cmd = 85,
+    RuleWrite_cmd = 86, RuleSet_cmd = 87, RuleOther_action_cmd = 88, RuleAction_args = 89,
+    RuleAction_arg_list = 90, RuleAction_arg = 91, RuleAction_arg_value = 92,
+    RuleQuoted_string = 93, RuleKeyword_as_value = 94, RuleNested_hash_list = 95,
+    RuleNested_hash_item = 96, RuleArg_name = 97, RuleExpression_list = 98,
+    RuleExpression = 99, RuleConditional_expr = 100, RuleOr_expr = 101,
+    RuleXor_expr = 102, RuleAnd_expr = 103, RuleEquality_expr = 104, RuleRelational_expr = 105,
+    RuleAdditive_expr = 106, RuleMultiplicative_expr = 107, RulePower_expr = 108,
+    RuleUnary_expr = 109, RulePrimary_expr = 110, RuleFunction_call = 111,
+    RuleObservable_ref = 112, RuleLiteral = 113, RuleObservable_name = 114
   };
 
   explicit BNGParser(antlr4::TokenStream *input);
@@ -145,6 +144,8 @@ public:
   class State_listContext;
   class State_nameContext;
   class Seed_species_blockContext;
+  class Species_compartment_prefixContext;
+  class Seed_species_prefixContext;
   class Seed_species_defContext;
   class Seed_amount_annotationContext;
   class Species_defContext;
@@ -582,6 +583,182 @@ public:
   public:
     Keyword_as_component_nameContext(antlr4::ParserRuleContext *parent, size_t invokingState);
     virtual size_t getRuleIndex() const override;
+    antlr4::tree::TerminalNode *BEGIN();
+    antlr4::tree::TerminalNode *END();
+    antlr4::tree::TerminalNode *MODEL();
+    antlr4::tree::TerminalNode *PARAMETERS();
+    antlr4::tree::TerminalNode *COMPARTMENTS();
+    antlr4::tree::TerminalNode *MOLECULE();
+    antlr4::tree::TerminalNode *MOLECULES();
+    antlr4::tree::TerminalNode *COUNTER();
+    antlr4::tree::TerminalNode *TYPES();
+    antlr4::tree::TerminalNode *SEED();
+    antlr4::tree::TerminalNode *SPECIES();
+    antlr4::tree::TerminalNode *OBSERVABLES();
+    antlr4::tree::TerminalNode *FUNCTIONS();
+    antlr4::tree::TerminalNode *REACTION();
+    antlr4::tree::TerminalNode *REACTIONS();
+    antlr4::tree::TerminalNode *RULES();
+    antlr4::tree::TerminalNode *REACTION_RULES();
+    antlr4::tree::TerminalNode *MOLECULE_TYPES();
+    antlr4::tree::TerminalNode *GROUPS();
+    antlr4::tree::TerminalNode *ACTIONS();
+    antlr4::tree::TerminalNode *POPULATION();
+    antlr4::tree::TerminalNode *MAPS();
+    antlr4::tree::TerminalNode *ENERGY();
+    antlr4::tree::TerminalNode *PATTERNS();
+    antlr4::tree::TerminalNode *MOLECULAR();
+    antlr4::tree::TerminalNode *MATCHONCE();
+    antlr4::tree::TerminalNode *DELETEMOLECULES();
+    antlr4::tree::TerminalNode *MOVECONNECTED();
+    antlr4::tree::TerminalNode *DELAY();
+    antlr4::tree::TerminalNode *NONCONSUMING();
+    antlr4::tree::TerminalNode *INCLUDE_REACTANTS();
+    antlr4::tree::TerminalNode *INCLUDE_PRODUCTS();
+    antlr4::tree::TerminalNode *EXCLUDE_REACTANTS();
+    antlr4::tree::TerminalNode *EXCLUDE_PRODUCTS();
+    antlr4::tree::TerminalNode *TOTALRATE();
+    antlr4::tree::TerminalNode *VERSION();
+    antlr4::tree::TerminalNode *SET_OPTION();
+    antlr4::tree::TerminalNode *SET_MODEL_NAME();
+    antlr4::tree::TerminalNode *SUBSTANCEUNITS();
+    antlr4::tree::TerminalNode *PREFIX();
+    antlr4::tree::TerminalNode *SUFFIX();
+    antlr4::tree::TerminalNode *GENERATENETWORK();
+    antlr4::tree::TerminalNode *OVERWRITE();
+    antlr4::tree::TerminalNode *MAX_AGG();
+    antlr4::tree::TerminalNode *MAX_ITER();
+    antlr4::tree::TerminalNode *MAX_STOICH();
+    antlr4::tree::TerminalNode *PRINT_ITER();
+    antlr4::tree::TerminalNode *CHECK_ISO();
+    antlr4::tree::TerminalNode *GENERATEHYBRIDMODEL();
+    antlr4::tree::TerminalNode *SAFE();
+    antlr4::tree::TerminalNode *EXECUTE();
+    antlr4::tree::TerminalNode *SIMULATE();
+    antlr4::tree::TerminalNode *METHOD();
+    antlr4::tree::TerminalNode *ODE();
+    antlr4::tree::TerminalNode *SSA();
+    antlr4::tree::TerminalNode *PLA();
+    antlr4::tree::TerminalNode *NF();
+    antlr4::tree::TerminalNode *VERBOSE();
+    antlr4::tree::TerminalNode *NETFILE();
+    antlr4::tree::TerminalNode *ARGFILE();
+    antlr4::tree::TerminalNode *CONTINUE();
+    antlr4::tree::TerminalNode *T_START();
+    antlr4::tree::TerminalNode *T_END();
+    antlr4::tree::TerminalNode *N_STEPS();
+    antlr4::tree::TerminalNode *N_OUTPUT_STEPS();
+    antlr4::tree::TerminalNode *MAX_SIM_STEPS();
+    antlr4::tree::TerminalNode *OUTPUT_STEP_INTERVAL();
+    antlr4::tree::TerminalNode *SAMPLE_TIMES();
+    antlr4::tree::TerminalNode *SAVE_PROGRESS();
+    antlr4::tree::TerminalNode *PRINT_CDAT();
+    antlr4::tree::TerminalNode *PRINT_FUNCTIONS();
+    antlr4::tree::TerminalNode *PRINT_NET();
+    antlr4::tree::TerminalNode *PRINT_END();
+    antlr4::tree::TerminalNode *STOP_IF();
+    antlr4::tree::TerminalNode *PRINT_ON_STOP();
+    antlr4::tree::TerminalNode *SIMULATE_ODE();
+    antlr4::tree::TerminalNode *ATOL();
+    antlr4::tree::TerminalNode *RTOL();
+    antlr4::tree::TerminalNode *STEADY_STATE();
+    antlr4::tree::TerminalNode *SPARSE();
+    antlr4::tree::TerminalNode *SIMULATE_SSA();
+    antlr4::tree::TerminalNode *SIMULATE_PLA();
+    antlr4::tree::TerminalNode *PLA_CONFIG();
+    antlr4::tree::TerminalNode *PLA_OUTPUT();
+    antlr4::tree::TerminalNode *SIMULATE_NF();
+    antlr4::tree::TerminalNode *SIMULATE_RM();
+    antlr4::tree::TerminalNode *PARAM();
+    antlr4::tree::TerminalNode *COMPLEX();
+    antlr4::tree::TerminalNode *GET_FINAL_STATE();
+    antlr4::tree::TerminalNode *GML();
+    antlr4::tree::TerminalNode *NOCSLF();
+    antlr4::tree::TerminalNode *NOTF();
+    antlr4::tree::TerminalNode *BINARY_OUTPUT();
+    antlr4::tree::TerminalNode *UTL();
+    antlr4::tree::TerminalNode *EQUIL();
+    antlr4::tree::TerminalNode *PARAMETER_SCAN();
+    antlr4::tree::TerminalNode *BIFURCATE();
+    antlr4::tree::TerminalNode *LINEAR_PARAMETER_SENSITIVITY();
+    antlr4::tree::TerminalNode *PARAMETER();
+    antlr4::tree::TerminalNode *PAR_MIN();
+    antlr4::tree::TerminalNode *PAR_MAX();
+    antlr4::tree::TerminalNode *N_SCAN_PTS();
+    antlr4::tree::TerminalNode *LOG_SCALE();
+    antlr4::tree::TerminalNode *RESET_CONC();
+    antlr4::tree::TerminalNode *READFILE();
+    antlr4::tree::TerminalNode *FILE();
+    antlr4::tree::TerminalNode *ATOMIZE();
+    antlr4::tree::TerminalNode *BLOCKS();
+    antlr4::tree::TerminalNode *SKIPACTIONS();
+    antlr4::tree::TerminalNode *VISUALIZE();
+    antlr4::tree::TerminalNode *TYPE();
+    antlr4::tree::TerminalNode *BACKGROUND();
+    antlr4::tree::TerminalNode *COLLAPSE();
+    antlr4::tree::TerminalNode *OPTS();
+    antlr4::tree::TerminalNode *WRITESSC();
+    antlr4::tree::TerminalNode *WRITESSCCFG();
+    antlr4::tree::TerminalNode *FORMAT();
+    antlr4::tree::TerminalNode *WRITEFILE();
+    antlr4::tree::TerminalNode *WRITEMODEL();
+    antlr4::tree::TerminalNode *WRITEXML();
+    antlr4::tree::TerminalNode *WRITENETWORK();
+    antlr4::tree::TerminalNode *WRITESBML();
+    antlr4::tree::TerminalNode *WRITESBMLMULTI();
+    antlr4::tree::TerminalNode *WRITEMDL();
+    antlr4::tree::TerminalNode *WRITELATEX();
+    antlr4::tree::TerminalNode *INCLUDE_MODEL();
+    antlr4::tree::TerminalNode *INCLUDE_NETWORK();
+    antlr4::tree::TerminalNode *PRETTY_FORMATTING();
+    antlr4::tree::TerminalNode *EVALUATE_EXPRESSIONS();
+    antlr4::tree::TerminalNode *TEXTREACTION();
+    antlr4::tree::TerminalNode *TEXTSPECIES();
+    antlr4::tree::TerminalNode *WRITEMFILE();
+    antlr4::tree::TerminalNode *WRITEMEXFILE();
+    antlr4::tree::TerminalNode *WRITECPPFILE();
+    antlr4::tree::TerminalNode *WRITECPYFILE();
+    antlr4::tree::TerminalNode *BDF();
+    antlr4::tree::TerminalNode *MAX_STEP();
+    antlr4::tree::TerminalNode *MAXORDER();
+    antlr4::tree::TerminalNode *STATS();
+    antlr4::tree::TerminalNode *MAX_NUM_STEPS();
+    antlr4::tree::TerminalNode *MAX_ERR_TEST_FAILS();
+    antlr4::tree::TerminalNode *MAX_CONV_FAILS();
+    antlr4::tree::TerminalNode *STIFF();
+    antlr4::tree::TerminalNode *SETCONCENTRATION();
+    antlr4::tree::TerminalNode *ADDCONCENTRATION();
+    antlr4::tree::TerminalNode *SAVECONCENTRATIONS();
+    antlr4::tree::TerminalNode *RESETCONCENTRATIONS();
+    antlr4::tree::TerminalNode *SETPARAMETER();
+    antlr4::tree::TerminalNode *SAVEPARAMETERS();
+    antlr4::tree::TerminalNode *RESETPARAMETERS();
+    antlr4::tree::TerminalNode *SETVOLUME();
+    antlr4::tree::TerminalNode *SIMULATE_PSA();
+    antlr4::tree::TerminalNode *SIMULATE_PROTOCOL();
+    antlr4::tree::TerminalNode *PROTOCOL();
+    antlr4::tree::TerminalNode *POPLEVEL();
+    antlr4::tree::TerminalNode *MOL_THRESHOLD();
+    antlr4::tree::TerminalNode *NFSIM_EXEC();
+    antlr4::tree::TerminalNode *QUIT();
+    antlr4::tree::TerminalNode *TRUE();
+    antlr4::tree::TerminalNode *FALSE();
+    antlr4::tree::TerminalNode *SAT();
+    antlr4::tree::TerminalNode *MM();
+    antlr4::tree::TerminalNode *HILL();
+    antlr4::tree::TerminalNode *ARRHENIUS();
+    antlr4::tree::TerminalNode *MRATIO();
+    antlr4::tree::TerminalNode *TFUN();
+    antlr4::tree::TerminalNode *FUNCTIONPRODUCT();
+    antlr4::tree::TerminalNode *PRIORITY();
+    antlr4::tree::TerminalNode *IF();
+    antlr4::tree::TerminalNode *EXP();
+    antlr4::tree::TerminalNode *LN();
+    antlr4::tree::TerminalNode *LOG10();
+    antlr4::tree::TerminalNode *LOG2();
+    antlr4::tree::TerminalNode *SQRT();
+    antlr4::tree::TerminalNode *RINT();
+    antlr4::tree::TerminalNode *ABS();
     antlr4::tree::TerminalNode *SIN();
     antlr4::tree::TerminalNode *COS();
     antlr4::tree::TerminalNode *TAN();
@@ -594,34 +771,13 @@ public:
     antlr4::tree::TerminalNode *ASINH();
     antlr4::tree::TerminalNode *ACOSH();
     antlr4::tree::TerminalNode *ATANH();
-    antlr4::tree::TerminalNode *EXP();
-    antlr4::tree::TerminalNode *LN();
-    antlr4::tree::TerminalNode *LOG10();
-    antlr4::tree::TerminalNode *LOG2();
-    antlr4::tree::TerminalNode *SQRT();
-    antlr4::tree::TerminalNode *ABS();
+    antlr4::tree::TerminalNode *PI();
+    antlr4::tree::TerminalNode *EULERIAN();
     antlr4::tree::TerminalNode *MIN();
     antlr4::tree::TerminalNode *MAX();
     antlr4::tree::TerminalNode *SUM();
     antlr4::tree::TerminalNode *AVG();
-    antlr4::tree::TerminalNode *IF();
     antlr4::tree::TerminalNode *TIME();
-    antlr4::tree::TerminalNode *SAT();
-    antlr4::tree::TerminalNode *MM();
-    antlr4::tree::TerminalNode *HILL();
-    antlr4::tree::TerminalNode *ARRHENIUS();
-    antlr4::tree::TerminalNode *MRATIO();
-    antlr4::tree::TerminalNode *TFUN();
-    antlr4::tree::TerminalNode *FUNCTIONPRODUCT();
-    antlr4::tree::TerminalNode *TYPE();
-    antlr4::tree::TerminalNode *METHOD();
-    antlr4::tree::TerminalNode *PARAMETER();
-    antlr4::tree::TerminalNode *FILE();
-    antlr4::tree::TerminalNode *FORMAT();
-    antlr4::tree::TerminalNode *PREFIX();
-    antlr4::tree::TerminalNode *SUFFIX();
-    antlr4::tree::TerminalNode *DELAY();
-    antlr4::tree::TerminalNode *NONCONSUMING();
 
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
@@ -689,6 +845,7 @@ public:
     State_nameContext(antlr4::ParserRuleContext *parent, size_t invokingState);
     virtual size_t getRuleIndex() const override;
     antlr4::tree::TerminalNode *STRING();
+    Keyword_as_component_nameContext *keyword_as_component_name();
     antlr4::tree::TerminalNode *INT();
 
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
@@ -724,18 +881,49 @@ public:
 
   Seed_species_blockContext* seed_species_block();
 
+  class  Species_compartment_prefixContext : public antlr4::ParserRuleContext {
+  public:
+    Species_compartment_prefixContext(antlr4::ParserRuleContext *parent, size_t invokingState);
+    virtual size_t getRuleIndex() const override;
+    antlr4::tree::TerminalNode *AT();
+    antlr4::tree::TerminalNode *STRING();
+    std::vector<antlr4::tree::TerminalNode *> COLON();
+    antlr4::tree::TerminalNode* COLON(size_t i);
+
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+
+  };
+
+  Species_compartment_prefixContext* species_compartment_prefix();
+
+  class  Seed_species_prefixContext : public antlr4::ParserRuleContext {
+  public:
+    Seed_species_prefixContext(antlr4::ParserRuleContext *parent, size_t invokingState);
+    virtual size_t getRuleIndex() const override;
+    antlr4::tree::TerminalNode *DOLLAR();
+    Species_compartment_prefixContext *species_compartment_prefix();
+
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+
+  };
+
+  Seed_species_prefixContext* seed_species_prefix();
+
   class  Seed_species_defContext : public antlr4::ParserRuleContext {
   public:
     Seed_species_defContext(antlr4::ParserRuleContext *parent, size_t invokingState);
     virtual size_t getRuleIndex() const override;
     Species_defContext *species_def();
     antlr4::tree::TerminalNode *INT();
-    std::vector<antlr4::tree::TerminalNode *> STRING();
-    antlr4::tree::TerminalNode* STRING(size_t i);
-    std::vector<antlr4::tree::TerminalNode *> COLON();
-    antlr4::tree::TerminalNode* COLON(size_t i);
-    antlr4::tree::TerminalNode *DOLLAR();
-    antlr4::tree::TerminalNode *AT();
+    antlr4::tree::TerminalNode *STRING();
+    antlr4::tree::TerminalNode *COLON();
+    Seed_species_prefixContext *seed_species_prefix();
     ExpressionContext *expression();
     Seed_amount_annotationContext *seed_amount_annotation();
 
@@ -771,15 +959,13 @@ public:
     virtual size_t getRuleIndex() const override;
     std::vector<Molecule_patternContext *> molecule_pattern();
     Molecule_patternContext* molecule_pattern(size_t i);
-    std::vector<antlr4::tree::TerminalNode *> AT();
-    antlr4::tree::TerminalNode* AT(size_t i);
-    std::vector<antlr4::tree::TerminalNode *> STRING();
-    antlr4::tree::TerminalNode* STRING(size_t i);
-    antlr4::tree::TerminalNode *COLON();
+    Species_compartment_prefixContext *species_compartment_prefix();
     std::vector<Molecule_compartmentContext *> molecule_compartment();
     Molecule_compartmentContext* molecule_compartment(size_t i);
     std::vector<antlr4::tree::TerminalNode *> DOT();
     antlr4::tree::TerminalNode* DOT(size_t i);
+    antlr4::tree::TerminalNode *AT();
+    antlr4::tree::TerminalNode *STRING();
 
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
@@ -930,6 +1116,7 @@ public:
     State_valueContext(antlr4::ParserRuleContext *parent, size_t invokingState);
     virtual size_t getRuleIndex() const override;
     antlr4::tree::TerminalNode *STRING();
+    Keyword_as_component_nameContext *keyword_as_component_name();
     antlr4::tree::TerminalNode *INT();
     antlr4::tree::TerminalNode *QMARK();
 
@@ -982,6 +1169,7 @@ public:
     virtual size_t getRuleIndex() const override;
     antlr4::tree::TerminalNode *INT();
     antlr4::tree::TerminalNode *STRING();
+    Keyword_as_component_nameContext *keyword_as_component_name();
 
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;

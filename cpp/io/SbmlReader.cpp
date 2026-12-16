@@ -2148,6 +2148,7 @@ NetReader::ParseResult SbmlReader::parse(
             }
         }
 
+        result.fromSbml = true;
         std::unordered_map<std::string, int> speciesIndices;
         std::set<std::string> usedNames;
 
@@ -2330,18 +2331,31 @@ NetReader::ParseResult SbmlReader::parse(
                         "use bionetgen.from_sbml() for full SBML import");
                 }
                 const auto rawName = attribute(species, "name", id);
-                auto standardized = looksLikeBnglPattern(rawName)
-                    ? trim(rawName) : sanitizeName(rawName);
-                if (!usedNames.insert(standardized).second) {
-                    standardized += "_" + id;
-                    usedNames.insert(standardized);
-                }
+                const bool rawIsPattern = looksLikeBnglPattern(rawName);
+                auto standardized = rawIsPattern ? trim(rawName) : sanitizeName(rawName);
                 const auto compartment = attribute(species, "compartment");
                 if (!compartment.empty() &&
                     result.compartmentSizes.find(compartment) == result.compartmentSizes.end()) {
                     throw std::runtime_error(
                         "SBML species '" + id + "' references unknown compartment '" +
                         compartment + "'");
+                }
+                const auto makeSpeciesBody = [](const std::string& cand, bool isPat) {
+                    return isPat ? cand : cand + "()";
+                };
+                std::string body = makeSpeciesBody(standardized, rawIsPattern);
+                std::string uniqueKey = compartment + "::" + body;
+                if (!usedNames.insert(uniqueKey).second) {
+                    // Allocate a strictly unique normalized species identifier keyed by SId.
+                    std::string base = sanitizeName(rawName) + "_" + sanitizeName(id);
+                    if (base.empty()) base = "S_" + sanitizeName(id);
+                    body = base + "()";
+                    uniqueKey = compartment + "::" + body;
+                    std::size_t suffix = 2;
+                    while (!usedNames.insert(uniqueKey).second) {
+                        body = base + "_" + std::to_string(suffix++) + "()";
+                        uniqueKey = compartment + "::" + body;
+                    }
                 }
                 std::string pattern;
                 if (!compartment.empty()) {
@@ -2353,8 +2367,7 @@ NetReader::ParseResult SbmlReader::parse(
                     pattern += '$';
                     fixedSpeciesIds.insert(id);
                 }
-                pattern += looksLikeBnglPattern(rawName)
-                    ? standardized : standardized + "()";
+                pattern += body;
                 speciesIndices[id] = index;
                 std::string amount = attribute(species, "initialAmount");
                 const bool initialConcentration = amount.empty() &&
