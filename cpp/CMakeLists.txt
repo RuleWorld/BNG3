@@ -92,6 +92,50 @@ add_library(bng_compile STATIC
 target_link_libraries(bng_compile PUBLIC bng_ast PRIVATE bng_parser)
 
 # =============================================================================
+# bng_hosted_core (bounded, single-threaded finite profile: CVODE/SSA only)
+# =============================================================================
+if(BNG3_BUILD_HOSTED)
+    include(${CMAKE_SOURCE_DIR}/cmake/HostedProfile.cmake)
+
+    add_library(bng_hosted_core STATIC
+        engine/NetworkGenerator.cpp
+        engine/NetworkRulePlan.cpp
+        engine/LegacyNetworkRuleKernel.cpp
+        engine/ObservableProjection.cpp
+        engine/EventClock.cpp
+        engine/OdeIntegrator.cpp
+        io/NetWriter.cpp
+    )
+    target_include_directories(bng_hosted_core PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${ANTLR_GEN_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/parser
+        ${antlr4_runtime_SOURCE_DIR}/runtime/Cpp/runtime/src
+        ${sundials_SOURCE_DIR}/include
+        ${sundials_BINARY_DIR}/include
+    )
+    target_link_libraries(bng_hosted_core PUBLIC
+        bng_parser
+        bng_ast
+        bng_compile
+        bng_core
+        nauty
+        bng_units
+        antlr4_static
+        sundials_cvode_static
+        sundials_nvecserial_static
+        sundials_sunnonlinsolfixedpoint_static
+        sundials_sunlinsoldense_static
+        sundials_sunlinsolspgmr_static
+        sundials_sunmatrixdense_static
+    )
+    bng3_apply_hosted_compile_flags(bng_hosted_core)
+
+    add_subdirectory(host)
+endif()
+
+if(NOT BNG3_HOSTED_ONLY)
+# =============================================================================
 # bng_engine (simulators, I/O writers, actions, console)
 # =============================================================================
 add_library(bng_engine STATIC
@@ -517,3 +561,4 @@ if(BUILD_PYTHON_BINDINGS)
 
     install(TARGETS _bionetgen_cpp DESTINATION bionetgen COMPONENT python)
 endif()
+endif() # NOT BNG3_HOSTED_ONLY

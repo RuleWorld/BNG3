@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "0.1.0",
+  "profile": "hosted-finite-b0",
+  "emscripten": {
+    "ciPin": "4.0.4",
+    "note": "CI pins official emsdk 4.0.4; local developers may use another recent Emscripten release and the receipt records the exact emcc version used."
+  },
+  "dependencies": {
+    "antlr4": {
+      "repository": "https://github.com/antlr/antlr4.git",
+      "tag": "4.13.2",
+      "commit": "cc82115a4e7f53d71d9d905caa2c2dfa4da58899",
+      "license": "BSD-3-Clause"
+    },
+    "sundials": {
+      "repository": "https://github.com/LLNL/sundials.git",
+      "tag": "v7.6.0",
+      "commit": "ddf5daba8397ea89287a0fec6f1b3bc3fe6c548b",
+      "license": "BSD-3-Clause",
+      "components": [
+        "cvode",
+        "nvecserial",
+        "sunnonlinsolfixedpoint",
+        "sunlinsoldense",
+        "sunlinsolspgmr",
+        "sunmatrixdense"
+      ],
+      "indexSizeBits": 64
+    },
+    "nauty": {
+      "source": "in-tree cpp/nauty",
+      "license": "Apache-2.0"
+    }
+  }
+}
