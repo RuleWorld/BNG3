@@ -1,4 +1,5 @@
 #include "RuleInfluenceGraphWriter.hpp"
+#include "io/JsonUtils.hpp"
 
 #include <sstream>
 
@@ -120,6 +121,42 @@ std::string RuleInfluenceGraphWriter::toGML(const RuleInfluenceGraph& graph) {
 
     gml << "]\n";
     return gml.str();
+}
+
+std::string RuleInfluenceGraphWriter::toJSON(const RuleInfluenceGraph& graph) {
+    using detail::escapeJsonString;
+    std::ostringstream json;
+    json << "{\n";
+    json << "  \"directed\": true,\n";
+
+    json << "  \"ruleNames\": [";
+    for (std::size_t i = 0; i < graph.ruleNames.size(); ++i) {
+        if (i > 0) json << ", ";
+        json << "\"" << escapeJsonString(graph.ruleNames[i]) << "\"";
+    }
+    json << "],\n";
+
+    json << "  \"nodes\": [\n";
+    for (std::size_t i = 0; i < graph.ruleNames.size(); ++i) {
+        if (i > 0) json << ",\n";
+        json << "    {\"id\": " << i << ", \"label\": \""
+             << escapeJsonString(graph.ruleNames[i]) << "\", \"type\": \"rule\"}";
+    }
+    json << "\n  ],\n";
+
+    json << "  \"edges\": [\n";
+    for (std::size_t i = 0; i < graph.edges.size(); ++i) {
+        const auto& edge = graph.edges[i];
+        if (i > 0) json << ",\n";
+        json << "    {\"source\": " << edge.sourceRule
+             << ", \"target\": " << edge.targetRule
+             << ", \"sourceRule\": " << edge.sourceRule
+             << ", \"targetRule\": " << edge.targetRule
+             << ", \"mediatingSpecies\": \"" << escapeJsonString(edge.mediatingSpecies) << "\"}";
+    }
+    json << "\n  ]\n";
+    json << "}\n";
+    return json.str();
 }
 
 } // namespace bng::io

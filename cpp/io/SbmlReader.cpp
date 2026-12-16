@@ -4,6 +4,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <initializer_list>
 #include <map>
@@ -189,12 +191,19 @@ bool looksLikeBnglPattern(const std::string& rawName) {
 }
 
 std::string sbmlUnitKind(const std::string& kind) {
-    if (kind == "mole") return "mole";
-    if (kind == "item") return "item";
-    if (kind == "metre") return "metre";
-    if (kind == "litre") return "litre";
-    if (kind == "second") return "second";
-    if (kind == "dimensionless") return "dimensionless";
+    static const std::unordered_set<std::string> kValidKinds = {
+        "ampere", "avogadro", "becquerel", "candela", "coulomb",
+        "dimensionless", "farad", "gram", "gray", "henry", "hertz",
+        "item", "joule", "katal", "kelvin", "kilogram", "litre", "liter",
+        "lumen", "lux", "metre", "meter", "mole", "newton", "ohm",
+        "pascal", "radian", "second", "siemens", "sievert", "steradian",
+        "tesla", "volt", "watt", "weber", "Celsius",
+    };
+    if (kValidKinds.count(kind) != 0) {
+        if (kind == "liter") return "litre";
+        if (kind == "meter") return "metre";
+        return kind;
+    }
     return {};
 }
 
@@ -278,6 +287,25 @@ bool parseBool(const std::string& value) {
 }
 
 constexpr int kMaxMathDepth = 256;
+
+struct SbmlFunctionDef {
+    std::vector<std::string> args;
+    const TiXmlElement* body = nullptr;
+};
+
+thread_local const std::unordered_map<std::string, SbmlFunctionDef>* gSbmlFunctionDefs = nullptr;
+
+struct ScopedSbmlFunctionDefs {
+    const std::unordered_map<std::string, SbmlFunctionDef>* prev = nullptr;
+    explicit ScopedSbmlFunctionDefs(
+        const std::unordered_map<std::string, SbmlFunctionDef>* defs)
+        : prev(gSbmlFunctionDefs) {
+        gSbmlFunctionDefs = defs;
+    }
+    ~ScopedSbmlFunctionDefs() {
+        gSbmlFunctionDefs = prev;
+    }
+};
 constexpr int kMaxStoichiometry = 10000;
 
 std::string mathExpression(
@@ -640,6 +668,30 @@ std::string mathExpression(
             return "distrib_" + distribution + "(" + join(args, ",") + ")";
         }
         throw std::runtime_error("unsupported MathML csymbol operator: " + name);
+    }
+    if (op == "ci") {
+        const std::string fnName = trim(elementText(children.front()));
+        if (gSbmlFunctionDefs != nullptr) {
+            if (const auto fnIt = gSbmlFunctionDefs->find(fnName);
+                fnIt != gSbmlFunctionDefs->end() && fnIt->second.body != nullptr) {
+                const auto& fn = fnIt->second;
+                if (args.size() != fn.args.size()) {
+                    throw std::runtime_error(
+                        "SBML functionDefinition '" + fnName + "' called with " +
+                        std::to_string(args.size()) + " argument(s); expected " +
+                        std::to_string(fn.args.size()));
+                }
+                std::unordered_map<std::string, std::string> fnSubs;
+                if (idSubstitutions != nullptr) {
+                    fnSubs = *idSubstitutions;
+                }
+                for (std::size_t i = 0; i < fn.args.size(); ++i) {
+                    fnSubs[fn.args[i]] = parenthesized(args[i]);
+                }
+                return parenthesized(mathExpression(fn.body, depth + 1, &fnSubs));
+            }
+        }
+        throw std::runtime_error("unsupported MathML function call: " + fnName);
     }
     if (op == "plus") {
         if (args.empty()) return "0";
@@ -2094,18 +2146,307 @@ void lowerStructuredBng2Sbml(
     }
 }
 
-}  // namespace
-
-NetReader::ParseResult SbmlReader::parse(
-    const std::filesystem::path& filepath, bool atomize) {
-    NetReader::ParseResult result;
-
-    const auto filename = filepath.string();
-    TiXmlDocument document(filename.c_str());
-    if (!document.LoadFile()) {
-        result.error = "Failed to parse SBML: " + std::string(document.ErrorDesc());
-        return result;
+bool elementContainsDelay(const TiXmlElement* elem) {
+    if (elem == nullptr) return false;
+    const std::string tag = localName(elem->Value());
+    if (tag == "annotation" || tag == "notes") return false;
+    if (tag == "delay") {
+        const auto* math = firstChildLocal(elem, "math");
+        if (math == nullptr) return false;
+        try {
+            const std::string expr = stripOuterParens(mathExpression(math));
+            if (!expr.empty()) {
+                std::size_t consumed = 0;
+                const double val = std::stod(expr, &consumed);
+                if (consumed == expr.size() && val == 0.0) {
+                    return false;
+                }
+            }
+        } catch (...) {
+        }
+        return true;
     }
+    if (tag == "csymbol") {
+        const std::string url = attribute(elem, "definitionURL");
+        const std::string text = trim(elementText(elem));
+        if (url == "http://www.sbml.org/sbml/symbols/delay" || text == "delay") {
+            return true;
+        }
+    }
+    for (const auto* child = elem->FirstChildElement(); child != nullptr;
+         child = child->NextSiblingElement()) {
+        if (elementContainsDelay(child)) return true;
+    }
+    return false;
+}
+
+bool elementContainsRateOf(const TiXmlElement* elem) {
+    if (elem == nullptr) return false;
+    const std::string tag = localName(elem->Value());
+    if (tag == "annotation" || tag == "notes") return false;
+    if (tag == "csymbol") {
+        const std::string url = attribute(elem, "definitionURL");
+        const std::string text = trim(elementText(elem));
+        if (url == "http://www.sbml.org/sbml/symbols/rateOf" || text == "rateOf") {
+            return true;
+        }
+    }
+    for (const auto* child = elem->FirstChildElement(); child != nullptr;
+         child = child->NextSiblingElement()) {
+        if (elementContainsRateOf(child)) return true;
+    }
+    return false;
+}
+
+class ConstExprEvaluator {
+public:
+    explicit ConstExprEvaluator(const std::unordered_map<std::string, double>& env)
+        : env_(env) {}
+
+    bool evaluate(const std::string& expr, double& out) {
+        src_ = expr;
+        pos_ = 0;
+        if (!parseOr(out)) return false;
+        skipWs();
+        return pos_ == src_.size() && std::isfinite(out);
+    }
+
+private:
+    const std::unordered_map<std::string, double>& env_;
+    std::string src_;
+    std::size_t pos_ = 0;
+
+    void skipWs() {
+        while (pos_ < src_.size() && std::isspace(static_cast<unsigned char>(src_[pos_]))) {
+            ++pos_;
+        }
+    }
+
+    bool matchStr(const char* s) {
+        skipWs();
+        const std::size_t len = std::strlen(s);
+        if (src_.compare(pos_, len, s) == 0) {
+            pos_ += len;
+            return true;
+        }
+        return false;
+    }
+
+    bool parseOr(double& out) {
+        if (!parseAnd(out)) return false;
+        while (matchStr("||")) {
+            double rhs = 0.0;
+            if (!parseAnd(rhs)) return false;
+            out = (out != 0.0 || rhs != 0.0) ? 1.0 : 0.0;
+        }
+        return true;
+    }
+
+    bool parseAnd(double& out) {
+        if (!parseRel(out)) return false;
+        while (matchStr("&&")) {
+            double rhs = 0.0;
+            if (!parseRel(rhs)) return false;
+            out = (out != 0.0 && rhs != 0.0) ? 1.0 : 0.0;
+        }
+        return true;
+    }
+
+    bool parseRel(double& out) {
+        if (!parseAdd(out)) return false;
+        for (;;) {
+            if (matchStr("<=")) {
+                double rhs = 0.0; if (!parseAdd(rhs)) return false;
+                out = (out <= rhs) ? 1.0 : 0.0;
+            } else if (matchStr(">=")) {
+                double rhs = 0.0; if (!parseAdd(rhs)) return false;
+                out = (out >= rhs) ? 1.0 : 0.0;
+            } else if (matchStr("==")) {
+                double rhs = 0.0; if (!parseAdd(rhs)) return false;
+                out = (out == rhs) ? 1.0 : 0.0;
+            } else if (matchStr("!=")) {
+                double rhs = 0.0; if (!parseAdd(rhs)) return false;
+                out = (out != rhs) ? 1.0 : 0.0;
+            } else if (matchStr("<")) {
+                double rhs = 0.0; if (!parseAdd(rhs)) return false;
+                out = (out < rhs) ? 1.0 : 0.0;
+            } else if (matchStr(">")) {
+                double rhs = 0.0; if (!parseAdd(rhs)) return false;
+                out = (out > rhs) ? 1.0 : 0.0;
+            } else {
+                break;
+            }
+        }
+        return true;
+    }
+
+    bool parseAdd(double& out) {
+        if (!parseMul(out)) return false;
+        for (;;) {
+            if (matchStr("+")) {
+                double rhs = 0.0; if (!parseMul(rhs)) return false;
+                out += rhs;
+            } else if (matchStr("-")) {
+                double rhs = 0.0; if (!parseMul(rhs)) return false;
+                out -= rhs;
+            } else {
+                break;
+            }
+        }
+        return true;
+    }
+
+    bool parseMul(double& out) {
+        if (!parsePow(out)) return false;
+        for (;;) {
+            if (matchStr("*")) {
+                double rhs = 0.0; if (!parsePow(rhs)) return false;
+                out *= rhs;
+            } else if (matchStr("/")) {
+                double rhs = 0.0; if (!parsePow(rhs)) return false;
+                if (rhs == 0.0) return false;
+                out /= rhs;
+            } else {
+                break;
+            }
+        }
+        return true;
+    }
+
+    bool parsePow(double& out) {
+        if (!parseUnary(out)) return false;
+        if (matchStr("^")) {
+            double rhs = 0.0;
+            if (!parsePow(rhs)) return false;
+            out = std::pow(out, rhs);
+        }
+        return true;
+    }
+
+    bool parseUnary(double& out) {
+        if (matchStr("-")) {
+            if (!parseUnary(out)) return false;
+            out = -out;
+            return true;
+        }
+        if (matchStr("+")) {
+            return parseUnary(out);
+        }
+        if (matchStr("!")) {
+            if (!parseUnary(out)) return false;
+            out = (out == 0.0) ? 1.0 : 0.0;
+            return true;
+        }
+        return parsePrimary(out);
+    }
+
+    bool parsePrimary(double& out) {
+        skipWs();
+        if (pos_ >= src_.size()) return false;
+        if (matchStr("(")) {
+            if (!parseOr(out)) return false;
+            return matchStr(")");
+        }
+        if (std::isdigit(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '.') {
+            const char* start = src_.c_str() + pos_;
+            char* endPtr = nullptr;
+            out = std::strtod(start, &endPtr);
+            if (endPtr == start) return false;
+            pos_ += static_cast<std::size_t>(endPtr - start);
+            return true;
+        }
+        if (std::isalpha(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '_') {
+            std::size_t start = pos_;
+            while (pos_ < src_.size() &&
+                   (std::isalnum(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '_')) {
+                ++pos_;
+            }
+            const std::string ident = src_.substr(start, pos_ - start);
+            if (matchStr("(")) {
+                std::vector<double> args;
+                if (!matchStr(")")) {
+                    for (;;) {
+                        double arg = 0.0;
+                        if (!parseOr(arg)) return false;
+                        args.push_back(arg);
+                        if (matchStr(")")) break;
+                        if (!matchStr(",")) return false;
+                    }
+                }
+                if (ident == "exp" && args.size() == 1) { out = std::exp(args[0]); return true; }
+                if ((ident == "ln" || ident == "log") && args.size() == 1) { out = std::log(args[0]); return true; }
+                if (ident == "log10" && args.size() == 1) { out = std::log10(args[0]); return true; }
+                if (ident == "log2" && args.size() == 1) { out = std::log2(args[0]); return true; }
+                if (ident == "sqrt" && args.size() == 1) { out = std::sqrt(args[0]); return true; }
+                if (ident == "abs" && args.size() == 1) { out = std::abs(args[0]); return true; }
+                if (ident == "sin" && args.size() == 1) { out = std::sin(args[0]); return true; }
+                if (ident == "cos" && args.size() == 1) { out = std::cos(args[0]); return true; }
+                if (ident == "tan" && args.size() == 1) { out = std::tan(args[0]); return true; }
+                if (ident == "asin" && args.size() == 1) { out = std::asin(args[0]); return true; }
+                if (ident == "acos" && args.size() == 1) { out = std::acos(args[0]); return true; }
+                if (ident == "atan" && args.size() == 1) { out = std::atan(args[0]); return true; }
+                if (ident == "sinh" && args.size() == 1) { out = std::sinh(args[0]); return true; }
+                if (ident == "cosh" && args.size() == 1) { out = std::cosh(args[0]); return true; }
+                if (ident == "tanh" && args.size() == 1) { out = std::tanh(args[0]); return true; }
+                if (ident == "floor" && args.size() == 1) { out = std::floor(args[0]); return true; }
+                if (ident == "ceil" && args.size() == 1) { out = std::ceil(args[0]); return true; }
+                if ((ident == "pow" || ident == "power") && args.size() == 2) { out = std::pow(args[0], args[1]); return true; }
+                if (ident == "quotient" && args.size() == 2 && args[1] != 0.0) { out = std::trunc(args[0] / args[1]); return true; }
+                if (ident == "min" && !args.empty()) { out = *std::min_element(args.begin(), args.end()); return true; }
+                if (ident == "max" && !args.empty()) { out = *std::max_element(args.begin(), args.end()); return true; }
+                if (ident == "if" && args.size() == 3) { out = (args[0] != 0.0) ? args[1] : args[2]; return true; }
+                return false;
+            }
+            if (ident == "pi") { out = 3.1415926535897932; return true; }
+            if (ident == "e") { out = 2.7182818284590451; return true; }
+            const auto it = env_.find(ident);
+            if (it == env_.end()) return false;
+            out = it->second;
+            return true;
+        }
+        return false;
+    }
+};
+
+bool tryEvaluateConstantExpr(const std::string& expr,
+                             const std::unordered_map<std::string, double>& env,
+                             double& out) {
+    ConstExprEvaluator eval(env);
+    return eval.evaluate(expr, out);
+}
+
+std::string findUsedUnsupportedPackage(
+    const TiXmlElement* elem,
+    const std::unordered_map<std::string, std::string>& unsupportedPrefixes) {
+    if (elem == nullptr || unsupportedPrefixes.empty()) return {};
+    const std::string rawTag = elem->Value() ? elem->Value() : "";
+    const std::string local = localName(rawTag.c_str());
+    if (local == "annotation" || local == "notes") return {};
+    const auto colon = rawTag.find(':');
+    if (colon != std::string::npos) {
+        const std::string pfx = rawTag.substr(0, colon);
+        if (unsupportedPrefixes.count(pfx) != 0) return pfx;
+    }
+    for (const TiXmlAttribute* attr = elem->FirstAttribute(); attr != nullptr;
+         attr = attr->Next()) {
+        const std::string attrName = attr->Name() ? attr->Name() : "";
+        const auto attrColon = attrName.find(':');
+        if (attrColon != std::string::npos) {
+            const std::string pfx = attrName.substr(0, attrColon);
+            if (unsupportedPrefixes.count(pfx) != 0) return pfx;
+        }
+    }
+    for (const auto* child = elem->FirstChildElement(); child != nullptr;
+         child = child->NextSiblingElement()) {
+        const auto found = findUsedUnsupportedPackage(child, unsupportedPrefixes);
+        if (!found.empty()) return found;
+    }
+    return {};
+}
+
+NetReader::ParseResult parseDocument(
+    const TiXmlDocument& document, bool atomize, bool rejectUnsupportedFeatures) {
+    NetReader::ParseResult result;
     const auto* root = document.RootElement();
     const auto* model = firstChildLocal(root, "model");
     if (root == nullptr || localName(root->Value()) != "sbml" || model == nullptr) {
@@ -2113,16 +2454,27 @@ NetReader::ParseResult SbmlReader::parse(
         return result;
     }
     try {
-        // Reject SBML Level 3 packages declared as required="true" that native
-        // SbmlReader does not implement (e.g. SBML-Multi, comp, fbc, qual,
+        // Reject SBML Level 3 packages declared as required="true" OR actively
+        // used in model elements/attributes (e.g. comp, multi, fbc, qual,
         // spatial). The distrib package csymbols are supported natively.
         std::unordered_map<std::string, std::string> xmlnsPrefixToUri;
+        std::unordered_map<std::string, std::string> unsupportedPkgPrefixes;
         for (const TiXmlAttribute* attr = root->FirstAttribute(); attr != nullptr;
              attr = attr->Next()) {
             const std::string attrName = attr->Name() ? attr->Name() : "";
             const std::string attrVal = attr->Value() ? attr->Value() : "";
             if (attrName.rfind("xmlns:", 0) == 0) {
-                xmlnsPrefixToUri[attrName.substr(6)] = attrVal;
+                const std::string pfx = attrName.substr(6);
+                xmlnsPrefixToUri[pfx] = attrVal;
+                const bool isCoreOrXml =
+                    attrVal.find("/sbml/level") != std::string::npos &&
+                    attrVal.find("/core") == std::string::npos &&
+                    attrVal.find("/distrib/") == std::string::npos;
+                if (isCoreOrXml || pfx == "comp" || pfx == "multi" ||
+                    pfx == "fbc" || pfx == "qual" || pfx == "spatial" ||
+                    pfx == "layout" || pfx == "groups") {
+                    unsupportedPkgPrefixes[pfx] = attrVal;
+                }
             }
         }
         for (const TiXmlAttribute* attr = root->FirstAttribute(); attr != nullptr;
@@ -2145,6 +2497,93 @@ NetReader::ParseResult SbmlReader::parse(
                     "SBML required package '" + pkgPrefix + "' (" + attrName +
                     "=\"true\") is not supported by native SbmlReader; "
                     "use bionetgen.from_sbml() for full SBML import");
+            }
+        }
+        if (const auto usedPkg = findUsedUnsupportedPackage(model, unsupportedPkgPrefixes);
+            !usedPkg.empty()) {
+            throw std::runtime_error(
+                "SBML package '" + usedPkg +
+                "' constructs are not supported by native SbmlReader; "
+                "use bionetgen.from_sbml() for full SBML import");
+        }
+        if (rejectUnsupportedFeatures) {
+            for (const auto& [pfx, uri] : unsupportedPkgPrefixes) {
+                if (pfx == "comp" || pfx == "multi" || pfx == "fbc" ||
+                    pfx == "qual" || pfx == "spatial" ||
+                    uri.find("/sbml/level") != std::string::npos) {
+                    throw std::runtime_error(
+                        "SBML package '" + pfx +
+                        "' is not supported by native SbmlReader; "
+                        "use bionetgen.from_sbml() for full SBML import");
+                }
+            }
+        }
+        std::unordered_map<std::string, SbmlFunctionDef> sbmlFunctionDefs;
+        if (const auto* funcDefs = firstChildLocal(model, "listOfFunctionDefinitions");
+            funcDefs != nullptr) {
+            for (const auto* fn = firstChildLocal(funcDefs, "functionDefinition");
+                 fn != nullptr; fn = nextSiblingLocal(fn, "functionDefinition")) {
+                const auto id = attribute(fn, "id");
+                const auto* mathEl = firstChildLocal(fn, "math");
+                const auto* lambdaEl =
+                    mathEl != nullptr ? firstChildLocal(mathEl, "lambda") : nullptr;
+                if (id.empty() || lambdaEl == nullptr) {
+                    result.hasFunctionDefinitions = true;
+                    continue;
+                }
+                SbmlFunctionDef def;
+                const TiXmlElement* bodyEl = nullptr;
+                bool ok = true;
+                for (const auto* child = lambdaEl->FirstChildElement(); child != nullptr;
+                     child = child->NextSiblingElement()) {
+                    const std::string ctag = localName(child->Value());
+                    if (ctag == "bvar") {
+                        const auto* ciEl = firstChildLocal(child, "ci");
+                        const std::string argName = ciEl != nullptr ? trim(elementText(ciEl)) : "";
+                        if (argName.empty()) {
+                            ok = false;
+                            break;
+                        }
+                        def.args.push_back(argName);
+                    } else {
+                        bodyEl = child;
+                    }
+                }
+                if (!ok || bodyEl == nullptr) {
+                    result.hasFunctionDefinitions = true;
+                } else {
+                    def.body = bodyEl;
+                    sbmlFunctionDefs[id] = std::move(def);
+                }
+            }
+        }
+        ScopedSbmlFunctionDefs funcDefsScope(&sbmlFunctionDefs);
+
+        if (elementContainsDelay(model)) {
+            result.hasDelays = true;
+        }
+
+        std::unordered_set<std::string> rateRuleTargets;
+        if (const auto* preRules = firstChildLocal(model, "listOfRules");
+            preRules != nullptr) {
+            for (const auto* rr = firstChildLocal(preRules, "rateRule");
+                 rr != nullptr; rr = nextSiblingLocal(rr, "rateRule")) {
+                const auto v = attribute(rr, "variable");
+                if (!v.empty()) rateRuleTargets.insert(v);
+            }
+        }
+        std::unordered_set<std::string> eventTargets;
+        if (const auto* preEvents = firstChildLocal(model, "listOfEvents");
+            preEvents != nullptr) {
+            for (const auto* ev = firstChildLocal(preEvents, "event");
+                 ev != nullptr; ev = nextSiblingLocal(ev, "event")) {
+                if (const auto* eal = firstChildLocal(ev, "listOfEventAssignments")) {
+                    for (const auto* ea = firstChildLocal(eal, "eventAssignment");
+                         ea != nullptr; ea = nextSiblingLocal(ea, "eventAssignment")) {
+                        const auto v = attribute(ea, "variable");
+                        if (!v.empty()) eventTargets.insert(v);
+                    }
+                }
             }
         }
 
@@ -2260,22 +2699,9 @@ NetReader::ParseResult SbmlReader::parse(
                 "SBML model conversionFactor is not supported by native SbmlReader; "
                 "use bionetgen.from_sbml() for full SBML import");
         }
-        if (const auto* initAssignments = firstChildLocal(model, "listOfInitialAssignments");
-            initAssignments != nullptr &&
-            firstChildLocal(initAssignments, "initialAssignment") != nullptr) {
-            result.hasInitialAssignments = true;
-        }
-        if (const auto* events = firstChildLocal(model, "listOfEvents");
-            events != nullptr && firstChildLocal(events, "event") != nullptr) {
-            result.hasEvents = true;
-        }
-        if (const auto* funcDefs = firstChildLocal(model, "listOfFunctionDefinitions");
-            funcDefs != nullptr &&
-            firstChildLocal(funcDefs, "functionDefinition") != nullptr) {
-            result.hasFunctionDefinitions = true;
-        }
 
         const auto* compartments = firstChildLocal(model, "listOfCompartments");
+        bool sawAnyExplicitUnit = !result.unitDefaults.empty();
         if (compartments != nullptr) {
             for (const auto* compartment = firstChildLocal(compartments, "compartment");
                  compartment != nullptr;
@@ -2287,7 +2713,10 @@ NetReader::ParseResult SbmlReader::parse(
                 }
                 result.compartments.push_back(id);
                 const auto unit = attribute(compartment, "units");
-                if (!unit.empty()) result.compartmentUnits[id] = unit;
+                if (!unit.empty()) {
+                    result.compartmentUnits[id] = unit;
+                    sawAnyExplicitUnit = true;
+                }
                 const auto sizeText = attribute(compartment, "size", "1");
                 const auto dimText = attribute(compartment, "spatialDimensions", "3");
                 try {
@@ -2310,9 +2739,173 @@ NetReader::ParseResult SbmlReader::parse(
             }
         }
 
+        std::unordered_map<std::string, double> rawConstantParams;
+        const auto* parameterList = firstChildLocal(model, "listOfParameters");
+        if (parameterList != nullptr) {
+            for (const auto* parameter = firstChildLocal(parameterList, "parameter");
+                 parameter != nullptr;
+                 parameter = nextSiblingLocal(parameter, "parameter")) {
+                const auto id = attribute(parameter, "id");
+                if (id.empty()) continue;
+                const auto emittedParamId = emitId(id);
+                const auto unit = attribute(parameter, "units");
+                if (!unit.empty()) result.parameterUnits[emittedParamId] = unit;
+                const auto value = trim(attribute(parameter, "value"));
+                if (!value.empty()) {
+                    std::size_t consumed = 0;
+                    const double numVal = std::stod(value, &consumed);
+                    if (consumed != value.size()) {
+                        throw std::runtime_error(
+                            "SBML parameter '" + id + "' has invalid numeric value: " + value);
+                    }
+                    result.parameters[emittedParamId] = numVal;
+                    if (rateRuleTargets.count(id) == 0 && eventTargets.count(id) == 0) {
+                        rawConstantParams[id] = numVal;
+                    }
+                } else {
+                    result.parameters[emittedParamId] = 0.0;
+                }
+            }
+        }
+
+        if (const auto* preSpList = firstChildLocal(model, "listOfSpecies");
+            preSpList != nullptr && !sawAnyExplicitUnit) {
+            for (const auto* sp = firstChildLocal(preSpList, "species");
+                 sp != nullptr; sp = nextSiblingLocal(sp, "species")) {
+                if (!attribute(sp, "substanceUnits").empty() ||
+                    !attribute(sp, "units").empty()) {
+                    sawAnyExplicitUnit = true;
+                    break;
+                }
+            }
+        }
+        if (attribute(root, "level") == "2" && sawAnyExplicitUnit &&
+            result.unitDefaults.count("volumeUnits") == 0) {
+            result.unitDefaults["volumeUnits"] = "litre";
+        }
+
+        struct PendingInitAssign {
+            std::string symbol;
+            const TiXmlElement* math = nullptr;
+            std::vector<std::string> identifiers;
+        };
+        std::vector<PendingInitAssign> orderedInitAssigns;
+        std::vector<bool> initAssignHandled;
+        if (const auto* initAssignments = firstChildLocal(model, "listOfInitialAssignments");
+            initAssignments != nullptr) {
+            std::vector<PendingInitAssign> rawAssigns;
+            std::unordered_map<std::string, std::size_t> assignBySym;
+            for (const auto* ia = firstChildLocal(initAssignments, "initialAssignment");
+                 ia != nullptr; ia = nextSiblingLocal(ia, "initialAssignment")) {
+                PendingInitAssign entry;
+                entry.symbol = attribute(ia, "symbol");
+                entry.math = firstChildLocal(ia, "math");
+                if (entry.math != nullptr) {
+                    collectIdentifiers(entry.math, entry.identifiers);
+                }
+                if (!entry.symbol.empty()) {
+                    assignBySym[entry.symbol] = rawAssigns.size();
+                }
+                rawAssigns.push_back(std::move(entry));
+            }
+            std::vector<std::vector<std::size_t>> deps(rawAssigns.size());
+            std::vector<std::size_t> inDeg(rawAssigns.size(), 0);
+            for (std::size_t i = 0; i < rawAssigns.size(); ++i) {
+                std::unordered_set<std::size_t> seen;
+                for (const auto& id : rawAssigns[i].identifiers) {
+                    if (id == rawAssigns[i].symbol) continue;
+                    const auto it = assignBySym.find(id);
+                    if (it != assignBySym.end() && it->second != i &&
+                        seen.insert(it->second).second) {
+                        deps[it->second].push_back(i);
+                        ++inDeg[i];
+                    }
+                }
+            }
+            std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> q;
+            for (std::size_t i = 0; i < rawAssigns.size(); ++i) {
+                if (inDeg[i] == 0) q.push(i);
+            }
+            std::vector<bool> visited(rawAssigns.size(), false);
+            while (!q.empty()) {
+                const auto u = q.top();
+                q.pop();
+                orderedInitAssigns.push_back(rawAssigns[u]);
+                visited[u] = true;
+                for (const auto v : deps[u]) {
+                    if (--inDeg[v] == 0) q.push(v);
+                }
+            }
+            for (std::size_t i = 0; i < rawAssigns.size(); ++i) {
+                if (!visited[i]) orderedInitAssigns.push_back(rawAssigns[i]);
+            }
+            initAssignHandled.assign(orderedInitAssigns.size(), false);
+        }
+
+        std::unordered_map<std::string, double> initEnv;
+        for (const auto& [compId, compVal] : result.compartmentSizes) {
+            initEnv[compId] = compVal;
+        }
+        for (const auto& [paramId, paramVal] : result.parameters) {
+            initEnv[paramId] = paramVal;
+        }
+        if (parameterList != nullptr) {
+            for (const auto* p = firstChildLocal(parameterList, "parameter");
+                 p != nullptr; p = nextSiblingLocal(p, "parameter")) {
+                const auto id = attribute(p, "id");
+                const auto it = result.parameters.find(emitId(id));
+                if (!id.empty() && it != result.parameters.end()) {
+                    initEnv[id] = it->second;
+                }
+            }
+        }
+
+        for (std::size_t i = 0; i < orderedInitAssigns.size(); ++i) {
+            const auto& ia = orderedInitAssigns[i];
+            if (ia.symbol.empty() || ia.math == nullptr) {
+                result.hasInitialAssignments = true;
+                initAssignHandled[i] = true;
+                continue;
+            }
+            const bool isCompartment = result.compartmentSizes.count(ia.symbol) != 0;
+            const bool isParameter = result.parameters.count(emitId(ia.symbol)) != 0;
+            if (!isCompartment && !isParameter) {
+                continue;
+            }
+            try {
+                const auto expr = mathExpression(ia.math, 0, &reservedIdRenames);
+                double val = 0.0;
+                if (tryEvaluateConstantExpr(expr, initEnv, val)) {
+                    if (isCompartment) {
+                        if (!std::isfinite(val) || val <= 0.0) {
+                            result.hasInitialAssignments = true;
+                        } else {
+                            result.compartmentSizes[ia.symbol] = val;
+                            initEnv[ia.symbol] = val;
+                        }
+                    } else {
+                        const auto ep = emitId(ia.symbol);
+                        result.parameters[ep] = val;
+                        result.parameterExpressions[ep] = expr;
+                        if (rateRuleTargets.count(ia.symbol) == 0 &&
+                            eventTargets.count(ia.symbol) == 0) {
+                            rawConstantParams[ia.symbol] = val;
+                        }
+                        initEnv[ia.symbol] = val;
+                        initEnv[ep] = val;
+                    }
+                    initAssignHandled[i] = true;
+                }
+            } catch (...) {
+            }
+        }
+
         std::unordered_map<std::string, double> speciesConcDivisors;
         std::unordered_map<std::string, std::string> speciesCompartments;
         std::unordered_set<std::string> fixedSpeciesIds;
+        std::unordered_set<std::string> boundaryConditionDynamicSpeciesIds;
+        std::unordered_map<std::string, bool> speciesHasOnlySubstanceMap;
+        std::unordered_map<std::string, std::string> speciesUnitMap;
         const auto* speciesList = firstChildLocal(model, "listOfSpecies");
         if (speciesList != nullptr) {
             int index = 0;
@@ -2362,10 +2955,16 @@ NetReader::ParseResult SbmlReader::parse(
                     pattern = "@" + compartment + "::";
                     speciesCompartments[id] = compartment;
                 }
-                if (parseBool(attribute(species, "constant")) ||
-                    parseBool(attribute(species, "boundaryCondition"))) {
+                const bool isConstant = parseBool(attribute(species, "constant"));
+                const bool isBoundary = parseBool(attribute(species, "boundaryCondition"));
+                const bool isDynamicBoundary =
+                    !isConstant && isBoundary &&
+                    (rateRuleTargets.count(id) != 0 || eventTargets.count(id) != 0);
+                if (isConstant || (isBoundary && !isDynamicBoundary)) {
                     pattern += '$';
                     fixedSpeciesIds.insert(id);
+                } else if (isDynamicBoundary) {
+                    boundaryConditionDynamicSpeciesIds.insert(id);
                 }
                 pattern += body;
                 speciesIndices[id] = index;
@@ -2377,6 +2976,7 @@ NetReader::ParseResult SbmlReader::parse(
                 }
                 const auto speciesUnit = attribute(
                     species, "substanceUnits", attribute(species, "units"));
+                speciesUnitMap[id] = speciesUnit;
                 const bool unitlessModel =
                     speciesUnit.empty() && result.unitDefaults.empty();
                 bool recordAsInitialConcentration = initialConcentration;
@@ -2398,6 +2998,7 @@ NetReader::ParseResult SbmlReader::parse(
                 }
                 const bool hasOnlySubstanceUnits =
                     parseBool(attribute(species, "hasOnlySubstanceUnits"));
+                speciesHasOnlySubstanceMap[id] = hasOnlySubstanceUnits;
                 if (!hasOnlySubstanceUnits && !compartment.empty() &&
                     std::abs(compSize - 1.0) > 1e-15) {
                     speciesConcDivisors[id] = compSize;
@@ -2405,34 +3006,77 @@ NetReader::ParseResult SbmlReader::parse(
                 result.species.emplace_back(pattern, amount);
                 result.speciesUnits.push_back(speciesUnit);
                 result.speciesInitialConcentrations.push_back(recordAsInitialConcentration);
+
+                try {
+                    std::size_t c = 0;
+                    double numInit = std::stod(amount, &c);
+                    if (c == amount.size() && std::isfinite(numInit)) {
+                        initEnv[id] = (speciesConcDivisors.count(id) && !recordAsInitialConcentration)
+                            ? (numInit / compSize)
+                            : numInit;
+                    }
+                } catch (...) {
+                }
             }
         }
-        // A valid SBML model may contain only compartments, parameters, rules,
-        // or annotations.  Keep the native readback result successful for this
-        // zero-species case; callers can still distinguish it by the returned
-        // empty species/reaction counts.
 
-        std::unordered_map<std::string, double> rawConstantParams;
-        const auto* parameterList = firstChildLocal(model, "listOfParameters");
-        if (parameterList != nullptr) {
-            for (const auto* parameter = firstChildLocal(parameterList, "parameter");
-                 parameter != nullptr;
-                 parameter = nextSiblingLocal(parameter, "parameter")) {
-                const auto id = attribute(parameter, "id");
-                const auto value = trim(attribute(parameter, "value"));
-                if (!id.empty() && !value.empty()) {
-                    std::size_t consumed = 0;
-                    const double numVal = std::stod(value, &consumed);
-                    if (consumed != value.size()) {
-                        throw std::runtime_error(
-                            "SBML parameter '" + id + "' has invalid numeric value: " + value);
-                    }
-                    const auto emittedParamId = emitId(id);
-                    result.parameters[emittedParamId] = numVal;
-                    rawConstantParams[id] = numVal;
-                    const auto unit = attribute(parameter, "units");
-                    if (!unit.empty()) result.parameterUnits[emittedParamId] = unit;
+        // Phase B initialAssignments: species targets and species-dependent parameters.
+        for (std::size_t i = 0; i < orderedInitAssigns.size(); ++i) {
+            if (initAssignHandled[i]) continue;
+            const auto& ia = orderedInitAssigns[i];
+            if (ia.symbol.empty() || ia.math == nullptr) {
+                result.hasInitialAssignments = true;
+                continue;
+            }
+            const auto spIt = speciesIndices.find(ia.symbol);
+            const bool isParameter = result.parameters.count(emitId(ia.symbol)) != 0;
+            try {
+                const auto expr = mathExpression(ia.math, 0, &reservedIdRenames);
+                double val = 0.0;
+                if (!tryEvaluateConstantExpr(expr, initEnv, val)) {
+                    result.hasInitialAssignments = true;
+                    continue;
                 }
+                if (spIt != speciesIndices.end()) {
+                    const std::size_t idx0 = static_cast<std::size_t>(spIt->second - 1);
+                    const bool hasOnlySub = speciesHasOnlySubstanceMap.count(ia.symbol)
+                        ? speciesHasOnlySubstanceMap.at(ia.symbol)
+                        : false;
+                    const auto compIt = speciesCompartments.find(ia.symbol);
+                    const double compSize = (compIt != speciesCompartments.end())
+                        ? result.compartmentSizes.at(compIt->second)
+                        : 1.0;
+                    const std::string& spUnit = speciesUnitMap.count(ia.symbol)
+                        ? speciesUnitMap.at(ia.symbol)
+                        : std::string();
+                    const bool unitlessModel = spUnit.empty() && result.unitDefaults.empty();
+                    const bool usesConc = !hasOnlySub && compIt != speciesCompartments.end();
+                    if (usesConc && unitlessModel) {
+                        result.species[idx0].second = formatDouble(val * compSize);
+                        result.speciesInitialConcentrations[idx0] = false;
+                    } else if (usesConc) {
+                        result.species[idx0].second = formatDouble(val);
+                        result.speciesInitialConcentrations[idx0] = true;
+                    } else {
+                        result.species[idx0].second = formatDouble(val);
+                        result.speciesInitialConcentrations[idx0] = false;
+                    }
+                    initEnv[ia.symbol] = val;
+                } else if (isParameter) {
+                    const auto ep = emitId(ia.symbol);
+                    result.parameters[ep] = val;
+                    result.parameterExpressions[ep] = expr;
+                    if (rateRuleTargets.count(ia.symbol) == 0 &&
+                        eventTargets.count(ia.symbol) == 0) {
+                        rawConstantParams[ia.symbol] = val;
+                    }
+                    initEnv[ia.symbol] = val;
+                    initEnv[ep] = val;
+                } else {
+                    result.hasInitialAssignments = true;
+                }
+            } catch (...) {
+                result.hasInitialAssignments = true;
             }
         }
 
@@ -2511,14 +3155,71 @@ NetReader::ParseResult SbmlReader::parse(
         std::set<std::string> emittedGroupNames;
         std::unordered_map<std::string, std::string> linearRuleSubs;
         std::unordered_map<std::string, std::string> assignmentRuleExprRefs;
+
+        struct PendingRateRule {
+            std::string variable;
+            int speciesIndex = 0;
+            double concMultiplier = 1.0;
+            const TiXmlElement* math = nullptr;
+        };
+        std::vector<PendingRateRule> pendingRateRules;
+
+        // Promote dynamic parameters targeted by <rateRule> into virtual species
+        // so ODE integration tracks dP/dt = rhs seamlessly across rules and reactions.
+        if (rules != nullptr) {
+            for (const auto* rr = firstChildLocal(rules, "rateRule");
+                 rr != nullptr; rr = nextSiblingLocal(rr, "rateRule")) {
+                const auto var = attribute(rr, "variable");
+                if (var.empty() || result.compartmentSizes.count(var) != 0) {
+                    result.hasRateRules = true;
+                    continue;
+                }
+                const auto spIt = speciesIndices.find(var);
+                if (spIt != speciesIndices.end()) {
+                    if (fixedSpeciesIds.count(var) != 0) {
+                        result.hasRateRules = true;
+                        continue;
+                    }
+                    double mult = 1.0;
+                    if (const auto divIt = speciesConcDivisors.find(var);
+                        divIt != speciesConcDivisors.end()) {
+                        mult = divIt->second;
+                    }
+                    pendingRateRules.push_back(
+                        PendingRateRule{var, spIt->second, mult, firstChildLocal(rr, "math")});
+                } else {
+                    const auto ep = emitId(var);
+                    const auto pIt = result.parameters.find(ep);
+                    if (pIt == result.parameters.end()) {
+                        result.hasRateRules = true;
+                        continue;
+                    }
+                    const double initVal = pIt->second;
+                    result.parameters.erase(ep);
+                    rawConstantParams.erase(var);
+                    const int newSpIdx = static_cast<int>(result.species.size()) + 1;
+                    result.species.emplace_back("__sbml_param_" + ep + "()", formatDouble(initVal));
+                    result.speciesUnits.emplace_back("");
+                    result.speciesInitialConcentrations.push_back(false);
+                    speciesIndices[var] = newSpIdx;
+                    if (emittedGroupNames.insert(ep).second) {
+                        ++groupIndex;
+                        result.rawGroupLines.push_back(
+                            std::to_string(groupIndex) + " " + ep + " " + std::to_string(newSpIdx));
+                    }
+                    linearRuleSubs[var] = ep;
+                    pendingRateRules.push_back(
+                        PendingRateRule{var, newSpIdx, 1.0, firstChildLocal(rr, "math")});
+                }
+            }
+        }
+
         if (rules != nullptr) {
             for (auto* anyRule = rules->FirstChildElement();
                  anyRule != nullptr;
                  anyRule = anyRule->NextSiblingElement()) {
                 const std::string ruleTag = localName(anyRule->Value());
-                if (ruleTag == "rateRule") {
-                    result.hasRateRules = true;
-                } else if (ruleTag == "algebraicRule") {
+                if (ruleTag == "algebraicRule") {
                     throw std::runtime_error(
                         "SBML " + ruleTag +
                         " is not supported by native SbmlReader; "
@@ -2902,8 +3603,8 @@ NetReader::ParseResult SbmlReader::parse(
             return std::nullopt;
         };
 
+        int index = 0;
         if (reactionList != nullptr) {
-            int index = 0;
             for (const auto* reaction = firstChildLocal(reactionList, "reaction");
                  reaction != nullptr;
                  reaction = nextSiblingLocal(reaction, "reaction")) {
@@ -2921,6 +3622,7 @@ NetReader::ParseResult SbmlReader::parse(
                 std::vector<RefEntry> productRefs;
                 bool hasDynamicStoich = false;
                 bool touchesFastSpecies = false;
+                bool touchesDynamicBoundary = false;
 
                 const auto collectRefs = [&](const char* listTag, std::vector<RefEntry>& out) {
                     const auto* list = firstChildLocal(reaction, listTag);
@@ -2936,6 +3638,9 @@ NetReader::ParseResult SbmlReader::parse(
                         }
                         if (speciesToFastPair.count(spId) != 0) {
                             touchesFastSpecies = true;
+                        }
+                        if (boundaryConditionDynamicSpeciesIds.count(spId) != 0) {
+                            touchesDynamicBoundary = true;
                         }
                         RefEntry entry;
                         entry.speciesId = spId;
@@ -2954,7 +3659,7 @@ NetReader::ParseResult SbmlReader::parse(
                 collectRefs("listOfProducts", productRefs);
 
                 const auto rxnId = attribute(reaction, "id");
-                if (!hasDynamicStoich && !touchesFastSpecies) {
+                if (!hasDynamicStoich && !touchesFastSpecies && !touchesDynamicBoundary) {
                     ++index;
                     std::vector<int> reactantIndices;
                     std::vector<std::string> reactantIds;
@@ -3120,6 +3825,7 @@ NetReader::ParseResult SbmlReader::parse(
 
                 for (const auto& entry : reactantRefs) {
                     if (speciesToFastPair.count(entry.speciesId) != 0) continue;
+                    if (boundaryConditionDynamicSpeciesIds.count(entry.speciesId) != 0) continue;
                     const std::string stoichExpr = entry.isDynamic
                         ? entry.dynamicExpr
                         : std::to_string(entry.staticStoich);
@@ -3130,6 +3836,7 @@ NetReader::ParseResult SbmlReader::parse(
                 }
                 for (const auto& entry : productRefs) {
                     if (speciesToFastPair.count(entry.speciesId) != 0) continue;
+                    if (boundaryConditionDynamicSpeciesIds.count(entry.speciesId) != 0) continue;
                     const std::string stoichExpr = entry.isDynamic
                         ? entry.dynamicExpr
                         : std::to_string(entry.staticStoich);
@@ -3139,6 +3846,157 @@ NetReader::ParseResult SbmlReader::parse(
                     emitAbsoluteFluxRxn(0, entry.speciesIndex, rate);
                 }
             }
+        }
+
+        const auto buildRuleOrEventSubs =
+            [&](const TiXmlElement* mathRoot,
+                std::unordered_map<std::string, std::string>& outSubs) {
+                outSubs = reservedIdRenames;
+                for (const auto& [ruleName, ruleSub] : linearRuleSubs) {
+                    outSubs[ruleName] = ruleSub;
+                }
+                for (const auto& [compId, compSize] : result.compartmentSizes) {
+                    if (speciesIndices.find(compId) == speciesIndices.end() &&
+                        assignmentRuleVariables.count(compId) == 0 &&
+                        result.parameters.find(emitId(compId)) == result.parameters.end()) {
+                        outSubs[compId] = formatDouble(compSize);
+                    }
+                }
+                if (mathRoot == nullptr) return;
+                std::vector<std::string> ids;
+                collectIdentifiers(mathRoot, ids);
+                for (const auto& identifier : ids) {
+                    const auto found = speciesIndices.find(identifier);
+                    if (found == speciesIndices.end()) continue;
+                    if (assignmentRuleSpecies.count(identifier) != 0) {
+                        outSubs[identifier] = emitId(identifier) + "()";
+                        continue;
+                    }
+                    std::string groupId = emitId(identifier);
+                    if (result.parameters.find(groupId) != result.parameters.end()) {
+                        groupId = "__sbml_sp_" + groupId;
+                    }
+                    if (emittedGroupNames.insert(groupId).second) {
+                        ++groupIndex;
+                        std::ostringstream gline;
+                        gline << groupIndex << ' ' << groupId << ' ' << found->second;
+                        result.rawGroupLines.push_back(gline.str());
+                    }
+                    if (const auto divIt = speciesConcDivisors.find(identifier);
+                        divIt != speciesConcDivisors.end()) {
+                        outSubs[identifier] = "(" + groupId + "/" + formatDouble(divIt->second) + ")";
+                    } else if (groupId != identifier) {
+                        outSubs[identifier] = groupId;
+                    }
+                }
+            };
+
+        for (const auto& rr : pendingRateRules) {
+            if (rr.math == nullptr) {
+                result.hasRateRules = true;
+                continue;
+            }
+            std::unordered_map<std::string, std::string> rrSubs;
+            buildRuleOrEventSubs(rr.math, rrSubs);
+            auto rhsExpr = mathExpression(rr.math, 0, &rrSubs);
+            if (std::abs(rr.concMultiplier - 1.0) > 1e-15) {
+                rhsExpr = "((" + formatDouble(rr.concMultiplier) + ")*(" + rhsExpr + "))";
+            }
+            ++index;
+            result.absoluteFluxReactionIndices.insert(static_cast<std::size_t>(index));
+            result.reactions.push_back(
+                std::to_string(index) + " 0 " + std::to_string(rr.speciesIndex) + " " +
+                rhsExpr + " #rateRule_" + rr.variable);
+        }
+
+        if (const auto* eventsList = firstChildLocal(model, "listOfEvents");
+            eventsList != nullptr) {
+            int eventAutoIdx = 1;
+            for (const auto* evEl = firstChildLocal(eventsList, "event");
+                 evEl != nullptr; evEl = nextSiblingLocal(evEl, "event")) {
+                NetReader::ParseResult::ParsedEvent parsedEv;
+                parsedEv.id = attribute(evEl, "id");
+                if (parsedEv.id.empty()) {
+                    parsedEv.id = "event_" + std::to_string(eventAutoIdx++);
+                }
+                const auto useTrigTimeAttr = attribute(evEl, "useValuesFromTriggerTime", "true");
+                parsedEv.useValuesFromTriggerTime = parseBool(useTrigTimeAttr);
+                if (!parsedEv.useValuesFromTriggerTime) {
+                    result.hasUnsupportedEvents = true;
+                }
+
+                const auto* trigEl = firstChildLocal(evEl, "trigger");
+                const auto* trigMath = trigEl != nullptr ? firstChildLocal(trigEl, "math") : nullptr;
+                if (trigEl == nullptr || trigMath == nullptr) {
+                    result.hasUnsupportedEvents = true;
+                    continue;
+                }
+                parsedEv.initialValue = parseBool(attribute(trigEl, "initialValue", "1"));
+                parsedEv.persistent = parseBool(attribute(trigEl, "persistent", "1"));
+                if (!parsedEv.persistent || elementContainsRateOf(trigMath)) {
+                    result.hasUnsupportedEvents = true;
+                }
+                std::unordered_map<std::string, std::string> trigSubs;
+                buildRuleOrEventSubs(trigMath, trigSubs);
+                parsedEv.trigger = mathExpression(trigMath, 0, &trigSubs);
+
+                if (const auto* delayEl = firstChildLocal(evEl, "delay"); delayEl != nullptr) {
+                    if (elementContainsDelay(delayEl)) {
+                        result.hasDelays = true;
+                        result.hasUnsupportedEvents = true;
+                    } else {
+                        parsedEv.delay = "0";
+                    }
+                }
+                if (const auto* prioEl = firstChildLocal(evEl, "priority"); prioEl != nullptr) {
+                    if (const auto* prioMath = firstChildLocal(prioEl, "math")) {
+                        std::unordered_map<std::string, std::string> prioSubs;
+                        buildRuleOrEventSubs(prioMath, prioSubs);
+                        parsedEv.priority = mathExpression(prioMath, 0, &prioSubs);
+                    }
+                }
+
+                if (const auto* assignList = firstChildLocal(evEl, "listOfEventAssignments")) {
+                    for (const auto* ea = firstChildLocal(assignList, "eventAssignment");
+                         ea != nullptr; ea = nextSiblingLocal(ea, "eventAssignment")) {
+                        const auto var = attribute(ea, "variable");
+                        const auto* eaMath = firstChildLocal(ea, "math");
+                        if (var.empty() || eaMath == nullptr ||
+                            result.compartmentSizes.count(var) != 0) {
+                            result.hasUnsupportedEvents = true;
+                            continue;
+                        }
+                        std::unordered_map<std::string, std::string> eaSubs;
+                        buildRuleOrEventSubs(eaMath, eaSubs);
+                        std::string rhs = mathExpression(eaMath, 0, &eaSubs);
+
+                        if (const auto spIt = speciesIndices.find(var);
+                            spIt != speciesIndices.end()) {
+                            std::string groupId = emitId(var);
+                            if (result.parameters.find(groupId) != result.parameters.end()) {
+                                groupId = "__sbml_sp_" + groupId;
+                            }
+                            if (emittedGroupNames.insert(groupId).second) {
+                                ++groupIndex;
+                                result.rawGroupLines.push_back(
+                                    std::to_string(groupIndex) + " " + groupId + " " +
+                                    std::to_string(spIt->second));
+                            }
+                            if (const auto divIt = speciesConcDivisors.find(var);
+                                divIt != speciesConcDivisors.end()) {
+                                rhs = "((" + formatDouble(divIt->second) + ")*(" + rhs + "))";
+                            }
+                            parsedEv.assignments.emplace_back(groupId, rhs);
+                        } else if (result.parameters.count(emitId(var)) != 0) {
+                            parsedEv.assignments.emplace_back(emitId(var), rhs);
+                        } else {
+                            result.hasUnsupportedEvents = true;
+                        }
+                    }
+                }
+                result.events.push_back(std::move(parsedEv));
+            }
+            result.hasEvents = !result.events.empty() || result.hasUnsupportedEvents;
         }
         for (const auto& [groupName, spIndex] : referencedSpeciesGroups) {
             if (assignmentRuleSpecies.count(groupName) == 0 &&
@@ -3163,11 +4021,265 @@ NetReader::ParseResult SbmlReader::parse(
                 reservedIdRenames);
         }
 
+        if (rejectUnsupportedFeatures) {
+            if (result.hasRateRules) {
+                throw std::runtime_error(
+                    "SBML rateRule is not supported by native SbmlReader; "
+                    "use bionetgen.from_sbml() for full SBML import");
+            }
+            if (result.hasInitialAssignments) {
+                throw std::runtime_error(
+                    "SBML initialAssignment is not supported by native SbmlReader; "
+                    "use bionetgen.from_sbml() for full SBML import");
+            }
+            if (result.hasUnsupportedEvents) {
+                throw std::runtime_error(
+                    "SBML events are not supported by native SbmlReader; "
+                    "use bionetgen.from_sbml() for full SBML import");
+            }
+            if (result.hasFunctionDefinitions) {
+                throw std::runtime_error(
+                    "SBML functionDefinition is not supported by native SbmlReader; "
+                    "use bionetgen.from_sbml() for full SBML import");
+            }
+            if (result.hasDelays) {
+                throw std::runtime_error(
+                    "SBML delays are not supported by native SbmlReader; "
+                    "use bionetgen.from_sbml() for full SBML import");
+            }
+        }
+
         result.success = true;
     } catch (const std::exception& error) {
         result.error = error.what();
     }
     return result;
+}
+
+}  // namespace
+
+NetReader::ParseResult SbmlReader::parse(
+    const std::filesystem::path& filepath, bool atomize) {
+#ifdef BNG3_HOSTED_PROFILE
+    (void)filepath;
+    (void)atomize;
+    NetReader::ParseResult result;
+    result.error = "HOST_FS_UNSUPPORTED: SbmlReader::parse(path) is disabled in hosted profile; use parseString()";
+    return result;
+#else
+    const auto filename = filepath.string();
+    TiXmlDocument document(filename.c_str());
+    if (!document.LoadFile()) {
+        NetReader::ParseResult result;
+        result.error = "Failed to parse SBML: " + std::string(document.ErrorDesc());
+        return result;
+    }
+    return parseDocument(document, atomize, /*rejectUnsupportedFeatures=*/false);
+#endif
+}
+
+NetReader::ParseResult SbmlReader::parseString(
+    const std::string& xml, bool atomize, bool rejectUnsupportedFeatures) {
+    TiXmlDocument document;
+    document.Parse(xml.c_str(), nullptr, TIXML_ENCODING_UTF8);
+    if (document.Error()) {
+        NetReader::ParseResult result;
+        result.error = "Failed to parse SBML: " + std::string(document.ErrorDesc());
+        return result;
+    }
+    return parseDocument(document, atomize, rejectUnsupportedFeatures);
+}
+
+std::string SbmlReader::toBnglString(const NetReader::ParseResult& parsed) {
+    if (!parsed.success) {
+        return {};
+    }
+    std::ostringstream out;
+    out << "begin model\n";
+
+    if (!parsed.parameters.empty() || !parsed.parameterExpressions.empty()) {
+        out << "begin parameters\n";
+        for (const auto& [name, val] : parsed.parameters) {
+            const auto exprIt = parsed.parameterExpressions.find(name);
+            if (exprIt != parsed.parameterExpressions.end() && !exprIt->second.empty()) {
+                out << "  " << name << " " << exprIt->second << "\n";
+            } else {
+                out << "  " << name << " " << std::setprecision(17) << val << "\n";
+            }
+        }
+        out << "end parameters\n";
+    }
+
+    if (!parsed.compartments.empty()) {
+        out << "begin compartments\n";
+        for (const auto& compId : parsed.compartments) {
+            const int dim = parsed.compartmentDimensions.count(compId)
+                ? parsed.compartmentDimensions.at(compId) : 3;
+            const double size = parsed.compartmentSizes.count(compId)
+                ? parsed.compartmentSizes.at(compId) : 1.0;
+            out << "  " << compId << " " << dim << " " << std::setprecision(17) << size << "\n";
+        }
+        out << "end compartments\n";
+    }
+
+    if (!parsed.rawMoleculeTypeLines.empty()) {
+        out << "begin molecule types\n";
+        for (const auto& line : parsed.rawMoleculeTypeLines) {
+            out << "  " << line << "\n";
+        }
+        out << "end molecule types\n";
+    } else if (!parsed.species.empty()) {
+        std::set<std::string> molDefs;
+        for (const auto& [pat, amt] : parsed.species) {
+            (void)amt;
+            std::string body = pat;
+            const auto colonPos = body.find("::");
+            if (colonPos != std::string::npos) body = body.substr(colonPos + 2);
+            if (!body.empty() && body.front() == '$') body.erase(body.begin());
+            const auto lparen = body.find('(');
+            if (lparen != std::string::npos) {
+                const auto name = body.substr(0, lparen);
+                if (!name.empty()) molDefs.insert(name + "()");
+            }
+        }
+        if (!molDefs.empty()) {
+            out << "begin molecule types\n";
+            for (const auto& m : molDefs) out << "  " << m << "\n";
+            out << "end molecule types\n";
+        }
+    }
+
+    if (!parsed.species.empty()) {
+        out << "begin seed species\n";
+        for (const auto& [pat, amt] : parsed.species) {
+            out << "  " << pat << " " << amt << "\n";
+        }
+        out << "end seed species\n";
+    }
+
+    if (!parsed.rawGroupLines.empty() || !parsed.observables.empty()) {
+        out << "begin observables\n";
+        for (const auto& [obsName, obsPats] : parsed.observables) {
+            out << "  Molecules " << obsName;
+            for (const auto& p : obsPats) out << " " << p;
+            out << "\n";
+        }
+        if (parsed.observables.empty()) {
+            for (const auto& line : parsed.rawGroupLines) {
+                std::istringstream iss(line);
+                int idx = 0;
+                std::string gname;
+                std::string specList;
+                if (iss >> idx >> gname >> specList) {
+                    const auto commaPos = specList.find(',');
+                    const std::string firstItem =
+                        commaPos == std::string::npos ? specList : specList.substr(0, commaPos);
+                    const auto starPos = firstItem.find('*');
+                    const std::string spIdxStr =
+                        starPos == std::string::npos ? firstItem : firstItem.substr(starPos + 1);
+                    try {
+                        const std::size_t spIdx = static_cast<std::size_t>(std::stoul(spIdxStr));
+                        if (spIdx >= 1 && spIdx <= parsed.species.size()) {
+                            std::string pat = parsed.species[spIdx - 1].first;
+                            const auto colonPos = pat.find("::");
+                            if (colonPos != std::string::npos) pat = pat.substr(colonPos + 2);
+                            if (!pat.empty() && pat.front() == '$') pat.erase(pat.begin());
+                            out << "  Molecules " << gname << " " << pat << "\n";
+                        }
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+        out << "end observables\n";
+    }
+
+    if (!parsed.functions.empty() || !parsed.rawFunctionLines.empty()) {
+        out << "begin functions\n";
+        for (const auto& [fnName, fnExpr] : parsed.functions) {
+            out << "  " << fnName << "() = " << fnExpr << "\n";
+        }
+        out << "end functions\n";
+    }
+
+    if (!parsed.rawReactionRuleLines.empty() || !parsed.reactions.empty()) {
+        out << "begin reaction rules\n";
+        if (!parsed.rawReactionRuleLines.empty()) {
+            for (const auto& line : parsed.rawReactionRuleLines) {
+                out << "  " << line << "\n";
+            }
+        } else {
+            const auto formatSide = [&](const std::string& idxCSV) -> std::string {
+                if (idxCSV.empty() || idxCSV == "0") return "0";
+                std::vector<std::string> parts;
+                std::istringstream ss(idxCSV);
+                std::string tok;
+                while (std::getline(ss, tok, ',')) {
+                    try {
+                        const std::size_t spIdx = static_cast<std::size_t>(std::stoul(tok));
+                        if (spIdx >= 1 && spIdx <= parsed.species.size()) {
+                            std::string pat = parsed.species[spIdx - 1].first;
+                            const auto colonPos = pat.find("::");
+                            if (colonPos != std::string::npos) pat = pat.substr(colonPos + 2);
+                            if (!pat.empty() && pat.front() == '$') pat.erase(pat.begin());
+                            parts.push_back(pat);
+                        }
+                    } catch (...) {
+                    }
+                }
+                if (parts.empty()) return "0";
+                std::string res = parts[0];
+                for (std::size_t i = 1; i < parts.size(); ++i) res += " + " + parts[i];
+                return res;
+            };
+            for (const auto& line : parsed.reactions) {
+                std::string codePart = line;
+                const auto hashPos = line.find('#');
+                if (hashPos != std::string::npos) codePart = trim(line.substr(0, hashPos));
+                std::istringstream iss(codePart);
+                std::size_t rxnIdx = 0;
+                std::string rSide, pSide, rateExpr;
+                if (iss >> rxnIdx >> rSide >> pSide) {
+                    std::getline(iss, rateExpr);
+                    rateExpr = trim(rateExpr);
+                    out << "  " << formatSide(rSide) << " -> " << formatSide(pSide)
+                        << " " << rateExpr;
+                    if (parsed.absoluteFluxReactionIndices.count(rxnIdx) != 0 &&
+                        rSide != "0") {
+                        out << " TotalRate";
+                    }
+                    out << "\n";
+                }
+            }
+        }
+        out << "end reaction rules\n";
+    }
+
+    if (!parsed.events.empty()) {
+        out << "begin bng3_events version 1\n";
+        for (const auto& ev : parsed.events) {
+            out << "  event \"" << ev.id << "\"\n";
+            out << "    trigger: " << ev.trigger << "\n";
+            out << "    initial_value: " << (ev.initialValue ? "true" : "false") << "\n";
+            out << "    persistent: " << (ev.persistent ? "true" : "false") << "\n";
+            out << "    use_values_from_trigger_time: "
+                << (ev.useValuesFromTriggerTime ? "true" : "false") << "\n";
+            if (ev.delay.has_value()) {
+                out << "    delay: " << *ev.delay << "\n";
+            }
+            if (ev.priority.has_value()) {
+                out << "    priority: " << *ev.priority << "\n";
+            }
+            for (const auto& [target, expr] : ev.assignments) {
+                out << "    assignment: " << target << " = " << expr << "\n";
+            }
+            out << "  end event\n";
+        }
+        out << "end bng3_events\n";
+    }
+
+    out << "end model\n";
+    return out.str();
 }
 
 }  // namespace bng::io

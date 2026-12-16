@@ -43,6 +43,11 @@ public:
      * Export to GML format
      */
     static std::string toGML(const RuleInfluenceGraph& graph);
+
+    /**
+     * Export to JSON format
+     */
+    static std::string toJSON(const RuleInfluenceGraph& graph);
 };
 
 } // namespace bng::io

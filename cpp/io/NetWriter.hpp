@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <ostream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -52,6 +53,10 @@ class NetWriter {
 public:
     static void write(const std::filesystem::path& outputPath, ast::Model& model, const engine::GeneratedNetwork& network);
     static void write(const std::filesystem::path& outputPath, ast::Model& model, const engine::GeneratedNetwork& network, const NetWriterOptions& opts);
+    static void write(std::ostream& out, ast::Model& model, const engine::GeneratedNetwork& network);
+    static void write(std::ostream& out, ast::Model& model, const engine::GeneratedNetwork& network, const NetWriterOptions& opts);
+    static std::string writeToString(ast::Model& model, const engine::GeneratedNetwork& network);
+    static std::string writeToString(ast::Model& model, const engine::GeneratedNetwork& network, const NetWriterOptions& opts);
     static std::unordered_map<std::string, DerivedRateInfo> buildDerivedRateParams(
         const ast::Model& model,
         const engine::GeneratedNetwork& network);

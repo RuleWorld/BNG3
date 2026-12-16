@@ -1,0 +1,387 @@
+#include "analysis/LnaAnalyzer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+#include <stdexcept>
+
+#include "io/JsonUtils.hpp"
+
+namespace bng::analysis {
+
+namespace {
+
+DenseMatrix buildStoichMatrix(
+    const engine::GeneratedNetwork& network,
+    const std::vector<engine::OdeIntegrator::CompiledReaction>& compiledRxns) {
+    const std::size_t nS = network.species.size();
+    const std::size_t nR = compiledRxns.size();
+    DenseMatrix N(nS, nR, 0.0);
+    for (std::size_t r = 0; r < nR; ++r) {
+        for (const std::size_t ri : compiledRxns[r].reactantIndices) {
+            if (ri < nS) N(ri, r) -= 1.0;
+        }
+        for (const std::size_t pi : compiledRxns[r].productIndices) {
+            if (pi < nS) N(pi, r) += 1.0;
+        }
+    }
+    return N;
+}
+
+std::vector<double> computeReactionFluxes(
+    const engine::OdeIntegrator& integrator,
+    double t,
+    const std::vector<double>& state) {
+    const auto& compiledRxns = integrator.getCompiledReactions();
+    const auto coeffs = integrator.evaluateRateCoefficients(t, state.data());
+    std::vector<double> fluxes(compiledRxns.size(), 0.0);
+    for (std::size_t r = 0; r < compiledRxns.size(); ++r) {
+        if (compiledRxns[r].delay > 0.0) continue;
+        double f = coeffs[r];
+        if (!compiledRxns[r].isAbsoluteFlux) {
+            for (const std::size_t ri : compiledRxns[r].reactantIndices) {
+                f *= state[ri];
+            }
+        }
+        fluxes[r] = std::isfinite(f) ? f : 0.0;
+    }
+    return fluxes;
+}
+
+DenseMatrix computeFullJacobian(
+    const engine::OdeIntegrator& integrator,
+    std::size_t nS,
+    double t,
+    const std::vector<double>& state,
+    double step) {
+    DenseMatrix J(nS, nS, 0.0);
+    std::vector<double> yPert = state;
+    std::vector<double> fPlus(nS, 0.0), fMinus(nS, 0.0);
+    for (std::size_t c = 0; c < nS; ++c) {
+        const double h = std::max(1e-8, step * std::max(1.0, std::abs(state[c])));
+        const double orig = yPert[c];
+        yPert[c] = orig + h;
+        integrator.derivs(t, yPert.data(), fPlus.data());
+        if (orig >= h) {
+            yPert[c] = orig - h;
+            integrator.derivs(t, yPert.data(), fMinus.data());
+            for (std::size_t r = 0; r < nS; ++r) {
+                J(r, c) = (fPlus[r] - fMinus[r]) / (2.0 * h);
+            }
+        } else {
+            integrator.derivs(t, state.data(), fMinus.data());
+            for (std::size_t r = 0; r < nS; ++r) {
+                J(r, c) = (fPlus[r] - fMinus[r]) / h;
+            }
+        }
+        yPert[c] = orig;
+    }
+    return J;
+}
+
+DenseMatrix buildReducedJacobian(
+    const DenseMatrix& Jfull,
+    const ConservedSubspaceResult& sub) {
+    const std::size_t r = sub.reducedDim;
+    const std::size_t nS = sub.fullDim;
+    DenseMatrix A_I(r, r, 0.0);
+    // A_I = P_I * J_full * L
+    for (std::size_t i = 0; i < r; ++i) {
+        const std::size_t rowFull = sub.independentIndices[i];
+        for (std::size_t j = 0; j < r; ++j) {
+            double s = 0.0;
+            for (std::size_t c = 0; c < nS; ++c) {
+                s += Jfull(rowFull, c) * sub.L(c, j);
+            }
+            A_I(i, j) = s;
+        }
+    }
+    return A_I;
+}
+
+DenseMatrix buildReducedDiffusion(
+    const DenseMatrix& N,
+    const std::vector<double>& fluxes,
+    const ConservedSubspaceResult& sub,
+    double volume) {
+    const std::size_t r = sub.reducedDim;
+    const std::size_t nR = fluxes.size();
+    DenseMatrix D_I(r, r, 0.0);
+    const double invV = (volume > 0.0) ? (1.0 / volume) : 1.0;
+    for (std::size_t rxn = 0; rxn < nR; ++rxn) {
+        const double v = std::abs(fluxes[rxn]) * invV;
+        if (v == 0.0) continue;
+        for (std::size_t i = 0; i < r; ++i) {
+            const double ni = N(sub.independentIndices[i], rxn);
+            if (ni == 0.0) continue;
+            for (std::size_t j = 0; j < r; ++j) {
+                const double nj = N(sub.independentIndices[j], rxn);
+                D_I(i, j) += v * ni * nj;
+            }
+        }
+    }
+    return D_I;
+}
+
+} // namespace
+
+LnaResult LnaAnalyzer::analyzeAtState(
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    const std::vector<double>& state,
+    double time,
+    const LnaOptions& options) {
+    const std::size_t nS = network.species.size();
+    if (state.size() != nS) {
+        throw std::runtime_error("LnaAnalyzer: state size does not match species count");
+    }
+
+    engine::OdeIntegrator integrator(model, network);
+    const auto& compiledRxns = integrator.getCompiledReactions();
+    const auto& fixedSpecies = integrator.getFixedSpecies();
+
+    const DenseMatrix N = buildStoichMatrix(network, compiledRxns);
+    const ConservedSubspaceResult sub =
+        DenseLinAlg::conservedSubspace(N, fixedSpecies, options.conservationTol);
+
+    LnaResult res;
+    res.fullDim = nS;
+    res.reducedDim = sub.reducedDim;
+    res.steadyState = state;
+    res.independentSpeciesIndices = sub.independentIndices;
+    res.fixedSpeciesIndices = sub.fixedIndices;
+    res.conservationLaws = sub.conservationLaws;
+    res.speciesNames.resize(nS);
+    for (std::size_t i = 0; i < nS; ++i) {
+        res.speciesNames[i] = network.species.get(i).canonicalName();
+    }
+
+    res.covarianceMatrix = DenseMatrix(nS, nS, 0.0);
+    res.correlationMatrix = DenseMatrix::identity(nS);
+    res.variances.assign(nS, 0.0);
+    res.stdDevs.assign(nS, 0.0);
+    res.fanoFactors.assign(nS, 0.0);
+    res.cv.assign(nS, 0.0);
+
+    if (sub.reducedDim == 0) {
+        res.isStable = true;
+        res.isCovariancePsd = true;
+        return res;
+    }
+
+    const DenseMatrix Jfull = computeFullJacobian(integrator, nS, time, state, options.jacobianStep);
+    const auto fluxes = computeReactionFluxes(integrator, time, state);
+    res.reducedJacobian = buildReducedJacobian(Jfull, sub);
+    res.reducedDiffusion = buildReducedDiffusion(N, fluxes, sub, options.volume);
+
+    const auto eigs = DenseLinAlg::francisQrEigen(res.reducedJacobian);
+    res.isStable = !eigs.empty();
+    for (const auto& lam : eigs) {
+        if (lam.real() >= -1e-12) {
+            res.isStable = false;
+            break;
+        }
+    }
+
+    res.reducedCovariance = DenseLinAlg::solveLyapunov(res.reducedJacobian, res.reducedDiffusion);
+
+    // Symmetrize reduced covariance
+    for (std::size_t i = 0; i < sub.reducedDim; ++i) {
+        for (std::size_t j = i + 1; j < sub.reducedDim; ++j) {
+            const double avg = 0.5 * (res.reducedCovariance(i, j) + res.reducedCovariance(j, i));
+            res.reducedCovariance(i, j) = res.reducedCovariance(j, i) = avg;
+        }
+    }
+
+    // Residual ||A_I Sigma_I + Sigma_I A_I^T + D_I||_F
+    const DenseMatrix AS = res.reducedJacobian.matmul(res.reducedCovariance);
+    const DenseMatrix SAT = AS.transpose();
+    double resSq = 0.0;
+    for (std::size_t i = 0; i < sub.reducedDim; ++i) {
+        for (std::size_t j = 0; j < sub.reducedDim; ++j) {
+            const double rVal = AS(i, j) + SAT(i, j) + res.reducedDiffusion(i, j);
+            resSq += rVal * rVal;
+        }
+    }
+    res.lyapunovResidual = std::sqrt(resSq);
+
+    // Lift back: Sigma = L * Sigma_I * L^T (guarantees zero variance on $ fixed species and conserved pools)
+    res.covarianceMatrix = sub.L.matmul(res.reducedCovariance).matmul(sub.L.transpose());
+    for (std::size_t i = 0; i < nS; ++i) {
+        for (std::size_t j = i + 1; j < nS; ++j) {
+            const double avg = 0.5 * (res.covarianceMatrix(i, j) + res.covarianceMatrix(j, i));
+            res.covarianceMatrix(i, j) = res.covarianceMatrix(j, i) = avg;
+        }
+    }
+
+    // Check PSD via Jacobi eigensolver
+    const auto covEig = DenseLinAlg::jacobiEigen(res.covarianceMatrix);
+    res.minCovarianceEigenvalue = covEig.eigenvalues.empty() ? 0.0 : covEig.eigenvalues.back();
+    res.isCovariancePsd = (res.minCovarianceEigenvalue >= -1e-9);
+
+    for (std::size_t i = 0; i < nS; ++i) {
+        const double var = std::max(0.0, res.covarianceMatrix(i, i));
+        res.variances[i] = var;
+        res.stdDevs[i] = std::sqrt(var);
+        if (state[i] > 1e-12) {
+            res.fanoFactors[i] = var / state[i];
+            res.cv[i] = res.stdDevs[i] / state[i];
+        }
+    }
+    for (std::size_t i = 0; i < nS; ++i) {
+        for (std::size_t j = 0; j < nS; ++j) {
+            if (i == j) {
+                res.correlationMatrix(i, j) = 1.0;
+            } else {
+                const double denom = res.stdDevs[i] * res.stdDevs[j];
+                res.correlationMatrix(i, j) = (denom > 1e-30)
+                    ? std::clamp(res.covarianceMatrix(i, j) / denom, -1.0, 1.0)
+                    : 0.0;
+            }
+        }
+    }
+    return res;
+}
+
+LnaResult LnaAnalyzer::analyzeSteadyState(
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    const LnaOptions& options) {
+    engine::GeneratedNetwork netCopy = network;
+    netCopy.resetSimulationSession();
+    engine::OdeIntegrator integrator(model, netCopy);
+    engine::OdeOptions odeOpts;
+    odeOpts.method = "cvode";
+    odeOpts.tStart = 0.0;
+    odeOpts.tEnd = options.steadyStateEnd;
+    odeOpts.nSteps = options.steadyStateSteps;
+    odeOpts.steadyState = true;
+    odeOpts.steadyStateTol = 1e-9;
+    const auto odeRes = integrator.integrate(odeOpts);
+    if (odeRes.concentrations.empty()) {
+        throw std::runtime_error("LnaAnalyzer: failed to reach steady state");
+    }
+    return analyzeAtState(model, network, odeRes.concentrations.back(), odeRes.timePoints.back(), options);
+}
+
+LnaTimeCourseResult LnaAnalyzer::analyzeTimeCourse(
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    const engine::OdeResult& odeResult,
+    const LnaOptions& options) {
+    const std::size_t nS = network.species.size();
+    const std::size_t nT = std::min(odeResult.timePoints.size(), odeResult.concentrations.size());
+
+    engine::OdeIntegrator integrator(model, network);
+    const auto& compiledRxns = integrator.getCompiledReactions();
+    const auto& fixedSpecies = integrator.getFixedSpecies();
+    const DenseMatrix N = buildStoichMatrix(network, compiledRxns);
+    const ConservedSubspaceResult sub =
+        DenseLinAlg::conservedSubspace(N, fixedSpecies, options.conservationTol);
+    const std::size_t r = sub.reducedDim;
+
+    LnaTimeCourseResult out;
+    out.timePoints = odeResult.timePoints;
+    out.means = odeResult.concentrations;
+    out.reducedDim = r;
+    out.fullDim = nS;
+    out.variances.assign(nT, std::vector<double>(nS, 0.0));
+    out.fano.assign(nT, std::vector<double>(nS, 0.0));
+
+    if (nT == 0 || r == 0) return out;
+
+    DenseMatrix SigmaI(r, r, 0.0); // Initial deterministic state has zero covariance
+    const auto recordStep = [&](std::size_t k) {
+        const DenseMatrix SigmaFull = sub.L.matmul(SigmaI).matmul(sub.L.transpose());
+        for (std::size_t i = 0; i < nS; ++i) {
+            const double var = std::max(0.0, SigmaFull(i, i));
+            out.variances[k][i] = var;
+            out.fano[k][i] = (odeResult.concentrations[k][i] > 1e-12)
+                ? (var / odeResult.concentrations[k][i])
+                : 0.0;
+        }
+    };
+    recordStep(0);
+
+    const auto rhsLyap = [&](const DenseMatrix& A, const DenseMatrix& D, const DenseMatrix& S) -> DenseMatrix {
+        DenseMatrix AS = A.matmul(S);
+        DenseMatrix res(r, r, 0.0);
+        for (std::size_t i = 0; i < r; ++i) {
+            for (std::size_t j = 0; j < r; ++j) {
+                res(i, j) = AS(i, j) + AS(j, i) + D(i, j);
+            }
+        }
+        return res;
+    };
+
+    for (std::size_t k = 1; k < nT; ++k) {
+        const double t0 = odeResult.timePoints[k - 1];
+        const double t1 = odeResult.timePoints[k];
+        const double dtTotal = t1 - t0;
+        if (dtTotal <= 0.0) {
+            recordStep(k);
+            continue;
+        }
+        const auto& y0 = odeResult.concentrations[k - 1];
+        const auto& y1 = odeResult.concentrations[k];
+        std::vector<double> yMid(nS, 0.0);
+        for (std::size_t i = 0; i < nS; ++i) yMid[i] = 0.5 * (y0[i] + y1[i]);
+
+        const DenseMatrix A0 = buildReducedJacobian(computeFullJacobian(integrator, nS, t0, y0, options.jacobianStep), sub);
+        const DenseMatrix D0 = buildReducedDiffusion(N, computeReactionFluxes(integrator, t0, y0), sub, options.volume);
+        const DenseMatrix Am = buildReducedJacobian(computeFullJacobian(integrator, nS, 0.5 * (t0 + t1), yMid, options.jacobianStep), sub);
+        const DenseMatrix Dm = buildReducedDiffusion(N, computeReactionFluxes(integrator, 0.5 * (t0 + t1), yMid), sub, options.volume);
+        const DenseMatrix A1 = buildReducedJacobian(computeFullJacobian(integrator, nS, t1, y1, options.jacobianStep), sub);
+        const DenseMatrix D1 = buildReducedDiffusion(N, computeReactionFluxes(integrator, t1, y1), sub, options.volume);
+
+        // Estimate spectral radius for sub-stepping stability
+        double maxNorm = 0.0;
+        for (const double v : Am.data) maxNorm += std::abs(v);
+        const std::size_t nSub = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(dtTotal * maxNorm * 2.0)));
+        const double dt = dtTotal / static_cast<double>(nSub);
+
+        for (std::size_t step = 0; step < nSub; ++step) {
+            const DenseMatrix k1 = rhsLyap(A0, D0, SigmaI);
+            DenseMatrix S2(r, r), S3(r, r), S4(r, r);
+            for (std::size_t m = 0; m < r * r; ++m) S2.data[m] = SigmaI.data[m] + 0.5 * dt * k1.data[m];
+            const DenseMatrix k2 = rhsLyap(Am, Dm, S2);
+            for (std::size_t m = 0; m < r * r; ++m) S3.data[m] = SigmaI.data[m] + 0.5 * dt * k2.data[m];
+            const DenseMatrix k3 = rhsLyap(Am, Dm, S3);
+            for (std::size_t m = 0; m < r * r; ++m) S4.data[m] = SigmaI.data[m] + dt * k3.data[m];
+            const DenseMatrix k4 = rhsLyap(A1, D1, S4);
+            for (std::size_t m = 0; m < r * r; ++m) {
+                SigmaI.data[m] += (dt / 6.0) * (k1.data[m] + 2.0 * k2.data[m] + 2.0 * k3.data[m] + k4.data[m]);
+            }
+        }
+        recordStep(k);
+    }
+
+    return out;
+}
+
+std::string LnaResult::toJSON() const {
+    std::ostringstream oss;
+    oss << "{\n";
+    oss << "  \"fullDim\": " << fullDim << ",\n";
+    oss << "  \"reducedDim\": " << reducedDim << ",\n";
+    oss << "  \"isStable\": " << (isStable ? "true" : "false") << ",\n";
+    oss << "  \"isCovariancePsd\": " << (isCovariancePsd ? "true" : "false") << ",\n";
+    oss << "  \"minCovarianceEigenvalue\": " << io::formatJsonDouble(minCovarianceEigenvalue) << ",\n";
+    oss << "  \"lyapunovResidual\": " << io::formatJsonDouble(lyapunovResidual) << ",\n";
+    oss << "  \"variances\": [";
+    for (std::size_t i = 0; i < variances.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << io::formatJsonDouble(variances[i]);
+    }
+    oss << "],\n";
+    oss << "  \"fanoFactors\": [";
+    for (std::size_t i = 0; i < fanoFactors.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << io::formatJsonDouble(fanoFactors[i]);
+    }
+    oss << "]\n";
+    oss << "}\n";
+    return oss.str();
+}
+
+} // namespace bng::analysis

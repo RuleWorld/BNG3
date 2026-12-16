@@ -2,6 +2,7 @@
 
 #include <string>
 #include <filesystem>
+#include <istream>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -63,8 +64,21 @@ public:
         std::vector<std::string> rawGroupLines;
         bool hasRateRules = false;
         bool hasEvents = false;
+        bool hasUnsupportedEvents = false;
         bool hasInitialAssignments = false;
         bool hasFunctionDefinitions = false;
+        bool hasDelays = false;
+        struct ParsedEvent {
+            std::string id;
+            std::string trigger;
+            bool initialValue = false;
+            bool persistent = true;
+            bool useValuesFromTriggerTime = true;
+            std::optional<std::string> delay;
+            std::optional<std::string> priority;
+            std::vector<std::pair<std::string, std::string>> assignments;
+        };
+        std::vector<ParsedEvent> events;
         // A compartment assignment can prevent native lowering even after the
         // XML species and reaction declarations have been read.
         struct SbmlDocumentStructure {
@@ -80,6 +94,8 @@ public:
      * @return Parse result with model and network or error
      */
     static ParseResult parse(const std::filesystem::path& filepath);
+    static ParseResult parse(std::istream& in);
+    static ParseResult parseString(const std::string& text);
 
 private:
     static void parseParameterLine(const std::string& line, ParseResult& result);

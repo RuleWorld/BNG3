@@ -3356,14 +3356,39 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
 }
 
 void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model, const engine::GeneratedNetwork& network, const NetWriterOptions& writerOpts) {
-    compile::requireNoNativeEvents(model, "NET export");
-    const compile::CompiledModel compiledModel(model);
-    const engine::ObservableProjection projection(compiledModel);
-
+#ifdef BNG3_HOSTED_PROFILE
+    (void)outputPath;
+    (void)model;
+    (void)network;
+    (void)writerOpts;
+    throw std::runtime_error("HOST_FS_UNSUPPORTED: NetWriter::write(path) is disabled in hosted profile; use writeToString()");
+#else
     std::ofstream out(outputPath);
     if (!out) {
         throw std::runtime_error("Could not open output file: " + outputPath.string());
     }
+    write(out, model, network, writerOpts);
+#endif
+}
+
+void NetWriter::write(std::ostream& out, ast::Model& model, const engine::GeneratedNetwork& network) {
+    write(out, model, network, NetWriterOptions{});
+}
+
+std::string NetWriter::writeToString(ast::Model& model, const engine::GeneratedNetwork& network) {
+    return writeToString(model, network, NetWriterOptions{});
+}
+
+std::string NetWriter::writeToString(ast::Model& model, const engine::GeneratedNetwork& network, const NetWriterOptions& writerOpts) {
+    std::ostringstream out;
+    write(out, model, network, writerOpts);
+    return out.str();
+}
+
+void NetWriter::write(std::ostream& out, ast::Model& model, const engine::GeneratedNetwork& network, const NetWriterOptions& writerOpts) {
+    compile::requireNoNativeEvents(model, "NET export");
+    const compile::CompiledModel compiledModel(model);
+    const engine::ObservableProjection projection(compiledModel);
 
     out << "# Created by bng_cpp\n";
     if (!model.getVersion().empty()) {
