@@ -8761,6 +8761,41 @@ end model
     delete system;
 }
 
+TEST_CASE("Disjoint reactant pattern maps two pattern molecules to distinct real molecules") {
+    // Regression for F40 / RuleWorld/nfsim#194: X(r~u).A(p~u).A(q~u) requires
+    // two distinct A molecules in the same complex. A complex containing only
+    // one A (X-A) must never match this rule.
+    auto model = bng::parser::parseModel(R"(
+begin model
+begin molecule types
+    X(a, r~u~p)
+    A(x, p~u~p, q~u~p)
+end molecule types
+begin seed species
+    X(a!1, r~u).A(x!1, p~u, q~u) 50
+end seed species
+begin observables
+    Molecules X_p X(r~p)
+end observables
+begin reaction rules
+    X(r~u).A(p~u).A(q~u) -> X(r~p).A(p~u).A(q~u) 5.0
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    int limit = NFcore::ReactionClass::NO_LIMIT;
+    auto* system = NFinput::buildSystemFromAst(*model, true, 100000, false, limit);
+    REQUIRE(system != nullptr);
+    system->prepareForSimulation();
+    REQUIRE(system->getNumOfReactions() == 1);
+    CHECK(system->getReaction(0)->update_a() == Catch::Approx(0.0));
+    system->sim(1.0, 4);
+    auto* obsXp = system->getObservableByName("X_p");
+    REQUIRE(obsXp != nullptr);
+    CHECK(obsXp->getCount() == 0);
+    delete system;
+}
+
 TEST_CASE("Arrhenius rate laws run without energy patterns (dG = 0)") {
     // Regression for RuleWorld/nfsim#202: Arrhenius(phi, Ea0) without a
     // begin energy patterns block has dG = 0, so k = exp(-Ea0).

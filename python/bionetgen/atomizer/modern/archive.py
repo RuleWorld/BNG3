@@ -138,7 +138,18 @@ def _manifest_sbml_locations(
         for name in members
         if name.lower().endswith(("manifest.xml", "omex-manifest.xml"))
     ]
-    for manifest_name in manifest_names:
+    # Prefer archive-level (root) entries deterministically over nested ones
+    # so ZIP entry ordering cannot change model selection.
+    root_entries = sorted(
+        [n for n in manifest_names if posixpath.dirname(n) == ""],
+        key=lambda n: (len(n), n.lower()),
+    )
+    nested_entries = sorted(
+        [n for n in manifest_names if posixpath.dirname(n) != ""],
+        key=lambda n: (n.count("/"), n.lower()),
+    )
+    ordered_entries = root_entries if root_entries else nested_entries
+    for manifest_name in ordered_entries:
         raw_manifest = _read_member_bounded(
             archive, members[manifest_name], budget, archive_label
         )
@@ -148,6 +159,7 @@ def _manifest_sbml_locations(
             continue
         base = posixpath.dirname(manifest_name)
         master_locations: list[str] = []
+        missing_master_locations: list[str] = []
         non_master_locations: list[str] = []
         for content in root.iter():
             if _local_name(content.tag) != "content":
@@ -191,18 +203,34 @@ def _manifest_sbml_locations(
                 continue
             location = normalised_location
             if location not in members:
+                if (
+                    master_value in {"true", "1"}
+                    and location not in missing_master_locations
+                ):
+                    missing_master_locations.append(location)
                 continue
             if master_value in {"true", "1"}:
                 if location not in master_locations:
                     master_locations.append(location)
             elif location not in non_master_locations:
                 non_master_locations.append(location)
+        if missing_master_locations:
+            raise ValueError(
+                f"{archive_label} descriptor {manifest_name!r} declares missing master "
+                f"SBML document(s): {', '.join(missing_master_locations)}"
+            )
+        if len(master_locations) > 1:
+            raise ValueError(
+                f"{archive_label} descriptor {manifest_name!r} declares ambiguous master "
+                f"SBML documents: {', '.join(master_locations)}"
+            )
         locations = [
             *master_locations,
             *(loc for loc in non_master_locations if loc not in master_locations),
         ]
         if locations:
             manifest_member = manifest_name
+            break
             break
     return locations, manifest_member, entries
 

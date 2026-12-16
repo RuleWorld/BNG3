@@ -14,6 +14,78 @@ from bionetgen.core.exc import BNGError
 from bionetgen.core.tools.result import BNGResult
 
 
+def _stage_bngl_for_output(inp: Path, output: Path) -> Path:
+    """Stage ``inp`` into ``output`` while resolving relative file dependencies against ``inp.parent``."""
+    import re
+
+    output.mkdir(parents=True, exist_ok=True)
+    copied = output / inp.name
+    if copied.resolve() == inp.resolve():
+        return copied
+
+    text = inp.read_text(encoding="utf-8")
+    src_dir = inp.parent.resolve()
+
+    # Rewrite relative tfun("relpath", ...) / TFUN('relpath', ...) references to
+    # absolute paths rooted at the authored source directory so output-folder
+    # files cannot shadow source-relative tables.
+    tfun_re = re.compile(r"""(\btfun\s*\(\s*)(["'])([^"']+)\2""", re.IGNORECASE)
+
+    def _rewrite_tfun(match: re.Match[str]) -> str:
+        prefix, quote, raw_path = match.group(1), match.group(2), match.group(3)
+        p = Path(raw_path)
+        if not p.is_absolute():
+            candidate = src_dir / p
+            if candidate.exists():
+                return f"{prefix}{quote}{candidate.as_posix()}{quote}"
+        return match.group(0)
+
+    rewritten = tfun_re.sub(_rewrite_tfun, text)
+    copied.write_text(rewritten, encoding="utf-8")
+    return copied
+
+
+def _snapshot_output_files(output: Path) -> dict[Path, tuple[int, int]]:
+    if not output.is_dir():
+        return {}
+    snap: dict[Path, tuple[int, int]] = {}
+    for p in output.iterdir():
+        if p.is_file() and p.suffix.lower() in {".gdat", ".cdat", ".scan"}:
+            st = p.stat()
+            snap[p.resolve()] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
+def _filter_result_to_fresh_outputs(
+    result: BNGResult, before: dict[Path, tuple[int, int]], output: Path
+) -> BNGResult:
+    """Exclude preexisting stale .gdat/.cdat/.scan files that were not written by this run."""
+    fresh: set[Path] = set()
+    if output.is_dir():
+        for p in output.iterdir():
+            if p.is_file() and p.suffix.lower() in {".gdat", ".cdat", ".scan"}:
+                rp = p.resolve()
+                st = p.stat()
+                if rp not in before or before[rp] != (st.st_mtime_ns, st.st_size):
+                    fresh.add(rp)
+    for names_attr, data_attr in (
+        ("gnames", "gdats"),
+        ("cnames", "cdats"),
+        ("snames", "scans"),
+    ):
+        names_map = getattr(result, names_attr, {})
+        data_map = getattr(result, data_attr, {})
+        stale_keys = [
+            k
+            for k, fpath in list(names_map.items())
+            if (output / fpath).resolve() not in fresh
+        ]
+        for k in stale_keys:
+            names_map.pop(k, None)
+            data_map.pop(k, None)
+    return result
+
+
 def _run_in_directory(
     inp: Path,
     output: Path,
@@ -30,10 +102,8 @@ def _run_in_directory(
             "method overrides are not supported by the compatibility runner; "
             "edit the model actions or use load(...).simulate(...)"
         )
-    output.mkdir(parents=True, exist_ok=True)
-    copied = output / inp.name
-    if copied.resolve() != inp.resolve():
-        shutil.copy2(inp, copied)
+    before = _snapshot_output_files(output)
+    copied = _stage_bngl_for_output(inp, output)
 
     try:
         from bionetgen import _bionetgen_cpp as cpp
@@ -49,6 +119,7 @@ def _run_in_directory(
         raise BNGError(f"BNG3 failed while running {inp}: {exc}") from exc
 
     result = BNGResult(path=str(output))
+    _filter_result_to_fresh_outputs(result, before, output)
     result.process_return = 0
     result.output = ["Ran successfully via BNG3"]
     return result
@@ -164,11 +235,9 @@ def _run_modern_override(
     start = 0.0 if t_start is None else t_start
     end = 100.0 if t_end is None else t_end
     steps = 100 if n_steps is None else n_steps
-    output.mkdir(parents=True, exist_ok=True)
-    copied = output / inp.name
-    if copied.resolve() != inp.resolve():
-        shutil.copy2(inp, copied)
-    model = load(str(copied))
+    before = _snapshot_output_files(output)
+    _stage_bngl_for_output(inp, output)
+    model = load(str(inp))
     simulation = model.simulate(
         method=method,
         t_start=start,
@@ -177,7 +246,8 @@ def _run_modern_override(
         verbose=not suppress,
         **solver_options,
     )
-    return _write_sim_result(model, simulation, output, inp.stem)
+    res = _write_sim_result(model, simulation, output, inp.stem)
+    return _filter_result_to_fresh_outputs(res, before, output)
 
 
 def _action_arguments(action) -> dict[str, str]:
@@ -406,11 +476,9 @@ def run(
                 )
             from bionetgen.compat._native_process import execute_native
 
-            output.mkdir(parents=True, exist_ok=True)
-            copied = output / inp_path.name
-            if copied.resolve() != inp_path.resolve():
-                shutil.copy2(inp_path, copied)
-            return execute_native(
+            before = _snapshot_output_files(output)
+            copied = _stage_bngl_for_output(inp_path, output)
+            res = execute_native(
                 copied,
                 output,
                 suppress=suppress,
@@ -424,6 +492,7 @@ def run(
                     **solver_options,
                 },
             )
+            return _filter_result_to_fresh_outputs(res, before, output)
         if selected_method is not None:
             return _run_modern_override(
                 inp_path,
