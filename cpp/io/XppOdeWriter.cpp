@@ -155,7 +155,7 @@ std::string renderExprToXpp(
             if (auto it = funcMap.find(fname); it != funcMap.end()) {
                 const auto* fn = it->second;
                 if (fn->getArgs().empty()) {
-                    // Inline zero-arg functions directly since XPP has no 0-arg user functions
+                    // Inline nullary functions directly since XPP has no 0-arg user functions
                     return "(" + renderExprToXpp(
                         fn->getExpression(), paramIndex, obsIndex, funcMap, {},
                         usedObservables, usedFunctions, timeDependent) + ")";

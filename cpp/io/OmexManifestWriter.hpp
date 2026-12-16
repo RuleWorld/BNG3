@@ -47,7 +47,7 @@ struct OmexOptions {
 };
 
 /**
- * OmexManifestWriter - Generates COMBINE/OMEX manifest.xml, metadata.rdf,
+ * OmexManifestWriter - Generates COMBINE/OMEX archive index XML, metadata.rdf,
  * and archive descriptor entries for BNGL/SBML + SED-ML archives.
  */
 class OmexManifestWriter {

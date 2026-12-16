@@ -649,7 +649,7 @@ DenseMatrix ParameterEstimation::sobolSample(
         }
     }
 
-    // Layout matches gsa.py / SALib Saltelli order: N*(k+2) rows, blocks of (A_r, B_r, AB_r^(0), ..., AB_r^(k-1))
+    // Layout matches gsa.py / SALib Saltelli order: N*(k+2) rows, blocks of (A_r, B_r, AB_r^(0), ..., AB_r^(k - 1))
     DenseMatrix samples(N * (k + 2), k, 0.0);
     for (std::size_t r = 0; r < N; ++r) {
         const std::size_t baseRow = r * (k + 2);
