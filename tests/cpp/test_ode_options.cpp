@@ -2970,3 +2970,82 @@ end model
         CHECK_THAT(z[i], Catch::Matchers::WithinAbs(vec[i], 0.15));
     }
 }
+
+TEST_CASE("Euler and RK4 support index-1 DAEs via manifold projection matching IDA",
+          "[OdeOptions][DAE][Euler][RK4]") {
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  k_decay 0.6
+  k_prod 0.4
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 4.0
+  B() 2.0
+  C() 0.0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+  Molecules C_obs C()
+end observables
+begin functions
+  f_conv() = k_prod * C_obs / (1.0 + C_obs)
+end functions
+begin reaction rules
+  A() -> B() k_decay
+  B() -> A() f_conv()
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    integrator.setAlgebraicRules({
+        {"C_obs", "C_obs - (A_obs * B_obs) / (2.0 + A_obs)"},
+    });
+
+    engine::OdeOptions idaOpts;
+    idaOpts.method = "cvode";
+    idaOpts.tEnd = 4.0;
+    idaOpts.nSteps = 20;
+    idaOpts.rtol = 1e-9;
+    idaOpts.atol = 1e-12;
+    const auto idaRes = integrator.integrate(idaOpts);
+
+    engine::OdeOptions rk4Opts = idaOpts;
+    rk4Opts.method = "rk4";
+    const auto rk4Res = integrator.integrate(rk4Opts);
+
+    engine::OdeOptions eulerOpts = idaOpts;
+    eulerOpts.method = "euler";
+    eulerOpts.maxStep = 1e-3;
+    const auto eulerRes = integrator.integrate(eulerOpts);
+
+    REQUIRE(rk4Res.observables.size() == idaRes.observables.size());
+    REQUIRE(eulerRes.observables.size() == idaRes.observables.size());
+    for (std::size_t k = 0; k < idaRes.observables.size(); ++k) {
+        const double expectedC_rk4 =
+            (rk4Res.observables[k][0] * rk4Res.observables[k][1]) /
+            (2.0 + rk4Res.observables[k][0]);
+        CHECK_THAT(rk4Res.observables[k][2], Catch::Matchers::WithinAbs(expectedC_rk4, 1e-9));
+
+        const double expectedC_euler =
+            (eulerRes.observables[k][0] * eulerRes.observables[k][1]) /
+            (2.0 + eulerRes.observables[k][0]);
+        CHECK_THAT(eulerRes.observables[k][2], Catch::Matchers::WithinAbs(expectedC_euler, 1e-9));
+
+        for (std::size_t obs = 0; obs < 3; ++obs) {
+            CHECK_THAT(rk4Res.observables[k][obs],
+                       Catch::Matchers::WithinAbs(idaRes.observables[k][obs], 1e-6));
+            CHECK_THAT(eulerRes.observables[k][obs],
+                       Catch::Matchers::WithinAbs(idaRes.observables[k][obs], 5e-3));
+        }
+    }
+}
