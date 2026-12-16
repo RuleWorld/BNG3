@@ -140,6 +140,79 @@ if(BNG3_BUILD_HOSTED)
         sundials_sunmatrixdense_static
     )
     bng3_apply_hosted_compile_flags(bng_hosted_core)
+
+    set(NFSIM_HOSTED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/nfsim)
+    file(GLOB NFSIM_HOSTED_CORE_SRC "${NFSIM_HOSTED_DIR}/NFcore/*.cpp")
+    list(FILTER NFSIM_HOSTED_CORE_SRC EXCLUDE REGEX ".*/profile\\.cpp$")
+    file(GLOB NFSIM_HOSTED_CORE_MOLLISTS "${NFSIM_HOSTED_DIR}/NFcore/moleculeLists/*.cpp")
+    file(GLOB NFSIM_HOSTED_CORE_RXNSEL "${NFSIM_HOSTED_DIR}/NFcore/reactionSelector/*.cpp")
+    file(GLOB NFSIM_HOSTED_INPUT_SRC "${NFSIM_HOSTED_DIR}/NFinput/*.cpp")
+    list(FILTER NFSIM_HOSTED_INPUT_SRC EXCLUDE REGEX ".*/NFinput_fromModel\\.cpp$")
+    file(GLOB NFSIM_HOSTED_INPUT_XML "${NFSIM_HOSTED_DIR}/NFinput/TinyXML/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_SRC "${NFSIM_HOSTED_DIR}/NFreactions/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_TRANS "${NFSIM_HOSTED_DIR}/NFreactions/transformations/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_RXN "${NFSIM_HOSTED_DIR}/NFreactions/reactions/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_RLISTS "${NFSIM_HOSTED_DIR}/NFreactions/reactantLists/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_MAPS "${NFSIM_HOSTED_DIR}/NFreactions/mappings/*.cpp")
+    file(GLOB NFSIM_HOSTED_FUNC_SRC "${NFSIM_HOSTED_DIR}/NFfunction/*.cpp")
+    file(GLOB NFSIM_HOSTED_OUTPUT_SRC "${NFSIM_HOSTED_DIR}/NFoutput/*.cpp")
+    file(GLOB NFSIM_HOSTED_SCHED_SRC "${NFSIM_HOSTED_DIR}/NFscheduler/*.cpp")
+    file(GLOB NFSIM_HOSTED_UTIL_SRC "${NFSIM_HOSTED_DIR}/NFutil/*.cpp")
+    file(GLOB NFSIM_HOSTED_UTIL_MTRAND "${NFSIM_HOSTED_DIR}/NFutil/MTrand/*.cpp")
+
+    set(NFSIM_HOSTED_LIB_SOURCES
+        ${NFSIM_HOSTED_CORE_SRC}
+        ${NFSIM_HOSTED_DIR}/NFcore/profile.cpp
+        ${NFSIM_HOSTED_CORE_MOLLISTS}
+        ${NFSIM_HOSTED_CORE_RXNSEL}
+        ${NFSIM_HOSTED_INPUT_SRC}
+        ${NFSIM_HOSTED_INPUT_XML}
+        ${NFSIM_HOSTED_RXN_SRC}
+        ${NFSIM_HOSTED_RXN_TRANS}
+        ${NFSIM_HOSTED_RXN_RXN}
+        ${NFSIM_HOSTED_RXN_RLISTS}
+        ${NFSIM_HOSTED_RXN_MAPS}
+        ${NFSIM_HOSTED_FUNC_SRC}
+        ${NFSIM_HOSTED_OUTPUT_SRC}
+        ${NFSIM_HOSTED_SCHED_SRC}
+        ${NFSIM_HOSTED_UTIL_SRC}
+        ${NFSIM_HOSTED_UTIL_MTRAND}
+    )
+    list(FILTER NFSIM_HOSTED_LIB_SOURCES EXCLUDE REGEX ".*/NFsim\\.cpp$")
+
+    add_library(nfsim_hosted_core STATIC ${NFSIM_HOSTED_LIB_SOURCES})
+    target_include_directories(nfsim_hosted_core PUBLIC
+        ${NFSIM_HOSTED_DIR}
+        ${NFSIM_HOSTED_DIR}/NFcore
+        ${NFSIM_HOSTED_DIR}/NFcore/moleculeLists
+        ${NFSIM_HOSTED_DIR}/NFcore/reactionSelector
+        ${NFSIM_HOSTED_DIR}/NFinput
+        ${NFSIM_HOSTED_DIR}/NFinput/TinyXML
+        ${NFSIM_HOSTED_DIR}/NFreactions
+        ${NFSIM_HOSTED_DIR}/NFreactions/transformations
+        ${NFSIM_HOSTED_DIR}/NFreactions/reactions
+        ${NFSIM_HOSTED_DIR}/NFreactions/reactantLists
+        ${NFSIM_HOSTED_DIR}/NFreactions/mappings
+        ${NFSIM_HOSTED_DIR}/NFfunction
+        ${NFSIM_HOSTED_DIR}/NFoutput
+        ${NFSIM_HOSTED_DIR}/NFscheduler
+        ${NFSIM_HOSTED_DIR}/NFutil
+        ${NFSIM_HOSTED_DIR}/NFutil/MTrand
+        $<TARGET_PROPERTY:nauty,INTERFACE_INCLUDE_DIRECTORIES>
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/ast
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/parser
+        ${CMAKE_CURRENT_SOURCE_DIR}/parser/generated
+    )
+    target_compile_definitions(nfsim_hosted_core PUBLIC TIXML_USE_STL)
+    target_link_libraries(nfsim_hosted_core PUBLIC bng_parser bng_compile nauty)
+    if(MSVC)
+        target_compile_options(nfsim_hosted_core PRIVATE /bigobj)
+    else()
+        target_compile_options(nfsim_hosted_core PRIVATE -Wno-deprecated-declarations)
+    endif()
+    bng3_apply_hosted_compile_flags(nfsim_hosted_core)
 endif()
 
 if(BNG3_BUILD_HOSTED OR BUILD_TESTS)

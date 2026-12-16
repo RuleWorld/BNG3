@@ -21,6 +21,7 @@ on:
       - 'cpp/io/BnglWriter.*'
       - 'cpp/io/*GraphWriter.*'
       - 'cpp/io/*Writer.*'
+      - 'cpp/nfsim/**'
       - 'cpp/compile/**'
       - 'cpp/parser/**'
       - 'cpp/ast/**'
@@ -59,11 +60,11 @@ jobs:
             -DBUILD_CLI=ON \
             -DBUILD_TESTS=ON \
             -DBNG_BUILD_ARCHITECTURE_REFERENCE_TESTS=OFF
-          cmake --build ${{ runner.temp }}/bng3-native-host-tests --target test_host_finite
+          cmake --build ${{ runner.temp }}/bng3-native-host-tests --target test_host_finite test_host_nf
           ctest --test-dir ${{ runner.temp }}/bng3-native-host-tests -R "^host::" --output-on-failure
 
   wasm-hosted-smoke:
-    name: Emscripten WASM (bng3_finite) + manifest + Node ABI v1 smoke
+    name: Emscripten WASM (bng3_finite + bng3_nf) + manifest + Node ABI v1 smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -101,5 +102,7 @@ jobs:
             ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3-wasm-manifest.json
             ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_finite.mjs
             ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_finite.wasm
+            ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_nf.mjs
+            ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_nf.wasm
           if-no-files-found: ignore
           retention-days: 7

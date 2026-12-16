@@ -73,3 +73,52 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_finite.cpp")
         )
     endif()
 endif()
+
+# =============================================================================
+# bng3_nf (ABI v1 network-free NFcore WASM / library target)
+# =============================================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_nf.cpp")
+    add_library(bng3_nf_lib STATIC
+        host_nf.cpp
+    )
+    target_include_directories(bng3_nf_lib PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/cpp
+    )
+    if(BNG3_BUILD_HOSTED)
+        target_link_libraries(bng3_nf_lib PUBLIC
+            nfsim_hosted_core
+            bng_parser
+            bng_compile
+            bng_ast
+            bng_core
+            nauty
+        )
+    else()
+        target_link_libraries(bng3_nf_lib PUBLIC
+            nfsim_core
+            bng_parser
+            bng_compile
+            bng_ast
+            bng_core
+            nauty
+        )
+    endif()
+    target_compile_definitions(bng3_nf_lib PRIVATE
+        BNG3_VERSION_STRING="${BNG3_VERSION_STRING}"
+        BNG3_GIT_COMMIT="${BNG3_GIT_COMMIT}"
+    )
+
+    if(EMSCRIPTEN)
+        add_executable(bng3_nf
+            host_wasm_entry.cpp
+        )
+        target_link_libraries(bng3_nf PRIVATE
+            bng3_nf_lib
+        )
+        bng3_configure_wasm_executable(bng3_nf
+            INITIAL_MEMORY 33554432
+            MAXIMUM_MEMORY 536870912
+        )
+    endif()
+endif()
