@@ -10250,7 +10250,11 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
             if (flag != CV_SUCCESS) {
                 throw std::runtime_error("CVodeSetLinearSolver (dense) failed");
             }
-            if (useAnalyticalJac) {
+            // For small dense networks (< 100 species), keep CVODE's default
+            // dense finite-difference Jacobian so BDF step-size sequences stay
+            // tightly aligned with canonical BNG2 on sub-atol transient species;
+            // use the analytical dense Jacobian for larger dense networks.
+            if (useAnalyticalJac && nSpecies_ >= 100) {
                 flag = CVodeSetJacFn(cvode_mem, cvodeDenseJacWrapper);
                 if (flag != CV_SUCCESS) {
                     throw std::runtime_error("CVodeSetJacFn (dense) failed");
