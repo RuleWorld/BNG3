@@ -763,3 +763,32 @@ TEST_CASE("RefineRule factorial computes iteratively and short-circuits overflow
     CHECK(std::isinf(bng::ast::factorial(171)));
     CHECK(std::isinf(bng::ast::factorial(std::numeric_limits<int>::max())));
 }
+
+TEST_CASE("action hashes allow repeated and trailing commas for Perl BNG2 parity") {
+    const auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin reaction rules
+  A() -> B() 1.0
+end reaction rules
+end model
+begin actions
+  generate_network({overwrite=>1,,max_stoich=>{A=>2,,B=>3,},})
+  simulate({method=>"ode",t_start=>0,t_end=>10,n_steps=>5,,print_functions=>1,})
+end actions
+)BNGL");
+
+    REQUIRE(model != nullptr);
+    REQUIRE(model->getActions().size() == 2);
+    CHECK(model->getActions()[0].name == "generate_network");
+    CHECK(model->getActions()[0].arguments.at("overwrite") == "1");
+    CHECK(model->getActions()[1].name == "simulate");
+    CHECK(model->getActions()[1].arguments.at("n_steps") == "5");
+    CHECK(model->getActions()[1].arguments.at("print_functions") == "1");
+}

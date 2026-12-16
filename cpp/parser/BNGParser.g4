@@ -539,8 +539,9 @@ action_args
     : LBRACKET action_arg_list? RBRACKET
     ;
 
+// Allow repeated (,,) and trailing (,) commas in action hashes for Perl BNG2 parity
 action_arg_list
-    : action_arg (COMMA action_arg)*
+    : action_arg (COMMA+ action_arg)* COMMA*
     ;
 
 action_arg
@@ -570,8 +571,9 @@ keyword_as_value
     ;
 
 // Nested hash list for things like max_stoich=>{APC=>1,AXIN=>1}
+// Allow repeated (,,) and trailing (,) commas for Perl BNG2 parity
 nested_hash_list
-    : nested_hash_item (COMMA nested_hash_item)*
+    : nested_hash_item (COMMA+ nested_hash_item)* COMMA*
     ;
 
 nested_hash_item
