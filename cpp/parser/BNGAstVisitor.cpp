@@ -540,10 +540,16 @@ std::string normalizeTrailingCommasInLists(const std::string& source) {
 }
 
 constexpr std::string_view kKeywordIdentPrefix = "__bng3_kw_";
+constexpr std::string_view kHyphenIdentToken = "__bng3_hy_";
 
 std::string unmangleKeywordIdent(std::string name) {
     if (name.rfind(kKeywordIdentPrefix, 0) == 0) {
-        return name.substr(kKeywordIdentPrefix.size());
+        name = name.substr(kKeywordIdentPrefix.size());
+    }
+    std::size_t pos = 0;
+    while ((pos = name.find(kHyphenIdentToken, pos)) != std::string::npos) {
+        name.replace(pos, kHyphenIdentToken.size(), "-");
+        pos += 1;
     }
     return name;
 }
@@ -4637,10 +4643,580 @@ void validateReactionDelays(const ast::Model& model) {
     }
 }
 
+std::string appendUtf8CodePoint(std::string& out, char32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
+std::size_t validUtf8SeqLen(const std::string& s, std::size_t i) {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80) return 1;
+    if ((b0 & 0xE0) == 0xC0) {
+        if (i + 1 >= s.size()) return 0;
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        if ((b1 & 0xC0) != 0x80) return 0;
+        const char32_t cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+        return cp >= 0x80 ? 2 : 0;
+    }
+    if ((b0 & 0xF0) == 0xE0) {
+        if (i + 2 >= s.size()) return 0;
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return 0;
+        const char32_t cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        return (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) ? 3 : 0;
+    }
+    if ((b0 & 0xF8) == 0xF0) {
+        if (i + 3 >= s.size()) return 0;
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        const auto b3 = static_cast<unsigned char>(s[i + 3]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return 0;
+        const char32_t cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+        return (cp >= 0x10000 && cp <= 0x10FFFF) ? 4 : 0;
+    }
+    return 0;
+}
+
+// Transcode non-UTF-8 bytes (typically Windows-1252 / Latin-1 in legacy BNGL
+// comments) into valid UTF-8, and strip a leading UTF-8 BOM if present.
+std::string normalizeToValidUtf8(const std::string& sourceText) {
+    static constexpr char32_t kCp1252Table[32] = {
+        0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFD, 0x017D, 0xFFFD,
+        0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
+    };
+    std::size_t start = 0;
+    const bool hasBom = sourceText.size() >= 3 &&
+        static_cast<unsigned char>(sourceText[0]) == 0xEF &&
+        static_cast<unsigned char>(sourceText[1]) == 0xBB &&
+        static_cast<unsigned char>(sourceText[2]) == 0xBF;
+    if (hasBom) {
+        start = 3;
+    }
+    bool allValid = !hasBom;
+    if (allValid) {
+        for (std::size_t i = start; i < sourceText.size(); ) {
+            const std::size_t len = validUtf8SeqLen(sourceText, i);
+            if (len == 0) {
+                allValid = false;
+                break;
+            }
+            i += len;
+        }
+    }
+    if (allValid) {
+        return sourceText;
+    }
+    std::string out;
+    out.reserve(sourceText.size() + 16);
+    for (std::size_t i = start; i < sourceText.size(); ) {
+        const std::size_t len = validUtf8SeqLen(sourceText, i);
+        if (len > 0) {
+            out.append(sourceText, i, len);
+            i += len;
+        } else {
+            const auto b = static_cast<unsigned char>(sourceText[i]);
+            const char32_t cp = (b >= 0x80 && b <= 0x9F)
+                ? kCp1252Table[b - 0x80]
+                : static_cast<char32_t>(b);
+            appendUtf8CodePoint(out, cp);
+            ++i;
+        }
+    }
+    return out;
+}
+
+bool isRuleModifierKeyword(const std::string& token) {
+    return token == "DeleteMolecules" || token == "MoveConnected" ||
+        token == "MatchOnce" || token == "TotalRate" || token == "NonConsuming" ||
+        token.rfind("delay=", 0) == 0 || token.rfind("priority=", 0) == 0 ||
+        token.rfind("include_reactants(", 0) == 0 || token.rfind("exclude_reactants(", 0) == 0 ||
+        token.rfind("include_products(", 0) == 0 || token.rfind("exclude_products(", 0) == 0;
+}
+
+bool isBinaryOpChunk(const std::string& tok) {
+    return tok == "+" || tok == "-" || tok == "*" || tok == "/" || tok == "^" ||
+        tok == "**" || tok == "==" || tok == "!=" || tok == "<=" || tok == ">=" ||
+        tok == "<" || tok == ">" || tok == "&&" || tok == "||";
+}
+
+bool endsWithBinaryOp(const std::string& tok) {
+    if (tok.empty()) return false;
+    const char c = tok.back();
+    return c == '+' || c == '-' || c == '*' || c == '/' || c == '^' ||
+        c == '=' || c == '<' || c == '>' || c == '&' || c == '|';
+}
+
+bool startsWithBinaryOp(const std::string& tok) {
+    if (tok.empty()) return false;
+    const char c = tok.front();
+    return c == '+' || c == '-' || c == '*' || c == '/' || c == '^' ||
+        c == '=' || c == '<' || c == '>' || c == '&' || c == '|';
+}
+
+// Allow whitespace-separated forward/reverse rate laws on bidirectional rules
+// (e.g. `o() + a() + a() <-> oaa() kon koff`) by inserting a comma when the
+// rate-law tail cleanly splits into exactly two top-level rate expressions.
+std::string normalizeWhitespaceSeparatedBiRuleRates(const std::string& sourceText) {
+    std::string out;
+    out.reserve(sourceText.size() + 32);
+    bool inRulesBlock = false;
+    std::size_t pos = 0;
+    while (pos <= sourceText.size()) {
+        const std::size_t nl = sourceText.find('\n', pos);
+        const bool hasNl = (nl != std::string::npos);
+        const std::string line = hasNl
+            ? sourceText.substr(pos, nl - pos)
+            : sourceText.substr(pos);
+        pos = hasNl ? nl + 1 : sourceText.size() + 1;
+
+        const auto hashPos = line.find('#');
+        const std::string code = (hashPos == std::string::npos) ? line : line.substr(0, hashPos);
+        const std::string comment = (hashPos == std::string::npos) ? std::string() : line.substr(hashPos);
+
+        std::string trimmed = code;
+        const auto firstNonWs = trimmed.find_first_not_of(" \t\r");
+        if (firstNonWs != std::string::npos) {
+            trimmed = trimmed.substr(firstNonWs);
+        } else {
+            trimmed.clear();
+        }
+        const std::string lowerTrimmed = toLower(trimmed);
+        if (lowerTrimmed.rfind("begin ", 0) == 0) {
+            if (lowerTrimmed.find("reaction rules") != std::string::npos ||
+                lowerTrimmed.find("reaction_rules") != std::string::npos ||
+                lowerTrimmed.find("reactions") != std::string::npos) {
+                inRulesBlock = true;
+            }
+        } else if (lowerTrimmed.rfind("end ", 0) == 0 && inRulesBlock) {
+            inRulesBlock = false;
+        }
+
+        if (!inRulesBlock) {
+            out.append(line);
+            if (hasNl) out.push_back('\n');
+            continue;
+        }
+
+        const auto biPos = code.find("<->");
+        if (biPos == std::string::npos) {
+            out.append(line);
+            if (hasNl) out.push_back('\n');
+            continue;
+        }
+
+        // Advance past product patterns after `<->`.
+        std::size_t i = biPos + 3;
+        auto skipWs = [&](std::size_t& idx) {
+            while (idx < code.size() && (code[idx] == ' ' || code[idx] == '\t')) ++idx;
+        };
+        auto consumeTokenWithParens = [&](std::size_t& idx) -> std::string {
+            const std::size_t start = idx;
+            int depth = 0;
+            while (idx < code.size()) {
+                const char c = code[idx];
+                if (c == '(') {
+                    ++depth;
+                } else if (c == ')') {
+                    if (depth > 0) --depth;
+                } else if (depth == 0 && (c == ' ' || c == '\t' || c == '\r')) {
+                    break;
+                }
+                ++idx;
+            }
+            return code.substr(start, idx - start);
+        };
+
+        skipWs(i);
+        // Consume product species list: term ('+' term)*
+        bool parsedProducts = false;
+        while (i < code.size()) {
+            const std::size_t tokStart = i;
+            const std::string tok = consumeTokenWithParens(i);
+            if (tok.empty()) break;
+            parsedProducts = true;
+            // If token ended with '+' (e.g. `A()+`), keep consuming next product term.
+            if (tok.back() == '+') {
+                skipWs(i);
+                continue;
+            }
+            std::size_t peek = i;
+            skipWs(peek);
+            if (peek < code.size() && code[peek] == '+') {
+                // Consume '+' (and if attached to next species like `+B()`, consume it too)
+                if (peek + 1 < code.size() && code[peek + 1] != ' ' && code[peek + 1] != '\t') {
+                    i = peek;
+                    continue;
+                }
+                i = peek + 1;
+                skipWs(i);
+                continue;
+            }
+            (void)tokStart;
+            break;
+        }
+
+        skipWs(i);
+        if (!parsedProducts || i >= code.size()) {
+            out.append(line);
+            if (hasNl) out.push_back('\n');
+            continue;
+        }
+
+        const std::size_t rateStart = i;
+        std::string rateTail = code.substr(rateStart);
+        // Strip trailing \r or spaces
+        while (!rateTail.empty() && (rateTail.back() == ' ' || rateTail.back() == '\t' || rateTail.back() == '\r')) {
+            rateTail.pop_back();
+        }
+        // Check if rateTail already has a top-level comma
+        bool hasTopComma = false;
+        {
+            int depth = 0;
+            for (char c : rateTail) {
+                if (c == '(') ++depth;
+                else if (c == ')' && depth > 0) --depth;
+                else if (c == ',' && depth == 0) { hasTopComma = true; break; }
+            }
+        }
+        if (hasTopComma) {
+            out.append(line);
+            if (hasNl) out.push_back('\n');
+            continue;
+        }
+
+        // Tokenize rateTail at depth 0 into whitespace-separated chunks.
+        struct Chunk { std::size_t start; std::size_t end; std::string text; };
+        std::vector<Chunk> chunks;
+        {
+            std::size_t k = 0;
+            while (k < rateTail.size()) {
+                while (k < rateTail.size() && (rateTail[k] == ' ' || rateTail[k] == '\t')) ++k;
+                if (k >= rateTail.size()) break;
+                const std::size_t cs = k;
+                int depth = 0;
+                while (k < rateTail.size()) {
+                    if (rateTail[k] == '(') ++depth;
+                    else if (rateTail[k] == ')' && depth > 0) --depth;
+                    else if (depth == 0 && (rateTail[k] == ' ' || rateTail[k] == '\t')) break;
+                    ++k;
+                }
+                chunks.push_back({cs, k, rateTail.substr(cs, k - cs)});
+            }
+        }
+
+        // Strip trailing rule modifiers from chunks.
+        std::size_t modSplit = chunks.size();
+        while (modSplit > 0) {
+            if (isRuleModifierKeyword(chunks[modSplit - 1].text)) {
+                --modSplit;
+            } else if (modSplit >= 3 && chunks[modSplit - 2].text == "=" &&
+                       (chunks[modSplit - 3].text == "delay" || chunks[modSplit - 3].text == "priority")) {
+                modSplit -= 3;
+            } else {
+                break;
+            }
+        }
+
+        // Merge binary-operator-connected chunks into expressions.
+        std::vector<std::pair<std::size_t, std::size_t>> exprSpans;
+        for (std::size_t ci = 0; ci < modSplit; ++ci) {
+            const auto& ch = chunks[ci];
+            if (!exprSpans.empty()) {
+                const auto& prevText = chunks[ci - 1].text;
+                if (isBinaryOpChunk(ch.text) || endsWithBinaryOp(prevText) || startsWithBinaryOp(ch.text)) {
+                    exprSpans.back().second = ch.end;
+                    continue;
+                }
+            }
+            exprSpans.push_back({ch.start, ch.end});
+        }
+
+        if (exprSpans.size() == 2) {
+            // Insert ", " after the first rate expression.
+            const std::size_t insertAt = rateStart + exprSpans[0].second;
+            out.append(code, 0, insertAt);
+            out.append(",");
+            out.append(code, insertAt, code.size() - insertAt);
+            out.append(comment);
+            if (hasNl) out.push_back('\n');
+        } else {
+            out.append(line);
+            if (hasNl) out.push_back('\n');
+        }
+    }
+    return out;
+}
+
+bool isHyphenatedIdentChar(char c) {
+    const auto u = static_cast<unsigned char>(c);
+    return std::isalnum(u) != 0 || c == '_';
+}
+
+bool isSciNotationToken(const std::string& tok) {
+    // Reject numeric scientific notation like 1.5e-2 or 5e-7
+    return !tok.empty() && std::isdigit(static_cast<unsigned char>(tok.front())) != 0;
+}
+
+std::string mangleHyphenIdent(const std::string& ident) {
+    std::string out;
+    out.reserve(ident.size() + 16);
+    for (char c : ident) {
+        if (c == '-') out.append(kHyphenIdentToken);
+        else out.push_back(c);
+    }
+    return out;
+}
+
+// Rewrite hyphenated identifiers in molecule/component names (where subtraction
+// is syntactically impossible) and in declared hyphenated parameter names so
+// legacy models like Ibrahim2013 (`CenpQ-N`, `CenpC-C`, `CenpQ-N0`) parse cleanly
+// while preserving normal subtraction (`a-b`) in math expressions.
+std::string normalizeHyphenatedIdentifiers(const std::string& sourceText) {
+    // Pass 1: collect declared hyphenated parameter names from `begin parameters` blocks.
+    std::unordered_set<std::string> declaredHyphenParams;
+    {
+        bool inParams = false;
+        std::size_t pos = 0;
+        while (pos <= sourceText.size()) {
+            const std::size_t nl = sourceText.find('\n', pos);
+            const std::string line = (nl == std::string::npos)
+                ? sourceText.substr(pos)
+                : sourceText.substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? sourceText.size() + 1 : nl + 1;
+            const auto hashPos = line.find('#');
+            const std::string code = (hashPos == std::string::npos) ? line : line.substr(0, hashPos);
+            const auto first = code.find_first_not_of(" \t\r");
+            if (first == std::string::npos) continue;
+            const std::string trimmed = code.substr(first);
+            const std::string low = toLower(trimmed);
+            if (low.rfind("begin parameters", 0) == 0) { inParams = true; continue; }
+            if (low.rfind("end parameters", 0) == 0) { inParams = false; continue; }
+            if (!inParams) continue;
+
+            // Parse optional leading integer index, then parameter name token.
+            std::size_t k = 0;
+            auto readTok = [&]() -> std::string {
+                while (k < trimmed.size() && (trimmed[k] == ' ' || trimmed[k] == '\t')) ++k;
+                const std::size_t s = k;
+                while (k < trimmed.size() && trimmed[k] != ' ' && trimmed[k] != '\t' && trimmed[k] != '\r') ++k;
+                return trimmed.substr(s, k - s);
+            };
+            std::string tok = readTok();
+            if (!tok.empty() && std::all_of(tok.begin(), tok.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+                tok = readTok();
+            }
+            if (tok.find('-') != std::string::npos && !isSciNotationToken(tok) && isIdentStart(tok.front())) {
+                bool valid = true;
+                for (std::size_t j = 0; j < tok.size(); ++j) {
+                    if (tok[j] == '-') {
+                        if (j == 0 || j + 1 >= tok.size() || !isHyphenatedIdentChar(tok[j - 1]) || !isHyphenatedIdentChar(tok[j + 1])) {
+                            valid = false;
+                            break;
+                        }
+                    } else if (!isHyphenatedIdentChar(tok[j])) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid) {
+                    declaredHyphenParams.insert(tok);
+                }
+            }
+        }
+    }
+
+    // Fast path: check if source even contains a letter/digit + '-' + letter/digit pattern
+    // inside molecule/component contexts or declared parameters.
+    bool hasAnyCandidate = !declaredHyphenParams.empty();
+    if (!hasAnyCandidate) {
+        for (std::size_t i = 1; i + 1 < sourceText.size(); ++i) {
+            if (sourceText[i] == '-' && isHyphenatedIdentChar(sourceText[i - 1]) &&
+                isHyphenatedIdentChar(sourceText[i + 1])) {
+                hasAnyCandidate = true;
+                break;
+            }
+        }
+    }
+    if (!hasAnyCandidate) {
+        return sourceText;
+    }
+
+    enum class BlockKind { Other, Parameters, MoleculeOrSpeciesOrObs, Rules };
+    BlockKind block = BlockKind::Other;
+
+    auto rewritePatternSpan = [&](const std::string& span) -> std::string {
+        std::string res;
+        res.reserve(span.size() + 16);
+        int parenDepth = 0;
+        bool inQuote = false;
+        char quoteChar = 0;
+        for (std::size_t i = 0; i < span.size(); ) {
+            const char c = span[i];
+            if (inQuote) {
+                res.push_back(c);
+                if (c == quoteChar) inQuote = false;
+                ++i;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                inQuote = true;
+                quoteChar = c;
+                res.push_back(c);
+                ++i;
+                continue;
+            }
+            if (c == '(') { ++parenDepth; res.push_back(c); ++i; continue; }
+            if (c == ')') { if (parenDepth > 0) --parenDepth; res.push_back(c); ++i; continue; }
+
+            if (isIdentStart(c) && (i == 0 || !isHyphenatedIdentChar(span[i - 1]))) {
+                // Scan potential hyphenated identifier
+                std::size_t j = i;
+                bool hasHyphen = false;
+                while (j < span.size()) {
+                    if (isHyphenatedIdentChar(span[j])) {
+                        ++j;
+                    } else if (span[j] == '-' && j + 1 < span.size() && isHyphenatedIdentChar(span[j + 1])) {
+                        hasHyphen = true;
+                        ++j;
+                    } else {
+                        break;
+                    }
+                }
+                if (hasHyphen) {
+                    const std::string tok = span.substr(i, j - i);
+                    const bool followedByLParen = (j < span.size() && span[j] == '(');
+                    const bool isDeclared = declaredHyphenParams.count(tok) > 0;
+                    if (parenDepth > 0 || followedByLParen || isDeclared) {
+                        res.append(mangleHyphenIdent(tok));
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            res.push_back(c);
+            ++i;
+        }
+        return res;
+    };
+
+    auto rewriteDeclaredParamsOnly = [&](const std::string& span) -> std::string {
+        if (declaredHyphenParams.empty()) return span;
+        std::string res;
+        res.reserve(span.size() + 16);
+        bool inQuote = false;
+        char quoteChar = 0;
+        for (std::size_t i = 0; i < span.size(); ) {
+            const char c = span[i];
+            if (inQuote) {
+                res.push_back(c);
+                if (c == quoteChar) inQuote = false;
+                ++i;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                inQuote = true;
+                quoteChar = c;
+                res.push_back(c);
+                ++i;
+                continue;
+            }
+            if (isIdentStart(c) && (i == 0 || (!isHyphenatedIdentChar(span[i - 1]) && span[i - 1] != '-'))) {
+                std::size_t j = i;
+                bool hasHyphen = false;
+                while (j < span.size()) {
+                    if (isHyphenatedIdentChar(span[j])) {
+                        ++j;
+                    } else if (span[j] == '-' && j + 1 < span.size() && isHyphenatedIdentChar(span[j + 1])) {
+                        hasHyphen = true;
+                        ++j;
+                    } else {
+                        break;
+                    }
+                }
+                if (hasHyphen) {
+                    const std::string tok = span.substr(i, j - i);
+                    if (declaredHyphenParams.count(tok) > 0) {
+                        res.append(mangleHyphenIdent(tok));
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            res.push_back(c);
+            ++i;
+        }
+        return res;
+    };
+
+    std::string out;
+    out.reserve(sourceText.size() + 32);
+    std::size_t pos = 0;
+    while (pos <= sourceText.size()) {
+        const std::size_t nl = sourceText.find('\n', pos);
+        const bool hasNl = (nl != std::string::npos);
+        const std::string line = hasNl ? sourceText.substr(pos, nl - pos) : sourceText.substr(pos);
+        pos = hasNl ? nl + 1 : sourceText.size() + 1;
+
+        const auto hashPos = line.find('#');
+        const std::string code = (hashPos == std::string::npos) ? line : line.substr(0, hashPos);
+        const std::string comment = (hashPos == std::string::npos) ? std::string() : line.substr(hashPos);
+
+        const auto first = code.find_first_not_of(" \t\r");
+        const std::string trimmed = (first == std::string::npos) ? std::string() : code.substr(first);
+        const std::string low = toLower(trimmed);
+
+        if (low.rfind("begin ", 0) == 0) {
+            if (low.find("parameters") != std::string::npos) block = BlockKind::Parameters;
+            else if (low.find("molecule") != std::string::npos ||
+                     low.find("species") != std::string::npos ||
+                     low.find("observables") != std::string::npos) block = BlockKind::MoleculeOrSpeciesOrObs;
+            else if (low.find("reaction") != std::string::npos) block = BlockKind::Rules;
+            else block = BlockKind::Other;
+            out.append(line);
+            if (hasNl) out.push_back('\n');
+            continue;
+        }
+        if (low.rfind("end ", 0) == 0) {
+            block = BlockKind::Other;
+            out.append(line);
+            if (hasNl) out.push_back('\n');
+            continue;
+        }
+
+        if (block == BlockKind::MoleculeOrSpeciesOrObs || block == BlockKind::Rules) {
+            out.append(rewritePatternSpan(code));
+            out.append(comment);
+        } else {
+            out.append(rewriteDeclaredParamsOnly(code));
+            out.append(comment);
+        }
+        if (hasNl) out.push_back('\n');
+    }
+    return out;
+}
+
 } // namespace
 
 std::string normalizeBNGLSource(const std::string& sourceText) {
-    auto normalized = normalizeCommentedSimulateContinuations(sourceText);
+    auto normalized = normalizeToValidUtf8(sourceText);
+    normalized = normalizeCommentedSimulateContinuations(normalized);
     normalized = joinLineContinuations(normalized);
     normalized = normalizeSeparatorLines(normalized);
     normalized = normalizeTrailingCommasInLists(normalized);
@@ -4663,6 +5239,8 @@ std::string normalizeBNGLSource(const std::string& sourceText) {
     normalized = normalizePerPatternMatchOnce(normalized);
     normalized = normalizeLooseActionsInsideModel(normalized);
     normalized = normalizeMixedTopLevelActions(normalized);
+    normalized = normalizeWhitespaceSeparatedBiRuleRates(normalized);
+    normalized = normalizeHyphenatedIdentifiers(normalized);
     normalized = normalizeKeywordIdentifiersAndFunctions(normalized);
     normalized = normalizeModuloInExpressionBlocks(normalized);
     normalized = normalizeUnitSyntax(normalized);
