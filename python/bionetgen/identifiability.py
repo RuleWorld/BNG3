@@ -1356,6 +1356,27 @@ def _compute_modular_identifiability_matrix(
     return rows, point, K
 
 
+def _collect_model_integer_constants(ode_sys: SymbolicODESystem) -> set[int]:
+    """Collect nonzero integer constants appearing in the ODE system."""
+    ints: set[int] = set()
+    exprs: list[sp.Expr] = list(ode_sys.odes) + list(ode_sys.outputs.values())
+    exprs.extend(ode_sys.initial_conditions.values())
+    for expr in exprs:
+        for atom in expr.atoms(sp.Integer, sp.Rational):
+            if isinstance(atom, sp.Integer):
+                v = abs(int(atom))
+                if v > 1:
+                    ints.add(v)
+            elif isinstance(atom, sp.Rational):
+                p_val = abs(int(atom.p))
+                q_val = abs(int(atom.q))
+                if p_val > 1:
+                    ints.add(p_val)
+                if q_val > 1:
+                    ints.add(q_val)
+    return ints
+
+
 def _assess_local_identifiability_modular(
     ode_sys: SymbolicODESystem,
     unknown_ic_indices: list[int],
@@ -1371,57 +1392,95 @@ def _assess_local_identifiability_modular(
     p = len(ode_sys.parameters)
     n_unk_ic = len(unknown_ic_indices)
     n_unknowns = n_unk_ic + p
-    # Sedoglavic bound + extra margin for degenerate known ICs (e.g. x_i(0) = 0)
-    max_order = max(4, n + p + 2 if n_unk_ic == n else 2 * n + p + 2)
+    # Sedoglavic bound + extra margin for degenerate known ICs (e.g. x_i(0) = 0).
+    base_max_order = max(4, n + p + 2 if n_unk_ic == n else 2 * n + p + 2)
+    # Filter out any prime that divides a nonzero integer constant in the model
+    # so modular reduction cannot accidentally annihilate a parameter coefficient.
+    model_ints = _collect_model_integer_constants(ode_sys)
+    candidate_primes = [
+        pr for pr in _PRIMES if not any(c % pr == 0 for c in model_ints)
+    ]
+    next_p = max(_PRIMES) + 2
+    while len(candidate_primes) < len(_PRIMES):
+        next_p = int(sp.nextprime(next_p))
+        if not any(c % next_p == 0 for c in model_ints):
+            candidate_primes.append(next_p)
 
-    results_by_prime = []
-    for p_idx, prime in enumerate(_PRIMES):
-        for attempt in range(5):
-            try:
-                rows, point, K = _compute_modular_identifiability_matrix(
-                    ode_sys,
-                    unknown_ic_indices,
-                    prime,
-                    seed_offset=p_idx * 17 + attempt + 1,
-                    max_order=max_order,
-                )
-                rank, pivots, nullspace = _rref_and_nullspace_mod(
-                    rows, n_unknowns, prime
-                )
-                # Find smallest order k_eff achieving full rank
-                n_out = len(ode_sys.outputs)
-                k_eff = K
-                for k_try in range(K + 1):
-                    r_try, _, _ = _rref_and_nullspace_mod(
-                        rows[: (k_try + 1) * n_out], n_unknowns, prime
+    def _run_primes(max_order: int):
+        res = []
+        for p_idx, prime in enumerate(candidate_primes):
+            for attempt in range(5):
+                try:
+                    rows, point, K = _compute_modular_identifiability_matrix(
+                        ode_sys,
+                        unknown_ic_indices,
+                        prime,
+                        seed_offset=p_idx * 17 + attempt + 1,
+                        max_order=max_order,
                     )
-                    if r_try == rank:
-                        k_eff = k_try
-                        break
-                local_flags = {}
-                for j, pname in enumerate(ode_sys.parameter_names):
-                    col = n_unk_ic + j
-                    is_local = all(vec[col] == 0 for vec in nullspace)
-                    local_flags[pname] = is_local
-                results_by_prime.append(
-                    (local_flags, rows, nullspace, point, prime, k_eff)
-                )
-                break
-            except ZeroDivisionError:
-                continue
+                    rank, pivots, nullspace = _rref_and_nullspace_mod(
+                        rows, n_unknowns, prime
+                    )
+                    # Find smallest order k_eff achieving full rank
+                    n_out = len(ode_sys.outputs)
+                    k_eff = K
+                    for k_try in range(K + 1):
+                        r_try, _, _ = _rref_and_nullspace_mod(
+                            rows[: (k_try + 1) * n_out], n_unknowns, prime
+                        )
+                        if r_try == rank:
+                            k_eff = k_try
+                            break
+                    local_flags = {}
+                    for j, pname in enumerate(ode_sys.parameter_names):
+                        col = n_unk_ic + j
+                        is_local = all(vec[col] == 0 for vec in nullspace)
+                        local_flags[pname] = is_local
+                    res.append((local_flags, rows, nullspace, point, prime, k_eff))
+                    break
+                except ZeroDivisionError:
+                    continue
+        return res
 
+    max_order = base_max_order
+    results_by_prime = _run_primes(max_order)
     if not results_by_prime:
         raise UnsupportedModelError(
             "Model denominators vanish identically at generic parameter values"
         )
-    # Conservative agreement across primes: locally identifiable if locally identifiable in any prime
-    # (a prime can only accidentally drop rank, never artificially inflate it).
-    # Select the prime with maximum Jacobian rank (smallest nullspace dimension)
-    # so downstream global check and combination extraction use the full-rank nullspace.
+
+    # For known (possibly degenerate, e.g. zero) initial conditions, polynomial
+    # cascades can have vanishing order exceeding 2*n + p + 2 (e.g. d^n - 1).
+    # Adaptively extend max_order when some unknowns remain unidentifiable.
+    if n_unk_ic < n:
+        min_null = min(len(r[2]) for r in results_by_prime)
+        cap_order = min(40, max(24, 4 * n + 2 * p + 8))
+        while min_null > 0 and max_order < cap_order:
+            next_order = min(cap_order, max_order * 2)
+            ext_results = _run_primes(next_order)
+            if not ext_results:
+                break
+            ext_min_null = min(len(r[2]) for r in ext_results)
+            if ext_min_null < min_null:
+                results_by_prime = ext_results
+                min_null = ext_min_null
+                max_order = next_order
+            else:
+                break
+
+    # Select only primes achieving the maximum Jacobian rank (smallest nullspace
+    # dimension). A bad prime can zero out a column and falsely mark a dependent
+    # parameter as locally identifiable without changing rank, so merge per-parameter
+    # flags by intersection (all) across max-rank primes rather than union (any).
+    min_null_dim = min(len(r[2]) for r in results_by_prime)
+    max_rank_results = [r for r in results_by_prime if len(r[2]) == min_null_dim]
     merged = {}
     for pname in ode_sys.parameter_names:
-        merged[pname] = any(r[0][pname] for r in results_by_prime)
-    best = min(results_by_prime, key=lambda r: len(r[2]))
+        merged[pname] = all(r[0][pname] for r in max_rank_results)
+    best = next(
+        (r for r in max_rank_results if r[0] == merged),
+        max_rank_results[0],
+    )
     return merged, best[1], best[2], best[3], best[4], best[5]
 
 
@@ -1521,12 +1580,16 @@ def _assess_global_identifiability(
         if not local_flags[p]:
             classifications[p] = NON_IDENTIFIABLE
 
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 10.0
 
     def _inconclusive_or_non_id_fallback(
         cur_coeffs: list[sp.Expr],
     ) -> tuple[dict[str, str], list[sp.Expr], str, list[dict[sp.Symbol, sp.Expr]]]:
-        if not local_params:
+        n_unknowns = len(unknown_ic_indices) + len(ode_sys.parameters)
+        # Only declare "exact" when no parameter is locally identifiable AND the
+        # identifiability matrix has zero rank (so no identifiable combinations exist).
+        # Otherwise, parameter combinations were not globally verified -> inconclusive.
+        if not local_params and len(nullspace_mod) == n_unknowns:
             return classifications, cur_coeffs, "exact", []
         for p in local_params:
             classifications[p] = LOCALLY_IDENTIFIABLE
@@ -1535,36 +1598,184 @@ def _assess_global_identifiability(
     # Limit symbolic Lie derivative order for tractability
     n_states = len(ode_sys.states)
     max_states = 6 if local_params else 5
-    max_k = 6 if local_params else 5
+    max_k = min(20, max(8, k_eff + 3)) if local_params else 5
     if n_states > max_states or k_eff > max_k:
         return _inconclusive_or_non_id_fallback([])
 
-    try:
-        taylor_order = min(k_eff + 1, max_k)
-        coeffs, x0_syms = _symbolic_taylor_outputs(
-            ode_sys,
-            unknown_ic_indices,
-            taylor_order,
-            max_ops=1200 if local_params else 800,
-            deadline=deadline,
-        )
-    except Exception:
-        return _inconclusive_or_non_id_fallback([])
+    param_by_name = {p.name: p for p in ode_sys.parameters}
 
-    all_unk_syms = list(x0_syms) + list(ode_sys.parameters)
+    # Candidate generic rational point seeds (numerator offset, denominator) so we
+    # can avoid singular/branch fibers where the Jacobian at z* is rank-deficient.
+    point_seeds = [
+        (3, 2),
+        (5, 3),
+        (7, 2),
+        (11, 3),
+        (13, 5),
+        (17, 7),
+    ]
 
-    # Choose a generic small rational point z* with distinct odd primes so no two unknowns collide
-    z_star: dict[sp.Symbol, sp.Rational] = {}
-    prime_val = 3
-    for sym in all_unk_syms:
-        z_star[sym] = sp.Rational(prime_val, 2)
-        prime_val = int(sp.nextprime(prime_val))
+    def _build_z_star(
+        syms: list[sp.Symbol], start_prime: int, denom: int
+    ) -> dict[sp.Symbol, sp.Rational]:
+        pts: dict[sp.Symbol, sp.Rational] = {}
+        pv = start_prime
+        for sym in syms:
+            pts[sym] = sp.Rational(pv, denom)
+            pv = int(sp.nextprime(pv))
+        return pts
+
+    def _build_fiber_system(
+        coeffs: list[sp.Expr],
+        all_unk_syms: list[sp.Symbol],
+        free_indices: set[int],
+        active_syms: list[sp.Symbol],
+        z_star: dict[sp.Symbol, sp.Rational],
+    ) -> Optional[tuple[list[sp.Expr], list[sp.Expr], dict[sp.Symbol, sp.Rational]]]:
+        fixed_trbasis_subs = {
+            all_unk_syms[c]: z_star[all_unk_syms[c]] for c in free_indices
+        }
+        poly_eqs: list[sp.Expr] = []
+        denoms: list[sp.Expr] = []
+        total_poly_ops = 0
+        for c_expr in coeffs:
+            if time.monotonic() > deadline:
+                return None
+            c_sub = sp.cancel(c_expr.subs(fixed_trbasis_subs))
+            if not c_sub.free_symbols:
+                continue
+            num, den = sp.fraction(c_sub)
+            den_val = den.subs(z_star)
+            if den_val == 0:
+                return None
+            target_val = sp.cancel(num.subs(z_star) / den_val)
+            eq = sp.expand(num - target_val * den)
+            if eq != 0:
+                total_poly_ops += int(sp.count_ops(eq))
+                if total_poly_ops > 1200:
+                    return None
+                poly_eqs.append(eq)
+                if den.free_symbols:
+                    denoms.append(den)
+        if not poly_eqs:
+            return None
+        # Verify z* is a regular (non-singular) point of the fiber: the Jacobian
+        # of poly_eqs w.r.t. active_syms evaluated at z* must have full column rank.
+        try:
+            jac_at_z = sp.Matrix(poly_eqs).jacobian(active_syms).subs(z_star)
+            if jac_at_z.rank() < len(active_syms):
+                return None
+        except Exception:
+            return None
+        return poly_eqs, denoms, fixed_trbasis_subs
+
+    def _certify_fiber_degrees(
+        poly_eqs: list[sp.Expr],
+        denoms: list[sp.Expr],
+        active_syms: list[sp.Symbol],
+        z_star: dict[sp.Symbol, sp.Rational],
+        target_syms: list[sp.Symbol],
+    ) -> Optional[dict[sp.Symbol, int]]:
+        """Certify exact square-free elimination degree over QQ for each target_sym.
+
+        Returns {sym: sqf_degree} if the saturated ideal is certified 0-dimensional
+        and contains z*, or None if algebra exceeds budget or is not 0-dimensional.
+        """
+        if time.monotonic() > deadline:
+            return None
+        # Fast exact univariate case with no denominators
+        if len(active_syms) == 1 and not denoms:
+            sym = active_syms[0]
+            try:
+                polys = [sp.Poly(eq, sym, domain="QQ") for eq in poly_eqs]
+                g = polys[0]
+                for poly in polys[1:]:
+                    g = sp.gcd(g, poly)
+                if g.degree() < 1:
+                    return None
+                sqf = sp.Poly(sp.sqf_part(g.as_expr()), sym, domain="QQ")
+                if sqf.eval(z_star[sym]) != 0:
+                    return None
+                return {s: int(sqf.degree()) for s in target_syms if s == sym}
+            except Exception:
+                return None
+
+        # Multivariate or rational (with denominators): saturate denominators via
+        # Rabinowitsch trick and compute reduced lex Gröbner basis over QQ.
+        unique_denoms: list[sp.Expr] = []
+        seen_d: set[str] = set()
+        for d in denoms:
+            ds = str(sp.expand(d))
+            if ds not in seen_d:
+                seen_d.add(ds)
+                unique_denoms.append(sp.expand(d))
+        sat_vars = [sp.Symbol(f"_bng3_sat_{i}") for i in range(len(unique_denoms))]
+        sat_eqs = list(poly_eqs) + [
+            sp.expand(w * d - 1) for w, d in zip(sat_vars, unique_denoms)
+        ]
+
+        def _check_order(ordered_active: list[sp.Symbol]):
+            if time.monotonic() > deadline:
+                return None
+            order_vars = sat_vars + ordered_active
+            try:
+                gb = sp.groebner(sat_eqs, *order_vars, order="lex", domain="QQ")
+            except Exception:
+                return None
+            if list(gb) == [sp.Integer(1)] or not gb.is_zero_dimensional:
+                return None
+            return gb
+
+        gb0 = _check_order(active_syms)
+        if gb0 is None:
+            return None
+
+        # Fast path: if every active_sym has a linear generator (v - z*[v]) in gb0,
+        # the entire fiber is certified to be the singleton {z*}.
+        sat_set = set(sat_vars)
+        active_polys = [
+            p for p in gb0.polys if not (set(p.as_expr().free_symbols) & sat_set)
+        ]
+        all_linear_unique = True
+        for sym in active_syms:
+            expected_lin = sp.expand(sym - z_star[sym])
+            if not any(
+                sp.expand(p.as_expr() - expected_lin) == 0 for p in active_polys
+            ):
+                all_linear_unique = False
+                break
+        if all_linear_unique:
+            return {s: 1 for s in target_syms}
+
+        # General 0-dimensional case: get elimination polynomial for each target_sym
+        degrees: dict[sp.Symbol, int] = {}
+        for sym in target_syms:
+            if sym not in active_syms:
+                degrees[sym] = 1
+                continue
+            if sym == active_syms[-1]:
+                gb_s = gb0
+            else:
+                reordered = [v for v in active_syms if v != sym] + [sym]
+                gb_s = _check_order(reordered)
+                if gb_s is None:
+                    return None
+            # Last polynomial in lex basis depends solely on sym
+            elim_expr = gb_s.polys[-1].as_expr()
+            if elim_expr.free_symbols - {sym}:
+                return None
+            try:
+                sqf = sp.Poly(sp.sqf_part(elim_expr), sym, domain="QQ")
+                if sqf.eval(z_star[sym]) != 0:
+                    return None
+                degrees[sym] = int(sqf.degree())
+            except Exception:
+                return None
+        return degrees
 
     # Identify transcendence basis (free columns in nullspace) to fix to z* so system is 0-dimensional
-    # Each nullspace basis vector has a unique free column where it equals 1 and all others are 0.
     free_indices: set[int] = set()
     for vec in nullspace_mod:
-        # Find the column that is 1 in this vector and 0 in all other nullspace vectors
         for c in range(len(vec)):
             if vec[c] == 1 and all(
                 other[c] == 0 for other in nullspace_mod if other is not vec
@@ -1572,88 +1783,148 @@ def _assess_global_identifiability(
                 free_indices.add(c)
                 break
 
-    fixed_trbasis_subs = {
-        all_unk_syms[c]: z_star[all_unk_syms[c]] for c in free_indices
-    }
-    active_syms = [s for idx, s in enumerate(all_unk_syms) if idx not in free_indices]
+    # Start with enough Taylor order beyond k_eff so discrete symmetry branches
+    # broken at higher derivatives are resolved.
+    initial_order = min(max(k_eff + 2, 4), max_k)
+    orders_to_try = [initial_order]
+    cur_ord = initial_order
+    while cur_ord < max_k:
+        cur_ord = min(max_k, cur_ord + 2)
+        orders_to_try.append(cur_ord)
 
-    # Build polynomial equations N(z) - c(z*) * D(z) = 0
-    poly_eqs: list[sp.Expr] = []
-    denoms: list[sp.Expr] = []
-    total_poly_ops = 0
-    for c_expr in coeffs:
+    last_coeffs: list[sp.Expr] = []
+    last_degrees: Optional[dict[sp.Symbol, int]] = None
+    last_poly_eqs: list[sp.Expr] = []
+    last_denoms: list[sp.Expr] = []
+    last_active_syms: list[sp.Symbol] = []
+    last_fixed_subs: dict[sp.Symbol, sp.Rational] = {}
+    last_z_star: dict[sp.Symbol, sp.Rational] = {}
+    target_param_syms = [param_by_name[pname] for pname in local_params]
+
+    for taylor_order in orders_to_try:
         if time.monotonic() > deadline:
+            break
+        try:
+            coeffs, x0_syms = _symbolic_taylor_outputs(
+                ode_sys,
+                unknown_ic_indices,
+                taylor_order,
+                max_ops=1500 if local_params else 800,
+                deadline=deadline,
+            )
+        except Exception:
+            break
+        last_coeffs = coeffs
+        all_unk_syms = list(x0_syms) + list(ode_sys.parameters)
+        active_syms = [
+            s for idx, s in enumerate(all_unk_syms) if idx not in free_indices
+        ]
+        if not active_syms or len(active_syms) > 10:
             return _inconclusive_or_non_id_fallback(coeffs)
-        c_sub = sp.cancel(c_expr.subs(fixed_trbasis_subs))
-        if not c_sub.free_symbols:
-            continue
-        num, den = sp.fraction(c_sub)
-        den_val = den.subs(z_star)
-        if den_val == 0:
-            continue
-        target_val = sp.cancel(num.subs(z_star) / den_val)
-        eq = sp.expand(num - target_val * den)
-        if eq != 0:
-            total_poly_ops += int(sp.count_ops(eq))
-            if total_poly_ops > 800:
-                return _inconclusive_or_non_id_fallback(coeffs)
-            poly_eqs.append(eq)
-            if den.free_symbols:
-                denoms.append(den)
 
-    if not poly_eqs or not active_syms or len(active_syms) > 10:
-        return _inconclusive_or_non_id_fallback(coeffs)
+        built = None
+        chosen_z_star: dict[sp.Symbol, sp.Rational] = {}
+        for start_p, denom in point_seeds:
+            cand_z = _build_z_star(all_unk_syms, start_p, denom)
+            res_b = _build_fiber_system(
+                coeffs, all_unk_syms, free_indices, active_syms, cand_z
+            )
+            if res_b is not None:
+                built = res_b
+                chosen_z_star = cand_z
+                break
+        if built is None:
+            continue
 
-    # Solve the 0-dimensional polynomial system over Q/C using SymPy
+        poly_eqs, denoms, fixed_trbasis_subs = built
+        degrees = _certify_fiber_degrees(
+            poly_eqs, denoms, active_syms, chosen_z_star, target_param_syms
+        )
+        if degrees is None:
+            continue
+
+        last_degrees = degrees
+        last_poly_eqs = poly_eqs
+        last_denoms = denoms
+        last_active_syms = active_syms
+        last_fixed_subs = fixed_trbasis_subs
+        last_z_star = chosen_z_star
+
+        # If every locally identifiable parameter is already certified degree 1
+        # (unique complex root), verify at a second independent regular fiber to
+        # guard against accidental non-generic fiber collapse, then stop early.
+        if all(degrees.get(s, 0) == 1 for s in target_param_syms):
+            # When local_params is empty (only combinations), also need valid_sols
+            if local_params:
+                second_ok = False
+                for start_p, denom in point_seeds:
+                    cand_z2 = _build_z_star(all_unk_syms, start_p, denom)
+                    if cand_z2 == chosen_z_star:
+                        continue
+                    res_b2 = _build_fiber_system(
+                        coeffs, all_unk_syms, free_indices, active_syms, cand_z2
+                    )
+                    if res_b2 is None:
+                        continue
+                    deg2 = _certify_fiber_degrees(
+                        res_b2[0], res_b2[1], active_syms, cand_z2, target_param_syms
+                    )
+                    if deg2 is not None and all(
+                        deg2.get(s, 0) == 1 for s in target_param_syms
+                    ):
+                        second_ok = True
+                    break
+                if second_ok:
+                    break
+            else:
+                break
+
+    if last_degrees is None:
+        return _inconclusive_or_non_id_fallback(last_coeffs)
+
+    # Also attempt sp.solve for valid_sols (used downstream for combination invariance).
+    valid_sols: list[dict[sp.Symbol, sp.Expr]] = []
     try:
-        sols = sp.solve(poly_eqs, active_syms, dict=True)
+        sols = sp.solve(last_poly_eqs, last_active_syms, dict=True)
     except Exception:
         sols = None
-
-    if sols is None:
-        return _inconclusive_or_non_id_fallback(coeffs)
-
-    # Filter out spurious solutions where any denominator vanishes identically.
-    # If any remaining solution is positive-dimensional/parametric, the system is
-    # not 0-dimensional on the valid domain: do NOT drop it and falsely declare
-    # global identifiability; mark inconclusive instead.
-    valid_sols: list[dict[sp.Symbol, sp.Expr]] = []
-    active_sym_set = set(active_syms)
-    for sol in sols:
-        if any(sp.simplify(d.subs(sol)) == 0 for d in denoms):
-            continue
-        if any(
-            isinstance(v, sp.Expr) and bool(v.free_symbols & active_sym_set)
-            for v in sol.values()
-        ):
-            return _inconclusive_or_non_id_fallback(coeffs)
-        valid_sols.append({**fixed_trbasis_subs, **sol})
-
-    if not valid_sols:
-        return _inconclusive_or_non_id_fallback(coeffs)
+    if sols:
+        active_sym_set = set(last_active_syms)
+        for sol in sols:
+            if any(
+                isinstance(v, sp.Expr) and bool(v.free_symbols & active_sym_set)
+                for v in sol.values()
+            ):
+                return _inconclusive_or_non_id_fallback(last_coeffs)
+            if any(sp.simplify(d.subs(sol)) == 0 for d in last_denoms):
+                continue
+            valid_sols.append({**last_fixed_subs, **sol})
+        if valid_sols and last_z_star:
+            has_ground_truth = any(
+                all(
+                    sp.simplify(sol.get(sym, sym) - last_z_star[sym]) == 0
+                    for sym in last_active_syms
+                    if sym in last_z_star
+                )
+                for sol in valid_sols
+            )
+            if not has_ground_truth:
+                return _inconclusive_or_non_id_fallback(last_coeffs)
 
     for pname in local_params:
-        psym = sp.Symbol(pname)
-        distinct_vals: list[sp.Expr] = []
-        unconstrained = False
-        for sol in valid_sols:
-            if psym not in sol:
-                unconstrained = True
-                break
-            val = sp.simplify(sol[psym])
-            if not any(sp.simplify(val - prev) == 0 for prev in distinct_vals):
-                distinct_vals.append(val)
-        if unconstrained or len(distinct_vals) != 1:
-            classifications[pname] = LOCALLY_IDENTIFIABLE
-        elif psym in z_star and sp.simplify(distinct_vals[0] - z_star[psym]) != 0:
-            # Ground-truth generic point missing from solve() output -> do not claim exact
-            for p in local_params:
-                classifications[p] = LOCALLY_IDENTIFIABLE
-            return classifications, coeffs, "inconclusive", []
-        else:
+        psym = param_by_name[pname]
+        deg = last_degrees.get(psym, 0)
+        if deg == 1:
             classifications[pname] = GLOBALLY_IDENTIFIABLE
+        else:
+            classifications[pname] = LOCALLY_IDENTIFIABLE
 
-    return classifications, coeffs, "exact", valid_sols
+    # If no local parameters exist (only combinations), require valid_sols to be
+    # populated before declaring "exact", otherwise return "inconclusive".
+    if not local_params and not valid_sols:
+        return classifications, last_coeffs, "inconclusive", []
+
+    return classifications, last_coeffs, "exact", valid_sols
 
 
 # ---------------------------------------------------------------------------
@@ -1907,6 +2178,28 @@ def _run_structural_identifiability_jl(
     known_initial_conditions: Union[bool, list[str]],
     timeout: Optional[float] = 120.0,
 ) -> StructuralIdentifiabilityResult:
+    # StructuralIdentifiability.jl's `known_ic` assumes generic nonzero,
+    # parameter-independent initial conditions; it cannot represent zero or
+    # parameter-dependent known ICs such as x(0)=0 or x(0)=k.
+    if known_initial_conditions is not False:
+        unknown_ic_indices, _ = _resolve_unknown_ic_indices(
+            ode_sys, known_initial_conditions
+        )
+        unk_set = set(unknown_ic_indices)
+        param_set = set(ode_sys.parameters)
+        for idx, state_sym in enumerate(ode_sys.states):
+            if idx in unk_set:
+                continue
+            ic_expr = ode_sys.initial_conditions.get(state_sym)
+            if ic_expr is None:
+                continue
+            ic_simp = sp.simplify(ic_expr)
+            if ic_simp == 0 or bool(ic_simp.free_symbols & param_set):
+                raise UnsupportedModelError(
+                    f"StructuralIdentifiability.jl does not support non-generic or "
+                    f"parameter-dependent known initial condition {state_sym.name}(0) = {ic_expr}; "
+                    f"use backend='native' for exact known-IC analysis."
+                )
     julia_bin = shutil.which("julia")
     if not julia_bin:
         raise RuntimeError(

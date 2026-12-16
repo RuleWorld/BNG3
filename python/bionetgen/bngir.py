@@ -5630,12 +5630,19 @@ def _count_pattern_embeddings(
     pattern: Mapping[str, Any], species: Mapping[str, Any]
 ) -> int:
     """Count exact injective embeddings of a BNGL pattern into a species graph."""
-    if pattern["species_comp"] and species["species_comp"] != pattern["species_comp"]:
-        return 0
+    sp_comp = species["species_comp"]
     pmols = pattern["molecules"]
     smols = species["molecules"]
     if not pmols or len(pmols) > len(smols):
         return 0
+    if pattern["species_comp"]:
+        eff_sp_comp = sp_comp
+        if not eff_sp_comp and smols:
+            mol_comps = {sm["comp"] for sm in smols}
+            if len(mol_comps) == 1:
+                eff_sp_comp = next(iter(mol_comps))
+        if eff_sp_comp != pattern["species_comp"]:
+            return 0
 
     used_m = [False] * len(smols)
     count = 0
@@ -5712,7 +5719,8 @@ def _count_pattern_embeddings(
                 continue
             if pm["type"] != sm["type"]:
                 continue
-            if pm["comp"] and pm["comp"] != sm["comp"]:
+            sm_comp = sm["comp"] or sp_comp
+            if pm["comp"] and pm["comp"] != sm_comp:
                 continue
             used_m[j] = True
             used_s = [False] * len(sm["sites"])
@@ -5918,11 +5926,16 @@ def _match_observables_exact(
     if any(p is None for p in l_parsed) or any(p is None for p in r_parsed):
         return False, {}
 
+    shared_names = {o.name for o in left_obs} & {o.name for o in right_obs}
     n = len(left_obs)
     adj: list[list[int]] = []
     for i, o_l in enumerate(left_obs):
         edges = []
         for j, o_r in enumerate(right_obs):
+            if (o_l.name in shared_names or o_r.name in shared_names) and (
+                o_l.name != o_r.name
+            ):
+                continue
             if o_l.type == o_r.type and patterns_bijective(l_parsed[i], r_parsed[j]):
                 edges.append(j)
         adj.append(edges)
@@ -6001,8 +6014,20 @@ def _match_observables_by_species_weights(
     if any(sig is None for sig in l_sigs) or any(sig is None for sig in r_sigs):
         return False, {}
 
+    shared_names = {o.name for o in left_obs} & {o.name for o in right_obs}
     n = len(left_obs)
-    adj = [[j for j in range(n) if l_sigs[i] == r_sigs[j]] for i in range(n)]
+    adj = [
+        [
+            j
+            for j in range(n)
+            if l_sigs[i] == r_sigs[j]
+            and not (
+                (left_obs[i].name in shared_names or right_obs[j].name in shared_names)
+                and left_obs[i].name != right_obs[j].name
+            )
+        ]
+        for i in range(n)
+    ]
     match_r = [-1] * n
 
     def dfs(u: int, visited: list[bool]) -> bool:
@@ -6163,6 +6188,27 @@ def _exact_parameter_tables(
             if target:
                 event_targets.add(str(target))
 
+    # Parameters targeted by protocol/model actions (e.g. setParameter,
+    # parameter_scan, bifurcate, setVolume) are runtime interventions and must
+    # NOT be folded into static constants.
+    model_and_protocol_actions = list(getattr(model._model, "actions", [])) + list(
+        getattr(model._model, "protocol_actions", [])
+    )
+    for act in model_and_protocol_actions:
+        act_name = str(getattr(act, "name", "")).lower()
+        act_args = getattr(act, "arguments", None)
+        if act_args is None:
+            act_args = getattr(act, "args", None)
+        if not isinstance(act_args, Mapping):
+            continue
+        if act_name in ("setparameter", "parameter_scan", "bifurcate", "setvolume"):
+            for key in ("target", "parameter", "compartment"):
+                raw_t = act_args.get(key)
+                if raw_t:
+                    cleaned = str(raw_t).strip().strip('"').strip("'")
+                    if cleaned:
+                        event_targets.add(cleaned)
+
     exact_static: dict[str, Fraction] = {}
     remaining = [p for p in model._model.parameters if p.name not in event_targets]
     changed = True
@@ -6192,7 +6238,9 @@ def _exact_parameter_tables(
             continue
         expr_str = param_exprs[p.name]
         refs = _referenced_identifiers(expr_str, combined_lookup)
-        if p.name in event_targets or (refs & dynamic_markers):
+        if p.name in event_targets:
+            dynamic_param_exprs[p.name] = p.name
+        elif refs & dynamic_markers:
             dynamic_param_exprs[p.name] = expr_str
         else:
             all_static[p.name] = Fraction(str(p.value))
@@ -8379,6 +8427,7 @@ def exact_process_equal(
     # unlowered semantics stay conservative) or when protocols differ.
     apply_comp_volume = bool(left_comps or right_comps)
 
+    initial_witness_found = False
     if (
         left_actions == right_actions
         and left_meta == right_meta
@@ -8394,7 +8443,17 @@ def exact_process_equal(
             apply_volume_scaling=apply_comp_volume,
         )
         if initial_witness is not None:
-            return False
+            # Defer returning False when a non-identity species renaming could
+            # still certify isomorphism (e.g. consistent A <-> B swap).
+            if (
+                not volume_rescaling_mode
+                and len(left_model._model.molecule_types) >= 2
+                and len(left_model._model.molecule_types)
+                == len(right_model._model.molecule_types)
+            ):
+                initial_witness_found = True
+            else:
+                return False
 
     # Guard non-normalized execution surfaces before proof search.
     if left_meta != right_meta:
@@ -8551,6 +8610,7 @@ def exact_process_equal(
     type_signatures_l = molecule_type_signatures(left_model)
     type_signatures_r = molecule_type_signatures(right_model)
 
+    identity_falsified = False
     if set(species_l) == set(species_r) and (
         same_comp_structure or volume_rescaling_mode
     ):
@@ -8587,135 +8647,167 @@ def exact_process_equal(
             obs_renaming=obs_map if obs_ok else None,
         )
         if fn_status is False:
-            return False
+            identity_falsified = True
 
-        for sp in species_l:
-            if init_l.get(sp, Fraction(0)) != init_r.get(sp, Fraction(0)):
-                return False
+        if not identity_falsified:
+            for sp in species_l:
+                if init_l.get(sp, Fraction(0)) != init_r.get(sp, Fraction(0)):
+                    identity_falsified = True
+                    break
 
-        # Re-extract left jumps with observable renaming if observables were renamed.
-        eff_jumps_l = jumps_l
-        if obs_ok and any(k != v for k, v in obs_map.items()):
-            eff_jumps_l, _, _, _, _, _ = _extract_jump_hazards(
-                left_model,
-                structural_doc=left_structural,
-                apply_volume_scaling=apply_comp_volume,
-                obs_renaming=obs_map,
-            )
-
-        if set(eff_jumps_l.keys()) != set(jumps_r.keys()):
-            from collections import Counter
-
-            def enabled(key: tuple[Any, ...]) -> bool:
-                need = Counter(key[0])
-                return all(
-                    init_l.get(sp, Fraction(0)) >= count for sp, count in need.items()
+        if not identity_falsified:
+            # Re-extract left jumps with observable renaming if observables were renamed.
+            eff_jumps_l = jumps_l
+            if obs_ok and any(k != v for k, v in obs_map.items()):
+                eff_jumps_l, _, _, _, _, _ = _extract_jump_hazards(
+                    left_model,
+                    structural_doc=left_structural,
+                    apply_volume_scaling=apply_comp_volume,
+                    obs_renaming=obs_map,
                 )
 
-            for key in set(eff_jumps_l) | set(jumps_r):
-                if enabled(key) and _hazard_key(
-                    eff_jumps_l.get(key, ("poly_exp", ()))
-                ) != _hazard_key(jumps_r.get(key, ("poly_exp", ()))):
-                    return False
-            raise EqualityUndecided(
-                "Generated jump tables differ, but no initial-state counterexample was found",
-                {"left_jump_count": len(eff_jumps_l), "right_jump_count": len(jumps_r)},
-            )
-
-        for key in eff_jumps_l:
-            rate_l = eff_jumps_l[key]
-            rate_r = jumps_r[key]
-            if _hazard_key(rate_l) != _hazard_key(rate_r):
+            if set(eff_jumps_l.keys()) != set(jumps_r.keys()):
                 from collections import Counter
 
-                need = Counter(key[0])
-                if all(
-                    init_l.get(sp, Fraction(0)) >= count for sp, count in need.items()
-                ):
-                    if rate_l[0] == "poly_exp" and rate_r[0] == "poly_exp":
-                        return False
-                    if rate_l[0] == "rational" or rate_r[0] == "rational":
-                        init_obs_r = _eval_initial_observables_exact(
-                            right_model, init_r
-                        )
-                        if init_obs_r is not None and obs_ok:
-                            allow_pos_t = not (
-                                getattr(left_model._model, "events", None)
-                                or getattr(right_model._model, "events", None)
-                            )
-                            if (
-                                _rational_rate_counterexample(
-                                    rate_l,
-                                    rate_r,
-                                    init_obs_r,
-                                    allow_positive_time=allow_pos_t,
-                                )
-                                is not None
-                            ):
-                                return False
-                    if _tfun_rate_counterexample(rate_l, rate_r) is not None:
-                        return False
-                raise EqualityUndecided(
-                    "Generated rate coefficients differ without a verified counterexample",
-                    {"jump": key, "left_rate": str(rate_l), "right_rate": str(rate_r)},
-                )
+                def enabled(key: tuple[Any, ...]) -> bool:
+                    need = Counter(key[0])
+                    return all(
+                        init_l.get(sp, Fraction(0)) >= count
+                        for sp, count in need.items()
+                    )
 
-        # If volume rescaling mode was used, require at least one volume-scaled
-        # reaction so unimolecular-only models with mutated compartment volumes
-        # stay undecided rather than silently discarding compartment volume.
-        if volume_rescaling_mode and not (vol_scaled_l and vol_scaled_r):
-            raise EqualityUndecided(
-                "Compartment volumes differ with no volume-scaled reaction to witness rescaling",
-                {"left_compartments": left_comps, "right_compartments": right_comps},
-            )
-
-        # For non-Arrhenius models with energy/barrier patterns, verify
-        # normalized energy/barrier maps agree.
-        if not (has_arrhenius_rules(left_model) and has_arrhenius_rules(right_model)):
-            if left_model._model.energy_patterns or right_model._model.energy_patterns:
-                le = _normalized_energy_map(
-                    left_model, left_structural, id_mol, id_comp, id_state
-                )
-                re_ = _normalized_energy_map(
-                    right_model, right_structural, id_mol, id_comp, id_state
-                )
-                if le is None or re_ is None or not _energy_maps_equal(le, re_):
+                for key in set(eff_jumps_l) | set(jumps_r):
+                    if enabled(key) and _hazard_key(
+                        eff_jumps_l.get(key, ("poly_exp", ()))
+                    ) != _hazard_key(jumps_r.get(key, ("poly_exp", ()))):
+                        identity_falsified = True
+                        break
+                if not identity_falsified:
                     raise EqualityUndecided(
-                        "Energy patterns differ without Arrhenius transition-rate reduction",
+                        "Generated jump tables differ, but no initial-state counterexample was found",
                         {
-                            "left_energy": len(left_model._model.energy_patterns),
-                            "right_energy": len(right_model._model.energy_patterns),
+                            "left_jump_count": len(eff_jumps_l),
+                            "right_jump_count": len(jumps_r),
                         },
                     )
-            if left_structural.get("barrier_patterns") or right_structural.get(
-                "barrier_patterns"
+
+        if not identity_falsified:
+            for key in eff_jumps_l:
+                rate_l = eff_jumps_l[key]
+                rate_r = jumps_r[key]
+                if _hazard_key(rate_l) != _hazard_key(rate_r):
+                    from collections import Counter
+
+                    need = Counter(key[0])
+                    if all(
+                        init_l.get(sp, Fraction(0)) >= count
+                        for sp, count in need.items()
+                    ):
+                        if rate_l[0] == "poly_exp" and rate_r[0] == "poly_exp":
+                            identity_falsified = True
+                            break
+                        if rate_l[0] == "rational" or rate_r[0] == "rational":
+                            init_obs_r = _eval_initial_observables_exact(
+                                right_model, init_r
+                            )
+                            if init_obs_r is not None and obs_ok:
+                                allow_pos_t = not (
+                                    getattr(left_model._model, "events", None)
+                                    or getattr(right_model._model, "events", None)
+                                )
+                                if (
+                                    _rational_rate_counterexample(
+                                        rate_l,
+                                        rate_r,
+                                        init_obs_r,
+                                        allow_positive_time=allow_pos_t,
+                                    )
+                                    is not None
+                                ):
+                                    identity_falsified = True
+                                    break
+                        if _tfun_rate_counterexample(rate_l, rate_r) is not None:
+                            identity_falsified = True
+                            break
+                    if not identity_falsified:
+                        raise EqualityUndecided(
+                            "Generated rate coefficients differ without a verified counterexample",
+                            {
+                                "jump": key,
+                                "left_rate": str(rate_l),
+                                "right_rate": str(rate_r),
+                            },
+                        )
+
+        if not identity_falsified:
+            # If volume rescaling mode was used, require at least one volume-scaled
+            # reaction so unimolecular-only models with mutated compartment volumes
+            # stay undecided rather than silently discarding compartment volume.
+            if volume_rescaling_mode and not (vol_scaled_l and vol_scaled_r):
+                raise EqualityUndecided(
+                    "Compartment volumes differ with no volume-scaled reaction to witness rescaling",
+                    {
+                        "left_compartments": left_comps,
+                        "right_compartments": right_comps,
+                    },
+                )
+
+            # For non-Arrhenius models with energy/barrier patterns, verify
+            # normalized energy/barrier maps agree.
+            if not (
+                has_arrhenius_rules(left_model) and has_arrhenius_rules(right_model)
             ):
-                lb = _normalized_barrier_map(
-                    left_model, left_structural, id_mol, id_comp, id_state
-                )
-                rb = _normalized_barrier_map(
-                    right_model, right_structural, id_mol, id_comp, id_state
-                )
-                if lb is None or rb is None or lb != rb:
-                    raise EqualityUndecided(
-                        "Barrier patterns differ without Arrhenius transition-rate reduction",
-                        {},
+                if (
+                    left_model._model.energy_patterns
+                    or right_model._model.energy_patterns
+                ):
+                    le = _normalized_energy_map(
+                        left_model, left_structural, id_mol, id_comp, id_state
                     )
+                    re_ = _normalized_energy_map(
+                        right_model, right_structural, id_mol, id_comp, id_state
+                    )
+                    if le is None or re_ is None or not _energy_maps_equal(le, re_):
+                        raise EqualityUndecided(
+                            "Energy patterns differ without Arrhenius transition-rate reduction",
+                            {
+                                "left_energy": len(left_model._model.energy_patterns),
+                                "right_energy": len(right_model._model.energy_patterns),
+                            },
+                        )
+                if left_structural.get("barrier_patterns") or right_structural.get(
+                    "barrier_patterns"
+                ):
+                    lb = _normalized_barrier_map(
+                        left_model, left_structural, id_mol, id_comp, id_state
+                    )
+                    rb = _normalized_barrier_map(
+                        right_model, right_structural, id_mol, id_comp, id_state
+                    )
+                    if lb is None or rb is None or lb != rb:
+                        raise EqualityUndecided(
+                            "Barrier patterns differ without Arrhenius transition-rate reduction",
+                            {},
+                        )
 
-        if not obs_ok:
+            if not obs_ok:
+                identity_falsified = True
+            elif fn_status is not True:
+                raise EqualityUndecided(
+                    "Function interpretations differ and have no verified equivalence certificate",
+                    fn_info,
+                )
+            else:
+                return True
+
+        if identity_falsified and volume_rescaling_mode:
             return False
-
-        if fn_status is not True:
-            raise EqualityUndecided(
-                "Function interpretations differ and have no verified equivalence certificate",
-                fn_info,
-            )
-
-        return True
 
     # General hierarchical renaming search (molecule types, sites, states,
     # bond labels, and disjoint compartment names).
     if len(species_l) != len(species_r) or len(jumps_l) != len(jumps_r):
+        if initial_witness_found or identity_falsified:
+            return False
         raise EqualityUndecided(
             "Generated networks differ without a verified reachable counterexample",
             {"left_species": len(species_l), "right_species": len(species_r)},
@@ -8899,9 +8991,13 @@ def exact_process_equal(
                 return True
 
     if (
-        transition_mapping_with_initial_mismatch
-        and not undecided_candidate_seen
-        and not sig_truncated
+        (
+            transition_mapping_with_initial_mismatch
+            and not undecided_candidate_seen
+            and not sig_truncated
+        )
+        or identity_falsified
+        or initial_witness_found
     ):
         return False
 

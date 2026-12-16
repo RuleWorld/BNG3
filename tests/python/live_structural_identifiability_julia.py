@@ -82,11 +82,15 @@ end model
         path.write_text(bngl, encoding="utf-8")
         model = bionetgen.load(path)
         nat = model.structural_identifiability(
-            outputs=["C_obs"], parameters=["k1", "volC"], backend="native"
+            outputs=["C_obs"],
+            parameters=["k1", "volC"],
+            known_initial_conditions=False,
+            backend="native",
         )
         jl = model.structural_identifiability(
             outputs=["C_obs"],
             parameters=["k1", "volC"],
+            known_initial_conditions=False,
             backend="structural_identifiability_jl",
         )
         assert nat.classifications == jl.classifications

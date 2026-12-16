@@ -1588,6 +1588,29 @@ def parse_crnt_lean_analysis(
         for siphon in siphon_indices
     )
 
+    def _strict_bool(field_name: str, *, default: Optional[bool] = None) -> bool:
+        if field_name not in raw_json:
+            if default is not None:
+                return default
+            raise ValueError(
+                f"crnt-lean Analysis missing required field {field_name!r}"
+            )
+        val = raw_json[field_name]
+        if not isinstance(val, bool):
+            raise ValueError(
+                f"crnt-lean Analysis {field_name} must be a JSON boolean, got {val!r}"
+            )
+        return val
+
+    has_included_constant_species = payload.projection.include_constant_species and any(
+        bngl_species_by_idx[idx].is_constant
+        for idx in payload.projection.crnt_to_bngl_species
+        if idx in bngl_species_by_idx
+    )
+    dynamical_claims_valid = (
+        payload.eligibility.dynamical_claims_valid and not has_included_constant_species
+    )
+
     return CRNTAnalysisResult(
         version=int(version),
         deficiency=int(raw_json["deficiency"]),
@@ -1599,23 +1622,25 @@ def parse_crnt_lean_analysis(
         num_terminal_slc=int(raw_json["numTerminalSLC"]),
         stoich_rank=int(raw_json["stoichRank"]),
         conservation_law_dim=int(raw_json["conservationLawDim"]),
-        weakly_reversible=bool(raw_json["weaklyReversible"]),
-        has_siphon=bool(raw_json["hasSiphon"]),
+        weakly_reversible=_strict_bool("weaklyReversible"),
+        has_siphon=_strict_bool("hasSiphon"),
         minimal_siphons=siphon_indices,
-        has_critical_siphon=bool(raw_json.get("hasCriticalSiphon", False)),
-        persistence_structural=bool(raw_json.get("persistenceStructural", False)),
-        persistence_certified=bool(raw_json.get("persistenceCertified", False)),
-        persistence_single_linkage=bool(
-            raw_json.get("persistenceSingleLinkage", False)
+        has_critical_siphon=_strict_bool("hasCriticalSiphon", default=False),
+        persistence_structural=_strict_bool("persistenceStructural", default=False),
+        persistence_certified=_strict_bool("persistenceCertified", default=False),
+        persistence_single_linkage=_strict_bool(
+            "persistenceSingleLinkage", default=False
         ),
-        deficiency_one_conditions=bool(raw_json.get("deficiencyOneConditions", False)),
-        no_positive_periodic_orbit_certified=bool(
-            raw_json.get("noPositivePeriodicOrbitCertified", False)
+        deficiency_one_conditions=_strict_bool(
+            "deficiencyOneConditions", default=False
         ),
-        stoich_rank_two=bool(raw_json.get("stoichRankTwo", False)),
+        no_positive_periodic_orbit_certified=_strict_bool(
+            "noPositivePeriodicOrbitCertified", default=False
+        ),
+        stoich_rank_two=_strict_bool("stoichRankTwo", default=False),
         acr_species=acr_indices,
-        sr_sign_consistent=bool(raw_json.get("srSignConsistent", False)),
-        sr_p_matrix_point_indep=bool(raw_json.get("srPMatrixPointIndep", False)),
+        sr_sign_consistent=_strict_bool("srSignConsistent", default=False),
+        sr_p_matrix_point_indep=_strict_bool("srPMatrixPointIndep", default=False),
         num_diagonal_drive_species=int(raw_json.get("numDiagonalDriveSpecies", 0)),
         gershgorin_stability_margin=_optional_rational_float(
             raw_json.get("gershgorinStabilityMargin"), "gershgorinStabilityMargin"
@@ -1631,7 +1656,7 @@ def parse_crnt_lean_analysis(
         minimal_siphon_bngl_species=siphon_bngl,
         projection=payload.projection,
         eligibility=payload.eligibility,
-        dynamical_claims_valid=payload.eligibility.dynamical_claims_valid,
+        dynamical_claims_valid=dynamical_claims_valid,
         provenance_digest=payload.provenance_digest,
         crnt_lean_revision=crnt_lean_revision,
         raw=dict(raw_json),
@@ -1929,21 +1954,29 @@ def build_crnt_simulation_advisory(
         result.dynamical_claims_valid
         and (wr_persistent or result.persistence_certified)
     )
+    prov_by_idx = {sp.species_index: sp for sp in model.crn_provenance.species}
+    has_included_const = result.projection.include_constant_species and any(
+        prov_by_idx[idx].is_constant
+        for idx in result.projection.crnt_to_bngl_species
+        if idx in prov_by_idx
+    )
     monostable = bool(
         result.dynamical_claims_valid
+        and not has_included_const
         and (
             (result.deficiency == 0 and result.weakly_reversible)
             or (result.sr_p_matrix_point_indep and result.conservation_law_dim == 0)
         )
     )
-    multistationarity_needed = bool(result.deficiency >= 1 and not monostable)
+    multistationarity_needed = bool(
+        (result.deficiency >= 1 or has_included_const) and not monostable
+    )
     non_osc = bool(
         result.dynamical_claims_valid and result.no_positive_periodic_orbit_certified
     )
 
     high_copy: List[str] = []
     low_copy: List[str] = []
-    prov_by_idx = {sp.species_index: sp for sp in model.crn_provenance.species}
     for bngl_idx in result.projection.crnt_to_bngl_species:
         sp_prov = prov_by_idx.get(bngl_idx)
         if sp_prov is None:
@@ -1954,6 +1987,15 @@ def build_crnt_simulation_advisory(
             low_copy.append(sp_prov.canonical_name)
 
     notes: List[str] = []
+    if result.projection.include_constant_species and any(
+        prov_by_idx[idx].is_constant
+        for idx in result.projection.crnt_to_bngl_species
+        if idx in prov_by_idx
+    ):
+        notes.append(
+            "Constant/chemostatted species were retained in the closed-system CRN graph; "
+            "dynamical claims do not certify the open chemostatted ODE dynamics."
+        )
     if bounded_and_persistent:
         notes.append(
             "Unconditionally bounded and persistent for positive starts "
@@ -1971,9 +2013,13 @@ def build_crnt_simulation_advisory(
         notes.append(
             "Structurally monostable within each positive stoichiometric compatibility class."
         )
-    elif multistationarity_needed:
+    elif multistationarity_needed or (
+        not monostable
+        and not result.dynamical_claims_valid
+        and result.projection.include_constant_species
+    ):
         notes.append(
-            "Deficiency >= 1 without structural monostability proof; screen for multistationarity."
+            "Deficiency >= 1 or uncertified open-system projection; screen for multistationarity."
         )
     if non_osc:
         notes.append(
@@ -1991,6 +2037,12 @@ def build_crnt_simulation_advisory(
         notes.append(
             f"Low-copy regime (all initialized species < {copy_number_threshold:g}): "
             "prefer discrete stochastic simulation."
+        )
+    elif not high_copy and not low_copy:
+        backends = ("ssa", "ode")
+        notes.append(
+            "All projected species have zero initial copy number; copy-number regime "
+            "cannot be assumed high-copy without inspecting steady-state counts."
         )
     else:
         backends = ("ode",)
