@@ -7,8 +7,9 @@ set -euo pipefail
 # Environment overrides:
 #   OUT_DIR            Build root (default: out/hosted-wasm)
 #   DIST_DIR           Artifact bundle output dir (default: ${OUT_DIR}/dist)
-#   BUILD_FINITE=1|0   Build bng3_finite if host_finite.cpp exists (default: 1)
-#   BUILD_NF=1|0       Build bng3_nf if host_nf.cpp exists (default: 1)
+#   BUILD_FINITE=1|0       Build bng3_finite if host_finite.cpp exists (default: 1)
+#   BUILD_NF=1|0           Build bng3_nf if host_nf.cpp exists (default: 1)
+#   BUILD_INTERCHANGE=1|0  Build bng3_interchange if host_interchange.cpp exists (default: 1)
 #   CMAKE_EXTRA_ARGS   Additional CMake args (e.g., cached FetchContent dirs)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -16,6 +17,7 @@ OUT_DIR="${OUT_DIR:-${ROOT_DIR}/out/hosted-wasm}"
 DIST_DIR="${DIST_DIR:-${OUT_DIR}/dist}"
 BUILD_FINITE="${BUILD_FINITE:-1}"
 BUILD_NF="${BUILD_NF:-1}"
+BUILD_INTERCHANGE="${BUILD_INTERCHANGE:-1}"
 
 EXTRA_ARGS=()
 if [[ -n "${CMAKE_EXTRA_ARGS:-}" ]]; then
@@ -71,6 +73,15 @@ if [[ "${BUILD_NF}" == "1" ]] && [[ -f "${ROOT_DIR}/cpp/host/host_nf.cpp" ]]; th
   cp "${OUT_DIR}/wasm/cpp/host/bng3_nf.wasm" "${DIST_DIR}/bng3_nf.wasm"
   MANIFEST_ARGS+=(--nf "${DIST_DIR}/bng3_nf.mjs")
   SMOKE_ARGS+=(--nf "${DIST_DIR}/bng3_nf.mjs")
+fi
+
+if [[ "${BUILD_INTERCHANGE}" == "1" ]] && [[ -f "${ROOT_DIR}/cpp/host/host_interchange.cpp" ]]; then
+  echo "=== [WASM] Building bng3_interchange ==="
+  cmake --build "${OUT_DIR}/wasm" --target bng3_interchange
+  cp "${OUT_DIR}/wasm/cpp/host/bng3_interchange.mjs" "${DIST_DIR}/bng3_interchange.mjs"
+  cp "${OUT_DIR}/wasm/cpp/host/bng3_interchange.wasm" "${DIST_DIR}/bng3_interchange.wasm"
+  MANIFEST_ARGS+=(--interchange "${DIST_DIR}/bng3_interchange.mjs")
+  SMOKE_ARGS+=(--interchange "${DIST_DIR}/bng3_interchange.mjs")
 fi
 
 node "${ROOT_DIR}/scripts/wasm/generate_manifest.mjs" \

@@ -6,6 +6,7 @@
  *   node scripts/wasm/generate_manifest.mjs \
  *     [--finite <path/to/bng3_finite.mjs>] \
  *     [--nf <path/to/bng3_nf.mjs>] \
+ *     [--interchange <path/to/bng3_interchange.mjs>] \
  *     --out <path/to/bng3-wasm-manifest.json>
  */
 import assert from "node:assert/strict";
@@ -25,6 +26,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--nf" && i + 1 < argv.length) out.nf = path.resolve(argv[++i]);
     else if (a === "--finite" && i + 1 < argv.length) out.finite = path.resolve(argv[++i]);
+    else if (a === "--interchange" && i + 1 < argv.length) out.interchange = path.resolve(argv[++i]);
     else if (a === "--out" && i + 1 < argv.length) out.out = path.resolve(argv[++i]);
     else if (a === "--emcc-version" && i + 1 < argv.length) out.emccVersion = argv[++i];
     else if (a === "--commit" && i + 1 < argv.length) out.commit = argv[++i];
@@ -86,9 +88,9 @@ function digestPair(mjsPath) {
 }
 
 const args = parseArgs(process.argv.slice(2));
-if (!args.out || (!args.nf && !args.finite)) {
+if (!args.out || (!args.nf && !args.finite && !args.interchange)) {
   console.error(
-    "Usage: generate_manifest.mjs [--finite <bng3_finite.mjs>] [--nf <bng3_nf.mjs>] --out <bng3-wasm-manifest.json>"
+    "Usage: generate_manifest.mjs [--finite <bng3_finite.mjs>] [--nf <bng3_nf.mjs>] [--interchange <bng3_interchange.mjs>] --out <bng3-wasm-manifest.json>"
   );
   process.exit(2);
 }
@@ -128,6 +130,17 @@ if (args.nf) {
     capabilities: ["hello", "nf_run"],
     initial_memory: 33554432,
     maximum_memory: 536870912,
+  };
+}
+
+if (args.interchange) {
+  const d = digestPair(args.interchange);
+  modules.bng3_interchange = {
+    js: d.js,
+    wasm: d.wasm,
+    capabilities: ["hello", "sbml_to_bngl", "bngl_to_export", "analyze"],
+    initial_memory: 33554432,
+    maximum_memory: 268435456,
   };
 }
 

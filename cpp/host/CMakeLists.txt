@@ -122,3 +122,43 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_nf.cpp")
         )
     endif()
 endif()
+
+# =============================================================================
+# bng3_interchange (ABI v1 SBML/SED-ML/OMEX/XPP interchange + analyzers WASM)
+# =============================================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_interchange.cpp")
+    add_library(bng3_interchange_lib STATIC
+        host_interchange.cpp
+    )
+    target_include_directories(bng3_interchange_lib PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/cpp
+    )
+    if(BNG3_BUILD_HOSTED)
+        target_link_libraries(bng3_interchange_lib PUBLIC
+            bng_interchange_hosted_core
+        )
+    else()
+        target_link_libraries(bng3_interchange_lib PUBLIC
+            bng_analysis
+            bng_engine
+        )
+    endif()
+    target_compile_definitions(bng3_interchange_lib PRIVATE
+        BNG3_VERSION_STRING="${BNG3_VERSION_STRING}"
+        BNG3_GIT_COMMIT="${BNG3_GIT_COMMIT}"
+    )
+
+    if(EMSCRIPTEN)
+        add_executable(bng3_interchange
+            host_wasm_entry.cpp
+        )
+        target_link_libraries(bng3_interchange PRIVATE
+            bng3_interchange_lib
+        )
+        bng3_configure_wasm_executable(bng3_interchange
+            INITIAL_MEMORY 33554432
+            MAXIMUM_MEMORY 268435456
+        )
+    endif()
+endif()

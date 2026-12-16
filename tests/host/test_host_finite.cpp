@@ -198,6 +198,25 @@ TEST_CASE("bng3_finite parameter_scan 1D/2D, steady_state, eval_observable, and 
     REQUIRE(eval.json.find("\"matching_species_count\":1") != std::string::npos);
     REQUIRE(eval.json.find("\"matching_species_indices\":[0]") != std::string::npos);
 
+    // Text exports (.net + JSON graphs)
+    auto netExp = client.call(
+        std::string("{\"op\":\"session_export_text\",\"session_handle\":") +
+        std::to_string(sh) + ",\"format\":\"net\"}");
+    REQUIRE(netExp.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(netExp.json.find("begin reactions") != std::string::npos);
+
+    for (const char* gfmt : {"contactmap", "regulatory", "rinf", "reaction_network", "process"}) {
+        auto gExp = client.call(
+            std::string("{\"op\":\"session_export_text\",\"session_handle\":") +
+            std::to_string(sh) + ",\"format\":\"" + gfmt + "\",\"output_format\":\"json\"}");
+        INFO("graph format=" << gfmt << " json=" << gExp.json);
+        REQUIRE(gExp.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(gExp.rawBuffers.size() == 1);
+        const std::string gText(gExp.rawBuffers[0].begin(), gExp.rawBuffers[0].end());
+        REQUIRE(!gText.empty());
+        REQUIRE(gText.front() == '{');
+    }
+
     client.releaseSession(sh);
 
     // Fail-closed file-backed TFUN

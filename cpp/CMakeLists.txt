@@ -225,6 +225,38 @@ if(BNG3_BUILD_HOSTED)
         target_compile_options(nfsim_hosted_core PRIVATE -Wno-deprecated-declarations)
     endif()
     bng3_apply_hosted_compile_flags(nfsim_hosted_core)
+
+    # =========================================================================
+    # bng_interchange_hosted_core (SBML/SED-ML/OMEX/XPP interchange + analyzers)
+    # =========================================================================
+    add_library(bng_interchange_hosted_core STATIC
+        io/SbmlReader.cpp
+        io/SbmlUnitWriter.cpp
+        io/ResolvedExpressionMathML.cpp
+        io/EnergyExportGuard.cpp
+        io/SbmlWriter.cpp
+        io/SbmlMultiWriter.cpp
+        io/SedmlWriter.cpp
+        io/OmexManifestWriter.cpp
+        io/XppOdeWriter.cpp
+        analysis/DenseLinAlg.cpp
+        analysis/CrntAnalyzer.cpp
+        analysis/FimAnalyzer.cpp
+        analysis/FluxAnalyzer.cpp
+        analysis/BifurcationAnalyzer.cpp
+        analysis/NetworkMetrics.cpp
+        analysis/LnaAnalyzer.cpp
+        analysis/NcaAnalyzer.cpp
+        analysis/ParameterEstimation.cpp
+    )
+    target_include_directories(bng_interchange_hosted_core PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(bng_interchange_hosted_core PUBLIC
+        bng_hosted_core
+        bng_tinyxml
+    )
+    bng3_apply_hosted_compile_flags(bng_interchange_hosted_core)
 endif()
 
 if(BNG3_BUILD_HOSTED OR BUILD_TESTS)
