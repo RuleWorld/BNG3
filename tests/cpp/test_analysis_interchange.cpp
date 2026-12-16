@@ -426,6 +426,56 @@ TEST_CASE("DenseLinAlg verifies RREF, SVD, Francis QR complex eigen, and Bartels
         }
     }
     CHECK(std::sqrt(resSq) < 1e-10);
+
+    // Zero matrix edge cases (2x2 and 3x3): must deflate cleanly without NaN
+    {
+        const bng::analysis::DenseMatrix Z2(2, 2, 0.0);
+        const auto schur2 = bng::analysis::DenseLinAlg::francisQrSchur(Z2);
+        REQUIRE(schur2.eigenvalues.size() == 2);
+        for (const auto& ev : schur2.eigenvalues) {
+            CHECK(std::isfinite(ev.real()));
+            CHECK(std::isfinite(ev.imag()));
+            CHECK(ev.real() == Approx(0.0).margin(1e-12));
+            CHECK(ev.imag() == Approx(0.0).margin(1e-12));
+        }
+
+        const bng::analysis::DenseMatrix Z3(3, 3, 0.0);
+        const auto schur3 = bng::analysis::DenseLinAlg::francisQrSchur(Z3);
+        REQUIRE(schur3.eigenvalues.size() == 3);
+        for (const auto& ev : schur3.eigenvalues) {
+            CHECK(std::isfinite(ev.real()));
+            CHECK(std::isfinite(ev.imag()));
+            CHECK(ev.real() == Approx(0.0).margin(1e-12));
+            CHECK(ev.imag() == Approx(0.0).margin(1e-12));
+        }
+
+        // LnaAnalyzer on 3-species 2-reaction zero-flux model (2x2 reducedJacobian == 0):
+        // previously caused Francis QR NaN; now cleanly identifies singular zero Jacobian
+        auto [zModel, zNet] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k0 0.0
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 5
+  B() 7
+  C() 2
+end seed species
+begin reaction rules
+  R0: A() -> B() k0
+  R1: B() -> C() k0
+end reaction rules
+end model
+)bngl");
+        CHECK_THROWS_AS(
+            bng::analysis::LnaAnalyzer::analyzeAtState(*zModel, zNet, {5.0, 7.0, 2.0}),
+            std::runtime_error);
+    }
 }
 
 TEST_CASE("CrntAnalyzer verifies Deficiency Zero/One theorems, $X clamping, and inactive filtering", "[analysis][crnt]") {
@@ -889,6 +939,24 @@ end model
         [](const std::vector<double>& p) { return std::abs(p[0] - 1.5); },
         {0.0}, {3.0});
     CHECK(abcRes.posteriorMean[0] == Approx(1.5).margin(0.15));
+
+    // Zero-width parameter bounds + bounded proposal attempts under impossible threshold
+    {
+        bng::analysis::AbcSmcOptions zwOpts;
+        zwOpts.numParticles = 16;
+        zwOpts.maxPopulations = 3;
+        zwOpts.maxEvaluationsPerPop = 64;
+        const auto zwRes = bng::analysis::ParameterEstimation::abcSmc(
+            [](const std::vector<double>& p) { return std::abs(p[0] - p[1]); },
+            {0.0, 1.5}, {3.0, 1.5}, zwOpts);
+        REQUIRE(zwRes.posteriorMean.size() == 2);
+        CHECK(std::isfinite(zwRes.posteriorMean[0]));
+        CHECK(zwRes.posteriorMean[1] == Approx(1.5).margin(1e-12));
+        for (double w : zwRes.weights) {
+            CHECK(std::isfinite(w));
+            CHECK(w >= 0.0);
+        }
+    }
 
     // 4) Sobol Sensitivity on analytical Ishigami function (exact S1 = {0.3139, 0.4424, 0}, ST = {0.5576, 0.4424, 0.2437})
     constexpr double kPi = 3.14159265358979323846;

@@ -158,12 +158,16 @@ ObjectiveFn ParameterEstimation::makeBnglSseObjective(
             opts.sampleTimes = timePoints;
             const auto odeRes = integ.integrate(opts);
 
-            sse = 0.0;
-            for (std::size_t t = 0; t < timePoints.size() && t < odeRes.observables.size(); ++t) {
-                for (std::size_t j = 0; j < obsIdx.size(); ++j) {
-                    const double pred = odeRes.observables[t][obsIdx[j]];
-                    const double diff = pred - observedValues(t, j);
-                    sse += diff * diff;
+            if (odeRes.truncated || odeRes.observables.size() != timePoints.size()) {
+                sse = 1e30;
+            } else {
+                sse = 0.0;
+                for (std::size_t t = 0; t < timePoints.size(); ++t) {
+                    for (std::size_t j = 0; j < obsIdx.size(); ++j) {
+                        const double pred = odeRes.observables[t][obsIdx[j]];
+                        const double diff = pred - observedValues(t, j);
+                        sse += diff * diff;
+                    }
                 }
             }
         } catch (...) {
@@ -512,7 +516,12 @@ AbcSmcResult ParameterEstimation::abcSmc(
             }
         }
         for (std::size_t d = 0; d < P; ++d) {
-            sd[d] = std::max(1e-8 * (upperBounds[d] - lowerBounds[d]), 1.41421356 * std::sqrt(sd[d]));
+            const double span = upperBounds[d] - lowerBounds[d];
+            if (span > 0.0) {
+                sd[d] = std::max(1e-8 * span, 1.41421356 * std::sqrt(sd[d]));
+            } else {
+                sd[d] = 0.0;
+            }
         }
 
         std::vector<double> cdf(N, 0.0);
@@ -527,7 +536,13 @@ AbcSmcResult ParameterEstimation::abcSmc(
         nextDistances.reserve(N);
 
         std::size_t evalsThisPop = 0;
-        while (nextParticles.size() < N && evalsThisPop < options.maxEvaluationsPerPop) {
+        std::size_t proposalAttempts = 0;
+        const std::size_t maxProposalAttempts =
+            std::max<std::size_t>(options.maxEvaluationsPerPop * 100, N * 1000);
+        while (nextParticles.size() < N &&
+               evalsThisPop < options.maxEvaluationsPerPop &&
+               proposalAttempts < maxProposalAttempts) {
+            ++proposalAttempts;
             const double r = u01(rng) * cdf.back();
             const std::size_t ancestor = static_cast<std::size_t>(
                 std::lower_bound(cdf.begin(), cdf.end(), r) - cdf.begin());
@@ -536,7 +551,9 @@ AbcSmcResult ParameterEstimation::abcSmc(
             std::vector<double> cand(P);
             bool inPrior = true;
             for (std::size_t d = 0; d < P; ++d) {
-                cand[d] = res.particles[idx][d] + sd[d] * n01(rng);
+                cand[d] = (sd[d] > 0.0)
+                    ? (res.particles[idx][d] + sd[d] * n01(rng))
+                    : lowerBounds[d];
                 if (cand[d] < lowerBounds[d] || cand[d] > upperBounds[d]) {
                     inPrior = false;
                     break;
@@ -552,6 +569,7 @@ AbcSmcResult ParameterEstimation::abcSmc(
                 for (std::size_t j = 0; j < N; ++j) {
                     double exponent = 0.0;
                     for (std::size_t d = 0; d < P; ++d) {
+                        if (sd[d] <= 0.0) continue;
                         const double z = (cand[d] - res.particles[j][d]) / sd[d];
                         exponent += -0.5 * z * z;
                     }

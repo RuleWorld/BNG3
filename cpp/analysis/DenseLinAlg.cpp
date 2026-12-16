@@ -794,7 +794,7 @@ RealSchurResult DenseLinAlg::francisQrSchur(const DenseMatrix& A, int maxIter) {
         while (l > 0) {
             double tst = std::abs(H(l - 1, l - 1)) + std::abs(H(l, l));
             if (tst == 0.0) tst = norm;
-            if (std::abs(H(l, l - 1)) < eps * tst) {
+            if (std::abs(H(l, l - 1)) <= eps * tst) {
                 H(l, l - 1) = 0.0;
                 break;
             }
@@ -824,25 +824,29 @@ RealSchurResult DenseLinAlg::francisQrSchur(const DenseMatrix& A, int maxIter) {
                 (void)dx; (void)dy;
                 double xx = H(n, n - 1);
                 double ss = std::abs(xx) + std::abs(zz);
-                double cp = xx / ss;
-                double qp = zz / ss;
-                double rr = std::sqrt(cp * cp + qp * qp);
-                cp /= rr;
-                qp /= rr;
-                for (int j = n - 1; j < static_cast<int>(nn); ++j) {
-                    double tt = H(n - 1, j);
-                    H(n - 1, j) = qp * tt + cp * H(n, j);
-                    H(n, j) = qp * H(n, j) - cp * tt;
-                }
-                for (int i = 0; i <= n; ++i) {
-                    double tt = H(i, n - 1);
-                    H(i, n - 1) = qp * tt + cp * H(i, n);
-                    H(i, n) = qp * H(i, n) - cp * tt;
-                }
-                for (std::size_t i = 0; i < nn; ++i) {
-                    double tt = V(i, n - 1);
-                    V(i, n - 1) = qp * tt + cp * V(i, n);
-                    V(i, n) = qp * V(i, n) - cp * tt;
+                if (ss > 0.0) {
+                    double cp = xx / ss;
+                    double qp = zz / ss;
+                    double rr = std::sqrt(cp * cp + qp * qp);
+                    if (rr > 0.0) {
+                        cp /= rr;
+                        qp /= rr;
+                        for (int j = n - 1; j < static_cast<int>(nn); ++j) {
+                            double tt = H(n - 1, j);
+                            H(n - 1, j) = qp * tt + cp * H(n, j);
+                            H(n, j) = qp * H(n, j) - cp * tt;
+                        }
+                        for (int i = 0; i <= n; ++i) {
+                            double tt = H(i, n - 1);
+                            H(i, n - 1) = qp * tt + cp * H(i, n);
+                            H(i, n) = qp * H(i, n) - cp * tt;
+                        }
+                        for (std::size_t i = 0; i < nn; ++i) {
+                            double tt = V(i, n - 1);
+                            V(i, n - 1) = qp * tt + cp * V(i, n);
+                            V(i, n) = qp * V(i, n) - cp * tt;
+                        }
+                    }
                 }
                 H(n, n - 1) = 0.0;
             }
@@ -882,6 +886,12 @@ RealSchurResult DenseLinAlg::francisQrSchur(const DenseMatrix& A, int maxIter) {
             // Look for two consecutive small sub-diagonal elements
             int m = n - 2;
             while (m >= l) {
+                if (std::abs(H(m + 1, m)) == 0.0) {
+                    p = 1.0;
+                    q = 0.0;
+                    r = 0.0;
+                    break;
+                }
                 z = H(m, m);
                 r = x - z;
                 s = y - z;
@@ -889,6 +899,12 @@ RealSchurResult DenseLinAlg::francisQrSchur(const DenseMatrix& A, int maxIter) {
                 q = H(m + 1, m + 1) - z - r - s;
                 r = H(m + 2, m + 1);
                 s = std::abs(p) + std::abs(q) + std::abs(r);
+                if (s == 0.0) {
+                    p = 1.0;
+                    q = 0.0;
+                    r = 0.0;
+                    break;
+                }
                 p /= s; q /= s; r /= s;
                 if (m == l) break;
                 if (std::abs(H(m, m - 1)) * (std::abs(q) + std::abs(r)) <
