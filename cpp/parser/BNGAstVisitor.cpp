@@ -4743,11 +4743,119 @@ std::string normalizeToValidUtf8(const std::string& sourceText) {
 }
 
 bool isRuleModifierKeyword(const std::string& token) {
+    const std::string low = toLower(token);
     return token == "DeleteMolecules" || token == "MoveConnected" ||
         token == "MatchOnce" || token == "TotalRate" || token == "NonConsuming" ||
         token.rfind("delay=", 0) == 0 || token.rfind("priority=", 0) == 0 ||
         token.rfind("include_reactants(", 0) == 0 || token.rfind("exclude_reactants(", 0) == 0 ||
-        token.rfind("include_products(", 0) == 0 || token.rfind("exclude_products(", 0) == 0;
+        token.rfind("include_products(", 0) == 0 || token.rfind("exclude_products(", 0) == 0 ||
+        low.rfind("driven_by(", 0) == 0;
+}
+
+// Find the start offset of the rate-law tail after the reaction arrow (`<->` or `->`)
+// and product species list `term ('+' term)*`. Returns `std::string::npos` if no
+// arrow or no product species / rate tail is present.
+std::size_t findRuleRateTailStart(const std::string& code) {
+    std::size_t arrowEnd = std::string::npos;
+    const auto biPos = code.find("<->");
+    if (biPos != std::string::npos) {
+        arrowEnd = biPos + 3;
+    } else {
+        const auto uniPos = code.find("->");
+        if (uniPos != std::string::npos) {
+            arrowEnd = uniPos + 2;
+        }
+    }
+    if (arrowEnd == std::string::npos) {
+        return std::string::npos;
+    }
+    std::size_t i = arrowEnd;
+    auto skipWs = [&](std::size_t& idx) {
+        while (idx < code.size() && (code[idx] == ' ' || code[idx] == '\t')) ++idx;
+    };
+    auto consumeTokenWithParens = [&](std::size_t& idx) -> std::string {
+        const std::size_t start = idx;
+        int depth = 0;
+        while (idx < code.size()) {
+            const char c = code[idx];
+            if (c == '(') {
+                ++depth;
+            } else if (c == ')') {
+                if (depth > 0) --depth;
+            } else if (depth == 0 && (c == ' ' || c == '\t' || c == '\r')) {
+                break;
+            }
+            ++idx;
+        }
+        return code.substr(start, idx - start);
+    };
+    skipWs(i);
+    bool parsedProducts = false;
+    while (i < code.size()) {
+        const std::string tok = consumeTokenWithParens(i);
+        if (tok.empty()) break;
+        parsedProducts = true;
+        if (tok.back() == '+') {
+            skipWs(i);
+            continue;
+        }
+        std::size_t peek = i;
+        skipWs(peek);
+        if (peek < code.size() && code[peek] == '+') {
+            if (peek + 1 < code.size() && code[peek + 1] != ' ' && code[peek + 1] != '\t') {
+                i = peek;
+                continue;
+            }
+            i = peek + 1;
+            skipWs(i);
+            continue;
+        }
+        break;
+    }
+    skipWs(i);
+    return (parsedProducts && i < code.size()) ? i : std::string::npos;
+}
+
+// Find the start offset of the concentration expression after the species pattern
+// on a `begin seed species` / `begin species` line.
+std::size_t findSpeciesExprStart(const std::string& code) {
+    std::size_t i = 0;
+    auto skipWs = [&](std::size_t& idx) {
+        while (idx < code.size() && (code[idx] == ' ' || code[idx] == '\t')) ++idx;
+    };
+    auto consumeTokenWithParens = [&](std::size_t& idx) -> std::string {
+        const std::size_t start = idx;
+        int depth = 0;
+        while (idx < code.size()) {
+            const char c = code[idx];
+            if (c == '(') {
+                ++depth;
+            } else if (c == ')') {
+                if (depth > 0) --depth;
+            } else if (depth == 0 && (c == ' ' || c == '\t' || c == '\r')) {
+                break;
+            }
+            ++idx;
+        }
+        return code.substr(start, idx - start);
+    };
+    skipWs(i);
+    std::string tok = consumeTokenWithParens(i);
+    if (tok.empty()) return std::string::npos;
+    // Skip optional leading integer index
+    if (std::all_of(tok.begin(), tok.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        skipWs(i);
+        tok = consumeTokenWithParens(i);
+        if (tok.empty()) return std::string::npos;
+    }
+    // Skip optional standalone `@comp:` prefix followed by whitespace
+    if (!tok.empty() && tok.front() == '@' && tok.back() == ':') {
+        skipWs(i);
+        tok = consumeTokenWithParens(i);
+        if (tok.empty()) return std::string::npos;
+    }
+    skipWs(i);
+    return (i < code.size()) ? i : std::string::npos;
 }
 
 bool isBinaryOpChunk(const std::string& tok) {
@@ -5058,7 +5166,7 @@ std::string normalizeHyphenatedIdentifiers(const std::string& sourceText) {
         return sourceText;
     }
 
-    enum class BlockKind { Other, Parameters, MoleculeOrSpeciesOrObs, Rules };
+    enum class BlockKind { Other, Parameters, MoleculeOrObs, Species, Rules };
     BlockKind block = BlockKind::Other;
 
     auto rewritePatternSpan = [&](const std::string& span) -> std::string {
@@ -5185,8 +5293,8 @@ std::string normalizeHyphenatedIdentifiers(const std::string& sourceText) {
         if (low.rfind("begin ", 0) == 0) {
             if (low.find("parameters") != std::string::npos) block = BlockKind::Parameters;
             else if (low.find("molecule") != std::string::npos ||
-                     low.find("species") != std::string::npos ||
-                     low.find("observables") != std::string::npos) block = BlockKind::MoleculeOrSpeciesOrObs;
+                     low.find("observables") != std::string::npos) block = BlockKind::MoleculeOrObs;
+            else if (low.find("species") != std::string::npos) block = BlockKind::Species;
             else if (low.find("reaction") != std::string::npos) block = BlockKind::Rules;
             else block = BlockKind::Other;
             out.append(line);
@@ -5200,8 +5308,26 @@ std::string normalizeHyphenatedIdentifiers(const std::string& sourceText) {
             continue;
         }
 
-        if (block == BlockKind::MoleculeOrSpeciesOrObs || block == BlockKind::Rules) {
+        if (block == BlockKind::MoleculeOrObs) {
             out.append(rewritePatternSpan(code));
+            out.append(comment);
+        } else if (block == BlockKind::Species) {
+            const std::size_t exprStart = findSpeciesExprStart(code);
+            if (exprStart != std::string::npos) {
+                out.append(rewritePatternSpan(code.substr(0, exprStart)));
+                out.append(rewriteDeclaredParamsOnly(code.substr(exprStart)));
+            } else {
+                out.append(rewritePatternSpan(code));
+            }
+            out.append(comment);
+        } else if (block == BlockKind::Rules) {
+            const std::size_t rateStart = findRuleRateTailStart(code);
+            if (rateStart != std::string::npos) {
+                out.append(rewritePatternSpan(code.substr(0, rateStart)));
+                out.append(rewriteDeclaredParamsOnly(code.substr(rateStart)));
+            } else {
+                out.append(rewritePatternSpan(code));
+            }
             out.append(comment);
         } else {
             out.append(rewriteDeclaredParamsOnly(code));

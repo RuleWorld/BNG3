@@ -955,3 +955,42 @@ end model
     CHECK(model->getParameters().evaluate("kdiff") == Catch::Approx(7.0));
     REQUIRE(model->getSeedSpecies().size() == 2);
 }
+
+TEST_CASE("parenthesized subtraction in rule rates and driven_by on reversible rules are preserved") {
+    const auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin parameters
+  K 100
+  r 0.5
+  muATP 20
+end parameters
+begin molecule types
+  A(s~U~P)
+  E()
+end molecule types
+begin seed species
+  A(s~U) (K-10)
+  E() 5
+end seed species
+begin observables
+  Molecules Effector E()
+end observables
+begin reaction rules
+  A(s~U) <-> A(s~P) Arrhenius(0.5,1) driven_by(muATP)
+  0 -> E() r*(K-Effector)
+end reaction rules
+end model
+)BNGL");
+
+    REQUIRE(model != nullptr);
+    REQUIRE(model->getReactionRules().size() == 2);
+    CHECK(model->getReactionRules()[0].hasDrivingWork());
+    CHECK(model->getReactionRules()[0].drivingWorkExpression().toString() == "muATP");
+    REQUIRE(model->getReactionRules()[1].getRates().size() == 1);
+    const double rateVal = model->getReactionRules()[1].getRates()[0].evaluate(
+        [&](const std::string& n) -> double {
+            if (n == "Effector") return 25.0;
+            return model->getParameters().evaluate(n);
+        });
+    CHECK(rateVal == Catch::Approx(37.5));
+}
