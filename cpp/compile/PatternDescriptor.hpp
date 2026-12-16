@@ -82,6 +82,7 @@ struct PatternMoleculeDescriptor {
     std::string moleculeType;
     std::string compartment;
     std::string label;
+    bool requireAnyBond = false;
     std::vector<PatternSiteDescriptor> sites;
     std::optional<MoleculeTypeId> moleculeTypeId;
     std::optional<CompartmentId> compartmentId;

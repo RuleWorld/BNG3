@@ -8796,6 +8796,45 @@ end model
     delete system;
 }
 
+TEST_CASE("Arrhenius state-change rule supports one-hop spectator bond context and MatchOnce") {
+    // Regression from NFsim/BNG3 audit (arr_matchonce.bngl / RuleWorld/nfsim#196):
+    // C(a!1).A(c!1,s~U) -> C(a!1).A(c!1,s~P) Arrhenius(0.5,0) with G=-1 on A(s~P).
+    // Without MatchOnce each of 100 C-A2 complexes has 2 matches; with MatchOnce
+    // each complex is counted once, matching BNG2 ODE AP(0.3) ~= 47.9 vs ~78.0.
+    auto model = bng::parser::parseModel(R"(
+begin model
+begin parameters
+    G -1
+end parameters
+begin molecule types
+    A(s~U~P, c)
+    C(a, a)
+end molecule types
+begin seed species
+    C(a!1, a!2).A(c!1, s~U).A(c!2, s~U) 100
+end seed species
+begin observables
+    Molecules AP A(s~P)
+end observables
+begin energy patterns
+    A(s~P) G
+end energy patterns
+begin reaction rules
+    {MatchOnce}C(a!1).A(c!1, s~U) -> C(a!1).A(c!1, s~P) Arrhenius(0.5, 0)
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    int limit = NFcore::ReactionClass::NO_LIMIT;
+    auto* system = NFinput::buildSystemFromAst(*model, true, 100000, false, limit);
+    REQUIRE(system != nullptr);
+    system->prepareForSimulation();
+    REQUIRE(system->getNumOfReactions() == 1);
+    // k = exp(-(0 + 0.5*(-1))) = exp(0.5) ~= 1.64872; 200 matches (thinned to 100 by MatchOnce).
+    CHECK(system->getReaction(0)->update_a() == Catch::Approx(200.0 * std::exp(0.5)).epsilon(1e-5));
+    delete system;
+}
+
 TEST_CASE("Arrhenius rate laws run without energy patterns (dG = 0)") {
     // Regression for RuleWorld/nfsim#202: Arrhenius(phi, Ea0) without a
     // begin energy patterns block has dG = 0, so k = exp(-Ea0).

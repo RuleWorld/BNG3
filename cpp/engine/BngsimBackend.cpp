@@ -143,6 +143,10 @@ OdeResult simulateOdeViaBngsim(
         throw std::runtime_error(
             "BNGsim adapter rejected sparse: BNG3 GMRES selection is not equivalent to BNGsim KLU selection");
     }
+    if (options.maxNumSteps > 0) {
+        throw std::runtime_error(
+            "BNGsim adapter rejected max_num_steps: BNGsim CVODE wrapper does not expose max_num_steps");
+    }
     if (options.checkProductScale > 0.0) {
         throw std::runtime_error(
             "BNGsim adapter rejected check_product_scale: native threshold warnings are not emitted by BNGsim");

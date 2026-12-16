@@ -207,6 +207,15 @@ def simulate(
                 "normal range (subnormals may be flushed to zero by XLA); "
                 "rescale time/rate units or enable jax_enable_x64"
             )
+        # Guard against waiting-time underflow: tau = -log(u) / a0 can round
+        # into subnormals or zero when 1 / a0 approaches float_limits.tiny.
+        max_rate = float(np.max(raw_rates)) if raw_rates.size else 0.0
+        if max_rate > 0.0 and (1.0 / max_rate) < 1e4 * float(float_limits.tiny):
+            raise OverflowError(
+                f"JAX SSA waiting-time scale (1/rate ≈ {1.0 / max_rate:.3e}) approaches "
+                f"{np_float_dtype.name} subnormal underflow; rescale time/rate units or "
+                "enable jax_enable_x64"
+            )
         if final_time > float_limits.max or final_time < float_limits.tiny:
             raise OverflowError(
                 f"JAX SSA t_end lies outside {np_float_dtype.name} normal range; "
@@ -520,7 +529,11 @@ def simulate(
                 final_pop_underflow,
             )
 
-        master_key = jax.random.PRNGKey(base_seed)
+        seed_lo = np.uint32(base_seed & 0xFFFFFFFF)
+        seed_hi = np.uint32((base_seed >> 32) & 0xFFFFFFFF)
+        master_key = jax.random.PRNGKey(seed_lo)
+        if int(seed_hi) != 0:
+            master_key = jax.random.fold_in(master_key, seed_hi)
         keys = jax.random.split(master_key, batch_size)
 
         t_sim_start = _time.perf_counter()

@@ -440,12 +440,14 @@ namespace BNGcore
             const std::string & get_compartment ( ) const { return compartment_; };
             const std::string & get_label_tag ( ) const { return labelTag_; };
             bool  has_explicit_state_wildcard ( ) const { return explicitStateWildcard_; };
+            bool  requires_any_bond ( ) const { return requireAnyBond_; };
             // set methods
             bool  set_state ( const State & new_state );
             void  set_index ( int _index );
             void  set_compartment ( const std::string & comp ) { compartment_ = comp; };
             void  set_label_tag ( const std::string & tag ) { labelTag_ = tag; };
             void  set_explicit_state_wildcard ( bool v ) { explicitStateWildcard_ = v; };
+            void  set_requires_any_bond ( bool v ) { requireAnyBond_ = v; };
             // query in and out degree of node
             size_t  in_degree   ( ) const { return edges_in.size();  };
             size_t  out_degree  ( ) const { return edges_out.size(); };
@@ -492,6 +494,7 @@ namespace BNGcore
             std::string         compartment_;
             std::string         labelTag_;  // component tag label (e.g., "1" from %1)
             bool                explicitStateWildcard_ = false;  // explicit '~?' in pattern
+            bool                requireAnyBond_ = false;         // molecule-level '!+' wildcard
 	};
 
 

@@ -70,6 +70,7 @@ Node::Node ( const Node & orig )
     compartment_ = orig.compartment_;
     labelTag_ = orig.labelTag_;
     explicitStateWildcard_ = orig.explicitStateWildcard_;
+    requireAnyBond_ = orig.requireAnyBond_;
 }
 
 
@@ -183,6 +184,30 @@ Node::operator== ( const Node & node2 ) const
     // node2 (the target species node) must be in the same compartment.
     // An empty compartment on the pattern acts as a wildcard.
     if ( !compartment_.empty() && compartment_ != node2.compartment_ )  return false;
+    // check molecule-level '!+' bond wildcard: pattern molecule requires at
+    // least one bound component on the matched target molecule.
+    if ( requireAnyBond_ && !node2.requireAnyBond_ )
+    {
+        bool hasBoundComponent = false;
+        for ( auto compIt = node2.edges_out_begin(); compIt != node2.edges_out_end(); ++compIt )
+        {
+            const Node * comp = *compIt;
+            if ( comp == nullptr ) continue;
+            for ( auto bondIt = comp->edges_out_begin(); bondIt != comp->edges_out_end(); ++bondIt )
+            {
+                const Node * bond = *bondIt;
+                if ( bond != nullptr &&
+                     bond->get_type() == BOND_NODE_TYPE &&
+                     bond->get_state() == BOUND_STATE )
+                {
+                    hasBoundComponent = true;
+                    break;
+                }
+            }
+            if ( hasBoundComponent ) break;
+        }
+        if ( !hasBoundComponent ) return false;
+    }
     // at this point the nodes are locally equivalent
     return  true;
 }

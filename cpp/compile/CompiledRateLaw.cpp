@@ -292,6 +292,18 @@ ResolvedExpression resolveExpression(const ast::Expression& expression,
             if (builtin != BuiltinFunction::Unknown) {
                 resolved.kind = ResolvedExpressionKind::BuiltinCall;
                 resolved.builtin = builtin;
+            } else if (expression.args().empty()) {
+                if (const auto parameter = symbols.resolveParameter(expression.name())) {
+                    // BNG2 parity: zero-argument call syntax param() references
+                    // a declared parameter (common in PySB-exported models).
+                    resolved.kind = ResolvedExpressionKind::ParameterRef;
+                    resolved.call = false;
+                    addReference(references, SymbolRef{SymbolKind::Parameter, parameter->value()});
+                    resolved.symbol = SymbolRef{SymbolKind::Parameter, parameter->value()};
+                } else {
+                    unresolved(diagnostics, expression.name());
+                    resolved.kind = ResolvedExpressionKind::Unresolved;
+                }
             } else {
                 unresolved(diagnostics, expression.name());
                 resolved.kind = ResolvedExpressionKind::Unresolved;
@@ -325,6 +337,15 @@ ResolvedExpression resolveExpression(const ast::Expression& expression,
             resolved.kind = ResolvedExpressionKind::FunctionRef;
             addReference(references, SymbolRef{SymbolKind::Function, function->value()});
             resolved.symbol = SymbolRef{SymbolKind::Function, function->value()};
+        } else if (expression.args().empty() &&
+                   symbols.resolveParameter(expression.name()).has_value()) {
+            // BNG2 parity: zero-argument call syntax param() references a
+            // declared parameter (used by PySB-exported models such as Fröhlich 2023).
+            const auto parameter = symbols.resolveParameter(expression.name());
+            resolved.kind = ResolvedExpressionKind::ParameterRef;
+            resolved.call = false;
+            addReference(references, SymbolRef{SymbolKind::Parameter, parameter->value()});
+            resolved.symbol = SymbolRef{SymbolKind::Parameter, parameter->value()};
         } else {
             const auto builtin = builtinFunction(expression.name());
             if (builtin != BuiltinFunction::Unknown) {

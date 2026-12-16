@@ -1881,7 +1881,10 @@ bool collectArrheniusMoleculeContext(
     NFcore::System& system,
     ArrheniusRuleContext& ruleContext,
     std::string& diagnostic,
-    bool allowCenterBondConstraints = false) {
+    bool allowCenterBondConstraints = false,
+    std::size_t centerMolIndex = 0,
+    std::set<std::size_t>* visitedMols = nullptr) {
+    if (visitedMols != nullptr) visitedMols->insert(centerMolIndex);
     const auto compNameStr = compartmentName(model, pattern, molecule);
     if (!compNameStr.empty()) {
         auto* comp = system.getCompartment(compNameStr);
@@ -1924,10 +1927,95 @@ bool collectArrheniusMoleculeContext(
             } else if (bond.kind == BondConstraintKind::Bound) {
                 sc.requireBound = true;
             } else if (bond.kind == BondConstraintKind::Exact && bond.group.value != 0) {
-                diagnostic = isCenter
-                    ? "Arrhenius rule explicit center bond context is unsupported"
-                    : "Arrhenius rule explicit non-center bond context is unsupported";
-                return false;
+                if (isCenter) {
+                    diagnostic = "Arrhenius rule explicit center bond context is unsupported";
+                    return false;
+                }
+                if (!sc.partnerType.empty()) {
+                    diagnostic = "Arrhenius rule site has multiple explicit spectator bonds";
+                    return false;
+                }
+                // Resolve a 1-hop leaf spectator molecule bonded to this non-center site.
+                const auto& patMols = pattern.molecules();
+                std::size_t partnerMolIdx = patMols.size();
+                std::size_t partnerSiteIdx = 0;
+                for (std::size_t pm = 0; pm < patMols.size(); ++pm) {
+                    if (pm == centerMolIndex) continue;
+                    const auto& cand = patMols[pm];
+                    for (std::size_t ps = 0; ps < cand.sites.size(); ++ps) {
+                        const auto& pSite = cand.sites[ps];
+                        bool matched = false;
+                        if (pSite.bondConstraints.empty()) {
+                            matched = (pSite.bondKind == BondConstraintKind::Exact &&
+                                       pSite.bondGroup.value == bond.group.value);
+                        } else {
+                            for (const auto& pb : pSite.bondConstraints) {
+                                if (pb.kind == BondConstraintKind::Exact &&
+                                    pb.group.value == bond.group.value) {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (matched) {
+                            if (partnerMolIdx != patMols.size()) {
+                                diagnostic = "Arrhenius rule spectator bond has multiple partners";
+                                return false;
+                            }
+                            partnerMolIdx = pm;
+                            partnerSiteIdx = ps;
+                        }
+                    }
+                }
+                if (partnerMolIdx == patMols.size()) {
+                    diagnostic = "Arrhenius rule explicit non-center bond partner not found";
+                    return false;
+                }
+                const auto& pMol = patMols[partnerMolIdx];
+                if (!pMol.moleculeTypeId.has_value()) return false;
+                const auto* pDecl = model.moleculeType(*pMol.moleculeTypeId);
+                const auto& pBondSite = pMol.sites[partnerSiteIdx];
+                if (pDecl == nullptr || !pBondSite.componentType.has_value()) return false;
+                const auto* pBondCompDecl = model.component(*pBondSite.componentType);
+                if (pBondCompDecl == nullptr) return false;
+                sc.partnerType = pDecl->name;
+                sc.partnerComp = pBondCompDecl->name;
+                sc.partnerCompartment = compartmentName(model, pattern, pMol);
+                for (std::size_t ps = 0; ps < pMol.sites.size(); ++ps) {
+                    const auto& sInfo = pMol.sites[ps];
+                    if (!sInfo.componentType.has_value()) return false;
+                    // Reject multi-hop chains or extra bond constraints on the spectator.
+                    const auto checkSpectatorBond = [&](const bng::compile::PatternBondDescriptor& pb) -> bool {
+                        if (ps == partnerSiteIdx && pb.kind == BondConstraintKind::Exact &&
+                            pb.group.value == bond.group.value) {
+                            return true;
+                        }
+                        return pb.kind == BondConstraintKind::Any;
+                    };
+                    if (sInfo.bondConstraints.empty()) {
+                        if (!checkSpectatorBond({sInfo.bondConstraint, sInfo.bondKind, sInfo.bondGroup})) {
+                            diagnostic = "Arrhenius rule spectator molecule has unsupported extra bond context";
+                            return false;
+                        }
+                    } else {
+                        for (const auto& pb : sInfo.bondConstraints) {
+                            if (!checkSpectatorBond(pb)) {
+                                diagnostic = "Arrhenius rule spectator molecule has unsupported extra bond context";
+                                return false;
+                            }
+                        }
+                    }
+                    if (sInfo.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Exact) {
+                        if (!sInfo.stateConstraintResolved.exact.has_value()) return false;
+                        const auto* stName = model.stateName(*sInfo.stateConstraintResolved.exact);
+                        if (stName == nullptr) return false;
+                        sc.partnerStates.emplace_back(runtimeComponentName(model, *sInfo.componentType), *stName);
+                    } else if (sInfo.stateConstraintResolved.kind == bng::compile::StateConstraintKind::Set) {
+                        diagnostic = "Arrhenius rule spectator state-set context is unsupported";
+                        return false;
+                    }
+                }
+                if (visitedMols != nullptr) visitedMols->insert(partnerMolIdx);
             }
             return true;
         };
@@ -1938,11 +2026,11 @@ bool collectArrheniusMoleculeContext(
                 if (!handleBond(bond)) return false;
             }
         }
-        if (sc.requireEmpty && sc.requireBound) {
+        if (sc.requireEmpty && (sc.requireBound || !sc.partnerType.empty())) {
             diagnostic = "Arrhenius rule site constraint cannot require both empty and bound";
             return false;
         }
-        if (!sc.stateName.empty() || sc.requireEmpty || sc.requireBound) {
+        if (!sc.stateName.empty() || sc.requireEmpty || sc.requireBound || !sc.partnerType.empty()) {
             ruleContext.siteConstraints.push_back(std::move(sc));
         }
     }
@@ -2228,10 +2316,10 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
         suggestedTraversalLimit = std::max(suggestedTraversalLimit, 2);
     } else if (mutation.kind == MutationKind::ChangeState) {
         if (direction.reactantPatterns.size() != 1 ||
-            direction.reactantPatterns.front().molecules().size() != 1 ||
+            direction.reactantPatterns.front().molecules().empty() ||
             mutation.source.side != PatternSide::Reactant ||
             mutation.newState == "PLUS" || mutation.newState == "MINUS") {
-            diagnostic = "Arrhenius state change requires one one-molecule reactant and an exact target state";
+            diagnostic = "Arrhenius state change requires one reactant pattern and an exact target state";
             return false;
         }
         const auto* molecule = referencedMolecule(
@@ -2256,9 +2344,15 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
             diagnostic = error.what();
             return false;
         }
+        std::set<std::size_t> visitedMols;
         if (!collectArrheniusMoleculeContext(
                 model, direction.reactantPatterns.front(), *molecule,
-                mutation.source.siteIndex, 0, system, ruleContext, diagnostic, true)) {
+                mutation.source.siteIndex, 0, system, ruleContext, diagnostic, true,
+                mutation.source.moleculeIndex, &visitedMols)) {
+            return false;
+        }
+        if (visitedMols.size() != direction.reactantPatterns.front().molecules().size()) {
+            diagnostic = "Arrhenius state change has non-adjacent or disconnected spectator molecules";
             return false;
         }
         const auto componentName = runtimeComponentName(model, *site->componentType);

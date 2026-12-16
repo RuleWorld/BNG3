@@ -3482,7 +3482,18 @@ void runSimulation(
         opts.maxSimStepsSpecified = true;
     }
 
-    // Parse sparse option (request sparse Jacobian for large networks)
+    if (compiledOptions != nullptr && compiledOptions->maxNumStepsDiagnostic.has_value()) {
+        throw std::runtime_error(compiledOptions->maxNumStepsDiagnostic->message);
+    }
+    const auto maxNumStepsText = readArgument(action, "max_num_steps", "");
+    if (!maxNumStepsText.empty()) {
+        opts.maxNumSteps = parseNonNegativeCount(
+            maxNumStepsText, model, "max_num_steps");
+    } else if (compiledOptions != nullptr && compiledOptions->maxNumSteps.has_value()) {
+        opts.maxNumSteps = *compiledOptions->maxNumSteps;
+    }
+
+    // Parse sparse option (BNG2 parity: 0 = dense at any size, 1 = GMRES)
     const auto sparseText = lowercase(stripQuotes(readArgument(action, "sparse", "0")));
     opts.sparse = (sparseText == "1" || sparseText == "true");
     if (compiledOptions != nullptr && compiledOptions->sparse.has_value()) {
@@ -3521,9 +3532,9 @@ void runSimulation(
 
     const bool isOdeMethod = opts.method == "cvode" || opts.method == "euler" ||
         opts.method == "rk4";
-    if (!isOdeMethod && (opts.maxStep > 0.0 || opts.steadyState || opts.sparse)) {
+    if (!isOdeMethod && (opts.maxStep > 0.0 || opts.maxNumSteps > 0 || opts.steadyState || opts.sparse)) {
         throw std::runtime_error(
-            "max_step, steady_state, and sparse require an ODE simulation method");
+            "max_step, max_num_steps, steady_state, and sparse require an ODE simulation method");
     }
     if (!isOdeMethod && opts.method != "ssa" && opts.method != "psa" && opts.method != "pla" && !opts.stopIf.empty()) {
         throw std::runtime_error("stop_if requires an ODE, SSA, PSA, or PLA simulation method");
@@ -4955,6 +4966,10 @@ void executeActionsWithState(ast::Model& model,
             throw std::runtime_error(
                 "print_n_species_active is currently supported only for ODE and single-trajectory SSA methods");
         }
+        if (!trim(stripQuotes(readArgument(action, "stop_if", ""))).empty()) {
+            throw std::runtime_error(
+                "NFsim/NFcore does not support 'stop_if' termination predicates");
+        }
         if (model.getEventFormatVersion().has_value()) {
             throw std::runtime_error(ast::kUnsupportedEventExecutionMessage);
         }
@@ -5112,7 +5127,16 @@ void executeActionsWithState(ast::Model& model,
                 gdatOut << '\n';
             }
             gdatOut << std::scientific << std::setprecision(12);
-            const std::size_t startRow = appendGdat ? 1 : 0;
+            std::size_t startRow = 0;
+            if (appendGdat && !result.rows.empty() && lastSimulationEndTime.has_value()) {
+                const double firstTime = (timeOffset != 0.0 && !sampleTimes.empty())
+                    ? sampleTimes[0]
+                    : result.rows[0][0];
+                const double tol = 1e-12 * std::max({1.0, std::abs(firstTime), std::abs(*lastSimulationEndTime)});
+                if (std::abs(firstTime - *lastSimulationEndTime) <= tol) {
+                    startRow = 1;
+                }
+            }
             for (std::size_t rowIdx = startRow; rowIdx < result.rows.size(); ++rowIdx) {
                 const auto& row = result.rows[rowIdx];
                 for (std::size_t col = 0; col < row.size(); ++col) {
@@ -5165,6 +5189,10 @@ void executeActionsWithState(ast::Model& model,
         if (printActiveText != "" && printActiveText != "0") {
             throw std::runtime_error(
                 "print_n_species_active is currently supported only for ODE and single-trajectory SSA methods");
+        }
+        if (!trim(stripQuotes(readArgument(action, "stop_if", ""))).empty()) {
+            throw std::runtime_error(
+                "NFsim/NFcore does not support 'stop_if' termination predicates");
         }
         if (model.getEventFormatVersion().has_value()) {
             throw std::runtime_error(ast::kUnsupportedEventExecutionMessage);
@@ -5488,6 +5516,126 @@ void executeActionsWithState(ast::Model& model,
             // Apply the same runtime policy to a directly-built System.
             nfSystem->setEvaluateComplexScopedLocalFunctions(evalCSLF);
             nfSystem->useConnectivityFlag(connectivityFlag);
+            // Register clock-comparison breakpoints from model functions/rules so
+            // NFcore's inhomogeneous hazard quadrature never steps over finite pulses.
+            {
+                const auto evalConstExpr = [&](const ast::Expression& e, double& out) -> bool {
+                    try {
+                        const double v = e.evaluate(
+                            [&](const std::string& dep) {
+                                return model.getParameters().evaluate(dep, 0.0);
+                            },
+                            0.0);
+                        if (std::isfinite(v)) {
+                            out = v;
+                            return true;
+                        }
+                    } catch (...) {
+                    }
+                    return false;
+                };
+                const auto isClockExpr = [](const ast::Expression& e) -> bool {
+                    if (e.kind() == ast::ExpressionKind::Identifier) {
+                        const std::string n = lowercase(e.name());
+                        return n == "time" || n == "t";
+                    }
+                    if (e.kind() == ast::ExpressionKind::Function && e.args().empty()) {
+                        return lowercase(e.name()) == "time";
+                    }
+                    return false;
+                };
+                std::function<bool(const ast::Expression&, double&, double&)> extractAffineClock;
+                extractAffineClock = [&](const ast::Expression& e, double& slope, double& intercept) -> bool {
+                    if (isClockExpr(e)) {
+                        slope = 1.0;
+                        intercept = 0.0;
+                        return true;
+                    }
+                    if (e.kind() == ast::ExpressionKind::Unary && e.args().size() == 1) {
+                        double s = 0.0, b = 0.0;
+                        if (!extractAffineClock(e.args()[0], s, b)) return false;
+                        if (e.name() == "-") {
+                            slope = -s;
+                            intercept = -b;
+                            return true;
+                        }
+                        if (e.name() == "+") {
+                            slope = s;
+                            intercept = b;
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (e.kind() == ast::ExpressionKind::Binary && e.args().size() == 2) {
+                        double s1 = 0.0, b1 = 0.0, s2 = 0.0, b2 = 0.0;
+                        if (!extractAffineClock(e.args()[0], s1, b1) ||
+                            !extractAffineClock(e.args()[1], s2, b2)) {
+                            return false;
+                        }
+                        const auto& op = e.name();
+                        if (op == "+") { slope = s1 + s2; intercept = b1 + b2; return true; }
+                        if (op == "-") { slope = s1 - s2; intercept = b1 - b2; return true; }
+                        if (op == "*") {
+                            if (s1 == 0.0) { slope = b1 * s2; intercept = b1 * b2; return true; }
+                            if (s2 == 0.0) { slope = s1 * b2; intercept = b1 * b2; return true; }
+                        }
+                        if (op == "/" && s2 == 0.0 && b2 != 0.0) {
+                            slope = s1 / b2;
+                            intercept = b1 / b2;
+                            return true;
+                        }
+                        return false;
+                    }
+                    double c = 0.0;
+                    if (evalConstExpr(e, c)) {
+                        slope = 0.0;
+                        intercept = c;
+                        return true;
+                    }
+                    return false;
+                };
+                std::function<void(const ast::Expression&)> scanBreakpoints;
+                scanBreakpoints = [&](const ast::Expression& e) {
+                    if (e.kind() == ast::ExpressionKind::Binary && e.args().size() == 2) {
+                        const auto& op = e.name();
+                        if (op == "<" || op == "<=" || op == ">" || op == ">=" ||
+                            op == "==" || op == "!=" || op == "~=") {
+                            const auto trySurface = [&](const ast::Expression& lhs, const ast::Expression& rhs) {
+                                const auto diff = ast::Expression::binary("-", lhs, rhs);
+                                double slope = 0.0, intercept = 0.0;
+                                if (extractAffineClock(diff, slope, intercept) && slope != 0.0) {
+                                    const double knot = -intercept / slope;
+                                    if (std::isfinite(knot)) {
+                                        nfSystem->addTimeBreakpoint(knot);
+                                    }
+                                }
+                            };
+                            const auto& lhs = e.args()[0];
+                            const auto& rhs = e.args()[1];
+                            const std::string lhsL = lhs.kind() == ast::ExpressionKind::Function ? lowercase(lhs.name()) : "";
+                            const std::string rhsL = rhs.kind() == ast::ExpressionKind::Function ? lowercase(rhs.name()) : "";
+                            if ((lhsL == "min" || lhsL == "max") && !lhs.args().empty()) {
+                                for (const auto& arg : lhs.args()) trySurface(arg, rhs);
+                            } else if ((rhsL == "min" || rhsL == "max") && !rhs.args().empty()) {
+                                for (const auto& arg : rhs.args()) trySurface(lhs, arg);
+                            } else {
+                                trySurface(lhs, rhs);
+                            }
+                        }
+                    }
+                    for (const auto& child : e.args()) {
+                        scanBreakpoints(child);
+                    }
+                };
+                for (const auto& fn : model.getFunctions()) {
+                    scanBreakpoints(fn.getExpression());
+                }
+                for (const auto& rule : model.getReactionRules()) {
+                    for (const auto& rate : rule.getRates()) {
+                        scanBreakpoints(rate);
+                    }
+                }
+            }
             const int automaticTraversalLimit = nfSystem->needsWholeComplexTraversal()
                 ? NFcore::ReactionClass::NO_LIMIT
                 : std::max(3, suggestedTraversalLimit);
@@ -7319,6 +7467,13 @@ void executeActionsWithState(ast::Model& model,
                     throw std::runtime_error(
                         "LinearParameterSensitivity: bump produced a non-finite or "
                         "unresolvable perturbation for parameter '" + paramName + "'");
+                }
+                const double relBump = std::abs(bump / 100.0);
+                if (relBump < 1e-9) {
+                    throw std::runtime_error(
+                        "LinearParameterSensitivity: relative bump (" + std::to_string(bump) +
+                        "%) is below finite-difference resolution (1e-7%) and causes "
+                        "catastrophic cancellation; use a larger bump");
                 }
 
                 // Restore all original parameter ASTs before applying this single-parameter bump
