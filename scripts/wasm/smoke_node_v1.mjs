@@ -126,8 +126,9 @@ function createHelper(mod) {
   return { runOp };
 }
 
+let manifest = null;
 if (manifestPath) {
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+  manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
   assert.equal(manifest.abi_version, 0x00010000);
   assert.ok(manifest.bng3_commit && manifest.bng3_commit.length > 0);
   assert.ok(manifest.emsdk_version && manifest.emsdk_version.length > 0);
@@ -154,6 +155,9 @@ if (nfPath) {
   const hello = runOp(ctx, { op: "hello" }).meta;
   assert.equal(hello.ok, true);
   assert.equal(hello.module_kind, "bng3_nf");
+  if (manifest) {
+    assert.equal(hello.bng3_commit, manifest.bng3_commit, "bng3_nf commit mismatch vs manifest");
+  }
   assert.equal(hello.provenance.network_free, true);
   assert.equal(hello.provenance.engine_core, "nfcore");
   assert.equal(hello.provenance.xml_bypassed, true);
@@ -265,6 +269,9 @@ if (finitePath) {
   const hello = runOp(ctx, { op: "hello" }).meta;
   assert.equal(hello.ok, true);
   assert.equal(hello.module_kind, "bng3_finite");
+  if (manifest) {
+    assert.equal(hello.bng3_commit, manifest.bng3_commit, "bng3_finite commit mismatch vs manifest");
+  }
   assert.equal(hello.provenance.network_free, false);
   assert.ok(hello.capabilities.includes("session_parameter_scan"));
 
@@ -483,6 +490,9 @@ if (interchangePath) {
   const hello = runOp(ctx, { op: "hello" }).meta;
   assert.equal(hello.ok, true);
   assert.equal(hello.module_kind, "bng3_interchange");
+  if (manifest) {
+    assert.equal(hello.bng3_commit, manifest.bng3_commit, "bng3_interchange commit mismatch vs manifest");
+  }
   assert.equal(hello.provenance.engine_core, "interchange");
   assert.ok(hello.capabilities.includes("sbml_to_bngl"));
   assert.ok(hello.capabilities.includes("bngl_to_export"));
@@ -549,6 +559,11 @@ end model
     },
     { analysis: "network_metrics", bngl_source: decayModel },
     { analysis: "lna", bngl_source: decayModel },
+    {
+      analysis: "lna",
+      bngl_source: decayModel,
+      options: { time_course: true, t_end: 4.0, n_steps: 4 },
+    },
     {
       analysis: "nca",
       options: { times: [0, 1, 2, 4, 6], concentrations: [100, 77.88, 60.65, 36.79, 22.31], dose: 1000 },
