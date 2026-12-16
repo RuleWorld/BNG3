@@ -8760,3 +8760,41 @@ end model
     CHECK(obsBound1->getCount() == 5);
     delete system;
 }
+
+TEST_CASE("Arrhenius rate laws run without energy patterns (dG = 0)") {
+    // Regression for RuleWorld/nfsim#202: Arrhenius(phi, Ea0) without a
+    // begin energy patterns block has dG = 0, so k = exp(-Ea0).
+    auto model = bng::parser::parseModel(R"(
+begin model
+begin molecule types
+    A(b, s~U~P)
+    B(a)
+end molecule types
+begin seed species
+    A(b, s~U) 100
+    B(a) 100
+end seed species
+begin observables
+    Molecules AP A(s~P)
+    Molecules AB A(b!1).B(a!1)
+end observables
+begin reaction rules
+    A(s~U) <-> A(s~P) Arrhenius(0.5, 1.0)
+    A(b) + B(a) -> A(b!1).B(a!1) Arrhenius(0.5, 2.0)
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    int limit = NFcore::ReactionClass::NO_LIMIT;
+    auto* system = NFinput::buildSystemFromAst(*model, true, 100000, false, limit);
+    REQUIRE(system != nullptr);
+    system->prepareForSimulation();
+    REQUIRE(system->getNumOfReactions() == 3);
+    // Forward state change: 100 * exp(-1.0) ~= 36.7879; reverse: 0; binding: 100*100*exp(-2.0) ~= 1353.35.
+    double totalProp = 0.0;
+    for (int i = 0; i < system->getNumOfReactions(); ++i) {
+        totalProp += system->getReaction(i)->update_a();
+    }
+    CHECK(totalProp == Catch::Approx(100.0 * std::exp(-1.0) + 10000.0 * std::exp(-2.0)).epsilon(1e-6));
+    delete system;
+}
