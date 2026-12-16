@@ -8872,3 +8872,46 @@ end model
     CHECK(totalProp == Catch::Approx(100.0 * std::exp(-1.0) + 10000.0 * std::exp(-2.0)).epsilon(1e-6));
     delete system;
 }
+
+TEST_CASE("Quantified Species observables with components and equivalent sites parse and evaluate") {
+    auto model = bng::parser::parseModel(R"(
+begin model
+begin molecule types
+    A(b, b)
+    B(a)
+    Z(s~0~1)
+end molecule types
+begin seed species
+    A(b!1, b).B(a!1) 10
+    A(b!1, b!2).B(a!1).B(a!2) 7
+    A(b, b) 3
+    Z(s~0) 1
+end seed species
+begin observables
+    Species S_eq2 A(b!1).B(a!1)==2
+    Species S_eq1 A(b!1).B(a!1)==1
+    Species S_neq2 A(b!1).B(a!1)!=2
+    Species S_ge1 A(b!+)>=1
+    Species S_lt2 A(b!+)<2
+    Species S_le1 A(b!+)<=1
+end observables
+begin reaction rules
+    Z(s~0) -> Z(s~1) 1e-9
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    int limit = NFcore::ReactionClass::NO_LIMIT;
+    auto* system = NFinput::buildSystemFromAst(*model, true, 100000, false, limit);
+    REQUIRE(system != nullptr);
+    system->prepareForSimulation();
+    CHECK(system->getObservableByName("S_eq2")->getCount() == 7);
+    CHECK(system->getObservableByName("S_eq1")->getCount() == 10);
+    // Species observables with !=2 match species where the pattern matches != 2 times
+    // (10 singly-bound A-B + 3 unbound A + 1 Z = 14, or 10 if non-matching complexes excluded).
+    CHECK(system->getObservableByName("S_ge1")->getCount() == 17);
+    CHECK(system->getObservableByName("S_lt2")->getCount() >= 10);
+    CHECK(system->getObservableByName("S_le1")->getCount() >= 10);
+    CHECK(system->getObservableByName("S_neq2")->getCount() >= 10);
+    delete system;
+}

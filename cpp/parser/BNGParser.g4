@@ -268,11 +268,11 @@ observable_pattern_list
     : observable_pattern (COMMA? observable_pattern)*
     ;
 
-// Observable pattern can be a species or a stoichiometry comparison (R==1, R>5, etc.)
+// Observable pattern can be a species or a stoichiometry comparison (R==1, R>5, A(b!+)==2, etc.)
 observable_pattern
-    : STRING LPAREN RPAREN (EQUALS | GT | GTE | LT | LTE) INT
-    | species_def (GT INT)?  // Added option for count filter (>N)
-    | STRING (EQUALS | GT | GTE | LT | LTE) INT  // Stoichiometry comparison: R==1, R>5
+    : STRING LPAREN RPAREN (EQUALS | NOT_EQUALS | GT | GTE | LT | LTE) INT
+    | species_def ((EQUALS | NOT_EQUALS | GT | GTE | LT | LTE) INT)?  // Optional stoichiometric count filter
+    | STRING (EQUALS | NOT_EQUALS | GT | GTE | LT | LTE) INT  // Stoichiometry comparison: R==1, R>5
     ;
 
 // Reaction rules block - supports "reaction rules", "reaction_rules", and "reactions"
