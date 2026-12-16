@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <limits>
 #include <optional>
+#include <queue>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -4893,6 +4894,7 @@ std::vector<double> OdeIntegrator::historyStateAt(
     const auto left = std::prev(right);
     if (time <= left->time) return left->state;
     if (right == history.end()) return left->state;
+    if (session->piecewiseConstantHistory) return left->state;
     const double width = right->time - left->time;
     if (!(width > 0.0)) return right->state;
     const double x = (time - left->time) / width;
@@ -9220,9 +9222,9 @@ OdeResult OdeIntegrator::integrate(const OdeOptions& options) {
     }
 
     SimulationSession working = network_.snapshotSimulationSession();
-    if (options.method == "ssa" && hasPositiveExpressionDelay_) {
+    if (options.method == "ssa" && hasDynamicExpressionDelay_) {
         throw std::runtime_error(
-            "delay(expr, tau) has no direct SSA semantics");
+            "state- or time-dependent delay(expr, tau) duration has no direct SSA semantics");
     }
     bool hasNetworkIntervention = false;
     bool hasParameterIntervention = false;
@@ -13743,6 +13745,10 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             hybridPlan.unsupportedReason);
     }
     const bool hasContinuousRateRules = hybridPlan.hasRateRuleChannels;
+    if (hasContinuousRateRules && hasPositiveExpressionDelay_) {
+        throw std::runtime_error(
+            "SSA does not support combining delay(expr, tau) with continuous rateRule dynamics");
+    }
     if (!hasContinuousRateRules) {
         const auto readsClock = [&](const auto& self, const ast::Expression& expression) -> bool {
             if ((expression.kind() == ast::ExpressionKind::Identifier ||
@@ -13879,6 +13885,59 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     const auto absTime = [&](double localT) {
         return localT >= horizon ? opts.tEnd : (tOrigin + localT);
     };
+
+    // Exact delayed-expression (delay(expr, tau)) CTMC history tracking:
+    // because the discrete state trajectory is piecewise-constant between
+    // jumps, any propensity reading delay(expr, d) is also piecewise-constant
+    // and changes only at jumps and at future knot times t_jump + d.
+    std::vector<double> ssaExprDelays;
+    if (hasPositiveExpressionDelay_ && !hasDynamicExpressionDelay_) {
+        for (const double d : historyDelays_) {
+            if (d > 0.0 && std::isfinite(d)) ssaExprDelays.push_back(d);
+        }
+        std::sort(ssaExprDelays.begin(), ssaExprDelays.end());
+        ssaExprDelays.erase(
+            std::unique(ssaExprDelays.begin(), ssaExprDelays.end()),
+            ssaExprDelays.end());
+    }
+    const bool trackExprDelayHistory = !ssaExprDelays.empty() && session != nullptr;
+    std::priority_queue<double, std::vector<double>, std::greater<double>> exprDelayKnots;
+    const auto pushExprDelayKnots = [&](double atAbsTime) {
+        if (!trackExprDelayHistory) return;
+        for (const double d : ssaExprDelays) {
+            double knot = atAbsTime + d;
+            if (knot - d < atAbsTime) {
+                knot = std::nextafter(knot, std::numeric_limits<double>::infinity());
+            }
+            if (knot > tOrigin && knot <= opts.tEnd) {
+                exprDelayKnots.push(knot);
+            }
+        }
+    };
+    const auto recordSsaDelayState = [&](double atAbsTime) {
+        if (!trackExprDelayHistory) return;
+        session->piecewiseConstantHistory = true;
+        if (!session->history.empty() &&
+            std::abs(session->history.back().time - atAbsTime) <= 1e-15 * std::max(1.0, std::abs(atAbsTime))) {
+            session->history.back().state = y;
+            session->history.back().parameters = session->eventParameterValues;
+        } else {
+            SimulationSession::HistoryPoint point;
+            point.time = atAbsTime;
+            point.state = y;
+            point.derivative.assign(nSpecies_, 0.0);
+            point.parameters = session->eventParameterValues;
+            session->history.push_back(std::move(point));
+        }
+        pushExprDelayKnots(atAbsTime);
+    };
+    if (trackExprDelayHistory) {
+        session->piecewiseConstantHistory = true;
+        for (const auto& pt : session->history) {
+            pushExprDelayKnots(pt.time);
+        }
+        recordSsaDelayState(tOrigin);
+    }
     std::vector<double> continuousRates(hasContinuousRateRules ? nSpecies_ : 0, 0.0);
     const std::vector<double>* continuousRatesPtr =
         hasContinuousRateRules ? &continuousRates : nullptr;
@@ -14405,12 +14464,26 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         const double nextTimeTriggerLocal = std::isfinite(nextTimeTriggerAbs)
             ? (nextTimeTriggerAbs - tOrigin)
             : std::numeric_limits<double>::infinity();
+        double nextExprDelayKnotLocal = std::numeric_limits<double>::infinity();
+        if (trackExprDelayHistory) {
+            const double curAbs = absTime(tau);
+            const double knotTol = 1e-15 * std::max(1.0, std::abs(curAbs));
+            while (!exprDelayKnots.empty() && exprDelayKnots.top() <= curAbs + knotTol) {
+                exprDelayKnots.pop();
+            }
+            if (!exprDelayKnots.empty()) {
+                nextExprDelayKnotLocal = exprDelayKnots.top() - tOrigin;
+            }
+        }
         // Delayed reaction completions use exact local deadlines (never released
         // early past the segment horizon); native event clocks retain a narrow
         // span-scaled rounding allowance at the segment endpoint.
         double nextWakeupLocal = std::numeric_limits<double>::infinity();
         if (nextPendingCompletionLocal <= horizon) {
             nextWakeupLocal = std::min(nextWakeupLocal, nextPendingCompletionLocal);
+        }
+        if (nextExprDelayKnotLocal <= horizon) {
+            nextWakeupLocal = std::min(nextWakeupLocal, nextExprDelayKnotLocal);
         }
         if (nextNativeEventLocal <= horizon + eventDeadlineTol) {
             nextWakeupLocal = std::min(nextWakeupLocal, nextNativeEventLocal);
@@ -14525,7 +14598,18 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                 retestTriggers(tNow, y, heldBefore);
             }
             const bool eventApplied = applyEventsWithHistory(tNow);
+            bool exprDelayKnotReached = false;
+            if (trackExprDelayHistory) {
+                const double knotTol = 1e-15 * std::max(1.0, std::abs(tNow));
+                while (!exprDelayKnots.empty() && exprDelayKnots.top() <= tNow + knotTol) {
+                    exprDelayKnots.pop();
+                    exprDelayKnotReached = true;
+                }
+            }
             if (reactionCompletionApplied || eventApplied) {
+                recordSsaDelayState(tNow);
+            }
+            if (reactionCompletionApplied || eventApplied || exprDelayKnotReached) {
                 recomputeContinuousRates();
                 recomputeAll();
             }
@@ -14714,6 +14798,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             retestTriggers(tNow, y, heldBefore);
         }
         const bool eventApplied = applyEventsWithHistory(tNow);
+        recordSsaDelayState(tNow);
         recomputeContinuousRates();
         syncTriggerHeldForAdvance(tNow);
 

@@ -2971,6 +2971,90 @@ end model
     }
 }
 
+TEST_CASE("SSA supports constant positive delay(expr, tau) with exact piecewise-constant CTMC semantics",
+          "[OdeOptions][SSA][Delay]") {
+    // A(t) decays at rate k1 = 1.0 from A(0) = 100.
+    // B(t) is produced at rate k2 * delay(A_obs, tau) with k2 = 1.0, tau = 0.5.
+    // Because the system is linear, E[B(t)] equals the exact delayed ODE solution B_ode(t).
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  k1 1.0
+  k2 1.0
+  tau 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 100
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin functions
+  delayed_prod() = k2 * delay(A_obs, tau)
+end functions
+begin reaction rules
+  A() -> 0 k1
+  0 -> B() delayed_prod()
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    const auto odeNetwork = generator.generateNative();
+    engine::OdeIntegrator odeIntegrator(*model, odeNetwork);
+    engine::OdeOptions odeOpts;
+    odeOpts.method = "cvode";
+    odeOpts.tEnd = 2.0;
+    odeOpts.nSteps = 4;
+    odeOpts.rtol = 1e-9;
+    odeOpts.atol = 1e-12;
+    const auto odeRes = odeIntegrator.integrate(odeOpts);
+
+    // Run 400 independent seeded SSA trajectories and verify ensemble mean E[B(t)]
+    // matches the exact delayed ODE mean across all output times.
+    constexpr int kRuns = 400;
+    std::vector<double> meanA(odeRes.observables.size(), 0.0);
+    std::vector<double> meanB(odeRes.observables.size(), 0.0);
+    for (int run = 0; run < kRuns; ++run) {
+        auto ssaNetwork = generator.generateNative();
+        engine::OdeIntegrator ssaIntegrator(*model, ssaNetwork);
+        engine::OdeOptions ssaOpts;
+        ssaOpts.method = "ssa";
+        ssaOpts.tEnd = 2.0;
+        ssaOpts.nSteps = 4;
+        ssaOpts.seed = static_cast<unsigned int>(1000 + run);
+        const auto ssaRes = ssaIntegrator.integrate(ssaOpts);
+        REQUIRE(ssaRes.observables.size() == odeRes.observables.size());
+        for (std::size_t k = 0; k < ssaRes.observables.size(); ++k) {
+            meanA[k] += ssaRes.observables[k][0];
+            meanB[k] += ssaRes.observables[k][1];
+        }
+    }
+    for (std::size_t k = 0; k < odeRes.observables.size(); ++k) {
+        meanA[k] /= kRuns;
+        meanB[k] /= kRuns;
+        CHECK_THAT(meanA[k], Catch::Matchers::WithinAbs(odeRes.observables[k][0], 2.5));
+        CHECK_THAT(meanB[k], Catch::Matchers::WithinAbs(odeRes.observables[k][1], 3.5));
+    }
+    // Verify deterministic reproducibility with equal seed.
+    auto net1 = generator.generateNative();
+    auto net2 = generator.generateNative();
+    engine::OdeOptions repOpts;
+    repOpts.method = "ssa";
+    repOpts.tEnd = 2.0;
+    repOpts.nSteps = 4;
+    repOpts.seed = 4242;
+    const auto r1 = engine::OdeIntegrator(*model, net1).integrate(repOpts);
+    const auto r2 = engine::OdeIntegrator(*model, net2).integrate(repOpts);
+    CHECK(r1.observables == r2.observables);
+}
+
 TEST_CASE("Issue 1128: analytical Jacobian, JacTimes, and ILU(0) match finite differences on smooth functional rate laws",
           "[OdeOptions][CVODE][Jacobian][Functional]") {
     auto model = parser::parseModel(R"(
