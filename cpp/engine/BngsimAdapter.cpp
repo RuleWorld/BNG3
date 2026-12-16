@@ -2530,4 +2530,58 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
 
 #endif // BNG3_HAS_BNGSIM_ADAPTER
 
+void validateBngsimStopIf(const ast::Model& model, const std::string& stopIf) {
+    if (stopIf.empty()) {
+        return;
+    }
+    try {
+        ast::ModelFunctionEvaluator fnEval(model);
+        (void)fnEval.expandFunctions(parser::parseExpression(stopIf));
+    } catch (const std::exception& ex) {
+        throw std::runtime_error(
+            "BNGsim adapter rejected stop_if: failed to parse stop expression: " +
+            std::string(ex.what()));
+    }
+}
+
+void applyBngsimStopIfTruncation(
+    const ast::Model& model,
+    const std::string& stopIf,
+    OdeResult& out) {
+    if (stopIf.empty() || out.timePoints.empty()) {
+        return;
+    }
+    ast::ModelFunctionEvaluator fnEval(model);
+    const auto stopIfExpr = fnEval.expandFunctions(parser::parseExpression(stopIf));
+    std::unordered_map<std::string, std::size_t> obsIdx;
+    const auto& modelObs = model.getObservables();
+    for (std::size_t j = 0; j < modelObs.size(); ++j) {
+        obsIdx.emplace(modelObs[j].getName(), j);
+    }
+    std::size_t stopRow = out.timePoints.size();
+    for (std::size_t row = 0; row < out.timePoints.size(); ++row) {
+        const double tVal = out.timePoints[row];
+        auto resolver = [&](const std::string& name) -> double {
+            if (name == "time" || name == "t") return tVal;
+            const auto it = obsIdx.find(name);
+            if (it != obsIdx.end() && row < out.observables.size() &&
+                it->second < out.observables[row].size()) {
+                return out.observables[row][it->second];
+            }
+            return model.getParameters().evaluate(name, tVal);
+        };
+        const double cond = fnEval.evaluate(stopIfExpr, resolver, tVal);
+        if (cond != 0.0 && !std::isnan(cond)) {
+            stopRow = row + 1;
+            break;
+        }
+    }
+    if (stopRow < out.timePoints.size()) {
+        out.timePoints.resize(stopRow);
+        if (out.concentrations.size() > stopRow) out.concentrations.resize(stopRow);
+        if (out.observables.size() > stopRow) out.observables.resize(stopRow);
+        if (out.functions.size() > stopRow) out.functions.resize(stopRow);
+    }
+}
+
 } // namespace bng::engine

@@ -941,7 +941,12 @@ def test_python_bngsim_bridge_end_to_end_and_fail_closed(tmp_path, monkeypatch):
 
     # Supported ODE options forward cleanly through the Python BNGsim bridge
     sparse_res = model.simulate(
-        method="ode", t_end=1.0, n_steps=2, sparse=True, max_num_steps=50000, backend="bngsim"
+        method="ode",
+        t_end=1.0,
+        n_steps=2,
+        sparse=True,
+        max_num_steps=50000,
+        backend="bngsim",
     )
     assert sparse_res is not None
     assert calls[-1][1].get("force_sparse_linear_solver") is True

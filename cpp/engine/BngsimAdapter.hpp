@@ -54,4 +54,13 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
     const GeneratedNetwork& network,
     const BngsimLoweringOptions& options = {});
 
+// Validate a stop_if expression for the BNGsim ODE backend.
+void validateBngsimStopIf(const ast::Model& model, const std::string& stopIf);
+
+// Truncate a BNGsim ODE result at the first output row where stop_if holds.
+void applyBngsimStopIfTruncation(
+    const ast::Model& model,
+    const std::string& stopIf,
+    OdeResult& out);
+
 } // namespace bng::engine

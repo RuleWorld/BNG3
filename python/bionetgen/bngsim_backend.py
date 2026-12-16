@@ -524,8 +524,12 @@ def simulate_via_python_bngsim(
     if method == "ode" and stop_if:
         times_arr = np.asarray(converted["time"], dtype=float)
         obs_dict = converted.get("observables", {})
-        param_env = {p.name: float(p.value) for p in getattr(cpp_model, "parameters", [])}
-        expr_py = str(stop_if).replace("^", "**").replace("&&", " and ").replace("||", " or ")
+        param_env = {
+            p.name: float(p.value) for p in getattr(cpp_model, "parameters", [])
+        }
+        expr_py = (
+            str(stop_if).replace("^", "**").replace("&&", " and ").replace("||", " or ")
+        )
         stop_row = len(times_arr)
         for row_idx in range(len(times_arr)):
             env: dict[str, Any] = dict(param_env)
@@ -544,8 +548,13 @@ def simulate_via_python_bngsim(
                 break
         if stop_row < len(times_arr):
             converted["time"] = np.asarray(converted["time"])[:stop_row]
-            if "concentrations" in converted and converted["concentrations"] is not None:
-                converted["concentrations"] = np.asarray(converted["concentrations"])[:stop_row]
+            if (
+                "concentrations" in converted
+                and converted["concentrations"] is not None
+            ):
+                converted["concentrations"] = np.asarray(converted["concentrations"])[
+                    :stop_row
+                ]
             for obs_name in list(obs_dict.keys()):
                 obs_dict[obs_name] = np.asarray(obs_dict[obs_name])[:stop_row]
     if method == "ode" and float(check_product_scale) > 0.0:
