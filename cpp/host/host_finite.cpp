@@ -1321,7 +1321,7 @@ std::unique_ptr<ResponseObject> packExecutionResult(
     }
 
     // Aggregate time points, species concentrations, observables, and functions across phases,
-    // deduplicating the t == t_start boundary row on continue=>1 phases (matching OdeIntegrator::writeOutputFiles).
+    // deduplicating the initial overlapping t == t_start row on continue=>1 phases (matching OdeIntegrator::writeOutputFiles).
     std::vector<double> allTimePoints;
     std::size_t maxSpeciesCols = 0;
     std::size_t maxObsCols = 0;
