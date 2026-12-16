@@ -31,6 +31,17 @@ function(bng3_configure_wasm_executable target_name)
         message(FATAL_ERROR "bng3_configure_wasm_executable requires EMSCRIPTEN")
     endif()
 
+    cmake_parse_arguments(ARG "" "INITIAL_MEMORY;MAXIMUM_MEMORY;STACK_SIZE" "" ${ARGN})
+    if(NOT ARG_INITIAL_MEMORY)
+        set(ARG_INITIAL_MEMORY "${BNG3_HOSTED_INITIAL_MEMORY}")
+    endif()
+    if(NOT ARG_MAXIMUM_MEMORY)
+        set(ARG_MAXIMUM_MEMORY "${BNG3_HOSTED_MAXIMUM_MEMORY}")
+    endif()
+    if(NOT ARG_STACK_SIZE)
+        set(ARG_STACK_SIZE "${BNG3_HOSTED_STACK_SIZE}")
+    endif()
+
     set_target_properties(${target_name} PROPERTIES
         SUFFIX ".mjs"
         OUTPUT_NAME "${target_name}"
@@ -56,9 +67,9 @@ function(bng3_configure_wasm_executable target_name)
         "-sEXPORT_ES6=1"
         "-sENVIRONMENT=web,worker,node"
         "-sALLOW_MEMORY_GROWTH=1"
-        "-sINITIAL_MEMORY=${BNG3_HOSTED_INITIAL_MEMORY}"
-        "-sMAXIMUM_MEMORY=${BNG3_HOSTED_MAXIMUM_MEMORY}"
-        "-sSTACK_SIZE=${BNG3_HOSTED_STACK_SIZE}"
+        "-sINITIAL_MEMORY=${ARG_INITIAL_MEMORY}"
+        "-sMAXIMUM_MEMORY=${ARG_MAXIMUM_MEMORY}"
+        "-sSTACK_SIZE=${ARG_STACK_SIZE}"
         "-sFILESYSTEM=0"
         "-sEXIT_RUNTIME=0"
         "-sASSERTIONS=0"

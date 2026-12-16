@@ -104,7 +104,16 @@ if(BNG3_BUILD_HOSTED)
         engine/ObservableProjection.cpp
         engine/EventClock.cpp
         engine/OdeIntegrator.cpp
+        engine/PlaSimulator.cpp
+        engine/PsaSimulator.cpp
         io/NetWriter.cpp
+        io/NetReader.cpp
+        io/BnglWriter.cpp
+        io/ContactMapWriter.cpp
+        io/RegulatoryGraphWriter.cpp
+        io/RuleInfluenceGraphWriter.cpp
+        io/ReactionNetworkGraphWriter.cpp
+        io/ProcessGraphWriter.cpp
         actions/InMemoryActionExecutor.cpp
     )
     target_include_directories(bng_hosted_core PUBLIC
@@ -131,7 +140,10 @@ if(BNG3_BUILD_HOSTED)
         sundials_sunmatrixdense_static
     )
     bng3_apply_hosted_compile_flags(bng_hosted_core)
+endif()
 
+if(BNG3_BUILD_HOSTED OR BUILD_TESTS)
+    include(${CMAKE_SOURCE_DIR}/cmake/HostedProfile.cmake)
     add_subdirectory(host)
 endif()
 

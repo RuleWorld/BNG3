@@ -1,0 +1,450 @@
+#!/usr/bin/env node
+/**
+ * ABI v1 (0x00010000) Node/WASM smoke verification for bng3_finite and bng3_nf.
+ *
+ * Usage:
+ *   node scripts/wasm/smoke_node_v1.mjs \
+ *     [--finite <bng3_finite.mjs>] [--nf <bng3_nf.mjs>] [--manifest <bng3-wasm-manifest.json>]
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const args = process.argv.slice(2);
+let nfPath = null;
+let finitePath = null;
+let manifestPath = null;
+
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--nf" && i + 1 < args.length) nfPath = path.resolve(args[++i]);
+  else if (args[i] === "--finite" && i + 1 < args.length) finitePath = path.resolve(args[++i]);
+  else if (args[i] === "--manifest" && i + 1 < args.length) manifestPath = path.resolve(args[++i]);
+}
+
+assert.ok(nfPath || finitePath, "Pass at least one of --nf or --finite");
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8");
+
+function createHelper(mod) {
+  function callJson(ctx, obj) {
+    const payload = encoder.encode(JSON.stringify(obj));
+    const reqPtr = mod._bng_host_alloc(payload.length);
+    const respPtr = mod._bng_host_alloc(4);
+    assert.ok(reqPtr !== 0 && respPtr !== 0, "bng_host_alloc failed");
+    try {
+      mod.HEAPU8.set(payload, reqPtr);
+      const rc = mod._bng_host_call(ctx, reqPtr, payload.length, respPtr);
+      assert.equal(rc, 0, `bng_host_call failed rc=${rc}`);
+      const handle = mod.HEAPU32[respPtr >>> 2];
+      assert.ok(handle !== 0, "zero response handle");
+      return handle;
+    } finally {
+      mod._bng_host_free(reqPtr);
+      mod._bng_host_free(respPtr);
+    }
+  }
+
+  function readBufferBytes(ctx, resp, idx) {
+    const sizePtr = mod._bng_host_alloc(4);
+    try {
+      const rc = mod._bng_host_buffer_size(ctx, resp, idx, sizePtr);
+      assert.equal(rc, 0, `buffer_size(${idx}) failed rc=${rc}`);
+      const size = mod.HEAPU32[sizePtr >>> 2];
+      if (size === 0) return new Uint8Array(0);
+      const dstPtr = mod._bng_host_alloc(size);
+      try {
+        const crc = mod._bng_host_copy(ctx, resp, idx, 0, dstPtr, size);
+        assert.equal(crc, 0, `copy(${idx}) failed rc=${crc}`);
+        return new Uint8Array(mod.HEAPU8.slice(dstPtr, dstPtr + size));
+      } finally {
+        mod._bng_host_free(dstPtr);
+      }
+    } finally {
+      mod._bng_host_free(sizePtr);
+    }
+  }
+
+  function readJson(ctx, resp) {
+    return JSON.parse(decoder.decode(readBufferBytes(ctx, resp, 0)));
+  }
+
+  function readFloat64(ctx, resp, idx) {
+    const bytes = readBufferBytes(ctx, resp, idx);
+    assert.equal(bytes.byteLength % 8, 0);
+    return new Float64Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 8);
+  }
+
+  function readU32(ctx, resp, idx) {
+    const bytes = readBufferBytes(ctx, resp, idx);
+    assert.equal(bytes.byteLength % 4, 0);
+    return new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  }
+
+  function readFiringLog(ctx, resp, idx, expectedRows) {
+    const bytes = readBufferBytes(ctx, resp, idx);
+    assert.equal(bytes.byteLength, expectedRows * 16, "firing_log stride must be 16B");
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const entries = [];
+    for (let i = 0; i < expectedRows; i++) {
+      const off = i * 16;
+      entries.push({
+        time: view.getFloat64(off, true),
+        reaction_index: view.getUint32(off + 8, true),
+        rule_index: view.getUint32(off + 12, true),
+      });
+    }
+    return entries;
+  }
+
+  function runOp(ctx, obj) {
+    const h = callJson(ctx, obj);
+    try {
+      const meta = readJson(ctx, h);
+      const bufs = {};
+      for (const desc of meta.buffers || []) {
+        if (desc.dtype === "f64_le") {
+          bufs[desc.name] = readFloat64(ctx, h, desc.index);
+        } else if (desc.dtype === "u32_le") {
+          bufs[desc.name] = readU32(ctx, h, desc.index);
+        } else if (desc.dtype === "f64_u32_pairs") {
+          bufs[desc.name] = readFiringLog(ctx, h, desc.index, desc.rows);
+        } else if (desc.dtype === "utf8") {
+          bufs[desc.name] = decoder.decode(readBufferBytes(ctx, h, desc.index));
+        }
+      }
+      return { meta, bufs };
+    } finally {
+      assert.equal(mod._bng_host_release(ctx, h), 0);
+    }
+  }
+
+  return { runOp };
+}
+
+if (manifestPath) {
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+  assert.equal(manifest.abi_version, 0x00010000);
+  assert.ok(manifest.bng3_commit && manifest.bng3_commit.length > 0);
+  assert.ok(manifest.emsdk_version && manifest.emsdk_version.length > 0);
+  for (const [name, entry] of Object.entries(manifest.modules)) {
+    const dir = path.dirname(manifestPath);
+    for (const part of ["js", "wasm"]) {
+      const fileBytes = fs.readFileSync(path.join(dir, entry[part].path));
+      const actualSha = createHash("sha256").update(fileBytes).digest("hex");
+      assert.equal(actualSha, entry[part].sha256, `${name}.${part} sha256 mismatch`);
+      assert.equal(fileBytes.length, entry[part].bytes, `${name}.${part} bytes mismatch`);
+    }
+  }
+  console.log(`[smoke v1] Manifest verified (${manifest.emsdk_version}, commit=${manifest.bng3_commit.slice(0, 8)})`);
+}
+
+if (nfPath) {
+  const createNf = (await import(pathToFileURL(nfPath).href)).default;
+  const nfMod = await createNf();
+  assert.equal(nfMod._bng_host_abi(), 0x00010000);
+  const ctx = nfMod._bng_host_open();
+  assert.ok(ctx !== 0);
+  const { runOp } = createHelper(nfMod);
+
+  const hello = runOp(ctx, { op: "hello" }).meta;
+  assert.equal(hello.ok, true);
+  assert.equal(hello.module_kind, "bng3_nf");
+  assert.equal(hello.provenance.network_free, true);
+  assert.equal(hello.provenance.engine_core, "nfcore");
+  assert.equal(hello.provenance.xml_bypassed, true);
+  assert.equal(hello.provenance.fallback_used, false);
+
+  const polymerModel = `
+begin model
+begin parameters
+  kp 0.01
+  km 0.1
+end parameters
+begin molecule types
+  A(l,r)
+end molecule types
+begin seed species
+  A(l,r) 50
+end seed species
+begin observables
+  Molecules FreeEnds A(l)
+  Molecules Bonds A(l!+)
+end observables
+begin reaction rules
+  A(r) + A(l) <-> A(r!1).A(l!1) kp, km
+end reaction rules
+end model
+`;
+  const run1 = runOp(ctx, {
+    op: "nf_run",
+    bngl_source: polymerModel,
+    t_start: 0,
+    t_end: 5,
+    n_steps: 10,
+    seed: 42,
+    utl: 5,
+    gml: 10000,
+    cb: true,
+  });
+  assert.equal(run1.meta.ok, true, JSON.stringify(run1.meta));
+  assert.equal(run1.meta.provenance.network_free, true);
+  assert.equal(run1.meta.provenance.engine_core, "nfcore");
+  assert.equal(run1.meta.provenance.xml_bypassed, true);
+  assert.equal(run1.meta.provenance.fallback_used, false);
+  assert.equal(run1.meta.provenance.seed, 42);
+  assert.equal(run1.meta.sample_count, 11);
+  assert.equal(run1.bufs.time.length, 11);
+  assert.equal(run1.bufs.observables.length, 22);
+
+  const run2 = runOp(ctx, {
+    op: "nf_run",
+    bngl_source: polymerModel,
+    t_start: 0,
+    t_end: 5,
+    n_steps: 10,
+    seed: 42,
+    utl: 5,
+    gml: 10000,
+    cb: true,
+  });
+  assert.deepEqual([...run1.bufs.observables], [...run2.bufs.observables], "Seeded NFsim must be deterministic");
+
+  const rejStop = runOp(ctx, {
+    op: "nf_run",
+    bngl_source: polymerModel,
+    t_end: 1,
+    n_steps: 5,
+    stop_if: "FreeEnds < 10",
+  });
+  assert.equal(rejStop.meta.ok, false);
+  assert.equal(rejStop.meta.status, "unsupported");
+
+  const tfunModel = `
+begin model
+begin functions
+  f(x) = tfun('external.tfun', x)
+end functions
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin reaction rules
+  A() -> 0 f(time)
+end reaction rules
+end model
+`;
+  const rejTfun = runOp(ctx, {
+    op: "nf_run",
+    bngl_source: tfunModel,
+    t_end: 1,
+    n_steps: 5,
+  });
+  assert.equal(rejTfun.meta.ok, false);
+  assert.equal(rejTfun.meta.status, "unsupported");
+  assert.equal(rejTfun.meta.error.code, "HOST_FS_UNSUPPORTED");
+
+  nfMod._bng_host_close(ctx);
+  console.log("[smoke v1] bng3_nf ALL CHECKS PASSED");
+}
+
+if (finitePath) {
+  const createFinite = (await import(pathToFileURL(finitePath).href)).default;
+  const finiteMod = await createFinite();
+  assert.equal(finiteMod._bng_host_abi(), 0x00010000);
+  const ctx = finiteMod._bng_host_open();
+  assert.ok(ctx !== 0);
+  const { runOp } = createHelper(finiteMod);
+
+  const hello = runOp(ctx, { op: "hello" }).meta;
+  assert.equal(hello.ok, true);
+  assert.equal(hello.module_kind, "bng3_finite");
+  assert.equal(hello.provenance.network_free, false);
+  assert.ok(hello.capabilities.includes("session_parameter_scan"));
+
+  // 1. Mixed SSA -> ODE with continue=>1 boundary dedup + record_firings + suffix
+  const abSource = `
+begin model
+begin parameters
+  k 1.0
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 100
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  r_decay: A() -> B() k
+end reaction rules
+end model
+begin actions
+  generate_network({overwrite=>1})
+  saveParameters("p0")
+  saveConcentrations("c0")
+  simulate({method=>"ssa",t_end=>1,n_steps=>10,seed=>7})
+  setParameter("k", 2.0)
+  simulate({method=>"ode",t_start=>1,t_end=>2,n_steps=>10,continue=>1})
+end actions
+`;
+
+  const opened = runOp(ctx, {
+    op: "session_open",
+    bngl_source: abSource,
+    source_name: "ab_mixed.bngl",
+  });
+  assert.equal(opened.meta.ok, true, JSON.stringify(opened.meta));
+  const sh = opened.meta.session_handle;
+  assert.ok(sh > 0);
+
+  const ran = runOp(ctx, {
+    op: "session_run_actions",
+    session_handle: sh,
+    mode: "authored",
+    record_firings: true,
+  });
+  assert.equal(ran.meta.ok, true, JSON.stringify(ran.meta));
+  assert.equal(ran.meta.provenance.network_free, false);
+  assert.equal(ran.meta.provenance.phases_executed, 2);
+  assert.equal(ran.meta.provenance.truncated, false);
+  // Boundary deduplication: 11 rows (phase 0) + 10 rows (phase 1 with continue=>1) = 21
+  assert.equal(ran.meta.sample_count, 21);
+  assert.equal(ran.bufs.time.length, 21);
+  assert.equal(ran.meta.phases[0].row_start, 0);
+  assert.equal(ran.meta.phases[0].row_count, 11);
+  assert.equal(ran.meta.phases[0].suffix, "");
+  assert.equal(ran.meta.phases[1].row_start, 11);
+  assert.equal(ran.meta.phases[1].row_count, 10);
+  assert.equal(ran.meta.phases[1].continue, true);
+  assert.ok(Array.isArray(ran.bufs.firing_log) && ran.bufs.firing_log.length > 0);
+  assert.equal(ran.bufs.firing_log[0].reaction_index, 0);
+  assert.equal(ran.bufs.firing_log[0].rule_index, 0);
+  assert.ok(Array.isArray(ran.meta.reaction_labels) && ran.meta.reaction_labels.length === 1);
+  assert.ok(ran.meta.terminal_state);
+  assert.equal(ran.meta.terminal_state.species_concentrations.length, 2);
+
+  // 2. session_eval_observable with matching_species_indices & weights
+  const evalObs = runOp(ctx, {
+    op: "session_eval_observable",
+    session_handle: sh,
+    pattern: "A()",
+  });
+  assert.equal(evalObs.meta.ok, true);
+  assert.equal(evalObs.meta.matching_species_count, 1);
+  assert.equal(evalObs.meta.matching_species_indices.length, 1);
+  assert.equal(evalObs.meta.matching_species_weights.length, 1);
+
+  // 3. steady_state stopping
+  const ssModel = `
+begin model
+begin parameters
+  k 10.0
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 100
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() -> B() k
+end reaction rules
+end model
+`;
+  const ssOpen = runOp(ctx, { op: "session_open", bngl_source: ssModel });
+  assert.equal(ssOpen.meta.ok, true);
+  const ssRun = runOp(ctx, {
+    op: "session_run_actions",
+    session_handle: ssOpen.meta.session_handle,
+    mode: "one_phase",
+    phase_options: {
+      solver: "cvode",
+      t_end: 100,
+      n_steps: 100,
+      steady_state: true,
+      steady_state_tol: 1e-4,
+    },
+  });
+  assert.equal(ssRun.meta.ok, true, JSON.stringify(ssRun.meta));
+  assert.equal(ssRun.meta.status, "stopped");
+  assert.equal(ssRun.meta.provenance.truncation_reason, "steady_state");
+
+  // 4. session_parameter_scan (1D)
+  const scanRes = runOp(ctx, {
+    op: "session_parameter_scan",
+    session_handle: ssOpen.meta.session_handle,
+    parameters: [{ name: "k", values: [0.5, 1.0, 2.0] }],
+    mode: "one_phase",
+    phase_options: { solver: "cvode", t_end: 1.0, n_steps: 10 },
+  });
+  assert.equal(scanRes.meta.ok, true, JSON.stringify(scanRes.meta));
+  assert.equal(scanRes.meta.dimensions, 1);
+  assert.equal(scanRes.meta.point_count, 3);
+  assert.equal(scanRes.bufs.scan_grid.length, 3);
+  assert.equal(scanRes.bufs.observables.length, 6);
+  assert.equal(scanRes.bufs.scan_status.length, 3);
+  assert.ok(scanRes.bufs.observables[0] > scanRes.bufs.observables[2]); // A(k=0.5) > A(k=2.0)
+
+  // 5. PR #300 cap test: cap Phase 1 SSA mid-run -> Phase 2 ODE must NOT start
+  const cappedModel = `
+begin model
+begin parameters
+  k 1.0
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 1000
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() -> B() k
+end reaction rules
+end model
+begin actions
+  generate_network({overwrite=>1})
+  simulate({method=>"ssa",t_end=>1,n_steps=>10,seed=>11,max_events=>25})
+  simulate({method=>"ode",t_start=>1,t_end=>2,n_steps=>10,continue=>1})
+end actions
+`;
+  const capOpen = runOp(ctx, { op: "session_open", bngl_source: cappedModel });
+  assert.equal(capOpen.meta.ok, true);
+  const capRun = runOp(ctx, {
+    op: "session_run_actions",
+    session_handle: capOpen.meta.session_handle,
+    mode: "authored",
+  });
+  assert.equal(capRun.meta.ok, true, JSON.stringify(capRun.meta));
+  assert.equal(capRun.meta.provenance.truncated, true);
+  assert.equal(capRun.meta.provenance.truncation_reason, "maxEvents");
+  assert.equal(capRun.meta.provenance.phases_executed, 1);
+  assert.ok(capRun.meta.provenance.last_valid_time > 0 && capRun.meta.provenance.last_valid_time < 1.0);
+
+  assert.equal(finiteMod._bng_host_release(ctx, sh), 0);
+  assert.equal(finiteMod._bng_host_release(ctx, ssOpen.meta.session_handle), 0);
+  assert.equal(finiteMod._bng_host_release(ctx, capOpen.meta.session_handle), 0);
+  finiteMod._bng_host_close(ctx);
+  console.log("[smoke v1] bng3_finite ALL CHECKS PASSED");
+}
