@@ -11,7 +11,10 @@
 #include <string_view>
 #include <vector>
 
+#include "compile/RuleUnitConversion.hpp"
 #include "compile/TotalRate.hpp"
+#include "compile/UnitAnalysis.hpp"
+#include "units/Unit.hpp"
 
 namespace bng::io {
 
@@ -146,21 +149,39 @@ std::string writeObservablesWithNetwork(const ast::Model& model,
 
     for (const auto& obs : model.getObservables()) {
         std::vector<std::string> patterns = obs.getPatterns();
+        std::string obsType = obs.getType();
         if (patterns.empty() && obs.getIndexedSpeciesWeights().has_value() && network != nullptr) {
             if (const auto& indexed = obs.getIndexedSpeciesWeights(); indexed.has_value()) {
+                bool hasMultiWeight = false;
                 for (const auto& [speciesIndex, weight] : *indexed) {
                     if (speciesIndex >= network->species.size() || weight <= 0.0) continue;
                     const auto& sp = network->species.get(speciesIndex);
                     const std::string pat = formatNetworkSpeciesPattern(sp, false);
-                    if (!pat.empty()) patterns.push_back(pat);
+                    if (pat.empty()) continue;
+                    const double rounded = std::round(weight);
+                    if (std::abs(weight - rounded) > 1e-9 || rounded < 1.0) {
+                        throw std::runtime_error(
+                            "Cannot losslessly export non-integer indexed observable weight (" +
+                            std::to_string(weight) + ") for observable '" + obs.getName() + "' to BNGL");
+                    }
+                    const std::size_t count = static_cast<std::size_t>(rounded);
+                    if (count > 1) {
+                        hasMultiWeight = true;
+                    }
+                    for (std::size_t rep = 0; rep < count; ++rep) {
+                        patterns.push_back(pat);
+                    }
+                }
+                if (hasMultiWeight) {
+                    obsType = "Molecules";
                 }
             }
         }
         if (patterns.empty()) {
-            bngl << "  # " << obs.getType() << " " << obs.getName() << " (no patterns)\n";
+            bngl << "  # " << obsType << " " << obs.getName() << " (no patterns)\n";
             continue;
         }
-        bngl << "  " << obs.getType()
+        bngl << "  " << obsType
              << " " << obs.getName() << " ";
         for (std::size_t i = 0; i < patterns.size(); ++i) {
             if (i > 0) bngl << ",";
@@ -631,10 +652,15 @@ std::string BnglWriter::writeSeedSpecies(const ast::Model& model,
         return std::nullopt;
     };
 
+    const bool unitsActive = compile::unitMode(model) != compile::UnitMode::Off ||
+        !model.getUnitDefaults().empty();
+
     if (model.getSeedSpecies().empty() && network != nullptr) {
         for (const auto& sp : network->species.all()) {
             bngl << "  " << formatNetworkSpeciesPattern(sp, true)
-                 << " " << formatNumber(sp.getAmount()) << "\n";
+                 << " " << formatNumber(sp.getAmount())
+                 << (unitsActive ? " [item]" : "")
+                 << "\n";
         }
         bngl << "end seed species\n\n";
         return bngl.str();
@@ -696,23 +722,41 @@ std::string BnglWriter::writeSeedSpecies(const ast::Model& model,
         }
         const auto origEvaluated = evalSeedAmount(seed.getAmount());
         std::string amountText;
+        std::string unitSuffix;
         if (liveAmount.has_value() &&
             (!origEvaluated.has_value() || *liveAmount != *origEvaluated)) {
             amountText = formatNumber(*liveAmount);
+            if (unitsActive) {
+                unitSuffix = " [item]";
+            }
         } else if (opts.evaluateExpressions) {
             if (liveAmount.has_value()) {
                 amountText = formatNumber(*liveAmount);
+                if (unitsActive) {
+                    unitSuffix = " [item]";
+                }
             } else if (origEvaluated.has_value()) {
                 amountText = formatNumber(*origEvaluated);
+                if (seed.hasUnit()) {
+                    unitSuffix = " [" + seed.getUnitName() + "]";
+                } else if (unitsActive) {
+                    if (const auto inferredUnit = compile::inferExpressionUnit(model, seed.getAmount())) {
+                        unitSuffix = " [" + units::formatUnit(*inferredUnit) + "]";
+                    }
+                }
             } else {
                 amountText = seed.getAmount().toBnglString();
+                if (seed.hasUnit()) {
+                    unitSuffix = " [" + seed.getUnitName() + "]";
+                }
             }
         } else {
             amountText = seed.getAmount().toBnglString();
+            if (seed.hasUnit()) {
+                unitSuffix = " [" + seed.getUnitName() + "]";
+            }
         }
-        bngl << " " << amountText
-             << (seed.hasUnit() ? " [" + seed.getUnitName() + "]" : "")
-             << "\n";
+        bngl << " " << amountText << unitSuffix << "\n";
     }
 
     bngl << "end seed species\n\n";
@@ -826,10 +870,74 @@ std::string BnglWriter::writeReactionRules(const ast::Model& model,
             const std::string rateStr = rxn.getRateExpression().has_value()
                 ? rxn.getRateExpression()->toBnglString()
                 : rxn.getRateLaw();
-            const double factor = rxn.getFactor();
-            const bool emitFactor = !std::isfinite(factor) || std::abs(factor - 1.0) >= 1e-12;
+            double combinedFactor = rxn.getFactor();
+            if (!rxn.isTotalRate() && !rxn.isAbsoluteFlux()) {
+                // Invert repeated-reactant symmetry factor (prod_s c_s!) so
+                // re-expanding the exported BNGL rule does not apply it twice.
+                std::map<std::size_t, std::size_t> reactantCounts;
+                for (const auto rIdx : rxn.getReactants()) {
+                    ++reactantCounts[rIdx];
+                }
+                for (const auto& [rIdx, count] : reactantCounts) {
+                    (void)rIdx;
+                    for (std::size_t k = 2; k <= count; ++k) {
+                        combinedFactor *= static_cast<double>(k);
+                    }
+                }
+                // Invert baked compartment volume scaling on .net-loaded networks
+                // so re-expansion produces the same effective rate.
+                if (network->ratesIncludeUnitConversion && !model.getCompartments().empty()) {
+                    std::unordered_map<std::string, int> compDim;
+                    std::unordered_map<std::string, double> compSize;
+                    for (const auto& c : model.getCompartments()) {
+                        compDim[c.getName()] = c.getDimension();
+                        compSize[c.getName()] = c.getVolume();
+                    }
+                    const auto npq = compile::resolveNumberPerQuantityUnit(model);
+                    if (rxn.getReactants().size() >= 2) {
+                        std::vector<compile::ReactantCompartment> rc;
+                        for (const auto rIdx : rxn.getReactants()) {
+                            const auto& comp = network->species.get(rIdx).getCompartment();
+                            if (comp.empty()) continue;
+                            const auto dIt = compDim.find(comp);
+                            if (dIt == compDim.end()) continue;
+                            double sz = compSize[comp];
+                            if (npq) sz *= *npq;
+                            rc.push_back({dIt->second, sz});
+                        }
+                        if (const auto uf = compile::reactantUnitConversionFactor(rc);
+                            uf.has_value() && *uf > 0.0) {
+                            combinedFactor /= *uf;
+                        }
+                    } else if (rxn.getReactants().empty() && !rxn.getProducts().empty()) {
+                        std::string prodComp;
+                        bool allSame = true;
+                        for (const auto pIdx : rxn.getProducts()) {
+                            const auto& comp = network->species.get(pIdx).getCompartment();
+                            if (comp.empty()) {
+                                allSame = false;
+                                break;
+                            }
+                            if (prodComp.empty()) prodComp = comp;
+                            else if (prodComp != comp) {
+                                allSame = false;
+                                break;
+                            }
+                        }
+                        if (allSame && !prodComp.empty()) {
+                            const auto sIt = compSize.find(prodComp);
+                            if (sIt != compSize.end() && sIt->second > 0.0) {
+                                double sz = sIt->second;
+                                if (npq) sz *= *npq;
+                                combinedFactor /= sz;
+                            }
+                        }
+                    }
+                }
+            }
+            const bool emitFactor = !std::isfinite(combinedFactor) || std::abs(combinedFactor - 1.0) >= 1e-12;
             if (emitFactor) {
-                bngl << formatNumber(factor) << "*";
+                bngl << formatNumber(combinedFactor) << "*";
                 if (rateNeedsParenthesesForScaling(rateStr)) {
                     bngl << "(" << rateStr << ")";
                 } else {
@@ -837,6 +945,18 @@ std::string BnglWriter::writeReactionRules(const ast::Model& model,
                 }
             } else {
                 bngl << rateStr;
+            }
+            if (rxn.getDelayExpression().has_value()) {
+                const std::string delayStr = rxn.getDelayExpression()->toBnglString();
+                if (!delayStr.empty()) {
+                    bngl << " delay=" << delayStr;
+                }
+            }
+            if (rxn.isNonConsuming()) {
+                bngl << " NonConsuming";
+            }
+            if (rxn.isTotalRate()) {
+                bngl << " TotalRate";
             }
             bngl << "\n";
         }
