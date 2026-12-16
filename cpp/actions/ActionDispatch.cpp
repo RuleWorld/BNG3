@@ -1,4 +1,5 @@
 #include "actions/ActionDispatch.hpp"
+#include "actions/InMemoryActionExecutor.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1496,111 +1497,6 @@ std::size_t parseNonNegativeCount(const std::string& text,
     return static_cast<std::size_t>(value);
 }
 
-bool supportsRuntimeSafeStepArithmetic(const ast::Expression& expression,
-                                       ast::Model& model,
-                                       std::size_t& powerOperators) {
-    using ast::ExpressionKind;
-    switch (expression.kind()) {
-    case ExpressionKind::Number:
-        return std::isfinite(expression.numberValue());
-    case ExpressionKind::Identifier:
-        return true;
-    case ExpressionKind::Unary:
-        return (expression.name() == "+" || expression.name() == "-") &&
-            expression.args().size() == 1 &&
-            supportsRuntimeSafeStepArithmetic(expression.args().front(), model,
-                                              powerOperators);
-    case ExpressionKind::Binary: {
-        const auto& op = expression.name();
-        if (op != "+" && op != "-" && op != "*" && op != "/" && op != "**") {
-            return false;
-        }
-        if (expression.args().size() != 2 ||
-            !supportsRuntimeSafeStepArithmetic(expression.args()[0], model,
-                                               powerOperators) ||
-            !supportsRuntimeSafeStepArithmetic(expression.args()[1], model,
-                                               powerOperators)) {
-            return false;
-        }
-        if (op == "**") {
-            if (++powerOperators > 1) {
-                return false;
-            }
-            try {
-                const double base = expression.args()[0].evaluate(
-                    [&](const std::string& name) {
-                        return model.getParameters().evaluate(name);
-                    });
-                if (!std::isfinite(base) || base < 0.0) {
-                    return false;
-                }
-            } catch (const std::exception&) {
-                return false;
-            }
-        }
-        return true;
-    }
-    case ExpressionKind::Function:
-    case ExpressionKind::ObservableRef:
-    case ExpressionKind::TableFunction:
-        return false;
-    }
-    return false;
-}
-
-std::size_t checkedSimulationStepCount(double value, const std::string& source) {
-    if (!std::isfinite(value) || value < 0.0 || std::floor(value) != value) {
-        throw std::runtime_error(
-            "n_steps must be a non-negative integer (value '" + source + "')");
-    }
-    if (value > static_cast<double>(kMaxSimSteps)) {
-        throw std::runtime_error(
-            "n_steps exceeds maximum supported step count (" +
-            std::to_string(kMaxSimSteps) + "): '" + source + "'");
-    }
-    return static_cast<std::size_t>(value);
-}
-
-std::size_t parseSimulationStepCount(const std::string& text, ast::Model& model) {
-    const auto expressionSource = stripQuotes(trim(text));
-    if (expressionSource.find('^') != std::string::npos) {
-        throw std::runtime_error(
-            "invalid n_steps '" + text +
-            "': Safe-Perl '^' is bitwise XOR; use '**' for exponentiation");
-    }
-
-    if (expressionSource.find("**") == std::string::npos) {
-        return checkedSimulationStepCount(
-            parseScalarValue(expressionSource, model), text);
-    }
-
-    ast::Expression expression;
-    try {
-        expression = parser::parseExpression(expressionSource);
-    } catch (const std::exception& error) {
-        throw std::runtime_error(
-            "invalid n_steps '" + text +
-            "': could not be parsed as a Safe-Perl numeric expression: " + error.what());
-    }
-
-    std::size_t powerOperators = 0;
-    if (!supportsRuntimeSafeStepArithmetic(expression, model, powerOperators)) {
-        throw std::runtime_error(
-            "invalid n_steps '" + text +
-            "': cannot be translated without changing Safe-Perl arithmetic semantics");
-    }
-    double value = 0.0;
-    try {
-        value = expression.evaluate([&](const std::string& name) {
-            return model.getParameters().evaluate(name);
-        });
-    } catch (const std::exception& error) {
-        throw std::runtime_error(
-            "invalid n_steps '" + text + "': could not be evaluated: " + error.what());
-    }
-    return checkedSimulationStepCount(value, text);
-}
-
 bool parseBoolean(const std::string& text, bool defaultValue = false) {
     const auto value = lowercase(stripQuotes(trim(text)));
     if (value.empty()) {
@@ -2336,14 +2232,7 @@ void restoreConcentrations(engine::GeneratedNetwork& network, const std::vector<
     }
 }
 
-struct ConcentrationSnapshot {
-    std::vector<double> numeric;
-    std::unordered_map<std::size_t, ast::Expression> symbolic;
-    std::vector<bool> hasNumericOverride;
-    std::optional<engine::SimulationSession> simulationSession;
-    std::optional<double> lastSimulationEndTime;
-    std::vector<double> lastSimulationState;
-};
+using ConcentrationSnapshot = InMemoryConcentrationSnapshot;
 
 std::optional<ast::Expression> tryParseParameterExpression(
     const std::string& text, const ast::Model& model) {
@@ -3059,23 +2948,25 @@ std::string simulationPrefix(
     return prefix;
 }
 
-void runSimulation(
+bool runSimulation(
     ast::Model& model,
     const ast::Action& actionOrig,
     const std::filesystem::path& sourcePath,
     const std::filesystem::path& inputSourcePath,
     const std::filesystem::path& inputRootDir,
     const InputReadPolicy& inputReadPolicy,
-    engine::GeneratedNetwork& network,
+    InMemoryExecutionState& memState,
     bool verbose,
-    std::vector<double>& lastSimulationState,
-    std::optional<double>& lastSimulationEndTime,
     const compile::ProtocolAction::SimulationOptions* compiledOptions = nullptr) {
 
-    // Handle argfile: read arguments from file (file args have lower priority than inline args)
-    ast::Action action = actionOrig;
-    {
-        const auto argfileText = stripQuotes(readArgument(action, "argfile", ""));
+    InMemoryActionExecutor executor(model, memState);
+    InMemoryExecutionOptions execOpts;
+    execOpts.failClosedOnHostFs = false;
+    execOpts.yieldOnNetworkFree = false;
+    execOpts.yieldOnInterchange = false;
+
+    execOpts.onPrepareSimulateAction = [&](const ast::Action& orig, ast::Action& outAction) {
+        const auto argfileText = stripQuotes(readArgument(orig, "argfile", ""));
         if (!argfileText.empty()) {
             const auto argfilePath = resolveConfinedInputPath(
                 inputRootDir, inputSourcePath, argfileText, "simulate argfile",
@@ -3087,8 +2978,7 @@ void runSimulation(
             std::string line;
             while (std::getline(argfile, line)) {
                 line = trim(line);
-                if (line.empty() || line[0] == '#') continue; // skip comments/blanks
-                // Parse "key value" or "key=value"
+                if (line.empty() || line[0] == '#') continue;
                 std::string key, value;
                 auto eqPos = line.find('=');
                 if (eqPos != std::string::npos) {
@@ -3100,530 +2990,45 @@ void runSimulation(
                     std::getline(iss, value);
                     value = trim(value);
                 }
-                // File args have lower priority: only insert if not already present
-                if (!key.empty() && action.arguments.find(key) == action.arguments.end()) {
-                    action.arguments[key] = value;
+                if (!key.empty() && outAction.arguments.find(key) == outAction.arguments.end()) {
+                    outAction.arguments[key] = value;
                 }
             }
             if (verbose) {
                 std::cerr << "[bng_cpp] Loaded arguments from argfile: " << argfilePath.string() << "\n";
             }
         }
-    }
-
-    const auto actionName = lowercase(action.name);
-    if (actionName == "simulate" &&
-        action.arguments.find("method") == action.arguments.end() &&
-        compiledOptions != nullptr &&
-        compiledOptions->methodDiagnostic.has_value()) {
-        throw std::runtime_error(compiledOptions->methodDiagnostic->message);
-    }
-    if (actionName == "simulate" &&
-        action.arguments.find("n_steps") != action.arguments.end() &&
-        action.arguments.find("n_output_steps") != action.arguments.end()) {
-        throw std::runtime_error(
-            "'n_steps' and 'n_output_steps' are the same thing, cannot define both. "
-            "Please only define one ('n_output_steps' is preferred).");
-    }
-
-    const auto method = resolveSimulationMethod(action);
-    const auto tEnd = stripQuotes(readArgument(action, "t_end", ""));
-    const auto nSteps = stripQuotes(readArgument(action, "n_steps", stripQuotes(readArgument(action, "n_output_steps", ""))));
-    const auto compiledTimeValue = [&](const std::string& argumentName,
-                                      const std::string& effectiveValue)
-        -> std::optional<double> {
-        if (compiledOptions == nullptr) {
-            return std::nullopt;
-        }
-        const auto inlineValue = actionOrig.arguments.find(argumentName);
-        if (inlineValue == actionOrig.arguments.end() ||
-            stripQuotes(trim(inlineValue->second)) !=
-                stripQuotes(trim(effectiveValue))) {
-            return std::nullopt;
-        }
-
-        const bool isStart = argumentName == "t_start";
-        const auto& diagnostic = isStart
-            ? compiledOptions->tStartDiagnostic
-            : compiledOptions->tEndDiagnostic;
-        if (diagnostic.has_value()) {
-            throw std::runtime_error(diagnostic->message);
-        }
-        return isStart ? compiledOptions->tStart : compiledOptions->tEnd;
     };
-    const auto sampleTimesText = readArgument(action, "sample_times", "");
-    const bool hasSampleTimes = !trim(stripQuotes(sampleTimesText)).empty();
-    const bool hasStepCount = !nSteps.empty();
-    if (tEnd.empty() && (!hasSampleTimes || hasStepCount)) {
-        throw std::runtime_error(
-            "simulate requires t_end, or sample_times when n_steps is omitted");
-    }
-    if (hasStepCount && tEnd.empty()) {
-        throw std::runtime_error("simulate requires t_end when n_steps is provided");
-    }
 
-    // Parse simulation options
-    engine::OdeOptions opts;
-    if (!tEnd.empty()) {
-        const auto compiledValue = compiledTimeValue("t_end", tEnd);
-        opts.tEnd = compiledValue.has_value()
-            ? *compiledValue
-            : parseScalarValue(tEnd, model);
-    }
-    if (!nSteps.empty()) {
-        const auto inlineSteps = actionOrig.arguments.find("n_steps");
-        const bool usesCompiledInlineValue = compiledOptions != nullptr &&
-            inlineSteps != actionOrig.arguments.end() &&
-            stripQuotes(trim(inlineSteps->second)) == stripQuotes(trim(nSteps));
-        const bool finiteOdeOrSsaMethod =
-            method == "cvode" || method == "ssa" ||
-            method == "euler" || method == "rk4";
-        if (!finiteOdeOrSsaMethod) {
-            // Keep the existing PLA/PSA count parsing path outside this
-            // bounded ODE/SSA expression change.
-            opts.nSteps = parseNonNegativeCount(nSteps, model, "n_steps");
-        } else {
-            if (usesCompiledInlineValue &&
-                compiledOptions->nStepsDiagnostic.has_value()) {
-                throw std::runtime_error(compiledOptions->nStepsDiagnostic->message);
-            }
-            if (usesCompiledInlineValue && compiledOptions->nSteps.has_value()) {
-                opts.nSteps = *compiledOptions->nSteps;
-            } else {
-                opts.nSteps = parseSimulationStepCount(nSteps, model);
+    execOpts.onWarning = [&](const std::string& warning) {
+        std::cerr << warning << "\n";
+    };
+
+    execOpts.onValidateTfun = [&](const ast::Model& targetModel) {
+        validateTfunInputPaths(targetModel, inputRootDir, inputSourcePath, inputReadPolicy);
+    };
+
+    execOpts.onPrepareIntegrator = [&](const ast::Model& targetModel, engine::OdeIntegrator& integrator) {
+        loadTfunFiles(integrator, targetModel, inputRootDir, inputSourcePath, inputReadPolicy);
+    };
+
+    execOpts.onSimulateBackend = [&](const ast::Action& action,
+                                     const engine::OdeOptions& opts,
+                                     const std::string& backendArgRaw,
+                                     engine::OdeResult& outResult,
+                                     double poplevel,
+                                     bool pScaleChecker) -> bool {
+        std::string backendArg = backendArgRaw;
+        if (backendArg.empty()) {
+            if (const char* envBackend = std::getenv("BIONETGEN_FINITE_BACKEND")) {
+                backendArg = envBackend;
             }
         }
-        if (opts.nSteps == 0) {
-            throw std::runtime_error("n_steps must be positive");
+        const engine::FiniteBackend requestedBackend =
+            engine::finiteBackendFromString(backendArg);
+        if (requestedBackend != engine::FiniteBackend::Bngsim) {
+            return false;
         }
-    } else if (compiledOptions != nullptr && compiledOptions->nSteps.has_value()) {
-        opts.nSteps = *compiledOptions->nSteps;
-    }
-    if (opts.nSteps > kMaxSimSteps) {
-        throw std::runtime_error(
-            "n_steps exceeds maximum supported step count (" +
-            std::to_string(kMaxSimSteps) + ")");
-    }
-
-    // Parse t_start (BNG2 parity)
-    const auto tStartText = readArgument(action, "t_start", "");
-    if (!tStartText.empty()) {
-        const auto compiledValue = compiledTimeValue("t_start", tStartText);
-        opts.tStart = compiledValue.has_value()
-            ? *compiledValue
-            : parseScalarValue(tStartText, model);
-    }
-
-    if (hasSampleTimes && hasStepCount) {
-        std::cerr << "WARNING: n_steps and sample_times both defined. "
-                     "n_steps takes precedence.\n";
-    } else if (hasSampleTimes) {
-        if (compiledOptions != nullptr &&
-            compiledOptions->sampleTimesDiagnostic.has_value()) {
-            throw std::runtime_error(
-                compiledOptions->sampleTimesDiagnostic->message);
-        }
-        opts.sampleTimes = parseSampleTimes(sampleTimesText, model);
-        if (actionName == "simulate" && opts.sampleTimes.size() < 3) {
-            throw std::runtime_error(
-                "'sample_times' array must contain 3 or more points");
-        }
-        if (tEnd.empty()) {
-            opts.tEnd = opts.sampleTimes.back();
-        } else if (opts.sampleTimes.back() > opts.tEnd) {
-            throw std::runtime_error(
-                "sample_times cannot extend beyond t_end");
-        } else if (opts.sampleTimes.back() < opts.tEnd) {
-            opts.sampleTimes.push_back(opts.tEnd);
-        }
-        if (opts.sampleTimes.front() < opts.tStart) {
-            throw std::runtime_error(
-                "sample_times cannot occur before t_start");
-        }
-        opts.nSteps = opts.sampleTimes.size() > 1
-            ? opts.sampleTimes.size() - 1
-            : 1;
-    }
-
-    // Parse method (match BNG2 defaults)
-    if (method == "cvode" || method == "ode") {
-        opts.method = "cvode";
-    } else if (method == "ssa") {
-        opts.method = "ssa";
-    } else if (method == "euler") {
-        opts.method = "euler";
-    } else if (method == "rk4") {
-        opts.method = "rk4";
-    } else if (method == "pla") {
-        opts.method = "pla";
-    } else if (method == "psa") {
-        opts.method = "psa";
-    } else {
-        throw std::runtime_error(
-            "simulate: unsupported finite-network method: " + method);
-    }
-
-    const auto printActiveText = lowercase(
-        stripQuotes(readArgument(action, "print_n_species_active", "0")));
-    const bool printActiveSpecies = printActiveText != "" && printActiveText != "0";
-    if (printActiveSpecies && opts.method != "cvode" && opts.method != "euler" &&
-        opts.method != "rk4" && opts.method != "ssa") {
-        throw std::runtime_error(
-            "print_n_species_active is currently supported only for ODE and single-trajectory SSA methods");
-    }
-
-    // Parse seed for stochastic and ODE event/distrib methods.
-    {
-        const auto seedText = readArgument(action, "seed", "");
-        if (!seedText.empty()) {
-            opts.seed = parseBoundedInt<unsigned int>(
-                seedText, model, 0u, std::numeric_limits<unsigned int>::max(), "seed");
-        }
-    }
-
-    // Parse batch_size for batched SSA (GPU/CPU pool).
-    // Fail closed when batch_size > 0 is passed to a non-SSA method.
-    {
-        constexpr std::size_t kMaxBatchSize = 10000000;
-        const auto batchText = stripQuotes(readArgument(action, "batch_size", "0"));
-        if (!batchText.empty() && batchText != "0") {
-            const auto batchVal = parseBoundedInt<std::size_t>(
-                batchText, model, 0, kMaxBatchSize, "batch_size");
-            if (batchVal > 0 && opts.method != "ssa") {
-                throw std::runtime_error("batch_size requires method=>'ssa'");
-            }
-            if (batchVal > 0 && batchVal < 2) {
-                throw std::runtime_error(
-                    "batch_size must be >= 2 when specified (use 0 or omit for single-trajectory SSA)");
-            }
-            opts.batchSize = batchVal;
-        }
-        if (opts.method == "ssa") {
-            const auto batchGpuText = lowercase(stripQuotes(readArgument(action, "batch_gpu", "1")));
-            opts.batchGpuPreferred = (batchGpuText != "0" && batchGpuText != "false");
-            // "auto" (default) picks the best compiled-in backend that has a device;
-            // "cuda"/"metal" force one, "none" forces the CPU pool.
-            opts.batchGpuBackend = stripQuotes(readArgument(action, "batch_gpu_backend", "auto"));
-        }
-    }
-    if (printActiveSpecies && opts.method == "ssa" && opts.batchSize > 0) {
-        throw std::runtime_error(
-            "print_n_species_active does not support batch SSA");
-    }
-
-    // BNG2's Perl action path defaults both CVODE tolerances to 1e-8. Keep
-    // that action-level contract here without changing the stricter defaults
-    // used by OdeOptions and the direct Python API.
-    const auto atolText = readArgument(action, "atol", "1e-8");
-    if (!atolText.empty()) {
-        opts.atol = parseScalarValue(atolText, model);
-    }
-    const auto rtolText = readArgument(action, "rtol", "");
-    if (!rtolText.empty()) {
-        opts.rtol = parseScalarValue(rtolText, model);
-    }
-    // The tolerances are typed values: the public API rejects a tolerance
-    // that is not finite and positive, so the action surface refuses the
-    // same values instead of accepting an option the caller cannot use
-    // through the API.
-    if (const auto decision = bng::compile::positiveToleranceError(opts.atol)) {
-        throw std::runtime_error("atol " + *decision);
-    }
-    if (const auto decision = bng::compile::positiveToleranceError(opts.rtol)) {
-        throw std::runtime_error("rtol " + *decision);
-    }
-
-    const auto maxStepText = readArgument(action, "max_step", "");
-    if (!maxStepText.empty()) {
-        opts.maxStep = parseScalarValue(maxStepText, model);
-        if (const auto decision =
-                bng::compile::nonNegativeOptionError(opts.maxStep, "max_step")) {
-            throw std::runtime_error(*decision);
-        }
-    }
-
-    // Parse steady_state option (BNG2 parity)
-    const auto steadyStateText = lowercase(stripQuotes(readArgument(action, "steady_state", "0")));
-    opts.steadyState = (steadyStateText == "1" || steadyStateText == "true");
-    if (compiledOptions != nullptr && compiledOptions->steadyState.has_value()) {
-        opts.steadyState = *compiledOptions->steadyState;
-    }
-    if (opts.steadyState) {
-        opts.steadyStateTol = opts.atol;  // Use atol for steady-state check
-    }
-    const auto steadyStateTolText = readArgument(action, "steady_state_tol", "");
-    if (!steadyStateTolText.empty()) {
-        opts.steadyStateTol = parseScalarValue(steadyStateTolText, model);
-    } else if (compiledOptions != nullptr && compiledOptions->steadyStateTol.has_value()) {
-        opts.steadyStateTol = *compiledOptions->steadyStateTol;
-    }
-    if (const auto decision = bng::compile::positiveToleranceError(opts.steadyStateTol)) {
-        throw std::runtime_error("steady_state_tol " + *decision);
-    }
-
-    // Parse stop_if expression (BNG2 parity)
-    opts.stopIf = stripQuotes(readArgument(action, "stop_if", ""));
-    if (compiledOptions != nullptr && compiledOptions->stopIf.has_value() && opts.stopIf.empty()) {
-        opts.stopIf = *compiledOptions->stopIf;
-    }
-
-    // Parse print_CDAT flag (BNG2 parity)
-    const auto printCDATText = lowercase(stripQuotes(readArgument(action, "print_CDAT", readArgument(action, "print_cdat", "1"))));
-    opts.printCDAT = (printCDATText != "0" && printCDATText != "false");
-    if (compiledOptions != nullptr && compiledOptions->printConcentrations.has_value()) {
-        opts.printCDAT = *compiledOptions->printConcentrations;
-    }
-
-    // Parse print_functions flag (BNG2 parity: include function values in .gdat)
-    const auto printFunctionsText = lowercase(stripQuotes(readArgument(action, "print_functions", "0")));
-    opts.printFunctions = (printFunctionsText == "1" || printFunctionsText == "true");
-    if (compiledOptions != nullptr && compiledOptions->printFunctions.has_value()) {
-        opts.printFunctions = *compiledOptions->printFunctions;
-    }
-
-    // Parse binary_output flag (BNG2 parity: write .cdat/.gdat in binary format)
-    const auto binaryOutputText = lowercase(stripQuotes(readArgument(action, "binary_output", "0")));
-    opts.binaryOutput = (binaryOutputText == "1" || binaryOutputText == "true");
-
-    // Parse continue flag (BNG2 parity)
-    const auto continueText = lowercase(stripQuotes(readArgument(action, "continue", "0")));
-    bool continueRequested = (continueText == "1" || continueText == "true");
-    if (compiledOptions != nullptr && compiledOptions->continueSimulation.has_value()) {
-        continueRequested = *compiledOptions->continueSimulation;
-    }
-    const bool continueSimulation = continueRequested && lastSimulationEndTime.has_value();
-    opts.continueSimulation = continueSimulation;
-
-    // When continue=1 and no explicit t_start, use the previous simulation's end time
-    if (continueSimulation && tStartText.empty() && lastSimulationEndTime.has_value()) {
-        opts.tStart = *lastSimulationEndTime;
-        // Canonical BNG2 treats t_end as an absolute endpoint across all
-        // simulation actions (`heise.bngl`: 0->20 then continue=>1, t_end=>40
-        // integrates 20->40). Only treat positive t_end <= t_start on
-        // simulate_ode/simulate_ssa as a relative duration so legacy
-        // duration-style continuation scripts continue to work.
-        if (actionName != "simulate" && !tEnd.empty() && !hasSampleTimes &&
-            opts.tEnd > 0.0 && opts.tEnd <= *lastSimulationEndTime) {
-            opts.tEnd += *lastSimulationEndTime;
-        }
-    }
-
-    // Parse save_progress flag (BNG2 parity: write .net checkpoint at each output step)
-    const bool explicitlySetsSaveProgress =
-        action.arguments.find("save_progress") != action.arguments.end();
-    const bool explicitlySetsPrintNet =
-        action.arguments.find("print_net") != action.arguments.end();
-    if (explicitlySetsSaveProgress && explicitlySetsPrintNet) {
-        throw std::runtime_error(
-            "'print_net' and 'save_progress' are the same thing, cannot define both. "
-            "Please only define one ('save_progress' is preferred).");
-    }
-
-    const auto saveProgressText = lowercase(stripQuotes(readArgument(action, "save_progress", "0")));
-    opts.saveProgress = (saveProgressText == "1" || saveProgressText == "true");
-    if (compiledOptions != nullptr && compiledOptions->saveProgress.has_value()) {
-        opts.saveProgress = *compiledOptions->saveProgress;
-    }
-
-    // Parse print_net flag (BNG2 parity: write .net file after simulation with final concentrations)
-    const auto printNetText = lowercase(stripQuotes(readArgument(action, "print_net", "0")));
-    opts.printNet = (printNetText == "1" || printNetText == "true");
-    if (compiledOptions != nullptr && compiledOptions->printNet.has_value()) {
-        opts.printNet = *compiledOptions->printNet;
-    }
-
-    // Parse print_end flag (BNG2 parity: output final state when simulation stops early)
-    const auto printEndText = lowercase(stripQuotes(readArgument(action, "print_end", "0")));
-    opts.printEnd = (printEndText == "1" || printEndText == "true");
-    if (compiledOptions != nullptr && compiledOptions->printEnd.has_value()) {
-        opts.printEnd = *compiledOptions->printEnd;
-    } else if (compiledOptions != nullptr && compiledOptions->printOnStop.has_value()) {
-        opts.printEnd = *compiledOptions->printOnStop;
-    }
-
-    // Parse netfile option (BNG2 parity: use custom .net file instead of auto-generating)
-    opts.netfile = stripQuotes(readArgument(action, "netfile", ""));
-    if (compiledOptions != nullptr && compiledOptions->netfile.has_value() && opts.netfile.empty()) {
-        opts.netfile = *compiledOptions->netfile;
-    }
-    if (!opts.netfile.empty()) {
-        const auto extension = lowercase(
-            std::filesystem::path(opts.netfile).extension().string());
-        if (extension != ".net") {
-            throw std::runtime_error(
-                "File " + opts.netfile + " does not have .net suffix");
-        }
-    }
-
-    const auto expandMode = stripQuotes(readArgument(action, "expand", "lazy"));
-    if (expandMode != "lazy" && expandMode != "layered") {
-        throw std::runtime_error("Unrecognized expand method " + expandMode);
-    }
-
-    // Parse output_step_interval (BNG2 parity: output every N internal steps, mainly for SSA/PLA)
-    const auto outputStepIntervalText = readArgument(action, "output_step_interval", "");
-    if (!outputStepIntervalText.empty()) {
-        opts.outputStepInterval = parseNonNegativeCount(
-            outputStepIntervalText, model, "output_step_interval");
-    } else if (compiledOptions != nullptr && compiledOptions->outputStepInterval.has_value()) {
-        opts.outputStepInterval = *compiledOptions->outputStepInterval;
-    }
-
-    if (compiledOptions != nullptr && compiledOptions->maxSimStepsDiagnostic.has_value()) {
-        throw std::runtime_error(compiledOptions->maxSimStepsDiagnostic->message);
-    }
-    const auto maxSimStepsText = readArgument(action, "max_sim_steps", "");
-    if (!maxSimStepsText.empty()) {
-        opts.maxSimSteps = parseNonNegativeCount(
-            maxSimStepsText, model, "max_sim_steps");
-        opts.maxSimStepsSpecified = true;
-    } else if (compiledOptions != nullptr && compiledOptions->maxSimSteps.has_value()) {
-        opts.maxSimSteps = *compiledOptions->maxSimSteps;
-        opts.maxSimStepsSpecified = true;
-    }
-
-    if (compiledOptions != nullptr && compiledOptions->maxNumStepsDiagnostic.has_value()) {
-        throw std::runtime_error(compiledOptions->maxNumStepsDiagnostic->message);
-    }
-    const auto maxNumStepsText = readArgument(action, "max_num_steps", "");
-    if (!maxNumStepsText.empty()) {
-        opts.maxNumSteps = parseNonNegativeCount(
-            maxNumStepsText, model, "max_num_steps");
-    } else if (compiledOptions != nullptr && compiledOptions->maxNumSteps.has_value()) {
-        opts.maxNumSteps = *compiledOptions->maxNumSteps;
-    }
-
-    // Parse sparse option (BNG2 parity: 0 = dense at any size, 1 = GMRES)
-    const auto sparseText = lowercase(stripQuotes(readArgument(action, "sparse", "0")));
-    opts.sparse = (sparseText == "1" || sparseText == "true");
-    if (compiledOptions != nullptr && compiledOptions->sparse.has_value()) {
-        opts.sparse = *compiledOptions->sparse;
-    }
-
-    // Parse evaluate_expressions option (BNG2: keep symbolic expressions in .net)
-    const auto evalExprText = lowercase(stripQuotes(readArgument(action, "evaluate_expressions", "1")));
-    opts.evaluateExpressions = (evalExprText != "0" && evalExprText != "false");
-
-    // Parse check_product_scale option (validate product concentrations)
-    if (compiledOptions != nullptr && compiledOptions->checkProductScaleDiagnostic.has_value()) {
-        throw std::runtime_error(compiledOptions->checkProductScaleDiagnostic->message);
-    }
-    bool checkProductScaleSpecified = false;
-    const auto checkProdScaleText = readArgument(action, "check_product_scale", "");
-    if (!checkProdScaleText.empty()) {
-        checkProductScaleSpecified = true;
-        opts.checkProductScale = parseScalarValue(checkProdScaleText, model);
-        if (!std::isfinite(opts.checkProductScale) || opts.checkProductScale < 0.0) {
-            throw std::runtime_error(
-                "check_product_scale must be finite and non-negative");
-        }
-    } else if (compiledOptions != nullptr && compiledOptions->checkProductScale.has_value()) {
-        checkProductScaleSpecified = true;
-        opts.checkProductScale = *compiledOptions->checkProductScale;
-    }
-
-    if (compiledOptions != nullptr && compiledOptions->poplevelDiagnostic.has_value()) {
-        throw std::runtime_error(compiledOptions->poplevelDiagnostic->message);
-    }
-
-    if (compiledOptions != nullptr && compiledOptions->verbose.has_value()) {
-        verbose = *compiledOptions->verbose;
-    }
-
-    const bool isOdeMethod = opts.method == "cvode" || opts.method == "euler" ||
-        opts.method == "rk4";
-    if (!isOdeMethod && (opts.maxStep > 0.0 || opts.maxNumSteps > 0 || opts.steadyState || opts.sparse)) {
-        throw std::runtime_error(
-            "max_step, max_num_steps, steady_state, and sparse require an ODE simulation method");
-    }
-    if (!isOdeMethod && opts.method != "ssa" && opts.method != "psa" && opts.method != "pla" && !opts.stopIf.empty()) {
-        throw std::runtime_error("stop_if requires an ODE, SSA, PSA, or PLA simulation method");
-    }
-    if (!isOdeMethod && opts.method != "ssa" && opts.method != "psa" && opts.method != "pla" && hasSampleTimes) {
-        throw std::runtime_error(
-            "sample_times requires an ODE, SSA, PSA, or PLA simulation method");
-    }
-    if (opts.method != "ssa" && opts.outputStepInterval > 0) {
-        throw std::runtime_error(
-            "output_step_interval requires an SSA simulation method");
-    }
-    if (opts.method != "ssa" && opts.method != "psa" &&
-        (opts.maxSimSteps > 0 || opts.maxSimStepsSpecified)) {
-        throw std::runtime_error(
-            "max_sim_steps requires an SSA or PSA simulation method");
-    }
-    if (!isOdeMethod && opts.method != "psa" && opts.checkProductScale > 0.0) {
-        throw std::runtime_error(
-            "check_product_scale requires an ODE or PSA simulation method");
-    }
-    const auto poplevelCheckText = readArgument(action, "poplevel", "");
-    if (!poplevelCheckText.empty() && opts.method != "psa") {
-        throw std::runtime_error("poplevel requires a PSA simulation method");
-    }
-
-    // BNGL actions emit the initial state at t_start even when an explicit
-    // output grid begins later. Keep this adjustment in the action layer so
-    // direct API sample_times remain exact; resolve continue=1 first because
-    // its actual start may differ from the default.
-    if (!opts.sampleTimes.empty() && opts.sampleTimes.front() > opts.tStart) {
-        opts.sampleTimes.insert(opts.sampleTimes.begin(), opts.tStart);
-        opts.nSteps = opts.sampleTimes.size() - 1;
-    }
-
-    if (verbose) {
-        std::cerr << "[bng_cpp] Simulating with method=" << opts.method
-                  << " t_end=" << opts.tEnd
-                  << " n_steps=" << opts.nSteps
-                  << " atol=" << opts.atol
-                  << " rtol=" << opts.rtol;
-        if (opts.steadyState) {
-            std::cerr << " steady_state=1";
-        }
-        if (!opts.stopIf.empty()) {
-            std::cerr << " stop_if=\"" << opts.stopIf << "\"";
-        }
-        if (continueSimulation) {
-            std::cerr << " continue=1";
-        }
-        if (opts.saveProgress) {
-            std::cerr << " save_progress=1";
-        }
-        if (opts.printNet) {
-            std::cerr << " print_net=1";
-        }
-        if (opts.outputStepInterval > 0) {
-            std::cerr << " output_step_interval=" << opts.outputStepInterval;
-        }
-        std::cerr << "\n";
-    }
-
-    // If continuing from previous simulation, use current network species amounts.
-    // The network already has the correct state from the previous simulate (which updated
-    // species amounts) plus any inter-phase modifications via setConcentration/addConcentration.
-    // We intentionally do NOT restore from lastSimulationState, as that would overwrite
-    // inter-phase concentration changes.
-    if (continueSimulation && !lastSimulationState.empty()) {
-        if (verbose) {
-            std::cerr << "[bng_cpp] Continuing from current network state (continue=1)\n";
-        }
-    }
-
-    // Parse optional finite-network backend selector (ADR 0003).
-    // Native BNG3 solvers are always the default; BNGsim is strictly opt-in
-    // via backend=>"bngsim" or BIONETGEN_FINITE_BACKEND=bngsim and fails
-    // closed when unavailable or unsupported.
-    std::string backendArg = stripQuotes(readArgument(action, "backend", ""));
-    if (backendArg.empty()) {
-        if (const char* envBackend = std::getenv("BIONETGEN_FINITE_BACKEND")) {
-            backendArg = envBackend;
-        }
-    }
-    const engine::FiniteBackend requestedBackend =
-        engine::finiteBackendFromString(backendArg);
-
-    // Run simulation
-    engine::OdeResult result;
-    if (requestedBackend == engine::FiniteBackend::Bngsim) {
         if (opts.method == "pla" || opts.method == "euler" || opts.method == "rk4") {
             throw std::runtime_error(
                 "BNGsim backend does not support method='" + opts.method +
@@ -3641,242 +3046,156 @@ void runSimulation(
             throw std::runtime_error(
                 "BNGsim backend unavailable: build without BUILD_BNGSIM_ADAPTER");
         }
+        auto& network = *memState.network;
         if (opts.method == "ssa") {
-            result = engine::simulateFiniteSsa(
+            outResult = engine::simulateFiniteSsa(
                 model, network, opts, engine::FiniteBackend::Bngsim);
         } else if (opts.method == "psa") {
-            if (compiledOptions != nullptr && compiledOptions->poplevelDiagnostic.has_value()) {
-                throw std::runtime_error(compiledOptions->poplevelDiagnostic->message);
-            }
-            double defaultPoplevel = 0.0;
-            if (compiledOptions != nullptr && compiledOptions->poplevel.has_value()) {
-                defaultPoplevel = *compiledOptions->poplevel;
-            }
-            const auto poplevelText = readArgument(action, "poplevel", std::to_string(defaultPoplevel));
-            const double poplevel = parseScalarValue(poplevelText, model);
-            if (const auto decision = bng::compile::poplevelDecisionError(poplevel)) {
-                throw std::runtime_error(*decision);
-            }
-            const bool pScaleChecker = checkProductScaleSpecified ? (opts.checkProductScale != 0.0) : true;
-            result = engine::simulateFinitePsa(
+            outResult = engine::simulateFinitePsa(
                 model, network, opts, poplevel, engine::FiniteBackend::Bngsim, pScaleChecker);
         } else {
-            result = engine::simulateFiniteOde(
+            outResult = engine::simulateFiniteOde(
                 model, network, opts, engine::FiniteBackend::Bngsim);
         }
-    } else if (opts.method == "pla") {
-        // PLA simulation
-        std::string defaultPlaConfig = "fEuler|pre-neg:sb|eps=0.03";
-        if (compiledOptions != nullptr && compiledOptions->plaConfig.has_value()) {
-            defaultPlaConfig = *compiledOptions->plaConfig;
+        return true;
+    };
+
+    execOpts.onSimulatePlaPsa = [&](const std::string& method,
+                                    const engine::OdeOptions& opts,
+                                    const std::string& plaConfigStr,
+                                    double poplevel,
+                                    bool pScaleChecker) -> engine::OdeResult {
+        auto& network = *memState.network;
+        if (method == "pla") {
+            auto plaConfig = engine::PlaConfig::parse(plaConfigStr);
+            engine::PlaSimulator simulator(model, network, inputSourcePath.parent_path());
+            return simulator.simulate(opts, plaConfig);
         }
-        const auto plaConfigStr = stripQuotes(readArgument(action, "pla_config", defaultPlaConfig));
-        auto plaConfig = engine::PlaConfig::parse(plaConfigStr);
-        validateTfunInputPaths(model, inputRootDir, inputSourcePath, inputReadPolicy);
-        engine::PlaSimulator simulator(model, network, inputSourcePath.parent_path());
-        result = simulator.simulate(opts, plaConfig);
-    } else if (opts.method == "psa") {
-        if (compiledOptions != nullptr && compiledOptions->poplevelDiagnostic.has_value()) {
-            throw std::runtime_error(compiledOptions->poplevelDiagnostic->message);
-        }
-        double defaultPoplevel = 0.0;
-        if (compiledOptions != nullptr && compiledOptions->poplevel.has_value()) {
-            defaultPoplevel = *compiledOptions->poplevel;
-        }
-        const auto poplevelText = readArgument(action, "poplevel", std::to_string(defaultPoplevel));
-        const double poplevel = parseScalarValue(poplevelText, model);
-        if (const auto decision = bng::compile::poplevelDecisionError(poplevel)) {
-            throw std::runtime_error(*decision);
-        }
-        validateTfunInputPaths(model, inputRootDir, inputSourcePath, inputReadPolicy);
         engine::PsaSimulator simulator(model, network, inputSourcePath.parent_path());
-        const bool pScaleChecker = checkProductScaleSpecified ? (opts.checkProductScale != 0.0) : true;
-        result = simulator.simulate(opts, poplevel, pScaleChecker);
-    } else {
-        // ODE/SSA integration
+        return simulator.simulate(opts, poplevel, pScaleChecker);
+    };
+
+    execOpts.onSimulationOutput = [&](const ast::Action& action,
+                                      const engine::OdeOptions& opts,
+                                      const engine::OdeResult& result,
+                                      bool continueSimulation,
+                                      bool printActiveSpecies) {
+        auto& network = *memState.network;
+        if (verbose) {
+            std::cerr << "[bng_cpp] Simulating with method=" << opts.method
+                      << " t_end=" << opts.tEnd
+                      << " n_steps=" << opts.nSteps
+                      << " atol=" << opts.atol
+                      << " rtol=" << opts.rtol;
+            if (opts.steadyState) std::cerr << " steady_state=1";
+            if (!opts.stopIf.empty()) std::cerr << " stop_if=\"" << opts.stopIf << "\"";
+            if (continueSimulation) std::cerr << " continue=1";
+            if (opts.saveProgress) std::cerr << " save_progress=1";
+            if (opts.printNet) std::cerr << " print_net=1";
+            if (opts.outputStepInterval > 0) {
+                std::cerr << " output_step_interval=" << opts.outputStepInterval;
+            }
+            std::cerr << "\n";
+        }
+
+        const auto prefix = simulationPrefix(action, sourcePath, std::nullopt, &model);
+        const auto outputPrefix = resolveConfinedOutputPath(sourcePath, prefix, "simulate");
+        if (opts.printCDAT) {
+            (void)resolveConfinedOutputPath(sourcePath, prefix + ".cdat", "simulate");
+        }
+        (void)resolveConfinedOutputPath(sourcePath, prefix + ".gdat", "simulate");
+        if (printActiveSpecies) {
+            (void)resolveConfinedOutputPath(sourcePath, prefix + ".jdat", "simulate");
+        }
+        if (result.batchSize > 0 && !opts.binaryOutput) {
+            (void)resolveConfinedOutputPath(sourcePath, prefix + ".bdat", "simulate");
+        }
+
         validateTfunInputPaths(model, inputRootDir, inputSourcePath, inputReadPolicy);
         engine::OdeIntegrator integrator(model, network);
         loadTfunFiles(integrator, model, inputRootDir, inputSourcePath, inputReadPolicy);
-        result = integrator.integrate(opts);
-    }
-
-    // Save final state for potential continue
-    if (!result.concentrations.empty()) {
-        lastSimulationState = result.concentrations.back();
-        // Update network species amounts to reflect final simulation state.
-        // This ensures that continue=1 and setConcentration/addConcentration
-        // between phases work correctly without needing to restore from lastSimulationState.
-        for (std::size_t i = 0; i < network.species.size() && i < lastSimulationState.size(); ++i) {
-            network.species.get(i).setAmount(lastSimulationState[i]);
-        }
-    }
-    // Save end time for potential continue (used as tStart for next phase)
-    lastSimulationEndTime = result.timePoints.empty()
-        ? opts.tEnd : result.timePoints.back();
-
-    if (opts.method == "pla" || opts.method == "psa") {
-        auto session = network.snapshotSimulationSession();
-        session.initialized = true;
-        if (session.history.empty()) {
-            session.startTime = opts.tStart;
-            session.initialState = result.concentrations.empty()
-                ? std::vector<double>(network.species.size(), 0.0)
-                : result.concentrations.front();
-        }
-        session.currentTime = lastSimulationEndTime.value_or(opts.tEnd);
-        if (!lastSimulationState.empty()) {
-            session.state = lastSimulationState;
+        if (opts.binaryOutput) {
+            integrator.writeBinaryOutputFiles(
+                outputPrefix.string(), result, opts.printCDAT, continueSimulation);
         } else {
-            session.state.resize(network.species.size());
-            for (std::size_t i = 0; i < network.species.size(); ++i) {
-                session.state[i] = network.species.get(i).getAmount();
-            }
+            integrator.writeOutputFiles(
+                outputPrefix.string(), result, opts.printCDAT, opts.printFunctions, continueSimulation);
         }
-        session.networkAmountVersions.resize(network.species.size());
-        for (std::size_t i = 0; i < network.species.size(); ++i) {
-            session.networkAmountVersions[i] =
-                network.species.get(i).getAmountVersion();
+        if (printActiveSpecies) {
+            integrator.writeSpeciesStatsFile(
+                outputPrefix.string(), result, continueSimulation);
         }
-        if (session.reactionDelays.size() != network.reactions.size()) {
-            session.reactionDelays.assign(network.reactions.size(), 0.0);
+        if (result.batchSize > 0 && !opts.binaryOutput) {
+            integrator.writeBatchStdDevsFile(outputPrefix.string(), result);
         }
-        session.ssaHazardInitialized = false;
-        session.ssaRemainingHazard = 0.0;
-        engine::SimulationSession::HistoryPoint point;
-        point.time = session.currentTime;
-        point.state = session.state;
-        point.derivative.assign(network.species.size(), 0.0);
-        for (const auto& parameter : model.getParameters().all()) {
-            try {
-                point.parameters[parameter.getName()] =
-                    model.getParameters().evaluate(
-                        parameter.getName(), session.currentTime);
-            } catch (...) {}
-        }
-        for (const auto& comp : model.getCompartments()) {
-            double vol = comp.getVolume();
-            if (comp.getVolumeExpression().has_value()) {
-                try {
-                    vol = comp.getVolumeExpression()->evaluate(
-                        [&](const std::string& pName) {
-                            return model.getParameters().evaluate(
-                                pName, session.currentTime);
-                        },
-                        session.currentTime);
-                } catch (...) {}
-            }
-            point.parameters[std::string("\x1f__bng3_comp_vol__") + comp.getName()] = vol;
-        }
-        if (!session.history.empty() &&
-            std::abs(session.history.back().time - point.time) <= 1e-14) {
-            session.history.back() = std::move(point);
-        } else {
-            session.history.push_back(std::move(point));
-        }
-        network.replaceSimulationSession(std::move(session));
-    }
 
-    // Write output files (validate every materialized output filename against --outdir)
-    const auto prefix = simulationPrefix(action, sourcePath, std::nullopt, &model);
-    const auto outputPrefix = resolveConfinedOutputPath(sourcePath, prefix, "simulate");
-    if (opts.printCDAT) {
-        (void)resolveConfinedOutputPath(sourcePath, prefix + ".cdat", "simulate");
-    }
-    (void)resolveConfinedOutputPath(sourcePath, prefix + ".gdat", "simulate");
-    if (printActiveSpecies) {
-        (void)resolveConfinedOutputPath(sourcePath, prefix + ".jdat", "simulate");
-    }
-    if (result.batchSize > 0 && !opts.binaryOutput) {
-        (void)resolveConfinedOutputPath(sourcePath, prefix + ".bdat", "simulate");
-    }
-    validateTfunInputPaths(model, inputRootDir, inputSourcePath, inputReadPolicy);
-    engine::OdeIntegrator integrator(model, network);
-    loadTfunFiles(integrator, model, inputRootDir, inputSourcePath, inputReadPolicy);
-    if (opts.binaryOutput) {
-        integrator.writeBinaryOutputFiles(
-            outputPrefix.string(), result, opts.printCDAT, continueSimulation);
-    } else {
-        integrator.writeOutputFiles(
-            outputPrefix.string(), result, opts.printCDAT, opts.printFunctions, continueSimulation);
-    }
-    if (printActiveSpecies) {
-        integrator.writeSpeciesStatsFile(
-            outputPrefix.string(), result, continueSimulation);
-    }
-    // Write std-dev file (.bdat) when running in batch SSA mode
-    if (result.batchSize > 0 && !opts.binaryOutput) {
-        integrator.writeBatchStdDevsFile(outputPrefix.string(), result);
-    }
-
-    if (verbose) {
-        if (result.batchSize > 0) {
-            std::cerr << "[bng_cpp] Batch SSA (" << result.batchSize << " trajectories"
-                      << ", " << result.eventCount << " total events): wrote "
-                      << outputPrefix.string() << ".gdat (mean) and "
-                      << outputPrefix.string() << ".bdat (std dev)\n";
-        } else if (opts.printCDAT) {
-            std::cerr << "[bng_cpp] Wrote " << outputPrefix.string() << ".cdat and "
-                      << outputPrefix.string() << ".gdat\n";
-        } else {
-            std::cerr << "[bng_cpp] Wrote " << outputPrefix.string() << ".gdat (print_CDAT=0)\n";
-        }
-    }
-
-    // save_progress: write .net checkpoint files at each output step with species concentrations
-    if (opts.saveProgress && !result.concentrations.empty()) {
-        for (std::size_t step = 0; step < result.timePoints.size(); ++step) {
-            // Update network species with concentrations at this time step
-            for (std::size_t i = 0; i < network.species.size() && i < result.concentrations[step].size(); ++i) {
-                network.species.get(i).setAmount(result.concentrations[step][i]);
-            }
-            // Write checkpoint .net file: prefix_t{time}.net
-            std::ostringstream timeTag;
-            timeTag << std::setprecision(15) << result.timePoints[step];
-            const auto checkpointPath = resolveConfinedOutputPath(
-                sourcePath, prefix + "_t" + timeTag.str() + ".net", "simulate");
-            io::NetWriter::write(checkpointPath, model, network);
-            if (verbose) {
-                std::cerr << "[bng_cpp] save_progress: wrote " << checkpointPath.string() << "\n";
+        if (verbose) {
+            if (result.batchSize > 0) {
+                std::cerr << "[bng_cpp] Batch SSA (" << result.batchSize << " trajectories"
+                          << ", " << result.eventCount << " total events): wrote "
+                          << outputPrefix.string() << ".gdat (mean) and "
+                          << outputPrefix.string() << ".bdat (std dev)\n";
+            } else if (opts.printCDAT) {
+                std::cerr << "[bng_cpp] Wrote " << outputPrefix.string() << ".cdat and "
+                          << outputPrefix.string() << ".gdat\n";
+            } else {
+                std::cerr << "[bng_cpp] Wrote " << outputPrefix.string() << ".gdat (print_CDAT=0)\n";
             }
         }
-        // Restore final state concentrations
-        if (!result.concentrations.empty()) {
+
+        if (opts.saveProgress && !result.concentrations.empty()) {
+            for (std::size_t step = 0; step < result.timePoints.size(); ++step) {
+                for (std::size_t i = 0; i < network.species.size() && i < result.concentrations[step].size(); ++i) {
+                    network.species.get(i).setAmount(result.concentrations[step][i]);
+                }
+                std::ostringstream timeTag;
+                timeTag << std::setprecision(15) << result.timePoints[step];
+                const auto checkpointPath = resolveConfinedOutputPath(
+                    sourcePath, prefix + "_t" + timeTag.str() + ".net", "simulate");
+                io::NetWriter::write(checkpointPath, model, network);
+                if (verbose) {
+                    std::cerr << "[bng_cpp] save_progress: wrote " << checkpointPath.string() << "\n";
+                }
+            }
             for (std::size_t i = 0; i < network.species.size() && i < result.concentrations.back().size(); ++i) {
                 network.species.get(i).setAmount(result.concentrations.back()[i]);
             }
         }
-    }
 
-    // print_net: write <prefix>_save.net file after simulation with final concentrations (BNG2 run_network -n parity)
-    if (opts.printNet && !result.concentrations.empty()) {
-        for (std::size_t i = 0; i < network.species.size() && i < result.concentrations.back().size(); ++i) {
-            network.species.get(i).setAmount(result.concentrations.back()[i]);
+        if (opts.printNet && !result.concentrations.empty()) {
+            for (std::size_t i = 0; i < network.species.size() && i < result.concentrations.back().size(); ++i) {
+                network.species.get(i).setAmount(result.concentrations.back()[i]);
+            }
+            const auto netPath = resolveConfinedOutputPath(
+                sourcePath, prefix + "_save.net", "simulate");
+            io::NetWriter::write(netPath, model, network);
+            if (verbose) {
+                std::cerr << "[bng_cpp] print_net: wrote " << netPath.string() << "\n";
+            }
         }
-        const auto netPath = resolveConfinedOutputPath(
-            sourcePath, prefix + "_save.net", "simulate");
-        io::NetWriter::write(netPath, model, network);
-        if (verbose) {
-            std::cerr << "[bng_cpp] print_net: wrote " << netPath.string() << "\n";
-        }
-    }
 
-    // print_end: write the final state to a separate *_end.net file.
-    if (opts.printEnd && !result.concentrations.empty()) {
-        for (std::size_t i = 0;
-             i < network.species.size() &&
-             i < result.concentrations.back().size();
-             ++i) {
-            network.species.get(i).setAmount(result.concentrations.back()[i]);
+        if (opts.printEnd && !result.concentrations.empty()) {
+            for (std::size_t i = 0;
+                 i < network.species.size() &&
+                 i < result.concentrations.back().size();
+                 ++i) {
+                network.species.get(i).setAmount(result.concentrations.back()[i]);
+            }
+            const auto endNetPath = resolveConfinedOutputPath(
+                sourcePath, prefix + "_end.net", "simulate");
+            io::NetWriter::write(endNetPath, model, network);
+            if (verbose) {
+                std::cerr << "[bng_cpp] print_end: wrote " << endNetPath.string()
+                          << "\n";
+            }
         }
-        const auto endNetPath = resolveConfinedOutputPath(
-            sourcePath, prefix + "_end.net", "simulate");
-        io::NetWriter::write(endNetPath, model, network);
-        if (verbose) {
-            std::cerr << "[bng_cpp] print_end: wrote " << endNetPath.string()
-                      << "\n";
-        }
-    }
+    };
+
+    const auto phase = executor.runFiniteSimulationAction(
+        actionOrig, 0, 0, compiledOptions, execOpts);
+    return phase.odeResult.truncated && phase.odeResult.batchSize == 0;
 }
+
 
 struct SavedNfSnapshot {
     std::shared_ptr<const nfnext::BngExecutionState> nfnextStage;
@@ -3897,25 +3216,17 @@ struct NfCoreSystemDeleter {
 using NfCoreSystemPtr = std::unique_ptr<NFcore::System, NfCoreSystemDeleter>;
 
 struct ActionExecutionState {
-    std::optional<engine::GeneratedNetwork> network;
-    std::unordered_map<std::string, ConcentrationSnapshot> savedConcentrations;
+    InMemoryExecutionState mem;
     std::unordered_map<std::string, SavedNfSnapshot> savedNfConcentrations;
-    std::unordered_map<std::string, std::vector<ast::Parameter>> savedParameters;
-    std::unordered_map<std::size_t, ast::Expression> activeConcExpressions;
-    std::vector<bool> activeNumericOverrides;
-    std::vector<double> lastSimulationState;
-    std::optional<double> lastSimulationEndTime;
     std::optional<io::NetReader::ParseResult> loadedNetData;
     bool loadedNetFromSbml = false;
     std::unordered_map<std::string, double> loadedNetCompartmentVolumes;
-    std::set<std::string> retainedSetParameterTargets;
     NfCoreSystemPtr hybridStage;
     std::shared_ptr<const nfnext::BngExecutionState> nfnextStage;
     std::optional<std::vector<NfSeedEntry>> nfSpeciesState;
     bool nfStateModifiedByConcAction = false;
     bool pendingPreNetworkConcOverrides = false;
     double nfnextTimeOffset = 0.0;
-    bool quitRequested = false;
     std::filesystem::path outputBaseSourcePath;
     std::filesystem::path inputRootBaseDir;
     InputReadPolicy inputReadPolicy;
@@ -3927,22 +3238,23 @@ void executeActionsWithState(ast::Model& model,
                              ActionExecutionState& state) {
     const std::filesystem::path& sourcePath = state.outputBaseSourcePath;
     engine::NetworkGenerator generator(model);
-    auto& network = state.network;
-    auto& savedConcentrations = state.savedConcentrations;
+    InMemoryActionExecutor memExecutor(model, state.mem);
+    auto& network = state.mem.network;
+    auto& savedConcentrations = state.mem.savedConcentrations;
     auto& savedNfConcentrations = state.savedNfConcentrations;
-    auto& savedParameters = state.savedParameters;
-    auto& activeConcExpressions = state.activeConcExpressions;
-    auto& activeNumericOverrides = state.activeNumericOverrides;
+    auto& savedParameters = state.mem.savedParameters;
+    auto& activeConcExpressions = state.mem.activeConcExpressions;
+    auto& activeNumericOverrides = state.mem.activeNumericOverrides;
 
     // For continue simulation: track last simulation state
-    auto& lastSimulationState = state.lastSimulationState;
-    auto& lastSimulationEndTime = state.lastSimulationEndTime;
+    auto& lastSimulationState = state.mem.lastSimulationState;
+    auto& lastSimulationEndTime = state.mem.lastSimulationEndTime;
 
     // Store loaded .net / flat-SBML data for passthrough writing & in-place refresh
     auto& loadedNetData = state.loadedNetData;
     auto& loadedNetFromSbml = state.loadedNetFromSbml;
-    auto& retainedSetParameterTargets = state.retainedSetParameterTargets;
-    std::optional<ast::ParameterList> stagedParameters;
+    auto& retainedSetParameterTargets = state.mem.retainedSetParameterTargets;
+    auto& stagedParameters = state.mem.stagedParameters;
 
     const auto resetActiveConcentrationTracking = [&](std::size_t speciesCount) {
         activeConcExpressions.clear();
@@ -4508,16 +3820,6 @@ void executeActionsWithState(ast::Model& model,
             return nullptr;
         }
         return &*actions[actionIndex].setVolumeOptions;
-    };
-
-    const auto setOptionOptionsAt = [&](std::size_t actionIndex)
-        -> const compile::ProtocolAction::SetOptionOptions* {
-        const auto& actions = generator.document().protocol().actions;
-        if (actionIndex >= actions.size() ||
-            !actions[actionIndex].setOptionOptions.has_value()) {
-            return nullptr;
-        }
-        return &*actions[actionIndex].setOptionOptions;
     };
 
     const auto saveParametersOptionsAt = [&](std::size_t actionIndex)
@@ -6041,7 +5343,7 @@ void executeActionsWithState(ast::Model& model,
         resetNfStages();
         std::size_t compiledActionIndex = model.getActions().size();
         for (std::size_t protoIdx = 0; protoIdx < protocol.size(); ++protoIdx) {
-            if (state.quitRequested) return;
+            if (state.mem.quitRequested || state.mem.truncated) return;
             const auto& protoAction = protocol[protoIdx];
             const auto actionIndex = compiledActionIndex++;
             const auto* compiledSimulationOptions = simulationOptionsAt(actionIndex);
@@ -6118,11 +5420,15 @@ void executeActionsWithState(ast::Model& model,
                         actualAction.arguments["continue"] = "1";
                     }
                 }
-                runSimulation(model, actualAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.inputReadPolicy,
-                              *network, verbose, lastSimulationState,
-                              lastSimulationEndTime, compiledSimulationOptions);
+                const bool phaseTruncated = runSimulation(
+                    model, actualAction, sourcePath, inputSourcePath,
+                    state.inputRootBaseDir, state.inputReadPolicy,
+                    state.mem, verbose, compiledSimulationOptions);
                 markPostSimulationConcentrations();
+                if (phaseTruncated) {
+                    state.mem.truncated = true;
+                    return;
+                }
                 continue;
             }
 
@@ -6294,7 +5600,7 @@ void executeActionsWithState(ast::Model& model,
     const std::vector<ast::Action> actionsToExecute = model.getActions();
     std::size_t compiledActionIndex = 0;
     for (std::size_t loopIdx = 0; loopIdx < actionsToExecute.size(); ++loopIdx) {
-        if (state.quitRequested) {
+        if (state.mem.quitRequested || state.mem.truncated) {
             return;
         }
         const auto& action = actionsToExecute[loopIdx];
@@ -6418,7 +5724,7 @@ void executeActionsWithState(ast::Model& model,
                         model, std::move(model.getActions()), readFileActionDepth};
                     model.getActions() = includedActions;
                     executeActionsWithState(model, path, verbose, state);
-                    if (state.quitRequested) {
+                    if (state.mem.quitRequested || state.mem.truncated) {
                         return;
                     }
                     generator = engine::NetworkGenerator(model);
@@ -6646,10 +5952,7 @@ void executeActionsWithState(ast::Model& model,
 
         if (actionName == "setmodelname") {
             const auto value = stripQuotes(readArgument(action, "value", ""));
-            if (value.empty()) {
-                throw std::runtime_error("setModelName requires a 'value' argument");
-            }
-            model.setModelName(value);
+            memExecutor.setModelName(value);
             if (verbose) {
                 std::cerr << "[bng_cpp] Set model name to '" << value << "'\n";
             }
@@ -6657,18 +5960,10 @@ void executeActionsWithState(ast::Model& model,
         }
 
         if (actionName == "setoption") {
-            // setOption("option_name","value") — sets model-level options
-            // Arguments can come as positional (target/value) or from the
-            // parser's key=>value map.  The parser stores the first quoted
-            // string argument under "target" and the second under "value".
             const auto optionName = stripQuotes(readArgument(action, "target",
                 stripQuotes(readArgument(action, "option", ""))));
             const auto optionValue = stripQuotes(readArgument(action, "value", ""));
-            if (optionName.empty()) {
-                throw std::runtime_error("setOption requires an option name");
-            }
-            model.setOption(optionName, optionValue);
-            generator.refreshCompiledModel(model);
+            memExecutor.setOption(optionName, optionValue, /*failClosedOnHostFs=*/false);
             if (verbose) {
                 std::cerr << "[bng_cpp] setOption(\"" << optionName << "\",\"" << optionValue << "\")\n";
             }
@@ -6676,30 +5971,20 @@ void executeActionsWithState(ast::Model& model,
         }
 
         if (actionName == "substanceunits") {
-            // substanceUnits("Concentration") or substanceUnits("Number")
             const auto value = stripQuotes(readArgument(action, "value",
                 stripQuotes(readArgument(action, "target", ""))));
-            if (!value.empty()) {
-                model.setSubstanceUnits(value);
-                model.setOption("substanceUnits", value);
-                generator.refreshCompiledModel(model);
-                if (verbose) {
-                    std::cerr << "[bng_cpp] substanceUnits set to '" << value << "'\n";
-                }
+            memExecutor.setSubstanceUnits(value);
+            if (!value.empty() && verbose) {
+                std::cerr << "[bng_cpp] substanceUnits set to '" << value << "'\n";
             }
             continue;
         }
 
         if (actionName == "quit") {
-            // quit() -- stop processing further actions (BNG2 interpreter exit)
-            // Keep CLI diagnostics ASCII-only: this stderr text is captured by
-            // the Python parent with a UTF-8 decoder, and a non-ASCII emitter
-            // is mangled to U+FFFD by compilers that use a local execution
-            // charset (notably MSVC without /utf-8), breaking log fidelity.
             if (verbose) {
                 std::cerr << "[bng_cpp] quit() -- stopping action processing\n";
             }
-            state.quitRequested = true;
+            state.mem.quitRequested = true;
             return;
         }
 
@@ -6743,7 +6028,7 @@ void executeActionsWithState(ast::Model& model,
 
         if (actionName == "saveparameters") {
             const auto label = stripQuotes(readArgument(action, "value", "default"));
-            savedParameters[label] = model.getParameters().all();
+            memExecutor.saveParameters(label);
             if (verbose) {
                 std::cerr << "[bng_cpp] Saved parameters with label '" << label << "'\n";
             }
@@ -6820,11 +6105,15 @@ void executeActionsWithState(ast::Model& model,
             resetNfStages();
             // Don't re-write .net file - already written by generate_network
             // Re-writing would cause duplicate parameters and corrupt stat factors
-            runSimulation(model, actualAction, sourcePath, inputSourcePath,
-                          state.inputRootBaseDir, state.inputReadPolicy,
-                          *network, verbose, lastSimulationState,
-                          lastSimulationEndTime, compiledSimulationOptions);
+            const bool phaseTruncated = runSimulation(
+                model, actualAction, sourcePath, inputSourcePath,
+                state.inputRootBaseDir, state.inputReadPolicy,
+                state.mem, verbose, compiledSimulationOptions);
             markPostSimulationConcentrations();
+            if (phaseTruncated) {
+                state.mem.truncated = true;
+                return;
+            }
             continue;
         }
 
@@ -7095,10 +6384,9 @@ void executeActionsWithState(ast::Model& model,
                     simulateAction.name = "simulate";
                     simulateAction.arguments["prefix"] = localPrefix.string();
                     simulateAction.arguments.erase("suffix");
-                    runSimulation(model, simulateAction, sourcePath, inputSourcePath,
-                                  state.inputRootBaseDir, state.inputReadPolicy,
-                                  *network, verbose, lastSimulationState,
-                                  lastSimulationEndTime);
+                    (void)runSimulation(model, simulateAction, sourcePath, inputSourcePath,
+                                        state.inputRootBaseDir, state.inputReadPolicy,
+                                        state.mem, verbose);
                     markPostSimulationConcentrations();
                 }
             };
@@ -7419,9 +6707,9 @@ void executeActionsWithState(ast::Model& model,
                 network->resetSimulationSession();
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();
-                runSimulation(model, equilAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.inputReadPolicy,
-                              *network, verbose, lastSimulationState, lastSimulationEndTime);
+                (void)runSimulation(model, equilAction, sourcePath, inputSourcePath,
+                                    state.inputRootBaseDir, state.inputReadPolicy,
+                                    state.mem, verbose);
                 if (!lastSimulationState.empty()) {
                     restoreConcentrations(*network, lastSimulationState);
                 }
@@ -7441,9 +6729,9 @@ void executeActionsWithState(ast::Model& model,
                 network->resetSimulationSession();
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();
-                runSimulation(model, baseAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.inputReadPolicy,
-                              *network, verbose, lastSimulationState, lastSimulationEndTime);
+                (void)runSimulation(model, baseAction, sourcePath, inputSourcePath,
+                                    state.inputRootBaseDir, state.inputReadPolicy,
+                                    state.mem, verbose);
                 markPostSimulationConcentrations();
             }
 
@@ -7495,9 +6783,9 @@ void executeActionsWithState(ast::Model& model,
                     network->resetSimulationSession();
                     lastSimulationState.clear();
                     lastSimulationEndTime.reset();
-                    runSimulation(model, equilAction, sourcePath, inputSourcePath,
-                                  state.inputRootBaseDir, state.inputReadPolicy,
-                                  *network, verbose, lastSimulationState, lastSimulationEndTime);
+                    (void)runSimulation(model, equilAction, sourcePath, inputSourcePath,
+                                        state.inputRootBaseDir, state.inputReadPolicy,
+                                        state.mem, verbose);
                     if (!lastSimulationState.empty()) {
                         restoreConcentrations(*network, lastSimulationState);
                     }
@@ -7513,9 +6801,9 @@ void executeActionsWithState(ast::Model& model,
                 network->resetSimulationSession();
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();
-                runSimulation(model, bumpAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.inputReadPolicy,
-                              *network, verbose, lastSimulationState, lastSimulationEndTime);
+                (void)runSimulation(model, bumpAction, sourcePath, inputSourcePath,
+                                    state.inputRootBaseDir, state.inputReadPolicy,
+                                    state.mem, verbose);
                 markPostSimulationConcentrations();
 
                 const double parameterDelta = newValue - paramValue;
@@ -7686,9 +6974,9 @@ void executeActionsWithState(ast::Model& model,
                 lastSimulationState.clear();
                 lastSimulationEndTime.reset();
                 simulateAction.arguments["prefix"] = scanPrefix;
-                runSimulation(model, simulateAction, sourcePath, inputSourcePath,
-                              state.inputRootBaseDir, state.inputReadPolicy,
-                              *network, verbose, lastSimulationState, lastSimulationEndTime);
+                (void)runSimulation(model, simulateAction, sourcePath, inputSourcePath,
+                                    state.inputRootBaseDir, state.inputReadPolicy,
+                                    state.mem, verbose);
                 markPostSimulationConcentrations();
             };
 
@@ -9081,7 +8369,11 @@ void ActionDispatch::execute(ast::Model& model,
         session.impl_ = std::make_unique<ActionSession::Impl>();
     }
     auto& state = session.impl_->state;
-    state.quitRequested = false;
+    state.mem.quitRequested = false;
+    state.mem.truncated = false;
+    state.mem.stoppedByCondition = false;
+    state.mem.truncationReason.clear();
+    state.mem.lastValidTime.reset();
     if (!outputDirectory.empty()) {
         const auto modelName = sourcePath.filename();
         state.outputBaseSourcePath = outputDirectory /

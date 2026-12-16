@@ -675,12 +675,17 @@ void OdeIntegrator::scanExpressionDelaysAndTfun(const ast::Expression& root,
         if (expression.kind() == ast::ExpressionKind::TableFunction) {
             if (!expression.tableFilePath().empty() &&
                 !tfunRegistry_.has(expression.tableFileKey())) {
+#ifdef BNG3_HOSTED_PROFILE
+                throw std::runtime_error(
+                    "HOST_FS_UNSUPPORTED: file-backed tfun() is disabled in hosted profile");
+#else
                 std::error_code ec;
                 if (std::filesystem::exists(expression.tableFilePath(), ec)) {
                     loadTfun(expression.tableFileKey(),
                              expression.tableFilePath(),
                              expression.tableMethod());
                 }
+#endif
             }
             bool indexedByTime = expression.args().empty();
             if (!indexedByTime) {
@@ -8320,6 +8325,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
             times.insert(times.begin(), options.tStart);
         }
         OdeResult result;
+        result.lastValidTime = options.tStart;
         result.timePoints.reserve(times.size());
         result.concentrations.reserve(times.size());
         result.observables.reserve(times.size());
@@ -8335,9 +8341,18 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                             result.functions.back(), &emptyState);
             if (stopIfExpr.has_value() &&
                 stopConditionMet(*stopIfExpr, options.tStart, emptyState)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "stop_if";
+                result.lastValidTime = options.tStart;
                 return result;
             }
             startStep = 1;
+        }
+        if (options.method == "ssa" && options.maxSimStepsSpecified && options.maxSimSteps == 0) {
+            result.truncated = true;
+            result.truncationReason = options.maxEventsSpecified ? "maxEvents" : "maxSimSteps";
+            result.lastValidTime = options.tStart;
+            return result;
         }
         std::vector<bool> triggerHeld(nativeEvents_.size(), false);
         if (!nativeEvents_.empty()) {
@@ -8441,13 +8456,18 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                             result.functions.back(), &emptyState);
             if (targetTime > options.tStart && options.steadyState &&
                 steadyStateReached(options, targetTime, emptyState)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "steady_state";
                 break;
             }
             if (stopIfExpr.has_value() &&
                 stopConditionMet(*stopIfExpr, targetTime, emptyState)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "stop_if";
                 break;
             }
         }
+        result.lastValidTime = result.timePoints.empty() ? options.tStart : result.timePoints.back();
         return result;
     }
     if (options.method == "euler") {
@@ -8703,10 +8723,14 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
         result.concentrations.push_back(y);
 
         if (targetTime > opts.tStart && steadyStateReached(opts, targetTime, y)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "steady_state";
             break;
         }
         if (stopIfExpr.has_value() &&
             stopConditionMet(*stopIfExpr, targetTime, y)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "stop_if";
             break;
         }
     }
@@ -8719,6 +8743,7 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
         updateFunctions(result.observables[step], result.timePoints[step], result.functions[step],
                         &result.concentrations[step]);
     }
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
 
     return result;
 }
@@ -8878,10 +8903,14 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
         result.concentrations.push_back(y);
 
         if (targetT > opts.tStart && steadyStateReached(opts, targetT, y)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "steady_state";
             break;
         }
         if (stopIfExpr.has_value() &&
             stopConditionMet(*stopIfExpr, targetT, y)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "stop_if";
             break;
         }
     }
@@ -8894,6 +8923,7 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
         updateFunctions(result.observables[step], result.timePoints[step], result.functions[step],
                         &result.concentrations[step]);
     }
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
 
     return result;
 }
@@ -11135,14 +11165,20 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         }
 
         if (tOut > opts.tStart && steadyStateReached(opts, tOut, conc)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "steady_state";
             break;
         }
         if (stopIfExpr.has_value()) {
             if (tOut == opts.tStart) {
                 if (stopAtInitial) {
+                    result.stoppedByCondition = true;
+                    result.truncationReason = "stop_if";
                     break;
                 }
             } else if (stopConditionMet(*stopIfExpr, tOut, conc)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "stop_if";
                 break;
             }
         }
@@ -11161,6 +11197,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         updateFunctions(result.observables[step], result.timePoints[step], result.functions[step],
                         &result.concentrations[step], paramsOverride);
     }
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
 
     // Optional solver profile for bench/ode_large_bench.py: one stderr line
     // with CVODE's own counters (steps, RHS evals, Jacobian evals, linear
@@ -12298,13 +12335,21 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         }
         result.concentrations.push_back(state);
         recordHistoryPoint(outputTime, state);
-        if (stopIfExpr && stopConditionMet(*stopIfExpr, outputTime, state)) break;
+        if (stopIfExpr && stopConditionMet(*stopIfExpr, outputTime, state)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "stop_if";
+            break;
+        }
         if (outputTime > opts.tStart && opts.steadyState) {
             std::vector<double> physicalYdot(nSpecies_);
             for (std::size_t i = 0; i < nSpecies_; ++i) {
                 physicalYdot[i] = NV_Ith_S(session.ydot, i) * cvodeStateScale_[i];
             }
-            if (steadyStateReached(opts, outputTime, state, &physicalYdot)) break;
+            if (steadyStateReached(opts, outputTime, state, &physicalYdot)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "steady_state";
+                break;
+            }
         }
     }
     result.observables.resize(result.timePoints.size());
@@ -12314,6 +12359,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         updateFunctions(result.observables[step], result.timePoints[step], result.functions[step],
                         &result.concentrations[step]);
     }
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
     return result;
 #endif
 }
@@ -12755,6 +12801,9 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     std::size_t stagnantProgressWindows = 0;
     double lastProgressCheckTau = tau;
     bool stoppedEarly = false;
+    bool hitMaxSteps = false;
+    bool hitMaxFiringEvents = false;
+    bool hitStopIf = stopAtInitial;
 
     // Express output samples in the local [0, horizon] coordinate so neither
     // sample ordering nor deadline comparison is inflated by a large clock origin.
@@ -13043,19 +13092,27 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     // Initial-state checks use the rounded molecule-count state and run before
     // any RNG draws. The initial row was scheduled above when explicit times
     // omitted t_start.
-    stoppedEarly = stopAtInitial ||
-        (opts.maxSimStepsSpecified && opts.maxSimSteps == 0);
+    if (stopAtInitial) {
+        stoppedEarly = true;
+    } else if (opts.maxSimStepsSpecified && opts.maxSimSteps == 0) {
+        stoppedEarly = true;
+        hitMaxSteps = true;
+    }
 
     // Main SSA loop in local elapsed time tau in [0, horizon]
     while (tau <= horizon && !stoppedEarly) {
         // Record scheduled output points as events advance the trajectory.
         if (tau > 0.0 && (opts.outputStepInterval == 0 || explicitTimes)) {
-            appendScheduledThrough(tau);
+            if (appendScheduledThrough(tau)) {
+                hitStopIf = true;
+                break;
+            }
         }
 
-        // Check if we've passed the end time
+        // Check if we've passed the end time or reached the event/step cap
         if (opts.maxSimSteps > 0 && ssaStepCount >= opts.maxSimSteps) {
             stoppedEarly = true;
+            hitMaxSteps = true;
             break;
         }
         double nextPendingCompletionLocal = std::numeric_limits<double>::infinity();
@@ -13125,6 +13182,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             const double prevTau = tau;
             if (opts.outputStepInterval == 0 || explicitTimes) {
                 if (appendScheduledBefore(clampedWakeupLocal)) {
+                    hitStopIf = true;
                     if (session && totalPropensity > 0.0) {
                         session->ssaRemainingHazard = std::max(
                             0.0, session->ssaRemainingHazard -
@@ -13205,10 +13263,14 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             }
             syncTriggerHeldForAdvance(tNow);
             if (opts.outputStepInterval == 0 || explicitTimes) {
-                if (appendScheduledThrough(tau)) break;
+                if (appendScheduledThrough(tau)) {
+                    hitStopIf = true;
+                    break;
+                }
             }
             if (stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, tNow, y)) {
                 stoppedEarly = true;
+                hitStopIf = true;
             }
             continue;
         }
@@ -13217,6 +13279,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             const double prevTau = tau;
             if (opts.outputStepInterval == 0 || explicitTimes) {
                 if (appendScheduledBefore(horizon)) {
+                    hitStopIf = true;
                     if (session && totalPropensity > 0.0) {
                         session->ssaRemainingHazard = std::max(
                             0.0, session->ssaRemainingHazard -
@@ -13249,6 +13312,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             // Scheduled samples before the event see the pre-event state.
             const double prevTau = tau;
             if (appendScheduledBefore(eventLocal)) {
+                hitStopIf = true;
                 if (session && totalPropensity > 0.0) {
                     session->ssaRemainingHazard = std::max(
                         0.0, session->ssaRemainingHazard -
@@ -13382,6 +13446,14 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             }
         }
 
+        if (opts.recordFirings) {
+            const std::string rxnLabel = selectedRxn < network_.reactions.size()
+                ? network_.reactions.all()[selectedRxn].getLabel()
+                : std::string();
+            result.firingLog.push_back(OdeResult::FiringLogEntry{
+                tNow, selectedRxn, rxnLabel});
+        }
+
         if (!nativeEvents_.empty()) {
             pruneNonPersistentEvents(tNow, y, false, continuousRatesPtr,
                                      continuousSpeciesPtr);
@@ -13409,7 +13481,10 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         if (opts.outputStepInterval == 0 || explicitTimes) {
             // Include an explicit sample that coincides with the event using
             // the post-event state.
-            if (appendScheduledThrough(tau)) break;
+            if (appendScheduledThrough(tau)) {
+                hitStopIf = true;
+                break;
+            }
         }
 
         // output_step_interval: record output every N internal SSA steps
@@ -13439,6 +13514,13 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         if (stopIfExpr.has_value() &&
             stopConditionMet(*stopIfExpr, tNow, y)) {
             stoppedEarly = true;
+            hitStopIf = true;
+            break;
+        }
+        if (opts.recordFirings && opts.maxFiringEvents > 0 &&
+            result.firingLog.size() >= opts.maxFiringEvents) {
+            stoppedEarly = true;
+            hitMaxFiringEvents = true;
             break;
         }
     }
@@ -13449,7 +13531,9 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     } else {
         if (!stoppedEarly) {
             tau = horizon;
-            appendScheduledThrough(tau);
+            if (appendScheduledThrough(tau)) {
+                hitStopIf = true;
+            }
         } else {
             appendEventState();
         }
@@ -13472,6 +13556,17 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
     }
     result.eventCount = ssaStepCount;
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
+    if (hitMaxFiringEvents) {
+        result.truncated = true;
+        result.truncationReason = "maxFiringEvents";
+    } else if (hitMaxSteps) {
+        result.truncated = true;
+        result.truncationReason = opts.maxEventsSpecified ? "maxEvents" : "maxSimSteps";
+    } else if (hitStopIf) {
+        result.stoppedByCondition = true;
+        result.truncationReason = "stop_if";
+    }
 
     return result;
 }

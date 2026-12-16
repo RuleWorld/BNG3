@@ -1,5 +1,8 @@
 cpp/actions/ActionDispatch.cpp
 cpp/actions/ActionDispatch.hpp
+# Extracted from ActionDispatch.cpp for shared in-memory action execution.
+cpp/actions/InMemoryActionExecutor.cpp
+cpp/actions/InMemoryActionExecutor.hpp
 cpp/engine/BngsimAdapter.cpp
 # Shared semantic refusal boundary reads source AST metadata for native backends.
 cpp/engine/DelayedSemanticsGuard.hpp

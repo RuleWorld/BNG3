@@ -105,6 +105,7 @@ if(BNG3_BUILD_HOSTED)
         engine/EventClock.cpp
         engine/OdeIntegrator.cpp
         io/NetWriter.cpp
+        actions/InMemoryActionExecutor.cpp
     )
     target_include_directories(bng_hosted_core PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -176,6 +177,7 @@ add_library(bng_engine STATIC
     io/MdlWriter.cpp
     io/SscWriter.cpp
     actions/ActionDispatch.cpp
+    actions/InMemoryActionExecutor.cpp
     console/Console.cpp
     cli/BatchRunner.cpp
 )
