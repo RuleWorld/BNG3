@@ -1356,7 +1356,7 @@ def _parse_gated_time_window(
     lower: List[str] = []
     upper: List[str] = []
     for term in terms:
-        comparison = _match_comparison_call(term)
+        comparison = _match_comparison_call(term) or _match_equality_call(term)
         if comparison is None:
             value = fold_static(term)
             if value is None:
@@ -1369,13 +1369,19 @@ def _parse_gated_time_window(
         if parts is None or len(parts) != 2:
             return None
         left, right = (_strip_outer_parens(part) for part in parts)
-        if left.lower() == "time" and "time" not in right.lower():
+        if operator in {"gt", "geq", "lt", "leq"} and left.lower() == "time" and "time" not in right.lower():
             (lower if operator in {"geq", "gt"} else upper).append(right)
-        elif right.lower() == "time" and "time" not in left.lower():
+        elif operator in {"gt", "geq", "lt", "leq"} and right.lower() == "time" and "time" not in left.lower():
             (lower if operator in {"leq", "lt"} else upper).append(left)
         else:
-            # It may be a constant predicate, such as ``gt(k, 0)``.
+            # It may be a constant predicate, such as ``gt(k, 0)`` or ``eq(flag, 1)``.
             value = fold_static(term)
+            if value is None and operator in {"eq", "neq"}:
+                lval = fold_static(left)
+                rval = fold_static(right)
+                if lval is not None and rval is not None:
+                    holds = (lval == rval) if operator == "eq" else (lval != rval)
+                    value = 1.0 if holds else 0.0
             if value is None:
                 return None
             if value == 0:
@@ -4456,6 +4462,11 @@ def _native_conjunction_expression(
                 }.get(operator)
                 if holds is True:
                     continue
+                if holds is False:
+                    # A provably-false constant gate makes the entire conjunction
+                    # identically false across [0, inf); emit a valid impossible
+                    # clock predicate so the event never triggers at t >= 0.
+                    return "time < -1"
             return None
         rendered.append(f"({expression})")
     if not rendered:
