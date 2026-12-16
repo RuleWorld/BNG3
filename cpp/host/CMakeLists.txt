@@ -1,32 +1,75 @@
-# cpp/host/CMakeLists.txt — B0 hosted finite smoke (native + Emscripten/WASM)
+# cpp/host/CMakeLists.txt — Hosted BNG3 C ABI targets (native + Emscripten/WASM)
 
-add_library(bng3_host_smoke_lib STATIC
-    host_smoke.cpp
-)
-target_include_directories(bng3_host_smoke_lib PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/cpp
-)
-target_link_libraries(bng3_host_smoke_lib PUBLIC
-    bng_hosted_core
-)
-target_compile_definitions(bng3_host_smoke_lib PRIVATE
-    BNG3_VERSION_STRING="${BNG3_VERSION_STRING}"
-)
+if(BNG3_BUILD_HOSTED)
+    # Legacy B0 smoke target (kept for compatibility)
+    add_library(bng3_host_smoke_lib STATIC
+        host_smoke.cpp
+    )
+    target_include_directories(bng3_host_smoke_lib PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/cpp
+    )
+    target_link_libraries(bng3_host_smoke_lib PUBLIC
+        bng_hosted_core
+    )
+    target_compile_definitions(bng3_host_smoke_lib PRIVATE
+        BNG3_VERSION_STRING="${BNG3_VERSION_STRING}"
+        BNG3_GIT_COMMIT="${BNG3_GIT_COMMIT}"
+    )
 
-if(EMSCRIPTEN)
-    add_executable(bng3_host_wasm
-        host_smoke_wasm_entry.cpp
+    if(EMSCRIPTEN)
+        add_executable(bng3_host_wasm
+            host_smoke_wasm_entry.cpp
+        )
+        target_link_libraries(bng3_host_wasm PRIVATE
+            bng3_host_smoke_lib
+        )
+        bng3_configure_wasm_executable(bng3_host_wasm)
+    else()
+        add_executable(bng3_host_smoke_native
+            host_smoke_main.cpp
+        )
+        target_link_libraries(bng3_host_smoke_native PRIVATE
+            bng3_host_smoke_lib
+        )
+    endif()
+endif()
+
+# =============================================================================
+# bng3_finite (ABI v1 finite + InMemoryActionExecutor WASM / library target)
+# =============================================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_finite.cpp")
+    add_library(bng3_finite_lib STATIC
+        host_finite.cpp
     )
-    target_link_libraries(bng3_host_wasm PRIVATE
-        bng3_host_smoke_lib
+    target_include_directories(bng3_finite_lib PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/cpp
     )
-    bng3_configure_wasm_executable(bng3_host_wasm)
-else()
-    add_executable(bng3_host_smoke_native
-        host_smoke_main.cpp
+    if(BNG3_BUILD_HOSTED)
+        target_link_libraries(bng3_finite_lib PUBLIC
+            bng_hosted_core
+        )
+    else()
+        target_link_libraries(bng3_finite_lib PUBLIC
+            bng_engine
+        )
+    endif()
+    target_compile_definitions(bng3_finite_lib PRIVATE
+        BNG3_VERSION_STRING="${BNG3_VERSION_STRING}"
+        BNG3_GIT_COMMIT="${BNG3_GIT_COMMIT}"
     )
-    target_link_libraries(bng3_host_smoke_native PRIVATE
-        bng3_host_smoke_lib
-    )
+
+    if(EMSCRIPTEN)
+        add_executable(bng3_finite
+            host_wasm_entry.cpp
+        )
+        target_link_libraries(bng3_finite PRIVATE
+            bng3_finite_lib
+        )
+        bng3_configure_wasm_executable(bng3_finite
+            INITIAL_MEMORY 33554432
+            MAXIMUM_MEMORY 268435456
+        )
+    endif()
 endif()
