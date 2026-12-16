@@ -2076,8 +2076,9 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
         return false;
     }
     if (system.getEnergyFunction() == nullptr) {
-        diagnostic = "Arrhenius reaction requires compiled energy patterns";
-        return false;
+        // Arrhenius rate laws without energy patterns have dG = 0 and k = exp(-Ea0)
+        // (matching BioNetGen ODE / RuleWorld/nfsim#202).
+        system.setEnergyFunction(new NFcore::EnergyFunction(0.5, 1.0));
     }
     if (direction.mutations.size() != 1) {
         diagnostic = "compiled Arrhenius lowering supports one reaction-center edit";
@@ -2823,8 +2824,9 @@ NFcore::ReactionClass* makePopulationArrheniusReaction(
         return nullptr;
     }
     if (system.getEnergyFunction() == nullptr) {
-        diagnostic = "Arrhenius reaction requires compiled energy patterns";
-        return nullptr;
+        // Arrhenius rate laws without energy patterns have dG = 0 and k = exp(-Ea0)
+        // (matching BioNetGen ODE / RuleWorld/nfsim#202).
+        system.setEnergyFunction(new NFcore::EnergyFunction(0.5, 1.0));
     }
     const auto& expression = direction.rateLaw->resolvedExpression();
     if (expression.arguments.size() != 2) {

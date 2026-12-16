@@ -2874,3 +2874,99 @@ end model
         CHECK_THAT(result.observables.back()[0], Catch::Matchers::WithinRel(expected, 1e-4));
     }
 }
+
+TEST_CASE("Issue 1128: analytical Jacobian, JacTimes, and ILU(0) preconditioner match finite differences",
+          "[OdeOptions][CVODE][Jacobian]") {
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  k_syn 0.25
+  k_dim 1.7
+  k_undim 0.4
+  k_het 2.3
+  k_tri 0.05
+end parameters
+begin molecule types
+  S()
+  A(b)
+  B(a)
+  C()
+end molecule types
+begin seed species
+  $S() 4.0
+  A(b) 3.5
+  B(a) 2.2
+  C() 1.1
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin reaction rules
+  S() -> S() + A(b) k_syn
+  A(b) + A(b) <-> A(b!1).A(b!1) k_dim, k_undim
+  A(b) + B(a) -> A(b!1).B(a!1) k_het
+  A(b) + A(b) + B(a) -> C() k_tri
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    REQUIRE(integrator.canUseAnalyticalMassActionJacobian());
+
+    const std::size_t n = network.species.size();
+    REQUIRE(n >= 5);
+    std::vector<double> state(n);
+    std::vector<double> vec(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        state[i] = 1.0 + 0.37 * static_cast<double>(i + 1);
+        vec[i] = (i % 2 == 0 ? 1.0 : -0.75) * (0.5 + 0.2 * static_cast<double>(i));
+    }
+
+    // Compare analytical dense Jacobian against central finite differences.
+    std::vector<double> jac(n * n, 0.0);
+    integrator.cvodeDenseJacobian(0.0, state.data(), jac.data());
+
+    std::vector<double> fPlus(n), fMinus(n), perturbed(state);
+    constexpr double eps = 1e-7;
+    for (std::size_t j = 0; j < n; ++j) {
+        perturbed[j] = state[j] + eps;
+        integrator.cvodeDerivs(0.0, perturbed.data(), fPlus.data());
+        perturbed[j] = state[j] - eps;
+        integrator.cvodeDerivs(0.0, perturbed.data(), fMinus.data());
+        perturbed[j] = state[j];
+        for (std::size_t i = 0; i < n; ++i) {
+            const double fd = (fPlus[i] - fMinus[i]) / (2.0 * eps);
+            CHECK_THAT(jac[j * n + i], Catch::Matchers::WithinAbs(fd, 1e-6));
+        }
+    }
+
+    // Compare analytical JacTimes against explicit J * v.
+    std::vector<double> jv(n, 0.0);
+    integrator.cvodeJacTimesVec(vec.data(), jv.data(), 0.0, state.data());
+    for (std::size_t i = 0; i < n; ++i) {
+        double expected = 0.0;
+        for (std::size_t j = 0; j < n; ++j) {
+            expected += jac[j * n + i] * vec[j];
+        }
+        CHECK_THAT(jv[i], Catch::Matchers::WithinAbs(expected, 1e-10));
+    }
+
+    // Verify ILU(0) preconditioner setup & solve runs cleanly and reduces residual on M = I - gamma*J.
+    const double gamma = 0.05;
+    integrator.cvodePrepareIluPreconditioner();
+    CHECK(integrator.cvodeSetupIluPreconditioner(0.0, state.data(), false, gamma));
+    CHECK_FALSE(integrator.cvodeSetupIluPreconditioner(0.0, state.data(), true, gamma));
+
+    // Form r = (I - gamma*J) * vec, solve P * z = r, check z closely approximates vec.
+    std::vector<double> rhs(n), z(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        rhs[i] = vec[i] - gamma * jv[i];
+    }
+    integrator.cvodeSolveIluPreconditioner(rhs.data(), z.data());
+    for (std::size_t i = 0; i < n; ++i) {
+        CHECK(std::isfinite(z[i]));
+        CHECK_THAT(z[i], Catch::Matchers::WithinAbs(vec[i], 0.15));
+    }
+}
