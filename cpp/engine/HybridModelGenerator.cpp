@@ -641,6 +641,7 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
         }
         std::string relation;
         if (predicate->EQUALS() != nullptr) relation = "==";
+        else if (predicate->NOT_EQUALS() != nullptr) relation = "!=";
         else if (predicate->GTE() != nullptr) relation = ">=";
         else if (predicate->LTE() != nullptr) relation = "<=";
         else if (predicate->GT() != nullptr) relation = ">";
@@ -663,6 +664,7 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
     const auto satisfiesPredicate = [](std::size_t matches,
                                        const ObservableCountPredicate& predicate) {
         if (predicate.relation == "==") return matches == predicate.quantity;
+        if (predicate.relation == "!=") return matches != predicate.quantity;
         if (predicate.relation == ">=") return matches >= predicate.quantity;
         if (predicate.relation == "<=") return matches <= predicate.quantity;
         if (predicate.relation == ">") return matches > predicate.quantity;

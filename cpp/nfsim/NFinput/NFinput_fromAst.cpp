@@ -2281,6 +2281,7 @@ bool parseObservablePattern(const std::string& text,
         result.graph = bng::parser::buildPatternGraph(
             syntheticSpecies, mutableModel, false);
         if (pattern->EQUALS() != nullptr) result.relation = "==";
+        else if (pattern->NOT_EQUALS() != nullptr) result.relation = "!=";
         else if (pattern->GTE() != nullptr) result.relation = ">=";
         else if (pattern->GT() != nullptr) result.relation = ">";
         else if (pattern->LTE() != nullptr) result.relation = "<=";
@@ -2290,8 +2291,13 @@ bool parseObservablePattern(const std::string& text,
         diagnostic = "observable pattern '" + text + "' contains no molecule graph";
         return false;
     }
-    if (pattern->GT() != nullptr && pattern->INT() != nullptr) {
-        result.relation = pattern->GT()->getText();
+    if (result.relation.empty() && pattern->INT() != nullptr) {
+        if (pattern->EQUALS() != nullptr) result.relation = "==";
+        else if (pattern->NOT_EQUALS() != nullptr) result.relation = "!=";
+        else if (pattern->GTE() != nullptr) result.relation = ">=";
+        else if (pattern->GT() != nullptr) result.relation = ">";
+        else if (pattern->LTE() != nullptr) result.relation = "<=";
+        else if (pattern->LT() != nullptr) result.relation = "<";
     }
     if (!result.relation.empty() && pattern->INT() != nullptr) {
         try {
