@@ -65,20 +65,27 @@ def normalize_finite_backend(backend: Optional[str]) -> str:
     )
 
 
-def validate_nf_backend(backend: Optional[str], method: str) -> None:
-    """Reject incompatible or unknown backend selectors for network-free methods."""
+def validate_nf_backend(backend: Optional[str], method: str) -> bool:
+    """Validate backend selector for network-free methods.
+
+    Returns True when BNGsim's bundled NFsim/RuleMonkey engine was explicitly
+    selected (``backend="bngsim"``), False for native BNG3 network-free engines.
+    """
     if backend is None:
-        return
+        return False
     if not isinstance(backend, str):
         raise TypeError("backend must be a string")
     key = backend.strip().lower()
     if key in _FINITE_BNGSIM_ALIASES:
+        if method in ("nf", "nfsim", "rm", "rulemonkey"):
+            return True
         raise ValueError(f"backend='bngsim' is not valid for method={method!r}")
     if key not in _NF_ALLOWED_ALIASES:
         raise ValueError(
             f"Unknown backend: {backend!r} for method={method!r}. "
-            "Use 'auto' or 'native'."
+            "Use 'auto', 'native', or 'bngsim'."
         )
+    return False
 
 
 def _import_python_bngsim() -> Optional[Any]:
@@ -332,7 +339,12 @@ def _convert_python_bngsim_result(
             "BNGsim adapter rejected sample_times: BNGsim result length did not match requested sample_times"
         )
 
-    conc_arr = np.asarray(bngsim_result.species, dtype=float)
+    raw_species = getattr(bngsim_result, "species", None)
+    conc_arr = (
+        np.asarray(raw_species, dtype=float)
+        if raw_species is not None
+        else np.empty((len(time_arr), 0), dtype=float)
+    )
     if conc_arr.ndim == 1:
         conc_arr = conc_arr.reshape(len(time_arr), -1)
 
@@ -341,7 +353,11 @@ def _convert_python_bngsim_result(
     obs_names = list(
         getattr(bngsim_result, "observable_names", expected_observable_names)
     )
-    if raw_obs is not None and obs_names:
+    if isinstance(raw_obs, dict):
+        for name in obs_names:
+            if name in raw_obs:
+                observables[name] = np.asarray(raw_obs[name], dtype=float)
+    elif raw_obs is not None and obs_names:
         obs_arr = np.asarray(raw_obs, dtype=float)
         if obs_arr.ndim == 1:
             obs_arr = obs_arr.reshape(len(time_arr), -1)
@@ -548,11 +564,75 @@ def simulate_via_python_bngsim(
     return converted
 
 
+def simulate_nf_via_python_bngsim(
+    cpp_model: Any,
+    *,
+    method: str,
+    t_start: float,
+    t_end: float,
+    n_steps: int,
+    sample_times: Optional[Iterable[float]] = None,
+    seed: Optional[int] = None,
+) -> dict[str, Any]:
+    """Run NFsim or RuleMonkey through BNGsim's bundled NfsimSession / RuleMonkeySession."""
+    bngsim_mod = _import_python_bngsim()
+    if bngsim_mod is None:
+        try:
+            bngsim_mod = importlib.import_module("bngsim")
+        except ImportError:
+            bngsim_mod = None
+    if bngsim_mod is None:
+        raise RuntimeError(
+            "backend='bngsim' requested, but the optional 'bngsim' package is not available"
+        )
+    is_rm = method in ("rm", "rulemonkey")
+    cls_name = "RuleMonkeySession" if is_rm else "NfsimSession"
+    session_cls = getattr(bngsim_mod, cls_name, None)
+    if session_cls is None:
+        raise RuntimeError(
+            f"BNGsim backend does not expose {cls_name} for method={method!r}"
+        )
+
+    sample_times_list = [float(t) for t in sample_times] if sample_times else None
+    cpp = _cpp_module()
+    with TemporaryDirectory(prefix="bng3-bngsim-nf-") as tmpdir:
+        xml_path = str(Path(tmpdir) / "model.xml")
+        cpp.io.write_xml(cpp_model, xml_path)
+        with session_cls(xml_path) as sess:
+            init_kwargs: dict[str, Any] = {}
+            if seed is not None:
+                seed_i = _parse_non_negative_int(seed, "seed")
+                if seed_i > 0:
+                    init_kwargs["seed"] = seed_i
+            sess.initialize(**init_kwargs)
+            sim_kwargs: dict[str, Any] = {
+                "t_start": float(t_start),
+                "t_end": float(t_end),
+                "n_points": int(n_steps) + 1,
+            }
+            if sample_times_list is not None:
+                sim_kwargs["sample_times"] = sample_times_list
+            try:
+                raw_result = sess.simulate(**sim_kwargs)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"BNGsim numerical failure ({method}): {exc}"
+                ) from exc
+
+    expected_obs = [obs.name for obs in getattr(cpp_model, "observables", [])]
+    return _convert_python_bngsim_result(
+        raw_result,
+        expected_observable_names=expected_obs,
+        expected_sample_times=sample_times_list,
+    )
+
+
 __all__ = [
     "bngsim_available",
     "bngsim_capabilities",
     "bngsim_version",
     "normalize_finite_backend",
+    "simulate_nf_via_python_bngsim",
     "simulate_via_python_bngsim",
     "validate_nf_backend",
 ]
