@@ -708,7 +708,7 @@ end model
 
 
 def test_l2_04_10_non_ida_methods_reject_algebraic_rules():
-    """L2-04-10: Euler, RK4, and SSA must reject algebraic_rules instead of silently ignoring them."""
+    """L2-04-10: SSA must reject algebraic_rules, while Euler and RK4 project onto the algebraic manifold."""
     bngl = """
 begin model
 begin molecule types
@@ -728,17 +728,33 @@ begin reaction rules
 end reaction rules
 end model
 """
-    for method in ("euler", "rk4", "ssa"):
+    m, n = _parse_and_generate(bngl)
+    with pytest.raises(RuntimeError, match="DAE algebraic rules require"):
+        cpp.simulate_ode(
+            m,
+            n,
+            method="ssa",
+            t_end=2.0,
+            n_steps=10,
+            algebraic_rules=[("Z_obs", "Z_obs - 2 * X_obs")],
+        )
+
+    for method in ("euler", "rk4"):
         m, n = _parse_and_generate(bngl)
-        with pytest.raises(RuntimeError, match="DAE algebraic rules require"):
-            cpp.simulate_ode(
-                m,
-                n,
-                method=method,
-                t_end=2.0,
-                n_steps=10,
-                algebraic_rules=[("Z_obs", "Z_obs - 2 * X_obs")],
-            )
+        res = cpp.simulate_ode(
+            m,
+            n,
+            method=method,
+            t_end=2.0,
+            n_steps=20,
+            algebraic_rules=[("Z_obs", "Z_obs - 2 * X_obs")],
+        )
+        assert math.isclose(
+            res["observables"]["Z_obs"][-1],
+            2.0 * res["observables"]["X_obs"][-1],
+            rel_tol=1e-6,
+            abs_tol=1e-6,
+        )
 
 
 def test_l2_04_11_euler_rk4_continue_and_max_step_and_step_knots():
