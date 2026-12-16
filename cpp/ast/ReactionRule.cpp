@@ -2810,6 +2810,11 @@ void ReactionRule::validateSynthesizedProducts(
                 }
             }
         }
+        if (mol.node != nullptr && mol.node->requires_any_bond()) {
+            throw std::runtime_error(
+                "Synthesized molecule '" + mol.name + "' in rule '" + ruleName_ +
+                "' cannot have molecule-level bond wildcard '!+'");
+        }
         for (const auto& comp : mol.components) {
             for (const auto* bn : comp.bondNodes) {
                 if (bn == nullptr) continue;
