@@ -2064,9 +2064,15 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
         std::function<bool(const ast::Expression&)> visit = [&](
             const ast::Expression& current) {
             if (current.kind() == ast::ExpressionKind::Function ||
-                current.kind() == ast::ExpressionKind::ObservableRef) {
+                current.kind() == ast::ExpressionKind::ObservableRef ||
+                (current.kind() == ast::ExpressionKind::Identifier &&
+                 !model.getParameters().contains(current.name()))) {
                 for (const auto& function : model.getFunctions()) {
-                    if (function.getName() == current.name()) return true;
+                    if (function.getName() == current.name() &&
+                        (current.kind() != ast::ExpressionKind::Identifier ||
+                         function.getArgs().empty())) {
+                        return true;
+                    }
                 }
             }
             for (const auto& child : current.args()) {
@@ -2140,10 +2146,14 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
         const std::string rateExpr = rateExprObj.toBnglString();
         const bool sourceRateIsModelFunction =
             (sourceRateExprObj.kind() == ast::ExpressionKind::Function ||
-             sourceRateExprObj.kind() == ast::ExpressionKind::ObservableRef) &&
+             sourceRateExprObj.kind() == ast::ExpressionKind::ObservableRef ||
+             (sourceRateExprObj.kind() == ast::ExpressionKind::Identifier &&
+              !model.getParameters().contains(sourceRateExprObj.name()))) &&
             std::any_of(model.getFunctions().begin(), model.getFunctions().end(),
                         [&](const auto& function) {
-                            return function.getName() == sourceRateExprObj.name();
+                            return function.getName() == sourceRateExprObj.name() &&
+                                   (sourceRateExprObj.kind() != ast::ExpressionKind::Identifier ||
+                                    function.getArgs().empty());
                         });
         // Keep the top-level model-function identity for writer routing even
         // when partial evaluation reduces its body to a constant.  In
@@ -2406,9 +2416,11 @@ std::unordered_map<std::string, DerivedRateInfo> NetWriter::buildDerivedRatePara
         }
 
         // Handle model-defined functions (kPlus, kMinus, func, etc.)
-        // Parser may store them as Function or ObservableRef kind
+        // Parser may store them as Function, ObservableRef, or bare Identifier (0-arg)
         if (functionRateExprObj.kind() == ast::ExpressionKind::Function ||
-            functionRateExprObj.kind() == ast::ExpressionKind::ObservableRef) {
+            functionRateExprObj.kind() == ast::ExpressionKind::ObservableRef ||
+            (functionRateExprObj.kind() == ast::ExpressionKind::Identifier &&
+             !model.getParameters().contains(functionRateExprObj.name()))) {
             bool isModelFunction = false;
             bool hasLocalArgs = !functionRateExprObj.args().empty();
             const auto& exprName = functionRateExprObj.name();
