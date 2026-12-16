@@ -623,11 +623,53 @@ void OdeIntegrator::scanExpressionDelaysAndTfun(const ast::Expression& root,
         if (scanClockComparisons && expression.kind() == ast::ExpressionKind::Binary &&
             expression.args().size() == 2) {
             const auto& op = expression.name();
-            if ((op == "<" || op == "<=" || op == ">" || op == ">=" ||
-                 op == "==" || op == "!=" || op == "~=") &&
-                expressionDependsOnClock(expression)) {
-                clockComparisonSurfaces_.push_back(ast::Expression::binary(
-                    "-", expression.args()[0], expression.args()[1]));
+            if (op == "<" || op == "<=" || op == ">" || op == ">=" ||
+                op == "==" || op == "!=" || op == "~=") {
+                const auto exprDependsOnRuntime = [&](const ast::Expression& e) -> bool {
+                    if (expressionDependsOnClock(e)) return true;
+                    std::function<bool(const ast::Expression&)> hasStateDep;
+                    hasStateDep = [&](const ast::Expression& node) -> bool {
+                        if (node.kind() == ast::ExpressionKind::Identifier) {
+                            const auto& nm = node.name();
+                            for (const auto& obs : model_.getObservables()) {
+                                if (obs.getName() == nm) return true;
+                            }
+                            for (const auto& fn : model_.getFunctions()) {
+                                if (fn.getName() == nm) return true;
+                            }
+                            if (nm.rfind("__substrate_", 0) == 0) return true;
+                        } else if (node.kind() == ast::ExpressionKind::Function) {
+                            const auto& nm = node.name();
+                            for (const auto& fn : model_.getFunctions()) {
+                                if (fn.getName() == nm) return true;
+                            }
+                        }
+                        for (const auto& ch : node.args()) {
+                            if (hasStateDep(ch)) return true;
+                        }
+                        return false;
+                    };
+                    return hasStateDep(e);
+                };
+                const auto pushSurface = [&](const ast::Expression& lhs, const ast::Expression& rhs) {
+                    const auto diff = ast::Expression::binary("-", lhs, rhs);
+                    if (exprDependsOnRuntime(diff)) {
+                        clockComparisonSurfaces_.push_back(diff);
+                    }
+                };
+                const auto& lhs = expression.args()[0];
+                const auto& rhs = expression.args()[1];
+                const std::string lhsLower = lhs.kind() == ast::ExpressionKind::Function
+                    ? toLowerAscii(lhs.name()) : "";
+                const std::string rhsLower = rhs.kind() == ast::ExpressionKind::Function
+                    ? toLowerAscii(rhs.name()) : "";
+                if ((lhsLower == "min" || lhsLower == "max") && !lhs.args().empty()) {
+                    for (const auto& arg : lhs.args()) pushSurface(arg, rhs);
+                } else if ((rhsLower == "min" || rhsLower == "max") && !rhs.args().empty()) {
+                    for (const auto& arg : rhs.args()) pushSurface(lhs, arg);
+                } else {
+                    pushSurface(lhs, rhs);
+                }
             }
         }
         if (expression.kind() == ast::ExpressionKind::TableFunction) {
@@ -1922,6 +1964,16 @@ bool OdeIntegrator::solveClockComparisonCrossings(
             return solveInverted(
                 ast::Expression::binary("%", expr.args()[0], expr.args()[1]),
                 target, depth + 1);
+        }
+        if (expr.kind() == Kind::Function && !expr.args().empty() &&
+            (op == "min" || op == "max")) {
+            bool allSolved = true;
+            for (const auto& arg : expr.args()) {
+                if (!solveInverted(arg, target, depth + 1)) {
+                    allSolved = false;
+                }
+            }
+            return allSolved;
         }
         return false;
     };
@@ -12092,8 +12144,10 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
     }
 
-    const double sampleTimeTol =
-        64.0 * std::numeric_limits<double>::epsilon() * horizon;
+    const auto localSampleTol = [](double a, double b) {
+        return 64.0 * std::numeric_limits<double>::epsilon() *
+               std::max({1e-12, std::abs(a), std::abs(b)});
+    };
     const double eventDeadlineTol =
         16.0 * std::numeric_limits<double>::epsilon() * horizon;
     double lastRecordedLocalTime = -std::numeric_limits<double>::infinity();
@@ -12120,7 +12174,8 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
 
     const auto appendScheduledBefore = [&](double untilLocal) -> bool {
         while (nextOutputTime < times.size() &&
-               localTimes[nextOutputTime] < untilLocal - sampleTimeTol) {
+               localTimes[nextOutputTime] <
+                   untilLocal - localSampleTol(localTimes[nextOutputTime], untilLocal)) {
             const std::size_t pushedIdx = nextOutputTime;
             pushScheduledSample(pushedIdx);
             ++nextOutputTime;
@@ -12138,7 +12193,8 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
 
     const auto appendScheduledThrough = [&](double untilLocal) -> bool {
         while (nextOutputTime < times.size() &&
-               localTimes[nextOutputTime] <= untilLocal + sampleTimeTol) {
+               localTimes[nextOutputTime] <=
+                   untilLocal + localSampleTol(localTimes[nextOutputTime], untilLocal)) {
             const std::size_t pushedIdx = nextOutputTime;
             pushScheduledSample(pushedIdx);
             ++nextOutputTime;
@@ -12156,7 +12212,8 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
 
     const auto appendEventState = [&]() {
         if (result.timePoints.empty() ||
-            std::abs(tau - lastRecordedLocalTime) > sampleTimeTol) {
+            std::abs(tau - lastRecordedLocalTime) >
+                localSampleTol(tau, lastRecordedLocalTime)) {
             result.timePoints.push_back(absTime(tau));
             result.concentrations.push_back(y);
             result.everPopulatedSpeciesCounts.push_back(everPopulatedCount());
@@ -12437,13 +12494,21 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
 
         if (nextWakeupLocal <= nextReactionLocal && std::isfinite(nextWakeupLocal)) {
             const double clampedWakeupLocal = std::min(nextWakeupLocal, horizon);
+            const double prevTau = tau;
+            if (opts.outputStepInterval == 0 || explicitTimes) {
+                if (appendScheduledBefore(clampedWakeupLocal)) {
+                    if (session && totalPropensity > 0.0) {
+                        session->ssaRemainingHazard = std::max(
+                            0.0, session->ssaRemainingHazard -
+                                     totalPropensity * std::max(0.0, tau - prevTau));
+                    }
+                    break;
+                }
+            }
             if (session && totalPropensity > 0.0) {
                 session->ssaRemainingHazard = std::max(
                     0.0, session->ssaRemainingHazard -
-                             totalPropensity * std::max(0.0, clampedWakeupLocal - tau));
-            }
-            if (opts.outputStepInterval == 0 || explicitTimes) {
-                if (appendScheduledBefore(clampedWakeupLocal)) break;
+                             totalPropensity * std::max(0.0, clampedWakeupLocal - prevTau));
             }
             advanceContinuous(nextWakeupLocal);
             tau = clampedWakeupLocal;
@@ -12521,13 +12586,21 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
 
         if (nextReactionLocal > horizon) {
+            const double prevTau = tau;
+            if (opts.outputStepInterval == 0 || explicitTimes) {
+                if (appendScheduledBefore(horizon)) {
+                    if (session && totalPropensity > 0.0) {
+                        session->ssaRemainingHazard = std::max(
+                            0.0, session->ssaRemainingHazard -
+                                     totalPropensity * std::max(0.0, tau - prevTau));
+                    }
+                    break;
+                }
+            }
             if (session && totalPropensity > 0.0) {
                 session->ssaRemainingHazard = std::max(
                     0.0, session->ssaRemainingHazard -
-                             totalPropensity * std::max(0.0, horizon - tau));
-            }
-            if (opts.outputStepInterval == 0 || explicitTimes) {
-                if (appendScheduledBefore(horizon)) break;
+                             totalPropensity * std::max(0.0, horizon - prevTau));
             }
             advanceContinuous(horizon);
             tau = horizon;
@@ -12546,7 +12619,15 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
         if (opts.outputStepInterval == 0 || explicitTimes) {
             // Scheduled samples before the event see the pre-event state.
-            if (appendScheduledBefore(eventLocal)) break;
+            const double prevTau = tau;
+            if (appendScheduledBefore(eventLocal)) {
+                if (session && totalPropensity > 0.0) {
+                    session->ssaRemainingHazard = std::max(
+                        0.0, session->ssaRemainingHazard -
+                                 totalPropensity * std::max(0.0, tau - prevTau));
+                }
+                break;
+            }
         }
         advanceContinuous(eventLocal);
         tau = eventLocal;
