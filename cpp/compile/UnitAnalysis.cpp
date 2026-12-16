@@ -92,6 +92,19 @@ public:
         }
     }
 
+    std::optional<units::Unit> inferStandaloneExpression(const ast::Expression& expr) {
+        const auto inferred = expressionUnit(expr, "expression");
+        if (inferred.unit.has_value() && inferred.hasKnownOperand) {
+            const auto& d = inferred.unit->dimension;
+            const bool isDimensionless = d.substance == 0 && d.length == 0 && d.time == 0;
+            if (isDimensionless && inferred.hasUnknownOperand) {
+                return std::nullopt;
+            }
+            return inferred.unit;
+        }
+        return std::nullopt;
+    }
+
     void run() {
         if (result_.mode == UnitMode::Off) {
             if (hasUnitAnnotations(model_)) {
@@ -807,6 +820,22 @@ UnitAnalysisResult analyzeUnits(const ast::Model& model) {
     Analyzer analyzer(model, result);
     analyzer.run();
     return result;
+}
+
+std::optional<units::Unit> inferExpressionUnit(
+    const ast::Model& model,
+    const ast::Expression& expr) {
+    UnitAnalysisResult result;
+    result.mode = unitMode(model);
+    result.enabled = true;
+    result.timeUnitToSeconds = timeUnitToSeconds(model);
+    Analyzer analyzer(model, result);
+    analyzer.run();
+    const auto inferred = analyzer.inferStandaloneExpression(expr);
+    if (inferred.has_value()) {
+        return inferred;
+    }
+    return std::nullopt;
 }
 
 } // namespace bng::compile
