@@ -623,3 +623,13 @@ target_include_directories(test_in_memory_action_executor PRIVATE
 target_link_libraries(test_in_memory_action_executor PRIVATE
     Catch2::Catch2WithMain Catch2::Catch2 bionetgen_core antlr4_static)
 catch_discover_tests(test_in_memory_action_executor)
+
+# test_analysis_interchange — PR-B4 interchange writers/readers & scientific analyzers
+add_executable(test_analysis_interchange test_analysis_interchange.cpp)
+target_include_directories(test_analysis_interchange PRIVATE
+    ${CMAKE_SOURCE_DIR}/cpp
+    ${CMAKE_SOURCE_DIR}/cpp/nfsim/NFinput/TinyXML
+)
+target_link_libraries(test_analysis_interchange PRIVATE
+    Catch2::Catch2WithMain Catch2::Catch2 bng_analysis bng_engine bng_ast bng_parser bng_compile bng_tinyxml)
+catch_discover_tests(test_analysis_interchange)

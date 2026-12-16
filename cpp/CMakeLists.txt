@@ -92,6 +92,18 @@ add_library(bng_compile STATIC
 target_link_libraries(bng_compile PUBLIC bng_ast PRIVATE bng_parser)
 
 # =============================================================================
+# bng_tinyxml (standalone TinyXML library with STL support, zero NFsim deps)
+# =============================================================================
+file(GLOB BNG_TINYXML_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/nfsim/NFinput/TinyXML/*.cpp"
+)
+add_library(bng_tinyxml STATIC ${BNG_TINYXML_SOURCES})
+target_include_directories(bng_tinyxml PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/nfsim/NFinput/TinyXML
+)
+target_compile_definitions(bng_tinyxml PUBLIC TIXML_USE_STL)
+
+# =============================================================================
 # bng_hosted_core (bounded, single-threaded finite profile: CVODE/SSA only)
 # =============================================================================
 if(BNG3_BUILD_HOSTED)
@@ -261,6 +273,9 @@ add_library(bng_engine STATIC
     io/LatexWriter.cpp
     io/MdlWriter.cpp
     io/SscWriter.cpp
+    io/SedmlWriter.cpp
+    io/OmexManifestWriter.cpp
+    io/XppOdeWriter.cpp
     actions/ActionDispatch.cpp
     actions/InMemoryActionExecutor.cpp
     console/Console.cpp
@@ -300,6 +315,7 @@ target_link_libraries(bng_engine PUBLIC
     bng_ast
     bng_compile
     bng_core
+    bng_tinyxml
     antlr4_static
     sundials_cvode_static
     sundials_ida_static
@@ -416,7 +432,6 @@ set(NFSIM_LIB_SOURCES
     ${NFSIM_CORE_MOLLISTS}
     ${NFSIM_CORE_RXNSEL}
     ${NFSIM_INPUT_SRC}
-    ${NFSIM_INPUT_XML}
     ${NFSIM_RXN_SRC}
     ${NFSIM_RXN_TRANS}
     ${NFSIM_RXN_RXN}
@@ -461,7 +476,7 @@ target_include_directories(nfsim_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/parser/generated
 )
 target_compile_definitions(nfsim_core PUBLIC TIXML_USE_STL)
-target_link_libraries(nfsim_core PUBLIC bng_parser bng_compile nauty)
+target_link_libraries(nfsim_core PUBLIC bng_parser bng_compile nauty bng_tinyxml)
 if(MSVC)
     target_compile_options(nfsim_core PRIVATE /bigobj)
 else()
@@ -532,8 +547,35 @@ target_link_libraries(bng_nfnext PUBLIC Threads::Threads bng_compile)
 target_include_directories(bng_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/nfnext/include)
 target_link_libraries(bng_engine PUBLIC bng_nfnext)
 
+# =============================================================================
+# bng_analysis (CRNT, FIM, Flux, Bifurcation, Network Metrics, LNA, NCA, PE/UQ)
+# =============================================================================
+add_library(bng_analysis STATIC
+    analysis/DenseLinAlg.cpp
+    analysis/CrntAnalyzer.cpp
+    analysis/FimAnalyzer.cpp
+    analysis/FluxAnalyzer.cpp
+    analysis/BifurcationAnalyzer.cpp
+    analysis/NetworkMetrics.cpp
+    analysis/LnaAnalyzer.cpp
+    analysis/NcaAnalyzer.cpp
+    analysis/ParameterEstimation.cpp
+)
+target_include_directories(bng_analysis PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(bng_analysis PUBLIC
+    bng_engine
+    bng_compile
+    bng_ast
+    bng_core
+    bng_parser
+    bng_tinyxml
+)
+
 add_library(bionetgen_core INTERFACE)
 target_link_libraries(bionetgen_core INTERFACE
+    bng_analysis
     bng_engine
     bng_parser
     bng_ast

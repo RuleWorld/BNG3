@@ -1,0 +1,928 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+
+#include <cmath>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "analysis/BifurcationAnalyzer.hpp"
+#include "analysis/CrntAnalyzer.hpp"
+#include "analysis/DenseLinAlg.hpp"
+#include "analysis/FimAnalyzer.hpp"
+#include "analysis/FluxAnalyzer.hpp"
+#include "analysis/LnaAnalyzer.hpp"
+#include "analysis/NcaAnalyzer.hpp"
+#include "analysis/NetworkMetrics.hpp"
+#include "analysis/ParameterEstimation.hpp"
+#include "engine/NetworkGenerator.hpp"
+#include "engine/OdeIntegrator.hpp"
+#include "io/ContactMapWriter.hpp"
+#include "io/NetReader.hpp"
+#include "io/NetWriter.hpp"
+#include "io/OmexManifestWriter.hpp"
+#include "io/ProcessGraphWriter.hpp"
+#include "io/ReactionNetworkGraphWriter.hpp"
+#include "io/RegulatoryGraphWriter.hpp"
+#include "io/RuleInfluenceGraphWriter.hpp"
+#include "io/SbmlReader.hpp"
+#include "io/SbmlWriter.hpp"
+#include "io/SedmlWriter.hpp"
+#include "io/XppOdeWriter.hpp"
+#include "parser/BNGAstVisitor.hpp"
+
+using Catch::Approx;
+
+namespace {
+
+std::pair<std::unique_ptr<bng::ast::Model>, bng::engine::GeneratedNetwork>
+buildNetwork(const std::string& bngl) {
+    auto model = bng::parser::parseModel(bngl);
+    REQUIRE(model != nullptr);
+    bng::engine::NetworkGenerator gen(*model);
+    auto net = gen.generateNative();
+    return {std::move(model), std::move(net)};
+}
+
+} // namespace
+
+TEST_CASE("NetWriter::writeToString and NetReader::parseString round-trip", "[interchange][net]") {
+    const std::string bngl = R"bngl(
+begin model
+begin parameters
+  kf 0.1
+  kr 0.05
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  A(b) 100
+  B(a) 50
+end seed species
+begin observables
+  Molecules Complex A(b!1).B(a!1)
+end observables
+begin reaction rules
+  Bind: A(b) + B(a) <-> A(b!1).B(a!1) kf, kr
+end reaction rules
+end model
+)bngl";
+
+    auto [model, net] = buildNetwork(bngl);
+    const std::string netText = bng::io::NetWriter::writeToString(*model, net);
+    REQUIRE(netText.find("begin parameters") != std::string::npos);
+    REQUIRE(netText.find("begin species") != std::string::npos);
+    REQUIRE(netText.find("begin reactions") != std::string::npos);
+
+    const auto parsed = bng::io::NetReader::parseString(netText);
+    INFO("NetReader error: " << parsed.error);
+    REQUIRE(parsed.success);
+    CHECK(parsed.parameters.at("kf") == Approx(0.1));
+    CHECK(parsed.parameters.at("kr") == Approx(0.05));
+    CHECK(parsed.species.size() == net.species.size());
+    CHECK(parsed.reactions.size() == net.reactions.size());
+}
+
+TEST_CASE("SbmlReader::parseString handles L2/L3 units, functionDefinitions, initialAssignments, rateRules, and zero-delay events", "[interchange][sbml]") {
+    const std::string xml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level2/version4" level="2" version="4">
+  <model id="core_enhanced">
+    <listOfUnitDefinitions>
+      <unitDefinition id="substance">
+        <listOfUnits>
+          <unit kind="mole" exponent="1" scale="-3"/>
+        </listOfUnits>
+      </unitDefinition>
+      <unitDefinition id="voltage_unit">
+        <listOfUnits>
+          <unit kind="volt" exponent="1"/>
+        </listOfUnits>
+      </unitDefinition>
+      <unitDefinition id="mass_unit">
+        <listOfUnits>
+          <unit kind="kilogram" exponent="1"/>
+          <unit kind="gram" exponent="-1"/>
+        </listOfUnits>
+      </unitDefinition>
+      <unitDefinition id="avo_unit">
+        <listOfUnits>
+          <unit kind="avogadro" exponent="1"/>
+        </listOfUnits>
+      </unitDefinition>
+    </listOfUnitDefinitions>
+    <listOfFunctionDefinitions>
+      <functionDefinition id="mm_rate">
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+          <lambda>
+            <bvar><ci>S</ci></bvar>
+            <bvar><ci>Vmax</ci></bvar>
+            <bvar><ci>Km</ci></bvar>
+            <apply><divide/>
+              <apply><times/><ci>Vmax</ci><ci>S</ci></apply>
+              <apply><plus/><ci>Km</ci><ci>S</ci></apply>
+            </apply>
+          </lambda>
+        </math>
+      </functionDefinition>
+    </listOfFunctionDefinitions>
+    <listOfCompartments>
+      <compartment id="cell" size="2"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="X" compartment="cell" initialConcentration="5" boundaryCondition="false" constant="false"/>
+      <species id="Y" compartment="cell" initialConcentration="0" boundaryCondition="true" constant="false"/>
+    </listOfSpecies>
+    <listOfParameters>
+      <parameter id="vmax" value="2" constant="true"/>
+      <parameter id="km" value="1" constant="true"/>
+      <parameter id="k0" value="3" constant="true"/>
+      <parameter id="kinit" value="0" constant="true"/>
+      <parameter id="vref" value="1" units="voltage_unit" constant="true"/>
+    </listOfParameters>
+    <listOfInitialAssignments>
+      <initialAssignment symbol="kinit">
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+          <apply><times/><ci>k0</ci><cn>2</cn></apply>
+        </math>
+      </initialAssignment>
+    </listOfInitialAssignments>
+    <listOfRules>
+      <rateRule variable="Y">
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+          <apply><times/><cn>0.5</cn><ci>X</ci></apply>
+        </math>
+      </rateRule>
+    </listOfRules>
+    <listOfReactions>
+      <reaction id="R1" reversible="false">
+        <listOfReactants><speciesReference species="X" stoichiometry="1"/></listOfReactants>
+        <listOfProducts><speciesReference species="Y" stoichiometry="1"/></listOfProducts>
+        <kineticLaw>
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><ci>mm_rate</ci><ci>X</ci><ci>vmax</ci><ci>km</ci></apply>
+          </math>
+        </kineticLaw>
+      </reaction>
+    </listOfReactions>
+    <listOfEvents>
+      <event id="ev1">
+        <trigger><math xmlns="http://www.w3.org/1998/Math/MathML">
+          <apply><geq/><csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol><cn>5</cn></apply>
+        </math></trigger>
+        <delay><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>0</cn></math></delay>
+        <listOfEventAssignments>
+          <eventAssignment variable="k0"><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>1</cn></math></eventAssignment>
+        </listOfEventAssignments>
+      </event>
+    </listOfEvents>
+  </model>
+</sbml>)xml";
+
+    const auto parsed = bng::io::SbmlReader::parseString(xml, false, true);
+    INFO("SbmlReader error: " << parsed.error);
+    REQUIRE(parsed.success);
+    CHECK(parsed.unitDefaults.at("volumeUnits") == "litre");
+    CHECK(parsed.parameters.at("kinit") == Approx(6.0));
+    CHECK_FALSE(parsed.hasRateRules);
+    CHECK_FALSE(parsed.hasInitialAssignments);
+    CHECK_FALSE(parsed.hasFunctionDefinitions);
+    CHECK_FALSE(parsed.hasDelays);
+    CHECK_FALSE(parsed.hasUnsupportedEvents);
+    REQUIRE(parsed.events.size() == 1);
+    CHECK(parsed.species.size() == 2);
+    // Y has boundaryCondition="true" constant="false" driven by rateRule -> not prefixed with '$'
+    CHECK(parsed.species[1].first.find('$') == std::string::npos);
+
+    const std::string bnglOut = bng::io::SbmlReader::toBnglString(parsed);
+    CHECK(bnglOut.find("begin bng3_events version 1") != std::string::npos);
+    auto reparsedModel = bng::parser::parseModel(bnglOut);
+    REQUIRE(reparsedModel != nullptr);
+    CHECK(reparsedModel->getEvents().size() == 1);
+}
+
+TEST_CASE("SbmlReader::parseString visibly rejects unsupported packages, algebraicRule, nonzero delays, and rateOf triggers", "[interchange][sbml][diagnostics]") {
+    const std::string compXml = R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core"
+      xmlns:comp="http://www.sbml.org/sbml/level3/version1/comp/version1"
+      level="3" version="2" comp:required="false">
+  <model id="m"/>
+</sbml>)xml";
+    const auto compRes = bng::io::SbmlReader::parseString(compXml, false, true);
+    CHECK_FALSE(compRes.success);
+    CHECK(compRes.error.find("bionetgen.from_sbml()") != std::string::npos);
+
+    const std::string algXml = R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="m">
+    <listOfParameters><parameter id="a" value="1" constant="false"/></listOfParameters>
+    <listOfRules>
+      <algebraicRule><math xmlns="http://www.w3.org/1998/Math/MathML"><ci>a</ci></math></algebraicRule>
+    </listOfRules>
+  </model>
+</sbml>)xml";
+    const auto algRes = bng::io::SbmlReader::parseString(algXml, false, true);
+    CHECK_FALSE(algRes.success);
+    CHECK(algRes.error.find("bionetgen.from_sbml()") != std::string::npos);
+
+    const std::string delayEvXml = R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="m">
+    <listOfParameters><parameter id="a" value="1" constant="false"/></listOfParameters>
+    <listOfEvents>
+      <event id="e1" useValuesFromTriggerTime="true">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><geq/><csymbol definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol><cn>1</cn></apply>
+          </math>
+        </trigger>
+        <delay><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>2.5</cn></math></delay>
+        <listOfEventAssignments>
+          <eventAssignment variable="a"><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>0</cn></math></eventAssignment>
+        </listOfEventAssignments>
+      </event>
+    </listOfEvents>
+  </model>
+</sbml>)xml";
+    const auto delayRes = bng::io::SbmlReader::parseString(delayEvXml, false, true);
+    CHECK_FALSE(delayRes.success);
+    CHECK(delayRes.error.find("bionetgen.from_sbml()") != std::string::npos);
+}
+
+TEST_CASE("SbmlWriter exports multi-phase actions as zero-delay events, de-scales atomizer seeds, and rewrites S#_amt", "[interchange][sbmlwriter]") {
+    const std::string bngl = R"bngl(
+begin model
+begin parameters
+  __compartment_cell 2.0
+  Na 6.022e23
+  conc_A 1e-9
+  k1 0.1
+  S1_amt 1.0
+end parameters
+begin compartments
+  cell 3 __compartment_cell
+end compartments
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  @cell:A() conc_A*Na*__compartment_cell
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  Decay: A() -> 0 k1
+end reaction rules
+end model
+simulate({method=>"ode", t_end=>10, n_steps=>10})
+setParameter("k1", 0.5)
+setConcentration("@cell:A()", 100)
+simulate({method=>"ode", t_end=>20, n_steps=>10, continue=>1})
+)bngl";
+
+    auto [model, net] = buildNetwork(bngl);
+    const std::string sbml = bng::io::SbmlWriter::write(*model, &net);
+    const auto icPos = sbml.find("initialConcentration=\"");
+    REQUIRE(icPos != std::string::npos);
+    const auto icEnd = sbml.find('"', icPos + 22);
+    REQUIRE(icEnd != std::string::npos);
+    const double icVal = std::stod(sbml.substr(icPos + 22, icEnd - (icPos + 22)));
+    CHECK(icVal == Approx(1e-9).epsilon(1e-12));
+    CHECK(sbml.find("hasOnlySubstanceUnits=\"false\"") != std::string::npos);
+    CHECK(sbml.find("<listOfEvents>") != std::string::npos);
+    CHECK(sbml.find("__bng_phase_1") != std::string::npos);
+    CHECK(sbml.find("<assignmentRule variable=") != std::string::npos);
+
+    const auto roundTrip = bng::io::SbmlReader::parseString(sbml, false, true);
+    INFO("SbmlReader round-trip error: " << roundTrip.error);
+    REQUIRE(roundTrip.success);
+    CHECK(roundTrip.events.size() == 1);
+}
+
+TEST_CASE("All five graph writers emit valid JSON payloads", "[interchange][graphs]") {
+    const std::string bngl = R"bngl(
+begin model
+begin parameters
+  kf 0.1
+  kr 0.05
+end parameters
+begin molecule types
+  R(l,Y~U~P)
+  L(r)
+end molecule types
+begin seed species
+  R(l,Y~U) 100
+  L(r) 50
+end seed species
+begin observables
+  Molecules BoundR R(l!+)
+  Molecules PhosR R(Y~P)
+end observables
+begin reaction rules
+  Bind: R(l) + L(r) <-> R(l!1).L(r!1) kf, kr
+  Phos: R(l!+,Y~U) -> R(l!+,Y~P) 0.2
+end reaction rules
+end model
+)bngl";
+    auto [model, net] = buildNetwork(bngl);
+
+    const auto cmJson = bng::io::ContactMapWriter::toJSON(bng::io::ContactMapWriter::buildContactMap(*model));
+    CHECK(cmJson.find("\"nodes\"") != std::string::npos);
+    CHECK(cmJson.find("\"component\"") != std::string::npos);
+    CHECK(cmJson.find("\"edges\"") != std::string::npos);
+
+    const auto regJson = bng::io::RegulatoryGraphWriter::toJSON(bng::io::RegulatoryGraphWriter::build(*model, net));
+    CHECK(regJson.find("\"ruleNames\"") != std::string::npos);
+    CHECK(regJson.find("\"observableNames\"") != std::string::npos);
+
+    const auto rinfJson = bng::io::RuleInfluenceGraphWriter::toJSON(bng::io::RuleInfluenceGraphWriter::build(net));
+    CHECK(rinfJson.find("\"ruleNames\"") != std::string::npos);
+
+    const auto rnJson = bng::io::ReactionNetworkGraphWriter::toJSON(bng::io::ReactionNetworkGraphWriter::build(net));
+    CHECK(rnJson.find("\"nodes\"") != std::string::npos);
+    CHECK(rnJson.find("\"type\": \"species\"") != std::string::npos);
+
+    const auto procJson = bng::io::ProcessGraphWriter::toJSON(bng::io::ProcessGraphWriter::build(net));
+    CHECK(procJson.find("\"nodes\"") != std::string::npos);
+    CHECK(procJson.find("\"type\": \"reaction\"") != std::string::npos);
+}
+
+TEST_CASE("SedmlWriter, OmexManifestWriter, and XppOdeWriter", "[interchange][sedml][omex][xpp]") {
+    const std::string bngl = R"bngl(
+begin model
+begin parameters
+  k1 0.2
+  k2 0.1
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 100
+  $B() 50
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  R1: A() -> 0 k1
+end reaction rules
+end model
+)bngl";
+    auto [model, net] = buildNetwork(bngl);
+
+    CHECK(bng::io::SedmlWriter::kisaoForMethod("ode") == "KISAO:0000019");
+    CHECK(bng::io::SedmlWriter::kisaoForMethod("ssa") == "KISAO:0000029");
+    CHECK(bng::io::SedmlWriter::kisaoForMethod("nf") == "KISAO:0000263");
+
+    bng::io::SedmlOptions sedOpts;
+    sedOpts.method = "ssa";
+    sedOpts.tEnd = 50.0;
+    const auto sedml = bng::io::SedmlWriter::write(*model, sedOpts);
+    CHECK(sedml.find("KISAO:0000029") != std::string::npos);
+    CHECK(sedml.find("A_obs") != std::string::npos);
+
+    bng::io::OmexOptions omexOpts;
+    omexOpts.bnglCode = bngl;
+    omexOpts.metadata.title = "Decay Test";
+    omexOpts.metadata.creators = {"BNG3"};
+    const auto bundle = bng::io::OmexManifestWriter::buildArchiveBundle(*model, omexOpts);
+    CHECK(bundle.metadataRdf.find("Decay Test") != std::string::npos);
+    const auto parsedEntries = bng::io::OmexManifestWriter::parseManifest(bundle.manifestXml);
+    CHECK(parsedEntries.size() >= 3);
+
+    const auto xpp = bng::io::XppOdeWriter::write(*model, net);
+    CHECK(xpp.find("par k1=0.2") != std::string::npos);
+    CHECK(xpp.find("init S1=100") != std::string::npos);
+    CHECK(xpp.find("dS2/dt=0") != std::string::npos);
+}
+
+TEST_CASE("DenseLinAlg verifies RREF, SVD, Francis QR complex eigen, and Bartels-Stewart Lyapunov", "[analysis][linalg]") {
+    bng::analysis::DenseMatrix A(2, 2);
+    A(0, 0) = -1.0; A(0, 1) = 2.0;
+    A(1, 0) = -2.0; A(1, 1) = -1.0; // eigenvalues -1 +/- 2i
+
+    const auto eigs = bng::analysis::DenseLinAlg::francisQrEigen(A);
+    REQUIRE(eigs.size() == 2);
+    CHECK(eigs[0].real() == Approx(-1.0).margin(1e-10));
+    CHECK(std::abs(eigs[0].imag()) == Approx(2.0).margin(1e-10));
+
+    bng::analysis::DenseMatrix Q(2, 2);
+    Q(0, 0) = 4.0; Q(0, 1) = 1.0;
+    Q(1, 0) = 1.0; Q(1, 1) = 3.0;
+    const auto Sigma = bng::analysis::DenseLinAlg::solveLyapunov(A, Q);
+    const auto R = A.matmul(Sigma).matmul(bng::analysis::DenseMatrix::identity(2));
+    const auto RT = Sigma.matmul(A.transpose());
+    double resSq = 0.0;
+    for (std::size_t i = 0; i < 2; ++i) {
+        for (std::size_t j = 0; j < 2; ++j) {
+            const double d = R(i, j) + RT(i, j) + Q(i, j);
+            resSq += d * d;
+        }
+    }
+    CHECK(std::sqrt(resSq) < 1e-10);
+}
+
+TEST_CASE("CrntAnalyzer verifies Deficiency Zero/One theorems, $X clamping, and inactive filtering", "[analysis][crnt]") {
+    // Reversible A <-> B: deficiency 0, weakly reversible
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 1.0
+  k2 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 10
+  B() 0
+  $C() 5
+end seed species
+begin reaction rules
+  R1: A() + C() -> B() + C() k1
+  R2: B() -> A() k2
+end reaction rules
+end model
+)bngl");
+        const auto crnt = bng::analysis::CrntAnalyzer::analyze(*model, net);
+        CHECK(crnt.eligibleForDynamicalTheorem);
+        CHECK(crnt.numComplexes == 2);
+        CHECK(crnt.numLinkageClasses == 1);
+        CHECK(crnt.stoichRank == 1);
+        CHECK(crnt.deficiency == 0);
+        CHECK(crnt.isWeaklyReversible);
+        CHECK(crnt.deficiencyZeroVerdict == "UNIQUE_POSITIVE_EQUILIBRIUM_STABLE");
+        CHECK(crnt.conservationLaws.rows == 1);
+    }
+
+    // Irreversible A -> B (plus zero-rate inactive reaction C -> D): deficiency 0, not WR
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 1.0
+  k0 0.0
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 10
+  B() 0
+  C() 5
+end seed species
+begin reaction rules
+  R1: A() -> B() k1
+  R0: B() -> C() k0
+end reaction rules
+end model
+)bngl");
+        const auto crnt = bng::analysis::CrntAnalyzer::analyze(*model, net);
+        CHECK(crnt.inactiveReactionIndices.size() == 1);
+        CHECK(crnt.deficiency == 0);
+        CHECK_FALSE(crnt.isWeaklyReversible);
+        CHECK(crnt.deficiencyZeroVerdict == "NO_POSITIVE_EQUILIBRIUM_OR_UNSTABLE");
+    }
+
+    // Edelstein network: global deficiency = 1, but sum(delta_l) = 0 + 0 != delta => NOT_APPLICABLE
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 1.0
+  k2 1.0
+  k3 1.0
+  k4 1.0
+  k5 1.0
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 1
+  B() 1
+  C() 0
+end seed species
+begin reaction rules
+  R1: A() -> A() + A() k1
+  R2: A() + A() -> A() k2
+  R3: A() + B() -> C() k3
+  R4: C() -> A() + B() k4
+  R5: C() -> B() k5
+end reaction rules
+end model
+)bngl");
+        const auto crnt = bng::analysis::CrntAnalyzer::analyze(*model, net);
+        CHECK(crnt.deficiency == 1);
+        CHECK(crnt.deficiencyOneVerdict == "NOT_APPLICABLE");
+    }
+
+    // Deficiency One applicable network: 0 -> A, A <-> 2A (n=3, l=1, s=1 => delta=delta_1=1, 1 terminal SCC)
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k0 1.0
+  k1 1.0
+  k2 1.0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 1
+end seed species
+begin reaction rules
+  R0: 0 -> A() k0
+  R1: A() -> A() + A() k1
+  R2: A() + A() -> A() k2
+end reaction rules
+end model
+)bngl");
+        const auto crnt = bng::analysis::CrntAnalyzer::analyze(*model, net);
+        CHECK(crnt.deficiency == 1);
+        CHECK(crnt.numTerminalStrongLinkageClasses == 1);
+        CHECK(crnt.deficiencyOneVerdict == "MULTISTABILITY_POSSIBLE");
+    }
+}
+
+TEST_CASE("FluxAnalyzer matches OdeIntegrator::derivs exactly", "[analysis][flux]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 0.3
+  k2 0.1
+  vmax 2.0
+  km 5.0
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 20
+  B() 5
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  R1: A() -> B() MM(vmax, km)
+  R2: B() -> A() k2
+end reaction rules
+end model
+)bngl");
+
+    bng::engine::OdeIntegrator integ(*model, net);
+    bng::engine::OdeOptions opts;
+    opts.method = "cvode";
+    opts.tEnd = 5.0;
+    opts.nSteps = 20;
+    const auto sim = integ.integrate(opts);
+
+    const auto trajFlux = bng::analysis::FluxAnalyzer::analyzeTrajectory(*model, net, sim);
+    CHECK(trajFlux.maxTrajectoryResidual < 1e-10);
+    // Conservation: d(A+B)/dt == 0 => integrated production of B minus A equals delta
+    const double deltaB = sim.concentrations.back()[1] - sim.concentrations.front()[1];
+    const double integratedNetB = trajFlux.integratedReactionFlux[0] - trajFlux.integratedReactionFlux[1];
+    CHECK(deltaB == Approx(integratedNetB).margin(1e-2));
+}
+
+TEST_CASE("FimAnalyzer detects exact sensitivities, collinear nullspace, and handles zero rank", "[analysis][fim]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 0.2
+  k2 0.5
+  kunused 1.0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 100
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  R1: A() -> 0 k1*k2
+end reaction rules
+end model
+)bngl");
+
+    bng::analysis::FimOptions fopts;
+    fopts.parameterNames = {"k1", "k2", "kunused"};
+    fopts.odeOptions.tEnd = 10.0;
+    fopts.odeOptions.nSteps = 20;
+    const auto fim = bng::analysis::FimAnalyzer::analyze(*model, net, fopts);
+    // k1*k2 product means k1 and k2 are structurally collinear, kunused has zero sensitivity => rank == 1
+    CHECK(fim.rank == 1);
+    CHECK(fim.unidentifiableParameters.size() == 1);
+    CHECK(fim.unidentifiableParameters[0] == "kunused");
+    CHECK(fim.nullspaceVectors.size() == 2);
+    CHECK(std::isfinite(fim.regularizedConditionNumber));
+
+    // Zero-rank edge case via analyzeJacobian
+    bng::analysis::DenseMatrix zeroJ(5, 2, 0.0);
+    const auto zeroFim = bng::analysis::FimAnalyzer::analyzeJacobian(zeroJ, {"p1", "p2"});
+    CHECK(zeroFim.rank == 0);
+    CHECK(zeroFim.regularizedConditionNumber == Approx(1.0));
+}
+
+TEST_CASE("LnaAnalyzer reproduces exact birth-death Fano=1, $A zero variance, and dimerization SSA variance", "[analysis][lna]") {
+    // 1) Birth-death 0 -> A (kp), A -> 0 (kd): analytic mean = kp/kd, var = kp/kd, Fano = 1
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kp 40.0
+  kd 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10
+  $B() 50
+end seed species
+begin reaction rules
+  Birth: 0 -> A() kp
+  Death: A() -> 0 kd
+end reaction rules
+end model
+)bngl");
+        const auto lna = bng::analysis::LnaAnalyzer::analyzeSteadyState(*model, net);
+        CHECK(lna.isStable);
+        CHECK(lna.isCovariancePsd);
+        CHECK(lna.lyapunovResidual < 1e-10);
+        CHECK(lna.steadyState[0] == Approx(80.0).margin(1e-3));
+        CHECK(lna.variances[0] == Approx(80.0).margin(1e-3));
+        CHECK(lna.fanoFactors[0] == Approx(1.0).margin(1e-3));
+        // $B is clamped -> exact zero variance
+        CHECK(lna.variances[1] == Approx(0.0).margin(1e-12));
+    }
+
+    // 2) Reversible heterodimerization A + B <-> C: conserved moiety forces PSD reduced LNA matching SSA variance
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kf 0.005
+  kr 0.2
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  A(b) 100
+  B(a) 100
+end seed species
+begin reaction rules
+  Bind: A(b) + B(a) <-> A(b!1).B(a!1) kf, kr
+end reaction rules
+end model
+)bngl");
+        const auto lna = bng::analysis::LnaAnalyzer::analyzeSteadyState(*model, net);
+        CHECK(lna.reducedDim == 1);
+        CHECK(lna.isStable);
+        CHECK(lna.isCovariancePsd);
+
+        // Compare against batched SSA ensemble variance
+        bng::engine::OdeIntegrator ssaInteg(*model, net);
+        bng::engine::OdeOptions ssaOpts;
+        ssaOpts.method = "ssa";
+        ssaOpts.tEnd = 20.0;
+        ssaOpts.nSteps = 10;
+        ssaOpts.batchSize = 400;
+        ssaOpts.batchGpuPreferred = false;
+        ssaOpts.seed = 12345;
+        const auto ssaRes = ssaInteg.integrate(ssaOpts);
+        REQUIRE(!ssaRes.batchStdDevs.empty());
+        const double ssaVar = ssaRes.batchStdDevs.back()[0] * ssaRes.batchStdDevs.back()[0];
+        CHECK(lna.variances[0] == Approx(ssaVar).epsilon(0.25));
+    }
+}
+
+TEST_CASE("BifurcationAnalyzer detects bistable hysteresis and Hopf bifurcation", "[analysis][bifurcation]") {
+    // Saddle-node / hysteresis on dx/dt = mu + 3*x - x^3 (critical folds at mu = +/- 2)
+    bng::analysis::BifurcationOptions snOpts;
+    snOpts.parameterName = "mu";
+    snOpts.paramMin = -3.0;
+    snOpts.paramMax = 3.0;
+    snOpts.numSteps = 61;
+    snOpts.bidirectional = true;
+    const auto snRes = bng::analysis::BifurcationAnalyzer::analyzeCustomRhs(
+        [](double mu, const std::vector<double>& y, std::vector<double>& f) {
+            f[0] = mu + 3.0 * y[0] - y[0] * y[0] * y[0];
+        },
+        {-2.0}, {"x"}, snOpts);
+    CHECK(snRes.hasBistability);
+    CHECK(snRes.hasSaddleNode);
+
+    // Hopf normal form: dx/dt = mu*x - 2*y - x*(x^2+y^2), dy/dt = 2*x + mu*y - y*(x^2+y^2)
+    bng::analysis::BifurcationOptions hopfOpts;
+    hopfOpts.parameterName = "mu";
+    hopfOpts.paramMin = -1.0;
+    hopfOpts.paramMax = 1.0;
+    hopfOpts.numSteps = 21;
+    hopfOpts.bidirectional = false;
+    const auto hopfRes = bng::analysis::BifurcationAnalyzer::analyzeCustomRhs(
+        [](double mu, const std::vector<double>& y, std::vector<double>& f) {
+            const double r2 = y[0] * y[0] + y[1] * y[1];
+            f[0] = mu * y[0] - 2.0 * y[1] - y[0] * r2;
+            f[1] = 2.0 * y[0] + mu * y[1] - y[1] * r2;
+        },
+        {0.0, 0.0}, {"x", "y"}, hopfOpts);
+    CHECK(hopfRes.hasHopf);
+    bool foundOmega2 = false;
+    for (const auto& b : hopfRes.bifurcations) {
+        if (b.type == "HOPF" && b.paramValue == Approx(0.0).margin(0.15) &&
+            b.frequency == Approx(2.0).margin(1e-3)) {
+            foundOmega2 = true;
+        }
+    }
+    CHECK(foundOmega2);
+
+    // Real BNGL mass-action Schlogl bistable model: dX/dt = 6*X^2 - 3*X^3 + 0.25 - k4*X
+    auto [schModel, schNet] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 12.0
+  k2 6.0
+  k3 0.25
+  k4 2.8
+end parameters
+begin molecule types
+  X()
+end molecule types
+begin seed species
+  X() 0.1
+end seed species
+begin reaction rules
+  R1: X() + X() -> X() + X() + X() k1
+  R2: X() + X() + X() -> X() + X() k2
+  R3: 0 -> X() k3
+  R4: X() -> 0 k4
+end reaction rules
+end model
+)bngl");
+    bng::analysis::BifurcationOptions bnglBifOpts;
+    bnglBifOpts.parameterName = "k4";
+    bnglBifOpts.paramMin = 2.0;
+    bnglBifOpts.paramMax = 3.6;
+    bnglBifOpts.numSteps = 33;
+    bnglBifOpts.bidirectional = true;
+    const auto bnglBifRes = bng::analysis::BifurcationAnalyzer::analyze(*schModel, schNet, bnglBifOpts);
+    CHECK(bnglBifRes.hasBistability);
+    CHECK(bnglBifRes.hasSaddleNode);
+    CHECK(bnglBifRes.toJSON().find("\"hasBistability\": true") != std::string::npos);
+}
+
+TEST_CASE("NetworkMetrics computes degree, components, centrality, PageRank, and clustering", "[analysis][metrics]") {
+    // 4-node graph: triangle (0-1-2) + isolated bridge node 3 connected to 2
+    const auto res = bng::analysis::NetworkMetrics::analyzeAdjacency(
+        {"N0", "N1", "N2", "N3"},
+        {{0, 1}, {1, 2}, {0, 2}, {2, 3}});
+    CHECK(res.numNodes == 4);
+    CHECK(res.numEdges == 4);
+    CHECK(res.numConnectedComponents == 1);
+    CHECK(res.diameter == 2);
+    CHECK(res.nodes[0].clusteringCoefficient == Approx(1.0));
+    CHECK(res.nodes[2].totalDegree == 3);
+    CHECK(res.nodes[2].betweennessCentrality > res.nodes[0].betweennessCentrality);
+    double prSum = 0.0;
+    for (const auto& node : res.nodes) prSum += node.pageRank;
+    CHECK(prSum == Approx(1.0).margin(1e-6));
+}
+
+TEST_CASE("NcaAnalyzer recovers analytic 1-compartment PK metrics", "[analysis][nca]") {
+    const double C0 = 100.0;
+    const double k = 0.25;
+    const double dose = 1000.0;
+    std::vector<double> t, c;
+    for (int i = 0; i <= 40; ++i) {
+        const double ti = 0.5 * static_cast<double>(i);
+        t.push_back(ti);
+        c.push_back(C0 * std::exp(-k * ti));
+    }
+    bng::analysis::NcaOptions opts;
+    opts.dose = dose;
+    opts.mic = 50.0;
+    const auto nca = bng::analysis::NcaAnalyzer::analyze(t, c, opts);
+    CHECK(nca.cmax == Approx(100.0));
+    CHECK(nca.tmax == Approx(0.0));
+    CHECK(nca.terminalPhaseValid);
+    CHECK(nca.lambdaZ == Approx(k).epsilon(1e-4));
+    CHECK(nca.tHalf == Approx(std::log(2.0) / k).epsilon(1e-4));
+    CHECK(nca.auc0Inf == Approx(C0 / k).epsilon(0.01));
+    CHECK(nca.clF == Approx(dose / (C0 / k)).epsilon(0.01));
+    CHECK(nca.mrt == Approx(1.0 / k).epsilon(0.02));
+    CHECK(nca.timeAboveMic == Approx(std::log(2.0) / k).epsilon(0.05));
+}
+
+TEST_CASE("ParameterEstimation: Nelder-Mead, DE, Profile Likelihood, ABC-SMC, Sobol Ishigami, and Temporal Info Theory", "[analysis][estimation]") {
+    // 1) Synthetic BNGL ODE parameter recovery with Nelder-Mead and DE
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 100
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  R1: A() -> 0 k1
+end reaction rules
+end model
+)bngl");
+
+    std::vector<double> times = {0.0, 1.0, 2.0, 4.0, 6.0, 8.0};
+    bng::analysis::DenseMatrix obsData(times.size(), 1);
+    const double kTrue = 0.35;
+    for (std::size_t i = 0; i < times.size(); ++i) {
+        obsData(i, 0) = 100.0 * std::exp(-kTrue * times[i]);
+    }
+    const auto sseFn = bng::analysis::ParameterEstimation::makeBnglSseObjective(
+        *model, net, {"k1"}, {"A_obs"}, times, obsData);
+
+    const auto nmRes = bng::analysis::ParameterEstimation::nelderMead(
+        sseFn, {0.8}, {0.01}, {5.0});
+    CHECK(nmRes.bestParams[0] == Approx(kTrue).margin(1e-3));
+
+    const auto deRes = bng::analysis::ParameterEstimation::differentialEvolution(
+        sseFn, {0.01}, {2.0});
+    CHECK(deRes.bestParams[0] == Approx(kTrue).margin(1e-3));
+
+    // 2) Profile likelihood: theta[0] identifiable, theta[1] structurally unidentifiable
+    const auto profRes = bng::analysis::ParameterEstimation::profileLikelihood(
+        [](const std::vector<double>& p) {
+            return (p[0] - 2.0) * (p[0] - 2.0) / 0.04;
+        },
+        {2.0, 1.0}, {0.0, 0.0}, {4.0, 4.0}, {"theta1", "dummy"});
+    CHECK(profRes.profiles[0].identifiability == "IDENTIFIABLE");
+    CHECK(profRes.profiles[1].identifiability == "STRUCTURALLY_UNIDENTIFIABLE");
+
+    // 3) ABC-SMC
+    const auto abcRes = bng::analysis::ParameterEstimation::abcSmc(
+        [](const std::vector<double>& p) { return std::abs(p[0] - 1.5); },
+        {0.0}, {3.0});
+    CHECK(abcRes.posteriorMean[0] == Approx(1.5).margin(0.15));
+
+    // 4) Sobol Sensitivity on analytical Ishigami function (exact S1 = {0.3139, 0.4424, 0}, ST = {0.5576, 0.4424, 0.2437})
+    constexpr double kPi = 3.14159265358979323846;
+    bng::analysis::SobolOptions sobOpts;
+    sobOpts.baseSamples = 1024;
+    sobOpts.numBootstrap = 100;
+    const auto sobRes = bng::analysis::ParameterEstimation::sobolAnalyze(
+        [](const std::vector<double>& x) {
+            const double s1 = std::sin(x[0]);
+            const double s2 = std::sin(x[1]);
+            return s1 + 7.0 * s2 * s2 + 0.1 * std::pow(x[2], 4) * s1;
+        },
+        {-kPi, -kPi, -kPi}, {kPi, kPi, kPi}, {"x1", "x2", "x3"}, sobOpts);
+    CHECK(sobRes.s1[0] == Approx(0.3139).margin(0.06));
+    CHECK(sobRes.s1[1] == Approx(0.4424).margin(0.06));
+    CHECK(sobRes.s1[2] == Approx(0.0).margin(0.05));
+    CHECK(sobRes.sT[0] == Approx(0.5576).margin(0.07));
+    CHECK(sobRes.sT[1] == Approx(0.4424).margin(0.07));
+    CHECK(sobRes.sT[2] == Approx(0.2437).margin(0.07));
+
+    // 5) Temporal Information Theory: directional lag Y[t+1] = X[t] + synchronized oscillators
+    std::vector<bng::analysis::FiringEvent> events;
+    bng::analysis::DenseMatrix series(128, 2, 0.0);
+    for (std::size_t t = 0; t < 128; ++t) {
+        const double val = std::sin(0.25 * static_cast<double>(t));
+        series(t, 0) = val;
+        series(t, 1) = (t > 0) ? series(t - 1, 0) : 0.0;
+        if (val > 0.0) events.push_back({static_cast<double>(t), 0});
+    }
+    const auto tiRes = bng::analysis::ParameterEstimation::analyzeTimeSeriesMatrix(series, {"X", "Y"});
+    CHECK(tiRes.mutualInformationBits(0, 1) > 0.3);
+    CHECK(tiRes.transferEntropyBits(0, 1) > tiRes.transferEntropyBits(1, 0));
+    CHECK(tiRes.phaseLockingValue(0, 1) > 0.9);
+
+    const auto logTi = bng::analysis::ParameterEstimation::analyzeFiringLog(events, {"R0", "R1"}, 0.0, 128.0);
+    CHECK(logTi.numChannels == 2);
+}

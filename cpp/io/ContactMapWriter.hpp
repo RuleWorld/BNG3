@@ -3,6 +3,7 @@
 #include <string>
 #include <set>
 #include <map>
+#include <vector>
 #include "compile/CompiledModel.hpp"
 
 namespace bng::ast { class Model; }
@@ -16,21 +17,36 @@ namespace bng::io {
  * which components. Output formats:
  * - GML (Graph Modeling Language) - for yEd, Cytoscape
  * - DOT (Graphviz) - for automatic layout
+ * - JSON - structured molecule types, components, states, bonds, and rules
  *
  * Reference: BNG2/bng2/Perl2/BNGOutput.pm::visualize()
  */
 class ContactMapWriter {
 public:
+    struct ComponentInfo {
+        std::string name;
+        std::vector<std::string> states;
+    };
+
+    struct MoleculeTypeInfo {
+        std::string name;
+        std::vector<ComponentInfo> components;
+        std::string compartment;
+    };
+
     struct Edge {
         std::string mol1;
         std::string mol2;
         std::string comp1;
         std::string comp2;
+        std::vector<std::string> ruleNames;
     };
 
     struct ContactMap {
         std::set<std::string> moleculeTypes;
+        std::vector<MoleculeTypeInfo> moleculeDetails;
         std::vector<Edge> edges;
+        std::vector<std::string> ruleNames;
     };
 
     /**
@@ -54,6 +70,13 @@ public:
      * @return DOT-formatted string
      */
     static std::string toDOT(const ContactMap& contactMap);
+
+    /**
+     * Export contact map to JSON format (molecules, components, states, bonds, rules)
+     * @param contactMap The contact map to export
+     * @return JSON-formatted string
+     */
+    static std::string toJSON(const ContactMap& contactMap);
 };
 
 } // namespace bng::io
