@@ -208,8 +208,7 @@ def test_analytical_functional_jacobian_large_128_species_dense_and_sparse(
     initial = ",".join(f"s{i}~0" for i in range(7))
     rates = [1e-2, 1e-1, 1.0, 10.0, 1e2, 1e3, 1e4]
     rules = [
-        f"  A(s{i}~0) <-> A(s{i}~1) {rates[i]}, {rates[i] * 0.5}"
-        for i in range(1, 7)
+        f"  A(s{i}~0) <-> A(s{i}~1) {rates[i]}, {rates[i] * 0.5}" for i in range(1, 7)
     ]
     rules.insert(0, "  A(s0~0) <-> A(s0~1) f_mod(), 0.5")
     bngl = f"""begin model
