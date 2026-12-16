@@ -322,14 +322,15 @@ void collectInlineRateExpressionBlockers(
             return;
         }
         static const std::unordered_set<std::string> kUnaryBuiltins = {
-            "abs", "acos", "asin", "atan", "ceil", "cos", "cosh", "exp",
-            "floor", "ln", "log", "log10", "log2", "rint", "sign", "sin",
-            "sinh", "sqrt", "tan", "tanh"
+            "abs", "acos", "acosh", "asin", "asinh", "atan", "atanh",
+            "ceil", "cos", "cosh", "erf", "erfc", "exp", "floor",
+            "ln", "log", "log10", "log2", "rint", "round", "sgn",
+            "sign", "sin", "sinh", "sqrt", "tan", "tanh", "tgamma", "trunc"
         };
         const bool supportedBuiltin =
             (arity == 1 && kUnaryBuiltins.count(lower) > 0) ||
-            (arity == 2 && (lower == "min" || lower == "max")) ||
-            (arity == 3 && lower == "mratio");
+            (arity >= 1 && (lower == "min" || lower == "max" || lower == "avg" || lower == "sum")) ||
+            (arity == 3 && (lower == "mratio" || lower == "clamp"));
         if (!supportedBuiltin) {
             blockers.push_back(
                 "BNGsim adapter rejected " + context + ": unsupported function '" + name + "' in rate expression");
@@ -865,14 +866,15 @@ void collectEventExpressionBlockers(
             return;
         }
         static const std::unordered_set<std::string> kUnaryBuiltins = {
-            "abs", "acos", "asin", "atan", "ceil", "cos", "cosh", "exp",
-            "floor", "ln", "log", "log10", "log2", "rint", "sign", "sin",
-            "sinh", "sqrt", "tan", "tanh"
+            "abs", "acos", "acosh", "asin", "asinh", "atan", "atanh",
+            "ceil", "cos", "cosh", "erf", "erfc", "exp", "floor",
+            "ln", "log", "log10", "log2", "rint", "round", "sgn",
+            "sign", "sin", "sinh", "sqrt", "tan", "tanh", "tgamma", "trunc"
         };
         const bool supportedBuiltin =
             (arity == 1 && kUnaryBuiltins.count(lower) > 0) ||
-            (arity == 2 && (lower == "min" || lower == "max")) ||
-            (arity == 3 && lower == "mratio");
+            (arity >= 1 && (lower == "min" || lower == "max" || lower == "avg" || lower == "sum")) ||
+            (arity == 3 && (lower == "mratio" || lower == "clamp"));
         if (!supportedBuiltin) {
             blockers.push_back(
                 "BNGsim adapter rejected " + context +
@@ -2134,6 +2136,7 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
     }
 
     bngsim::ModelBuilder builder;
+    builder.set_compute_conservation_laws(options.computeConservationLaws);
 
     std::unordered_set<std::string> usedSyntheticNames;
     for (const auto& parameter : model.getParameters().all()) {
@@ -2433,6 +2436,9 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
             /*ssa_volume_factor=*/1.0,
             /*per_species_volume_scaling=*/false,
             /*is_rate_rule_ode=*/isContinuousOdeChannel);
+        if (isContinuousOdeChannel && reactants.empty() && products.size() == 1) {
+            builder.set_species_continuous(products.front());
+        }
     }
 
     for (std::size_t evIdx = 0; evIdx < eventPlan.events.size(); ++evIdx) {

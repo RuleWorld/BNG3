@@ -956,10 +956,17 @@ def test_python_bngsim_bridge_end_to_end_and_fail_closed(tmp_path, monkeypatch):
             backend="bngsim",
         )
 
+    # stop_if truncates ODE output at the first output point where condition holds
+    stop_res = model.simulate(
+        method="ode", t_end=10.0, n_steps=10, stop_if="Xtot < 50", backend="bngsim"
+    )
+    assert len(stop_res.time) < 11
+    assert stop_res.observables["Xtot"][-1] < 50.0
+
     # Unsupported runtime options fail closed identically to C++ BngsimBackend
     with pytest.raises(RuntimeError, match="stop_if"):
         model.simulate(
-            method="ode", t_end=1.0, n_steps=2, stop_if="Xtot < 50", backend="bngsim"
+            method="ssa", t_end=1.0, n_steps=2, stop_if="Xtot < 50", backend="bngsim"
         )
     with pytest.raises(RuntimeError, match="max_sim_steps"):
         model.simulate(

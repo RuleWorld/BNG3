@@ -5,14 +5,18 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <bngsim/bngsim.hpp>
 #include <bngsim/model_builder.hpp>
 
 #include "BngsimAdapter.hpp"
+#include "ast/ModelFunctionEvaluator.hpp"
+#include "parser/BNGAstVisitor.hpp"
 
 namespace bng::engine {
 
@@ -136,9 +140,16 @@ OdeResult simulateOdeViaBngsim(
 
     // These options change stopping, solver selection, or diagnostics in the
     // native backend. Do not silently drop them at the BNGsim boundary.
+    std::optional<ast::Expression> stopIfExpr;
     if (!options.stopIf.empty()) {
-        throw std::runtime_error(
-            "BNGsim adapter rejected stop_if: native stop expressions are not supported");
+        try {
+            ast::ModelFunctionEvaluator fnEval(model);
+            stopIfExpr = fnEval.expandFunctions(parser::parseExpression(options.stopIf));
+        } catch (const std::exception& ex) {
+            throw std::runtime_error(
+                "BNGsim adapter rejected stop_if: failed to parse stop expression: " +
+                std::string(ex.what()));
+        }
     }
     if (!std::isfinite(options.checkProductScale) || options.checkProductScale < 0.0) {
         throw std::runtime_error(
@@ -159,6 +170,7 @@ OdeResult simulateOdeViaBngsim(
     // Fail closed before solver construction — same boundary as buildBngsimNetwork.
     BngsimLoweringOptions loweringOpts;
     loweringOpts.executionMode = BngsimExecutionMode::Ode;
+    loweringOpts.computeConservationLaws = options.steadyState || network.species.size() <= 50;
     auto bngsimModel = buildBngsimNetwork(model, network, loweringOpts);
     if (!bngsimModel) {
         throw std::runtime_error("BNGsim backend failed to lower network: null model");
@@ -213,6 +225,39 @@ OdeResult simulateOdeViaBngsim(
         // it as a lowering gap rather than silently returning wrong times.
         throw std::runtime_error(
             "BNGsim adapter rejected sample_times: BNGsim TimeSpec does not support explicit sample times in this build");
+    }
+
+    if (stopIfExpr.has_value() && !out.timePoints.empty()) {
+        ast::ModelFunctionEvaluator fnEval(model);
+        std::unordered_map<std::string, std::size_t> obsIdx;
+        const auto& modelObs = model.getObservables();
+        for (std::size_t j = 0; j < modelObs.size(); ++j) {
+            obsIdx.emplace(modelObs[j].getName(), j);
+        }
+        std::size_t stopRow = out.timePoints.size();
+        for (std::size_t row = 0; row < out.timePoints.size(); ++row) {
+            const double tVal = out.timePoints[row];
+            auto resolver = [&](const std::string& name) -> double {
+                if (name == "time" || name == "t") return tVal;
+                const auto it = obsIdx.find(name);
+                if (it != obsIdx.end() && row < out.observables.size() &&
+                    it->second < out.observables[row].size()) {
+                    return out.observables[row][it->second];
+                }
+                return model.getParameters().evaluate(name, tVal);
+            };
+            const double cond = fnEval.evaluate(*stopIfExpr, resolver, tVal);
+            if (cond != 0.0 && !std::isnan(cond)) {
+                stopRow = row + 1;
+                break;
+            }
+        }
+        if (stopRow < out.timePoints.size()) {
+            out.timePoints.resize(stopRow);
+            if (out.concentrations.size() > stopRow) out.concentrations.resize(stopRow);
+            if (out.observables.size() > stopRow) out.observables.resize(stopRow);
+            if (out.functions.size() > stopRow) out.functions.resize(stopRow);
+        }
     }
 
     if (options.checkProductScale > 0.0) {

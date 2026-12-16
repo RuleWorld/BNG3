@@ -35,6 +35,9 @@ struct BngsimLoweringOptions {
     bool allowRateExpressionWrapping = false;
     // Target execution mode for mode-sensitive lowering (default: Ode).
     BngsimExecutionMode executionMode = BngsimExecutionMode::Ode;
+    // Enable O(N^3) conservation-law detection in ModelBuilder::build().
+    // Needed only for steady_state; disable on large ODE/SSA/PSA networks.
+    bool computeConservationLaws = true;
 };
 
 // Semantic lowering check with explicit lowering options (never throws).

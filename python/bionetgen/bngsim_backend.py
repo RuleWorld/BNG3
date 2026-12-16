@@ -266,10 +266,6 @@ def _validate_runtime_options(
             prev_t = t_val
 
     if method == "ode":
-        if stop_if:
-            raise RuntimeError(
-                "BNGsim adapter rejected stop_if: native stop expressions are not supported"
-            )
         _parse_non_negative_int(max_num_steps, "max_num_steps")
         check_scale_f = float(check_product_scale)
         if not math.isfinite(check_scale_f) or check_scale_f < 0.0:
@@ -509,6 +505,33 @@ def simulate_via_python_bngsim(
         expected_observable_names=expected_obs,
         expected_sample_times=sample_times_list,
     )
+    if method == "ode" and stop_if:
+        times_arr = np.asarray(converted["time"], dtype=float)
+        obs_dict = converted.get("observables", {})
+        param_env = {p.name: float(p.value) for p in getattr(cpp_model, "parameters", [])}
+        expr_py = str(stop_if).replace("^", "**").replace("&&", " and ").replace("||", " or ")
+        stop_row = len(times_arr)
+        for row_idx in range(len(times_arr)):
+            env: dict[str, Any] = dict(param_env)
+            env["time"] = float(times_arr[row_idx])
+            env["t"] = float(times_arr[row_idx])
+            for obs_name, obs_vals in obs_dict.items():
+                env[obs_name] = float(obs_vals[row_idx])
+            try:
+                val = eval(expr_py, {"__builtins__": {}}, env)  # noqa: S307
+            except Exception as exc:
+                raise RuntimeError(
+                    f"BNGsim adapter rejected stop_if: could not evaluate '{stop_if}': {exc}"
+                ) from exc
+            if bool(val):
+                stop_row = row_idx + 1
+                break
+        if stop_row < len(times_arr):
+            converted["time"] = np.asarray(converted["time"])[:stop_row]
+            if "concentrations" in converted and converted["concentrations"] is not None:
+                converted["concentrations"] = np.asarray(converted["concentrations"])[:stop_row]
+            for obs_name in list(obs_dict.keys()):
+                obs_dict[obs_name] = np.asarray(obs_dict[obs_name])[:stop_row]
     if method == "ode" and float(check_product_scale) > 0.0:
         check_scale_f = float(check_product_scale)
         conc = (
