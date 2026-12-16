@@ -81,6 +81,12 @@ public:
   virtual void enterSeed_species_block(BNGParser::Seed_species_blockContext * /*ctx*/) override { }
   virtual void exitSeed_species_block(BNGParser::Seed_species_blockContext * /*ctx*/) override { }
 
+  virtual void enterSpecies_compartment_prefix(BNGParser::Species_compartment_prefixContext * /*ctx*/) override { }
+  virtual void exitSpecies_compartment_prefix(BNGParser::Species_compartment_prefixContext * /*ctx*/) override { }
+
+  virtual void enterSeed_species_prefix(BNGParser::Seed_species_prefixContext * /*ctx*/) override { }
+  virtual void exitSeed_species_prefix(BNGParser::Seed_species_prefixContext * /*ctx*/) override { }
+
   virtual void enterSeed_species_def(BNGParser::Seed_species_defContext * /*ctx*/) override { }
   virtual void exitSeed_species_def(BNGParser::Seed_species_defContext * /*ctx*/) override { }
 
