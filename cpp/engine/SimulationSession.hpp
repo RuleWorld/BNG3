@@ -66,6 +66,7 @@ struct SimulationSession {
     bool ssaHazardInitialized = false;
     double ssaRemainingHazard = 0.0;
     std::uint64_t nextCompletionOrder = 0;
+    bool piecewiseConstantHistory = false;
 
     void reset() {
         initialized = false;
@@ -87,6 +88,7 @@ struct SimulationSession {
         ssaHazardInitialized = false;
         ssaRemainingHazard = 0.0;
         nextCompletionOrder = 0;
+        piecewiseConstantHistory = false;
     }
 };
 
