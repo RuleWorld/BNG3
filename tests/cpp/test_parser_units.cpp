@@ -763,3 +763,78 @@ TEST_CASE("RefineRule factorial computes iteratively and short-circuits overflow
     CHECK(std::isinf(bng::ast::factorial(171)));
     CHECK(std::isinf(bng::ast::factorial(std::numeric_limits<int>::max())));
 }
+
+TEST_CASE("Issue 1121: keyword tokens parse as component names, state labels, and bond IDs") {
+    const auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin parameters
+  k 1.0
+end parameters
+begin molecule types
+  EGFR(KD,Tyr~p~u,rtkf,ub~false~true)
+  A(true~false~true,false~time~exp,if~sum~ode,species~end~2true)
+end molecule types
+begin seed species
+  EGFR(KD,Tyr~u,rtkf,ub~false) 10
+  A(true~false,false~time,if~sum,species~end) 20
+end seed species
+begin observables
+  Molecules EGFR_ub EGFR(ub~true)
+  Molecules A_kw A(true~false,false~exp,if~ode,species~2true)
+end observables
+begin reaction rules
+  EGFR(ub~false) -> EGFR(ub~true) k
+  A(true~false,false~time,if~sum,species~end) -> A(true~true,false~exp,if~ode,species~2true) k
+end reaction rules
+end model
+)BNGL");
+
+    REQUIRE(model != nullptr);
+    REQUIRE(model->getMoleculeTypes().size() == 2);
+    const auto& egfr = model->getMoleculeTypes()[0];
+    CHECK(egfr.getName() == "EGFR");
+    REQUIRE(egfr.getComponents().size() == 4);
+    CHECK(egfr.getComponents()[3].name == "ub");
+    CHECK(egfr.getComponents()[3].allowedStates == std::vector<std::string>{"false", "true"});
+
+    const auto& molA = model->getMoleculeTypes()[1];
+    REQUIRE(molA.getComponents().size() == 4);
+    CHECK(molA.getComponents()[0].name == "true");
+    CHECK(molA.getComponents()[0].allowedStates == std::vector<std::string>{"false", "true"});
+    CHECK(molA.getComponents()[1].name == "false");
+    CHECK(molA.getComponents()[1].allowedStates == std::vector<std::string>{"time", "exp"});
+    CHECK(molA.getComponents()[2].name == "if");
+    CHECK(molA.getComponents()[2].allowedStates == std::vector<std::string>{"sum", "ode"});
+    CHECK(molA.getComponents()[3].name == "species");
+    CHECK(molA.getComponents()[3].allowedStates == std::vector<std::string>{"end", "2true"});
+}
+
+TEST_CASE("Issue 1121: double-colon compartment prefix and post-compartment constant marker parse in BNGL") {
+    const auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin compartments
+  EC 3 100
+  PM 2 10 EC
+  CP 3 1 PM
+end compartments
+begin molecule types
+  EGFR(KD,Tyr~p~u,rtkf,ub~false~true)
+  RAFi(raf)
+end molecule types
+begin seed species
+  @PM::EGFR(KD,Tyr~u,rtkf,ub~false) 5
+  @CP::$RAFi(raf) 1
+  $@CP::RAFi(raf) 2
+end seed species
+end model
+)BNGL");
+
+    REQUIRE(model != nullptr);
+    REQUIRE(model->getSeedSpecies().size() == 3);
+    CHECK(model->getSeedSpecies()[0].getCompartment() == "PM");
+    CHECK_FALSE(model->getSeedSpecies()[0].isConstant());
+    CHECK(model->getSeedSpecies()[1].getCompartment() == "CP");
+    CHECK(model->getSeedSpecies()[1].isConstant());
+    CHECK(model->getSeedSpecies()[2].getCompartment() == "CP");
+    CHECK(model->getSeedSpecies()[2].isConstant());
+}

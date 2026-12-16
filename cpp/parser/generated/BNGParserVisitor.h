@@ -63,6 +63,10 @@ public:
 
     virtual std::any visitSeed_species_block(BNGParser::Seed_species_blockContext *context) = 0;
 
+    virtual std::any visitSpecies_compartment_prefix(BNGParser::Species_compartment_prefixContext *context) = 0;
+
+    virtual std::any visitSeed_species_prefix(BNGParser::Seed_species_prefixContext *context) = 0;
+
     virtual std::any visitSeed_species_def(BNGParser::Seed_species_defContext *context) = 0;
 
     virtual std::any visitSeed_amount_annotation(BNGParser::Seed_amount_annotationContext *context) = 0;

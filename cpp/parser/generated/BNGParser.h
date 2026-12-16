@@ -14,97 +14,98 @@
 class  BNGParser : public antlr4::Parser {
 public:
   enum {
-    LINE_COMMENT = 1, LB = 2, WS = 3, SEPARATOR_LINE = 4, MINUS_SEPARATOR_LINE = 5,
-    BEGIN = 6, END = 7, MODEL = 8, PARAMETERS = 9, COMPARTMENTS = 10, MOLECULE = 11,
-    MOLECULES = 12, COUNTER = 13, TYPES = 14, SEED = 15, SPECIES = 16, OBSERVABLES = 17,
-    FUNCTIONS = 18, REACTION = 19, REACTIONS = 20, RULES = 21, REACTION_RULES = 22,
-    MOLECULE_TYPES = 23, GROUPS = 24, ACTIONS = 25, POPULATION = 26, MAPS = 27,
-    ENERGY = 28, PATTERNS = 29, MOLECULAR = 30, MATCHONCE = 31, DELETEMOLECULES = 32,
-    MOVECONNECTED = 33, DELAY = 34, NONCONSUMING = 35, INCLUDE_REACTANTS = 36,
-    INCLUDE_PRODUCTS = 37, EXCLUDE_REACTANTS = 38, EXCLUDE_PRODUCTS = 39,
-    TOTALRATE = 40, VERSION = 41, SET_OPTION = 42, SET_MODEL_NAME = 43,
-    SUBSTANCEUNITS = 44, PREFIX = 45, SUFFIX = 46, GENERATENETWORK = 47,
-    OVERWRITE = 48, MAX_AGG = 49, MAX_ITER = 50, MAX_STOICH = 51, PRINT_ITER = 52,
-    CHECK_ISO = 53, GENERATEHYBRIDMODEL = 54, SAFE = 55, EXECUTE = 56, SIMULATE = 57,
-    METHOD = 58, ODE = 59, SSA = 60, PLA = 61, NF = 62, VERBOSE = 63, NETFILE = 64,
-    ARGFILE = 65, CONTINUE = 66, T_START = 67, T_END = 68, N_STEPS = 69,
-    N_OUTPUT_STEPS = 70, MAX_SIM_STEPS = 71, OUTPUT_STEP_INTERVAL = 72,
-    SAMPLE_TIMES = 73, SAVE_PROGRESS = 74, PRINT_CDAT = 75, PRINT_FUNCTIONS = 76,
-    PRINT_NET = 77, PRINT_END = 78, STOP_IF = 79, PRINT_ON_STOP = 80, SIMULATE_ODE = 81,
-    ATOL = 82, RTOL = 83, STEADY_STATE = 84, SPARSE = 85, SIMULATE_SSA = 86,
-    SIMULATE_PLA = 87, PLA_CONFIG = 88, PLA_OUTPUT = 89, SIMULATE_NF = 90,
-    SIMULATE_RM = 91, PARAM = 92, COMPLEX = 93, GET_FINAL_STATE = 94, GML = 95,
-    NOCSLF = 96, NOTF = 97, BINARY_OUTPUT = 98, UTL = 99, EQUIL = 100, PARAMETER_SCAN = 101,
-    BIFURCATE = 102, LINEAR_PARAMETER_SENSITIVITY = 103, PARAMETER = 104,
-    PAR_MIN = 105, PAR_MAX = 106, N_SCAN_PTS = 107, LOG_SCALE = 108, RESET_CONC = 109,
-    READFILE = 110, FILE = 111, ATOMIZE = 112, BLOCKS = 113, SKIPACTIONS = 114,
-    VISUALIZE = 115, TYPE = 116, BACKGROUND = 117, COLLAPSE = 118, OPTS = 119,
-    WRITESSC = 120, WRITESSCCFG = 121, FORMAT = 122, WRITEFILE = 123, WRITEMODEL = 124,
-    WRITEXML = 125, WRITENETWORK = 126, WRITESBML = 127, WRITESBMLMULTI = 128,
-    WRITEMDL = 129, WRITELATEX = 130, INCLUDE_MODEL = 131, INCLUDE_NETWORK = 132,
-    PRETTY_FORMATTING = 133, EVALUATE_EXPRESSIONS = 134, TEXTREACTION = 135,
-    TEXTSPECIES = 136, WRITEMFILE = 137, WRITEMEXFILE = 138, WRITECPPFILE = 139,
-    WRITECPYFILE = 140, BDF = 141, MAX_STEP = 142, MAXORDER = 143, STATS = 144,
-    MAX_NUM_STEPS = 145, MAX_ERR_TEST_FAILS = 146, MAX_CONV_FAILS = 147,
-    STIFF = 148, SETCONCENTRATION = 149, ADDCONCENTRATION = 150, SAVECONCENTRATIONS = 151,
-    RESETCONCENTRATIONS = 152, SETPARAMETER = 153, SAVEPARAMETERS = 154,
-    RESETPARAMETERS = 155, SETVOLUME = 156, SIMULATE_PSA = 157, SIMULATE_PROTOCOL = 158,
-    PROTOCOL = 159, POPLEVEL = 160, MOL_THRESHOLD = 161, NFSIM_EXEC = 162,
-    QUIT = 163, TRUE = 164, FALSE = 165, SAT = 166, MM = 167, HILL = 168,
-    ARRHENIUS = 169, MRATIO = 170, TFUN = 171, FUNCTIONPRODUCT = 172, PRIORITY = 173,
-    IF = 174, EXP = 175, LN = 176, LOG10 = 177, LOG2 = 178, SQRT = 179,
-    RINT = 180, ABS = 181, SIN = 182, COS = 183, TAN = 184, ASIN = 185,
-    ACOS = 186, ATAN = 187, SINH = 188, COSH = 189, TANH = 190, ASINH = 191,
-    ACOSH = 192, ATANH = 193, PI = 194, EULERIAN = 195, MIN = 196, MAX = 197,
-    SUM = 198, AVG = 199, TIME = 200, FLOAT = 201, INT = 202, STRING = 203,
-    QUOTED_STRING = 204, SINGLE_QUOTED_STRING = 205, SEMI = 206, COLON = 207,
-    LSBRACKET = 208, RSBRACKET = 209, LBRACKET = 210, RBRACKET = 211, COMMA = 212,
-    DOT = 213, LPAREN = 214, RPAREN = 215, UNI_REACTION_SIGN = 216, BI_REACTION_SIGN = 217,
-    DOLLAR = 218, TILDE = 219, AT = 220, GTE = 221, GT = 222, LTE = 223,
-    LT = 224, ASSIGNS = 225, EQUALS = 226, NOT_EQUALS = 227, BECOMES = 228,
-    LOGICAL_AND = 229, LOGICAL_OR = 230, LOGICAL_XOR = 231, DIV = 232, TIMES = 233,
-    MINUS = 234, PLUS = 235, POWER = 236, MOLECULE_TAG_TOKEN = 237, MOD = 238,
-    PIPE = 239, QMARK = 240, EMARK = 241, AMPERSAND = 242, VERSION_NUMBER = 243,
+    LINE_COMMENT = 1, LB = 2, WS = 3, SEPARATOR_LINE = 4, MINUS_SEPARATOR_LINE = 5, 
+    BEGIN = 6, END = 7, MODEL = 8, PARAMETERS = 9, COMPARTMENTS = 10, MOLECULE = 11, 
+    MOLECULES = 12, COUNTER = 13, TYPES = 14, SEED = 15, SPECIES = 16, OBSERVABLES = 17, 
+    FUNCTIONS = 18, REACTION = 19, REACTIONS = 20, RULES = 21, REACTION_RULES = 22, 
+    MOLECULE_TYPES = 23, GROUPS = 24, ACTIONS = 25, POPULATION = 26, MAPS = 27, 
+    ENERGY = 28, PATTERNS = 29, MOLECULAR = 30, MATCHONCE = 31, DELETEMOLECULES = 32, 
+    MOVECONNECTED = 33, DELAY = 34, NONCONSUMING = 35, INCLUDE_REACTANTS = 36, 
+    INCLUDE_PRODUCTS = 37, EXCLUDE_REACTANTS = 38, EXCLUDE_PRODUCTS = 39, 
+    TOTALRATE = 40, VERSION = 41, SET_OPTION = 42, SET_MODEL_NAME = 43, 
+    SUBSTANCEUNITS = 44, PREFIX = 45, SUFFIX = 46, GENERATENETWORK = 47, 
+    OVERWRITE = 48, MAX_AGG = 49, MAX_ITER = 50, MAX_STOICH = 51, PRINT_ITER = 52, 
+    CHECK_ISO = 53, GENERATEHYBRIDMODEL = 54, SAFE = 55, EXECUTE = 56, SIMULATE = 57, 
+    METHOD = 58, ODE = 59, SSA = 60, PLA = 61, NF = 62, VERBOSE = 63, NETFILE = 64, 
+    ARGFILE = 65, CONTINUE = 66, T_START = 67, T_END = 68, N_STEPS = 69, 
+    N_OUTPUT_STEPS = 70, MAX_SIM_STEPS = 71, OUTPUT_STEP_INTERVAL = 72, 
+    SAMPLE_TIMES = 73, SAVE_PROGRESS = 74, PRINT_CDAT = 75, PRINT_FUNCTIONS = 76, 
+    PRINT_NET = 77, PRINT_END = 78, STOP_IF = 79, PRINT_ON_STOP = 80, SIMULATE_ODE = 81, 
+    ATOL = 82, RTOL = 83, STEADY_STATE = 84, SPARSE = 85, SIMULATE_SSA = 86, 
+    SIMULATE_PLA = 87, PLA_CONFIG = 88, PLA_OUTPUT = 89, SIMULATE_NF = 90, 
+    SIMULATE_RM = 91, PARAM = 92, COMPLEX = 93, GET_FINAL_STATE = 94, GML = 95, 
+    NOCSLF = 96, NOTF = 97, BINARY_OUTPUT = 98, UTL = 99, EQUIL = 100, PARAMETER_SCAN = 101, 
+    BIFURCATE = 102, LINEAR_PARAMETER_SENSITIVITY = 103, PARAMETER = 104, 
+    PAR_MIN = 105, PAR_MAX = 106, N_SCAN_PTS = 107, LOG_SCALE = 108, RESET_CONC = 109, 
+    READFILE = 110, FILE = 111, ATOMIZE = 112, BLOCKS = 113, SKIPACTIONS = 114, 
+    VISUALIZE = 115, TYPE = 116, BACKGROUND = 117, COLLAPSE = 118, OPTS = 119, 
+    WRITESSC = 120, WRITESSCCFG = 121, FORMAT = 122, WRITEFILE = 123, WRITEMODEL = 124, 
+    WRITEXML = 125, WRITENETWORK = 126, WRITESBML = 127, WRITESBMLMULTI = 128, 
+    WRITEMDL = 129, WRITELATEX = 130, INCLUDE_MODEL = 131, INCLUDE_NETWORK = 132, 
+    PRETTY_FORMATTING = 133, EVALUATE_EXPRESSIONS = 134, TEXTREACTION = 135, 
+    TEXTSPECIES = 136, WRITEMFILE = 137, WRITEMEXFILE = 138, WRITECPPFILE = 139, 
+    WRITECPYFILE = 140, BDF = 141, MAX_STEP = 142, MAXORDER = 143, STATS = 144, 
+    MAX_NUM_STEPS = 145, MAX_ERR_TEST_FAILS = 146, MAX_CONV_FAILS = 147, 
+    STIFF = 148, SETCONCENTRATION = 149, ADDCONCENTRATION = 150, SAVECONCENTRATIONS = 151, 
+    RESETCONCENTRATIONS = 152, SETPARAMETER = 153, SAVEPARAMETERS = 154, 
+    RESETPARAMETERS = 155, SETVOLUME = 156, SIMULATE_PSA = 157, SIMULATE_PROTOCOL = 158, 
+    PROTOCOL = 159, POPLEVEL = 160, MOL_THRESHOLD = 161, NFSIM_EXEC = 162, 
+    QUIT = 163, TRUE = 164, FALSE = 165, SAT = 166, MM = 167, HILL = 168, 
+    ARRHENIUS = 169, MRATIO = 170, TFUN = 171, FUNCTIONPRODUCT = 172, PRIORITY = 173, 
+    IF = 174, EXP = 175, LN = 176, LOG10 = 177, LOG2 = 178, SQRT = 179, 
+    RINT = 180, ABS = 181, SIN = 182, COS = 183, TAN = 184, ASIN = 185, 
+    ACOS = 186, ATAN = 187, SINH = 188, COSH = 189, TANH = 190, ASINH = 191, 
+    ACOSH = 192, ATANH = 193, PI = 194, EULERIAN = 195, MIN = 196, MAX = 197, 
+    SUM = 198, AVG = 199, TIME = 200, FLOAT = 201, INT = 202, STRING = 203, 
+    QUOTED_STRING = 204, SINGLE_QUOTED_STRING = 205, SEMI = 206, COLON = 207, 
+    LSBRACKET = 208, RSBRACKET = 209, LBRACKET = 210, RBRACKET = 211, COMMA = 212, 
+    DOT = 213, LPAREN = 214, RPAREN = 215, UNI_REACTION_SIGN = 216, BI_REACTION_SIGN = 217, 
+    DOLLAR = 218, TILDE = 219, AT = 220, GTE = 221, GT = 222, LTE = 223, 
+    LT = 224, ASSIGNS = 225, EQUALS = 226, NOT_EQUALS = 227, BECOMES = 228, 
+    LOGICAL_AND = 229, LOGICAL_OR = 230, LOGICAL_XOR = 231, DIV = 232, TIMES = 233, 
+    MINUS = 234, PLUS = 235, POWER = 236, MOLECULE_TAG_TOKEN = 237, MOD = 238, 
+    PIPE = 239, QMARK = 240, EMARK = 241, AMPERSAND = 242, VERSION_NUMBER = 243, 
     ULB = 244
   };
 
   enum {
-    RuleProg = 0, RuleHeader_block = 1, RuleVersion_def = 2, RuleSubstance_def = 3,
-    RuleSet_option = 4, RuleSet_model_name = 5, RuleProgram_block = 6, RuleParameters_block = 7,
-    RuleParameter_def = 8, RuleParam_name = 9, RuleMolecule_types_block = 10,
-    RuleMolecule_type_def = 11, RuleMolecule_def = 12, RuleMolecule_attributes = 13,
-    RuleComponent_def_list = 14, RuleComponent_def = 15, RuleKeyword_as_component_name = 16,
-    RuleKeyword_as_mol_name = 17, RuleState_list = 18, RuleState_name = 19,
-    RuleSeed_species_block = 20, RuleSeed_species_def = 21, RuleSeed_amount_annotation = 22,
-    RuleSpecies_def = 23, RuleMolecule_compartment = 24, RuleMolecule_pattern = 25,
-    RuleScope_prefix = 26, RulePattern_bond_wildcard = 27, RuleMolecule_tag = 28,
-    RuleComponent_pattern_list = 29, RuleComponent_pattern = 30, RuleState_value = 31,
-    RuleBond_spec = 32, RuleComponent_label = 33, RuleBond_id = 34, RuleObservables_block = 35,
-    RuleObservable_def = 36, RuleObservable_type = 37, RuleObservable_pattern_list = 38,
-    RuleObservable_pattern = 39, RuleReaction_rules_block = 40, RuleReaction_rule_def = 41,
-    RuleLabel_token = 42, RuleLabel_def = 43, RuleReactant_patterns = 44,
-    RuleProduct_patterns = 45, RuleReaction_sign = 46, RuleRate_law = 47,
-    RuleRate_law_expr = 48, RuleRate_law_or_expr = 49, RuleRate_law_xor_expr = 50,
-    RuleRate_law_and_expr = 51, RuleRate_law_eq_expr = 52, RuleRate_law_add_expr = 53,
-    RuleRate_law_mul_expr = 54, RuleRate_law_pow_expr = 55, RuleRate_law_unary_expr = 56,
-    RuleRate_law_primary_expr = 57, RuleRule_modifiers = 58, RulePattern_list = 59,
-    RuleFunctions_block = 60, RuleFunction_def = 61, RuleFunction_name = 62,
-    RuleParam_list = 63, RuleCompartments_block = 64, RuleCompartment_def = 65,
-    RuleEnergy_patterns_block = 66, RuleEnergy_pattern_def = 67, RulePopulation_maps_block = 68,
-    RulePopulation_map_def = 69, RuleBng3_events_block = 70, RuleEvent_def = 71,
-    RuleEvent_delay = 72, RuleEvent_priority = 73, RuleEvent_assignment = 74,
-    RuleBoolean_literal = 75, RuleActions_block = 76, RuleWrapped_actions_block = 77,
-    RuleBegin_actions_block = 78, RuleProtocol_block = 79, RuleAction_command = 80,
-    RuleSimulate_protocol_cmd = 81, RuleGenerate_network_cmd = 82, RuleSimulate_cmd = 83,
-    RuleWrite_cmd = 84, RuleSet_cmd = 85, RuleOther_action_cmd = 86, RuleAction_args = 87,
-    RuleAction_arg_list = 88, RuleAction_arg = 89, RuleAction_arg_value = 90,
-    RuleQuoted_string = 91, RuleKeyword_as_value = 92, RuleNested_hash_list = 93,
-    RuleNested_hash_item = 94, RuleArg_name = 95, RuleExpression_list = 96,
-    RuleExpression = 97, RuleConditional_expr = 98, RuleOr_expr = 99, RuleXor_expr = 100,
-    RuleAnd_expr = 101, RuleEquality_expr = 102, RuleRelational_expr = 103,
-    RuleAdditive_expr = 104, RuleMultiplicative_expr = 105, RulePower_expr = 106,
-    RuleUnary_expr = 107, RulePrimary_expr = 108, RuleFunction_call = 109,
-    RuleObservable_ref = 110, RuleLiteral = 111, RuleObservable_name = 112
+    RuleProg = 0, RuleHeader_block = 1, RuleVersion_def = 2, RuleSubstance_def = 3, 
+    RuleSet_option = 4, RuleSet_model_name = 5, RuleProgram_block = 6, RuleParameters_block = 7, 
+    RuleParameter_def = 8, RuleParam_name = 9, RuleMolecule_types_block = 10, 
+    RuleMolecule_type_def = 11, RuleMolecule_def = 12, RuleMolecule_attributes = 13, 
+    RuleComponent_def_list = 14, RuleComponent_def = 15, RuleKeyword_as_component_name = 16, 
+    RuleKeyword_as_mol_name = 17, RuleState_list = 18, RuleState_name = 19, 
+    RuleSeed_species_block = 20, RuleSpecies_compartment_prefix = 21, RuleSeed_species_prefix = 22, 
+    RuleSeed_species_def = 23, RuleSeed_amount_annotation = 24, RuleSpecies_def = 25, 
+    RuleMolecule_compartment = 26, RuleMolecule_pattern = 27, RuleScope_prefix = 28, 
+    RulePattern_bond_wildcard = 29, RuleMolecule_tag = 30, RuleComponent_pattern_list = 31, 
+    RuleComponent_pattern = 32, RuleState_value = 33, RuleBond_spec = 34, 
+    RuleComponent_label = 35, RuleBond_id = 36, RuleObservables_block = 37, 
+    RuleObservable_def = 38, RuleObservable_type = 39, RuleObservable_pattern_list = 40, 
+    RuleObservable_pattern = 41, RuleReaction_rules_block = 42, RuleReaction_rule_def = 43, 
+    RuleLabel_token = 44, RuleLabel_def = 45, RuleReactant_patterns = 46, 
+    RuleProduct_patterns = 47, RuleReaction_sign = 48, RuleRate_law = 49, 
+    RuleRate_law_expr = 50, RuleRate_law_or_expr = 51, RuleRate_law_xor_expr = 52, 
+    RuleRate_law_and_expr = 53, RuleRate_law_eq_expr = 54, RuleRate_law_add_expr = 55, 
+    RuleRate_law_mul_expr = 56, RuleRate_law_pow_expr = 57, RuleRate_law_unary_expr = 58, 
+    RuleRate_law_primary_expr = 59, RuleRule_modifiers = 60, RulePattern_list = 61, 
+    RuleFunctions_block = 62, RuleFunction_def = 63, RuleFunction_name = 64, 
+    RuleParam_list = 65, RuleCompartments_block = 66, RuleCompartment_def = 67, 
+    RuleEnergy_patterns_block = 68, RuleEnergy_pattern_def = 69, RulePopulation_maps_block = 70, 
+    RulePopulation_map_def = 71, RuleBng3_events_block = 72, RuleEvent_def = 73, 
+    RuleEvent_delay = 74, RuleEvent_priority = 75, RuleEvent_assignment = 76, 
+    RuleBoolean_literal = 77, RuleActions_block = 78, RuleWrapped_actions_block = 79, 
+    RuleBegin_actions_block = 80, RuleProtocol_block = 81, RuleAction_command = 82, 
+    RuleSimulate_protocol_cmd = 83, RuleGenerate_network_cmd = 84, RuleSimulate_cmd = 85, 
+    RuleWrite_cmd = 86, RuleSet_cmd = 87, RuleOther_action_cmd = 88, RuleAction_args = 89, 
+    RuleAction_arg_list = 90, RuleAction_arg = 91, RuleAction_arg_value = 92, 
+    RuleQuoted_string = 93, RuleKeyword_as_value = 94, RuleNested_hash_list = 95, 
+    RuleNested_hash_item = 96, RuleArg_name = 97, RuleExpression_list = 98, 
+    RuleExpression = 99, RuleConditional_expr = 100, RuleOr_expr = 101, 
+    RuleXor_expr = 102, RuleAnd_expr = 103, RuleEquality_expr = 104, RuleRelational_expr = 105, 
+    RuleAdditive_expr = 106, RuleMultiplicative_expr = 107, RulePower_expr = 108, 
+    RuleUnary_expr = 109, RulePrimary_expr = 110, RuleFunction_call = 111, 
+    RuleObservable_ref = 112, RuleLiteral = 113, RuleObservable_name = 114
   };
 
   explicit BNGParser(antlr4::TokenStream *input);
@@ -145,6 +146,8 @@ public:
   class State_listContext;
   class State_nameContext;
   class Seed_species_blockContext;
+  class Species_compartment_prefixContext;
+  class Seed_species_prefixContext;
   class Seed_species_defContext;
   class Seed_amount_annotationContext;
   class Species_defContext;
@@ -236,7 +239,7 @@ public:
   class Function_callContext;
   class Observable_refContext;
   class LiteralContext;
-  class Observable_nameContext;
+  class Observable_nameContext; 
 
   class  ProgContext : public antlr4::ParserRuleContext {
   public:
@@ -262,7 +265,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   ProgContext* prog();
@@ -280,7 +283,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Header_blockContext* header_block();
@@ -301,7 +304,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Version_defContext* version_def();
@@ -322,7 +325,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Substance_defContext* substance_def();
@@ -348,7 +351,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Set_optionContext* set_option();
@@ -369,7 +372,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Set_model_nameContext* set_model_name();
@@ -397,7 +400,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Program_blockContext* program_block();
@@ -419,7 +422,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Parameters_blockContext* parameters_block();
@@ -439,7 +442,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Parameter_defContext* parameter_def();
@@ -455,7 +458,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Param_nameContext* param_name();
@@ -481,7 +484,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Molecule_types_blockContext* molecule_types_block();
@@ -499,7 +502,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Molecule_type_defContext* molecule_type_def();
@@ -519,7 +522,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Molecule_defContext* molecule_def();
@@ -536,7 +539,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Molecule_attributesContext* molecule_attributes();
@@ -554,7 +557,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Component_def_listContext* component_def_list();
@@ -573,7 +576,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Component_defContext* component_def();
@@ -582,6 +585,182 @@ public:
   public:
     Keyword_as_component_nameContext(antlr4::ParserRuleContext *parent, size_t invokingState);
     virtual size_t getRuleIndex() const override;
+    antlr4::tree::TerminalNode *BEGIN();
+    antlr4::tree::TerminalNode *END();
+    antlr4::tree::TerminalNode *MODEL();
+    antlr4::tree::TerminalNode *PARAMETERS();
+    antlr4::tree::TerminalNode *COMPARTMENTS();
+    antlr4::tree::TerminalNode *MOLECULE();
+    antlr4::tree::TerminalNode *MOLECULES();
+    antlr4::tree::TerminalNode *COUNTER();
+    antlr4::tree::TerminalNode *TYPES();
+    antlr4::tree::TerminalNode *SEED();
+    antlr4::tree::TerminalNode *SPECIES();
+    antlr4::tree::TerminalNode *OBSERVABLES();
+    antlr4::tree::TerminalNode *FUNCTIONS();
+    antlr4::tree::TerminalNode *REACTION();
+    antlr4::tree::TerminalNode *REACTIONS();
+    antlr4::tree::TerminalNode *RULES();
+    antlr4::tree::TerminalNode *REACTION_RULES();
+    antlr4::tree::TerminalNode *MOLECULE_TYPES();
+    antlr4::tree::TerminalNode *GROUPS();
+    antlr4::tree::TerminalNode *ACTIONS();
+    antlr4::tree::TerminalNode *POPULATION();
+    antlr4::tree::TerminalNode *MAPS();
+    antlr4::tree::TerminalNode *ENERGY();
+    antlr4::tree::TerminalNode *PATTERNS();
+    antlr4::tree::TerminalNode *MOLECULAR();
+    antlr4::tree::TerminalNode *MATCHONCE();
+    antlr4::tree::TerminalNode *DELETEMOLECULES();
+    antlr4::tree::TerminalNode *MOVECONNECTED();
+    antlr4::tree::TerminalNode *DELAY();
+    antlr4::tree::TerminalNode *NONCONSUMING();
+    antlr4::tree::TerminalNode *INCLUDE_REACTANTS();
+    antlr4::tree::TerminalNode *INCLUDE_PRODUCTS();
+    antlr4::tree::TerminalNode *EXCLUDE_REACTANTS();
+    antlr4::tree::TerminalNode *EXCLUDE_PRODUCTS();
+    antlr4::tree::TerminalNode *TOTALRATE();
+    antlr4::tree::TerminalNode *VERSION();
+    antlr4::tree::TerminalNode *SET_OPTION();
+    antlr4::tree::TerminalNode *SET_MODEL_NAME();
+    antlr4::tree::TerminalNode *SUBSTANCEUNITS();
+    antlr4::tree::TerminalNode *PREFIX();
+    antlr4::tree::TerminalNode *SUFFIX();
+    antlr4::tree::TerminalNode *GENERATENETWORK();
+    antlr4::tree::TerminalNode *OVERWRITE();
+    antlr4::tree::TerminalNode *MAX_AGG();
+    antlr4::tree::TerminalNode *MAX_ITER();
+    antlr4::tree::TerminalNode *MAX_STOICH();
+    antlr4::tree::TerminalNode *PRINT_ITER();
+    antlr4::tree::TerminalNode *CHECK_ISO();
+    antlr4::tree::TerminalNode *GENERATEHYBRIDMODEL();
+    antlr4::tree::TerminalNode *SAFE();
+    antlr4::tree::TerminalNode *EXECUTE();
+    antlr4::tree::TerminalNode *SIMULATE();
+    antlr4::tree::TerminalNode *METHOD();
+    antlr4::tree::TerminalNode *ODE();
+    antlr4::tree::TerminalNode *SSA();
+    antlr4::tree::TerminalNode *PLA();
+    antlr4::tree::TerminalNode *NF();
+    antlr4::tree::TerminalNode *VERBOSE();
+    antlr4::tree::TerminalNode *NETFILE();
+    antlr4::tree::TerminalNode *ARGFILE();
+    antlr4::tree::TerminalNode *CONTINUE();
+    antlr4::tree::TerminalNode *T_START();
+    antlr4::tree::TerminalNode *T_END();
+    antlr4::tree::TerminalNode *N_STEPS();
+    antlr4::tree::TerminalNode *N_OUTPUT_STEPS();
+    antlr4::tree::TerminalNode *MAX_SIM_STEPS();
+    antlr4::tree::TerminalNode *OUTPUT_STEP_INTERVAL();
+    antlr4::tree::TerminalNode *SAMPLE_TIMES();
+    antlr4::tree::TerminalNode *SAVE_PROGRESS();
+    antlr4::tree::TerminalNode *PRINT_CDAT();
+    antlr4::tree::TerminalNode *PRINT_FUNCTIONS();
+    antlr4::tree::TerminalNode *PRINT_NET();
+    antlr4::tree::TerminalNode *PRINT_END();
+    antlr4::tree::TerminalNode *STOP_IF();
+    antlr4::tree::TerminalNode *PRINT_ON_STOP();
+    antlr4::tree::TerminalNode *SIMULATE_ODE();
+    antlr4::tree::TerminalNode *ATOL();
+    antlr4::tree::TerminalNode *RTOL();
+    antlr4::tree::TerminalNode *STEADY_STATE();
+    antlr4::tree::TerminalNode *SPARSE();
+    antlr4::tree::TerminalNode *SIMULATE_SSA();
+    antlr4::tree::TerminalNode *SIMULATE_PLA();
+    antlr4::tree::TerminalNode *PLA_CONFIG();
+    antlr4::tree::TerminalNode *PLA_OUTPUT();
+    antlr4::tree::TerminalNode *SIMULATE_NF();
+    antlr4::tree::TerminalNode *SIMULATE_RM();
+    antlr4::tree::TerminalNode *PARAM();
+    antlr4::tree::TerminalNode *COMPLEX();
+    antlr4::tree::TerminalNode *GET_FINAL_STATE();
+    antlr4::tree::TerminalNode *GML();
+    antlr4::tree::TerminalNode *NOCSLF();
+    antlr4::tree::TerminalNode *NOTF();
+    antlr4::tree::TerminalNode *BINARY_OUTPUT();
+    antlr4::tree::TerminalNode *UTL();
+    antlr4::tree::TerminalNode *EQUIL();
+    antlr4::tree::TerminalNode *PARAMETER_SCAN();
+    antlr4::tree::TerminalNode *BIFURCATE();
+    antlr4::tree::TerminalNode *LINEAR_PARAMETER_SENSITIVITY();
+    antlr4::tree::TerminalNode *PARAMETER();
+    antlr4::tree::TerminalNode *PAR_MIN();
+    antlr4::tree::TerminalNode *PAR_MAX();
+    antlr4::tree::TerminalNode *N_SCAN_PTS();
+    antlr4::tree::TerminalNode *LOG_SCALE();
+    antlr4::tree::TerminalNode *RESET_CONC();
+    antlr4::tree::TerminalNode *READFILE();
+    antlr4::tree::TerminalNode *FILE();
+    antlr4::tree::TerminalNode *ATOMIZE();
+    antlr4::tree::TerminalNode *BLOCKS();
+    antlr4::tree::TerminalNode *SKIPACTIONS();
+    antlr4::tree::TerminalNode *VISUALIZE();
+    antlr4::tree::TerminalNode *TYPE();
+    antlr4::tree::TerminalNode *BACKGROUND();
+    antlr4::tree::TerminalNode *COLLAPSE();
+    antlr4::tree::TerminalNode *OPTS();
+    antlr4::tree::TerminalNode *WRITESSC();
+    antlr4::tree::TerminalNode *WRITESSCCFG();
+    antlr4::tree::TerminalNode *FORMAT();
+    antlr4::tree::TerminalNode *WRITEFILE();
+    antlr4::tree::TerminalNode *WRITEMODEL();
+    antlr4::tree::TerminalNode *WRITEXML();
+    antlr4::tree::TerminalNode *WRITENETWORK();
+    antlr4::tree::TerminalNode *WRITESBML();
+    antlr4::tree::TerminalNode *WRITESBMLMULTI();
+    antlr4::tree::TerminalNode *WRITEMDL();
+    antlr4::tree::TerminalNode *WRITELATEX();
+    antlr4::tree::TerminalNode *INCLUDE_MODEL();
+    antlr4::tree::TerminalNode *INCLUDE_NETWORK();
+    antlr4::tree::TerminalNode *PRETTY_FORMATTING();
+    antlr4::tree::TerminalNode *EVALUATE_EXPRESSIONS();
+    antlr4::tree::TerminalNode *TEXTREACTION();
+    antlr4::tree::TerminalNode *TEXTSPECIES();
+    antlr4::tree::TerminalNode *WRITEMFILE();
+    antlr4::tree::TerminalNode *WRITEMEXFILE();
+    antlr4::tree::TerminalNode *WRITECPPFILE();
+    antlr4::tree::TerminalNode *WRITECPYFILE();
+    antlr4::tree::TerminalNode *BDF();
+    antlr4::tree::TerminalNode *MAX_STEP();
+    antlr4::tree::TerminalNode *MAXORDER();
+    antlr4::tree::TerminalNode *STATS();
+    antlr4::tree::TerminalNode *MAX_NUM_STEPS();
+    antlr4::tree::TerminalNode *MAX_ERR_TEST_FAILS();
+    antlr4::tree::TerminalNode *MAX_CONV_FAILS();
+    antlr4::tree::TerminalNode *STIFF();
+    antlr4::tree::TerminalNode *SETCONCENTRATION();
+    antlr4::tree::TerminalNode *ADDCONCENTRATION();
+    antlr4::tree::TerminalNode *SAVECONCENTRATIONS();
+    antlr4::tree::TerminalNode *RESETCONCENTRATIONS();
+    antlr4::tree::TerminalNode *SETPARAMETER();
+    antlr4::tree::TerminalNode *SAVEPARAMETERS();
+    antlr4::tree::TerminalNode *RESETPARAMETERS();
+    antlr4::tree::TerminalNode *SETVOLUME();
+    antlr4::tree::TerminalNode *SIMULATE_PSA();
+    antlr4::tree::TerminalNode *SIMULATE_PROTOCOL();
+    antlr4::tree::TerminalNode *PROTOCOL();
+    antlr4::tree::TerminalNode *POPLEVEL();
+    antlr4::tree::TerminalNode *MOL_THRESHOLD();
+    antlr4::tree::TerminalNode *NFSIM_EXEC();
+    antlr4::tree::TerminalNode *QUIT();
+    antlr4::tree::TerminalNode *TRUE();
+    antlr4::tree::TerminalNode *FALSE();
+    antlr4::tree::TerminalNode *SAT();
+    antlr4::tree::TerminalNode *MM();
+    antlr4::tree::TerminalNode *HILL();
+    antlr4::tree::TerminalNode *ARRHENIUS();
+    antlr4::tree::TerminalNode *MRATIO();
+    antlr4::tree::TerminalNode *TFUN();
+    antlr4::tree::TerminalNode *FUNCTIONPRODUCT();
+    antlr4::tree::TerminalNode *PRIORITY();
+    antlr4::tree::TerminalNode *IF();
+    antlr4::tree::TerminalNode *EXP();
+    antlr4::tree::TerminalNode *LN();
+    antlr4::tree::TerminalNode *LOG10();
+    antlr4::tree::TerminalNode *LOG2();
+    antlr4::tree::TerminalNode *SQRT();
+    antlr4::tree::TerminalNode *RINT();
+    antlr4::tree::TerminalNode *ABS();
     antlr4::tree::TerminalNode *SIN();
     antlr4::tree::TerminalNode *COS();
     antlr4::tree::TerminalNode *TAN();
@@ -594,40 +773,19 @@ public:
     antlr4::tree::TerminalNode *ASINH();
     antlr4::tree::TerminalNode *ACOSH();
     antlr4::tree::TerminalNode *ATANH();
-    antlr4::tree::TerminalNode *EXP();
-    antlr4::tree::TerminalNode *LN();
-    antlr4::tree::TerminalNode *LOG10();
-    antlr4::tree::TerminalNode *LOG2();
-    antlr4::tree::TerminalNode *SQRT();
-    antlr4::tree::TerminalNode *ABS();
+    antlr4::tree::TerminalNode *PI();
+    antlr4::tree::TerminalNode *EULERIAN();
     antlr4::tree::TerminalNode *MIN();
     antlr4::tree::TerminalNode *MAX();
     antlr4::tree::TerminalNode *SUM();
     antlr4::tree::TerminalNode *AVG();
-    antlr4::tree::TerminalNode *IF();
     antlr4::tree::TerminalNode *TIME();
-    antlr4::tree::TerminalNode *SAT();
-    antlr4::tree::TerminalNode *MM();
-    antlr4::tree::TerminalNode *HILL();
-    antlr4::tree::TerminalNode *ARRHENIUS();
-    antlr4::tree::TerminalNode *MRATIO();
-    antlr4::tree::TerminalNode *TFUN();
-    antlr4::tree::TerminalNode *FUNCTIONPRODUCT();
-    antlr4::tree::TerminalNode *TYPE();
-    antlr4::tree::TerminalNode *METHOD();
-    antlr4::tree::TerminalNode *PARAMETER();
-    antlr4::tree::TerminalNode *FILE();
-    antlr4::tree::TerminalNode *FORMAT();
-    antlr4::tree::TerminalNode *PREFIX();
-    antlr4::tree::TerminalNode *SUFFIX();
-    antlr4::tree::TerminalNode *DELAY();
-    antlr4::tree::TerminalNode *NONCONSUMING();
 
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Keyword_as_component_nameContext* keyword_as_component_name();
@@ -661,7 +819,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Keyword_as_mol_nameContext* keyword_as_mol_name();
@@ -679,7 +837,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   State_listContext* state_list();
@@ -689,13 +847,14 @@ public:
     State_nameContext(antlr4::ParserRuleContext *parent, size_t invokingState);
     virtual size_t getRuleIndex() const override;
     antlr4::tree::TerminalNode *STRING();
+    Keyword_as_component_nameContext *keyword_as_component_name();
     antlr4::tree::TerminalNode *INT();
 
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   State_nameContext* state_name();
@@ -719,10 +878,44 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Seed_species_blockContext* seed_species_block();
+
+  class  Species_compartment_prefixContext : public antlr4::ParserRuleContext {
+  public:
+    Species_compartment_prefixContext(antlr4::ParserRuleContext *parent, size_t invokingState);
+    virtual size_t getRuleIndex() const override;
+    antlr4::tree::TerminalNode *AT();
+    antlr4::tree::TerminalNode *STRING();
+    std::vector<antlr4::tree::TerminalNode *> COLON();
+    antlr4::tree::TerminalNode* COLON(size_t i);
+
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+   
+  };
+
+  Species_compartment_prefixContext* species_compartment_prefix();
+
+  class  Seed_species_prefixContext : public antlr4::ParserRuleContext {
+  public:
+    Seed_species_prefixContext(antlr4::ParserRuleContext *parent, size_t invokingState);
+    virtual size_t getRuleIndex() const override;
+    antlr4::tree::TerminalNode *DOLLAR();
+    Species_compartment_prefixContext *species_compartment_prefix();
+
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+   
+  };
+
+  Seed_species_prefixContext* seed_species_prefix();
 
   class  Seed_species_defContext : public antlr4::ParserRuleContext {
   public:
@@ -730,12 +923,9 @@ public:
     virtual size_t getRuleIndex() const override;
     Species_defContext *species_def();
     antlr4::tree::TerminalNode *INT();
-    std::vector<antlr4::tree::TerminalNode *> STRING();
-    antlr4::tree::TerminalNode* STRING(size_t i);
-    std::vector<antlr4::tree::TerminalNode *> COLON();
-    antlr4::tree::TerminalNode* COLON(size_t i);
-    antlr4::tree::TerminalNode *DOLLAR();
-    antlr4::tree::TerminalNode *AT();
+    antlr4::tree::TerminalNode *STRING();
+    antlr4::tree::TerminalNode *COLON();
+    Seed_species_prefixContext *seed_species_prefix();
     ExpressionContext *expression();
     Seed_amount_annotationContext *seed_amount_annotation();
 
@@ -743,7 +933,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Seed_species_defContext* seed_species_def();
@@ -760,7 +950,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Seed_amount_annotationContext* seed_amount_annotation();
@@ -771,21 +961,19 @@ public:
     virtual size_t getRuleIndex() const override;
     std::vector<Molecule_patternContext *> molecule_pattern();
     Molecule_patternContext* molecule_pattern(size_t i);
-    std::vector<antlr4::tree::TerminalNode *> AT();
-    antlr4::tree::TerminalNode* AT(size_t i);
-    std::vector<antlr4::tree::TerminalNode *> STRING();
-    antlr4::tree::TerminalNode* STRING(size_t i);
-    antlr4::tree::TerminalNode *COLON();
+    Species_compartment_prefixContext *species_compartment_prefix();
     std::vector<Molecule_compartmentContext *> molecule_compartment();
     Molecule_compartmentContext* molecule_compartment(size_t i);
     std::vector<antlr4::tree::TerminalNode *> DOT();
     antlr4::tree::TerminalNode* DOT(size_t i);
+    antlr4::tree::TerminalNode *AT();
+    antlr4::tree::TerminalNode *STRING();
 
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Species_defContext* species_def();
@@ -801,7 +989,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Molecule_compartmentContext* molecule_compartment();
@@ -826,7 +1014,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Molecule_patternContext* molecule_pattern();
@@ -843,7 +1031,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Scope_prefixContext* scope_prefix();
@@ -860,7 +1048,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Pattern_bond_wildcardContext* pattern_bond_wildcard();
@@ -875,7 +1063,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Molecule_tagContext* molecule_tag();
@@ -893,7 +1081,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Component_pattern_listContext* component_pattern_list();
@@ -920,7 +1108,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Component_patternContext* component_pattern();
@@ -930,6 +1118,7 @@ public:
     State_valueContext(antlr4::ParserRuleContext *parent, size_t invokingState);
     virtual size_t getRuleIndex() const override;
     antlr4::tree::TerminalNode *STRING();
+    Keyword_as_component_nameContext *keyword_as_component_name();
     antlr4::tree::TerminalNode *INT();
     antlr4::tree::TerminalNode *QMARK();
 
@@ -937,7 +1126,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   State_valueContext* state_value();
@@ -956,7 +1145,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Bond_specContext* bond_spec();
@@ -971,7 +1160,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Component_labelContext* component_label();
@@ -982,12 +1171,13 @@ public:
     virtual size_t getRuleIndex() const override;
     antlr4::tree::TerminalNode *INT();
     antlr4::tree::TerminalNode *STRING();
+    Keyword_as_component_nameContext *keyword_as_component_name();
 
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Bond_idContext* bond_id();
@@ -1009,7 +1199,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Observables_blockContext* observables_block();
@@ -1028,7 +1218,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Observable_defContext* observable_def();
@@ -1046,7 +1236,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Observable_typeContext* observable_type();
@@ -1064,7 +1254,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Observable_pattern_listContext* observable_pattern_list();
@@ -1088,7 +1278,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Observable_patternContext* observable_pattern();
@@ -1116,7 +1306,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Reaction_rules_blockContext* reaction_rules_block();
@@ -1141,7 +1331,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Reaction_rule_defContext* reaction_rule_def();
@@ -1196,7 +1386,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Label_tokenContext* label_token();
@@ -1217,7 +1407,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Label_defContext* label_def();
@@ -1237,7 +1427,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Reactant_patternsContext* reactant_patterns();
@@ -1257,7 +1447,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Product_patternsContext* product_patterns();
@@ -1273,7 +1463,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Reaction_signContext* reaction_sign();
@@ -1290,7 +1480,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_lawContext* rate_law();
@@ -1305,7 +1495,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_exprContext* rate_law_expr();
@@ -1323,7 +1513,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_or_exprContext* rate_law_or_expr();
@@ -1341,7 +1531,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_xor_exprContext* rate_law_xor_expr();
@@ -1359,7 +1549,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_and_exprContext* rate_law_and_expr();
@@ -1387,7 +1577,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_eq_exprContext* rate_law_eq_expr();
@@ -1407,7 +1597,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_add_exprContext* rate_law_add_expr();
@@ -1427,7 +1617,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_mul_exprContext* rate_law_mul_expr();
@@ -1445,7 +1635,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_pow_exprContext* rate_law_pow_expr();
@@ -1464,7 +1654,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_unary_exprContext* rate_law_unary_expr();
@@ -1485,7 +1675,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rate_law_primary_exprContext* rate_law_primary_expr();
@@ -1517,7 +1707,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Rule_modifiersContext* rule_modifiers();
@@ -1535,7 +1725,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Pattern_listContext* pattern_list();
@@ -1557,7 +1747,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Functions_blockContext* functions_block();
@@ -1579,7 +1769,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Function_defContext* function_def();
@@ -1594,7 +1784,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Function_nameContext* function_name();
@@ -1612,7 +1802,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Param_listContext* param_list();
@@ -1634,7 +1824,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Compartments_blockContext* compartments_block();
@@ -1653,7 +1843,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Compartment_defContext* compartment_def();
@@ -1677,7 +1867,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Energy_patterns_blockContext* energy_patterns_block();
@@ -1695,7 +1885,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Energy_pattern_defContext* energy_pattern_def();
@@ -1719,7 +1909,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Population_maps_blockContext* population_maps_block();
@@ -1741,7 +1931,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Population_map_defContext* population_map_def();
@@ -1765,7 +1955,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Bng3_events_blockContext* bng3_events_block();
@@ -1794,7 +1984,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Event_defContext* event_def();
@@ -1812,7 +2002,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Event_delayContext* event_delay();
@@ -1829,7 +2019,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Event_priorityContext* event_priority();
@@ -1848,7 +2038,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Event_assignmentContext* event_assignment();
@@ -1864,7 +2054,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Boolean_literalContext* boolean_literal();
@@ -1880,7 +2070,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Actions_blockContext* actions_block();
@@ -1902,7 +2092,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Wrapped_actions_blockContext* wrapped_actions_block();
@@ -1924,7 +2114,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Begin_actions_blockContext* begin_actions_block();
@@ -1946,7 +2136,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Protocol_blockContext* protocol_block();
@@ -1966,7 +2156,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Action_commandContext* action_command();
@@ -1987,7 +2177,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Simulate_protocol_cmdContext* simulate_protocol_cmd();
@@ -2008,7 +2198,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Generate_network_cmdContext* generate_network_cmd();
@@ -2035,7 +2225,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Simulate_cmdContext* simulate_cmd();
@@ -2069,7 +2259,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Write_cmdContext* write_cmd();
@@ -2094,7 +2284,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Set_cmdContext* set_cmd();
@@ -2130,7 +2320,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Other_action_cmdContext* other_action_cmd();
@@ -2147,7 +2337,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Action_argsContext* action_args();
@@ -2165,7 +2355,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Action_arg_listContext* action_arg_list();
@@ -2182,7 +2372,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Action_argContext* action_arg();
@@ -2208,7 +2398,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Action_arg_valueContext* action_arg_value();
@@ -2224,7 +2414,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Quoted_stringContext* quoted_string();
@@ -2255,7 +2445,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Keyword_as_valueContext* keyword_as_value();
@@ -2273,7 +2463,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Nested_hash_listContext* nested_hash_list();
@@ -2292,7 +2482,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Nested_hash_itemContext* nested_hash_item();
@@ -2390,7 +2580,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Arg_nameContext* arg_name();
@@ -2408,7 +2598,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Expression_listContext* expression_list();
@@ -2423,7 +2613,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   ExpressionContext* expression();
@@ -2438,7 +2628,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Conditional_exprContext* conditional_expr();
@@ -2456,7 +2646,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Or_exprContext* or_expr();
@@ -2474,7 +2664,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Xor_exprContext* xor_expr();
@@ -2492,7 +2682,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   And_exprContext* and_expr();
@@ -2520,7 +2710,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Equality_exprContext* equality_expr();
@@ -2535,7 +2725,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Relational_exprContext* relational_expr();
@@ -2555,7 +2745,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Additive_exprContext* additive_expr();
@@ -2577,7 +2767,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Multiplicative_exprContext* multiplicative_expr();
@@ -2595,7 +2785,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Power_exprContext* power_expr();
@@ -2614,7 +2804,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Unary_exprContext* unary_expr();
@@ -2635,7 +2825,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Primary_exprContext* primary_expr();
@@ -2689,7 +2879,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Function_callContext* function_call();
@@ -2707,7 +2897,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Observable_refContext* observable_ref();
@@ -2725,7 +2915,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   LiteralContext* literal();
@@ -2741,7 +2931,7 @@ public:
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
-
+   
   };
 
   Observable_nameContext* observable_name();
