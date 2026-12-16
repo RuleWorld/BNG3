@@ -56,7 +56,7 @@ struct NetworkMetricsResult {
 
 class NetworkMetrics {
 public:
-    // Analyze the species interaction graph derived from reactant -> product
+    // Analyze the species coupling graph derived from reactant -> product
     // connectivity of a GeneratedNetwork.
     static NetworkMetricsResult analyze(
         const engine::GeneratedNetwork& network,

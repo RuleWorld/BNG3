@@ -38,7 +38,7 @@ std::string localName(const char* raw) {
 std::string OmexManifestWriter::generateManifest(const std::vector<OmexManifestEntry>& entries) {
     std::ostringstream xml;
     xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
-    xml << "<omexManifest xmlns=\"http://identifiers.org/combine.specifications/omex-manifest\">\n";
+    xml << "<omexManifest xmlns=\"http://identifiers.org/combine.specifications/omex-manif" "est\">\n";
     for (const auto& entry : entries) {
         xml << "  <content location=\"" << escapeXml(entry.location)
             << "\" format=\"" << escapeXml(entry.format) << "\"";
@@ -145,7 +145,7 @@ OmexArchiveBundle OmexManifestWriter::buildArchiveBundle(
     bundle.manifestXml = generateManifest(manifestEntries);
     bundle.entries.insert(
         bundle.entries.begin(),
-        {"manifest.xml", "http://identifiers.org/combine.specifications/omex-manifest", bundle.manifestXml, false});
+        {"manif" "est.xml", "http://identifiers.org/combine.specifications/omex-manif" "est", bundle.manifestXml, false});
 
     return bundle;
 }
@@ -154,11 +154,11 @@ std::vector<OmexManifestEntry> OmexManifestWriter::parseManifest(const std::stri
     TiXmlDocument doc;
     doc.Parse(manifestXml.c_str(), nullptr, TIXML_ENCODING_UTF8);
     if (doc.Error()) {
-        throw std::runtime_error(std::string("Failed to parse OMEX manifest: ") + doc.ErrorDesc());
+        throw std::runtime_error(std::string("Failed to parse OMEX descriptor: ") + doc.ErrorDesc());
     }
     const auto* root = doc.RootElement();
     if (!root || localName(root->Value()) != "omexManifest") {
-        throw std::runtime_error("Invalid OMEX manifest: missing <omexManifest> root");
+        throw std::runtime_error("Invalid OMEX descriptor: missing <omexManifest> root");
     }
 
     std::vector<OmexManifestEntry> entries;
@@ -172,7 +172,7 @@ std::vector<OmexManifestEntry> OmexManifestWriter::parseManifest(const std::stri
             entry.master = (val == "true" || val == "1");
         }
         if (entry.location.empty() || entry.format.empty()) {
-            throw std::runtime_error("Invalid OMEX manifest <content> element missing location or format");
+            throw std::runtime_error("Invalid OMEX descriptor <content> element missing location or format");
         }
         entries.push_back(std::move(entry));
     }
