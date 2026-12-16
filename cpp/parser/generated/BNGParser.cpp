@@ -53,123 +53,123 @@ void bngparserParserInitialize() {
 #endif
   auto staticData = std::make_unique<BNGParserStaticData>(
     std::vector<std::string>{
-      "prog", "header_block", "version_def", "substance_def", "set_option", 
-      "set_model_name", "program_block", "parameters_block", "parameter_def", 
-      "param_name", "molecule_types_block", "molecule_type_def", "molecule_def", 
-      "molecule_attributes", "component_def_list", "component_def", "keyword_as_component_name", 
-      "keyword_as_mol_name", "state_list", "state_name", "seed_species_block", 
-      "species_compartment_prefix", "seed_species_prefix", "seed_species_def", 
-      "seed_amount_annotation", "species_def", "molecule_compartment", "molecule_pattern", 
-      "scope_prefix", "pattern_bond_wildcard", "molecule_tag", "component_pattern_list", 
-      "component_pattern", "state_value", "bond_spec", "component_label", 
-      "bond_id", "observables_block", "observable_def", "observable_type", 
-      "observable_pattern_list", "observable_pattern", "reaction_rules_block", 
-      "reaction_rule_def", "label_token", "label_def", "reactant_patterns", 
-      "product_patterns", "reaction_sign", "rate_law", "rate_law_expr", 
-      "rate_law_or_expr", "rate_law_xor_expr", "rate_law_and_expr", "rate_law_eq_expr", 
-      "rate_law_add_expr", "rate_law_mul_expr", "rate_law_pow_expr", "rate_law_unary_expr", 
-      "rate_law_primary_expr", "rule_modifiers", "pattern_list", "functions_block", 
-      "function_def", "function_name", "param_list", "compartments_block", 
-      "compartment_def", "energy_patterns_block", "energy_pattern_def", 
-      "population_maps_block", "population_map_def", "bng3_events_block", 
-      "event_def", "event_delay", "event_priority", "event_assignment", 
-      "boolean_literal", "actions_block", "wrapped_actions_block", "begin_actions_block", 
-      "protocol_block", "action_command", "simulate_protocol_cmd", "generate_network_cmd", 
-      "simulate_cmd", "write_cmd", "set_cmd", "other_action_cmd", "action_args", 
-      "action_arg_list", "action_arg", "action_arg_value", "quoted_string", 
-      "keyword_as_value", "nested_hash_list", "nested_hash_item", "arg_name", 
-      "expression_list", "expression", "conditional_expr", "or_expr", "xor_expr", 
-      "and_expr", "equality_expr", "relational_expr", "additive_expr", "multiplicative_expr", 
-      "power_expr", "unary_expr", "primary_expr", "function_call", "observable_ref", 
+      "prog", "header_block", "version_def", "substance_def", "set_option",
+      "set_model_name", "program_block", "parameters_block", "parameter_def",
+      "param_name", "molecule_types_block", "molecule_type_def", "molecule_def",
+      "molecule_attributes", "component_def_list", "component_def", "keyword_as_component_name",
+      "keyword_as_mol_name", "state_list", "state_name", "seed_species_block",
+      "species_compartment_prefix", "seed_species_prefix", "seed_species_def",
+      "seed_amount_annotation", "species_def", "molecule_compartment", "molecule_pattern",
+      "scope_prefix", "pattern_bond_wildcard", "molecule_tag", "component_pattern_list",
+      "component_pattern", "state_value", "bond_spec", "component_label",
+      "bond_id", "observables_block", "observable_def", "observable_type",
+      "observable_pattern_list", "observable_pattern", "reaction_rules_block",
+      "reaction_rule_def", "label_token", "label_def", "reactant_patterns",
+      "product_patterns", "reaction_sign", "rate_law", "rate_law_expr",
+      "rate_law_or_expr", "rate_law_xor_expr", "rate_law_and_expr", "rate_law_eq_expr",
+      "rate_law_add_expr", "rate_law_mul_expr", "rate_law_pow_expr", "rate_law_unary_expr",
+      "rate_law_primary_expr", "rule_modifiers", "pattern_list", "functions_block",
+      "function_def", "function_name", "param_list", "compartments_block",
+      "compartment_def", "energy_patterns_block", "energy_pattern_def",
+      "population_maps_block", "population_map_def", "bng3_events_block",
+      "event_def", "event_delay", "event_priority", "event_assignment",
+      "boolean_literal", "actions_block", "wrapped_actions_block", "begin_actions_block",
+      "protocol_block", "action_command", "simulate_protocol_cmd", "generate_network_cmd",
+      "simulate_cmd", "write_cmd", "set_cmd", "other_action_cmd", "action_args",
+      "action_arg_list", "action_arg", "action_arg_value", "quoted_string",
+      "keyword_as_value", "nested_hash_list", "nested_hash_item", "arg_name",
+      "expression_list", "expression", "conditional_expr", "or_expr", "xor_expr",
+      "and_expr", "equality_expr", "relational_expr", "additive_expr", "multiplicative_expr",
+      "power_expr", "unary_expr", "primary_expr", "function_call", "observable_ref",
       "literal", "observable_name"
     },
     std::vector<std::string>{
-      "", "", "", "", "", "", "'begin'", "'end'", "'model'", "'parameters'", 
-      "'compartments'", "", "", "'Counter'", "'types'", "'seed'", "", "'observables'", 
-      "'functions'", "'reaction'", "", "'rules'", "'reaction_rules'", "'molecule_types'", 
-      "'groups'", "'actions'", "'population'", "'maps'", "'energy'", "'patterns'", 
-      "'molecular'", "'MatchOnce'", "'DeleteMolecules'", "'MoveConnected'", 
-      "'delay'", "'NonConsuming'", "'include_reactants'", "'include_products'", 
-      "'exclude_reactants'", "'exclude_products'", "'TotalRate'", "'version'", 
-      "'setOption'", "'setModelName'", "'substanceUnits'", "'prefix'", "'suffix'", 
-      "", "'overwrite'", "", "'max_iter'", "'max_stoich'", "'print_iter'", 
-      "'check_iso'", "'generate_hybrid_model'", "'safe'", "'execute'", "'simulate'", 
-      "'method'", "'ode'", "'ssa'", "'pla'", "'nf'", "'verbose'", "'netfile'", 
-      "'argfile'", "'continue'", "'t_start'", "'t_end'", "'n_steps'", "'n_output_steps'", 
-      "'max_sim_steps'", "'output_step_interval'", "'sample_times'", "'save_progress'", 
-      "'print_CDAT'", "'print_functions'", "'print_net'", "'print_end'", 
-      "'stop_if'", "'print_on_stop'", "'simulate_ode'", "'atol'", "'rtol'", 
-      "'steady_state'", "'sparse'", "'simulate_ssa'", "'simulate_pla'", 
-      "'pla_config'", "'pla_output'", "'simulate_nf'", "'simulate_rm'", 
-      "'param'", "'complex'", "'get_final_state'", "'gml'", "'nocslf'", 
-      "'notf'", "'binary_output'", "'utl'", "'equil'", "'parameter_scan'", 
-      "'bifurcate'", "'LinearParameterSensitivity'", "'parameter'", "'par_min'", 
-      "'par_max'", "'n_scan_pts'", "'log_scale'", "'reset_conc'", "'readFile'", 
-      "'file'", "'atomize'", "'blocks'", "'skip_actions'", "'visualize'", 
-      "'type'", "'background'", "'collapse'", "'opts'", "'writeSSC'", "'writeSSCcfg'", 
-      "'format'", "'writeFile'", "'writeModel'", "'writeXML'", "'writeNetwork'", 
-      "'writeSBML'", "'writeSBMLMulti'", "'writeMDL'", "'writeLatex'", "'include_model'", 
-      "'include_network'", "'pretty_formatting'", "'evaluate_expressions'", 
-      "'TextReaction'", "'TextSpecies'", "'writeMfile'", "'writeMexfile'", 
-      "'writeCPPfile'", "'writeCPYfile'", "'bdf'", "'max_step'", "'maxOrder'", 
-      "'stats'", "'max_num_steps'", "'max_err_test_fails'", "'max_conv_fails'", 
-      "'stiff'", "'setConcentration'", "'addConcentration'", "'saveConcentrations'", 
-      "'resetConcentrations'", "'setParameter'", "'saveParameters'", "'resetParameters'", 
-      "'setVolume'", "'simulate_psa'", "'simulate_protocol'", "'protocol'", 
-      "'poplevel'", "'mol_threshold'", "'nfsim_exec'", "'quit'", "'true'", 
-      "'false'", "'Sat'", "'MM'", "'Hill'", "'Arrhenius'", "'mratio'", "'TFUN'", 
-      "'FunctionProduct'", "'priority'", "'if'", "'exp'", "'ln'", "'log10'", 
-      "'log2'", "'sqrt'", "'rint'", "'abs'", "'sin'", "'cos'", "'tan'", 
-      "'asin'", "'acos'", "'atan'", "'sinh'", "'cosh'", "'tanh'", "'asinh'", 
-      "'acosh'", "'atanh'", "'_pi'", "'_e'", "'min'", "'max'", "'sum'", 
-      "'avg'", "'time'", "", "", "", "", "", "';'", "':'", "'['", "']'", 
-      "'{'", "'}'", "','", "'.'", "'('", "')'", "'->'", "'<->'", "'$'", 
-      "'~'", "'@'", "'>='", "'>'", "'<='", "'<'", "'=>'", "'=='", "", "'='", 
-      "'&&'", "'||'", "'^^'", "'/'", "'*'", "'-'", "'+'", "", "", "'%'", 
+      "", "", "", "", "", "", "'begin'", "'end'", "'model'", "'parameters'",
+      "'compartments'", "", "", "'Counter'", "'types'", "'seed'", "", "'observables'",
+      "'functions'", "'reaction'", "", "'rules'", "'reaction_rules'", "'molecule_types'",
+      "'groups'", "'actions'", "'population'", "'maps'", "'energy'", "'patterns'",
+      "'molecular'", "'MatchOnce'", "'DeleteMolecules'", "'MoveConnected'",
+      "'delay'", "'NonConsuming'", "'include_reactants'", "'include_products'",
+      "'exclude_reactants'", "'exclude_products'", "'TotalRate'", "'version'",
+      "'setOption'", "'setModelName'", "'substanceUnits'", "'prefix'", "'suffix'",
+      "", "'overwrite'", "", "'max_iter'", "'max_stoich'", "'print_iter'",
+      "'check_iso'", "'generate_hybrid_model'", "'safe'", "'execute'", "'simulate'",
+      "'method'", "'ode'", "'ssa'", "'pla'", "'nf'", "'verbose'", "'netfile'",
+      "'argfile'", "'continue'", "'t_start'", "'t_end'", "'n_steps'", "'n_output_steps'",
+      "'max_sim_steps'", "'output_step_interval'", "'sample_times'", "'save_progress'",
+      "'print_CDAT'", "'print_functions'", "'print_net'", "'print_end'",
+      "'stop_if'", "'print_on_stop'", "'simulate_ode'", "'atol'", "'rtol'",
+      "'steady_state'", "'sparse'", "'simulate_ssa'", "'simulate_pla'",
+      "'pla_config'", "'pla_output'", "'simulate_nf'", "'simulate_rm'",
+      "'param'", "'complex'", "'get_final_state'", "'gml'", "'nocslf'",
+      "'notf'", "'binary_output'", "'utl'", "'equil'", "'parameter_scan'",
+      "'bifurcate'", "'LinearParameterSensitivity'", "'parameter'", "'par_min'",
+      "'par_max'", "'n_scan_pts'", "'log_scale'", "'reset_conc'", "'readFile'",
+      "'file'", "'atomize'", "'blocks'", "'skip_actions'", "'visualize'",
+      "'type'", "'background'", "'collapse'", "'opts'", "'writeSSC'", "'writeSSCcfg'",
+      "'format'", "'writeFile'", "'writeModel'", "'writeXML'", "'writeNetwork'",
+      "'writeSBML'", "'writeSBMLMulti'", "'writeMDL'", "'writeLatex'", "'include_model'",
+      "'include_network'", "'pretty_formatting'", "'evaluate_expressions'",
+      "'TextReaction'", "'TextSpecies'", "'writeMfile'", "'writeMexfile'",
+      "'writeCPPfile'", "'writeCPYfile'", "'bdf'", "'max_step'", "'maxOrder'",
+      "'stats'", "'max_num_steps'", "'max_err_test_fails'", "'max_conv_fails'",
+      "'stiff'", "'setConcentration'", "'addConcentration'", "'saveConcentrations'",
+      "'resetConcentrations'", "'setParameter'", "'saveParameters'", "'resetParameters'",
+      "'setVolume'", "'simulate_psa'", "'simulate_protocol'", "'protocol'",
+      "'poplevel'", "'mol_threshold'", "'nfsim_exec'", "'quit'", "'true'",
+      "'false'", "'Sat'", "'MM'", "'Hill'", "'Arrhenius'", "'mratio'", "'TFUN'",
+      "'FunctionProduct'", "'priority'", "'if'", "'exp'", "'ln'", "'log10'",
+      "'log2'", "'sqrt'", "'rint'", "'abs'", "'sin'", "'cos'", "'tan'",
+      "'asin'", "'acos'", "'atan'", "'sinh'", "'cosh'", "'tanh'", "'asinh'",
+      "'acosh'", "'atanh'", "'_pi'", "'_e'", "'min'", "'max'", "'sum'",
+      "'avg'", "'time'", "", "", "", "", "", "';'", "':'", "'['", "']'",
+      "'{'", "'}'", "','", "'.'", "'('", "')'", "'->'", "'<->'", "'$'",
+      "'~'", "'@'", "'>='", "'>'", "'<='", "'<'", "'=>'", "'=='", "", "'='",
+      "'&&'", "'||'", "'^^'", "'/'", "'*'", "'-'", "'+'", "", "", "'%'",
       "'|'", "'\\u003F'", "'!'", "'&'"
     },
     std::vector<std::string>{
-      "", "LINE_COMMENT", "LB", "WS", "SEPARATOR_LINE", "MINUS_SEPARATOR_LINE", 
-      "BEGIN", "END", "MODEL", "PARAMETERS", "COMPARTMENTS", "MOLECULE", 
-      "MOLECULES", "COUNTER", "TYPES", "SEED", "SPECIES", "OBSERVABLES", 
-      "FUNCTIONS", "REACTION", "REACTIONS", "RULES", "REACTION_RULES", "MOLECULE_TYPES", 
-      "GROUPS", "ACTIONS", "POPULATION", "MAPS", "ENERGY", "PATTERNS", "MOLECULAR", 
-      "MATCHONCE", "DELETEMOLECULES", "MOVECONNECTED", "DELAY", "NONCONSUMING", 
-      "INCLUDE_REACTANTS", "INCLUDE_PRODUCTS", "EXCLUDE_REACTANTS", "EXCLUDE_PRODUCTS", 
-      "TOTALRATE", "VERSION", "SET_OPTION", "SET_MODEL_NAME", "SUBSTANCEUNITS", 
-      "PREFIX", "SUFFIX", "GENERATENETWORK", "OVERWRITE", "MAX_AGG", "MAX_ITER", 
-      "MAX_STOICH", "PRINT_ITER", "CHECK_ISO", "GENERATEHYBRIDMODEL", "SAFE", 
-      "EXECUTE", "SIMULATE", "METHOD", "ODE", "SSA", "PLA", "NF", "VERBOSE", 
-      "NETFILE", "ARGFILE", "CONTINUE", "T_START", "T_END", "N_STEPS", "N_OUTPUT_STEPS", 
-      "MAX_SIM_STEPS", "OUTPUT_STEP_INTERVAL", "SAMPLE_TIMES", "SAVE_PROGRESS", 
-      "PRINT_CDAT", "PRINT_FUNCTIONS", "PRINT_NET", "PRINT_END", "STOP_IF", 
-      "PRINT_ON_STOP", "SIMULATE_ODE", "ATOL", "RTOL", "STEADY_STATE", "SPARSE", 
-      "SIMULATE_SSA", "SIMULATE_PLA", "PLA_CONFIG", "PLA_OUTPUT", "SIMULATE_NF", 
-      "SIMULATE_RM", "PARAM", "COMPLEX", "GET_FINAL_STATE", "GML", "NOCSLF", 
-      "NOTF", "BINARY_OUTPUT", "UTL", "EQUIL", "PARAMETER_SCAN", "BIFURCATE", 
-      "LINEAR_PARAMETER_SENSITIVITY", "PARAMETER", "PAR_MIN", "PAR_MAX", 
-      "N_SCAN_PTS", "LOG_SCALE", "RESET_CONC", "READFILE", "FILE", "ATOMIZE", 
-      "BLOCKS", "SKIPACTIONS", "VISUALIZE", "TYPE", "BACKGROUND", "COLLAPSE", 
-      "OPTS", "WRITESSC", "WRITESSCCFG", "FORMAT", "WRITEFILE", "WRITEMODEL", 
-      "WRITEXML", "WRITENETWORK", "WRITESBML", "WRITESBMLMULTI", "WRITEMDL", 
-      "WRITELATEX", "INCLUDE_MODEL", "INCLUDE_NETWORK", "PRETTY_FORMATTING", 
-      "EVALUATE_EXPRESSIONS", "TEXTREACTION", "TEXTSPECIES", "WRITEMFILE", 
-      "WRITEMEXFILE", "WRITECPPFILE", "WRITECPYFILE", "BDF", "MAX_STEP", 
-      "MAXORDER", "STATS", "MAX_NUM_STEPS", "MAX_ERR_TEST_FAILS", "MAX_CONV_FAILS", 
-      "STIFF", "SETCONCENTRATION", "ADDCONCENTRATION", "SAVECONCENTRATIONS", 
-      "RESETCONCENTRATIONS", "SETPARAMETER", "SAVEPARAMETERS", "RESETPARAMETERS", 
-      "SETVOLUME", "SIMULATE_PSA", "SIMULATE_PROTOCOL", "PROTOCOL", "POPLEVEL", 
-      "MOL_THRESHOLD", "NFSIM_EXEC", "QUIT", "TRUE", "FALSE", "SAT", "MM", 
-      "HILL", "ARRHENIUS", "MRATIO", "TFUN", "FUNCTIONPRODUCT", "PRIORITY", 
-      "IF", "EXP", "LN", "LOG10", "LOG2", "SQRT", "RINT", "ABS", "SIN", 
-      "COS", "TAN", "ASIN", "ACOS", "ATAN", "SINH", "COSH", "TANH", "ASINH", 
-      "ACOSH", "ATANH", "PI", "EULERIAN", "MIN", "MAX", "SUM", "AVG", "TIME", 
-      "FLOAT", "INT", "STRING", "QUOTED_STRING", "SINGLE_QUOTED_STRING", 
-      "SEMI", "COLON", "LSBRACKET", "RSBRACKET", "LBRACKET", "RBRACKET", 
-      "COMMA", "DOT", "LPAREN", "RPAREN", "UNI_REACTION_SIGN", "BI_REACTION_SIGN", 
-      "DOLLAR", "TILDE", "AT", "GTE", "GT", "LTE", "LT", "ASSIGNS", "EQUALS", 
-      "NOT_EQUALS", "BECOMES", "LOGICAL_AND", "LOGICAL_OR", "LOGICAL_XOR", 
-      "DIV", "TIMES", "MINUS", "PLUS", "POWER", "MOLECULE_TAG_TOKEN", "MOD", 
+      "", "LINE_COMMENT", "LB", "WS", "SEPARATOR_LINE", "MINUS_SEPARATOR_LINE",
+      "BEGIN", "END", "MODEL", "PARAMETERS", "COMPARTMENTS", "MOLECULE",
+      "MOLECULES", "COUNTER", "TYPES", "SEED", "SPECIES", "OBSERVABLES",
+      "FUNCTIONS", "REACTION", "REACTIONS", "RULES", "REACTION_RULES", "MOLECULE_TYPES",
+      "GROUPS", "ACTIONS", "POPULATION", "MAPS", "ENERGY", "PATTERNS", "MOLECULAR",
+      "MATCHONCE", "DELETEMOLECULES", "MOVECONNECTED", "DELAY", "NONCONSUMING",
+      "INCLUDE_REACTANTS", "INCLUDE_PRODUCTS", "EXCLUDE_REACTANTS", "EXCLUDE_PRODUCTS",
+      "TOTALRATE", "VERSION", "SET_OPTION", "SET_MODEL_NAME", "SUBSTANCEUNITS",
+      "PREFIX", "SUFFIX", "GENERATENETWORK", "OVERWRITE", "MAX_AGG", "MAX_ITER",
+      "MAX_STOICH", "PRINT_ITER", "CHECK_ISO", "GENERATEHYBRIDMODEL", "SAFE",
+      "EXECUTE", "SIMULATE", "METHOD", "ODE", "SSA", "PLA", "NF", "VERBOSE",
+      "NETFILE", "ARGFILE", "CONTINUE", "T_START", "T_END", "N_STEPS", "N_OUTPUT_STEPS",
+      "MAX_SIM_STEPS", "OUTPUT_STEP_INTERVAL", "SAMPLE_TIMES", "SAVE_PROGRESS",
+      "PRINT_CDAT", "PRINT_FUNCTIONS", "PRINT_NET", "PRINT_END", "STOP_IF",
+      "PRINT_ON_STOP", "SIMULATE_ODE", "ATOL", "RTOL", "STEADY_STATE", "SPARSE",
+      "SIMULATE_SSA", "SIMULATE_PLA", "PLA_CONFIG", "PLA_OUTPUT", "SIMULATE_NF",
+      "SIMULATE_RM", "PARAM", "COMPLEX", "GET_FINAL_STATE", "GML", "NOCSLF",
+      "NOTF", "BINARY_OUTPUT", "UTL", "EQUIL", "PARAMETER_SCAN", "BIFURCATE",
+      "LINEAR_PARAMETER_SENSITIVITY", "PARAMETER", "PAR_MIN", "PAR_MAX",
+      "N_SCAN_PTS", "LOG_SCALE", "RESET_CONC", "READFILE", "FILE", "ATOMIZE",
+      "BLOCKS", "SKIPACTIONS", "VISUALIZE", "TYPE", "BACKGROUND", "COLLAPSE",
+      "OPTS", "WRITESSC", "WRITESSCCFG", "FORMAT", "WRITEFILE", "WRITEMODEL",
+      "WRITEXML", "WRITENETWORK", "WRITESBML", "WRITESBMLMULTI", "WRITEMDL",
+      "WRITELATEX", "INCLUDE_MODEL", "INCLUDE_NETWORK", "PRETTY_FORMATTING",
+      "EVALUATE_EXPRESSIONS", "TEXTREACTION", "TEXTSPECIES", "WRITEMFILE",
+      "WRITEMEXFILE", "WRITECPPFILE", "WRITECPYFILE", "BDF", "MAX_STEP",
+      "MAXORDER", "STATS", "MAX_NUM_STEPS", "MAX_ERR_TEST_FAILS", "MAX_CONV_FAILS",
+      "STIFF", "SETCONCENTRATION", "ADDCONCENTRATION", "SAVECONCENTRATIONS",
+      "RESETCONCENTRATIONS", "SETPARAMETER", "SAVEPARAMETERS", "RESETPARAMETERS",
+      "SETVOLUME", "SIMULATE_PSA", "SIMULATE_PROTOCOL", "PROTOCOL", "POPLEVEL",
+      "MOL_THRESHOLD", "NFSIM_EXEC", "QUIT", "TRUE", "FALSE", "SAT", "MM",
+      "HILL", "ARRHENIUS", "MRATIO", "TFUN", "FUNCTIONPRODUCT", "PRIORITY",
+      "IF", "EXP", "LN", "LOG10", "LOG2", "SQRT", "RINT", "ABS", "SIN",
+      "COS", "TAN", "ASIN", "ACOS", "ATAN", "SINH", "COSH", "TANH", "ASINH",
+      "ACOSH", "ATANH", "PI", "EULERIAN", "MIN", "MAX", "SUM", "AVG", "TIME",
+      "FLOAT", "INT", "STRING", "QUOTED_STRING", "SINGLE_QUOTED_STRING",
+      "SEMI", "COLON", "LSBRACKET", "RSBRACKET", "LBRACKET", "RBRACKET",
+      "COMMA", "DOT", "LPAREN", "RPAREN", "UNI_REACTION_SIGN", "BI_REACTION_SIGN",
+      "DOLLAR", "TILDE", "AT", "GTE", "GT", "LTE", "LT", "ASSIGNS", "EQUALS",
+      "NOT_EQUALS", "BECOMES", "LOGICAL_AND", "LOGICAL_OR", "LOGICAL_XOR",
+      "DIV", "TIMES", "MINUS", "PLUS", "POWER", "MOLECULE_TAG_TOKEN", "MOD",
       "PIPE", "QMARK", "EMARK", "AMPERSAND", "VERSION_NUMBER", "ULB"
     }
   );
@@ -818,7 +818,7 @@ void bngparserParserInitialize() {
 
   const size_t count = staticData->atn->getNumberOfDecisions();
   staticData->decisionToDFA.reserve(count);
-  for (size_t i = 0; i < count; i++) { 
+  for (size_t i = 0; i < count; i++) {
     staticData->decisionToDFA.emplace_back(staticData->atn->getDecisionState(i), i);
   }
   bngparserParserStaticData = std::move(staticData);
@@ -1039,7 +1039,7 @@ BNGParser::ProgContext* BNGParser::prog() {
 
         default:
           throw NoViableAltException(this);
-        } 
+        }
       }
       setState(242);
       _errHandler->sync(this);
@@ -1053,7 +1053,7 @@ BNGParser::ProgContext* BNGParser::prog() {
       match(BNGParser::BEGIN);
       setState(244);
       match(BNGParser::MODEL);
-      setState(246); 
+      setState(246);
       _errHandler->sync(this);
       alt = 1;
       do {
@@ -1067,7 +1067,7 @@ BNGParser::ProgContext* BNGParser::prog() {
         default:
           throw NoViableAltException(this);
         }
-        setState(248); 
+        setState(248);
         _errHandler->sync(this);
         alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 3, _ctx);
       } while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER);
@@ -1077,7 +1077,7 @@ BNGParser::ProgContext* BNGParser::prog() {
       while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
         if (alt == 1) {
           setState(250);
-          program_block(); 
+          program_block();
         }
         setState(255);
         _errHandler->sync(this);
@@ -1113,7 +1113,7 @@ BNGParser::ProgContext* BNGParser::prog() {
       while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
         if (alt == 1) {
           setState(266);
-          program_block(); 
+          program_block();
         }
         setState(271);
         _errHandler->sync(this);
@@ -1189,7 +1189,7 @@ BNGParser::ProgContext* BNGParser::prog() {
     }
     setState(278);
     match(BNGParser::EOF);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -1293,7 +1293,7 @@ BNGParser::Header_blockContext* BNGParser::header_block() {
     default:
       throw NoViableAltException(this);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -1393,17 +1393,17 @@ BNGParser::Version_defContext* BNGParser::version_def() {
       setState(290);
       match(BNGParser::SEMI);
     }
-    setState(294); 
+    setState(294);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(293);
       match(BNGParser::LB);
-      setState(296); 
+      setState(296);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -1503,17 +1503,17 @@ BNGParser::Substance_defContext* BNGParser::substance_def() {
       setState(302);
       match(BNGParser::SEMI);
     }
-    setState(306); 
+    setState(306);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(305);
       match(BNGParser::LB);
-      setState(308); 
+      setState(308);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -1654,7 +1654,7 @@ BNGParser::Set_optionContext* BNGParser::set_option() {
       setState(326);
       match(BNGParser::SEMI);
     }
-    setState(330); 
+    setState(330);
     _errHandler->sync(this);
     alt = 1;
     do {
@@ -1668,11 +1668,11 @@ BNGParser::Set_optionContext* BNGParser::set_option() {
       default:
         throw NoViableAltException(this);
       }
-      setState(332); 
+      setState(332);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 17, _ctx);
     } while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -1772,17 +1772,17 @@ BNGParser::Set_model_nameContext* BNGParser::set_model_name() {
       setState(338);
       match(BNGParser::SEMI);
     }
-    setState(342); 
+    setState(342);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(341);
       match(BNGParser::LB);
-      setState(344); 
+      setState(344);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -1996,7 +1996,7 @@ BNGParser::Program_blockContext* BNGParser::program_block() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -2089,13 +2089,13 @@ BNGParser::Parameters_blockContext* BNGParser::parameters_block() {
     match(BNGParser::BEGIN);
     setState(363);
     match(BNGParser::PARAMETERS);
-    setState(365); 
+    setState(365);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(364);
       match(BNGParser::LB);
-      setState(367); 
+      setState(367);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -2108,13 +2108,13 @@ BNGParser::Parameters_blockContext* BNGParser::parameters_block() {
       ((1ULL << (_la - 143)) & 1873497446060785727) != 0)) {
       setState(369);
       parameter_def();
-      setState(371); 
+      setState(371);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(370);
         match(BNGParser::LB);
-        setState(373); 
+        setState(373);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -2132,13 +2132,13 @@ BNGParser::Parameters_blockContext* BNGParser::parameters_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(382);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(387);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 24, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -2263,7 +2263,7 @@ BNGParser::Parameter_defContext* BNGParser::parameter_def() {
       setState(400);
       expression();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -2345,7 +2345,7 @@ BNGParser::Param_nameContext* BNGParser::param_name() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -2460,13 +2460,13 @@ BNGParser::Molecule_types_blockContext* BNGParser::molecule_types_block() {
       match(BNGParser::MOLECULE);
       setState(409);
       match(BNGParser::TYPES);
-      setState(411); 
+      setState(411);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(410);
         match(BNGParser::LB);
-        setState(413); 
+        setState(413);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -2479,13 +2479,13 @@ BNGParser::Molecule_types_blockContext* BNGParser::molecule_types_block() {
       || _la == BNGParser::STRING) {
         setState(415);
         molecule_type_def();
-        setState(417); 
+        setState(417);
         _errHandler->sync(this);
         _la = _input->LA(1);
         do {
           setState(416);
           match(BNGParser::LB);
-          setState(419); 
+          setState(419);
           _errHandler->sync(this);
           _la = _input->LA(1);
         } while (_la == BNGParser::LB);
@@ -2505,7 +2505,7 @@ BNGParser::Molecule_types_blockContext* BNGParser::molecule_types_block() {
       while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
         if (alt == 1) {
           setState(429);
-          match(BNGParser::LB); 
+          match(BNGParser::LB);
         }
         setState(434);
         _errHandler->sync(this);
@@ -2520,13 +2520,13 @@ BNGParser::Molecule_types_blockContext* BNGParser::molecule_types_block() {
       match(BNGParser::BEGIN);
       setState(436);
       match(BNGParser::MOLECULE_TYPES);
-      setState(438); 
+      setState(438);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(437);
         match(BNGParser::LB);
-        setState(440); 
+        setState(440);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -2539,13 +2539,13 @@ BNGParser::Molecule_types_blockContext* BNGParser::molecule_types_block() {
       || _la == BNGParser::STRING) {
         setState(442);
         molecule_type_def();
-        setState(444); 
+        setState(444);
         _errHandler->sync(this);
         _la = _input->LA(1);
         do {
           setState(443);
           match(BNGParser::LB);
-          setState(446); 
+          setState(446);
           _errHandler->sync(this);
           _la = _input->LA(1);
         } while (_la == BNGParser::LB);
@@ -2563,7 +2563,7 @@ BNGParser::Molecule_types_blockContext* BNGParser::molecule_types_block() {
       while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
         if (alt == 1) {
           setState(455);
-          match(BNGParser::LB); 
+          match(BNGParser::LB);
         }
         setState(460);
         _errHandler->sync(this);
@@ -2575,7 +2575,7 @@ BNGParser::Molecule_types_blockContext* BNGParser::molecule_types_block() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -2672,7 +2672,7 @@ BNGParser::Molecule_type_defContext* BNGParser::molecule_type_def() {
       setState(468);
       match(BNGParser::POPULATION);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -2820,7 +2820,7 @@ BNGParser::Molecule_defContext* BNGParser::molecule_def() {
       setState(482);
       molecule_attributes();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -2903,7 +2903,7 @@ BNGParser::Molecule_attributesContext* BNGParser::molecule_attributes() {
     }
     setState(489);
     match(BNGParser::RBRACKET);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -3009,7 +3009,7 @@ BNGParser::Component_def_listContext* BNGParser::component_def_list() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -3313,7 +3313,7 @@ BNGParser::Component_defContext* BNGParser::component_def() {
       setState(509);
       state_list();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -4162,7 +4162,7 @@ BNGParser::Keyword_as_component_nameContext* BNGParser::keyword_as_component_nam
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -4308,7 +4308,7 @@ BNGParser::Keyword_as_mol_nameContext* BNGParser::keyword_as_mol_name() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -4394,7 +4394,7 @@ BNGParser::State_listContext* BNGParser::state_list() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -4899,7 +4899,7 @@ BNGParser::State_nameContext* BNGParser::state_name() {
     default:
       throw NoViableAltException(this);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -5018,13 +5018,13 @@ BNGParser::Seed_species_blockContext* BNGParser::seed_species_block() {
     default:
       throw NoViableAltException(this);
     }
-    setState(540); 
+    setState(540);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(539);
       match(BNGParser::LB);
-      setState(542); 
+      setState(542);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -5034,25 +5034,25 @@ BNGParser::Seed_species_blockContext* BNGParser::seed_species_block() {
     while ((((_la & ~ 0x3fULL) == 0) &&
       ((1ULL << _la) & 52432977664) != 0) || ((((_la - 173) & ~ 0x3fULL) == 0) &&
       ((1ULL << (_la - 173)) & 175923471056897) != 0) || _la == BNGParser::MOLECULE_TAG_TOKEN) {
-      setState(545); 
+      setState(545);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(544);
         seed_species_def();
-        setState(547); 
+        setState(547);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while ((((_la & ~ 0x3fULL) == 0) &&
         ((1ULL << _la) & 52432977664) != 0) || ((((_la - 173) & ~ 0x3fULL) == 0) &&
         ((1ULL << (_la - 173)) & 175923471056897) != 0) || _la == BNGParser::MOLECULE_TAG_TOKEN);
-      setState(550); 
+      setState(550);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(549);
         match(BNGParser::LB);
-        setState(552); 
+        setState(552);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -5088,13 +5088,13 @@ BNGParser::Seed_species_blockContext* BNGParser::seed_species_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(565);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(570);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 60, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -5180,7 +5180,7 @@ BNGParser::Species_compartment_prefixContext* BNGParser::species_compartment_pre
       setState(574);
       match(BNGParser::COLON);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -5284,7 +5284,7 @@ BNGParser::Seed_species_prefixContext* BNGParser::seed_species_prefix() {
     default:
       throw NoViableAltException(this);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -5427,7 +5427,7 @@ BNGParser::Seed_species_defContext* BNGParser::seed_species_def() {
       setState(601);
       seed_amount_annotation();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -5511,13 +5511,13 @@ BNGParser::Seed_amount_annotationContext* BNGParser::seed_amount_annotation() {
         else {
           _errHandler->reportMatch(this);
           consume();
-        } 
+        }
       }
       setState(610);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 70, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -5672,7 +5672,7 @@ BNGParser::Species_defContext* BNGParser::species_def() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -5739,7 +5739,7 @@ BNGParser::Molecule_compartmentContext* BNGParser::molecule_compartment() {
     match(BNGParser::AT);
     setState(633);
     match(BNGParser::STRING);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -5972,7 +5972,7 @@ BNGParser::Molecule_patternContext* BNGParser::molecule_pattern() {
       setState(661);
       molecule_attributes();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -6052,7 +6052,7 @@ BNGParser::Scope_prefixContext* BNGParser::scope_prefix() {
       setState(666);
       match(BNGParser::COLON);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -6142,7 +6142,7 @@ BNGParser::Pattern_bond_wildcardContext* BNGParser::pattern_bond_wildcard() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -6203,7 +6203,7 @@ BNGParser::Molecule_tagContext* BNGParser::molecule_tag() {
     enterOuterAlt(_localctx, 1);
     setState(675);
     match(BNGParser::MOLECULE_TAG_TOKEN);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -6309,7 +6309,7 @@ BNGParser::Component_pattern_listContext* BNGParser::component_pattern_list() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -6676,7 +6676,7 @@ BNGParser::Component_patternContext* BNGParser::component_pattern() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -7195,7 +7195,7 @@ BNGParser::State_valueContext* BNGParser::state_value() {
     default:
       throw NoViableAltException(this);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -7309,7 +7309,7 @@ BNGParser::Bond_specContext* BNGParser::bond_spec() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -7370,7 +7370,7 @@ BNGParser::Component_labelContext* BNGParser::component_label() {
     enterOuterAlt(_localctx, 1);
     setState(723);
     match(BNGParser::MOLECULE_TAG_TOKEN);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -7657,7 +7657,7 @@ BNGParser::Bond_idContext* BNGParser::bond_id() {
     default:
       throw NoViableAltException(this);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -7750,13 +7750,13 @@ BNGParser::Observables_blockContext* BNGParser::observables_block() {
     match(BNGParser::BEGIN);
     setState(731);
     match(BNGParser::OBSERVABLES);
-    setState(733); 
+    setState(733);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(732);
       match(BNGParser::LB);
-      setState(735); 
+      setState(735);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -7769,13 +7769,13 @@ BNGParser::Observables_blockContext* BNGParser::observables_block() {
     || _la == BNGParser::STRING) {
       setState(737);
       observable_def();
-      setState(739); 
+      setState(739);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(738);
         match(BNGParser::LB);
-        setState(741); 
+        setState(741);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -7793,13 +7793,13 @@ BNGParser::Observables_blockContext* BNGParser::observables_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(750);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(755);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 100, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -7906,7 +7906,7 @@ BNGParser::Observable_defContext* BNGParser::observable_def() {
     observable_name();
     setState(764);
     observable_pattern_list();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -7988,7 +7988,7 @@ BNGParser::Observable_typeContext* BNGParser::observable_type() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -8082,7 +8082,7 @@ BNGParser::Observable_pattern_listContext* BNGParser::observable_pattern_list() 
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -8242,7 +8242,7 @@ BNGParser::Observable_patternContext* BNGParser::observable_pattern() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -8365,13 +8365,13 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
       match(BNGParser::REACTION);
       setState(795);
       match(BNGParser::RULES);
-      setState(797); 
+      setState(797);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(796);
         match(BNGParser::LB);
-        setState(799); 
+        setState(799);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -8383,13 +8383,13 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
         ((1ULL << (_la - 173)) & 140882980372481) != 0) || _la == BNGParser::MOLECULE_TAG_TOKEN) {
         setState(801);
         reaction_rule_def();
-        setState(803); 
+        setState(803);
         _errHandler->sync(this);
         _la = _input->LA(1);
         do {
           setState(802);
           match(BNGParser::LB);
-          setState(805); 
+          setState(805);
           _errHandler->sync(this);
           _la = _input->LA(1);
         } while (_la == BNGParser::LB);
@@ -8409,7 +8409,7 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
       while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
         if (alt == 1) {
           setState(815);
-          match(BNGParser::LB); 
+          match(BNGParser::LB);
         }
         setState(820);
         _errHandler->sync(this);
@@ -8424,13 +8424,13 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
       match(BNGParser::BEGIN);
       setState(822);
       match(BNGParser::REACTION_RULES);
-      setState(824); 
+      setState(824);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(823);
         match(BNGParser::LB);
-        setState(826); 
+        setState(826);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -8442,13 +8442,13 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
         ((1ULL << (_la - 173)) & 140882980372481) != 0) || _la == BNGParser::MOLECULE_TAG_TOKEN) {
         setState(828);
         reaction_rule_def();
-        setState(830); 
+        setState(830);
         _errHandler->sync(this);
         _la = _input->LA(1);
         do {
           setState(829);
           match(BNGParser::LB);
-          setState(832); 
+          setState(832);
           _errHandler->sync(this);
           _la = _input->LA(1);
         } while (_la == BNGParser::LB);
@@ -8466,7 +8466,7 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
       while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
         if (alt == 1) {
           setState(841);
-          match(BNGParser::LB); 
+          match(BNGParser::LB);
         }
         setState(846);
         _errHandler->sync(this);
@@ -8481,13 +8481,13 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
       match(BNGParser::BEGIN);
       setState(848);
       match(BNGParser::REACTIONS);
-      setState(850); 
+      setState(850);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(849);
         match(BNGParser::LB);
-        setState(852); 
+        setState(852);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -8499,13 +8499,13 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
         ((1ULL << (_la - 173)) & 140882980372481) != 0) || _la == BNGParser::MOLECULE_TAG_TOKEN) {
         setState(854);
         reaction_rule_def();
-        setState(856); 
+        setState(856);
         _errHandler->sync(this);
         _la = _input->LA(1);
         do {
           setState(855);
           match(BNGParser::LB);
-          setState(858); 
+          setState(858);
           _errHandler->sync(this);
           _la = _input->LA(1);
         } while (_la == BNGParser::LB);
@@ -8523,7 +8523,7 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
       while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
         if (alt == 1) {
           setState(867);
-          match(BNGParser::LB); 
+          match(BNGParser::LB);
         }
         setState(872);
         _errHandler->sync(this);
@@ -8535,7 +8535,7 @@ BNGParser::Reaction_rules_blockContext* BNGParser::reaction_rules_block() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -8700,7 +8700,7 @@ BNGParser::Reaction_rule_defContext* BNGParser::reaction_rule_def() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -8931,7 +8931,7 @@ BNGParser::Label_tokenContext* BNGParser::label_token() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -9056,7 +9056,7 @@ BNGParser::Label_defContext* BNGParser::label_def() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -9226,7 +9226,7 @@ BNGParser::Reactant_patternsContext* BNGParser::reactant_patterns() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -9392,13 +9392,13 @@ BNGParser::Product_patternsContext* BNGParser::product_patterns() {
 
         default:
           throw NoViableAltException(this);
-        } 
+        }
       }
       setState(943);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 132, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -9473,7 +9473,7 @@ BNGParser::Reaction_signContext* BNGParser::reaction_sign() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -9553,7 +9553,7 @@ BNGParser::Rate_lawContext* BNGParser::rate_law() {
       setState(948);
       rate_law_expr();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -9614,7 +9614,7 @@ BNGParser::Rate_law_exprContext* BNGParser::rate_law_expr() {
     enterOuterAlt(_localctx, 1);
     setState(951);
     rate_law_or_expr();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -9700,7 +9700,7 @@ BNGParser::Rate_law_or_exprContext* BNGParser::rate_law_or_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -9786,7 +9786,7 @@ BNGParser::Rate_law_xor_exprContext* BNGParser::rate_law_xor_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -9872,7 +9872,7 @@ BNGParser::Rate_law_and_exprContext* BNGParser::rate_law_and_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -10007,7 +10007,7 @@ BNGParser::Rate_law_eq_exprContext* BNGParser::rate_law_eq_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -10112,7 +10112,7 @@ BNGParser::Rate_law_add_exprContext* BNGParser::rate_law_add_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -10217,7 +10217,7 @@ BNGParser::Rate_law_mul_exprContext* BNGParser::rate_law_mul_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -10303,7 +10303,7 @@ BNGParser::Rate_law_pow_exprContext* BNGParser::rate_law_pow_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -10398,7 +10398,7 @@ BNGParser::Rate_law_unary_exprContext* BNGParser::rate_law_unary_expr() {
     }
     setState(1012);
     rate_law_primary_expr();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -10525,7 +10525,7 @@ BNGParser::Rate_law_primary_exprContext* BNGParser::rate_law_primary_expr() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -10782,7 +10782,7 @@ BNGParser::Rule_modifiersContext* BNGParser::rule_modifiers() {
     default:
       throw NoViableAltException(this);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -10868,7 +10868,7 @@ BNGParser::Pattern_listContext* BNGParser::pattern_list() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -10961,13 +10961,13 @@ BNGParser::Functions_blockContext* BNGParser::functions_block() {
     match(BNGParser::BEGIN);
     setState(1074);
     match(BNGParser::FUNCTIONS);
-    setState(1076); 
+    setState(1076);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1075);
       match(BNGParser::LB);
-      setState(1078); 
+      setState(1078);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -10980,13 +10980,13 @@ BNGParser::Functions_blockContext* BNGParser::functions_block() {
       ((1ULL << (_la - 143)) & 1297036693757362239) != 0)) {
       setState(1080);
       function_def();
-      setState(1082); 
+      setState(1082);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(1081);
         match(BNGParser::LB);
-        setState(1084); 
+        setState(1084);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -11004,13 +11004,13 @@ BNGParser::Functions_blockContext* BNGParser::functions_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(1093);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(1098);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 148, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -11148,7 +11148,7 @@ BNGParser::Function_defContext* BNGParser::function_def() {
     }
     setState(1114);
     expression();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -11209,7 +11209,7 @@ BNGParser::Function_nameContext* BNGParser::function_name() {
     enterOuterAlt(_localctx, 1);
     setState(1116);
     arg_name();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -11295,7 +11295,7 @@ BNGParser::Param_listContext* BNGParser::param_list() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -11388,13 +11388,13 @@ BNGParser::Compartments_blockContext* BNGParser::compartments_block() {
     match(BNGParser::BEGIN);
     setState(1127);
     match(BNGParser::COMPARTMENTS);
-    setState(1129); 
+    setState(1129);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1128);
       match(BNGParser::LB);
-      setState(1131); 
+      setState(1131);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -11404,13 +11404,13 @@ BNGParser::Compartments_blockContext* BNGParser::compartments_block() {
     while (_la == BNGParser::STRING) {
       setState(1133);
       compartment_def();
-      setState(1135); 
+      setState(1135);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(1134);
         match(BNGParser::LB);
-        setState(1137); 
+        setState(1137);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -11428,13 +11428,13 @@ BNGParser::Compartments_blockContext* BNGParser::compartments_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(1146);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(1151);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 157, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -11539,7 +11539,7 @@ BNGParser::Compartment_defContext* BNGParser::compartment_def() {
       setState(1159);
       match(BNGParser::STRING);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -11642,13 +11642,13 @@ BNGParser::Energy_patterns_blockContext* BNGParser::energy_patterns_block() {
     match(BNGParser::ENERGY);
     setState(1164);
     match(BNGParser::PATTERNS);
-    setState(1166); 
+    setState(1166);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1165);
       match(BNGParser::LB);
-      setState(1168); 
+      setState(1168);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -11660,13 +11660,13 @@ BNGParser::Energy_patterns_blockContext* BNGParser::energy_patterns_block() {
       ((1ULL << (_la - 173)) & 140738562097153) != 0) || _la == BNGParser::MOLECULE_TAG_TOKEN) {
       setState(1170);
       energy_pattern_def();
-      setState(1172); 
+      setState(1172);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(1171);
         match(BNGParser::LB);
-        setState(1174); 
+        setState(1174);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -11686,13 +11686,13 @@ BNGParser::Energy_patterns_blockContext* BNGParser::energy_patterns_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(1184);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(1189);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 163, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -11782,7 +11782,7 @@ BNGParser::Energy_pattern_defContext* BNGParser::energy_pattern_def() {
     species_def();
     setState(1195);
     expression();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -11885,13 +11885,13 @@ BNGParser::Population_maps_blockContext* BNGParser::population_maps_block() {
     match(BNGParser::POPULATION);
     setState(1199);
     match(BNGParser::MAPS);
-    setState(1201); 
+    setState(1201);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1200);
       match(BNGParser::LB);
-      setState(1203); 
+      setState(1203);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -11903,13 +11903,13 @@ BNGParser::Population_maps_blockContext* BNGParser::population_maps_block() {
       ((1ULL << (_la - 173)) & 140738562097153) != 0) || _la == BNGParser::MOLECULE_TAG_TOKEN) {
       setState(1205);
       population_map_def();
-      setState(1207); 
+      setState(1207);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(1206);
         match(BNGParser::LB);
-        setState(1209); 
+        setState(1209);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -11929,13 +11929,13 @@ BNGParser::Population_maps_blockContext* BNGParser::population_maps_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(1219);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(1224);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 168, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -12056,7 +12056,7 @@ BNGParser::Population_map_defContext* BNGParser::population_map_def() {
     }
     setState(1236);
     match(BNGParser::RPAREN);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -12161,13 +12161,13 @@ BNGParser::Bng3_events_blockContext* BNGParser::bng3_events_block() {
     match(BNGParser::VERSION);
     setState(1241);
     match(BNGParser::INT);
-    setState(1243); 
+    setState(1243);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1242);
       match(BNGParser::LB);
-      setState(1245); 
+      setState(1245);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -12201,13 +12201,13 @@ BNGParser::Bng3_events_blockContext* BNGParser::bng3_events_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(1261);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(1266);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 174, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -12327,13 +12327,13 @@ BNGParser::Event_defContext* BNGParser::event_def() {
     match(BNGParser::STRING);
     setState(1268);
     quoted_string();
-    setState(1270); 
+    setState(1270);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1269);
       match(BNGParser::LB);
-      setState(1272); 
+      setState(1272);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -12343,13 +12343,13 @@ BNGParser::Event_defContext* BNGParser::event_def() {
     match(BNGParser::COLON);
     setState(1276);
     expression();
-    setState(1278); 
+    setState(1278);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1277);
       match(BNGParser::LB);
-      setState(1280); 
+      setState(1280);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -12359,13 +12359,13 @@ BNGParser::Event_defContext* BNGParser::event_def() {
     match(BNGParser::COLON);
     setState(1284);
     boolean_literal();
-    setState(1286); 
+    setState(1286);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1285);
       match(BNGParser::LB);
-      setState(1288); 
+      setState(1288);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -12375,13 +12375,13 @@ BNGParser::Event_defContext* BNGParser::event_def() {
     match(BNGParser::COLON);
     setState(1292);
     boolean_literal();
-    setState(1294); 
+    setState(1294);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1293);
       match(BNGParser::LB);
-      setState(1296); 
+      setState(1296);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -12391,13 +12391,13 @@ BNGParser::Event_defContext* BNGParser::event_def() {
     match(BNGParser::COLON);
     setState(1300);
     boolean_literal();
-    setState(1302); 
+    setState(1302);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1301);
       match(BNGParser::LB);
-      setState(1304); 
+      setState(1304);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -12408,13 +12408,13 @@ BNGParser::Event_defContext* BNGParser::event_def() {
     case 1: {
       setState(1306);
       event_delay();
-      setState(1308); 
+      setState(1308);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(1307);
         match(BNGParser::LB);
-        setState(1310); 
+        setState(1310);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -12431,13 +12431,13 @@ BNGParser::Event_defContext* BNGParser::event_def() {
     if (_la == BNGParser::PRIORITY) {
       setState(1314);
       event_priority();
-      setState(1316); 
+      setState(1316);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(1315);
         match(BNGParser::LB);
-        setState(1318); 
+        setState(1318);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -12448,13 +12448,13 @@ BNGParser::Event_defContext* BNGParser::event_def() {
     while (_la == BNGParser::STRING) {
       setState(1322);
       event_assignment();
-      setState(1324); 
+      setState(1324);
       _errHandler->sync(this);
       _la = _input->LA(1);
       do {
         setState(1323);
         match(BNGParser::LB);
-        setState(1326); 
+        setState(1326);
         _errHandler->sync(this);
         _la = _input->LA(1);
       } while (_la == BNGParser::LB);
@@ -12466,7 +12466,7 @@ BNGParser::Event_defContext* BNGParser::event_def() {
     match(BNGParser::END);
     setState(1334);
     match(BNGParser::STRING);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -12551,7 +12551,7 @@ BNGParser::Event_delayContext* BNGParser::event_delay() {
     match(BNGParser::COLON);
     setState(1338);
     expression();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -12624,7 +12624,7 @@ BNGParser::Event_priorityContext* BNGParser::event_priority() {
     match(BNGParser::COLON);
     setState(1342);
     expression();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -12709,7 +12709,7 @@ BNGParser::Event_assignmentContext* BNGParser::event_assignment() {
     match(BNGParser::BECOMES);
     setState(1348);
     expression();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -12784,7 +12784,7 @@ BNGParser::Boolean_literalContext* BNGParser::boolean_literal() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -12848,20 +12848,20 @@ BNGParser::Actions_blockContext* BNGParser::actions_block() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1353); 
+    setState(1353);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1352);
       action_command();
-      setState(1355); 
+      setState(1355);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while ((((_la & ~ 0x3fULL) == 0) &&
       ((1ULL << _la) & 162270324073693184) != 0) || ((((_la - 81) & ~ 0x3fULL) == 0) &&
       ((1ULL << (_la - 81)) & 1085364779141301857) != 0) || ((((_la - 149) & ~ 0x3fULL) == 0) &&
       ((1ULL << (_la - 149)) & 18014398509499391) != 0));
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -12954,13 +12954,13 @@ BNGParser::Wrapped_actions_blockContext* BNGParser::wrapped_actions_block() {
     match(BNGParser::BEGIN);
     setState(1358);
     match(BNGParser::ACTIONS);
-    setState(1360); 
+    setState(1360);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1359);
       match(BNGParser::LB);
-      setState(1362); 
+      setState(1362);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -12987,13 +12987,13 @@ BNGParser::Wrapped_actions_blockContext* BNGParser::wrapped_actions_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(1372);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(1377);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 189, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -13086,13 +13086,13 @@ BNGParser::Begin_actions_blockContext* BNGParser::begin_actions_block() {
     match(BNGParser::BEGIN);
     setState(1379);
     match(BNGParser::ACTIONS);
-    setState(1381); 
+    setState(1381);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1380);
       match(BNGParser::LB);
-      setState(1383); 
+      setState(1383);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -13119,13 +13119,13 @@ BNGParser::Begin_actions_blockContext* BNGParser::begin_actions_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(1393);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(1398);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 192, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -13218,13 +13218,13 @@ BNGParser::Protocol_blockContext* BNGParser::protocol_block() {
     match(BNGParser::BEGIN);
     setState(1400);
     match(BNGParser::PROTOCOL);
-    setState(1402); 
+    setState(1402);
     _errHandler->sync(this);
     _la = _input->LA(1);
     do {
       setState(1401);
       match(BNGParser::LB);
-      setState(1404); 
+      setState(1404);
       _errHandler->sync(this);
       _la = _input->LA(1);
     } while (_la == BNGParser::LB);
@@ -13251,13 +13251,13 @@ BNGParser::Protocol_blockContext* BNGParser::protocol_block() {
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
         setState(1414);
-        match(BNGParser::LB); 
+        match(BNGParser::LB);
       }
       setState(1419);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 195, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -13418,7 +13418,7 @@ BNGParser::Action_commandContext* BNGParser::action_command() {
     default:
       throw NoViableAltException(this);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -13534,7 +13534,7 @@ BNGParser::Simulate_protocol_cmdContext* BNGParser::simulate_protocol_cmd() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -13650,7 +13650,7 @@ BNGParser::Generate_network_cmdContext* BNGParser::generate_network_cmd() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -13798,7 +13798,7 @@ BNGParser::Simulate_cmdContext* BNGParser::simulate_cmd() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -13974,7 +13974,7 @@ BNGParser::Write_cmdContext* BNGParser::write_cmd() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -14112,7 +14112,7 @@ BNGParser::Set_cmdContext* BNGParser::set_cmd() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -14307,7 +14307,7 @@ BNGParser::Other_action_cmdContext* BNGParser::other_action_cmd() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -14390,7 +14390,7 @@ BNGParser::Action_argsContext* BNGParser::action_args() {
     }
     setState(1523);
     match(BNGParser::RBRACKET);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -14476,7 +14476,7 @@ BNGParser::Action_arg_listContext* BNGParser::action_arg_list() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -14549,7 +14549,7 @@ BNGParser::Action_argContext* BNGParser::action_arg() {
     match(BNGParser::ASSIGNS);
     setState(1535);
     action_arg_value();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -14733,7 +14733,7 @@ BNGParser::Action_arg_valueContext* BNGParser::action_arg_value() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -14808,7 +14808,7 @@ BNGParser::Quoted_stringContext* BNGParser::quoted_string() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -14943,7 +14943,7 @@ BNGParser::Keyword_as_valueContext* BNGParser::keyword_as_value() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -15029,7 +15029,7 @@ BNGParser::Nested_hash_listContext* BNGParser::nested_hash_list() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -15132,7 +15132,7 @@ BNGParser::Nested_hash_itemContext* BNGParser::nested_hash_item() {
     match(BNGParser::ASSIGNS);
     setState(1580);
     action_arg_value();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -15536,7 +15536,7 @@ BNGParser::Arg_nameContext* BNGParser::arg_name() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -15622,7 +15622,7 @@ BNGParser::Expression_listContext* BNGParser::expression_list() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -15683,7 +15683,7 @@ BNGParser::ExpressionContext* BNGParser::expression() {
     enterOuterAlt(_localctx, 1);
     setState(1592);
     conditional_expr();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -15744,7 +15744,7 @@ BNGParser::Conditional_exprContext* BNGParser::conditional_expr() {
     enterOuterAlt(_localctx, 1);
     setState(1594);
     or_expr();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -15830,7 +15830,7 @@ BNGParser::Or_exprContext* BNGParser::or_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -15916,7 +15916,7 @@ BNGParser::Xor_exprContext* BNGParser::xor_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -16002,7 +16002,7 @@ BNGParser::And_exprContext* BNGParser::and_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -16137,7 +16137,7 @@ BNGParser::Equality_exprContext* BNGParser::equality_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -16198,7 +16198,7 @@ BNGParser::Relational_exprContext* BNGParser::relational_expr() {
     enterOuterAlt(_localctx, 1);
     setState(1628);
     additive_expr();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -16303,7 +16303,7 @@ BNGParser::Additive_exprContext* BNGParser::additive_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -16410,13 +16410,13 @@ BNGParser::Multiplicative_exprContext* BNGParser::multiplicative_expr() {
           consume();
         }
         setState(1640);
-        power_expr(); 
+        power_expr();
       }
       setState(1645);
       _errHandler->sync(this);
       alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 227, _ctx);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -16502,7 +16502,7 @@ BNGParser::Power_exprContext* BNGParser::power_expr() {
       _errHandler->sync(this);
       _la = _input->LA(1);
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -16597,7 +16597,7 @@ BNGParser::Unary_exprContext* BNGParser::unary_expr() {
     }
     setState(1657);
     primary_expr();
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -16724,7 +16724,7 @@ BNGParser::Primary_exprContext* BNGParser::primary_expr() {
     default:
       break;
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -16967,7 +16967,7 @@ BNGParser::Function_callContext* BNGParser::function_call() {
     }
     setState(1674);
     match(BNGParser::RPAREN);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -17057,7 +17057,7 @@ BNGParser::Observable_refContext* BNGParser::observable_ref() {
     }
     setState(1681);
     match(BNGParser::RPAREN);
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -17139,7 +17139,7 @@ BNGParser::LiteralContext* BNGParser::literal() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
@@ -17214,7 +17214,7 @@ BNGParser::Observable_nameContext* BNGParser::observable_name() {
       _errHandler->reportMatch(this);
       consume();
     }
-   
+
   }
   catch (RecognitionException &e) {
     _errHandler->reportError(this, e);
