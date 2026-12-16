@@ -612,3 +612,14 @@ target_include_directories(test_math_audit_round5 PRIVATE
 target_link_libraries(test_math_audit_round5 PRIVATE
     Catch2::Catch2WithMain Catch2::Catch2 bionetgen_core)
 catch_discover_tests(test_math_audit_round5)
+
+add_executable(test_in_memory_action_executor test_in_memory_action_executor.cpp)
+target_include_directories(test_in_memory_action_executor PRIVATE
+    ${CMAKE_SOURCE_DIR}/cpp
+    ${CMAKE_SOURCE_DIR}/cpp/parser
+    ${CMAKE_SOURCE_DIR}/cpp/parser/generated
+    ${antlr4_runtime_SOURCE_DIR}/runtime/Cpp/runtime/src
+)
+target_link_libraries(test_in_memory_action_executor PRIVATE
+    Catch2::Catch2WithMain Catch2::Catch2 bionetgen_core antlr4_static)
+catch_discover_tests(test_in_memory_action_executor)

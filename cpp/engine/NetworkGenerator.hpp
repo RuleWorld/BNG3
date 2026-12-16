@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -64,6 +65,13 @@ private:
         std::make_shared<std::mutex>();
 };
 
+struct NetworkGenerationOptions {
+    std::size_t maxIter = 100;
+    std::optional<double> maxAgg;
+    std::optional<std::size_t> maxSpecies;
+    std::optional<std::size_t> maxReactions;
+};
+
 class NetworkGenerator {
 public:
     // Compatibility constructor for parser-facing callers. The model is
@@ -73,6 +81,7 @@ public:
 
     GeneratedNetwork generate(const std::filesystem::path& sourcePath);
     GeneratedNetwork generateNative(std::size_t maxIter = 32);
+    GeneratedNetwork generateNative(const NetworkGenerationOptions& options);
 
     // Normalize one compiled seed into the count basis consumed by native
     // networks.  Action dispatch uses the same conversion for resets so a

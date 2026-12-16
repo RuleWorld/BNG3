@@ -315,8 +315,8 @@ namespace NFcore
 #define NFSIM_MAPPING_PAGE_SHIFT 5
 #endif
 			static const unsigned int PAGE_SHIFT = NFSIM_MAPPING_PAGE_SHIFT;
-			static const unsigned int PAGE_SIZE = 1u << PAGE_SHIFT;
-			static const unsigned int PAGE_MASK = PAGE_SIZE - 1u;
+			static const unsigned int kPageSize = 1u << PAGE_SHIFT;
+			static const unsigned int PAGE_MASK = kPageSize - 1u;
 			static const unsigned int GROUP_SHIFT = 4;
 			static const unsigned int GROUP_SIZE = 1u << GROUP_SHIFT;
 			static const unsigned int GROUP_MASK = GROUP_SIZE - 1u;
@@ -328,7 +328,7 @@ namespace NFcore
 				reset();
 				mappingCount = count > 0 ? static_cast<unsigned int>(count) : 0;
 				const unsigned int pageCount =
-					(mappingCount + PAGE_SIZE - 1u) >> PAGE_SHIFT;
+					(mappingCount + kPageSize - 1u) >> PAGE_SHIFT;
 				groupCount = (pageCount + GROUP_SIZE - 1u) >> GROUP_SHIFT;
 				if (groupCount == 0) return;
 				groups = new PageGroup *[groupCount];
@@ -389,7 +389,7 @@ namespace NFcore
 		private:
 			struct Page {
 				Page() : nonemptyCount(0) {}
-				MappingIdSet sets[PAGE_SIZE];
+				MappingIdSet sets[kPageSize];
 				unsigned int nonemptyCount;
 			};
 			struct PageGroup {
