@@ -9623,10 +9623,12 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     }
 
     // Set max number of internal steps per output step.
-    // Default (maxNumSteps == 0): start at 2000 and auto-double up to 10000.
+    // Default (maxNumSteps == 0): start at 2000 and auto-double up to 200000,
+    // matching BNG2 run_network's CV_TOO_MUCH_WORK doubling while still
+    // bounding runaway singularities.
     // Explicit max_num_steps > 0: honor the user-specified budget directly.
     constexpr long int kDefaultInitialMaxSteps = 2000;
-    constexpr long int kDefaultMaxInternalSteps = 10000;
+    constexpr long int kDefaultMaxInternalSteps = 200000;
     const long int initialMaxSteps = opts.maxNumSteps > 0
         ? static_cast<long int>(std::min<std::size_t>(
               opts.maxNumSteps,
@@ -10799,7 +10801,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         ? static_cast<long int>(std::min<std::size_t>(
               opts.maxNumSteps,
               static_cast<std::size_t>(std::numeric_limits<long int>::max())))
-        : 10000;
+        : 200000;
     if (IDASVtolerances(session.ida_mem, opts.rtol, session.absTol) != IDA_SUCCESS ||
         IDASetId(session.ida_mem, session.id) != IDA_SUCCESS ||
         IDASetSuppressAlg(session.ida_mem, SUNTRUE) != IDA_SUCCESS ||

@@ -43,25 +43,38 @@ def test_ode_options_exposes_max_num_steps() -> None:
 def test_max_num_steps_raises_and_lowers_cvode_budget_python_api(
     tmp_path: Path,
 ) -> None:
-    """max_num_steps controls CVODE's internal step budget past the 10k default cap."""
+    """Default auto-doubling handles BNG2-scale step counts and max_num_steps overrides it."""
     model_path = _write_simple_decay_model(tmp_path / "decay.bngl")
     model = bionetgen.load(str(model_path))
 
-    # Forcing max_step=1e-4 across a single interval of length 3.0 requires ~30,000
-    # internal CVODE steps (> 2,000 + 4,000 + 8,000 + 10,000 = 24,000 cumulative
-    # steps allowed under the default cap).
+    # Default auto-doubling (2000 -> 4000 -> ... -> 200000) completes a 30,000-step
+    # interval automatically without needing an explicit max_num_steps override.
+    res_default = model.simulate(
+        method="ode",
+        t_end=3.0,
+        n_steps=1,
+        max_step=1e-4,
+        rtol=1e-8,
+        atol=1e-10,
+    )
+    assert res_default.observables["A_obs"][-1] == pytest.approx(
+        100.0 * np.exp(-3.0), rel=1e-5
+    )
+
+    # Lowering max_num_steps explicitly below what the interval needs fails closed.
     with pytest.raises(RuntimeError, match="CVODE failed with flag -1"):
         model.simulate(
             method="ode",
             t_end=3.0,
             n_steps=1,
             max_step=1e-4,
+            max_num_steps=10000,
             rtol=1e-8,
             atol=1e-10,
         )
 
-    # Raising max_num_steps above 30,000 allows the run to finish accurately.
-    res = model.simulate(
+    # Raising max_num_steps explicitly above the required count succeeds accurately.
+    res_explicit = model.simulate(
         method="ode",
         t_end=3.0,
         n_steps=1,
@@ -70,9 +83,11 @@ def test_max_num_steps_raises_and_lowers_cvode_budget_python_api(
         rtol=1e-8,
         atol=1e-10,
     )
-    assert res.observables["A_obs"][-1] == pytest.approx(100.0 * np.exp(-3.0), rel=1e-5)
+    assert res_explicit.observables["A_obs"][-1] == pytest.approx(
+        100.0 * np.exp(-3.0), rel=1e-5
+    )
 
-    # Lowering max_num_steps explicitly below what the interval needs fails closed.
+    # Tiny explicit budget also fails closed immediately.
     with pytest.raises(RuntimeError, match="CVODE failed with flag -1"):
         model.simulate(
             method="ode",
