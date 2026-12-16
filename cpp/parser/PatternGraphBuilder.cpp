@@ -119,15 +119,20 @@ BNGcore::PatternGraph buildPatternGraph(
     for (std::size_t mi = 0; mi < moleculePatterns.size(); ++mi) {
         auto* moleculePattern = moleculePatterns[mi];
         const auto& moleculeType = ensureInferredMoleculeType(moleculePattern, model);
-        if (moleculePattern->pattern_bond_wildcard() != nullptr) {
+        const bool hasMolBondWildcard = (moleculePattern->pattern_bond_wildcard() != nullptr);
+        if (hasMolBondWildcard && validateExplicitBondDegree) {
             throw std::runtime_error(
                 "Molecule-level bond wildcard '" +
                 moleculePattern->pattern_bond_wildcard()->getText() +
-                "' on molecule '" + moleculeType.getName() +
-                "' is not supported; specify bond wildcards on individual components");
+                "' is not allowed on concrete seed species molecule '" +
+                moleculeType.getName() + "'");
         }
         BNGcore::Node moleculeNodeValue(model.getGraphTypeRegistry().ensureMoleculeType(moleculeType));
         auto* moleculeNode = graph.add_node(moleculeNodeValue);
+        if (hasMolBondWildcard &&
+            moleculePattern->pattern_bond_wildcard()->PLUS() != nullptr) {
+            moleculeNode->set_requires_any_bond(true);
+        }
 
         // Extract per-molecule compartment from two sources:
         // 1. Inside molecule_pattern: A@CYT(x) — compartment before parentheses
