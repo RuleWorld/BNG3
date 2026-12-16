@@ -1369,9 +1369,17 @@ def _parse_gated_time_window(
         if parts is None or len(parts) != 2:
             return None
         left, right = (_strip_outer_parens(part) for part in parts)
-        if operator in {"gt", "geq", "lt", "leq"} and left.lower() == "time" and "time" not in right.lower():
+        if (
+            operator in {"gt", "geq", "lt", "leq"}
+            and left.lower() == "time"
+            and "time" not in right.lower()
+        ):
             (lower if operator in {"geq", "gt"} else upper).append(right)
-        elif operator in {"gt", "geq", "lt", "leq"} and right.lower() == "time" and "time" not in left.lower():
+        elif (
+            operator in {"gt", "geq", "lt", "leq"}
+            and right.lower() == "time"
+            and "time" not in left.lower()
+        ):
             (lower if operator in {"leq", "lt"} else upper).append(left)
         else:
             # It may be a constant predicate, such as ``gt(k, 0)`` or ``eq(flag, 1)``.

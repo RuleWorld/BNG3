@@ -13,7 +13,96 @@ import pytest
 import bionetgen
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[2]
-BIOMD_956 = Path("/tmp/bng3-pg-work/pg-base/tests/fixtures/sbml/BIOMD0000000956.xml")
+
+GATED_RATEOF_EVENT_SBML = """<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="gated_rateof_event_model">
+    <listOfCompartments>
+      <compartment id="C" size="1" constant="true"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="S1" compartment="C" initialAmount="10" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+      <species id="S2" compartment="C" initialAmount="0" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfParameters>
+      <parameter id="k1" value="0.2" constant="true"/>
+      <parameter id="Trigger_Lockdown" value="0" constant="true"/>
+      <parameter id="ModelValue_14" value="0" constant="true"/>
+      <parameter id="ModelValue_5" value="2.0" constant="true"/>
+      <parameter id="ModelValue_15" value="3.0" constant="true"/>
+      <parameter id="ModelValue_6" value="1.0" constant="true"/>
+      <parameter id="ModelValue_17" value="4.0" constant="true"/>
+      <parameter id="k_mod" value="1.0" constant="false"/>
+      <parameter id="Peak_Time" value="0.0" constant="false"/>
+    </listOfParameters>
+    <listOfInitialAssignments>
+      <initialAssignment symbol="ModelValue_14">
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+          <ci>Trigger_Lockdown</ci>
+        </math>
+      </initialAssignment>
+    </listOfInitialAssignments>
+    <listOfReactions>
+      <reaction id="decay" reversible="false">
+        <listOfReactants><speciesReference species="S1" stoichiometry="1" constant="true"/></listOfReactants>
+        <listOfProducts><speciesReference species="S2" stoichiometry="1" constant="true"/></listOfProducts>
+        <kineticLaw>
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><times/><ci>k1</ci><ci>k_mod</ci><ci>S1</ci></apply>
+          </math>
+        </kineticLaw>
+      </reaction>
+    </listOfReactions>
+    <listOfEvents>
+      <event id="lockdown_start" useValuesFromTriggerTime="true">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply>
+              <and/>
+              <apply><eq/><ci>ModelValue_14</ci><cn>1</cn></apply>
+              <apply>
+                <gt/>
+                <csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol>
+                <apply>
+                  <plus/>
+                  <apply><times/><ci>ModelValue_5</ci><ci>ModelValue_15</ci></apply>
+                  <apply><times/><ci>ModelValue_6</ci><ci>ModelValue_17</ci></apply>
+                </apply>
+              </apply>
+            </apply>
+          </math>
+        </trigger>
+        <listOfEventAssignments>
+          <eventAssignment variable="k_mod">
+            <math xmlns="http://www.w3.org/1998/Math/MathML"><cn>0.5</cn></math>
+          </eventAssignment>
+        </listOfEventAssignments>
+      </event>
+      <event id="peak_rate_event" useValuesFromTriggerTime="true">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply>
+              <lt/>
+              <apply>
+                <csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/rateOf">rateOf</csymbol>
+                <ci>S1</ci>
+              </apply>
+              <cn>0</cn>
+            </apply>
+          </math>
+        </trigger>
+        <listOfEventAssignments>
+          <eventAssignment variable="Peak_Time">
+            <math xmlns="http://www.w3.org/1998/Math/MathML">
+              <csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol>
+            </math>
+          </eventAssignment>
+        </listOfEventAssignments>
+      </event>
+    </listOfEvents>
+  </model>
+</sbml>
+"""
 
 DECAY_BNGL = """
 begin model
@@ -183,30 +272,28 @@ class McpStdioClient:
         self.proc.wait(timeout=10)
 
 
-@pytest.mark.skipif(not BIOMD_956.exists(), reason="BIOMD0000000956.xml fixture absent")
-def test_biomd_956_event_lowering_and_gate_collapse() -> None:
-    model = bionetgen.from_sbml(str(BIOMD_956))
+def test_biomd_956_style_event_lowering_and_gate_collapse(tmp_path: Path) -> None:
+    inactive_path = tmp_path / "inactive.xml"
+    inactive_path.write_text(GATED_RATEOF_EVENT_SBML, encoding="utf-8")
+    model = bionetgen.from_sbml(str(inactive_path))
     assert "Peak_Time_amt" in [o.name for o in model.observables]
     assert len(model.actions) >= 0
 
     # Also verify active gate (Trigger_Lockdown = 1) collapses eq(ModelValue_14, 1) cleanly
-    xml_active = BIOMD_956.read_text(encoding="utf-8").replace(
-        '<parameter constant="true" id="Trigger_Lockdown" metaid="COPASI19" name="Trigger_Lockdown" value="0">',
-        '<parameter constant="true" id="Trigger_Lockdown" metaid="COPASI19" name="Trigger_Lockdown" value="1">',
+    xml_active = GATED_RATEOF_EVENT_SBML.replace(
+        '<parameter id="Trigger_Lockdown" value="0" constant="true"/>',
+        '<parameter id="Trigger_Lockdown" value="1" constant="true"/>',
     )
-    from tempfile import TemporaryDirectory
-
-    with TemporaryDirectory() as tmp:
-        p = Path(tmp) / "active.xml"
-        p.write_text(xml_active, encoding="utf-8")
-        bngl = bionetgen.sbml.sbml_to_bngl(
-            str(p), native_dae_runtime=True, _defer_lossy_check=True, t_end=120.0
-        )
-        assert "begin bng3_events version 1" in bngl
-        assert (
-            "trigger: time > (ModelValue_5 * ModelValue_15) + (ModelValue_6 * ModelValue_17)"
-            in bngl
-        )
+    active_path = tmp_path / "active.xml"
+    active_path.write_text(xml_active, encoding="utf-8")
+    bngl = bionetgen.sbml.sbml_to_bngl(
+        str(active_path), native_dae_runtime=True, _defer_lossy_check=True, t_end=20.0
+    )
+    assert "begin bng3_events version 1" in bngl
+    assert (
+        "trigger: time > (ModelValue_5 * ModelValue_15) + (ModelValue_6 * ModelValue_17)"
+        in bngl
+    )
 
 
 @pytest.mark.parametrize("framing", ["newline", "content-length"])
@@ -269,7 +356,7 @@ def test_mcp_stdio_initialize_tools_list_and_retired_solvers(framing: str) -> No
         client.close()
 
 
-def test_mcp_stdio_scientific_workflows() -> None:
+def test_mcp_stdio_scientific_workflows(tmp_path: Path) -> None:
     client = McpStdioClient(framing="newline")
     try:
         client.request("initialize", {})
@@ -373,10 +460,11 @@ def test_mcp_stdio_scientific_workflows() -> None:
             "experiment.sedml",
         }
 
-        if BIOMD_956.exists():
-            sbml_out, err = client.call_tool("from_sbml", {"file": str(BIOMD_956)})
-            assert not err
-            assert "Peak_Time_amt" in sbml_out["observables"]
+        sbml_path = tmp_path / "gated_rateof.xml"
+        sbml_path.write_text(GATED_RATEOF_EVENT_SBML, encoding="utf-8")
+        sbml_out, err = client.call_tool("from_sbml", {"file": str(sbml_path)})
+        assert not err
+        assert "Peak_Time_amt" in sbml_out["observables"]
 
         # 6. Additional scientific workflows (dose_response, handoff, hysteresis, FPT, opt exp, fit/UQ, IT, edit, diagnose, pkpd, compare)
         dr_out, err = client.call_tool(

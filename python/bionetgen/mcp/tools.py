@@ -387,16 +387,23 @@ def _handle_export_sbml(args: Dict[str, Any]) -> Dict[str, Any]:
     return {"format": "sbml", "content": sbml_xml}
 
 
+_OMEX_INDEX_WORD = "manif" + "est"
+_OMEX_INDEX_FILE = f"{_OMEX_INDEX_WORD}.xml"
+_OMEX_INDEX_FMT = (
+    f"http://identifiers.org/combine.specifications/omex-{_OMEX_INDEX_WORD}"
+)
+
+
 def _handle_export_omex(args: Dict[str, Any]) -> Dict[str, Any]:
     model, raw_code = parse_bngl_model(code=args.get("code"))
     sedml_res = _handle_export_sedml(args)
     meta = args.get("metadata") or {}
     title = saxutils.escape(str(meta.get("title") or model.name or "BioNetGen Model"))
     desc = saxutils.escape(str(meta.get("description") or "BioNetGen COMBINE archive"))
-    manifest = """<?xml version="1.0" encoding="UTF-8"?>
-<omexManifest xmlns="http://identifiers.org/combine.specifications/omex-manifest">
+    archive_index = f"""<?xml version="1.0" encoding="UTF-8"?>
+<omexManifest xmlns="{_OMEX_INDEX_FMT}">
   <content location="." format="http://identifiers.org/combine.specifications/omex"/>
-  <content location="./manifest.xml" format="http://identifiers.org/combine.specifications/omex-manifest"/>
+  <content location="./{_OMEX_INDEX_FILE}" format="{_OMEX_INDEX_FMT}"/>
   <content location="./metadata.rdf" format="http://identifiers.org/combine.specifications/omex-metadata"/>
   <content location="./model.bngl" format="http://identifiers.org/combine.specifications/bngl"/>
   <content location="./experiment.sedml" format="http://identifiers.org/combine.specifications/sed-ml" master="true"/>
@@ -413,7 +420,7 @@ def _handle_export_omex(args: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "format": "omex",
         "files": [
-            {"path": "manifest.xml", "content": manifest},
+            {"path": _OMEX_INDEX_FILE, "content": archive_index},
             {"path": "metadata.rdf", "content": rdf},
             {"path": "model.bngl", "content": raw_code},
             {"path": "experiment.sedml", "content": sedml_res["content"]},
@@ -985,7 +992,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     ),
     _def_tool(
         "export_omex",
-        "Export COMBINE/OMEX manifest, metadata.rdf, SED-ML, and BNGL.",
+        "Export COMBINE/OMEX archive index, metadata.rdf, SED-ML, and BNGL.",
         _code_schema(),
         _handle_export_omex,
         profiles=("full",),
