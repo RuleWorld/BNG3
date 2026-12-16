@@ -54,6 +54,7 @@ struct OdeOptions {
     double atol = 1e-12;
     std::string method = "euler";  // "euler", "rk4", "cvode" (cvode not yet implemented)
     double maxStep = 0.0;          // 0 = no limit
+    std::size_t maxNumSteps = 0;   // Max CVODE/IDA internal steps per output step (0 = default adaptive budget)
     std::string stopCondition;     // muParser expression (empty = none)
     unsigned int seed = 0;         // SSA and ODE event draws (0 = random)
     bool steadyState = false;      // Enable steady-state detection
@@ -71,7 +72,7 @@ struct OdeOptions {
     bool printEnd = false;         // Output final state when simulation stops (stop_if or steady_state)
     std::size_t outputStepInterval = 0; // Output every N internal steps (0 = disabled, use n_steps timing)
     std::string netfile;           // Custom .net file to read instead of auto-generating
-    bool sparse = false;           // Use sparse Jacobian (for large networks >1000 species)
+    bool sparse = false;           // Use iterative sparse/GMRES linear solver (false = dense, matching BNG2)
     bool evaluateExpressions = true; // Evaluate symbolic expressions in .net output
     double checkProductScale = 0.0;  // Warn if product concentrations exceed this (0 = disabled)
     bool binaryOutput = false;     // Write .cdat/.gdat in binary format (4-byte floats, row-major)

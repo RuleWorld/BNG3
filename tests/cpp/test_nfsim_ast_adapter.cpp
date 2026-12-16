@@ -8760,3 +8760,77 @@ end model
     CHECK(obsBound1->getCount() == 5);
     delete system;
 }
+
+TEST_CASE("Disjoint reactant pattern maps two pattern molecules to distinct real molecules") {
+    // Regression for F40 / RuleWorld/nfsim#194: X(r~u).A(p~u).A(q~u) requires
+    // two distinct A molecules in the same complex. A complex containing only
+    // one A (X-A) must never match this rule.
+    auto model = bng::parser::parseModel(R"(
+begin model
+begin molecule types
+    X(a, r~u~p)
+    A(x, p~u~p, q~u~p)
+end molecule types
+begin seed species
+    X(a!1, r~u).A(x!1, p~u, q~u) 50
+end seed species
+begin observables
+    Molecules X_p X(r~p)
+end observables
+begin reaction rules
+    X(r~u).A(p~u).A(q~u) -> X(r~p).A(p~u).A(q~u) 5.0
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    int limit = NFcore::ReactionClass::NO_LIMIT;
+    auto* system = NFinput::buildSystemFromAst(*model, true, 100000, false, limit);
+    REQUIRE(system != nullptr);
+    system->prepareForSimulation();
+    REQUIRE(system->getNumOfReactions() == 1);
+    CHECK(system->getReaction(0)->update_a() == Catch::Approx(0.0));
+    system->sim(1.0, 4);
+    auto* obsXp = system->getObservableByName("X_p");
+    REQUIRE(obsXp != nullptr);
+    CHECK(obsXp->getCount() == 0);
+    delete system;
+}
+
+TEST_CASE("Arrhenius state-change rule supports one-hop spectator bond context and MatchOnce") {
+    // Regression from NFsim/BNG3 audit (arr_matchonce.bngl / RuleWorld/nfsim#196):
+    // C(a!1).A(c!1,s~U) -> C(a!1).A(c!1,s~P) Arrhenius(0.5,0) with G=-1 on A(s~P).
+    // Without MatchOnce each of 100 C-A2 complexes has 2 matches; with MatchOnce
+    // each complex is counted once, matching BNG2 ODE AP(0.3) ~= 47.9 vs ~78.0.
+    auto model = bng::parser::parseModel(R"(
+begin model
+begin parameters
+    G -1
+end parameters
+begin molecule types
+    A(s~U~P, c)
+    C(a, a)
+end molecule types
+begin seed species
+    C(a!1, a!2).A(c!1, s~U).A(c!2, s~U) 100
+end seed species
+begin observables
+    Molecules AP A(s~P)
+end observables
+begin energy patterns
+    A(s~P) G
+end energy patterns
+begin reaction rules
+    {MatchOnce}C(a!1).A(c!1, s~U) -> C(a!1).A(c!1, s~P) Arrhenius(0.5, 0)
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    int limit = NFcore::ReactionClass::NO_LIMIT;
+    auto* system = NFinput::buildSystemFromAst(*model, true, 100000, false, limit);
+    REQUIRE(system != nullptr);
+    system->prepareForSimulation();
+    REQUIRE(system->getNumOfReactions() == 1);
+    // k = exp(-(0 + 0.5*(-1))) = exp(0.5) ~= 1.64872; 200 matches (thinned to 100 by MatchOnce).
+    CHECK(system->getReaction(0)->update_a() == Catch::Approx(200.0 * std::exp(0.5)).epsilon(1e-5));
+    delete system;
+}

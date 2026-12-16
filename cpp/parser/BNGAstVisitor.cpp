@@ -5054,8 +5054,11 @@ std::any BNGAstVisitor::visitSeed_species_def(BNGParser::Seed_species_defContext
 
     std::string compartment;
     bool hasExplicitPrefix = false;
-    if (ctx->AT() != nullptr && !ctx->STRING().empty()) {
-        compartment = unmangleKeywordIdent(ctx->STRING().back()->getText());
+    if (ctx->seed_species_prefix() != nullptr &&
+        ctx->seed_species_prefix()->species_compartment_prefix() != nullptr &&
+        ctx->seed_species_prefix()->species_compartment_prefix()->STRING() != nullptr) {
+        compartment = unmangleKeywordIdent(
+            ctx->seed_species_prefix()->species_compartment_prefix()->STRING()->getText());
         hasExplicitPrefix = true;
     } else if (isSpeciesCompartmentPrefix(ctx->species_def())) {
         compartment = extractSpeciesCompartment(ctx->species_def());
@@ -5134,7 +5137,7 @@ std::any BNGAstVisitor::visitSeed_species_def(BNGParser::Seed_species_defContext
     ast::SeedSpecies seed(
         stripKeywordIdentPrefix(ctx->species_def()->getText()),
         ctx->expression() != nullptr ? buildExpression(ctx->expression()) : ast::Expression::number(0.0),
-        ctx->DOLLAR() != nullptr,
+        ctx->seed_species_prefix() != nullptr && ctx->seed_species_prefix()->DOLLAR() != nullptr,
         std::move(compartment),
         std::move(graph));
     if (const auto* unitName = currentModel_->findSeedUnit(seedUnitIndex_)) {

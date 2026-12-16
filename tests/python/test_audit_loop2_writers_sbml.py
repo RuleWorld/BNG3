@@ -753,7 +753,7 @@ writeBNGL({prefix=>"from_net_out", suffix=>""})
     )
     re_bngl = (tmp_path / "from_net_out.bngl").read_text(encoding="utf-8")
     assert "Species Aobs A()" in re_bngl
-    assert "Species Weighted A(),B()" in re_bngl
+    assert "Molecules Weighted A(),B(),B()" in re_bngl
     # Must re-parse cleanly
     bionetgen.load(str(tmp_path / "from_net_out.bngl"))
 

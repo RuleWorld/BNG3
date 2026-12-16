@@ -101,6 +101,14 @@ public:
     return visitChildren(ctx);
   }
 
+  virtual std::any visitSpecies_compartment_prefix(BNGParser::Species_compartment_prefixContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
+  virtual std::any visitSeed_species_prefix(BNGParser::Seed_species_prefixContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
   virtual std::any visitSeed_species_def(BNGParser::Seed_species_defContext *ctx) override {
     return visitChildren(ctx);
   }

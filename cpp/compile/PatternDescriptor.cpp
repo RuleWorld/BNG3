@@ -319,6 +319,9 @@ BNGcore::PatternGraph Pattern::toPatternGraph(
         if (!molecule.label.empty()) {
             moleculeNode->set_label_tag(molecule.label);
         }
+        if (molecule.requireAnyBond) {
+            moleculeNode->set_requires_any_bond(true);
+        }
 
         for (const auto& site : molecule.sites) {
             const auto component = std::find_if(
@@ -416,6 +419,7 @@ Pattern Pattern::fromPatternGraph(const BNGcore::PatternGraph& graph,
         molecule.moleculeType = (**node).get_type().get_type_name();
         molecule.compartment = (**node).get_compartment();
         molecule.label = (**node).get_label_tag();
+        molecule.requireAnyBond = (**node).requires_any_bond();
 
         for (const auto* neighbor : nonBondNeighbors(**node)) {
             PatternSiteDescriptor site;
