@@ -119,6 +119,16 @@ public:
     // CVODE integrates a scaled state to keep very small SBML amounts and
     // very large converted rate constants numerically well-conditioned.
     void cvodeDerivs(double t, const double* y, double* dydt) const;
+    bool canUseAnalyticalMassActionJacobian() const noexcept;
+    bool canUseSparseIluPreconditioner() const noexcept;
+    void cvodeDenseJacobian(double t, const double* yScaled,
+                            double* jacColMajor) const;
+    void cvodeJacTimesVec(const double* vScaled, double* jvScaled,
+                          double t, const double* yScaled) const;
+    void cvodePrepareIluPreconditioner() const;
+    bool cvodeSetupIluPreconditioner(double t, const double* yScaled,
+                                     bool jok, double gamma) const;
+    void cvodeSolveIluPreconditioner(const double* r, double* z) const;
     int idaResidual(double time, const double* scaledState,
                     const double* scaledDerivative, double* residual) const;
     double cvodeEventRoot(double time, const double* scaledState) const;
@@ -297,8 +307,28 @@ private:
     SimulationSession* activeSimulationSession_ = nullptr;
     io::TfunRegistry tfunRegistry_;                            // Time-function tables for TFUN expressions
     std::vector<double> cvodeStateScale_;
+    std::vector<double> cvodeInvStateScale_;
     mutable std::vector<double> cvodePhysicalState_;
     mutable std::vector<double> cvodePhysicalDerivatives_;
+    mutable std::vector<double> cvodePhysicalVec_;
+    std::uint64_t reactionCompileGeneration_ = 0;
+
+    // CSR sparsity pattern + ILU(0) preconditioner state for CVODE SPGMR.
+    struct SparseIluPreconditioner {
+        std::uint64_t patternGeneration = 0;
+        std::uint64_t jacGeneration = 0;
+        bool hasJacobianValues = false;
+        bool useDiagonalFallback = false;
+        std::vector<std::size_t> rowPtr;
+        std::vector<std::size_t> colIdx;
+        std::vector<std::size_t> diagIdx;
+        std::vector<double> jacValues;
+        std::vector<double> iluValues;
+        std::vector<double> diagInv;
+        std::vector<std::int64_t> colMarker;
+    };
+    mutable SparseIluPreconditioner iluPrec_;
+    void assembleSparseJacobian(double t, const double* yScaled) const;
     std::vector<std::size_t> algebraicSpeciesIndices_;
     std::vector<ast::Expression> algebraicResiduals_;
     bool algebraicRulesDependOnTime_ = false;
