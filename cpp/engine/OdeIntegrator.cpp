@@ -7892,7 +7892,6 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
     } else if (options.method == "rk4") {
         return integrateRK4(options);
     } else if (options.method == "cvode") {
-        constexpr std::size_t kDenseFallbackSpeciesLimit = 2000;
         const auto runWithSessionRetry = [&](auto&& fn) -> OdeResult {
             std::optional<SimulationSession> savedSession;
             if (activeSimulationSession_ != nullptr) {
@@ -7901,10 +7900,11 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
             try {
                 return fn(false);
             } catch (const std::runtime_error& error) {
-                const bool canFallbackDense =
-                    (options.sparse || nSpecies_ >= 500) &&
-                    nSpecies_ <= kDenseFallbackSpeciesLimit;
-                if (!canFallbackDense) {
+                // When the user explicitly requested sparse=>1 (unpreconditioned
+                // GMRES) and CVODE/IDA failed, retry once with dense at any
+                // network size. When sparse=>0 (default), the first attempt
+                // already uses dense (matching BNG2).
+                if (!options.sparse) {
                     throw;
                 }
                 const std::string msg(error.what());
@@ -9622,8 +9622,22 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         CVodeSetRootDirection(cvode_mem, directions.data());
     }
 
-    // Set max number of steps (BNG2 default: 2000, auto-increases if needed)
-    CVodeSetMaxNumSteps(cvode_mem, 2000);
+    // Set max number of internal steps per output step.
+    // Default (maxNumSteps == 0): start at 2000 and auto-double up to 10000.
+    // Explicit max_num_steps > 0: honor the user-specified budget directly.
+    constexpr long int kDefaultInitialMaxSteps = 2000;
+    constexpr long int kDefaultMaxInternalSteps = 10000;
+    const long int initialMaxSteps = opts.maxNumSteps > 0
+        ? static_cast<long int>(std::min<std::size_t>(
+              opts.maxNumSteps,
+              static_cast<std::size_t>(std::numeric_limits<long int>::max())))
+        : kDefaultInitialMaxSteps;
+    const long int maxInternalSteps = opts.maxNumSteps > 0
+        ? initialMaxSteps
+        : kDefaultMaxInternalSteps;
+    if (CVodeSetMaxNumSteps(cvode_mem, initialMaxSteps) != CV_SUCCESS) {
+        throw std::runtime_error("CVodeSetMaxNumSteps failed");
+    }
     if (opts.maxStep > 0.0) {
         flag = CVodeSetMaxStep(cvode_mem, opts.maxStep);
         if (flag != CV_SUCCESS) {
@@ -9658,10 +9672,10 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     // CVodeSetStabLimDet(cvode_mem, 1);
 
     // Linear solver setup (v7 API: SUNMatrix + SUNLinearSolver + CVodeSetLinearSolver)
-    // Choose solver based on network size and sparse option
-    // Dense for small networks, GMRES for large/sparse networks
+    // Match BNG2 sparse semantics: dense direct solver by default (sparse=>0) at
+    // any network size; iterative GMRES (SPGMR) only when sparse=>1 is requested.
     if (!useAdamsFallback) {
-        if (forceDense || (!opts.sparse && nSpecies_ < 500)) {
+        if (forceDense || !opts.sparse) {
             // Dense direct solver
             A = SUNDenseMatrix(static_cast<sunindextype>(nSpecies_),
                                static_cast<sunindextype>(nSpecies_), sunctx);
@@ -9754,7 +9768,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         const double tOut = times[step];
 
         if (tOut > t) {
-            long int maxSteps = 2000;
+            long int maxSteps = initialMaxSteps;
             bool bypassTightClamp = false;
             while (true) {
                 // A queued event executes at its own instant, so the solver
@@ -10413,18 +10427,17 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                     }
                     break;
                 } else if (flag == CV_TOO_MUCH_WORK) {
-                    // Auto-increase max steps (matches BNG2 behavior)
-                    // Keep the retry bounded.  A singular or ill-conditioned
-                    // model must become a diagnostic, not an unbounded loop
-                    // that makes a per-model validation job time out.
-                    constexpr long int maxInternalSteps = 10000;
+                    // Auto-increase max steps up to maxInternalSteps when using
+                    // the default budget, or stop at the explicit max_num_steps
+                    // budget once reached.
                     if (maxSteps >= maxInternalSteps) {
                         throw std::runtime_error(
                             "CVODE failed with flag " + std::to_string(flag) +
                             " after reaching the internal step budget");
                     }
-                    maxSteps *= 2;
-                    if (maxSteps > maxInternalSteps) maxSteps = maxInternalSteps;
+                    maxSteps = (maxSteps > maxInternalSteps / 2)
+                        ? maxInternalSteps
+                        : (maxSteps * 2);
                     CVodeSetMaxNumSteps(cvode_mem, maxSteps);
                     continue;
                 } else {
@@ -10782,17 +10795,22 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         throw std::runtime_error("IDA DAE solver initialization failed");
     }
     IDASetUserData(session.ida_mem, &idaUserData);
+    const long int idaMaxSteps = opts.maxNumSteps > 0
+        ? static_cast<long int>(std::min<std::size_t>(
+              opts.maxNumSteps,
+              static_cast<std::size_t>(std::numeric_limits<long int>::max())))
+        : 10000;
     if (IDASVtolerances(session.ida_mem, opts.rtol, session.absTol) != IDA_SUCCESS ||
         IDASetId(session.ida_mem, session.id) != IDA_SUCCESS ||
         IDASetSuppressAlg(session.ida_mem, SUNTRUE) != IDA_SUCCESS ||
-        IDASetMaxNumSteps(session.ida_mem, 10000) != IDA_SUCCESS) {
+        IDASetMaxNumSteps(session.ida_mem, idaMaxSteps) != IDA_SUCCESS) {
         throw std::runtime_error("IDA DAE solver configuration failed");
     }
     if (opts.maxStep > 0.0 &&
         IDASetMaxStep(session.ida_mem, opts.maxStep) != IDA_SUCCESS) {
         throw std::runtime_error("IDA DAE solver maximum step setup failed");
     }
-    if (forceDense || (!opts.sparse && nSpecies_ < 500)) {
+    if (forceDense || !opts.sparse) {
         session.A = SUNDenseMatrix(count, count, session.sunctx);
         session.LS = session.A
             ? SUNLinSol_Dense(session.y, session.A, session.sunctx)

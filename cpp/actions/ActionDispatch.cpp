@@ -3473,7 +3473,18 @@ void runSimulation(
         opts.maxSimStepsSpecified = true;
     }
 
-    // Parse sparse option (request sparse Jacobian for large networks)
+    if (compiledOptions != nullptr && compiledOptions->maxNumStepsDiagnostic.has_value()) {
+        throw std::runtime_error(compiledOptions->maxNumStepsDiagnostic->message);
+    }
+    const auto maxNumStepsText = readArgument(action, "max_num_steps", "");
+    if (!maxNumStepsText.empty()) {
+        opts.maxNumSteps = parseNonNegativeCount(
+            maxNumStepsText, model, "max_num_steps");
+    } else if (compiledOptions != nullptr && compiledOptions->maxNumSteps.has_value()) {
+        opts.maxNumSteps = *compiledOptions->maxNumSteps;
+    }
+
+    // Parse sparse option (BNG2 parity: 0 = dense at any size, 1 = GMRES)
     const auto sparseText = lowercase(stripQuotes(readArgument(action, "sparse", "0")));
     opts.sparse = (sparseText == "1" || sparseText == "true");
     if (compiledOptions != nullptr && compiledOptions->sparse.has_value()) {
@@ -3512,9 +3523,9 @@ void runSimulation(
 
     const bool isOdeMethod = opts.method == "cvode" || opts.method == "euler" ||
         opts.method == "rk4";
-    if (!isOdeMethod && (opts.maxStep > 0.0 || opts.steadyState || opts.sparse)) {
+    if (!isOdeMethod && (opts.maxStep > 0.0 || opts.maxNumSteps > 0 || opts.steadyState || opts.sparse)) {
         throw std::runtime_error(
-            "max_step, steady_state, and sparse require an ODE simulation method");
+            "max_step, max_num_steps, steady_state, and sparse require an ODE simulation method");
     }
     if (!isOdeMethod && opts.method != "ssa" && opts.method != "psa" && opts.method != "pla" && !opts.stopIf.empty()) {
         throw std::runtime_error("stop_if requires an ODE, SSA, PSA, or PLA simulation method");
