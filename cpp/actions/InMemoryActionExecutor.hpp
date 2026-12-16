@@ -176,6 +176,7 @@ struct InMemoryExecutionOptions {
     std::optional<std::size_t> maxSpeciesBudget;
     std::optional<std::size_t> maxReactionsBudget;
     std::optional<std::size_t> maxIterationsBudget;
+    std::optional<double> maxAggBudget;
     std::optional<std::string> sourceName;
 
     // Optional hooks supplied by native ActionDispatch (never used in hosted WASM)
