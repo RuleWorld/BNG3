@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * ABI v1 (0x00010000) Node/WASM smoke verification for bng3_finite and bng3_nf.
+ * ABI v1 (0x00010000) Node/WASM smoke verification for bng3_finite, bng3_nf, and bng3_interchange.
  *
  * Usage:
  *   node scripts/wasm/smoke_node_v1.mjs \
- *     [--finite <bng3_finite.mjs>] [--nf <bng3_nf.mjs>] [--manifest <bng3-wasm-manifest.json>]
+ *     [--finite <bng3_finite.mjs>] [--nf <bng3_nf.mjs>] [--interchange <bng3_interchange.mjs>] [--manifest <bng3-wasm-manifest.json>]
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -15,15 +15,17 @@ import { pathToFileURL } from "node:url";
 const args = process.argv.slice(2);
 let nfPath = null;
 let finitePath = null;
+let interchangePath = null;
 let manifestPath = null;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--nf" && i + 1 < args.length) nfPath = path.resolve(args[++i]);
   else if (args[i] === "--finite" && i + 1 < args.length) finitePath = path.resolve(args[++i]);
+  else if (args[i] === "--interchange" && i + 1 < args.length) interchangePath = path.resolve(args[++i]);
   else if (args[i] === "--manifest" && i + 1 < args.length) manifestPath = path.resolve(args[++i]);
 }
 
-assert.ok(nfPath || finitePath, "Pass at least one of --nf or --finite");
+assert.ok(nfPath || finitePath || interchangePath, "Pass at least one of --nf, --finite, or --interchange");
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
@@ -442,9 +444,188 @@ end actions
   assert.equal(capRun.meta.provenance.phases_executed, 1);
   assert.ok(capRun.meta.provenance.last_valid_time > 0 && capRun.meta.provenance.last_valid_time < 1.0);
 
+  // 6. session_export_text: .net + JSON graph exports
+  const netExp = runOp(ctx, {
+    op: "session_export_text",
+    session_handle: sh,
+    format: "net",
+  });
+  assert.equal(netExp.meta.ok, true, JSON.stringify(netExp.meta));
+  assert.ok(netExp.meta.text.includes("begin reactions"));
+
+  for (const gfmt of ["contactmap", "regulatory", "rinf", "reaction_network", "process"]) {
+    const gExp = runOp(ctx, {
+      op: "session_export_text",
+      session_handle: sh,
+      format: gfmt,
+      output_format: "json",
+    });
+    assert.equal(gExp.meta.ok, true, `${gfmt} JSON export failed: ${JSON.stringify(gExp.meta)}`);
+    const parsedGraph = JSON.parse(gExp.meta.text);
+    assert.equal(typeof parsedGraph, "object");
+  }
+
   assert.equal(finiteMod._bng_host_release(ctx, sh), 0);
   assert.equal(finiteMod._bng_host_release(ctx, ssOpen.meta.session_handle), 0);
   assert.equal(finiteMod._bng_host_release(ctx, capOpen.meta.session_handle), 0);
   finiteMod._bng_host_close(ctx);
   console.log("[smoke v1] bng3_finite ALL CHECKS PASSED");
+}
+
+if (interchangePath) {
+  const createInterchange = (await import(pathToFileURL(interchangePath).href)).default;
+  const intMod = await createInterchange();
+  assert.equal(intMod._bng_host_abi(), 0x00010000);
+  const ctx = intMod._bng_host_open();
+  assert.ok(ctx !== 0);
+  const { runOp } = createHelper(intMod);
+
+  const hello = runOp(ctx, { op: "hello" }).meta;
+  assert.equal(hello.ok, true);
+  assert.equal(hello.module_kind, "bng3_interchange");
+  assert.equal(hello.provenance.engine_core, "interchange");
+  assert.ok(hello.capabilities.includes("sbml_to_bngl"));
+  assert.ok(hello.capabilities.includes("bngl_to_export"));
+  assert.ok(hello.capabilities.includes("analyze"));
+
+  const decayModel = `
+begin model
+begin parameters
+  k1 0.25
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 100
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  R1: A() -> B() k1
+end reaction rules
+end model
+`;
+
+  let sbmlXml = "";
+  for (const fmt of ["bngl", "net", "ode", "sbml", "sbml_multi", "sedml", "omex"]) {
+    const exp = runOp(ctx, {
+      op: "bngl_to_export",
+      bngl_source: decayModel,
+      format: fmt,
+    });
+    assert.equal(exp.meta.ok, true, `${fmt} export failed: ${JSON.stringify(exp.meta)}`);
+    assert.ok(exp.bufs.text && exp.bufs.text.length > 0);
+    if (fmt === "omex") {
+      assert.ok(Array.isArray(exp.meta.files) && exp.meta.files.length >= 3);
+    }
+    if (fmt === "sbml") sbmlXml = exp.meta.text;
+  }
+
+  const imported = runOp(ctx, { op: "sbml_to_bngl", sbml_xml: sbmlXml });
+  assert.equal(imported.meta.ok, true, JSON.stringify(imported.meta));
+  assert.ok(imported.meta.bngl_source.includes("begin model"));
+
+  const rejComp = runOp(ctx, {
+    op: "sbml_to_bngl",
+    sbml_xml: `<?xml version="1.0" encoding="UTF-8"?><sbml xmlns="http://www.sbml.org/sbml/level3/version1/core" xmlns:comp="http://www.sbml.org/sbml/level3/version1/comp/version1" level="3" version="1" comp:required="true"><model id="c"/></sbml>`,
+  });
+  assert.equal(rejComp.meta.ok, false);
+  assert.equal(rejComp.meta.status, "unsupported");
+  assert.deepEqual(rejComp.meta.unsupported_packages, ["comp"]);
+
+  const checks = [
+    { analysis: "crnt", bngl_source: decayModel },
+    { analysis: "fim", bngl_source: decayModel },
+    { analysis: "flux", bngl_source: decayModel },
+    {
+      analysis: "bifurcation_stability",
+      bngl_source: decayModel,
+      options: { parameter_name: "k1", param_min: 0.1, param_max: 0.5, num_steps: 5 },
+    },
+    { analysis: "network_metrics", bngl_source: decayModel },
+    { analysis: "lna", bngl_source: decayModel },
+    {
+      analysis: "nca",
+      options: { times: [0, 1, 2, 4, 6], concentrations: [100, 77.88, 60.65, 36.79, 22.31], dose: 1000 },
+    },
+    {
+      analysis: "fit_parameters",
+      bngl_source: decayModel,
+      options: {
+        parameter_names: ["k1"],
+        observable_names: ["A_obs"],
+        time_points: [0, 1, 2, 4],
+        observed_values: [[100], [70.47], [49.66], [24.66]],
+        lower_bounds: [0.05],
+        upper_bounds: [1.0],
+        initial_guess: [0.5],
+        max_evaluations: 80,
+      },
+    },
+    {
+      analysis: "profile_likelihood",
+      bngl_source: decayModel,
+      options: {
+        parameter_names: ["k1"],
+        observable_names: ["A_obs"],
+        time_points: [0, 1, 2],
+        observed_values: [[100], [77.88], [60.65]],
+        lower_bounds: [0.1],
+        upper_bounds: [0.5],
+        mle_params: [0.25],
+        num_grid_points: 5,
+        max_evaluations: 30,
+      },
+    },
+    {
+      analysis: "abc_smc",
+      bngl_source: decayModel,
+      options: {
+        parameter_names: ["k1"],
+        observable_names: ["A_obs"],
+        time_points: [0, 1, 2],
+        observed_values: [[100], [77.88], [60.65]],
+        lower_bounds: [0.05],
+        upper_bounds: [0.8],
+        num_particles: 20,
+        max_populations: 2,
+        max_evaluations_per_pop: 80,
+      },
+    },
+    {
+      analysis: "sobol",
+      bngl_source: decayModel,
+      options: {
+        parameter_names: ["k1"],
+        lower_bounds: [0.1],
+        upper_bounds: [0.5],
+        observable: "A_obs",
+        t_end: 2,
+        n_steps: 5,
+        base_samples: 8,
+        num_bootstrap: 10,
+      },
+    },
+    {
+      analysis: "temporal_it",
+      options: {
+        series: [[1, 0], [0.5, 1], [0, 0.5], [0.5, 0], [1, 0.5], [0.5, 1]],
+        channel_names: ["X", "Y"],
+        num_time_bins: 6,
+      },
+    },
+  ];
+  for (const c of checks) {
+    const res = runOp(ctx, { op: "analyze", ...c });
+    assert.equal(res.meta.ok, true, `${c.analysis} failed: ${JSON.stringify(res.meta)}`);
+    assert.ok(res.meta.result && typeof res.meta.result === "object");
+  }
+
+  intMod._bng_host_close(ctx);
+  console.log("[smoke v1] bng3_interchange ALL CHECKS PASSED");
 }

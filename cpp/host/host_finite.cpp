@@ -25,6 +25,12 @@
 #include "compile/Document.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/ObservableProjection.hpp"
+#include "io/ContactMapWriter.hpp"
+#include "io/NetWriter.hpp"
+#include "io/ProcessGraphWriter.hpp"
+#include "io/ReactionNetworkGraphWriter.hpp"
+#include "io/RegulatoryGraphWriter.hpp"
+#include "io/RuleInfluenceGraphWriter.hpp"
 #include "parser/BNGAstVisitor.hpp"
 
 #ifndef BNG3_VERSION_STRING
@@ -2293,6 +2299,14 @@ std::unique_ptr<ResponseObject> handleSessionExportText(HostContext& ctx, const 
             "session_export_text requires string 'format'", prov));
     }
 
+    std::string graphFormat = "gml";
+    if (!getOptionalString(req, "output_format", graphFormat)) {
+        getOptionalString(req, "graph_format", graphFormat);
+    }
+    for (char& ch : graphFormat) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+
     bng::actions::InMemoryExecutionOptions execOpts;
     execOpts.failClosedOnHostFs = true;
 
@@ -2301,14 +2315,44 @@ std::unique_ptr<ResponseObject> handleSessionExportText(HostContext& ctx, const 
         if (format == "bngl") {
             text = sess->executor->exportBngl(false, false);
         } else if (format == "net") {
-            return makeJsonResponse(buildErrorJson(
-                "session_export_text", "unsupported", "capability", "UNSUPPORTED_FORMAT",
-                "In-memory .net string export is pending NetWriter string overload",
-                prov));
+            sess->executor->ensureNetwork(execOpts);
+            if (!sess->executor->state().network.has_value()) {
+                throw std::runtime_error("Network generation did not produce a network");
+            }
+            text = bng::io::NetWriter::writeToString(
+                sess->executor->model(), *sess->executor->state().network);
         } else if (format == "contactmap" || format == "regulatory" ||
                    format == "rinf" || format == "reaction_network" ||
                    format == "process") {
-            text = sess->executor->exportGraph(format, "gml", execOpts);
+            if (graphFormat == "json") {
+                if (format == "contactmap") {
+                    const auto cm = bng::io::ContactMapWriter::buildContactMap(
+                        sess->executor->model());
+                    text = bng::io::ContactMapWriter::toJSON(cm);
+                } else {
+                    sess->executor->ensureNetwork(execOpts);
+                    if (!sess->executor->state().network.has_value()) {
+                        throw std::runtime_error("Network generation did not produce a network");
+                    }
+                    const auto& net = *sess->executor->state().network;
+                    if (format == "regulatory") {
+                        const auto rg = bng::io::RegulatoryGraphWriter::build(
+                            sess->executor->model(), net);
+                        text = bng::io::RegulatoryGraphWriter::toJSON(rg);
+                    } else if (format == "rinf") {
+                        const auto ri = bng::io::RuleInfluenceGraphWriter::build(net);
+                        text = bng::io::RuleInfluenceGraphWriter::toJSON(ri);
+                    } else if (format == "reaction_network") {
+                        const auto rxg = bng::io::ReactionNetworkGraphWriter::build(net);
+                        text = bng::io::ReactionNetworkGraphWriter::toJSON(rxg);
+                    } else {
+                        const auto pg = bng::io::ProcessGraphWriter::build(net);
+                        text = bng::io::ProcessGraphWriter::toJSON(pg);
+                    }
+                }
+            } else {
+                text = sess->executor->exportGraph(format, graphFormat, execOpts);
+            }
         } else {
             return makeJsonResponse(buildErrorJson(
                 "session_export_text", "unsupported", "capability", "UNSUPPORTED_FORMAT",

@@ -1,0 +1,240 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "host_abi.h"
+
+namespace {
+
+class InterchangeHostClient {
+public:
+    InterchangeHostClient() : ctx_(bng_host_open()) {
+        REQUIRE(bng_host_abi() == BNG_HOST_ABI_VERSION);
+        REQUIRE(ctx_ != 0);
+    }
+    ~InterchangeHostClient() {
+        bng_host_close(ctx_);
+    }
+
+    struct CallResult {
+        std::string json;
+        std::vector<std::vector<uint8_t>> rawBuffers;
+    };
+
+    CallResult call(const std::string& reqJson) {
+        uint32_t respHandle = 0;
+        const int32_t rc = bng_host_call(
+            ctx_,
+            reinterpret_cast<const uint8_t*>(reqJson.data()),
+            static_cast<uint32_t>(reqJson.size()),
+            &respHandle);
+        REQUIRE(rc == BNG_HOST_OK);
+        REQUIRE(respHandle != 0);
+
+        CallResult out;
+        uint32_t sz0 = 0;
+        REQUIRE(bng_host_buffer_size(ctx_, respHandle, 0, &sz0) == BNG_HOST_OK);
+        out.json.resize(sz0);
+        if (sz0 > 0) {
+            REQUIRE(bng_host_copy(
+                        ctx_, respHandle, 0, 0,
+                        reinterpret_cast<uint8_t*>(out.json.data()), sz0) == BNG_HOST_OK);
+        }
+
+        for (uint32_t idx = 1; idx < 8; ++idx) {
+            uint32_t sz = 0;
+            if (bng_host_buffer_size(ctx_, respHandle, idx, &sz) != BNG_HOST_OK) {
+                break;
+            }
+            std::vector<uint8_t> buf(sz);
+            if (sz > 0) {
+                REQUIRE(bng_host_copy(ctx_, respHandle, idx, 0, buf.data(), sz) == BNG_HOST_OK);
+            }
+            out.rawBuffers.push_back(std::move(buf));
+        }
+
+        REQUIRE(bng_host_release(ctx_, respHandle) == BNG_HOST_OK);
+        return out;
+    }
+
+private:
+    uint32_t ctx_ = 0;
+};
+
+constexpr const char* kSimpleDecayBngl = R"bngl(
+begin model
+begin parameters
+  k1 0.25
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 100
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  R1: A() -> B() k1
+end reaction rules
+end model
+)bngl";
+
+std::string jsonEscapeRaw(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("bng3_interchange hello provenance and capabilities", "[host][interchange]") {
+    InterchangeHostClient client;
+    auto res = client.call(R"({"op":"hello"})");
+    REQUIRE(res.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(res.json.find("\"module_kind\":\"bng3_interchange\"") != std::string::npos);
+    REQUIRE(res.json.find("\"engine_core\":\"interchange\"") != std::string::npos);
+    REQUIRE(res.json.find("\"sbml_to_bngl\"") != std::string::npos);
+    REQUIRE(res.json.find("\"bngl_to_export\"") != std::string::npos);
+    REQUIRE(res.json.find("\"analyze\"") != std::string::npos);
+}
+
+TEST_CASE("bng3_interchange bngl_to_export covers all 7 formats and round-trips sbml_to_bngl", "[host][interchange]") {
+    InterchangeHostClient client;
+    const std::string bnglEsc = jsonEscapeRaw(kSimpleDecayBngl);
+
+    for (const char* fmt : {"bngl", "net", "ode", "sbml", "sbml_multi", "sedml", "omex"}) {
+        const std::string req =
+            std::string(R"({"op":"bngl_to_export","bngl_source":)") + bnglEsc +
+            R"(,"format":")" + fmt + R"("})";
+        auto res = client.call(req);
+        INFO("format=" << fmt << " json=" << res.json);
+        REQUIRE(res.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(res.rawBuffers.size() == 1);
+        REQUIRE(!res.rawBuffers[0].empty());
+
+        if (std::string(fmt) == "omex") {
+            REQUIRE(res.json.find("\"files\":[") != std::string::npos);
+            REQUIRE(res.json.find("manifest.xml") != std::string::npos);
+            REQUIRE(res.json.find("experiment.sedml") != std::string::npos);
+        } else if (std::string(fmt) == "sbml") {
+            const std::string sbmlXml(res.rawBuffers[0].begin(), res.rawBuffers[0].end());
+            const std::string impReq =
+                std::string(R"({"op":"sbml_to_bngl","sbml_xml":)") + jsonEscapeRaw(sbmlXml) + "}";
+            auto impRes = client.call(impReq);
+            INFO("sbml_to_bngl json=" << impRes.json);
+            REQUIRE(impRes.json.find("\"ok\":true") != std::string::npos);
+            REQUIRE(impRes.json.find("begin model") != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("bng3_interchange sbml_to_bngl explicitly rejects unsupported SBML packages", "[host][interchange]") {
+    InterchangeHostClient client;
+    const std::string compXml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version1/core"
+      xmlns:comp="http://www.sbml.org/sbml/level3/version1/comp/version1"
+      level="3" version="1" comp:required="true">
+  <model id="comp_test"/>
+</sbml>)xml";
+
+    auto res = client.call(
+        std::string(R"({"op":"sbml_to_bngl","sbml_xml":)") + jsonEscapeRaw(compXml) + "}");
+    REQUIRE(res.json.find("\"ok\":false") != std::string::npos);
+    REQUIRE(res.json.find("\"status\":\"unsupported\"") != std::string::npos);
+    REQUIRE(res.json.find("\"unsupported_packages\":[\"comp\"]") != std::string::npos);
+    REQUIRE(res.json.find("\"native_route_hint\":\"bionetgen.from_sbml()\"") != std::string::npos);
+}
+
+TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][interchange]") {
+    InterchangeHostClient client;
+    const std::string bnglEsc = jsonEscapeRaw(kSimpleDecayBngl);
+
+    {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"crnt","bngl_source":)") + bnglEsc + "}");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"deficiency\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"fim","bngl_source":)") + bnglEsc + "}");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"eigenvalues\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"flux","bngl_source":)") + bnglEsc + "}");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"maxTrajectoryResidual\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"bifurcation_stability","bngl_source":)") +
+            bnglEsc + R"(,"options":{"parameter_name":"k1","param_min":0.1,"param_max":0.5,"num_steps":5}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"forwardCount\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"network_metrics","bngl_source":)") + bnglEsc + "}");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"numNodes\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc + "}");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"variances\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            R"({"op":"analyze","analysis":"nca","options":{"times":[0,1,2,4,6,8],"concentrations":[100,77.88,60.65,36.79,22.31,13.53],"dose":1000}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"cmax\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"fit_parameters","bngl_source":)") + bnglEsc +
+            R"(,"options":{"parameter_names":["k1"],"observable_names":["A_obs"],"time_points":[0,1,2,4],"observed_values":[[100],[70.47],[49.66],[24.66]],"lower_bounds":[0.05],"upper_bounds":[1.0],"initial_guess":[0.5],"max_evaluations":80}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"bestParams\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"profile_likelihood","bngl_source":)") + bnglEsc +
+            R"(,"options":{"parameter_names":["k1"],"observable_names":["A_obs"],"time_points":[0,1,2],"observed_values":[[100],[77.88],[60.65]],"lower_bounds":[0.1],"upper_bounds":[0.5],"mle_params":[0.25],"num_grid_points":5,"max_evaluations":30}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"profiles\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"abc_smc","bngl_source":)") + bnglEsc +
+            R"(,"options":{"parameter_names":["k1"],"observable_names":["A_obs"],"time_points":[0,1,2],"observed_values":[[100],[77.88],[60.65]],"lower_bounds":[0.05],"upper_bounds":[0.8],"num_particles":20,"max_populations":2,"max_evaluations_per_pop":80}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"posteriorMean\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"sobol","bngl_source":)") + bnglEsc +
+            R"(,"options":{"parameter_names":["k1"],"lower_bounds":[0.1],"upper_bounds":[0.5],"observable":"A_obs","t_end":2,"n_steps":5,"base_samples":8,"num_bootstrap":10}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"s1\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            R"({"op":"analyze","analysis":"temporal_it","options":{"series":[[1,0],[0.5,1],[0,0.5],[0.5,0],[1,0.5],[0.5,1]],"channel_names":["X","Y"],"num_time_bins":6}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"numChannels\": 2") != std::string::npos);
+    }
+}
