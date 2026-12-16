@@ -2762,7 +2762,8 @@ void ReactionRule::validateSynthesizedProducts(
     const auto checkSynthesizedMolecule = [&](const MoleculeInfo& mol,
                                               std::size_t patternIndex,
                                               std::size_t moleculeIndex,
-                                              bool checkTagInheritance) {
+                                              bool checkForwardTagInheritance,
+                                              bool checkReverseTagInheritance) {
         const auto* mt = findType(mol.name);
         if (mt == nullptr) return;
         std::vector<std::string> expectedNames;
@@ -2793,10 +2794,15 @@ void ReactionRule::validateSynthesizedProducts(
             const ComponentType* compType = bucket.front();
             bucket.erase(bucket.begin());
             if (!compType->allowedStates.empty()) {
-                const bool inheritedByTag =
-                    checkTagInheritance &&
-                    tagComponentMap_.find(ComponentRef{patternIndex, moleculeIndex, ci}) !=
-                        tagComponentMap_.end();
+                const ComponentRef compRef{patternIndex, moleculeIndex, ci};
+                bool inheritedByTag = false;
+                if (checkForwardTagInheritance) {
+                    inheritedByTag = tagComponentMap_.find(compRef) != tagComponentMap_.end();
+                } else if (checkReverseTagInheritance) {
+                    inheritedByTag = std::any_of(
+                        tagComponentMap_.begin(), tagComponentMap_.end(),
+                        [&](const auto& entry) { return entry.second == compRef; });
+                }
                 if (!inheritedByTag && (comp.state.empty() || comp.state == "?")) {
                     throw std::runtime_error(
                         "Synthesized molecule '" + mol.name + "' component '" + comp.name +
@@ -2824,14 +2830,14 @@ void ReactionRule::validateSynthesizedProducts(
                 op.moleculeIndex < patternCache_->productInfo[op.patternIndex].molecules.size()) {
                 checkSynthesizedMolecule(
                     patternCache_->productInfo[op.patternIndex].molecules[op.moleculeIndex],
-                    op.patternIndex, op.moleculeIndex, true);
+                    op.patternIndex, op.moleculeIndex, true, false);
             }
         } else if (bidirectional_ && op.type == TransformOp::Type::DeleteMolecule) {
             if (op.patternIndex < patternCache_->reactantInfo.size() &&
                 op.moleculeIndex < patternCache_->reactantInfo[op.patternIndex].molecules.size()) {
                 checkSynthesizedMolecule(
                     patternCache_->reactantInfo[op.patternIndex].molecules[op.moleculeIndex],
-                    op.patternIndex, op.moleculeIndex, false);
+                    op.patternIndex, op.moleculeIndex, false, true);
             }
         }
     }
@@ -2839,7 +2845,7 @@ void ReactionRule::validateSynthesizedProducts(
         for (std::size_t rpi = 0; rpi < patternCache_->reactantInfo.size(); ++rpi) {
             for (std::size_t mi = 0; mi < patternCache_->reactantInfo[rpi].molecules.size(); ++mi) {
                 checkSynthesizedMolecule(
-                    patternCache_->reactantInfo[rpi].molecules[mi], rpi, mi, false);
+                    patternCache_->reactantInfo[rpi].molecules[mi], rpi, mi, false, false);
             }
         }
     }
