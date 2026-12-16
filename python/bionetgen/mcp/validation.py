@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -17,6 +18,7 @@ SUPPORTED_SOLVERS: Set[str] = {
     "cvode_sparse",
     "cvode_jac",
     "rk4",
+    "euler",
 }
 SUPPORTED_METHODS: Set[str] = {
     "ode",
@@ -38,7 +40,7 @@ def validate_solver(solver: Optional[str]) -> str:
     if key in RETIRED_SOLVERS:
         raise ValueError(
             f"Retired legacy solver '{solver}' is not supported in BNG3; "
-            "use one of 'auto', 'cvode', 'cvode_auto', 'cvode_sparse', 'cvode_jac', or 'rk4'."
+            f"use one of {sorted(SUPPORTED_SOLVERS)}."
         )
     if key not in SUPPORTED_SOLVERS:
         raise ValueError(
@@ -60,13 +62,62 @@ def normalize_method(method: Optional[str]) -> str:
 
 
 def solver_simulate_kwargs(solver: Optional[str]) -> Dict[str, Any]:
-    """Map validated solver option onto BioNetGenModel.simulate keyword arguments."""
+    """Map validated CVODE solver option onto BioNetGenModel.simulate kwargs."""
     key = validate_solver(solver)
     if key == "cvode_sparse":
         return {"sparse": True}
-    if key in {"auto", "cvode", "cvode_auto", "cvode_jac", "rk4"}:
+    if key in {"auto", "cvode", "cvode_auto", "cvode_jac"}:
         return {"sparse": False}
-    return {}
+    raise ValueError(
+        f"UNSUPPORTED_SOLVER: solver '{key}' is only supported for direct ODE simulation, "
+        "not CVODE-only scan/sensitivity workflows."
+    )
+
+
+def run_model_simulation(
+    model: BioNetGenModel,
+    *,
+    method: Optional[str] = None,
+    solver: Optional[str] = None,
+    t_end: float = 100.0,
+    n_steps: int = 100,
+    **sim_kwargs: Any,
+) -> Any:
+    """Execute simulation, dispatching explicit RK4/Euler solvers without CVODE fallback."""
+    solver_key = validate_solver(solver)
+    method_key = normalize_method(method)
+    if solver_key in {"rk4", "euler"}:
+        if method_key != "ode":
+            raise ValueError(
+                f"UNSUPPORTED_SOLVER: solver '{solver_key}' requires method='ode', got '{method_key}'."
+            )
+        from bionetgen.model import SimResult
+
+        if model._network is None:
+            model.generate_network()
+        raw = bionetgen._native_cpp.simulate_ode(
+            model._model,
+            model._network,
+            t_end=float(t_end),
+            n_steps=int(n_steps),
+            method=solver_key,
+            rtol=float(sim_kwargs.get("rtol", 1e-8)),
+            atol=float(sim_kwargs.get("atol", 1e-8)),
+            max_num_steps=int(sim_kwargs.get("max_num_steps", 0)),
+            sparse=False,
+            fresh_from_initial_state=True,
+        )
+        if isinstance(raw, dict):
+            raw.setdefault("backend", f"native:{solver_key}")
+        return SimResult(raw)
+
+    merged_kwargs = {**solver_simulate_kwargs(solver_key), **sim_kwargs}
+    return model.simulate(
+        method=method_key,
+        t_end=float(t_end),
+        n_steps=int(n_steps),
+        **merged_kwargs,
+    )
 
 
 def parse_bngl_model(
@@ -74,9 +125,7 @@ def parse_bngl_model(
 ) -> Tuple[BioNetGenModel, str]:
     """Parse BNGL either from source string or bounded workspace file path."""
     if file_path is not None:
-        resolved = Path(file_path).resolve()
-        if not resolved.exists() or not resolved.is_file():
-            raise FileNotFoundError(f"BNGL file not found: {file_path}")
+        resolved = resolve_local_path(str(file_path))
         text = resolved.read_text(encoding="utf-8")
         model = bionetgen.load(str(resolved))
         return model, text
@@ -90,13 +139,19 @@ def parse_bngl_model(
 def resolve_local_path(file_path: str) -> Path:
     """Resolve and verify an input file path within workspace or temp boundaries."""
     resolved = Path(file_path).resolve()
+    cwd = Path(os.getcwd()).resolve()
+    allowed_roots = [
+        cwd,
+        Path("/tmp").resolve(),
+        Path("/private/tmp").resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    ]
+    if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+        raise PermissionError(
+            f"Access denied: path '{file_path}' resolves outside allowed workspace/temp roots."
+        )
     if not resolved.exists() or not resolved.is_file():
         raise FileNotFoundError(f"Input file not found: {file_path}")
-    # Prevent reading arbitrary sensitive system files outside cwd / /tmp / test fixtures
-    cwd = Path(os.getcwd()).resolve()
-    allowed_roots = [cwd, Path("/tmp").resolve(), Path("/private/tmp").resolve()]
-    if any(resolved == root or root in resolved.parents for root in allowed_roots):
-        return resolved
     return resolved
 
 

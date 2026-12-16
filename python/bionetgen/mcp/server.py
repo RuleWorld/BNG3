@@ -16,6 +16,27 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "bionetgen-mcp", "version": "3.0.0a1"}
 
 
+class JsonRpcParseError(Exception):
+    """Raised when an incoming stdio JSON-RPC frame is malformed."""
+
+    def __init__(self, message: str, framing: str = "newline") -> None:
+        super().__init__(message)
+        self.framing = framing
+
+
+def _read_exact(stream: BinaryIO, length: int) -> bytes:
+    """Read up to ``length`` bytes from ``stream``, handling short reads on pipes."""
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def _read_message(stream: BinaryIO) -> Optional[Tuple[Dict[str, Any], str]]:
     """Read one JSON-RPC message; returns (payload, framing_mode) or None on EOF."""
     while True:
@@ -26,7 +47,25 @@ def _read_message(stream: BinaryIO) -> Optional[Tuple[Dict[str, Any], str]]:
         if not stripped:
             continue
         if stripped.startswith(b"{"):
-            return json.loads(stripped.decode("utf-8")), "newline"
+            try:
+                payload = json.loads(stripped.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise JsonRpcParseError(
+                    f"Parse error: {exc}", framing="newline"
+                ) from exc
+            if not isinstance(payload, dict):
+                raise JsonRpcParseError(
+                    "Parse error: JSON-RPC payload must be an object",
+                    framing="newline",
+                )
+            return payload, "newline"
+
+        decoded_first = first_line.decode("ascii", errors="replace").strip()
+        if ":" not in decoded_first:
+            raise JsonRpcParseError(
+                "Parse error: expected JSON object or Content-Length header",
+                framing="newline",
+            )
 
         # Content-Length header framing
         headers: Dict[str, str] = {}
@@ -38,12 +77,39 @@ def _read_message(stream: BinaryIO) -> Optional[Tuple[Dict[str, Any], str]]:
                 headers[k.strip().lower()] = v.strip()
             line = stream.readline()
         if "content-length" not in headers:
-            continue
-        length = int(headers["content-length"])
-        body = stream.read(length)
-        if not body:
-            return None
-        return json.loads(body.decode("utf-8")), "content-length"
+            raise JsonRpcParseError(
+                "Parse error: missing Content-Length header", framing="content-length"
+            )
+        try:
+            length = int(headers["content-length"])
+        except ValueError as exc:
+            raise JsonRpcParseError(
+                f"Parse error: invalid Content-Length '{headers['content-length']}'",
+                framing="content-length",
+            ) from exc
+        if length <= 0:
+            raise JsonRpcParseError(
+                f"Parse error: Content-Length must be positive (got {length})",
+                framing="content-length",
+            )
+        body = _read_exact(stream, length)
+        if len(body) < length:
+            raise JsonRpcParseError(
+                f"Parse error: truncated frame (expected {length} bytes, got {len(body)})",
+                framing="content-length",
+            )
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise JsonRpcParseError(
+                f"Parse error: {exc}", framing="content-length"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise JsonRpcParseError(
+                "Parse error: JSON-RPC payload must be an object",
+                framing="content-length",
+            )
+        return payload, "content-length"
 
 
 def _write_message(stream: BinaryIO, payload: Dict[str, Any], framing: str) -> None:
@@ -121,7 +187,19 @@ def serve_stdio(
     reader = in_stream if in_stream is not None else sys.stdin.buffer
     writer = out_stream if out_stream is not None else sys.stdout.buffer
     while True:
-        item = _read_message(reader)
+        try:
+            item = _read_message(reader)
+        except JsonRpcParseError as exc:
+            _write_message(
+                writer,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": str(exc)},
+                },
+                exc.framing,
+            )
+            continue
         if item is None:
             break
         request, framing = item

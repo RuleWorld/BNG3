@@ -39,6 +39,7 @@ from bionetgen.mcp.validation import (
     param_value,
     parse_bngl_model,
     resolve_local_path,
+    run_model_simulation,
     solver_simulate_kwargs,
     validate_solver,
 )
@@ -137,9 +138,10 @@ def _handle_generate_network(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _handle_simulate(args: Dict[str, Any]) -> Dict[str, Any]:
-    validate_solver(args.get("solver"))
+    solver = args.get("solver")
+    validate_solver(solver)
     method = normalize_method(args.get("method"))
-    sim_kwargs = solver_simulate_kwargs(args.get("solver"))
+    sim_kwargs: Dict[str, Any] = {}
     model, _ = parse_bngl_model(code=args.get("code"), file_path=args.get("file"))
 
     t_end = float(args.get("t_end", 100.0))
@@ -170,7 +172,14 @@ def _handle_simulate(args: Dict[str, Any]) -> Dict[str, Any]:
         elif method == "ssa" and "max_sim_steps" not in sim_kwargs:
             sim_kwargs["max_sim_steps"] = max_steps
 
-    res = model.simulate(method=method, t_end=t_end, n_steps=n_steps, **sim_kwargs)
+    res = run_model_simulation(
+        model,
+        method=method,
+        solver=solver,
+        t_end=t_end,
+        n_steps=n_steps,
+        **sim_kwargs,
+    )
     return build_sim_result_payload(
         res,
         output_mode=str(args.get("output_mode", "full")),
@@ -449,9 +458,10 @@ def _handle_export_model(args: Dict[str, Any]) -> Dict[str, Any]:
 def _handle_diagnose_model(args: Dict[str, Any]) -> Dict[str, Any]:
     model, _ = parse_bngl_model(code=args.get("code"))
     crnt = crnt_analysis_impl(model)
-    validate_solver(args.get("solver"))
-    sim = model.simulate(
-        method=normalize_method(args.get("method")),
+    sim = run_model_simulation(
+        model,
+        method=args.get("method"),
+        solver=args.get("solver"),
         t_end=float(args.get("t_end", 50.0)),
         n_steps=int(args.get("n_steps", 50)),
     )

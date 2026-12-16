@@ -204,13 +204,13 @@ class McpStdioClient:
         self.framing = framing
         self._next_id = 1
         env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join(
-            [
-                str(WORKTREE_ROOT / "python"),
-                "/tmp/bng3-pg-work/bng3-pr-b1-build/cpp",
-                env.get("PYTHONPATH", ""),
-            ]
-        ).strip(os.pathsep)
+        pythonpath_parts = [str(WORKTREE_ROOT / "python")]
+        build_cpp = WORKTREE_ROOT / "build" / "cpp"
+        if build_cpp.is_dir():
+            pythonpath_parts.append(str(build_cpp))
+        if env.get("PYTHONPATH"):
+            pythonpath_parts.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "bionetgen.mcp", "--profile", "full"],
             stdin=subprocess.PIPE,
@@ -641,3 +641,121 @@ def test_mcp_stdio_scientific_workflows(tmp_path: Path) -> None:
         assert pk_out["cmax"] == pytest.approx(100.0, rel=1e-2)
     finally:
         client.close()
+
+
+def test_mcp_path_confinement_and_solver_dispatch() -> None:
+    from bionetgen.mcp.validation import parse_bngl_model, resolve_local_path
+
+    # 1. Path confinement rejects paths outside cwd / temp boundaries
+    for disallowed in ("/etc/hosts", "/etc/bng3_disallowed_probe.bngl"):
+        with pytest.raises(PermissionError, match="Access denied"):
+            resolve_local_path(disallowed)
+        with pytest.raises(PermissionError, match="Access denied"):
+            parse_bngl_model(file_path=disallowed)
+
+    client = McpStdioClient(framing="newline")
+    try:
+        client.request("initialize", {})
+
+        # MCP tools reject out-of-workspace file paths
+        for tool_name in ("simulate", "from_sbml"):
+            err_payload, is_err = client.call_tool(tool_name, {"file": "/etc/hosts"})
+            assert is_err is True
+            assert "Access denied" in err_payload["error"]
+
+        # 2. Explicit rk4 and euler run C++ OdeIntegrator RK4/Euler (distinct from CVODE)
+        cvode_out, err = client.call_tool(
+            "simulate",
+            {"code": DECAY_BNGL, "solver": "cvode", "t_end": 2.0, "n_steps": 10},
+        )
+        assert not err
+        euler_out, err = client.call_tool(
+            "simulate",
+            {"code": DECAY_BNGL, "solver": "euler", "t_end": 2.0, "n_steps": 10},
+        )
+        assert not err
+        rk4_out, err = client.call_tool(
+            "simulate",
+            {"code": DECAY_BNGL, "solver": "rk4", "t_end": 2.0, "n_steps": 10},
+        )
+        assert not err
+        # Exact 10-step forward Euler for k1=0.25, dt=0.2: 100 * (1 - 0.05)^10 = 59.87369392383789
+        assert euler_out["backend"] == "native:euler"
+        assert euler_out["observables"]["A_obs"][-1] == pytest.approx(
+            100.0 * (0.95**10), rel=1e-9
+        )
+        assert rk4_out["backend"] == "native:rk4"
+        assert (
+            abs(
+                euler_out["observables"]["A_obs"][-1]
+                - cvode_out["observables"]["A_obs"][-1]
+            )
+            > 0.5
+        )
+        assert rk4_out["observables"]["A_obs"][-1] == pytest.approx(
+            cvode_out["observables"]["A_obs"][-1], rel=1e-4
+        )
+
+        # rk4/euler fail explicitly when paired with SSA or CVODE-only parameter_scan
+        ssa_rk4, is_err = client.call_tool(
+            "simulate",
+            {"code": DECAY_BNGL, "method": "ssa", "solver": "rk4", "t_end": 1.0},
+        )
+        assert is_err is True
+        assert "UNSUPPORTED_SOLVER" in ssa_rk4["error"]
+
+        scan_rk4, is_err = client.call_tool(
+            "parameter_scan",
+            {
+                "code": DECAY_BNGL,
+                "solver": "rk4",
+                "parameter": "k1",
+                "start": 0.1,
+                "end": 0.5,
+                "steps": 3,
+            },
+        )
+        assert is_err is True
+        assert "UNSUPPORTED_SOLVER" in scan_rk4["error"]
+    finally:
+        client.close()
+
+
+def test_mcp_stdio_malformed_framing_returns_parse_error() -> None:
+    import io
+    from bionetgen.mcp.server import serve_stdio
+
+    # Malformed newline JSON, bad Content-Length, negative Content-Length, truncated body, then valid ping
+    raw_in = (
+        b"{not valid json\n"
+        b"Content-Length: abc\r\n\r\n"
+        b"Content-Length: -5\r\n\r\n"
+        b'{"jsonrpc":"2.0","id":42,"method":"ping"}\n'
+    )
+    out_buf = io.BytesIO()
+    serve_stdio(in_stream=io.BytesIO(raw_in), out_stream=out_buf)
+    payloads = []
+    stream = io.BytesIO(out_buf.getvalue())
+    from bionetgen.mcp.server import _read_message
+
+    while True:
+        item = _read_message(stream)
+        if item is None:
+            break
+        payloads.append(item[0])
+
+    assert len(payloads) == 4
+    assert payloads[0]["error"]["code"] == -32700
+    assert payloads[1]["error"]["code"] == -32700
+    assert payloads[2]["error"]["code"] == -32700
+    assert payloads[3] == {"jsonrpc": "2.0", "id": 42, "result": {}}
+
+    # Truncated Content-Length short read emits -32700 cleanly without crashing
+    trunc_out = io.BytesIO()
+    serve_stdio(
+        in_stream=io.BytesIO(b'Content-Length: 100\r\n\r\n{"jsonrpc":"2.0"'),
+        out_stream=trunc_out,
+    )
+    trunc_stream = io.BytesIO(trunc_out.getvalue())
+    trunc_msg, _ = _read_message(trunc_stream)
+    assert trunc_msg["error"]["code"] == -32700
