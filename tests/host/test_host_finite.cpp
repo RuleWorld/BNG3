@@ -219,6 +219,20 @@ TEST_CASE("bng3_finite parameter_scan 1D/2D, steady_state, eval_observable, and 
 
     client.releaseSession(sh);
 
+    // Authored-mode parameter scan on a fresh session without prior generate_network
+    auto authOpened = client.call(R"({
+        "op": "session_open",
+        "bngl_source": "begin model\nbegin parameters\n  k 1.0\nend parameters\nbegin molecule types\n  A()\n  B()\nend molecule types\nbegin seed species\n  A() 50\n  B() 0\nend seed species\nbegin observables\n  Molecules A_obs A()\nend observables\nbegin reaction rules\n  A() -> B() k\nend reaction rules\nend model\nbegin actions\n  generate_network({overwrite=>1})\n  simulate({method=>\"ode\",t_end=>1,n_steps=>5})\nend actions\n"
+    })");
+    const uint32_t authSh = HostTestClient::extractSessionHandle(authOpened.json);
+    auto authScan = client.call(
+        std::string("{\"op\":\"session_parameter_scan\",\"session_handle\":") +
+        std::to_string(authSh) +
+        ",\"parameters\":[{\"name\":\"k\",\"values\":[0.5,2.0]}],\"mode\":\"authored\"}");
+    REQUIRE(authScan.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(authScan.json.find("\"point_count\":2") != std::string::npos);
+    client.releaseSession(authSh);
+
     // Fail-closed file-backed TFUN
     auto tfun = client.call(R"({
         "op": "session_open",

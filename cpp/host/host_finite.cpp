@@ -2101,8 +2101,10 @@ std::unique_ptr<ResponseObject> handleSessionParameterScan(HostContext& ctx, con
     const std::string scanParamLabel = "__host_scan_params__";
     const std::string scanConcLabel = "__host_scan_conc__";
     sess->executor->saveParameters(scanParamLabel);
+    bool savedScanConc = false;
     if (sess->executor->state().network.has_value()) {
         sess->executor->saveConcentrations(scanConcLabel, execOpts);
+        savedScanConc = true;
     }
 
     const std::size_t obsCount = outObsNames.size();
@@ -2133,7 +2135,7 @@ std::unique_ptr<ResponseObject> handleSessionParameterScan(HostContext& ctx, con
             try {
                 if (resetState) {
                     sess->executor->resetParameters(scanParamLabel, true, execOpts);
-                    if (sess->executor->state().network.has_value()) {
+                    if (savedScanConc && sess->executor->state().network.has_value()) {
                         sess->executor->resetConcentrations(scanConcLabel, false, execOpts);
                     }
                 }
@@ -2203,7 +2205,7 @@ std::unique_ptr<ResponseObject> handleSessionParameterScan(HostContext& ctx, con
     // Restore baseline session state
     try {
         sess->executor->resetParameters(scanParamLabel, true, execOpts);
-        if (sess->executor->state().network.has_value()) {
+        if (savedScanConc && sess->executor->state().network.has_value()) {
             sess->executor->resetConcentrations(scanConcLabel, false, execOpts);
         }
     } catch (...) {

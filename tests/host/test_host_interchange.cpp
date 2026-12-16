@@ -196,6 +196,15 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"variances\"") != std::string::npos);
+
+        auto tc = client.call(
+            std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc +
+            R"(,"options":{"time_course":true,"t_end":4.0,"n_steps":4}})");
+        REQUIRE(tc.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(tc.json.find("\"timePoints\"") != std::string::npos);
+        REQUIRE(tc.json.find("\"means\"") != std::string::npos);
+        REQUIRE(tc.json.find("\"variances\"") != std::string::npos);
+        REQUIRE(tc.json.find("\"fano\"") != std::string::npos);
     }
     {
         auto r = client.call(

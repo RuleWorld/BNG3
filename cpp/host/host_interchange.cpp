@@ -33,6 +33,7 @@
 #include "ast/Model.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
+#include "io/JsonUtils.hpp"
 #include "io/NetWriter.hpp"
 #include "io/OmexManifestWriter.hpp"
 #include "io/SbmlMultiWriter.hpp"
@@ -429,7 +430,11 @@ HostContext* findContext(uint32_t ctx) {
 }
 
 uint32_t storeResponse(HostContext& ctx, std::unique_ptr<ResponseObject> resp) {
-    const uint32_t h = ctx.nextHandle++;
+    uint32_t h = 0;
+    do {
+        h = ctx.nextHandle++;
+        if (h == 0) h = ctx.nextHandle++;
+    } while (ctx.responses.find(h) != ctx.responses.end());
     ctx.responses.emplace(h, std::move(resp));
     return h;
 }
@@ -565,6 +570,12 @@ bng::engine::OdeOptions parseOdeOptions(const JsonValue* optsObj) {
         opts.method = lowercaseCopy(m);
     }
     double d = 0.0;
+    if (const auto tp = getOptionalNumberArray(*optsObj, "time_points"); !tp.empty()) {
+        opts.sampleTimes = tp;
+        opts.tStart = tp.front();
+        opts.tEnd = tp.back();
+        if (tp.size() > 1) opts.nSteps = tp.size() - 1;
+    }
     if (getOptionalNumber(*optsObj, "t_start", d)) opts.tStart = d;
     if (getOptionalNumber(*optsObj, "t_end", d)) opts.tEnd = d;
     if (getOptionalNumber(*optsObj, "n_steps", d) && d >= 1.0) {
@@ -1096,6 +1107,7 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
         } else if (analysis == "lna") {
             auto pm = requireBngl(true);
             bng::analysis::LnaOptions opts;
+            bool wantTimeCourse = false;
             if (optsObj && optsObj->isObject()) {
                 getOptionalNumber(*optsObj, "volume", opts.volume);
                 getOptionalNumber(*optsObj, "jacobian_step", opts.jacobianStep);
@@ -1105,6 +1117,11 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 if (getOptionalNumber(*optsObj, "steady_state_steps", d) && d >= 1.0) {
                     opts.steadyStateSteps = static_cast<std::size_t>(d);
                 }
+                if (!getOptionalBool(*optsObj, "time_course", wantTimeCourse)) {
+                    wantTimeCourse = getField(*optsObj, "t_end") != nullptr ||
+                                     getField(*optsObj, "n_steps") != nullptr ||
+                                     getField(*optsObj, "time_points") != nullptr;
+                }
             }
             if (optsObj && optsObj->isObject() && getField(*optsObj, "state")) {
                 const auto state = getOptionalNumberArray(*optsObj, "state");
@@ -1113,6 +1130,45 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 resultJson = bng::analysis::LnaAnalyzer::analyzeAtState(
                                  *pm.model, *pm.exec->state().network, state, t, opts)
                                  .toJSON();
+            } else if (wantTimeCourse) {
+                const auto& net = *pm.exec->state().network;
+                const auto odeOpts = parseOdeOptions(optsObj);
+                bng::engine::OdeIntegrator integ(*pm.model, net);
+                const auto odeRes = integ.integrate(odeOpts);
+                const auto tc = bng::analysis::LnaAnalyzer::analyzeTimeCourse(
+                    *pm.model, net, odeRes, opts);
+
+                std::ostringstream lnaOss;
+                lnaOss << "{\"fullDim\": " << tc.fullDim
+                       << ", \"reducedDim\": " << tc.reducedDim
+                       << ", \"speciesNames\": [";
+                for (std::size_t i = 0; i < net.species.size(); ++i) {
+                    if (i > 0) lnaOss << ", ";
+                    lnaOss << jsonString(net.species.get(i).getSpeciesGraph().toString());
+                }
+                lnaOss << "], \"timePoints\": [";
+                for (std::size_t i = 0; i < tc.timePoints.size(); ++i) {
+                    if (i > 0) lnaOss << ", ";
+                    lnaOss << bng::io::formatJsonDouble(tc.timePoints[i]);
+                }
+                const auto appendMat2D = [&](const char* key,
+                                             const std::vector<std::vector<double>>& mat) {
+                    lnaOss << "], \"" << key << "\": [";
+                    for (std::size_t r = 0; r < mat.size(); ++r) {
+                        if (r > 0) lnaOss << ", ";
+                        lnaOss << "[";
+                        for (std::size_t c = 0; c < mat[r].size(); ++c) {
+                            if (c > 0) lnaOss << ", ";
+                            lnaOss << bng::io::formatJsonDouble(mat[r][c]);
+                        }
+                        lnaOss << "]";
+                    }
+                };
+                appendMat2D("means", tc.means);
+                appendMat2D("variances", tc.variances);
+                appendMat2D("fano", tc.fano);
+                lnaOss << "]}";
+                resultJson = lnaOss.str();
             } else {
                 resultJson = bng::analysis::LnaAnalyzer::analyzeSteadyState(
                                  *pm.model, *pm.exec->state().network, opts)
@@ -1568,8 +1624,13 @@ BNG_HOST_EXPORT uint32_t bng_host_abi(void) {
 
 BNG_HOST_EXPORT uint32_t bng_host_open(void) {
     auto ctx = std::make_unique<HostContext>();
-    const uint32_t id = registry().nextCtx++;
-    registry().contexts.emplace(id, std::move(ctx));
+    auto& reg = registry();
+    uint32_t id = 0;
+    do {
+        id = reg.nextCtx++;
+        if (id == 0) id = reg.nextCtx++;
+    } while (reg.contexts.find(id) != reg.contexts.end());
+    reg.contexts.emplace(id, std::move(ctx));
     return id;
 }
 
