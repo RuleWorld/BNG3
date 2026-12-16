@@ -1963,9 +1963,13 @@ double normalizeSbmlSpeciesValue(const io::NetReader::ParseResult& parsed,
     if (resolvedUnit.empty() && !model.getUnitDefaults().empty()) {
         const auto substance = model.getUnitDefaults().find("substanceUnits");
         const auto volume = model.getUnitDefaults().find("volumeUnits");
-        if (initialConcentration && substance != model.getUnitDefaults().end() &&
-            volume != model.getUnitDefaults().end()) {
-            resolvedUnit = substance->second + "/" + volume->second;
+        if (initialConcentration && substance != model.getUnitDefaults().end()) {
+            if (volume != model.getUnitDefaults().end()) {
+                resolvedUnit = substance->second + "/" + volume->second;
+            } else {
+                // Compartment-local units will supply the volume denominator below.
+                resolvedUnit = substance->second;
+            }
         } else if (!initialConcentration && substance != model.getUnitDefaults().end()) {
             resolvedUnit = substance->second;
         }
@@ -2060,6 +2064,11 @@ engine::GeneratedNetwork networkFromParsedData(
         ast::Species sp(std::move(sg), concentration, speciesPrefix.constant,
                         speciesPrefix.compartment);
         loadedNetwork.species.add(std::move(sp));
+        if (loadedNetwork.species.size() != index + 1) {
+            throw std::runtime_error(
+                "Species index map collapsed duplicate normalized species pattern '" +
+                pattern + "' at index " + std::to_string(index + 1));
+        }
     }
 
     for (const auto& rxnLine : parseResult.reactions) {
@@ -4136,6 +4145,48 @@ void executeActionsWithState(ast::Model& model,
                             static_cast<double>(reactants.size() - 1));
                     }
                 }
+            } else if (reactants.empty() && !rxn.getProducts().empty()) {
+                // Zero-order synthesis: rate was scaled by product compartment volume V,
+                // so changing V from oldVol to newVol scales the baked rate by newVol / oldVol.
+                std::string prodComp;
+                bool allSame = true;
+                for (const std::size_t idx : rxn.getProducts()) {
+                    if (idx >= network->species.size()) {
+                        allSame = false;
+                        break;
+                    }
+                    const auto& c = network->species.get(idx).getCompartment();
+                    if (c.empty()) {
+                        allSame = false;
+                        break;
+                    }
+                    if (prodComp.empty()) prodComp = c;
+                    else if (prodComp != c) {
+                        allSame = false;
+                        break;
+                    }
+                }
+                if (allSame && !prodComp.empty()) {
+                    const auto changedIt = changedVolumes.find(prodComp);
+                    if (changedIt != changedVolumes.end()) {
+                        const auto rateLower = lowercase(trim(rxn.getRateLaw()));
+                        if (rxn.isAbsoluteFlux() || rxn.isTotalRate() ||
+                            rateLower.rfind("sat(", 0) == 0 ||
+                            rateLower.rfind("mm(", 0) == 0 ||
+                            rateLower.rfind("hill(", 0) == 0) {
+                            throw std::runtime_error(
+                                "Cannot safely rescale baked compartment volume on .net-loaded "
+                                "non-elementary reaction '" + rxn.getLabel() + "'");
+                        }
+                        const double oldVol = changedIt->second.first;
+                        const double newVol = changedIt->second.second;
+                        if (!(oldVol > 0.0) || !(newVol > 0.0)) {
+                            throw std::runtime_error(
+                                "Invalid compartment volume for .net rate rescaling");
+                        }
+                        volumeScale = newVol / oldVol;
+                    }
+                }
             }
             if (volumeScale != 1.0) {
                 std::ostringstream scaledRate;
@@ -4151,6 +4202,36 @@ void executeActionsWithState(ast::Model& model,
             }
         }
         network->reactions = std::move(rescaledReactions);
+        // Keep loadedNetData->reactions synchronized with rescaled in-memory rates
+        // so writeNetwork() and subsequent .net reloads observe the updated volume.
+        if (loadedNetData.has_value()) {
+            loadedNetData->reactions.clear();
+            loadedNetData->reactions.reserve(network->reactions.size());
+            std::size_t rIdx = 1;
+            for (const auto& rxn : network->reactions.all()) {
+                std::ostringstream line;
+                line << rIdx++ << " ";
+                if (rxn.getReactants().empty()) {
+                    line << "0";
+                } else {
+                    for (std::size_t i = 0; i < rxn.getReactants().size(); ++i) {
+                        if (i > 0) line << ",";
+                        line << (rxn.getReactants()[i] + 1);
+                    }
+                }
+                line << " ";
+                if (rxn.getProducts().empty()) {
+                    line << "0";
+                } else {
+                    for (std::size_t i = 0; i < rxn.getProducts().size(); ++i) {
+                        if (i > 0) line << ",";
+                        line << (rxn.getProducts()[i] + 1);
+                    }
+                }
+                line << " " << rxn.getRateLaw();
+                loadedNetData->reactions.push_back(line.str());
+            }
+        }
         captureLoadedNetCompartmentVolumes();
     };
 
@@ -6488,6 +6569,13 @@ void executeActionsWithState(ast::Model& model,
             bool found = false;
             for (auto& comp : model.getCompartments()) {
                 if (comp.getName() == target) {
+                    if (loadedNetData.has_value() && loadedNetData->fromSbml &&
+                        std::abs(comp.getVolume() - value) > 1e-15) {
+                        throw std::runtime_error(
+                            "setVolume is not supported on native SBML-imported models whose "
+                            "kinetic laws bake import-time compartment volumes; reload the SBML "
+                            "model with the updated compartment volume");
+                    }
                     comp.setVolume(value);
                     found = true;
                     break;
@@ -7854,6 +7942,9 @@ void executeActionsWithState(ast::Model& model,
                                 }
                                 return oss.str();
                             };
+                            const bool liveUnitsActive =
+                                compile::unitMode(model) != compile::UnitMode::Off ||
+                                !model.getUnitDefaults().empty();
                             std::ostringstream seedBlock;
                             seedBlock << "begin seed species\n";
                             if (network.has_value() && hasNetworkConcentrationOverrides()) {
@@ -7877,6 +7968,9 @@ void executeActionsWithState(ast::Model& model,
                                         seedBlock << activeConcExpressions.at(i).toString();
                                     } else if (hasExpr || hasNum || i >= seedCount || evaluateExpressions) {
                                         seedBlock << formatAmt(sp.getAmount());
+                                        if (liveUnitsActive) {
+                                            seedBlock << " [item]";
+                                        }
                                     } else {
                                         const auto& origSeed = model.getSeedSpecies()[i];
                                         seedBlock << origSeed.getAmount().toString();
@@ -7899,6 +7993,9 @@ void executeActionsWithState(ast::Model& model,
                                         seedBlock << entry.symbolicAmount->toString();
                                     } else {
                                         seedBlock << formatAmt(entry.amount);
+                                        if (liveUnitsActive) {
+                                            seedBlock << " [item]";
+                                        }
                                     }
                                     seedBlock << "\n";
                                 }
@@ -8059,6 +8156,9 @@ void executeActionsWithState(ast::Model& model,
                             }
                             return oss.str();
                         };
+                        const bool liveUnitsActive =
+                            compile::unitMode(model) != compile::UnitMode::Off ||
+                            !model.getUnitDefaults().empty();
                         std::ostringstream seedBlock;
                         seedBlock << "begin seed species\n";
                         if (network.has_value() && hasNetworkConcentrationOverrides()) {
@@ -8082,6 +8182,9 @@ void executeActionsWithState(ast::Model& model,
                                     seedBlock << activeConcExpressions.at(i).toString();
                                 } else if (hasExpr || hasNum || i >= seedCount || evaluateExpressions) {
                                     seedBlock << formatAmt(sp.getAmount());
+                                    if (liveUnitsActive) {
+                                        seedBlock << " [item]";
+                                    }
                                 } else {
                                     const auto& origSeed = model.getSeedSpecies()[i];
                                     seedBlock << origSeed.getAmount().toString();
@@ -8104,6 +8207,9 @@ void executeActionsWithState(ast::Model& model,
                                     seedBlock << entry.symbolicAmount->toString();
                                 } else {
                                     seedBlock << formatAmt(entry.amount);
+                                    if (liveUnitsActive) {
+                                        seedBlock << " [item]";
+                                    }
                                 }
                                 seedBlock << "\n";
                             }

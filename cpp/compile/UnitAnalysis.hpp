@@ -8,7 +8,7 @@
 #include "Capabilities.hpp"
 #include "units/Unit.hpp"
 
-namespace bng::ast { class Model; }
+namespace bng::ast { class Expression; class Model; }
 
 namespace bng::compile {
 
@@ -49,5 +49,11 @@ struct UnitAnalysisResult {
 };
 
 UnitAnalysisResult analyzeUnits(const ast::Model& model);
+
+// Infer the physical unit of an arbitrary expression in the context of `model`.
+// Returns std::nullopt if no unit can be inferred (e.g. purely dimensionless/untyped).
+std::optional<units::Unit> inferExpressionUnit(
+    const ast::Model& model,
+    const ast::Expression& expr);
 
 } // namespace bng::compile
