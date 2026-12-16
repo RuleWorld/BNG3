@@ -1828,7 +1828,9 @@ def _eval_expr(
                     except ValueError:
                         continue
         if not xs_raw or len(xs_raw) != len(ys_raw):
-            raise ValueError("JAX ODE TFUN table must have non-empty equal-length x and y arrays")
+            raise ValueError(
+                "JAX ODE TFUN table must have non-empty equal-length x and y arrays"
+            )
         args = node.get("arguments") or []
         if args:
             counter = _eval_expr(
@@ -1853,9 +1855,13 @@ def _eval_expr(
         if method in ("", "linear"):
             return jnp.interp(counter, xs, ys)
         if method == "step":
-            idx = jnp.clip(jnp.searchsorted(xs, counter, side="right") - 1, 0, xs.shape[0] - 1)
+            idx = jnp.clip(
+                jnp.searchsorted(xs, counter, side="right") - 1, 0, xs.shape[0] - 1
+            )
             return ys[idx]
-        raise NotImplementedError(f"JAX ODE does not support TFUN interpolation method '{method}'")
+        raise NotImplementedError(
+            f"JAX ODE does not support TFUN interpolation method '{method}'"
+        )
     else:
         raise NotImplementedError(f"JAX ODE does not support expression kind '{kind}'")
 
