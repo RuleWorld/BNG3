@@ -2150,6 +2150,7 @@ class BioNetGenModel:
         batch_size: int = 0,
         batch_gpu_preferred: bool = True,
         batch_gpu_backend: str = "auto",
+        max_num_steps: int = 0,
     ) -> SimResult:
         """Run a simulation using the specified method.
 
@@ -2185,6 +2186,9 @@ class BioNetGenModel:
             Print progress information.
         max_step : float
             Maximum internal CVODE step size (ODE only; 0 disables the limit).
+        max_num_steps : int
+            Maximum internal CVODE/IDA steps per output interval (ODE only;
+            0 uses the default adaptive budget of 2,000 up to 10,000).
         steady_state : bool
             Stop an ODE run when the derivative norm is below the tolerance.
         steady_state_tol : float, optional
@@ -2201,7 +2205,9 @@ class BioNetGenModel:
             Output every N internal SSA reaction events when ``sample_times``
             is not set.
         sparse : bool
-            Request the sparse CVODE linear solver.
+            Request the iterative sparse (GMRES) CVODE linear solver. When
+            ``False`` (default), uses the dense linear solver at any network
+            size, matching BNG2.
         check_product_scale : float
             Warn when an ODE species exceeds this positive threshold.
         equilibrate : float
@@ -2328,6 +2334,7 @@ class BioNetGenModel:
         for option_name, option_value in {
             "max_sim_steps": max_sim_steps,
             "output_step_interval": output_step_interval,
+            "max_num_steps": max_num_steps,
         }.items():
             if isinstance(option_value, bool):
                 raise TypeError(f"{option_name} must be a non-negative integer")
@@ -2341,8 +2348,10 @@ class BioNetGenModel:
                 raise ValueError(f"{option_name} must be a non-negative integer")
             if option_name == "max_sim_steps":
                 max_sim_steps = option_value
-            else:
+            elif option_name == "output_step_interval":
                 output_step_interval = option_value
+            else:
+                max_num_steps = option_value
 
         normalized_sample_times = []
         if sample_times is not None:
@@ -2371,10 +2380,10 @@ class BioNetGenModel:
         if n_steps == 0 and not normalized_sample_times:
             raise ValueError("n_steps must be positive unless sample_times is set")
 
-        ode_only_options = max_step > 0.0 or steady_state or sparse
+        ode_only_options = max_step > 0.0 or max_num_steps > 0 or steady_state or sparse
         if method != "ode" and ode_only_options:
             raise ValueError(
-                "max_step, steady-state, and sparse are "
+                "max_step, max_num_steps, steady-state, and sparse are "
                 "supported only for method='ode'"
             )
         if check_product_scale is not None and float(check_product_scale) > 0.0:
@@ -2633,6 +2642,7 @@ class BioNetGenModel:
                             output_step_interval=output_step_interval,
                             sparse=sparse,
                             check_product_scale=ode_check_product_scale,
+                            max_num_steps=max_num_steps,
                         )
                     else:
                         raw = _simulate_via_python_bngsim(
@@ -2655,6 +2665,7 @@ class BioNetGenModel:
                             sparse=sparse,
                             check_product_scale=ode_check_product_scale,
                             batch_size=batch_size,
+                            max_num_steps=max_num_steps,
                         )
                     if isinstance(raw, dict) and "backend" not in raw:
                         raw["backend"] = "bngsim"
@@ -2682,6 +2693,7 @@ class BioNetGenModel:
                             sparse=sparse,
                             check_product_scale=ode_check_product_scale,
                             algebraic_rules=self._algebraic_rules,
+                            max_num_steps=max_num_steps,
                         )
                     except Exception:
                         restore_failed_fresh_run()

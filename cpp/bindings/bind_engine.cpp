@@ -698,6 +698,7 @@ void bind_engine(py::module_& m) {
         .def_readwrite("atol", &OdeOptions::atol)
         .def_readwrite("method", &OdeOptions::method)
         .def_readwrite("max_step", &OdeOptions::maxStep)
+        .def_readwrite("max_num_steps", &OdeOptions::maxNumSteps)
         .def_readwrite("steady_state", &OdeOptions::steadyState)
         .def_readwrite("steady_state_tol", &OdeOptions::steadyStateTol)
         .def_readwrite("stop_if", &OdeOptions::stopIf)
@@ -973,7 +974,8 @@ void bind_engine(py::module_& m) {
                              bool fresh_from_initial_state,
                              const std::vector<std::pair<std::string, std::string>>& algebraic_rules,
                              std::int64_t seed,
-                             const std::string& source_path) {
+                             const std::string& source_path,
+                             std::size_t max_num_steps) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
         requireFiniteTimeSpan(t_start, t_end);
         if (const auto decision = bng::compile::positiveToleranceError(rtol)) {
@@ -1007,6 +1009,7 @@ void bind_engine(py::module_& m) {
         opts.method = method;
         opts.seed = validatedSeed;
         opts.maxStep = max_step;
+        opts.maxNumSteps = max_num_steps;
         opts.steadyState = steady_state;
         opts.steadyStateTol = steady_state_tol;
         opts.stopIf = stop_if;
@@ -1077,6 +1080,7 @@ void bind_engine(py::module_& m) {
         py::arg("algebraic_rules") = std::vector<std::pair<std::string, std::string>>{},
         py::arg("seed") = 0,
         py::arg("source_path") = std::string(),
+        py::arg("max_num_steps") = 0,
         "Run ODE simulation on a generated network");
 
     m.def("simulate_ssa", [](Model& model, GeneratedNetwork& network,
@@ -1297,7 +1301,8 @@ void bind_engine(py::module_& m) {
                                      const std::vector<double>& sample_times,
                                      std::size_t max_sim_steps,
                                      std::size_t output_step_interval, bool sparse,
-                                     double check_product_scale) {
+                                     double check_product_scale,
+                                     std::size_t max_num_steps) {
         const std::size_t validatedSteps = requireNonNegativeSteps(n_steps);
         requireFiniteTimeSpan(t_start, t_end);
         bng::actions::validateConfinedModelTfunPaths(
@@ -1322,6 +1327,7 @@ void bind_engine(py::module_& m) {
         opts.atol = atol;
         opts.method = method;
         opts.maxStep = max_step;
+        opts.maxNumSteps = max_num_steps;
         opts.steadyState = steady_state;
         opts.steadyStateTol = steady_state_tol;
         opts.stopIf = stop_if;
@@ -1344,6 +1350,7 @@ void bind_engine(py::module_& m) {
        py::arg("stop_if") = "", py::arg("sample_times") = std::vector<double>{},
        py::arg("max_sim_steps") = 0, py::arg("output_step_interval") = 0,
        py::arg("sparse") = false, py::arg("check_product_scale") = 0.0,
+       py::arg("max_num_steps") = 0,
        "Run ODE via the BNGsim backend (fails closed if model not lowerable)");
     m.def("simulate_ssa_bngsim", [](Model& model, GeneratedNetwork& network,
                                      double t_end, int n_steps, double t_start, std::int64_t seed,

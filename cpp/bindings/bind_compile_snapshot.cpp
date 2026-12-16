@@ -663,6 +663,8 @@ py::dict compiledSnapshot(const bng::ast::Model& astModel) {
                 simOpts["n_steps"] = *action.simulationOptions->nSteps;
             if (action.simulationOptions->outputStepInterval.has_value())
                 simOpts["output_step_interval"] = *action.simulationOptions->outputStepInterval;
+            if (action.simulationOptions->maxNumSteps.has_value())
+                simOpts["max_num_steps"] = *action.simulationOptions->maxNumSteps;
             if (action.simulationOptions->continueSimulation.has_value())
                 simOpts["continue"] = *action.simulationOptions->continueSimulation;
             if (action.simulationOptions->printConcentrations.has_value())

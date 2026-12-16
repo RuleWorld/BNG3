@@ -247,6 +247,7 @@ def _validate_runtime_options(
     output_step_interval: int,
     batch_size: int,
     psa_poplevel: float = 100.0,
+    max_num_steps: int = 0,
 ) -> None:
     """Mirror cpp/engine/BngsimBackend.cpp fail-closed runtime option checks."""
     sample_times_list = _materialize_sample_times(sample_times)
@@ -271,6 +272,10 @@ def _validate_runtime_options(
         if sparse:
             raise RuntimeError(
                 "BNGsim adapter rejected sparse: BNG3 GMRES selection is not equivalent to BNGsim KLU selection"
+            )
+        if _parse_non_negative_int(max_num_steps, "max_num_steps") > 0:
+            raise RuntimeError(
+                "BNGsim adapter rejected max_num_steps: BNGsim CVODE wrapper does not expose max_num_steps"
             )
         check_scale_f = float(check_product_scale)
         if not math.isfinite(check_scale_f) or check_scale_f < 0.0:
@@ -392,6 +397,7 @@ def simulate_via_python_bngsim(
     check_product_scale: float,
     batch_size: int,
     psa_poplevel: float = 100.0,
+    max_num_steps: int = 0,
 ) -> dict[str, Any]:
     """Run ODE, SSA, or PSA via an installed LANL Python ``bngsim`` package.
 
@@ -426,6 +432,7 @@ def simulate_via_python_bngsim(
         output_step_interval=output_step_interval,
         batch_size=batch_size,
         psa_poplevel=psa_poplevel,
+        max_num_steps=max_num_steps,
     )
 
     run_kwargs: dict[str, Any] = {}

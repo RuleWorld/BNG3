@@ -77,6 +77,8 @@ struct ProtocolAction {
         std::optional<double> rtol;
         std::optional<double> atol;
         std::optional<double> maxStep;
+        std::optional<std::size_t> maxNumSteps;
+        std::optional<Diagnostic> maxNumStepsDiagnostic;
         std::optional<bool> sparse;
         std::optional<std::size_t> maxSimSteps;
         std::optional<Diagnostic> maxSimStepsDiagnostic;
