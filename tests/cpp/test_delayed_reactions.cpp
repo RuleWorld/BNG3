@@ -774,13 +774,12 @@ TEST_CASE("direct SSA continuation preserves its queue and random stream") {
     CHECK(resetResult.concentrations.front()[speciesIndex(splitNetwork, "A")] == 10.0);
 }
 
-TEST_CASE("SSA and PSA retain explicit delayed-reaction backend boundaries") {
+TEST_CASE("SSA and PSA accept delayed-reaction models") {
     auto model = parse("A() -> B() 0.5 delay=tau");
     engine::NetworkGenerator generator(*model);
     const auto network = generator.generateNative();
     CHECK_NOTHROW(engine::CpuBatchSsaSimulator(*model, network));
-    CHECK_THROWS_WITH(engine::PsaSimulator(*model, network),
-                      Catch::Matchers::ContainsSubstring("not supported by PSA"));
+    CHECK_NOTHROW(engine::PsaSimulator(*model, network));
 }
 
 TEST_CASE("native ODE evaluates the whole delay expression from historical states") {
