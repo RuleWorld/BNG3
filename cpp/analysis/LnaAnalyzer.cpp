@@ -177,7 +177,7 @@ LnaResult LnaAnalyzer::analyzeAtState(
     const auto eigs = DenseLinAlg::francisQrEigen(res.reducedJacobian);
     res.isStable = !eigs.empty();
     for (const auto& lam : eigs) {
-        if (lam.real() >= -1e-12) {
+        if (!std::isfinite(lam.real()) || lam.real() >= -1e-12) {
             res.isStable = false;
             break;
         }
