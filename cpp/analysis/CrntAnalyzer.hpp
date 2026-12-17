@@ -60,9 +60,32 @@ struct CrntResult {
     std::string toJSON() const;
 };
 
+struct ConservationLawEntry {
+    std::vector<std::pair<std::string, double>> terms;
+    std::vector<double> weights;
+    double conservedTotal = 0.0;
+    std::string expression;
+};
+
+struct ConservationLawsResult {
+    std::vector<std::string> speciesNames;
+    std::size_t numDynamicSpecies = 0;
+    std::size_t stoichRank = 0;
+    std::size_t numLaws = 0;
+    DenseMatrix lawMatrix;
+    std::vector<ConservationLawEntry> laws;
+
+    std::string toJSON() const;
+};
+
 class CrntAnalyzer {
 public:
     static CrntResult analyze(
+        const ast::Model& model,
+        const engine::GeneratedNetwork& network,
+        const CrntOptions& options = {});
+
+    static ConservationLawsResult analyzeConservationLaws(
         const ast::Model& model,
         const engine::GeneratedNetwork& network,
         const CrntOptions& options = {});

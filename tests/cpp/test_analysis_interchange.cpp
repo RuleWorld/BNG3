@@ -249,6 +249,57 @@ TEST_CASE("SbmlReader::parseString visibly rejects unsupported packages, algebra
     const auto delayRes = bng::io::SbmlReader::parseString(delayEvXml, false, true);
     CHECK_FALSE(delayRes.success);
     CHECK(delayRes.error.find("bionetgen.from_sbml()") != std::string::npos);
+
+    // Parameter initialAssignment referencing species initial value must fold to numeric
+    // in begin parameters (so BNGParser does not reject a species identifier as parameter).
+    const std::string speciesParamInitXml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level2/version4" level="2" version="4">
+  <model id="species_param_init">
+    <listOfCompartments>
+      <compartment id="default" size="1" constant="true"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="s2" compartment="default" initialConcentration="10" boundaryCondition="false" constant="false"/>
+      <species id="s3" compartment="default" initialConcentration="0" boundaryCondition="false" constant="false"/>
+      <species id="s4" compartment="default" initialConcentration="250000" boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfParameters>
+      <parameter id="c1" value="1000" constant="true"/>
+      <parameter id="N1" value="2" constant="true"/>
+      <parameter id="beta" value="1e-7" constant="true"/>
+    </listOfParameters>
+    <listOfInitialAssignments>
+      <initialAssignment symbol="s3">
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+          <apply><times/><ci>beta</ci><ci>s4</ci><ci>s2</ci></apply>
+        </math>
+      </initialAssignment>
+      <initialAssignment symbol="beta">
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+          <apply><divide/><ci>c1</ci><apply><times/><ci>N1</ci><ci>s4</ci></apply></apply>
+        </math>
+      </initialAssignment>
+    </listOfInitialAssignments>
+    <listOfReactions>
+      <reaction id="r1" reversible="false">
+        <listOfReactants><speciesReference species="s4" stoichiometry="1"/></listOfReactants>
+        <listOfProducts><speciesReference species="s3" stoichiometry="1"/></listOfProducts>
+        <kineticLaw>
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><times/><ci>beta</ci><ci>s4</ci><ci>s2</ci></apply>
+          </math>
+        </kineticLaw>
+      </reaction>
+    </listOfReactions>
+  </model>
+</sbml>)xml";
+    const auto spInitParsed = bng::io::SbmlReader::parseString(speciesParamInitXml, false, true);
+    REQUIRE(spInitParsed.success);
+    CHECK(spInitParsed.parameters.at("beta") == Approx(1000.0 / (2.0 * 250000.0)).epsilon(1e-12));
+    CHECK(spInitParsed.parameterExpressions.find("beta") == spInitParsed.parameterExpressions.end());
+    const std::string spInitBngl = bng::io::SbmlReader::toBnglString(spInitParsed);
+    auto [spModel, spNet] = buildNetwork(spInitBngl);
+    CHECK(spModel->getParameters().evaluate("beta") == Approx(0.002).epsilon(1e-12));
 }
 
 TEST_CASE("SbmlWriter exports multi-phase actions as zero-delay events, de-scales atomizer seeds, and rewrites S#_amt", "[interchange][sbmlwriter]") {
@@ -512,6 +563,42 @@ end model
         CHECK(crnt.isWeaklyReversible);
         CHECK(crnt.deficiencyZeroVerdict == "UNIQUE_POSITIVE_EQUILIBRIUM_STABLE");
         CHECK(crnt.conservationLaws.rows == 1);
+
+        // Conservation laws helper on A + B <-> C with clamped $D
+        auto [cModel, cNet] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kf 0.1
+  kr 0.2
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+  D()
+end molecule types
+begin seed species
+  A() 10
+  B() 15
+  C() 5
+  $D() 100
+end seed species
+begin reaction rules
+  R1: A() + B() <-> C() kf, kr
+end reaction rules
+end model
+)bngl");
+        const auto lawsRes = bng::analysis::CrntAnalyzer::analyzeConservationLaws(*cModel, cNet);
+        CHECK(lawsRes.numDynamicSpecies == 3);
+        CHECK(lawsRes.stoichRank == 1);
+        CHECK(lawsRes.numLaws == 2);
+        REQUIRE(lawsRes.laws.size() == 2);
+        for (const auto& law : lawsRes.laws) {
+            CHECK(law.weights[3] == Approx(0.0).margin(1e-12)); // $D excluded
+            CHECK(!law.expression.empty());
+        }
+        const std::string lawsJson = lawsRes.toJSON();
+        CHECK(lawsJson.find("\"numLaws\": 2") != std::string::npos);
     }
 
     // Irreversible A -> B (plus zero-rate inactive reaction C -> D): deficiency 0, not WR
@@ -784,6 +871,61 @@ TEST_CASE("BifurcationAnalyzer detects bistable hysteresis and Hopf bifurcation"
         {-2.0}, {"x"}, snOpts);
     CHECK(snRes.hasBistability);
     CHECK(snRes.hasSaddleNode);
+
+    // Stiffness analyzer on stiff vs non-stiff ODE networks
+    {
+        auto [stiffModel, stiffNet] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k_fast 10000.0
+  k_slow 0.01
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 100
+  B() 100
+end seed species
+begin reaction rules
+  Rfast: A() -> 0 k_fast
+  Rslow: B() -> 0 k_slow
+end reaction rules
+end model
+)bngl");
+        const auto stiff = bng::analysis::BifurcationAnalyzer::analyzeStiffness(*stiffModel, stiffNet);
+        CHECK(stiff.isStiff);
+        CHECK(stiff.category == "severe");
+        CHECK(stiff.stiffnessRatio == Approx(1e6).epsilon(1e-4));
+        CHECK(stiff.rateDynamicRange == Approx(1e6).epsilon(1e-4));
+        CHECK(stiff.toJSON().find("\"category\": \"severe\"") != std::string::npos);
+
+        auto [mildModel, mildNet] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 1.0
+  k2 2.0
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 100
+  B() 100
+end seed species
+begin reaction rules
+  R1: A() -> 0 k1
+  R2: B() -> 0 k2
+end reaction rules
+end model
+)bngl");
+        const auto mild = bng::analysis::BifurcationAnalyzer::analyzeStiffness(*mildModel, mildNet);
+        CHECK_FALSE(mild.isStiff);
+        CHECK(mild.category == "mild");
+        CHECK(mild.stiffnessRatio == Approx(2.0).epsilon(1e-4));
+    }
 
     // Hopf normal form: dx/dt = mu*x - 2*y - x*(x^2+y^2), dy/dt = 2*x + mu*y - y*(x^2+y^2)
     bng::analysis::BifurcationOptions hopfOpts;
