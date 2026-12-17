@@ -3054,3 +3054,256 @@ end model
     const auto r2 = engine::OdeIntegrator(*model, net2).integrate(repOpts);
     CHECK(r1.observables == r2.observables);
 }
+
+TEST_CASE("Issue 1128: analytical Jacobian, JacTimes, and ILU(0) match finite differences on smooth functional rate laws",
+          "[OdeOptions][CVODE][Jacobian][Functional]") {
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  vmax_sat 3.2
+  km_sat 1.5
+  kcat_mm 2.4
+  km_mm 0.8
+  vmax_hill 4.0
+  kh_hill 2.0
+  n_hill 2
+  k_fb 0.7
+  k_t 0.35
+  k_syn 0.5
+end parameters
+begin molecule types
+  S()
+  A()
+  E()
+  P()
+  Q()
+end molecule types
+begin seed species
+  $S() 3.0
+  A() 2.5
+  E() 1.8
+  P() 1.2
+  Q() 0.9
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules E_obs E()
+  Molecules P_obs P()
+  Molecules Q_obs Q()
+end observables
+begin functions
+  f_fb() = k_fb * exp(-0.15 * P_obs) / (1.0 + 0.25 * Q_obs^2)
+  f_syn() = k_syn * (1.0 + 0.4 * A_obs / (1.0 + A_obs))
+  f_time() = k_t * (1.0 + 0.5 * sin(2.0 * time))
+end functions
+begin reaction rules
+  0 -> A() f_syn()
+  A() -> P() Sat(vmax_sat, km_sat)
+  A() + E() -> P() + E() MM(kcat_mm, km_mm)
+  P() -> Q() Hill(vmax_hill, kh_hill, n_hill)
+  Q() -> A() f_fb()
+  S() + P() -> S() + Q() f_time()
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    REQUIRE_FALSE(integrator.canUseAnalyticalMassActionJacobian());
+    REQUIRE(integrator.canUseAnalyticalOdeJacobian());
+    REQUIRE(integrator.canUseSparseIluPreconditioner());
+
+    const std::size_t n = network.species.size();
+    REQUIRE(n == 5);
+    std::vector<double> state = {3.0, 2.5, 1.8, 1.2, 0.9};
+    std::vector<double> vec = {0.4, -1.1, 0.7, -0.5, 1.3};
+    const double tEval = 1.25;
+
+    std::vector<double> jac(n * n, 0.0);
+    integrator.cvodeDenseJacobian(tEval, state.data(), jac.data());
+
+    std::vector<double> fPlus(n), fMinus(n), perturbed(state);
+    constexpr double eps = 1e-7;
+    for (std::size_t j = 0; j < n; ++j) {
+        perturbed[j] = state[j] + eps;
+        integrator.cvodeDerivs(tEval, perturbed.data(), fPlus.data());
+        perturbed[j] = state[j] - eps;
+        integrator.cvodeDerivs(tEval, perturbed.data(), fMinus.data());
+        perturbed[j] = state[j];
+        for (std::size_t i = 0; i < n; ++i) {
+            const double fd = (fPlus[i] - fMinus[i]) / (2.0 * eps);
+            CHECK_THAT(jac[j * n + i], Catch::Matchers::WithinAbs(fd, 1e-6));
+        }
+    }
+
+    std::vector<double> jv(n, 0.0);
+    integrator.cvodeJacTimesVec(vec.data(), jv.data(), tEval, state.data());
+    for (std::size_t i = 0; i < n; ++i) {
+        double expected = 0.0;
+        for (std::size_t j = 0; j < n; ++j) {
+            expected += jac[j * n + i] * vec[j];
+        }
+        CHECK_THAT(jv[i], Catch::Matchers::WithinAbs(expected, 1e-10));
+    }
+
+    // Verify ILU(0) preconditioner includes exact functional Jacobian terms.
+    const double gamma = 0.05;
+    integrator.cvodePrepareIluPreconditioner();
+    CHECK(integrator.cvodeSetupIluPreconditioner(tEval, state.data(), false, gamma));
+    std::vector<double> rhs(n), z(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        rhs[i] = vec[i] - gamma * jv[i];
+    }
+    integrator.cvodeSolveIluPreconditioner(rhs.data(), z.data());
+    for (std::size_t i = 0; i < n; ++i) {
+        CHECK(std::isfinite(z[i]));
+        CHECK_THAT(z[i], Catch::Matchers::WithinAbs(vec[i], 0.15));
+    }
+}
+
+TEST_CASE("Issue 1128: non-smooth functional rate laws cleanly fall back from analytical Jacobian",
+          "[OdeOptions][CVODE][Jacobian][Fallback]") {
+    auto model = parser::parseModel(R"(
+begin model
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 5.0
+  B() 0.0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin functions
+  f_step() = if(A_obs > 2.0, 1.0, 0.1)
+end functions
+begin reaction rules
+  A() -> B() f_step()
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    CHECK_FALSE(integrator.canUseAnalyticalOdeJacobian());
+}
+
+TEST_CASE("Issue 1128: analytical IDA DAE Jacobian and JacTimes match finite differences and integrate accurately",
+          "[OdeOptions][IDA][Jacobian]") {
+    auto model = parser::parseModel(R"(
+begin model
+begin parameters
+  k_decay 0.6
+  k_prod 0.4
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 4.0
+  B() 2.0
+  C() 1.3333333333333333
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+  Molecules C_obs C()
+end observables
+begin functions
+  f_conv() = k_prod * C_obs / (1.0 + C_obs)
+end functions
+begin reaction rules
+  A() -> B() k_decay
+  B() -> A() f_conv()
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    const auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    integrator.setAlgebraicRules({
+        {"C_obs", "C_obs - (A_obs * B_obs) / (2.0 + A_obs)"},
+    });
+    REQUIRE(integrator.canUseAnalyticalIdaJacobian());
+
+    const std::size_t n = network.species.size();
+    REQUIRE(n == 3);
+    const std::vector<double> state = {3.2, 2.8, 1.6};
+    const std::vector<double> deriv = {-0.7, 0.5, 0.2};
+    const std::vector<double> vec = {0.9, -0.6, 1.4};
+    const double tEval = 0.75;
+    const double cj = 3.5;
+
+    std::vector<double> jac(n * n, 0.0);
+    integrator.idaDenseJacobian(tEval, cj, state.data(), jac.data());
+
+    std::vector<double> rPlus(n), rMinus(n);
+    std::vector<double> yPert(state), ydPert(deriv);
+    constexpr double eps = 1e-7;
+    for (std::size_t j = 0; j < n; ++j) {
+        yPert[j] = state[j] + eps;
+        REQUIRE(integrator.idaResidual(tEval, yPert.data(), deriv.data(), rPlus.data()) == 0);
+        yPert[j] = state[j] - eps;
+        REQUIRE(integrator.idaResidual(tEval, yPert.data(), deriv.data(), rMinus.data()) == 0);
+        yPert[j] = state[j];
+
+        std::vector<double> rDotPlus(n), rDotMinus(n);
+        ydPert[j] = deriv[j] + eps;
+        REQUIRE(integrator.idaResidual(tEval, state.data(), ydPert.data(), rDotPlus.data()) == 0);
+        ydPert[j] = deriv[j] - eps;
+        REQUIRE(integrator.idaResidual(tEval, state.data(), ydPert.data(), rDotMinus.data()) == 0);
+        ydPert[j] = deriv[j];
+
+        for (std::size_t i = 0; i < n; ++i) {
+            const double dFdy = (rPlus[i] - rMinus[i]) / (2.0 * eps);
+            const double dFdydot = (rDotPlus[i] - rDotMinus[i]) / (2.0 * eps);
+            const double fd = dFdy + cj * dFdydot;
+            CHECK_THAT(jac[j * n + i], Catch::Matchers::WithinAbs(fd, 1e-6));
+        }
+    }
+
+    std::vector<double> jv(n, 0.0);
+    integrator.idaJacTimesVec(vec.data(), jv.data(), tEval, cj, state.data());
+    for (std::size_t i = 0; i < n; ++i) {
+        double expected = 0.0;
+        for (std::size_t j = 0; j < n; ++j) {
+            expected += jac[j * n + i] * vec[j];
+        }
+        CHECK_THAT(jv[i], Catch::Matchers::WithinAbs(expected, 1e-10));
+    }
+
+    // End-to-end IDA integration: dense (IDASetJacFn) and sparse (IDASetJacTimes)
+    // must both preserve the algebraic manifold and agree closely.
+    engine::OdeOptions denseOpts;
+    denseOpts.method = "cvode";
+    denseOpts.tEnd = 5.0;
+    denseOpts.nSteps = 25;
+    denseOpts.rtol = 1e-9;
+    denseOpts.atol = 1e-12;
+    denseOpts.sparse = false;
+    const auto denseRes = integrator.integrate(denseOpts);
+
+    engine::OdeOptions sparseOpts = denseOpts;
+    sparseOpts.sparse = true;
+    const auto sparseRes = integrator.integrate(sparseOpts);
+
+    REQUIRE(denseRes.observables.size() == sparseRes.observables.size());
+    for (std::size_t k = 0; k < denseRes.observables.size(); ++k) {
+        const double aD = denseRes.observables[k][0];
+        const double bD = denseRes.observables[k][1];
+        const double cD = denseRes.observables[k][2];
+        const double expectedC = (aD * bD) / (2.0 + aD);
+        CHECK_THAT(cD, Catch::Matchers::WithinAbs(expectedC, 1e-6));
+        for (std::size_t obs = 0; obs < 3; ++obs) {
+            CHECK_THAT(sparseRes.observables[k][obs],
+                       Catch::Matchers::WithinAbs(denseRes.observables[k][obs], 1e-5));
+        }
+    }
+}
