@@ -34,21 +34,27 @@ NodeType::~NodeType ( )
 
 // Constructor 
 NodeType::NodeType  ( const std::string & _type_name, const StateType & _state_type )
-  : type_name( _type_name ),
+  : is_entity_subtype_( _type_name == "Entity" ),
+    is_link_subtype_( _type_name == "Link" ),
+    is_bond_type_( false ),
+    type_name( _type_name ),
     parent_type( 0 ),
-    state_type( &_state_type )
+    state_type( &_state_type ),
+    instance_flag( false )
 {
-    instance_flag = false;
 };
 
 
 // Constructor w/ parent type
 NodeType::NodeType  ( const std::string & _type_name, const NodeType & _parent_type, const StateType & _state_type )
-  : type_name( _type_name ),
+  : is_entity_subtype_( _type_name == "Component" || _parent_type.is_entity_subtype_ ),
+    is_link_subtype_( _parent_type.is_link_subtype_ ),
+    is_bond_type_( _type_name == "!" && _parent_type.parent_type == 0 && _parent_type.is_link_subtype_ ),
+    type_name( _type_name ),
     parent_type( &_parent_type ),
-    state_type( &_state_type )
+    state_type( &_state_type ),
+    instance_flag( false )
 {
-    instance_flag = false;
 };
 
 
@@ -105,7 +111,13 @@ NodeType::less ( const NodeType & type2 ) const
 bool
 NodeType::operator< ( const NodeType & type2 ) const
 {
-    if ( this == &type2 || *this == type2 ) return true;
+    if ( this == &type2 ) return true;
+    if ( type2.parent_type == 0 )
+    {
+        if ( type2.is_entity_subtype_ ) return is_entity_subtype_;
+        if ( type2.is_link_subtype_ )   return is_link_subtype_;
+    }
+    if ( *this == type2 ) return true;
     
     const NodeType * parent;
     parent = this->parent_type;
@@ -202,7 +214,7 @@ EntityType::EntityType ( const std::string & type_name,
                          const StateType & state_type  )
     : NodeType ( type_name, parent_type, state_type )
 {
-
+    is_entity_subtype_ = true;
 }
 
 
@@ -230,6 +242,8 @@ EntityType::get_BNG2_string ( bool instance ) const
 BondType::BondType ( BondNodeFunction & typing_fcn )
     : NodeType ( "!", LINK_NODE_TYPE, BOND_STATE_TYPE )
 {
+    is_link_subtype_ = true;
+    is_bond_type_ = true;
     add_edges_in( ENTITY_NODE_TYPE, typing_fcn );
 }
 

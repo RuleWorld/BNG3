@@ -346,166 +346,216 @@ Node::validate_typing ( bool instance ) const
 
 
 
-// write Node to BNG2 string
-std::string
-Node::get_BNG2_string ( link_index_t & link_index, int & next_bond ) const
-{
-    std::string s;
+namespace {
 
-    if ( get_type() < LINK_NODE_TYPE )
+int findLinkIndex(const std::vector<std::pair<const Node*, int>>& link_index, const Node* node) {
+    for (const auto& entry : link_index) {
+        if (entry.first == node) return entry.second;
+    }
+    return -1;
+}
+
+struct ChildSortEntry {
+    Node* node;
+    int bonds;
+    int min_bond;
+};
+
+} // namespace
+
+void
+Node::append_BNG2_string ( std::string & out,
+                           std::vector<std::pair<const Node*, int>> & link_index,
+                           int & next_bond ) const
+{
+    if ( get_type().is_link_subtype() )
     {   // handle a link node
         if ( get_state().is_wildcard() ||
              get_state().get_BNG2_string() == "!" + WILDCARD_STRING )
         {
-            // A pattern's "any bond state" (!?). Must be checked BEFORE
-            // get_state() == BOUND_STATE because LabelState::operator==
-            // treats "?" as equal to every state.
-            s += "!?";
+            out += "!?";
         }
-        else if ( get_state() == BOUND_STATE &&
-             std::distance( edges_in_begin(), edges_in_end() ) < 2 )
+        else if ( get_state() == BOUND_STATE && edges_in.size() < 2 )
         {
-            // A bound link with no partner site is a pattern's "bound to
-            // anything" (!+). Numbering it would write a dangling bond.
-            s += "!+";
+            out += "!+";
         }
         else if ( get_state() == BOUND_STATE )
         {
-            // Assign bond number on first encounter (Perl convention:
-            // bonds numbered in order they appear during string serialization)
-            auto it = link_index.find(this);
-            if ( it == link_index.end() )
+            const int existing = findLinkIndex( link_index, this );
+            if ( existing < 0 )
             {
-                link_index.insert( std::pair<const Node*,int>( this, next_bond ) );
-                s += "!";
-                s += std::to_string(next_bond);
+                link_index.emplace_back( this, next_bond );
+                out.push_back('!');
+                out += std::to_string(next_bond);
                 ++next_bond;
             }
             else
             {
-                s += "!";
-                s += std::to_string(it->second);
+                out.push_back('!');
+                out += std::to_string(existing);
             }
+        }
+        return;
+    }
+
+    // add type_name
+    out += get_type().get_BNG2_string( true );
+    if ( get_type().is_entity_subtype() && !get_label_tag().empty() ) {
+        out.push_back('%');
+        out += get_label_tag();
+    }
+    // add state
+    out += get_state().get_BNG2_string();
+
+    bool has_entity_parent = false;
+    for ( const Node* parent : edges_in )
+    {
+        if ( parent->get_type().is_entity_subtype() )
+        {
+            has_entity_parent = true;
+            break;
         }
     }
-    else
-    {   // handle other node types.
-        // local variables:
-        std::string t;
-        
-        bool  found_entity_child;
-        bool  has_entity_parent;
-        Node  *child_node;
-    
-        std::vector<Node*>            node_order;
-        std::vector<Node*>::iterator  node_iter;
-        
-        // add type_name
-        s += get_type().get_BNG2_string( true );
-        // Preserve BNGL component mapping tags (for example r%T1) when a
-        // refined rule carries source-to-product correspondence labels.
-        if (get_type() < ENTITY_NODE_TYPE && !get_label_tag().empty()) {
-            s += "%" + get_label_tag();
+
+    if ( edges_out.empty() )
+    {
+        if ( !has_entity_parent ) out += "()";
+        return;
+    }
+
+    if ( edges_out.size() == 1 )
+    {
+        Node* child_node = edges_out[0];
+        if ( child_node->get_type().is_entity_subtype() )
+        {
+            out.push_back('(');
+            child_node->append_BNG2_string( out, link_index, next_bond );
+            out.push_back(')');
         }
-        // add state
-        s += get_state().get_BNG2_string( );
-        
-        // sort out_edges using Perl BNG2 convention for components:
-        // 1. By type name (lexical)
-        // 2. By state label (lexical)
-        // 3. By number of bound edges (descending — more bonds first)
-        // 4. By already-assigned bond number (ascending — lower bond first)
-        // 5. By canonical index (ascending)
-        node_order = std::vector<Node*>( edges_out_begin(), edges_out_end() );
-        std::sort ( node_order.begin(), node_order.end(),
-            [&link_index]( const Node* a, const Node* b ) -> bool {
-                // Compare type (strict weak ordering)
-                const int typeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
-                if ( typeCmp != 0 )
-                    return typeCmp < 0;
-                // Compare state (strict weak ordering; never wildcard operator==)
-                const int stateCmp = compareStatesStrict( a->get_state(), b->get_state() );
-                if ( stateCmp != 0 )
-                    return stateCmp < 0;
-                // For entity-type children (components): sort by bond count descending
-                if ( a->get_type() < ENTITY_NODE_TYPE )
+        else
+        {
+            if ( child_node->get_type().is_link_subtype() )
+                child_node->append_BNG2_string( out, link_index, next_bond );
+            if ( !has_entity_parent ) out += "()";
+        }
+        return;
+    }
+
+    // Precompute bond count and min assigned bond number once per entity child
+    // before sorting, avoiding repeated scans inside the comparator.
+    std::vector<ChildSortEntry> children;
+    children.reserve( edges_out.size() );
+    for ( Node* child : edges_out )
+    {
+        int bonds = 0;
+        int min_bond = INT_MAX;
+        if ( child->get_type().is_entity_subtype() )
+        {
+            for ( const Node* link : child->edges_out )
+            {
+                if ( link->get_type().is_link_subtype() &&
+                     !link->get_state().is_wildcard() &&
+                     link->get_state() == BOUND_STATE )
                 {
-                    // Count bound link children and find min assigned bond number
-                    int a_bonds = 0, b_bonds = 0;
-                    int a_min_bond = INT_MAX, b_min_bond = INT_MAX;
-                    for ( auto it = a->edges_out_begin(); it != a->edges_out_end(); ++it )
-                    {
-                        if ( (*it)->get_type() < LINK_NODE_TYPE &&
-                             !(*it)->get_state().is_wildcard() &&
-                             (*it)->get_state() == BOUND_STATE )
-                        {
-                            ++a_bonds;
-                            auto bi = link_index.find(*it);
-                            if ( bi != link_index.end() && bi->second < a_min_bond )
-                                a_min_bond = bi->second;
-                        }
-                    }
-                    for ( auto it = b->edges_out_begin(); it != b->edges_out_end(); ++it )
-                    {
-                        if ( (*it)->get_type() < LINK_NODE_TYPE &&
-                             !(*it)->get_state().is_wildcard() &&
-                             (*it)->get_state() == BOUND_STATE )
-                        {
-                            ++b_bonds;
-                            auto bi = link_index.find(*it);
-                            if ( bi != link_index.end() && bi->second < b_min_bond )
-                                b_min_bond = bi->second;
-                        }
-                    }
-                    if ( a_bonds != b_bonds )
-                        return a_bonds > b_bonds;  // More bonds first (Perl convention)
-                    // Tiebreaker: lower assigned bond number first
-                    if ( a_min_bond != b_min_bond )
-                        return a_min_bond < b_min_bond;
+                    ++bonds;
+                    const int bi = findLinkIndex( link_index, link );
+                    if ( bi >= 0 && bi < min_bond ) min_bond = bi;
                 }
-                // Fallback to canonical index
-                return a->index < b->index;
-            } );
-  
-        // iterate over child entities
-        found_entity_child = false;
-        has_entity_parent = false;
-        for ( node_const_iter_t parent_iter = edges_in_begin();  parent_iter != edges_in_end();  ++parent_iter )
-        {
-            if ( (*parent_iter)->get_type() < ENTITY_NODE_TYPE )
-            {
-                has_entity_parent = true;
-                break;
             }
         }
-        for ( node_iter = node_order.begin();  node_iter != node_order.end();  ++node_iter )
-        {
-            child_node = *node_iter;
-            if ( child_node->get_type() < ENTITY_NODE_TYPE )
+        children.push_back({ child, bonds, min_bond });
+    }
+
+    std::sort( children.begin(), children.end(),
+        []( const ChildSortEntry& a, const ChildSortEntry& b ) -> bool {
+            const int typeCmp = compareNodeTypesStrict( a.node->get_type(), b.node->get_type() );
+            if ( typeCmp != 0 ) return typeCmp < 0;
+            const int stateCmp = compareStatesStrict( a.node->get_state(), b.node->get_state() );
+            if ( stateCmp != 0 ) return stateCmp < 0;
+            if ( a.node->get_type().is_entity_subtype() )
             {
-                if ( found_entity_child )  t += ",";
-                t += child_node->get_BNG2_string( link_index, next_bond );
-                found_entity_child = true;
+                if ( a.bonds != b.bonds ) return a.bonds > b.bonds;
+                if ( a.min_bond != b.min_bond ) return a.min_bond < b.min_bond;
             }
-            else if ( child_node->get_type() < LINK_NODE_TYPE )
-                s += child_node->get_BNG2_string( link_index, next_bond );
-        }
-    
-        // if there are any children, include in string
-        if ( found_entity_child )
+            return a.node->index < b.node->index;
+        } );
+
+    // Emit link children first (directly onto `out`), and entity children inside `(...)`.
+    // Note: in the original loop, entity children were collected into `t` while link
+    // children were appended to `s`, then `s += "(" + t + ")"` — meaning all link
+    // children precede `(...)` AND bond numbering follows `children` order!
+    // Check if any link child exists; if none (the common molecule case), stream
+    // entity children directly into `out` without allocating `t`.
+    bool has_link_child = false;
+    bool has_entity_child = false;
+    for ( const auto& entry : children )
+    {
+        if ( entry.node->get_type().is_entity_subtype() ) has_entity_child = true;
+        else if ( entry.node->get_type().is_link_subtype() ) has_link_child = true;
+    }
+
+    if ( !has_link_child )
+    {
+        if ( has_entity_child )
         {
-            s += "(";
-            s += t;
-            s += ")";
+            out.push_back('(');
+            bool first = true;
+            for ( const auto& entry : children )
+            {
+                if ( entry.node->get_type().is_entity_subtype() )
+                {
+                    if ( !first ) out.push_back(',');
+                    entry.node->append_BNG2_string( out, link_index, next_bond );
+                    first = false;
+                }
+            }
+            out.push_back(')');
         }
         else if ( !has_entity_parent )
-            s += "()";
-
-        // Per-molecule compartment suffix (@CYT) is NOT added here because it
-        // changes the .net output format and breaks comparison with Perl.
-        // Instead, compartment-aware dedup is handled via fingerprinting
-        // in SpeciesList::add().
+        {
+            out += "()";
+        }
+        return;
     }
-    // return string
-    return s;
+
+    std::string t;
+    bool found_entity_child = false;
+    for ( const auto& entry : children )
+    {
+        Node* child_node = entry.node;
+        if ( child_node->get_type().is_entity_subtype() )
+        {
+            if ( found_entity_child ) t.push_back(',');
+            child_node->append_BNG2_string( t, link_index, next_bond );
+            found_entity_child = true;
+        }
+        else if ( child_node->get_type().is_link_subtype() )
+        {
+            child_node->append_BNG2_string( out, link_index, next_bond );
+        }
+    }
+    if ( found_entity_child )
+    {
+        out.push_back('(');
+        out += t;
+        out.push_back(')');
+    }
+    else if ( !has_entity_parent )
+    {
+        out += "()";
+    }
+}
+
+// write Node to BNG2 string
+std::string
+Node::get_BNG2_string ( link_index_t & link_index, int & next_bond ) const
+{
+    std::vector<std::pair<const Node*, int>> flat_links( link_index.begin(), link_index.end() );
+    const size_t initial_size = flat_links.size();
+    std::string out;
+    out.reserve( 32 );
+    append_BNG2_string( out, flat_links, next_bond );
+    for ( size_t i = initial_size; i < flat_links.size(); ++i )
+        link_index.emplace( flat_links[i].first, flat_links[i].second );
+    return out;
 }
