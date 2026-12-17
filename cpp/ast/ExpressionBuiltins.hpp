@@ -96,7 +96,7 @@ struct Builtin {
 };
 
 /// The table. Keep alphabetical; keep it the only list.
-inline constexpr std::array<Builtin, 42> kBuiltins{{
+inline constexpr std::array<Builtin, 44> kBuiltins{{
     {"abs",   1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
     {"acos",  1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
     {"acosh", 1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
@@ -127,6 +127,7 @@ inline constexpr std::array<Builtin, 42> kBuiltins{{
     {"distrib_rayleigh",  kVariadic, Oracle::Bng3Extension, NfsimBackend::Unavailable, false},
     {"distrib_uniform",   kVariadic, Oracle::Bng3Extension, NfsimBackend::Unavailable, false},
     {"exp",   1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
+    {"factorial", 1,     Oracle::Bng3Extension, NfsimBackend::ExprTkShim,   true},
     {"floor", 1,         Oracle::Bng3Extension, NfsimBackend::ExprTkNative, true},
     // ExprTk parses `if` as a built-in keyword; both it and BNG2 use `!= 0`
     // truthiness, which is what the shared evaluator implements.
@@ -136,6 +137,7 @@ inline constexpr std::array<Builtin, 42> kBuiltins{{
     {"log2",  1,         Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
     {"max",   kVariadic, Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
     {"min",   kVariadic, Oracle::Bng2Builtin,   NfsimBackend::ExprTkNative, true},
+    {"mratio", 3,        Oracle::Bng2Builtin,   NfsimBackend::ExprTkShim,   true},
     // Sentinel for SBML MathML <piecewise> without an <otherwise> branch.
     // Evaluated lazily by `if(...)`; raises an explicit domain error only when
     // no <piece> condition matches.
@@ -192,10 +194,6 @@ inline bool acceptsArgumentCount(std::string_view name, std::size_t count) {
 inline std::string rejectionHint(std::string_view name) {
     if (name == "log") {
         return "BNGL has no 'log'; use 'ln' (natural), 'log10', or 'log2'";
-    }
-    if (name == "mratio") {
-        return "'mratio' has no NFsim implementation; it is available to the "
-               "ODE/SSA backends only";
     }
     if (name == "Sat" || name == "MM" || name == "Hill" ||
         name == "Arrhenius" || name == "FunctionProduct") {

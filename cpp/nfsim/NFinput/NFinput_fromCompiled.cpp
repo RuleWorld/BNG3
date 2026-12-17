@@ -727,7 +727,12 @@ struct LiveCompiledExprNode {
             case Fn::Cos: return args.size() == 1 ? std::cos(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Cosh: return args.size() == 1 ? std::cosh(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Exp: return args.size() == 1 ? std::exp(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Factorial: return args.size() == 1 ? bng::compile::evaluateFactorial(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Floor: return args.size() == 1 ? std::floor(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::MRatio:
+                return args.size() == 3
+                    ? bng::compile::evaluateMratio(args[0], args[1], args[2])
+                    : std::numeric_limits<double>::quiet_NaN();
             case Fn::PiecewiseUndefined:
                 throw std::runtime_error(bng::compile::piecewiseUndefinedMessage());
             case Fn::Quotient:
