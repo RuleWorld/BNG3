@@ -1,6 +1,8 @@
 #ifndef BNGCORE_ULLMANN_HPP_
 #define BNGCORE_ULLMANN_HPP_
 
+#include <cstdint>
+
 #include "BNGcore.hpp"
 
 namespace BNGcore
