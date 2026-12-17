@@ -12,6 +12,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -521,7 +522,7 @@ PlaConfig PlaConfig::parse(const std::string& configStr) {
 PlaSimulator::PlaSimulator(const ast::Model& model, const GeneratedNetwork& network,
                            std::filesystem::path sourceDir)
     : model_(model), network_(network), sourceDir_(std::move(sourceDir)) {
-    requireNoDelayedSemantics(model_, network_, "PLA");
+    requireNoExpressionDelaySemantics(model_, network_, "PLA");
     if (model_.getEventFormatVersion().has_value()) {
         throw std::runtime_error(ast::kUnsupportedEventExecutionMessage);
     }
@@ -649,6 +650,10 @@ void PlaSimulator::compile() {
         CompiledReaction crxn;
         crxn.reactantIndices = rxn.getReactants();
         crxn.productIndices = rxn.getProducts();
+        if (rxn.getDelayExpression()) {
+            crxn.delay = delayedTime(*rxn.getDelayExpression(), model_);
+        }
+        crxn.nonConsuming = rxn.isNonConsuming();
 
         // Apply compartment volume unit_conversion scaling (matching OdeIntegrator / BNG2)
         double unitScale = 1.0;
@@ -1281,11 +1286,76 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         return u;
     };
 
-    auto applySingleReaction = [&](std::vector<double>& st, std::size_t rxnIdx) {
+    struct PendingDelay {
+        double completionElapsed = 0.0;
+        std::size_t rxnIdx = 0;
+        double count = 0.0;
+        bool operator>(const PendingDelay& other) const {
+            return completionElapsed > other.completionElapsed;
+        }
+    };
+    std::priority_queue<PendingDelay, std::vector<PendingDelay>, std::greater<PendingDelay>> pendingCompletions;
+
+    auto applyDelayedCompletion = [&](std::vector<double>& st, const PendingDelay& item) {
+        const auto& rxn = compiledRxns_[item.rxnIdx];
+        if (rxn.nonConsuming) {
+            for (const auto idx : rxn.reactantIndices) {
+                if (!fixedSpecies_[idx]) {
+                    st[idx] -= item.count;
+                    if (st[idx] < 0.0) st[idx] = 0.0;
+                }
+            }
+        }
+        for (const auto idx : rxn.productIndices) {
+            if (!fixedSpecies_[idx]) {
+                st[idx] += item.count;
+            }
+        }
+    };
+
+    auto flushDueCompletions = [&](std::vector<double>& st, double curElapsed) -> bool {
+        bool applied = false;
+        const double tol = 1e-14 * std::max(1.0, std::abs(curElapsed));
+        while (!pendingCompletions.empty() &&
+               pendingCompletions.top().completionElapsed <= curElapsed + tol) {
+            const PendingDelay item = pendingCompletions.top();
+            pendingCompletions.pop();
+            applyDelayedCompletion(st, item);
+            applied = true;
+        }
+        return applied;
+    };
+
+    auto applySingleReaction = [&](std::vector<double>& st, std::size_t rxnIdx,
+                                   double firingElapsed) {
         if (rxnIdx >= compiledRxns_.size()) return;
+        const auto& rxn = compiledRxns_[rxnIdx];
         constexpr double kMaxExactFloat64Int = 9007199254740992.0;  // 2^53
+        if (rxn.delay > 0.0) {
+            double extent = 1.0;
+            if (!rxn.nonConsuming) {
+                std::unordered_map<std::size_t, int> reactCounts;
+                for (const auto idx : rxn.reactantIndices) reactCounts[idx] += 1;
+                for (const auto& [idx, needCount] : reactCounts) {
+                    if (!fixedSpecies_[idx]) {
+                        const double avail = std::max(0.0, st[idx]);
+                        const double need = static_cast<double>(needCount);
+                        if (avail < need) extent = std::min(extent, avail / need);
+                    }
+                }
+                if (extent <= 0.0) return;
+                for (const auto idx : rxn.reactantIndices) {
+                    if (!fixedSpecies_[idx]) {
+                        st[idx] -= extent;
+                        if (st[idx] < 0.0 && st[idx] > -1e-12) st[idx] = 0.0;
+                    }
+                }
+            }
+            pendingCompletions.push({firingElapsed + rxn.delay, rxnIdx, extent});
+            return;
+        }
         double extent = 1.0;
-        for (const auto& [idx, coeff] : compiledRxns_[rxnIdx].stoich) {
+        for (const auto& [idx, coeff] : rxn.stoich) {
             if (!fixedSpecies_[idx] && coeff < 0) {
                 const double avail = std::max(0.0, st[idx]);
                 const double need = static_cast<double>(-coeff);
@@ -1295,7 +1365,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             }
         }
         if (extent <= 0.0) return;
-        for (const auto& [idx, coeff] : compiledRxns_[rxnIdx].stoich) {
+        for (const auto& [idx, coeff] : rxn.stoich) {
             if (!fixedSpecies_[idx]) {
                 if (std::abs(st[idx]) >= kMaxExactFloat64Int) {
                     throw std::runtime_error(
@@ -1317,7 +1387,18 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
             const double k = firings[r];
             if (k <= 0.0) continue;
-            for (const auto& [idx, coeff] : compiledRxns_[r].stoich) {
+            const auto& rxn = compiledRxns_[r];
+            if (rxn.delay > 0.0) {
+                if (!rxn.nonConsuming) {
+                    for (const auto idx : rxn.reactantIndices) {
+                        if (!fixedSpecies_[idx]) {
+                            outState[idx] -= k;
+                        }
+                    }
+                }
+                continue;
+            }
+            for (const auto& [idx, coeff] : rxn.stoich) {
                 if (!fixedSpecies_[idx]) {
                     outState[idx] += static_cast<double>(coeff) * k;
                 }
@@ -1541,6 +1622,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
     auto stepExactMnrm = [&](std::vector<double>& st,
                              const std::vector<double>& propensities,
                              double maxDt,
+                             double curStepStart,
                              double& dtOut) -> bool {
         double minTau = std::numeric_limits<double>::infinity();
         std::size_t chosen = compiledRxns_.size();
@@ -1569,7 +1651,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 consumeNoFiringInterval(r, propensities[r] * minTau);
             }
         }
-        applySingleReaction(st, chosen);
+        applySingleReaction(st, chosen, curStepStart + minTau);
         dtOut = minTau;
         return true;
     };
@@ -1578,6 +1660,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                             const std::vector<double>& propensities,
                             double a0,
                             double maxDt,
+                            double curStepStart,
                             double& dtOut) -> bool {
         const double ssaTau = -std::log(drawOpenUnit()) / a0;
         if (ssaTau > maxDt) {
@@ -1601,7 +1684,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         if (chosen == compiledRxns_.size()) {
             chosen = lastPositive;
         }
-        applySingleReaction(st, chosen);
+        applySingleReaction(st, chosen, curStepStart + ssaTau);
         dtOut = ssaTau;
         return true;
     };
@@ -1669,6 +1752,12 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         const double nextOutputElapsed = targetElapsed[outIdx];
 
         while (!systemInactive && !hitStopCondition && elapsed < nextOutputElapsed) {
+            if (flushDueCompletions(state, elapsed)) {
+                if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
+                    hitStopCondition = true;
+                    break;
+                }
+            }
             computeStepPropensities(state, a);
 
             const double a0 = computeTotalPropensity(a);
@@ -1676,12 +1765,32 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 throw std::runtime_error("PLA produced non-finite total propensity");
             }
             if (a0 <= 0.0) {
+                if (!pendingCompletions.empty()) {
+                    const double nextDue = pendingCompletions.top().completionElapsed;
+                    if (nextDue <= nextOutputElapsed) {
+                        elapsed = std::max(elapsed, nextDue);
+                        flushDueCompletions(state, elapsed);
+                        if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
+                            hitStopCondition = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    elapsed = nextOutputElapsed;
+                    break;
+                }
                 systemInactive = true;
                 elapsed = totalSpan;
                 break;
             }
 
-            const double maxTau = nextOutputElapsed - elapsed;
+            double maxTau = nextOutputElapsed - elapsed;
+            if (!pendingCompletions.empty()) {
+                const double toDue = std::max(0.0, pendingCompletions.top().completionElapsed - elapsed);
+                if (toDue < maxTau) {
+                    maxTau = toDue;
+                }
+            }
             double trialTau = 0.0;
             if (config.fixedTau > 0.0) {
                 trialTau = config.fixedTau;
@@ -1719,14 +1828,23 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
             if (allES) {
                 double dtTaken = 0.0;
                 const bool fired = (nonEmptyQueueCount == 0)
-                    ? stepExactSsa(state, a, a0, maxTau, dtTaken)
-                    : stepExactMnrm(state, a, maxTau, dtTaken);
+                    ? stepExactSsa(state, a, a0, maxTau, elapsed, dtTaken)
+                    : stepExactMnrm(state, a, maxTau, elapsed, dtTaken);
                 if (!fired) {
+                    elapsed += maxTau;
+                    if (flushDueCompletions(state, elapsed)) {
+                        if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
+                            hitStopCondition = true;
+                            break;
+                        }
+                        continue;
+                    }
                     elapsed = nextOutputElapsed;
                     break;
                 }
                 const double prevElapsed = elapsed;
                 elapsed += dtTaken;
+                flushDueCompletions(state, elapsed);
                 checkPlaProgress(prevElapsed, elapsed);
                 hasPostTau = false;
                 if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
@@ -1785,9 +1903,10 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                             consumeNoFiringInterval(r, a[r] * tau);
                         }
                     }
-                    applySingleReaction(state, esRxn);
+                    applySingleReaction(state, esRxn, elapsed + tau);
                     const double prevElapsed = elapsed;
                     elapsed += tau;
+                    flushDueCompletions(state, elapsed);
                     checkPlaProgress(prevElapsed, elapsed);
                     hasPostTau = false;
                     if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
@@ -1800,6 +1919,14 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                     if (a[r] > 0.0 && !bridgeQueue[r].empty()) {
                         consumeNoFiringInterval(r, a[r] * maxTau);
                     }
+                }
+                elapsed += maxTau;
+                if (flushDueCompletions(state, elapsed)) {
+                    if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
+                        hitStopCondition = true;
+                        break;
+                    }
+                    continue;
                 }
                 elapsed = nextOutputElapsed;
                 break;
@@ -1868,14 +1995,23 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 state = savedState;
                 double dtTaken = 0.0;
                 const bool fired = (nonEmptyQueueCount == 0)
-                    ? stepExactSsa(state, a, a0, maxTau, dtTaken)
-                    : stepExactMnrm(state, a, maxTau, dtTaken);
+                    ? stepExactSsa(state, a, a0, maxTau, elapsed, dtTaken)
+                    : stepExactMnrm(state, a, maxTau, elapsed, dtTaken);
                 if (!fired) {
+                    elapsed += maxTau;
+                    if (flushDueCompletions(state, elapsed)) {
+                        if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
+                            hitStopCondition = true;
+                            break;
+                        }
+                        continue;
+                    }
                     elapsed = nextOutputElapsed;
                     break;
                 }
                 const double prevElapsed = elapsed;
                 elapsed += dtTaken;
+                flushDueCompletions(state, elapsed);
                 checkPlaProgress(prevElapsed, elapsed);
                 hasPostTau = false;
                 if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
@@ -1916,9 +2052,17 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
                 hasPostTau = true;
             }
 
+            for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
+                if (firings[r] > 0.0 && compiledRxns_[r].delay > 0.0) {
+                    const double fireOffset = (fireES && r == esRxn) ? tau : (0.5 * tau);
+                    pendingCompletions.push({elapsed + fireOffset + compiledRxns_[r].delay, r, firings[r]});
+                }
+            }
+
             clampNegatives(state);
             const double prevElapsed = elapsed;
             elapsed += tau;
+            flushDueCompletions(state, elapsed);
             checkPlaProgress(prevElapsed, elapsed);
             if (stopIfExpr.has_value() && stopConditionMet(tStart + elapsed, state)) {
                 hitStopCondition = true;
