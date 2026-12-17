@@ -41,6 +41,7 @@ bool lowerPatternToNFsimPermutations(
     bool& hasDisjointSets,
     int& suggestedTraversalLimit,
     std::string& diagnostic,
-    bool applyPrefixCompartmentToMolecules = true);
+    bool applyPrefixCompartmentToMolecules = true,
+    bool expandConcreteOnly = false);
 
 } // namespace NFcore2

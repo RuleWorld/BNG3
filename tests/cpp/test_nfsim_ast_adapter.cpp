@@ -8915,3 +8915,284 @@ end model
     CHECK(system->getObservableByName("S_neq2")->getCount() >= 10);
     delete system;
 }
+
+TEST_CASE("NFsim direct AST symmetric binding/unbinding preserves exact statistical rate factors") {
+    SECTION("2-site L(s,s) and 3-site M(s,s,s) heterodimer binding and unbinding") {
+        auto model = bng::parser::parseModel(R"(
+begin model
+begin parameters
+    kf2 0.25
+    kr2 0.4
+    kf3 0.3
+    kr3 0.7
+end parameters
+begin molecule types
+    R(l)
+    L(s,s)
+    M(s,s,s)
+end molecule types
+begin seed species
+    R(l) 10
+    L(s,s) 4
+    R(l!1).L(s!1,s) 3
+    M(s,s,s) 5
+    R(l!1).M(s!1,s,s) 2
+end seed species
+begin reaction rules
+    R(l) + L(s,s) <-> R(l!1).L(s!1,s) kf2, kr2
+    R(l) + M(s,s,s) <-> R(l!1).M(s!1,s,s) kf3, kr3
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        int limit = NFcore::ReactionClass::NO_LIMIT;
+        auto* system = NFinput::buildSystemFromAst(*model, true, 100000, false, limit);
+        REQUIRE(system != nullptr);
+        system->prepareForSimulation();
+
+        // R1 fwd: 2 permutations, R1 rev: 2 permutations,
+        // R2 fwd: 3 permutations, R2 rev: 3 permutations => 10 reactions total.
+        REQUIRE(system->getNumOfReactions() == 10);
+
+        double r1Fwd = 0.0, r1Rev = 0.0, r2Fwd = 0.0, r2Rev = 0.0;
+        for (int i = 0; i < system->getNumOfReactions(); ++i) {
+            auto* rxn = system->getReaction(i);
+            const std::string name = rxn->getName();
+            const double a = rxn->update_a();
+            if (name.rfind("R1_reverse_sym", 0) == 0) r1Rev += a;
+            else if (name.rfind("R1_sym", 0) == 0) r1Fwd += a;
+            else if (name.rfind("R2_reverse_sym", 0) == 0) r2Rev += a;
+            else if (name.rfind("R2_sym", 0) == 0) r2Fwd += a;
+        }
+        // R(l)=10, L(s,s)=4 with 2 equivalent sites => 2 * kf2 * 10 * 4
+        CHECK(r1Fwd == Catch::Approx(2.0 * 0.25 * 10.0 * 4.0).epsilon(1e-12));
+        // 3 bound R.L complexes, each with 1 bond => 3 * kr2
+        CHECK(r1Rev == Catch::Approx(3.0 * 0.4).epsilon(1e-12));
+        // R(l)=10, M(s,s,s)=5 with 3 equivalent sites => 3 * kf3 * 10 * 5
+        CHECK(r2Fwd == Catch::Approx(3.0 * 0.3 * 10.0 * 5.0).epsilon(1e-12));
+        // 2 bound R.M complexes, each with 1 bond => 2 * kr3
+        CHECK(r2Rev == Catch::Approx(2.0 * 0.7).epsilon(1e-12));
+        delete system;
+    }
+
+    SECTION("3-site M(s,s,s) homodimerization applies exact 1/2 reactant symmetry factor") {
+        auto model = bng::parser::parseModel(R"(
+begin model
+begin parameters
+    kf 0.2
+    kr 0.6
+end parameters
+begin molecule types
+    M(s,s,s)
+end molecule types
+begin seed species
+    M(s,s,s) 10
+    M(s!1,s,s).M(s!1,s,s) 4
+end seed species
+begin reaction rules
+    M(s,s,s) + M(s,s,s) <-> M(s!1,s,s).M(s!1,s,s) kf, kr
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        int limit = NFcore::ReactionClass::NO_LIMIT;
+        auto* system = NFinput::buildSystemFromAst(*model, true, 100000, false, limit);
+        REQUIRE(system != nullptr);
+        system->prepareForSimulation();
+
+        // 3x3 = 9 forward permutations + 3x3 = 9 reverse permutations = 18 reactions.
+        REQUIRE(system->getNumOfReactions() == 18);
+        double fwdProp = 0.0, revProp = 0.0;
+        for (int i = 0; i < system->getNumOfReactions(); ++i) {
+            auto* rxn = system->getReaction(i);
+            const std::string name = rxn->getName();
+            CHECK(rxn->getTransformationSet()->usingSymmetryFactor());
+            CHECK(rxn->getTransformationSet()->getSymmetryFactor() == Catch::Approx(0.5));
+            if (name.rfind("R1_reverse_sym", 0) == 0) revProp += rxn->update_a();
+            else if (name.rfind("R1_sym", 0) == 0) fwdProp += rxn->update_a();
+        }
+        // Raw BasicRxnClass propensity uses N*N with null-event rejection of self-pairs:
+        // 9 permutations * 0.5 * kf * 10 * 10 = 9 * 0.5 * 0.2 * 100 = 90.0.
+        CHECK(fwdProp == Catch::Approx(9.0 * 0.5 * 0.2 * 10.0 * 10.0).epsilon(1e-12));
+        // Each of the 4 symmetric dimers has 2 orientation matches across the 9 reverse
+        // permutations, each scaled by 0.5 => exact unbinding propensity = 4 * kr.
+        CHECK(revProp == Catch::Approx(4.0 * 0.6).epsilon(1e-12));
+        delete system;
+    }
+}
+
+TEST_CASE("NFsim direct AST expands symmetric reaction centers with compound FunctionProduct rates") {
+    SECTION("BLBR-style symmetric L(s,s) + R(s,s) compound FunctionProduct (both tag orders)") {
+        auto model = bng::parser::parseModel(R"BNG(
+begin model
+begin parameters
+    kpx 2.5
+    sigma 0.1
+    T 1
+end parameters
+begin molecule types
+    L(s,s)
+    R(s,s)
+end molecule types
+begin seed species
+    # Mobile tethered ligand: complex has 1 R (<= T) => mobility_factor = 1
+    L(s,s!1).R(s!1,s) 3
+    # Immobile complex: 2 R (> T) => mobility_factor = 0, with 2 free R sites
+    R(s,s!1).L(s!1,s!2).R(s!2,s) 2
+end seed species
+begin observables
+    Molecules Rtot R()
+    Molecules Bonds L(s!1).R(s!1)
+end observables
+begin functions
+    mobility_factor(ptr) if(Rtot(ptr)>T,0,1)
+end functions
+begin reaction rules
+    # Standard tag order (x on reactant 0, y on reactant 1)
+    %x:L(s,s!+) + %y:R(s) -> L(s!1,s!+).R(s!1) FunctionProduct("kpx*mobility_factor(x)", "(1-mobility_factor(y))")
+    # Reversed tag order in FunctionProduct arguments
+    %x:L(s,s!+) + %y:R(s) -> L(s!1,s!+).R(s!1) FunctionProduct("(1-mobility_factor(y))", "sigma*kpx*mobility_factor(x)")
+end reaction rules
+end model
+)BNG");
+        REQUIRE(model != nullptr);
+        int limit = NFcore::ReactionClass::NO_LIMIT;
+        std::string reason;
+        auto* system = NFinput::buildSystemFromAst(
+            *model, true, true, 100000, false, limit, {}, &reason);
+        REQUIRE(system != nullptr);
+        CHECK(reason.empty());
+        system->prepareForSimulation();
+
+        // Each rule expands to 2 (L.s) x 2 (R.s) = 4 DOR2 reactions => 8 total.
+        REQUIRE(system->getNumOfReactions() == 8);
+        double r1Prop = 0.0, r2Prop = 0.0;
+        for (int i = 0; i < system->getNumOfReactions(); ++i) {
+            auto* rxn = system->getReaction(i);
+            CHECK(rxn->getRxnType() == NFcore::ReactionClass::DOR2_RXN);
+            const double a = rxn->update_a();
+            if (rxn->getName().rfind("R1_sym", 0) == 0) r1Prop += a;
+            else if (rxn->getName().rfind("R2_sym", 0) == 0) r2Prop += a;
+        }
+        // 3 mobile L(s,s!1) each have 1 free s site => rate1 sum = 3 * kpx.
+        // 2 immobile complexes each have 2 free R(s) sites => 4 free R sites with (1 - 0) = 1.
+        // Total R1 propensity = 3 * kpx * 4 = 30.0; R2 = sigma * 30.0 = 3.0.
+        CHECK(r1Prop == Catch::Approx(3.0 * 2.5 * 4.0).epsilon(1e-12));
+        CHECK(r2Prop == Catch::Approx(0.1 * 3.0 * 2.5 * 4.0).epsilon(1e-12));
+
+        // Verify simulation advances and forms new bonds cleanly.
+        system->seedRNG(42);
+        system->stepTo(1.0);
+        CHECK(system->getObservableByName("Bonds")->getCount() > 7);
+        delete system;
+    }
+
+    SECTION("BSA-style 5-site multivalent ligand FunctionProduct and large context-only symmetric pattern") {
+        auto model = bng::parser::parseModel(R"BNG(
+begin model
+begin parameters
+    nu1 8.4
+    m 5
+    kpx 1.5
+    rho 10.0
+    threshold 1
+end parameters
+begin molecule types
+    BSA(DNP,DNP,DNP,DNP,DNP)
+    IgE(Fab~0~1,Fab~0~1)
+end molecule types
+begin seed species
+    # 2 mobile complexes: BSA with 1 bound DNP (4 free DNP) + 1 IgE (<= threshold)
+    BSA(DNP!1,DNP,DNP,DNP,DNP).IgE(Fab~0!1,Fab~0) 2
+    # 1 immobile complex: 2 IgE (> threshold) with 2 free Fab sites total
+    IgE(Fab~0,Fab~0!1).BSA(DNP!1,DNP!2,DNP,DNP,DNP).IgE(Fab~0!2,Fab~0) 1
+end seed species
+begin observables
+    Molecules IgEtot IgE()
+end observables
+begin functions
+    mobility(ptr) if(IgEtot(ptr)>threshold,0,1)
+end functions
+begin reaction rules
+    # 5-site BSA + 2-site IgE compound FunctionProduct
+    %x:BSA(DNP!+,DNP,DNP,DNP,DNP) + %y:IgE(Fab) -> BSA(DNP!+,DNP!1,DNP,DNP,DNP).IgE(Fab!1) FunctionProduct("(nu1/(m-1))*kpx*mobility(x)", "(1-mobility(y))")
+    # Large context-only symmetric chain (BSA_v9 E222): must expand ONLY the 2
+    # reaction-center Fab sites, not all 128,000 context-site combinations.
+    IgE(Fab~1!1).BSA(DNP!1,DNP!2).IgE(Fab~0!2,Fab~0!3).BSA(DNP!3,DNP!4).IgE(Fab~0!4,Fab~0!5).BSA(DNP!5,DNP!6).IgE(Fab~0!6) -> IgE(Fab~0!1).BSA(DNP!1,DNP!2).IgE(Fab~0!2,Fab~0!3).BSA(DNP!3,DNP!4).IgE(Fab~0!4,Fab~0!5).BSA(DNP!5,DNP!6).IgE(Fab~0!6) rho
+end reaction rules
+end model
+)BNG");
+        REQUIRE(model != nullptr);
+        int limit = NFcore::ReactionClass::NO_LIMIT;
+        std::string reason;
+        auto* system = NFinput::buildSystemFromAst(
+            *model, true, true, 100000, false, limit, {}, &reason);
+        REQUIRE(system != nullptr);
+        CHECK(reason.empty());
+        system->prepareForSimulation();
+
+        // R1: 5 (DNP) x 2 (Fab) = 10 DOR2 reactions; R2 (E222): 2 Basic reactions => 12 total.
+        REQUIRE(system->getNumOfReactions() == 12);
+        double r1Prop = 0.0;
+        int r1Count = 0, r2Count = 0;
+        for (int i = 0; i < system->getNumOfReactions(); ++i) {
+            auto* rxn = system->getReaction(i);
+            if (rxn->getName().rfind("R1_sym", 0) == 0) {
+                ++r1Count;
+                CHECK(rxn->getRxnType() == NFcore::ReactionClass::DOR2_RXN);
+                r1Prop += rxn->update_a();
+            } else if (rxn->getName().rfind("R2_sym", 0) == 0) {
+                ++r2Count;
+            }
+        }
+        CHECK(r1Count == 10);
+        CHECK(r2Count == 2);
+        // 2 mobile BSA(1 bound, 4 free) => 2 * 4 = 8 matching DNP sites, each contributing (nu1/4)*kpx.
+        // 1 immobile complex with 2 free Fab sites => 2 matching Fab sites, each contributing 1.
+        // Total propensity = 8 * (8.4 / 4.0) * 1.5 * 2 = 50.4.
+        CHECK(r1Prop == Catch::Approx(8.0 * (8.4 / 4.0) * 1.5 * 2.0).epsilon(1e-12));
+        delete system;
+    }
+
+    SECTION("Explicit FunctionProduct with only one scoped operand lowers cleanly to DOR") {
+        auto model = bng::parser::parseModel(R"BNG(
+begin model
+begin parameters
+    kpx 3.0
+    T 0
+end parameters
+begin molecule types
+    L(s,s)
+    R(s)
+end molecule types
+begin seed species
+    L(s,s) 4
+    R(s) 5
+end seed species
+begin observables
+    Molecules Rtot R()
+end observables
+begin functions
+    mob(ptr) if(Rtot(ptr)>T,1,0)
+end functions
+begin reaction rules
+    L(s,s) + %y:R(s) -> L(s,s!1).R(s!1) FunctionProduct("kpx", "mob(y)")
+end reaction rules
+end model
+)BNG");
+        REQUIRE(model != nullptr);
+        int limit = NFcore::ReactionClass::NO_LIMIT;
+        auto* system = NFinput::buildSystemFromAst(*model, true, true, 100000, false, limit);
+        REQUIRE(system != nullptr);
+        system->prepareForSimulation();
+        REQUIRE(system->getNumOfReactions() == 2);
+        double prop = 0.0;
+        for (int i = 0; i < system->getNumOfReactions(); ++i) {
+            CHECK(system->getReaction(i)->getRxnType() == NFcore::ReactionClass::DOR_RXN);
+            prop += system->getReaction(i)->update_a();
+        }
+        // 4 L(s,s) * 2 sites * 5 R(s) * kpx * 1 = 120.0
+        CHECK(prop == Catch::Approx(2.0 * 4.0 * 5.0 * 3.0).epsilon(1e-12));
+        delete system;
+    }
+}
