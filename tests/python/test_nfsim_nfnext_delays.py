@@ -12,7 +12,7 @@ from bionetgen import BioNetGenModel
 
 cpp = bionetgen.model._cpp
 
-BACKENDS = ("nfcore",)
+BACKENDS = ("nfcore", "nfnext")
 
 
 def _load(bngl: str) -> BioNetGenModel:
@@ -1493,3 +1493,13 @@ end model
 """
     with pytest.raises(RuntimeError, match="population"):
         _load(bngl).simulate(method=method, t_end=1.0, n_steps=2, seed=303)
+
+
+def test_adversarial_nf_alias_matches_nfnext_identically() -> None:
+    """method='nf' defaults to nfnext and produces bit-identical delayed trajectories."""
+    r_nf = _load(EXPR_DELAY_LINEAR).simulate(method="nf", t_end=2.0, n_steps=4, seed=42)
+    r_nfnext = _load(EXPR_DELAY_LINEAR).simulate(
+        method="nfnext", t_end=2.0, n_steps=4, seed=42
+    )
+    np.testing.assert_array_equal(r_nf.observables["A_obs"], r_nfnext.observables["A_obs"])
+    np.testing.assert_array_equal(r_nf.observables["B_obs"], r_nfnext.observables["B_obs"])

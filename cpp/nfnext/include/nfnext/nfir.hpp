@@ -247,6 +247,10 @@ struct ExpandedRuleIR {
     bool species_level_transport{false};
     // Species-level 2D surface-to-surface transport triples (anchor node, src 2D comp, dst 2D comp).
     std::vector<std::tuple<PatternNodeId, CompartmentId, CompartmentId>> surface_transports;
+    // Constant delayed reaction completion duration (0 => immediate).
+    double delay_duration{0.0};
+    // True when `NonConsuming` modifier is present on a product-only delayed rule.
+    bool non_consuming_delay{false};
 };
 
 struct RuleFamilyIR {
@@ -300,6 +304,14 @@ struct PopulationMapIR {
     std::string rate_expression;
 };
 
+// Compiled delay(expr, tau) slot evaluated from piecewise-constant observable history.
+struct DelaySlotIR {
+    std::uint32_t slot{0};
+    double lag{0.0};
+    std::string expression;
+    std::vector<ObservableId> observable_ids;
+};
+
 struct ModelIR {
     static constexpr std::uint32_t kFormatVersion = 6;
 
@@ -313,6 +325,7 @@ struct ModelIR {
     std::vector<CompartmentIR> compartments;
     std::vector<EnergyPatternIR> energy_patterns;
     std::vector<PopulationMapIR> population_maps;
+    std::vector<DelaySlotIR> delay_slots;
 
     std::uint64_t fingerprint() const noexcept;
     std::string summary() const;
