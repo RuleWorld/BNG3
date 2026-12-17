@@ -74,6 +74,24 @@ void bind_io(py::module_& m) {
     }, py::arg("model"),
        "Serialize model to BNGL string");
 
+    io.def("format_bngl", [](const std::string& source,
+                             std::size_t indent_size,
+                             bool align_columns,
+                             bool preserve_comments,
+                             bool collapse_blank_lines) -> std::string {
+        BnglWriter::FormatOptions opts;
+        opts.indentSize = indent_size;
+        opts.alignColumns = align_columns;
+        opts.preserveComments = preserve_comments;
+        opts.collapseBlankLines = collapse_blank_lines;
+        return BnglWriter::formatSource(source, opts);
+    }, py::arg("source"),
+       py::arg("indent_size") = 2,
+       py::arg("align_columns") = true,
+       py::arg("preserve_comments") = true,
+       py::arg("collapse_blank_lines") = true,
+       "Pretty-format raw BNGL source code with comment preservation and column alignment");
+
     io.def("write_sbml", [](const Model& model, const GeneratedNetwork& network,
                             const std::string& path,
                             const std::string& source_metadata,

@@ -19,6 +19,27 @@ public:
         bool evaluateExpressions = false;
     };
 
+    struct FormatOptions {
+        std::size_t indentSize = 2;
+        bool alignColumns = true;
+        bool preserveComments = true;
+        bool collapseBlankLines = true;
+    };
+
+    /**
+     * Pretty-format raw BNGL source code with consistent block indentation,
+     * column alignment, and comment/line-continuation preservation.
+     * Guaranteed idempotent: formatSource(formatSource(src)) == formatSource(src).
+     */
+    static std::string formatSource(
+        const std::string& bnglSource
+    );
+
+    static std::string formatSource(
+        const std::string& bnglSource,
+        const FormatOptions& options
+    );
+
     /**
      * Serialize model to BNGL format
      * @param model The AST model to serialize

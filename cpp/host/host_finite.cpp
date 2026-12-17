@@ -23,6 +23,7 @@
 #include "ast/Model.hpp"
 #include "compile/Capabilities.hpp"
 #include "compile/Document.hpp"
+#include "compile/StaticValidator.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/ObservableProjection.hpp"
 #include "io/ContactMapWriter.hpp"
@@ -526,6 +527,7 @@ struct DiagnosticItem {
     std::string code;
     std::string stage;
     std::string message;
+    std::string suggestion;
     bool hasLine = false;
     uint32_t line = 0;
     bool hasColumn = false;
@@ -543,6 +545,7 @@ void appendDiagnosticsJson(std::ostringstream& oss,
         if (!d.code.empty()) oss << ",\"code\":" << jsonString(d.code);
         if (!d.stage.empty()) oss << ",\"stage\":" << jsonString(d.stage);
         oss << ",\"message\":" << jsonString(d.message);
+        if (!d.suggestion.empty()) oss << ",\"suggestion\":" << jsonString(d.suggestion);
         if (d.hasLine) oss << ",\"line\":" << d.line;
         if (d.hasColumn) oss << ",\"column\":" << d.column;
         if (!d.entity.empty()) oss << ",\"entity\":" << jsonString(d.entity);
@@ -971,7 +974,23 @@ std::unique_ptr<ResponseObject> handleSessionValidate(HostContext& ctx, const Js
     std::vector<DiagnosticItem> diags;
     collectCompileDiagnostics(*doc, netCap, diags);
 
-    const bool valid = doc->valid();
+    const auto staticReport = bng::compile::StaticValidator::validate(*modelPtr, doc.get());
+    for (const auto& sd : staticReport.diagnostics) {
+        DiagnosticItem item;
+        item.severity = sd.severity;
+        item.code = sd.code;
+        item.stage = sd.stage;
+        item.message = sd.message;
+        item.suggestion = sd.suggestion;
+        item.hasLine = sd.hasLine;
+        item.line = sd.line;
+        item.hasColumn = sd.hasColumn;
+        item.column = sd.column;
+        item.entity = sd.entity;
+        diags.push_back(std::move(item));
+    }
+
+    const bool valid = doc->valid() && !staticReport.hasErrors();
     std::ostringstream oss;
     oss << "{"
         << "\"ok\":true,"
