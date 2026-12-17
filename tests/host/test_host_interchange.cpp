@@ -205,12 +205,9 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(r.json.find("\"allSatisfied\": true") != std::string::npos);
     }
     {
-        auto r = client.call(std::string(R"({"op":"analyze","analysis":"first_passage_time","bngl_source":)") + bnglEsc + R"(,"options":{"observable_name":"A_obs","threshold":50,"comparison":"<=","t_max":20,"num_trajectories":20,"seed":7}})");
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"qssa_reduction","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
-        REQUIRE(r.json.find("\"absorbedFraction\"") != std::string::npos);
-        auto r2 = client.call(std::string(R"({"op":"analyze","analysis":"reaction_information_theory","bngl_source":)") + bnglEsc + R"(,"options":{"t_end":10,"num_time_bins":16,"seed":7}})");
-        REQUIRE(r2.json.find("\"ok\":true") != std::string::npos);
-        REQUIRE(r2.json.find("\"infoTheory\"") != std::string::npos);
+        REQUIRE(r.json.find("\"accepted\"") != std::string::npos);
     }
     {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc + "}");
@@ -231,6 +228,14 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
             R"({"op":"analyze","analysis":"nca","options":{"times":[0,1,2,4,6,8],"concentrations":[100,77.88,60.65,36.79,22.31,13.53],"dose":1000}})");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"cmax\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"first_passage_time","bngl_source":)") + bnglEsc + R"(,"options":{"observable_name":"A_obs","threshold":50,"comparison":"<=","t_max":20,"num_trajectories":20,"seed":7}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"absorbedFraction\"") != std::string::npos);
+        auto r2 = client.call(std::string(R"({"op":"analyze","analysis":"reaction_information_theory","bngl_source":)") + bnglEsc + R"(,"options":{"t_end":10,"num_time_bins":16,"seed":7}})");
+        REQUIRE(r2.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r2.json.find("\"infoTheory\"") != std::string::npos);
     }
     {
         auto r = client.call(
