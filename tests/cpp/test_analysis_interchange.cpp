@@ -1296,3 +1296,51 @@ end model
     const auto logTi = bng::analysis::ParameterEstimation::analyzeFiringLog(events, {"R0", "R1"}, 0.0, 128.0);
     CHECK(logTi.numChannels == 2);
 }
+
+TEST_CASE("FirstPassageTime homodimer propensity has exact statFactor and JSON includes survival curve and pianoRollBins", "[analysis][fpt]") {
+    // Homodimer A + A -> B with rate k=0.5, starting with A=2:
+    // Exact propensity = 0.5 * k * 2 * (2 - 1) = k = 0.5, so exact E[T] = 1 / 0.5 = 2.0
+    // (double-dividing by 0.5 would erroneously give E[T] = 4.0).
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 2
+  B() 0
+end seed species
+begin observables
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  Dimerize: A() + A() -> B() k
+end reaction rules
+end model
+)bngl");
+
+    bng::analysis::FirstPassageTimeOptions opts;
+    opts.observableName = "B_obs";
+    opts.threshold = 1.0;
+    opts.comparison = ">=";
+    opts.numTrajectories = 800;
+    opts.tMax = 50.0;
+    opts.seed = 777;
+    const auto fpt = bng::analysis::FirstPassageTime::analyze(*model, net, opts);
+    CHECK(fpt.absorbedFraction > 0.99);
+    CHECK(fpt.mean == Approx(2.0).margin(0.2));
+    const std::string fptJson = fpt.toJSON();
+    CHECK(fptJson.find("\"survivalTimes\"") != std::string::npos);
+    CHECK(fptJson.find("\"survivalProbabilities\"") != std::string::npos);
+
+    bng::analysis::ReactionInfoOptions riOpts;
+    riOpts.tEnd = 10.0;
+    riOpts.numTimeBins = 8;
+    riOpts.seed = 42;
+    const auto ri = bng::analysis::FirstPassageTime::analyzeReactionInformation(*model, net, riOpts);
+    CHECK(ri.toJSON().find("\"pianoRollBins\"") != std::string::npos);
+}

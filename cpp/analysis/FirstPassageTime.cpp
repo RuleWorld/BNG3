@@ -79,6 +79,9 @@ double computePropensity(
     double rate,
     const std::vector<std::size_t>& reactants,
     const std::vector<double>& state) {
+    // Note: OdeIntegrator::evaluateRateCoefficients already includes statFactor
+    // (e.g., 1/m! for m identical reactants), so SSA propensity uses falling factorial
+    // x*(x-1)*...*(x-m+1) without dividing by m! a second time.
     if (rate <= 0.0) return 0.0;
     if (reactants.empty()) return rate;
     if (reactants.size() == 1) {
@@ -88,7 +91,7 @@ double computePropensity(
         const std::size_t r0 = reactants[0], r1 = reactants[1];
         if (r0 == r1) {
             const double x = state[r0];
-            return (x >= 2.0) ? (rate * x * (x - 1.0) * 0.5) : 0.0;
+            return (x >= 2.0) ? (rate * x * (x - 1.0)) : 0.0;
         }
         return rate * state[r0] * state[r1];
     }
@@ -98,13 +101,10 @@ double computePropensity(
     double prop = rate;
     for (const auto& [idx, m] : mult) {
         double x = state[idx];
-        double denom = 1.0;
         for (int k = 0; k < m; ++k) {
             if (x - static_cast<double>(k) <= 0.0) return 0.0;
             prop *= (x - static_cast<double>(k));
-            denom *= static_cast<double>(k + 1);
         }
-        prop /= denom;
     }
     return prop;
 }
@@ -139,6 +139,8 @@ FirstPassageTimeResult FirstPassageTime::analyze(
     res.totalTrajectories = options.numTrajectories;
 
     const auto cm = compileSsaModel(model, network);
+    engine::OdeIntegrator dynInteg(model, network);
+    const bool dynamicRates = dynInteg.hasFunctionalRates();
     std::size_t obsIdx = 0;
     bool foundObs = false;
     for (std::size_t i = 0; i < cm.observableNames.size(); ++i) {
@@ -179,9 +181,14 @@ FirstPassageTimeResult FirstPassageTime::analyze(
         }
 
         for (std::size_t step = 0; step < options.maxEventsPerTrajectory && t < options.tMax; ++step) {
+            std::vector<double> stepRates;
+            const auto& activeRates = dynamicRates
+                ? (stepRates = dynInteg.evaluateRateCoefficients(t, state.data()))
+                : cm.rateConstants;
             double a0 = 0.0;
             for (std::size_t r = 0; r < cm.nR; ++r) {
-                propensities[r] = computePropensity(cm.rateConstants[r], cm.reactants[r], state);
+                const double rate = (r < activeRates.size()) ? std::max(0.0, activeRates[r]) : 0.0;
+                propensities[r] = computePropensity(rate, cm.reactants[r], state);
                 a0 += propensities[r];
             }
             if (a0 <= 0.0) break;
@@ -259,6 +266,8 @@ ReactionInfoResult FirstPassageTime::analyzeReactionInformation(
     ReactionInfoResult res;
     const auto cm = compileSsaModel(model, network);
     if (cm.nR == 0) return res;
+    engine::OdeIntegrator dynInteg(model, network);
+    const bool dynamicRates = dynInteg.hasFunctionalRates();
 
     // Group reactions by channel (origin rule name)
     std::unordered_map<std::string, std::size_t> channelMap;
@@ -285,9 +294,14 @@ ReactionInfoResult FirstPassageTime::analyzeReactionInformation(
 
     double t = 0.0;
     for (std::size_t step = 0; step < options.maxEvents && t < options.tEnd; ++step) {
+        std::vector<double> stepRates;
+        const auto& activeRates = dynamicRates
+            ? (stepRates = dynInteg.evaluateRateCoefficients(t, state.data()))
+            : cm.rateConstants;
         double a0 = 0.0;
         for (std::size_t r = 0; r < cm.nR; ++r) {
-            propensities[r] = computePropensity(cm.rateConstants[r], cm.reactants[r], state);
+            const double rate = (r < activeRates.size()) ? std::max(0.0, activeRates[r]) : 0.0;
+            propensities[r] = computePropensity(rate, cm.reactants[r], state);
             a0 += propensities[r];
         }
         if (a0 <= 0.0) break;
@@ -370,7 +384,18 @@ std::string FirstPassageTimeResult::toJSON() const {
         << "  \"q75\": " << io::formatJsonDouble(q75) << ",\n"
         << "  \"q90\": " << io::formatJsonDouble(q90) << ",\n"
         << "  \"minTime\": " << io::formatJsonDouble(minTime) << ",\n"
-        << "  \"maxTime\": " << io::formatJsonDouble(maxTime) << "\n"
+        << "  \"maxTime\": " << io::formatJsonDouble(maxTime) << ",\n"
+        << "  \"survivalTimes\": [";
+    for (std::size_t i = 0; i < survivalTimes.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << io::formatJsonDouble(survivalTimes[i]);
+    }
+    oss << "],\n  \"survivalProbabilities\": [";
+    for (std::size_t i = 0; i < survivalProbabilities.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << io::formatJsonDouble(survivalProbabilities[i]);
+    }
+    oss << "]\n"
         << "}\n";
     return oss.str();
 }
@@ -398,6 +423,16 @@ std::string ReactionInfoResult::toJSON() const {
     for (std::size_t i = 0; i < interEventCv.size(); ++i) {
         if (i > 0) oss << ", ";
         oss << io::formatJsonDouble(interEventCv[i]);
+    }
+    oss << "],\n  \"pianoRollBins\": [";
+    for (std::size_t ch = 0; ch < pianoRollBins.size(); ++ch) {
+        if (ch > 0) oss << ", ";
+        oss << "[";
+        for (std::size_t b = 0; b < pianoRollBins[ch].size(); ++b) {
+            if (b > 0) oss << ", ";
+            oss << io::formatJsonDouble(pianoRollBins[ch][b]);
+        }
+        oss << "]";
     }
     oss << "],\n  \"infoTheory\": " << infoTheory.toJSON() << "}\n";
     return oss.str();
