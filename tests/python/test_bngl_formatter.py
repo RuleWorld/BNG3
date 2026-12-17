@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-import pytest
+import subprocess
 
 import _bionetgen_cpp as cpp
 
@@ -135,8 +135,7 @@ def test_format_bngl_options_and_empty_input():
 def test_format_bngl_idempotent_across_repo_bngl_corpus():
     repo_root = Path(__file__).resolve().parents[2]
     bngl_files = sorted(repo_root.glob("tests/**/*.bngl"))[:25]
-    if not bngl_files:
-        pytest.skip("No .bngl corpus fixtures found under tests/")
+    assert bngl_files, "Expected .bngl corpus fixtures under tests/"
     checked = 0
     for path in bngl_files:
         try:
@@ -148,3 +147,47 @@ def test_format_bngl_idempotent_across_repo_bngl_corpus():
         assert fmt2 == fmt1, f"Formatter not idempotent on {path}"
         checked += 1
     assert checked > 0
+
+
+def test_format_bngl_modifiers_and_cli(tmp_path: Path):
+    src = """begin model
+begin parameters
+vmax 1.5
+km 0.2
+end parameters
+begin molecule types
+A()
+B()
+end molecule types
+begin seed species
+A() 10
+end seed species
+begin reaction rules
+R_mm: A() -> B() MM(vmax,km) DeleteMolecules # michaelis-menten
+R_cont: A() -> \\
+  B() Sat(vmax,km)
+end reaction rules
+end model
+"""
+    formatted = cpp.io.format_bngl(src)
+    assert "MM(vmax,km)" in formatted
+    assert "DeleteMolecules" in formatted
+    assert "Sat(vmax,km)" in formatted
+    assert "# michaelis-menten" in formatted
+    assert cpp.io.format_bngl(formatted) == formatted
+    model = cpp.parse_string(formatted)
+    assert len(model.reaction_rules) == 2
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cli = repo_root / "build" / "cpp" / "bng_cpp"
+    if cli.is_file():
+        in_file = tmp_path / "sample.bngl"
+        in_file.write_text(src, encoding="utf-8")
+        proc = subprocess.run(
+            [str(cli), "--format", str(in_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0
+        assert proc.stdout == formatted
