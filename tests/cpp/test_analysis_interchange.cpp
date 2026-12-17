@@ -1293,3 +1293,30 @@ end model
     const auto logTi = bng::analysis::ParameterEstimation::analyzeFiringLog(events, {"R0", "R1"}, 0.0, 128.0);
     CHECK(logTi.numChannels == 2);
 }
+
+TEST_CASE("RuleBlocker isolates only the blocked reactant in multi-reactant rules", "[engine][rule_blocker]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kf 1.0
+end parameters
+begin molecule types
+  A(b)
+  B(a,s~u~p)
+end molecule types
+begin seed species
+  A(b) 10
+  B(a,s~u) 10
+end seed species
+begin reaction rules
+  PartialBlocked: A(b) + B(a,s~p) -> A(b!1).B(a!1,s~p) kf
+end reaction rules
+end model
+)bngl");
+
+    const auto report = bng::engine::RuleBlocker::analyzeBlockedRules(*model, net);
+    REQUIRE(report.blockedRules.size() == 1);
+    REQUIRE(report.blockedRules[0].blockedPatterns.size() == 1);
+    CHECK(report.blockedRules[0].blockedPatterns[0].patternIndex == 1);
+    CHECK(report.blockedRules[0].blockedPatterns[0].reason == "STATE_MISMATCH");
+}

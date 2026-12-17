@@ -262,9 +262,44 @@ RuleBlockerResult RuleBlocker::analyzeBlockedRules(
                 }
             }
 
+            // 5. Check whether at least one generated species satisfies all extracted features of this pattern.
+            // If so, this reactant pattern itself is NOT the blocker (another reactant pattern is).
+            bool matchedAnySpecies = false;
+            for (const auto& sf : speciesFeatures) {
+                if (pf.hasBonds && !sf.hasBonds) continue;
+                bool ok = true;
+                for (const auto& m : pf.molecules) {
+                    if (!sf.molecules.count(m)) { ok = false; break; }
+                }
+                if (!ok) continue;
+                for (const auto& c : pf.compartments) {
+                    if (!sf.compartments.count(c)) { ok = false; break; }
+                }
+                if (!ok) continue;
+                for (const auto& st : pf.states) {
+                    if (!sf.states.count(st)) { ok = false; break; }
+                }
+                if (ok) {
+                    matchedAnySpecies = true;
+                    break;
+                }
+            }
+            if (matchedAnySpecies) {
+                continue;
+            }
+
             diag.reason = "GRAPH_CONSTRAINT";
             diag.detail = "Pattern '" + patStr + "' did not match any generated species (e.g., unbound site or co-occurrence constraint).";
             br.blockedPatterns.push_back(std::move(diag));
+        }
+
+        if (br.blockedPatterns.empty() && !rps.empty()) {
+            BlockedPatternDiagnosis fallbackDiag;
+            fallbackDiag.patternIndex = 0;
+            fallbackDiag.pattern = rps[0].toString();
+            fallbackDiag.reason = "GRAPH_CONSTRAINT";
+            fallbackDiag.detail = "Rule reactants individually appear reachable, but joint graph/compartment/bond constraints prevented matching.";
+            br.blockedPatterns.push_back(std::move(fallbackDiag));
         }
 
         res.blockedRules.push_back(std::move(br));
