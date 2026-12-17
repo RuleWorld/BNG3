@@ -25,14 +25,14 @@ if [[ -n "${CMAKE_EXTRA_ARGS:-}" ]]; then
   EXTRA_ARGS=(${CMAKE_EXTRA_ARGS})
 fi
 
-# Auto-use sibling cached _deps when present and not overridden.
+# Auto-use repo-local cached _deps when present and not overridden.
 if [[ -z "${FETCHCONTENT_SOURCE_DIR_ANTLR4_RUNTIME:-}" ]] && \
-   [[ -d "/Users/akutuva/Documents/BioNetGen/BNG3/build/_deps/antlr4_runtime-src" ]]; then
-  EXTRA_ARGS+=(-DFETCHCONTENT_SOURCE_DIR_ANTLR4_RUNTIME=/Users/akutuva/Documents/BioNetGen/BNG3/build/_deps/antlr4_runtime-src)
+   [[ -d "${ROOT_DIR}/build/_deps/antlr4_runtime-src" ]]; then
+  EXTRA_ARGS+=(-DFETCHCONTENT_SOURCE_DIR_ANTLR4_RUNTIME="${ROOT_DIR}/build/_deps/antlr4_runtime-src")
 fi
 if [[ -z "${FETCHCONTENT_SOURCE_DIR_SUNDIALS:-}" ]] && \
-   [[ -d "/Users/akutuva/Documents/BioNetGen/BNG3/build/_deps/sundials-src" ]]; then
-  EXTRA_ARGS+=(-DFETCHCONTENT_SOURCE_DIR_SUNDIALS=/Users/akutuva/Documents/BioNetGen/BNG3/build/_deps/sundials-src)
+   [[ -d "${ROOT_DIR}/build/_deps/sundials-src" ]]; then
+  EXTRA_ARGS+=(-DFETCHCONTENT_SOURCE_DIR_SUNDIALS="${ROOT_DIR}/build/_deps/sundials-src")
 fi
 
 COMMON_FLAGS=(
