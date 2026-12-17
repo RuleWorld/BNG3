@@ -3,9 +3,12 @@
 #ifdef BNG3_HAS_BNGSIM_ADAPTER
 
 #include <cmath>
+#include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <bngsim/bngsim.hpp>
@@ -136,20 +139,11 @@ OdeResult simulateOdeViaBngsim(
     // These options change stopping, solver selection, or diagnostics in the
     // native backend. Do not silently drop them at the BNGsim boundary.
     if (!options.stopIf.empty()) {
-        throw std::runtime_error(
-            "BNGsim adapter rejected stop_if: native stop expressions are not supported");
+        validateBngsimStopIf(model, options.stopIf);
     }
-    if (options.sparse) {
+    if (!std::isfinite(options.checkProductScale) || options.checkProductScale < 0.0) {
         throw std::runtime_error(
-            "BNGsim adapter rejected sparse: BNG3 GMRES selection is not equivalent to BNGsim KLU selection");
-    }
-    if (options.maxNumSteps > 0) {
-        throw std::runtime_error(
-            "BNGsim adapter rejected max_num_steps: BNGsim CVODE wrapper does not expose max_num_steps");
-    }
-    if (options.checkProductScale > 0.0) {
-        throw std::runtime_error(
-            "BNGsim adapter rejected check_product_scale: native threshold warnings are not emitted by BNGsim");
+            "BNGsim adapter rejected check_product_scale: value must be finite and non-negative");
     }
     if (options.steadyState) {
         if (network.species.size() == 0) {
@@ -166,6 +160,7 @@ OdeResult simulateOdeViaBngsim(
     // Fail closed before solver construction — same boundary as buildBngsimNetwork.
     BngsimLoweringOptions loweringOpts;
     loweringOpts.executionMode = BngsimExecutionMode::Ode;
+    loweringOpts.computeConservationLaws = options.steadyState || network.species.size() <= 50;
     auto bngsimModel = buildBngsimNetwork(model, network, loweringOpts);
     if (!bngsimModel) {
         throw std::runtime_error("BNGsim backend failed to lower network: null model");
@@ -179,6 +174,15 @@ OdeResult simulateOdeViaBngsim(
     solverOpts.rtol = options.rtol;
     solverOpts.atol = options.atol;
     if (options.maxStep > 0.0) solverOpts.max_step_size = options.maxStep;
+    if (options.maxNumSteps > 0) {
+        const int maxSteps = static_cast<int>(std::min<std::size_t>(
+            options.maxNumSteps,
+            static_cast<std::size_t>(std::numeric_limits<int>::max())));
+        solverOpts.max_steps = maxSteps;
+        solver.set_max_steps(maxSteps);
+    }
+    solverOpts.force_sparse_linear_solver = options.sparse;
+    solverOpts.force_dense_linear_solver = !options.sparse;
     // Both solvers test ||f(t,y)||_2 / n_species < tolerance after recording
     // each non-initial output row. This mapping is limited to non-empty species
     // vectors and positive finite tolerances, checked above.
@@ -211,6 +215,26 @@ OdeResult simulateOdeViaBngsim(
         // it as a lowering gap rather than silently returning wrong times.
         throw std::runtime_error(
             "BNGsim adapter rejected sample_times: BNGsim TimeSpec does not support explicit sample times in this build");
+    }
+
+    if (!options.stopIf.empty() && !out.timePoints.empty()) {
+        applyBngsimStopIfTruncation(model, options.stopIf, out);
+    }
+
+    if (options.checkProductScale > 0.0) {
+        for (std::size_t row = 0; row < out.concentrations.size(); ++row) {
+            const auto& conc = out.concentrations[row];
+            for (std::size_t sp = 0; sp < conc.size(); ++sp) {
+                if (conc[sp] > options.checkProductScale) {
+                    std::cerr << "[bngsim] Warning: species " << (sp + 1)
+                              << " concentration (" << conc[sp]
+                              << ") exceeded check_product_scale ("
+                              << options.checkProductScale << ") at t="
+                              << out.timePoints[row] << "\n";
+                    break;
+                }
+            }
+        }
     }
 
     return out;
