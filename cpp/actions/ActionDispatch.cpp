@@ -1018,19 +1018,34 @@ std::vector<std::string> tokenizeLegacyNfParams(const std::string& raw) {
     return tokens;
 }
 
-int parseLegacyNfInt(const std::string& value, const std::string& flag) {
-    std::size_t consumed = 0;
-    try {
-        const long long parsed = std::stoll(value, &consumed);
-        if (consumed != value.size() || parsed < std::numeric_limits<int>::min() ||
-            parsed > std::numeric_limits<int>::max()) {
-            throw std::runtime_error("range");
+int parseLegacyNfInt(const std::string& value,
+                     const std::string& flag,
+                     ast::Model& model) {
+    const std::string trimmed = trim(value);
+    if (!trimmed.empty()) {
+        std::size_t consumed = 0;
+        try {
+            const long long parsed = std::stoll(trimmed, &consumed);
+            if (consumed == trimmed.size() &&
+                parsed >= std::numeric_limits<int>::min() &&
+                parsed <= std::numeric_limits<int>::max()) {
+                return static_cast<int>(parsed);
+            }
+        } catch (const std::exception&) {
         }
-        return static_cast<int>(parsed);
-    } catch (const std::exception&) {
-        throw std::runtime_error(
-            "NFsim param flag '" + flag + "' requires an integer value");
+        try {
+            const double scalar =
+                InMemoryActionExecutor::parseScalarValue(trimmed, model);
+            if (std::isfinite(scalar) && std::floor(scalar) == scalar &&
+                scalar >= static_cast<double>(std::numeric_limits<int>::min()) &&
+                scalar <= static_cast<double>(std::numeric_limits<int>::max())) {
+                return static_cast<int>(scalar);
+            }
+        } catch (const std::exception&) {
+        }
     }
+    throw std::runtime_error(
+        "NFsim param flag '" + flag + "' requires an integer value");
 }
 
 unsigned long parseLegacyNfSeed(const std::string& value) {
@@ -1099,7 +1114,7 @@ LegacyNfParamOptions parseLegacyNfParams(const std::string& raw, ast::Model& mod
             if (value == "auto" || value == "none" || value == "nolimit") {
                 options.globalMoleculeLimit = -1;
             } else {
-                const int parsed = parseLegacyNfInt(value, flag);
+                const int parsed = parseLegacyNfInt(value, flag, model);
                 if (parsed < 0) {
                     throw std::runtime_error(
                         "NFsim param flag '-gml' requires a non-negative integer or auto");
@@ -1107,7 +1122,7 @@ LegacyNfParamOptions parseLegacyNfParams(const std::string& raw, ast::Model& mod
                 options.globalMoleculeLimit = parsed;
             }
         } else if (flag == "-utl" || flag == "--utl") {
-            options.traversalLimit = parseLegacyNfInt(readValue(flag), flag);
+            options.traversalLimit = parseLegacyNfInt(readValue(flag), flag, model);
         } else if (flag == "-seed" || flag == "--seed") {
             options.seed = parseLegacyNfSeed(readValue(flag));
         } else if (flag == "-eq" || flag == "--equil") {
@@ -4643,7 +4658,7 @@ void executeActionsWithState(ast::Model& model,
             if (normalized == "auto" || normalized == "none" || normalized == "nolimit") {
                 globalMoleculeLimit = -1;
             } else {
-                globalMoleculeLimit = parseLegacyNfInt(gmlText, "gml");
+                globalMoleculeLimit = parseLegacyNfInt(gmlText, "gml", model);
                 if (globalMoleculeLimit < 0) {
                     throw std::runtime_error(
                         "NFsim 'gml' requires a non-negative integer or auto");
@@ -4656,7 +4671,7 @@ void executeActionsWithState(ast::Model& model,
             !utlText.empty() || legacyParam.traversalLimit.has_value();
         const int requestedTraversalLimit = utlText.empty()
             ? legacyParam.traversalLimit.value_or(3)
-            : parseLegacyNfInt(utlText, "utl");
+            : parseLegacyNfInt(utlText, "utl", model);
         if (explicitTraversalLimit && requestedTraversalLimit < 0) {
             throw std::runtime_error("NFsim 'utl' must be a non-negative integer");
         }

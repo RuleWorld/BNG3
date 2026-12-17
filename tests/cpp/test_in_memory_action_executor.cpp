@@ -348,3 +348,66 @@ end model
         "/etc/passwd", tempRoot / "model_dir"));
     std::filesystem::remove_all(tempRoot);
 }
+
+TEST_CASE("ActionDispatch parses scientific-notation NFsim gml limits and rejects non-integers",
+          "[in_memory_action_executor]") {
+    const auto tempRoot =
+        std::filesystem::temp_directory_path() / "bng3_pr_b1_nf_gml_test";
+    std::filesystem::remove_all(tempRoot);
+    std::filesystem::create_directories(tempRoot);
+
+    {
+        auto model = parseModel(R"BNGL(
+begin model
+begin parameters
+  k 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 20
+end seed species
+begin observables
+  Molecules nA A()
+end observables
+begin reaction rules
+  A() -> 0 k
+end reaction rules
+begin actions
+  simulate({method=>"nf", t_end=>1.0, n_steps=>2, seed=>7, gml=>1e8, utl=>3.0})
+end actions
+end model
+)BNGL");
+        const auto sourcePath = tempRoot / "nf_sci.bngl";
+        actions::ActionDispatch::execute(*model, sourcePath, false, tempRoot);
+        CHECK(std::filesystem::exists(tempRoot / "nf_sci.gdat"));
+    }
+
+    {
+        auto badModel = parseModel(R"BNGL(
+begin model
+begin parameters
+  k 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin reaction rules
+  A() -> 0 k
+end reaction rules
+begin actions
+  simulate_nf({t_end=>1.0, n_steps=>2, seed=>7, param=>"-gml abc"})
+end actions
+end model
+)BNGL");
+        REQUIRE_THROWS_WITH(
+            actions::ActionDispatch::execute(*badModel, tempRoot / "bad_gml.bngl", false, tempRoot),
+            ContainsSubstring("requires an integer value"));
+    }
+
+    std::filesystem::remove_all(tempRoot);
+}
