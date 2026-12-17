@@ -1013,9 +1013,16 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     // Species
     sbml << writeSpecies(model, network, symbolIds, compiled, options.level);
 
+    // Models carrying opaque SBML sourceMetadata originated from the SBML
+    // importer whose scheduled begin-actions lowerings must not be re-exported
+    // as synthetic __bng_phase_* events.
+    const bool emitActionPhaseEvents =
+        options.exportActionPhaseEvents && options.sourceMetadata.empty();
+
     // Keep parameters after species and rules before reactions.  This order
     // is accepted by both SBML L2 and L3 and keeps generated documents stable.
-    sbml << writeParameters(model, groups, symbolIds, compiled, algebraicResidualFunctions);
+    sbml << writeParameters(
+        model, groups, symbolIds, compiled, algebraicResidualFunctions, emitActionPhaseEvents);
 
     ScopedSbmlTarget scopedTarget(options.level, options.version);
 
@@ -1042,9 +1049,13 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     }
 
     // Events
-    const auto actionPhaseEvents = collectActionPhaseEvents(model, options.startTime);
+    const auto actionPhaseEvents = emitActionPhaseEvents
+        ? collectActionPhaseEvents(model, options.startTime)
+        : std::vector<ActionPhaseEvent>{};
     if (model.getEventFormatVersion().has_value() || !actionPhaseEvents.empty()) {
-        sbml << writeEvents(model, groups, symbolIds, network, options.level, options.startTime);
+        sbml << writeEvents(
+            model, groups, symbolIds, network, options.level, options.startTime,
+            emitActionPhaseEvents);
     }
 
     sbml << "  </model>\n";
@@ -1149,7 +1160,8 @@ std::string SbmlWriter::writeParameters(
     const std::vector<ObservableGroup>& groups,
     const SymbolIds& symbolIds,
     const compile::CompiledModel& compiled,
-    const std::unordered_set<std::string>& algebraicResidualFunctions) {
+    const std::unordered_set<std::string>& algebraicResidualFunctions,
+    bool exportActionPhaseEvents) {
     std::ostringstream sbml;
     sbml << std::setprecision(17);
     bool hasParameters = !groups.empty();
@@ -1182,10 +1194,12 @@ std::string SbmlWriter::writeParameters(
             eventParameters.insert(assignment.target);
         }
     }
-    for (const auto& phaseEv : collectActionPhaseEvents(model, 0.0)) {
-        for (const auto& assignment : phaseEv.assignments) {
-            if (assignment.kind == "setparameter") {
-                eventParameters.insert(assignment.target);
+    if (exportActionPhaseEvents) {
+        for (const auto& phaseEv : collectActionPhaseEvents(model, 0.0)) {
+            for (const auto& assignment : phaseEv.assignments) {
+                if (assignment.kind == "setparameter") {
+                    eventParameters.insert(assignment.target);
+                }
             }
         }
     }
@@ -1562,7 +1576,8 @@ std::string SbmlWriter::writeEvents(
     const SymbolIds& symbolIds,
     const engine::GeneratedNetwork* network,
     int level,
-    double startTime) {
+    double startTime,
+    bool exportActionPhaseEvents) {
     const auto& allEvents = model.getEvents();
     std::vector<const ast::Event*> exportedEvents;
     exportedEvents.reserve(allEvents.size());
@@ -1571,10 +1586,9 @@ std::string SbmlWriter::writeEvents(
             exportedEvents.push_back(&event);
         }
     }
-    // Only synthesize SBML events from multi-phase BNGL actions when the model
-    // does not already carry explicit SBML events (whose scheduled action
-    // lowerings would otherwise duplicate existing <event> definitions).
-    const auto phaseEvents = exportedEvents.empty()
+    // Only synthesize SBML events from multi-phase BNGL actions when requested
+    // and the model does not already carry explicit SBML events.
+    const auto phaseEvents = (exportActionPhaseEvents && exportedEvents.empty())
         ? collectActionPhaseEvents(model, startTime)
         : std::vector<ActionPhaseEvent>{};
     if (exportedEvents.empty() && phaseEvents.empty()) return {};
