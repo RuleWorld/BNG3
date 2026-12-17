@@ -14,7 +14,7 @@
 #include "compile/PatternLowering.hpp"
 #include "engine/NetworkRulePlan.hpp"
 #include "ast/RefineRule.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "io/NetWriter.hpp"
 #include "core/PatternMatching.hpp"

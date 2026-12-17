@@ -3,7 +3,7 @@
 #include "NFinput_energy.hh"
 #include "../NFcore/compartment.hh"
 #include "compartment_size_expression.hh"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 
 #include <algorithm>

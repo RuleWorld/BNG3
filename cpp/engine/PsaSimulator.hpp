@@ -86,6 +86,8 @@ private:
         bool isTotalRate = false;
         bool isAbsoluteFlux = false;
         bool usesObservables = false;
+        double delay = 0.0;
+        bool nonConsuming = false;
         PsaRateLawKind rateLawKind = PsaRateLawKind::Elementary;
         std::optional<ast::Expression> functionalExpr;
         std::vector<ast::Expression> rateLawArgExprs;

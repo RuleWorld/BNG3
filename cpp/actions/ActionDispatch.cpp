@@ -4833,7 +4833,8 @@ void executeActionsWithState(ast::Model& model,
         }
         return false;
     };
-    const auto saveConcentrationsByLabel = [&](const std::string& label) {
+    const auto saveConcentrationsByLabel = [&](const std::string& label,
+                                               bool nextActionIsNetworkFree = false) {
         if (nfnextStage != nullptr || nfSpeciesState.has_value()) {
             SavedNfSnapshot nfSnap;
             nfSnap.nfnextStage = nfnextStage;
@@ -4843,6 +4844,16 @@ void executeActionsWithState(ast::Model& model,
                     nfnext::formatFinalSpecies(*nfSnap.nfnextStage), model);
             }
             nfSnap.nfStateModifiedByConcAction = nfStateModifiedByConcAction;
+            nfSnap.nfnextTimeOffset = nfnextTimeOffset;
+            nfSnap.lastSimulationEndTime = lastSimulationEndTime;
+            savedNfConcentrations[label] = std::move(nfSnap);
+            savedConcentrations.erase(label);
+            return;
+        }
+        if (!network.has_value() && nextActionIsNetworkFree) {
+            SavedNfSnapshot nfSnap;
+            nfSnap.nfSpeciesState = buildNfSeedEntriesFromModel();
+            nfSnap.nfStateModifiedByConcAction = true;
             nfSnap.nfnextTimeOffset = nfnextTimeOffset;
             nfSnap.lastSimulationEndTime = lastSimulationEndTime;
             savedNfConcentrations[label] = std::move(nfSnap);
@@ -6776,7 +6787,8 @@ void executeActionsWithState(ast::Model& model,
 
         if (actionName == "saveconcentrations") {
             const auto label = stripQuotes(readArgument(action, "value", "default"));
-            saveConcentrationsByLabel(label);
+            saveConcentrationsByLabel(
+                label, hasUpcomingNetworkFreeAction(actionsToExecute, loopIdx + 1));
             continue;
         }
 

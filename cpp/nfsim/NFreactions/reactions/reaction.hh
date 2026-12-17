@@ -244,28 +244,28 @@ namespace NFcore
 					bool allocateReactantLists);
 			virtual ~DORRxnClass();
 
-			virtual void init();
-			virtual void prepareForSimulation() {};
-			virtual bool tryToAdd(Molecule *m, unsigned int reactantPos);
-			virtual void remove(Molecule *m, unsigned int reactantPos);
-			virtual double update_a();
+			virtual void init() override;
+			virtual void prepareForSimulation() override {};
+			virtual bool tryToAdd(Molecule *m, unsigned int reactantPos) override;
+			virtual void remove(Molecule *m, unsigned int reactantPos) override;
+			virtual double update_a() override;
 
-			virtual int getDORreactantPosition() const { return DORreactantIndex; };
+			virtual int getDORreactantPosition() const override { return DORreactantIndex; };
 			CompositeFunction *getCompositeFunction() const { return cf; };
 
 			//JJT: checks if there's an existing mapping set in *m equal to *ms that maps to this reaction
 
-			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
-			virtual bool isNonlinearRateLaw() const { return true; }
+			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex) override;
+			virtual bool isNonlinearRateLaw() const override { return true; }
 			virtual void markGlobalObservableDirty() override { globalObsDirty = true; }
-			virtual int getReactantCount(unsigned int reactantIndex) const;
-			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
-			virtual void collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const;
-			virtual ReactantContainer *getReactantContainer(unsigned int r) const {
+			virtual int getReactantCount(unsigned int reactantIndex) const override;
+			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const override;
+			virtual void collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const override;
+			virtual ReactantContainer *getReactantContainer(unsigned int r) const override {
 				return r == (unsigned)DORreactantIndex
 					? static_cast<ReactantContainer *>(reactantTree)
 					: static_cast<ReactantContainer *>(reactantLists[r]); }
-			virtual void markContextReactantsMayShareComplexes() {
+			virtual void markContextReactantsMayShareComplexes() override {
 				for (unsigned int i = 0; i < n_reactants; ++i) {
 					if (!contextCountsPerComplex[i]) continue;
 					if (i == (unsigned)DORreactantIndex) {
@@ -276,8 +276,8 @@ namespace NFcore
 				}
 			}
 
-			virtual void printDetails() const;
-			virtual void printFullDetails() const {};
+			virtual void printDetails() const override;
+			virtual void printFullDetails() const override {};
 
 			void directAddForDebugging(Molecule *m);
 			void printTreeForDebugging();
@@ -285,14 +285,14 @@ namespace NFcore
 			static void test1(System *s);
 
 				protected:
-					virtual void pickRuleMonkeyMappingSets(double randNumber) const;
+					virtual void pickRuleMonkeyMappingSets(double randNumber) const override;
 					virtual double exactRuleMonkey_a();
 
 		protected:
 			virtual double evaluateLocalFunctions(MappingSet *ms);
 			void refreshTimeDependentLocalFunctions();
 
-			virtual void pickMappingSets(double randNumber) const;
+			virtual void pickMappingSets(double randNumber) const override;
 
 			virtual double pickLocalFunctionParameter(MappingSet *ms, int, vector <MoleculeType *>*, int*);
 
@@ -491,28 +491,28 @@ namespace NFcore
 					System *s);
 			virtual ~DOR2RxnClass();
 
-			virtual void init();
-			virtual void prepareForSimulation() {};
-			virtual bool tryToAdd(Molecule *m, unsigned int reactantPos);
-			virtual void remove(Molecule *m, unsigned int reactantPos);
-			virtual double update_a();
+			virtual void init() override;
+			virtual void prepareForSimulation() override {};
+			virtual bool tryToAdd(Molecule *m, unsigned int reactantPos) override;
+			virtual void remove(Molecule *m, unsigned int reactantPos) override;
+			virtual double update_a() override;
 
-			virtual int getDORreactantPosition()  const { return DORreactantIndex1; };
-			virtual int getDORreactantPosition2() const { return DORreactantIndex2; };
+			virtual int getDORreactantPosition()  const override { return DORreactantIndex1; };
+			virtual int getDORreactantPosition2() const override { return DORreactantIndex2; };
 			CompositeFunction *getCompositeFunction1() const { return cf1; };
 			CompositeFunction *getCompositeFunction2() const { return cf2; };
 
-			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex);
-			virtual bool isNonlinearRateLaw() const { return true; }
+			virtual void notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex) override;
+			virtual bool isNonlinearRateLaw() const override { return true; }
 			virtual void markGlobalObservableDirty() override { globalObsDirty = true; }
-			virtual int getReactantCount(unsigned int reactantIndex) const;
-			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const;
-			virtual void collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const;
-			virtual ReactantContainer *getReactantContainer(unsigned int r) const {
+			virtual int getReactantCount(unsigned int reactantIndex) const override;
+			virtual int getCorrectedReactantCount(unsigned int reactantIndex) const override;
+			virtual void collectReactantComplexKeys(unsigned int reactantIndex, vector<int> &out) const override;
+			virtual ReactantContainer *getReactantContainer(unsigned int r) const override {
 				if (r == (unsigned)DORreactantIndex1) return reactantTree1;
 				if (r == (unsigned)DORreactantIndex2) return reactantTree2;
 				return reactantLists[r]; }
-			virtual void markContextReactantsMayShareComplexes() {
+			virtual void markContextReactantsMayShareComplexes() override {
 				for (unsigned int i = 0; i < n_reactants; ++i) {
 					if (!contextCountsPerComplex[i]) continue;
 					if (i == (unsigned)DORreactantIndex1) {
@@ -525,8 +525,8 @@ namespace NFcore
 				}
 			}
 
-			virtual void printDetails() const;
-			virtual void printFullDetails() const {};
+			virtual void printDetails() const override;
+			virtual void printFullDetails() const override {};
 
 			void directAddForDebugging(Molecule *m);
 			void printTreeForDebugging();
@@ -534,7 +534,7 @@ namespace NFcore
 			static void test1(System *s);
 
 			public:
-				virtual void pickRuleMonkeyMappingSets(double randNumber) const;
+				virtual void pickRuleMonkeyMappingSets(double randNumber) const override;
 				virtual double exactRuleMonkey_a();
 
 		protected:
@@ -542,7 +542,7 @@ namespace NFcore
 			virtual double evaluateLocalFunctions2(MappingSet *ms);
 			void refreshTimeDependentLocalFunctions();
 
-			virtual void pickMappingSets(double randNumber) const;
+			virtual void pickMappingSets(double randNumber) const override;
 
 			ReactantList **reactantLists;
 			ReactantTree *reactantTree1;

@@ -2,7 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include "compile/energy/EnergyPatternCompiler.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("parameter-only energy expression is compile-time bindable") {
     auto model=bng::parser::parseModel(R"BNG(

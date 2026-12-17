@@ -9,7 +9,7 @@
 #include <utility>
 
 #include "ast/Model.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 namespace bng::compile {
 
