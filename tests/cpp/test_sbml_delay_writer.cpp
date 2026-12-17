@@ -26,7 +26,7 @@
 #include "engine/NetworkGenerator.hpp"
 #include "io/SbmlReader.hpp"
 #include "io/SbmlWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 using namespace bng;
 

@@ -2,7 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "io/BnglWriter.hpp"
 #include "io/XmlWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("BNGL roundtrip preserves energy-pattern count and structural fingerprints") {
     auto first=bng::parser::parseModel(R"BNG(

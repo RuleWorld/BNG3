@@ -18,7 +18,7 @@
 #include "compartment.hh"
 #include "NFutil.hh"
 #include "io/XmlWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "driver.hh"
 #include "seed.hh"
 #include "nfsim_native_reader.hh"

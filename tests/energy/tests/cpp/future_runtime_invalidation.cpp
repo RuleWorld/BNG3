@@ -5,7 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "NFcore/NFcore.hh"
 #include "NFinput/NFinput_fromAst.hh"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 namespace {
 std::unique_ptr<NFcore::System> build(std::unique_ptr<bng::ast::Model>& model, bool generalized) {

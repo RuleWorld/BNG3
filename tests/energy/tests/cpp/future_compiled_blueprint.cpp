@@ -1,7 +1,7 @@
 // RED CONTRACT: parse/compile once, instantiate many independent NFsim systems.
 #include <catch2/catch_test_macros.hpp>
 #include "compile/CompiledNfBlueprint.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("NF blueprint is immutable and creates independent trajectory state") {
     auto model = bng::parser::parseModel(R"BNG(

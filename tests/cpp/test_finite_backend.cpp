@@ -8,7 +8,7 @@
 #include "engine/FiniteBackend.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 #ifdef BNG3_HAS_BNGSIM_ADAPTER
 #include "engine/BngsimAdapter.hpp"

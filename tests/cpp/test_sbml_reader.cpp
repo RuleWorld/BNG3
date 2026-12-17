@@ -9,7 +9,7 @@
 
 #include "actions/ActionDispatch.hpp"
 #include "io/SbmlReader.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "tinyxml.h"
 
 namespace {

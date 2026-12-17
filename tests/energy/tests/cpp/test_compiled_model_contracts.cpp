@@ -8,7 +8,7 @@
 #include "compile/PatternLowering.hpp"
 #include "compile/SymbolTable.hpp"
 #include "engine/NetworkRulePlan.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("typed symbol table resolves names and rejects duplicate declarations") {
     auto model = bng::parser::parseModel(R"BNG(

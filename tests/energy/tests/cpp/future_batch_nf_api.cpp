@@ -1,7 +1,7 @@
 // RED CONTRACT: batch trajectory API should be equivalent to repeated scalar NF calls.
 #include <catch2/catch_test_macros.hpp>
 #include "bindings/NfBatchRunner.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("batched independent trajectories equal scalar calls for each seed") {
     auto model = bng::parser::parseModel(R"BNG(

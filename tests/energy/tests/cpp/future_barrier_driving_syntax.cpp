@@ -7,7 +7,7 @@
 // Both fixtures originally opened a model with `end model` and no `begin
 // model`, which the `prog` grammar rule cannot accept; that is corrected here.
 #include <catch2/catch_test_macros.hpp>
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("barrier pattern parses as transition-state contribution, not state free energy") {
     auto model = bng::parser::parseModel(R"BNG(

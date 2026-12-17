@@ -18,7 +18,7 @@
 #include "io/SbmlReader.hpp"
 #include "io/SbmlWriter.hpp"
 #include "nfnext/population.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 using Catch::Approx;
 
