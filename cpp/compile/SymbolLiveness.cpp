@@ -167,9 +167,11 @@ SymbolLivenessReport SymbolLiveness::analyze(
     for (const auto& rule : model.getReactionRules()) {
         for (const auto& rp : rule.getReactantPatterns()) {
             collectPatternMoleculesAndCompartments(rp.toString(), rootMols, rootComps);
+            if (!rp.getCompartment().empty()) rootComps.insert(rp.getCompartment());
         }
         for (const auto& pp : rule.getProductPatterns()) {
             collectPatternMoleculesAndCompartments(pp.toString(), rootMols, rootComps);
+            if (!pp.getCompartment().empty()) rootComps.insert(pp.getCompartment());
         }
         for (const auto& rate : rule.getRates()) {
             collectExprDeps(rate, rootExprSymbols);
@@ -346,24 +348,63 @@ std::string SymbolLiveness::pruneBngl(
     std::string line;
     std::string section;
     std::size_t ruleIdx = 0;
+    bool inContinuation = false;
+    bool dropContinuation = false;
 
-    auto firstToken = [](const std::string& s) -> std::string {
+    auto stripCommentAndTrim = [](const std::string& s) -> std::string {
+        const auto hash = s.find('#');
+        std::string code = (hash == std::string::npos) ? s : s.substr(0, hash);
+        std::size_t b = 0;
+        while (b < code.size() && std::isspace(static_cast<unsigned char>(code[b]))) ++b;
+        std::size_t e = code.size();
+        while (e > b && std::isspace(static_cast<unsigned char>(code[e - 1]))) --e;
+        return code.substr(b, e - b);
+    };
+
+    auto isAllDigits = [](const std::string& s) -> bool {
+        if (s.empty()) return false;
+        for (char c : s) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        }
+        return true;
+    };
+
+    auto symbolToken = [&](const std::string& s) -> std::string {
         std::istringstream ls(s);
         std::string tok;
         ls >> tok;
+        if (isAllDigits(tok)) {
+            std::string nextTok;
+            if (ls >> nextTok) return nextTok;
+        }
         return tok;
     };
 
     while (std::getline(iss, line)) {
-        std::string trimmed = line;
-        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
-            trimmed.erase(trimmed.begin());
+        const std::string code = stripCommentAndTrim(line);
+        const bool endsWithContinuation = !code.empty() && code.back() == '\\';
+
+        if (inContinuation) {
+            const bool drop = dropContinuation;
+            inContinuation = endsWithContinuation;
+            if (!inContinuation) dropContinuation = false;
+            if (!drop) oss << line << '\n';
+            continue;
         }
-        std::string lower = trimmed;
+
+        if (code.empty()) {
+            oss << line << '\n';
+            continue;
+        }
+
+        std::string lower = code;
         for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
         if (lower.rfind("begin ", 0) == 0) {
             section = lower.substr(6);
+            while (!section.empty() && std::isspace(static_cast<unsigned char>(section.front()))) {
+                section.erase(section.begin());
+            }
             while (!section.empty() && std::isspace(static_cast<unsigned char>(section.back()))) {
                 section.pop_back();
             }
@@ -376,27 +417,22 @@ std::string SymbolLiveness::pruneBngl(
             continue;
         }
 
-        if (trimmed.empty() || trimmed[0] == '#') {
-            oss << line << '\n';
-            continue;
-        }
-
         bool drop = false;
         if (section == "parameters" && options.pruneUnusedParameters) {
-            const std::string tok = firstToken(trimmed);
+            const std::string tok = symbolToken(code);
             if (dropParams.count(tok)) drop = true;
         } else if (section == "functions" && options.pruneUnusedFunctions) {
-            std::string tok = firstToken(trimmed);
+            std::string tok = symbolToken(code);
             const auto paren = tok.find('(');
             if (paren != std::string::npos) tok = tok.substr(0, paren);
             if (dropFuncs.count(tok)) drop = true;
         } else if (section == "molecule types" && options.pruneUnusedMoleculeTypes) {
-            std::string tok = firstToken(trimmed);
+            std::string tok = symbolToken(code);
             const auto paren = tok.find('(');
             if (paren != std::string::npos) tok = tok.substr(0, paren);
             if (dropMols.count(tok)) drop = true;
         } else if (section == "compartments" && options.pruneUnusedCompartments) {
-            const std::string tok = firstToken(trimmed);
+            const std::string tok = symbolToken(code);
             if (dropComps.count(tok)) drop = true;
         } else if (section == "reaction rules") {
             if (options.pruneDeadRules && dropRuleIdx.count(ruleIdx)) {
@@ -405,6 +441,10 @@ std::string SymbolLiveness::pruneBngl(
             ++ruleIdx;
         }
 
+        if (endsWithContinuation) {
+            inContinuation = true;
+            dropContinuation = drop;
+        }
         if (!drop) {
             oss << line << '\n';
         }

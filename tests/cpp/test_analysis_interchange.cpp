@@ -1267,3 +1267,50 @@ end model
     const auto logTi = bng::analysis::ParameterEstimation::analyzeFiringLog(events, {"R0", "R1"}, 0.0, 128.0);
     CHECK(logTi.numChannels == 2);
 }
+
+TEST_CASE("SymbolLiveness handles numbered lines, begin-header comments, continuations, and rule compartments", "[compile][liveness]") {
+    const std::string src = R"bngl(
+begin model
+begin parameters # header comment
+  1 k_live 0.2
+  2 k_dead 9.9
+end parameters
+begin compartments
+  EC 3 100
+  PM 2 10 EC
+end compartments
+begin molecule types
+  A(s~u~p)
+end molecule types
+begin seed species
+  @EC:A(s~u) 50
+end seed species
+begin reaction rules # rules comment
+  R_dead: @EC:A(s~p) -> \
+    @PM:A(s~p) k_live
+  R_live: @EC:A(s~u) -> 0 k_live
+end reaction rules
+end model
+)bngl";
+
+    auto [model, net] = buildNetwork(src);
+    const auto rep = bng::compile::SymbolLiveness::analyze(*model, &net);
+    CHECK(rep.liveCompartments.count("EC") == 1);
+    CHECK(rep.liveCompartments.count("PM") == 1);
+    CHECK(rep.unusedCompartments.empty());
+    REQUIRE(rep.unusedParameters.size() == 1);
+    CHECK(rep.unusedParameters[0] == "k_dead");
+    REQUIRE(rep.deadRules.size() == 1);
+    CHECK(rep.deadRules[0].ruleIndex == 0);
+
+    bng::compile::PruneOptions popts;
+    popts.pruneDeadRules = true;
+    const std::string pruned = bng::compile::SymbolLiveness::pruneBngl(src, popts, &net);
+    CHECK(pruned.find("k_dead") == std::string::npos);
+    CHECK(pruned.find("R_dead") == std::string::npos);
+    CHECK(pruned.find("R_live") != std::string::npos);
+    // Pruned source must still parse and produce the exact same live reaction
+    auto [pModel, pNet] = buildNetwork(pruned);
+    CHECK(pModel->getReactionRules().size() == 1);
+    CHECK(pNet.reactions.size() == net.reactions.size());
+}
