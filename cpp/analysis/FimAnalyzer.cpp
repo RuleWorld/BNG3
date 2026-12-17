@@ -8,6 +8,13 @@
 
 #include "io/JsonUtils.hpp"
 
+// SUNDIALS CVODE v7 headers (native + WASM compatible)
+#include "cvode/cvode.h"
+#include "nvector/nvector_serial.h"
+#include "sundials/sundials_context.h"
+#include "sunlinsol/sunlinsol_dense.h"
+#include "sunmatrix/sunmatrix_dense.h"
+
 namespace bng::analysis {
 
 namespace {
@@ -59,6 +66,271 @@ engine::GeneratedNetwork cloneNetworkWithRefreshedSeeds(
         }
     }
     return copy;
+}
+
+struct ExactForwardSensData {
+    std::size_t nS = 0;
+    std::size_t nR = 0;
+    std::size_t P = 0;
+    std::vector<bool> fixedSpecies;
+    std::vector<double> rateConstants;
+    std::vector<std::vector<double>> dRateDp;
+    std::vector<std::vector<std::size_t>> reactants;
+    std::vector<std::vector<std::size_t>> products;
+};
+
+int exactSensRhs(sunrealtype /*t*/, N_Vector yVec, N_Vector ydotVec, void* userData) {
+    const auto* d = static_cast<const ExactForwardSensData*>(userData);
+    const sunrealtype* yAll = N_VGetArrayPointer(yVec);
+    sunrealtype* fAll = N_VGetArrayPointer(ydotVec);
+    const std::size_t nS = d->nS;
+    const std::size_t nR = d->nR;
+    const std::size_t P = d->P;
+
+    const std::size_t totalDim = nS * (1 + P);
+    for (std::size_t i = 0; i < totalDim; ++i) fAll[i] = 0.0;
+
+    std::vector<double> J(nS * nS, 0.0);
+    std::vector<double> rxnFlux(nR, 0.0);
+
+    for (std::size_t r = 0; r < nR; ++r) {
+        const auto& rct = d->reactants[r];
+        const auto& prd = d->products[r];
+        const double k = d->rateConstants[r];
+
+        double massProd = 1.0;
+        for (const std::size_t ri : rct) massProd *= yAll[ri];
+        rxnFlux[r] = massProd;
+        const double v = k * massProd;
+
+        for (const std::size_t ri : rct) {
+            if (!d->fixedSpecies[ri]) fAll[ri] -= v;
+        }
+        for (const std::size_t pi : prd) {
+            if (!d->fixedSpecies[pi]) fAll[pi] += v;
+        }
+
+        for (std::size_t idx = 0; idx < rct.size(); ++idx) {
+            const std::size_t m = rct[idx];
+            double partial = k;
+            for (std::size_t other = 0; other < rct.size(); ++other) {
+                if (other != idx) partial *= yAll[rct[other]];
+            }
+            for (const std::size_t ri : rct) {
+                if (!d->fixedSpecies[ri]) J[ri * nS + m] -= partial;
+            }
+            for (const std::size_t pi : prd) {
+                if (!d->fixedSpecies[pi]) J[pi * nS + m] += partial;
+            }
+        }
+    }
+
+    for (std::size_t j = 0; j < P; ++j) {
+        const sunrealtype* sj = yAll + (1 + j) * nS;
+        sunrealtype* fsj = fAll + (1 + j) * nS;
+
+        for (std::size_t i = 0; i < nS; ++i) {
+            if (d->fixedSpecies[i]) continue;
+            double sum = 0.0;
+            const double* Jrow = &J[i * nS];
+            for (std::size_t m = 0; m < nS; ++m) {
+                sum += Jrow[m] * sj[m];
+            }
+            fsj[i] = sum;
+        }
+
+        for (std::size_t r = 0; r < nR; ++r) {
+            const double dkdp = d->dRateDp[j][r];
+            if (dkdp == 0.0) continue;
+            const double dv = dkdp * rxnFlux[r];
+            for (const std::size_t ri : d->reactants[r]) {
+                if (!d->fixedSpecies[ri]) fsj[ri] -= dv;
+            }
+            for (const std::size_t pi : d->products[r]) {
+                if (!d->fixedSpecies[pi]) fsj[pi] += dv;
+            }
+        }
+    }
+
+    return 0;
+}
+
+bool tryExactForwardSensitivities(
+    ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    const std::vector<std::string>& paramNames,
+    const std::vector<double>& origValues,
+    const engine::OdeOptions& simOpts,
+    const std::vector<std::size_t>& obsIndices,
+    bool fallbackToSpecies,
+    const std::vector<double>& yBase,
+    const FimOptions& options,
+    DenseMatrix& Jout) {
+    if (!model.getEvents().empty()) return false;
+    engine::OdeIntegrator baseInteg(model, network);
+    if (baseInteg.hasFunctionalRates()) return false;
+    const auto& compiledRxns = baseInteg.getCompiledReactions();
+    for (const auto& cr : compiledRxns) {
+        if (cr.isFunctional || cr.isTimeDependent || cr.isRateRuleChannel || cr.delay > 0.0) {
+            return false;
+        }
+    }
+
+    const std::size_t nS = network.species.size();
+    const std::size_t nR = compiledRxns.size();
+    const std::size_t P = paramNames.size();
+    if (nS == 0 || P == 0) return false;
+
+    ExactForwardSensData data;
+    data.nS = nS;
+    data.nR = nR;
+    data.P = P;
+    data.fixedSpecies = baseInteg.getFixedSpecies();
+    data.reactants.resize(nR);
+    data.products.resize(nR);
+    for (std::size_t r = 0; r < nR; ++r) {
+        data.reactants[r] = compiledRxns[r].reactantIndices;
+        data.products[r] = compiledRxns[r].productIndices;
+    }
+
+    std::vector<double> y0(nS, 0.0);
+    for (std::size_t i = 0; i < nS; ++i) y0[i] = network.species.get(i).getAmount();
+    data.rateConstants = baseInteg.evaluateRateCoefficients(0.0, y0.data());
+
+    data.dRateDp.assign(P, std::vector<double>(nR, 0.0));
+    std::vector<std::vector<double>> dy0Dp(P, std::vector<double>(nS, 0.0));
+    for (std::size_t j = 0; j < P; ++j) {
+        const double theta0 = origValues[j];
+        const double h = std::max(1e-8, 1e-6 * std::abs(theta0));
+
+        model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 + h)));
+        model.getParameters().evaluateAll();
+        model.refreshParameterDependentCompartments();
+        const auto netP = cloneNetworkWithRefreshedSeeds(model, network);
+        engine::OdeIntegrator integP(model, netP);
+        const auto kP = integP.evaluateRateCoefficients(0.0, y0.data());
+
+        model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 - h)));
+        model.getParameters().evaluateAll();
+        model.refreshParameterDependentCompartments();
+        const auto netM = cloneNetworkWithRefreshedSeeds(model, network);
+        engine::OdeIntegrator integM(model, netM);
+        const auto kM = integM.evaluateRateCoefficients(0.0, y0.data());
+
+        model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0)));
+        model.getParameters().evaluateAll();
+        model.refreshParameterDependentCompartments();
+
+        for (std::size_t r = 0; r < nR; ++r) {
+            data.dRateDp[j][r] = (kP[r] - kM[r]) / (2.0 * h);
+        }
+        for (std::size_t i = 0; i < nS; ++i) {
+            dy0Dp[j][i] = (netP.species.get(i).getAmount() - netM.species.get(i).getAmount()) / (2.0 * h);
+        }
+    }
+
+    std::vector<double> outTimes;
+    if (!simOpts.sampleTimes.empty()) {
+        outTimes = simOpts.sampleTimes;
+    } else {
+        const std::size_t nSteps = std::max<std::size_t>(simOpts.nSteps, 1);
+        outTimes.resize(nSteps + 1);
+        for (std::size_t k = 0; k <= nSteps; ++k) {
+            outTimes[k] = simOpts.tStart +
+                          (simOpts.tEnd - simOpts.tStart) * static_cast<double>(k) / static_cast<double>(nSteps);
+        }
+    }
+    const std::size_t nPerTime = fallbackToSpecies ? nS : obsIndices.size();
+    if (outTimes.size() * nPerTime != yBase.size()) return false;
+
+    const sunindextype N = static_cast<sunindextype>(nS * (1 + P));
+    SUNContext sunctx = nullptr;
+    if (SUNContext_Create(SUN_COMM_NULL, &sunctx) != 0) return false;
+
+    N_Vector yVec = N_VNew_Serial(N, sunctx);
+    sunrealtype* yPtr = N_VGetArrayPointer(yVec);
+    for (std::size_t i = 0; i < nS; ++i) yPtr[i] = y0[i];
+    for (std::size_t j = 0; j < P; ++j) {
+        for (std::size_t i = 0; i < nS; ++i) {
+            yPtr[(1 + j) * nS + i] = dy0Dp[j][i];
+        }
+    }
+
+    void* cvodeMem = CVodeCreate(CV_BDF, sunctx);
+    if (!cvodeMem) {
+        N_VDestroy(yVec);
+        SUNContext_Free(&sunctx);
+        return false;
+    }
+
+    bool ok = true;
+    SUNMatrix A = SUNDenseMatrix(N, N, sunctx);
+    SUNLinearSolver LS = SUNLinSol_Dense(yVec, A, sunctx);
+    if (CVodeInit(cvodeMem, exactSensRhs, outTimes.front(), yVec) != CV_SUCCESS ||
+        CVodeSStolerances(cvodeMem, std::min(simOpts.rtol, 1e-10), std::min(simOpts.atol, 1e-12)) != CV_SUCCESS ||
+        CVodeSetUserData(cvodeMem, &data) != CV_SUCCESS ||
+        CVodeSetMaxNumSteps(cvodeMem, 100000) != CV_SUCCESS ||
+        CVodeSetLinearSolver(cvodeMem, LS, A) != CV_SUCCESS) {
+        ok = false;
+    }
+
+    const auto& groups = baseInteg.getCompiledGroups();
+    Jout = DenseMatrix(yBase.size(), P, 0.0);
+
+    auto recordSlice = [&](std::size_t tIdx) {
+        const sunrealtype* cur = N_VGetArrayPointer(yVec);
+        for (std::size_t j = 0; j < P; ++j) {
+            const sunrealtype* sj = cur + (1 + j) * nS;
+            const double scaleParam = options.logParameters ? origValues[j] : 1.0;
+            if (fallbackToSpecies) {
+                for (std::size_t i = 0; i < nS; ++i) {
+                    const std::size_t row = tIdx * nPerTime + i;
+                    double dVal = sj[i] * scaleParam;
+                    if (options.scaleByObservableValues && std::abs(yBase[row]) > 1e-12) {
+                        dVal /= std::abs(yBase[row]);
+                    }
+                    Jout(row, j) = dVal;
+                }
+            } else {
+                for (std::size_t o = 0; o < obsIndices.size(); ++o) {
+                    const std::size_t gIdx = obsIndices[o];
+                    double dObs = 0.0;
+                    if (gIdx < groups.size()) {
+                        for (const auto& [sIdx, w] : groups[gIdx].entries) {
+                            dObs += w * sj[sIdx];
+                        }
+                    }
+                    const std::size_t row = tIdx * nPerTime + o;
+                    double dVal = dObs * scaleParam;
+                    if (options.scaleByObservableValues && std::abs(yBase[row]) > 1e-12) {
+                        dVal /= std::abs(yBase[row]);
+                    }
+                    Jout(row, j) = dVal;
+                }
+            }
+        }
+    };
+
+    if (ok) {
+        recordSlice(0);
+        sunrealtype tReached = outTimes.front();
+        for (std::size_t k = 1; k < outTimes.size(); ++k) {
+            if (outTimes[k] > tReached) {
+                if (CVode(cvodeMem, outTimes[k], yVec, &tReached, CV_NORMAL) < 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            recordSlice(k);
+        }
+    }
+
+    SUNLinSolFree(LS);
+    SUNMatDestroy(A);
+    CVodeFree(&cvodeMem);
+    N_VDestroy(yVec);
+    SUNContext_Free(&sunctx);
+    return ok;
 }
 
 } // namespace
@@ -145,37 +417,49 @@ FimResult FimAnalyzer::analyze(
     const std::size_t P = paramNames.size();
 
     DenseMatrix J(nObs, P, 0.0);
-    for (std::size_t j = 0; j < P; ++j) {
-        const double theta0 = origValues[j];
-        const double h = std::max(options.absStep, options.relStep * std::abs(theta0));
+    std::string usedMode = "finite_difference";
+    bool exactOk = false;
+    if (options.useExactSensitivities) {
+        exactOk = tryExactForwardSensitivities(
+            model, network, paramNames, origValues, simOpts, obsIndices,
+            fallbackToSpecies, yBase, options, J);
+        if (exactOk) {
+            usedMode = "exact_forward";
+        }
+    }
+    if (!exactOk) {
+        for (std::size_t j = 0; j < P; ++j) {
+            const double theta0 = origValues[j];
+            const double h = std::max(options.absStep, options.relStep * std::abs(theta0));
 
-        model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 + h)));
-        model.getParameters().evaluateAll();
-        model.refreshParameterDependentCompartments();
-        const auto netPlus = cloneNetworkWithRefreshedSeeds(model, network);
-        const auto yPlus = evaluateObservableVector(
-            model, netPlus, simOpts, obsIndices, fallbackToSpecies);
+            model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 + h)));
+            model.getParameters().evaluateAll();
+            model.refreshParameterDependentCompartments();
+            const auto netPlus = cloneNetworkWithRefreshedSeeds(model, network);
+            const auto yPlus = evaluateObservableVector(
+                model, netPlus, simOpts, obsIndices, fallbackToSpecies);
 
-        model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 - h)));
-        model.getParameters().evaluateAll();
-        model.refreshParameterDependentCompartments();
-        const auto netMinus = cloneNetworkWithRefreshedSeeds(model, network);
-        const auto yMinus = evaluateObservableVector(
-            model, netMinus, simOpts, obsIndices, fallbackToSpecies);
+            model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 - h)));
+            model.getParameters().evaluateAll();
+            model.refreshParameterDependentCompartments();
+            const auto netMinus = cloneNetworkWithRefreshedSeeds(model, network);
+            const auto yMinus = evaluateObservableVector(
+                model, netMinus, simOpts, obsIndices, fallbackToSpecies);
 
-        model.getParameters().add(origParams[j]);
-        model.getParameters().evaluateAll();
-        model.refreshParameterDependentCompartments();
+            model.getParameters().add(origParams[j]);
+            model.getParameters().evaluateAll();
+            model.refreshParameterDependentCompartments();
 
-        for (std::size_t i = 0; i < nObs; ++i) {
-            double deriv = (yPlus[i] - yMinus[i]) / (2.0 * h);
-            if (options.logParameters) {
-                deriv *= theta0;
+            for (std::size_t i = 0; i < nObs; ++i) {
+                double deriv = (yPlus[i] - yMinus[i]) / (2.0 * h);
+                if (options.logParameters) {
+                    deriv *= theta0;
+                }
+                if (options.scaleByObservableValues && std::abs(yBase[i]) > 1e-12) {
+                    deriv /= std::abs(yBase[i]);
+                }
+                J(i, j) = std::isfinite(deriv) ? deriv : 0.0;
             }
-            if (options.scaleByObservableValues && std::abs(yBase[i]) > 1e-12) {
-                deriv /= std::abs(yBase[i]);
-            }
-            J(i, j) = std::isfinite(deriv) ? deriv : 0.0;
         }
     }
 
@@ -188,7 +472,9 @@ FimResult FimAnalyzer::analyze(
         }
     }
 
-    return analyzeJacobian(J, paramNames, labels, options);
+    auto res = analyzeJacobian(J, paramNames, labels, options);
+    res.sensitivityMode = usedMode;
+    return res;
 }
 
 FimResult FimAnalyzer::analyzeJacobian(
@@ -336,6 +622,7 @@ FimResult FimAnalyzer::analyzeJacobian(
 std::string FimResult::toJSON() const {
     std::ostringstream oss;
     oss << "{\n";
+    oss << "  \"sensitivityMode\": \"" << io::escapeJsonString(sensitivityMode) << "\",\n";
     oss << "  \"parameterNames\": [";
     for (std::size_t i = 0; i < parameterNames.size(); ++i) {
         if (i > 0) oss << ", ";
