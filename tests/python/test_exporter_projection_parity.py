@@ -63,7 +63,9 @@ def _split_top_level_sum(expr: str) -> list[tuple[int, str]]:
 
 
 def _parse_python_observables(py_code: str) -> list[dict[int, int]]:
-    body = py_code.split("def calc_observables(", 1)[1].split("return observables", 1)[0]
+    body = py_code.split("def calc_observables(", 1)[1].split("return observables", 1)[
+        0
+    ]
     groups: list[dict[int, int]] = []
     for line in body.splitlines():
         m = re.match(r"^\s*observables\[(\d+)\]\s*=\s*(.+?)(?:\s*#.*)?$", line)
@@ -256,13 +258,15 @@ end model
     sp_strings = list(mod.species_names)
     y0 = list(mod.default_y0)
     idx_a_ec = next(
-        i for i, (s, amt) in enumerate(zip(sp_strings, y0)) if "A(b)" in s and "!" not in s and amt == 10.0
+        i
+        for i, (s, amt) in enumerate(zip(sp_strings, y0))
+        if "A(b)" in s and "!" not in s and amt == 10.0
     )
-    idx_aa_ec = next(
-        i for i, s in enumerate(sp_strings) if "!" in s and "A(" in s
-    )
+    idx_aa_ec = next(i for i, s in enumerate(sp_strings) if "!" in s and "A(" in s)
     idx_a_cp = next(
-        i for i, (s, amt) in enumerate(zip(sp_strings, y0)) if "A(b)" in s and "!" not in s and amt == 3.0
+        i
+        for i, (s, amt) in enumerate(zip(sp_strings, y0))
+        if "A(b)" in s and "!" not in s and amt == 3.0
     )
     idx_x_cp = next(i for i, s in enumerate(sp_strings) if "X()" in s)
     idx_y_cp = next(i for i, s in enumerate(sp_strings) if "Y()" in s)
@@ -334,7 +338,9 @@ end model
         "A_cp": a_cp_exact,
         "XY_tot": x_cp_exact + y_cp_exact,
     }
-    native = cpp.simulate_ode(model, network, t_end=2.0, n_steps=20, atol=1e-12, rtol=1e-10)
+    native = cpp.simulate_ode(
+        model, network, t_end=2.0, n_steps=20, atol=1e-12, rtol=1e-10
+    )
     for name, expected_traj in expected_trajs.items():
         col = obs_names.index(name)
         np.testing.assert_allclose(obs_out[:, col], expected_traj, rtol=1e-7, atol=1e-8)
@@ -401,8 +407,12 @@ end groups
     np.testing.assert_allclose(
         y_out[:, 1], 5.0 + 10.0 * (1.0 - np.exp(-times)), rtol=1e-7, atol=1e-8
     )
-    np.testing.assert_allclose(y_out[:, 2], np.full_like(times, 7.0), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(obs_out[:, 0], 30.0 - 10.0 * np.exp(-times), rtol=1e-7, atol=1e-8)
+    np.testing.assert_allclose(
+        y_out[:, 2], np.full_like(times, 7.0), rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        obs_out[:, 0], 30.0 - 10.0 * np.exp(-times), rtol=1e-7, atol=1e-8
+    )
     np.testing.assert_allclose(obs_out[:, 1], np.zeros_like(times), rtol=0, atol=1e-12)
 
     # Structural parity between Python and MATLAB calc_observables & calc_species_deriv
@@ -478,7 +488,9 @@ end model
     ode_m_imm, ode_m_del = _parse_matlab_stoich(ode_m_code, is_dde=False)
     assert ode_py_imm == ode_m_imm
     assert ode_py_del == ode_m_del == {}
-    assert _parse_python_observables(ode_py_code) == _parse_matlab_observables(ode_m_code)
+    assert _parse_python_observables(ode_py_code) == _parse_matlab_observables(
+        ode_m_code
+    )
 
     # Catalyst Cat() and fixed $Fix() must have identically zero RHS
     sp_names = list(ode_mod.species_names)
@@ -549,7 +561,9 @@ end model
     dde_mod = _load_exported_python(tmp_path / "multi_dde_pyode.py", "multi_dde_pyode")
 
     # Cross-exporter structural parity for DDE stoichiometry and observable projections
-    assert _parse_python_observables(dde_py_code) == _parse_matlab_observables(dde_m_code)
+    assert _parse_python_observables(dde_py_code) == _parse_matlab_observables(
+        dde_m_code
+    )
     dde_py_imm, dde_py_del = _parse_python_stoich(dde_py_code, is_dde=True)
     dde_m_imm, dde_m_del = _parse_matlab_stoich(dde_m_code, is_dde=True)
     assert dde_py_imm == dde_m_imm
@@ -565,11 +579,15 @@ end model
     # Execute Python DDE and verify against analytic M(t), A(t), and native ODE
     times = np.linspace(0.0, 4.0, 21)
     _, _, obs_dde = dde_mod.simulate(times)
-    native_dde = cpp.simulate_ode(dde_model, dde_net, t_end=4.0, n_steps=20, atol=1e-12, rtol=1e-10)
+    native_dde = cpp.simulate_ode(
+        dde_model, dde_net, t_end=4.0, n_steps=20, atol=1e-12, rtol=1e-10
+    )
     for col, name in enumerate(dde_mod.observable_names):
         np.testing.assert_allclose(
             obs_dde[:, col], native_dde["observables"][name], rtol=1e-4, atol=1e-5
         )
     expected_m = np.where(times <= 1.0, 0.0, 2.0 * 0.4 * (times - 1.0))
     np.testing.assert_allclose(obs_dde[:, 1], expected_m, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(obs_dde[:, 5], np.full_like(times, 5.0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        obs_dde[:, 5], np.full_like(times, 5.0), rtol=1e-12, atol=1e-12
+    )
