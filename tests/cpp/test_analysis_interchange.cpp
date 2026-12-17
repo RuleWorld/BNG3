@@ -86,6 +86,83 @@ end model
     CHECK(parsed.reactions.size() == net.reactions.size());
 }
 
+TEST_CASE("ParameterEstimation outer-loop sweeps: Levenberg-Marquardt, Multi-Start, and BNGL Sobol", "[analysis][outer_loops]") {
+    // 1) Bounded Levenberg-Marquardt recovery of exponential decay y(t) = A * exp(-k * t)
+    {
+        const double trueA = 80.0, trueK = 0.35;
+        const std::vector<double> ts = {0.0, 1.0, 2.0, 4.0, 8.0};
+        auto residualFn = [&](const std::vector<double>& p) {
+            std::vector<double> r(ts.size());
+            for (std::size_t i = 0; i < ts.size(); ++i) {
+                r[i] = p[0] * std::exp(-p[1] * ts[i]) - trueA * std::exp(-trueK * ts[i]);
+            }
+            return r;
+        };
+        const auto lm = bng::analysis::ParameterEstimation::levenbergMarquardt(
+            residualFn, {50.0, 0.8}, {1.0, 0.01}, {200.0, 5.0});
+        CHECK(lm.converged);
+        CHECK(lm.bestParams[0] == Approx(trueA).margin(1e-4));
+        CHECK(lm.bestParams[1] == Approx(trueK).margin(1e-4));
+        CHECK(lm.bestCost < 1e-8);
+    }
+
+    // 2) Deterministic Multi-Start optimization with L2 regularization
+    {
+        auto bowl = [](const std::vector<double>& p) {
+            return (p[0] - 2.0) * (p[0] - 2.0) + (p[1] - 3.0) * (p[1] - 3.0);
+        };
+        bng::analysis::MultiStartOptions msOpts;
+        msOpts.numStarts = 6;
+        msOpts.seed = 99;
+        msOpts.logSpace = true;
+        const auto ms1 = bng::analysis::ParameterEstimation::multiStartOptimize(
+            bowl, {0.1, 0.1}, {10.0, 10.0}, msOpts);
+        const auto ms2 = bng::analysis::ParameterEstimation::multiStartOptimize(
+            bowl, {0.1, 0.1}, {10.0, 10.0}, msOpts);
+        CHECK(ms1.bestParams[0] == Approx(2.0).margin(1e-3));
+        CHECK(ms1.bestParams[1] == Approx(3.0).margin(1e-3));
+        CHECK(ms1.bestCost == ms2.bestCost); // deterministic seed
+    }
+
+    // 3) Native BNGL Sobol global sensitivity reusing one compiled model & network
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k_prod 5.0
+  k_deg  0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  0 -> A() k_prod
+  A() -> 0 k_deg
+end reaction rules
+end model
+)bngl");
+        bng::analysis::SobolOptions sOpts;
+        sOpts.baseSamples = 64;
+        sOpts.numBootstrap = 50;
+        sOpts.seed = 42;
+        const auto sobol = bng::analysis::ParameterEstimation::sobolAnalyzeBngl(
+            *model, net, {"k_prod", "k_deg"}, {1.0, 0.2}, {10.0, 1.0}, "A_obs", 5.0, sOpts);
+        REQUIRE(sobol.s1.size() == 2);
+        REQUIRE(sobol.sT.size() == 2);
+        CHECK(sobol.s1[0] > 0.1);
+        CHECK(sobol.s1[1] > 0.1);
+        CHECK(sobol.sT[0] >= sobol.s1[0] - 0.1);
+        CHECK(sobol.sT[1] >= sobol.s1[1] - 0.1);
+        CHECK(sobol.outputVariance > 0.0);
+    }
+}
+
 TEST_CASE("SbmlReader::parseString handles L2/L3 units, functionDefinitions, initialAssignments, rateRules, and zero-delay events", "[interchange][sbml]") {
     const std::string xml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level2/version4" level="2" version="4">

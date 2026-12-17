@@ -193,6 +193,11 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(r.json.find("\"numNodes\"") != std::string::npos);
     }
     {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"sobol_bngl","bngl_source":)") + bnglEsc + R"(,"options":{"parameter_names":["k1"],"lower_bounds":[0.1],"upper_bounds":[0.5],"observable_name":"A_obs","eval_time":2.0,"base_samples":16,"seed":42}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"s1\"") != std::string::npos);
+    }
+    {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"variances\"") != std::string::npos);

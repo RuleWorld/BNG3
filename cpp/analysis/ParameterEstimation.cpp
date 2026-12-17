@@ -999,4 +999,234 @@ std::string TemporalInfoResult::toJSON() const {
     return oss.str();
 }
 
+OptimizationResult ParameterEstimation::levenbergMarquardt(
+    const ResidualFn& residualFn,
+    const std::vector<double>& initialGuess,
+    const std::vector<double>& lowerBounds,
+    const std::vector<double>& upperBounds,
+    const LevenbergMarquardtOptions& options) {
+    OptimizationResult out;
+    const std::size_t P = initialGuess.size();
+    if (P == 0) return out;
+
+    auto clampVec = [&](std::vector<double>& x) {
+        for (std::size_t j = 0; j < P; ++j) {
+            if (j < lowerBounds.size()) x[j] = std::max(lowerBounds[j], x[j]);
+            if (j < upperBounds.size()) x[j] = std::min(upperBounds[j], x[j]);
+        }
+    };
+    auto evalCost = [&](const std::vector<double>& r, const std::vector<double>& x) {
+        double c = 0.0;
+        for (double v : r) c += v * v;
+        if (options.l1Reg > 0.0 || options.l2Reg > 0.0) {
+            for (double v : x) {
+                c += options.l1Reg * std::abs(v) + options.l2Reg * v * v;
+            }
+        }
+        return c;
+    };
+
+    std::vector<double> x = initialGuess;
+    clampVec(x);
+    std::vector<double> r = residualFn(x);
+    out.evaluations = 1;
+    const std::size_t M = r.size();
+    if (M == 0) {
+        out.bestParams = x;
+        return out;
+    }
+
+    double cost = evalCost(r, x);
+    double lambda = options.initialLambda;
+
+    for (std::size_t iter = 0; iter < options.maxIterations; ++iter) {
+        // Finite-difference Jacobian J (M x P)
+        DenseMatrix J(M, P, 0.0);
+        for (std::size_t j = 0; j < P; ++j) {
+            const double h = options.finiteDiffStep * std::max(1.0, std::abs(x[j]));
+            std::vector<double> xp = x;
+            xp[j] += h;
+            clampVec(xp);
+            const double actualH = xp[j] - x[j];
+            if (std::abs(actualH) < 1e-14) {
+                xp[j] = x[j] - h;
+                clampVec(xp);
+            }
+            const double dh = xp[j] - x[j];
+            if (std::abs(dh) < 1e-14) continue;
+            const auto rp = residualFn(xp);
+            ++out.evaluations;
+            for (std::size_t i = 0; i < M && i < rp.size(); ++i) {
+                J(i, j) = (rp[i] - r[i]) / dh;
+            }
+        }
+
+        // Normal equations (J^T J + lambda * diag(J^T J) + l2Reg * I) * dx = -J^T r - l2Reg * x
+        DenseMatrix A(P, P, 0.0);
+        std::vector<double> g(P, 0.0);
+        for (std::size_t j = 0; j < P; ++j) {
+            double grad = 0.0;
+            for (std::size_t i = 0; i < M; ++i) grad += J(i, j) * r[i];
+            g[j] = -(grad + options.l2Reg * x[j]);
+            for (std::size_t k = j; k < P; ++k) {
+                double s = 0.0;
+                for (std::size_t i = 0; i < M; ++i) s += J(i, j) * J(i, k);
+                A(j, k) = A(k, j) = s;
+            }
+            const double diag = std::max(A(j, j), 1e-8);
+            A(j, j) += lambda * diag + options.l2Reg;
+        }
+
+        std::vector<double> dx;
+        if (!DenseLinAlg::trySolveLU(A, g, dx)) {
+            lambda *= options.lambdaUp;
+            continue;
+        }
+
+        std::vector<double> cand = x;
+        double stepNorm = 0.0;
+        for (std::size_t j = 0; j < P; ++j) {
+            cand[j] += dx[j];
+        }
+        clampVec(cand);
+        for (std::size_t j = 0; j < P; ++j) {
+            stepNorm += (cand[j] - x[j]) * (cand[j] - x[j]);
+        }
+        stepNorm = std::sqrt(stepNorm);
+
+        const auto rc = residualFn(cand);
+        ++out.evaluations;
+        const double candCost = evalCost(rc, cand);
+        if (candCost < cost) {
+            const double improv = cost - candCost;
+            x = std::move(cand);
+            r = std::move(rc);
+            cost = candCost;
+            lambda = std::max(1e-12, lambda * options.lambdaDown);
+            if (stepNorm < options.paramTol || improv < options.costTol) {
+                out.converged = true;
+                break;
+            }
+        } else {
+            lambda = std::min(1e12, lambda * options.lambdaUp);
+            if (stepNorm < options.paramTol) {
+                out.converged = true;
+                break;
+            }
+        }
+    }
+
+    out.bestParams = std::move(x);
+    out.bestCost = cost;
+    return out;
+}
+
+OptimizationResult ParameterEstimation::multiStartOptimize(
+    const ObjectiveFn& fn,
+    const std::vector<double>& lowerBounds,
+    const std::vector<double>& upperBounds,
+    const MultiStartOptions& options) {
+    OptimizationResult best;
+    best.bestCost = std::numeric_limits<double>::infinity();
+    const std::size_t P = lowerBounds.size();
+    if (P == 0 || upperBounds.size() != P) return best;
+
+    auto regFn = [&](const std::vector<double>& x) {
+        double c = fn(x);
+        if (options.l1Reg > 0.0 || options.l2Reg > 0.0) {
+            for (double v : x) {
+                c += options.l1Reg * std::abs(v) + options.l2Reg * v * v;
+            }
+        }
+        return c;
+    };
+
+    std::mt19937_64 rng(options.seed);
+    const std::size_t nStarts = std::max<std::size_t>(1, options.numStarts);
+    std::size_t totalEvals = 0;
+
+    for (std::size_t s = 0; s < nStarts; ++s) {
+        std::vector<double> guess(P, 0.0);
+        for (std::size_t j = 0; j < P; ++j) {
+            const double u = (static_cast<double>(s) + std::uniform_real_distribution<double>(0.0, 1.0)(rng)) /
+                             static_cast<double>(nStarts);
+            if (options.logSpace && lowerBounds[j] > 0.0 && upperBounds[j] > 0.0) {
+                const double lo = std::log(lowerBounds[j]);
+                const double hi = std::log(upperBounds[j]);
+                guess[j] = std::exp(lo + u * (hi - lo));
+            } else {
+                guess[j] = lowerBounds[j] + u * (upperBounds[j] - lowerBounds[j]);
+            }
+        }
+        const auto run = nelderMead(regFn, guess, lowerBounds, upperBounds, options.nelderMead);
+        totalEvals += run.evaluations;
+        if (run.bestCost < best.bestCost) {
+            best = run;
+        }
+    }
+    best.evaluations = totalEvals;
+    return best;
+}
+
+SobolResult ParameterEstimation::sobolAnalyzeBngl(
+    ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    const std::vector<std::string>& paramNames,
+    const std::vector<double>& lowerBounds,
+    const std::vector<double>& upperBounds,
+    const std::string& observableName,
+    double evalTime,
+    const SobolOptions& options) {
+    std::size_t targetObsIdx = 0;
+    bool hasObs = false;
+    for (std::size_t i = 0; i < model.getObservables().size(); ++i) {
+        if (model.getObservables()[i].getName() == observableName) {
+            targetObsIdx = i;
+            hasObs = true;
+            break;
+        }
+    }
+
+    std::vector<ast::Parameter> savedParams;
+    savedParams.reserve(paramNames.size());
+    for (const auto& name : paramNames) {
+        savedParams.push_back(model.getParameters().get(name));
+    }
+
+    auto scalarEval = [&](const std::vector<double>& theta) -> double {
+        for (std::size_t i = 0; i < paramNames.size() && i < theta.size(); ++i) {
+            model.getParameters().add(
+                ast::Parameter(paramNames[i], ast::Expression::number(theta[i])));
+        }
+        model.getParameters().evaluateAll();
+        model.refreshParameterDependentCompartments();
+        engine::GeneratedNetwork netCopy = network;
+        netCopy.resetSimulationSession();
+        engine::OdeIntegrator integ(model, netCopy);
+        engine::OdeOptions odeOpts;
+        odeOpts.method = "cvode";
+        odeOpts.tStart = 0.0;
+        odeOpts.tEnd = std::max(evalTime, 1e-9);
+        odeOpts.nSteps = 10;
+        odeOpts.atol = 1e-8;
+        odeOpts.rtol = 1e-6;
+        const auto res = integ.integrate(odeOpts);
+        if (hasObs && !res.observables.empty() && targetObsIdx < res.observables.back().size()) {
+            return res.observables.back()[targetObsIdx];
+        }
+        return (!res.concentrations.empty() && !res.concentrations.back().empty())
+            ? res.concentrations.back()[0]
+            : 0.0;
+    };
+
+    const auto sobolRes = sobolAnalyze(scalarEval, lowerBounds, upperBounds, paramNames, options);
+
+    for (const auto& p : savedParams) {
+        model.getParameters().add(p);
+    }
+    model.getParameters().evaluateAll();
+    model.refreshParameterDependentCompartments();
+    return sobolRes;
+}
+
 } // namespace bng::analysis

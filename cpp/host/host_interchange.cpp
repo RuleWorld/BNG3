@@ -1085,6 +1085,29 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             resultJson = bng::analysis::BifurcationAnalyzer::analyze(
                              *pm.model, *pm.exec->state().network, opts)
                              .toJSON();
+        } else if (analysis == "sobol_bngl") {
+            auto pm = requireBngl(true);
+            if (!optsObj || !optsObj->isObject()) {
+                throw std::runtime_error("MISSING_INPUT: sobol_bngl requires options");
+            }
+            const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
+            const auto lb = getOptionalNumberArray(*optsObj, "lower_bounds");
+            const auto ub = getOptionalNumberArray(*optsObj, "upper_bounds");
+            std::string obsName;
+            getOptionalString(*optsObj, "observable_name", obsName);
+            double evalTime = 1.0;
+            getOptionalNumber(*optsObj, "eval_time", evalTime);
+            bng::analysis::SobolOptions sOpts;
+            double d = 0.0;
+            if (getOptionalNumber(*optsObj, "base_samples", d) && d >= 4.0) {
+                sOpts.baseSamples = static_cast<std::size_t>(d);
+            }
+            if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                sOpts.seed = static_cast<std::uint64_t>(d);
+            }
+            resultJson = bng::analysis::ParameterEstimation::sobolAnalyzeBngl(
+                             *pm.model, *pm.exec->state().network, paramNames, lb, ub, obsName, evalTime, sOpts)
+                             .toJSON();
         } else if (analysis == "network_metrics") {
             bng::analysis::NetworkMetricsOptions opts;
             if (optsObj && optsObj->isObject()) {
