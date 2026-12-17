@@ -1,6 +1,7 @@
 #include "BngsimAdapter.hpp"
 #include "DelayedSemanticsGuard.hpp"
 #include "FiniteBackend.hpp"
+#include "OdeIntegrator.hpp"
 
 #include <algorithm>
 #include <cctype>
