@@ -302,3 +302,65 @@ def test_petab_log10_parameter_override_and_observable_parameters():
     )
     assert res.chi2 == pytest.approx(0.0, abs=1e-6)
     assert res.nll == pytest.approx(0.5 * math.log(2.0 * math.pi), rel=1e-5)
+
+
+def test_petab_proportional_noise_power_op_nan_condition_and_prior_guard():
+    # Verify noiseFormula referencing observableId (scaled_A), '^' power operator,
+    # and NaN condition override (keep baseline value).
+    k = 0.25
+    t = 1.0
+    raw_a = 100.0 * math.exp(-k * t)
+    sim_val = (2.0 * raw_a) ** 1.0
+    sigma = 0.1 * sim_val + 0.5
+    meas = sim_val + sigma
+
+    files = {
+        "problem.yaml": (
+            "format_version: 1\n"
+            "parameter_file: parameters.tsv\n"
+            "problems:\n"
+            "  - condition_files:\n"
+            "      - conditions.tsv\n"
+            "    measurement_files:\n"
+            "      - measurements.tsv\n"
+            "    observable_files:\n"
+            "      - observables.tsv\n"
+        ),
+        "parameters.tsv": (
+            "parameterId\tparameterScale\tlowerBound\tupperBound\tnominalValue\testimate\n"
+            "k_deg\tlin\t0.01\t10.0\t0.25\t1\n"
+            "A0\tlin\t1.0\t500.0\t100.0\t0\n"
+        ),
+        "conditions.tsv": "conditionId\tA0\nc1\tNaN\n",
+        "observables.tsv": (
+            "observableId\tobservableFormula\tobservableTransformation\tnoiseFormula\tnoiseDistribution\n"
+            "scaled_A\t(2.0 * obs_A)^1\tlin\t0.1 * scaled_A + 0.5\tnormal\n"
+        ),
+        "measurements.tsv": (
+            "observableId\tsimulationConditionId\ttime\tmeasurement\n"
+            f"scaled_A\tc1\t{t}\t{meas:.12g}\n"
+        ),
+    }
+    prob = petab.load_petab_from_strings(files)
+    res = petab.evaluate_nll(prob, DECAY_BNGL)
+    expected_nll = 0.5 * math.log(2.0 * math.pi * sigma * sigma) + 0.5
+    assert res.residuals[0].simulated == pytest.approx(sim_val, rel=1e-5)
+    assert res.residuals[0].sigma == pytest.approx(sigma, rel=1e-5)
+    assert res.nll == pytest.approx(expected_nll, rel=1e-5)
+
+    # Non-uniform prior must raise PEtabUnsupportedError rather than silently omitting prior
+    prior_files = dict(files)
+    prior_files["parameters.tsv"] = (
+        "parameterId\tparameterScale\tlowerBound\tupperBound\tnominalValue\testimate\tobjectivePriorType\tobjectivePriorParameters\n"
+        "k_deg\tlin\t0.01\t10.0\t0.25\t1\tnormal\t0.25;0.1\n"
+    )
+    prob_prior = petab.load_petab_from_strings(prior_files)
+    with pytest.raises(petab.PEtabUnsupportedError, match="objectivePriorType"):
+        petab.evaluate_nll(prob_prior, DECAY_BNGL)
+
+    # Unknown non-parameter condition override must raise PEtabUnsupportedError
+    bad_cond = dict(files)
+    bad_cond["conditions.tsv"] = "conditionId\tNotAParam\nc1\t42.0\n"
+    prob_bad_cond = petab.load_petab_from_strings(bad_cond)
+    with pytest.raises(petab.PEtabUnsupportedError, match="NotAParam"):
+        petab.evaluate_nll(prob_bad_cond, DECAY_BNGL)

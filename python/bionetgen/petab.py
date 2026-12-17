@@ -1,9 +1,9 @@
 """Native PEtab v1 import and benchmark negative log-likelihood evaluation.
 
-Implements PEtab v1 (Schmiester et al., 2021, PLOS Comp Biol) YAML manifest
-and TSV table loading (parameters, conditions, observables, measurements,
-optional visualization) and exact negative log-likelihood evaluation on
-BNG3 models via the native C++ ODE engine.
+Implements PEtab v1 (Schmiester et al., 2021, PLOS Comp Biol) YAML problem
+specification and TSV table loading (parameters, conditions, observables,
+measurements, optional visualization) and exact negative log-likelihood
+evaluation on BNG3 models via the native C++ ODE engine.
 """
 
 from __future__ import annotations
@@ -131,7 +131,8 @@ def _parse_semicolon_list(raw: str) -> tuple[str, ...]:
 
 def _safe_eval_expr(expr: str, env: Mapping[str, float]) -> float:
     """Evaluate a restricted arithmetic/math expression against numeric symbols."""
-    tree = ast.parse(expr.strip(), mode="eval")
+    normalized = expr.strip().replace("^", "**")
+    tree = ast.parse(normalized, mode="eval")
     funcs = {
         "exp": math.exp,
         "log": math.log,
@@ -269,27 +270,27 @@ def load_petab_from_strings(
     if yaml_filename is None:
         yaml_candidates = [k for k in files if k.lower().endswith((".yaml", ".yml"))]
         if not yaml_candidates:
-            raise PEtabError("No PEtab YAML manifest found in provided files")
+            raise PEtabError("No PEtab YAML problem file found in provided files")
         yaml_filename = yaml_candidates[0]
 
-    manifest = yaml.safe_load(_lookup_file(files, yaml_filename))
-    if not isinstance(manifest, dict):
-        raise PEtabError("PEtab YAML manifest must be a mapping")
+    yaml_spec = yaml.safe_load(_lookup_file(files, yaml_filename))
+    if not isinstance(yaml_spec, dict):
+        raise PEtabError("PEtab YAML problem specification must be a mapping")
 
-    fmt_version = manifest.get("format_version", 1)
+    fmt_version = yaml_spec.get("format_version", 1)
     if str(fmt_version).strip() not in {"1", "1.0"}:
         raise PEtabUnsupportedError(
             f"Unsupported PEtab format_version '{fmt_version}'; only PEtab v1 is supported"
         )
 
-    if manifest.get("extensions"):
+    if yaml_spec.get("extensions"):
         raise PEtabUnsupportedError(
-            f"Unsupported PEtab extensions declared: {manifest['extensions']}"
+            f"Unsupported PEtab extensions declared: {yaml_spec['extensions']}"
         )
 
-    param_file = manifest.get("parameter_file")
+    param_file = yaml_spec.get("parameter_file")
     if not param_file:
-        raise PEtabError("PEtab manifest missing required 'parameter_file'")
+        raise PEtabError("PEtab YAML specification missing required 'parameter_file'")
 
     parameters: list[PEtabParameter] = []
     for row in _parse_tsv(_lookup_file(files, str(param_file))):
@@ -319,12 +320,14 @@ def load_petab_from_strings(
             )
         )
 
-    problems_list = manifest.get("problems") or []
+    problems_list = yaml_spec.get("problems") or []
     if not isinstance(problems_list, list) or not problems_list:
-        raise PEtabError("PEtab manifest must contain a non-empty 'problems' list")
+        raise PEtabError(
+            "PEtab YAML specification must contain a non-empty 'problems' list"
+        )
     if len(problems_list) > 1:
         raise PEtabUnsupportedError(
-            "Multiple sub-problems in a single PEtab YAML manifest are not supported"
+            "Multiple sub-problems in a single PEtab YAML file are not supported"
         )
     sub = problems_list[0]
 
@@ -415,19 +418,19 @@ def load_petab_from_strings(
 
 
 def load_petab(yaml_path: str | Path) -> PEtabProblem:
-    """Load a PEtab v1 problem from a YAML manifest file on disk."""
+    """Load a PEtab v1 problem from a YAML specification file on disk."""
     path = Path(yaml_path)
     base_dir = path.parent
-    manifest_text = path.read_text(encoding="utf-8")
-    manifest = yaml.safe_load(manifest_text)
-    if not isinstance(manifest, dict):
-        raise PEtabError(f"Invalid PEtab YAML manifest: {path}")
+    yaml_text = path.read_text(encoding="utf-8")
+    yaml_spec = yaml.safe_load(yaml_text)
+    if not isinstance(yaml_spec, dict):
+        raise PEtabError(f"Invalid PEtab YAML specification: {path}")
 
-    files: dict[str, str] = {path.name: manifest_text}
+    files: dict[str, str] = {path.name: yaml_text}
     refs: list[str] = []
-    if manifest.get("parameter_file"):
-        refs.append(str(manifest["parameter_file"]))
-    for sub in manifest.get("problems") or []:
+    if yaml_spec.get("parameter_file"):
+        refs.append(str(yaml_spec["parameter_file"]))
+    for sub in yaml_spec.get("problems") or []:
         for key in (
             "condition_files",
             "measurement_files",
@@ -448,30 +451,49 @@ def load_petab(yaml_path: str | Path) -> PEtabProblem:
 def _apply_param_overrides(
     model: Any,
     param_values: Mapping[str, float],
+    strict_keys: set[str] | None = None,
 ) -> None:
     known = {p.name for p in model.parameters}
     for name, val in param_values.items():
+        fval = float(val)
+        if math.isnan(fval):
+            continue
         if name in known:
-            model.set_parameter(name, float(val))
+            model.set_parameter(name, fval)
+        elif strict_keys and name in strict_keys:
+            raise PEtabUnsupportedError(
+                f"Condition override '{name}' is not a BNGL parameter (species-level "
+                "condition overrides are not yet supported)"
+            )
 
 
 def _resolve_condition_params(
     base_params: Mapping[str, float],
     condition: PEtabCondition | None,
-) -> dict[str, float]:
+) -> tuple[dict[str, float], set[str]]:
     resolved = dict(base_params)
+    overridden_keys: set[str] = set()
     if condition is None:
-        return resolved
+        return resolved, overridden_keys
     for k, v in condition.overrides.items():
         if isinstance(v, (int, float)):
-            resolved[k] = float(v)
+            fval = float(v)
+            if math.isnan(fval):
+                # PEtab v1: NaN in conditions table means retain model/pre-equilibrated value
+                resolved.pop(k, None)
+                continue
+            resolved[k] = fval
+            overridden_keys.add(k)
+        elif isinstance(v, str) and v.lower() == "nan":
+            resolved.pop(k, None)
         elif isinstance(v, str) and v in resolved:
             resolved[k] = float(resolved[v])
+            overridden_keys.add(k)
         else:
             raise PEtabError(
                 f"Cannot resolve condition override '{k}={v}' in condition '{condition.condition_id}'"
             )
-    return resolved
+    return resolved, overridden_keys
 
 
 def evaluate_nll(
@@ -488,6 +510,13 @@ def evaluate_nll(
     base_params: dict[str, float] = {}
     scale_by_id: dict[str, str] = {}
     for p in problem.parameters:
+        if p.prior_type and p.prior_type.lower() not in {
+            "uniform",
+            "parameterscaleuniform",
+        }:
+            raise PEtabUnsupportedError(
+                f"Unsupported non-uniform objectivePriorType '{p.prior_type}' for parameter '{p.parameter_id}'"
+            )
         base_params[p.parameter_id] = float(p.nominal_value)
         scale_by_id[p.parameter_id] = p.parameter_scale
 
@@ -515,8 +544,14 @@ def evaluate_nll(
         if pre_id and pre_id not in problem.conditions:
             raise PEtabError(f"Unknown preequilibrationConditionId '{pre_id}'")
 
-        sim_params = _resolve_condition_params(base_params, problem.conditions[sim_id])
+        sim_params, sim_override_keys = _resolve_condition_params(
+            base_params, problem.conditions[sim_id]
+        )
         unique_times = sorted({m.time for m in meas_list})
+        if unique_times and unique_times[0] < 0.0:
+            raise PEtabError(
+                f"Negative measurement time {unique_times[0]} is not supported"
+            )
         t_max = max(unique_times) if unique_times else 0.0
 
         # Parse fresh model and generate network for this condition pair
@@ -525,10 +560,10 @@ def evaluate_nll(
         t_offset = 0.0
         continue_sim = False
         if pre_id:
-            pre_params = _resolve_condition_params(
+            pre_params, pre_override_keys = _resolve_condition_params(
                 base_params, problem.conditions[pre_id]
             )
-            _apply_param_overrides(model, pre_params)
+            _apply_param_overrides(model, pre_params, pre_override_keys)
             net = _cpp.generate_network(model)
             pre_res = _cpp.simulate_ode(
                 model,
@@ -545,9 +580,9 @@ def evaluate_nll(
             continue_sim = True
 
             # Apply simulation condition parameters on the same network/session
-            _apply_param_overrides(model, sim_params)
+            _apply_param_overrides(model, sim_params, sim_override_keys)
         else:
-            _apply_param_overrides(model, sim_params)
+            _apply_param_overrides(model, sim_params, sim_override_keys)
             net = _cpp.generate_network(model)
 
         sample_times = [t_offset] + [t_offset + t for t in unique_times if t > 0.0]
@@ -594,7 +629,9 @@ def evaluate_nll(
                 env[f"noiseParameter{idx}_{obs_def.observable_id}"] = val
 
             sim_val = _safe_eval_expr(obs_def.observable_formula, env)
-            sigma = _safe_eval_expr(obs_def.noise_formula, env)
+            noise_env = dict(env)
+            noise_env[obs_def.observable_id] = sim_val
+            sigma = _safe_eval_expr(obs_def.noise_formula, noise_env)
             pt_nll, pt_res = _compute_point_nll(
                 sim_val,
                 m.measurement,
