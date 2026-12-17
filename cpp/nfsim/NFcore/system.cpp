@@ -1002,7 +1002,7 @@ void System::prepareForSimulation()
   	allComplexes.resetComplexIter();
   	while(  (complex = allComplexes.nextComplex()) )
   	{
-  		if( complex->isAlive() )
+  		if( complex->isAlive() && !complex->isSequestered() )
   		{
   			for(obsIter = speciesObservables.begin(); obsIter != speciesObservables.end(); obsIter++)
   			{
@@ -2055,6 +2055,9 @@ bool System::advanceTimeTables(double tStop)
 					if (hasExpressionDelays_) {
 						advanceDelayHistoryTo(current_time);
 					}
+					if (stateChanged) {
+						refreshFilteredNonlinearReactions();
+					}
 					recompute_A_tot();
 				}
 				continue;
@@ -2077,8 +2080,18 @@ bool System::advanceTimeTables(double tStop)
 				pendingEventValid = true;
 			} else if (nextBreak <= tStop && nextBreak < inf) {
 				current_time = nextBreak;
+				bool stateChanged = false;
+				if (hasDelayedRules_) {
+					stateChanged = processPendingCompletionsAt(current_time);
+				}
+				if (stateChanged && hasExpressionDelays_) {
+					recordDelayHistoryIfChanged(current_time);
+				}
 				if (hasExpressionDelays_) {
 					advanceDelayHistoryTo(current_time);
+				}
+				if (stateChanged) {
+					refreshFilteredNonlinearReactions();
 				}
 				recompute_A_tot();
 				continue;
@@ -2090,8 +2103,18 @@ bool System::advanceTimeTables(double tStop)
 		if (pendingEventTime >= nextBreak && nextBreak <= tStop) {
 			current_time = nextBreak;
 			invalidatePendingEvent();
+			bool stateChanged = false;
+			if (hasDelayedRules_) {
+				stateChanged = processPendingCompletionsAt(current_time);
+			}
+			if (stateChanged && hasExpressionDelays_) {
+				recordDelayHistoryIfChanged(current_time);
+			}
 			if (hasExpressionDelays_) {
 				advanceDelayHistoryTo(current_time);
+			}
+			if (stateChanged) {
+				refreshFilteredNonlinearReactions();
 			}
 			recompute_A_tot();
 			continue;
@@ -2853,7 +2876,7 @@ void System::recalculateAllObservables() {
 	Complex * complex;
 	allComplexes.resetComplexIter();
 	while ((complex = allComplexes.nextComplex())) {
-		if (complex->isAlive()) {
+		if (complex->isAlive() && !complex->isSequestered()) {
 			for (auto obsIter = speciesObservables.begin(); obsIter != speciesObservables.end(); ++obsIter) {
 				match = (*obsIter)->isObservable(complex);
 				for (int k = 0; k < match; k++) (*obsIter)->straightAdd();
@@ -2994,7 +3017,7 @@ void System::outputAllObservableCounts(double cSampleTime, int eventCounter)
 	  	allComplexes.resetComplexIter();
 	  	while(  (complex = allComplexes.nextComplex()) )
 	  	{
-	  		if( complex->isAlive() )
+	  		if( complex->isAlive() && !complex->isSequestered() )
 	  		{
 	  			for(obsIter = speciesObservables.begin(); obsIter != speciesObservables.end(); obsIter++)
 	  			{
@@ -4087,7 +4110,7 @@ void System::validateConstantDelaysOnContinuation(const std::map<std::string, do
             if (rxn == nullptr || !rxn->hasDelay()) continue;
             const auto& expr = rxn->getDelayExpr();
             if (expr.kind == bng::compile::ResolvedExpressionKind::Unresolved) continue;
-            const double newDelay = evalWithParams(expr);
+            const double newDelay = evalWithParams(expr, rxn->getDelayHelperFunctions());
             const double oldDelay = rxn->getDelayDuration();
             if (!std::isfinite(newDelay) ||
                 std::abs(newDelay - oldDelay) > 1e-12 * std::max(1.0, std::abs(oldDelay))) {

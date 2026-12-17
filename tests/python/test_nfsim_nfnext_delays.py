@@ -1,26 +1,5 @@
-"""Rigorous TDD test suite for expression delays (delay(expr, tau)) and
-delayed reaction completions (delay=tau) in NFsim and NFnext.
-
-Covers:
-1. Expression delays (`delay(expr, tau)`):
-   - Exact pre-history clamping & knot-interrupted CTMC ensemble parity vs DDE/SSA
-   - Multiple distinct lags and compound delay expressions
-   - Zero-delay (`tau=0`) equivalence
-   - Direct rate-law and function-wrapped `delay(...)` calls
-   - Determinism under fixed seed
-   - Continuation (`continue_simulation=True`) preserving history across legs
-   - `reset_simulation()` restoring clean initial history
-   - Fail-closed guards for state-dependent `tau`, negative `tau`, and local-function delays
-2. Delayed reaction completions (`delay=tau`):
-   - Synthesis (`0 -> P`) delay horizon & exact Poisson law
-   - Consuming degradation (`R -> 0`) immediate removal & exact Binomial law
-   - Consuming unimolecular (`A -> B`) delay horizon, in-flight sequestering, conservation, & Binomial law
-   - Consuming bimolecular dimerization (`A + B -> A.B`) vs native DDE/SSA
-   - `NonConsuming` product-only synthesis (`A -> A + B NonConsuming`) & exact Poisson law
-   - Network-free spectator-site & complex-bond preservation across `[t, t + tau]`
-   - Determinism, continuation with in-flight completions, reset cancellation, and changed-delay guard
-   - Fail-closed guards for state-dependent `tau`, negative `tau`, and reactant-mutating `NonConsuming`
-3. Combined `delay(expr, tau)` + `delay=tau` model parity vs native DDE.
+"""Rigorous TDD & adversarial test suite for expression delays (delay(expr, tau))
+in NFsim (nfcore). Extended in PR 2 (delayed reaction completions) and PR 3 (NFnext parity).
 """
 
 from __future__ import annotations
@@ -38,11 +17,6 @@ BACKENDS = ("nfcore",)
 
 def _load(bngl: str) -> BioNetGenModel:
     return BioNetGenModel(cpp.parse_string(bngl))
-
-
-# =============================================================================
-# Phase 1: Expression Delays — delay(expr, tau)
-# =============================================================================
 
 
 EXPR_DELAY_LINEAR = """
@@ -82,9 +56,9 @@ def test_expr_delay_linear_ensemble_matches_dde_and_ssa(method: str) -> None:
         method="ode", t_end=2.0, n_steps=4, rtol=1e-9, atol=1e-12
     )
     ssa_samples = [
-        _load(EXPR_DELAY_LINEAR).simulate(
-            method="ssa", t_end=2.0, n_steps=4, seed=2000 + i
-        ).observables["B_obs"]
+        _load(EXPR_DELAY_LINEAR)
+        .simulate(method="ssa", t_end=2.0, n_steps=4, seed=2000 + i)
+        .observables["B_obs"]
         for i in range(150)
     ]
     ssa_mean = np.mean(ssa_samples, axis=0)
@@ -103,7 +77,6 @@ def test_expr_delay_linear_ensemble_matches_dde_and_ssa(method: str) -> None:
     b_mean = np.mean(b_samples, axis=0)
     b_se = np.std(b_samples, axis=0, ddof=1) / np.sqrt(n_runs)
 
-    # Exact pre-history at t=0.5: delay(A_obs, 0.5) == 100 on [0, 0.5], E[B(0.5)] == 50.
     assert abs(b_mean[1] - 50.0) <= max(4.0 * b_se[1], 2.5)
     np.testing.assert_allclose(a_mean, ode.observables["A_obs"], atol=3.5, rtol=0.06)
     np.testing.assert_allclose(b_mean, ode.observables["B_obs"], atol=4.0, rtol=0.06)
@@ -144,9 +117,9 @@ end model
     )
     n_runs = 160
     b_samples = [
-        _load(bngl).simulate(
-            method=method, t_end=1.5, n_steps=6, seed=4000 + i
-        ).observables["B_obs"]
+        _load(bngl)
+        .simulate(method=method, t_end=1.5, n_steps=6, seed=4000 + i)
+        .observables["B_obs"]
         for i in range(n_runs)
     ]
     b_mean = np.mean(b_samples, axis=0)
@@ -185,9 +158,9 @@ end model
     )
     n_runs = 150
     b_samples = [
-        _load(bngl).simulate(
-            method=method, t_end=1.5, n_steps=3, seed=4500 + i
-        ).observables["B_obs"]
+        _load(bngl)
+        .simulate(method=method, t_end=1.5, n_steps=3, seed=4500 + i)
+        .observables["B_obs"]
         for i in range(n_runs)
     ]
     b_mean = np.mean(b_samples, axis=0)
@@ -206,9 +179,6 @@ def test_expr_delay_determinism_continuation_and_reset(method: str) -> None:
     np.testing.assert_array_equal(r1.observables["A_obs"], r2.observables["A_obs"])
     np.testing.assert_array_equal(r1.observables["B_obs"], r2.observables["B_obs"])
 
-    # Sharp step model: A drops to ~0 immediately (rate 100), B produced at
-    # rate 1.0 * delay(A_obs, 1.0). On [0, 1.0], delay(A_obs, 1.0) == 100 so
-    # B grows by ~50 on [0, 0.5] and another ~50 on [0.5, 1.0], then stops.
     step_bngl = """
 begin model
 begin parameters
@@ -250,11 +220,9 @@ end model
         b_leg1.append(leg1.observables["B_obs"][-1])
         b_leg2.append(leg2.observables["B_obs"][-1])
 
-    # Leg 1 mean ~ 50; leg 2 must continue growing to ~ 100 (proving history survived).
     assert 40.0 < float(np.mean(b_leg1)) < 60.0
     assert 85.0 < float(np.mean(b_leg2)) < 115.0
 
-    # Reset restores clean initial state.
     m = _load(EXPR_DELAY_LINEAR)
     m.simulate(method=method, t_end=1.0, n_steps=2, seed=777)
     m.reset_simulation()
@@ -325,6 +293,167 @@ end model
         _load(local_func_delay).simulate(method=method, t_end=1.0, n_steps=2, seed=1)
 
 
+@pytest.mark.parametrize("method", BACKENDS)
+def test_adversarial_species_observable_and_nonlinear_if_delay_expr(
+    method: str,
+) -> None:
+    """Species observable and discontinuous if() inside delay(expr, tau) match native DDE."""
+    bngl = """
+begin model
+begin parameters
+  k1 2.0
+  k2 40.0
+  tau 0.4
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 100
+  B() 0
+end seed species
+begin observables
+  Species A_sp A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() -> 0 k1
+  0 -> B() k2 * delay(if(A_sp > 50, 1, 0), tau)
+end reaction rules
+end model
+"""
+    ode = _load(bngl).simulate(method="ode", t_end=1.5, n_steps=5)
+    n_runs = 120
+    b_samples = [
+        _load(bngl)
+        .simulate(method=method, t_end=1.5, n_steps=5, seed=9500 + i)
+        .observables["B_obs"]
+        for i in range(n_runs)
+    ]
+    np.testing.assert_allclose(
+        np.mean(b_samples, axis=0), ode.observables["B_obs"], atol=4.5, rtol=0.10
+    )
+
+
+@pytest.mark.parametrize("method", BACKENDS)
+def test_delay_time_inside_expression_fails_closed(method: str) -> None:
+    """time inside delay(expr, tau) fails closed consistently across NF backends."""
+    bngl = """
+begin model
+begin parameters
+  tau 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  0 -> A() delay(time + 1.0, tau)
+end reaction rules
+end model
+"""
+    with pytest.raises(RuntimeError):
+        _load(bngl).simulate(method=method, t_end=1.0, n_steps=2, seed=1)
+
+
+@pytest.mark.parametrize("method", BACKENDS)
+def test_delay_continuation_updates_inner_param_and_allows_helper_tau(
+    method: str,
+) -> None:
+    """Continuation refreshes inner delay parameters and allows constant helper functions in tau."""
+    bngl = """
+begin model
+begin parameters
+  k_inner 0.0
+  tau 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin functions
+  tau_fn() = tau
+  prod_rate() = delay(k_inner * A_obs, tau_fn())
+end functions
+begin reaction rules
+  0 -> B() prod_rate()
+end reaction rules
+end model
+"""
+    m = _load(bngl)
+    r1 = m.simulate(method=method, t_end=1.0, n_steps=2, seed=42)
+    assert r1.observables["B_obs"][-1] == 0.0
+    m.set_parameter("k_inner", 5.0)
+    r2 = m.simulate(
+        method=method,
+        t_start=1.0,
+        t_end=2.0,
+        n_steps=2,
+        seed=43,
+        continue_simulation=True,
+    )
+    assert r2.observables["B_obs"][-1] > 0.0
+
+
+@pytest.mark.parametrize("method", BACKENDS)
+def test_delay_knot_fires_on_piecewise_constant_tfun_segment(
+    method: str, tmp_path
+) -> None:
+    """Expression delay knots are honored during panelCap == inf piecewise-constant tfun segments."""
+    tbl = tmp_path / "step_drive.tfun"
+    tbl.write_text("# t v\n0.0 1.0\n5.0 1.0\n", encoding="utf-8")
+    bngl = f"""
+begin model
+begin parameters
+  k_deg 100.0
+  k_prod 50.0
+  tau 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 20
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin functions
+  drive() = tfun("{tbl}", time, method=>"step")
+  b_rate() = k_prod * drive() * delay(if(A_obs < 1, 1, 0), tau)
+end functions
+begin reaction rules
+  A() -> 0 k_deg
+  0 -> B() b_rate()
+end reaction rules
+end model
+"""
+    model_file = tmp_path / "step_delay.bngl"
+    model_file.write_text(bngl, encoding="utf-8")
+    res = bionetgen.load(str(model_file)).simulate(
+        method=method, t_end=2.0, n_steps=4, seed=77
+    )
+    assert res.observables["A_obs"][-1] == 0.0
+    assert res.observables["B_obs"][-1] > 0.0
+
+
 # =============================================================================
 # Phase 2: Delayed Reaction Completion — delay=tau
 # =============================================================================
@@ -356,9 +485,7 @@ end model
     n_runs = 200
     samples = []
     for i in range(n_runs):
-        res = _load(bngl).simulate(
-            method=method, t_end=1.0, n_steps=4, seed=6000 + i
-        )
+        res = _load(bngl).simulate(method=method, t_end=1.0, n_steps=4, seed=6000 + i)
         # t = [0.0, 0.25, 0.5, 0.75, 1.0] -> at t=0.0, 0.25 strictly zero
         assert res.observables["B_obs"][0] == 0.0
         assert res.observables["B_obs"][1] == 0.0
@@ -396,9 +523,9 @@ end model
 """
     n_runs = 150
     samples = [
-        _load(bngl).simulate(
-            method=method, t_end=1.0, n_steps=4, seed=6500 + i
-        ).observables["A_obs"]
+        _load(bngl)
+        .simulate(method=method, t_end=1.0, n_steps=4, seed=6500 + i)
+        .observables["A_obs"]
         for i in range(n_runs)
     ]
     t = np.linspace(0.0, 1.0, 5)
@@ -436,9 +563,7 @@ end model
     a_samples = []
     b_samples = []
     for i in range(n_runs):
-        res = _load(bngl).simulate(
-            method=method, t_end=1.0, n_steps=5, seed=7000 + i
-        )
+        res = _load(bngl).simulate(method=method, t_end=1.0, n_steps=5, seed=7000 + i)
         # t = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
         assert res.observables["B_obs"][0] == 0.0
         assert res.observables["B_obs"][1] == 0.0
@@ -451,8 +576,12 @@ end model
     t = np.linspace(0.0, 1.0, 6)
     expected_a = 80.0 * np.exp(-t)
     expected_b = np.where(t > 0.5, 80.0 * (1.0 - np.exp(-(t - 0.5))), 0.0)
-    np.testing.assert_allclose(np.mean(a_samples, axis=0), expected_a, atol=2.5, rtol=0.06)
-    np.testing.assert_allclose(np.mean(b_samples, axis=0), expected_b, atol=2.5, rtol=0.06)
+    np.testing.assert_allclose(
+        np.mean(a_samples, axis=0), expected_a, atol=2.5, rtol=0.06
+    )
+    np.testing.assert_allclose(
+        np.mean(b_samples, axis=0), expected_b, atol=2.5, rtol=0.06
+    )
 
     # Late-time conservation check: with fast rate k=50, all 80 molecules finish by t=2.0
     fast_bngl = bngl.replace("k 1.0", "k 50.0")
@@ -493,9 +622,7 @@ end model
     ssa_a = []
     ssa_ab = []
     for i in range(160):
-        res = _load(bngl).simulate(
-            method="ssa", t_end=1.2, n_steps=6, seed=7100 + i
-        )
+        res = _load(bngl).simulate(method="ssa", t_end=1.2, n_steps=6, seed=7100 + i)
         ssa_a.append(res.observables["A_free"])
         ssa_ab.append(res.observables["AB_dimer"])
     ssa_a_mean = np.mean(ssa_a, axis=0)
@@ -505,9 +632,7 @@ end model
     a_samples = []
     ab_samples = []
     for i in range(n_runs):
-        res = _load(bngl).simulate(
-            method=method, t_end=1.2, n_steps=6, seed=7500 + i
-        )
+        res = _load(bngl).simulate(method=method, t_end=1.2, n_steps=6, seed=7500 + i)
         # t = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2]
         assert res.observables["AB_dimer"][0] == 0.0
         assert res.observables["AB_dimer"][1] == 0.0
@@ -551,9 +676,7 @@ end model
     n_runs = 200
     b_samples = []
     for i in range(n_runs):
-        res = _load(bngl).simulate(
-            method=method, t_end=1.0, n_steps=5, seed=8000 + i
-        )
+        res = _load(bngl).simulate(method=method, t_end=1.0, n_steps=5, seed=8000 + i)
         # A is never consumed
         np.testing.assert_array_equal(res.observables["A_obs"], np.full(6, 10.0))
         # B == 0 for t < tau (t = 0.0, 0.2, 0.4)
@@ -615,7 +738,9 @@ end model
 
 
 @pytest.mark.parametrize("method", BACKENDS)
-def test_delayed_rule_determinism_continuation_reset_and_changed_tau(method: str) -> None:
+def test_delayed_rule_determinism_continuation_reset_and_changed_tau(
+    method: str,
+) -> None:
     """Determinism, continuation across in-flight completion, reset, and constant-tau guard."""
     bngl = """
 begin model
@@ -787,9 +912,7 @@ end model
     b_samples = []
     c_samples = []
     for i in range(n_runs):
-        res = _load(bngl).simulate(
-            method=method, t_end=1.5, n_steps=5, seed=9000 + i
-        )
+        res = _load(bngl).simulate(method=method, t_end=1.5, n_steps=5, seed=9000 + i)
         # B == 0 for t < 0.3, C == 0 for t < 0.3 + 0.4 = 0.7 (t=0.0, 0.3, 0.6)
         assert res.observables["C_obs"][0] == 0.0
         assert res.observables["C_obs"][1] == 0.0
@@ -811,7 +934,9 @@ end model
 
 
 @pytest.mark.parametrize("method", BACKENDS)
-def test_adversarial_zero_propensity_revival_by_completion_and_knot(method: str) -> None:
+def test_adversarial_zero_propensity_revival_by_completion_and_knot(
+    method: str,
+) -> None:
     """System hits a_tot == 0 twice and must be woken by both completion and delay knot.
 
     Timeline for A(0)=1, B(0)=0, C(0)=0:
@@ -867,7 +992,9 @@ end model
 
 
 @pytest.mark.parametrize("method", BACKENDS)
-def test_adversarial_competing_reaction_blocked_while_complex_sequestered(method: str) -> None:
+def test_adversarial_competing_reaction_blocked_while_complex_sequestered(
+    method: str,
+) -> None:
     """Competing immediate reaction on bystander C cannot fire while A.C is sequestered,
     and MUST fire once A.C unsequesters at t + tau."""
     bngl = """
@@ -952,7 +1079,9 @@ end model
 
 
 @pytest.mark.parametrize("method", BACKENDS)
-def test_adversarial_nonconsuming_catalyst_deleted_while_product_in_flight(method: str) -> None:
+def test_adversarial_nonconsuming_catalyst_deleted_while_product_in_flight(
+    method: str,
+) -> None:
     """NonConsuming synthesis A -> A + B delay=0.5 completes safely even after all A are deleted."""
     bngl = """
 begin model
@@ -1082,48 +1211,9 @@ end model
 
 
 @pytest.mark.parametrize("method", BACKENDS)
-def test_adversarial_species_observable_and_nonlinear_if_delay_expr(method: str) -> None:
-    """Species observable and discontinuous if() inside delay(expr, tau) match native DDE."""
-    bngl = """
-begin model
-begin parameters
-  k1 2.0
-  k2 40.0
-  tau 0.4
-end parameters
-begin molecule types
-  A()
-  B()
-end molecule types
-begin seed species
-  A() 100
-  B() 0
-end seed species
-begin observables
-  Species A_sp A()
-  Molecules B_obs B()
-end observables
-begin reaction rules
-  A() -> 0 k1
-  0 -> B() k2 * delay(if(A_sp > 50, 1, 0), tau)
-end reaction rules
-end model
-"""
-    ode = _load(bngl).simulate(method="ode", t_end=1.5, n_steps=5)
-    n_runs = 120
-    b_samples = [
-        _load(bngl).simulate(
-            method=method, t_end=1.5, n_steps=5, seed=9500 + i
-        ).observables["B_obs"]
-        for i in range(n_runs)
-    ]
-    np.testing.assert_allclose(
-        np.mean(b_samples, axis=0), ode.observables["B_obs"], atol=4.5, rtol=0.10
-    )
-
-
-@pytest.mark.parametrize("method", BACKENDS)
-def test_adversarial_non_delay_param_change_on_continuation_allowed(method: str) -> None:
+def test_adversarial_non_delay_param_change_on_continuation_allowed(
+    method: str,
+) -> None:
     """Changing a rate constant k (not tau) across continue_simulation=True succeeds
     and preserves in-flight completions."""
     bngl = """
@@ -1164,8 +1254,11 @@ end model
     )
     assert leg2.observables["B_obs"][-1] == 5.0
 
+
 @pytest.mark.parametrize("method", BACKENDS)
-def test_adversarial_delete_molecules_partial_degradation_sequesters_survivor(method: str) -> None:
+def test_adversarial_delete_molecules_partial_degradation_sequesters_survivor(
+    method: str,
+) -> None:
     """A() -> 0 k delay=tau DeleteMolecules on A(b!1).C(b!1) must sequester A.C until t+tau,
     NOT release free C(b) before t+tau!"""
     bngl = """
@@ -1232,7 +1325,9 @@ end reaction rules
 end model
 """
     ssa_dimers = [
-        _load(bngl).simulate(method="ssa", t_end=1.2, n_steps=6, seed=8100 + i).observables["AA_dimer"]
+        _load(bngl)
+        .simulate(method="ssa", t_end=1.2, n_steps=6, seed=8100 + i)
+        .observables["AA_dimer"]
         for i in range(120)
     ]
     nf_dimers = []
@@ -1288,41 +1383,51 @@ end model
 
 
 @pytest.mark.parametrize("method", BACKENDS)
-def test_delay_time_inside_expression_fails_closed(method: str) -> None:
-    """time inside delay(expr, tau) fails closed consistently across NF backends."""
+def test_delayed_rule_fixed_seed_species_replenished_on_initiation(
+    method: str,
+) -> None:
+    """$A() -> B() k delay=tau replenishes fixed species $A on initiation rather than stalling."""
     bngl = """
 begin model
 begin parameters
+  k 20.0
   tau 0.5
 end parameters
 begin molecule types
   A()
+  B()
 end molecule types
 begin seed species
-  A() 0
+  $A() 1
+  B() 0
 end seed species
 begin observables
   Molecules A_obs A()
+  Molecules B_obs B()
 end observables
 begin reaction rules
-  0 -> A() delay(time + 1.0, tau)
+  A() -> B() k delay=tau
 end reaction rules
 end model
 """
-    with pytest.raises(RuntimeError):
-        _load(bngl).simulate(method=method, t_end=1.0, n_steps=2, seed=1)
+    res = _load(bngl).simulate(method=method, t_end=2.0, n_steps=4, seed=101)
+    assert np.all(res.observables["A_obs"] == 1.0)
+    assert res.observables["B_obs"][0] == 0.0
+    assert res.observables["B_obs"][-1] > 5.0
 
 
 @pytest.mark.parametrize("method", BACKENDS)
-def test_delay_continuation_updates_inner_param_and_allows_helper_tau(
-    method: str,
+def test_delayed_rule_with_piecewise_constant_tfun_completes(
+    method: str, tmp_path
 ) -> None:
-    """Continuation refreshes inner delay parameters and allows constant helper functions in tau."""
-    bngl = """
+    """Delayed reaction completions fire cleanly during panelCap == inf piecewise-constant tfun segments."""
+    tbl = tmp_path / "const_drive.tfun"
+    tbl.write_text("# t v\n0.0 1.0\n5.0 1.0\n", encoding="utf-8")
+    bngl = f"""
 begin model
 begin parameters
-  k_inner 0.0
-  tau 0.5
+  k 100.0
+  tau 0.4
 end parameters
 begin molecule types
   A()
@@ -1337,69 +1442,52 @@ begin observables
   Molecules B_obs B()
 end observables
 begin functions
-  tau_fn() = tau
-  prod_rate() = delay(k_inner * A_obs, tau_fn())
+  drive() = k * tfun("{tbl}", time, method=>"step")
 end functions
 begin reaction rules
-  0 -> B() prod_rate()
+  A() -> B() drive() delay=tau
 end reaction rules
 end model
 """
-    m = _load(bngl)
-    r1 = m.simulate(method=method, t_end=1.0, n_steps=2, seed=42)
-    assert r1.observables["B_obs"][-1] == 0.0
-    m.set_parameter("k_inner", 5.0)
-    r2 = m.simulate(
-        method=method,
-        t_start=1.0,
-        t_end=2.0,
-        n_steps=2,
-        seed=43,
-        continue_simulation=True,
+    model_file = tmp_path / "delayed_step_tfun.bngl"
+    model_file.write_text(bngl, encoding="utf-8")
+    res = bionetgen.load(str(model_file)).simulate(
+        method=method, t_end=2.0, n_steps=4, seed=202
     )
-    assert r2.observables["B_obs"][-1] > 0.0
+    assert res.observables["A_obs"][-1] == 0.0
+    assert res.observables["B_obs"][-1] == 10.0
 
 
 @pytest.mark.parametrize("method", BACKENDS)
-def test_delay_knot_fires_on_piecewise_constant_tfun_segment(
-    method: str, tmp_path
-) -> None:
-    """Expression delay knots are honored during panelCap == inf piecewise-constant tfun segments."""
-    tbl = tmp_path / "step_drive.tfun"
-    tbl.write_text("# t v\n0.0 1.0\n5.0 1.0\n", encoding="utf-8")
-    bngl = f"""
+def test_delayed_rule_involving_population_species_fails_closed(method: str) -> None:
+    """Delayed reaction rules involving population species fail closed."""
+    bngl = """
 begin model
 begin parameters
-  k_deg 100.0
-  k_prod 50.0
+  k 2.0
   tau 0.5
 end parameters
 begin molecule types
   A()
   B()
+  population P()
 end molecule types
 begin seed species
-  A() 20
+  A() 10
   B() 0
+  P() 10
 end seed species
 begin observables
-  Molecules A_obs A()
+  Molecules P_obs P()
   Molecules B_obs B()
 end observables
-begin functions
-  drive() = tfun("{tbl}", time, method=>"step")
-  b_rate() = k_prod * drive() * delay(if(A_obs < 1, 1, 0), tau)
-end functions
+begin population maps
+  A() -> P() lumping_A
+end population maps
 begin reaction rules
-  A() -> 0 k_deg
-  0 -> B() b_rate()
+  P() -> B() k delay=tau
 end reaction rules
 end model
 """
-    model_file = tmp_path / "step_delay.bngl"
-    model_file.write_text(bngl, encoding="utf-8")
-    res = bionetgen.load(str(model_file)).simulate(
-        method=method, t_end=2.0, n_steps=4, seed=77
-    )
-    assert res.observables["A_obs"][-1] == 0.0
-    assert res.observables["B_obs"][-1] > 0.0
+    with pytest.raises(RuntimeError):
+        _load(bngl).simulate(method=method, t_end=1.0, n_steps=2, seed=303)

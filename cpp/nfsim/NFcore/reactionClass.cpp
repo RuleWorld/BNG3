@@ -1116,6 +1116,7 @@ string ReactionClass::fire(double random_A_number, bool track) {
 			mol->getMoleculeType()->removeFromRxns(mol);
 			mol->setSequestered(true);
 		}
+		this->system->replenishFixedSpeciesInFiring();
 		if (this->onTheFlyObservables) {
 			this->system->endDeferredFiringPropensityUpdates();
 		}
@@ -1630,6 +1631,36 @@ void ReactionClass::completeDelayed(System::PendingDelayedReaction& entry) {
 	list<Molecule *> *productNodePool = productNodeReuseEnabled()
 		? &system->getRecycledProductNodes() : 0;
 
+	auto refreshTypeIILocalFunctions = [this]() {
+		if (!typeII_products.empty() && system->isUsingComplex()) {
+			for (typeII_iter = typeII_products.begin(); typeII_iter != typeII_products.end(); ++typeII_iter) {
+				MoleculeType* mt = *typeII_iter;
+				for (int i = 0; i < mt->getNumOfTypeIIFunctions(); ++i) {
+					for (complexIter = productComplexes.begin(); complexIter != productComplexes.end(); ++complexIter) {
+						mt->getTypeIILocalFunction(i)->evaluateOn(*complexIter);
+					}
+				}
+			}
+		} else if (!typeII_products.empty()) {
+			std::unordered_set<Molecule*> allMols;
+			for (molIter = products.begin(); molIter != products.end(); ++molIter) {
+				Molecule* mol = *molIter;
+				if (!allMols.insert(mol).second) continue;
+				list<Molecule*> connectedMols;
+				mol->traverseBondedNeighborhood(connectedMols, ReactionClass::NO_LIMIT);
+				for (auto cm = connectedMols.begin(); cm != connectedMols.end(); ++cm) {
+					allMols.insert(*cm);
+				}
+				for (typeII_iter = typeII_products.begin(); typeII_iter != typeII_products.end(); ++typeII_iter) {
+					MoleculeType* mt = *typeII_iter;
+					for (int i = 0; i < mt->getNumOfTypeIIFunctions(); ++i) {
+						mt->getTypeIILocalFunction(i)->evaluateOn(mol, LocalFunction::SPECIES);
+					}
+				}
+			}
+		}
+	};
+
 	if (entry.kind == System::DelayedRxnKind::Synthesis ||
 	    entry.kind == System::DelayedRxnKind::NonConsumingSynthesis) {
 		if (this->onTheFlyObservables) {
@@ -1667,10 +1698,16 @@ void ReactionClass::completeDelayed(System::PendingDelayedReaction& entry) {
 				}
 			}
 		}
+		typeII_products.clear();
+		std::unordered_set<MoleculeType*> typeIIProductSet;
 		for (auto molIter = products.begin(); molIter != products.end(); ++molIter) {
 			Molecule* mol = *molIter;
+			MoleculeType* mt = mol->getMoleculeType();
+			if (mt->getNumOfTypeIIFunctions() > 0 && typeIIProductSet.insert(mt).second) {
+				typeII_products.push_back(mt);
+			}
 			if (mol->isAlive()) {
-				mol->getMoleculeType()->updateRxnMembership(mol);
+				mt->updateRxnMembership(mol);
 			}
 		}
 		this->system->endMembershipMutationCapture();
@@ -1681,6 +1718,7 @@ void ReactionClass::completeDelayed(System::PendingDelayedReaction& entry) {
 		if (this->system->getComplexTopologyGeneration() != topoGenBefore) {
 			this->system->updateComplexCountDependentReactions();
 		}
+		refreshTypeIILocalFunctions();
 		this->system->refreshDirtyGlobalLocalFunctions();
 		products.clear();
 		productComplexes.clear();
@@ -1733,10 +1771,16 @@ void ReactionClass::completeDelayed(System::PendingDelayedReaction& entry) {
 			}
 		}
 	}
+	typeII_products.clear();
+	std::unordered_set<MoleculeType*> typeIIProductSet;
 	for (auto molIter = products.begin(); molIter != products.end(); ++molIter) {
 		Molecule* mol = *molIter;
+		MoleculeType* mt = mol->getMoleculeType();
+		if (mt->getNumOfTypeIIFunctions() > 0 && typeIIProductSet.insert(mt).second) {
+			typeII_products.push_back(mt);
+		}
 		if (mol->isAlive()) {
-			mol->getMoleculeType()->updateRxnMembership(mol);
+			mt->updateRxnMembership(mol);
 		}
 	}
 	this->system->endMembershipMutationCapture();
@@ -1747,8 +1791,12 @@ void ReactionClass::completeDelayed(System::PendingDelayedReaction& entry) {
 	if (this->system->getComplexTopologyGeneration() != topoGenBefore) {
 		this->system->updateComplexCountDependentReactions();
 	}
+	refreshTypeIILocalFunctions();
 	this->system->refreshDirtyGlobalLocalFunctions();
 
+	for (unsigned int k = 0; k < n_reactants && k < entry.clonedMappingSets.size(); ++k) {
+		this->mappingSet[k] = nullptr;
+	}
 	for (MappingSet* ms : entry.clonedMappingSets) {
 		delete ms;
 	}

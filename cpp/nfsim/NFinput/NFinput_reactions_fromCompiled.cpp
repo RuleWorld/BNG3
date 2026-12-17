@@ -4795,13 +4795,30 @@ bool lowerDirection(const CompiledModel& model,
 
     if (rule.resolvedDelayExpression().has_value()) {
         double delayVal = 0.0;
+        std::unordered_map<std::string, bng::compile::ResolvedExpression> delayHelperFuncs;
         if (!NFinput::evaluateConstantNonNegativeDelay(
-                model, *rule.resolvedDelayExpression(), delayVal, diagnostic)) {
+                model, *rule.resolvedDelayExpression(), delayVal, diagnostic, &delayHelperFuncs)) {
             semanticRejection = true;
             delete reaction;
             return false;
         }
         if (delayVal > 0.0) {
+            auto hasPopulationPattern = [&](const std::vector<CompiledPattern>& patterns) {
+                for (const auto& pat : patterns) {
+                    for (const auto& mol : pat.molecules()) {
+                        const auto* mt = model.moleculeType(mol.typeId);
+                        if (mt != nullptr && mt->population) return true;
+                    }
+                }
+                return false;
+            };
+            if (hasPopulationPattern(direction.reactantPatterns) ||
+                hasPopulationPattern(direction.productPatterns)) {
+                diagnostic = "NFsim does not support delayed reactions (delay=tau) involving population species";
+                semanticRejection = true;
+                delete reaction;
+                return false;
+            }
             NFcore::System::DelayedRxnKind kind = NFcore::System::DelayedRxnKind::None;
             if (rule.isNonConsuming()) {
                 if (transformations->hasReactantMutations()) {
@@ -4819,7 +4836,8 @@ bool lowerDirection(const CompiledModel& model,
                 kind = NFcore::System::DelayedRxnKind::ConsumingTransform;
                 system.setUsingComplex(true);
             }
-            reaction->setDelay(delayVal, kind, *rule.resolvedDelayExpression());
+            reaction->setDelay(
+                delayVal, kind, *rule.resolvedDelayExpression(), std::move(delayHelperFuncs));
             system.setHasDelayedRules(true);
         }
     }

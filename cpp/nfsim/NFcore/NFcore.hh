@@ -2913,16 +2913,23 @@ namespace NFcore
 			void setMatchOnce(unsigned int reactantIndex, bool val) {
 				if (reactantIndex < n_reactants) matchOncePerReactant[reactantIndex] = val;
 			}
-			void setDelay(double duration, System::DelayedRxnKind kind,
-			              bng::compile::ResolvedExpression delayExpr) {
+			void setDelay(
+			    double duration,
+			    System::DelayedRxnKind kind,
+			    bng::compile::ResolvedExpression delayExpr,
+			    std::unordered_map<std::string, bng::compile::ResolvedExpression> helperFuncs = {}) {
 				delayDuration_ = duration;
 				delayKind_ = kind;
 				delayExpr_ = std::move(delayExpr);
+				delayHelperFunctions_ = std::move(helperFuncs);
 			}
 			bool hasDelay() const noexcept { return delayKind_ != System::DelayedRxnKind::None; }
 			double getDelayDuration() const noexcept { return delayDuration_; }
 			System::DelayedRxnKind getDelayKind() const noexcept { return delayKind_; }
 			const bng::compile::ResolvedExpression& getDelayExpr() const noexcept { return delayExpr_; }
+			const std::unordered_map<std::string, bng::compile::ResolvedExpression>& getDelayHelperFunctions() const noexcept {
+				return delayHelperFunctions_;
+			}
 			void completeDelayed(System::PendingDelayedReaction& entry);
 			bool getMatchOnce(unsigned int reactantIndex) const {
 				return (reactantIndex < n_reactants) ? matchOncePerReactant[reactantIndex] : false;
@@ -3004,6 +3011,7 @@ namespace NFcore
 			double delayDuration_ = 0.0;
 			System::DelayedRxnKind delayKind_ = System::DelayedRxnKind::None;
 			bng::compile::ResolvedExpression delayExpr_;
+			std::unordered_map<std::string, bng::compile::ResolvedExpression> delayHelperFunctions_;
 
 
 			// Use by Arvind Rasi Subramaniam to speed up simulations
@@ -3252,6 +3260,10 @@ namespace NFcore
 
 
 			bool isAlive();
+			bool isSequestered() const {
+				return !complexMembers.empty() && complexMembers.front() != nullptr &&
+				       complexMembers.front()->isSequestered();
+			};
 			int getComplexID() const { return ID_complex; };
 			int getComplexSize() const {return complexMembers.size();};
 			int getMoleculeCountOfType(MoleculeType *m);
