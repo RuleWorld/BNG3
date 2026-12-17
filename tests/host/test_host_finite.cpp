@@ -320,4 +320,12 @@ TEST_CASE("session_validate emits AST-backed mass-balance and static model diagn
     REQUIRE(clean.json.find("\"valid\":true") != std::string::npos);
     REQUIRE(clean.json.find("\"MASS_BALANCE_IMBALANCE\"") == std::string::npos);
     REQUIRE(clean.json.find("\"MISSING_OBSERVABLES\"") == std::string::npos);
+
+    // Reference to undeclared compartment even when no begin compartments block exists
+    auto badComp = client.call(R"({
+        "op": "session_validate",
+        "bngl_source": "begin model\nbegin parameters\n  k 0.1\nend parameters\nbegin molecule types\n  A()\nend molecule types\nbegin seed species\n  @GHOST:A() 10\nend seed species\nbegin observables\n  Molecules A_obs A()\nend observables\nbegin reaction rules\n  R1: @GHOST:A() -> 0 k\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(badComp.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(badComp.json.find("\"UNDEFINED_COMPARTMENT\"") != std::string::npos);
 }

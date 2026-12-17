@@ -259,7 +259,7 @@ StaticValidationReport StaticValidator::validate(
                 });
             }
         }
-        if (options.checkCompartments && !declaredComps.empty()) {
+        if (options.checkCompartments) {
             for (const auto& cref : extractCompartmentRefs(pat)) {
                 if (declaredComps.find(cref) == declaredComps.end()) {
                     pushDiag(report, {
@@ -275,8 +275,22 @@ StaticValidationReport StaticValidator::validate(
         }
     };
 
+    auto checkCompartmentName = [&](const std::string& cref, const std::string& entity) {
+        if (options.checkCompartments && !cref.empty() && declaredComps.find(cref) == declaredComps.end()) {
+            pushDiag(report, {
+                "error",
+                "UNDEFINED_COMPARTMENT",
+                "validate",
+                "Reference to undeclared compartment '@" + cref + "' in '" + entity + "'.",
+                "Declare '" + cref + "' in 'begin compartments'.",
+                entity
+            });
+        }
+    };
+
     for (const auto& sp : model.getSeedSpecies()) {
         checkPattern(sp.getPattern(), sp.getPattern());
+        checkCompartmentName(sp.getCompartment(), sp.getPattern());
     }
     for (const auto& obs : model.getObservables()) {
         for (const auto& pat : obs.getPatterns()) {
@@ -296,11 +310,13 @@ StaticValidationReport StaticValidator::validate(
         for (const auto& rp : rule.getReactantPatterns()) {
             const std::string rpStr = rp.toString();
             checkPattern(rpStr, rname);
+            checkCompartmentName(rp.getCompartment(), rname);
             countMoleculesInPattern(rpStr, reactantCounts);
         }
         for (const auto& pp : rule.getProductPatterns()) {
             const std::string ppStr = pp.toString();
             checkPattern(ppStr, rname);
+            checkCompartmentName(pp.getCompartment(), rname);
             countMoleculesInPattern(ppStr, productCounts);
         }
 
