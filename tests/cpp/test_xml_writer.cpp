@@ -20,7 +20,7 @@
 #include "io/ResolvedExpressionMathML.hpp"
 #include "io/XmlWriter.hpp"
 #include "nfsim/NFutil/nfsim_rng.h"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 using namespace bng;
 

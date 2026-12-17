@@ -1,7 +1,7 @@
 // RED CONTRACT: compiler hashes are stable to formatting but preserve execution-significant ordering.
 #include <catch2/catch_test_macros.hpp>
 #include "compile/CompiledModel.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("whitespace and comments do not change compiled structural hash") {
     auto a=bng::parser::parseModel(R"BNG(

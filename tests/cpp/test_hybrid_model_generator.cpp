@@ -3,7 +3,7 @@
 #include "../../cpp/ast/Model.hpp"
 #include "../../cpp/ast/RefineRule.hpp"
 #include "../../cpp/engine/NetworkGenerator.hpp"
-#include "../../cpp/parser/BNGAstVisitor.hpp"
+#include "../../cpp/parser/ParseBngl.hpp"
 #include <algorithm>
 #include <fstream>
 #include <iostream>

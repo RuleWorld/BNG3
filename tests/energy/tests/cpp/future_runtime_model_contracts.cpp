@@ -12,7 +12,7 @@
 
 #include "NFcore/NFcore.hh"
 #include "NFinput/NFinput_fromAst.hh"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 namespace fs = std::filesystem;
 

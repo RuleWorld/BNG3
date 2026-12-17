@@ -14,7 +14,7 @@
 #include "NFreactions/mappings/mappingSet.hh"
 #include "NFreactions/reactantLists/reactantTree.hh"
 #include "NFreactions/transformations/transformationSet.hh"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("NFsim System rejects unsafe output names") {
     // Source-derived from NFsim commit 3527edb and its System constructor

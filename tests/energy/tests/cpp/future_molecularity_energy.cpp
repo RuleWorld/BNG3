@@ -3,7 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "NFcore/NFcore.hh"
 #include "NFinput/NFinput_fromAst.hh"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("blockSameComplexBinding prevents intra-complex energy binding") {
     auto model=bng::parser::parseModel(R"BNG(

@@ -9,7 +9,7 @@
 #include "nfnext/function_vm.hpp"
 #include "nfnext/generic_matcher.hpp"
 #include "nfnext/transformation.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 #include <algorithm>
 #include <array>

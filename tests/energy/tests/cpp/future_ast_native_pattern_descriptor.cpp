@@ -1,7 +1,7 @@
 // RED CONTRACT: canonical AST graph must be the primary dependency source.
 #include <catch2/catch_test_macros.hpp>
 #include "compile/PatternDescriptor.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("PatternDescriptor is constructed from SpeciesGraph without reparsing source text") {
     auto model = bng::parser::parseModel(R"BNG(

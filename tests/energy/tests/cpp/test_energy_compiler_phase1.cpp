@@ -11,7 +11,7 @@
 #include "compile/CompiledRule.hpp"
 #include "compile/energy/EnergyDeltaPlan.hpp"
 #include "NFcore/energyPattern.hh"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("EnergyDeltaPlan evaluates conjunctive local factors") {
     using namespace bng::compile::energy;

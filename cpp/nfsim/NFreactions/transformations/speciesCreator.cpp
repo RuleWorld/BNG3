@@ -61,9 +61,8 @@ SpeciesCreator::SpeciesCreator(
 
 		}
 
-	} catch(std::exception& err){
+	} catch(const std::exception&){
 		cout<<"Error when creating a new SpeciesCreator object: SpeciesCreator was not properly creaated... quitting."<<endl;
-		err.what();
 		throw std::runtime_error("NFsim runtime error in NFreactions/transformations/speciesCreator.cpp:66");
 	}
 }

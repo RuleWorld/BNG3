@@ -24,7 +24,7 @@
 #include "core/IdentityContract.hpp"
 #include "NFcore.hh"
 #include "NFinput_fromAst.hh"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 using namespace bng;
 

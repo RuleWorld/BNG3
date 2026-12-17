@@ -9,7 +9,7 @@
 #include "transformationSet.hh"
 #include "reaction.hh"
 #include "NFinput_fromAst.hh"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "nfsim_native_reader.hh"
 #include "legacy_bridge.hh"
 #include "engine.hh"

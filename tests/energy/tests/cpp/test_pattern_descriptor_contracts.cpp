@@ -2,7 +2,7 @@
 
 #include "compile/Pattern.hpp"
 #include "compile/PatternLowering.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("PatternDescriptor compiles a resolved SpeciesGraph without reparsing") {
     auto model = bng::parser::parseModel(R"BNG(

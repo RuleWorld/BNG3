@@ -21,7 +21,7 @@
 
 #include "compile/CompiledModel.hpp"
 #include "nfnext/from_bng.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 #include <cmath>
 #include <cstdint>
