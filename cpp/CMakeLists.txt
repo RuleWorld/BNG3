@@ -675,6 +675,7 @@ if(BUILD_PYTHON_BINDINGS)
         bindings/bind_viz.cpp
         bindings/bind_jax_ssa.cpp
         bindings/bind_graph_identity.cpp
+        bindings/bind_analysis.cpp
     )
     target_link_libraries(_bionetgen_cpp PRIVATE bionetgen_core)
     # The extension links the C++ runtime dynamically, unlike the CLI

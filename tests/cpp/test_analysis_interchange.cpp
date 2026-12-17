@@ -1070,12 +1070,164 @@ TEST_CASE("NetworkMetrics computes degree, components, centrality, PageRank, and
     CHECK(res.numEdges == 4);
     CHECK(res.numConnectedComponents == 1);
     CHECK(res.diameter == 2);
+    CHECK(res.centralityComputed);
     CHECK(res.nodes[0].clusteringCoefficient == Approx(1.0));
     CHECK(res.nodes[2].totalDegree == 3);
     CHECK(res.nodes[2].betweennessCentrality > res.nodes[0].betweennessCentrality);
     double prSum = 0.0;
     for (const auto& node : res.nodes) prSum += node.pageRank;
     CHECK(prSum == Approx(1.0).margin(1e-6));
+
+    const std::string json = res.toJSON();
+    CHECK(json.find("\"centralityComputed\": true") != std::string::npos);
+    CHECK(json.find("\"betweenness\": [") != std::string::npos);
+    CHECK(json.find("\"closeness\": [") != std::string::npos);
+    CHECK(json.find("\"pagerank\": [") != std::string::npos);
+    CHECK(json.find("\"localClustering\": [") != std::string::npos);
+    CHECK(json.find("\"communityIds\": [") != std::string::npos);
+}
+
+TEST_CASE("NetworkMetrics serializes analytic per-node centralities on path, star, cycle, barbell, and BNGL networks", "[analysis][metrics]") {
+    // 1. Path graph P4: 0 - 1 - 2 - 3
+    {
+        const auto undir = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3"}, {{0, 1}, {1, 2}, {2, 3}});
+        REQUIRE(undir.centralityComputed);
+        // Normalized undirected betweenness on P4: (0, 2/3, 2/3, 0)
+        CHECK(undir.nodes[0].betweennessCentrality == Approx(0.0));
+        CHECK(undir.nodes[1].betweennessCentrality == Approx(2.0 / 3.0).margin(1e-9));
+        CHECK(undir.nodes[2].betweennessCentrality == Approx(2.0 / 3.0).margin(1e-9));
+        CHECK(undir.nodes[3].betweennessCentrality == Approx(0.0));
+        // Closeness on P4: endpoints 3/(1+2+3)=0.5, interior 3/(1+1+2)=0.75
+        CHECK(undir.nodes[0].closenessCentrality == Approx(0.5).margin(1e-9));
+        CHECK(undir.nodes[1].closenessCentrality == Approx(0.75).margin(1e-9));
+        CHECK(undir.nodes[2].closenessCentrality == Approx(0.75).margin(1e-9));
+        CHECK(undir.nodes[3].closenessCentrality == Approx(0.5).margin(1e-9));
+        for (const auto& node : undir.nodes) {
+            CHECK(node.clusteringCoefficient == Approx(0.0));
+        }
+
+        // Determinism check: identical JSON across repeated calls
+        const auto undir2 = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3"}, {{0, 1}, {1, 2}, {2, 3}});
+        CHECK(undir.toJSON() == undir2.toJSON());
+
+        // Directed path 0 -> 1 -> 2 -> 3
+        bng::analysis::NetworkMetricsOptions dirOpts;
+        dirOpts.directed = true;
+        const auto dir = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3"}, {{0, 1}, {1, 2}, {2, 3}}, dirOpts);
+        REQUIRE(dir.centralityComputed);
+        // Directed P4: node 1 lies on (0->2, 0->3) = 2 of 6 ordered pairs => 1/3
+        // node 2 lies on (0->3, 1->3) = 2 of 6 ordered pairs => 1/3
+        CHECK(dir.nodes[0].betweennessCentrality == Approx(0.0));
+        CHECK(dir.nodes[1].betweennessCentrality == Approx(1.0 / 3.0).margin(1e-9));
+        CHECK(dir.nodes[2].betweennessCentrality == Approx(1.0 / 3.0).margin(1e-9));
+        CHECK(dir.nodes[3].betweennessCentrality == Approx(0.0));
+        // Sink node 3 reaches 0 nodes => closeness 0; source 0 reaches 3 nodes at dist 1+2+3=6 => 0.5
+        CHECK(dir.nodes[0].closenessCentrality == Approx(0.5).margin(1e-9));
+        CHECK(dir.nodes[3].closenessCentrality == Approx(0.0));
+        CHECK(dir.toJSON().find("\"directed\": true") != std::string::npos);
+        CHECK(dir.toJSON().find("\"betweenness\": [") != std::string::npos);
+    }
+
+    // 2. Star graph S4: center 0 connected to 1, 2, 3
+    {
+        const auto star = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"C", "L1", "L2", "L3"}, {{0, 1}, {0, 2}, {0, 3}});
+        CHECK(star.nodes[0].betweennessCentrality == Approx(1.0).margin(1e-9));
+        CHECK(star.nodes[1].betweennessCentrality == Approx(0.0));
+        CHECK(star.nodes[0].closenessCentrality == Approx(1.0).margin(1e-9));
+        CHECK(star.nodes[1].closenessCentrality == Approx(0.6).margin(1e-9));
+        CHECK(star.nodes[0].pageRank > star.nodes[1].pageRank);
+    }
+
+    // 3. Cycle graph C4: 0 - 1 - 2 - 3 - 0 (all nodes symmetric)
+    {
+        const auto cyc = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3"}, {{0, 1}, {1, 2}, {2, 3}, {3, 0}});
+        for (std::size_t i = 0; i < 4; ++i) {
+            CHECK(cyc.nodes[i].betweennessCentrality == Approx(1.0 / 6.0).margin(1e-9));
+            CHECK(cyc.nodes[i].closenessCentrality == Approx(0.75).margin(1e-9));
+            CHECK(cyc.nodes[i].pageRank == Approx(0.25).margin(1e-6));
+            CHECK(cyc.nodes[i].clusteringCoefficient == Approx(0.0));
+        }
+    }
+
+    // 4. Barbell graph: triangles {0,1,2} and {3,4,5} joined by bridge (2,3)
+    {
+        const auto bb = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3", "4", "5"},
+            {{0, 1}, {1, 2}, {0, 2}, {2, 3}, {3, 4}, {4, 5}, {3, 5}});
+        CHECK(bb.nodes[0].clusteringCoefficient == Approx(1.0).margin(1e-9));
+        CHECK(bb.nodes[1].clusteringCoefficient == Approx(1.0).margin(1e-9));
+        CHECK(bb.nodes[4].clusteringCoefficient == Approx(1.0).margin(1e-9));
+        CHECK(bb.nodes[5].clusteringCoefficient == Approx(1.0).margin(1e-9));
+        CHECK(bb.nodes[2].clusteringCoefficient == Approx(1.0 / 3.0).margin(1e-9));
+        CHECK(bb.nodes[3].clusteringCoefficient == Approx(1.0 / 3.0).margin(1e-9));
+        CHECK(bb.nodes[2].betweennessCentrality == Approx(bb.nodes[3].betweennessCentrality).margin(1e-9));
+        CHECK(bb.nodes[2].betweennessCentrality > bb.nodes[0].betweennessCentrality);
+        CHECK(bb.nodes[0].betweennessCentrality == Approx(0.0));
+    }
+
+    // 5. Edge cases: computeCentrality=false, maxCentralityNodes exceeded, empty graph
+    {
+        bng::analysis::NetworkMetricsOptions noCent;
+        noCent.computeCentrality = false;
+        const auto r = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"A", "B", "C"}, {{0, 1}, {1, 2}}, noCent);
+        CHECK_FALSE(r.centralityComputed);
+        const std::string j = r.toJSON();
+        CHECK(j.find("\"centralityComputed\": false") != std::string::npos);
+        CHECK(j.find("\"betweenness\"") == std::string::npos);
+        CHECK(j.find("\"closeness\"") == std::string::npos);
+        CHECK(j.find("\"pagerank\": [") != std::string::npos);
+        CHECK(j.find("\"localClustering\": [") != std::string::npos);
+        CHECK(j.find("\"communityIds\": [") != std::string::npos);
+
+        bng::analysis::NetworkMetricsOptions smallMax;
+        smallMax.maxCentralityNodes = 2;
+        const auto r2 = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"A", "B", "C"}, {{0, 1}, {1, 2}}, smallMax);
+        CHECK_FALSE(r2.centralityComputed);
+        CHECK(r2.toJSON().find("\"betweenness\"") == std::string::npos);
+
+        const auto empty = bng::analysis::NetworkMetrics::analyzeAdjacency({}, {});
+        CHECK(empty.numNodes == 0);
+        CHECK(empty.toJSON().find("\"pagerank\": []") != std::string::npos);
+    }
+
+    // 6. GeneratedNetwork::analyze serialization
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kf 0.1
+  kr 0.05
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  A(b) 100
+  B(a) 50
+end seed species
+begin reaction rules
+  A(b) + B(a) <-> A(b!1).B(a!1) kf, kr
+end reaction rules
+end model
+)bngl");
+        const auto netRes = bng::analysis::NetworkMetrics::analyze(net);
+        CHECK(netRes.numNodes == 3);
+        CHECK(netRes.centralityComputed);
+        const std::string netJson = netRes.toJSON();
+        CHECK(netJson.find("\"betweenness\": [") != std::string::npos);
+        CHECK(netJson.find("\"closeness\": [") != std::string::npos);
+        CHECK(netJson.find("\"pagerank\": [") != std::string::npos);
+        CHECK(netJson.find("\"localClustering\": [") != std::string::npos);
+        CHECK(netJson.find("\"communityIds\": [") != std::string::npos);
+    }
 }
 
 TEST_CASE("NcaAnalyzer recovers analytic 1-compartment PK metrics", "[analysis][nca]") {

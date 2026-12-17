@@ -191,6 +191,12 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"network_metrics","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"numNodes\"") != std::string::npos);
+        REQUIRE(r.json.find("\"centralityComputed\"") != std::string::npos);
+        REQUIRE(r.json.find("\"betweenness\"") != std::string::npos);
+        REQUIRE(r.json.find("\"closeness\"") != std::string::npos);
+        REQUIRE(r.json.find("\"pagerank\"") != std::string::npos);
+        REQUIRE(r.json.find("\"localClustering\"") != std::string::npos);
+        REQUIRE(r.json.find("\"communityIds\"") != std::string::npos);
     }
     {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc + "}");
