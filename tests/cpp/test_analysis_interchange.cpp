@@ -1017,6 +1017,173 @@ end model
     CHECK(zeroFim.regularizedConditionNumber == Approx(1.0));
 }
 
+TEST_CASE("FimAnalyzer exact forward sensitivities match analytic derivatives and central FD within 1e-7", "[analysis][fim][sensitivities]") {
+    // 1) Analytic 1st-order decay: A(t) = A0 * exp(-k * t)
+    // Exact: dA/dk = -t * A0 * exp(-k*t), dA/dA0 = exp(-k*t)
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k 0.3
+  A0 100.0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() A0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  A() -> 0 k
+end reaction rules
+end model
+)bngl");
+        bng::analysis::FimOptions exactOpts;
+        exactOpts.parameterNames = {"k", "A0"};
+        exactOpts.observableNames = {"A_obs"};
+        exactOpts.odeOptions.tStart = 0.0;
+        exactOpts.odeOptions.tEnd = 5.0;
+        exactOpts.odeOptions.nSteps = 10;
+        exactOpts.useExactSensitivities = true;
+
+        const auto exactFim = bng::analysis::FimAnalyzer::analyze(*model, net, exactOpts);
+        CHECK(exactFim.sensitivityMode == "exact_forward");
+        CHECK(exactFim.toJSON().find("\"sensitivityMode\": \"exact_forward\"") != std::string::npos);
+        REQUIRE(exactFim.jacobian.rows == 11);
+        REQUIRE(exactFim.jacobian.cols == 2);
+
+        for (std::size_t i = 0; i <= 10; ++i) {
+            const double t = 0.5 * static_cast<double>(i);
+            const double exact_dA_dk = -t * 100.0 * std::exp(-0.3 * t);
+            const double exact_dA_dA0 = std::exp(-0.3 * t);
+            CHECK(exactFim.jacobian(i, 0) == Approx(exact_dA_dk).margin(1e-7));
+            CHECK(exactFim.jacobian(i, 1) == Approx(exact_dA_dA0).margin(1e-7));
+        }
+
+        // Verify explicit finite-difference fallback mode
+        bng::analysis::FimOptions fdOpts = exactOpts;
+        fdOpts.useExactSensitivities = false;
+        const auto fdFim = bng::analysis::FimAnalyzer::analyze(*model, net, fdOpts);
+        CHECK(fdFim.sensitivityMode == "finite_difference");
+        for (std::size_t i = 0; i <= 10; ++i) {
+            CHECK(exactFim.jacobian(i, 0) == Approx(fdFim.jacobian(i, 0)).margin(1e-5));
+            CHECK(exactFim.jacobian(i, 1) == Approx(fdFim.jacobian(i, 1)).margin(1e-5));
+        }
+    }
+
+    // 2) Coupled nonlinear reversible binding: A + B <-> AB
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kf 0.01
+  kr 0.2
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  A(b) 50
+  B(a) 30
+end seed species
+begin observables
+  Molecules Complex A(b!1).B(a!1)
+end observables
+begin reaction rules
+  A(b) + B(a) <-> A(b!1).B(a!1) kf, kr
+end reaction rules
+end model
+)bngl");
+        bng::analysis::FimOptions exactOpts;
+        exactOpts.parameterNames = {"kf", "kr"};
+        exactOpts.observableNames = {"Complex"};
+        exactOpts.odeOptions.tStart = 0.0;
+        exactOpts.odeOptions.tEnd = 4.0;
+        exactOpts.odeOptions.nSteps = 8;
+        exactOpts.odeOptions.rtol = 1e-10;
+        exactOpts.odeOptions.atol = 1e-12;
+        exactOpts.useExactSensitivities = true;
+        const auto ex = bng::analysis::FimAnalyzer::analyze(*model, net, exactOpts);
+        CHECK(ex.sensitivityMode == "exact_forward");
+
+        bng::analysis::FimOptions fdOpts = exactOpts;
+        fdOpts.useExactSensitivities = false;
+        fdOpts.relStep = 1e-5;
+        const auto fd = bng::analysis::FimAnalyzer::analyze(*model, net, fdOpts);
+        CHECK(fd.sensitivityMode == "finite_difference");
+        for (std::size_t i = 0; i < ex.jacobian.rows; ++i) {
+            CHECK(ex.jacobian(i, 0) == Approx(fd.jacobian(i, 0)).epsilon(1e-5).margin(1e-6));
+            CHECK(ex.jacobian(i, 1) == Approx(fd.jacobian(i, 1)).epsilon(1e-5).margin(1e-6));
+        }
+    }
+}
+
+TEST_CASE("FimAnalyzer exact sensitivities handle nonzero sampleTimes start, derived params, and constant species", "[analysis][fim]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k2 2*k1
+  k1 0.3
+  A0 50.0
+end parameters
+begin molecule types
+  A()
+  B()
+  E()
+end molecule types
+begin seed species
+  A() A0
+  B() 0
+  $E() 2.0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  R1: A() + E() -> B() + E() k2
+end reaction rules
+end model
+)bngl");
+
+    bng::analysis::FimOptions exactOpts;
+    exactOpts.parameterNames = {"k2", "k1", "A0"};
+    exactOpts.useExactSensitivities = true;
+    exactOpts.odeOptions.tStart = 0.0;
+    exactOpts.odeOptions.tEnd = 4.0;
+    exactOpts.odeOptions.sampleTimes = {1.0, 2.0, 4.0};
+
+    bng::analysis::FimOptions fdOpts = exactOpts;
+    fdOpts.useExactSensitivities = false;
+
+    const auto exactRes = bng::analysis::FimAnalyzer::analyze(*model, net, exactOpts);
+    const auto fdRes = bng::analysis::FimAnalyzer::analyze(*model, net, fdOpts);
+
+    REQUIRE(exactRes.sensitivityMode == "exact_forward");
+    REQUIRE(fdRes.sensitivityMode == "finite_difference");
+    REQUIRE(exactRes.jacobian.rows == fdRes.jacobian.rows);
+    REQUIRE(exactRes.jacobian.cols == fdRes.jacobian.cols);
+
+    // Analytic check at t in {1, 2, 4}: rate = k2 * E = 4 * k1, A(t) = A0 * exp(-4*k1*t)
+    // dA/dk1 (with k2=2*k1 active!) = -4 * t * A(t)
+    const double tVals[3] = {1.0, 2.0, 4.0};
+    for (std::size_t ti = 0; ti < 3; ++ti) {
+        const double t = tVals[ti];
+        const double aVal = 50.0 * std::exp(-4.0 * 0.3 * t);
+        const double analytic_dA_dk1 = -4.0 * t * aVal;
+        CHECK(exactRes.jacobian(ti * 2 + 0, 1) == Approx(analytic_dA_dk1).margin(1e-6));
+        for (std::size_t j = 0; j < exactRes.jacobian.cols; ++j) {
+            CHECK(exactRes.jacobian(ti * 2 + 0, j) == Approx(fdRes.jacobian(ti * 2 + 0, j)).margin(1e-5));
+            CHECK(exactRes.jacobian(ti * 2 + 1, j) == Approx(fdRes.jacobian(ti * 2 + 1, j)).margin(1e-5));
+        }
+    }
+}
+
+
 TEST_CASE("LnaAnalyzer reproduces exact birth-death Fano=1, $A zero variance, and dimerization SSA variance", "[analysis][lna]") {
     // 1) Birth-death 0 -> A (kp), A -> 0 (kd): analytic mean = kp/kd, var = kp/kd, Fano = 1
     {
