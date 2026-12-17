@@ -248,6 +248,7 @@ if(BNG3_BUILD_HOSTED)
         analysis/LnaAnalyzer.cpp
         analysis/NcaAnalyzer.cpp
         analysis/ParameterEstimation.cpp
+    analysis/FirstPassageTime.cpp
     )
     target_include_directories(bng_interchange_hosted_core PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -592,6 +593,7 @@ add_library(bng_analysis STATIC
     analysis/LnaAnalyzer.cpp
     analysis/NcaAnalyzer.cpp
     analysis/ParameterEstimation.cpp
+    analysis/FirstPassageTime.cpp
 )
 target_include_directories(bng_analysis PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}

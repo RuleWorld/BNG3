@@ -193,6 +193,14 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(r.json.find("\"numNodes\"") != std::string::npos);
     }
     {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"first_passage_time","bngl_source":)") + bnglEsc + R"(,"options":{"observable_name":"A_obs","threshold":50,"comparison":"<=","t_max":20,"num_trajectories":20,"seed":7}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"absorbedFraction\"") != std::string::npos);
+        auto r2 = client.call(std::string(R"({"op":"analyze","analysis":"reaction_information_theory","bngl_source":)") + bnglEsc + R"(,"options":{"t_end":10,"num_time_bins":16,"seed":7}})");
+        REQUIRE(r2.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r2.json.find("\"infoTheory\"") != std::string::npos);
+    }
+    {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"variances\"") != std::string::npos);

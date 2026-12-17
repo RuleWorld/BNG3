@@ -11,6 +11,7 @@
 #include "analysis/CrntAnalyzer.hpp"
 #include "analysis/DenseLinAlg.hpp"
 #include "analysis/FimAnalyzer.hpp"
+#include "analysis/FirstPassageTime.hpp"
 #include "analysis/FluxAnalyzer.hpp"
 #include "analysis/LnaAnalyzer.hpp"
 #include "analysis/NcaAnalyzer.hpp"
@@ -84,6 +85,90 @@ end model
     CHECK(parsed.parameters.at("kr") == Approx(0.05));
     CHECK(parsed.species.size() == net.species.size());
     CHECK(parsed.reactions.size() == net.reactions.size());
+}
+
+TEST_CASE("FirstPassageTime matches analytic exponential hitting-time law and ReactionInformationTheory analyzes coupled chains", "[analysis][fpt]") {
+    // 1) Pure single-molecule conversion A -> B at rate k = 0.5:
+    // Hitting time for B >= 1 is exact Exp(k): mean = 1/k = 2.0, median = ln(2)/k ~= 1.386
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 1
+  B() 0
+end seed species
+begin observables
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() -> B() k
+end reaction rules
+end model
+)bngl");
+        bng::analysis::FirstPassageTimeOptions opts;
+        opts.observableName = "B_obs";
+        opts.threshold = 1.0;
+        opts.comparison = ">=";
+        opts.tMax = 50.0;
+        opts.numTrajectories = 1000;
+        opts.seed = 12345;
+        const auto fpt = bng::analysis::FirstPassageTime::analyze(*model, net, opts);
+        CHECK(fpt.absorbedFraction == Approx(1.0).margin(1e-3));
+        CHECK(fpt.mean == Approx(2.0).epsilon(0.1));
+        CHECK(fpt.median == Approx(std::log(2.0) / 0.5).epsilon(0.15));
+        CHECK(fpt.survivalTimes.size() == opts.survivalCurvePoints);
+        CHECK(fpt.toJSON().find("\"absorbedFraction\"") != std::string::npos);
+
+        // Deterministic seed reproducibility
+        const auto fpt2 = bng::analysis::FirstPassageTime::analyze(*model, net, opts);
+        CHECK(fpt.mean == fpt2.mean);
+        CHECK(fpt.median == fpt2.median);
+    }
+
+    // 2) Reaction information theory on coupled birth-death chain 0 -> A -> B -> 0
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k_prod 5.0
+  k_conv 1.0
+  k_deg  1.0
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 5
+  B() 5
+end seed species
+begin reaction rules
+  Prod: 0 -> A() k_prod
+  Conv: A() -> B() k_conv
+  Deg:  B() -> 0 k_deg
+end reaction rules
+end model
+)bngl");
+        bng::analysis::ReactionInfoOptions riOpts;
+        riOpts.tEnd = 100.0;
+        riOpts.numTimeBins = 64;
+        riOpts.seed = 77;
+        const auto ri = bng::analysis::FirstPassageTime::analyzeReactionInformation(*model, net, riOpts);
+        CHECK(ri.totalEvents > 500);
+        CHECK(ri.channelNames.size() == 3);
+        CHECK(ri.pianoRollBins.size() == 3);
+        CHECK(ri.meanInterEventTime[0] > 0.0);
+        // Poisson source (0 -> A) has inter-event CV ~= 1.0
+        CHECK(ri.interEventCv[0] == Approx(1.0).epsilon(0.2));
+        CHECK(ri.toJSON().find("\"infoTheory\"") != std::string::npos);
+    }
 }
 
 TEST_CASE("SbmlReader::parseString handles L2/L3 units, functionDefinitions, initialAssignments, rateRules, and zero-delay events", "[interchange][sbml]") {

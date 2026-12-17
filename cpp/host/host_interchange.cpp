@@ -28,6 +28,7 @@
 #include "analysis/FluxAnalyzer.hpp"
 #include "analysis/LnaAnalyzer.hpp"
 #include "analysis/NcaAnalyzer.hpp"
+#include "analysis/FirstPassageTime.hpp"
 #include "analysis/NetworkMetrics.hpp"
 #include "analysis/ParameterEstimation.hpp"
 #include "ast/Model.hpp"
@@ -1083,6 +1084,41 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             getOptionalNumber(*optsObj, "hysteresis_jump_tol", opts.hysteresisJumpTol);
 
             resultJson = bng::analysis::BifurcationAnalyzer::analyze(
+                             *pm.model, *pm.exec->state().network, opts)
+                             .toJSON();
+        } else if (analysis == "first_passage_time") {
+            auto pm = requireBngl(true);
+            bng::analysis::FirstPassageTimeOptions opts;
+            if (optsObj && optsObj->isObject()) {
+                getOptionalString(*optsObj, "observable_name", opts.observableName);
+                getOptionalNumber(*optsObj, "threshold", opts.threshold);
+                getOptionalString(*optsObj, "comparison", opts.comparison);
+                getOptionalNumber(*optsObj, "t_max", opts.tMax);
+                double d = 0.0;
+                if (getOptionalNumber(*optsObj, "num_trajectories", d) && d >= 1.0) {
+                    opts.numTrajectories = static_cast<std::size_t>(d);
+                }
+                if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                    opts.seed = static_cast<std::uint64_t>(d);
+                }
+            }
+            resultJson = bng::analysis::FirstPassageTime::analyze(
+                             *pm.model, *pm.exec->state().network, opts)
+                             .toJSON();
+        } else if (analysis == "reaction_information_theory") {
+            auto pm = requireBngl(true);
+            bng::analysis::ReactionInfoOptions opts;
+            if (optsObj && optsObj->isObject()) {
+                getOptionalNumber(*optsObj, "t_end", opts.tEnd);
+                double d = 0.0;
+                if (getOptionalNumber(*optsObj, "num_time_bins", d) && d >= 2.0) {
+                    opts.numTimeBins = static_cast<std::size_t>(d);
+                }
+                if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                    opts.seed = static_cast<std::uint64_t>(d);
+                }
+            }
+            resultJson = bng::analysis::FirstPassageTime::analyzeReactionInformation(
                              *pm.model, *pm.exec->state().network, opts)
                              .toJSON();
         } else if (analysis == "network_metrics") {
