@@ -88,6 +88,65 @@ struct StiffnessResult {
     std::string toJSON() const;
 };
 
+struct HysteresisSummary {
+    bool hasHysteresis = false;
+    double paramLow = 0.0;
+    double paramHigh = 0.0;
+    double windowWidth = 0.0;
+    double maxBranchSeparation = 0.0;
+    double loopArea = 0.0;
+
+    std::string toJSON() const;
+};
+
+struct NullclineSegment {
+    double x1 = 0.0, y1 = 0.0;
+    double x2 = 0.0, y2 = 0.0;
+};
+
+struct FixedPoint2D {
+    double x = 0.0;
+    double y = 0.0;
+    double residual = 0.0;
+    std::string stability; // "stable_node", "unstable_node", "saddle", "stable_spiral", "unstable_spiral", "center"
+    double trace = 0.0;
+    double det = 0.0;
+};
+
+struct NullclineOptions {
+    double xMin = 0.0;
+    double xMax = 5.0;
+    double yMin = 0.0;
+    double yMax = 5.0;
+    std::size_t gridSize = 40;
+    double newtonTol = 1e-9;
+    double mergeTol = 1e-3;
+};
+
+struct NullclineResult {
+    std::string xName = "x";
+    std::string yName = "y";
+    std::vector<NullclineSegment> xNullcline; // dx/dt = 0
+    std::vector<NullclineSegment> yNullcline; // dy/dt = 0
+    std::vector<FixedPoint2D> fixedPoints;
+
+    std::string toJSON() const;
+};
+
+struct RuleAttributionEntry {
+    std::string ruleName;
+    std::size_t reactionCount = 0;
+    double eigenvalueSensitivity = 0.0; // d(max Re lambda) / d(scale)
+    double normalizedContribution = 0.0;
+};
+
+struct BifurcationAttributionResult {
+    double baselineMaxRealEigenvalue = 0.0;
+    std::vector<RuleAttributionEntry> ruleContributions;
+
+    std::string toJSON() const;
+};
+
 class BifurcationAnalyzer {
 public:
     static BifurcationResult analyze(
@@ -107,6 +166,27 @@ public:
         const std::vector<double>& initialState,
         const std::vector<std::string>& stateNames,
         const BifurcationOptions& options);
+
+    // Quantify hysteresis window and loop area from forward/backward continuation branches
+    static HysteresisSummary quantifyHysteresis(
+        const BifurcationResult& result,
+        double separationTol = 1e-3);
+
+    // 2D phase-plane nullcline extraction and fixed-point classification
+    using Rhs2DFn = std::function<std::pair<double, double>(double x, double y)>;
+    static NullclineResult computeNullclinesCustom(
+        const Rhs2DFn& rhs,
+        const NullclineOptions& options = {},
+        const std::string& xName = "x",
+        const std::string& yName = "y");
+
+    // Rule-level bifurcation attribution: rank reaction rules by Jacobian eigenvalue sensitivity
+    static BifurcationAttributionResult attributeBifurcation(
+        const ast::Model& model,
+        const engine::GeneratedNetwork& network,
+        const std::vector<double>& state,
+        double perturbation = 1e-3,
+        double jacobianStep = 1e-6);
 };
 
 } // namespace bng::analysis
