@@ -718,9 +718,14 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
 
     network = cpp.generate_network(native_model)
     try:
-        data = cpp.jax_ode_flatten(native_model, network, algebraic_rules)
-    except TypeError:
-        data = cpp.jax_ode_flatten(native_model, network)
+        try:
+            data = cpp.jax_ode_flatten(native_model, network, algebraic_rules)
+        except TypeError:
+            data = cpp.jax_ode_flatten(native_model, network)
+    except RuntimeError as exc:
+        if "not supported by JAX ODE flattening" in str(exc):
+            raise NotImplementedError(str(exc)) from exc
+        raise
     snapshot = cpp._compiled_snapshot(native_model)
     species_names = list(network.species_names)
     data["snapshot"] = snapshot
