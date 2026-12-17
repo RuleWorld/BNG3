@@ -195,7 +195,7 @@ public:
             if (spec.tableKey == name || spec.tablePath == name || spec.tablePath == filePath) {
                 for (double k : table.times) {
                     if (std::isfinite(k)) {
-                        clockComparisonSurfaces_.push_back(ast::Expression::binary(
+                        addClockComparisonSurface(ast::Expression::binary(
                             "-", spec.counter, ast::Expression::number(k)));
                     }
                 }
@@ -286,7 +286,14 @@ private:
     std::unordered_map<std::string, std::vector<double>> tfunFileStepKnotsByName_;
     std::unordered_set<std::string> timeIndexedTfunKeys_;
     std::vector<ast::Expression> clockComparisonSurfaces_;
+    std::unordered_set<std::string> clockComparisonSurfaceKeys_;
     std::vector<const ast::Expression*> unresolvedClockComparisonRoots_;
+    std::vector<bool> clockSurfaceMuted_;
+    void addClockComparisonSurface(ast::Expression surface) {
+        if (clockComparisonSurfaceKeys_.insert(surface.toString()).second) {
+            clockComparisonSurfaces_.push_back(std::move(surface));
+        }
+    }
     mutable std::exception_ptr solverCallbackException_;
     struct StateTfunStepSpec {
         ast::Expression counter;

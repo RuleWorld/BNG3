@@ -679,3 +679,196 @@ end model
     CHECK_THAT(result.timePoints[1], Catch::Matchers::WithinAbs(0.0, 1e-12));
     CHECK_THAT(result.timePoints[2], Catch::Matchers::WithinRel(1e308, 1e-12));
 }
+
+TEST_CASE("CVODE handles piecewise clock-dependent root surfaces starting identically at zero",
+          "[correctness][ode][cvode][rootfinder]") {
+    // Mirrors mt_music_sequencer.bngl: harmonic oscillators centered at offset=50
+    // whose comparison surfaces dc1()=-freq1()*(Voice1-offset) and
+    // dc3()=-freq3()*(Voice3-offset) start identically at 0.0 at t=0 and embed
+    // piecewise observable-clock switches (ObsTime < 4). Amplitude 25 keeps
+    // populations strictly positive so the exact analytical piecewise rotation
+    // 50 + 25*sin(phi(t)), 50 + 25*cos(phi(t)) holds over [0, 8].
+    auto model = parse(R"(
+begin model
+begin parameters
+    fA 1.000
+    fE 1.498
+    fF 1.587
+    fC 1.189
+    offset 50.0
+end parameters
+begin molecule types
+    V1s()
+    V1c()
+    V3s()
+    V3c()
+    Timer()
+end molecule types
+begin seed species
+    V1s() 50
+    V1c() 75
+    V3s() 50
+    V3c() 75
+    Timer() 0
+end seed species
+begin observables
+    Molecules Voice1 V1s()
+    Molecules V1c    V1c()
+    Molecules Voice3 V3s()
+    Molecules V3c    V3c()
+    Molecules ObsTime Timer()
+end observables
+begin functions
+    is_Am() = if(ObsTime < 4, 1, 0)
+    is_F()  = if(ObsTime >= 4, 1, 0)
+    freq1() = is_Am() * fA + is_F() * fF
+    freq3() = is_Am() * fE + is_F() * fC
+    ds1() = freq1() * (V1c - offset)
+    dc1() = -freq1() * (Voice1 - offset)
+    ds3() = freq3() * (V3c - offset)
+    dc3() = -freq3() * (Voice3 - offset)
+    rateV1sU() = if(ds1() > 0, ds1(), 0)
+    rateV1sD() = if(ds1() < 0, -ds1() / max(Voice1, 0.01), 0)
+    rateV1cU() = if(dc1() > 0, dc1(), 0)
+    rateV1cD() = if(dc1() < 0, -dc1() / max(V1c, 0.01), 0)
+    rateV3sU() = if(ds3() > 0, ds3(), 0)
+    rateV3sD() = if(ds3() < 0, -ds3() / max(Voice3, 0.01), 0)
+    rateV3cU() = if(dc3() > 0, dc3(), 0)
+    rateV3cD() = if(dc3() < 0, -dc3() / max(V3c, 0.01), 0)
+end functions
+begin reaction rules
+    0 -> V1s() rateV1sU()
+    V1s() -> 0 rateV1sD()
+    0 -> V1c() rateV1cU()
+    V1c() -> 0 rateV1cD()
+    0 -> V3s() rateV3sU()
+    V3s() -> 0 rateV3sD()
+    0 -> V3c() rateV3cU()
+    V3c() -> 0 rateV3cD()
+    0 -> Timer() 1
+end reaction rules
+end model
+)");
+    REQUIRE(model != nullptr);
+    engine::NetworkGenerator generator(*model);
+    auto network = generator.generateNative();
+    engine::OdeIntegrator integrator(*model, network);
+    engine::OdeOptions opts;
+    opts.method = "cvode";
+    opts.tStart = 0.0;
+    opts.tEnd = 8.0;
+    opts.nSteps = 160;
+    opts.rtol = 1e-10;
+    opts.atol = 1e-12;
+    const auto result = integrator.integrate(opts);
+
+    REQUIRE(result.timePoints.size() == 161);
+    for (std::size_t i = 0; i < result.timePoints.size(); ++i) {
+        const double t = result.timePoints[i];
+        const double phi1 = (t <= 4.0) ? (1.000 * t) : (4.000 + 1.587 * (t - 4.0));
+        const double phi3 = (t <= 4.0) ? (1.498 * t) : (5.992 + 1.189 * (t - 4.0));
+        CHECK_THAT(result.observables[i][0],
+                   Catch::Matchers::WithinAbs(50.0 + 25.0 * std::sin(phi1), 1e-6));
+        CHECK_THAT(result.observables[i][1],
+                   Catch::Matchers::WithinAbs(50.0 + 25.0 * std::cos(phi1), 1e-6));
+        CHECK_THAT(result.observables[i][2],
+                   Catch::Matchers::WithinAbs(50.0 + 25.0 * std::sin(phi3), 1e-6));
+        CHECK_THAT(result.observables[i][3],
+                   Catch::Matchers::WithinAbs(50.0 + 25.0 * std::cos(phi3), 1e-6));
+        CHECK_THAT(result.observables[i][4], Catch::Matchers::WithinAbs(t, 1e-9));
+    }
+}
+
+TEST_CASE("CVODE and IDA survive close zero-plateau roots at t=0 and still localize later crossings",
+          "[correctness][ode][cvode][ida][rootfinder]") {
+    // Directly exercises the CV_ILL_INPUT / CLOSERT regime independent of state
+    // scaling: A and C start 1 ULP below 50 while B sits at 50 (ULP zero plateau),
+    // causing multiple root hits within reinitTol near t=0; meanwhile f() sits
+    // identically at 0.0 on [0, 1] and crosses 0 cleanly at t=2. Even with
+    // nSteps=1 over [0, 4], the solver must advance past the zero plateau without
+    // CV_ILL_INPUT and still catch the t=2 crossing so Out(4) = 10*(4-2) = 20.
+    const char* bngl = R"(
+begin model
+begin parameters
+    offset 50.0
+end parameters
+begin molecule types
+    A()
+    B()
+    C()
+    Timer()
+    Out()
+    Alg()
+end molecule types
+begin seed species
+    A() 49.999999999999993
+    B() 50
+    C() 49.999999999999993
+    Timer() 0
+    Out() 0
+    Alg() 0
+end seed species
+begin observables
+    Molecules Aobs A()
+    Molecules Bobs B()
+    Molecules Cobs C()
+    Molecules ObsTime Timer()
+    Molecules OutObs Out()
+    Molecules AlgObs Alg()
+end observables
+begin functions
+    gA() = -(Aobs - offset)
+    gB() = -(Bobs - offset)
+    gC() = -(Cobs - offset)
+    rA() = if(gA() > 0, 74.9, 74.9)
+    rB() = if(gB() > 0, 59.45, 59.45)
+    rC() = if(gC() > 0, 50.0, 50.0)
+    delayedRamp() = if(ObsTime < 1, 0, ObsTime - 2)
+    rOut() = if(delayedRamp() > 0, 10, 0)
+end functions
+begin reaction rules
+    0 -> A() rA()
+    0 -> B() rB()
+    0 -> C() rC()
+    0 -> Timer() 1
+    0 -> Out() rOut()
+end reaction rules
+end model
+)";
+    {
+        auto model = parse(bngl);
+        REQUIRE(model != nullptr);
+        engine::NetworkGenerator generator(*model);
+        auto network = generator.generateNative();
+        engine::OdeIntegrator integrator(*model, network);
+        engine::OdeOptions opts;
+        opts.method = "cvode";
+        opts.tStart = 0.0;
+        opts.tEnd = 4.0;
+        opts.nSteps = 1;
+        opts.rtol = 1e-10;
+        opts.atol = 1e-12;
+        const auto result = integrator.integrate(opts);
+        REQUIRE(result.timePoints.size() == 2);
+        CHECK_THAT(result.observables.back()[4], Catch::Matchers::WithinAbs(20.0, 1e-7));
+    }
+    {
+        auto model = parse(bngl);
+        REQUIRE(model != nullptr);
+        engine::NetworkGenerator generator(*model);
+        auto network = generator.generateNative();
+        engine::OdeIntegrator integrator(*model, network);
+        integrator.setAlgebraicRules({{"AlgObs", "AlgObs - 2 * OutObs"}});
+        engine::OdeOptions opts;
+        opts.method = "cvode";
+        opts.tStart = 0.0;
+        opts.tEnd = 4.0;
+        opts.nSteps = 1;
+        opts.rtol = 1e-9;
+        opts.atol = 1e-12;
+        const auto result = integrator.integrate(opts);
+        REQUIRE(result.timePoints.size() == 2);
+        CHECK_THAT(result.observables.back()[4], Catch::Matchers::WithinAbs(20.0, 1e-7));
+        CHECK_THAT(result.observables.back()[5], Catch::Matchers::WithinAbs(40.0, 1e-7));
+    }
+}
