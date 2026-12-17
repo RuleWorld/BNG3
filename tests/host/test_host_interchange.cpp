@@ -246,4 +246,22 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"numChannels\": 2") != std::string::npos);
     }
+    {
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"conservation_laws","bngl_source":)") +
+            bnglEsc + "}");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"numLaws\": 1") != std::string::npos);
+        REQUIRE(r.json.find("\"conservedTotal\"") != std::string::npos);
+        REQUIRE(r.json.find("\"speciesNames\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"stiffness","bngl_source":)") +
+            bnglEsc + "}");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"stiffnessRatio\"") != std::string::npos);
+        REQUIRE(r.json.find("\"recommendedSolver\"") != std::string::npos);
+        REQUIRE(r.json.find("\"category\"") != std::string::npos);
+    }
 }
