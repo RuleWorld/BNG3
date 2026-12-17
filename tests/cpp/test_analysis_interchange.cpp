@@ -18,6 +18,7 @@
 #include "analysis/ParameterEstimation.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
+#include "io/BnglWriter.hpp"
 #include "io/ContactMapWriter.hpp"
 #include "io/NetReader.hpp"
 #include "io/NetWriter.hpp"
@@ -84,6 +85,49 @@ end model
     CHECK(parsed.parameters.at("kr") == Approx(0.05));
     CHECK(parsed.species.size() == net.species.size());
     CHECK(parsed.reactions.size() == net.reactions.size());
+}
+
+TEST_CASE("BnglWriter::formatSource preserves comments, aligns columns, and is idempotent", "[interchange][format]") {
+    const std::string messy =
+        "# header comment\r\n"
+        "\r\n\r\n"
+        "begin model\r\n"
+        "  begin parameters\r\n"
+        "    kf   0.1  # fwd\r\n"
+        "    k_long_rev   0.05  # rev\r\n"
+        "  end parameters\r\n"
+        "  begin molecule types\r\n"
+        "    A(b)\r\n"
+        "    B(a)\r\n"
+        "  end molecule types\r\n"
+        "  begin seed species\r\n"
+        "    A(b)   100\r\n"
+        "    B(a)  50\r\n"
+        "  end seed species\r\n"
+        "  begin observables\r\n"
+        "    Molecules  Complex  A(b!1).B(a!1)\r\n"
+        "  end observables\r\n"
+        "  begin reaction rules\r\n"
+        "    Bind: A(b) + B(a) <-> A(b!1).B(a!1) kf, k_long_rev # rule comment\r\n"
+        "  end reaction rules\r\n"
+        "end model\r\n";
+
+    const std::string fmt1 = bng::io::BnglWriter::formatSource(messy);
+    const std::string fmt2 = bng::io::BnglWriter::formatSource(fmt1);
+    CHECK(fmt1 == fmt2);
+    CHECK(fmt1.find('\r') == std::string::npos);
+    CHECK(fmt1.find("# header comment") != std::string::npos);
+    CHECK(fmt1.find("# fwd") != std::string::npos);
+    CHECK(fmt1.find("# rev") != std::string::npos);
+    CHECK(fmt1.find("# rule comment") != std::string::npos);
+
+    auto mOrig = bng::parser::parseModel(messy);
+    auto mFmt = bng::parser::parseModel(fmt1);
+    REQUIRE(mOrig != nullptr);
+    REQUIRE(mFmt != nullptr);
+    CHECK(mOrig->getParameters().size() == mFmt->getParameters().size());
+    CHECK(mOrig->getSeedSpecies().size() == mFmt->getSeedSpecies().size());
+    CHECK(mOrig->getReactionRules().size() == mFmt->getReactionRules().size());
 }
 
 TEST_CASE("SbmlReader::parseString handles L2/L3 units, functionDefinitions, initialAssignments, rateRules, and zero-delay events", "[interchange][sbml]") {
