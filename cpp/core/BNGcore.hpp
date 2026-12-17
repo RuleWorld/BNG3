@@ -466,6 +466,7 @@ namespace BNGcore
             
             // check two nodes for local equivalence (checks type and state)
             bool  operator== ( const Node & node2 ) const;
+            bool  matches_without_type_check ( const Node & node2 ) const;
             bool  operator!= ( const Node & node2 ) const { return !(*this == node2); };
             // less-than comparison for canonical sorting (compares type, state, and index)
             bool  operator< ( const Node & node2 ) const;

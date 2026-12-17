@@ -66,21 +66,13 @@ UllmannBase::UllmannBase ( const PatternGraph & _Ga, const PatternGraph & _Gb )
     Gb( _Gb ),
     pa( Ga.size() ),
     pb( Gb.size() ),
-    M( pa ),
-    targets_mask( pb, 0 )
+    M( pa )
 {
     // cast constant pointer to graphs as non-constant pointer
     //  otherwise we won't be able to use the pointers later
     //  BUT, Ullmann itself shouldn't modify graphs.
     map.set_source_graph( (PatternGraph *)&Ga );
     map.set_target_graph( (PatternGraph *)&Gb );
-
-    // Assign temporary indices to Gb nodes for fast bitset access
-    node_const_iter_t it;
-    int i = 0;
-    for (it = Gb.begin(); it != Gb.end(); ++it, ++i) {
-        (*it)->set_index(i);
-    }
 
     // Row order for the M matrix, fixed to the pattern graph's own node order.
     rowOrder.reserve(pa);
@@ -218,6 +210,14 @@ UllmannSGIso::find_maps ( List <Map> & maps )
 
     // refine M
     if ( !refine_M ( ) )  return 0;
+
+    // Assign temporary indices to Gb nodes and allocate targets_mask only once
+    // M0 and initial refinement both succeed (skipped completely on mismatches).
+    targets_mask.assign( pb, 0 );
+    int gb_idx = 0;
+    for ( node_const_iter_t it = Gb.begin(); it != Gb.end(); ++it, ++gb_idx ) {
+        (*it)->set_index( gb_idx );
+    }
 
     // lazily allocate M_vec stack only when search actually begins
     initialize_M_vec ( );
@@ -358,9 +358,27 @@ UllmannSGIso::build_M0 ( )
     // comparisons go away.
     std::vector < std::pair < const NodeType *, bool> >  type_verdict;
 
-    // loop over nodes in G_alpha
-    for ( size_t i = 0; i < pa; ++i )
+    // Evaluate more selective pattern rows first (non-wildcard components and
+    // bond nodes before molecules) so infeasible (pattern, target) pairs bail
+    // out immediately. Results are still written to M[row_idx] in exact Gb
+    // order, so M is identical whenever build_M0 succeeds.
+    std::vector<size_t> evalOrder;
+    evalOrder.reserve(pa);
+    for ( size_t i = 0; i < pa; ++i ) {
+        const Node* na = rowOrder[i];
+        if ( na->in_degree() > 0 && !na->get_state().is_wildcard() )
+            evalOrder.push_back(i);
+    }
+    for ( size_t i = 0; i < pa; ++i ) {
+        const Node* na = rowOrder[i];
+        if ( !(na->in_degree() > 0 && !na->get_state().is_wildcard()) )
+            evalOrder.push_back(i);
+    }
+
+    // loop over nodes in G_alpha in selective order
+    for ( size_t idx_pos = 0; idx_pos < pa; ++idx_pos )
     {
+        const size_t i = evalOrder[idx_pos];
         node_a = rowOrder[i];
         in_deg_a  = node_a->in_degree();
         out_deg_a = node_a->out_degree();
@@ -379,6 +397,7 @@ UllmannSGIso::build_M0 ( )
 
         node_container_t & possible_match_nodes = M[i];
         possible_match_nodes.clear();
+        const NodeType * type_a = &node_a->get_type();
 
         // loop over nodes in G_beta
         type_verdict.clear();
@@ -389,23 +408,29 @@ UllmannSGIso::build_M0 ( )
             if (  !(in_deg_a <= node_b->in_degree())  ||  !(required_out_deg_a <= node_b->out_degree())  )
                 continue;
 
-            // see if the types match, reusing this row's earlier verdict for
-            //  this same type object where we have one
+            // see if the types match: fast pointer equality first, then per-row cache
             const NodeType * type_b = &node_b->get_type();
             bool type_equal = false;
-            bool type_seen = false;
-            for ( auto v = type_verdict.begin(); v != type_verdict.end(); ++v )
+            if ( type_b == type_a )
             {
-                if ( v->first == type_b )  { type_equal = v->second;  type_seen = true;  break; }
+                type_equal = true;
             }
-            if ( !type_seen )
+            else
             {
-                type_equal = ( node_a->get_type() == *type_b );
-                type_verdict.push_back ( std::make_pair ( type_b, type_equal ) );
+                bool type_seen = false;
+                for ( auto v = type_verdict.begin(); v != type_verdict.end(); ++v )
+                {
+                    if ( v->first == type_b )  { type_equal = v->second;  type_seen = true;  break; }
+                }
+                if ( !type_seen )
+                {
+                    type_equal = ( *type_a == *type_b );
+                    type_verdict.push_back ( std::make_pair ( type_b, type_equal ) );
+                }
             }
             if ( !type_equal )  continue;
 
-            if (  *node_a == *node_b  )
+            if (  node_a->matches_without_type_check( *node_b )  )
                 // add node_b as a possible match to node_a
                 possible_match_nodes.push_back(node_b);
         }

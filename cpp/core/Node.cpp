@@ -172,10 +172,8 @@ Node::find_out_edge ( Node * node ) const
 
 // node equal operator (compares type and state only).
 bool
-Node::operator== ( const Node & node2 ) const
+Node::matches_without_type_check ( const Node & node2 ) const
 {
-    // check type
-    if ( get_type()  != node2.get_type()  )  return false;
     // check state (wildcards allowed)
     if ( get_state() != node2.get_state() )  return false;
     // check compartment: if this node (the pattern) specifies a compartment,
@@ -195,7 +193,7 @@ Node::operator== ( const Node & node2 ) const
             {
                 const Node * bond = *bondIt;
                 if ( bond != nullptr &&
-                     bond->get_type() == BOND_NODE_TYPE &&
+                     bond->get_type().is_bond_type() &&
                      bond->get_state() == BOUND_STATE )
                 {
                     hasBoundComponent = true;
@@ -208,6 +206,14 @@ Node::operator== ( const Node & node2 ) const
     }
     // at this point the nodes are locally equivalent
     return  true;
+}
+
+bool
+Node::operator== ( const Node & node2 ) const
+{
+    // check type
+    if ( get_type() != node2.get_type() )  return false;
+    return matches_without_type_check( node2 );
 }
 
 
