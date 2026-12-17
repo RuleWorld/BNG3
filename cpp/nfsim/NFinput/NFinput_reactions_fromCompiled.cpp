@@ -3259,7 +3259,7 @@ NFcore::ReactionClass* makeReactionForRate(
                 firstFactor.arguments, secondFactor.arguments, &system);
         }
         // Explicit FunctionProduct where at most one operand references local scopes
-        // is semantically equivalent to the ordinary product arg0 * arg1.
+        // is semantically equivalent to the standard product arg0 * arg1.
         ResolvedExpression productExpr;
         productExpr.kind = ResolvedExpressionKind::Binary;
         productExpr.binaryOp = BinaryOp::Multiply;
