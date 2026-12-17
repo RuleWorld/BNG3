@@ -67,17 +67,17 @@ def _fmt_vec(values: list[float]) -> str:
     return ", ".join(f"{float(v):.17g}" for v in values)
 
 
-def _compile_and_run_cpp_export(
+def _maybe_compile_and_run_cpp_export(
     cwd: Path,
     header_name: str,
     timepoints: list[float],
     species_init: list[float],
     parameters: list[float],
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray] | None:
     gpp = shutil.which("g++")
     sundials = _find_sundials()
     if gpp is None or sundials is None:
-        pytest.skip("g++ or pinned SUNDIALS build artifacts are unavailable")
+        return None
     build, include, libs = sundials
 
     harness = f"""#include "{header_name}"
@@ -146,16 +146,16 @@ int main() {{
     return sp, obs
 
 
-def _compile_and_run_mex_shim(
+def _maybe_compile_and_run_mex_shim(
     cwd: Path,
     mex_c_name: str,
     timepoints: list[float],
     species_init: list[float],
     parameters: list[float],
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray] | None:
     gpp = shutil.which("g++")
     if gpp is None:
-        pytest.skip("g++ is not installed")
+        return None
 
     (cwd / "mex.h").write_text(MEX_SHIM_HEADER, encoding="utf-8")
     harness = f"""#include "mex.h"
@@ -354,17 +354,21 @@ end model
         ]
     )
 
-    _, cpp_obs = _compile_and_run_cpp_export(
+    cpp_res = _maybe_compile_and_run_cpp_export(
         tmp_path, "proj_ode_cvode.h", timepoints, species_init, parameters
     )
-    np.testing.assert_allclose(cpp_obs, expected_obs, rtol=1e-7, atol=1e-8)
-    np.testing.assert_allclose(cpp_obs, native_obs, rtol=1e-7, atol=1e-8)
+    if cpp_res is not None:
+        _, cpp_obs = cpp_res
+        np.testing.assert_allclose(cpp_obs, expected_obs, rtol=1e-7, atol=1e-8)
+        np.testing.assert_allclose(cpp_obs, native_obs, rtol=1e-7, atol=1e-8)
 
-    _, mex_obs = _compile_and_run_mex_shim(
+    mex_res = _maybe_compile_and_run_mex_shim(
         tmp_path, "proj_ode_mex.c", timepoints, species_init, parameters
     )
-    np.testing.assert_allclose(mex_obs, expected_obs, rtol=1e-6, atol=1e-7)
-    np.testing.assert_allclose(mex_obs, native_obs, rtol=1e-6, atol=1e-7)
+    if mex_res is not None:
+        _, mex_obs = mex_res
+        np.testing.assert_allclose(mex_obs, expected_obs, rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(mex_obs, native_obs, rtol=1e-6, atol=1e-7)
 
     oct_res = _maybe_compile_and_run_octave_mex(
         tmp_path, "proj_ode_mex.c", timepoints, species_init, parameters
@@ -421,15 +425,19 @@ end actions
         ]
     )
 
-    _, cpp_obs = _compile_and_run_cpp_export(
+    cpp_res = _maybe_compile_and_run_cpp_export(
         tmp_path, "cat_ode_cvode.h", timepoints, species_init, parameters
     )
-    np.testing.assert_allclose(cpp_obs, expected_obs, rtol=1e-7, atol=1e-8)
+    if cpp_res is not None:
+        _, cpp_obs = cpp_res
+        np.testing.assert_allclose(cpp_obs, expected_obs, rtol=1e-7, atol=1e-8)
 
-    _, mex_obs = _compile_and_run_mex_shim(
+    mex_res = _maybe_compile_and_run_mex_shim(
         tmp_path, "cat_ode_mex.c", timepoints, species_init, parameters
     )
-    np.testing.assert_allclose(mex_obs, expected_obs, rtol=1e-6, atol=1e-7)
+    if mex_res is not None:
+        _, mex_obs = mex_res
+        np.testing.assert_allclose(mex_obs, expected_obs, rtol=1e-6, atol=1e-7)
 
     oct_res = _maybe_compile_and_run_octave_mex(
         tmp_path, "cat_ode_mex.c", timepoints, species_init, parameters
@@ -479,15 +487,19 @@ end groups
     b = 10.0 * (1.0 - np.exp(-0.5 * t))
     expected_obs = np.column_stack([2.0 * a + 3.0 * b, np.zeros_like(t)])
 
-    _, cpp_obs = _compile_and_run_cpp_export(
+    cpp_res = _maybe_compile_and_run_cpp_export(
         tmp_path, "net_idx_cvode.h", timepoints, species_init, parameters
     )
-    np.testing.assert_allclose(cpp_obs, expected_obs, rtol=1e-7, atol=1e-8)
+    if cpp_res is not None:
+        _, cpp_obs = cpp_res
+        np.testing.assert_allclose(cpp_obs, expected_obs, rtol=1e-7, atol=1e-8)
 
-    _, mex_obs = _compile_and_run_mex_shim(
+    mex_res = _maybe_compile_and_run_mex_shim(
         tmp_path, "net_idx_mex.c", timepoints, species_init, parameters
     )
-    np.testing.assert_allclose(mex_obs, expected_obs, rtol=1e-6, atol=1e-7)
+    if mex_res is not None:
+        _, mex_obs = mex_res
+        np.testing.assert_allclose(mex_obs, expected_obs, rtol=1e-6, atol=1e-7)
 
     oct_res = _maybe_compile_and_run_octave_mex(
         tmp_path, "net_idx_mex.c", timepoints, species_init, parameters
