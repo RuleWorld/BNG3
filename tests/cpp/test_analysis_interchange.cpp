@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "analysis/BifurcationAnalyzer.hpp"
+#include "analysis/BpslEvaluator.hpp"
 #include "analysis/CrntAnalyzer.hpp"
 #include "analysis/DenseLinAlg.hpp"
 #include "analysis/FimAnalyzer.hpp"
@@ -19,6 +20,7 @@
 #include "engine/NetworkGenerator.hpp"
 #include "engine/RuleBlocker.hpp"
 #include "engine/OdeIntegrator.hpp"
+#include "io/BnglWriter.hpp"
 #include "io/ContactMapWriter.hpp"
 #include "io/NetReader.hpp"
 #include "io/NetWriter.hpp"
@@ -87,85 +89,47 @@ end model
     CHECK(parsed.reactions.size() == net.reactions.size());
 }
 
-TEST_CASE("RuleBlocker diagnoses missing-seed, state-blocked, bond-blocked, compartment-blocked rules and traces provenance", "[engine][rule_blocker]") {
-    auto [model, net] = buildNetwork(R"bngl(
-begin model
-begin parameters
-  k 0.5
-end parameters
-begin compartments
-  EC 3 10
-  PM 2 1 EC
-  CP 3 10 PM
-end compartments
-begin molecule types
-  A(b,s~u~p)
-  B(a)
-  Ghost()
-end molecule types
-begin seed species
-  @CP:A(b,s~u) 100
-  @CP:B(a) 50
-end seed species
-begin reaction rules
-  # Active rule: A(s~u) -> 0
-  ActiveDeg: @CP:A(b,s~u) -> 0 k
-  # Missing seed molecule
-  BlockedMissing: Ghost() -> 0 k
-  # Compartment mismatch (A only exists in CP, not EC)
-  BlockedComp: @EC:A(b,s~u) -> 0 k
-  # State mismatch (s~p is never produced)
-  BlockedState: @CP:A(b,s~p) -> 0 k
-  # Bond mismatch (A and B never bind)
-  BlockedBond: @CP:A(b!1).B(a!1) -> 0 k
-end reaction rules
-end model
-)bngl");
+TEST_CASE("BnglWriter::formatSource preserves comments, aligns columns, and is idempotent", "[interchange][format]") {
+    const std::string messy =
+        "# header comment\r\n"
+        "\r\n\r\n"
+        "begin model\r\n"
+        "  begin parameters\r\n"
+        "    kf   0.1  # fwd\r\n"
+        "    k_long_rev   0.05  # rev\r\n"
+        "  end parameters\r\n"
+        "  begin molecule types\r\n"
+        "    A(b)\r\n"
+        "    B(a)\r\n"
+        "  end molecule types\r\n"
+        "  begin seed species\r\n"
+        "    A(b)   100\r\n"
+        "    B(a)  50\r\n"
+        "  end seed species\r\n"
+        "  begin observables\r\n"
+        "    Molecules  Complex  A(b!1).B(a!1)\r\n"
+        "  end observables\r\n"
+        "  begin reaction rules\r\n"
+        "    Bind: A(b) + B(a) <-> A(b!1).B(a!1) kf, k_long_rev # rule comment\r\n"
+        "  end reaction rules\r\n"
+        "end model\r\n";
 
-    const auto rb = bng::engine::RuleBlocker::analyzeBlockedRules(*model, net);
-    CHECK(rb.totalRules == 5);
-    CHECK(rb.activeRules == 1);
-    REQUIRE(rb.blockedRules.size() == 4);
-    CHECK(rb.blockedRules[0].blockedPatterns[0].reason == "MISSING_MOLECULE_TYPE");
-    CHECK(rb.blockedRules[1].blockedPatterns[0].reason == "COMPARTMENT_MISMATCH");
-    CHECK(rb.blockedRules[2].blockedPatterns[0].reason == "STATE_MISMATCH");
-    CHECK(rb.blockedRules[3].blockedPatterns[0].reason == "BOND_MISMATCH");
-    CHECK(rb.toJSON().find("\"STATE_MISMATCH\"") != std::string::npos);
+    const std::string fmt1 = bng::io::BnglWriter::formatSource(messy);
+    const std::string fmt2 = bng::io::BnglWriter::formatSource(fmt1);
+    CHECK(fmt1 == fmt2);
+    CHECK(fmt1.find('\r') == std::string::npos);
+    CHECK(fmt1.find("# header comment") != std::string::npos);
+    CHECK(fmt1.find("# fwd") != std::string::npos);
+    CHECK(fmt1.find("# rev") != std::string::npos);
+    CHECK(fmt1.find("# rule comment") != std::string::npos);
 
-    // Provenance trace on a 2-step synthesis cascade: A(s~0) -> A(s~1) -> A(s~2)
-    auto [m2, net2] = buildNetwork(R"bngl(
-begin model
-begin parameters
-  k1 0.5
-  k2 0.2
-end parameters
-begin molecule types
-  A(s~0~1~2)
-end molecule types
-begin seed species
-  A(s~0) 100
-end seed species
-begin reaction rules
-  Step1: A(s~0) -> A(s~1) k1
-  Step2: A(s~1) -> A(s~2) k2
-end reaction rules
-end model
-)bngl");
-    REQUIRE(net2.species.size() == 3);
-    // Find species A(s~2)
-    std::size_t idx2 = 999;
-    for (std::size_t i = 0; i < net2.species.size(); ++i) {
-        if (net2.species.get(i).canonicalName().find("s~2") != std::string::npos) idx2 = i;
-    }
-    REQUIRE(idx2 < net2.species.size());
-    const auto prov = bng::engine::RuleBlocker::traceSpeciesProvenance(net2, idx2);
-    CHECK(prov.reachable);
-    CHECK_FALSE(prov.isSeedSpecies);
-    CHECK(prov.minDepth == 2);
-    REQUIRE(prov.steps.size() == 2);
-    CHECK(prov.steps[0].depth == 1);
-    CHECK(prov.steps[1].depth == 2);
-    CHECK(prov.toJSON().find("\"minDepth\": 2") != std::string::npos);
+    auto mOrig = bng::parser::parseModel(messy);
+    auto mFmt = bng::parser::parseModel(fmt1);
+    REQUIRE(mOrig != nullptr);
+    REQUIRE(mFmt != nullptr);
+    CHECK(mOrig->getParameters().size() == mFmt->getParameters().size());
+    CHECK(mOrig->getSeedSpecies().size() == mFmt->getSeedSpecies().size());
+    CHECK(mOrig->getReactionRules().size() == mFmt->getReactionRules().size());
 }
 
 TEST_CASE("SbmlReader::parseString handles L2/L3 units, functionDefinitions, initialAssignments, rateRules, and zero-delay events", "[interchange][sbml]") {
@@ -608,6 +572,114 @@ end model
     CHECK(xpp.find("par k1=0.2") != std::string::npos);
     CHECK(xpp.find("init S1=100") != std::string::npos);
     CHECK(xpp.find("dS2/dt=0") != std::string::npos);
+}
+
+TEST_CASE("RuleBlocker diagnoses missing-seed, state-blocked, bond-blocked, compartment-blocked rules and traces provenance", "[engine][rule_blocker]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k 0.5
+end parameters
+begin compartments
+  EC 3 10
+  PM 2 1 EC
+  CP 3 10 PM
+end compartments
+begin molecule types
+  A(b,s~u~p)
+  B(a)
+  Ghost()
+end molecule types
+begin seed species
+  @CP:A(b,s~u) 100
+  @CP:B(a) 50
+end seed species
+begin reaction rules
+  # Active rule: A(s~u) -> 0
+  ActiveDeg: @CP:A(b,s~u) -> 0 k
+  # Missing seed molecule
+  BlockedMissing: Ghost() -> 0 k
+  # Compartment mismatch (A only exists in CP, not EC)
+  BlockedComp: @EC:A(b,s~u) -> 0 k
+  # State mismatch (s~p is never produced)
+  BlockedState: @CP:A(b,s~p) -> 0 k
+  # Bond mismatch (A and B never bind)
+  BlockedBond: @CP:A(b!1).B(a!1) -> 0 k
+end reaction rules
+end model
+)bngl");
+
+    const auto rb = bng::engine::RuleBlocker::analyzeBlockedRules(*model, net);
+    CHECK(rb.totalRules == 5);
+    CHECK(rb.activeRules == 1);
+    REQUIRE(rb.blockedRules.size() == 4);
+    CHECK(rb.blockedRules[0].blockedPatterns[0].reason == "MISSING_MOLECULE_TYPE");
+    CHECK(rb.blockedRules[1].blockedPatterns[0].reason == "COMPARTMENT_MISMATCH");
+    CHECK(rb.blockedRules[2].blockedPatterns[0].reason == "STATE_MISMATCH");
+    CHECK(rb.blockedRules[3].blockedPatterns[0].reason == "BOND_MISMATCH");
+    CHECK(rb.toJSON().find("\"STATE_MISMATCH\"") != std::string::npos);
+
+    // Provenance trace on a 2-step synthesis cascade: A(s~0) -> A(s~1) -> A(s~2)
+    auto [m2, net2] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 0.5
+  k2 0.2
+end parameters
+begin molecule types
+  A(s~0~1~2)
+end molecule types
+begin seed species
+  A(s~0) 100
+end seed species
+begin reaction rules
+  Step1: A(s~0) -> A(s~1) k1
+  Step2: A(s~1) -> A(s~2) k2
+end reaction rules
+end model
+)bngl");
+    REQUIRE(net2.species.size() == 3);
+    // Find species A(s~2)
+    std::size_t idx2 = 999;
+    for (std::size_t i = 0; i < net2.species.size(); ++i) {
+        if (net2.species.get(i).canonicalName().find("s~2") != std::string::npos) idx2 = i;
+    }
+    REQUIRE(idx2 < net2.species.size());
+    const auto prov = bng::engine::RuleBlocker::traceSpeciesProvenance(net2, idx2);
+    CHECK(prov.reachable);
+    CHECK_FALSE(prov.isSeedSpecies);
+    CHECK(prov.minDepth == 2);
+    REQUIRE(prov.steps.size() == 2);
+    CHECK(prov.steps[0].depth == 1);
+    CHECK(prov.steps[1].depth == 2);
+    CHECK(prov.toJSON().find("\"minDepth\": 2") != std::string::npos);
+}
+
+TEST_CASE("RuleBlocker isolates only the blocked reactant in multi-reactant rules", "[engine][rule_blocker]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kf 1.0
+end parameters
+begin molecule types
+  A(b)
+  B(a,s~u~p)
+end molecule types
+begin seed species
+  A(b) 10
+  B(a,s~u) 10
+end seed species
+begin reaction rules
+  PartialBlocked: A(b) + B(a,s~p) -> A(b!1).B(a!1,s~p) kf
+end reaction rules
+end model
+)bngl");
+
+    const auto report = bng::engine::RuleBlocker::analyzeBlockedRules(*model, net);
+    REQUIRE(report.blockedRules.size() == 1);
+    REQUIRE(report.blockedRules[0].blockedPatterns.size() == 1);
+    CHECK(report.blockedRules[0].blockedPatterns[0].patternIndex == 1);
+    CHECK(report.blockedRules[0].blockedPatterns[0].reason == "STATE_MISMATCH");
 }
 
 TEST_CASE("DenseLinAlg verifies RREF, SVD, Francis QR complex eigen, and Bartels-Stewart Lyapunov", "[analysis][linalg]") {
@@ -1141,6 +1213,124 @@ end model
     CHECK(bnglBifRes.hasBistability);
     CHECK(bnglBifRes.hasSaddleNode);
     CHECK(bnglBifRes.toJSON().find("\"hasBistability\": true") != std::string::npos);
+
+    // Hysteresis quantification on the bistable BNGL model
+    const auto hyst = bng::analysis::BifurcationAnalyzer::quantifyHysteresis(bnglBifRes);
+    CHECK(hyst.hasHysteresis);
+    CHECK(hyst.windowWidth > 0.0);
+    CHECK(hyst.loopArea > 0.0);
+    CHECK(hyst.toJSON().find("\"hasHysteresis\": true") != std::string::npos);
+}
+
+TEST_CASE("BpslEvaluator verifies oscillators, adaptation, overshoot, monotonicity, and bounds", "[analysis][bpsl]") {
+    std::vector<double> t(201);
+    std::vector<double> osc(201), adapt(201), monoInc(201), monoDec(201);
+    for (std::size_t i = 0; i < t.size(); ++i) {
+        t[i] = 0.1 * static_cast<double>(i); // [0, 20]
+        osc[i] = std::sin(t[i]);
+        adapt[i] = 1.0 + 3.0 * t[i] * std::exp(-t[i]); // peak at t=1 (~2.10), returns to 1.0
+        monoInc[i] = 1.0 - std::exp(-0.5 * t[i]);
+        monoDec[i] = std::exp(-0.5 * t[i]);
+    }
+    std::unordered_map<std::string, std::vector<double>> obs = {
+        {"Osc", osc}, {"Adapt", adapt}, {"Inc", monoInc}, {"Dec", monoDec}
+    };
+
+    const std::string spec = R"(
+# Canonical BPSL checks
+oscillates Osc 3
+adaptation Adapt 0.5 0.05
+overshoot Adapt 1.5
+peak_between Adapt 0.5 1.5
+steady_state Adapt 0.05
+monotone_increasing Inc
+monotone_decreasing Dec
+bounds Inc 0 1
+final_value Inc 0.9 1.05
+initial_increase Adapt
+)";
+    const auto res = bng::analysis::BpslEvaluator::evaluateText(spec, t, obs);
+    REQUIRE(res.details.size() == 10);
+    CHECK(res.allSatisfied);
+    CHECK(res.totalPenalty == Approx(0.0));
+    CHECK(res.details[0].estimatedPeriod == Approx(2.0 * M_PI).epsilon(0.05));
+    CHECK(res.details[0].estimatedAmplitude == Approx(1.0).epsilon(0.02));
+    CHECK(res.toJSON().find("\"allSatisfied\": true") != std::string::npos);
+
+    // Failing constraint check
+    const auto failRes = bng::analysis::BpslEvaluator::evaluateText("no_oscillation Osc\n", t, obs);
+    CHECK_FALSE(failRes.allSatisfied);
+    CHECK(failRes.totalPenalty > 0.0);
+}
+
+TEST_CASE("BifurcationAnalyzer extracts 2D nullclines, fixed points, and rule attribution", "[analysis][nullclines]") {
+    // 1) Bistable genetic toggle switch: dx/dt = 4/(1+y^2) - x, dy/dt = 4/(1+x^2) - y
+    {
+        auto toggleRhs = [](double x, double y) -> std::pair<double, double> {
+            return {4.0 / (1.0 + y * y) - x, 4.0 / (1.0 + x * x) - y};
+        };
+        bng::analysis::NullclineOptions opts;
+        opts.xMin = 0.0; opts.xMax = 5.0;
+        opts.yMin = 0.0; opts.yMax = 5.0;
+        opts.gridSize = 40;
+        const auto nc = bng::analysis::BifurcationAnalyzer::computeNullclinesCustom(toggleRhs, opts, "X", "Y");
+        CHECK(nc.xNullcline.size() > 10);
+        CHECK(nc.yNullcline.size() > 10);
+        REQUIRE(nc.fixedPoints.size() == 3);
+        int nStable = 0, nSaddle = 0;
+        for (const auto& fp : nc.fixedPoints) {
+            if (fp.stability == "stable_node") ++nStable;
+            if (fp.stability == "saddle") ++nSaddle;
+        }
+        CHECK(nStable == 2);
+        CHECK(nSaddle == 1);
+    }
+
+    // 2) Brusselator above Hopf threshold (A=1, B=2.5 > 1+A^2=2): unique unstable spiral at (1, 2.5)
+    {
+        auto brusselator = [](double x, double y) -> std::pair<double, double> {
+            const double A = 1.0, B = 2.5;
+            return {A - (B + 1.0) * x + x * x * y, B * x - x * x * y};
+        };
+        bng::analysis::NullclineOptions opts;
+        opts.xMin = 0.1; opts.xMax = 3.0;
+        opts.yMin = 0.1; opts.yMax = 4.0;
+        opts.gridSize = 40;
+        const auto nc = bng::analysis::BifurcationAnalyzer::computeNullclinesCustom(brusselator, opts, "U", "V");
+        REQUIRE(nc.fixedPoints.size() == 1);
+        CHECK(nc.fixedPoints[0].x == Approx(1.0).margin(1e-5));
+        CHECK(nc.fixedPoints[0].y == Approx(2.5).margin(1e-5));
+        CHECK(nc.fixedPoints[0].stability == "unstable_spiral");
+    }
+
+    // 3) Rule-level bifurcation attribution on simple birth-death network
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k_prod 10.0
+  k_deg 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 20.0
+end seed species
+begin reaction rules
+  Prod: 0 -> A() k_prod
+  Deg: A() -> 0 k_deg
+end reaction rules
+end model
+)bngl");
+        const auto attr = bng::analysis::BifurcationAnalyzer::attributeBifurcation(*model, net, {20.0});
+        REQUIRE(attr.ruleContributions.size() == 2);
+        CHECK(attr.baselineMaxRealEigenvalue == Approx(-0.5).margin(1e-5));
+        // Degradation rule directly sets eigenvalue lambda = -k_deg => d(lambda)/d(scale) = -0.5
+        CHECK_FALSE(attr.ruleContributions[0].ruleName.empty());
+        CHECK(attr.ruleContributions[0].eigenvalueSensitivity == Approx(-0.5).margin(1e-3));
+        CHECK(attr.ruleContributions[0].normalizedContribution == Approx(1.0).margin(1e-3));
+    }
 }
 
 TEST_CASE("NetworkMetrics computes degree, components, centrality, PageRank, and clustering", "[analysis][metrics]") {
@@ -1152,12 +1342,164 @@ TEST_CASE("NetworkMetrics computes degree, components, centrality, PageRank, and
     CHECK(res.numEdges == 4);
     CHECK(res.numConnectedComponents == 1);
     CHECK(res.diameter == 2);
+    CHECK(res.centralityComputed);
     CHECK(res.nodes[0].clusteringCoefficient == Approx(1.0));
     CHECK(res.nodes[2].totalDegree == 3);
     CHECK(res.nodes[2].betweennessCentrality > res.nodes[0].betweennessCentrality);
     double prSum = 0.0;
     for (const auto& node : res.nodes) prSum += node.pageRank;
     CHECK(prSum == Approx(1.0).margin(1e-6));
+
+    const std::string json = res.toJSON();
+    CHECK(json.find("\"centralityComputed\": true") != std::string::npos);
+    CHECK(json.find("\"betweenness\": [") != std::string::npos);
+    CHECK(json.find("\"closeness\": [") != std::string::npos);
+    CHECK(json.find("\"pagerank\": [") != std::string::npos);
+    CHECK(json.find("\"localClustering\": [") != std::string::npos);
+    CHECK(json.find("\"communityIds\": [") != std::string::npos);
+}
+
+TEST_CASE("NetworkMetrics serializes analytic per-node centralities on path, star, cycle, barbell, and BNGL networks", "[analysis][metrics]") {
+    // 1. Path graph P4: 0 - 1 - 2 - 3
+    {
+        const auto undir = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3"}, {{0, 1}, {1, 2}, {2, 3}});
+        REQUIRE(undir.centralityComputed);
+        // Normalized undirected betweenness on P4: (0, 2/3, 2/3, 0)
+        CHECK(undir.nodes[0].betweennessCentrality == Approx(0.0));
+        CHECK(undir.nodes[1].betweennessCentrality == Approx(2.0 / 3.0).margin(1e-9));
+        CHECK(undir.nodes[2].betweennessCentrality == Approx(2.0 / 3.0).margin(1e-9));
+        CHECK(undir.nodes[3].betweennessCentrality == Approx(0.0));
+        // Closeness on P4: endpoints 3/(1+2+3)=0.5, interior 3/(1+1+2)=0.75
+        CHECK(undir.nodes[0].closenessCentrality == Approx(0.5).margin(1e-9));
+        CHECK(undir.nodes[1].closenessCentrality == Approx(0.75).margin(1e-9));
+        CHECK(undir.nodes[2].closenessCentrality == Approx(0.75).margin(1e-9));
+        CHECK(undir.nodes[3].closenessCentrality == Approx(0.5).margin(1e-9));
+        for (const auto& node : undir.nodes) {
+            CHECK(node.clusteringCoefficient == Approx(0.0));
+        }
+
+        // Determinism check: identical JSON across repeated calls
+        const auto undir2 = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3"}, {{0, 1}, {1, 2}, {2, 3}});
+        CHECK(undir.toJSON() == undir2.toJSON());
+
+        // Directed path 0 -> 1 -> 2 -> 3
+        bng::analysis::NetworkMetricsOptions dirOpts;
+        dirOpts.directed = true;
+        const auto dir = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3"}, {{0, 1}, {1, 2}, {2, 3}}, dirOpts);
+        REQUIRE(dir.centralityComputed);
+        // Directed P4: node 1 lies on (0->2, 0->3) = 2 of 6 ordered pairs => 1/3
+        // node 2 lies on (0->3, 1->3) = 2 of 6 ordered pairs => 1/3
+        CHECK(dir.nodes[0].betweennessCentrality == Approx(0.0));
+        CHECK(dir.nodes[1].betweennessCentrality == Approx(1.0 / 3.0).margin(1e-9));
+        CHECK(dir.nodes[2].betweennessCentrality == Approx(1.0 / 3.0).margin(1e-9));
+        CHECK(dir.nodes[3].betweennessCentrality == Approx(0.0));
+        // Sink node 3 reaches 0 nodes => closeness 0; source 0 reaches 3 nodes at dist 1+2+3=6 => 0.5
+        CHECK(dir.nodes[0].closenessCentrality == Approx(0.5).margin(1e-9));
+        CHECK(dir.nodes[3].closenessCentrality == Approx(0.0));
+        CHECK(dir.toJSON().find("\"directed\": true") != std::string::npos);
+        CHECK(dir.toJSON().find("\"betweenness\": [") != std::string::npos);
+    }
+
+    // 2. Star graph S4: center 0 connected to 1, 2, 3
+    {
+        const auto star = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"C", "L1", "L2", "L3"}, {{0, 1}, {0, 2}, {0, 3}});
+        CHECK(star.nodes[0].betweennessCentrality == Approx(1.0).margin(1e-9));
+        CHECK(star.nodes[1].betweennessCentrality == Approx(0.0));
+        CHECK(star.nodes[0].closenessCentrality == Approx(1.0).margin(1e-9));
+        CHECK(star.nodes[1].closenessCentrality == Approx(0.6).margin(1e-9));
+        CHECK(star.nodes[0].pageRank > star.nodes[1].pageRank);
+    }
+
+    // 3. Cycle graph C4: 0 - 1 - 2 - 3 - 0 (all nodes symmetric)
+    {
+        const auto cyc = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3"}, {{0, 1}, {1, 2}, {2, 3}, {3, 0}});
+        for (std::size_t i = 0; i < 4; ++i) {
+            CHECK(cyc.nodes[i].betweennessCentrality == Approx(1.0 / 6.0).margin(1e-9));
+            CHECK(cyc.nodes[i].closenessCentrality == Approx(0.75).margin(1e-9));
+            CHECK(cyc.nodes[i].pageRank == Approx(0.25).margin(1e-6));
+            CHECK(cyc.nodes[i].clusteringCoefficient == Approx(0.0));
+        }
+    }
+
+    // 4. Barbell graph: triangles {0,1,2} and {3,4,5} joined by bridge (2,3)
+    {
+        const auto bb = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"0", "1", "2", "3", "4", "5"},
+            {{0, 1}, {1, 2}, {0, 2}, {2, 3}, {3, 4}, {4, 5}, {3, 5}});
+        CHECK(bb.nodes[0].clusteringCoefficient == Approx(1.0).margin(1e-9));
+        CHECK(bb.nodes[1].clusteringCoefficient == Approx(1.0).margin(1e-9));
+        CHECK(bb.nodes[4].clusteringCoefficient == Approx(1.0).margin(1e-9));
+        CHECK(bb.nodes[5].clusteringCoefficient == Approx(1.0).margin(1e-9));
+        CHECK(bb.nodes[2].clusteringCoefficient == Approx(1.0 / 3.0).margin(1e-9));
+        CHECK(bb.nodes[3].clusteringCoefficient == Approx(1.0 / 3.0).margin(1e-9));
+        CHECK(bb.nodes[2].betweennessCentrality == Approx(bb.nodes[3].betweennessCentrality).margin(1e-9));
+        CHECK(bb.nodes[2].betweennessCentrality > bb.nodes[0].betweennessCentrality);
+        CHECK(bb.nodes[0].betweennessCentrality == Approx(0.0));
+    }
+
+    // 5. Edge cases: computeCentrality=false, maxCentralityNodes exceeded, empty graph
+    {
+        bng::analysis::NetworkMetricsOptions noCent;
+        noCent.computeCentrality = false;
+        const auto r = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"A", "B", "C"}, {{0, 1}, {1, 2}}, noCent);
+        CHECK_FALSE(r.centralityComputed);
+        const std::string j = r.toJSON();
+        CHECK(j.find("\"centralityComputed\": false") != std::string::npos);
+        CHECK(j.find("\"betweenness\"") == std::string::npos);
+        CHECK(j.find("\"closeness\"") == std::string::npos);
+        CHECK(j.find("\"pagerank\": [") != std::string::npos);
+        CHECK(j.find("\"localClustering\": [") != std::string::npos);
+        CHECK(j.find("\"communityIds\": [") != std::string::npos);
+
+        bng::analysis::NetworkMetricsOptions smallMax;
+        smallMax.maxCentralityNodes = 2;
+        const auto r2 = bng::analysis::NetworkMetrics::analyzeAdjacency(
+            {"A", "B", "C"}, {{0, 1}, {1, 2}}, smallMax);
+        CHECK_FALSE(r2.centralityComputed);
+        CHECK(r2.toJSON().find("\"betweenness\"") == std::string::npos);
+
+        const auto empty = bng::analysis::NetworkMetrics::analyzeAdjacency({}, {});
+        CHECK(empty.numNodes == 0);
+        CHECK(empty.toJSON().find("\"pagerank\": []") != std::string::npos);
+    }
+
+    // 6. GeneratedNetwork::analyze serialization
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kf 0.1
+  kr 0.05
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  A(b) 100
+  B(a) 50
+end seed species
+begin reaction rules
+  A(b) + B(a) <-> A(b!1).B(a!1) kf, kr
+end reaction rules
+end model
+)bngl");
+        const auto netRes = bng::analysis::NetworkMetrics::analyze(net);
+        CHECK(netRes.numNodes == 3);
+        CHECK(netRes.centralityComputed);
+        const std::string netJson = netRes.toJSON();
+        CHECK(netJson.find("\"betweenness\": [") != std::string::npos);
+        CHECK(netJson.find("\"closeness\": [") != std::string::npos);
+        CHECK(netJson.find("\"pagerank\": [") != std::string::npos);
+        CHECK(netJson.find("\"localClustering\": [") != std::string::npos);
+        CHECK(netJson.find("\"communityIds\": [") != std::string::npos);
+    }
 }
 
 TEST_CASE("NcaAnalyzer recovers analytic 1-compartment PK metrics", "[analysis][nca]") {
@@ -1292,31 +1634,4 @@ end model
 
     const auto logTi = bng::analysis::ParameterEstimation::analyzeFiringLog(events, {"R0", "R1"}, 0.0, 128.0);
     CHECK(logTi.numChannels == 2);
-}
-
-TEST_CASE("RuleBlocker isolates only the blocked reactant in multi-reactant rules", "[engine][rule_blocker]") {
-    auto [model, net] = buildNetwork(R"bngl(
-begin model
-begin parameters
-  kf 1.0
-end parameters
-begin molecule types
-  A(b)
-  B(a,s~u~p)
-end molecule types
-begin seed species
-  A(b) 10
-  B(a,s~u) 10
-end seed species
-begin reaction rules
-  PartialBlocked: A(b) + B(a,s~p) -> A(b!1).B(a!1,s~p) kf
-end reaction rules
-end model
-)bngl");
-
-    const auto report = bng::engine::RuleBlocker::analyzeBlockedRules(*model, net);
-    REQUIRE(report.blockedRules.size() == 1);
-    REQUIRE(report.blockedRules[0].blockedPatterns.size() == 1);
-    CHECK(report.blockedRules[0].blockedPatterns[0].patternIndex == 1);
-    CHECK(report.blockedRules[0].blockedPatterns[0].reason == "STATE_MISMATCH");
 }

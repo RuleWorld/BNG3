@@ -294,3 +294,38 @@ TEST_CASE("bng3_finite session_update re-evaluates seed species after baseline r
     REQUIRE(polyRun.json.find("\"species_count\":2") != std::string::npos);
     client.releaseSession(polySh);
 }
+
+TEST_CASE("session_validate emits AST-backed mass-balance and static model diagnostics", "[host][finite][validate]") {
+    HostTestClient client;
+
+    // Model with: mass imbalance (degradation), unusual parameter magnitude, symmetric site, missing observables
+    auto res = client.call(R"({
+        "op": "session_validate",
+        "bngl_source": "begin model\nbegin parameters\n  k_huge 1e9\nend parameters\nbegin molecule types\n  A(b,b)\nend molecule types\nbegin seed species\n  A(b,b) 100\nend seed species\nbegin reaction rules\n  Deg: A(b,b) -> 0 k_huge\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(res.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(res.json.find("\"valid\":true") != std::string::npos);
+    REQUIRE(res.json.find("\"MASS_BALANCE_IMBALANCE\"") != std::string::npos);
+    REQUIRE(res.json.find("\"MISSING_OBSERVABLES\"") != std::string::npos);
+    REQUIRE(res.json.find("\"UNUSUAL_PARAMETER_MAGNITUDE\"") != std::string::npos);
+    REQUIRE(res.json.find("\"SYMMETRIC_SITE\"") != std::string::npos);
+    REQUIRE(res.json.find("\"suggestion\":") != std::string::npos);
+
+    // Clean mass-balanced reversible dimerization should NOT emit MASS_BALANCE_IMBALANCE or MISSING_OBSERVABLES
+    auto clean = client.call(R"({
+        "op": "session_validate",
+        "bngl_source": "begin model\nbegin parameters\n  kf 0.1\n  kr 0.05\nend parameters\nbegin molecule types\n  A(b)\n  B(a)\nend molecule types\nbegin seed species\n  A(b) 100\n  B(a) 50\nend seed species\nbegin observables\n  Molecules Complex A(b!1).B(a!1)\nend observables\nbegin reaction rules\n  Bind: A(b) + B(a) <-> A(b!1).B(a!1) kf, kr\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(clean.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(clean.json.find("\"valid\":true") != std::string::npos);
+    REQUIRE(clean.json.find("\"MASS_BALANCE_IMBALANCE\"") == std::string::npos);
+    REQUIRE(clean.json.find("\"MISSING_OBSERVABLES\"") == std::string::npos);
+
+    // Reference to undeclared compartment even when no begin compartments block exists
+    auto badComp = client.call(R"({
+        "op": "session_validate",
+        "bngl_source": "begin model\nbegin parameters\n  k 0.1\nend parameters\nbegin molecule types\n  A()\nend molecule types\nbegin seed species\n  @GHOST:A() 10\nend seed species\nbegin observables\n  Molecules A_obs A()\nend observables\nbegin reaction rules\n  R1: @GHOST:A() -> 0 k\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(badComp.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(badComp.json.find("\"UNDEFINED_COMPARTMENT\"") != std::string::npos);
+}
