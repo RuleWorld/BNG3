@@ -1867,6 +1867,130 @@ TEST_CASE("NcaAnalyzer recovers analytic 1-compartment PK metrics", "[analysis][
     CHECK(nca.timeAboveMic == Approx(std::log(2.0) / k).epsilon(0.05));
 }
 
+TEST_CASE("ParameterEstimation outer-loop sweeps: Levenberg-Marquardt, Multi-Start, and BNGL Sobol", "[analysis][outer_loops]") {
+    // 1) Bounded Levenberg-Marquardt recovery of exponential decay y(t) = A * exp(-k * t)
+    {
+        const double trueA = 80.0, trueK = 0.35;
+        const std::vector<double> ts = {0.0, 1.0, 2.0, 4.0, 8.0};
+        auto residualFn = [&](const std::vector<double>& p) {
+            std::vector<double> r(ts.size());
+            for (std::size_t i = 0; i < ts.size(); ++i) {
+                r[i] = p[0] * std::exp(-p[1] * ts[i]) - trueA * std::exp(-trueK * ts[i]);
+            }
+            return r;
+        };
+        const auto lm = bng::analysis::ParameterEstimation::levenbergMarquardt(
+            residualFn, {50.0, 0.8}, {1.0, 0.01}, {200.0, 5.0});
+        CHECK(lm.converged);
+        CHECK(lm.bestParams[0] == Approx(trueA).margin(1e-4));
+        CHECK(lm.bestParams[1] == Approx(trueK).margin(1e-4));
+        CHECK(lm.bestCost < 1e-8);
+    }
+
+    // 2) Deterministic Multi-Start optimization with L2 regularization
+    {
+        auto bowl = [](const std::vector<double>& p) {
+            return (p[0] - 2.0) * (p[0] - 2.0) + (p[1] - 3.0) * (p[1] - 3.0);
+        };
+        bng::analysis::MultiStartOptions msOpts;
+        msOpts.numStarts = 6;
+        msOpts.seed = 99;
+        msOpts.logSpace = true;
+        const auto ms1 = bng::analysis::ParameterEstimation::multiStartOptimize(
+            bowl, {0.1, 0.1}, {10.0, 10.0}, msOpts);
+        const auto ms2 = bng::analysis::ParameterEstimation::multiStartOptimize(
+            bowl, {0.1, 0.1}, {10.0, 10.0}, msOpts);
+        CHECK(ms1.bestParams[0] == Approx(2.0).margin(1e-3));
+        CHECK(ms1.bestParams[1] == Approx(3.0).margin(1e-3));
+        CHECK(ms1.bestCost == ms2.bestCost); // deterministic seed
+    }
+
+    // 3) Native BNGL Sobol global sensitivity reusing one compiled model & network
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k_prod 5.0
+  k_deg  0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  0 -> A() k_prod
+  A() -> 0 k_deg
+end reaction rules
+end model
+)bngl");
+        bng::analysis::SobolOptions sOpts;
+        sOpts.baseSamples = 64;
+        sOpts.numBootstrap = 50;
+        sOpts.seed = 42;
+        const auto sobol = bng::analysis::ParameterEstimation::sobolAnalyzeBngl(
+            *model, net, {"k_prod", "k_deg"}, {1.0, 0.2}, {10.0, 1.0}, "A_obs", 5.0, sOpts);
+        REQUIRE(sobol.s1.size() == 2);
+        REQUIRE(sobol.sT.size() == 2);
+        CHECK(sobol.s1[0] > 0.1);
+        CHECK(sobol.s1[1] > 0.1);
+        CHECK(sobol.sT[0] >= sobol.s1[0] - 0.1);
+        CHECK(sobol.sT[1] >= sobol.s1[1] - 0.1);
+        CHECK(sobol.outputVariance > 0.0);
+    }
+}
+
+TEST_CASE("sobolAnalyzeBngl refreshes seed species parameters and multiStartOptimize covers off-diagonal minima", "[analysis][outer_loops]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  A0 50.0
+  k  0.2
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() A0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  Decay: A() -> 0 k
+end reaction rules
+end model
+)bngl");
+
+    bng::analysis::SobolOptions sobOpts;
+    sobOpts.baseSamples = 64;
+    sobOpts.numBootstrap = 20;
+    const auto res = bng::analysis::ParameterEstimation::sobolAnalyzeBngl(
+        *model, net, {"A0", "k"}, {10.0, 0.1}, {100.0, 0.5}, "A_obs", 1.0, sobOpts);
+    REQUIRE(res.s1.size() == 2);
+    // A(1) = A0 * exp(-k): A0 varies 10x so it dominates variance (would be 0.0 if seeds weren't refreshed!)
+    CHECK(res.s1[0] > 0.5);
+    CHECK(res.sT[0] > 0.5);
+    CHECK(res.sT[1] > 0.02);
+
+    // Multi-start off-diagonal minimum at (0.1, 0.9) in [0,1]^2
+    bng::analysis::MultiStartOptions msOpts;
+    msOpts.numStarts = 12;
+    msOpts.seed = 99;
+    const auto ms = bng::analysis::ParameterEstimation::multiStartOptimize(
+        [](const std::vector<double>& x) {
+            return (x[0] - 0.1) * (x[0] - 0.1) + (x[1] - 0.9) * (x[1] - 0.9);
+        },
+        {0.0, 0.0}, {1.0, 1.0}, msOpts);
+    CHECK(ms.bestCost < 1e-4);
+    CHECK(ms.bestParams[0] == Approx(0.1).margin(1e-2));
+    CHECK(ms.bestParams[1] == Approx(0.9).margin(1e-2));
+}
+
 TEST_CASE("ParameterEstimation: Nelder-Mead, DE, Profile Likelihood, ABC-SMC, Sobol Ishigami, and Temporal Info Theory", "[analysis][estimation]") {
     // 1) Synthetic BNGL ODE parameter recovery with Nelder-Mead and DE
     auto [model, net] = buildNetwork(R"bngl(

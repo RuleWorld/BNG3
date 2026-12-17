@@ -30,6 +30,29 @@ struct NelderMeadOptions {
     double initialStepFraction = 0.1;
 };
 
+struct LevenbergMarquardtOptions {
+    std::size_t maxIterations = 100;
+    double initialLambda = 1e-3;
+    double lambdaUp = 10.0;
+    double lambdaDown = 0.25;
+    double paramTol = 1e-7;
+    double costTol = 1e-9;
+    double finiteDiffStep = 1e-5;
+    double l1Reg = 0.0;
+    double l2Reg = 0.0;
+};
+
+struct MultiStartOptions {
+    std::size_t numStarts = 8;
+    std::string method = "nelder_mead"; // "nelder_mead" or "levenberg_marquardt"
+    bool logSpace = false;
+    double l1Reg = 0.0;
+    double l2Reg = 0.0;
+    std::uint64_t seed = 42;
+    NelderMeadOptions nelderMead;
+    LevenbergMarquardtOptions lm;
+};
+
 struct DifferentialEvolutionOptions {
     std::size_t populationSize = 30;
     std::size_t maxGenerations = 120;
@@ -152,6 +175,33 @@ public:
         const std::vector<double>& lowerBounds,
         const std::vector<double>& upperBounds,
         const DifferentialEvolutionOptions& options = {});
+
+    // Bounded Levenberg-Marquardt nonlinear least-squares (residual vector r(theta))
+    using ResidualFn = std::function<std::vector<double>(const std::vector<double>&)>;
+    static OptimizationResult levenbergMarquardt(
+        const ResidualFn& residualFn,
+        const std::vector<double>& initialGuess,
+        const std::vector<double>& lowerBounds,
+        const std::vector<double>& upperBounds,
+        const LevenbergMarquardtOptions& options = {});
+
+    // Deterministic seeded multi-start optimization with optional L1/L2 regularization & log-space
+    static OptimizationResult multiStartOptimize(
+        const ObjectiveFn& fn,
+        const std::vector<double>& lowerBounds,
+        const std::vector<double>& upperBounds,
+        const MultiStartOptions& options = {});
+
+    // Native BNGL Sobol global sensitivity reusing one compiled model & network across all samples
+    static SobolResult sobolAnalyzeBngl(
+        ast::Model& model,
+        const engine::GeneratedNetwork& network,
+        const std::vector<std::string>& paramNames,
+        const std::vector<double>& lowerBounds,
+        const std::vector<double>& upperBounds,
+        const std::string& observableName,
+        double evalTime,
+        const SobolOptions& options = {});
 
     static ProfileLikelihoodResult profileLikelihood(
         const ObjectiveFn& chi2Fn,
