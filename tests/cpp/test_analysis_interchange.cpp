@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "analysis/BifurcationAnalyzer.hpp"
+#include "analysis/BpslEvaluator.hpp"
 #include "analysis/CrntAnalyzer.hpp"
 #include "analysis/DenseLinAlg.hpp"
 #include "analysis/FimAnalyzer.hpp"
@@ -1103,6 +1104,124 @@ end model
     CHECK(bnglBifRes.hasBistability);
     CHECK(bnglBifRes.hasSaddleNode);
     CHECK(bnglBifRes.toJSON().find("\"hasBistability\": true") != std::string::npos);
+
+    // Hysteresis quantification on the bistable BNGL model
+    const auto hyst = bng::analysis::BifurcationAnalyzer::quantifyHysteresis(bnglBifRes);
+    CHECK(hyst.hasHysteresis);
+    CHECK(hyst.windowWidth > 0.0);
+    CHECK(hyst.loopArea > 0.0);
+    CHECK(hyst.toJSON().find("\"hasHysteresis\": true") != std::string::npos);
+}
+
+TEST_CASE("BpslEvaluator verifies oscillators, adaptation, overshoot, monotonicity, and bounds", "[analysis][bpsl]") {
+    std::vector<double> t(201);
+    std::vector<double> osc(201), adapt(201), monoInc(201), monoDec(201);
+    for (std::size_t i = 0; i < t.size(); ++i) {
+        t[i] = 0.1 * static_cast<double>(i); // [0, 20]
+        osc[i] = std::sin(t[i]);
+        adapt[i] = 1.0 + 3.0 * t[i] * std::exp(-t[i]); // peak at t=1 (~2.10), returns to 1.0
+        monoInc[i] = 1.0 - std::exp(-0.5 * t[i]);
+        monoDec[i] = std::exp(-0.5 * t[i]);
+    }
+    std::unordered_map<std::string, std::vector<double>> obs = {
+        {"Osc", osc}, {"Adapt", adapt}, {"Inc", monoInc}, {"Dec", monoDec}
+    };
+
+    const std::string spec = R"(
+# Canonical BPSL checks
+oscillates Osc 3
+adaptation Adapt 0.5 0.05
+overshoot Adapt 1.5
+peak_between Adapt 0.5 1.5
+steady_state Adapt 0.05
+monotone_increasing Inc
+monotone_decreasing Dec
+bounds Inc 0 1
+final_value Inc 0.9 1.05
+initial_increase Adapt
+)";
+    const auto res = bng::analysis::BpslEvaluator::evaluateText(spec, t, obs);
+    REQUIRE(res.details.size() == 10);
+    CHECK(res.allSatisfied);
+    CHECK(res.totalPenalty == Approx(0.0));
+    CHECK(res.details[0].estimatedPeriod == Approx(2.0 * M_PI).epsilon(0.05));
+    CHECK(res.details[0].estimatedAmplitude == Approx(1.0).epsilon(0.02));
+    CHECK(res.toJSON().find("\"allSatisfied\": true") != std::string::npos);
+
+    // Failing constraint check
+    const auto failRes = bng::analysis::BpslEvaluator::evaluateText("no_oscillation Osc\n", t, obs);
+    CHECK_FALSE(failRes.allSatisfied);
+    CHECK(failRes.totalPenalty > 0.0);
+}
+
+TEST_CASE("BifurcationAnalyzer extracts 2D nullclines, fixed points, and rule attribution", "[analysis][nullclines]") {
+    // 1) Bistable genetic toggle switch: dx/dt = 4/(1+y^2) - x, dy/dt = 4/(1+x^2) - y
+    {
+        auto toggleRhs = [](double x, double y) -> std::pair<double, double> {
+            return {4.0 / (1.0 + y * y) - x, 4.0 / (1.0 + x * x) - y};
+        };
+        bng::analysis::NullclineOptions opts;
+        opts.xMin = 0.0; opts.xMax = 5.0;
+        opts.yMin = 0.0; opts.yMax = 5.0;
+        opts.gridSize = 40;
+        const auto nc = bng::analysis::BifurcationAnalyzer::computeNullclinesCustom(toggleRhs, opts, "X", "Y");
+        CHECK(nc.xNullcline.size() > 10);
+        CHECK(nc.yNullcline.size() > 10);
+        REQUIRE(nc.fixedPoints.size() == 3);
+        int nStable = 0, nSaddle = 0;
+        for (const auto& fp : nc.fixedPoints) {
+            if (fp.stability == "stable_node") ++nStable;
+            if (fp.stability == "saddle") ++nSaddle;
+        }
+        CHECK(nStable == 2);
+        CHECK(nSaddle == 1);
+    }
+
+    // 2) Brusselator above Hopf threshold (A=1, B=2.5 > 1+A^2=2): unique unstable spiral at (1, 2.5)
+    {
+        auto brusselator = [](double x, double y) -> std::pair<double, double> {
+            const double A = 1.0, B = 2.5;
+            return {A - (B + 1.0) * x + x * x * y, B * x - x * x * y};
+        };
+        bng::analysis::NullclineOptions opts;
+        opts.xMin = 0.1; opts.xMax = 3.0;
+        opts.yMin = 0.1; opts.yMax = 4.0;
+        opts.gridSize = 40;
+        const auto nc = bng::analysis::BifurcationAnalyzer::computeNullclinesCustom(brusselator, opts, "U", "V");
+        REQUIRE(nc.fixedPoints.size() == 1);
+        CHECK(nc.fixedPoints[0].x == Approx(1.0).margin(1e-5));
+        CHECK(nc.fixedPoints[0].y == Approx(2.5).margin(1e-5));
+        CHECK(nc.fixedPoints[0].stability == "unstable_spiral");
+    }
+
+    // 3) Rule-level bifurcation attribution on simple birth-death network
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k_prod 10.0
+  k_deg 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 20.0
+end seed species
+begin reaction rules
+  Prod: 0 -> A() k_prod
+  Deg: A() -> 0 k_deg
+end reaction rules
+end model
+)bngl");
+        const auto attr = bng::analysis::BifurcationAnalyzer::attributeBifurcation(*model, net, {20.0});
+        REQUIRE(attr.ruleContributions.size() == 2);
+        CHECK(attr.baselineMaxRealEigenvalue == Approx(-0.5).margin(1e-5));
+        // Degradation rule directly sets eigenvalue lambda = -k_deg => d(lambda)/d(scale) = -0.5
+        CHECK_FALSE(attr.ruleContributions[0].ruleName.empty());
+        CHECK(attr.ruleContributions[0].eigenvalueSensitivity == Approx(-0.5).margin(1e-3));
+        CHECK(attr.ruleContributions[0].normalizedContribution == Approx(1.0).margin(1e-3));
+    }
 }
 
 TEST_CASE("NetworkMetrics computes degree, components, centrality, PageRank, and clustering", "[analysis][metrics]") {

@@ -199,6 +199,12 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(r.json.find("\"communityIds\"") != std::string::npos);
     }
     {
+        auto r = client.call(
+            R"({"op":"analyze","analysis":"bpsl","options":{"spec":"monotone_decreasing A\nbounds A 0 100\n","time":[0,1,2,3],"observables":{"A":[100,60,30,10]}}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"allSatisfied\": true") != std::string::npos);
+    }
+    {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"variances\"") != std::string::npos);
