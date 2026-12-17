@@ -205,9 +205,9 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(r.json.find("\"allSatisfied\": true") != std::string::npos);
     }
     {
-        auto r = client.call(std::string(R"({"op":"analyze","analysis":"sobol_bngl","bngl_source":)") + bnglEsc + R"(,"options":{"parameter_names":["k1"],"lower_bounds":[0.1],"upper_bounds":[0.5],"observable_name":"A_obs","eval_time":2.0,"base_samples":16,"seed":42}})");
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"qssa_reduction","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
-        REQUIRE(r.json.find("\"s1\"") != std::string::npos);
+        REQUIRE(r.json.find("\"accepted\"") != std::string::npos);
     }
     {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc + "}");
@@ -235,6 +235,11 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
             R"(,"options":{"parameter_names":["k1"],"observable_names":["A_obs"],"time_points":[0,1,2,4],"observed_values":[[100],[70.47],[49.66],[24.66]],"lower_bounds":[0.05],"upper_bounds":[1.0],"initial_guess":[0.5],"max_evaluations":80}})");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"bestParams\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"sobol_bngl","bngl_source":)") + bnglEsc + R"(,"options":{"parameter_names":["k1"],"lower_bounds":[0.1],"upper_bounds":[0.5],"observable_name":"A_obs","eval_time":2.0,"base_samples":16,"seed":42}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"s1\"") != std::string::npos);
     }
     {
         auto r = client.call(

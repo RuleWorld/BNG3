@@ -22,9 +22,11 @@ struct FimOptions {
     double nullspaceTol = 1e-6;
     bool logParameters = false;
     bool scaleByObservableValues = false;
+    bool useExactSensitivities = true; // exact forward variational sensitivities via SUNDIALS CVODE; falls back to FD when needed
 };
 
 struct FimResult {
+    std::string sensitivityMode = "finite_difference"; // "exact_forward" or "finite_difference"
     std::vector<std::string> parameterNames;
     std::vector<std::string> observationLabels;
     DenseMatrix jacobian;                // N_obs x P
