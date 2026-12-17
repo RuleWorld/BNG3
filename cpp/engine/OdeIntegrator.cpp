@@ -9527,9 +9527,10 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
             "Unsupported in hosted profile: IDA DAE algebraic rules are not enabled");
     }
 #endif
-    if (!algebraicResiduals_.empty() && options.method != "cvode") {
+    if (!algebraicResiduals_.empty() && options.method != "cvode" &&
+        options.method != "euler" && options.method != "rk4") {
         throw std::runtime_error(
-            "DAE algebraic rules require the CVODE/IDA ODE method");
+            "DAE algebraic rules require an ODE method (cvode, rk4, or euler)");
     }
     if (!nativeEvents_.empty() && options.method != "cvode" &&
         options.method != "ssa") {
@@ -9886,6 +9887,13 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
             ? activeSimulationSession_->state[i]
             : network_.species.get(i).getAmount();
     }
+    const bool hasAlgebraic = !algebraicSpeciesIndices_.empty();
+    std::vector<bool> isAlgebraic(nSpecies_, false);
+    for (const auto idx : algebraicSpeciesIndices_) isAlgebraic[idx] = true;
+    const double algTol = std::min(1e-10, std::max(1e-13, opts.atol * 0.1));
+    if (hasAlgebraic) {
+        correctAlgebraicState(y, opts.tStart, algTol);
+    }
     if (stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, opts.tStart, y) &&
         times.front() != opts.tStart) {
         times.insert(times.begin(), opts.tStart);
@@ -9967,12 +9975,18 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
                 }
                 derivs(tEval, y.data(), dydt.data());
                 for (std::size_t i = 0; i < nSpecies_; ++i) {
+                    if (isAlgebraic[i]) continue;
                     y[i] += dt * dydt[i];
                     if (!std::isfinite(y[i])) {
                         throw std::runtime_error(
                             "Euler integration produced a non-finite state value");
                     }
                     if (opts.enforceNonnegative && y[i] < 0.0) y[i] = 0.0;
+                }
+                if (hasAlgebraic) {
+                    const double tAfterStep =
+                        (k + 1 == subSteps) ? segEnd : (currentTime + static_cast<double>(k + 1) * dt);
+                    correctAlgebraicState(y, tAfterStep, algTol);
                 }
             }
             currentTime = segEnd;
@@ -10019,6 +10033,13 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
                 activeSimulationSession_->state.size() == nSpecies_
             ? activeSimulationSession_->state[i]
             : network_.species.get(i).getAmount();
+    }
+    const bool hasAlgebraic = !algebraicSpeciesIndices_.empty();
+    std::vector<bool> isAlgebraic(nSpecies_, false);
+    for (const auto idx : algebraicSpeciesIndices_) isAlgebraic[idx] = true;
+    const double algTol = std::min(1e-10, std::max(1e-13, opts.atol * 0.1));
+    if (hasAlgebraic) {
+        correctAlgebraicState(y, opts.tStart, algTol);
     }
     if (stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, opts.tStart, y) &&
         times.front() != opts.tStart) {
@@ -10120,33 +10141,48 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
 
                     // k2 = f(t + dt/2, y + dt*k1/2)
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
-                        yTemp[i] = y[i] + 0.5 * dt * k1[i];
-                        if (opts.enforceNonnegative && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                        yTemp[i] = isAlgebraic[i] ? y[i] : (y[i] + 0.5 * dt * k1[i]);
+                        if (opts.enforceNonnegative && !isAlgebraic[i] && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                    }
+                    if (hasAlgebraic) {
+                        correctAlgebraicState(yTemp, tHalf, algTol);
                     }
                     derivs(tHalf, yTemp.data(), k2.data());
 
                     // k3 = f(t + dt/2, y + dt*k2/2)
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
-                        yTemp[i] = y[i] + 0.5 * dt * k2[i];
-                        if (opts.enforceNonnegative && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                        yTemp[i] = isAlgebraic[i] ? y[i] : (y[i] + 0.5 * dt * k2[i]);
+                        if (opts.enforceNonnegative && !isAlgebraic[i] && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                    }
+                    if (hasAlgebraic) {
+                        correctAlgebraicState(yTemp, tHalf, algTol);
                     }
                     derivs(tHalf, yTemp.data(), k3.data());
 
                     // k4 = f(t + dt, y + dt*k3)
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
-                        yTemp[i] = y[i] + dt * k3[i];
-                        if (opts.enforceNonnegative && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                        yTemp[i] = isAlgebraic[i] ? y[i] : (y[i] + dt * k3[i]);
+                        if (opts.enforceNonnegative && !isAlgebraic[i] && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                    }
+                    if (hasAlgebraic) {
+                        correctAlgebraicState(yTemp, tNext, algTol);
                     }
                     derivs(tNext, yTemp.data(), k4.data());
 
                     // y_next = y + dt/6 * (k1 + 2*k2 + 2*k3 + k4)
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
+                        if (isAlgebraic[i]) continue;
                         y[i] += (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
                         if (!std::isfinite(y[i])) {
                             throw std::runtime_error(
                                 "RK4 integration produced a non-finite state value");
                         }
                         if (opts.enforceNonnegative && y[i] < 0.0) y[i] = 0.0;
+                    }
+                    if (hasAlgebraic) {
+                        const double tAfterStep =
+                            (internalStep + 1 == subSteps) ? segEnd : (tStep + dt);
+                        correctAlgebraicState(y, tAfterStep, algTol);
                     }
                 }
                 t = segEnd;
