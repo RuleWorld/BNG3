@@ -159,6 +159,7 @@ bool tryExactForwardSensitivities(
     ast::Model& model,
     const engine::GeneratedNetwork& network,
     const std::vector<std::string>& paramNames,
+    const std::vector<ast::Parameter>& origParams,
     const std::vector<double>& origValues,
     const engine::OdeOptions& simOpts,
     const std::vector<std::size_t>& obsIndices,
@@ -179,7 +180,7 @@ bool tryExactForwardSensitivities(
     const std::size_t nS = network.species.size();
     const std::size_t nR = compiledRxns.size();
     const std::size_t P = paramNames.size();
-    if (nS == 0 || P == 0) return false;
+    if (nS == 0 || P == 0 || nS * (1 + P) > 512) return false;
 
     ExactForwardSensData data;
     data.nS = nS;
@@ -217,7 +218,7 @@ bool tryExactForwardSensitivities(
         engine::OdeIntegrator integM(model, netM);
         const auto kM = integM.evaluateRateCoefficients(0.0, y0.data());
 
-        model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0)));
+        model.getParameters().add(origParams[j]);
         model.getParameters().evaluateAll();
         model.refreshParameterDependentCompartments();
 
@@ -240,6 +241,7 @@ bool tryExactForwardSensitivities(
                           (simOpts.tEnd - simOpts.tStart) * static_cast<double>(k) / static_cast<double>(nSteps);
         }
     }
+    if (outTimes.empty() || outTimes.front() < simOpts.tStart) return false;
     const std::size_t nPerTime = fallbackToSpecies ? nS : obsIndices.size();
     if (outTimes.size() * nPerTime != yBase.size()) return false;
 
@@ -266,7 +268,7 @@ bool tryExactForwardSensitivities(
     bool ok = true;
     SUNMatrix A = SUNDenseMatrix(N, N, sunctx);
     SUNLinearSolver LS = SUNLinSol_Dense(yVec, A, sunctx);
-    if (CVodeInit(cvodeMem, exactSensRhs, outTimes.front(), yVec) != CV_SUCCESS ||
+    if (CVodeInit(cvodeMem, exactSensRhs, simOpts.tStart, yVec) != CV_SUCCESS ||
         CVodeSStolerances(cvodeMem, std::min(simOpts.rtol, 1e-10), std::min(simOpts.atol, 1e-12)) != CV_SUCCESS ||
         CVodeSetUserData(cvodeMem, &data) != CV_SUCCESS ||
         CVodeSetMaxNumSteps(cvodeMem, 100000) != CV_SUCCESS ||
@@ -312,9 +314,8 @@ bool tryExactForwardSensitivities(
     };
 
     if (ok) {
-        recordSlice(0);
-        sunrealtype tReached = outTimes.front();
-        for (std::size_t k = 1; k < outTimes.size(); ++k) {
+        sunrealtype tReached = simOpts.tStart;
+        for (std::size_t k = 0; k < outTimes.size(); ++k) {
             if (outTimes[k] > tReached) {
                 if (CVode(cvodeMem, outTimes[k], yVec, &tReached, CV_NORMAL) < 0) {
                     ok = false;
@@ -421,7 +422,7 @@ FimResult FimAnalyzer::analyze(
     bool exactOk = false;
     if (options.useExactSensitivities) {
         exactOk = tryExactForwardSensitivities(
-            model, network, paramNames, origValues, simOpts, obsIndices,
+            model, network, paramNames, origParams, origValues, simOpts, obsIndices,
             fallbackToSpecies, yBase, options, J);
         if (exactOk) {
             usedMode = "exact_forward";

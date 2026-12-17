@@ -1316,3 +1316,64 @@ end model
     const auto logTi = bng::analysis::ParameterEstimation::analyzeFiringLog(events, {"R0", "R1"}, 0.0, 128.0);
     CHECK(logTi.numChannels == 2);
 }
+
+TEST_CASE("FimAnalyzer exact sensitivities handle nonzero sampleTimes start, derived params, and constant species", "[analysis][fim]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k2 2*k1
+  k1 0.3
+  A0 50.0
+end parameters
+begin molecule types
+  A()
+  B()
+  E()
+end molecule types
+begin seed species
+  A() A0
+  B() 0
+  $E() 2.0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  R1: A() + E() -> B() + E() k2
+end reaction rules
+end model
+)bngl");
+
+    bng::analysis::FimOptions exactOpts;
+    exactOpts.parameterNames = {"k2", "k1", "A0"};
+    exactOpts.useExactSensitivities = true;
+    exactOpts.odeOptions.tStart = 0.0;
+    exactOpts.odeOptions.tEnd = 4.0;
+    exactOpts.odeOptions.sampleTimes = {1.0, 2.0, 4.0};
+
+    bng::analysis::FimOptions fdOpts = exactOpts;
+    fdOpts.useExactSensitivities = false;
+
+    const auto exactRes = bng::analysis::FimAnalyzer::analyze(*model, net, exactOpts);
+    const auto fdRes = bng::analysis::FimAnalyzer::analyze(*model, net, fdOpts);
+
+    REQUIRE(exactRes.sensitivityMode == "exact_forward");
+    REQUIRE(fdRes.sensitivityMode == "finite_difference");
+    REQUIRE(exactRes.jacobian.rows == fdRes.jacobian.rows);
+    REQUIRE(exactRes.jacobian.cols == fdRes.jacobian.cols);
+
+    // Analytic check at t in {1, 2, 4}: rate = k2 * E = 4 * k1, A(t) = A0 * exp(-4*k1*t)
+    // dA/dk1 (with k2=2*k1 active!) = -4 * t * A(t)
+    const double tVals[3] = {1.0, 2.0, 4.0};
+    for (std::size_t ti = 0; ti < 3; ++ti) {
+        const double t = tVals[ti];
+        const double aVal = 50.0 * std::exp(-4.0 * 0.3 * t);
+        const double analytic_dA_dk1 = -4.0 * t * aVal;
+        CHECK(exactRes.jacobian(ti * 2 + 0, 1) == Approx(analytic_dA_dk1).margin(1e-6));
+        for (std::size_t j = 0; j < exactRes.jacobian.cols; ++j) {
+            CHECK(exactRes.jacobian(ti * 2 + 0, j) == Approx(fdRes.jacobian(ti * 2 + 0, j)).margin(1e-5));
+            CHECK(exactRes.jacobian(ti * 2 + 1, j) == Approx(fdRes.jacobian(ti * 2 + 1, j)).margin(1e-5));
+        }
+    }
+}
