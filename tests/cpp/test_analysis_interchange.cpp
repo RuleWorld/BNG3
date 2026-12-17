@@ -15,6 +15,7 @@
 #include "analysis/LnaAnalyzer.hpp"
 #include "analysis/NcaAnalyzer.hpp"
 #include "analysis/NetworkMetrics.hpp"
+#include "analysis/QssaReducer.hpp"
 #include "analysis/ParameterEstimation.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
@@ -84,6 +85,76 @@ end model
     CHECK(parsed.parameters.at("kr") == Approx(0.05));
     CHECK(parsed.species.size() == net.species.size());
     CHECK(parsed.reactions.size() == net.reactions.size());
+}
+
+TEST_CASE("QssaReducer accepts Michaelis-Menten with timescale gap and rejects non-separated systems", "[analysis][qssa]") {
+    // 1) Canonical Michaelis-Menten: E + S <-> ES -> E + P
+    // E_tot = 1 << S0 = 100, k_off + k_cat = 20 >> k_on * E_tot = 0.2
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kon 0.2
+  koff 10.0
+  kcat 10.0
+end parameters
+begin molecule types
+  E(s)
+  S(e)
+  P()
+end molecule types
+begin seed species
+  E(s) 1.0
+  S(e) 100.0
+  P() 0.0
+end seed species
+begin reaction rules
+  Bind: E(s) + S(e) <-> E(s!1).S(e!1) kon, koff
+  Cat: E(s!1).S(e!1) -> E(s) + P() kcat
+end reaction rules
+end model
+)bngl");
+        bng::analysis::QssaOptions opts;
+        opts.tEnd = 10.0;
+        opts.nSteps = 40;
+        const auto q = bng::analysis::QssaReducer::reduce(*model, net, opts);
+        INFO("QSSA rejectionReason: " << q.rejectionReason);
+        CHECK(q.accepted);
+        CHECK(q.timescaleGapRatio > 10.0);
+        CHECK(q.fastSpeciesIndices.size() == 1);
+        CHECK(q.maxRelativeError < 0.05);
+        CHECK(q.toJSON().find("\"accepted\": true") != std::string::npos);
+    }
+
+    // 2) Non-separated cascade: A -> B -> C with equal rates (k1 = 1.0, k2 = 1.1)
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 1.0
+  k2 1.1
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 100.0
+  B() 0.0
+  C() 0.0
+end seed species
+begin reaction rules
+  R1: A() -> B() k1
+  R2: B() -> C() k2
+end reaction rules
+end model
+)bngl");
+        const auto q = bng::analysis::QssaReducer::reduce(*model, net);
+        CHECK_FALSE(q.accepted);
+        CHECK_FALSE(q.rejectionReason.empty());
+        CHECK(q.timescaleGapRatio < 10.0);
+    }
 }
 
 TEST_CASE("SbmlReader::parseString handles L2/L3 units, functionDefinitions, initialAssignments, rateRules, and zero-delay events", "[interchange][sbml]") {

@@ -29,6 +29,7 @@
 #include "analysis/LnaAnalyzer.hpp"
 #include "analysis/NcaAnalyzer.hpp"
 #include "analysis/NetworkMetrics.hpp"
+#include "analysis/QssaReducer.hpp"
 #include "analysis/ParameterEstimation.hpp"
 #include "ast/Model.hpp"
 #include "engine/NetworkGenerator.hpp"
@@ -1083,6 +1084,21 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             getOptionalNumber(*optsObj, "hysteresis_jump_tol", opts.hysteresisJumpTol);
 
             resultJson = bng::analysis::BifurcationAnalyzer::analyze(
+                             *pm.model, *pm.exec->state().network, opts)
+                             .toJSON();
+        } else if (analysis == "qssa_reduction") {
+            auto pm = requireBngl(true);
+            bng::analysis::QssaOptions opts;
+            if (optsObj && optsObj->isObject()) {
+                getOptionalNumber(*optsObj, "t_end", opts.tEnd);
+                double d = 0.0;
+                if (getOptionalNumber(*optsObj, "n_steps", d) && d >= 2.0) {
+                    opts.nSteps = static_cast<std::size_t>(d);
+                }
+                getOptionalNumber(*optsObj, "min_timescale_gap", opts.minTimescaleGap);
+                getOptionalNumber(*optsObj, "max_allowed_relative_error", opts.maxAllowedRelativeError);
+            }
+            resultJson = bng::analysis::QssaReducer::reduce(
                              *pm.model, *pm.exec->state().network, opts)
                              .toJSON();
         } else if (analysis == "network_metrics") {
