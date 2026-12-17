@@ -15,7 +15,7 @@ struct QssaOptions {
     std::size_t nSteps = 50;
     double minTimescaleGap = 10.0;      // minimum |Re(lambda_fast)| / |Re(lambda_slow)|
     double maxAllowedRelativeError = 0.05;
-    double boundaryLayerFraction = 0.1; // skip initial transient [0, frac*tEnd] in error certificate
+    double transientSkipFraction = 0.1; // skip initial transient [0, frac*tEnd] in error certificate
     double jacobianStep = 1e-6;
     double conservationTol = 1e-10;
 };

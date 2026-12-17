@@ -89,7 +89,7 @@ QssaResult QssaReducer::reduce(
         return res;
     }
 
-    // Evaluate reduced Jacobian at midpoint of trajectory (post-boundary-layer)
+    // Evaluate reduced Jacobian at midpoint of trajectory (post-transient)
     const std::size_t evalIdx = fullRes.concentrations.size() / 2;
     const std::vector<double>& yEval = fullRes.concentrations[evalIdx];
     const DenseMatrix Jfull = computeFdJacobian(integ, yEval, options.jacobianStep);
@@ -286,14 +286,26 @@ QssaResult QssaReducer::reduce(
         xSlow[s] = xI[slowIndList[s]];
     }
 
-    const double tSkip = options.boundaryLayerFraction * options.tEnd;
+    const double tSkip = options.transientSkipFraction * options.tEnd;
+    const double maxSlowRate = (bestFastCount < negDecays.size())
+        ? std::abs(negDecays[bestFastCount])
+        : 1.0;
+    std::vector<double> peakSlow(slowIndList.size(), 0.0);
+    for (const auto& row : fullRes.concentrations) {
+        for (std::size_t s = 0; s < slowIndList.size(); ++s) {
+            const std::size_t fullIdx = sub.independentIndices[slowIndList[s]];
+            peakSlow[s] = std::max(peakSlow[s], std::abs(row[fullIdx]));
+        }
+    }
+
     double maxRelErr = 0.0;
     double maxAbsErr = 0.0;
     const std::size_t nPts = fullRes.timePoints.size();
 
     for (std::size_t k = 1; k < nPts; ++k) {
         const double dtTotal = fullRes.timePoints[k] - fullRes.timePoints[k - 1];
-        const int subSteps = 4;
+        const int subSteps = std::clamp(
+            static_cast<int>(std::ceil(dtTotal * maxSlowRate * 4.0)), 4, 200);
         const double dt = dtTotal / static_cast<double>(subSteps);
         for (int ss = 0; ss < subSteps; ++ss) {
             std::vector<double> k1, k2, k3, k4, tmp(xSlow.size());
@@ -305,7 +317,15 @@ QssaResult QssaReducer::reduce(
             for (std::size_t s = 0; s < xSlow.size(); ++s) tmp[s] = xSlow[s] + dt * k3[s];
             slowDerivs(tmp, xI, k4);
             for (std::size_t s = 0; s < xSlow.size(); ++s) {
-                xSlow[s] = std::max(0.0, xSlow[s] + (dt / 6.0) * (k1[s] + 2.0 * k2[s] + 2.0 * k3[s] + k4[s]));
+                const double nextVal = xSlow[s] + (dt / 6.0) * (k1[s] + 2.0 * k2[s] + 2.0 * k3[s] + k4[s]);
+                if (!std::isfinite(nextVal)) {
+                    res.rejectionReason = "QSSA reduced slow ODE integration produced non-finite values.";
+                    res.maxRelativeError = std::numeric_limits<double>::infinity();
+                    res.maxAbsoluteError = std::numeric_limits<double>::infinity();
+                    res.accepted = false;
+                    return res;
+                }
+                xSlow[s] = std::max(0.0, nextVal);
             }
         }
         if (fullRes.timePoints[k] >= tSkip) {
@@ -313,7 +333,7 @@ QssaResult QssaReducer::reduce(
                 const std::size_t fullIdx = sub.independentIndices[slowIndList[s]];
                 const double refVal = fullRes.concentrations[k][fullIdx];
                 const double absErr = std::abs(xSlow[s] - refVal);
-                const double scale = std::max(1.0, std::abs(refVal));
+                const double scale = std::max(1e-9, peakSlow[s]);
                 maxAbsErr = std::max(maxAbsErr, absErr);
                 maxRelErr = std::max(maxRelErr, absErr / scale);
             }

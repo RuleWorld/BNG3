@@ -1282,3 +1282,49 @@ end model
     const auto logTi = bng::analysis::ParameterEstimation::analyzeFiringLog(events, {"R0", "R1"}, 0.0, 128.0);
     CHECK(logTi.numChannels == 2);
 }
+
+TEST_CASE("QssaReducer handles sub-unit Goldbeter-Koshland concentrations with accurate relative error", "[analysis][qssa]") {
+    // Goldbeter-Koshland covalent modification cycle with fast enzyme complexes (E1 << W_tot, E2 << W_tot)
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  a1 100.0
+  d1 50.0
+  k1 20.0
+  a2 100.0
+  d2 50.0
+  k2 15.0
+end parameters
+begin molecule types
+  W(s~u~p)
+  E1(b)
+  E2(b)
+end molecule types
+begin seed species
+  W(s~u) 1.0
+  W(s~p) 0.0
+  E1(b) 0.01
+  E2(b) 0.01
+end seed species
+begin reaction rules
+  Bind1: W(s~u) + E1(b) <-> W(s~u!1).E1(b!1) a1, d1
+  Cat1:  W(s~u!1).E1(b!1) -> W(s~p) + E1(b) k1
+  Bind2: W(s~p) + E2(b) <-> W(s~p!1).E2(b!1) a2, d2
+  Cat2:  W(s~p!1).E2(b!1) -> W(s~u) + E2(b) k2
+end reaction rules
+end model
+)bngl");
+
+    bng::analysis::QssaOptions opts;
+    opts.tEnd = 10.0;
+    opts.nSteps = 40;
+    opts.minTimescaleGap = 10.0;
+    opts.maxAllowedRelativeError = 0.05;
+    const auto qRes = bng::analysis::QssaReducer::reduce(*model, net, opts);
+    CHECK(qRes.accepted);
+    CHECK(qRes.timescaleGapRatio > 10.0);
+    CHECK(qRes.fastSpeciesNames.size() == 2);
+    CHECK(qRes.slowSpeciesNames.size() == 1);
+    CHECK(std::isfinite(qRes.maxRelativeError));
+    CHECK(qRes.maxRelativeError < 0.05);
+}
