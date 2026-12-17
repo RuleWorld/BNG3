@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <random>
 #include <set>
 #include <sstream>
@@ -488,7 +489,7 @@ PsaSimulator::PsaSimulator(const ast::Model& model, const GeneratedNetwork& netw
       network_(network),
       sourceDir_(std::move(sourceDir)),
       functionEvaluator_(model) {
-    requireNoDelayedSemantics(model_, network_, "PSA");
+    requireNoExpressionDelaySemantics(model_, network_, "PSA");
     if (model_.getEventFormatVersion().has_value()) {
         throw std::runtime_error(ast::kUnsupportedEventExecutionMessage);
     }
@@ -697,6 +698,10 @@ void PsaSimulator::compile() {
         CompiledReaction crxn;
         crxn.reactantIndices = rxn.getReactants();
         crxn.productIndices = rxn.getProducts();
+        if (rxn.getDelayExpression()) {
+            crxn.delay = delayedTime(*rxn.getDelayExpression(), model_);
+        }
+        crxn.nonConsuming = rxn.isNonConsuming();
         const std::size_t nReacts = crxn.reactantIndices.size();
         crxn.reactantOffsets.resize(nReacts, 0.0);
         crxn.reactantMultiplicities.resize(nReacts, 1.0);
@@ -1919,6 +1924,48 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         return result;
     }
 
+    struct PendingDelay {
+        double completionElapsed = 0.0;
+        std::size_t rxnIdx = 0;
+        double scale = 1.0;
+        bool operator>(const PendingDelay& other) const {
+            return completionElapsed > other.completionElapsed;
+        }
+    };
+    std::priority_queue<PendingDelay, std::vector<PendingDelay>, std::greater<PendingDelay>> pendingCompletions;
+
+    auto flushDueCompletions = [&](double curElapsed) -> bool {
+        bool applied = false;
+        const double tol = 1e-14 * std::max(1.0, std::abs(curElapsed));
+        while (!pendingCompletions.empty() &&
+               pendingCompletions.top().completionElapsed <= curElapsed + tol) {
+            const PendingDelay item = pendingCompletions.top();
+            pendingCompletions.pop();
+            const auto& rxn = compiledRxns_[item.rxnIdx];
+            if (rxn.nonConsuming) {
+                for (const auto idx : rxn.reactantIndices) {
+                    if (!fixedSpecies_[idx]) {
+                        c[idx] -= item.scale;
+                        if (c[idx] < 0.0) c[idx] = 0.0;
+                    }
+                }
+            }
+            for (const auto idx : rxn.productIndices) {
+                if (!fixedSpecies_[idx]) {
+                    c[idx] += item.scale;
+                }
+            }
+            applied = true;
+        }
+        if (applied) {
+            if (hasFunctional || stopIfExpr.has_value()) {
+                updateObservables(c, currentObs);
+            }
+            rebuildPropensityTotals();
+        }
+        return applied;
+    };
+
     // === MAIN SIMULATION LOOP (adaptive_scaling_network) ===
     for (std::size_t step = 0; step < targetTimes.size(); ++step) {
         const double outputTime = targetTimes[step];
@@ -1926,11 +1973,23 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         double tRemain = outputElapsed - elapsed;
 
         while (tRemain > 0.0) {
+            const double curStartElapsed = outputElapsed - tRemain;
+            if (flushDueCompletions(curStartElapsed)) {
+                if (stopIfExpr.has_value() && stopConditionMet(tOrigin + curStartElapsed, false)) {
+                    hitStopCondition = true;
+                    break;
+                }
+            }
+
             // Check maxStep limit
             if (nSteps >= maxStep) {
                 hitMaxSteps = true;
                 break;
             }
+
+            const double nextCompletionDt = pendingCompletions.empty()
+                ? std::numeric_limits<double>::infinity()
+                : std::max(0.0, pendingCompletions.top().completionElapsed - curStartElapsed);
 
             if (!std::isfinite(aTot)) {
                 throw std::runtime_error("PSA produced non-finite total propensity");
@@ -1940,6 +1999,17 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
                     rebuildPropensityTotals();
                 }
                 if (aTot <= 0.0) {
+                    if (nextCompletionDt <= tRemain) {
+                        tRemain -= nextCompletionDt;
+                        if (flushDueCompletions(outputElapsed - tRemain)) {
+                            if (stopIfExpr.has_value() &&
+                                stopConditionMet(tOrigin + (outputElapsed - tRemain), false)) {
+                                hitStopCondition = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     break;
                 }
             }
@@ -1953,6 +2023,18 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
             if (!std::isfinite(tau)) {
                 throw std::runtime_error(
                     "PSA waiting time became non-finite due to extreme propensity");
+            }
+
+            if (nextCompletionDt <= tau && nextCompletionDt <= tRemain) {
+                tRemain -= nextCompletionDt;
+                if (flushDueCompletions(outputElapsed - tRemain)) {
+                    if (stopIfExpr.has_value() &&
+                        stopConditionMet(tOrigin + (outputElapsed - tRemain), false)) {
+                        hitStopCondition = true;
+                        break;
+                    }
+                }
+                continue;
             }
 
             const double prevRemain = tRemain;
@@ -1993,11 +2075,23 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
             }
 
             // Fire reaction by updating concentrations (PSA version)
-            (void)updateConcentrationsPsa(irxn, c, s);
+            const double curElapsed = outputElapsed - tRemain;
+            if (compiledRxns_[irxn].delay > 0.0) {
+                const double sc = s[irxn];
+                if (!compiledRxns_[irxn].nonConsuming) {
+                    for (const auto idx : compiledRxns_[irxn].reactantIndices) {
+                        if (!fixedSpecies_[idx]) {
+                            c[idx] -= sc;
+                            if (c[idx] < 0.0) c[idx] = 0.0;
+                        }
+                    }
+                }
+                pendingCompletions.push({curElapsed + compiledRxns_[irxn].delay, irxn, sc});
+            } else {
+                (void)updateConcentrationsPsa(irxn, c, s);
+            }
             nSteps += 1.0;
             ++psaStepCounter;
-
-            const double curElapsed = outputElapsed - tRemain;
             if (!hasMaxStepLimit && (psaStepCounter % 100000) == 0) {
                 const double progress = curElapsed - lastProgressCheckElapsed;
                 lastProgressCheckElapsed = curElapsed;

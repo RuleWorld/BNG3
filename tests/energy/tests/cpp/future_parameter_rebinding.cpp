@@ -1,7 +1,7 @@
 // RED CONTRACT: compile-once structure must not freeze trajectory-specific energy parameters.
 #include <catch2/catch_test_macros.hpp>
 #include "compile/CompiledNfBlueprint.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("energy parameter rebinding changes rates without rebuilding structural blueprint") {
     auto model=bng::parser::parseModel(R"BNG(

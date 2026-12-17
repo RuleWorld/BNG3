@@ -1244,6 +1244,24 @@ double evaluateRintHalfUp(double x) {
     return ast::builtins::evaluateRintHalfUp(x);
 }
 
+double evaluateMratio(double a, double b, double z) {
+    return ast::builtins::evaluateMratio(a, b, z);
+}
+
+double evaluateFactorial(double x) {
+    if (!std::isfinite(x) || x < 0.0 || std::floor(x) != x) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (x > 170.0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    double result = 1.0;
+    for (double i = 2.0; i <= x; i += 1.0) {
+        result *= i;
+    }
+    return result;
+}
+
 const char* piecewiseUndefinedMessage() noexcept {
     return ast::builtins::kPiecewiseUndefinedMessage;
 }

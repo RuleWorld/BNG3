@@ -6,7 +6,7 @@
 #include "../../cpp/engine/PlaSimulator.hpp"
 #include "../../cpp/ast/Model.hpp"
 #include "../../cpp/engine/NetworkGenerator.hpp"
-#include "../../cpp/parser/BNGAstVisitor.hpp"
+#include "../../cpp/parser/ParseBngl.hpp"
 // Include implementation to exercise evaluateRateString in anonymous namespace.
 #include "../../cpp/engine/PlaSimulator.cpp"
 

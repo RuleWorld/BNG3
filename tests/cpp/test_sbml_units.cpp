@@ -25,7 +25,7 @@
 #include "compile/energy/DrivenEnergy.hpp"
 #include "nfsim/NFcore/compartment.hh"
 #include "nfsim/NFinput/NFinput.hh"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 namespace {
 

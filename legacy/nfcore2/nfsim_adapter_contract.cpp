@@ -237,8 +237,8 @@ LegacyModelIR NFsimSnapshotAdapter::toLegacy(const NativeModelSnapshot& source) 
             for (const auto& nativeFunction : nr.rate_expression_functions) {
                 if (nativeFunction.name.empty() || nativeFunction.expression.empty())
                     throw std::invalid_argument("expression function definition is empty");
-                for (const auto& prior : r.rate_law.expression_functions)
-                    if (prior.name == nativeFunction.name)
+                for (const auto& prior : r.rate_law.expression_functions) {
+                    if (prior.name == nativeFunction.name) {
                         if (prior.expression != nativeFunction.expression ||
                             prior.arguments != nativeFunction.arguments ||
                             prior.table_x != nativeFunction.table_x ||
@@ -248,6 +248,8 @@ LegacyModelIR NFsimSnapshotAdapter::toLegacy(const NativeModelSnapshot& source) 
                             throw std::invalid_argument("conflicting expression function definition");
                         else
                             throw std::invalid_argument("duplicate expression function name");
+                    }
+                }
                 RateExpressionFunction function;
                 function.name = nativeFunction.name;
                 function.expression = nativeFunction.expression;

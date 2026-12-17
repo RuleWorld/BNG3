@@ -554,8 +554,12 @@ TEST_CASE("Builtin table: the two engines agree", "[builtins]") {
         INFO("rate-law construct leaked into the generic builtin gate: " << name);
         CHECK_FALSE(isNfsimEvaluable(name));
     }
-    // mratio is shared-evaluator only: BNG2 has it, ExprTk has no adapter.
-    CHECK_FALSE(isNfsimEvaluable("mratio"));
+    // mratio and factorial are supported by both the shared evaluator and NFsim
+    // (which delegates to the shared evaluator via nfsim_funcparser.h).
+    CHECK(isNfsimEvaluable("mratio"));
+    CHECK(isNfsimEvaluable("factorial"));
+    CHECK(acceptsArgumentCount("mratio", 3));
+    CHECK(acceptsArgumentCount("factorial", 1));
 
     CHECK(acceptsArgumentCount("if", 3));
     CHECK_FALSE(acceptsArgumentCount("if", 2));

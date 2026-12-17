@@ -867,3 +867,51 @@ end actions
     CHECK(model->getActions()[1].arguments.at("n_steps") == "5");
     CHECK(model->getActions()[1].arguments.at("print_functions") == "1");
 }
+
+TEST_CASE("non-UTF-8 CP1252 comments and UTF-8 BOM parse cleanly") {
+    std::string src = "\xEF\xBB\xBF"
+        "# Legacy comment with CP1252 micro (\xB5M), en-dash (\x96), and smart quote (\x92)\n"
+        "begin model\n"
+        "begin parameters\n"
+        "  k1 1.0 # 10 \xB5M^-1 s^-1\n"
+        "end parameters\n"
+        "begin molecule types\n"
+        "  A()\n"
+        "end molecule types\n"
+        "begin seed species\n"
+        "  A() 10\n"
+        "end seed species\n"
+        "begin reaction rules\n"
+        "  A() -> 0 k1\n"
+        "end reaction rules\n"
+        "end model\n";
+
+    const auto model = bng::parser::parseModel(src);
+    REQUIRE(model != nullptr);
+    REQUIRE(model->getParameters().contains("k1"));
+    REQUIRE(model->getReactionRules().size() == 1);
+}
+
+TEST_CASE("bidirectional reaction rules reject whitespace-separated rate laws without comma") {
+    CHECK_THROWS(bng::parser::parseModel(R"BNGL(
+begin model
+begin parameters
+  kon 100
+  koff 10000
+end parameters
+begin molecule types
+  a()
+  o()
+  oaa()
+end molecule types
+begin seed species
+  a() 80
+  o() 1
+  oaa() 0
+end seed species
+begin reaction rules
+  o() + a() + a() <-> oaa() kon koff
+end reaction rules
+end model
+)BNGL"));
+}

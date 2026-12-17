@@ -3,7 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "compile/CompiledModel.hpp"
 #include "compile/energy/EnergyPatternCompiler.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("compound bond-plus-state rewrite exposes union mutation signature") {
     auto model=bng::parser::parseModel(R"BNG(

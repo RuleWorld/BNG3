@@ -3,6 +3,7 @@ name: Official SBML conformance subset
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/workflows/sbml-conformance.yml'
       - 'provenance/ssts-ci-linux-py312.lock'
@@ -106,7 +107,7 @@ concurrency:
 jobs:
   conformance:
     name: Official SBML references (128 PR cases; full scheduled suite)
-    if: github.event_name != 'workflow_dispatch' || inputs.lane != 'curated-biomodels'
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name != 'workflow_dispatch' || inputs.lane != 'curated-biomodels')
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     env:

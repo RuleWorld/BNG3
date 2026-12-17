@@ -13,24 +13,22 @@ using namespace BNGcore;
 namespace {
 
 int compareNodeTypesStrict(const NodeType& a, const NodeType& b) {
+    if (&a == &b) return 0;
     if (a.get_type_name() != b.get_type_name()) {
         return a.get_type_name() < b.get_type_name() ? -1 : 1;
     }
     // Distinguish molecule vs component types that share a name (for example a
-    // molecule named X and a component named X on another molecule). A proper
-    // subtype of ENTITY_NODE_TYPE or LINK_NODE_TYPE always has a non-null parent.
-    const bool aHasParent = (!(a == ENTITY_NODE_TYPE) && a < ENTITY_NODE_TYPE) ||
-                            (!(a == LINK_NODE_TYPE) && a < LINK_NODE_TYPE);
-    const bool bHasParent = (!(b == ENTITY_NODE_TYPE) && b < ENTITY_NODE_TYPE) ||
-                            (!(b == LINK_NODE_TYPE) && b < LINK_NODE_TYPE);
+    // molecule named X and a component named X on another molecule).
+    const bool aHasParent = a.has_parent_type();
+    const bool bHasParent = b.has_parent_type();
     if (aHasParent != bHasParent) {
         return aHasParent ? 1 : -1;
     }
     if (aHasParent && bHasParent) {
-        const auto& aParent = a.get_parent_type().get_type_name();
-        const auto& bParent = b.get_parent_type().get_type_name();
-        if (aParent != bParent) {
-            return aParent < bParent ? -1 : 1;
+        const auto& aParent = a.get_parent_type();
+        const auto& bParent = b.get_parent_type();
+        if (&aParent != &bParent && aParent.get_type_name() != bParent.get_type_name()) {
+            return aParent.get_type_name() < bParent.get_type_name() ? -1 : 1;
         }
     }
     return 0;

@@ -134,7 +134,7 @@ namespace BNGcore
     
             // state type equivalence operator
             bool  operator== ( const StateType & type2 ) const
-            {   return get_label() == type2.get_label();   };
+            {   return (this == &type2) || (type_name == type2.type_name);   };
             bool  operator!= ( const StateType & type2 ) const
             {   return !(*this == type2);   };
 
@@ -352,6 +352,7 @@ namespace BNGcore
             
             // get basic info
             const std::string &  get_type_name     ( ) const { return type_name;     };
+            bool                 has_parent_type   ( ) const { return parent_type != 0; };
             const NodeType &     get_parent_type   ( ) const { return *parent_type;  };                     
             const StateType &    get_state_type    ( ) const { return *state_type;   };  
             std::string          get_label         ( ) const;

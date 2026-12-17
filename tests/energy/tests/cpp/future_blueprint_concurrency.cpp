@@ -3,7 +3,7 @@
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include "compile/CompiledNfBlueprint.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("concurrent trajectory instantiation has no shared mutable simulation state") {
     auto model=bng::parser::parseModel(R"BNG(

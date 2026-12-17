@@ -293,6 +293,15 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
 }
 
 std::string MatlabWriter::write(const ast::Model& model, const engine::GeneratedNetwork& network, const Options& opts) {
+    const compile::CompiledModel compiledModel(model);
+    return write(model, compiledModel, network, opts);
+}
+
+std::string MatlabWriter::write(
+    const ast::Model& model,
+    const compile::CompiledModel& compiledModel,
+    const engine::GeneratedNetwork& network,
+    const Options& opts) {
     const auto rxnDelays = engine::collectConstantReactionDelays(model, network, "MATLAB export");
     const bool hasDelayedRxns = std::any_of(
         rxnDelays.begin(), rxnDelays.end(), [](double d) { return d > 0.0; });
@@ -305,8 +314,9 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
     const std::size_t nRxns = network.reactions.size();
 
     // Compute observable groups and stoichiometry
-    auto groups = computeObservableGroups(model, network);
-    auto stoich = computeStoichiometry(network, nSpecies);
+    const engine::ObservableProjection projection(compiledModel);
+    const auto groups = projection.project(network);
+    const auto stoich = network.computeStoichiometry();
 
     // Collect parameter info
     std::vector<std::string> paramNames;
@@ -516,7 +526,6 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
     m << "    end\n";
     m << "    y0 = zeros(" << nSpecies << ", 1);\n";
     {
-        const compile::CompiledModel compiledModel(model);
         for (std::size_t i = 0; i < nSpecies; ++i) {
             const auto& sp = network.species.get(i);
             const auto speciesLabel = sp.getSpeciesGraph().canonicalLabel();
@@ -803,23 +812,7 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
     m << "end\n\n";
 
     if (hasDelayedRxns) {
-        std::vector<std::map<std::size_t, int>> immStoich(nSpecies);
-        std::vector<std::vector<std::map<std::size_t, int>>> delStoich(
-            nSpecies, std::vector<std::map<std::size_t, int>>(lagExprs.size()));
-        for (std::size_t r = 0; r < nRxns; ++r) {
-            const auto& rxn = network.reactions.all()[r];
-            const int lag = rxnLagIdx[r];
-            if (lag < 0) {
-                for (const auto idx : rxn.getReactants()) immStoich[idx][r] -= 1;
-                for (const auto idx : rxn.getProducts()) immStoich[idx][r] += 1;
-            } else if (!rxn.isNonConsuming()) {
-                for (const auto idx : rxn.getReactants()) immStoich[idx][r] -= 1;
-                for (const auto idx : rxn.getProducts()) delStoich[idx][static_cast<std::size_t>(lag)][r] += 1;
-            } else {
-                for (const auto idx : rxn.getReactants()) delStoich[idx][static_cast<std::size_t>(lag)][r] -= 1;
-                for (const auto idx : rxn.getProducts()) delStoich[idx][static_cast<std::size_t>(lag)][r] += 1;
-            }
-        }
+        const auto ddeStoich = network.computeDelayedStoichiometry(rxnLagIdx, lagExprs.size());
 
         // ===== Nested function: calc_species_deriv_dde =====
         m << "%% Species derivative function with constant reaction delays\n";
@@ -844,9 +837,9 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
                 m << "    Dspecies(" << (i + 1) << ") = 0; % fixed species\n";
                 continue;
             }
-            bool anyTerm = !immStoich[i].empty();
+            bool anyTerm = !ddeStoich.immediate[i].empty();
             for (std::size_t k = 0; k < lagExprs.size() && !anyTerm; ++k) {
-                if (!delStoich[i][k].empty()) anyTerm = true;
+                if (!ddeStoich.delayed[i][k].empty()) anyTerm = true;
             }
             if (!anyTerm) continue;
 
@@ -866,11 +859,11 @@ std::string MatlabWriter::write(const ast::Model& model, const engine::Generated
                 }
                 first = false;
             };
-            for (const auto& [rxnIdx, coeff] : immStoich[i]) {
+            for (const auto& [rxnIdx, coeff] : ddeStoich.immediate[i]) {
                 emitTerm("ratelaws(" + std::to_string(rxnIdx + 1) + ")", coeff);
             }
             for (std::size_t k = 0; k < lagExprs.size(); ++k) {
-                for (const auto& [rxnIdx, coeff] : delStoich[i][k]) {
+                for (const auto& [rxnIdx, coeff] : ddeStoich.delayed[i][k]) {
                     emitTerm("delayed_ratelaws(" + std::to_string(rxnIdx + 1) + ", " +
                              std::to_string(k + 1) + ")", coeff);
                 }
@@ -1238,90 +1231,6 @@ std::string MatlabWriter::convertRateToMatlab(const std::string& rate, const std
         while ((pos = result.find("**", pos)) != std::string::npos) {
             result.replace(pos, 2, "^");
             pos += 1;
-        }
-    }
-
-    return result;
-}
-
-std::vector<MatlabWriter::ObservableGroup> MatlabWriter::computeObservableGroups(
-    const ast::Model& model, const engine::GeneratedNetwork& network) {
-    std::vector<ObservableGroup> groups;
-    std::unique_ptr<compile::CompiledModel> compiledModel;
-    std::unique_ptr<engine::ObservableProjection> projection;
-    const auto ensureProjection = [&]() {
-        if (!projection) {
-            compiledModel = std::make_unique<compile::CompiledModel>(model);
-            projection = std::make_unique<engine::ObservableProjection>(*compiledModel);
-        }
-    };
-
-    const auto& observables = model.getObservables();
-    groups.reserve(observables.size());
-
-    for (std::size_t observableIndex = 0; observableIndex < observables.size(); ++observableIndex) {
-        const auto& observable = observables[observableIndex];
-        ObservableGroup group;
-        group.name = observable.getName();
-        group.type = observable.getType();
-
-        if (const auto& indexed = observable.getIndexedSpeciesWeights(); indexed.has_value()) {
-            for (const auto& [speciesIndex, rawWeight] : *indexed) {
-                if (speciesIndex < network.species.size() && rawWeight > 0.0) {
-                    const auto w = static_cast<std::size_t>(std::llround(rawWeight));
-                    if (w > 0) {
-                        group.entries.push_back({speciesIndex, w});
-                    }
-                }
-            }
-            groups.push_back(std::move(group));
-            continue;
-        }
-
-        ensureProjection();
-        for (std::size_t speciesIndex = 0; speciesIndex < network.species.size(); ++speciesIndex) {
-            const auto& species = network.species.get(speciesIndex);
-            const auto weight = projection->weight(
-                observableIndex,
-                species.getSpeciesGraph().getGraph(),
-                species.getCompartment());
-            if (weight > 0) {
-                group.entries.push_back({speciesIndex, static_cast<std::size_t>(weight)});
-            }
-        }
-
-        groups.push_back(std::move(group));
-    }
-
-    return groups;
-}
-
-std::vector<MatlabWriter::StoichEntry> MatlabWriter::computeStoichiometry(
-    const engine::GeneratedNetwork& network, std::size_t nSpecies) {
-    // Build stoichiometry map: species -> list of (rxn, coeff)
-    std::map<std::size_t, std::map<std::size_t, int>> stoichMap;
-
-    for (std::size_t r = 0; r < network.reactions.size(); ++r) {
-        const auto& rxn = network.reactions.all()[r];
-        for (const auto idx : rxn.getReactants()) {
-            stoichMap[idx][r] -= 1;
-        }
-        for (const auto idx : rxn.getProducts()) {
-            stoichMap[idx][r] += 1;
-        }
-    }
-
-    std::vector<StoichEntry> result;
-    for (auto& [specIdx, rxnMap] : stoichMap) {
-        StoichEntry entry;
-        entry.speciesIndex = specIdx;
-        for (auto& [rxnIdx, coeff] : rxnMap) {
-            if (coeff != 0) {
-                entry.rxnCoeffs.push_back({rxnIdx, coeff});
-            }
-        }
-        if (!entry.rxnCoeffs.empty()) {
-            result.push_back(std::move(entry));
         }
     }
 

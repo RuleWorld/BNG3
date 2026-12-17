@@ -4637,10 +4637,110 @@ void validateReactionDelays(const ast::Model& model) {
     }
 }
 
+std::string appendUtf8CodePoint(std::string& out, char32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
+std::size_t validUtf8SeqLen(const std::string& s, std::size_t i) {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80) return 1;
+    if ((b0 & 0xE0) == 0xC0) {
+        if (i + 1 >= s.size()) return 0;
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        if ((b1 & 0xC0) != 0x80) return 0;
+        const char32_t cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+        return cp >= 0x80 ? 2 : 0;
+    }
+    if ((b0 & 0xF0) == 0xE0) {
+        if (i + 2 >= s.size()) return 0;
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return 0;
+        const char32_t cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        return (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) ? 3 : 0;
+    }
+    if ((b0 & 0xF8) == 0xF0) {
+        if (i + 3 >= s.size()) return 0;
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        const auto b3 = static_cast<unsigned char>(s[i + 3]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return 0;
+        const char32_t cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+        return (cp >= 0x10000 && cp <= 0x10FFFF) ? 4 : 0;
+    }
+    return 0;
+}
+
+// Transcode non-UTF-8 bytes (typically Windows-1252 / Latin-1 in legacy BNGL
+// comments) into valid UTF-8, and strip a leading UTF-8 BOM if present.
+std::string normalizeToValidUtf8(const std::string& sourceText) {
+    static constexpr char32_t kCp1252Table[32] = {
+        0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFD, 0x017D, 0xFFFD,
+        0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
+    };
+    std::size_t start = 0;
+    const bool hasBom = sourceText.size() >= 3 &&
+        static_cast<unsigned char>(sourceText[0]) == 0xEF &&
+        static_cast<unsigned char>(sourceText[1]) == 0xBB &&
+        static_cast<unsigned char>(sourceText[2]) == 0xBF;
+    if (hasBom) {
+        start = 3;
+    }
+    bool allValid = !hasBom;
+    if (allValid) {
+        for (std::size_t i = start; i < sourceText.size(); ) {
+            const std::size_t len = validUtf8SeqLen(sourceText, i);
+            if (len == 0) {
+                allValid = false;
+                break;
+            }
+            i += len;
+        }
+    }
+    if (allValid) {
+        return sourceText;
+    }
+    std::string out;
+    out.reserve(sourceText.size() + 16);
+    for (std::size_t i = start; i < sourceText.size(); ) {
+        const std::size_t len = validUtf8SeqLen(sourceText, i);
+        if (len > 0) {
+            out.append(sourceText, i, len);
+            i += len;
+        } else {
+            const auto b = static_cast<unsigned char>(sourceText[i]);
+            const char32_t cp = (b >= 0x80 && b <= 0x9F)
+                ? kCp1252Table[b - 0x80]
+                : static_cast<char32_t>(b);
+            appendUtf8CodePoint(out, cp);
+            ++i;
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 std::string normalizeBNGLSource(const std::string& sourceText) {
-    auto normalized = normalizeCommentedSimulateContinuations(sourceText);
+    auto normalized = normalizeToValidUtf8(sourceText);
+    normalized = normalizeCommentedSimulateContinuations(normalized);
     normalized = joinLineContinuations(normalized);
     normalized = normalizeSeparatorLines(normalized);
     normalized = normalizeTrailingCommasInLists(normalized);

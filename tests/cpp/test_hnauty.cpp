@@ -14,7 +14,7 @@
 #include "NFcore.hh"
 #include "NFinput_fromAst.hh"
 #include "engine/NetworkGenerator.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 using namespace bng;
 

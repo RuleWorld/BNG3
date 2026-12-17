@@ -8,7 +8,7 @@
 
 #include "engine/NetworkGenerator.hpp"
 #include "engine/PsaSimulator.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("PSA reaction selection samples competing channels by propensity",
           "[PsaSimulator][issue-265]") {

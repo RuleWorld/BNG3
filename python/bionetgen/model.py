@@ -2242,16 +2242,16 @@ class BioNetGenModel:
                 "method='nfcore2' is an unpromoted prototype engine; "
                 "use method='nfcore' for NFcore or method='nf'/'nfnext' for NFnext"
             )
-        if method not in {"ode", "ssa", "nf", "nfcore", "nfnext", "pla", "psa"}:
+        if method not in {"ode", "ssa", "nf", "nfcore", "nfnext", "pla", "psa", "rm"}:
             raise ValueError(
                 "Unknown simulation method: "
-                f"{method!r}. Use 'ode', 'ssa', 'nf', 'nfcore', 'nfnext', 'pla', or 'psa'."
+                f"{method!r}. Use 'ode', 'ssa', 'nf', 'nfcore', 'nfnext', 'pla', 'psa', or 'rm'."
             )
         if self._algebraic_rules and method != "ode":
             raise ValueError("SBML algebraic rules require method='ode'")
         nf_method = "nfnext" if method == "nf" else method
-        is_network_free = nf_method in {"nfcore", "nfnext"}
-        retain_nf_state = is_network_free
+        is_network_free = nf_method in {"nfcore", "nfnext", "rm"}
+        retain_nf_state = nf_method in {"nfcore", "nfnext"}
         if continue_simulation and method not in {"ode", "ssa"} and not retain_nf_state:
             raise ValueError(
                 "continue_simulation requires native ODE, SSA, or hybrid NF"
@@ -2417,6 +2417,7 @@ class BioNetGenModel:
         from bionetgen.bngsim_backend import (
             bngsim_capabilities as _bngsim_capabilities,
             normalize_finite_backend as _normalize_finite_backend,
+            simulate_nf_via_python_bngsim as _simulate_nf_via_python_bngsim,
             simulate_via_python_bngsim as _simulate_via_python_bngsim,
             validate_nf_backend as _validate_nf_backend,
         )
@@ -2424,9 +2425,24 @@ class BioNetGenModel:
         use_bngsim = False
         bngsim_provider = None
         if is_network_free:
-            # backend is not applicable to network-free; reject explicit bngsim
-            # and unknown backend strings fail-closed.
-            _validate_nf_backend(backend, method)
+            use_bngsim_nf = _validate_nf_backend(backend, method)
+            if use_bngsim_nf:
+                bngsim_nf_res = _simulate_nf_via_python_bngsim(
+                    self._model,
+                    method=method,
+                    t_start=t_start,
+                    t_end=t_end,
+                    n_steps=n_steps,
+                    sample_times=normalized_sample_times,
+                    seed=seed,
+                )
+                bngsim_nf_res["backend"] = "bngsim"
+                bngsim_nf_res["construction_path"] = "python-bngsim"
+                return SimResult(bngsim_nf_res)
+            if nf_method == "rm":
+                raise ValueError(
+                    "method='rm' on model.simulate() currently requires backend='bngsim'"
+                )
             if nf_method == "nfnext":
                 # DECISIONS.md item 4: after full network-free corpus parity,
                 # method="nf" defaults to NFnext. NFcore remains explicitly

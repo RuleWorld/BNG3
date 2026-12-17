@@ -18,7 +18,7 @@
 #include "compile/Document.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>

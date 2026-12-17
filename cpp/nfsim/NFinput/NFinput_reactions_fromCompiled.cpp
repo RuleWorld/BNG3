@@ -235,7 +235,11 @@ std::optional<double> evaluateBuiltin(const CompiledModel& model,
     case Fn::Cos: return unary([](double x) { return std::cos(x); });
     case Fn::Cosh: return unary([](double x) { return std::cosh(x); });
     case Fn::Exp: return unary([](double x) { return std::exp(x); });
+    case Fn::Factorial: return unary([](double x) { return bng::compile::evaluateFactorial(x); });
     case Fn::Floor: return unary([](double x) { return std::floor(x); });
+    case Fn::MRatio:
+        if (args.size() != 3) return std::nullopt;
+        return finiteOpt(bng::compile::evaluateMratio(args[0], args[1], args[2]));
     case Fn::Quotient:
         if (args.size() != 2) return std::nullopt;
         return finiteOpt(bng::compile::evaluateQuotient(args[0], args[1]));

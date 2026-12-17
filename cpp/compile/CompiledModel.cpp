@@ -1023,6 +1023,7 @@ CompiledModel::CompiledModel(const ast::Model& model)
         compiled.type = observable.getType();
         compiled.kind = observableKind(compiled.type);
         compiled.sourcePatterns = observable.getPatterns();
+        compiled.indexedSpeciesWeights = observable.getIndexedSpeciesWeights();
         for (const auto& sourcePattern : compiled.sourcePatterns) {
             try {
                 std::string splitError;
