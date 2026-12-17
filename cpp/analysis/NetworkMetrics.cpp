@@ -345,10 +345,43 @@ std::string NetworkMetricsResult::toJSON() const {
     oss << "  \"averageShortestPathLength\": " << io::formatJsonDouble(averageShortestPathLength) << ",\n";
     oss << "  \"numCommunities\": " << numCommunities << ",\n";
     oss << "  \"modularity\": " << io::formatJsonDouble(modularity) << ",\n";
+    oss << "  \"centralityComputed\": " << (centralityComputed ? "true" : "false") << ",\n";
     oss << "  \"hubSpeciesIndices\": [";
     for (std::size_t i = 0; i < hubSpeciesIndices.size(); ++i) {
         if (i > 0) oss << ", ";
         oss << hubSpeciesIndices[i];
+    }
+    oss << "],\n";
+    if (centralityComputed) {
+        oss << "  \"betweenness\": [";
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << io::formatJsonDouble(nodes[i].betweennessCentrality);
+        }
+        oss << "],\n";
+        oss << "  \"closeness\": [";
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << io::formatJsonDouble(nodes[i].closenessCentrality);
+        }
+        oss << "],\n";
+    }
+    oss << "  \"pagerank\": [";
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << io::formatJsonDouble(nodes[i].pageRank);
+    }
+    oss << "],\n";
+    oss << "  \"localClustering\": [";
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << io::formatJsonDouble(nodes[i].clusteringCoefficient);
+    }
+    oss << "],\n";
+    oss << "  \"communityIds\": [";
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << nodes[i].communityId;
     }
     oss << "]\n";
     oss << "}\n";

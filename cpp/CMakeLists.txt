@@ -80,6 +80,7 @@ add_library(bng_compile STATIC
     compile/LegacyAstLowering.cpp
     compile/SymbolTable.cpp
     compile/UnitAnalysis.cpp
+    compile/StaticValidator.cpp
     compile/energy/EnergyDeltaPlan.cpp
     compile/energy/ThermodynamicConstraints.cpp
     compile/energy/BarrierTable.cpp
@@ -244,11 +245,12 @@ if(BNG3_BUILD_HOSTED)
         analysis/FimAnalyzer.cpp
         analysis/FluxAnalyzer.cpp
         analysis/BifurcationAnalyzer.cpp
-        analysis/QssaReducer.cpp
+        analysis/BpslEvaluator.cpp
         analysis/NetworkMetrics.cpp
         analysis/LnaAnalyzer.cpp
         analysis/NcaAnalyzer.cpp
         analysis/ParameterEstimation.cpp
+        analysis/QssaReducer.cpp
     )
     target_include_directories(bng_interchange_hosted_core PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -589,11 +591,12 @@ add_library(bng_analysis STATIC
     analysis/FimAnalyzer.cpp
     analysis/FluxAnalyzer.cpp
     analysis/BifurcationAnalyzer.cpp
-    analysis/QssaReducer.cpp
+    analysis/BpslEvaluator.cpp
     analysis/NetworkMetrics.cpp
     analysis/LnaAnalyzer.cpp
     analysis/NcaAnalyzer.cpp
     analysis/ParameterEstimation.cpp
+    analysis/QssaReducer.cpp
 )
 target_include_directories(bng_analysis PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -677,6 +680,7 @@ if(BUILD_PYTHON_BINDINGS)
         bindings/bind_viz.cpp
         bindings/bind_jax_ssa.cpp
         bindings/bind_graph_identity.cpp
+        bindings/bind_analysis.cpp
     )
     target_link_libraries(_bionetgen_cpp PRIVATE bionetgen_core)
     # The extension links the C++ runtime dynamically, unlike the CLI

@@ -641,4 +641,367 @@ std::string StiffnessResult::toJSON() const {
     return oss.str();
 }
 
+HysteresisSummary BifurcationAnalyzer::quantifyHysteresis(
+    const BifurcationResult& result,
+    double separationTol) {
+    HysteresisSummary hs;
+    if (result.forwardBranch.empty() || result.backwardBranch.empty()) {
+        return hs;
+    }
+
+    // Match each forward point to the closest backward point in parameter space
+    struct PairDiff {
+        double param;
+        double dist;
+    };
+    std::vector<PairDiff> diffs;
+    diffs.reserve(result.forwardBranch.size());
+
+    for (const auto& fp : result.forwardBranch) {
+        if (!fp.converged || fp.state.empty()) continue;
+        const ContinuationPoint* bestBp = nullptr;
+        double bestParamGap = std::numeric_limits<double>::infinity();
+        for (const auto& bp : result.backwardBranch) {
+            if (!bp.converged || bp.state.size() != fp.state.size()) continue;
+            const double gap = std::abs(bp.paramValue - fp.paramValue);
+            if (gap < bestParamGap) {
+                bestParamGap = gap;
+                bestBp = &bp;
+            }
+        }
+        if (!bestBp) continue;
+        double sq = 0.0;
+        for (std::size_t i = 0; i < fp.state.size(); ++i) {
+            const double d = fp.state[i] - bestBp->state[i];
+            sq += d * d;
+        }
+        const double dist = std::sqrt(sq);
+        diffs.push_back({fp.paramValue, dist});
+        if (dist > hs.maxBranchSeparation) {
+            hs.maxBranchSeparation = dist;
+        }
+    }
+
+    std::sort(diffs.begin(), diffs.end(), [](const PairDiff& a, const PairDiff& b) {
+        return a.param < b.param;
+    });
+
+    bool found = false;
+    for (std::size_t i = 0; i < diffs.size(); ++i) {
+        if (diffs[i].dist > separationTol) {
+            if (!found) {
+                hs.paramLow = diffs[i].param;
+                found = true;
+            }
+            hs.paramHigh = diffs[i].param;
+        }
+        if (i > 0) {
+            const double dp = diffs[i].param - diffs[i - 1].param;
+            if (diffs[i].dist > separationTol || diffs[i - 1].dist > separationTol) {
+                hs.loopArea += 0.5 * (diffs[i].dist + diffs[i - 1].dist) * dp;
+            }
+        }
+    }
+    if (found) {
+        hs.hasHysteresis = true;
+        hs.windowWidth = hs.paramHigh - hs.paramLow;
+    }
+    return hs;
+}
+
+std::string HysteresisSummary::toJSON() const {
+    std::ostringstream oss;
+    oss << "{\n"
+        << "  \"hasHysteresis\": " << (hasHysteresis ? "true" : "false") << ",\n"
+        << "  \"paramLow\": " << io::formatJsonDouble(paramLow) << ",\n"
+        << "  \"paramHigh\": " << io::formatJsonDouble(paramHigh) << ",\n"
+        << "  \"windowWidth\": " << io::formatJsonDouble(windowWidth) << ",\n"
+        << "  \"maxBranchSeparation\": " << io::formatJsonDouble(maxBranchSeparation) << ",\n"
+        << "  \"loopArea\": " << io::formatJsonDouble(loopArea) << "\n"
+        << "}\n";
+    return oss.str();
+}
+
+NullclineResult BifurcationAnalyzer::computeNullclinesCustom(
+    const Rhs2DFn& rhs,
+    const NullclineOptions& options,
+    const std::string& xName,
+    const std::string& yName) {
+    NullclineResult res;
+    res.xName = xName;
+    res.yName = yName;
+    const std::size_t G = std::max<std::size_t>(options.gridSize, 4);
+    const double dx = (options.xMax - options.xMin) / static_cast<double>(G);
+    const double dy = (options.yMax - options.yMin) / static_cast<double>(G);
+
+    std::vector<double> fx((G + 1) * (G + 1), 0.0);
+    std::vector<double> fy((G + 1) * (G + 1), 0.0);
+    auto idx = [&](std::size_t ix, std::size_t iy) { return iy * (G + 1) + ix; };
+
+    for (std::size_t iy = 0; iy <= G; ++iy) {
+        const double y = options.yMin + static_cast<double>(iy) * dy;
+        for (std::size_t ix = 0; ix <= G; ++ix) {
+            const double x = options.xMin + static_cast<double>(ix) * dx;
+            const auto [vx, vy] = rhs(x, y);
+            fx[idx(ix, iy)] = vx;
+            fy[idx(ix, iy)] = vy;
+        }
+    }
+
+    auto extractSegments = [&](const std::vector<double>& field, std::vector<NullclineSegment>& out) {
+        for (std::size_t iy = 0; iy < G; ++iy) {
+            const double y0 = options.yMin + static_cast<double>(iy) * dy;
+            const double y1 = y0 + dy;
+            for (std::size_t ix = 0; ix < G; ++ix) {
+                const double x0 = options.xMin + static_cast<double>(ix) * dx;
+                const double x1 = x0 + dx;
+                const double v00 = field[idx(ix, iy)];
+                const double v10 = field[idx(ix + 1, iy)];
+                const double v11 = field[idx(ix + 1, iy + 1)];
+                const double v01 = field[idx(ix, iy + 1)];
+
+                std::vector<std::pair<double, double>> crossings;
+                auto checkEdge = [&](double xa, double ya, double va, double xb, double yb, double vb) {
+                    if ((va <= 0.0 && vb > 0.0) || (va >= 0.0 && vb < 0.0)) {
+                        const double t = va / (va - vb);
+                        crossings.emplace_back(xa + t * (xb - xa), ya + t * (yb - ya));
+                    }
+                };
+                checkEdge(x0, y0, v00, x1, y0, v10);
+                checkEdge(x1, y0, v10, x1, y1, v11);
+                checkEdge(x1, y1, v11, x0, y1, v01);
+                checkEdge(x0, y1, v01, x0, y0, v00);
+                if (crossings.size() >= 2) {
+                    out.push_back({crossings[0].first, crossings[0].second,
+                                   crossings[1].first, crossings[1].second});
+                }
+            }
+        }
+    };
+
+    extractSegments(fx, res.xNullcline);
+    extractSegments(fy, res.yNullcline);
+
+    // Find fixed points via 2D Newton refinement from grid cells where both fx and fy change sign
+    const double h = 1e-6;
+    for (std::size_t iy = 0; iy < G; ++iy) {
+        for (std::size_t ix = 0; ix < G; ++ix) {
+            const double a0 = fx[idx(ix, iy)], a1 = fx[idx(ix + 1, iy)],
+                         a2 = fx[idx(ix, iy + 1)], a3 = fx[idx(ix + 1, iy + 1)];
+            const double b0 = fy[idx(ix, iy)], b1 = fy[idx(ix + 1, iy)],
+                         b2 = fy[idx(ix, iy + 1)], b3 = fy[idx(ix + 1, iy + 1)];
+            const bool xSign = (std::min({a0, a1, a2, a3}) <= 0.0 && std::max({a0, a1, a2, a3}) >= 0.0);
+            const bool ySign = (std::min({b0, b1, b2, b3}) <= 0.0 && std::max({b0, b1, b2, b3}) >= 0.0);
+            if (!xSign || !ySign) continue;
+
+            double x = options.xMin + (static_cast<double>(ix) + 0.5) * dx;
+            double y = options.yMin + (static_cast<double>(iy) + 0.5) * dy;
+            double resid = std::numeric_limits<double>::infinity();
+            for (int iter = 0; iter < 30; ++iter) {
+                const auto [f0, g0] = rhs(x, y);
+                resid = std::hypot(f0, g0);
+                if (resid < options.newtonTol) break;
+                const auto [fxp, gxp] = rhs(x + h, y);
+                const auto [fxm, gxm] = rhs(x - h, y);
+                const auto [fyp, gyp] = rhs(x, y + h);
+                const auto [fym, gym] = rhs(x, y - h);
+                const double j00 = (fxp - fxm) / (2.0 * h);
+                const double j01 = (fyp - fym) / (2.0 * h);
+                const double j10 = (gxp - gxm) / (2.0 * h);
+                const double j11 = (gyp - gym) / (2.0 * h);
+                const double det = j00 * j11 - j01 * j10;
+                if (std::abs(det) < 1e-14) break;
+                const double stepX = -(j11 * f0 - j01 * g0) / det;
+                const double stepY = -(-j10 * f0 + j00 * g0) / det;
+                x += stepX;
+                y += stepY;
+                if (x < options.xMin - dx || x > options.xMax + dx ||
+                    y < options.yMin - dy || y > options.yMax + dy) {
+                    resid = std::numeric_limits<double>::infinity();
+                    break;
+                }
+            }
+            if (resid >= options.newtonTol * 100.0) continue;
+            if (x < options.xMin - 1e-6 || x > options.xMax + 1e-6 ||
+                y < options.yMin - 1e-6 || y > options.yMax + 1e-6) continue;
+
+            bool duplicate = false;
+            for (const auto& existing : res.fixedPoints) {
+                if (std::hypot(existing.x - x, existing.y - y) < options.mergeTol) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+
+            const auto [fxp, gxp] = rhs(x + h, y);
+            const auto [fxm, gxm] = rhs(x - h, y);
+            const auto [fyp, gyp] = rhs(x, y + h);
+            const auto [fym, gym] = rhs(x, y - h);
+            const double j00 = (fxp - fxm) / (2.0 * h);
+            const double j01 = (fyp - fym) / (2.0 * h);
+            const double j10 = (gxp - gxm) / (2.0 * h);
+            const double j11 = (gyp - gym) / (2.0 * h);
+            const double tr = j00 + j11;
+            const double det = j00 * j11 - j01 * j10;
+            const double disc = tr * tr - 4.0 * det;
+
+            FixedPoint2D fp;
+            fp.x = x;
+            fp.y = y;
+            fp.residual = resid;
+            fp.trace = tr;
+            fp.det = det;
+            if (det < 0.0) {
+                fp.stability = "saddle";
+            } else if (disc < 0.0) {
+                if (std::abs(tr) < 1e-7) fp.stability = "center";
+                else fp.stability = (tr < 0.0) ? "stable_spiral" : "unstable_spiral";
+            } else {
+                fp.stability = (tr < 0.0) ? "stable_node" : "unstable_node";
+            }
+            res.fixedPoints.push_back(std::move(fp));
+        }
+    }
+
+    return res;
+}
+
+std::string NullclineResult::toJSON() const {
+    std::ostringstream oss;
+    oss << "{\n"
+        << "  \"xName\": \"" << io::escapeJsonString(xName) << "\",\n"
+        << "  \"yName\": \"" << io::escapeJsonString(yName) << "\",\n"
+        << "  \"xNullclineSegments\": " << xNullcline.size() << ",\n"
+        << "  \"yNullclineSegments\": " << yNullcline.size() << ",\n"
+        << "  \"fixedPoints\": [\n";
+    for (std::size_t i = 0; i < fixedPoints.size(); ++i) {
+        const auto& fp = fixedPoints[i];
+        oss << "    {\"x\": " << io::formatJsonDouble(fp.x)
+            << ", \"y\": " << io::formatJsonDouble(fp.y)
+            << ", \"stability\": \"" << io::escapeJsonString(fp.stability) << "\""
+            << ", \"trace\": " << io::formatJsonDouble(fp.trace)
+            << ", \"det\": " << io::formatJsonDouble(fp.det) << "}";
+        if (i + 1 < fixedPoints.size()) oss << ",";
+        oss << "\n";
+    }
+    oss << "  ]\n}\n";
+    return oss.str();
+}
+
+BifurcationAttributionResult BifurcationAnalyzer::attributeBifurcation(
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    const std::vector<double>& state,
+    double perturbation,
+    double jacobianStep) {
+    BifurcationAttributionResult res;
+    const std::size_t nS = network.species.size();
+    const std::size_t nR = network.reactions.size();
+    if (nS == 0 || nR == 0 || state.size() != nS) return res;
+
+    engine::OdeIntegrator integ(model, network);
+    const auto& compiledRxns = integ.getCompiledReactions();
+    const auto& rxnAll = network.reactions.all();
+
+    // Group reaction indices by origin rule name
+    std::map<std::string, std::vector<std::size_t>> ruleToRxns;
+    for (std::size_t r = 0; r < nR; ++r) {
+        const std::string rname = !rxnAll[r].getOriginRuleName().empty()
+            ? rxnAll[r].getOriginRuleName()
+            : ("rule_" + std::to_string(r));
+        ruleToRxns[rname].push_back(r);
+    }
+
+    auto evalMaxRealEig = [&](const std::vector<double>& rxnScales) -> double {
+        auto rhsFn = [&](const std::vector<double>& y, std::vector<double>& dydt) {
+            dydt.assign(nS, 0.0);
+            std::vector<double> baseDydt(nS, 0.0);
+            integ.derivs(0.0, y.data(), baseDydt.data());
+            // Apply per-reaction scaling delta using mass-action rates when scales != 1
+            bool allOnes = true;
+            for (double s : rxnScales) {
+                if (s != 1.0) { allOnes = false; break; }
+            }
+            if (allOnes) {
+                dydt = std::move(baseDydt);
+                return;
+            }
+            dydt = baseDydt;
+            const auto coeffs = integ.evaluateRateCoefficients(0.0, y.data());
+            for (std::size_t r = 0; r < nR; ++r) {
+                if (rxnScales[r] == 1.0) continue;
+                const auto& cr = compiledRxns[r];
+                double rate = (r < coeffs.size()) ? coeffs[r] : 0.0;
+                for (const std::size_t ri : cr.reactantIndices) {
+                    if (ri < nS) rate *= y[ri];
+                }
+                const double delta = (rxnScales[r] - 1.0) * rate;
+                for (const std::size_t ri : cr.reactantIndices) {
+                    if (ri < nS) dydt[ri] -= delta;
+                }
+                for (const std::size_t pi : cr.productIndices) {
+                    if (pi < nS) dydt[pi] += delta;
+                }
+            }
+        };
+        const DenseMatrix J = finiteDiffJacobian(rhsFn, state, jacobianStep);
+        const auto eigs = DenseLinAlg::francisQrEigen(J);
+        double maxRe = -std::numeric_limits<double>::infinity();
+        for (const auto& lam : eigs) {
+            if (std::isfinite(lam.real())) maxRe = std::max(maxRe, lam.real());
+        }
+        return std::isfinite(maxRe) ? maxRe : 0.0;
+    };
+
+    std::vector<double> ones(nR, 1.0);
+    res.baselineMaxRealEigenvalue = evalMaxRealEig(ones);
+
+    double totalAbsSens = 0.0;
+    for (const auto& [rname, rxnIdxs] : ruleToRxns) {
+        std::vector<double> plus = ones;
+        std::vector<double> minus = ones;
+        for (const std::size_t r : rxnIdxs) {
+            plus[r] = 1.0 + perturbation;
+            minus[r] = 1.0 - perturbation;
+        }
+        const double sens = (evalMaxRealEig(plus) - evalMaxRealEig(minus)) / (2.0 * perturbation);
+        RuleAttributionEntry entry;
+        entry.ruleName = rname;
+        entry.reactionCount = rxnIdxs.size();
+        entry.eigenvalueSensitivity = sens;
+        totalAbsSens += std::abs(sens);
+        res.ruleContributions.push_back(std::move(entry));
+    }
+
+    if (totalAbsSens > 0.0) {
+        for (auto& e : res.ruleContributions) {
+            e.normalizedContribution = std::abs(e.eigenvalueSensitivity) / totalAbsSens;
+        }
+    }
+    std::sort(res.ruleContributions.begin(), res.ruleContributions.end(),
+              [](const RuleAttributionEntry& a, const RuleAttributionEntry& b) {
+                  return std::abs(a.eigenvalueSensitivity) > std::abs(b.eigenvalueSensitivity);
+              });
+    return res;
+}
+
+std::string BifurcationAttributionResult::toJSON() const {
+    std::ostringstream oss;
+    oss << "{\n"
+        << "  \"baselineMaxRealEigenvalue\": " << io::formatJsonDouble(baselineMaxRealEigenvalue) << ",\n"
+        << "  \"ruleContributions\": [\n";
+    for (std::size_t i = 0; i < ruleContributions.size(); ++i) {
+        const auto& e = ruleContributions[i];
+        oss << "    {\"ruleName\": \"" << io::escapeJsonString(e.ruleName) << "\""
+            << ", \"reactionCount\": " << e.reactionCount
+            << ", \"eigenvalueSensitivity\": " << io::formatJsonDouble(e.eigenvalueSensitivity)
+            << ", \"normalizedContribution\": " << io::formatJsonDouble(e.normalizedContribution) << "}";
+        if (i + 1 < ruleContributions.size()) oss << ",";
+        oss << "\n";
+    }
+    oss << "  ]\n}\n";
+    return oss.str();
+}
+
 } // namespace bng::analysis
