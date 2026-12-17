@@ -353,6 +353,81 @@ simulate({method=>"ode", t_end=>20, n_steps=>10, continue=>1})
     CHECK(roundTrip.events.size() == 1);
 }
 
+TEST_CASE("SbmlWriter strips action quotes, deduplicates phase event assignments, and SbmlReader::parse preserves rateRule reaction count", "[interchange][sbml]") {
+    const std::string bngl = R"bngl(
+begin model
+begin parameters
+  k1 0.1
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin reaction rules
+  Decay: A() -> 0 k1
+end reaction rules
+end model
+simulate({method=>"ode", t_end=>5, n_steps=>10})
+setParameter("k1", "0.5")
+setParameter("k1", "0.75")
+setParameter("undeclared_internal", "1")
+setConcentration("A()", "25")
+setConcentration("A()", "30")
+simulate({method=>"ode", t_end=>10, n_steps=>10, continue=>1})
+)bngl";
+
+    auto [model, net] = buildNetwork(bngl);
+    const std::string sbml = bng::io::SbmlWriter::write(*model, &net);
+    // Quoted numeric literals must emit <cn>, never <ci>_0_75_</ci>
+    CHECK(sbml.find("_0_75_") == std::string::npos);
+    CHECK(sbml.find("<cn> 0.75 </cn>") != std::string::npos);
+    CHECK(sbml.find("<cn> 30 </cn>") != std::string::npos);
+    // Undeclared parameter must be skipped (libSBML rule 21211)
+    CHECK(sbml.find("undeclared_internal") == std::string::npos);
+    // Deduplicated variable="k1" and variable="S1" appear once each (libSBML rule 10305)
+    auto countOccurrences = [&](const std::string& needle) {
+        std::size_t count = 0;
+        std::size_t pos = 0;
+        while ((pos = sbml.find(needle, pos)) != std::string::npos) {
+            ++count;
+            pos += needle.size();
+        }
+        return count;
+    };
+    CHECK(countOccurrences("variable=\"k1\"") == 1);
+    CHECK(countOccurrences("variable=\"S1\"") == 1);
+
+    // Native SbmlReader::parse(path) preserves XML reaction count for rateRule-only SBML,
+    // whereas SbmlReader::parseString() lowers rateRule into a synthetic reaction.
+    const std::string rateRuleXml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="rr_only">
+    <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
+    <listOfSpecies><species id="S1" compartment="c" initialAmount="1" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/></listOfSpecies>
+    <listOfRules>
+      <rateRule variable="S1"><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>0.5</cn></math></rateRule>
+    </listOfRules>
+  </model>
+</sbml>)xml";
+    const auto strParsed = bng::io::SbmlReader::parseString(rateRuleXml, false, true);
+    REQUIRE(strParsed.success);
+    CHECK(strParsed.reactions.size() == 1);
+
+    const auto tmpPath = std::filesystem::temp_directory_path() / "bng3_test_rr_only.xml";
+    {
+        std::ofstream ofs(tmpPath);
+        ofs << rateRuleXml;
+    }
+    const auto fileParsed = bng::io::SbmlReader::parse(tmpPath, false);
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+    REQUIRE(fileParsed.success);
+    CHECK(fileParsed.hasRateRules);
+    CHECK(fileParsed.reactions.empty());
+}
+
 TEST_CASE("All five graph writers emit valid JSON payloads", "[interchange][graphs]") {
     const std::string bngl = R"bngl(
 begin model

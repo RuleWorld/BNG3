@@ -2494,7 +2494,10 @@ bool exprOnlyReferencesDeclaredParams(
 }
 
 NetReader::ParseResult parseDocument(
-    const TiXmlDocument& document, bool atomize, bool rejectUnsupportedFeatures) {
+    const TiXmlDocument& document,
+    bool atomize,
+    bool rejectUnsupportedFeatures,
+    bool lowerRateRulesToReactions) {
     NetReader::ParseResult result;
     const auto* root = document.RootElement();
     const auto* model = firstChildLocal(root, "model");
@@ -3222,10 +3225,16 @@ NetReader::ParseResult parseDocument(
         std::vector<PendingRateRule> pendingRateRules;
 
         // Promote dynamic parameters targeted by <rateRule> into virtual species
-        // so ODE integration tracks dP/dt = rhs seamlessly across rules and reactions.
+        // when lowering rateRules to synthetic reactions (hosted parseString path).
+        // Native file parse() preserves historical read_sbml reaction counts by
+        // flagging result.hasRateRules instead of synthesizing reactions.
         if (rules != nullptr) {
             for (const auto* rr = firstChildLocal(rules, "rateRule");
                  rr != nullptr; rr = nextSiblingLocal(rr, "rateRule")) {
+                if (!lowerRateRulesToReactions) {
+                    result.hasRateRules = true;
+                    continue;
+                }
                 const auto var = attribute(rr, "variable");
                 if (var.empty() || result.compartmentSizes.count(var) != 0) {
                     result.hasRateRules = true;
@@ -4131,7 +4140,9 @@ NetReader::ParseResult SbmlReader::parse(
         result.error = "Failed to parse SBML: " + std::string(document.ErrorDesc());
         return result;
     }
-    return parseDocument(document, atomize, /*rejectUnsupportedFeatures=*/false);
+    return parseDocument(
+        document, atomize, /*rejectUnsupportedFeatures=*/false,
+        /*lowerRateRulesToReactions=*/false);
 #endif
 }
 
@@ -4144,7 +4155,9 @@ NetReader::ParseResult SbmlReader::parseString(
         result.error = "Failed to parse SBML: " + std::string(document.ErrorDesc());
         return result;
     }
-    return parseDocument(document, atomize, rejectUnsupportedFeatures);
+    return parseDocument(
+        document, atomize, rejectUnsupportedFeatures,
+        /*lowerRateRulesToReactions=*/true);
 }
 
 std::string SbmlReader::toBnglString(const NetReader::ParseResult& parsed) {

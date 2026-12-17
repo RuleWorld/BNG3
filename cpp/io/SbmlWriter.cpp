@@ -267,13 +267,33 @@ struct ActionPhaseEvent {
     std::vector<ActionPhaseAssignment> assignments;
 };
 
+std::string trimAndStripActionQuotes(const std::string& raw) {
+    std::size_t start = 0;
+    std::size_t end = raw.size();
+    while (start < end && std::isspace(static_cast<unsigned char>(raw[start]))) ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
+    std::string out = raw.substr(start, end - start);
+    if (out.size() >= 2 &&
+        ((out.front() == '"' && out.back() == '"') ||
+         (out.front() == '\'' && out.back() == '\''))) {
+        out = out.substr(1, out.size() - 2);
+        std::size_t s2 = 0;
+        std::size_t e2 = out.size();
+        while (s2 < e2 && std::isspace(static_cast<unsigned char>(out[s2]))) ++s2;
+        while (e2 > s2 && std::isspace(static_cast<unsigned char>(out[e2 - 1]))) --e2;
+        out = out.substr(s2, e2 - s2);
+    }
+    return out;
+}
+
 std::vector<ActionPhaseEvent> collectActionPhaseEvents(const ast::Model& model, double startTime) {
     std::vector<ActionPhaseEvent> events;
     const auto parseActionDouble = [](const std::string& raw, double& out) -> bool {
+        const std::string cleaned = trimAndStripActionQuotes(raw);
         try {
             std::size_t consumed = 0;
-            out = std::stod(raw, &consumed);
-            return consumed == raw.size() && std::isfinite(out);
+            out = std::stod(cleaned, &consumed);
+            return consumed == cleaned.size() && std::isfinite(out);
         } catch (...) {
             return false;
         }
@@ -312,7 +332,10 @@ std::vector<ActionPhaseEvent> collectActionPhaseEvents(const ast::Model& model, 
             const auto tIt = action.arguments.find("target");
             const auto vIt = action.arguments.find("value");
             if (tIt != action.arguments.end() && vIt != action.arguments.end()) {
-                pending.push_back(ActionPhaseAssignment{action.name, tIt->second, vIt->second});
+                pending.push_back(ActionPhaseAssignment{
+                    action.name,
+                    trimAndStripActionQuotes(tIt->second),
+                    trimAndStripActionQuotes(vIt->second)});
             }
         }
     }
@@ -1541,7 +1564,6 @@ std::string SbmlWriter::writeEvents(
     int level,
     double startTime) {
     const auto& allEvents = model.getEvents();
-    const auto phaseEvents = collectActionPhaseEvents(model, startTime);
     std::vector<const ast::Event*> exportedEvents;
     exportedEvents.reserve(allEvents.size());
     for (const auto& event : allEvents) {
@@ -1549,6 +1571,12 @@ std::string SbmlWriter::writeEvents(
             exportedEvents.push_back(&event);
         }
     }
+    // Only synthesize SBML events from multi-phase BNGL actions when the model
+    // does not already carry explicit SBML events (whose scheduled action
+    // lowerings would otherwise duplicate existing <event> definitions).
+    const auto phaseEvents = exportedEvents.empty()
+        ? collectActionPhaseEvents(model, startTime)
+        : std::vector<ActionPhaseEvent>{};
     if (exportedEvents.empty() && phaseEvents.empty()) return {};
 
     // Match the native event runtime: an observable names its single network
@@ -1729,7 +1757,6 @@ std::string SbmlWriter::writeEvents(
         sbml << "      </event>\n";
     }
     for (const auto& phaseEv : phaseEvents) {
-        std::vector<std::pair<std::string, std::string>> resolvedAssignments;
         const auto resolveSpeciesSbmlId = [&](const std::string& target) -> std::string {
             const auto matchesComp = [&](const std::string& graphStr, const std::string& comp, const std::string& canon) {
                 if (graphStr == target || canon == target) return true;
@@ -1757,19 +1784,42 @@ std::string SbmlWriter::writeEvents(
             }
             return symbolForTarget(target);
         };
+        struct ResolvedPhaseAssignment {
+            std::string kind;
+            std::string varId;
+            std::string valStr;
+        };
+        std::vector<ResolvedPhaseAssignment> dedupedAssignments;
+        std::unordered_map<std::string, std::size_t> assignIndexByVar;
         for (const auto& assignment : phaseEv.assignments) {
             std::string varId;
             if (assignment.kind == "setparameter") {
-                if (const auto it = symbolIds.parameters.find(assignment.target);
-                    it != symbolIds.parameters.end()) {
-                    varId = it->second;
-                } else {
-                    varId = makeValidSBMLId(assignment.target);
+                const auto it = symbolIds.parameters.find(assignment.target);
+                if (it == symbolIds.parameters.end()) {
+                    // Do not emit an SBML <eventAssignment> referencing an
+                    // undeclared parameter (libSBML rule 21211).
+                    continue;
                 }
+                varId = it->second;
             } else {
                 varId = resolveSpeciesSbmlId(assignment.target);
+                if (varId.empty()) {
+                    continue;
+                }
             }
-            resolvedAssignments.emplace_back(varId, assignment.valueStr);
+            // SBML L3V2 rule 10305 requires unique eventAssignment variables per <event>.
+            if (const auto prevIt = assignIndexByVar.find(varId);
+                prevIt != assignIndexByVar.end()) {
+                dedupedAssignments[prevIt->second] =
+                    ResolvedPhaseAssignment{assignment.kind, varId, assignment.valueStr};
+            } else {
+                assignIndexByVar[varId] = dedupedAssignments.size();
+                dedupedAssignments.push_back(
+                    ResolvedPhaseAssignment{assignment.kind, varId, assignment.valueStr});
+            }
+        }
+        if (dedupedAssignments.empty()) {
+            continue;
         }
         sbml << "      <event id=\"" << escapeXml(phaseEv.id)
              << "\" name=\"" << escapeXml(phaseEv.id) << "\"";
@@ -1794,10 +1844,9 @@ std::string SbmlWriter::writeEvents(
         sbml << "          </math>\n";
         sbml << "        </trigger>\n";
         sbml << "        <listOfEventAssignments>\n";
-        for (std::size_t idx = 0; idx < phaseEv.assignments.size(); ++idx) {
-            const auto& rawAssign = phaseEv.assignments[idx];
-            const auto& varId = resolvedAssignments[idx].first;
-            const auto& valStr = resolvedAssignments[idx].second;
+        for (const auto& resolved : dedupedAssignments) {
+            const auto& varId = resolved.varId;
+            const auto& valStr = resolved.valStr;
             sbml << "          <eventAssignment variable=\"" << escapeXml(varId) << "\">\n";
             sbml << "            <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
             double numVal = 0.0;
@@ -1818,7 +1867,7 @@ std::string SbmlWriter::writeEvents(
                     sbml << ind << "<ci> " << escapeXml(makeValidSBMLId(valStr)) << " </ci>\n";
                 }
             };
-            if (rawAssign.kind == "addconcentration") {
+            if (resolved.kind == "addconcentration") {
                 sbml << "              <apply>\n";
                 sbml << "                <plus/>\n";
                 sbml << "                <ci> " << escapeXml(varId) << " </ci>\n";
