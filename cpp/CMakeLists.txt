@@ -80,6 +80,7 @@ add_library(bng_compile STATIC
     compile/LegacyAstLowering.cpp
     compile/SymbolTable.cpp
     compile/UnitAnalysis.cpp
+    compile/StaticValidator.cpp
     compile/energy/EnergyDeltaPlan.cpp
     compile/energy/ThermodynamicConstraints.cpp
     compile/energy/BarrierTable.cpp
