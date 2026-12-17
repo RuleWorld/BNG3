@@ -634,6 +634,8 @@ end model
         num_time_bins: 6,
       },
     },
+    { analysis: "conservation_laws", bngl_source: decayModel },
+    { analysis: "stiffness", bngl_source: decayModel },
   ];
   for (const c of checks) {
     const res = runOp(ctx, { op: "analyze", ...c });

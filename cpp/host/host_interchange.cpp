@@ -992,6 +992,32 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             resultJson = bng::analysis::CrntAnalyzer::analyze(
                              *pm.model, *pm.exec->state().network, opts)
                              .toJSON();
+        } else if (analysis == "conservation_laws") {
+            auto pm = requireBngl(true);
+            bng::analysis::CrntOptions opts;
+            if (optsObj && optsObj->isObject()) {
+                getOptionalBool(*optsObj, "include_constant_species", opts.includeConstantSpecies);
+                getOptionalNumber(*optsObj, "rank_tol", opts.rankTol);
+            }
+            resultJson = bng::analysis::CrntAnalyzer::analyzeConservationLaws(
+                             *pm.model, *pm.exec->state().network, opts)
+                             .toJSON();
+        } else if (analysis == "stiffness") {
+            auto pm = requireBngl(true);
+            bng::analysis::StiffnessOptions opts;
+            if (optsObj && optsObj->isObject()) {
+                getOptionalBool(*optsObj, "evaluate_at_steady_state", opts.evaluateAtSteadyState);
+                getOptionalNumber(*optsObj, "steady_state_end", opts.steadyStateEnd);
+                getOptionalNumber(*optsObj, "jacobian_step", opts.jacobianStep);
+                getOptionalNumber(*optsObj, "conservation_tol", opts.conservationTol);
+                getOptionalNumber(*optsObj, "nonzero_eigen_tol", opts.nonzeroEigenTol);
+                if (getField(*optsObj, "state")) {
+                    opts.state = getOptionalNumberArray(*optsObj, "state");
+                }
+            }
+            resultJson = bng::analysis::BifurcationAnalyzer::analyzeStiffness(
+                             *pm.model, *pm.exec->state().network, opts)
+                             .toJSON();
         } else if (analysis == "fim") {
             auto pm = requireBngl(true);
             bng::analysis::FimOptions opts;
