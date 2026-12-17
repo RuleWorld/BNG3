@@ -22,6 +22,7 @@
 
 #include "actions/InMemoryActionExecutor.hpp"
 #include "analysis/BifurcationAnalyzer.hpp"
+#include "analysis/BpslEvaluator.hpp"
 #include "analysis/CrntAnalyzer.hpp"
 #include "analysis/DenseLinAlg.hpp"
 #include "analysis/FimAnalyzer.hpp"
@@ -35,6 +36,7 @@
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "io/JsonUtils.hpp"
+#include "io/BnglWriter.hpp"
 #include "io/NetWriter.hpp"
 #include "io/OmexManifestWriter.hpp"
 #include "io/SbmlMultiWriter.hpp"
@@ -791,17 +793,48 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
         std::vector<bng::io::OmexArchiveEntry> archiveFiles;
         bool isArchive = false;
 
-        if (format == "bngl") {
+        if (format == "bngl_formatted") {
+            bng::io::BnglWriter::FormatOptions fmtOpts;
+            if (optsObj && optsObj->isObject()) {
+                double num = 0.0;
+                if (getOptionalNumber(*optsObj, "indent_size", num) && num >= 0.0) {
+                    fmtOpts.indentSize = static_cast<std::size_t>(num);
+                }
+                getOptionalBool(*optsObj, "align_columns", fmtOpts.alignColumns);
+                getOptionalBool(*optsObj, "preserve_comments", fmtOpts.preserveComments);
+                getOptionalBool(*optsObj, "collapse_blank_lines", fmtOpts.collapseBlankLines);
+            }
+            text = bng::io::BnglWriter::formatSource(bnglSource, fmtOpts);
+        } else if (format == "bngl") {
             bool includeNet = false;
             bool evalExpr = false;
+            bool pretty = false;
             if (optsObj && optsObj->isObject()) {
                 getOptionalBool(*optsObj, "include_network", includeNet);
                 getOptionalBool(*optsObj, "evaluate_expressions", evalExpr);
+                getOptionalBool(*optsObj, "pretty", pretty);
             }
-            if (includeNet) {
-                pm.exec->ensureNetwork(execOpts);
+            if (pretty && !includeNet && !evalExpr) {
+                bng::io::BnglWriter::FormatOptions fmtOpts;
+                if (optsObj && optsObj->isObject()) {
+                    double num = 0.0;
+                    if (getOptionalNumber(*optsObj, "indent_size", num) && num >= 0.0) {
+                        fmtOpts.indentSize = static_cast<std::size_t>(num);
+                    }
+                    getOptionalBool(*optsObj, "align_columns", fmtOpts.alignColumns);
+                    getOptionalBool(*optsObj, "preserve_comments", fmtOpts.preserveComments);
+                    getOptionalBool(*optsObj, "collapse_blank_lines", fmtOpts.collapseBlankLines);
+                }
+                text = bng::io::BnglWriter::formatSource(bnglSource, fmtOpts);
+            } else {
+                if (includeNet) {
+                    pm.exec->ensureNetwork(execOpts);
+                }
+                text = pm.exec->exportBngl(includeNet, evalExpr);
+                if (pretty) {
+                    text = bng::io::BnglWriter::formatSource(text);
+                }
             }
-            text = pm.exec->exportBngl(includeNet, evalExpr);
         } else if (format == "net") {
             text = bng::io::NetWriter::writeToString(
                 *pm.model, *pm.exec->state().network);
@@ -1086,41 +1119,30 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             resultJson = bng::analysis::BifurcationAnalyzer::analyze(
                              *pm.model, *pm.exec->state().network, opts)
                              .toJSON();
-        } else if (analysis == "first_passage_time") {
-            auto pm = requireBngl(true);
-            bng::analysis::FirstPassageTimeOptions opts;
-            if (optsObj && optsObj->isObject()) {
-                getOptionalString(*optsObj, "observable_name", opts.observableName);
-                getOptionalNumber(*optsObj, "threshold", opts.threshold);
-                getOptionalString(*optsObj, "comparison", opts.comparison);
-                getOptionalNumber(*optsObj, "t_max", opts.tMax);
-                double d = 0.0;
-                if (getOptionalNumber(*optsObj, "num_trajectories", d) && d >= 1.0) {
-                    opts.numTrajectories = static_cast<std::size_t>(d);
-                }
-                if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
-                    opts.seed = static_cast<std::uint64_t>(d);
+        } else if (analysis == "bpsl") {
+            if (!optsObj || !optsObj->isObject()) {
+                throw std::runtime_error("MISSING_INPUT: bpsl requires 'options.spec', 'options.time', and 'options.observables'");
+            }
+            std::string spec;
+            if (!getOptionalString(*optsObj, "spec", spec) || spec.empty()) {
+                throw std::runtime_error("MISSING_INPUT: bpsl requires non-empty 'options.spec'");
+            }
+            const auto time = getOptionalNumberArray(*optsObj, "time");
+            std::unordered_map<std::string, std::vector<double>> observables;
+            if (const JsonValue* obsObj = getField(*optsObj, "observables");
+                obsObj && obsObj->isObject()) {
+                for (const auto& [k, v] : obsObj->objVal) {
+                    if (v.isArray()) {
+                        std::vector<double> arr;
+                        arr.reserve(v.arrVal.size());
+                        for (const auto& item : v.arrVal) {
+                            if (item.isNumber()) arr.push_back(item.numVal);
+                        }
+                        observables[k] = std::move(arr);
+                    }
                 }
             }
-            resultJson = bng::analysis::FirstPassageTime::analyze(
-                             *pm.model, *pm.exec->state().network, opts)
-                             .toJSON();
-        } else if (analysis == "reaction_information_theory") {
-            auto pm = requireBngl(true);
-            bng::analysis::ReactionInfoOptions opts;
-            if (optsObj && optsObj->isObject()) {
-                getOptionalNumber(*optsObj, "t_end", opts.tEnd);
-                double d = 0.0;
-                if (getOptionalNumber(*optsObj, "num_time_bins", d) && d >= 2.0) {
-                    opts.numTimeBins = static_cast<std::size_t>(d);
-                }
-                if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
-                    opts.seed = static_cast<std::uint64_t>(d);
-                }
-            }
-            resultJson = bng::analysis::FirstPassageTime::analyzeReactionInformation(
-                             *pm.model, *pm.exec->state().network, opts)
-                             .toJSON();
+            resultJson = bng::analysis::BpslEvaluator::evaluateText(spec, time, observables).toJSON();
         } else if (analysis == "network_metrics") {
             bng::analysis::NetworkMetricsOptions opts;
             if (optsObj && optsObj->isObject()) {
@@ -1236,6 +1258,41 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                                  *pm.model, *pm.exec->state().network, opts)
                                  .toJSON();
             }
+        } else if (analysis == "first_passage_time") {
+            auto pm = requireBngl(true);
+            bng::analysis::FirstPassageTimeOptions opts;
+            if (optsObj && optsObj->isObject()) {
+                getOptionalString(*optsObj, "observable_name", opts.observableName);
+                getOptionalNumber(*optsObj, "threshold", opts.threshold);
+                getOptionalString(*optsObj, "comparison", opts.comparison);
+                getOptionalNumber(*optsObj, "t_max", opts.tMax);
+                double d = 0.0;
+                if (getOptionalNumber(*optsObj, "num_trajectories", d) && d >= 1.0) {
+                    opts.numTrajectories = static_cast<std::size_t>(d);
+                }
+                if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                    opts.seed = static_cast<std::uint64_t>(d);
+                }
+            }
+            resultJson = bng::analysis::FirstPassageTime::analyze(
+                             *pm.model, *pm.exec->state().network, opts)
+                             .toJSON();
+        } else if (analysis == "reaction_information_theory") {
+            auto pm = requireBngl(true);
+            bng::analysis::ReactionInfoOptions opts;
+            if (optsObj && optsObj->isObject()) {
+                getOptionalNumber(*optsObj, "t_end", opts.tEnd);
+                double d = 0.0;
+                if (getOptionalNumber(*optsObj, "num_time_bins", d) && d >= 2.0) {
+                    opts.numTimeBins = static_cast<std::size_t>(d);
+                }
+                if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                    opts.seed = static_cast<std::uint64_t>(d);
+                }
+            }
+            resultJson = bng::analysis::FirstPassageTime::analyzeReactionInformation(
+                             *pm.model, *pm.exec->state().network, opts)
+                             .toJSON();
         } else if (analysis == "nca") {
             bng::analysis::NcaOptions opts;
             if (optsObj && optsObj->isObject()) {
