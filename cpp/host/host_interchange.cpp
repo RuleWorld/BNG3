@@ -29,6 +29,7 @@
 #include "analysis/LnaAnalyzer.hpp"
 #include "analysis/NcaAnalyzer.hpp"
 #include "analysis/NetworkMetrics.hpp"
+#include "engine/RuleBlocker.hpp"
 #include "analysis/ParameterEstimation.hpp"
 #include "ast/Model.hpp"
 #include "engine/NetworkGenerator.hpp"
@@ -1084,6 +1085,23 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
 
             resultJson = bng::analysis::BifurcationAnalyzer::analyze(
                              *pm.model, *pm.exec->state().network, opts)
+                             .toJSON();
+        } else if (analysis == "rule_blocker") {
+            auto pm = requireBngl(true);
+            resultJson = bng::engine::RuleBlocker::analyzeBlockedRules(
+                             *pm.model, *pm.exec->state().network)
+                             .toJSON();
+        } else if (analysis == "species_provenance") {
+            auto pm = requireBngl(true);
+            std::size_t targetIdx = 0;
+            if (optsObj && optsObj->isObject()) {
+                double d = 0.0;
+                if (getOptionalNumber(*optsObj, "species_index", d) && d >= 0.0) {
+                    targetIdx = static_cast<std::size_t>(d);
+                }
+            }
+            resultJson = bng::engine::RuleBlocker::traceSpeciesProvenance(
+                             *pm.exec->state().network, targetIdx)
                              .toJSON();
         } else if (analysis == "network_metrics") {
             bng::analysis::NetworkMetricsOptions opts;

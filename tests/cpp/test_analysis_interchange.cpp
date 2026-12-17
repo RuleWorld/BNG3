@@ -17,6 +17,7 @@
 #include "analysis/NetworkMetrics.hpp"
 #include "analysis/ParameterEstimation.hpp"
 #include "engine/NetworkGenerator.hpp"
+#include "engine/RuleBlocker.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "io/ContactMapWriter.hpp"
 #include "io/NetReader.hpp"
@@ -84,6 +85,87 @@ end model
     CHECK(parsed.parameters.at("kr") == Approx(0.05));
     CHECK(parsed.species.size() == net.species.size());
     CHECK(parsed.reactions.size() == net.reactions.size());
+}
+
+TEST_CASE("RuleBlocker diagnoses missing-seed, state-blocked, bond-blocked, compartment-blocked rules and traces provenance", "[engine][rule_blocker]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k 0.5
+end parameters
+begin compartments
+  EC 3 10
+  PM 2 1 EC
+  CP 3 10 PM
+end compartments
+begin molecule types
+  A(b,s~u~p)
+  B(a)
+  Ghost()
+end molecule types
+begin seed species
+  @CP:A(b,s~u) 100
+  @CP:B(a) 50
+end seed species
+begin reaction rules
+  # Active rule: A(s~u) -> 0
+  ActiveDeg: @CP:A(b,s~u) -> 0 k
+  # Missing seed molecule
+  BlockedMissing: Ghost() -> 0 k
+  # Compartment mismatch (A only exists in CP, not EC)
+  BlockedComp: @EC:A(b,s~u) -> 0 k
+  # State mismatch (s~p is never produced)
+  BlockedState: @CP:A(b,s~p) -> 0 k
+  # Bond mismatch (A and B never bind)
+  BlockedBond: @CP:A(b!1).B(a!1) -> 0 k
+end reaction rules
+end model
+)bngl");
+
+    const auto rb = bng::engine::RuleBlocker::analyzeBlockedRules(*model, net);
+    CHECK(rb.totalRules == 5);
+    CHECK(rb.activeRules == 1);
+    REQUIRE(rb.blockedRules.size() == 4);
+    CHECK(rb.blockedRules[0].blockedPatterns[0].reason == "MISSING_MOLECULE_TYPE");
+    CHECK(rb.blockedRules[1].blockedPatterns[0].reason == "COMPARTMENT_MISMATCH");
+    CHECK(rb.blockedRules[2].blockedPatterns[0].reason == "STATE_MISMATCH");
+    CHECK(rb.blockedRules[3].blockedPatterns[0].reason == "BOND_MISMATCH");
+    CHECK(rb.toJSON().find("\"STATE_MISMATCH\"") != std::string::npos);
+
+    // Provenance trace on a 2-step synthesis cascade: A(s~0) -> A(s~1) -> A(s~2)
+    auto [m2, net2] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k1 0.5
+  k2 0.2
+end parameters
+begin molecule types
+  A(s~0~1~2)
+end molecule types
+begin seed species
+  A(s~0) 100
+end seed species
+begin reaction rules
+  Step1: A(s~0) -> A(s~1) k1
+  Step2: A(s~1) -> A(s~2) k2
+end reaction rules
+end model
+)bngl");
+    REQUIRE(net2.species.size() == 3);
+    // Find species A(s~2)
+    std::size_t idx2 = 999;
+    for (std::size_t i = 0; i < net2.species.size(); ++i) {
+        if (net2.species.get(i).canonicalName().find("s~2") != std::string::npos) idx2 = i;
+    }
+    REQUIRE(idx2 < net2.species.size());
+    const auto prov = bng::engine::RuleBlocker::traceSpeciesProvenance(net2, idx2);
+    CHECK(prov.reachable);
+    CHECK_FALSE(prov.isSeedSpecies);
+    CHECK(prov.minDepth == 2);
+    REQUIRE(prov.steps.size() == 2);
+    CHECK(prov.steps[0].depth == 1);
+    CHECK(prov.steps[1].depth == 2);
+    CHECK(prov.toJSON().find("\"minDepth\": 2") != std::string::npos);
 }
 
 TEST_CASE("SbmlReader::parseString handles L2/L3 units, functionDefinitions, initialAssignments, rateRules, and zero-delay events", "[interchange][sbml]") {

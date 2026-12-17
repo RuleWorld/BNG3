@@ -111,6 +111,7 @@ if(BNG3_BUILD_HOSTED)
 
     add_library(bng_hosted_core STATIC
         engine/NetworkGenerator.cpp
+    engine/RuleBlocker.cpp
         engine/NetworkRulePlan.cpp
         engine/LegacyNetworkRuleKernel.cpp
         engine/ObservableProjection.cpp
@@ -270,6 +271,7 @@ if(NOT BNG3_HOSTED_ONLY)
 # =============================================================================
 add_library(bng_engine STATIC
     engine/NetworkGenerator.cpp
+    engine/RuleBlocker.cpp
     engine/NetworkRulePlan.cpp
     engine/LegacyNetworkRuleKernel.cpp
     engine/ObservableProjection.cpp
