@@ -384,6 +384,12 @@ namespace BNGcore
             virtual std::string  get_BNG2_string ( bool instance ) const;
             
         protected:
+            // Avoids dereferencing _parent_type during cross-TU static initialization
+            // (e.g. header-scope static BondType constructed before NodeType.cpp's
+            // LINK_NODE_TYPE).
+            NodeType ( const std::string & type_name, const NodeType & parent_type,
+                       const StateType & _state_type,
+                       bool is_entity_subtype, bool is_link_subtype, bool is_bond_type );
             bool                     is_entity_subtype_ = false;
             bool                     is_link_subtype_ = false;
             bool                     is_bond_type_ = false;

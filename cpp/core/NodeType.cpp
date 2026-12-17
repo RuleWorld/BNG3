@@ -57,6 +57,21 @@ NodeType::NodeType  ( const std::string & _type_name, const NodeType & _parent_t
 {
 };
 
+// Protected constructor with explicit cached ancestor flags (avoids dereferencing
+// _parent_type during cross-TU static initialization).
+NodeType::NodeType  ( const std::string & _type_name, const NodeType & _parent_type,
+                      const StateType & _state_type,
+                      bool is_entity_subtype, bool is_link_subtype, bool is_bond_type )
+  : is_entity_subtype_( is_entity_subtype ),
+    is_link_subtype_( is_link_subtype ),
+    is_bond_type_( is_bond_type ),
+    type_name( _type_name ),
+    parent_type( &_parent_type ),
+    state_type( &_state_type ),
+    instance_flag( false )
+{
+};
+
 
 // get label method (concatenates local label with category index)
 std::string
@@ -240,10 +255,8 @@ EntityType::get_BNG2_string ( bool instance ) const
 
 // constructor
 BondType::BondType ( BondNodeFunction & typing_fcn )
-    : NodeType ( "!", LINK_NODE_TYPE, BOND_STATE_TYPE )
+    : NodeType ( "!", LINK_NODE_TYPE, BOND_STATE_TYPE, false, true, true )
 {
-    is_link_subtype_ = true;
-    is_bond_type_ = true;
     add_edges_in( ENTITY_NODE_TYPE, typing_fcn );
 }
 
