@@ -450,8 +450,7 @@ end model""",
         )
 
     # Empty-species reaction with unsupported delay must still fail closed on compile_rhs.
-    m_delay = cpp.parse_string(
-        """begin model
+    m_delay = cpp.parse_string("""begin model
 begin molecule types
 end molecule types
 begin seed species
@@ -462,8 +461,7 @@ end functions
 begin reaction rules
   0 -> 0 f()
 end reaction rules
-end model"""
-    )
+end model""")
     with pytest.raises(NotImplementedError, match="delay"):
         jax_ode.compile_rhs(m_delay)(0.0, jnp.zeros((0,)))
 
