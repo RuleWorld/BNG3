@@ -20,21 +20,20 @@ namespace {
 std::mutex g_nautyMutex;
 
 int compareNodeTypesStrict(const NodeType& a, const NodeType& b) {
+    if (&a == &b) return 0;
     if (a.get_type_name() != b.get_type_name()) {
         return a.get_type_name() < b.get_type_name() ? -1 : 1;
     }
-    const bool aHasParent = (!(a == ENTITY_NODE_TYPE) && a < ENTITY_NODE_TYPE) ||
-                            (!(a == LINK_NODE_TYPE) && a < LINK_NODE_TYPE);
-    const bool bHasParent = (!(b == ENTITY_NODE_TYPE) && b < ENTITY_NODE_TYPE) ||
-                            (!(b == LINK_NODE_TYPE) && b < LINK_NODE_TYPE);
+    const bool aHasParent = a.has_parent_type();
+    const bool bHasParent = b.has_parent_type();
     if (aHasParent != bHasParent) {
         return aHasParent ? 1 : -1;
     }
     if (aHasParent && bHasParent) {
-        const auto& aParent = a.get_parent_type().get_type_name();
-        const auto& bParent = b.get_parent_type().get_type_name();
-        if (aParent != bParent) {
-            return aParent < bParent ? -1 : 1;
+        const auto& aParent = a.get_parent_type();
+        const auto& bParent = b.get_parent_type();
+        if (&aParent != &bParent && aParent.get_type_name() != bParent.get_type_name()) {
+            return aParent.get_type_name() < bParent.get_type_name() ? -1 : 1;
         }
     }
     return 0;
@@ -327,131 +326,149 @@ PatternGraph::gather_connected ( Node * curr_node, node_container_t & visited )
 
 
 // write graph as string
-std::string
-PatternGraph::get_BNG2_string ( ) const
-{    
-    // Return raw string if set (for species loaded from .net files)
-    if ( !rawString_.empty() )
-        return rawString_;
+namespace {
 
-    // nothing to do if there are zero nodes
-    if ( nodes.size() == 0 )
+struct CompSortEntry {
+    const Node* node;
+    int bonds;
+};
+
+int countBoundLinks(const Node* comp) {
+    int bonds = 0;
+    for (auto it = comp->edges_out_begin(); it != comp->edges_out_end(); ++it) {
+        if ((*it)->get_type() < LINK_NODE_TYPE &&
+            !(*it)->get_state().is_wildcard() &&
+            (*it)->get_state() == BOUND_STATE) {
+            ++bonds;
+        }
+    }
+    return bonds;
+}
+
+std::vector<CompSortEntry> buildSortedComponents(const Node* mol) {
+    std::vector<CompSortEntry> comps;
+    comps.reserve(mol->out_degree());
+    for (auto it = mol->edges_out_begin(); it != mol->edges_out_end(); ++it) {
+        if ((*it)->get_type() < ENTITY_NODE_TYPE) {
+            comps.push_back({*it, countBoundLinks(*it)});
+        }
+    }
+    std::sort(comps.begin(), comps.end(),
+        [](const CompSortEntry& a, const CompSortEntry& b) -> bool {
+            const int typeCmp = compareNodeTypesStrict(a.node->get_type(), b.node->get_type());
+            if (typeCmp != 0) return typeCmp < 0;
+            const int stateCmp = compareStatesStrict(a.node->get_state(), b.node->get_state());
+            if (stateCmp != 0) return stateCmp < 0;
+            if (a.bonds != b.bonds) return a.bonds > b.bonds;
+            return a.node->get_index() < b.node->get_index();
+        });
+    return comps;
+}
+
+std::string buildBNG2String(const node_container_t& nodes,
+                            const std::string& rawString,
+                            std::vector<std::string>* moleculeCompartments) {
+    if (moleculeCompartments != nullptr) {
+        moleculeCompartments->clear();
+    }
+    if (!rawString.empty()) {
+        return rawString;
+    }
+    if (nodes.empty()) {
         return "";
+    }
 
-    // otherwise . . .
-    // declare local variables
-    int   ii;
-    Node  *node;
-    bool  first_node, has_parents;
-    std::stringstream             s;
-    node_container_t              node_order;
-    node_const_iter_t             node_iter;
-    node_const_iter_t             edge_iter;
-    std::map <const Node*,int>    bond_index;            
-
-    // Collect root molecule nodes (entity nodes without entity parents)
+    // Collect root molecule nodes (entity nodes without entity parents).
+    // Most nodes are components/bonds, so filter first without sorting them.
     node_container_t root_molecules;
-    node_order = std::vector<Node*> ( nodes.begin(), nodes.end() );
-    std::sort ( node_order.begin(), node_order.end(), Node::less );
-
-    for ( node_iter = node_order.begin();  node_iter != node_order.end();  ++node_iter )
-    {
-        node = *node_iter;
-        if ( node->get_type() < ENTITY_NODE_TYPE )
-        {
-            has_parents = false;
-            for ( edge_iter = node->edges_in_begin();  edge_iter != node->edges_in_end();  ++edge_iter )
-            {
-                if ( (*edge_iter)->get_type() < ENTITY_NODE_TYPE )
-                {   has_parents = true;  break;   }
+    root_molecules.reserve(nodes.size() > 8 ? 8 : nodes.size());
+    for (Node* node : nodes) {
+        if (node->get_type() < ENTITY_NODE_TYPE) {
+            bool has_parents = false;
+            for (auto edge_iter = node->edges_in_begin(); edge_iter != node->edges_in_end(); ++edge_iter) {
+                if ((*edge_iter)->get_type() < ENTITY_NODE_TYPE) {
+                    has_parents = true;
+                    break;
+                }
             }
-            if ( !has_parents )
-                root_molecules.push_back( node );
+            if (!has_parents) {
+                root_molecules.push_back(node);
+            }
         }
     }
 
-    // Sort root molecules using Perl BNG2 convention (cmp_molecule):
-    // 1. Molecule name (lexical)
-    // 2. Number of components (ascending)
-    // 3. Component-by-component comparison (name, state, bond count desc)
-    // Helper: count bound link children of a component node
-    auto countBonds = []( const Node* comp ) -> int {
-        int bonds = 0;
-        for ( auto it = comp->edges_out_begin(); it != comp->edges_out_end(); ++it )
-            if ( (*it)->get_type() < LINK_NODE_TYPE &&
-                 !(*it)->get_state().is_wildcard() &&
-                 (*it)->get_state() == BOUND_STATE )
-                ++bonds;
-        return bonds;
-    };
+    if (root_molecules.size() > 1) {
+        // Sort root molecules using Perl BNG2 convention (cmp_molecule):
+        // 1. Molecule name (lexical)
+        // 2. Number of components (ascending)
+        // 3. Component-by-component comparison (name, state, bond count desc)
+        // 4. Canonical index (ascending)
+        // Cache sorted component lists lazily per root molecule so repeated
+        // comparisons between same-type molecules don't re-sort components.
+        const std::size_t nRoots = root_molecules.size();
+        std::vector<std::size_t> order(nRoots);
+        for (std::size_t i = 0; i < nRoots; ++i) order[i] = i;
+        std::vector<std::vector<CompSortEntry>> cachedComps(nRoots);
+        std::vector<unsigned char> hasComps(nRoots, 0);
 
-    // Helper: get sorted component children of a molecule node
-    auto getSortedComponents = [&countBonds]( const Node* mol ) -> std::vector<const Node*> {
-        std::vector<const Node*> comps;
-        for ( auto it = mol->edges_out_begin(); it != mol->edges_out_end(); ++it )
-            if ( (*it)->get_type() < ENTITY_NODE_TYPE )
-                comps.push_back( *it );
-        // Sort by: name, state, bond count (desc), index
-        std::sort( comps.begin(), comps.end(),
-            [&countBonds]( const Node* a, const Node* b ) -> bool {
-                const int typeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
-                if ( typeCmp != 0 )
-                    return typeCmp < 0;
-                const int stateCmp = compareStatesStrict( a->get_state(), b->get_state() );
-                if ( stateCmp != 0 )
-                    return stateCmp < 0;
-                int ab = countBonds(a), bb = countBonds(b);
-                if ( ab != bb ) return ab > bb;
-                return a->get_index() < b->get_index();
-            } );
-        return comps;
-    };
-
-    std::sort( root_molecules.begin(), root_molecules.end(),
-        [&getSortedComponents, &countBonds]( const Node* a, const Node* b ) -> bool {
-            // 1. Molecule name (lexical)
-            const int molTypeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
-            if ( molTypeCmp != 0 )
-                return molTypeCmp < 0;
-            // 2. Number of component children
-            auto ac = getSortedComponents(a);
-            auto bc = getSortedComponents(b);
-            if ( ac.size() != bc.size() )
-                return ac.size() < bc.size();
-            // 3. Component-by-component comparison
-            for ( std::size_t i = 0; i < ac.size(); ++i )
-            {
-                // Name
-                const int compTypeCmp = compareNodeTypesStrict( ac[i]->get_type(), bc[i]->get_type() );
-                if ( compTypeCmp != 0 )
-                    return compTypeCmp < 0;
-                // State
-                const int compStateCmp = compareStatesStrict( ac[i]->get_state(), bc[i]->get_state() );
-                if ( compStateCmp != 0 )
-                    return compStateCmp < 0;
-                // Bond count (descending — more bonds first)
-                int ab = countBonds(ac[i]), bb = countBonds(bc[i]);
-                if ( ab != bb ) return ab > bb;
+        auto getComps = [&](std::size_t idx) -> const std::vector<CompSortEntry>& {
+            if (!hasComps[idx]) {
+                cachedComps[idx] = buildSortedComponents(root_molecules[idx]);
+                hasComps[idx] = 1;
             }
-            // Fallback to canonical index
-            return a->get_index() < b->get_index();
-        } );
+            return cachedComps[idx];
+        };
 
-    // Bond index map populated on-the-fly during string serialization
-    // (Perl BNG2 convention: bonds numbered in order first encountered
-    //  during left-to-right string generation)
-    ii = 1;
+        std::sort(order.begin(), order.end(),
+            [&](std::size_t ia, std::size_t ib) -> bool {
+                const Node* a = root_molecules[ia];
+                const Node* b = root_molecules[ib];
+                const int molTypeCmp = compareNodeTypesStrict(a->get_type(), b->get_type());
+                if (molTypeCmp != 0) return molTypeCmp < 0;
+                const auto& ac = getComps(ia);
+                const auto& bc = getComps(ib);
+                if (ac.size() != bc.size()) return ac.size() < bc.size();
+                for (std::size_t i = 0; i < ac.size(); ++i) {
+                    const int compTypeCmp = compareNodeTypesStrict(ac[i].node->get_type(), bc[i].node->get_type());
+                    if (compTypeCmp != 0) return compTypeCmp < 0;
+                    const int compStateCmp = compareStatesStrict(ac[i].node->get_state(), bc[i].node->get_state());
+                    if (compStateCmp != 0) return compStateCmp < 0;
+                    if (ac[i].bonds != bc[i].bonds) return ac[i].bonds > bc[i].bonds;
+                }
+                return a->get_index() < b->get_index();
+            });
 
-    // Generate string from sorted molecules
-    first_node = true;
-    for ( node_iter = root_molecules.begin();  node_iter != root_molecules.end();  ++node_iter )
-    {
-        if ( !first_node )  s << ".";
-        s << (*node_iter)->get_BNG2_string( bond_index, ii );
-        first_node = false;
+        node_container_t sorted_roots;
+        sorted_roots.reserve(nRoots);
+        for (std::size_t idx : order) {
+            sorted_roots.push_back(root_molecules[idx]);
+        }
+        root_molecules.swap(sorted_roots);
     }
-    
-    return s.str(); 
+
+    int ii = 1;
+    std::map<const Node*, int> bond_index;
+    std::string s;
+    s.reserve(root_molecules.size() * 24);
+    if (moleculeCompartments != nullptr) {
+        moleculeCompartments->reserve(root_molecules.size());
+    }
+    for (std::size_t idx = 0; idx < root_molecules.size(); ++idx) {
+        if (idx > 0) s.push_back('.');
+        s += root_molecules[idx]->get_BNG2_string(bond_index, ii);
+        if (moleculeCompartments != nullptr) {
+            moleculeCompartments->push_back(root_molecules[idx]->get_compartment());
+        }
+    }
+    return s;
+}
+
+} // namespace
+
+std::string
+PatternGraph::get_BNG2_string ( ) const
+{
+    return buildBNG2String(nodes, rawString_, nullptr);
 }
 
 
@@ -460,112 +477,7 @@ PatternGraph::get_BNG2_string ( ) const
 std::string
 PatternGraph::get_BNG2_string ( std::vector<std::string>& moleculeCompartments ) const
 {
-    // Generate the string using the same logic as get_BNG2_string()
-    // but also collect compartments from root molecule nodes in output order
-    moleculeCompartments.clear();
-
-    // Return raw string if set (for species loaded from .net files)
-    if ( !rawString_.empty() )
-        return rawString_;
-
-    if ( nodes.size() == 0 )
-        return "";
-
-    int   ii;
-    Node  *node;
-    bool  first_node, has_parents;
-    std::stringstream             s;
-    node_container_t              node_order;
-    node_const_iter_t             node_iter;
-    node_const_iter_t             edge_iter;
-    std::map <const Node*,int>    bond_index;
-
-    node_container_t root_molecules;
-    node_order = std::vector<Node*> ( nodes.begin(), nodes.end() );
-    std::sort ( node_order.begin(), node_order.end(), Node::less );
-
-    for ( node_iter = node_order.begin();  node_iter != node_order.end();  ++node_iter )
-    {
-        node = *node_iter;
-        if ( node->get_type() < ENTITY_NODE_TYPE )
-        {
-            has_parents = false;
-            for ( edge_iter = node->edges_in_begin();  edge_iter != node->edges_in_end();  ++edge_iter )
-            {
-                if ( (*edge_iter)->get_type() < ENTITY_NODE_TYPE )
-                {   has_parents = true;  break;   }
-            }
-            if ( !has_parents )
-                root_molecules.push_back( node );
-        }
-    }
-
-    // Sort root molecules using the same comparator as the no-arg version
-    // (Reuse the Perl BNG2 convention sorting from the base method)
-    auto countBonds = []( const Node* comp ) -> int {
-        int bonds = 0;
-        for ( auto it = comp->edges_out_begin(); it != comp->edges_out_end(); ++it )
-            if ( (*it)->get_type() < LINK_NODE_TYPE &&
-                 !(*it)->get_state().is_wildcard() &&
-                 (*it)->get_state() == BOUND_STATE )
-                ++bonds;
-        return bonds;
-    };
-
-    auto getSortedComponents = [&countBonds]( const Node* mol ) -> std::vector<const Node*> {
-        std::vector<const Node*> comps;
-        for ( auto it = mol->edges_out_begin(); it != mol->edges_out_end(); ++it )
-            if ( (*it)->get_type() < ENTITY_NODE_TYPE )
-                comps.push_back( *it );
-        std::sort( comps.begin(), comps.end(),
-            [&countBonds]( const Node* a, const Node* b ) -> bool {
-                const int typeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
-                if ( typeCmp != 0 )
-                    return typeCmp < 0;
-                const int stateCmp = compareStatesStrict( a->get_state(), b->get_state() );
-                if ( stateCmp != 0 )
-                    return stateCmp < 0;
-                int ab = countBonds(a), bb = countBonds(b);
-                if ( ab != bb ) return ab > bb;
-                return a->get_index() < b->get_index();
-            } );
-        return comps;
-    };
-
-    std::sort( root_molecules.begin(), root_molecules.end(),
-        [&getSortedComponents, &countBonds]( const Node* a, const Node* b ) -> bool {
-            const int molTypeCmp = compareNodeTypesStrict( a->get_type(), b->get_type() );
-            if ( molTypeCmp != 0 )
-                return molTypeCmp < 0;
-            auto ac = getSortedComponents(a);
-            auto bc = getSortedComponents(b);
-            if ( ac.size() != bc.size() )
-                return ac.size() < bc.size();
-            for ( std::size_t i = 0; i < ac.size(); ++i )
-            {
-                const int compTypeCmp = compareNodeTypesStrict( ac[i]->get_type(), bc[i]->get_type() );
-                if ( compTypeCmp != 0 )
-                    return compTypeCmp < 0;
-                const int compStateCmp = compareStatesStrict( ac[i]->get_state(), bc[i]->get_state() );
-                if ( compStateCmp != 0 )
-                    return compStateCmp < 0;
-                int ab = countBonds(ac[i]), bb = countBonds(bc[i]);
-                if ( ab != bb ) return ab > bb;
-            }
-            return a->get_index() < b->get_index();
-        } );
-
-    ii = 1;
-    first_node = true;
-    for ( node_iter = root_molecules.begin();  node_iter != root_molecules.end();  ++node_iter )
-    {
-        if ( !first_node )  s << ".";
-        s << (*node_iter)->get_BNG2_string( bond_index, ii );
-        moleculeCompartments.push_back( (*node_iter)->get_compartment() );
-        first_node = false;
-    }
-
-    return s.str();
+    return buildBNG2String(nodes, rawString_, &moleculeCompartments);
 }
 
 // Get BNG2 string with per-molecule compartments appended as suffixes.
@@ -613,8 +525,9 @@ PatternGraph::get_label ( bool preserve_prior_order ) const
     // else
     find_canonical_order( preserve_prior_order );
 
-    // initialize stringstream
-    std::stringstream  s;
+    // build canonical label directly in std::string (avoiding stringstream overhead)
+    std::string s;
+    s.reserve( nodes.size() * 16 );
 
     // some data structures
     std::vector <Node*>            node_vec,  edge_vec;
@@ -623,7 +536,7 @@ PatternGraph::get_label ( bool preserve_prior_order ) const
     bool                           first_node, first_edge;
     
     // sort nodes
-    node_vec = std::vector <Node*> ( nodes.begin(), nodes.end() );
+    node_vec.assign ( nodes.begin(), nodes.end() );
     std::stable_sort ( node_vec.begin(), node_vec.end(), Node::less_by_index );
     
     // write nodes
@@ -633,14 +546,17 @@ PatternGraph::get_label ( bool preserve_prior_order ) const
         node = *node_iter;
         if ( first_node )
         {
-            s << node->get_label();
+            s += node->get_label();
             first_node = false;
         }
         else
-            s << "; " << node->get_label();
+        {
+            s += "; ";
+            s += node->get_label();
+        }
     
         // sort outbound edges
-        edge_vec = std::vector <Node*> ( node->edges_out_begin(), node->edges_out_end() );
+        edge_vec.assign ( node->edges_out_begin(), node->edges_out_end() );
         std::sort ( edge_vec.begin(), edge_vec.end(), Node::less_by_index );
 
         // write edges
@@ -649,17 +565,21 @@ PatternGraph::get_label ( bool preserve_prior_order ) const
         {
             if ( first_edge )
             {
-                s << "->" << (*edge_iter)->get_index(); 
+                s += "->";
+                s += std::to_string((*edge_iter)->get_index());
                 first_edge = false;
             }
             else
-                s << ","  << (*edge_iter)->get_index();
+            {
+                s.push_back(',');
+                s += std::to_string((*edge_iter)->get_index());
+            }
         }
     }    
     
     // flag this graph as canonical (returns to false if anything modifies the graph)
     canonical_flag = true;
-    label = s.str();
+    label = std::move(s);
     
     // return string
     return label;

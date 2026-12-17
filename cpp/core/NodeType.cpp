@@ -69,12 +69,14 @@ NodeType::get_label ( ) const
 bool
 NodeType::operator== ( const NodeType & type2 ) const
 {
+    if ( this == &type2 )  return true;
     if ( type_name != type2.type_name )  return false;
     // Also compare parent type to distinguish molecule nodes from component
     // nodes.  Without this check, a component named "X" on one molecule can
     // incorrectly match a molecule named "X" during subgraph isomorphism.
     if ( parent_type == 0 && type2.parent_type == 0 )  return true;
     if ( parent_type == 0 || type2.parent_type == 0 )  return false;
+    if ( parent_type == type2.parent_type )  return true;
     return ( parent_type->type_name == type2.parent_type->type_name );
 }
 
@@ -83,6 +85,7 @@ NodeType::operator== ( const NodeType & type2 ) const
 bool
 NodeType::less ( const NodeType & type2 ) const
 {
+    if ( this == &type2 )  return false;
     if ( type_name != type2.type_name )
         return ( type_name < type2.type_name );
     if ( parent_type == 0 && type2.parent_type == 0 )
@@ -90,6 +93,8 @@ NodeType::less ( const NodeType & type2 ) const
     if ( parent_type == 0 )
         return true;
     if ( type2.parent_type == 0 )
+        return false;
+    if ( parent_type == type2.parent_type )
         return false;
     return ( parent_type->type_name < type2.parent_type->type_name );
 }
@@ -100,13 +105,13 @@ NodeType::less ( const NodeType & type2 ) const
 bool
 NodeType::operator< ( const NodeType & type2 ) const
 {
-    if ( *this == type2 ) return true;
+    if ( this == &type2 || *this == type2 ) return true;
     
     const NodeType * parent;
     parent = this->parent_type;
     while ( parent != 0 )
     {
-        if ( *parent == type2 ) return true;
+        if ( parent == &type2 || *parent == type2 ) return true;
         parent = parent->parent_type;
     }
     return false; 
