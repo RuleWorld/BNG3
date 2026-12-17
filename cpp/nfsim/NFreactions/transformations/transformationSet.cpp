@@ -1716,6 +1716,60 @@ bool TransformationSet::isPureContextReactant(unsigned int reactantIndex) const
 	return pureContextReactants.find(reactantIndex) != pureContextReactants.end();
 }
 
+bool TransformationSet::hasReactantMutations() const
+{
+	for (unsigned int r = 0; r < n_reactants; ++r) {
+		if (!isPureContextReactant(r)) return true;
+	}
+	return false;
+}
+
+bool TransformationSet::isPureDegradation() const
+{
+	if (n_reactants == 0) return false;
+	if (!addMoleculeTransformations.empty() || !addSpeciesTransformations.empty()) return false;
+	for (unsigned int r = 0; r < n_reactants; ++r) {
+		// Only whole-species deletion guarantees zero surviving product molecules;
+		// DeleteMolecules on a bonded complex leaves partner molecules as products
+		// that must remain sequestered until t + tau.
+		if (!deletesWholeSpecies(r)) return false;
+		bool hasRemove = false;
+		for (unsigned int t = 0; t < transformations[r].size(); ++t) {
+			const int trType = transformations[r].at(t)->getType();
+			if (trType == static_cast<int>(TransformationFactory::REMOVE)) {
+				hasRemove = true;
+			} else if (trType != static_cast<int>(TransformationFactory::EMPTY)) {
+				return false;
+			}
+		}
+		if (!hasRemove) return false;
+	}
+	return true;
+}
+
+void TransformationSet::transformAddedOnly(MappingSet **mappingSets, Compartment *inheritedCompartment)
+{
+	if (!finalized) {
+		throw std::runtime_error("NFsim TransformationSet::transformAddedOnly called before finalize()");
+	}
+	string logstr;
+	for (size_t i = 0; i < addMoleculeTransformations.size(); ++i) {
+		addMoleculeTransformations.at(i)->apply_and_map(
+			mappingSets[n_reactants + i], logstr, inheritedCompartment);
+	}
+	for (size_t i = 0; i < addSpeciesTransformations.size(); ++i) {
+		addSpeciesTransformations.at(i)->apply(NULL, NULL, logstr);
+	}
+	for (unsigned int r = n_reactants; r < getNmappingSets(); ++r) {
+		MappingSet *ms = mappingSets[r];
+		for (unsigned int t = 0; t < transformations[r].size(); ++t) {
+			const int trType = transformations[r].at(t)->getType();
+			if (trType == static_cast<int>(TransformationFactory::EMPTY)) continue;
+			transformations[r].at(t)->apply(ms->get(t), mappingSets);
+		}
+	}
+}
+
 void TransformationSet::finalize()
 {
 	//Be sure to add at least a blank transformation to every reactant if there is no transformation

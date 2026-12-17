@@ -1190,6 +1190,25 @@ namespace NFcore
 			void refreshDelaySlotsAtCurrentTime();
 			void refreshDelayDependentPropensities();
 			void validateConstantDelaysOnContinuation(const std::map<std::string, double>& newParams) const;
+
+			enum class DelayedRxnKind : std::uint8_t {
+				None = 0,
+				Synthesis,
+				ConsumingDegradation,
+				ConsumingTransform,
+				NonConsumingSynthesis
+			};
+			struct PendingDelayedReaction {
+				ReactionClass* reaction = nullptr;
+				DelayedRxnKind kind = DelayedRxnKind::None;
+				std::vector<MappingSet*> clonedMappingSets;
+				std::vector<Molecule*> sequesteredMolecules;
+				Compartment* inheritedCompartment = nullptr;
+			};
+			void scheduleDelayedReaction(double completionTime, PendingDelayedReaction entry);
+			double nextPendingCompletionTime() const noexcept;
+			bool processPendingCompletionsAt(double t);
+			void clearPendingCompletions();
 			
 		protected:
 
@@ -1227,6 +1246,7 @@ namespace NFcore
 			bng::compile::ObservableHistoryBuffer delayHistory_;
 			std::vector<double> delaySnapshotScratch_;
 			double delayInitialTime_ = 0.0;
+			bng::compile::PendingCompletionQueue<PendingDelayedReaction> pendingCompletions_;
 			double evaluateDelaySlotWithValues(
 				const DelaySlot& slot,
 				double evalTime,
@@ -2195,6 +2215,8 @@ namespace NFcore
 			MoleculeType * getMoleculeType() const { return parentMoleculeType; };
 			int getUniqueID() const { return ID_unique; };
 			bool isAlive() const { return isAliveInSim; };
+			bool isSequestered() const { return sequestered_; }
+			void setSequestered(bool val) { sequestered_ = val; }
 			void setAlive(bool isAlive) { isAliveInSim = isAlive; };
 
 			void setComplexID(int currentComplex) { this->ID_complex=currentComplex; }
@@ -2424,6 +2446,7 @@ namespace NFcore
 
 			bool isPrepared;
 			bool isAliveInSim;
+			bool sequestered_ = false;
 
 			/* Set of IDs which identifies uniquely this molecule */
 			int ID_complex;
@@ -2890,6 +2913,17 @@ namespace NFcore
 			void setMatchOnce(unsigned int reactantIndex, bool val) {
 				if (reactantIndex < n_reactants) matchOncePerReactant[reactantIndex] = val;
 			}
+			void setDelay(double duration, System::DelayedRxnKind kind,
+			              bng::compile::ResolvedExpression delayExpr) {
+				delayDuration_ = duration;
+				delayKind_ = kind;
+				delayExpr_ = std::move(delayExpr);
+			}
+			bool hasDelay() const noexcept { return delayKind_ != System::DelayedRxnKind::None; }
+			double getDelayDuration() const noexcept { return delayDuration_; }
+			System::DelayedRxnKind getDelayKind() const noexcept { return delayKind_; }
+			const bng::compile::ResolvedExpression& getDelayExpr() const noexcept { return delayExpr_; }
+			void completeDelayed(System::PendingDelayedReaction& entry);
 			bool getMatchOnce(unsigned int reactantIndex) const {
 				return (reactantIndex < n_reactants) ? matchOncePerReactant[reactantIndex] : false;
 			}
@@ -2967,6 +3001,9 @@ namespace NFcore
 			void set_match( vector <MappingSet *> & match_set );
 			void apply( vector <Molecule *> & product_molecules );
 			bool tagged;
+			double delayDuration_ = 0.0;
+			System::DelayedRxnKind delayKind_ = System::DelayedRxnKind::None;
+			bng::compile::ResolvedExpression delayExpr_;
 
 
 			// Use by Arvind Rasi Subramaniam to speed up simulations

@@ -4793,6 +4793,37 @@ bool lowerDirection(const CompiledModel& model,
         }
     }
 
+    if (rule.resolvedDelayExpression().has_value()) {
+        double delayVal = 0.0;
+        if (!NFinput::evaluateConstantNonNegativeDelay(
+                model, *rule.resolvedDelayExpression(), delayVal, diagnostic)) {
+            semanticRejection = true;
+            delete reaction;
+            return false;
+        }
+        if (delayVal > 0.0) {
+            NFcore::System::DelayedRxnKind kind = NFcore::System::DelayedRxnKind::None;
+            if (rule.isNonConsuming()) {
+                if (transformations->hasReactantMutations()) {
+                    diagnostic = "NFsim does not support NonConsuming delayed rules that mutate or delete reactants";
+                    semanticRejection = true;
+                    delete reaction;
+                    return false;
+                }
+                kind = NFcore::System::DelayedRxnKind::NonConsumingSynthesis;
+            } else if (reaction->getNumOfReactants() == 0) {
+                kind = NFcore::System::DelayedRxnKind::Synthesis;
+            } else if (transformations->isPureDegradation()) {
+                kind = NFcore::System::DelayedRxnKind::ConsumingDegradation;
+            } else {
+                kind = NFcore::System::DelayedRxnKind::ConsumingTransform;
+                system.setUsingComplex(true);
+            }
+            reaction->setDelay(delayVal, kind, *rule.resolvedDelayExpression());
+            system.setHasDelayedRules(true);
+        }
+    }
+
     if (reaction->getRxnType() == NFcore::ReactionClass::BASIC_RXN &&
         reaction->getBaseRate() <= 0.0 &&
         !reaction->hasLiveBaseRate()) {
