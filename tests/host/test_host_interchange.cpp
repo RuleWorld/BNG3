@@ -224,6 +224,14 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(tc.json.find("\"fano\"") != std::string::npos);
     }
     {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"rule_blocker","bngl_source":)") + bnglEsc + "}");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"totalRules\"") != std::string::npos);
+        auto p = client.call(std::string(R"({"op":"analyze","analysis":"species_provenance","bngl_source":)") + bnglEsc + R"(,"options":{"species_index":0}})");
+        REQUIRE(p.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(p.json.find("\"reachable\": true") != std::string::npos);
+    }
+    {
         auto r = client.call(
             R"({"op":"analyze","analysis":"nca","options":{"times":[0,1,2,4,6,8],"concentrations":[100,77.88,60.65,36.79,22.31,13.53],"dose":1000}})");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
