@@ -3,6 +3,7 @@ name: Analysis oracle parity
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/analysis-oracle-parity.yml
       - pyproject.toml
@@ -17,8 +18,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Replace superseded PR work; isolate every manual/scheduled/main run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   analysis-oracle-parity:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     env:

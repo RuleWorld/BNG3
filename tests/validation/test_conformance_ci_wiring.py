@@ -261,7 +261,10 @@ def test_ci_checks_cdat_gdat_and_publishes_a_distinct_red_diagnostic_check():
     )
     gate = jobs["conformance-findings"]
     assert gate["needs"] == "bng2-parity"
-    assert gate["if"] == "always()"
+    assert (
+        gate["if"]
+        == "always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)"
+    )
     assert any(
         "tests.validation.ci_report" in s.get("run", "")
         and "--strict" in s["run"]

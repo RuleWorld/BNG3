@@ -2,9 +2,10 @@ name: Cross-tool parity
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
@@ -33,6 +34,7 @@ env:
 jobs:
   oracle-lock:
     name: Validate parity source lock
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -122,6 +124,7 @@ jobs:
 
   issue-137-inventory:
     name: Issue 137 capability-inventory reconciliation
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -292,7 +295,7 @@ jobs:
   issue-181-corpus:
     name: Issue 181 capability-driven corpus tiers
     needs: [corpus-tier-p]
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -359,6 +362,7 @@ jobs:
 
   issue-471-oracle-protection:
     name: Issue 471 independent-oracle protection
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -443,6 +447,7 @@ jobs:
 
   issue-184-cpu-release:
     name: Issue 184 CPU release qualification consumer
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -482,6 +487,7 @@ jobs:
 
   upstream-reconciliation-history:
     name: release-reconciliation-pins
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -1125,7 +1131,7 @@ jobs:
       - issue-181-corpus
       - issue-471-oracle-protection
       - issue-184-cpu-release
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
@@ -1845,7 +1851,7 @@ jobs:
   conformance-findings:
     name: Conformance findings (network, cdat, gdat)
     needs: bng2-parity
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

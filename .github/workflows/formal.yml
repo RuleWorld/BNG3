@@ -2,9 +2,10 @@ name: Lean semantic kernel
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '23 6 * * 1'
   workflow_dispatch:
@@ -20,6 +21,7 @@ permissions:
 jobs:
   lean-kernel:
     name: Lean 4.36.0 kernel and NFnext contracts
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
@@ -91,6 +93,7 @@ jobs:
 
   issue167-correspondence:
     name: Issue 167 propensity and ensemble mean checks
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
