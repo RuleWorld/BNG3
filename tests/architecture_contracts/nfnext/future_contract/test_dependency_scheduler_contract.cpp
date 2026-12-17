@@ -165,7 +165,7 @@ CONTRACT_CASE("random scheduler selection matches linear reference oracle") {
         for (std::size_t i=0;i<n;++i) { a[i]=(rng()%1000)/100.0; s.set(0,i,a[i]); total+=a[i]; }
         if (total == 0) continue;
         for (int draw=0; draw<100; ++draw) {
-            const double target = (static_cast<double>(rng()) / std::numeric_limits<std::uint64_t>::max()) * std::nextafter(total,0.0);
+            const double target = (static_cast<double>(rng()) / static_cast<double>(std::numeric_limits<std::uint64_t>::max())) * std::nextafter(total,0.0);
             double acc=0; std::size_t ref=0;
             for (; ref<n; ++ref) { acc += a[ref]; if (target < acc) break; }
             REQUIRE_EQ(s.sample(target).channel, ref);
