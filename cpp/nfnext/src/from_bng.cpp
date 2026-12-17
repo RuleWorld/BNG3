@@ -691,6 +691,12 @@ bool appendPattern(const BngPattern& source, PatternIR& destination,
             }
         }
     }
+    const bool anyMolHasComp = std::any_of(
+        source.molecules().begin(), source.molecules().end(),
+        [](const auto& m) { return !m.compartment.empty(); });
+    const bool inheritPatternComp =
+        patternCompId.has_value() && !isSurfaceSpeciesPrefix &&
+        (isSpeciesPrefix || !anyMolHasComp);
     firstNode = destination.nodes.size();
     std::map<std::size_t, std::vector<std::pair<std::size_t, std::uint32_t>>> exactBonds;
     for (const auto& molecule : source.molecules()) {
@@ -702,10 +708,8 @@ bool appendPattern(const BngPattern& source, PatternIR& destination,
         std::optional<CompartmentId> molCompId;
         if (!molecule.compartment.empty() && molecule.compartmentId.has_value()) {
             molCompId = static_cast<CompartmentId>(molecule.compartmentId->value());
-        } else if (!isSurfaceSpeciesPrefix) {
-            molCompId = molecule.compartmentId.has_value()
-                ? std::optional<CompartmentId>(static_cast<CompartmentId>(molecule.compartmentId->value()))
-                : patternCompId;
+        } else if (inheritPatternComp) {
+            molCompId = patternCompId;
         }
         destination.node(node).compartment = molCompId;
         const auto* molDecl = sourceModel ? sourceModel->moleculeType(*molecule.moleculeTypeId) : nullptr;
@@ -1417,6 +1421,12 @@ bool addActions(const bng::compile::CompiledRule& rule,
         if (pat.compartmentId()) {
             const auto* c = source.compartment(*pat.compartmentId());
             if (c && c->dimension == 2 && pat.compartmentIsPrefix()) return std::nullopt;
+            if (!pat.compartmentIsPrefix()) {
+                const bool anyMolHasComp = std::any_of(
+                    pat.molecules().begin(), pat.molecules().end(),
+                    [](const auto& m) { return !m.compartment.empty(); });
+                if (anyMolHasComp) return std::nullopt;
+            }
             return pat.compartmentId();
         }
         return std::nullopt;
