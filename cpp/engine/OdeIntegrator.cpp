@@ -10126,6 +10126,9 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     const double maxDerivCap = (maxInitialState >= 1e-30)
         ? maxInitialState * 100.0
         : 1e6;
+    const bool hasRootSurfaces =
+        !clockComparisonSurfaces_.empty() || !stateTfunStepSpecs_.empty() ||
+        !hillSubstrateSpeciesRoots_.empty() || !nativeEventRoots_.empty();
     cvodeStateScale_.resize(nSpecies_);
     cvodeInvStateScale_.resize(nSpecies_);
     for (std::size_t i = 0; i < nSpecies_; ++i) {
@@ -10146,11 +10149,11 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         // discrete counters and captured reset times on every assignment.
         if (!periodicEventClocks_.empty()) {
             scale = 1.0;
-        } else {
-            // Use an exact power-of-two scale so dividing and multiplying the
-            // state vector only adjusts IEEE-754 exponents with zero mantissa
-            // rounding error (preventing 1-ULP perturbations of initial states
-            // that sit exactly on a root surface).
+        } else if (hasRootSurfaces) {
+            // Use an exact power-of-two scale when rootfinding surfaces are
+            // active so dividing and multiplying the state vector only adjusts
+            // IEEE-754 exponents with zero mantissa rounding error (preventing
+            // 1-ULP perturbations of initial states sitting on a root surface).
             scale = std::ldexp(1.0, std::ilogb(scale));
         }
         cvodeStateScale_[i] = scale;
@@ -11574,7 +11577,10 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
             }
         }
         if (!std::isfinite(scale) || scale < 1e-30) scale = 1.0;
-        scale = std::ldexp(1.0, std::ilogb(scale));
+        if (!clockComparisonSurfaces_.empty() || !stateTfunStepSpecs_.empty() ||
+            !hillSubstrateSpeciesRoots_.empty() || !nativeEventRoots_.empty()) {
+            scale = std::ldexp(1.0, std::ilogb(scale));
+        }
         cvodeStateScale_[i] = scale;
         NV_Ith_S(session.y, i) = initialState[i] / scale;
         NV_Ith_S(session.ydot, i) = initialRhs[i] / scale;
