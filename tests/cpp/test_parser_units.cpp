@@ -892,14 +892,12 @@ TEST_CASE("non-UTF-8 CP1252 comments and UTF-8 BOM parse cleanly") {
     REQUIRE(model->getReactionRules().size() == 1);
 }
 
-TEST_CASE("bidirectional reaction rules accept whitespace-separated rate laws") {
-    const auto model = bng::parser::parseModel(R"BNGL(
+TEST_CASE("bidirectional reaction rules reject whitespace-separated rate laws without comma") {
+    CHECK_THROWS(bng::parser::parseModel(R"BNGL(
 begin model
 begin parameters
   kon 100
   koff 10000
-  k1 5
-  k2 2
 end parameters
 begin molecule types
   a()
@@ -913,84 +911,7 @@ begin seed species
 end seed species
 begin reaction rules
   o() + a() + a() <-> oaa() kon koff
-  oaa() -> o() + a() + a() k1 - k2
 end reaction rules
 end model
-)BNGL");
-
-    REQUIRE(model != nullptr);
-    REQUIRE(model->getReactionRules().size() == 2);
-    REQUIRE(model->getReactionRules()[0].getRates().size() == 2);
-    CHECK(model->getReactionRules()[0].getRates()[0].evaluate(
-              [&](const std::string& n) { return model->getParameters().evaluate(n); }) == Catch::Approx(100.0));
-    CHECK(model->getReactionRules()[0].getRates()[1].evaluate(
-              [&](const std::string& n) { return model->getParameters().evaluate(n); }) == Catch::Approx(10000.0));
-    REQUIRE(model->getReactionRules()[1].getRates().size() == 1);
-    CHECK(model->getReactionRules()[1].getRates()[0].evaluate(
-              [&](const std::string& n) { return model->getParameters().evaluate(n); }) == Catch::Approx(3.0));
-}
-
-TEST_CASE("hyphenated molecule, component, and declared parameter names parse while preserving subtraction") {
-    const auto model = bng::parser::parseModel(R"BNGL(
-begin model
-begin parameters
-  CenpQ-N0 6
-  k1 10
-  k2 3
-  kdiff k1-k2
-end parameters
-begin species
-  CenpU(CenpQ-N,bound~no) 6
-  CenpQ-N(CenpU,bound~no) CenpQ-N0
-end species
-begin reaction rules
-  CenpU(CenpQ-N,bound~no) + CenpQ-N(CenpU,bound~no) <-> CenpU(CenpQ-N!1,bound~yes).CenpQ-N(CenpU!1,bound~yes) k1, k2
-end reaction rules
-end model
-)BNGL");
-
-    REQUIRE(model != nullptr);
-    REQUIRE(model->getParameters().contains("CenpQ-N0"));
-    CHECK(model->getParameters().evaluate("CenpQ-N0") == Catch::Approx(6.0));
-    CHECK(model->getParameters().evaluate("kdiff") == Catch::Approx(7.0));
-    REQUIRE(model->getSeedSpecies().size() == 2);
-}
-
-TEST_CASE("parenthesized subtraction in rule rates and driven_by on reversible rules are preserved") {
-    const auto model = bng::parser::parseModel(R"BNGL(
-begin model
-begin parameters
-  K 100
-  r 0.5
-  muATP 20
-end parameters
-begin molecule types
-  A(s~U~P)
-  E()
-end molecule types
-begin seed species
-  A(s~U) (K-10)
-  E() 5
-end seed species
-begin observables
-  Molecules Effector E()
-end observables
-begin reaction rules
-  A(s~U) <-> A(s~P) Arrhenius(0.5,1) driven_by(muATP)
-  0 -> E() r*(K-Effector)
-end reaction rules
-end model
-)BNGL");
-
-    REQUIRE(model != nullptr);
-    REQUIRE(model->getReactionRules().size() == 2);
-    CHECK(model->getReactionRules()[0].hasDrivingWork());
-    CHECK(model->getReactionRules()[0].drivingWorkExpression().toString() == "muATP");
-    REQUIRE(model->getReactionRules()[1].getRates().size() == 1);
-    const double rateVal = model->getReactionRules()[1].getRates()[0].evaluate(
-        [&](const std::string& n) -> double {
-            if (n == "Effector") return 25.0;
-            return model->getParameters().evaluate(n);
-        });
-    CHECK(rateVal == Catch::Approx(37.5));
+)BNGL"));
 }

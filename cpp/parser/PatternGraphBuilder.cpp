@@ -12,16 +12,10 @@ namespace bng::parser {
 namespace {
 
 constexpr std::string_view kKeywordIdentPrefix = "__bng3_kw_";
-constexpr std::string_view kHyphenIdentToken = "__bng3_hy_";
 
 std::string unmangleKeywordIdent(std::string name) {
     if (name.rfind(kKeywordIdentPrefix, 0) == 0) {
-        name = name.substr(kKeywordIdentPrefix.size());
-    }
-    std::size_t pos = 0;
-    while ((pos = name.find(kHyphenIdentToken, pos)) != std::string::npos) {
-        name.replace(pos, kHyphenIdentToken.size(), "-");
-        pos += 1;
+        return name.substr(kKeywordIdentPrefix.size());
     }
     return name;
 }
