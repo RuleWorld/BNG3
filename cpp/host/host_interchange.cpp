@@ -22,6 +22,7 @@
 
 #include "actions/InMemoryActionExecutor.hpp"
 #include "analysis/BifurcationAnalyzer.hpp"
+#include "analysis/BpslEvaluator.hpp"
 #include "analysis/CrntAnalyzer.hpp"
 #include "analysis/DenseLinAlg.hpp"
 #include "analysis/FimAnalyzer.hpp"
@@ -1085,6 +1086,30 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             resultJson = bng::analysis::BifurcationAnalyzer::analyze(
                              *pm.model, *pm.exec->state().network, opts)
                              .toJSON();
+        } else if (analysis == "bpsl") {
+            if (!optsObj || !optsObj->isObject()) {
+                throw std::runtime_error("MISSING_INPUT: bpsl requires 'options.spec', 'options.time', and 'options.observables'");
+            }
+            std::string spec;
+            if (!getOptionalString(*optsObj, "spec", spec) || spec.empty()) {
+                throw std::runtime_error("MISSING_INPUT: bpsl requires non-empty 'options.spec'");
+            }
+            const auto time = getOptionalNumberArray(*optsObj, "time");
+            std::unordered_map<std::string, std::vector<double>> observables;
+            if (const JsonValue* obsObj = getField(*optsObj, "observables");
+                obsObj && obsObj->isObject()) {
+                for (const auto& [k, v] : obsObj->objVal) {
+                    if (v.isArray()) {
+                        std::vector<double> arr;
+                        arr.reserve(v.arrVal.size());
+                        for (const auto& item : v.arrVal) {
+                            if (item.isNumber()) arr.push_back(item.numVal);
+                        }
+                        observables[k] = std::move(arr);
+                    }
+                }
+            }
+            resultJson = bng::analysis::BpslEvaluator::evaluateText(spec, time, observables).toJSON();
         } else if (analysis == "network_metrics") {
             bng::analysis::NetworkMetricsOptions opts;
             if (optsObj && optsObj->isObject()) {
