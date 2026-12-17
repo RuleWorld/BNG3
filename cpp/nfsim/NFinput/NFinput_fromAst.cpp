@@ -6294,8 +6294,15 @@ System* buildSystemFromAstWithSeedOverrides(
     if (unavailableReason != nullptr) unavailableReason->clear();
     if (semanticsUnsupported != nullptr) *semanticsUnsupported = false;
 
+    // Constant delay(expr, tau) expressions are validated and lowered in
+    // addFunctionsFromCompiled / addReactionRulesFromCompiled; rule-modifier
+    // delays (delay=tau) remain guarded until PR 2.
     try {
-        bng::engine::requireNoDelayedRuleSemantics(model, "NFsim");
+        for (const auto& rule : model.getReactionRules()) {
+            if (rule.getDelayExpression()) {
+                bng::engine::requireValidDelay(*rule.getDelayExpression(), model, "NFsim");
+            }
+        }
     } catch (const std::exception& error) {
         if (semanticsUnsupported != nullptr) *semanticsUnsupported = true;
         return fail(error.what());
@@ -6363,6 +6370,8 @@ System* buildSystemFromAstWithSeedOverrides(
                            modifier.kind == bng::compile::ModifierKind::MoveConnected;
                 });
             if (hasComplexModifier ||
+                rule.delayExpression().has_value() ||
+                rule.resolvedDelayExpression().has_value() ||
                 !rule.forward().wholeSpeciesDeletions.empty() ||
                 (rule.reverse().has_value() &&
                  !rule.reverse()->wholeSpeciesDeletions.empty())) {
@@ -6404,7 +6413,8 @@ System* buildSystemFromAstWithSeedOverrides(
                                               suggestedTraversalLimit);
         }},
         {"functions", [&] {
-            return addFunctionsFromCompiled(compiledModel, s, verbose, sourcePath);
+            return addFunctionsFromCompiled(compiledModel, s, verbose, sourcePath,
+                                            &unsupportedRateReason);
         }},
         {"energy patterns", [&] {
             return addEnergyPatternsFromCompiled(compiledModel, s, verbose);
@@ -6434,7 +6444,8 @@ System* buildSystemFromAstWithSeedOverrides(
             break;
         }
         if (!stageOk) {
-            if (std::string_view(stageName) == "reaction rules" &&
+            if ((std::string_view(stageName) == "reaction rules" ||
+                 std::string_view(stageName) == "functions") &&
                 !unsupportedRateReason.empty()) {
                 failure = unsupportedRateReason;
                 if (semanticsUnsupported != nullptr) *semanticsUnsupported = true;
@@ -6468,14 +6479,19 @@ System* buildSystemFromAstWithSeedOverrides(
 
 void NFinput::refreshSystemParameters(NFcore::System& system, const bng::ast::Model& model) {
     std::vector<std::pair<std::string, double>> changes;
+    std::map<std::string, double> newParamValues;
     const auto& parameters = model.getParameters();
     for (const auto& parameter : parameters.all()) {
         const auto& name = parameter.getName();
         if (!system.hasParameter(name) || parameters.isTimeDependent(name)) continue;
         const auto value = parameters.evaluate(name);
+        newParamValues[name] = value;
         if (value != system.getParameter(name)) changes.emplace_back(name, value);
     }
     if (changes.empty()) return;
+    if (system.hasExpressionDelays() || system.hasDelayedRules()) {
+        system.validateConstantDelaysOnContinuation(newParamValues);
+    }
     for (const auto& [name, value] : changes) system.setParameter(name, value);
     system.updateSystemWithNewParameters();
 }

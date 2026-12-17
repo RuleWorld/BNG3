@@ -38,6 +38,8 @@
 #include "observable.hh"
 #include "energyPattern.hh"
 #include "profile.hh"
+#include "compile/DelaySupport.hpp"
+#include "compile/CompiledRateLaw.hpp"
 
 #define DEBUG 0   			// Set to 1 to display all debug messages
 #define BASIC_MESSAGE 0		// Set to 1 to display basic messages (eg runtime)
@@ -1166,6 +1168,29 @@ namespace NFcore
 			// AS2023 - Species log helper functions
 			void setSpeciesLog(string logstr) { this->speciesLog = logstr; };
 			string getSpeciesLog() { return this->speciesLog; };
+
+			// Expression delay (`delay(expr, tau)`) & delayed rule (`delay=tau`) support
+			bool hasExpressionDelays() const noexcept { return hasExpressionDelays_; }
+			bool hasDelayedRules() const noexcept { return hasDelayedRules_; }
+			void setHasDelayedRules(bool val) noexcept { hasDelayedRules_ = val; }
+			std::size_t trackObservableForDelay(const std::string& obsName);
+			std::string registerDelaySlot(
+				double lag,
+				bng::compile::ResolvedExpression expr,
+				std::unordered_map<std::size_t, std::size_t> obsIndexToTracked,
+				std::unordered_map<std::string, bng::compile::ResolvedExpression> helperFunctions,
+				bng::compile::ResolvedExpression lagExpr = {});
+			std::size_t getNumDelaySlots() const noexcept { return delaySlots_.size(); }
+			const std::string& getDelaySlotName(std::size_t idx) const { return delaySlots_[idx].name; }
+			double* getDelaySlotValuePtr(std::size_t idx) { return &delaySlotValues_[idx]; }
+			void initDelayHistory();
+			void recordDelayHistoryIfChanged(double t);
+			double nextDelayKnotTime(double t) const noexcept;
+			bool advanceDelayHistoryTo(double t);
+			void refreshDelaySlotsAtCurrentTime();
+			void refreshDelaySlotsAtArbitraryTime(double t);
+			void refreshDelayDependentPropensities();
+			void validateConstantDelaysOnContinuation(const std::map<std::string, double>& newParams) const;
 			
 		protected:
 
@@ -1185,6 +1210,28 @@ namespace NFcore
 
 			bool hasTimeDependentFunctions;
 			bool hasContinuousTimeFunctions;
+			bool hasExpressionDelays_ = false;
+			bool hasDelayedRules_ = false;
+			struct DelaySlot {
+				std::string name;
+				double lag = 0.0;
+				std::size_t lagIndex = 0;
+				bng::compile::ResolvedExpression expr;
+				bng::compile::ResolvedExpression lagExpr;
+				std::unordered_map<std::size_t, std::size_t> obsIndexToTracked;
+				std::unordered_map<std::string, bng::compile::ResolvedExpression> helperFunctions;
+			};
+			std::vector<Observable*> trackedDelayObservables_;
+			std::unordered_map<std::string, std::size_t> trackedDelayObsByName_;
+			std::vector<DelaySlot> delaySlots_;
+			std::deque<double> delaySlotValues_;
+			bng::compile::ObservableHistoryBuffer delayHistory_;
+			std::vector<double> delaySnapshotScratch_;
+			double delayInitialTime_ = 0.0;
+			double evaluateDelaySlotWithValues(
+				const DelaySlot& slot,
+				double evalTime,
+				const std::vector<double>& obsValues) const;
 			map<string, vector<string> > functionReferences; /* function -> functions it references */
 			set<string> functionsReachedFrom(const string& name) const;
 			struct TimeTable { vector<double> xs; bool linear; bool read; };

@@ -59,7 +59,26 @@ bool addReactionRulesFromCompiled(
 
 bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
                               NFcore::System* system, bool verbose,
-                              const std::filesystem::path& sourcePath = {});
+                              const std::filesystem::path& sourcePath = {},
+                              std::string* unsupportedReason = nullptr);
+
+// Evaluate a constant finite nonnegative delay duration from a compiled expression.
+// Rejects state-, time-, local-, or table-dependent durations and negative values.
+bool evaluateConstantNonNegativeDelay(
+    const bng::compile::CompiledModel& model,
+    const bng::compile::ResolvedExpression& tauExpression,
+    double& outValue,
+    std::string& diagnostic);
+
+// Validate and register a `delay(expr, tau)` call as a delay slot on `system`.
+// If `tau == 0.0`, sets `outIsZeroLag = true` so callers lower `expr` directly.
+bool registerCompiledDelayCall(
+    const bng::compile::CompiledModel& model,
+    const bng::compile::ResolvedExpression& delayCall,
+    NFcore::System* system,
+    std::string& outSlotName,
+    bool& outIsZeroLag,
+    std::string& diagnostic);
 
 // Shared by the compiled function and reaction-rate builders.  Keep TFUN
 // execution metadata in the semantic expression tree; callers provide the

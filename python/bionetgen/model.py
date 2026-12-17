@@ -2251,10 +2251,7 @@ class BioNetGenModel:
             raise ValueError("SBML algebraic rules require method='ode'")
         nf_method = "nfnext" if method == "nf" else method
         is_network_free = nf_method in {"nfcore", "nfnext"}
-        retain_nf_state = is_network_free and (
-            bool(self._model.population_maps)
-            or any(molecule.is_population for molecule in self.molecule_types)
-        )
+        retain_nf_state = is_network_free
         if continue_simulation and method not in {"ode", "ssa"} and not retain_nf_state:
             raise ValueError(
                 "continue_simulation requires native ODE, SSA, or hybrid NF"

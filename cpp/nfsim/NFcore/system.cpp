@@ -1068,6 +1068,10 @@ void System::prepareForSimulation()
 		}
 	}
 
+	if (hasExpressionDelays_) {
+		initDelayHistory();
+	}
+
   	recompute_A_tot();
 
 
@@ -1480,7 +1484,7 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 					pendingElapsed = elapsed + dtDraw;
 					pendingEventTime = startSimTime + pendingElapsed;
 					pendingEventValid = true;
-				} else {
+				} else if (!hasExpressionDelays_ && !hasDelayedRules_) {
 					elapsed = duration;
 					current_time = end_time;
 				}
@@ -1494,6 +1498,47 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 				delta_t = 0;
 				nextEventElapsed = duration;
 				nextEventTime = end_time;
+			}
+		}
+		if (hasExpressionDelays_) {
+			const double nextKnot = nextDelayKnotTime(current_time);
+			if (nextKnot <= end_time && (!hasPendingEvent || nextKnot <= nextEventTime)) {
+				const double knotElapsed = nextKnot - startSimTime;
+				while (curSampleElapsed < knotElapsed && curSampleElapsed <= duration) {
+					const double savedTime = current_time;
+					current_time = curSampleTime;
+					evaluateSystemFunctions();
+					outputAllObservableCounts(curSampleTime, globalEventCounter);
+					current_time = savedTime;
+					lastSampleTime = curSampleTime;
+					if (sampleIntervalsWritten >= effectiveSampleTimes) {
+						curSampleTime = std::numeric_limits<double>::infinity();
+						curSampleElapsed = std::numeric_limits<double>::infinity();
+						break;
+					}
+					++sampleIntervalsWritten;
+					if (sampleIntervalsWritten >= effectiveSampleTimes) {
+						curSampleElapsed = duration;
+						curSampleTime = end_time;
+					} else {
+						const double alpha =
+							static_cast<double>(sampleIntervalsWritten) /
+							static_cast<double>(effectiveSampleTimes);
+						curSampleElapsed = alpha * duration;
+						curSampleTime = startSimTime + curSampleElapsed;
+					}
+				}
+				current_time = nextKnot;
+				elapsed = knotElapsed;
+				invalidatePendingEvent();
+				if (advanceDelayHistoryTo(current_time)) {
+					refreshDelayDependentPropensities();
+				}
+				continue;
+			}
+			if (!hasPendingEvent) {
+				elapsed = duration;
+				current_time = end_time;
 			}
 		}
 		if (hasPendingEvent && (readsTimeTables ? (nextEventTime < end_time) : (nextEventElapsed < duration))) {
@@ -1687,6 +1732,10 @@ nextReaction->fire(randElement);
 		}
 		invalidatePendingEvent();
 
+		if (hasExpressionDelays_) {
+			recordDelayHistoryIfChanged(current_time);
+		}
+
 		// Fixed species are replenished inside ReactionClass::fire() while
 		// deferred propensity updates are held (#167).
 		refreshFilteredNonlinearReactions();
@@ -1758,7 +1807,13 @@ double System::nextTimeBreakpoint(double t) const
 {
 	vector<double>::const_iterator it =
 		std::upper_bound(timeBreakpoints.begin(), timeBreakpoints.end(), t);
-	return it == timeBreakpoints.end() ? std::numeric_limits<double>::infinity() : *it;
+	double nextBreak = it == timeBreakpoints.end()
+		? std::numeric_limits<double>::infinity()
+		: *it;
+	if (hasExpressionDelays_) {
+		nextBreak = std::min(nextBreak, nextDelayKnotTime(t));
+	}
+	return nextBreak;
 }
 
 namespace {
@@ -1973,6 +2028,9 @@ bool System::advanceTimeTables(double tStop)
 				if (segEnd == nextBreak) {
 					invalidatePendingEvent();
 					timeTablePanel = 0.0;
+					if (hasExpressionDelays_) {
+						advanceDelayHistoryTo(current_time);
+					}
 					recompute_A_tot();
 				}
 				continue;
@@ -2032,6 +2090,9 @@ double System::stepTo(double stoppingTime)
 			globalEventCounter++;
 			if (NFcore::shadowOn()) { NFcore::shadowEvent++; cout << "@EVT " << NFcore::shadowEvent << " " << nextReaction->getRxnId() << " " << nextReaction->getName() << endl; }
 			nextReaction->fire(randElement);
+			if (hasExpressionDelays_) {
+				recordDelayHistoryIfChanged(current_time);
+			}
 			refreshFilteredNonlinearReactions();
 			recompute_A_tot();
 		}
@@ -2056,9 +2117,25 @@ double System::stepTo(double stoppingTime)
 				pendingEventTime =
 					current_time + (-log(rng_.random_open()) / a_tot);
 				pendingEventValid = true;
-			} else {
+			} else if (!hasExpressionDelays_ && !hasDelayedRules_) {
 				current_time = stoppingTime;
 				cout << "Total propensity is zero, no further rxns can fire in this step." << endl;
+				break;
+			}
+		}
+
+		if (hasExpressionDelays_) {
+			const double nextKnot = nextDelayKnotTime(current_time);
+			if (nextKnot <= stoppingTime && (!pendingEventValid || nextKnot <= pendingEventTime)) {
+				current_time = nextKnot;
+				invalidatePendingEvent();
+				if (advanceDelayHistoryTo(current_time)) {
+					refreshDelayDependentPropensities();
+				}
+				continue;
+			}
+			if (!pendingEventValid) {
+				current_time = stoppingTime;
 				break;
 			}
 		}
@@ -2099,6 +2176,9 @@ double System::stepTo(double stoppingTime)
 if (NFcore::shadowOn()) { NFcore::shadowEvent++; cout << "@EVT " << NFcore::shadowEvent << " " << nextReaction->getRxnId() << " " << nextReaction->getName() << endl; }
 nextReaction->fire(randElement);
 		invalidatePendingEvent();
+		if (hasExpressionDelays_) {
+			recordDelayHistoryIfChanged(current_time);
+		}
 
 		refreshFilteredNonlinearReactions();
 		// Recompute all propensities at each step to ensure time-dependent functions are updated correctly
@@ -3777,6 +3857,184 @@ NFstream& System::getReactionFileStream()
 NFstream& System::getOutputFileStream()
 {
     return outputFileStream;
+}
+
+std::size_t System::trackObservableForDelay(const std::string& obsName)
+{
+    auto it = trackedDelayObsByName_.find(obsName);
+    if (it != trackedDelayObsByName_.end()) {
+        return it->second;
+    }
+    Observable* obs = getObservableByName(obsName);
+    if (obs == nullptr) {
+        throw std::runtime_error("delay() references unknown observable '" + obsName + "'");
+    }
+    const std::size_t idx = trackedDelayObservables_.size();
+    trackedDelayObservables_.push_back(obs);
+    trackedDelayObsByName_.emplace(obsName, idx);
+    return idx;
+}
+
+std::string System::registerDelaySlot(
+    double lag,
+    bng::compile::ResolvedExpression expr,
+    std::unordered_map<std::size_t, std::size_t> obsIndexToTracked,
+    std::unordered_map<std::string, bng::compile::ResolvedExpression> helperFunctions,
+    bng::compile::ResolvedExpression lagExpr)
+{
+    const std::size_t slotIdx = delaySlots_.size();
+    std::string slotName = "__DELAY_SLOT_" + std::to_string(slotIdx) + "__";
+    DelaySlot slot;
+    slot.name = slotName;
+    slot.lag = lag;
+    slot.expr = std::move(expr);
+    slot.lagExpr = std::move(lagExpr);
+    slot.obsIndexToTracked = std::move(obsIndexToTracked);
+    slot.helperFunctions = std::move(helperFunctions);
+    delaySlots_.push_back(std::move(slot));
+    delaySlotValues_.push_back(0.0);
+    hasExpressionDelays_ = true;
+    return slotName;
+}
+
+double System::evaluateDelaySlotWithValues(
+    const DelaySlot& slot,
+    double evalTime,
+    const std::vector<double>& obsValues) const
+{
+    bng::compile::RateEvaluationContext ctx;
+    ctx.time = std::max(delayInitialTime_, evalTime - slot.lag);
+    ctx.resolveParameter = [this](std::size_t, const std::string& pName) -> double {
+        return const_cast<System*>(this)->getParameter(pName);
+    };
+    ctx.resolveObservable = [&slot, &obsValues](std::size_t obsIdx, const std::string&) -> double {
+        auto it = slot.obsIndexToTracked.find(obsIdx);
+        if (it == slot.obsIndexToTracked.end() || it->second >= obsValues.size()) {
+            throw std::runtime_error("Unresolved observable index in NFsim delay() slot");
+        }
+        return obsValues[it->second];
+    };
+    ctx.resolveFunction = [&slot, &ctx](const std::string& fnName, const std::vector<double>& args) -> double {
+        if (!args.empty()) {
+            throw std::runtime_error("Parameterized function inside NFsim delay() is not supported");
+        }
+        auto it = slot.helperFunctions.find(fnName);
+        if (it == slot.helperFunctions.end()) {
+            throw std::runtime_error("Unresolved function '" + fnName + "' in NFsim delay() slot");
+        }
+        return it->second.evaluate(ctx);
+    };
+    ctx.resolveIdentifier = [this](const std::string& id) -> double {
+        return const_cast<System*>(this)->getParameter(id);
+    };
+    return slot.expr.evaluate(ctx);
+}
+
+void System::initDelayHistory()
+{
+    if (!hasExpressionDelays_) return;
+    delayInitialTime_ = current_time;
+    std::vector<double> lags;
+    lags.reserve(delaySlots_.size());
+    for (const auto& slot : delaySlots_) {
+        if (slot.lag > 0.0) {
+            lags.push_back(slot.lag);
+        }
+    }
+    delayHistory_.configure(trackedDelayObservables_.size(), lags);
+    for (auto& slot : delaySlots_) {
+        slot.lagIndex = delayHistory_.findLagIndex(slot.lag);
+    }
+    delaySnapshotScratch_.resize(trackedDelayObservables_.size());
+    for (std::size_t i = 0; i < trackedDelayObservables_.size(); ++i) {
+        delaySnapshotScratch_[i] = static_cast<double>(trackedDelayObservables_[i]->getCount());
+    }
+    delayHistory_.recordInitial(current_time, delaySnapshotScratch_);
+    refreshDelaySlotsAtCurrentTime();
+}
+
+void System::recordDelayHistoryIfChanged(double t)
+{
+    if (!hasExpressionDelays_) return;
+    for (std::size_t i = 0; i < trackedDelayObservables_.size(); ++i) {
+        delaySnapshotScratch_[i] = static_cast<double>(trackedDelayObservables_[i]->getCount());
+    }
+    delayHistory_.recordIfChanged(t, delaySnapshotScratch_);
+}
+
+double System::nextDelayKnotTime(double t) const noexcept
+{
+    if (!hasExpressionDelays_) return std::numeric_limits<double>::infinity();
+    return delayHistory_.nextKnotTime(t);
+}
+
+bool System::advanceDelayHistoryTo(double t)
+{
+    if (!hasExpressionDelays_) return false;
+    const bool moved = delayHistory_.advanceTo(t);
+    if (moved) {
+        refreshDelaySlotsAtCurrentTime();
+    }
+    return moved;
+}
+
+void System::refreshDelaySlotsAtCurrentTime()
+{
+    if (!hasExpressionDelays_) return;
+    for (std::size_t i = 0; i < delaySlots_.size(); ++i) {
+        const auto& slot = delaySlots_[i];
+        const auto& vals = delayHistory_.valuesAtLagIndex(slot.lagIndex);
+        delaySlotValues_[i] = evaluateDelaySlotWithValues(slot, current_time, vals);
+    }
+}
+
+void System::refreshDelaySlotsAtArbitraryTime(double t)
+{
+    if (!hasExpressionDelays_) return;
+    for (std::size_t i = 0; i < delaySlots_.size(); ++i) {
+        const auto& slot = delaySlots_[i];
+        const auto& vals = delayHistory_.valuesAtTime(t - slot.lag);
+        delaySlotValues_[i] = evaluateDelaySlotWithValues(slot, t, vals);
+    }
+}
+
+void System::refreshDelayDependentPropensities()
+{
+    if (!hasExpressionDelays_) return;
+    recompute_A_tot();
+}
+
+void System::validateConstantDelaysOnContinuation(const std::map<std::string, double>& newParams) const
+{
+    auto evalWithParams = [&newParams](const bng::compile::ResolvedExpression& expr) -> double {
+        bng::compile::RateEvaluationContext ctx;
+        ctx.resolveParameter = [&newParams](std::size_t, const std::string& pName) -> double {
+            auto it = newParams.find(pName);
+            if (it == newParams.end()) {
+                throw std::runtime_error("Missing parameter '" + pName + "' during delay validation");
+            }
+            return it->second;
+        };
+        ctx.resolveIdentifier = [&newParams](const std::string& pName) -> double {
+            auto it = newParams.find(pName);
+            if (it == newParams.end()) {
+                throw std::runtime_error("Missing parameter '" + pName + "' during delay validation");
+            }
+            return it->second;
+        };
+        return expr.evaluate(ctx);
+    };
+    if (hasExpressionDelays_) {
+        for (const auto& slot : delaySlots_) {
+            if (slot.lagExpr.kind == bng::compile::ResolvedExpressionKind::Unresolved) continue;
+            const double newLag = evalWithParams(slot.lagExpr);
+            if (!std::isfinite(newLag) ||
+                std::abs(newLag - slot.lag) > 1e-12 * std::max(1.0, std::abs(slot.lag))) {
+                throw std::runtime_error(
+                    "Continuation requires delays to remain constant across legs");
+            }
+        }
+    }
 }
 
 // // friend functions

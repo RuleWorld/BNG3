@@ -986,11 +986,13 @@ bool renderExpression(const CompiledModel& model,
                       std::set<std::string>& localNames,
                       bool& usesTime,
                       std::string& diagnostic,
-                      std::map<std::string, std::string>* scopedObservableAliases = nullptr) {
+                      std::map<std::string, std::string>* scopedObservableAliases = nullptr,
+                      NFcore::System* system = nullptr,
+                      bool* usesDelay = nullptr) {
     const auto child = [&](const ResolvedExpression& value, std::string& text) {
         return renderExpression(model, value, text, parameters, observables,
                                 functions, localNames, usesTime, diagnostic,
-                                scopedObservableAliases);
+                                scopedObservableAliases, system, usesDelay);
     };
     switch (expression.kind) {
     case ResolvedExpressionKind::Number: {
@@ -1082,6 +1084,23 @@ bool renderExpression(const CompiledModel& model,
     case ResolvedExpressionKind::BuiltinCall: {
         if (!expression.builtin.has_value()) return false;
         using Fn = bng::compile::BuiltinFunction;
+        if (*expression.builtin == Fn::Delay) {
+            std::string slotName;
+            bool isZeroLag = false;
+            if (!NFinput::registerCompiledDelayCall(model, expression, system,
+                                                    slotName, isZeroLag, diagnostic)) {
+                return false;
+            }
+            if (isZeroLag) {
+                std::string inner;
+                if (!child(expression.arguments[0], inner)) return false;
+                result = "(" + inner + ")";
+                return true;
+            }
+            if (usesDelay != nullptr) *usesDelay = true;
+            result = slotName;
+            return true;
+        }
         const char* name = nullptr;
         switch (*expression.builtin) {
         case Fn::Abs: name="abs"; break; case Fn::Acos: name="acos"; break;
@@ -1411,9 +1430,10 @@ bool addDynamicCompiledRateFunction(
     std::set<std::string> parameters, observables, functions, localNames;
     std::map<std::string, std::string> scopedObservableAliases;
     bool usesTime = false;
+    bool usesDelay = false;
     if (!renderExpression(model, expression, text, parameters, observables,
                           functions, localNames, usesTime, diagnostic,
-                          &scopedObservableAliases)) {
+                          &scopedObservableAliases, &system, &usesDelay)) {
         return false;
     }
 
@@ -1428,7 +1448,7 @@ bool addDynamicCompiledRateFunction(
                      "with a time-dependent expression";
         return false;
     }
-    if (!usesTime && observables.empty() && functions.empty() && localNames.empty() &&
+    if (!usesTime && !usesDelay && observables.empty() && functions.empty() && localNames.empty() &&
         tables.empty()) {
         diagnostic = "rate expression is not a supported dynamic function";
         return false;
@@ -1464,6 +1484,9 @@ bool addDynamicCompiledRateFunction(
             return false;
         }
         global = candidate.release();
+        if (usesDelay) {
+            global->setUsesExpressionDelay(true);
+        }
         if (usesTime && tables.empty()) {
             global->setCounterFromTime(&system);
             system.setHasTimeDependentFunctions(true);
@@ -1569,6 +1592,9 @@ bool addDynamicCompiledRateFunction(
     }
     composite = candidate.release();
     composite->finalizeInitialization(&system);
+    if (usesDelay) {
+        composite->setUsesExpressionDelay(true);
+    }
     if (usesTime && tables.empty()) {
         composite->setCounterFromTime(&system);
         system.setHasTimeDependentFunctions(true);
