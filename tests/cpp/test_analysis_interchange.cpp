@@ -16,6 +16,7 @@
 #include "analysis/NcaAnalyzer.hpp"
 #include "analysis/NetworkMetrics.hpp"
 #include "analysis/ParameterEstimation.hpp"
+#include "compile/SymbolLiveness.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "io/ContactMapWriter.hpp"
@@ -84,6 +85,61 @@ end model
     CHECK(parsed.parameters.at("kr") == Approx(0.05));
     CHECK(parsed.species.size() == net.species.size());
     CHECK(parsed.reactions.size() == net.reactions.size());
+}
+
+TEST_CASE("SymbolLiveness detects transitive unused symbols, state-level dead rules, and prunes with numerical invariance", "[diagnostics][liveness]") {
+    const std::string bngl = R"bngl(
+begin model
+begin parameters
+  k_deg 0.3
+  p_unused_leaf 7.0
+  p_unused_chain p_unused_leaf * 2
+end parameters
+begin molecule types
+  A(s~u~p)
+  UnusedMol()
+end molecule types
+begin seed species
+  A(s~u) 100
+end seed species
+begin observables
+  Molecules A_tot A()
+end observables
+begin reaction rules
+  LiveDeg: A(s~u) -> 0 k_deg
+  DeadPhosphDeg: A(s~p) -> 0 k_deg
+end reaction rules
+end model
+)bngl";
+
+    auto [model, net] = buildNetwork(bngl);
+    const auto rep = bng::compile::SymbolLiveness::analyze(*model, &net);
+    CHECK(rep.unusedParameters.size() == 2);
+    CHECK(rep.unusedMoleculeTypes.size() == 1);
+    REQUIRE(rep.deadRules.size() == 1);
+    CHECK(rep.deadRules[0].ruleIndex == 1);
+    CHECK_FALSE(rep.deadRules[0].ruleName.empty());
+
+    bng::compile::PruneOptions pOpts;
+    pOpts.pruneDeadRules = true;
+    const std::string pruned = bng::compile::SymbolLiveness::pruneBngl(bngl, pOpts, &net);
+    CHECK(pruned.find("p_unused_leaf") == std::string::npos);
+    CHECK(pruned.find("p_unused_chain") == std::string::npos);
+    CHECK(pruned.find("UnusedMol") == std::string::npos);
+    CHECK(pruned.find("DeadPhosphDeg") == std::string::npos);
+    CHECK(pruned.find("LiveDeg") != std::string::npos);
+
+    // Numerical invariance: ODE trajectories match before and after pruning
+    auto [pModel, pNet] = buildNetwork(pruned);
+    bng::engine::OdeOptions odeOpts;
+    odeOpts.tEnd = 5.0;
+    odeOpts.nSteps = 10;
+    const auto rOrig = bng::engine::OdeIntegrator(*model, net).integrate(odeOpts);
+    const auto rPruned = bng::engine::OdeIntegrator(*pModel, pNet).integrate(odeOpts);
+    REQUIRE(rOrig.concentrations.size() == rPruned.concentrations.size());
+    for (std::size_t i = 0; i < rOrig.concentrations.size(); ++i) {
+        CHECK(rOrig.concentrations[i][0] == Approx(rPruned.concentrations[i][0]).margin(1e-9));
+    }
 }
 
 TEST_CASE("SbmlReader::parseString handles L2/L3 units, functionDefinitions, initialAssignments, rateRules, and zero-delay events", "[interchange][sbml]") {
