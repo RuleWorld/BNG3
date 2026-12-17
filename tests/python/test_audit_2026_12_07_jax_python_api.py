@@ -399,7 +399,7 @@ end model"""
             )
 
 
-def test_jax_ode_and_jax_ssa_empty_species_model(tmp_path) -> None:
+def test_jax_ode_and_jax_ssa_empty_species_model(tmp_path, monkeypatch) -> None:
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
     from bionetgen import jax_ode, jax_ssa
@@ -424,7 +424,7 @@ end model""")
         assert ssa_res["final_species"].shape == (4, 0)
         assert ssa_res["final_observables"].shape == (4, 0)
 
-    # Empty-species reaction with unsupported tfun must still fail closed on compile_rhs.
+    # Empty-species reaction with file-backed tfun now succeeds in JAX ODE.
     (tmp_path / "tbl.dat").write_text("0 1\n1 2\n", encoding="utf-8")
     tfun_model = tmp_path / "tfun_empty.bngl"
     tfun_model.write_text(
@@ -442,9 +442,28 @@ end reaction rules
 end model""",
         encoding="utf-8",
     )
+    monkeypatch.chdir(tmp_path)
     m_tfun = cpp.parse_file(str(tfun_model))
-    with pytest.raises(NotImplementedError, match="table_function"):
-        jax_ode.compile_rhs(m_tfun)(0.0, jnp.zeros((0,)))
+    with jax.enable_x64(True):
+        assert np.asarray(jax_ode.compile_rhs(m_tfun)(0.0, jnp.zeros((0,)))).shape == (
+            0,
+        )
+
+    # Empty-species reaction with unsupported delay must still fail closed on compile_rhs.
+    m_delay = cpp.parse_string("""begin model
+begin molecule types
+end molecule types
+begin seed species
+end seed species
+begin functions
+  f() = delay(1.0, 0.5)
+end functions
+begin reaction rules
+  0 -> 0 f()
+end reaction rules
+end model""")
+    with pytest.raises(NotImplementedError, match="delay"):
+        jax_ode.compile_rhs(m_delay)(0.0, jnp.zeros((0,)))
 
 
 # ---------------------------------------------------------------------------

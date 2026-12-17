@@ -718,9 +718,14 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
 
     network = cpp.generate_network(native_model)
     try:
-        data = cpp.jax_ode_flatten(native_model, network, algebraic_rules)
-    except TypeError:
-        data = cpp.jax_ode_flatten(native_model, network)
+        try:
+            data = cpp.jax_ode_flatten(native_model, network, algebraic_rules)
+        except TypeError:
+            data = cpp.jax_ode_flatten(native_model, network)
+    except RuntimeError as exc:
+        if "not supported by JAX ODE flattening" in str(exc):
+            raise NotImplementedError(str(exc)) from exc
+        raise
     snapshot = cpp._compiled_snapshot(native_model)
     species_names = list(network.species_names)
     data["snapshot"] = snapshot
@@ -922,6 +927,8 @@ def _expr_contains_time_ref(
         return False
     kind = node.get("kind")
     if kind == "time_ref" or (kind == "builtin_call" and node.get("builtin") == "time"):
+        return True
+    if kind == "table_function" and not node.get("arguments"):
         return True
     if kind == "function_ref":
         fn_idx = node.get("symbol", {}).get("index")
@@ -1803,6 +1810,63 @@ def _eval_expr(
             raise NotImplementedError(
                 f"JAX ODE does not support binary operator '{op}'"
             )
+    elif kind == "table_function":
+        xs_raw = list(node.get("x") or [])
+        ys_raw = list(node.get("y") or [])
+        if not xs_raw and node.get("file"):
+            tfun_path = str(node["file"])
+            if not os.path.exists(tfun_path):
+                raise FileNotFoundError(
+                    f"JAX ODE could not find TFUN table file '{tfun_path}'"
+                )
+            with open(tfun_path, "r", encoding="utf-8") as fh:
+                for raw_line in fh:
+                    line = raw_line.split("#", 1)[0].strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    try:
+                        xs_raw.append(float(parts[0]))
+                        ys_raw.append(float(parts[1]))
+                    except ValueError:
+                        continue
+        if not xs_raw or len(xs_raw) != len(ys_raw):
+            raise ValueError(
+                "JAX ODE TFUN table must have non-empty equal-length x and y arrays"
+            )
+        args = node.get("arguments") or []
+        if args:
+            counter = _eval_expr(
+                args[0],
+                time,
+                params,
+                observables,
+                functions,
+                obs_id_to_idx,
+                obs_name_to_idx,
+                dtype,
+                locals_dict,
+                rxn_reactant_vals=rxn_reactant_vals,
+                local_counts=local_counts,
+                obs_id_to_name=obs_id_to_name,
+            )
+        else:
+            counter = jnp.asarray(time, dtype=dtype)
+        xs = jnp.asarray(xs_raw, dtype=dtype)
+        ys = jnp.asarray(ys_raw, dtype=dtype)
+        method = str(node.get("method") or "linear").strip().lower()
+        if method in ("", "linear"):
+            return jnp.interp(counter, xs, ys)
+        if method == "step":
+            idx = jnp.clip(
+                jnp.searchsorted(xs, counter, side="right") - 1, 0, xs.shape[0] - 1
+            )
+            return ys[idx]
+        raise NotImplementedError(
+            f"JAX ODE does not support TFUN interpolation method '{method}'"
+        )
     else:
         raise NotImplementedError(f"JAX ODE does not support expression kind '{kind}'")
 
