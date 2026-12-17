@@ -81,7 +81,8 @@ public:
             return false;
         }
         const double tol = 1e-15 * std::max(1.0, std::abs(t));
-        if (std::abs(snapshots_.back().time - t) <= tol) {
+        if (std::abs(snapshots_.back().time - t) <= tol &&
+            (baseIndex_ + snapshots_.size() > 1 || t <= snapshots_.back().time)) {
             snapshots_.back().values = values;
             return true;
         }

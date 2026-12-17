@@ -900,7 +900,8 @@ bool evaluateConstantNonNegativeDelay(
     const bng::compile::CompiledModel& model,
     const bng::compile::ResolvedExpression& tauExpression,
     double& outValue,
-    std::string& diagnostic) {
+    std::string& diagnostic,
+    std::unordered_map<std::string, bng::compile::ResolvedExpression>* outHelperFuncs) {
     using Kind = bng::compile::ResolvedExpressionKind;
     using Fn = bng::compile::BuiltinFunction;
     std::unordered_set<std::size_t> activeFunctions;
@@ -1002,6 +1003,11 @@ bool evaluateConstantNonNegativeDelay(
         diagnostic = "delay duration must be finite and nonnegative";
         return false;
     }
+    if (outHelperFuncs != nullptr) {
+        for (const auto& entry : helperFuncs) {
+            outHelperFuncs->emplace(entry.first, entry.second);
+        }
+    }
     outValue = val;
     return true;
 }
@@ -1020,15 +1026,16 @@ bool registerCompiledDelayCall(
         diagnostic = "delay(expr, tau) expects exactly 2 arguments";
         return false;
     }
+    std::unordered_map<std::string, bng::compile::ResolvedExpression> helperFuncs;
     double lag = 0.0;
-    if (!evaluateConstantNonNegativeDelay(model, delayCall.arguments[1], lag, diagnostic)) {
+    if (!evaluateConstantNonNegativeDelay(
+            model, delayCall.arguments[1], lag, diagnostic, &helperFuncs)) {
         return false;
     }
 
-    // Validate inner expression has no local refs, reactant counts, tables, or nested delays,
+    // Validate inner expression has no local refs, reactant counts, tables, time, or nested delays,
     // and collect tracked observables + helper functions.
     std::unordered_map<std::size_t, std::size_t> obsIndexToTracked;
-    std::unordered_map<std::string, bng::compile::ResolvedExpression> helperFuncs;
     std::unordered_set<std::size_t> activeFunctions;
 
     const auto inspectInner = [&](const auto& self,
@@ -1036,10 +1043,12 @@ bool registerCompiledDelayCall(
         switch (expr.kind) {
         case Kind::Number:
         case Kind::ParameterRef:
-        case Kind::TimeRef:
             return true;
+        case Kind::TimeRef:
+            diagnostic = "time inside delay(expr, tau) is not supported by NFsim";
+            return false;
         case Kind::LocalRef:
-            diagnostic = "local-function argument delay(expr, tau) is not supported by NFsim";
+            diagnostic = "local function argument delay(expr, tau) is not supported by NFsim";
             return false;
         case Kind::ReactantCountRef:
         case Kind::TableFunction:
@@ -1051,7 +1060,7 @@ bool registerCompiledDelayCall(
                 return false;
             }
             if (!expr.arguments.empty()) {
-                diagnostic = "local-function argument delay(expr, tau) is not supported by NFsim";
+                diagnostic = "local function argument delay(expr, tau) is not supported by NFsim";
                 return false;
             }
             const auto* obs = model.observable(
@@ -1068,7 +1077,7 @@ bool registerCompiledDelayCall(
         }
         case Kind::FunctionRef: {
             if (!expr.symbol.has_value() || !expr.arguments.empty()) {
-                diagnostic = "local-function argument delay(expr, tau) is not supported by NFsim";
+                diagnostic = "local function argument delay(expr, tau) is not supported by NFsim";
                 return false;
             }
             const auto* fn = model.function(
@@ -1093,8 +1102,9 @@ bool registerCompiledDelayCall(
                 diagnostic = "unknown builtin in delay(expr, tau)";
                 return false;
             }
-            if (*expr.builtin == Fn::Delay || *expr.builtin == Fn::TableFunction) {
-                diagnostic = "nested delay() or tfun() inside delay(expr, tau) is not supported by NFsim";
+            if (*expr.builtin == Fn::Time || *expr.builtin == Fn::Delay ||
+                *expr.builtin == Fn::TableFunction) {
+                diagnostic = "time, nested delay(), or tfun() inside delay(expr, tau) is not supported by NFsim";
                 return false;
             }
             for (const auto& arg : expr.arguments) {

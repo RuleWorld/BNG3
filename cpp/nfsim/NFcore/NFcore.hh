@@ -1188,7 +1188,6 @@ namespace NFcore
 			double nextDelayKnotTime(double t) const noexcept;
 			bool advanceDelayHistoryTo(double t);
 			void refreshDelaySlotsAtCurrentTime();
-			void refreshDelaySlotsAtArbitraryTime(double t);
 			void refreshDelayDependentPropensities();
 			void validateConstantDelaysOnContinuation(const std::map<std::string, double>& newParams) const;
 			

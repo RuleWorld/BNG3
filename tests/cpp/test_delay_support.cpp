@@ -77,6 +77,17 @@ TEST_CASE("ObservableHistoryBuffer handles pre-history, multi-lag cursors, and p
     }
     REQUIRE(buf.size() < 60);
     REQUIRE(buf.valuesAtLagIndex(0)[0] == Catch::Approx(4950.0));
+
+    // Initial pre-history anchor at large t0 must not be overwritten by a fast event within tol.
+    buf.configure(1, {1.0});
+    const double t0 = 1e5;
+    buf.recordInitial(t0, {10.0});
+    REQUIRE(buf.recordIfChanged(t0 + 1e-11, {25.0}));
+    REQUIRE(buf.size() == 2);
+    REQUIRE(buf.valuesAtLagIndex(0)[0] == 10.0);
+    REQUIRE(buf.nextKnotTime(t0) == Catch::Approx(t0 + 1.0));
+    REQUIRE(buf.advanceTo(t0 + 1.0 + 1e-9));
+    REQUIRE(buf.valuesAtLagIndex(0)[0] == 25.0);
 }
 
 TEST_CASE("PendingCompletionQueue enforces min-heap ordering and FIFO tie-breaking", "[delay][support]") {

@@ -68,7 +68,8 @@ bool evaluateConstantNonNegativeDelay(
     const bng::compile::CompiledModel& model,
     const bng::compile::ResolvedExpression& tauExpression,
     double& outValue,
-    std::string& diagnostic);
+    std::string& diagnostic,
+    std::unordered_map<std::string, bng::compile::ResolvedExpression>* outHelperFuncs = nullptr);
 
 // Validate and register a `delay(expr, tau)` call as a delay slot on `system`.
 // If `tau == 0.0`, sets `outIsZeroLag = true` so callers lower `expr` directly.

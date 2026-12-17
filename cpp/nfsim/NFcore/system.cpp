@@ -2053,6 +2053,9 @@ bool System::advanceTimeTables(double tStop)
 				pendingEventValid = true;
 			} else if (nextBreak <= tStop && nextBreak < inf) {
 				current_time = nextBreak;
+				if (hasExpressionDelays_) {
+					advanceDelayHistoryTo(current_time);
+				}
 				recompute_A_tot();
 				continue;
 			} else {
@@ -2063,6 +2066,9 @@ bool System::advanceTimeTables(double tStop)
 		if (pendingEventTime >= nextBreak && nextBreak <= tStop) {
 			current_time = nextBreak;
 			invalidatePendingEvent();
+			if (hasExpressionDelays_) {
+				advanceDelayHistoryTo(current_time);
+			}
 			recompute_A_tot();
 			continue;
 		}
@@ -3731,6 +3737,11 @@ void System::updateSystemWithNewParameters() {
 		energyFunction->updateEnergiesFromSystem(this);
 	}
 
+	// Refresh expression delay slots from updated parameters before functions/reactions evaluate.
+	if (hasExpressionDelays_) {
+		refreshDelaySlotsAtCurrentTime();
+	}
+
 	//Update all global functions
 	for(unsigned int i=0; i<this->globalFunctions.size(); i++) {
 		globalFunctions.at(i)->updateParameters(this);
@@ -3988,16 +3999,6 @@ void System::refreshDelaySlotsAtCurrentTime()
     }
 }
 
-void System::refreshDelaySlotsAtArbitraryTime(double t)
-{
-    if (!hasExpressionDelays_) return;
-    for (std::size_t i = 0; i < delaySlots_.size(); ++i) {
-        const auto& slot = delaySlots_[i];
-        const auto& vals = delayHistory_.valuesAtTime(t - slot.lag);
-        delaySlotValues_[i] = evaluateDelaySlotWithValues(slot, t, vals);
-    }
-}
-
 void System::refreshDelayDependentPropensities()
 {
     if (!hasExpressionDelays_) return;
@@ -4006,7 +4007,9 @@ void System::refreshDelayDependentPropensities()
 
 void System::validateConstantDelaysOnContinuation(const std::map<std::string, double>& newParams) const
 {
-    auto evalWithParams = [&newParams](const bng::compile::ResolvedExpression& expr) -> double {
+    auto evalWithParams = [&newParams](
+        const bng::compile::ResolvedExpression& expr,
+        const std::unordered_map<std::string, bng::compile::ResolvedExpression>& helperFuncs) -> double {
         bng::compile::RateEvaluationContext ctx;
         ctx.resolveParameter = [&newParams](std::size_t, const std::string& pName) -> double {
             auto it = newParams.find(pName);
@@ -4014,6 +4017,13 @@ void System::validateConstantDelaysOnContinuation(const std::map<std::string, do
                 throw std::runtime_error("Missing parameter '" + pName + "' during delay validation");
             }
             return it->second;
+        };
+        ctx.resolveFunction = [&helperFuncs, &ctx](const std::string& fnName, const std::vector<double>&) -> double {
+            auto it = helperFuncs.find(fnName);
+            if (it == helperFuncs.end()) {
+                throw std::runtime_error("Missing helper function '" + fnName + "' during delay validation");
+            }
+            return it->second.evaluate(ctx);
         };
         ctx.resolveIdentifier = [&newParams](const std::string& pName) -> double {
             auto it = newParams.find(pName);
@@ -4027,7 +4037,7 @@ void System::validateConstantDelaysOnContinuation(const std::map<std::string, do
     if (hasExpressionDelays_) {
         for (const auto& slot : delaySlots_) {
             if (slot.lagExpr.kind == bng::compile::ResolvedExpressionKind::Unresolved) continue;
-            const double newLag = evalWithParams(slot.lagExpr);
+            const double newLag = evalWithParams(slot.lagExpr, slot.helperFunctions);
             if (!std::isfinite(newLag) ||
                 std::abs(newLag - slot.lag) > 1e-12 * std::max(1.0, std::abs(slot.lag))) {
                 throw std::runtime_error(
