@@ -118,7 +118,7 @@ TEST_CASE("bng3_interchange bngl_to_export covers all 7 formats and round-trips 
     InterchangeHostClient client;
     const std::string bnglEsc = jsonEscapeRaw(kSimpleDecayBngl);
 
-    for (const char* fmt : {"bngl", "net", "ode", "sbml", "sbml_multi", "sedml", "omex"}) {
+    for (const char* fmt : {"bngl", "bngl_formatted", "net", "ode", "sbml", "sbml_multi", "sedml", "omex"}) {
         const std::string req =
             std::string(R"({"op":"bngl_to_export","bngl_source":)") + bnglEsc +
             R"(,"format":")" + fmt + R"("})";
