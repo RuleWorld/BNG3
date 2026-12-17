@@ -59,12 +59,46 @@ struct BifurcationResult {
     std::string toJSON() const;
 };
 
+struct StiffnessOptions {
+    bool evaluateAtSteadyState = false;
+    double steadyStateEnd = 200.0;
+    double jacobianStep = 1e-6;
+    double conservationTol = 1e-10;
+    double nonzeroEigenTol = 1e-12;
+    std::vector<double> state;
+};
+
+struct StiffnessResult {
+    std::size_t fullDim = 0;
+    std::size_t reducedDim = 0;
+    std::vector<double> evaluatedState;
+    std::vector<std::complex<double>> eigenvalues;
+    double maxAbsRealEigenvalue = 0.0;
+    double minNonzeroAbsRealEigenvalue = 0.0;
+    double stiffnessRatio = 1.0;
+    double maxRateConstant = 0.0;
+    double minNonzeroRateConstant = 0.0;
+    double rateDynamicRange = 1.0;
+    std::string category = "mild";
+    std::string recommendedSolver = "cvode";
+    bool isStiff = false;
+    bool hasFunctionalRates = false;
+    std::vector<std::string> features;
+
+    std::string toJSON() const;
+};
+
 class BifurcationAnalyzer {
 public:
     static BifurcationResult analyze(
         ast::Model& model,
         const engine::GeneratedNetwork& network,
         const BifurcationOptions& options);
+
+    static StiffnessResult analyzeStiffness(
+        const ast::Model& model,
+        const engine::GeneratedNetwork& network,
+        const StiffnessOptions& options = {});
 
     // Generic reduced-ODE bifurcation sweep (useful for exact analytic normal forms & testing)
     using RhsFn = std::function<void(double param, const std::vector<double>& y, std::vector<double>& dydt)>;

@@ -2444,6 +2444,55 @@ std::string findUsedUnsupportedPackage(
     return {};
 }
 
+template <typename ParamMap>
+bool exprOnlyReferencesDeclaredParams(
+    const std::string& expr,
+    const ParamMap& declaredParams) {
+    for (std::size_t i = 0; i < expr.size();) {
+        const unsigned char ch = static_cast<unsigned char>(expr[i]);
+        if (std::isdigit(ch) || ch == '.') {
+            while (i < expr.size() &&
+                   (std::isdigit(static_cast<unsigned char>(expr[i])) || expr[i] == '.')) {
+                ++i;
+            }
+            if (i < expr.size() && (expr[i] == 'e' || expr[i] == 'E')) {
+                ++i;
+                if (i < expr.size() && (expr[i] == '+' || expr[i] == '-')) {
+                    ++i;
+                }
+                while (i < expr.size() && std::isdigit(static_cast<unsigned char>(expr[i]))) {
+                    ++i;
+                }
+            }
+            continue;
+        }
+        if (std::isalpha(ch) || ch == '_') {
+            const std::size_t start = i;
+            while (i < expr.size() &&
+                   (std::isalnum(static_cast<unsigned char>(expr[i])) || expr[i] == '_')) {
+                ++i;
+            }
+            const std::string ident = expr.substr(start, i - start);
+            std::size_t look = i;
+            while (look < expr.size() && std::isspace(static_cast<unsigned char>(expr[look]))) {
+                ++look;
+            }
+            if (look < expr.size() && expr[look] == '(') {
+                continue;
+            }
+            if (ident == "pi" || ident == "e" || ident == "time") {
+                continue;
+            }
+            if (declaredParams.find(ident) == declaredParams.end()) {
+                return false;
+            }
+            continue;
+        }
+        ++i;
+    }
+    return true;
+}
+
 NetReader::ParseResult parseDocument(
     const TiXmlDocument& document, bool atomize, bool rejectUnsupportedFeatures) {
     NetReader::ParseResult result;
@@ -2886,7 +2935,11 @@ NetReader::ParseResult parseDocument(
                     } else {
                         const auto ep = emitId(ia.symbol);
                         result.parameters[ep] = val;
-                        result.parameterExpressions[ep] = expr;
+                        if (exprOnlyReferencesDeclaredParams(expr, result.parameters)) {
+                            result.parameterExpressions[ep] = expr;
+                        } else {
+                            result.parameterExpressions.erase(ep);
+                        }
                         if (rateRuleTargets.count(ia.symbol) == 0 &&
                             eventTargets.count(ia.symbol) == 0) {
                             rawConstantParams[ia.symbol] = val;
@@ -3065,7 +3118,11 @@ NetReader::ParseResult parseDocument(
                 } else if (isParameter) {
                     const auto ep = emitId(ia.symbol);
                     result.parameters[ep] = val;
-                    result.parameterExpressions[ep] = expr;
+                    if (exprOnlyReferencesDeclaredParams(expr, result.parameters)) {
+                        result.parameterExpressions[ep] = expr;
+                    } else {
+                        result.parameterExpressions.erase(ep);
+                    }
                     if (rateRuleTargets.count(ia.symbol) == 0 &&
                         eventTargets.count(ia.symbol) == 0) {
                         rawConstantParams[ia.symbol] = val;

@@ -463,4 +463,182 @@ std::string BifurcationResult::toJSON() const {
     return oss.str();
 }
 
+StiffnessResult BifurcationAnalyzer::analyzeStiffness(
+    const ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    const StiffnessOptions& options) {
+    StiffnessResult res;
+    const std::size_t nS = network.species.size();
+    res.fullDim = nS;
+
+    std::vector<double> yEval(nS, 0.0);
+    if (!options.state.empty()) {
+        if (options.state.size() != nS) {
+            throw std::runtime_error("analyzeStiffness: state length does not match species count");
+        }
+        yEval = options.state;
+    } else {
+        for (std::size_t i = 0; i < nS; ++i) {
+            yEval[i] = network.species.get(i).getAmount();
+        }
+        if (options.evaluateAtSteadyState && nS > 0) {
+            engine::GeneratedNetwork netCopy = network;
+            netCopy.resetSimulationSession();
+            engine::OdeIntegrator ssInteg(model, netCopy);
+            engine::OdeOptions odeOpts;
+            odeOpts.method = "cvode";
+            odeOpts.tStart = 0.0;
+            odeOpts.tEnd = options.steadyStateEnd;
+            odeOpts.nSteps = 100;
+            odeOpts.steadyState = true;
+            odeOpts.steadyStateTol = 1e-8;
+            const auto odeRes = ssInteg.integrate(odeOpts);
+            if (!odeRes.concentrations.empty() && odeRes.concentrations.back().size() == nS) {
+                yEval = odeRes.concentrations.back();
+            }
+        }
+    }
+    res.evaluatedState = yEval;
+
+    engine::OdeIntegrator integ(model, network);
+    const auto& compiledRxns = integ.getCompiledReactions();
+    const auto& fixedSpecies = integ.getFixedSpecies();
+    const std::size_t nR = compiledRxns.size();
+
+    // Rate-constant dynamic range and functional-rate check
+    const auto coeffs = integ.evaluateRateCoefficients(0.0, yEval.data());
+    std::vector<double> nonzeroRates;
+    nonzeroRates.reserve(coeffs.size());
+    for (std::size_t r = 0; r < nR; ++r) {
+        if (compiledRxns[r].isFunctional || compiledRxns[r].isTimeDependent ||
+            compiledRxns[r].isRateRuleChannel) {
+            res.hasFunctionalRates = true;
+        }
+        const double v = (r < coeffs.size()) ? std::abs(coeffs[r]) : 0.0;
+        if (v > 0.0 && std::isfinite(v)) {
+            nonzeroRates.push_back(v);
+        }
+    }
+    if (!nonzeroRates.empty()) {
+        const auto [minIt, maxIt] = std::minmax_element(nonzeroRates.begin(), nonzeroRates.end());
+        res.minNonzeroRateConstant = *minIt;
+        res.maxRateConstant = *maxIt;
+        if (nonzeroRates.size() >= 2 && *minIt > 0.0) {
+            res.rateDynamicRange = *maxIt / *minIt;
+        }
+    }
+
+    // Build reduced Jacobian J_I = P_I * J_full * L on independent dynamic subspace
+    DenseMatrix N(nS, nR, 0.0);
+    for (std::size_t r = 0; r < nR; ++r) {
+        for (const std::size_t ri : compiledRxns[r].reactantIndices) {
+            if (ri < nS) N(ri, r) -= 1.0;
+        }
+        for (const std::size_t pi : compiledRxns[r].productIndices) {
+            if (pi < nS) N(pi, r) += 1.0;
+        }
+    }
+    const ConservedSubspaceResult sub =
+        DenseLinAlg::conservedSubspace(N, fixedSpecies, options.conservationTol);
+    res.reducedDim = sub.reducedDim;
+
+    if (sub.reducedDim > 0) {
+        const auto fullFn = [&](const std::vector<double>& y, std::vector<double>& f) {
+            f.assign(nS, 0.0);
+            integ.derivs(0.0, y.data(), f.data());
+        };
+        const DenseMatrix Jfull = finiteDiffJacobian(fullFn, yEval, options.jacobianStep);
+        DenseMatrix J_I(sub.reducedDim, sub.reducedDim, 0.0);
+        for (std::size_t i = 0; i < sub.reducedDim; ++i) {
+            const std::size_t rowFull = sub.independentIndices[i];
+            for (std::size_t j = 0; j < sub.reducedDim; ++j) {
+                double s = 0.0;
+                for (std::size_t c = 0; c < nS; ++c) {
+                    s += Jfull(rowFull, c) * sub.L(c, j);
+                }
+                J_I(i, j) = s;
+            }
+        }
+        res.eigenvalues = DenseLinAlg::francisQrEigen(J_I);
+
+        double maxAbsReal = 0.0;
+        double minNzAbsReal = std::numeric_limits<double>::infinity();
+        std::size_t nzCount = 0;
+        for (const auto& lam : res.eigenvalues) {
+            const double ar = std::abs(lam.real());
+            if (!std::isfinite(ar)) continue;
+            maxAbsReal = std::max(maxAbsReal, ar);
+            if (ar > options.nonzeroEigenTol) {
+                minNzAbsReal = std::min(minNzAbsReal, ar);
+                ++nzCount;
+            }
+        }
+        res.maxAbsRealEigenvalue = maxAbsReal;
+        if (nzCount > 0 && std::isfinite(minNzAbsReal)) {
+            res.minNonzeroAbsRealEigenvalue = minNzAbsReal;
+            res.stiffnessRatio = (nzCount >= 2 && minNzAbsReal > 0.0)
+                ? (maxAbsReal / minNzAbsReal)
+                : 1.0;
+        }
+    }
+
+    const double effectiveRatio = std::max(res.stiffnessRatio, res.rateDynamicRange);
+    if (effectiveRatio < 1e3) {
+        res.category = "mild";
+    } else if (effectiveRatio < 1e6) {
+        res.category = "moderate";
+        res.features.push_back("moderate_stiffness");
+    } else if (effectiveRatio < 1e9) {
+        res.category = "severe";
+        res.features.push_back("severe_stiffness");
+    } else {
+        res.category = "extreme";
+        res.features.push_back("extreme_stiffness");
+    }
+    res.isStiff = (res.category != "mild");
+    if (nonzeroRates.size() < 2 && res.reducedDim < 2) {
+        res.features.push_back("single_mode");
+    }
+    if (res.hasFunctionalRates) {
+        res.features.push_back("functional_rates");
+    }
+    if (nS > 100) {
+        res.features.push_back("large_system");
+    }
+    res.recommendedSolver = "cvode";
+    return res;
+}
+
+std::string StiffnessResult::toJSON() const {
+    std::ostringstream oss;
+    oss << "{\n";
+    oss << "  \"fullDim\": " << fullDim << ",\n";
+    oss << "  \"reducedDim\": " << reducedDim << ",\n";
+    oss << "  \"stiffnessRatio\": " << io::formatJsonDouble(stiffnessRatio) << ",\n";
+    oss << "  \"maxAbsRealEigenvalue\": " << io::formatJsonDouble(maxAbsRealEigenvalue) << ",\n";
+    oss << "  \"minNonzeroAbsRealEigenvalue\": " << io::formatJsonDouble(minNonzeroAbsRealEigenvalue) << ",\n";
+    oss << "  \"rateDynamicRange\": " << io::formatJsonDouble(rateDynamicRange) << ",\n";
+    oss << "  \"maxRateConstant\": " << io::formatJsonDouble(maxRateConstant) << ",\n";
+    oss << "  \"minNonzeroRateConstant\": " << io::formatJsonDouble(minNonzeroRateConstant) << ",\n";
+    oss << "  \"category\": \"" << io::escapeJsonString(category) << "\",\n";
+    oss << "  \"recommendedSolver\": \"" << io::escapeJsonString(recommendedSolver) << "\",\n";
+    oss << "  \"isStiff\": " << (isStiff ? "true" : "false") << ",\n";
+    oss << "  \"hasFunctionalRates\": " << (hasFunctionalRates ? "true" : "false") << ",\n";
+    oss << "  \"features\": [";
+    for (std::size_t i = 0; i < features.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << "\"" << io::escapeJsonString(features[i]) << "\"";
+    }
+    oss << "],\n";
+    oss << "  \"eigenvalues\": [";
+    for (std::size_t i = 0; i < eigenvalues.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << "{\"real\": " << io::formatJsonDouble(eigenvalues[i].real())
+            << ", \"imag\": " << io::formatJsonDouble(eigenvalues[i].imag()) << "}";
+    }
+    oss << "]\n";
+    oss << "}\n";
+    return oss.str();
+}
+
 } // namespace bng::analysis
