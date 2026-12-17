@@ -1195,4 +1195,401 @@ std::string BnglWriter::writeProtocol(const ast::Model& model) {
     return bngl.str();
 }
 
+namespace {
+
+std::string trimLeft(std::string_view s) {
+    std::size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return std::string(s.substr(i));
+}
+
+std::string trimRight(std::string_view s) {
+    std::size_t n = s.size();
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) --n;
+    return std::string(s.substr(0, n));
+}
+
+std::string trimBoth(std::string_view s) {
+    return trimRight(trimLeft(s));
+}
+
+std::string toLowerAscii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+std::pair<std::string, std::string> splitCodeAndComment(const std::string& line) {
+    bool inSingle = false;
+    bool inDouble = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (c == '\'' && !inDouble) {
+            inSingle = !inSingle;
+        } else if (c == '"' && !inSingle) {
+            inDouble = !inDouble;
+        } else if (c == '#' && !inSingle && !inDouble) {
+            return {trimRight(line.substr(0, i)), trimRight(line.substr(i))};
+        }
+    }
+    return {trimRight(line), std::string()};
+}
+
+std::vector<std::string> splitTopLevelTokens(const std::string& code) {
+    std::vector<std::string> tokens;
+    std::string cur;
+    bool inSingle = false;
+    bool inDouble = false;
+    int parenDepth = 0;
+    int bracketDepth = 0;
+    int braceDepth = 0;
+
+    for (std::size_t i = 0; i < code.size(); ++i) {
+        const char c = code[i];
+        if (c == '\'' && !inDouble) {
+            inSingle = !inSingle;
+            cur.push_back(c);
+        } else if (c == '"' && !inSingle) {
+            inDouble = !inDouble;
+            cur.push_back(c);
+        } else if (!inSingle && !inDouble) {
+            if (c == '(') { ++parenDepth; cur.push_back(c); }
+            else if (c == ')') { if (parenDepth > 0) --parenDepth; cur.push_back(c); }
+            else if (c == '[') { ++bracketDepth; cur.push_back(c); }
+            else if (c == ']') { if (bracketDepth > 0) --bracketDepth; cur.push_back(c); }
+            else if (c == '{') { ++braceDepth; cur.push_back(c); }
+            else if (c == '}') { if (braceDepth > 0) --braceDepth; cur.push_back(c); }
+            else if ((c == ' ' || c == '\t') && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0) {
+                if (!cur.empty()) {
+                    tokens.push_back(std::move(cur));
+                    cur.clear();
+                }
+            } else {
+                cur.push_back(c);
+            }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) {
+        tokens.push_back(std::move(cur));
+    }
+    return tokens;
+}
+
+std::string joinTokens(const std::vector<std::string>& toks, std::size_t from, std::size_t to) {
+    std::string out;
+    for (std::size_t i = from; i < to && i < toks.size(); ++i) {
+        if (i > from) out.push_back(' ');
+        out += toks[i];
+    }
+    return out;
+}
+
+bool isAllDigits(const std::string& s) {
+    if (s.empty()) return false;
+    for (const char c : s) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    }
+    return true;
+}
+
+struct AlignedRow {
+    std::vector<std::string> cols;
+    std::string comment;
+};
+
+void flushAlignedBlock(
+    std::vector<AlignedRow>& block,
+    const std::string& indent,
+    bool alignColumns,
+    std::vector<std::string>& outLines) {
+    if (block.empty()) return;
+
+    std::size_t maxCols = 0;
+    for (const auto& r : block) {
+        maxCols = std::max(maxCols, r.cols.size());
+    }
+
+    std::vector<std::size_t> colWidths(maxCols, 0);
+    if (alignColumns) {
+        for (const auto& r : block) {
+            for (std::size_t c = 0; c + 1 < r.cols.size(); ++c) {
+                colWidths[c] = std::max(colWidths[c], r.cols[c].size());
+            }
+        }
+    }
+
+    std::vector<std::string> codeLines;
+    codeLines.reserve(block.size());
+    std::size_t maxCodeWidth = 0;
+    bool anyComment = false;
+
+    for (const auto& r : block) {
+        std::string line = indent;
+        for (std::size_t c = 0; c < r.cols.size(); ++c) {
+            if (c > 0) {
+                if (alignColumns) {
+                    const std::size_t pad = (colWidths[c - 1] >= r.cols[c - 1].size())
+                        ? (colWidths[c - 1] - r.cols[c - 1].size() + 2)
+                        : 2;
+                    line.append(pad, ' ');
+                } else {
+                    line.push_back(' ');
+                }
+            }
+            line += r.cols[c];
+        }
+        if (!r.comment.empty()) {
+            anyComment = true;
+            maxCodeWidth = std::max(maxCodeWidth, line.size());
+        }
+        codeLines.push_back(std::move(line));
+    }
+
+    for (std::size_t i = 0; i < block.size(); ++i) {
+        std::string line = std::move(codeLines[i]);
+        if (!block[i].comment.empty()) {
+            if (alignColumns && anyComment && maxCodeWidth >= line.size()) {
+                line.append(maxCodeWidth - line.size() + 2, ' ');
+            } else {
+                line += "  ";
+            }
+            line += block[i].comment;
+        }
+        outLines.push_back(trimRight(line));
+    }
+    block.clear();
+}
+
+std::vector<std::string> splitSectionColumns(
+    const std::string& section,
+    const std::vector<std::string>& toks) {
+    if (toks.empty()) return {};
+
+    if (section == "parameters" || section == "seed species" || section == "species") {
+        if (toks.size() >= 3 && isAllDigits(toks[0])) {
+            return {toks[0], toks[1], joinTokens(toks, 2, toks.size())};
+        }
+        if (toks.size() >= 2) {
+            return {toks[0], joinTokens(toks, 1, toks.size())};
+        }
+        return {toks[0]};
+    }
+
+    if (section == "compartments") {
+        if (toks.size() >= 4) {
+            return {toks[0], toks[1], toks[2], joinTokens(toks, 3, toks.size())};
+        }
+        return toks;
+    }
+
+    if (section == "observables") {
+        if (toks.size() >= 3) {
+            return {toks[0], toks[1], joinTokens(toks, 2, toks.size())};
+        }
+        return toks;
+    }
+
+    if (section == "reaction rules") {
+        std::size_t startIdx = 0;
+        std::string label;
+        if (toks.size() >= 2 && !toks[0].empty() && toks[0].back() == ':') {
+            label = toks[0];
+            startIdx = 1;
+        }
+        std::size_t arrowIdx = toks.size();
+        for (std::size_t i = startIdx; i < toks.size(); ++i) {
+            if (toks[i] == "->" || toks[i] == "<->" || toks[i] == "<-") {
+                arrowIdx = i;
+                break;
+            }
+        }
+        if (arrowIdx < toks.size()) {
+            const std::string lhs = joinTokens(toks, startIdx, arrowIdx);
+            const std::string arrow = toks[arrowIdx];
+            const std::string rhs = joinTokens(toks, arrowIdx + 1, toks.size());
+            if (!label.empty()) {
+                return {label, lhs, arrow, rhs};
+            }
+            return {lhs, arrow, rhs};
+        }
+        return {joinTokens(toks, 0, toks.size())};
+    }
+
+    return {joinTokens(toks, 0, toks.size())};
+}
+
+} // namespace
+
+std::string BnglWriter::formatSource(const std::string& bnglSource) {
+    return formatSource(bnglSource, FormatOptions{});
+}
+
+std::string BnglWriter::formatSource(
+    const std::string& bnglSource,
+    const FormatOptions& options) {
+    // Normalize line endings (\r\n and \r -> \n)
+    std::vector<std::string> rawLines;
+    {
+        std::string cur;
+        for (std::size_t i = 0; i < bnglSource.size(); ++i) {
+            const char c = bnglSource[i];
+            if (c == '\r') {
+                rawLines.push_back(std::move(cur));
+                cur.clear();
+                if (i + 1 < bnglSource.size() && bnglSource[i + 1] == '\n') {
+                    ++i;
+                }
+            } else if (c == '\n') {
+                rawLines.push_back(std::move(cur));
+                cur.clear();
+            } else {
+                cur.push_back(c);
+            }
+        }
+        if (!cur.empty() || (!bnglSource.empty() && bnglSource.back() == '\n')) {
+            rawLines.push_back(std::move(cur));
+        }
+    }
+
+    const std::string unitIndent(options.indentSize, ' ');
+    std::vector<std::string> outLines;
+    std::vector<AlignedRow> pendingBlock;
+
+    std::string currentSection;
+    bool inModel = false;
+    bool inContinuation = false;
+
+    auto activeIndent = [&]() -> std::string {
+        if (!currentSection.empty()) {
+            return unitIndent;
+        }
+        return std::string();
+    };
+
+    for (const auto& rawLine : rawLines) {
+        auto [rawCode, comment] = splitCodeAndComment(rawLine);
+        if (!options.preserveComments) {
+            comment.clear();
+        }
+        const std::string trimmedCode = trimBoth(rawCode);
+
+        // Pure blank line
+        if (trimmedCode.empty() && comment.empty()) {
+            flushAlignedBlock(pendingBlock, activeIndent(), options.alignColumns, outLines);
+            inContinuation = false;
+            if (!outLines.empty()) {
+                if (!options.collapseBlankLines || !outLines.back().empty()) {
+                    outLines.push_back("");
+                }
+            }
+            continue;
+        }
+
+        // Pure comment line
+        if (trimmedCode.empty()) {
+            flushAlignedBlock(pendingBlock, activeIndent(), options.alignColumns, outLines);
+            outLines.push_back(activeIndent() + comment);
+            continue;
+        }
+
+        const bool endsWithContinuation = !trimmedCode.empty() && trimmedCode.back() == '\\';
+
+        // Check for begin/end directives when not in a line continuation
+        if (!inContinuation) {
+            const auto toks = splitTopLevelTokens(trimmedCode);
+            if (toks.size() >= 2) {
+                const std::string kw = toLowerAscii(toks[0]);
+                const std::string blockName = toLowerAscii(joinTokens(toks, 1, toks.size()));
+                if (kw == "begin") {
+                    flushAlignedBlock(pendingBlock, activeIndent(), options.alignColumns, outLines);
+                    if (blockName == "model") {
+                        inModel = true;
+                        currentSection.clear();
+                    } else {
+                        currentSection = blockName;
+                    }
+                    std::string header = "begin " + joinTokens(toks, 1, toks.size());
+                    if (!comment.empty()) {
+                        header += "  " + comment;
+                    }
+                    outLines.push_back(header);
+                    continue;
+                }
+                if (kw == "end") {
+                    flushAlignedBlock(pendingBlock, activeIndent(), options.alignColumns, outLines);
+                    if (blockName == "model") {
+                        inModel = false;
+                        currentSection.clear();
+                    } else {
+                        currentSection.clear();
+                    }
+                    std::string footer = "end " + joinTokens(toks, 1, toks.size());
+                    if (!comment.empty()) {
+                        footer += "  " + comment;
+                    }
+                    outLines.push_back(footer);
+                    continue;
+                }
+            }
+        }
+
+        // Handle line continuation lines verbatim (normalized indentation only)
+        if (inContinuation || endsWithContinuation) {
+            flushAlignedBlock(pendingBlock, activeIndent(), options.alignColumns, outLines);
+            std::string ind = activeIndent();
+            if (inContinuation) {
+                ind += unitIndent;
+            }
+            std::string line = ind + trimmedCode;
+            if (!comment.empty()) {
+                line += "  " + comment;
+            }
+            outLines.push_back(trimRight(line));
+            inContinuation = endsWithContinuation;
+            continue;
+        }
+
+        // Top-level action or statement outside any inner section
+        if (currentSection.empty()) {
+            flushAlignedBlock(pendingBlock, activeIndent(), options.alignColumns, outLines);
+            std::string line = (inModel ? unitIndent : std::string()) + trimmedCode;
+            if (!comment.empty()) {
+                line += "  " + comment;
+            }
+            outLines.push_back(trimRight(line));
+            continue;
+        }
+
+        // Section entry: queue for optional column alignment
+        const auto toks = splitTopLevelTokens(trimmedCode);
+        AlignedRow row;
+        row.cols = splitSectionColumns(currentSection, toks);
+        row.comment = comment;
+        pendingBlock.push_back(std::move(row));
+    }
+
+    flushAlignedBlock(pendingBlock, activeIndent(), options.alignColumns, outLines);
+
+    // Strip leading/trailing blank lines
+    while (!outLines.empty() && outLines.front().empty()) {
+        outLines.erase(outLines.begin());
+    }
+    while (!outLines.empty() && outLines.back().empty()) {
+        outLines.pop_back();
+    }
+    if (outLines.empty()) {
+        return std::string();
+    }
+
+    std::ostringstream out;
+    for (const auto& l : outLines) {
+        out << l << '\n';
+    }
+    return out.str();
+}
+
 } // namespace bng::io

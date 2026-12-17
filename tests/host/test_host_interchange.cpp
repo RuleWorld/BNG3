@@ -118,7 +118,7 @@ TEST_CASE("bng3_interchange bngl_to_export covers all 7 formats and round-trips 
     InterchangeHostClient client;
     const std::string bnglEsc = jsonEscapeRaw(kSimpleDecayBngl);
 
-    for (const char* fmt : {"bngl", "net", "ode", "sbml", "sbml_multi", "sedml", "omex"}) {
+    for (const char* fmt : {"bngl", "bngl_formatted", "net", "ode", "sbml", "sbml_multi", "sedml", "omex"}) {
         const std::string req =
             std::string(R"({"op":"bngl_to_export","bngl_source":)") + bnglEsc +
             R"(,"format":")" + fmt + R"("})";
@@ -191,6 +191,18 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"network_metrics","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"numNodes\"") != std::string::npos);
+        REQUIRE(r.json.find("\"centralityComputed\"") != std::string::npos);
+        REQUIRE(r.json.find("\"betweenness\"") != std::string::npos);
+        REQUIRE(r.json.find("\"closeness\"") != std::string::npos);
+        REQUIRE(r.json.find("\"pagerank\"") != std::string::npos);
+        REQUIRE(r.json.find("\"localClustering\"") != std::string::npos);
+        REQUIRE(r.json.find("\"communityIds\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            R"({"op":"analyze","analysis":"bpsl","options":{"spec":"monotone_decreasing A\nbounds A 0 100\n","time":[0,1,2,3],"observables":{"A":[100,60,30,10]}}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"allSatisfied\": true") != std::string::npos);
     }
     {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"sobol_bngl","bngl_source":)") + bnglEsc + R"(,"options":{"parameter_names":["k1"],"lower_bounds":[0.1],"upper_bounds":[0.5],"observable_name":"A_obs","eval_time":2.0,"base_samples":16,"seed":42}})");
