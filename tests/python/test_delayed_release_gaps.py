@@ -132,7 +132,9 @@ end model
 
     # Constant delay(x, tau) rate-expression models now execute in NFnext/NFcore;
     # state-dependent delay durations still fail closed.
-    nf_expr = _delay_call_model().simulate(method="nfnext", t_end=1.0, n_steps=2, seed=1)
+    nf_expr = _delay_call_model().simulate(
+        method="nfnext", t_end=1.0, n_steps=2, seed=1
+    )
     assert len(nf_expr.time) == 3
 
 

@@ -1501,5 +1501,121 @@ def test_adversarial_nf_alias_matches_nfnext_identically() -> None:
     r_nfnext = _load(EXPR_DELAY_LINEAR).simulate(
         method="nfnext", t_end=2.0, n_steps=4, seed=42
     )
-    np.testing.assert_array_equal(r_nf.observables["A_obs"], r_nfnext.observables["A_obs"])
-    np.testing.assert_array_equal(r_nf.observables["B_obs"], r_nfnext.observables["B_obs"])
+    np.testing.assert_array_equal(
+        r_nf.observables["A_obs"], r_nfnext.observables["A_obs"]
+    )
+    np.testing.assert_array_equal(
+        r_nf.observables["B_obs"], r_nfnext.observables["B_obs"]
+    )
+
+
+@pytest.mark.parametrize("method", BACKENDS)
+def test_continuation_rejects_tau_changed_to_zero(method: str) -> None:
+    """Changing tau from >0 to 0 on continue_simulation=True must fail closed."""
+    bngl = """
+begin model
+begin parameters
+  k 20.0
+  tau 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10
+  B() 0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() -> B() k delay=tau
+end reaction rules
+end model
+"""
+    m = _load(bngl)
+    m.simulate(method=method, t_end=0.2, n_steps=2, seed=501)
+    m.set_parameter("tau", 0.0)
+    with pytest.raises(RuntimeError):
+        m.simulate(
+            method=method,
+            t_start=0.2,
+            t_end=1.0,
+            n_steps=2,
+            seed=502,
+            continue_simulation=True,
+        )
+
+
+@pytest.mark.parametrize("method", BACKENDS)
+def test_delayed_complex_transport_moves_bound_bystander(method: str) -> None:
+    """Delayed MoveConnected transport moves bound bystanders into the target compartment."""
+    bngl = """
+begin model
+begin parameters
+  k 100.0
+  tau 0.3
+end parameters
+begin compartments
+  C1 3 1.0
+  C2 3 1.0
+end compartments
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  @C1:A(b!1).B(a!1) 10
+end seed species
+begin observables
+  Molecules B_C1 @C1:B()
+  Molecules B_C2 @C2:B()
+end observables
+begin reaction rules
+  @C1:A() -> @C2:A() k MoveConnected delay=tau
+end reaction rules
+end model
+"""
+    res = _load(bngl).simulate(method=method, t_end=1.5, n_steps=5, seed=601)
+    assert res.observables["B_C1"][-1] == 0.0
+    assert res.observables["B_C2"][-1] == 10.0
+
+
+@pytest.mark.parametrize("method", BACKENDS)
+def test_expression_delay_tracks_population_rule_updates(method: str) -> None:
+    """delay(PopObs, tau) observes state changes produced by hybrid population rules."""
+    bngl = """
+begin model
+begin parameters
+  k_deg 50.0
+  k_prod 40.0
+  tau 0.4
+end parameters
+begin molecule types
+  A()
+  B()
+  population P()
+end molecule types
+begin seed species
+  A() 0
+  B() 0
+  P() 20
+end seed species
+begin observables
+  Molecules P_obs P()
+  Molecules B_obs B()
+end observables
+begin population maps
+  A() -> P() lumping_A
+end population maps
+begin reaction rules
+  P() -> 0 k_deg
+  0 -> B() k_prod * delay(if(P_obs < 1, 1, 0), tau)
+end reaction rules
+end model
+"""
+    res = _load(bngl).simulate(method=method, t_end=2.0, n_steps=4, seed=701)
+    assert res.observables["P_obs"][-1] == 0.0
+    assert res.observables["B_obs"][-1] > 0.0

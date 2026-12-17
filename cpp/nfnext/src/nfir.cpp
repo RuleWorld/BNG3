@@ -125,6 +125,20 @@ std::uint64_t ModelIR::fingerprint() const noexcept {
         mix(h, doubleBits(p.rate));
         mixPattern(h, p.pattern);
     }
+    // Include expression delay slots and delayed rule metadata in fingerprint
+    mix(h, static_cast<std::uint64_t>(delay_slots.size()));
+    for (const auto& slot : delay_slots) {
+        mix(h, slot.slot);
+        mix(h, doubleBits(slot.lag));
+        mixString(h, slot.expression);
+        mix(h, static_cast<std::uint64_t>(slot.observable_ids.size()));
+        for (const auto oid : slot.observable_ids) mix(h, oid);
+    }
+    mix(h, static_cast<std::uint64_t>(expanded_rules.size()));
+    for (const auto& r : expanded_rules) {
+        mix(h, doubleBits(r.delay_duration));
+        mix(h, r.non_consuming_delay ? 1ULL : 0ULL);
+    }
     return h;
 }
 

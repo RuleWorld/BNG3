@@ -42,10 +42,8 @@ using BngMutationKind = bng::compile::MutationKind;
 
 using BondEndpoint = std::tuple<std::size_t, std::size_t, std::size_t>;
 
-// Delayed semantics are owned by the native DDE method-of-steps / delayed-SSA
-// engines.  NFnext lowering does not carry a pending-completion queue, so a
-// delayed rule lowered here would silently execute as an immediate reaction.
-// Fail closed on any delay call so the runner never reports a wrong trajectory.
+// Helper to check whether a resolved expression tree contains any delay() call.
+// Used to reject nested delay(delay(...), ...) and delay() inside delay durations.
 bool resolvedExpressionUsesDelay(const bng::compile::ResolvedExpression& expression) {
     if (expression.kind == bng::compile::ResolvedExpressionKind::BuiltinCall &&
         expression.builtin == bng::compile::BuiltinFunction::Delay) {
@@ -2770,6 +2768,29 @@ void addDirection(const bng::compile::CompiledRule& rule,
                 }
                 lowered.non_consuming_delay = true;
             }
+            bool involvesPopulation = false;
+            for (const auto& node : lowered.pattern.nodes) {
+                if (node.molecule_type < result.model.molecule_types.size() &&
+                    result.model.molecule_types[node.molecule_type].is_population) {
+                    involvesPopulation = true;
+                    break;
+                }
+            }
+            if (!involvesPopulation) {
+                for (const auto& action : lowered.actions) {
+                    if (action.kind == ActionKind::Create &&
+                        action.molecule_type < result.model.molecule_types.size() &&
+                        result.model.molecule_types[action.molecule_type].is_population) {
+                        involvesPopulation = true;
+                        break;
+                    }
+                }
+            }
+            if (involvesPopulation) {
+                issue(result, BngLoweringSeverity::Error, entity,
+                      "NFnext does not support delayed reactions (delay=tau) involving population species");
+                return;
+            }
             lowered.delay_duration = *delayVal;
         }
     }
@@ -5108,7 +5129,12 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             compiledDelaySlots.push_back(std::move(compiledSlot));
         }
     }
-    if (continuation && hasDelays) {
+    const bool continuationHadDelays = continuation && (
+        !continuation->delay_lags.empty() ||
+        !continuation->pending_completions.empty() ||
+        std::any_of(continuation->rule_delays.begin(), continuation->rule_delays.end(),
+                    [](double d) { return d > 0.0; }));
+    if (continuation && (hasDelays || continuationHadDelays)) {
         if (continuation->delay_lags.size() != currentDelayLags.size() ||
             continuation->rule_delays.size() != currentRuleDelays.size()) {
             refuse("Continuation requires delays to remain constant across legs");
@@ -7622,6 +7648,18 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         if (!comp.match_site_maps.empty()) {
             match_embedding.setSiteMaps(comp.match_site_maps);
         }
+        std::vector<std::pair<ParticleId, CompartmentId>> beforeComps;
+        std::set<ParticleId> explicitParticles;
+        const bool needsTransport = !crule.surface_transports.empty() ||
+            crule.move_connected || crule.species_level_transport;
+        if (needsTransport) {
+            beforeComps.reserve(comp.match_node_to_particle.size());
+            for (std::size_t node = 0; node < comp.match_node_to_particle.size(); ++node) {
+                const auto p = recreated[comp.match_node_to_particle[node]];
+                beforeComps.emplace_back(p, state.compartment(p));
+                explicitParticles.insert(p);
+            }
+        }
         const auto txResult = applyTransformation(
             compiled_transformations[comp.rule_index], match_embedding, state);
         for (const auto& [cid, cidComp] : comp.inherited_compartments) {
@@ -7634,6 +7672,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 const auto p = recreated[comp.match_node_to_particle[action.target_node]];
                 if (state.alive(p)) state.setCompartment(p, static_cast<CompartmentId>(action.value));
             }
+        }
+        if (needsTransport) {
+            applySurfaceAndConnectedTransport(crule, match_embedding, beforeComps, explicitParticles);
         }
         enforceConstantSeeds();
         if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
@@ -9641,6 +9682,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                         for (const auto pid : seqPids) {
                             if (state.alive(pid)) state.destroy(pid);
                         }
+                        enforceConstantSeeds();
                     }
                     const double absNow = request.start_time + elapsed;
                     pendingCompletions.push(absNow + rule.delay_duration, std::move(comp));
@@ -9731,6 +9773,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 restoreRetainedPopulations(rule);
                 enforceConstantSeeds();
                 if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                if (hasExpressionDelays) {
+                    recordDelayHistory(request.start_time + elapsed);
+                }
                 ++output.event_count;
                 pending = false;
                 continue;
@@ -9940,6 +9985,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 restoreRetainedPopulations(rule);
                 enforceConstantSeeds();
                 if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                if (hasExpressionDelays) {
+                    recordDelayHistory(request.start_time + elapsed);
+                }
                 ++output.event_count;
                 pending = false;
                 continue;
@@ -10142,6 +10190,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
 
                 enforceConstantSeeds();
                 if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                if (hasExpressionDelays) {
+                    recordDelayHistory(request.start_time + elapsed);
+                }
                 ++output.event_count;
                 pending = false;
                 continue;
