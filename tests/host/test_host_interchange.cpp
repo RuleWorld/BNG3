@@ -205,6 +205,11 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(r.json.find("\"allSatisfied\": true") != std::string::npos);
     }
     {
+        auto r = client.call(std::string(R"({"op":"analyze","analysis":"qssa_reduction","bngl_source":)") + bnglEsc + "}");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"accepted\"") != std::string::npos);
+    }
+    {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"lna","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"variances\"") != std::string::npos);
