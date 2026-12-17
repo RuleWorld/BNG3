@@ -1,7 +1,9 @@
 #include "engine/ObservableProjection.hpp"
 
 #include "core/PatternMatching.hpp"
+#include "engine/NetworkGenerator.hpp"
 
+#include <cmath>
 #include <stdexcept>
 
 namespace bng::engine {
@@ -64,15 +66,22 @@ ObservableProjection::ObservableProjection(const compile::CompiledModel& model)
 
     observables_.reserve(model.observables().size());
     for (const auto& source : model.observables()) {
+        Observable observable;
+        observable.name = source.name;
+        observable.type = source.type;
+        observable.kind = source.kind;
+        observable.indexedSpeciesWeights = source.indexedSpeciesWeights;
+        if (observable.indexedSpeciesWeights.has_value()) {
+            observables_.push_back(std::move(observable));
+            continue;
+        }
+
         if (source.kind != compile::ObservableKind::Molecules &&
             source.kind != compile::ObservableKind::Species) {
             throw std::runtime_error("unsupported observable type '" + source.type +
                                      "' for observable '" + source.name + "'");
         }
 
-        Observable observable;
-        observable.name = source.name;
-        observable.kind = source.kind;
         observable.terms.reserve(source.terms.size());
         for (const auto& term : source.terms) {
             // BNG2 treats a relation on a Molecules term as an inert
@@ -122,6 +131,11 @@ int ObservableProjection::weight(std::size_t observableIndex,
                                  const BNGcore::PatternGraph& species,
                                  std::string_view speciesCompartment) const {
     const auto& observable = observables_.at(observableIndex);
+    if (observable.indexedSpeciesWeights.has_value()) {
+        throw std::runtime_error(
+            "cannot compute structural weight for indexed observable '" +
+            observable.name + "' without species index");
+    }
     const bool speciesIsPopulation =
         observable.kind == compile::ObservableKind::Species &&
         containsPopulationMolecule(species, populationTypeNames_);
@@ -194,6 +208,44 @@ std::vector<int> ObservableProjection::weights(
     for (std::size_t i = 0; i < observables_.size(); ++i)
         result.push_back(weight(i, species, speciesCompartment));
     return result;
+}
+
+std::vector<ObservableProjection::Group> ObservableProjection::project(
+    const GeneratedNetwork& network) const {
+    std::vector<Group> groups;
+    groups.reserve(observables_.size());
+    for (std::size_t observableIndex = 0; observableIndex < observables_.size(); ++observableIndex) {
+        const auto& obs = observables_[observableIndex];
+        Group group;
+        group.name = obs.name;
+        group.type = obs.type;
+
+        if (obs.indexedSpeciesWeights.has_value()) {
+            for (const auto& [speciesIndex, rawWeight] : *obs.indexedSpeciesWeights) {
+                if (speciesIndex < network.species.size() && rawWeight > 0.0) {
+                    const auto w = static_cast<std::size_t>(std::llround(rawWeight));
+                    if (w > 0) {
+                        group.entries.emplace_back(speciesIndex, w);
+                    }
+                }
+            }
+            groups.push_back(std::move(group));
+            continue;
+        }
+
+        for (std::size_t speciesIndex = 0; speciesIndex < network.species.size(); ++speciesIndex) {
+            const auto& species = network.species.get(speciesIndex);
+            const int w = weight(
+                observableIndex,
+                species.getSpeciesGraph().getGraph(),
+                species.getCompartment());
+            if (w > 0) {
+                group.entries.emplace_back(speciesIndex, static_cast<std::size_t>(w));
+            }
+        }
+        groups.push_back(std::move(group));
+    }
+    return groups;
 }
 
 } // namespace bng::engine

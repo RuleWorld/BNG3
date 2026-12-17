@@ -1,10 +1,12 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "ast/RxnList.hpp"
 #include "ast/SpeciesList.hpp"
@@ -27,6 +29,22 @@ struct GeneratedNetwork {
     bool generationPrunedSpecies = false;
     // Exact species index in `species` for each model seed species (in seed order).
     std::vector<std::size_t> seedSpeciesIndices;
+
+    struct StoichiometryEntry {
+        std::size_t speciesIndex = 0;
+        std::vector<std::pair<std::size_t, int>> rxnCoeffs; // (rxnIndex, coefficient)
+    };
+
+    struct DelayedStoichiometry {
+        // immediate[speciesIndex][rxnIndex] = net coefficient at current time t
+        std::vector<std::map<std::size_t, int>> immediate;
+        // delayed[speciesIndex][lagSlot][rxnIndex] = net coefficient at t - lag
+        std::vector<std::vector<std::map<std::size_t, int>>> delayed;
+    };
+
+    std::vector<StoichiometryEntry> computeStoichiometry() const;
+    DelayedStoichiometry computeDelayedStoichiometry(
+        const std::vector<int>& rxnLagIdx, std::size_t nLags) const;
 
     // A network carries one continuation trajectory shared by its integrators.
     // Keep the lock shared when a GeneratedNetwork is copied so session

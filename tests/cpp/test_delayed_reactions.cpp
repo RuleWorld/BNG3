@@ -1225,3 +1225,122 @@ end model
         CHECK(res.timePoints.back() == Catch::Approx(1.0));
     }
 }
+
+TEST_CASE("GeneratedNetwork::computeStoichiometry and computeDelayedStoichiometry",
+          "[stoichiometry][delay]") {
+    auto seedModel = parser::parseModel(R"(
+begin model
+begin molecule types
+  A()
+  B()
+  C()
+  G()
+  M()
+  Cat()
+  CatNC()
+  Unused()
+end molecule types
+begin seed species
+  A() 1
+  B() 1
+  C() 1
+  G() 1
+  M() 1
+  Cat() 1
+  CatNC() 1
+  Unused() 1
+end seed species
+end model
+)");
+    REQUIRE(seedModel != nullptr);
+    engine::NetworkGenerator generator(*seedModel);
+    const auto baseNet = generator.generateNative();
+    REQUIRE(baseNet.species.size() == 8);
+
+    const std::size_t idxA = speciesIndex(baseNet, "A");
+    const std::size_t idxB = speciesIndex(baseNet, "B");
+    const std::size_t idxC = speciesIndex(baseNet, "C");
+    const std::size_t idxG = speciesIndex(baseNet, "G");
+    const std::size_t idxM = speciesIndex(baseNet, "M");
+    const std::size_t idxCat = speciesIndex(baseNet, "Cat");
+    const std::size_t idxCatNC = speciesIndex(baseNet, "CatNC");
+
+    // 1) computeStoichiometry(): dimerization, multi-reaction net stoich, catalyst cancellation,
+    //    empty reaction, unused species omitted, and out-of-range check.
+    {
+        auto net = generator.generateNative();
+        // rxn 0: A + A -> B  (-2 A, +1 B)
+        REQUIRE(net.reactions.add(ast::Rxn("r0", {idxA, idxA}, {idxB}, "k0")));
+        // rxn 1: B + Cat -> C + C + Cat  (-1 B, +2 C, Cat cancels to 0)
+        REQUIRE(net.reactions.add(ast::Rxn("r1", {idxB, idxCat}, {idxC, idxC, idxCat}, "k1")));
+        // rxn 2: 0 -> 0  (empty reaction -> no entries)
+        REQUIRE(net.reactions.add(ast::Rxn("r2", {}, {}, "k2")));
+
+        const auto stoich = net.computeStoichiometry();
+        REQUIRE(stoich.size() == 3);
+        CHECK(stoich[0].speciesIndex == idxA);
+        CHECK(stoich[0].rxnCoeffs == std::vector<std::pair<std::size_t, int>>{{0, -2}});
+        CHECK(stoich[1].speciesIndex == idxB);
+        CHECK(stoich[1].rxnCoeffs == std::vector<std::pair<std::size_t, int>>{{0, 1}, {1, -1}});
+        CHECK(stoich[2].speciesIndex == idxC);
+        CHECK(stoich[2].rxnCoeffs == std::vector<std::pair<std::size_t, int>>{{1, 2}});
+
+        auto badReactant = generator.generateNative();
+        REQUIRE(badReactant.reactions.add(ast::Rxn("bad_r", {99}, {idxA}, "k")));
+        CHECK_THROWS_AS(badReactant.computeStoichiometry(), std::out_of_range);
+
+        auto badProduct = generator.generateNative();
+        REQUIRE(badProduct.reactions.add(ast::Rxn("bad_p", {idxA}, {99}, "k")));
+        CHECK_THROWS_AS(badProduct.computeStoichiometry(), std::out_of_range);
+    }
+
+    // 2) computeDelayedStoichiometry(): mixed immediate, consuming delayed, non-consuming delayed,
+    //    catalyst cancellation, and size/bounds validation.
+    {
+        auto net = generator.generateNative();
+        // rxn 0 (lag = -1, immediate): A + CatNC -> B + CatNC (CatNC cancels to 0 in immediate)
+        REQUIRE(net.reactions.add(ast::Rxn("r0", {idxA, idxCatNC}, {idxB, idxCatNC}, "k0")));
+        // rxn 1 (lag = 0, consuming delayed): A -> C + C
+        REQUIRE(net.reactions.add(ast::Rxn(
+            "r1", {idxA}, {idxC, idxC}, "k1", 1.0, {}, std::nullopt,
+            ast::Expression::number(1.0), false)));
+        // rxn 2 (lag = 1, non-consuming delayed): G -> G + M (G cancels to 0 in delayed[G][1])
+        REQUIRE(net.reactions.add(ast::Rxn(
+            "r2", {idxG}, {idxG, idxM}, "k2", 1.0, {}, std::nullopt,
+            ast::Expression::number(2.0), true)));
+        // rxn 3 (lag = 0, consuming delayed catalyst): Cat -> Cat (immediate -1, delayed +1)
+        REQUIRE(net.reactions.add(ast::Rxn(
+            "r3", {idxCat}, {idxCat}, "k3", 1.0, {}, std::nullopt,
+            ast::Expression::number(1.0), false)));
+
+        const std::vector<int> rxnLagIdx{-1, 0, 1, 0};
+        const auto dde = net.computeDelayedStoichiometry(rxnLagIdx, 2);
+        REQUIRE(dde.immediate.size() == 8);
+        REQUIRE(dde.delayed.size() == 8);
+
+        CHECK(dde.immediate[idxA] == std::map<std::size_t, int>{{0, -1}, {1, -1}});
+        CHECK(dde.immediate[idxB] == std::map<std::size_t, int>{{0, 1}});
+        CHECK(dde.delayed[idxC][0] == std::map<std::size_t, int>{{1, 2}});
+        CHECK(dde.delayed[idxC][1].empty());
+
+        CHECK(dde.immediate[idxG].empty());
+        CHECK(dde.delayed[idxG][0].empty());
+        CHECK(dde.delayed[idxG][1].empty());
+        CHECK(dde.delayed[idxM][1] == std::map<std::size_t, int>{{2, 1}});
+
+        CHECK(dde.immediate[idxCat] == std::map<std::size_t, int>{{3, -1}});
+        CHECK(dde.delayed[idxCat][0] == std::map<std::size_t, int>{{3, 1}});
+        CHECK(dde.immediate[idxCatNC].empty());
+        CHECK(dde.delayed[idxCatNC][0].empty());
+        CHECK(dde.delayed[idxCatNC][1].empty());
+
+        CHECK_THROWS_AS(net.computeDelayedStoichiometry({-1, 0}, 2), std::invalid_argument);
+        CHECK_THROWS_AS(net.computeDelayedStoichiometry({-1, 0, 2, 0}, 2), std::out_of_range);
+
+        auto badSpecies = generator.generateNative();
+        REQUIRE(badSpecies.reactions.add(ast::Rxn(
+            "bad_del", {idxA}, {99}, "k", 1.0, {}, std::nullopt,
+            ast::Expression::number(1.0), false)));
+        CHECK_THROWS_AS(badSpecies.computeDelayedStoichiometry({0}, 1), std::out_of_range);
+    }
+}
