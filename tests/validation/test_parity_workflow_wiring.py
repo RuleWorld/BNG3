@@ -560,7 +560,10 @@ def test_corpus_tier_p_shards_and_issue181_consumer_are_wired():
 
     consumer = workflow["jobs"]["issue-181-corpus"]
     assert consumer["needs"] == ["corpus-tier-p"]
-    assert consumer["if"] == "always()"
+    assert (
+        consumer["if"]
+        == "always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)"
+    )
     download = next(
         step
         for step in consumer["steps"]
@@ -939,7 +942,10 @@ def test_release_records_are_consumed_by_exact_revision_issue_queue():
     integrated = workflow["jobs"]["integrated-semantic-validation"]
     for dependency in ("pybionetgen-compat", "migration-docs"):
         assert dependency in integrated["needs"]
-    assert integrated["if"] == "always()"
+    assert (
+        integrated["if"]
+        == "always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)"
+    )
 
     steps = integrated["steps"]
     download = next(

@@ -3,6 +3,7 @@ name: Focused native issue acceptance
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/workflows/issue-acceptance.yml'
       - '.github/workflows/ci.yml'
@@ -61,8 +62,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.run_id }}
-  cancel-in-progress: false
+  # Replace superseded PR work; isolate every manual/scheduled/main run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CMAKE_BUILD_TYPE: Release
@@ -71,7 +73,7 @@ env:
 
 jobs:
   issue-157:
-    if: github.event_name == 'pull_request' || inputs.run_issue_157
+    if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || inputs.run_issue_157
     name: Issue 157 native dynamic-event acceptance
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -139,7 +141,7 @@ jobs:
           retention-days: 30
 
   issue-161:
-    if: github.event_name == 'pull_request' || inputs.run_issue_161
+    if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || inputs.run_issue_161
     name: Issue 161 SBML Multi acceptance
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -287,7 +289,7 @@ jobs:
           retention-days: 30
 
   issue-160:
-    if: github.event_name == 'pull_request' || inputs.run_issue_160
+    if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || inputs.run_issue_160
     name: Issue 160 bounded native Core execution
     runs-on: ubuntu-22.04
     timeout-minutes: 45

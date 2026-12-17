@@ -35,7 +35,7 @@ def test_native_acceptance_is_opt_in_and_keeps_prerequisite_separate():
         assert choice["default"] is False
         assert (
             WORKFLOW["jobs"][f"issue-{issue}"]["if"]
-            == f"github.event_name == 'pull_request' || inputs.run_issue_{issue}"
+            == f"(github.event_name == 'pull_request' && !github.event.pull_request.draft) || inputs.run_issue_{issue}"
         )
     semantic = inputs["run_semantic_00966"]
     assert semantic["type"] == "boolean"
@@ -122,7 +122,10 @@ def test_issue160_runs_bounded_native_core_execution_with_fresh_build():
     choice = triggers["workflow_dispatch"]["inputs"]["run_issue_160"]
     assert choice["type"] == "boolean" and choice["default"] is False
     job = WORKFLOW["jobs"]["issue-160"]
-    assert job["if"] == "github.event_name == 'pull_request' || inputs.run_issue_160"
+    assert (
+        job["if"]
+        == "(github.event_name == 'pull_request' && !github.event.pull_request.draft) || inputs.run_issue_160"
+    )
     assert "bounded" in job["name"]
     assert "-DBUILD_PYTHON_BINDINGS=ON" in job["env"]["CMAKE_ARGS"]
     build = next(s for s in job["steps"] if s.get("id") == "build_native")
