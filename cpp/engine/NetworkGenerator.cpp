@@ -297,6 +297,124 @@ double normalizeSeedAmountImpl(const compile::CompiledModel& model,
 
 } // namespace
 
+std::vector<GeneratedNetwork::StoichiometryEntry>
+GeneratedNetwork::computeStoichiometry() const {
+    const std::size_t nSpecies = species.size();
+    const std::size_t nRxns = reactions.size();
+    std::map<std::size_t, std::map<std::size_t, int>> stoichMap;
+
+    for (std::size_t r = 0; r < nRxns; ++r) {
+        const auto& rxn = reactions.all()[r];
+        for (const auto idx : rxn.getReactants()) {
+            if (idx >= nSpecies) {
+                throw std::out_of_range(
+                    "GeneratedNetwork::computeStoichiometry: reactant species index out of range");
+            }
+            stoichMap[idx][r] -= 1;
+        }
+        for (const auto idx : rxn.getProducts()) {
+            if (idx >= nSpecies) {
+                throw std::out_of_range(
+                    "GeneratedNetwork::computeStoichiometry: product species index out of range");
+            }
+            stoichMap[idx][r] += 1;
+        }
+    }
+
+    std::vector<StoichiometryEntry> result;
+    for (const auto& [specIdx, rxnMap] : stoichMap) {
+        StoichiometryEntry entry;
+        entry.speciesIndex = specIdx;
+        for (const auto& [rxnIdx, coeff] : rxnMap) {
+            if (coeff != 0) {
+                entry.rxnCoeffs.emplace_back(rxnIdx, coeff);
+            }
+        }
+        if (!entry.rxnCoeffs.empty()) {
+            result.push_back(std::move(entry));
+        }
+    }
+    return result;
+}
+
+GeneratedNetwork::DelayedStoichiometry
+GeneratedNetwork::computeDelayedStoichiometry(
+    const std::vector<int>& rxnLagIdx, std::size_t nLags) const {
+    const std::size_t nSpecies = species.size();
+    const std::size_t nRxns = reactions.size();
+    if (rxnLagIdx.size() != nRxns) {
+        throw std::invalid_argument(
+            "GeneratedNetwork::computeDelayedStoichiometry: rxnLagIdx size does not match reactions size");
+    }
+
+    DelayedStoichiometry result;
+    result.immediate.resize(nSpecies);
+    result.delayed.assign(nSpecies, std::vector<std::map<std::size_t, int>>(nLags));
+
+    const auto validateIndex = [&](std::size_t idx, const char* role) {
+        if (idx >= nSpecies) {
+            throw std::out_of_range(
+                std::string("GeneratedNetwork::computeDelayedStoichiometry: ") +
+                role + " species index out of range");
+        }
+    };
+
+    for (std::size_t r = 0; r < nRxns; ++r) {
+        const auto& rxn = reactions.all()[r];
+        const int lag = rxnLagIdx[r];
+        if (lag >= 0 && static_cast<std::size_t>(lag) >= nLags) {
+            throw std::out_of_range(
+                "GeneratedNetwork::computeDelayedStoichiometry: lag slot index out of range");
+        }
+        if (lag < 0) {
+            for (const auto idx : rxn.getReactants()) {
+                validateIndex(idx, "reactant");
+                result.immediate[idx][r] -= 1;
+            }
+            for (const auto idx : rxn.getProducts()) {
+                validateIndex(idx, "product");
+                result.immediate[idx][r] += 1;
+            }
+        } else if (!rxn.isNonConsuming()) {
+            for (const auto idx : rxn.getReactants()) {
+                validateIndex(idx, "reactant");
+                result.immediate[idx][r] -= 1;
+            }
+            for (const auto idx : rxn.getProducts()) {
+                validateIndex(idx, "product");
+                result.delayed[idx][static_cast<std::size_t>(lag)][r] += 1;
+            }
+        } else {
+            for (const auto idx : rxn.getReactants()) {
+                validateIndex(idx, "reactant");
+                result.delayed[idx][static_cast<std::size_t>(lag)][r] -= 1;
+            }
+            for (const auto idx : rxn.getProducts()) {
+                validateIndex(idx, "product");
+                result.delayed[idx][static_cast<std::size_t>(lag)][r] += 1;
+            }
+        }
+    }
+
+    const auto eraseZeros = [](std::map<std::size_t, int>& m) {
+        for (auto it = m.begin(); it != m.end();) {
+            if (it->second == 0) {
+                it = m.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    for (std::size_t i = 0; i < nSpecies; ++i) {
+        eraseZeros(result.immediate[i]);
+        for (std::size_t k = 0; k < nLags; ++k) {
+            eraseZeros(result.delayed[i][k]);
+        }
+    }
+
+    return result;
+}
+
 NetworkGenerator::NetworkGenerator(ast::Model& model)
     : sourceModel_(&model), document_(model) {}
 

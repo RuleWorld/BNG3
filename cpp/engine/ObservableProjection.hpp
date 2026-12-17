@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "compile/CompiledModel.hpp"
@@ -15,11 +16,19 @@
 
 namespace bng::engine {
 
+struct GeneratedNetwork;
+
 // Shared structural observable projection used by network exporters/backends.
 // Patterns are lowered exactly once from CompiledModel and then matched using
 // the backend-neutral BioNetGen matcher; no BNGL reparsing occurs here.
 class ObservableProjection {
 public:
+    struct Group {
+        std::string name;
+        std::string type;
+        std::vector<std::pair<std::size_t, std::size_t>> entries; // (speciesIndex, weight)
+    };
+
     explicit ObservableProjection(const compile::CompiledModel& model);
 
     std::size_t size() const noexcept { return observables_.size(); }
@@ -29,6 +38,7 @@ public:
                std::string_view speciesCompartment) const;
     std::vector<int> weights(const BNGcore::PatternGraph& species,
                              std::string_view speciesCompartment) const;
+    std::vector<Group> project(const GeneratedNetwork& network) const;
 
 private:
     struct Term {
@@ -50,8 +60,10 @@ private:
     };
     struct Observable {
         std::string name;
+        std::string type;
         compile::ObservableKind kind = compile::ObservableKind::Unknown;
         std::vector<Term> terms;
+        std::optional<std::vector<std::pair<std::size_t, double>>> indexedSpeciesWeights;
     };
 
     // BNG2's two counting modes. Oracle: legacy/perl/Perl2/Observable.pm:236
