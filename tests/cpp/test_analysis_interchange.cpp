@@ -1288,3 +1288,50 @@ end model
     const auto logTi = bng::analysis::ParameterEstimation::analyzeFiringLog(events, {"R0", "R1"}, 0.0, 128.0);
     CHECK(logTi.numChannels == 2);
 }
+
+TEST_CASE("sobolAnalyzeBngl refreshes seed species parameters and multiStartOptimize covers off-diagonal minima", "[analysis][outer_loops]") {
+    auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  A0 50.0
+  k  0.2
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() A0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  Decay: A() -> 0 k
+end reaction rules
+end model
+)bngl");
+
+    bng::analysis::SobolOptions sobOpts;
+    sobOpts.baseSamples = 64;
+    sobOpts.numBootstrap = 20;
+    const auto res = bng::analysis::ParameterEstimation::sobolAnalyzeBngl(
+        *model, net, {"A0", "k"}, {10.0, 0.1}, {100.0, 0.5}, "A_obs", 1.0, sobOpts);
+    REQUIRE(res.s1.size() == 2);
+    // A(1) = A0 * exp(-k): A0 varies 10x so it dominates variance (would be 0.0 if seeds weren't refreshed!)
+    CHECK(res.s1[0] > 0.5);
+    CHECK(res.sT[0] > 0.5);
+    CHECK(res.sT[1] > 0.02);
+
+    // Multi-start off-diagonal minimum at (0.1, 0.9) in [0,1]^2
+    bng::analysis::MultiStartOptions msOpts;
+    msOpts.numStarts = 12;
+    msOpts.seed = 99;
+    const auto ms = bng::analysis::ParameterEstimation::multiStartOptimize(
+        [](const std::vector<double>& x) {
+            return (x[0] - 0.1) * (x[0] - 0.1) + (x[1] - 0.9) * (x[1] - 0.9);
+        },
+        {0.0, 0.0}, {1.0, 1.0}, msOpts);
+    CHECK(ms.bestCost < 1e-4);
+    CHECK(ms.bestParams[0] == Approx(0.1).margin(1e-2));
+    CHECK(ms.bestParams[1] == Approx(0.9).margin(1e-2));
+}

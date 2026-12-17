@@ -1145,10 +1145,19 @@ OptimizationResult ParameterEstimation::multiStartOptimize(
     const std::size_t nStarts = std::max<std::size_t>(1, options.numStarts);
     std::size_t totalEvals = 0;
 
+    // Independent per-dimension Latin Hypercube permutations so multi-start covers
+    // off-diagonal regions rather than collapsing onto the 1D main diagonal.
+    std::vector<std::vector<std::size_t>> strata(P, std::vector<std::size_t>(nStarts));
+    for (std::size_t j = 0; j < P; ++j) {
+        std::iota(strata[j].begin(), strata[j].end(), std::size_t{0});
+        std::shuffle(strata[j].begin(), strata[j].end(), rng);
+    }
+
     for (std::size_t s = 0; s < nStarts; ++s) {
         std::vector<double> guess(P, 0.0);
         for (std::size_t j = 0; j < P; ++j) {
-            const double u = (static_cast<double>(s) + std::uniform_real_distribution<double>(0.0, 1.0)(rng)) /
+            const double u = (static_cast<double>(strata[j][s]) +
+                              std::uniform_real_distribution<double>(0.0, 1.0)(rng)) /
                              static_cast<double>(nStarts);
             if (options.logSpace && lowerBounds[j] > 0.0 && upperBounds[j] > 0.0) {
                 const double lo = std::log(lowerBounds[j]);
@@ -1192,6 +1201,17 @@ SobolResult ParameterEstimation::sobolAnalyzeBngl(
     for (const auto& name : paramNames) {
         savedParams.push_back(model.getParameters().get(name));
     }
+    struct ParamGuard {
+        ast::Model& m;
+        const std::vector<ast::Parameter>& saved;
+        ~ParamGuard() {
+            for (const auto& p : saved) {
+                m.getParameters().add(p);
+            }
+            m.getParameters().evaluateAll();
+            m.refreshParameterDependentCompartments();
+        }
+    } guard{model, savedParams};
 
     auto scalarEval = [&](const std::vector<double>& theta) -> double {
         for (std::size_t i = 0; i < paramNames.size() && i < theta.size(); ++i) {
@@ -1201,6 +1221,18 @@ SobolResult ParameterEstimation::sobolAnalyzeBngl(
         model.getParameters().evaluateAll();
         model.refreshParameterDependentCompartments();
         engine::GeneratedNetwork netCopy = network;
+        const auto& seeds = model.getSeedSpecies();
+        for (std::size_t k = 0; k < seeds.size() && k < netCopy.seedSpeciesIndices.size(); ++k) {
+            const std::size_t spIdx = netCopy.seedSpeciesIndices[k];
+            if (spIdx < netCopy.species.size()) {
+                const double amt = seeds[k].getAmount().evaluate([&](const std::string& name) {
+                    return model.getParameters().evaluate(name);
+                }, 0.0);
+                if (std::isfinite(amt)) {
+                    netCopy.species.get(spIdx).setAmount(amt);
+                }
+            }
+        }
         netCopy.resetSimulationSession();
         engine::OdeIntegrator integ(model, netCopy);
         engine::OdeOptions odeOpts;
@@ -1219,14 +1251,7 @@ SobolResult ParameterEstimation::sobolAnalyzeBngl(
             : 0.0;
     };
 
-    const auto sobolRes = sobolAnalyze(scalarEval, lowerBounds, upperBounds, paramNames, options);
-
-    for (const auto& p : savedParams) {
-        model.getParameters().add(p);
-    }
-    model.getParameters().evaluateAll();
-    model.refreshParameterDependentCompartments();
-    return sobolRes;
+    return sobolAnalyze(scalarEval, lowerBounds, upperBounds, paramNames, options);
 }
 
 } // namespace bng::analysis
