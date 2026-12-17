@@ -2,6 +2,8 @@
 
 #include "parser/BNGAstVisitor.hpp"
 #include "engine/NetworkGenerator.hpp"
+#include "core/Ullmann.hpp"
+#include "core/PatternMatching.hpp"
 
 using namespace bng;
 
@@ -131,4 +133,58 @@ end actions
     auto network = gen.generate(std::filesystem::path("test.bngl"));
 
     REQUIRE(network.species.size() == 3);
+}
+
+TEST_CASE("Ullmann: empty pattern, infeasible M0 early exit, and self-automorphism aliasing", "[Ullmann]") {
+    auto model = parseModel(R"(
+begin parameters
+    kf 1.0
+    kr 0.5
+end parameters
+begin molecule types
+    A(b)
+    B(a)
+end molecule types
+begin seed species
+    A(b!1).A(b!1) 100
+    B(a) 50
+end seed species
+begin reaction rules
+    A(b!1).A(b!1) -> A(b) + A(b) kr
+end reaction rules
+begin actions
+    generate_network({overwrite=>1})
+end actions
+)");
+
+    engine::NetworkGenerator gen(*model);
+    auto network = gen.generate(std::filesystem::path("test_ullmann_edge.bngl"));
+    REQUIRE(network.species.size() == 3);
+
+    // 1. Empty pattern returns 0 maps cleanly.
+    BNGcore::PatternGraph emptyPattern;
+    const auto& dimerGraph = network.species.get(0).getSpeciesGraph().getGraph();
+    {
+        BNGcore::UllmannSGIso emptyMatcher(emptyPattern, dimerGraph);
+        BNGcore::List<BNGcore::Map> maps;
+        REQUIRE(emptyMatcher.find_maps(maps) == 0);
+        REQUIRE(maps.size() == 0);
+    }
+
+    // 2. Infeasible M0 early exit (B does not occur in A.A dimer).
+    const auto& bGraph = network.species.get(1).getSpeciesGraph().getGraph();
+    {
+        BNGcore::UllmannSGIso mismatch(bGraph, dimerGraph);
+        BNGcore::List<BNGcore::Map> maps;
+        REQUIRE(mismatch.find_maps(maps) == 0);
+        REQUIRE(maps.size() == 0);
+    }
+
+    // 3. Self-automorphism (&Ga == &Gb) on symmetric A(b!1).A(b!1) dimer yields 2 automorphisms.
+    REQUIRE(bng::core::countExactPatternAutomorphisms(dimerGraph) == 2);
+    {
+        BNGcore::UllmannSGIso selfMatcher(dimerGraph, dimerGraph);
+        BNGcore::List<BNGcore::Map> maps;
+        REQUIRE(selfMatcher.find_maps(maps) == 2);
+    }
 }

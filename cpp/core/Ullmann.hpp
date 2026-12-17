@@ -21,9 +21,11 @@ namespace BNGcore
 
         protected:       
             void  initialize_M_vec ( );
-            void  copy_M ( ullmann_M_t & orig, ullmann_M_t & copy );
+            void  build_ga_adjacency ( );
+            void  copy_M ( const std::vector<node_container_t> & orig,
+                           std::vector<node_container_t> & copy );
 
-            void  print_M ( ullmann_M_t & M );
+            void  print_M ( const std::vector<node_container_t> & M );
 
             // Ga is the subgraph, Gb is the graph
             const PatternGraph &  Ga;
@@ -31,32 +33,26 @@ namespace BNGcore
             // number of nodes in each graph
             const size_t   pa;
             const size_t   pb;
-            // permutation matrix M
-            ullmann_M_t                  M;
-            // stack of intermediate permutation matrices 
-            std::vector< ullmann_M_t >   M_vec;
+            // permutation matrix M: flat vector of pa rows indexed by Ga order
+            std::vector< node_container_t >                  M;
+            // stack of intermediate permutation matrices (allocated lazily)
+            std::vector< std::vector< node_container_t > >   M_vec;
+            // precomputed Ga adjacency in dense row indices [0..pa-1]
+            std::vector< std::vector< size_t > >             ga_out_adj;
+            std::vector< std::vector< size_t > >             ga_in_adj;
+            bool                                             ga_adj_built = false;
+            bool                                             m_vec_initialized = false;
             // tracking structures (F=targets, H=maps are defined in Ullmann 1976)
-            node_container_t  targets;
-            std::vector<bool> targets_mask;
-            Map               map;
+            node_container_t      targets;
+            std::vector<uint8_t>  targets_mask;
+            Map                   map;
 
             // Deterministic row order for the M matrix.
             //
-            // `M` is a `std::map<Node*, ...>`, whose iteration order is
-            // ascending ADDRESS. `find_maps` used to seed its recursion at
-            // `M.begin()` and step with `++row_iter`, so the order in which
-            // pattern nodes were assigned - and therefore the order in which
-            // subgraph isomorphisms were emitted - was a function of heap
-            // addresses, i.e. of ASLR. Downstream that order decides the
-            // emission order of reactions, so the same model file could
-            // produce different .net output in different processes whenever
-            // two reactions tied on everything the writer prints.
-            //
-            // This vector holds the rows in `Ga` order instead. `Ga` is a
-            // `std::vector<Node*>`, so its iteration order is insertion order
-            // and is stable across processes and runs. Callers walk
-            // `M.find(rowOrder_[d])` instead of `++row_iter`, leaving the map
-            // itself and its `find`/`insert` call sites untouched.
+            // `rowOrder` holds the rows in `Ga` iteration order (insertion
+            // order), independent of heap addresses / ASLR, so the order in
+            // which pattern nodes are assigned and subgraph isomorphisms are
+            // emitted is stable across processes and runs.
             std::vector <Node*>  rowOrder;
     };         
 
@@ -81,13 +77,12 @@ namespace BNGcore
             void set_max_maps ( size_t max ) { max_maps_ = max; };
 
         protected:
-            // Depth is an index into UllmannBase::rowOrder, not an iterator
-            // into the address-ordered M map; see that member for why.
+            // Depth is an index into UllmannBase::rowOrder / M.
             size_t   next_node ( size_t d, List <Map> & sg_iso_maps );
             bool     find_next_match ( col_iter_t & col_iter, const col_iter_t & col_end );
             bool     build_M0  ( );
             bool     refine_M  ( );
-            bool     refine_M ( row_iter_t & row_iter, col_iter_t & col_iter );
+            bool     refine_M ( size_t row_idx, Node * node_b );
             size_t   max_maps_ = 0;  // 0 = unlimited
     };   
    
