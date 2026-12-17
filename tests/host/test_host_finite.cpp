@@ -295,6 +295,30 @@ TEST_CASE("bng3_finite session_update re-evaluates seed species after baseline r
     client.releaseSession(polySh);
 }
 
+TEST_CASE("session_validate emits AST-backed unused symbol diagnostics without false positives", "[host][finite][liveness]") {
+    HostTestClient client;
+    auto res = client.call(R"({
+        "op": "session_validate",
+        "bngl_source": "begin model\nbegin parameters\n  V_cell 2.0\n  k_base 0.1\n  k_live k_base * 2\n  p_dead_leaf 5.0\n  p_dead_mid p_dead_leaf + 1\nend parameters\nbegin compartments\n  Cell 3 V_cell\n  UnusedComp 3 1.0\nend compartments\nbegin molecule types\n  A(b)\n  Ghost()\nend molecule types\nbegin seed species\n  @Cell:A(b) 100\nend seed species\nbegin observables\n  Molecules A_tot A()\nend observables\nbegin functions\n  dead_fn() = p_dead_mid * 3\nend functions\nbegin reaction rules\n  A(b) -> 0 k_live\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(res.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(res.json.find("\"valid\":true") != std::string::npos);
+    // Transitive unused symbols detected
+    REQUIRE(res.json.find("\"UNUSED_PARAMETER\"") != std::string::npos);
+    REQUIRE(res.json.find("p_dead_leaf") != std::string::npos);
+    REQUIRE(res.json.find("p_dead_mid") != std::string::npos);
+    REQUIRE(res.json.find("\"UNUSED_FUNCTION\"") != std::string::npos);
+    REQUIRE(res.json.find("dead_fn") != std::string::npos);
+    REQUIRE(res.json.find("\"UNUSED_MOLECULE_TYPE\"") != std::string::npos);
+    REQUIRE(res.json.find("Ghost") != std::string::npos);
+    REQUIRE(res.json.find("\"UNUSED_COMPARTMENT\"") != std::string::npos);
+    REQUIRE(res.json.find("UnusedComp") != std::string::npos);
+    // Zero false positives on compartment volume param V_cell or derived chain k_base -> k_live
+    REQUIRE(res.json.find("V_cell") == std::string::npos);
+    REQUIRE(res.json.find("k_base") == std::string::npos);
+    REQUIRE(res.json.find("k_live") == std::string::npos);
+}
+
 TEST_CASE("session_validate emits AST-backed mass-balance and static model diagnostics", "[host][finite][validate]") {
     HostTestClient client;
 

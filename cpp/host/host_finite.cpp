@@ -24,6 +24,7 @@
 #include "compile/Capabilities.hpp"
 #include "compile/Document.hpp"
 #include "compile/StaticValidator.hpp"
+#include "compile/SymbolLiveness.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/ObservableProjection.hpp"
 #include "io/ContactMapWriter.hpp"
@@ -973,6 +974,17 @@ std::unique_ptr<ResponseObject> handleSessionValidate(HostContext& ctx, const Js
         *modelPtr, bng::compile::BackendKind::NFsim, &doc->model());
     std::vector<DiagnosticItem> diags;
     collectCompileDiagnostics(*doc, netCap, diags);
+
+    const auto liveness = bng::compile::SymbolLiveness::analyze(*modelPtr);
+    for (const auto& ld : liveness.diagnostics) {
+        DiagnosticItem item;
+        item.severity = ld.severity;
+        item.code = ld.code;
+        item.stage = "lint";
+        item.message = ld.message;
+        item.entity = ld.entity;
+        diags.push_back(std::move(item));
+    }
 
     const auto staticReport = bng::compile::StaticValidator::validate(*modelPtr, doc.get());
     for (const auto& sd : staticReport.diagnostics) {
