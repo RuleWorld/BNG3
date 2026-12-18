@@ -986,12 +986,29 @@ BNGL_LEXER_KEYWORDS = frozenset(
 def _native_cpp():
     import importlib.util
     import sys
+    import sysconfig
     from pathlib import Path
     import bionetgen.model as _bng_model
 
     if _bng_model._cpp is None:
-        build_cpp = Path(__file__).resolve().parents[4] / "build" / "cpp"
-        so_path = next(iter(build_cpp.glob("_bionetgen_cpp*.so")), None)
+        search_dirs = [Path(__file__).resolve().parents[4] / "build" / "cpp"]
+        for key in ("platlib", "purelib"):
+            plat = sysconfig.get_path(key)
+            if plat:
+                search_dirs.append(Path(plat) / "bionetgen")
+        for entry in sys.path:
+            if entry:
+                search_dirs.append(Path(entry) / "bionetgen")
+        so_path = None
+        for directory in search_dirs:
+            if not directory.is_dir():
+                continue
+            for pattern in ("_bionetgen_cpp*.so", "_bionetgen_cpp*.pyd"):
+                so_path = next(iter(directory.glob(pattern)), None)
+                if so_path is not None:
+                    break
+            if so_path is not None:
+                break
         if so_path is not None:
             mod_name = "bionetgen._bionetgen_cpp"
             spec = importlib.util.spec_from_file_location(mod_name, str(so_path))
