@@ -1,35 +1,48 @@
 #pragma once
 
 #include <cmath>
-#include <iomanip>
-#include <sstream>
+#include <cstdio>
 #include <string>
+#include <string_view>
 
 namespace bng::io {
 namespace detail {
 
-inline std::string escapeJsonString(const std::string& text) {
+inline std::string escapeJsonString(std::string_view text) {
     std::string out;
     out.reserve(text.size() + 4);
-    for (unsigned char c : text) {
+    const char* data = text.data();
+    const std::size_t len = text.size();
+    std::size_t spanStart = 0;
+    for (std::size_t i = 0; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(data[i]);
+        const char* esc = nullptr;
         switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
+            case '"': esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\b': esc = "\\b"; break;
+            case '\f': esc = "\\f"; break;
+            case '\n': esc = "\\n"; break;
+            case '\r': esc = "\\r"; break;
+            case '\t': esc = "\\t"; break;
             default:
-                if (c < 0x20) {
-                    std::ostringstream hex;
-                    hex << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c);
-                    out += hex.str();
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
+                if (c >= 0x20) continue;
                 break;
         }
+        if (i > spanStart) {
+            out.append(data + spanStart, i - spanStart);
+        }
+        if (esc) {
+            out.append(esc, 2);
+        } else {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+            out.append(buf, 6);
+        }
+        spanStart = i + 1;
+    }
+    if (len > spanStart) {
+        out.append(data + spanStart, len - spanStart);
     }
     return out;
 }
@@ -38,9 +51,9 @@ inline std::string formatJsonDouble(double val) {
     if (!std::isfinite(val)) {
         return "null";
     }
-    std::ostringstream oss;
-    oss << std::setprecision(15) << val;
-    return oss.str();
+    char buf[32];
+    const int n = std::snprintf(buf, sizeof(buf), "%.15g", val);
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string("0");
 }
 
 } // namespace detail
