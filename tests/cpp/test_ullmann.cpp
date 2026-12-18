@@ -187,4 +187,48 @@ end actions
         BNGcore::List<BNGcore::Map> maps;
         REQUIRE(selfMatcher.find_maps(maps) == 2);
     }
+
+    // 4. find_maps preserves Gb's canonical Nauty node indices across matches.
+    dimerGraph.get_label();
+    std::vector<int> canonicalIndices;
+    for (auto it = dimerGraph.begin(); it != dimerGraph.end(); ++it) {
+        canonicalIndices.push_back((*it)->get_index());
+    }
+    {
+        BNGcore::UllmannSGIso matcher(dimerGraph, dimerGraph);
+        BNGcore::List<BNGcore::Map> maps;
+        REQUIRE(matcher.find_maps(maps) == 2);
+    }
+    std::vector<int> afterIndices;
+    for (auto it = dimerGraph.begin(); it != dimerGraph.end(); ++it) {
+        afterIndices.push_back((*it)->get_index());
+    }
+    REQUIRE(afterIndices == canonicalIndices);
+
+    // 5. find_first_map stops immediately on first accepted map and respects predicate rejection.
+    {
+        BNGcore::UllmannSGIso matcher(dimerGraph, dimerGraph);
+        std::size_t visited = 0;
+        REQUIRE(matcher.find_first_map([&](const BNGcore::Map&) {
+            ++visited;
+            return true;
+        }));
+        REQUIRE(visited == 1);
+    }
+    {
+        BNGcore::UllmannSGIso matcher(dimerGraph, dimerGraph);
+        std::size_t visited = 0;
+        REQUIRE_FALSE(matcher.find_first_map([&](const BNGcore::Map&) {
+            ++visited;
+            return false;
+        }));
+        REQUIRE(visited == 2);
+    }
+    {
+        BNGcore::UllmannSGIso matcher(dimerGraph, dimerGraph);
+        matcher.set_max_maps(1);
+        BNGcore::List<BNGcore::Map> maps;
+        REQUIRE(matcher.find_maps(maps) == 1);
+        REQUIRE(maps.size() == 1);
+    }
 }

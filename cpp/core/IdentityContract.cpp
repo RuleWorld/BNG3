@@ -120,6 +120,10 @@ std::vector<std::string> moleculeCompartments(const BNGcore::PatternGraph& graph
 
 namespace {
 
+bool statesExactlyEqual(const BNGcore::State& lhs, const BNGcore::State& rhs) {
+    return !lhs.less(rhs) && !rhs.less(lhs);
+}
+
 // A verified index-for-index correspondence avoids the general search for
 // already aligned graphs. Every node label, compartment, degree, and outgoing
 // edge is checked, so this is a sufficient witness rather than a heuristic.
@@ -148,21 +152,39 @@ bool indexCorrespondenceIsWitness(const BNGcore::PatternGraph& lhs,
         return false;
     }
 
+    std::vector<int> leftTargets;
+    std::vector<int> rightTargets;
     for (std::size_t i = 0; i < n; ++i) {
         const BNGcore::Node* left = lhsNodes[i];
         const BNGcore::Node* right = rhsNodes[i];
         if (left == nullptr || right == nullptr ||
             !(left->get_type() == right->get_type()) ||
-            left->get_state().get_BNG2_string() !=
-                right->get_state().get_BNG2_string() ||
+            !statesExactlyEqual(left->get_state(), right->get_state()) ||
             left->get_compartment() != right->get_compartment() ||
             left->out_degree() != right->out_degree()) {
             return false;
         }
-        std::vector<int> leftTargets;
-        std::vector<int> rightTargets;
-        leftTargets.reserve(left->out_degree());
-        rightTargets.reserve(right->out_degree());
+        const std::size_t deg = left->out_degree();
+        if (deg == 0) {
+            continue;
+        }
+        if (deg == 1) {
+            const auto* lEdge = *left->edges_out_begin();
+            const auto* rEdge = *right->edges_out_begin();
+            const int lTarget = lEdge->get_index();
+            const int rTarget = rEdge->get_index();
+            if (lTarget != rTarget ||
+                lTarget < 0 || static_cast<std::size_t>(lTarget) >= n ||
+                lhsNodes[static_cast<std::size_t>(lTarget)] != lEdge ||
+                rhsNodes[static_cast<std::size_t>(rTarget)] != rEdge) {
+                return false;
+            }
+            continue;
+        }
+        leftTargets.clear();
+        rightTargets.clear();
+        leftTargets.reserve(deg);
+        rightTargets.reserve(deg);
         for (auto edge = left->edges_out_begin(); edge != left->edges_out_end(); ++edge) {
             const int target = (*edge)->get_index();
             if (target < 0 || static_cast<std::size_t>(target) >= n ||
@@ -191,38 +213,59 @@ bool indexCorrespondenceIsWitness(const BNGcore::PatternGraph& lhs,
 bool mapIsExactLabeledIsomorphism(const BNGcore::PatternGraph& lhs,
                                   const BNGcore::PatternGraph& rhs,
                                   const BNGcore::Map& map) {
-    std::unordered_set<const BNGcore::Node*> mappedNodes;
+    std::vector<const BNGcore::Node*> mappedNodes;
+    mappedNodes.reserve(lhs.size());
+    std::vector<const BNGcore::Node*> expectedEdges;
+    std::vector<const BNGcore::Node*> actualEdges;
     for (auto node = lhs.begin(); node != lhs.end(); ++node) {
         const auto* mapped = map.mapf(*node);
         if (mapped == nullptr ||
             !((*node)->get_type() == mapped->get_type()) ||
-            (*node)->get_state().get_BNG2_string() !=
-                mapped->get_state().get_BNG2_string() ||
+            !statesExactlyEqual((*node)->get_state(), mapped->get_state()) ||
             (*node)->get_compartment() != mapped->get_compartment() ||
-            (*node)->out_degree() != mapped->out_degree() ||
-            !mappedNodes.insert(mapped).second) {
+            (*node)->out_degree() != mapped->out_degree()) {
             return false;
         }
+        mappedNodes.push_back(mapped);
 
-        std::unordered_map<const BNGcore::Node*, std::size_t> expectedEdges;
+        const std::size_t deg = (*node)->out_degree();
+        if (deg == 0) {
+            continue;
+        }
+        if (deg == 1) {
+            const auto* mappedTarget = map.mapf(*(*node)->edges_out_begin());
+            if (mappedTarget == nullptr || mappedTarget != *mapped->edges_out_begin()) {
+                return false;
+            }
+            continue;
+        }
+        expectedEdges.clear();
+        actualEdges.clear();
+        expectedEdges.reserve(deg);
+        actualEdges.reserve(deg);
         for (auto edge = (*node)->edges_out_begin();
              edge != (*node)->edges_out_end(); ++edge) {
             const auto* mappedTarget = map.mapf(*edge);
             if (mappedTarget == nullptr) {
                 return false;
             }
-            ++expectedEdges[mappedTarget];
+            expectedEdges.push_back(mappedTarget);
         }
-        std::unordered_map<const BNGcore::Node*, std::size_t> actualEdges;
         for (auto edge = mapped->edges_out_begin();
              edge != mapped->edges_out_end(); ++edge) {
-            ++actualEdges[*edge];
+            actualEdges.push_back(*edge);
         }
+        std::sort(expectedEdges.begin(), expectedEdges.end());
+        std::sort(actualEdges.begin(), actualEdges.end());
         if (expectedEdges != actualEdges) {
             return false;
         }
     }
-    return mappedNodes.size() == rhs.size();
+    if (mappedNodes.size() != rhs.size()) {
+        return false;
+    }
+    std::sort(mappedNodes.begin(), mappedNodes.end());
+    return std::adjacent_find(mappedNodes.begin(), mappedNodes.end()) == mappedNodes.end();
 }
 
 } // namespace
@@ -240,14 +283,9 @@ bool sameMoleculeGraph(const BNGcore::PatternGraph& lhs,
     }
 
     BNGcore::UllmannSGIso matcher(lhs, rhs);
-    BNGcore::List<BNGcore::Map> maps;
-    matcher.find_maps(maps);
-    for (auto map = maps.begin(); map != maps.end(); ++map) {
-        if (mapIsExactLabeledIsomorphism(lhs, rhs, *map)) {
-            return true;
-        }
-    }
-    return false;
+    return matcher.find_first_map([&](const BNGcore::Map& map) {
+        return mapIsExactLabeledIsomorphism(lhs, rhs, map);
+    });
 }
 
 } // namespace bng::identity

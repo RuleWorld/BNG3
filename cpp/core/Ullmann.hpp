@@ -2,6 +2,7 @@
 #define BNGCORE_ULLMANN_HPP_
 
 #include <cstdint>
+#include <functional>
 
 #include "BNGcore.hpp"
 
@@ -75,17 +76,22 @@ namespace BNGcore
 
             // find subgraph isomorphisms
             virtual size_t  find_maps ( List <Map> & maps );
+            // Find the first subgraph isomorphism accepted by `accept`.
+            // Stops immediately once `accept` returns true.
+            bool find_first_map ( const std::function<bool(const Map&)> & accept );
             // Set maximum number of maps to find (0 = unlimited). Stops early once limit reached.
             void set_max_maps ( size_t max ) { max_maps_ = max; };
 
         protected:
             // Depth is an index into UllmannBase::rowOrder / M.
             size_t   next_node ( size_t d, List <Map> & sg_iso_maps );
+            bool     next_node_first ( size_t d, const std::function<bool(const Map&)> & accept );
             bool     find_next_match ( col_iter_t & col_iter, const col_iter_t & col_end );
             bool     build_M0  ( );
             bool     refine_M  ( );
             bool     refine_M ( size_t row_idx, Node * node_b );
             size_t   max_maps_ = 0;  // 0 = unlimited
+            size_t   found_maps_ = 0;
     };   
    
 

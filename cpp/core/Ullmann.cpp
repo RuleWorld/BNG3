@@ -211,19 +211,64 @@ UllmannSGIso::find_maps ( List <Map> & maps )
     // refine M
     if ( !refine_M ( ) )  return 0;
 
-    // Assign temporary indices to Gb nodes and allocate targets_mask only once
-    // M0 and initial refinement both succeed (skipped completely on mismatches).
+    // Assign temporary indices to Gb nodes and restore them on exit so
+    // matching never clobbers canonical Nauty node indices on Gb.
     targets_mask.assign( pb, 0 );
+    std::vector<int> saved_gb_indices;
+    saved_gb_indices.reserve( pb );
     int gb_idx = 0;
     for ( node_const_iter_t it = Gb.begin(); it != Gb.end(); ++it, ++gb_idx ) {
+        saved_gb_indices.push_back( (*it)->get_index() );
         (*it)->set_index( gb_idx );
     }
+    struct RestoreGbIndices {
+        const PatternGraph & graph;
+        const std::vector<int> & saved;
+        ~RestoreGbIndices() {
+            size_t idx = 0;
+            for ( node_const_iter_t it = graph.begin(); it != graph.end(); ++it, ++idx ) {
+                (*it)->set_index( saved[idx] );
+            }
+        }
+    } restore_gb{ Gb, saved_gb_indices };
 
     // lazily allocate M_vec stack only when search actually begins
     initialize_M_vec ( );
 
     // call recursive core of the subgraph isomorphism algorithm
+    found_maps_ = 0;
     return next_node( 0, maps );
+}
+
+bool
+UllmannSGIso::find_first_map ( const std::function<bool(const Map&)> & accept )
+{
+    if ( rowOrder.empty() )  return false;
+    if ( !build_M0 ( ) )  return false;
+    build_ga_adjacency ( );
+    if ( !refine_M ( ) )  return false;
+
+    targets_mask.assign( pb, 0 );
+    std::vector<int> saved_gb_indices;
+    saved_gb_indices.reserve( pb );
+    int gb_idx = 0;
+    for ( node_const_iter_t it = Gb.begin(); it != Gb.end(); ++it, ++gb_idx ) {
+        saved_gb_indices.push_back( (*it)->get_index() );
+        (*it)->set_index( gb_idx );
+    }
+    struct RestoreGbIndices {
+        const PatternGraph & graph;
+        const std::vector<int> & saved;
+        ~RestoreGbIndices() {
+            size_t idx = 0;
+            for ( node_const_iter_t it = graph.begin(); it != graph.end(); ++it, ++idx ) {
+                (*it)->set_index( saved[idx] );
+            }
+        }
+    } restore_gb{ Gb, saved_gb_indices };
+
+    initialize_M_vec ( );
+    return next_node_first( 0, accept );
 }
 
 
@@ -290,6 +335,7 @@ UllmannSGIso::next_node ( size_t d, List <Map> & maps )
             {   // we have a subgraph isomorphism!!
                 maps.push_back( map );
                 ++num_sg_iso;
+                ++found_maps_;
             }
 
             // remove map of row_node
@@ -299,6 +345,10 @@ UllmannSGIso::next_node ( size_t d, List <Map> & maps )
             {
                 targets.pop_back();
                 targets_mask[node_b->get_index()] = 0;
+            }
+            if ( max_maps_ > 0 && found_maps_ >= max_maps_ )
+            {
+                break;
             }
         }
         // Advance to the next candidate. Restoring M is only worth doing when
@@ -312,6 +362,68 @@ UllmannSGIso::next_node ( size_t d, List <Map> & maps )
     }
 
     return num_sg_iso;
+}
+
+bool
+UllmannSGIso::next_node_first ( size_t d, const std::function<bool(const Map&)> & accept )
+{
+    Node *node_a = rowOrder[d];
+    copy_M( M, M_vec[d] );
+
+    node_container_t & possible_matches = M[d];
+    col_iter_t col_iter = possible_matches.begin();
+    const bool wildcard_bond = isSingleSiteWildcardBond(node_a);
+    const bool is_bond = wildcard_bond || (node_a->get_type() == BOND_NODE_TYPE);
+
+    while ( wildcard_bond ? (col_iter != possible_matches.end())
+                          : find_next_match( col_iter, possible_matches.end() ) )
+    {
+        Node *node_b = *col_iter;
+        if ( is_bond && siblingBondAlreadyUsesTarget(node_a, node_b, map) )
+        {
+            ++col_iter;
+            continue;
+        }
+
+        size_t node_b_index = col_iter - possible_matches.begin();
+        bool last_candidate = ( node_b_index + 1 == possible_matches.size() );
+
+        possible_matches.clear();
+        possible_matches.push_back( node_b );
+
+        bool found = false;
+        if ( refine_M() )
+        {
+            map.insert( node_a, node_b );
+            if ( !wildcard_bond )
+            {
+                targets.push_back( node_b );
+                targets_mask[node_b->get_index()] = 1;
+            }
+
+            if ( d + 1 < pa )
+            {
+                found = next_node_first( d + 1, accept );
+            }
+            else
+            {
+                found = accept( map );
+            }
+
+            map.erase( node_a );
+            if ( !wildcard_bond )
+            {
+                targets.pop_back();
+                targets_mask[node_b->get_index()] = 0;
+            }
+        }
+        if ( found )  return true;
+        if ( last_candidate )  break;
+        copy_M( M_vec[d], M );
+        col_iter = possible_matches.begin() + node_b_index + 1;
+    }
+
+    return false;
 }
 
 
