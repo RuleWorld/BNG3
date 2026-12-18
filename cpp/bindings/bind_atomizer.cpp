@@ -1259,7 +1259,8 @@ bng::atomizer::AtomizerOptions parse_atomizer_options_py(const py::object& obj) 
     if (auto v = get_opt("log_level", "logLevel"); v.has_value() && !v->is_none()) {
         opts.log_level = py::str(*v).cast<std::string>();
     }
-    if (auto v = get_opt("actions", nullptr); v.has_value() && !v->is_none()) {
+    if (auto v = get_opt("actions", nullptr);
+        v.has_value() && !v->is_none() && !py::isinstance<py::bool_>(*v)) {
         opts.actions = py::str(*v).cast<std::string>();
     }
     if (auto v = get_opt("t_end", "tEnd"); v.has_value()) {

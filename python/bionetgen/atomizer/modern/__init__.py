@@ -446,6 +446,8 @@ class Atomizer:
         t_end = self._parse_t_end_option(self.options.get("t_end", 10))
         n_steps = self._parse_n_steps_option(self.options.get("n_steps", 100))
         opts = dict(self.options)
+        raw_actions = self.options.get("actions", "")
+        opts["actions"] = str(raw_actions) if isinstance(raw_actions, str) else ""
         opts["t_end"] = t_end
         opts["n_steps"] = n_steps
         if source_path is not None:

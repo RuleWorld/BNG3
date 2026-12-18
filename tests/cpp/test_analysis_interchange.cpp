@@ -2,6 +2,7 @@
 #include <catch2/catch_approx.hpp>
 
 #include <cmath>
+#include <numbers>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -1624,7 +1625,7 @@ initial_increase Adapt
     REQUIRE(res.details.size() == 10);
     CHECK(res.allSatisfied);
     CHECK(res.totalPenalty == Approx(0.0));
-    CHECK(res.details[0].estimatedPeriod == Approx(2.0 * M_PI).epsilon(0.05));
+    CHECK(res.details[0].estimatedPeriod == Approx(2.0 * std::numbers::pi).epsilon(0.05));
     CHECK(res.details[0].estimatedAmplitude == Approx(1.0).epsilon(0.02));
     CHECK(res.toJSON().find("\"allSatisfied\": true") != std::string::npos);
 

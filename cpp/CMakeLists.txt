@@ -622,7 +622,7 @@ add_library(bng_nfnext STATIC
 target_include_directories(bng_nfnext PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/nfnext/include)
 target_link_libraries(bng_nfnext PUBLIC Threads::Threads bng_compile)
 target_include_directories(bng_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/nfnext/include)
-target_link_libraries(bng_engine PUBLIC bng_nfnext)
+target_link_libraries(bng_engine PUBLIC bng_nfnext nfsim_core)
 
 # =============================================================================
 # bng_analysis (CRNT, FIM, Flux, Bifurcation, Network Metrics, LNA, NCA, PE/UQ)
