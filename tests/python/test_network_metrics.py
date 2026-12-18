@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import pytest
 
-import _bionetgen_cpp as cpp
+from bionetgen import _bionetgen_cpp as cpp
 
 
 def test_network_metrics_adjacency_per_node_arrays():
