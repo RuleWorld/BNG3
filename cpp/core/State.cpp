@@ -6,6 +6,7 @@
  */
 
 #include "BNGcore.hpp"
+#include <sstream>
 using namespace BNGcore;
 
 

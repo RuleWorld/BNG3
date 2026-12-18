@@ -6,6 +6,7 @@
  */
 
 #include "BNGcore.hpp"
+#include <iostream>
 using namespace BNGcore;
 
 
@@ -16,6 +17,12 @@ using namespace BNGcore;
 //-------------------------//
 // FAMILY:  Transformation //   A polymorphic family of Transformations on PatternGraphs.
 //-------------------------//
+
+void
+Transformation::print ( )
+{
+    std::cout << "> Transformation(Transformation)" << std::endl;
+}
 
 //-----------------//
 // CLASS:  AddNode // 

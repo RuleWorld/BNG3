@@ -12,13 +12,9 @@
 #define BNGCORE_HPP_
 
 #include <string>
-#include <iostream>
-#include <sstream>
-#include <stdexcept>
 #include <set>
 #include <vector>
 #include <map>
-#include <algorithm>
 #include <list>
 
 #include "List.hpp"
@@ -710,7 +706,7 @@ namespace BNGcore
 
             virtual void transform ( Map & map ) {};
             virtual void remap ( Map & map ) {}; 
-            virtual void print ( ) { std::cout << "> Transformation(Transformation)" << std::endl; };
+            virtual void print ( );
             virtual void get_center ( node_container_t & center_nodes ) {  };
             //virtual void get_elementary_rule ( );            
     };  
