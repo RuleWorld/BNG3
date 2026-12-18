@@ -107,6 +107,8 @@ void appendRule(std::ostringstream& out, const ExpandedRuleIR& rule) {
             out << ';';
         }
     }
+    std::memcpy(&bits, &rule.delay_duration, sizeof(bits));
+    out << ':' << std::hex << bits << std::dec << ':' << (rule.non_consuming_delay ? 1 : 0);
 }
 
 void appendFamily(std::ostringstream& out, const RuleFamilyIR& family) {
@@ -147,6 +149,8 @@ void appendFamily(std::ostringstream& out, const RuleFamilyIR& family) {
             out << ';';
         }
     }
+    std::memcpy(&bits, &family.delay_duration, sizeof(bits));
+    out << ':' << std::hex << bits << std::dec << ':' << (family.non_consuming_delay ? 1 : 0);
 }
 
 struct TypeRemap {
@@ -290,6 +294,16 @@ std::string CanonicalModel::canonicalBytes() const {
         appendString(out, p.rate_expression); out << ':'
             << p.rate << ':';
         appendPattern(out, p.pattern);
+        out << ';';
+    }
+    out << "delay_slots:" << model.delay_slots.size() << ';';
+    for (const auto& slot : model.delay_slots) {
+        std::uint64_t lag_bits = 0;
+        std::memcpy(&lag_bits, &slot.lag, sizeof(lag_bits));
+        out << slot.slot << ':' << std::hex << lag_bits << std::dec << ':';
+        appendString(out, slot.expression);
+        out << ':' << slot.observable_ids.size() << ':';
+        for (const auto oid : slot.observable_ids) out << oid << ',';
         out << ';';
     }
     return out.str();
