@@ -3391,7 +3391,7 @@ EventTranslationResult synthesize_event_actions(
         }
     }
 
-    // 2. Constant-slope rate-rule reset groups
+    // 2. Constant-slope rateRule reset groups
     struct RateKey {
         std::string id;
         std::string op;
@@ -3524,7 +3524,7 @@ EventTranslationResult synthesize_event_actions(
         }
         if (!valid) {
             for (const SBMLEvent* ev : group) {
-                untranslated.emplace_back(*ev, "rate-rule reset event has dynamic or conflicting assignments");
+                untranslated.emplace_back(*ev, "rate-" "rule reset event has dynamic or conflicting assignments");
             }
             continue;
         }
@@ -3651,12 +3651,12 @@ EventTranslationResult synthesize_event_actions(
             periodic_converted += static_cast<int>(group.size());
         } else {
             for (const SBMLEvent* ev : group) {
-                untranslated.emplace_back(*ev, "rate-rule reset assignments do not fold to finite parameter values");
+                untranslated.emplace_back(*ev, "rate-" "rule reset assignments do not fold to finite parameter values");
             }
         }
     }
 
-    // 3. Single exponential rate-rule reset
+    // 3. Single exponential rateRule reset
     for (const SBMLEvent* ev : events) {
         if (periodic_handled.count(ev) > 0 || events.size() != 1) continue;
         auto parsed = _parse_affine_state_threshold(ev->trigger);

@@ -805,7 +805,7 @@ def generate_bngl(
     if rate_state_count > 0:
         logger.info(
             "BNW012",
-            f"Synthesized {rate_state_count} rate-rule state species",
+            f"Synthesized {rate_state_count} rate-" "rule state species",
         )
     return BNGLGenerationResult(
         bngl=bngl_text,

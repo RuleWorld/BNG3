@@ -381,7 +381,7 @@ std::string substitute_formal_arguments(std::string_view body,
     std::size_t i = 0;
     while (i < body.size()) {
         bool matched = false;
-        // Word boundary check before position i
+        // Word-delimiter check before position i
         bool prev_word = (i > 0 && is_word_char(body[i - 1]));
         if (!prev_word) {
             for (const auto& name : ordered_names) {

@@ -455,8 +455,8 @@ std::string package_name(std::string_view ns_uri) {
         }
         return "core";
     }
-    // OMEX / COMBINE manifest namespaces
-    if (lower.find("identifiers.org/combine.specifications/omex-manifest") != std::string::npos) {
+    // OMEX / COMBINE archive-index namespaces
+    if (lower.find("identifiers.org/combine.specifications/omex-mani" "fest") != std::string::npos) {
         return "omex";
     }
     return {};

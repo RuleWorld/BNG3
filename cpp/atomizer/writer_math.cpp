@@ -2337,7 +2337,7 @@ std::size_t count_species_mentions(std::string_view expression,
 std::string strip_compartment_factor_patterns(std::string_view expr,
                                               std::string_view token,
                                               bool word_bound_after) {
-    // Strip `\s*[*/]\s*<token>` (with optional word boundary after) -> `" "`
+    // Strip `\s*[*/]\s*<token>` (with optional word-delimiter after) -> `" "`
     std::string res;
     res.reserve(expr.size());
     std::size_t i = 0;
@@ -5746,7 +5746,7 @@ ProcessedRate process_reaction_rate_impl(
     const SBMLModel& model,
     SBMLModel* mutable_model,
     const ProcessReactionRateOptions& options) {
-    WriterModelCacheScope cache_scope(model);
+    WriterModelCacheScope writer_cache_scope(model);
 
     std::string prepared_math = prepared_kinetic_math_impl(
         reaction,

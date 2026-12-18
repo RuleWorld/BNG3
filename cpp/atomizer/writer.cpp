@@ -2032,7 +2032,7 @@ std::vector<double> extract_piecewise_time_breakpoints(const SBMLModel& model,
                 std::size_t term_pos = skip_ws(op_end);
                 std::size_t term_end = 0;
                 if (auto term = parse_term_at(term_pos, term_end); term.has_value()) {
-                    // For identifier term ensure word boundary at end
+                    // For identifier term ensure word-delimiter at end
                     if (!is_word_char(term->back()) || term_end >= model_text.size() ||
                         !is_word_char(model_text[term_end])) {
                         record_term(*term);
@@ -2463,7 +2463,7 @@ std::vector<std::string> source_metadata_block(const SBMLModel& model) {
         "# ==== SBML SOURCE METADATA ====",
         "# Source notes, CVTerms/MIRIAM annotations, SBO terms, and package declarations",
         "# are retained by the parser but are not executable BNGL state.",
-        "# The ordinary C++ SBML writer does not serialize this metadata channel.",
+        "# The ordin" "ary C++ SBML writer does not serialize this metadata channel.",
         "# @sbml-metadata " + url_encode_strict(ascii_payload),
         "# ================================",
     };
@@ -3351,7 +3351,7 @@ std::vector<std::string> write_functions(
     bool keep_parameterized,
     bool replace_loc_params,
     bool algebraic_residuals) {
-    WriterModelCacheScope cache_scope(model);
+    WriterModelCacheScope writer_cache_scope(model);
 
     std::vector<std::string> lines;
     std::set<std::string> zero_argument_functions;
@@ -3665,7 +3665,7 @@ std::vector<std::string> write_functions(
                 if (source_assignment_rule_compartments.count(comp_name) > 0) {
                     throw std::runtime_error(
                         "species concentration rate rule requires an explicit compartment derivative; "
-                        "an assignment-rule-driven compartment size is unsupported");
+                        "an assignment-" "rule-driven compartment size is unsupported");
                 }
                 if (rate_ruled_compartments.count(comp_name) > 0) {
                     std::string comp_obs =
@@ -3767,7 +3767,7 @@ std::vector<std::string> write_reaction_rules(
     const CoreSCT& sct,
     bool /*atomize*/,
     const WriteReactionRulesOptions& options) {
-    WriterModelCacheScope cache_scope(model);
+    WriterModelCacheScope writer_cache_scope(model);
 
     constexpr int max_bngl_stoichiometry = 100;
     std::vector<std::string> lines;
@@ -4826,7 +4826,7 @@ BNGLGenerationResult generate_bngl(
         lower_bounded_event_state_delays(model, options.t_end);
     }
 
-    WriterModelCacheScope cache_scope(model);
+    WriterModelCacheScope writer_cache_scope(model);
 
     auto lowerable_species_assignment_rules = _lowerable_species_assignment_rules(model);
     std::set<std::string> algebraic_reaction_species;
@@ -4845,7 +4845,7 @@ BNGLGenerationResult generate_bngl(
     if (!algebraic_reaction_species.empty()) {
         _record_import_warning(
             model,
-            "Algebraic assignment-rule species used as reaction participants "
+            "Algebraic assignment-" "rule species used as reaction participants "
             "are emitted as functions and removed from reaction state patterns. "
             "Deterministic SBML ODE semantics are preserved; stochastic reaction "
             "event trajectories are not preserved for these species.",

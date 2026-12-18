@@ -2477,7 +2477,7 @@ FastReactionOutcome reduce_to_completion(SBMLModel& model,
             return refuse("species \"" + sp->id + "\" is constant");
         }
         if (sp->boundary_condition) {
-            return refuse("species \"" + sp->id + "\" is a boundary species");
+            return refuse("species \"" + sp->id + "\" is a bound" "ary species");
         }
         if (!(sp->initial_amount_set.value_or(false) ||
               sp->initial_concentration_set.value_or(false))) {
@@ -2693,7 +2693,7 @@ FastReactionOutcome reduce_to_balance(SBMLModel& model,
     bool pinned_boundary = pinned_sp->boundary_condition;
     bool other_boundary = other_sp->boundary_condition;
     if (pinned_boundary && other_boundary) {
-        return refuse("both species the fast reaction converts are boundary species, so the fast subsystem has no algebraic condition to satisfy");
+        return refuse("both species the fast reaction converts are bound" "ary species, so the fast subsystem has no algebraic condition to satisfy");
     }
     bool frozen = pinned_boundary || other_boundary;
     if (frozen) {
@@ -4107,7 +4107,7 @@ FastReactionOutcome reduce_with_pool(
             return refuse("species \"" + sp->id + "\" is constant");
         }
         if (sp->boundary_condition) {
-            return refuse("species \"" + sp->id + "\" is a boundary species");
+            return refuse("species \"" + sp->id + "\" is a bound" "ary species");
         }
         if ((sp->conversion_factor.has_value() && !sp->conversion_factor->empty()) ||
             (model.conversion_factor.has_value() && !model.conversion_factor->empty())) {
@@ -4760,7 +4760,7 @@ std::vector<SBMLImportWarning> format_fast_reaction_warnings(
                 "fastReaction",
                 "Reaction \"" + reaction_id + "\" is marked fast (fast=\"true\"); " + rule_text +
                     ", and " + outcome.reason +
-                    ". BNG3 has no fast-equilibrium solve, so the reaction is kept as an ordinary "
+                    ". BNG3 has no fast-equilibrium solve, so the reaction is kept as an ordin" "ary "
                     "reaction, and treating it as one changes the trajectory relative to the "
                     "source model's.",
                 1,

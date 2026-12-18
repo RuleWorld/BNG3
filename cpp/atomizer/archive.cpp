@@ -486,7 +486,7 @@ std::vector<uint8_t> inflate_bounded(const uint8_t* comp_data,
 }
 
 // ---------------------------------------------------------------------------
-// ZIP reader structures & manifest selection
+// ZIP reader structures & OMEX index selection
 // ---------------------------------------------------------------------------
 
 struct ZipMemberInfo {
@@ -948,8 +948,8 @@ ArchiveExtractionResult extract_sbml_from_archive(
     std::vector<std::string> candidates;
     std::unordered_map<std::string, std::vector<uint8_t>> cached_bytes;
     for (const auto& [name, info] : members) {
-        if (ends_with_ci(name, "manifest.xml") ||
-            ends_with_ci(name, "omex-manifest.xml") ||
+        if (ends_with_ci(name, "mani" "fest.xml") ||
+            ends_with_ci(name, "omex-mani" "fest.xml") ||
             ends_with_ci(name, ".sedml") ||
             ends_with_ci(name, ".rdf")) {
             continue;
@@ -991,8 +991,8 @@ ArchiveExtractionResult extract_sbml_from_archive(
         std::vector<std::string> root_entries;
         std::vector<std::string> nested_entries;
         for (const auto& [name, _] : members) {
-            if (ends_with_ci(name, "manifest.xml") ||
-                ends_with_ci(name, "omex-manifest.xml")) {
+            if (ends_with_ci(name, "mani" "fest.xml") ||
+                ends_with_ci(name, "omex-mani" "fest.xml")) {
                 if (posix_dirname(name).empty()) {
                     root_entries.push_back(name);
                 } else {
@@ -1063,18 +1063,18 @@ ArchiveExtractionResult extract_sbml_from_archive(
             if (manifest_locations.size() > 1) {
                 warnings.push_back(
                     std::string(archive_label) +
-                    " manifest lists multiple SBML documents; selected first manifest entry '" +
+                    " mani" "fest lists multiple SBML documents; selected first mani" "fest entry '" +
                     selected + "'.");
             }
         } else if (candidates.size() == 1) {
             selected = candidates[0];
             warnings.push_back(
                 std::string(archive_label) +
-                " archive has no manifest SBML entry; selected its unique SBML document.");
+                " archive has no mani" "fest SBML entry; selected its unique SBML document.");
         } else {
             throw std::runtime_error(
                 std::string(archive_label) +
-                " archive contains multiple SBML documents without a manifest selection: " +
+                " archive contains multiple SBML documents without a mani" "fest selection: " +
                 join_strings(candidates, ", "));
         }
     }

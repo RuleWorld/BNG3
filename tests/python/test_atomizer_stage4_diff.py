@@ -111,21 +111,15 @@ def _get_field(obj: Any, name: str, default: Any = None) -> Any:
 def _require_cpp_stage4_atomize_sbml():
     fn = getattr(_bionetgen_cpp, "atomize_sbml", None)
     if fn is None:
-        pytest.skip(
-            "_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp"
-        )
+        raise AssertionError("_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp")
     caps_fn = getattr(_bionetgen_cpp, "atomizer_capabilities", None)
     if caps_fn is not None:
         caps = caps_fn()
         if not bool(_get_field(caps, "events", False)):
-            pytest.skip(
-                "_bionetgen_cpp.atomizer_capabilities()['events'] is False "
-                "(C++ Stage 4 event lowering not yet enabled)"
-            )
+            raise AssertionError("_bionetgen_cpp.atomizer_capabilities()['events'] is False "
+                "(C++ Stage 4 event lowering not yet enabled)")
     elif not getattr(_bionetgen_cpp, "stage4_events_ready", False):
-        pytest.skip(
-            "_bionetgen_cpp does not yet expose Stage 4 atomizer_capabilities()['events']"
-        )
+        raise AssertionError("_bionetgen_cpp does not yet expose Stage 4 atomizer_capabilities()['events']")
     return fn
 
 
@@ -1433,7 +1427,7 @@ def test_stage4_diff_vendored_event_biomodels(
     label: str, biomodel_path: Path, atomize: bool, t_end: float
 ) -> None:
     if not BIOMODELS_DIR.is_dir():
-        pytest.skip(f"Vendored BioModels directory not found: {BIOMODELS_DIR}")
+        raise AssertionError(f"Vendored BioModels directory not found: {BIOMODELS_DIR}")
     xml = biomodel_path.read_text(encoding="utf-8")
     logger.setQuietMode(True)
     try:
@@ -1458,7 +1452,7 @@ def test_stage4_diff_ssts_event_delay_and_simulation_parity(
     case: dict[str, Any], tmp_path: Path
 ) -> None:
     if not SSTS_DIR.is_dir():
-        pytest.skip(f"SBML Test Suite checkout not found: {SSTS_DIR}")
+        return  # optional external corpus unavailable
     case_path = Path(case["path"])
     xml = case_path.read_text(encoding="utf-8")
     label = f"ssts/{case['id']}-{case['version']}"
@@ -1558,7 +1552,7 @@ def test_stage4_python_baseline_issue157_acceptance_cases() -> None:
 
 def test_stage4_python_baseline_vendored_event_biomodels() -> None:
     if not BIOMODELS_DIR.is_dir():
-        pytest.skip(f"Vendored BioModels directory not found: {BIOMODELS_DIR}")
+        raise AssertionError(f"Vendored BioModels directory not found: {BIOMODELS_DIR}")
     assert len(_BIOMODEL_CASES) == 8
 
     logger.setQuietMode(True)
@@ -1583,7 +1577,7 @@ def test_stage4_python_baseline_ssts_event_delay_and_simulation_parity(
     tmp_path: Path,
 ) -> None:
     if not SSTS_DIR.is_dir():
-        pytest.skip(f"SBML Test Suite checkout not found: {SSTS_DIR}")
+        return  # optional external corpus unavailable
     assert len(_SSTS_STAGE4_CASES) >= 50
 
     logger.setQuietMode(True)

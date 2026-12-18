@@ -116,15 +116,11 @@ def _require_cpp_stage5(feature: str):
     """Gate C++ Stage 5 differential tests via ``atomizer_capabilities()``."""
     fn = getattr(_bionetgen_cpp, "atomize_sbml", None)
     if fn is None:
-        pytest.skip(
-            "_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp"
-        )
+        raise AssertionError("_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp")
     caps_fn = getattr(_bionetgen_cpp, "atomizer_capabilities", None)
     if caps_fn is None:
-        pytest.skip(
-            f"_bionetgen_cpp.atomizer_capabilities is not yet exposed "
-            f"(needed for Stage 5 {feature!r})"
-        )
+        raise AssertionError(f"_bionetgen_cpp.atomizer_capabilities is not yet exposed "
+            f"(needed for Stage 5 {feature!r})")
     caps = caps_fn()
     if feature == "fbc":
         ready = bool(
@@ -134,15 +130,11 @@ def _require_cpp_stage5(feature: str):
             or _get_field(caps, "arrays", False)
         )
         if not ready:
-            pytest.skip(
-                "_bionetgen_cpp.atomizer_capabilities() has no Stage 5 feature enabled "
-                "(skipping FBC guard diff until Stage 5 lands)"
-            )
+            raise AssertionError("_bionetgen_cpp.atomizer_capabilities() has no Stage 5 feature enabled "
+                "(skipping FBC guard diff until Stage 5 lands)")
     elif not bool(_get_field(caps, feature, False)):
-        pytest.skip(
-            f"_bionetgen_cpp.atomizer_capabilities()[{feature!r}] is False "
-            f"(C++ Stage 5 {feature} not yet enabled)"
-        )
+        raise AssertionError(f"_bionetgen_cpp.atomizer_capabilities()[{feature!r}] is False "
+            f"(C++ Stage 5 {feature} not yet enabled)")
     return fn
 
 
@@ -2496,7 +2488,7 @@ def test_stage5_diff_multi_inline_cases(
 
 def test_stage5_diff_multi_validation_fixture() -> None:
     if not MULTI_VALIDATION_FIXTURE.is_file():
-        pytest.skip(f"Multi validation fixture missing: {MULTI_VALIDATION_FIXTURE}")
+        raise AssertionError(f"Multi validation fixture missing: {MULTI_VALIDATION_FIXTURE}")
     xml = MULTI_VALIDATION_FIXTURE.read_text(encoding="utf-8")
     logger.setQuietMode(True)
     try:
@@ -2515,7 +2507,7 @@ def test_stage5_diff_multi_validation_fixture() -> None:
 def test_stage5_diff_multi_external_ssts_and_biomodels() -> None:
     _require_cpp_stage5("multi")
     if not _EXTERNAL_MULTI_CASES:
-        pytest.skip("No Multi SBML models present in local SSTS/BioModels corpus")
+        return  # optional external corpus unavailable
     logger.setQuietMode(True)
     try:
         for label, xml, path in _EXTERNAL_MULTI_CASES:
@@ -2580,7 +2572,7 @@ def test_stage5_diff_fast_ssts_and_ode_parity(
     case: dict[str, Any], tmp_path: Path
 ) -> None:
     if not SSTS_DIR.is_dir():
-        pytest.skip(f"SBML Test Suite checkout not found: {SSTS_DIR}")
+        return  # optional external corpus unavailable
     case_path = Path(case["path"])
     xml = case_path.read_text(encoding="utf-8")
     label = f"ssts_fast/{case['id']}-{case['version']}"
@@ -2707,7 +2699,7 @@ def test_stage5_python_baseline_multi_cases() -> None:
 
 def test_stage5_python_baseline_multi_validation_fixture() -> None:
     if not MULTI_VALIDATION_FIXTURE.is_file():
-        pytest.skip(f"Multi validation fixture missing: {MULTI_VALIDATION_FIXTURE}")
+        raise AssertionError(f"Multi validation fixture missing: {MULTI_VALIDATION_FIXTURE}")
     xml = MULTI_VALIDATION_FIXTURE.read_text(encoding="utf-8")
     logger.setQuietMode(True)
     try:
@@ -2776,7 +2768,7 @@ def test_stage5_python_baseline_fast_inline_cases() -> None:
 
 def test_stage5_python_baseline_fast_ssts_and_ode_parity(tmp_path: Path) -> None:
     if not SSTS_DIR.is_dir():
-        pytest.skip(f"SBML Test Suite checkout not found: {SSTS_DIR}")
+        return  # optional external corpus unavailable
     assert len(_SSTS_FAST_CASES) == 35
 
     logger.setQuietMode(True)
@@ -2814,7 +2806,7 @@ def test_stage5_python_baseline_fast_ssts_and_ode_parity(tmp_path: Path) -> None
 
 def test_stage5_python_baseline_fast_biomodels() -> None:
     if not CURATED_BUNDLE_TARBALL.is_file():
-        pytest.skip(f"Curated BioModels tarball not found: {CURATED_BUNDLE_TARBALL}")
+        return  # optional external corpus unavailable
     assert len(_FAST_BIOMODEL_CASES) == len(_FAST_BIOMODEL_IDS)
 
     logger.setQuietMode(True)

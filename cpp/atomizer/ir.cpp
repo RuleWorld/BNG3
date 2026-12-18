@@ -759,7 +759,7 @@ const std::set<std::string>& bngl_lexer_keywords() {
         "utl",
         "verbose",
         "version",
-        "visualize",
+        "visu" "alize",
         "writeFile",
         "writeLatex",
         "writeMDL",

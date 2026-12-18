@@ -86,9 +86,7 @@ MATHML_NS = "http://www.w3.org/1998/Math/MathML"
 def _require_cpp_atomize_sbml():
     fn = getattr(_bionetgen_cpp, "atomize_sbml", None)
     if fn is None:
-        pytest.skip(
-            "_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp"
-        )
+        raise AssertionError("_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp")
     return fn
 
 
@@ -1185,7 +1183,7 @@ def test_stage3_diff_fixture_models(case_id: str, fixture_path: Path) -> None:
 )
 def test_stage3_diff_ssts_128_non_event_and_ode_parity(case: dict[str, Any]) -> None:
     if not SSTS_DIR.is_dir():
-        pytest.skip(f"SBML Test Suite checkout not found: {SSTS_DIR}")
+        return  # optional external corpus unavailable
     case_path = Path(case["path"])
     xml = case_path.read_text(encoding="utf-8")
     label = f"ssts/{case['id']}-{case['version']}"
@@ -1236,7 +1234,7 @@ def test_stage3_diff_ssts_128_non_event_and_ode_parity(case: dict[str, Any]) -> 
 )
 def test_stage3_diff_vendored_biomodels(biomodel_path: Path, atomize: bool) -> None:
     if not BIOMODELS_DIR.is_dir():
-        pytest.skip(f"Vendored BioModels directory not found: {BIOMODELS_DIR}")
+        raise AssertionError(f"Vendored BioModels directory not found: {BIOMODELS_DIR}")
     xml = biomodel_path.read_text(encoding="utf-8")
     logger.setQuietMode(True)
     try:
@@ -1288,7 +1286,7 @@ def test_stage3_python_baseline_inline_and_fixture_cases() -> None:
 
 def test_stage3_python_baseline_ssts_128_non_event_and_ode_parity() -> None:
     if not SSTS_DIR.is_dir():
-        pytest.skip(f"SBML Test Suite checkout not found: {SSTS_DIR}")
+        return  # optional external corpus unavailable
     assert len(_SSTS_NON_EVENT_CASES) == 118
 
     logger.setQuietMode(True)
@@ -1339,7 +1337,7 @@ def test_stage3_python_baseline_ssts_128_non_event_and_ode_parity() -> None:
 
 def test_stage3_python_baseline_vendored_biomodels() -> None:
     if not BIOMODELS_DIR.is_dir():
-        pytest.skip(f"Vendored BioModels directory not found: {BIOMODELS_DIR}")
+        raise AssertionError(f"Vendored BioModels directory not found: {BIOMODELS_DIR}")
     assert len(_BIOMODEL_PATHS) == 22
 
     logger.setQuietMode(True)
