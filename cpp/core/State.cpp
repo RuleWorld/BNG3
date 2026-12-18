@@ -7,6 +7,7 @@
 
 #include "BNGcore.hpp"
 #include <sstream>
+#include <stdexcept>
 using namespace BNGcore;
 
 
