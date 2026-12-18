@@ -1790,6 +1790,7 @@ NetReader::ParseResult parseSbmlImpl(
                     }
                     return formatDouble(ref.stoichiometry);
                 };
+                const std::string& rxnId = rid;
                 const auto emitPerSpecies = [&](int reactantSp, int productSp, const std::string& stoichExpr) {
                     ++rxnIndex;
                     result.absoluteFluxReactionIndices.insert(static_cast<std::size_t>(rxnIndex));
@@ -1798,7 +1799,7 @@ NetReader::ParseResult parseSbmlImpl(
                         : "((" + stoichExpr + ")*(" + finalRate + "))";
                     std::ostringstream rline;
                     rline << rxnIndex << ' ' << reactantSp << ' ' << productSp << ' ' << rate;
-                    if (!rid.empty()) rline << " #" << rid;
+                    if (!rxnId.empty()) rline << " #" << rxnId;
                     result.reactions.push_back(rline.str());
                 };
                 for (const auto& ref : rxn.reactants) {
