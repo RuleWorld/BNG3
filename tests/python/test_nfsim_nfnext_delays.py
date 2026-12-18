@@ -1470,8 +1470,10 @@ end parameters
 begin molecule types
   A()
   B()
-  population P()
 end molecule types
+begin population types
+  P()
+end population types
 begin seed species
   A() 10
   B() 0
@@ -1482,12 +1484,12 @@ begin observables
   Molecules B_obs B()
 end observables
 begin population maps
-  A() -> P() lumping_A
+  A() -> P() k
 end population maps
 begin reaction rules
   P() -> B() k delay=tau
 end reaction rules
 end model
 """
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="population"):
         _load(bngl).simulate(method=method, t_end=1.0, n_steps=2, seed=303)
