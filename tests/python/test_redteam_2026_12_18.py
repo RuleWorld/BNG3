@@ -162,3 +162,54 @@ end actions
     # A(t) = 10*exp(-0.5*t); B(t) = 0 for t <= 1, 10*(1 - exp(-0.5*(t-1))) for t > 1.
     exact_b = np.where(ts <= 1.0, 0.0, 10.0 * (1.0 - np.exp(-0.5 * (ts - 1.0))))
     assert np.max(np.abs(obs_out[:, 1] - exact_b)) < 1e-4
+
+
+@pytest.mark.parametrize("stiff", [1, 0])
+def test_python_export_respects_tfun_step_discontinuity_knots(tmp_path, stiff):
+    """writeCPYfile must split integration at time-indexed step TFUN knots.
+
+    A narrow pulse of height 100 on [1.0, 1.05] over t_end=10 has exact integral
+    5.0. Without step-knot splitting, adaptive ODE solvers step over the pulse
+    and produce 0.0 instead of 5.0.
+    """
+    bngl = f"""
+begin model
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0.0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin functions
+  src() = tfun([0.0, 1.0, 1.05, 10.0], [0.0, 100.0, 0.0, 0.0], time, method=>"step")
+end functions
+begin reaction rules
+  0 -> A() src()
+end reaction rules
+end model
+begin actions
+  generate_network({{overwrite=>1}})
+  writeCPYfile({{t_end=>10,n_steps=>10,stiff=>{stiff},atol=>1e-10,rtol=>1e-10}})
+end actions
+"""
+    bngl_path = tmp_path / f"tfun_pulse_stiff{stiff}.bngl"
+    bngl_path.write_text(bngl, encoding="utf-8")
+    bionetgen.run(str(bngl_path), out=str(tmp_path))
+
+    py_files = list(tmp_path.glob("*_pyode.py"))
+    assert len(py_files) == 1
+    py_code = py_files[0].read_text(encoding="utf-8")
+    ns = {}
+    exec(compile(py_code, str(py_files[0]), "exec"), ns)
+
+    ts = np.linspace(0.0, 10.0, 11)
+    _, _, obs_out = ns["simulate"](timepoints=ts)
+
+    # Exact integral: 0 at t<=1, 5.0 for t>=2 (since pulse is [1.0, 1.05] with height 100).
+    assert float(obs_out[0, 0]) == pytest.approx(0.0, abs=1e-9)
+    assert float(obs_out[1, 0]) == pytest.approx(0.0, abs=1e-9)
+    assert float(obs_out[2, 0]) == pytest.approx(5.0, abs=1e-4)
+    assert float(obs_out[-1, 0]) == pytest.approx(5.0, abs=1e-4)
