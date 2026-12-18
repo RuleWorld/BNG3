@@ -409,7 +409,9 @@ end model
     assert r2.observables["B_obs"][-1] > 0.0
 
 
-@pytest.mark.parametrize("method", BACKENDS)
+# panelCap == inf piecewise-constant tfun segments are specific to NFcore's
+# time-table scheduler (NFnext does not support tfun).
+@pytest.mark.parametrize("method", ("nfcore",))
 def test_delay_knot_fires_on_piecewise_constant_tfun_segment(
     method: str, tmp_path
 ) -> None:
@@ -436,7 +438,7 @@ begin observables
   Molecules B_obs B()
 end observables
 begin functions
-  drive() = tfun("{tbl}", time, method=>"step")
+  drive() = tfun("{tbl.as_posix()}", time, method=>"step")
   b_rate() = k_prod * drive() * delay(if(A_obs < 1, 1, 0), tau)
 end functions
 begin reaction rules
@@ -1416,7 +1418,9 @@ end model
     assert res.observables["B_obs"][-1] > 5.0
 
 
-@pytest.mark.parametrize("method", BACKENDS)
+# panelCap == inf piecewise-constant tfun segments are specific to NFcore's
+# time-table scheduler (NFnext does not support tfun).
+@pytest.mark.parametrize("method", ("nfcore",))
 def test_delayed_rule_with_piecewise_constant_tfun_completes(
     method: str, tmp_path
 ) -> None:
@@ -1583,7 +1587,9 @@ end model
     assert res.observables["B_C2"][-1] == 10.0
 
 
-@pytest.mark.parametrize("method", BACKENDS)
+# Direct `population maps` execution is supported by NFnext (NFcore requires
+# `generate_hybrid_model` first and rejects raw population maps).
+@pytest.mark.parametrize("method", ("nfnext",))
 def test_expression_delay_tracks_population_rule_updates(method: str) -> None:
     """delay(PopObs, tau) observes state changes produced by hybrid population rules."""
     bngl = """
@@ -1596,8 +1602,10 @@ end parameters
 begin molecule types
   A()
   B()
-  population P()
 end molecule types
+begin population types
+  P()
+end population types
 begin seed species
   A() 0
   B() 0
@@ -1608,7 +1616,7 @@ begin observables
   Molecules B_obs B()
 end observables
 begin population maps
-  A() -> P() lumping_A
+  A() -> P() k_deg
 end population maps
 begin reaction rules
   P() -> 0 k_deg
