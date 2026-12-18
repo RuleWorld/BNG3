@@ -232,3 +232,44 @@ end actions
         REQUIRE(maps.size() == 1);
     }
 }
+
+TEST_CASE("Ullmann: multi-word bitset path for graphs with >64 nodes", "[Ullmann]") {
+    // Build a chain of 16 A(l,r,x~0) molecules linked l-r:
+    // 16 molecules + 48 components + 15 bound bonds + 2 unbound markers = 81 nodes (> 64).
+    std::string chain;
+    for (int i = 0; i < 16; ++i) {
+        if (i > 0) chain += ".";
+        chain += "A(l";
+        if (i > 0) chain += "!" + std::to_string(i);
+        chain += ",r";
+        if (i + 1 < 16) chain += "!" + std::to_string(i + 1);
+        chain += ",x~0)";
+    }
+    auto model = parseModel(
+        "begin parameters\n  k 1.0\nend parameters\n"
+        "begin molecule types\n  A(l,r,x~0~1)\nend molecule types\n"
+        "begin seed species\n  " + chain + " 1\n"
+        "  A(l,r!1,x~0).A(l!1,r,x~0) 1\n"
+        "end seed species\n"
+        "begin reaction rules\n  A(r!1,x~0).A(l!1,x~0) -> A(r!1,x~1).A(l!1,x~0) k\nend reaction rules\n"
+        "begin actions\n  generate_network({overwrite=>1,max_iter=>1})\nend actions\n");
+
+    engine::NetworkGenerator gen(*model);
+    auto network = gen.generate(std::filesystem::path("test_ullmann_gt64.bngl"));
+    const auto& chainGraph = network.species.get(0).getSpeciesGraph().getGraph();
+    REQUIRE(chainGraph.size() > 64);
+
+    // Self-isomorphism on a directed asymmetric l-r chain of 16 A's has exactly 1 automorphism.
+    {
+        BNGcore::UllmannSGIso selfMatcher(chainGraph, chainGraph);
+        BNGcore::List<BNGcore::Map> maps;
+        REQUIRE(selfMatcher.find_maps(maps) == 1);
+        REQUIRE(maps.size() == 1);
+    }
+    {
+        BNGcore::UllmannSGIso selfMatcher(chainGraph, chainGraph);
+        REQUIRE(selfMatcher.find_first_map([](const BNGcore::Map&) { return true; }));
+    }
+    // 15 internal l-r bonds in the 16-mer chain -> 15 distinct single-step chain matches -> 15 new chain species + 1 dimer product + 2 seeds = 18 species.
+    REQUIRE(network.species.size() == 18);
+}
