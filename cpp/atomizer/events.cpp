@@ -3661,7 +3661,9 @@ EventTranslationResult synthesize_event_actions(
         if (periodic_handled.count(ev) > 0 || events.size() != 1) continue;
         auto parsed = _parse_affine_state_threshold(ev->trigger);
         if (!parsed.has_value()) continue;
-        const auto& [identifier, op, thresh_expr] = *parsed;
+        const auto& identifier = std::get<0>(*parsed);
+        const auto& op = std::get<1>(*parsed);
+        const auto& thresh_expr = std::get<2>(*parsed);
         auto thresh_opt = fold(thresh_expr);
         auto traj = context.resolve_exponential_rate_for_event
             ? context.resolve_exponential_rate_for_event(identifier, *ev)
@@ -3777,7 +3779,9 @@ EventTranslationResult synthesize_event_actions(
         if (periodic_handled.count(ev) > 0 || events.size() != 1) continue;
         auto parsed = _parse_affine_state_threshold(ev->trigger);
         if (!parsed.has_value()) continue;
-        const auto& [identifier, op, thresh_expr] = *parsed;
+        const auto& identifier = std::get<0>(*parsed);
+        const auto& op = std::get<1>(*parsed);
+        const auto& thresh_expr = std::get<2>(*parsed);
         auto thresh_opt = fold(thresh_expr);
         auto traj = context.resolve_affine_rate_for_event
             ? context.resolve_affine_rate_for_event(identifier, *ev) : std::nullopt;
