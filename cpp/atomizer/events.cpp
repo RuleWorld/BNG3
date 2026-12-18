@@ -4441,7 +4441,9 @@ EventTranslationResult synthesize_event_actions(
         for (const auto& s : gate_syms) gate_syms_std.insert(standardize_name(s));
         for (const auto& s : periodic_target_ids) periodic_t_std.insert(standardize_name(s));
         for (const auto& a : ev->assignments) {
-            auto [var, expr] = _event_assignment(a);
+            auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
             std::string svar = standardize_name(var);
             bool other_assigns = false;
             for (const SBMLEvent* other : events) {
@@ -4577,7 +4579,9 @@ EventTranslationResult synthesize_event_actions(
             std::set<std::string> seen_targets;
             if (supported) {
                 for (const auto& a : ev->assignments) {
-                    auto [var, expr] = _event_assignment(a);
+                    auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
                     std::string nvar = standardize_name(var);
                     auto pat = context.resolve_species_pattern ? context.resolve_species_pattern(var) : std::nullopt;
                     bool in_cycle = std::find(norm_cycle_ids.begin(), norm_cycle_ids.end(), nvar) != norm_cycle_ids.end();
@@ -4803,7 +4807,9 @@ EventTranslationResult synthesize_event_actions(
                     std::vector<std::tuple<std::string, std::string, std::string>> atargs;
                     std::set<std::string> seen;
                     for (const auto& a : ev->assignments) {
-                        auto [var, expr] = _event_assignment(a);
+                        auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
                         std::string tk = standardize_name(var);
                         auto pat = context.resolve_species_pattern ? context.resolve_species_pattern(var) : std::nullopt;
                         if ((tk != source_key && tk != sink_key) || !pat.has_value() ||
@@ -5048,8 +5054,14 @@ EventTranslationResult synthesize_event_actions(
             ? context.resolve_first_order_chain_event_system() : std::nullopt;
         auto parsed = _parse_affine_state_threshold(ev->trigger);
         if (chain.has_value() && parsed.has_value()) {
-            const auto& [src_id, int_id, prod_id, r1, r2] = *chain;
-            const auto& [identifier, op, thresh_expr] = *parsed;
+            const auto& src_id = std::get<0>(*chain);
+            const auto& int_id = std::get<1>(*chain);
+            const auto& prod_id = std::get<2>(*chain);
+            const auto& r1 = std::get<3>(*chain);
+            const auto& r2 = std::get<4>(*chain);
+            const auto& identifier = std::get<0>(*parsed);
+            const auto& op = std::get<1>(*parsed);
+            const auto& thresh_expr = std::get<2>(*parsed);
             auto threshold = fold(thresh_expr, std::nullopt, nullptr, ev);
             std::optional<double> delay = (!ev->delay.has_value() || ev->delay->empty())
                 ? std::optional<double>(0.0) : fold(*ev->delay, std::nullopt, nullptr, ev);
@@ -5270,7 +5282,9 @@ EventTranslationResult synthesize_event_actions(
                 std::vector<std::tuple<std::string, std::string, std::string>> assigns;
                 std::set<std::string> seen_t;
                 for (const auto& a : ev->assignments) {
-                    auto [var, expr] = _event_assignment(a);
+                    auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
                     auto pat = context.resolve_species_pattern ? context.resolve_species_pattern(var) : std::nullopt;
                     std::string nvar = standardize_name(var);
                     if (!pat.has_value() || seen_t.count(nvar) > 0 || trim_str(expr).empty()) {
@@ -5455,8 +5469,14 @@ EventTranslationResult synthesize_event_actions(
                     for (const auto& pl : qplans) {
                         auto crossing = q_plan_crossing(pl, group_state);
                         if (!crossing.has_value()) { q_ok = false; break; }
-                        auto [cdelta, coord_t, deriv, tr] = *crossing;
-                        auto [init_c, q, l, c] = tr;
+                        const auto& cdelta = crossing->delta;
+                        const auto& coord_t = crossing->coord_thresh;
+                        const auto& deriv = crossing->deriv;
+                        const auto& tr = crossing->traj;
+                        const auto& init_c = tr[0];
+                        const auto& q = tr[1];
+                        const auto& l = tr[2];
+                        const auto& c = tr[3];
                         bool cur_act = active_by_ev.at(pl.event);
                         auto endpoint_is_active = [&]() -> std::optional<bool> {
                             auto ep = _quadratic_state_at_time(init_c, q, l, c, remaining);
@@ -5679,14 +5699,18 @@ EventTranslationResult synthesize_event_actions(
             context.base_t_end > 0.0 && std::isfinite(context.base_t_end) &&
             context.resolve_quadratic_rate_from_state &&
             context.resolve_quadratic_state_values_from_state) {
-            const auto& [identifier, op, thresh_expr] = *pthresh;
+            const auto& identifier = std::get<0>(*pthresh);
+            const auto& op = std::get<1>(*pthresh);
+            const auto& thresh_expr = std::get<2>(*pthresh);
             auto threshold = fold(thresh_expr, std::nullopt, nullptr, ev);
             auto init_truth = fold_initial(ev->trigger);
             std::vector<std::tuple<std::string, std::string, std::string>> atargs;
             bool assign_species = true;
             std::set<std::string> seen;
             for (const auto& a : ev->assignments) {
-                auto [var, expr] = _event_assignment(a);
+                auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
                 auto pat = context.resolve_species_pattern ? context.resolve_species_pattern(var) : std::nullopt;
                 std::string nvar = standardize_name(var);
                 if (!pat.has_value() || seen.count(nvar) > 0 || trim_str(expr).empty()) {
@@ -5848,7 +5872,9 @@ EventTranslationResult synthesize_event_actions(
         for (const auto& term : *terms) {
             auto parsed = _parse_affine_state_threshold(term);
             if (!parsed.has_value()) continue;
-            const auto& [identifier, op, thresh_expr] = *parsed;
+            const auto& identifier = std::get<0>(*parsed);
+            const auto& op = std::get<1>(*parsed);
+            const auto& thresh_expr = std::get<2>(*parsed);
             auto threshold = fold(thresh_expr, std::nullopt, nullptr, ev);
             auto initial = context.resolve_initial_value
                 ? context.resolve_initial_value(identifier) : std::nullopt;
@@ -5879,7 +5905,8 @@ EventTranslationResult synthesize_event_actions(
     };
 
     // 13. Ordered single-firing event loop
-    for (const auto& [_src_idx, ev] : ordered_events) {
+    for (const auto& ev_entry : ordered_events) {
+        const auto& ev = ev_entry.second;
         if (periodic_handled.count(ev) > 0 || event_proven_inactive.count(ev) > 0 ||
             recurrent_handled.count(ev) > 0) {
             continue;
@@ -6368,7 +6395,9 @@ EventTranslationResult synthesize_event_actions(
         std::set<std::string> assigned_species_ids;
         std::optional<std::string> failure;
         for (const auto& a : ev->assignments) {
-            auto [var, expr] = _event_assignment(a);
+            auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
             double eval_t = ev->use_values_from_trigger_time ? *trig_time : exec_time;
             auto assign_sv = trig_state_vals;
             if (!ev->use_values_from_trigger_time && trig_state_traj.has_value()) {
@@ -9771,7 +9800,9 @@ EventLoweringResult lower_events_impl(
     auto event_is_proven_noop = [&](const SBMLEvent& ev) -> bool {
         if (ev.assignments.empty()) return false;
         for (const auto& a : ev.assignments) {
-            auto [var, expr] = _event_assignment(a);
+            auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
             auto fixed = fixed_target_value(var, &ev);
             if (!fixed.has_value()) return false;
             auto val = fold_numeric(trim_str(expr), [&](std::string_view id_s) -> std::optional<double> {

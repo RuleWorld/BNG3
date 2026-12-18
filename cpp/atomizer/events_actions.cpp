@@ -1844,7 +1844,9 @@ std::vector<SBMLEvent> expand_sinusoidal_assignment_rule_events(
             output.push_back(event);
             continue;
         }
-        const auto& [identifier, op, threshold_expr] = *parsed_trigger;
+        const auto& identifier = std::get<0>(*parsed_trigger);
+        const auto& op = std::get<1>(*parsed_trigger);
+        const auto& threshold_expr = std::get<2>(*parsed_trigger);
         auto rule_it = rule_by_variable.find(standardize_name(identifier));
         if (rule_it == rule_by_variable.end() ||
             (op != "gt" && op != "geq" && op != "lt" && op != "leq")) {

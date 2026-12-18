@@ -3405,7 +3405,8 @@ MultiParseResult parse_multi_package(const TiXmlElement* root, std::string_view 
         return tokens;
     };
 
-    for (const auto& [_tid, st] : types) {
+    for (const auto& type_entry : types) {
+        const auto& st = type_entry.second;
         for (const auto& inst : st.instances) {
             if (!types.contains(inst.type_id)) {
                 warnings.push_back(make_warning(
@@ -3653,7 +3654,8 @@ MultiParseResult parse_multi_package(const TiXmlElement* root, std::string_view 
         visit_compartment(cid);
     }
 
-    for (const auto& [_tid, st] : types) {
+    for (const auto& type_entry : types) {
+        const auto& st = type_entry.second;
         if (!st.compartment.empty() && compartment_ids.count(st.compartment) == 0) {
             warnings.push_back(make_warning(
                 "Multi speciesType \"" + st.id + "\" references undefined compartment \"" +
@@ -3719,7 +3721,8 @@ MultiParseResult parse_multi_package(const TiXmlElement* root, std::string_view 
             if (!pid.empty()) parameter_ids.insert(std::move(pid));
         }
     }
-    for (const auto& [_tid, st] : types) {
+    for (const auto& type_entry : types) {
+        const auto& st = type_entry.second;
         for (const auto& [vid, pid] : st.feature_numeric_values) {
             if (parameter_ids.count(pid) == 0) {
                 warnings.push_back(make_warning(
@@ -3969,7 +3972,8 @@ MultiParseResult parse_multi_package(const TiXmlElement* root, std::string_view 
     }
 
     bool deep_hierarchy = false;
-    for (const auto& [_tid, st] : types) {
+    for (const auto& type_entry : types) {
+        const auto& st = type_entry.second;
         for (const auto& inst : st.instances) {
             if (types.contains(inst.type_id) && is_complex_type(inst.type_id, types)) {
                 deep_hierarchy = true;
@@ -4983,7 +4987,8 @@ MultiParseResult parse_multi_package(const TiXmlElement* root, std::string_view 
                 }
                 if (representation == "numericValue" && possible_value_owner.contains(content)) {
                     std::string num_param;
-                    for (const auto& [_tid, st] : types) {
+                    for (const auto& type_entry : types) {
+        const auto& st = type_entry.second;
                         if (auto nit = st.feature_numeric_values.find(content);
                             nit != st.feature_numeric_values.end()) {
                             num_param = nit->second;
@@ -5131,7 +5136,8 @@ MultiParseResult parse_multi_package(const TiXmlElement* root, std::string_view 
     }
 
     OrderedMap<std::string, OrderedMap<std::string, MultiBindingSitePlacement>> placements;
-    for (const auto& [_tid, st] : types) {
+    for (const auto& type_entry : types) {
+        const auto& st = type_entry.second;
         OrderedMap<std::string, MultiBindingSitePlacement> inner;
         for (const auto& inst : st.instances) {
             if (!inst.compartment_reference.empty()) {
@@ -5154,7 +5160,8 @@ MultiParseResult parse_multi_package(const TiXmlElement* root, std::string_view 
     }
 
     OrderedMap<std::string, std::string> numeric_values;
-    for (const auto& [_tid, st] : types) {
+    for (const auto& type_entry : types) {
+        const auto& st = type_entry.second;
         for (const auto& [vid, pid] : st.feature_numeric_values) {
             numeric_values.insert_or_assign(vid, pid);
         }

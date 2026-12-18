@@ -4663,8 +4663,9 @@ BNGLGenerationResult generate_bngl(
     };
 
     if (!options.promoted_event_parameters.has_value() && !model_ptr->initial_assignments.empty()) {
-        auto [distrib_ia_symbols, distrib_dep_symbols] =
-            distrib_initial_assignment_closure(*model_ptr);
+        auto distrib_closure = distrib_initial_assignment_closure(*model_ptr);
+        const auto& distrib_ia_symbols = std::get<0>(distrib_closure);
+        const auto& distrib_dep_symbols = std::get<1>(distrib_closure);
         if (!distrib_ia_symbols.empty()) {
             SBMLModel& working = ensure_owned();
             std::unordered_map<std::string, const SBMLInitialAssignment*> ia_by_sym;
