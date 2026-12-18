@@ -246,29 +246,6 @@ std::string buildStringID(const std::vector<SpeciesGraph>& reactants,
     return sid;
 }
 
-// Check if a species graph is a population type (single molecule with no components).
-bool isPopulationType(const SpeciesGraph& sg,
-                      const std::vector<MoleculeType>& molTypes)
-{
-    const auto& graph = sg.getGraph();
-    std::size_t molCount = 0;
-    BNGcore::Node* molNode = nullptr;
-    for (auto it = graph.begin(); it != graph.end(); ++it) {
-        if (isMoleculeNode(**it)) {
-            ++molCount;
-            molNode = *it;
-        }
-    }
-    if (molCount != 1 || !molNode) return false;
-
-    // Check that this molecule type is flagged as population
-    const std::string& typeName = molNode->get_type().get_type_name();
-    for (const auto& mt : molTypes) {
-        if (mt.getName() == typeName && mt.isPopulation()) return true;
-    }
-    return false;
-}
-
 // Transfer labels from a source (pattern) map to a target (species copy) map.
 // Perl: $match_copy->transferLabels()
 // This copies label_tag from source node to the mapped target node.

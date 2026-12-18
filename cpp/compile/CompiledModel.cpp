@@ -58,13 +58,6 @@ ObservableKind observableKind(const std::string& type) {
     return ObservableKind::Unknown;
 }
 
-PopulationMapKind populationMapKind(const std::string& name) {
-    const auto value = lower(name);
-    if (value == "lumped") return PopulationMapKind::Lumped;
-    if (!name.empty()) return PopulationMapKind::Function;
-    return PopulationMapKind::Unknown;
-}
-
 std::vector<units::UnitDefinition> authoredUnitDefinitions(const ast::Model& model) {
     std::vector<units::UnitDefinition> result;
     for (const auto& definition : model.getUnitSystem().definitions()) {

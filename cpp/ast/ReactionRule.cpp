@@ -398,10 +398,6 @@ const ComponentInfo& getComponentInfo(
     return infos.at(ref.patternIndex).molecules.at(ref.moleculeIndex).components.at(ref.componentIndex);
 }
 
-BNGcore::Node* getComponentNode(const std::vector<PatternInfo>& infos, const ReactionRule::ComponentRef& ref) {
-    return getComponentInfo(infos, ref).node;
-}
-
 BNGcore::Node* getMoleculeNode(const std::vector<PatternInfo>& infos, std::size_t patternIndex, std::size_t moleculeIndex) {
     return infos.at(patternIndex).molecules.at(moleculeIndex).node;
 }
@@ -437,18 +433,6 @@ BNGcore::Node* findAttachedUnboundBondNode(BNGcore::Node* componentNode) {
     if (componentNode == nullptr) return nullptr;
     for (auto edge = componentNode->edges_out_begin(); edge != componentNode->edges_out_end(); ++edge) {
         if (isBondNode(**edge) && (*edge)->get_state().get_BNG2_string() == "!-") {
-            return *edge;
-        }
-    }
-    return nullptr;
-}
-
-BNGcore::Node* findAttachedBondNode(BNGcore::Node* componentNode) {
-    if (componentNode == nullptr) {
-        return nullptr;
-    }
-    for (auto edge = componentNode->edges_out_begin(); edge != componentNode->edges_out_end(); ++edge) {
-        if (isBondNode(**edge)) {
             return *edge;
         }
     }
@@ -737,32 +721,6 @@ void safeDeleteNode(BNGcore::PatternGraph& graph, BNGcore::Node* node,
     }
 }
 
-void deleteMappedMolecule(BNGcore::Map& aggregateMap, BNGcore::Node* sourceMoleculeNode) {
-    auto* targetMolecule = aggregateMap.mapf(sourceMoleculeNode);
-    if (targetMolecule == nullptr) {
-        return;
-    }
-
-    std::vector<BNGcore::Node*> components;
-    for (auto edge = targetMolecule->edges_out_begin(); edge != targetMolecule->edges_out_end(); ++edge) {
-        components.push_back(*edge);
-    }
-
-    auto* graph = aggregateMap.get_target_graph();
-    for (auto* component : components) {
-        std::vector<BNGcore::Node*> bondNodes;
-        for (auto edge = component->edges_out_begin(); edge != component->edges_out_end(); ++edge) {
-            bondNodes.push_back(*edge);
-        }
-        for (auto* bondNode : bondNodes) {
-            safeDeleteNode(*graph, bondNode, true, targetMolecule);
-        }
-        safeDeleteNode(*graph, component);
-    }
-    safeDeleteNode(*graph, targetMolecule);
-    aggregateMap.erase(sourceMoleculeNode);
-}
-
 bool embeddingRespectsNodeStates(const BNGcore::PatternGraph& pattern, const BNGcore::Map& map) {
     for (auto nodeIter = pattern.begin(); nodeIter != pattern.end(); ++nodeIter) {
         auto* target = map.mapf(*nodeIter);
@@ -825,18 +783,6 @@ bool embeddingRespectsNodeStates(const BNGcore::PatternGraph& pattern, const BNG
         }
     }
     return true;
-}
-
-bool patternHasAnyBoundSite(const PatternInfo& info) {
-    for (const auto& molecule : info.molecules) {
-        for (const auto& component : molecule.components) {
-            if (component.hasBond() &&
-                component.bondNode()->get_state().get_BNG2_string() == "!+") {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 bool hasModifier(const std::vector<std::string>& modifiers, const std::string& name) {
