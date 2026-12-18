@@ -174,6 +174,7 @@ System::System(string name, bool useComplex, int globalMoleculeLimit)
 
 System::~System()
 {
+	clearPendingCompletions();
 	// TemplateMolecule's failed-match cache is process-global and keyed by raw
 	// pointers.  Clear it before teardown so a later System cannot reuse stale
 	// entries after allocator address reuse.
@@ -1001,7 +1002,7 @@ void System::prepareForSimulation()
   	allComplexes.resetComplexIter();
   	while(  (complex = allComplexes.nextComplex()) )
   	{
-  		if( complex->isAlive() )
+  		if( complex->isAlive() && !complex->isSequestered() )
   		{
   			for(obsIter = speciesObservables.begin(); obsIter != speciesObservables.end(); obsIter++)
   			{
@@ -1500,11 +1501,13 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 				nextEventTime = end_time;
 			}
 		}
-		if (hasExpressionDelays_) {
-			const double nextKnot = nextDelayKnotTime(current_time);
-			if (nextKnot <= end_time && (!hasPendingEvent || nextKnot <= nextEventTime)) {
-				const double knotElapsed = nextKnot - startSimTime;
-				while (curSampleElapsed < knotElapsed && curSampleElapsed <= duration) {
+		if (hasExpressionDelays_ || hasDelayedRules_) {
+			const double nextKnot = hasExpressionDelays_ ? nextDelayKnotTime(current_time) : std::numeric_limits<double>::infinity();
+			const double nextCompletion = hasDelayedRules_ ? nextPendingCompletionTime() : std::numeric_limits<double>::infinity();
+			const double nextDet = std::min(nextKnot, nextCompletion);
+			if (nextDet <= end_time && (!hasPendingEvent || nextDet <= nextEventTime)) {
+				const double detElapsed = nextDet - startSimTime;
+				while (curSampleElapsed < detElapsed && curSampleElapsed <= duration) {
 					const double savedTime = current_time;
 					current_time = curSampleTime;
 					evaluateSystemFunctions();
@@ -1528,11 +1531,22 @@ double System::sim(double duration, long int sampleTimes, bool verbose)
 						curSampleTime = startSimTime + curSampleElapsed;
 					}
 				}
-				current_time = nextKnot;
-				elapsed = knotElapsed;
+				current_time = nextDet;
+				elapsed = detElapsed;
 				invalidatePendingEvent();
-				if (advanceDelayHistoryTo(current_time)) {
-					refreshDelayDependentPropensities();
+				bool stateChanged = false;
+				if (hasDelayedRules_) {
+					stateChanged = processPendingCompletionsAt(current_time);
+				}
+				if (stateChanged && hasExpressionDelays_) {
+					recordDelayHistoryIfChanged(current_time);
+				}
+				const bool knotMoved = hasExpressionDelays_ ? advanceDelayHistoryTo(current_time) : false;
+				if (stateChanged) {
+					refreshFilteredNonlinearReactions();
+				}
+				if (knotMoved || (stateChanged && hasContinuousTimeFunctions)) {
+					recompute_A_tot();
 				}
 				continue;
 			}
@@ -1813,6 +1827,9 @@ double System::nextTimeBreakpoint(double t) const
 	if (hasExpressionDelays_) {
 		nextBreak = std::min(nextBreak, nextDelayKnotTime(t));
 	}
+	if (hasDelayedRules_) {
+		nextBreak = std::min(nextBreak, nextPendingCompletionTime());
+	}
 	return nextBreak;
 }
 
@@ -2028,8 +2045,18 @@ bool System::advanceTimeTables(double tStop)
 				if (segEnd == nextBreak) {
 					invalidatePendingEvent();
 					timeTablePanel = 0.0;
+					bool stateChanged = false;
+					if (hasDelayedRules_) {
+						stateChanged = processPendingCompletionsAt(current_time);
+					}
+					if (stateChanged && hasExpressionDelays_) {
+						recordDelayHistoryIfChanged(current_time);
+					}
 					if (hasExpressionDelays_) {
 						advanceDelayHistoryTo(current_time);
+					}
+					if (stateChanged) {
+						refreshFilteredNonlinearReactions();
 					}
 					recompute_A_tot();
 				}
@@ -2053,8 +2080,18 @@ bool System::advanceTimeTables(double tStop)
 				pendingEventValid = true;
 			} else if (nextBreak <= tStop && nextBreak < inf) {
 				current_time = nextBreak;
+				bool stateChanged = false;
+				if (hasDelayedRules_) {
+					stateChanged = processPendingCompletionsAt(current_time);
+				}
+				if (stateChanged && hasExpressionDelays_) {
+					recordDelayHistoryIfChanged(current_time);
+				}
 				if (hasExpressionDelays_) {
 					advanceDelayHistoryTo(current_time);
+				}
+				if (stateChanged) {
+					refreshFilteredNonlinearReactions();
 				}
 				recompute_A_tot();
 				continue;
@@ -2066,8 +2103,18 @@ bool System::advanceTimeTables(double tStop)
 		if (pendingEventTime >= nextBreak && nextBreak <= tStop) {
 			current_time = nextBreak;
 			invalidatePendingEvent();
+			bool stateChanged = false;
+			if (hasDelayedRules_) {
+				stateChanged = processPendingCompletionsAt(current_time);
+			}
+			if (stateChanged && hasExpressionDelays_) {
+				recordDelayHistoryIfChanged(current_time);
+			}
 			if (hasExpressionDelays_) {
 				advanceDelayHistoryTo(current_time);
+			}
+			if (stateChanged) {
+				refreshFilteredNonlinearReactions();
 			}
 			recompute_A_tot();
 			continue;
@@ -2130,13 +2177,26 @@ double System::stepTo(double stoppingTime)
 			}
 		}
 
-		if (hasExpressionDelays_) {
-			const double nextKnot = nextDelayKnotTime(current_time);
-			if (nextKnot <= stoppingTime && (!pendingEventValid || nextKnot <= pendingEventTime)) {
-				current_time = nextKnot;
+		if (hasExpressionDelays_ || hasDelayedRules_) {
+			const double nextKnot = hasExpressionDelays_ ? nextDelayKnotTime(current_time) : std::numeric_limits<double>::infinity();
+			const double nextCompletion = hasDelayedRules_ ? nextPendingCompletionTime() : std::numeric_limits<double>::infinity();
+			const double nextDet = std::min(nextKnot, nextCompletion);
+			if (nextDet <= stoppingTime && (!pendingEventValid || nextDet <= pendingEventTime)) {
+				current_time = nextDet;
 				invalidatePendingEvent();
-				if (advanceDelayHistoryTo(current_time)) {
-					refreshDelayDependentPropensities();
+				bool stateChanged = false;
+				if (hasDelayedRules_) {
+					stateChanged = processPendingCompletionsAt(current_time);
+				}
+				if (stateChanged && hasExpressionDelays_) {
+					recordDelayHistoryIfChanged(current_time);
+				}
+				const bool knotMoved = hasExpressionDelays_ ? advanceDelayHistoryTo(current_time) : false;
+				if (stateChanged) {
+					refreshFilteredNonlinearReactions();
+				}
+				if (knotMoved || (stateChanged && hasContinuousTimeFunctions)) {
+					recompute_A_tot();
 				}
 				continue;
 			}
@@ -2339,7 +2399,7 @@ bool System::replenishFixedSpeciesInFiring() {
 			std::vector<std::pair<int, int>> molEqStates;
 			molEqStates.reserve(specEqStates.size());
 			auto matchesSpec = [&](Molecule *m) -> bool {
-				if (!m->isAlive() || m->getDegree() != 0) return false;
+				if (!m->isAlive() || m->isSequestered() || m->getDegree() != 0) return false;
 				if (spec.compartment != nullptr && m->getCompartment() != spec.compartment) return false;
 				molEqStates.clear();
 				for (int c = 0; c < specComps; ++c) {
@@ -2816,7 +2876,7 @@ void System::recalculateAllObservables() {
 	Complex * complex;
 	allComplexes.resetComplexIter();
 	while ((complex = allComplexes.nextComplex())) {
-		if (complex->isAlive()) {
+		if (complex->isAlive() && !complex->isSequestered()) {
 			for (auto obsIter = speciesObservables.begin(); obsIter != speciesObservables.end(); ++obsIter) {
 				match = (*obsIter)->isObservable(complex);
 				for (int k = 0; k < match; k++) (*obsIter)->straightAdd();
@@ -2957,7 +3017,7 @@ void System::outputAllObservableCounts(double cSampleTime, int eventCounter)
 	  	allComplexes.resetComplexIter();
 	  	while(  (complex = allComplexes.nextComplex()) )
 	  	{
-	  		if( complex->isAlive() )
+	  		if( complex->isAlive() && !complex->isSequestered() )
 	  		{
 	  			for(obsIter = speciesObservables.begin(); obsIter != speciesObservables.end(); obsIter++)
 	  			{
@@ -4043,6 +4103,56 @@ void System::validateConstantDelaysOnContinuation(const std::map<std::string, do
                 throw std::runtime_error(
                     "Continuation requires delays to remain constant across legs");
             }
+        }
+    }
+    if (hasDelayedRules_) {
+        for (const ReactionClass* rxn : allReactions) {
+            if (rxn == nullptr || !rxn->hasDelay()) continue;
+            const auto& expr = rxn->getDelayExpr();
+            if (expr.kind == bng::compile::ResolvedExpressionKind::Unresolved) continue;
+            const double newDelay = evalWithParams(expr, rxn->getDelayHelperFunctions());
+            const double oldDelay = rxn->getDelayDuration();
+            if (!std::isfinite(newDelay) ||
+                std::abs(newDelay - oldDelay) > 1e-12 * std::max(1.0, std::abs(oldDelay))) {
+                throw std::runtime_error(
+                    "Continuation requires delays to remain constant across legs");
+            }
+        }
+    }
+}
+
+void System::scheduleDelayedReaction(double completionTime, PendingDelayedReaction entry)
+{
+    pendingCompletions_.push(completionTime, std::move(entry));
+}
+
+double System::nextPendingCompletionTime() const noexcept
+{
+    if (!hasDelayedRules_) return std::numeric_limits<double>::infinity();
+    return pendingCompletions_.nextTime();
+}
+
+bool System::processPendingCompletionsAt(double t)
+{
+    if (!hasDelayedRules_ || pendingCompletions_.empty()) return false;
+    bool applied = false;
+    const double tol = 1e-15 * std::max(1.0, std::abs(t));
+    while (!pendingCompletions_.empty() && pendingCompletions_.nextTime() <= t + tol) {
+        auto item = pendingCompletions_.pop();
+        if (item.payload.reaction != nullptr) {
+            item.payload.reaction->completeDelayed(item.payload);
+            applied = true;
+        }
+    }
+    return applied;
+}
+
+void System::clearPendingCompletions()
+{
+    while (!pendingCompletions_.empty()) {
+        auto item = pendingCompletions_.pop();
+        for (MappingSet* ms : item.payload.clonedMappingSets) {
+            delete ms;
         }
     }
 }
