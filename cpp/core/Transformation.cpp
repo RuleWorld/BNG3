@@ -73,7 +73,7 @@ AddNode::transform ( Map & map )
 
 // remap the operation to a new copy of the target
 void
-AddNode::remap ( Map & map )
+AddNode::remap ( Map & /*map*/ )
 {
     // nothing to do
 }
@@ -254,7 +254,6 @@ AddBond::transform ( Map & map )
     Node * bond_node;
     //Node * target_node1;
     //Node * target_node2;
-    node_iter_t  node_iter;
 
     // get target graph   
     graph = map.get_target_graph();
@@ -413,11 +412,8 @@ DeleteBond::transform ( Map & map )
 {
     // local variables
     PatternGraph * graph;
-    Node * target_node1;
-    Node * target_node2;
     Node * nullbond1;
     Node * nullbond2;
-    node_iter_t  node_iter;
 
     // get target graph   
     graph = map.get_target_graph();

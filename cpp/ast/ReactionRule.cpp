@@ -843,7 +843,7 @@ std::string canonicalNodeId(const BNGcore::Node* node) {
 }
 
 std::string embeddingSignature(const BNGcore::PatternGraph& pattern, const BNGcore::Map& map,
-                               const BNGcore::PatternGraph& targetGraph,
+                               const BNGcore::PatternGraph& /*targetGraph*/,
                                bool distinguishMolecules = false) {
     // Build a signature that identifies distinct embeddings.
     //
@@ -2973,7 +2973,7 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
     const SpeciesList& speciesList,
     const std::vector<std::size_t>& candidateSpecies,
     ExecutionState& state,
-    const Model* model,
+    const Model* /*model*/,
     const ExecutionHooks* hooks) const {
     prepareExecutionState(state);
     auto& execution = *state.impl_;
@@ -3752,7 +3752,7 @@ bool ReactionRule::buildReaction(
     SpeciesList& speciesList,
     RxnList& rxnList,
     const std::function<bool(const SpeciesGraph&)>& productFilter,
-    const Model* model,
+    const Model* /*model*/,
     const ExecutionHooks* hooks) const {
     const bool debug = std::getenv("BNG_DEBUG_BUILD_RXN") != nullptr;
     const auto& reactantInfo = patternCache_->reactantInfo;
@@ -4650,7 +4650,6 @@ bool ReactionRule::buildReaction(
         if (debug) {
             std::cerr << "[BUILD_RXN] after splitIntoSpeciesGraphs: " << productGraphs.size() << " graphs\n";
         }
-        const bool deleteMolecules = deleteMoleculesEnabled(modifiers_, hooks);
 
         // Track which product pattern each product graph corresponds to
         std::vector<std::size_t> productPatternIndices;

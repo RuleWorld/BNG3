@@ -1246,7 +1246,7 @@ FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
             const uint32_t vmOffset = static_cast<uint32_t>(flat.vmCode.size());
             BatchVmCompiler compiler{
                 *compiledModelOpt, obsNameToIndex, rxn.reactantIndices,
-                flat.numSpecies, r, flat.vmCode, vmOffset, 0, 0};
+                flat.numSpecies, r, flat.vmCode, vmOffset, 0, 0, {}};
             compiler.compileExpr(expanded);
             if (compiler.curStack != 1) {
                 throw std::runtime_error(
@@ -1565,7 +1565,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
         const std::size_t tileEnd = std::min(tileStart + tilesPerWorker, numTiles);
         if (tileStart >= tileEnd) continue;
 
-        futures.push_back(std::async(std::launch::async, [this, &options, effectiveBaseSeed, timeTol, hasNativeEvents, tileStart, tileEnd, batchSize, numPoints, numObs, numSpecies, flatObsCount, kMomentTileSize, &metrics, &tileMoments]() -> uint64_t {
+        futures.push_back(std::async(std::launch::async, [this, &options, effectiveBaseSeed, timeTol, hasNativeEvents, tileStart, tileEnd, batchSize, numPoints, numObs, numSpecies, flatObsCount, &metrics, &tileMoments]() -> uint64_t {
             uint64_t workerEvents = 0;
             OdeIntegrator workerIntegrator(model_, network_);
 

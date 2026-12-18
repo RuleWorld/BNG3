@@ -1091,7 +1091,7 @@ std::unique_ptr<ReactionRule> restrictRule(
     const ReactionRule& rule,
     const std::vector<ReactionRule::EmbeddingResult>& ruleInstance,
     const Model& model,
-    Model& hybridModel,
+    Model& /*hybridModel*/,
     const RefineRuleParams& params)
 {
     const auto& reactantPatterns = rule.getReactantPatterns();
@@ -1704,7 +1704,6 @@ std::unique_ptr<ReactionRule> restrictRule(
     for (std::size_t ip = 0; ip < products.size(); ++ip) {
         const auto& p = products[ip];
         const auto& pg = p.getGraph();
-        int iprod = (ip < nProducts) ? static_cast<int>(ip) : -1;
 
         // Check max aggregation (Perl lines 528-532)
         if (countMolecules(pg) > params.maxAgg) {

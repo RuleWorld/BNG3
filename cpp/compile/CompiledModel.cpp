@@ -554,11 +554,11 @@ const CompiledComponentType* CompiledMoleculeType::findComponent(const std::stri
 
 CompiledModel::CompiledModel(const ast::Model& model)
     : metadata_{model.getModelName(), model.getVersion(), model.getSubstanceUnits(),
-                model.getOptions(), model.getUnitDefaults(), authoredUnitDefinitions(model)},
+                model.getOptions(), model.getUnitDefaults(), authoredUnitDefinitions(model),
+                {}, model.getEventFormatVersion().has_value()},
       features_(featuresUsed(model)),
       symbols_(SymbolTable::fromModel(model)),
       diagnostics_(symbols_.diagnostics()) {
-    metadata_.hasNativeEvents = model.getEventFormatVersion().has_value();
 
     for (const auto& definition : model.getUnitSystem().definitions()) {
         metadata_.resolvedUnitReferences.try_emplace(
