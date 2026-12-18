@@ -8093,7 +8093,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     const bool tryFactoredDisconnected =
                         !populationMap && !hasLocalFuncs && !hasProductFiltersForFast &&
                         !hasHierarchyCheckedTransport && prodMolTrivialForFast && allMolDiffComplex &&
-                        (nReactNodes == 2 || (nReactNodes == 3 && !rule.runtime_arrhenius.enabled)) &&
+                        ((nReactNodes == 1 && !rule.runtime_arrhenius.enabled) ||
+                         nReactNodes == 2 ||
+                         (nReactNodes == 3 && !rule.runtime_arrhenius.enabled)) &&
                         rule.reactant_pattern_offsets.size() == nReactNodes &&
                         rule.pattern.bonds.empty() && rule.pattern.aliases.empty() &&
                         rule.pattern.connected_to.empty() &&
@@ -8500,7 +8502,26 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                 };
 
                                 bool handledFactored = false;
-                                if (nReactNodes == 2 && rule.runtime_arrhenius.enabled) {
+                                if (nReactNodes == 1) {
+                                    const std::size_t validCount = pools[0].repRaw.size();
+                                    std::vector<Embedding> sampled;
+                                    double prop = 0.0;
+                                    if (validCount > 0) {
+                                        const double effRate = evalGlobalRate();
+                                        prop = rule.total_rate
+                                            ? effRate
+                                            : (effRate * static_cast<double>(validCount) / rule.symmetry_divisor);
+                                        if (prop > 0.0) {
+                                            const std::size_t d0 = drawIndex(validCount);
+                                            sampled.push_back(buildEmbeddingFromRaw({resolveDedupToRaw(0, d0)}));
+                                        }
+                                    }
+                                    currentRates[index] = prop;
+                                    matches.push_back(std::move(sampled));
+                                    rulePropensities[index] = prop;
+                                    total += prop;
+                                    handledFactored = true;
+                                } else if (nReactNodes == 2 && rule.runtime_arrhenius.enabled) {
                                     // A04-11: Signature-grouped O(N) runtime Arrhenius for bimolecular rules!
                                     if (!allEnergyPatternsStatic || arrDeltaGCache.size() > 65536) {
                                         arrDeltaGCache.clear();
