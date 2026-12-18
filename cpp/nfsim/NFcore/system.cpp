@@ -2399,7 +2399,7 @@ bool System::replenishFixedSpeciesInFiring() {
 			std::vector<std::pair<int, int>> molEqStates;
 			molEqStates.reserve(specEqStates.size());
 			auto matchesSpec = [&](Molecule *m) -> bool {
-				if (!m->isAlive() || m->getDegree() != 0) return false;
+				if (!m->isAlive() || m->isSequestered() || m->getDegree() != 0) return false;
 				if (spec.compartment != nullptr && m->getCompartment() != spec.compartment) return false;
 				molEqStates.clear();
 				for (int c = 0; c < specComps; ++c) {

@@ -1442,7 +1442,7 @@ begin observables
   Molecules B_obs B()
 end observables
 begin functions
-  drive() = k * tfun("{tbl}", time, method=>"step")
+  drive() = k * tfun("{tbl.as_posix()}", time, method=>"step")
 end functions
 begin reaction rules
   A() -> B() drive() delay=tau
