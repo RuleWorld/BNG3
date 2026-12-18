@@ -48,6 +48,7 @@ Stage 5 enables them while the Python baseline tests always run.
 from __future__ import annotations
 
 import json
+import os
 import tarfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -70,7 +71,10 @@ from scripts.ci.validate_sbml_test_suite import (
 TESTS_PYTHON_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_PYTHON_DIR.parents[1]
 BIOMODELS_DIR = Path(
-    "/Users/akutuva/Documents/BioNetGen/julesplayground/tests/fixtures/sbml"
+    os.environ.get(
+        "BNG3_BIOMODELS_DIR",
+        "/Users/akutuva/Documents/BioNetGen/julesplayground/tests/fixtures/sbml",
+    )
 )
 CURATED_BUNDLE_MANIFEST = (
     REPO_ROOT / "provenance" / "curated-biomodels-source-bundle.json"
@@ -89,7 +93,7 @@ MULTI_VALIDATION_FIXTURE = (
     / "Validate"
     / "test_write_sbml_multi_sbml_sbmlmulti.xml"
 )
-SSTS_DIR = Path("/tmp/sbml-test-suite")
+SSTS_DIR = Path(os.environ.get("BNG3_SSTS_DIR", "/tmp/sbml-test-suite"))
 
 CORE_L3V1_NS = "http://www.sbml.org/sbml/level3/version1/core"
 CORE_L3V2_NS = "http://www.sbml.org/sbml/level3/version2/core"

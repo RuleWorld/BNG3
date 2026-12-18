@@ -4078,7 +4078,7 @@ bool buildExpandedCompiledReactants(
                     expanded.assignments[buildIndex][ref.moleculeIndex][ref.siteIndex]);
             }
             if (!seen.insert(key).second) {
-                for (auto* tm : expanded.builds[buildIndex]) delete tm;
+                // TemplateMolecules are owned by MoleculeType::allTemplates and freed in ~MoleculeType().
                 continue;
             }
             uniqueBuilds.push_back(std::move(expanded.builds[buildIndex]));

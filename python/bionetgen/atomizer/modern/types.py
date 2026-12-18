@@ -1271,22 +1271,24 @@ def _sync_compartment(existing: Optional[SBMLCompartment], raw: Any) -> SBMLComp
         return raw
     if existing is None:
         return _compartment_from_dict(raw)
-    existing.id = str(raw.get("id", existing.id))
-    existing.name = str(raw.get("name", existing.name))
+    existing.id = str(raw.get("id", getattr(existing, "id", "")))
+    existing.name = str(raw.get("name", getattr(existing, "name", "")))
     existing.spatial_dimensions = _coerce_spatial_dimensions(
-        raw.get("spatial_dimensions", existing.spatial_dimensions)
+        raw.get("spatial_dimensions", getattr(existing, "spatial_dimensions", 3))
     )
-    existing.size = float(raw.get("size", existing.size))
-    existing.units = str(raw.get("units", existing.units))
-    existing.constant = bool(raw.get("constant", existing.constant))
+    existing.size = float(raw.get("size", getattr(existing, "size", 1.0)))
+    existing.units = str(raw.get("units", getattr(existing, "units", "")))
+    existing.constant = bool(raw.get("constant", getattr(existing, "constant", True)))
     existing.outside = raw.get("outside")
     existing.compartment_type = raw.get("compartment_type")
-    existing.is_type = bool(raw.get("is_type", existing.is_type))
-    existing.size_set = bool(raw.get("size_set", existing.size_set))
+    existing.is_type = bool(raw.get("is_type", getattr(existing, "is_type", False)))
+    existing.size_set = bool(raw.get("size_set", getattr(existing, "size_set", False)))
     existing.metaid = raw.get("metaid")
     existing.sbo_term = raw.get("sbo_term")
-    existing.notes_xml = str(raw.get("notes_xml", existing.notes_xml))
-    existing.annotation_xml = str(raw.get("annotation_xml", existing.annotation_xml))
+    existing.notes_xml = str(raw.get("notes_xml", getattr(existing, "notes_xml", "")))
+    existing.annotation_xml = str(
+        raw.get("annotation_xml", getattr(existing, "annotation_xml", ""))
+    )
     return existing
 
 
@@ -1295,17 +1297,21 @@ def _sync_parameter(existing: Optional[SBMLParameter], raw: Any) -> SBMLParamete
         return raw
     if existing is None:
         return _parameter_from_dict(raw)
-    existing.id = str(raw.get("id", existing.id))
-    existing.name = str(raw.get("name", existing.name))
-    existing.value = float(raw.get("value", existing.value))
-    existing.units = str(raw.get("units", existing.units))
-    existing.constant = bool(raw.get("constant", existing.constant))
-    existing.value_set = bool(raw.get("value_set", existing.value_set))
-    existing.scope = str(raw.get("scope", existing.scope))
+    existing.id = str(raw.get("id", getattr(existing, "id", "")))
+    existing.name = str(raw.get("name", getattr(existing, "name", "")))
+    existing.value = float(raw.get("value", getattr(existing, "value", 0.0)))
+    existing.units = str(raw.get("units", getattr(existing, "units", "")))
+    existing.constant = bool(raw.get("constant", getattr(existing, "constant", True)))
+    existing.value_set = bool(
+        raw.get("value_set", getattr(existing, "value_set", False))
+    )
+    existing.scope = str(raw.get("scope", getattr(existing, "scope", "global")))
     existing.metaid = raw.get("metaid")
     existing.sbo_term = raw.get("sbo_term")
-    existing.notes_xml = str(raw.get("notes_xml", existing.notes_xml))
-    existing.annotation_xml = str(raw.get("annotation_xml", existing.annotation_xml))
+    existing.notes_xml = str(raw.get("notes_xml", getattr(existing, "notes_xml", "")))
+    existing.annotation_xml = str(
+        raw.get("annotation_xml", getattr(existing, "annotation_xml", ""))
+    )
     return existing
 
 
@@ -1314,21 +1320,32 @@ def _sync_species_ir(existing: Optional[SBMLSpecies], raw: Any) -> SBMLSpecies:
         return raw
     if existing is None:
         return _species_ir_from_dict(raw)
-    existing.id = str(raw.get("id", existing.id))
-    existing.name = str(raw.get("name", existing.name))
-    existing.compartment = str(raw.get("compartment", existing.compartment))
-    existing.initial_concentration = float(
-        raw.get("initial_concentration", existing.initial_concentration)
+    existing.id = str(raw.get("id", getattr(existing, "id", "")))
+    existing.name = str(raw.get("name", getattr(existing, "name", "")))
+    existing.compartment = str(
+        raw.get("compartment", getattr(existing, "compartment", ""))
     )
-    existing.initial_amount = float(raw.get("initial_amount", existing.initial_amount))
-    existing.substance_units = str(raw.get("substance_units", existing.substance_units))
+    existing.initial_concentration = float(
+        raw.get(
+            "initial_concentration", getattr(existing, "initial_concentration", 0.0)
+        )
+    )
+    existing.initial_amount = float(
+        raw.get("initial_amount", getattr(existing, "initial_amount", 0.0))
+    )
+    existing.substance_units = str(
+        raw.get("substance_units", getattr(existing, "substance_units", ""))
+    )
     existing.has_only_substance_units = bool(
-        raw.get("has_only_substance_units", existing.has_only_substance_units)
+        raw.get(
+            "has_only_substance_units",
+            getattr(existing, "has_only_substance_units", False),
+        )
     )
     existing.boundary_condition = bool(
-        raw.get("boundary_condition", existing.boundary_condition)
+        raw.get("boundary_condition", getattr(existing, "boundary_condition", False))
     )
-    existing.constant = bool(raw.get("constant", existing.constant))
+    existing.constant = bool(raw.get("constant", getattr(existing, "constant", False)))
     existing.annotations = [
         _annotation_from_dict(a) for a in (raw.get("annotations") or [])
     ]
@@ -1339,8 +1356,10 @@ def _sync_species_ir(existing: Optional[SBMLSpecies], raw: Any) -> SBMLSpecies:
     existing.charge = raw.get("charge")
     existing.species_type = raw.get("species_type")
     existing.metaid = raw.get("metaid")
-    existing.notes_xml = str(raw.get("notes_xml", existing.notes_xml))
-    existing.annotation_xml = str(raw.get("annotation_xml", existing.annotation_xml))
+    existing.notes_xml = str(raw.get("notes_xml", getattr(existing, "notes_xml", "")))
+    existing.annotation_xml = str(
+        raw.get("annotation_xml", getattr(existing, "annotation_xml", ""))
+    )
     return existing
 
 
@@ -1349,10 +1368,12 @@ def _sync_reaction(existing: Optional[SBMLReaction], raw: Any) -> SBMLReaction:
         return raw
     if existing is None:
         return _reaction_from_dict(raw)
-    existing.id = str(raw.get("id", existing.id))
-    existing.name = str(raw.get("name", existing.name))
-    existing.reversible = bool(raw.get("reversible", existing.reversible))
-    existing.fast = bool(raw.get("fast", existing.fast))
+    existing.id = str(raw.get("id", getattr(existing, "id", "")))
+    existing.name = str(raw.get("name", getattr(existing, "name", "")))
+    existing.reversible = bool(
+        raw.get("reversible", getattr(existing, "reversible", False))
+    )
+    existing.fast = bool(raw.get("fast", getattr(existing, "fast", False)))
     existing.reactants = [
         _species_ref_from_dict(r) for r in (raw.get("reactants") or [])
     ]
@@ -1372,10 +1393,11 @@ def _sync_reaction(existing: Optional[SBMLReaction], raw: Any) -> SBMLReaction:
         for m in (raw.get("modifiers") or [])
     ]
     kl_raw = raw.get("kinetic_law")
+    existing_kl = getattr(existing, "kinetic_law", None)
     if kl_raw is None:
         existing.kinetic_law = None
-    elif existing.kinetic_law is not None and isinstance(kl_raw, Mapping):
-        existing_lps = list(getattr(existing.kinetic_law, "local_parameters", []) or [])
+    elif existing_kl is not None and isinstance(kl_raw, Mapping):
+        existing_lps = list(getattr(existing_kl, "local_parameters", []) or [])
         lp_by_id = {lp.id: lp for lp in existing_lps if hasattr(lp, "id")}
         new_lps = [
             (
@@ -1389,30 +1411,32 @@ def _sync_reaction(existing: Optional[SBMLReaction], raw: Any) -> SBMLReaction:
         ]
         new_math = str(kl_raw.get("math", ""))
         new_math_ml = str(kl_raw.get("math_ml", kl_raw.get("mathML", "")))
-        if isinstance(existing.kinetic_law, SBMLKineticLaw):
-            existing.kinetic_law.math = new_math
-            existing.kinetic_law.math_ml = new_math_ml
-            existing.kinetic_law.local_parameters = new_lps
-            existing.kinetic_law["math"] = new_math
-            existing.kinetic_law["mathML"] = new_math_ml
-            existing.kinetic_law["localParameters"] = new_lps
-        elif isinstance(existing.kinetic_law, dict):
-            existing.kinetic_law["math"] = new_math
-            existing.kinetic_law["mathML"] = new_math_ml
-            existing.kinetic_law["localParameters"] = new_lps
+        if isinstance(existing_kl, SBMLKineticLaw):
+            existing_kl.math = new_math
+            existing_kl.math_ml = new_math_ml
+            existing_kl.local_parameters = new_lps
+            existing_kl["math"] = new_math
+            existing_kl["mathML"] = new_math_ml
+            existing_kl["localParameters"] = new_lps
+        elif isinstance(existing_kl, dict):
+            existing_kl["math"] = new_math
+            existing_kl["mathML"] = new_math_ml
+            existing_kl["localParameters"] = new_lps
         else:
-            existing.kinetic_law.math = new_math
+            existing_kl.math = new_math
     else:
         existing.kinetic_law = _reaction_from_dict({"kinetic_law": kl_raw}).kinetic_law
     existing.compartment = raw.get("compartment")
     existing.conversion_factor = raw.get("conversion_factor")
     existing.multi_intra_species = bool(
-        raw.get("multi_intra_species", existing.multi_intra_species)
+        raw.get("multi_intra_species", getattr(existing, "multi_intra_species", False))
     )
     existing.metaid = raw.get("metaid")
     existing.sbo_term = raw.get("sbo_term")
-    existing.notes_xml = str(raw.get("notes_xml", existing.notes_xml))
-    existing.annotation_xml = str(raw.get("annotation_xml", existing.annotation_xml))
+    existing.notes_xml = str(raw.get("notes_xml", getattr(existing, "notes_xml", "")))
+    existing.annotation_xml = str(
+        raw.get("annotation_xml", getattr(existing, "annotation_xml", ""))
+    )
     return existing
 
 

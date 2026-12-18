@@ -226,19 +226,26 @@ simulate({method=>"ode", t_end=>2.0, n_steps=>20})
 
 
 @pytest.mark.parametrize(
-    "unsupported_block",
+    "core_block,expected_k",
     [
-        """<listOfRules>
+        (
+            """<listOfRules>
              <rateRule variable="k">
                <math xmlns="http://www.w3.org/1998/Math/MathML"><cn>1</cn></math>
              </rateRule>
            </listOfRules>""",
-        """<listOfRules>
+            None,
+        ),
+        (
+            """<listOfRules>
              <algebraicRule>
                <math xmlns="http://www.w3.org/1998/Math/MathML"><ci>k</ci></math>
              </algebraicRule>
            </listOfRules>""",
-        """<listOfEvents>
+            None,
+        ),
+        (
+            """<listOfEvents>
              <event id="e1">
                <trigger><math xmlns="http://www.w3.org/1998/Math/MathML"><true/></math></trigger>
                <listOfEventAssignments>
@@ -248,37 +255,78 @@ simulate({method=>"ode", t_end=>2.0, n_steps=>20})
                </listOfEventAssignments>
              </event>
            </listOfEvents>""",
-        """<listOfInitialAssignments>
+            None,
+        ),
+        (
+            """<listOfInitialAssignments>
              <initialAssignment symbol="k">
                <math xmlns="http://www.w3.org/1998/Math/MathML"><cn>5</cn></math>
              </initialAssignment>
            </listOfInitialAssignments>""",
-        """<listOfFunctionDefinitions>
+            5.0,
+        ),
+        (
+            """<listOfFunctionDefinitions>
              <functionDefinition id="f">
                <math xmlns="http://www.w3.org/1998/Math/MathML">
                  <lambda><bvar><ci>x</ci></bvar><ci>x</ci></lambda>
                </math>
              </functionDefinition>
            </listOfFunctionDefinitions>""",
+            1.0,
+        ),
     ],
 )
-def test_sbml_reader_rejects_unsupported_core_constructs(
-    tmp_path: Path, unsupported_block: str
+def test_sbml_reader_lowers_core_constructs_via_native_atomizer(
+    tmp_path: Path, core_block: str, expected_k: float | None
 ):
-    xml_path = tmp_path / "unsupported.xml"
+    """With the unified native C++ atomizer, readFile() lowers core SBML constructs cleanly."""
+    xml_path = tmp_path / "core.xml"
     xml_path.write_text(
         f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level2/version4" level="2" version="4">
-  <model id="unsup">
+  <model id="core_ok">
     <listOfCompartments><compartment id="cell" size="1"/></listOfCompartments>
     <listOfSpecies><species id="S1" compartment="cell" initialAmount="1" name="A()"/></listOfSpecies>
     <listOfParameters><parameter id="k" value="1" constant="false"/></listOfParameters>
-    {unsupported_block}
+    {core_block}
   </model>
 </sbml>
 """,
         encoding="utf-8",
     )
+    bngl = tmp_path / "run.bngl"
+    bngl.write_text('readFile({file=>"core.xml"})\n', encoding="utf-8")
+    loaded = bionetgen.load(str(bngl))
+    loaded.execute()
+    if expected_k is not None:
+        param_map = {p.name: float(p.value) for p in loaded.parameters}
+        assert param_map["k"] == pytest.approx(expected_k)
+
+
+@pytest.mark.parametrize(
+    "unsupported_xml",
+    [
+        """<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version1/core"
+      xmlns:fbc="http://www.sbml.org/sbml/level3/version1/fbc/version2"
+      level="3" version="1" fbc:required="true">
+  <model id="unsup_fbc" fbc:strict="true">
+    <listOfCompartments><compartment id="cell" size="1" constant="true"/></listOfCompartments>
+    <listOfSpecies><species id="S1" compartment="cell" initialAmount="1" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/></listOfSpecies>
+    <fbc:listOfObjectives fbc:activeObjective="obj1">
+      <fbc:objective fbc:id="obj1" fbc:type="maximize"/>
+    </fbc:listOfObjectives>
+  </model>
+</sbml>
+""",
+    ],
+)
+def test_sbml_reader_rejects_unsupported_core_constructs(
+    tmp_path: Path, unsupported_xml: str
+):
+    xml_path = tmp_path / "unsupported.xml"
+    xml_path.write_text(unsupported_xml, encoding="utf-8")
     bngl = tmp_path / "run.bngl"
     bngl.write_text('readFile({file=>"unsupported.xml"})\n', encoding="utf-8")
     with pytest.raises(RuntimeError):

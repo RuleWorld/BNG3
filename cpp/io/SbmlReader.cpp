@@ -1365,6 +1365,7 @@ NetReader::ParseResult parseSbmlImpl(
                 ++groupIndex;
                 gline << groupIndex << ' ' << gname << ' ';
                 bool first = true;
+                bool referencesScaledSpecies = false;
                 for (const auto& [spIdx, w] : linearWeights) {
                     if (!first) gline << ',';
                     first = false;
@@ -1372,17 +1373,56 @@ NetReader::ParseResult parseSbmlImpl(
                     gline << spIdx;
                 }
                 result.rawGroupLines.push_back(gline.str());
-                if (linearWeights.size() == 1 && linearWeights.begin()->second == 1) {
-                    const int targetIdx = linearWeights.begin()->first;
-                    std::string targetId;
-                    for (const auto& [sid, idx] : speciesIndices) {
-                        if (idx == targetIdx) {
-                            targetId = sid;
-                            break;
+
+                std::unordered_map<int, std::string> idxToSid;
+                for (const auto& [sid, idx] : speciesIndices) {
+                    idxToSid[idx] = sid;
+                }
+                for (const auto& [spIdx, _] : linearWeights) {
+                    const auto sidIt = idxToSid.find(spIdx);
+                    if (sidIt != idxToSid.end() &&
+                        speciesConcDivisors.find(sidIt->second) != speciesConcDivisors.end()) {
+                        referencesScaledSpecies = true;
+                        break;
+                    }
+                }
+
+                if (referencesScaledSpecies) {
+                    std::unordered_map<std::string, std::string> ruleSubs = reservedIdRenames;
+                    for (const auto& [spIdx, _] : linearWeights) {
+                        const auto sidIt = idxToSid.find(spIdx);
+                        if (sidIt == idxToSid.end()) continue;
+                        const std::string& sid = sidIt->second;
+                        std::string gid = emitId(sid);
+                        if (result.parameters.count(gid) != 0 || gid == gname) {
+                            gid = "__sbml_sp_" + gid;
+                        }
+                        if (emittedGroupNames.insert(gid).second) {
+                            ++groupIndex;
+                            std::ostringstream sgline;
+                            sgline << groupIndex << ' ' << gid << ' ' << spIdx;
+                            result.rawGroupLines.push_back(sgline.str());
+                        }
+                        if (const auto divIt = speciesConcDivisors.find(sid);
+                            divIt != speciesConcDivisors.end()) {
+                            ruleSubs[sid] = "(" + gid + "/" + formatDouble(divIt->second) + ")";
+                        } else if (gid != sid) {
+                            ruleSubs[sid] = gid;
                         }
                     }
-                    if (!targetId.empty()) {
-                        std::string rep = emitId(targetId);
+                    std::string scaledExpr = substituteIdentifiersAst(exprText, ruleSubs);
+                    scaledExpr = bng::atomizer::convert_math_expression(scaledExpr);
+                    const std::string fnName = "__sbml_rule_" + gname;
+                    result.functions.emplace_back(fnName, scaledExpr);
+                    result.rawFunctionLines.push_back(
+                        std::to_string(nextFnIdx++) + " " + fnName + "() " + scaledExpr);
+                    linearRuleSubs[var] = fnName + "()";
+                    linearRuleSubs[gname] = fnName + "()";
+                } else if (linearWeights.size() == 1 && linearWeights.begin()->second == 1) {
+                    const int targetIdx = linearWeights.begin()->first;
+                    const auto sidIt = idxToSid.find(targetIdx);
+                    if (sidIt != idxToSid.end() && !sidIt->second.empty()) {
+                        std::string rep = emitId(sidIt->second);
                         if (result.parameters.count(rep) != 0) rep = "__sbml_sp_" + rep;
                         linearRuleSubs[var] = rep;
                     }
@@ -1392,6 +1432,9 @@ NetReader::ParseResult parseSbmlImpl(
 
             // Substitute species/compartments/renames for function body
             std::unordered_map<std::string, std::string> fnSubs = reservedIdRenames;
+            for (const auto& [rName, rSub] : linearRuleSubs) {
+                if (fnSubs.count(rName) == 0) fnSubs[rName] = rSub;
+            }
             for (const auto& [cid, csz] : result.compartmentSizes) {
                 if (speciesIndices.count(cid) == 0 && result.parameters.count(emitId(cid)) == 0) {
                     fnSubs[cid] = formatDouble(csz);
