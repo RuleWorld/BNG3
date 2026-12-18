@@ -875,6 +875,37 @@ std::string PythonExportWriter::write(
     }
     pyFuncs << "    return ratelaws\n\n";
 
+    // Render reaction delay expressions before emitting helper definitions so
+    // any helper functions referenced in delay= expressions are included.
+    std::vector<std::string> lagExprs;
+    std::vector<int> rxnLagIdx(nRxns, -1);
+    if (hasDelayedRxns) {
+        std::map<std::string, int> lagExprMap;
+        for (std::size_t r = 0; r < nRxns; ++r) {
+            if (rxnHasDelaySlot[r]) {
+                const auto& rxn = network.reactions.all()[r];
+                std::string exprPy;
+                if (rxn.getDelayExpression()) {
+                    const auto expandedDelay = ast::partialEvaluate(*rxn.getDelayExpression(), model.getFunctions());
+                    exprPy = renderExprToPython(expandedDelay, paramIndex, {}, helpers);
+                } else {
+                    std::ostringstream ds;
+                    ds << std::setprecision(17) << rxnDelays[r];
+                    exprPy = ds.str();
+                }
+                auto it = lagExprMap.find(exprPy);
+                if (it == lagExprMap.end()) {
+                    const int idx = static_cast<int>(lagExprs.size());
+                    lagExprMap.emplace(exprPy, idx);
+                    lagExprs.push_back(exprPy);
+                    rxnLagIdx[r] = idx;
+                } else {
+                    rxnLagIdx[r] = it->second;
+                }
+            }
+        }
+    }
+
     if (helpers.needHill) {
         if (!hasDelayedRxns && opts.stiff && !helpers.hillSubstrateSpecies.empty()) {
             py << "from scipy.integrate import solve_ivp\n\n";
@@ -1131,34 +1162,6 @@ std::string PythonExportWriter::write(
 
     // ===== dydt / DDE RHS and simulation =====
     if (hasDelayedRxns) {
-        // Group positive delays into unique lag slots.
-        std::vector<std::string> lagExprs;
-        std::vector<int> rxnLagIdx(nRxns, -1);
-        std::map<std::string, int> lagExprMap;
-        for (std::size_t r = 0; r < nRxns; ++r) {
-            if (rxnHasDelaySlot[r]) {
-                const auto& rxn = network.reactions.all()[r];
-                std::string exprPy;
-                if (rxn.getDelayExpression()) {
-                    const auto expandedDelay = ast::partialEvaluate(*rxn.getDelayExpression(), model.getFunctions());
-                    exprPy = renderExprToPython(expandedDelay, paramIndex, {}, helpers);
-                } else {
-                    std::ostringstream ds;
-                    ds << std::setprecision(17) << rxnDelays[r];
-                    exprPy = ds.str();
-                }
-                auto it = lagExprMap.find(exprPy);
-                if (it == lagExprMap.end()) {
-                    const int idx = static_cast<int>(lagExprs.size());
-                    lagExprMap.emplace(exprPy, idx);
-                    lagExprs.push_back(exprPy);
-                    rxnLagIdx[r] = idx;
-                } else {
-                    rxnLagIdx[r] = it->second;
-                }
-            }
-        }
-
         // Split stoichiometry into immediate (current state) and delayed (lag k) terms.
         // Ordinary (delay==0): both reactants (-) and products (+) are immediate.
         // Consuming delayed: reactants (-) are immediate; products (+) are delayed at lag k.

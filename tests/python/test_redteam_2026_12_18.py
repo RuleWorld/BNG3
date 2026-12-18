@@ -112,3 +112,53 @@ end actions
     total_end = float(res["A_obs"][-1]) + float(res["B_obs"][-1])
     assert total_end == pytest.approx(200.0, abs=1e-6)
     assert float(res["B_obs"][-1]) > 195.0
+
+
+def test_python_dde_export_emits_helpers_used_in_delay_expression(tmp_path):
+    """writeCPYfile must emit helper defs needed by reaction delay= expressions."""
+    bngl = """
+begin model
+begin parameters
+  k 0.5
+  t1 1.0
+  t2 2.0
+  flag 1
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10.0
+  B() 0.0
+end seed species
+begin observables
+  Molecules A_obs A()
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() -> B() k delay=if(flag, min(t1, t2), max(t1, t2))
+end reaction rules
+end model
+begin actions
+  generate_network({overwrite=>1})
+  writeCPYfile({t_end=>4,n_steps=>40,atol=>1e-10,rtol=>1e-10})
+end actions
+"""
+    bngl_path = tmp_path / "dde_delay_helper.bngl"
+    bngl_path.write_text(bngl, encoding="utf-8")
+    bionetgen.run(str(bngl_path), out=str(tmp_path))
+
+    py_files = list(tmp_path.glob("*_pyode.py"))
+    assert len(py_files) == 1
+    py_code = py_files[0].read_text(encoding="utf-8")
+    ns = {}
+    exec(compile(py_code, str(py_files[0]), "exec"), ns)
+
+    ts = np.linspace(0.0, 4.0, 41)
+    _, _, obs_out = ns["simulate"](timepoints=ts)
+
+    # Compare against independent native ODE DDE and analytical solution:
+    # A(t) = 10*exp(-0.5*t); B(t) = 0 for t <= 1, 10*(1 - exp(-0.5*(t-1))) for t > 1.
+    exact_b = np.where(ts <= 1.0, 0.0, 10.0 * (1.0 - np.exp(-0.5 * (ts - 1.0))))
+    assert np.max(np.abs(obs_out[:, 1] - exact_b)) < 1e-4
