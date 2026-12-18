@@ -6,11 +6,22 @@
  */
 
 #include "BNGcore.hpp"
+#include <charconv>
 #include <climits>
 #include <iterator>
 using namespace BNGcore;
 
 namespace {
+
+inline void appendInt(std::string& out, int value) {
+    char buf[16];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+    if (ec == std::errc()) {
+        out.append(buf, ptr);
+    } else {
+        out += std::to_string(value);
+    }
+}
 
 int compareNodeTypesStrict(const NodeType& a, const NodeType& b) {
     if (&a == &b) return 0;
@@ -253,13 +264,21 @@ Node::less_by_index ( const Node * node1, const Node * node2 )
 
 
 // get Node label (canonical)
+void
+Node::append_label ( std::string & out ) const
+{
+    appendInt( out, index );
+    out.push_back(':');
+    out += type->get_type_name();
+    state->append_label( out );
+}
+
 std::string
 Node::get_label ( ) const
 {
-    std::string s = std::to_string(index);
-    s += ":";
-    s += type->get_label();
-    s += state->get_label();
+    std::string s;
+    s.reserve( 16 + type->get_type_name().size() );
+    append_label( s );
     return s;
 }
 
@@ -376,8 +395,7 @@ Node::append_BNG2_string ( std::string & out,
 {
     if ( get_type().is_link_subtype() )
     {   // handle a link node
-        if ( get_state().is_wildcard() ||
-             get_state().get_BNG2_string() == "!" + WILDCARD_STRING )
+        if ( get_state().is_wildcard() )
         {
             out += "!?";
         }
@@ -392,26 +410,28 @@ Node::append_BNG2_string ( std::string & out,
             {
                 link_index.emplace_back( this, next_bond );
                 out.push_back('!');
-                out += std::to_string(next_bond);
+                appendInt( out, next_bond );
                 ++next_bond;
             }
             else
             {
                 out.push_back('!');
-                out += std::to_string(existing);
+                appendInt( out, existing );
             }
         }
         return;
     }
 
     // add type_name
-    out += get_type().get_BNG2_string( true );
+    if ( !get_type().is_bond_type() ) {
+        out += get_type().get_type_name();
+    }
     if ( get_type().is_entity_subtype() && !get_label_tag().empty() ) {
         out.push_back('%');
         out += get_label_tag();
     }
     // add state
-    out += get_state().get_BNG2_string();
+    get_state().append_BNG2_string( out );
 
     bool has_entity_parent = false;
     for ( const Node* parent : edges_in )
