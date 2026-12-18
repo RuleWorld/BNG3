@@ -230,24 +230,19 @@ std::vector<std::pair<std::string, std::string>> refusals() {
          "begin energy patterns\n  A(x) Gf\nend energy patterns\n"
          "begin observables\n  Molecules Aobs A(x)\nend observables\n"
          "begin reaction rules\n  R1: 0 -> A(x) Arrhenius(phi,Ea)\nend reaction rules\n"},
-        {"delayed-rule",
+        {"mutating-nonconsuming-delayed-rule",
          "begin parameters\n  tau 1\n  k 0.5\nend parameters\n"
          "begin molecule types\n  A()\n  B()\nend molecule types\n"
          "begin seed species\n  A() 10\nend seed species\n"
          "begin observables\n  Molecules B B()\nend observables\n"
-         "begin reaction rules\n  A() -> B() k delay=tau\nend reaction rules\n"},
-        {"nonconsuming-delayed-rule",
+         "begin reaction rules\n  A() -> B() k delay=tau NonConsuming\nend reaction rules\n"},
+        {"delayed-rule-with-population",
          "begin parameters\n  tau 1\n  k 0.5\nend parameters\n"
-         "begin molecule types\n  A()\n  B()\nend molecule types\n"
+         "begin molecule types\n  A()\nend molecule types\n"
+         "begin population types\n  PopA()\nend population types\n"
          "begin seed species\n  A() 10\nend seed species\n"
-         "begin observables\n  Molecules B B()\nend observables\n"
-         "begin reaction rules\n  A() -> A() + B() k delay=tau NonConsuming\nend reaction rules\n"},
-        {"delayed-rate-expression",
-         "begin parameters\n  tau 1\n  k 0.5\nend parameters\n"
-         "begin molecule types\n  A()\n  B()\nend molecule types\n"
-         "begin seed species\n  A() 10\nend seed species\n"
-         "begin observables\n  Molecules Aobs A()\nend observables\n"
-         "begin reaction rules\n  A() -> B() k\n  0 -> B() k*delay(Aobs, tau)\nend reaction rules\n"}};
+         "begin observables\n  Molecules P PopA()\nend observables\n"
+         "begin reaction rules\n  A() -> PopA() k delay=tau\nend reaction rules\n"}};
     for (const auto& [name, source] : cases) {
         const auto ast = bng::parser::parseModel(source);
         if (!ast) {

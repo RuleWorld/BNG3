@@ -108,7 +108,7 @@ void ComplexList::printAllComplexes()
 {
 	cout<<"All System Complexes:"<<endl;
 	for( complexIter = allComplexes.begin(); complexIter != allComplexes.end(); complexIter++ )
-		if( (*complexIter)->isAlive() )
+		if( (*complexIter)->isAlive() && !(*complexIter)->isSequestered() )
 			(*complexIter)->printDetailsLong();
 	cout<<endl;
 }
@@ -121,6 +121,7 @@ void ComplexList::outputComplexSizes(double cSampleTime)
 	(sys->getOutputFileStream())<<"\t"<<cSampleTime;
 	for( complexIter = allComplexes.begin(); complexIter != allComplexes.end(); complexIter++ )
 	{
+		if ((*complexIter)->isSequestered()) continue;
 		size = (*complexIter)->getComplexSize();
 		if (size!=0) (sys->getOutputFileStream())<<"\t"<<size;
 	}

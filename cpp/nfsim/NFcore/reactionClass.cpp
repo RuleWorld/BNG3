@@ -1040,6 +1040,90 @@ string ReactionClass::fire(double random_A_number, bool track) {
 	/* Save the explicitly mapped molecules before transformation and membership
 	 * refresh can recycle mapping entries.  This is the source-derived direct
 	 * endpoint identity used by incremental membership decisions. */
+	if (delayKind_ != System::DelayedRxnKind::None &&
+	    delayKind_ != System::DelayedRxnKind::ConsumingDegradation) {
+		const double completionTime = system->getCurrentTime() + delayDuration_;
+		System::PendingDelayedReaction entry;
+		entry.reaction = this;
+		entry.kind = delayKind_;
+		if (delayKind_ == System::DelayedRxnKind::Synthesis) {
+			system->scheduleDelayedReaction(completionTime, std::move(entry));
+			return string("");
+		}
+		if (delayKind_ == System::DelayedRxnKind::NonConsumingSynthesis) {
+			if (n_reactants > 0 && mappingSet[0] != nullptr &&
+			    mappingSet[0]->get(0) != nullptr &&
+			    mappingSet[0]->get(0)->getMolecule() != nullptr) {
+				entry.inheritedCompartment = mappingSet[0]->get(0)->getMolecule()->getCompartment();
+			}
+			system->scheduleDelayedReaction(completionTime, std::move(entry));
+			return string("");
+		}
+		// ConsumingTransform: copy reactant MappingSet molecule pointers without
+		// mutating the live ReactantList's MappingSet::clonedMappingSet link,
+		// and sequester the full connected complexes until t + tau.
+		entry.clonedMappingSets.reserve(n_reactants);
+		for (unsigned int k = 0; k < n_reactants; ++k) {
+			MappingSet* cloned = transformationSet->generateBlankMappingSet(k, 0);
+			for (unsigned int mi = 0; mi < mappingSet[k]->getNumOfMappings(); ++mi) {
+				cloned->set(mi, mappingSet[k]->get(mi)->getMolecule());
+			}
+			entry.clonedMappingSets.push_back(cloned);
+		}
+		std::unordered_set<Complex*> sequesteredComplexSet;
+		std::unordered_set<Molecule*> sequesteredMolSet;
+		for (unsigned int k = 0; k < n_reactants; ++k) {
+			Molecule* rootMol = mappingSet[k]->get(0)->getMolecule();
+			if (rootMol == nullptr || !rootMol->isAlive()) continue;
+			if (system->isUsingComplex()) {
+				Complex* c = rootMol->getComplex();
+				if (c != nullptr && sequesteredComplexSet.insert(c).second) {
+					for (Molecule* cm : c->complexMembers) {
+						if (cm != nullptr && cm->isAlive() && sequesteredMolSet.insert(cm).second) {
+							entry.sequesteredMolecules.push_back(cm);
+						}
+					}
+				}
+			} else {
+				list<Molecule*> members;
+				rootMol->traverseBondedNeighborhood(members, ReactionClass::NO_LIMIT);
+				for (Molecule* cm : members) {
+					if (cm != nullptr && cm->isAlive() && sequesteredMolSet.insert(cm).second) {
+						entry.sequesteredMolecules.push_back(cm);
+					}
+				}
+			}
+		}
+		// Remove sequestered molecules/complexes from observables and reaction
+		// lists without freeing them, preserving all bonds and spectator sites.
+		if (this->onTheFlyObservables) {
+			this->system->beginDeferredFiringPropensityUpdates();
+			for (Molecule* mol : entry.sequesteredMolecules) {
+				mol->removeFromObservables();
+			}
+			if (system->getNumOfSpeciesObs() > 0) {
+				for (Complex* c : sequesteredComplexSet) {
+					for (int i = 0; i < system->getNumOfSpeciesObs(); ++i) {
+						int matches = system->getSpeciesObs(i)->isObservable(c);
+						if (matches > 0) {
+							system->getSpeciesObs(i)->subtract(matches);
+						}
+					}
+				}
+			}
+		}
+		for (Molecule* mol : entry.sequesteredMolecules) {
+			mol->getMoleculeType()->removeFromRxns(mol);
+			mol->setSequestered(true);
+		}
+		this->system->replenishFixedSpeciesInFiring();
+		if (this->onTheFlyObservables) {
+			this->system->endDeferredFiringPropensityUpdates();
+		}
+		system->scheduleDelayedReaction(completionTime, std::move(entry));
+		return string("");
+	}
+
 	if (this->useConnectivity || this->usesIncrementalMembership()) {
 		if (this->useConnectivity) {
 			if (directProductMolecules == 0)
@@ -1533,4 +1617,190 @@ bool ReactionClass::isTemplateCompatibleWithSharedComponent(TemplateMolecule * t
 	}
 
 	return false;
+}
+
+void ReactionClass::completeDelayed(System::PendingDelayedReaction& entry) {
+	products.clear();
+	productComplexes.clear();
+	directProductMoleculeList.clear();
+	productComponentSizes.clear();
+	productComponentsTruncated = false;
+	if (directProductMolecules != 0) directProductMolecules->clear();
+	directProductMoleculeSetValid = false;
+
+	list<Molecule *> *productNodePool = productNodeReuseEnabled()
+		? &system->getRecycledProductNodes() : 0;
+
+	auto refreshTypeIILocalFunctions = [this]() {
+		if (!typeII_products.empty() && system->isUsingComplex()) {
+			for (typeII_iter = typeII_products.begin(); typeII_iter != typeII_products.end(); ++typeII_iter) {
+				MoleculeType* mt = *typeII_iter;
+				for (int i = 0; i < mt->getNumOfTypeIIFunctions(); ++i) {
+					for (complexIter = productComplexes.begin(); complexIter != productComplexes.end(); ++complexIter) {
+						mt->getTypeIILocalFunction(i)->evaluateOn(*complexIter);
+					}
+				}
+			}
+		} else if (!typeII_products.empty()) {
+			std::unordered_set<Molecule*> allMols;
+			for (molIter = products.begin(); molIter != products.end(); ++molIter) {
+				Molecule* mol = *molIter;
+				if (!allMols.insert(mol).second) continue;
+				list<Molecule*> connectedMols;
+				mol->traverseBondedNeighborhood(connectedMols, ReactionClass::NO_LIMIT);
+				for (auto cm = connectedMols.begin(); cm != connectedMols.end(); ++cm) {
+					allMols.insert(*cm);
+				}
+				for (typeII_iter = typeII_products.begin(); typeII_iter != typeII_products.end(); ++typeII_iter) {
+					MoleculeType* mt = *typeII_iter;
+					for (int i = 0; i < mt->getNumOfTypeIIFunctions(); ++i) {
+						mt->getTypeIILocalFunction(i)->evaluateOn(mol, LocalFunction::SPECIES);
+					}
+				}
+			}
+		}
+	};
+
+	if (entry.kind == System::DelayedRxnKind::Synthesis ||
+	    entry.kind == System::DelayedRxnKind::NonConsumingSynthesis) {
+		if (this->onTheFlyObservables) {
+			this->system->beginDeferredFiringPropensityUpdates();
+		}
+		this->system->beginMembershipMutationCapture();
+		uint64_t topoGenBefore = this->system->getComplexTopologyGeneration();
+		if (entry.kind == System::DelayedRxnKind::Synthesis) {
+			this->transformationSet->transform(this->mappingSet);
+		} else {
+			this->transformationSet->transformAddedOnly(this->mappingSet, entry.inheritedCompartment);
+		}
+		this->transformationSet->getListOfAddedMolecules(
+			this->mappingSet, products, traversalLimit, productNodePool);
+		if (system->isUsingComplex()) {
+			std::unordered_set<Complex*> productComplexSet;
+			for (auto molIter = products.begin(); molIter != products.end(); ++molIter) {
+				if (!(*molIter)->isAlive()) continue;
+				Complex* c = (*molIter)->getComplex();
+				if (productComplexSet.insert(c).second) productComplexes.push_back(c);
+			}
+		}
+		if (this->onTheFlyObservables) {
+			for (auto molIter = products.begin(); molIter != products.end(); ++molIter) {
+				if (!(*molIter)->isAlive()) continue;
+				(*molIter)->addToObservables();
+			}
+			if (system->getNumOfSpeciesObs() > 0) {
+				for (auto complexIter = productComplexes.begin(); complexIter != productComplexes.end(); ++complexIter) {
+					Complex* c = *complexIter;
+					for (int i = 0; i < system->getNumOfSpeciesObs(); ++i) {
+						int matches = system->getSpeciesObs(i)->isObservable(c);
+						if (matches > 0) system->getSpeciesObs(i)->add(matches);
+					}
+				}
+			}
+		}
+		typeII_products.clear();
+		std::unordered_set<MoleculeType*> typeIIProductSet;
+		for (auto molIter = products.begin(); molIter != products.end(); ++molIter) {
+			Molecule* mol = *molIter;
+			MoleculeType* mt = mol->getMoleculeType();
+			if (mt->getNumOfTypeIIFunctions() > 0 && typeIIProductSet.insert(mt).second) {
+				typeII_products.push_back(mt);
+			}
+			if (mol->isAlive()) {
+				mt->updateRxnMembership(mol);
+			}
+		}
+		this->system->endMembershipMutationCapture();
+		this->system->replenishFixedSpeciesInFiring();
+		if (this->onTheFlyObservables) {
+			this->system->endDeferredFiringPropensityUpdates();
+		}
+		if (this->system->getComplexTopologyGeneration() != topoGenBefore) {
+			this->system->updateComplexCountDependentReactions();
+		}
+		refreshTypeIILocalFunctions();
+		this->system->refreshDirtyGlobalLocalFunctions();
+		products.clear();
+		productComplexes.clear();
+		return;
+	}
+
+	// ConsumingTransform: unsequester the exact preserved molecules, apply
+	// transformationSet->transform() using the cloned MappingSets, then
+	// re-insert all surviving + newly created molecules/complexes.
+	for (Molecule* mol : entry.sequesteredMolecules) {
+		if (mol != nullptr) mol->setSequestered(false);
+	}
+	for (unsigned int k = 0; k < n_reactants && k < entry.clonedMappingSets.size(); ++k) {
+		this->mappingSet[k] = entry.clonedMappingSets[k];
+	}
+	for (Molecule* mol : entry.sequesteredMolecules) {
+		if (mol != nullptr && mol->isAlive()) {
+			products.push_back(mol);
+		}
+	}
+	if (this->onTheFlyObservables) {
+		this->system->beginDeferredFiringPropensityUpdates();
+	}
+	this->system->beginMembershipMutationCapture();
+	uint64_t topoGenBefore = this->system->getComplexTopologyGeneration();
+	this->transformationSet->transform(this->mappingSet);
+	this->transformationSet->getListOfAddedMolecules(
+		this->mappingSet, products, traversalLimit, productNodePool);
+
+	if (system->isUsingComplex()) {
+		std::unordered_set<Complex*> productComplexSet;
+		for (auto molIter = products.begin(); molIter != products.end(); ++molIter) {
+			if (!(*molIter)->isAlive()) continue;
+			Complex* c = (*molIter)->getComplex();
+			if (productComplexSet.insert(c).second) productComplexes.push_back(c);
+		}
+	}
+	if (this->onTheFlyObservables) {
+		for (auto molIter = products.begin(); molIter != products.end(); ++molIter) {
+			if (!(*molIter)->isAlive()) continue;
+			(*molIter)->addToObservables();
+		}
+		if (system->getNumOfSpeciesObs() > 0) {
+			for (auto complexIter = productComplexes.begin(); complexIter != productComplexes.end(); ++complexIter) {
+				Complex* c = *complexIter;
+				for (int i = 0; i < system->getNumOfSpeciesObs(); ++i) {
+					int matches = system->getSpeciesObs(i)->isObservable(c);
+					if (matches > 0) system->getSpeciesObs(i)->add(matches);
+				}
+			}
+		}
+	}
+	typeII_products.clear();
+	std::unordered_set<MoleculeType*> typeIIProductSet;
+	for (auto molIter = products.begin(); molIter != products.end(); ++molIter) {
+		Molecule* mol = *molIter;
+		MoleculeType* mt = mol->getMoleculeType();
+		if (mt->getNumOfTypeIIFunctions() > 0 && typeIIProductSet.insert(mt).second) {
+			typeII_products.push_back(mt);
+		}
+		if (mol->isAlive()) {
+			mt->updateRxnMembership(mol);
+		}
+	}
+	this->system->endMembershipMutationCapture();
+	this->system->replenishFixedSpeciesInFiring();
+	if (this->onTheFlyObservables) {
+		this->system->endDeferredFiringPropensityUpdates();
+	}
+	if (this->system->getComplexTopologyGeneration() != topoGenBefore) {
+		this->system->updateComplexCountDependentReactions();
+	}
+	refreshTypeIILocalFunctions();
+	this->system->refreshDirtyGlobalLocalFunctions();
+
+	for (unsigned int k = 0; k < n_reactants && k < entry.clonedMappingSets.size(); ++k) {
+		this->mappingSet[k] = nullptr;
+	}
+	for (MappingSet* ms : entry.clonedMappingSets) {
+		delete ms;
+	}
+	entry.clonedMappingSets.clear();
+	products.clear();
+	productComplexes.clear();
 }

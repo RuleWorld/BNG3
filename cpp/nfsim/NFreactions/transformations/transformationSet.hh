@@ -400,6 +400,19 @@ namespace NFcore
 			 * appended, because EMPTY also represents a binding partner. */
 			bool isPureContextReactant(unsigned int reactantIndex) const;
 
+			/* True if any reactant (0 .. n_reactants-1) is mutated or deleted. */
+			bool hasReactantMutations() const;
+
+			/* True if n_reactants > 0, no molecules/species are added, and every
+			 * reactant has a deletion transform (R -> 0). */
+			bool isPureDegradation() const;
+
+			/* Apply only molecule/species creation transforms and transforms on
+			 * newly added molecules (indices >= n_reactants). Used by NonConsuming
+			 * product-only delayed reactions so completion never dereferences
+			 * reactant pointers from initiation time. */
+			void transformAddedOnly(MappingSet **mappingSets, Compartment *inheritedCompartment);
+
 			/*!
 				True if the rule deletes reactant `reactantIndex` as a whole species:
 				a Delete with no DeleteMolecules keyword, which removes every

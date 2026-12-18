@@ -3424,6 +3424,7 @@ void MoleculeType::addAllToObservables()
   		for( int m=0; m<mList->size(); m++ )
   		{
   			mol = mList->at(m);
+  			if (mol->isSequestered()) continue;
   			matches = (*molObsIter)->isObservable(mol);
   			(*molObsIter)->add(matches);
   			mol->setIsObs(o,matches);

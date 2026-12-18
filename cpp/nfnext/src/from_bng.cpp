@@ -3,6 +3,7 @@
 #include "ternary_match_count.hpp"
 
 #include "compile/CompiledModel.hpp"
+#include "compile/DelaySupport.hpp"
 #include "compile/RuleUnitConversion.hpp"
 #include "compile/UnitAnalysis.hpp"
 #include "compile/energy/BarrierTable.hpp"
@@ -42,10 +43,8 @@ using BngMutationKind = bng::compile::MutationKind;
 
 using BondEndpoint = std::tuple<std::size_t, std::size_t, std::size_t>;
 
-// Delayed semantics are owned by the native DDE method-of-steps / delayed-SSA
-// engines.  NFnext lowering does not carry a pending-completion queue, so a
-// delayed rule lowered here would silently execute as an immediate reaction.
-// Fail closed on any delay call so the runner never reports a wrong trajectory.
+// Helper to check whether a resolved expression tree contains any delay() call.
+// Used to reject nested delay(delay(...), ...) and delay() inside delay durations.
 bool resolvedExpressionUsesDelay(const bng::compile::ResolvedExpression& expression) {
     if (expression.kind == bng::compile::ResolvedExpressionKind::BuiltinCall &&
         expression.builtin == bng::compile::BuiltinFunction::Delay) {
@@ -491,7 +490,8 @@ std::optional<std::string> observableRateExpression(
     std::set<std::size_t>& observableIds,
     const std::vector<bng::compile::CompiledLocalScope>* localScopes = nullptr,
     const FlattenedPattern* flattened = nullptr,
-    std::vector<LocalObservableBinding>* localBindings = nullptr) {
+    std::vector<LocalObservableBinding>* localBindings = nullptr,
+    std::vector<DelaySlotIR>* delaySlots = nullptr) {
     using Kind = bng::compile::ResolvedExpressionKind;
     using Unary = bng::compile::UnaryOp;
     using Binary = bng::compile::BinaryOp;
@@ -562,7 +562,7 @@ std::optional<std::string> observableRateExpression(
             return std::nullopt;
         const auto child = observableRateExpression(
             expression.arguments.front(), model, observableIds,
-            localScopes, flattened, localBindings);
+            localScopes, flattened, localBindings, delaySlots);
         if (!child) return std::nullopt;
         if (*expression.unaryOp == Unary::Negate) return "(-" + *child + ")";
         if (*expression.unaryOp == Unary::Plus) return "(" + *child + ")";
@@ -574,10 +574,10 @@ std::optional<std::string> observableRateExpression(
             return std::nullopt;
         const auto left = observableRateExpression(
             expression.arguments[0], model, observableIds,
-            localScopes, flattened, localBindings);
+            localScopes, flattened, localBindings, delaySlots);
         const auto right = observableRateExpression(
             expression.arguments[1], model, observableIds,
-            localScopes, flattened, localBindings);
+            localScopes, flattened, localBindings, delaySlots);
         if (!left || !right) return std::nullopt;
         if (*expression.binaryOp == Binary::LogicalAnd) {
             return "if(" + *left + ",if(" + *right + ",1,0),0)";
@@ -610,11 +610,49 @@ std::optional<std::string> observableRateExpression(
     }
     case Kind::BuiltinCall: {
         if (!expression.builtin) return std::nullopt;
+        if (*expression.builtin == bng::compile::BuiltinFunction::Delay) {
+            if (expression.arguments.size() != 2 || delaySlots == nullptr) {
+                return std::nullopt;
+            }
+            // Reject nested delay() or local-argument delay().
+            if (resolvedExpressionUsesDelay(expression.arguments[0]) ||
+                resolvedExpressionUsesDelay(expression.arguments[1])) {
+                return std::nullopt;
+            }
+            const auto lag = constantExpression(expression.arguments[1], model);
+            if (!lag || !std::isfinite(*lag) || *lag < 0.0) {
+                return std::nullopt;
+            }
+            if (*lag == 0.0) {
+                // Zero-lag delay(expr, 0) lowers directly to instantaneous expr.
+                const auto inner = observableRateExpression(
+                    expression.arguments[0], model, observableIds,
+                    nullptr, nullptr, nullptr, nullptr);
+                if (!inner) return std::nullopt;
+                return "(" + *inner + ")";
+            }
+            std::set<std::size_t> innerObsIds;
+            const auto inner = observableRateExpression(
+                expression.arguments[0], model, innerObsIds,
+                nullptr, nullptr, nullptr, nullptr);
+            if (!inner) return std::nullopt;
+            const auto slotId = static_cast<std::uint32_t>(delaySlots->size());
+            DelaySlotIR slot;
+            slot.slot = slotId;
+            slot.lag = *lag;
+            slot.expression = *inner;
+            slot.observable_ids.reserve(innerObsIds.size());
+            for (const auto oid : innerObsIds) {
+                slot.observable_ids.push_back(static_cast<ObservableId>(oid));
+            }
+            delaySlots->push_back(std::move(slot));
+            return "delay_slot_" + std::to_string(slotId);
+        }
         if (*expression.builtin == bng::compile::BuiltinFunction::Log10 &&
             expression.arguments.size() == 1) {
             const auto child = observableRateExpression(
                 expression.arguments.front(), model, observableIds,
-                localScopes, flattened, localBindings);
+                localScopes, flattened, localBindings, delaySlots);
             if (!child) return std::nullopt;
             return "(log(" + *child + ")/log(10))";
         }
@@ -622,7 +660,7 @@ std::optional<std::string> observableRateExpression(
             expression.arguments.size() == 1) {
             const auto child = observableRateExpression(
                 expression.arguments.front(), model, observableIds,
-                localScopes, flattened, localBindings);
+                localScopes, flattened, localBindings, delaySlots);
             if (!child) return std::nullopt;
             return "(log(" + *child + ")/log(2))";
         }
@@ -640,7 +678,7 @@ std::optional<std::string> observableRateExpression(
         case bng::compile::BuiltinFunction::Max: name = "max"; arity = 2; break;
         case bng::compile::BuiltinFunction::If: name = "if"; arity = 3; break;
         default:
-            // Builtins without a FunctionVM counterpart (time, delay, tables,
+            // Builtins without a FunctionVM counterpart (time, tables,
             // variadic reductions) stay unrepresentable rather than being
             // approximated.
             return std::nullopt;
@@ -651,7 +689,7 @@ std::optional<std::string> observableRateExpression(
         for (const auto& argument : expression.arguments) {
             const auto child = observableRateExpression(
                 argument, model, observableIds,
-                localScopes, flattened, localBindings);
+                localScopes, flattened, localBindings, delaySlots);
             if (!child) return std::nullopt;
             arguments.push_back(*child);
         }
@@ -2675,16 +2713,18 @@ void addDirection(const bng::compile::CompiledRule& rule,
     } else if (!energyModulatedArrhenius) {
         if (!direction.rateLaw->dependencies().function &&
             !direction.rateLaw->dependencies().observable &&
-            !direction.rateLaw->dependencies().parameter) {
+            !direction.rateLaw->dependencies().parameter &&
+            !direction.rateLaw->dependencies().delay) {
             issue(result, BngLoweringSeverity::Error, entity,
-                  "dynamic NFIR rates require a resolved dependency on an observable, function or parameter");
+                  "dynamic NFIR rates require a resolved dependency on an observable, function, delay or parameter");
             return;
         }
         std::set<std::size_t> observableIds;
         const auto expression = observableRateExpression(
             *expandedRate, source, observableIds,
             direction.localScopes.empty() ? nullptr : &direction.localScopes,
-            &*flattened, &lowered.local_observable_bindings);
+            &*flattened, &lowered.local_observable_bindings,
+            &result.model.delay_slots);
         if (!expression) {
             issue(result, BngLoweringSeverity::Error, entity,
                   "dynamic rate expression could not be resolved to an NFIR arithmetic expression");
@@ -2693,6 +2733,67 @@ void addDirection(const bng::compile::CompiledRule& rule,
         lowered.rate = 0.0;
         lowered.rate_law.kind = RateLawKind::Function;
         lowered.rate_law.expression = *expression;
+    }
+    if (rule.resolvedDelayExpression().has_value()) {
+        std::set<std::size_t> activeDelayFns;
+        const auto expandedDelay = expandZeroArgumentRateFunctions(
+            *rule.resolvedDelayExpression(), source, activeDelayFns);
+        const auto delayVal = expandedDelay
+            ? constantExpression(*expandedDelay, source)
+            : std::nullopt;
+        if (!delayVal || !std::isfinite(*delayVal) || *delayVal < 0.0) {
+            issue(result, BngLoweringSeverity::Error, entity,
+                  "delayed rule duration must be a constant finite nonnegative expression");
+            return;
+        }
+        if (*delayVal > 0.0) {
+            if (rule.isNonConsuming()) {
+                const std::size_t nReactantNodes = lowered.pattern.nodes.size();
+                bool mutatesReactant = false;
+                for (const auto& action : lowered.actions) {
+                    if (action.kind == ActionKind::Create) continue;
+                    if (action.target_node < nReactantNodes) {
+                        mutatesReactant = true;
+                        break;
+                    }
+                    if ((action.kind == ActionKind::Bind || action.kind == ActionKind::Unbind) &&
+                        action.partner_node < nReactantNodes) {
+                        mutatesReactant = true;
+                        break;
+                    }
+                }
+                if (mutatesReactant) {
+                    issue(result, BngLoweringSeverity::Error, entity,
+                          "NFnext does not support NonConsuming delayed rules that mutate or delete reactants");
+                    return;
+                }
+                lowered.non_consuming_delay = true;
+            }
+            bool involvesPopulation = false;
+            for (const auto& node : lowered.pattern.nodes) {
+                if (node.molecule_type < result.model.molecule_types.size() &&
+                    result.model.molecule_types[node.molecule_type].is_population) {
+                    involvesPopulation = true;
+                    break;
+                }
+            }
+            if (!involvesPopulation) {
+                for (const auto& action : lowered.actions) {
+                    if (action.kind == ActionKind::Create &&
+                        action.molecule_type < result.model.molecule_types.size() &&
+                        result.model.molecule_types[action.molecule_type].is_population) {
+                        involvesPopulation = true;
+                        break;
+                    }
+                }
+            }
+            if (involvesPopulation) {
+                issue(result, BngLoweringSeverity::Error, entity,
+                      "NFnext does not support delayed reactions (delay=tau) involving population species");
+                return;
+            }
+            lowered.delay_duration = *delayVal;
+        }
     }
     if (totalRate && !lowered.local_observable_bindings.empty()) {
         issue(result, BngLoweringSeverity::Error, entity,
@@ -4419,6 +4520,29 @@ BngLoweringResult lowerFromBioNetGen(const bng::compile::CompiledModel& source) 
 using PopulationLocation = std::pair<TypeId, std::optional<CompartmentId>>;
 using PopulationCounts = std::map<PopulationLocation, std::uint64_t>;
 
+struct SequesteredParticle {
+    TypeId type{0};
+    CompartmentId compartment{0};
+    std::vector<std::int32_t> site_states;
+};
+
+struct SequesteredBond {
+    std::size_t p1{0};
+    std::uint16_t s1{0};
+    std::size_t p2{0};
+    std::uint16_t s2{0};
+};
+
+struct PendingNfnextCompletion {
+    std::size_t rule_index{0};
+    bool non_consuming_synthesis{false};
+    std::vector<SequesteredParticle> particles;
+    std::vector<SequesteredBond> bonds;
+    std::vector<std::size_t> match_node_to_particle;
+    std::vector<std::vector<std::uint16_t>> match_site_maps;
+    std::vector<std::pair<CreatedMoleculeId, CompartmentId>> inherited_compartments;
+};
+
 struct BngExecutionState {
     std::shared_ptr<const ModelIR> model;
     GenericGraphState graph;
@@ -4427,6 +4551,11 @@ struct BngExecutionState {
     double time;
     std::uint64_t seed;
     std::uint64_t stream;
+    bng::compile::ObservableHistoryBuffer delay_history;
+    bng::compile::PendingCompletionQueue<PendingNfnextCompletion> pending_completions;
+    std::vector<double> delay_lags;
+    std::vector<double> rule_delays;
+    std::uint64_t rng_draw_counter{0};
 };
 
 BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& source,
@@ -4472,26 +4601,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         checkRate(rule.forward());
         if (rule.reverse()) checkRate(*rule.reverse());
     }
-    // Network-free execution has no pending-completion queue. Refuse delayed
-    // semantics explicitly rather than executing a delayed rule as immediate.
-    for (const auto& rule : source.rules()) {
-        if (rule.delayExpression() || rule.resolvedDelayExpression()) {
-            refuse("delayed rules require the native DDE method-of-steps solver");
-        }
-        const auto checkRateDelay = [&](const bng::compile::CompiledRuleDirection& direction) {
-            if (direction.rateLaw &&
-                resolvedExpressionUsesDelay(direction.rateLaw->resolvedExpression())) {
-                refuse("delay() rate expressions require the native DDE method-of-steps solver");
-            }
-        };
-        checkRateDelay(rule.forward());
-        if (rule.reverse()) checkRateDelay(*rule.reverse());
-    }
-    for (const auto& function : source.functions()) {
-        if (resolvedExpressionUsesDelay(function.expression)) {
-            refuse("delay() function expressions require the native DDE method-of-steps solver");
-        }
-    }
+    // Constant delay(expr, tau) and constant delay=tau are validated and lowered
+    // in lowerFromBioNetGen() below; state-dependent, negative, or unsupported
+    // delay forms fail closed there.
     auto lowered = lowerFromBioNetGen(source);
     if (!lowered.ok()) {
         for (const auto& issue : lowered.issues)
@@ -4956,6 +5068,90 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         for (std::uint32_t slot = 0; slot <= maxLocalObsSlot; ++slot) {
             functionEnvironment.addParameter(
                 "local_obs_" + std::to_string(slot), 0.0, static_cast<ParameterId>(slot));
+        }
+    }
+
+    // Register expression-delay slot parameters (`delay_slot_<j>`) when present.
+    const bool hasExpressionDelays = !model.delay_slots.empty();
+    bool hasDelayedRules = false;
+    std::vector<double> currentRuleDelays(model.expanded_rules.size(), 0.0);
+    for (std::size_t ri = 0; ri < model.expanded_rules.size(); ++ri) {
+        currentRuleDelays[ri] = model.expanded_rules[ri].delay_duration;
+        if (model.expanded_rules[ri].delay_duration > 0.0) hasDelayedRules = true;
+    }
+    const bool hasDelays = hasExpressionDelays || hasDelayedRules;
+
+    struct CompiledDelaySlot {
+        std::uint32_t slot{0};
+        double lag{0.0};
+        std::size_t lagIndex{0};
+        std::string paramName;
+        std::vector<std::pair<ObservableId, std::size_t>> obsToTracked;
+        std::optional<CompiledFunction> compiled;
+    };
+    std::vector<CompiledDelaySlot> compiledDelaySlots;
+    std::vector<std::size_t> trackedDelayObsDefIndices;
+    std::unordered_map<ObservableId, std::size_t> trackedDelayObsMap;
+    FunctionEnvironment delaySlotEnv;
+    std::vector<double> currentDelayLags;
+    if (hasExpressionDelays) {
+        for (std::size_t i = 0; i < source.observables().size(); ++i) {
+            const auto obsId = static_cast<ObservableId>(source.observables()[i].id.value());
+            delaySlotEnv.addObservable("observable_" + std::to_string(obsId), 0.0, obsId);
+        }
+        compiledDelaySlots.reserve(model.delay_slots.size());
+        currentDelayLags.reserve(model.delay_slots.size());
+        for (const auto& slot : model.delay_slots) {
+            currentDelayLags.push_back(slot.lag);
+            std::string pName = "delay_slot_" + std::to_string(slot.slot);
+            functionEnvironment.addParameter(
+                pName, 0.0, static_cast<ParameterId>(1'000'000u + slot.slot));
+            CompiledDelaySlot compiledSlot;
+            compiledSlot.slot = slot.slot;
+            compiledSlot.lag = slot.lag;
+            compiledSlot.paramName = std::move(pName);
+            for (const auto oid : slot.observable_ids) {
+                auto it = trackedDelayObsMap.find(oid);
+                if (it == trackedDelayObsMap.end()) {
+                    const auto defIt = observableIdToDefIndex.find(oid);
+                    if (defIt == observableIdToDefIndex.end()) {
+                        refuse("delay() references unresolved observable");
+                    }
+                    const std::size_t trackedIdx = trackedDelayObsDefIndices.size();
+                    trackedDelayObsDefIndices.push_back(defIt->second);
+                    it = trackedDelayObsMap.emplace(oid, trackedIdx).first;
+                }
+                compiledSlot.obsToTracked.emplace_back(oid, it->second);
+            }
+            try {
+                compiledSlot.compiled = FunctionCompiler().compile(slot.expression, delaySlotEnv);
+            } catch (const std::exception& e) {
+                refuse("invalid delay() expression: " + std::string(e.what()));
+            }
+            compiledDelaySlots.push_back(std::move(compiledSlot));
+        }
+    }
+    const bool continuationHadDelays = continuation && (
+        !continuation->delay_lags.empty() ||
+        !continuation->pending_completions.empty() ||
+        std::any_of(continuation->rule_delays.begin(), continuation->rule_delays.end(),
+                    [](double d) { return d > 0.0; }));
+    if (continuation && (hasDelays || continuationHadDelays)) {
+        if (continuation->delay_lags.size() != currentDelayLags.size() ||
+            continuation->rule_delays.size() != currentRuleDelays.size()) {
+            refuse("Continuation requires delays to remain constant across legs");
+        }
+        for (std::size_t i = 0; i < currentDelayLags.size(); ++i) {
+            if (std::abs(currentDelayLags[i] - continuation->delay_lags[i]) >
+                1e-12 * std::max(1.0, std::abs(continuation->delay_lags[i]))) {
+                refuse("Continuation requires delays to remain constant across legs");
+            }
+        }
+        for (std::size_t i = 0; i < currentRuleDelays.size(); ++i) {
+            if (std::abs(currentRuleDelays[i] - continuation->rule_delays[i]) >
+                1e-12 * std::max(1.0, std::abs(continuation->rule_delays[i]))) {
+                refuse("Continuation requires delays to remain constant across legs");
+            }
         }
     }
 
@@ -7712,11 +7908,159 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         return Embedding({part0, part1}, {t0, t1}, std::move(smaps));
     };
 
+    // Initialize or restore expression-delay history and pending completions.
+    bng::compile::ObservableHistoryBuffer delayHistory;
+    bng::compile::PendingCompletionQueue<PendingNfnextCompletion> pendingCompletions;
+    std::vector<double> delayObsScratch(trackedDelayObsDefIndices.size(), 0.0);
+    auto refreshDelaySlots = [&]() {
+        if (!hasExpressionDelays) return;
+        for (const auto& slot : compiledDelaySlots) {
+            const auto& vals = delayHistory.valuesAtLagIndex(slot.lagIndex);
+            for (const auto& [oid, trackedIdx] : slot.obsToTracked) {
+                delaySlotEnv.set("observable_" + std::to_string(oid), vals[trackedIdx]);
+            }
+            const double val = slot.compiled->evaluate(delaySlotEnv);
+            functionEnvironment.set(slot.paramName, val);
+        }
+    };
+    auto recordDelayHistory = [&](double absTime) {
+        if (!hasExpressionDelays) return;
+        for (std::size_t i = 0; i < trackedDelayObsDefIndices.size(); ++i) {
+            delayObsScratch[i] = evaluateObservable(observables[trackedDelayObsDefIndices[i]]);
+        }
+        delayHistory.recordIfChanged(absTime, delayObsScratch);
+    };
+    if (hasExpressionDelays) {
+        if (continuation && !continuation->delay_history.empty()) {
+            delayHistory = continuation->delay_history;
+            for (auto& slot : compiledDelaySlots) {
+                slot.lagIndex = delayHistory.findLagIndex(slot.lag);
+            }
+        } else {
+            delayHistory.configure(trackedDelayObsDefIndices.size(), currentDelayLags);
+            for (auto& slot : compiledDelaySlots) {
+                slot.lagIndex = delayHistory.findLagIndex(slot.lag);
+            }
+            for (std::size_t i = 0; i < trackedDelayObsDefIndices.size(); ++i) {
+                delayObsScratch[i] = evaluateObservable(observables[trackedDelayObsDefIndices[i]]);
+            }
+            delayHistory.recordInitial(request.start_time, delayObsScratch);
+        }
+        refreshDelaySlots();
+    }
+    if (hasDelayedRules && continuation) {
+        pendingCompletions = continuation->pending_completions;
+    }
+
+    auto applyPendingCompletion = [&](const PendingNfnextCompletion& comp) {
+        const auto& crule = model.expanded_rules[comp.rule_index];
+        if (comp.non_consuming_synthesis) {
+            // Synthesize newly created products only (never touch reactant particles).
+            std::map<PatternNodeId, CreatedMoleculeId> node_to_created;
+            std::map<PatternNodeId, TypeId> created_types;
+            std::map<PatternNodeId, std::vector<std::pair<std::uint32_t, std::int32_t>>> created_states;
+            std::map<PatternNodeId, CompartmentId> created_compartments;
+            CreatedMoleculeId next_created = 0;
+            for (const auto& action : crule.actions) {
+                if (action.kind == ActionKind::Create) {
+                    if (!node_to_created.count(action.target_node)) {
+                        node_to_created[action.target_node] = next_created++;
+                        created_types[action.target_node] = action.molecule_type;
+                    }
+                } else if (action.kind == ActionKind::SetSiteState && action.target_node >= crule.pattern.nodes.size()) {
+                    created_states[action.target_node].push_back({action.site, action.value});
+                } else if (action.kind == ActionKind::SetCompartment && action.target_node >= crule.pattern.nodes.size()) {
+                    created_compartments[action.target_node] = static_cast<CompartmentId>(action.value);
+                }
+            }
+            std::map<CreatedMoleculeId, CompartmentId> inheritedMap(
+                comp.inherited_compartments.begin(), comp.inherited_compartments.end());
+            std::map<CreatedMoleculeId, ParticleId> created_particles;
+            for (const auto& [node, cid] : node_to_created) {
+                CompartmentId c = 0;
+                if (auto cit = created_compartments.find(node); cit != created_compartments.end()) {
+                    c = cit->second;
+                } else if (auto iit = inheritedMap.find(cid); iit != inheritedMap.end()) {
+                    c = iit->second;
+                }
+                const auto pid = state.create(created_types[node], c);
+                created_particles[cid] = pid;
+                if (auto sit = created_states.find(node); sit != created_states.end()) {
+                    for (const auto& [site, val] : sit->second) {
+                        state.setSiteState(pid, static_cast<std::uint16_t>(site), val);
+                    }
+                }
+            }
+            for (const auto& action : crule.actions) {
+                if (action.kind == ActionKind::Bind) {
+                    const auto c1 = node_to_created.at(action.target_node);
+                    const auto c2 = node_to_created.at(action.partner_node);
+                    state.bind(created_particles.at(c1), static_cast<std::uint16_t>(action.site),
+                               created_particles.at(c2), static_cast<std::uint16_t>(action.partner_site));
+                }
+            }
+            enforceConstantSeeds();
+            if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+            return;
+        }
+        // Recreate sequestered complexes (if any) with all spectator states & bonds intact.
+        std::vector<ParticleId> recreated;
+        recreated.reserve(comp.particles.size());
+        for (const auto& sp : comp.particles) {
+            const auto pid = state.create(sp.type, sp.compartment);
+            for (std::uint16_t s = 0; s < static_cast<std::uint16_t>(sp.site_states.size()); ++s) {
+                state.setSiteState(pid, s, sp.site_states[s]);
+            }
+            recreated.push_back(pid);
+        }
+        for (const auto& sb : comp.bonds) {
+            state.bind(recreated[sb.p1], sb.s1, recreated[sb.p2], sb.s2);
+        }
+        MatchEmbedding match_embedding;
+        for (std::size_t node = 0; node < comp.match_node_to_particle.size(); ++node) {
+            match_embedding.bindNode(node, recreated[comp.match_node_to_particle[node]]);
+        }
+        if (!comp.match_site_maps.empty()) {
+            match_embedding.setSiteMaps(comp.match_site_maps);
+        }
+        std::vector<std::pair<ParticleId, CompartmentId>> beforeComps;
+        std::set<ParticleId> explicitParticles;
+        const bool needsTransport = !crule.surface_transports.empty() ||
+            crule.move_connected || crule.species_level_transport;
+        if (needsTransport) {
+            beforeComps.reserve(comp.match_node_to_particle.size());
+            for (std::size_t node = 0; node < comp.match_node_to_particle.size(); ++node) {
+                const auto p = recreated[comp.match_node_to_particle[node]];
+                beforeComps.emplace_back(p, state.compartment(p));
+                explicitParticles.insert(p);
+            }
+        }
+        const auto txResult = applyTransformation(
+            compiled_transformations[comp.rule_index], match_embedding, state);
+        for (const auto& [cid, cidComp] : comp.inherited_compartments) {
+            const auto createdPid = txResult.created(cid);
+            if (state.alive(createdPid)) state.setCompartment(createdPid, cidComp);
+        }
+        for (const auto& action : crule.actions) {
+            if (action.kind == ActionKind::SetCompartment &&
+                action.target_node < comp.match_node_to_particle.size()) {
+                const auto p = recreated[comp.match_node_to_particle[action.target_node]];
+                if (state.alive(p)) state.setCompartment(p, static_cast<CompartmentId>(action.value));
+            }
+        }
+        if (needsTransport) {
+            applySurfaceAndConnectedTransport(crule, match_embedding, beforeComps, explicitParticles);
+        }
+        enforceConstantSeeds();
+        if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+    };
+
     // Track reaction waiting times and sample comparisons in elapsed
     // coordinates relative to request.start_time so large clock origins
     // cannot round a future waiting time down onto an earlier sample.
     double elapsed = 0.0;
     double next_elapsed = std::numeric_limits<double>::infinity();
+    std::uint64_t rng_draw_counter = continuation ? continuation->rng_draw_counter : 0;
     std::size_t selected_rule = 0;
     Embedding selected_match;
     bool selected_population_rule = false;
@@ -9775,14 +10119,15 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     }
                 }
                 if (!std::isfinite(total)) refuse("nonfinite total propensity");
+                const std::uint64_t drawIndex = hasDelays ? rng_draw_counter++ : output.event_count;
                 next_elapsed = total > 0.0
-                    ? elapsed + rng.exponential(layout.word(RngPurpose::WaitingTime, output.event_count), total)
+                    ? elapsed + rng.exponential(layout.word(RngPurpose::WaitingTime, drawIndex), total)
                     : std::numeric_limits<double>::infinity();
                 if (total > 0.0) {
                     // PERF-01 / NFN-14b: O(R) reaction selection with O(1) uniform match pick
                     // (eliminating matches.front() bias and O(total matches) linear scan).
                     double choice = rng.uniformOpen01(
-                        layout.word(RngPurpose::FamilyChoice, output.event_count)) * total;
+                        layout.word(RngPurpose::FamilyChoice, drawIndex)) * total;
                     bool found = false;
                     std::optional<std::size_t> lastPositive;
                     for (std::size_t index = 0; index < model.expanded_rules.size(); ++index) {
@@ -9847,12 +10192,131 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 }
                 pending = true;
             }
+            if (hasDelays) {
+                const double absNow = request.start_time + elapsed;
+                const double nextKnotAbs = hasExpressionDelays
+                    ? delayHistory.nextKnotTime(absNow)
+                    : std::numeric_limits<double>::infinity();
+                const double nextCompAbs = hasDelayedRules
+                    ? pendingCompletions.nextTime()
+                    : std::numeric_limits<double>::infinity();
+                const double nextDetAbs = std::min(nextKnotAbs, nextCompAbs);
+                const double nextDetElapsed = std::isfinite(nextDetAbs)
+                    ? (nextDetAbs - request.start_time)
+                    : std::numeric_limits<double>::infinity();
+                if (nextDetElapsed <= sample_elapsed && nextDetElapsed <= next_elapsed) {
+                    elapsed = std::max(elapsed, nextDetElapsed);
+                    pending = false;
+                    const double curAbs = request.start_time + elapsed;
+                    bool compApplied = false;
+                    if (hasDelayedRules) {
+                        const double tol = 1e-15 * std::max(1.0, std::abs(curAbs));
+                        while (!pendingCompletions.empty() &&
+                               pendingCompletions.nextTime() <= curAbs + tol) {
+                            auto entry = pendingCompletions.pop();
+                            applyPendingCompletion(entry.payload);
+                            compApplied = true;
+                        }
+                    }
+                    if (compApplied && hasExpressionDelays) {
+                        recordDelayHistory(curAbs);
+                    }
+                    if (hasExpressionDelays && delayHistory.advanceTo(curAbs)) {
+                        refreshDelaySlots();
+                    }
+                    continue;
+                }
+            }
             if (next_elapsed > sample_elapsed) break;
             if (output.event_count >= request.max_events) refuse("event budget exhausted");
             if (!(next_elapsed > elapsed)) refuse("event clock cannot advance");
             elapsed = next_elapsed;
 
             const auto& rule = model.expanded_rules[selected_rule];
+            if (rule.delay_duration > 0.0 && !selected_population_rule && !selected_mixed_lumped_rule) {
+                // Only whole-complex deletion (DestroyComplex) has zero surviving
+                // products; DeleteMolecules (Destroy) on a bonded complex leaves
+                // partner molecules that must stay sequestered until t + tau.
+                const bool isPureDeg = !rule.pattern.nodes.empty() &&
+                    !rule.non_consuming_delay &&
+                    !rule.actions.empty() &&
+                    std::all_of(rule.actions.begin(), rule.actions.end(), [](const ActionIR& a) {
+                        return a.kind == ActionKind::DestroyComplex;
+                    });
+                if (!isPureDeg) {
+                    PendingNfnextCompletion comp;
+                    comp.rule_index = selected_rule;
+                    comp.non_consuming_synthesis = rule.non_consuming_delay;
+                    if (!rule.created_compartment_inherit.empty()) {
+                        for (const auto& [createdNode, donorNode] : rule.created_compartment_inherit) {
+                            const auto cidIt = ruleCreatedIds[selected_rule].find(createdNode);
+                            if (cidIt != ruleCreatedIds[selected_rule].end()) {
+                                const auto resolved = resolveInheritedCompOn(
+                                    state, rule, createdNode, donorNode,
+                                    [&](std::size_t idx) { return selected_match.particle(idx); },
+                                    selected_match.particles().size(), scratchMembers);
+                                if (resolved) comp.inherited_compartments.emplace_back(cidIt->second, *resolved);
+                            }
+                        }
+                    }
+                    if (!rule.pattern.nodes.empty() && !rule.non_consuming_delay) {
+                        // Consuming delayed rule: snapshot and sequester full connected complexes.
+                        std::unordered_map<std::uint32_t, std::size_t> slotToSeqIdx;
+                        std::vector<ParticleId> seqPids;
+                        for (const auto rootPid : selected_match.particles()) {
+                            if (!state.alive(rootPid)) continue;
+                            state.complexMembers(rootPid, scratchMembers);
+                            for (const auto memberPid : scratchMembers) {
+                                if (!state.alive(memberPid)) continue;
+                                if (slotToSeqIdx.emplace(memberPid.index, seqPids.size()).second) {
+                                    seqPids.push_back(memberPid);
+                                }
+                            }
+                        }
+                        comp.particles.reserve(seqPids.size());
+                        for (std::size_t i = 0; i < seqPids.size(); ++i) {
+                            const auto pid = seqPids[i];
+                            const TypeId tid = state.type(pid);
+                            const auto nSites = static_cast<std::uint16_t>(model.molecule_types.at(tid).sites.size());
+                            SequesteredParticle sp;
+                            sp.type = tid;
+                            sp.compartment = state.compartment(pid);
+                            sp.site_states.resize(nSites);
+                            for (std::uint16_t s = 0; s < nSites; ++s) {
+                                sp.site_states[s] = state.siteState(pid, s);
+                                if (state.bound(pid, s)) {
+                                    const auto b = state.bond(pid, s);
+                                    const auto otherIt = slotToSeqIdx.find(b.particle.index);
+                                    if (otherIt != slotToSeqIdx.end() &&
+                                        (i < otherIt->second || (i == otherIt->second && s < b.site))) {
+                                        comp.bonds.push_back(SequesteredBond{i, s, otherIt->second, b.site});
+                                    }
+                                }
+                            }
+                            comp.particles.push_back(std::move(sp));
+                        }
+                        comp.match_node_to_particle.reserve(selected_match.particles().size());
+                        for (const auto pid : selected_match.particles()) {
+                            comp.match_node_to_particle.push_back(slotToSeqIdx.at(pid.index));
+                        }
+                        if (selected_match.hasSiteMaps()) {
+                            comp.match_site_maps = selected_match.siteMaps();
+                        }
+                        for (const auto pid : seqPids) {
+                            if (state.alive(pid)) state.destroy(pid);
+                        }
+                        enforceConstantSeeds();
+                    }
+                    const double absNow = request.start_time + elapsed;
+                    pendingCompletions.push(absNow + rule.delay_duration, std::move(comp));
+                    if (hasExpressionDelays) {
+                        recordDelayHistory(absNow);
+                    }
+                    ++output.event_count;
+                    pending = false;
+                    continue;
+                }
+            }
             if (selected_population_rule) {
                 PopulationCounts required;
                 for (const auto& node : rule.pattern.nodes) ++required[location(node)];
@@ -9932,6 +10396,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 restoreRetainedPopulations(rule);
                 enforceConstantSeeds();
                 if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                if (hasExpressionDelays) {
+                    recordDelayHistory(request.start_time + elapsed);
+                }
                 ++output.event_count;
                 pending = false;
                 continue;
@@ -10141,6 +10608,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 restoreRetainedPopulations(rule);
                 enforceConstantSeeds();
                 if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                if (hasExpressionDelays) {
+                    recordDelayHistory(request.start_time + elapsed);
+                }
                 ++output.event_count;
                 pending = false;
                 continue;
@@ -10343,6 +10813,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
 
                 enforceConstantSeeds();
                 if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                if (hasExpressionDelays) {
+                    recordDelayHistory(request.start_time + elapsed);
+                }
                 ++output.event_count;
                 pending = false;
                 continue;
@@ -10410,6 +10883,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
 
             enforceConstantSeeds();
             if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+            if (hasExpressionDelays) {
+                recordDelayHistory(request.start_time + elapsed);
+            }
             ++output.event_count;
             pending = false;
         }
@@ -10422,7 +10898,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         state.enableDirtyTracking(false);
         output.final_state = std::make_shared<BngExecutionState>(BngExecutionState{
             std::move(modelOwner), std::move(state), std::move(population_counts),
-            std::move(compartmentalized_populations), request.sample_times.back(), seed, stream});
+            std::move(compartmentalized_populations), request.sample_times.back(), seed, stream,
+            std::move(delayHistory), std::move(pendingCompletions),
+            std::move(currentDelayLags), std::move(currentRuleDelays), rng_draw_counter});
     }
     return output;
 }
