@@ -7560,15 +7560,46 @@ void OdeIntegrator::validateEventRootSurface() {
                (value.kind() == ast::ExpressionKind::Function &&
                 value.name() == "delay" && value.args().size() == 2);
     };
+    // Synthetic parameter states (__rate_rule_state__) with no continuous rate
+    // (only modified by discrete events) are piecewise constant between event
+    // instants, just like event-modified parameters.  Multiplying one by a
+    // continuous observable keeps the root surface piecewise affine between
+    // events while still refusing products of regular species observables.
+    const auto isPiecewiseConstantParamObservable = [&](const ast::Expression& value) -> bool {
+        if (value.kind() != ast::ExpressionKind::Identifier &&
+            value.kind() != ast::ExpressionKind::ObservableRef) {
+            return false;
+        }
+        const auto observable = observableIndex_.find(value.name());
+        if (observable == observableIndex_.end() ||
+            observable->second >= compiledGroups_.size()) {
+            return false;
+        }
+        const auto& entries = compiledGroups_[observable->second].entries;
+        if (entries.empty()) return false;
+        for (const auto& entry : entries) {
+            if (entry.first >= nSpecies_) return false;
+            if (entry.first < continuousSpecies_.size() &&
+                continuousSpecies_[entry.first]) {
+                return false;
+            }
+            const auto spName =
+                network_.species.get(entry.first).getSpeciesGraph().toString();
+            if (spName.find("__rate_rule_state__") == std::string::npos) {
+                return false;
+            }
+        }
+        return true;
+    };
     enum class RootTerm { Static, Dynamic, Unsupported };
     std::function<RootTerm(const ast::Expression&)> classify =
         [&](const ast::Expression& value) -> RootTerm {
+            if (isPiecewiseConstantParamObservable(value)) return RootTerm::Static;
             if (dynamicAtom(value)) return RootTerm::Dynamic;
             if (value.kind() == ast::ExpressionKind::Number) return RootTerm::Static;
             if (value.kind() == ast::ExpressionKind::Identifier) {
                 const auto& parameters = model_.getParameters();
                 if (parameters.contains(value.name()) &&
-                    !eventDependentParameterNames_.count(value.name()) &&
                     !parameters.isTimeDependent(value.name())) return RootTerm::Static;
                 return RootTerm::Unsupported;
             }

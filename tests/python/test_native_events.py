@@ -1056,3 +1056,92 @@ end actions
     assert rows[-1][2] == pytest.approx(13.0, abs=1e-5)
     assert rows[-1][21] == pytest.approx(32.0, abs=1e-5)
     assert elapsed < 10.0, f"Event gdat print_functions took too long: {elapsed:.2f}s"
+
+
+@pytest.mark.parametrize(
+    "p_after,expected_b_at_8",
+    [
+        # E1 fires at t=2 (A=2): p=5 => q=5*2=10 > 8, so E2 cascades immediately at t=2 with B=10.
+        (5.0, 10.0),
+        # E1 fires at t=2 (A=2): p=2 => q=2*2=4 <= 8; A(t)=1+0.5*t grows until q=2*A=8 at t=6,
+        # where E2 triggers continuously with B=8.
+        (2.0, 8.0),
+        # E1 fires at t=2 (A=2): p=0 => q=0 for t>=2, so E2 never triggers (B stays 0).
+        (0.0, 0.0),
+    ],
+)
+def test_sbml_event_trigger_multiplying_event_assigned_parameter_and_continuous_species(
+    tmp_path, p_after, expected_b_at_8
+):
+    """Piecewise-affine triggers of the form p * A > threshold (where p is an
+    event-modified discrete parameter/state and A is continuous) must be admitted
+    and match exact analytical values (and libRoadRunner when installed) for both
+    same-instant cascades and subsequent continuous crossings.
+    """
+    sbml_path = tmp_path / f"event_assignrule_prod_{int(p_after)}.xml"
+    sbml_path.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="event_assignrule_prod" timeUnits="second" substanceUnits="mole" extentUnits="mole">
+    <listOfCompartments>
+      <compartment id="C" spatialDimensions="3" size="1.0" constant="true"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="A" compartment="C" initialAmount="1.0" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+      <species id="B" compartment="C" initialAmount="0.0" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfParameters>
+      <parameter id="p" value="1.0" constant="false"/>
+      <parameter id="q" constant="false"/>
+    </listOfParameters>
+    <listOfRules>
+      <rateRule variable="A">
+        <math xmlns="http://www.w3.org/1998/Math/MathML"><cn>0.5</cn></math>
+      </rateRule>
+      <assignmentRule variable="q">
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+          <apply><times/><ci>p</ci><ci>A</ci></apply>
+        </math>
+      </assignmentRule>
+    </listOfRules>
+    <listOfEvents>
+      <event id="E1" useValuesFromTriggerTime="true">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><geq/><csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol><cn>2.0</cn></apply>
+          </math>
+        </trigger>
+        <listOfEventAssignments>
+          <eventAssignment variable="p"><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>{p_after}</cn></math></eventAssignment>
+        </listOfEventAssignments>
+      </event>
+      <event id="E2" useValuesFromTriggerTime="true">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><gt/><ci>q</ci><cn>8.0</cn></apply>
+          </math>
+        </trigger>
+        <listOfEventAssignments>
+          <eventAssignment variable="B"><math xmlns="http://www.w3.org/1998/Math/MathML"><ci>q</ci></math></eventAssignment>
+        </listOfEventAssignments>
+      </event>
+    </listOfEvents>
+  </model>
+</sbml>
+""",
+        encoding="utf-8",
+    )
+    loaded = bionetgen.from_sbml(str(sbml_path))
+    result = loaded.simulate(method="ode", t_end=8.0, n_steps=40, rtol=1e-10, atol=1e-12)
+    assert result.observables["A"][-1] == pytest.approx(5.0, abs=1e-6)
+    assert result.observables["B"][-1] == pytest.approx(expected_b_at_8, abs=1e-6)
+
+    try:
+        import roadrunner
+    except ImportError:
+        return
+    rr = roadrunner.RoadRunner(str(sbml_path))
+    rr_res = rr.simulate(0.0, 8.0, 41)
+    assert result.observables["B"][-1] == pytest.approx(
+        float(rr_res[-1, rr_res.colnames.index("[B]")]), abs=1e-5
+    )
