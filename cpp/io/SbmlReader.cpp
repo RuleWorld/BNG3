@@ -6,11 +6,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <initializer_list>
 #include <limits>
 #include <map>
 #include <optional>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -241,7 +243,23 @@ void validateMathTree(const TiXmlElement* elem, int depth) {
         return;
     }
     const std::string tag = std::string(bng::atomizer::local_name(elem));
-    if (tag == "ci") {
+    if (tag == "apply") {
+        const TiXmlElement* opElem = elem->FirstChildElement();
+        if (opElem != nullptr) {
+            const std::string opTag = std::string(bng::atomizer::local_name(opElem));
+            if (opTag == "neq" || opTag == "rem") {
+                std::size_t argCount = 0;
+                for (const TiXmlElement* arg = opElem->NextSiblingElement(); arg != nullptr;
+                     arg = arg->NextSiblingElement()) {
+                    ++argCount;
+                }
+                if (argCount != 2) {
+                    throw std::runtime_error(
+                        "MathML operator '" + opTag + "' requires exactly 2 arguments");
+                }
+            }
+        }
+    } else if (tag == "ci") {
         const std::string id = trim(bng::atomizer::text_content(elem));
         if (id.empty()) {
             throw std::runtime_error("empty MathML <ci> element");
@@ -1349,6 +1367,13 @@ NetReader::ParseResult parseSbmlImpl(
         std::set<std::string> emittedGroupNames;
         std::vector<std::pair<std::string, int>> referencedSpeciesGroups;
 
+        struct PendingAssignRule {
+            std::string var;
+            std::string exprText;
+            std::set<std::string> symbols;
+        };
+        std::vector<PendingAssignRule> pendingAssignRules;
+        std::unordered_map<std::string, std::size_t> assignRuleIdxByVar;
         for (const auto& rule : ir.rules) {
             if (rule.type != "assignment" || !rule.variable.has_value() || rule.variable->empty()) {
                 continue;
@@ -1370,9 +1395,63 @@ NetReader::ParseResult parseSbmlImpl(
                 }
             }
             exprText = bng::atomizer::inline_sbml_functions(exprText, ir.function_definitions);
+            std::set<std::string> syms;
+            if (auto ast = bng::atomizer::parse_math_expr(exprText)) {
+                syms = bng::atomizer::collect_symbols(ast);
+            }
+            const std::size_t idx = pendingAssignRules.size();
+            assignRuleIdxByVar.emplace(var, idx);
+            pendingAssignRules.push_back(PendingAssignRule{var, std::move(exprText), std::move(syms)});
+        }
+
+        // Kahn topological sort with min-heap tie-break by original XML order
+        std::vector<std::vector<std::size_t>> ruleDependents(pendingAssignRules.size());
+        std::vector<std::size_t> ruleInDegree(pendingAssignRules.size(), 0);
+        for (std::size_t i = 0; i < pendingAssignRules.size(); ++i) {
+            std::unordered_set<std::size_t> seenDeps;
+            for (const auto& sym : pendingAssignRules[i].symbols) {
+                if (sym == pendingAssignRules[i].var) continue;
+                const auto depIt = assignRuleIdxByVar.find(sym);
+                if (depIt == assignRuleIdxByVar.end() || depIt->second == i) continue;
+                if (seenDeps.insert(depIt->second).second) {
+                    ruleDependents[depIt->second].push_back(i);
+                    ++ruleInDegree[i];
+                }
+            }
+        }
+        std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> readyRules;
+        for (std::size_t i = 0; i < pendingAssignRules.size(); ++i) {
+            if (ruleInDegree[i] == 0) readyRules.push(i);
+        }
+        std::vector<std::size_t> orderedAssignRuleIndices;
+        orderedAssignRuleIndices.reserve(pendingAssignRules.size());
+        std::vector<bool> scheduledRules(pendingAssignRules.size(), false);
+        while (!readyRules.empty()) {
+            const std::size_t u = readyRules.top();
+            readyRules.pop();
+            orderedAssignRuleIndices.push_back(u);
+            scheduledRules[u] = true;
+            for (const std::size_t v : ruleDependents[u]) {
+                if (--ruleInDegree[v] == 0) readyRules.push(v);
+            }
+        }
+        for (std::size_t i = 0; i < pendingAssignRules.size(); ++i) {
+            if (!scheduledRules[i]) orderedAssignRuleIndices.push_back(i);
+        }
+
+        for (const std::size_t rIdx : orderedAssignRuleIndices) {
+            const std::string& var = pendingAssignRules[rIdx].var;
+            const std::string& exprText = pendingAssignRules[rIdx].exprText;
+            const auto& syms = pendingAssignRules[rIdx].symbols;
+            const bool referencesAssignmentRuleSpecies =
+                assignmentRuleSpecies.count(var) != 0 ||
+                std::any_of(syms.begin(), syms.end(), [&](const std::string& s) {
+                    return assignmentRuleSpecies.count(s) != 0;
+                });
 
             std::map<int, int> linearWeights;
-            if (tryParseLinearSpeciesCombination(exprText, speciesIndices, excludedLinearIds, linearWeights)) {
+            if (!referencesAssignmentRuleSpecies &&
+                tryParseLinearSpeciesCombination(exprText, speciesIndices, excludedLinearIds, linearWeights)) {
                 std::ostringstream gline;
                 const std::string gname = emitId(var);
                 result.parameters.erase(gname);
@@ -1544,8 +1623,35 @@ NetReader::ParseResult parseSbmlImpl(
         // Reactions
         int rxnIndex = 0;
         int generatedFnIdx = 1;
+        const auto isDynamicStoichRef = [&](const bng::atomizer::SBMLSpeciesReference& ref) {
+            if (!ref.stoichiometry_math.empty()) return true;
+            if (ref.id.has_value() && !ref.id->empty()) {
+                const std::string& refId = *ref.id;
+                if (assignmentRuleVariables.count(refId) != 0 ||
+                    rateRuleTargets.count(refId) != 0 ||
+                    eventTargets.count(refId) != 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
         for (const auto& [rid, rxn] : ir.reactions) {
-            ++rxnIndex;
+            bool hasDynamicStoich = false;
+            for (const auto& ref : rxn.reactants) {
+                if (isDynamicStoichRef(ref)) {
+                    hasDynamicStoich = true;
+                    break;
+                }
+            }
+            if (!hasDynamicStoich) {
+                for (const auto& ref : rxn.products) {
+                    if (isDynamicStoichRef(ref)) {
+                        hasDynamicStoich = true;
+                        break;
+                    }
+                }
+            }
+
             std::vector<int> reactantIndices;
             std::vector<std::string> reactantIds;
             std::vector<int> productIndices;
@@ -1560,7 +1666,7 @@ NetReader::ParseResult parseSbmlImpl(
                         throw std::runtime_error("SBML reaction references unknown species '" + ref.species + "'");
                     }
                     int count = 1;
-                    if (!ref.variable_stoichiometry) {
+                    if (!ref.variable_stoichiometry && !isDynamicStoichRef(ref)) {
                         const double rounded = std::round(ref.stoichiometry);
                         if (!std::isfinite(ref.stoichiometry) || ref.stoichiometry < 1.0 ||
                             std::abs(ref.stoichiometry - rounded) > 1e-9) {
@@ -1587,7 +1693,7 @@ NetReader::ParseResult parseSbmlImpl(
                 throw std::runtime_error("reaction '" + rid + "' has no kinetic law");
             }
 
-            bool absoluteFlux = hasTotalRateAnnotationXml(rxn.annotation_xml);
+            bool absoluteFlux = hasDynamicStoich || hasTotalRateAnnotationXml(rxn.annotation_xml);
             if (!absoluteFlux) {
                 for (const auto& rId : reactantIds) {
                     if (assignmentRuleSpecies.count(rId) != 0) {
@@ -1636,30 +1742,75 @@ NetReader::ParseResult parseSbmlImpl(
             }
 
             std::string finalRate = absoluteFlux ? expandedLaw : strippedRate;
-            // Substitute any remaining species references in finalRate with group ID / compSize
-            if (auto ast = bng::atomizer::parse_math_expr(finalRate)) {
-                const auto usedSyms = bng::atomizer::collect_symbols(ast);
-                std::unordered_map<std::string, std::string> postSubs;
-                for (const auto& [sid, spIdx] : speciesIndices) {
-                    if (assignmentRuleSpecies.count(sid) != 0) continue;
-                    const std::string emittedSp = emitId(sid);
-                    if (usedSyms.count(emittedSp) == 0 && usedSyms.count(sid) == 0) continue;
-                    std::string gid = emittedSp;
-                    if (result.parameters.count(gid) != 0) gid = "__sbml_sp_" + gid;
-                    referencedSpeciesGroups.emplace_back(gid, spIdx);
-                    if (const auto divIt = speciesConcDivisors.find(sid);
-                        divIt != speciesConcDivisors.end()) {
-                        postSubs[emittedSp] = "(" + gid + "/" + formatDouble(divIt->second) + ")";
-                        postSubs[sid] = postSubs[emittedSp];
-                    } else if (gid != emittedSp) {
-                        postSubs[emittedSp] = gid;
+            const auto applySpeciesSubs = [&](std::string expr) {
+                if (auto ast = bng::atomizer::parse_math_expr(expr)) {
+                    const auto usedSyms = bng::atomizer::collect_symbols(ast);
+                    std::unordered_map<std::string, std::string> postSubs;
+                    for (const auto& [sid, spIdx] : speciesIndices) {
+                        if (assignmentRuleSpecies.count(sid) != 0) continue;
+                        const std::string emittedSp = emitId(sid);
+                        if (usedSyms.count(emittedSp) == 0 && usedSyms.count(sid) == 0) continue;
+                        std::string gid = emittedSp;
+                        if (result.parameters.count(gid) != 0) gid = "__sbml_sp_" + gid;
+                        referencedSpeciesGroups.emplace_back(gid, spIdx);
+                        if (const auto divIt = speciesConcDivisors.find(sid);
+                            divIt != speciesConcDivisors.end()) {
+                            postSubs[emittedSp] = "(" + gid + "/" + formatDouble(divIt->second) + ")";
+                            postSubs[sid] = postSubs[emittedSp];
+                        } else if (gid != emittedSp) {
+                            postSubs[emittedSp] = gid;
+                        }
+                    }
+                    if (!postSubs.empty()) {
+                        expr = substituteIdentifiersAst(expr, postSubs);
                     }
                 }
-                if (!postSubs.empty()) {
-                    finalRate = substituteIdentifiersAst(finalRate, postSubs);
+                return expr;
+            };
+            finalRate = applySpeciesSubs(std::move(finalRate));
+
+            if (hasDynamicStoich) {
+                const auto resolveStoichExpr = [&](const bng::atomizer::SBMLSpeciesReference& ref) {
+                    if (!ref.stoichiometry_math.empty()) {
+                        std::string sExpr = bng::atomizer::inline_sbml_functions(
+                            ref.stoichiometry_math, ir.function_definitions);
+                        sExpr = bng::atomizer::convert_math_expression(sExpr);
+                        sExpr = substituteIdentifiersAst(sExpr, idSubs);
+                        return applySpeciesSubs(std::move(sExpr));
+                    }
+                    if (isDynamicStoichRef(ref) && ref.id.has_value() && !ref.id->empty()) {
+                        const std::string& refId = *ref.id;
+                        if (const auto lIt = linearRuleSubs.find(refId); lIt != linearRuleSubs.end()) {
+                            return lIt->second;
+                        }
+                        if (assignmentRuleVariables.count(refId) != 0) {
+                            return emitId(refId) + "()";
+                        }
+                        return emitId(refId);
+                    }
+                    return formatDouble(ref.stoichiometry);
+                };
+                const auto emitPerSpecies = [&](int reactantSp, int productSp, const std::string& stoichExpr) {
+                    ++rxnIndex;
+                    result.absoluteFluxReactionIndices.insert(static_cast<std::size_t>(rxnIndex));
+                    const std::string rate = (stoichExpr == "1")
+                        ? finalRate
+                        : "((" + stoichExpr + ")*(" + finalRate + "))";
+                    std::ostringstream rline;
+                    rline << rxnIndex << ' ' << reactantSp << ' ' << productSp << ' ' << rate;
+                    if (!rid.empty()) rline << " #" << rid;
+                    result.reactions.push_back(rline.str());
+                };
+                for (const auto& ref : rxn.reactants) {
+                    emitPerSpecies(speciesIndices.at(ref.species), 0, resolveStoichExpr(ref));
                 }
+                for (const auto& ref : rxn.products) {
+                    emitPerSpecies(0, speciesIndices.at(ref.species), resolveStoichExpr(ref));
+                }
+                continue;
             }
 
+            ++rxnIndex;
             if (absoluteFlux) {
                 result.absoluteFluxReactionIndices.insert(static_cast<std::size_t>(rxnIndex));
             } else {

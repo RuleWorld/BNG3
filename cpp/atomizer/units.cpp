@@ -1354,7 +1354,10 @@ std::vector<SBMLImportWarning> apply_unit_scaling(SBMLModel& model) {
         auto parse_sid = [&](std::size_t pos, std::string& out_sid) -> std::size_t {
             if (pos >= expression.size() || !is_sid_start(expression[pos])) return std::string::npos;
             std::size_t end = pos + 1;
-            while (end < expression.size() && is_sid_char(expression[end])) ++end;
+            while (end < expression.size() && is_sid_char(expression[end]) &&
+                   expression.compare(end, 2, "__") != 0) {
+                ++end;
+            }
             out_sid.assign(expression.substr(pos, end - pos));
             return end;
         };

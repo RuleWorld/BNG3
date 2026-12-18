@@ -4181,6 +4181,88 @@ SBMLModel SBMLParser::parse(std::string_view sbml_xml, const ParseOptions& optio
             });
             continue;
         }
+        if (std::string_view(pkg) == "dyn") {
+            bool has_spatial_component = false;
+            std::vector<std::string> unlowered_dyn_targets;
+            auto walk_dyn = [&](const TiXmlElement* elem, const XmlNsScope& scope,
+                                const TiXmlElement* enclosing_event, auto& self) -> void {
+                if (!elem) return;
+                XmlNsScope cur_scope = scope.push_element(elem);
+                std::string ns = ascii_lower(namespace_uri(elem, cur_scope));
+                std::string_view lname = local_name(elem);
+                const TiXmlElement* ev_parent =
+                    (lname == "event") ? elem : enclosing_event;
+                if (ns.find("/dyn/") != std::string::npos) {
+                    if (lname == "spatialComponent") {
+                        has_spatial_component = true;
+                    } else if (lname == "dynElement") {
+                        std::string target_ref = attribute(elem, "idRef");
+                        if (target_ref.empty()) target_ref = attribute(elem, "metaIdRef");
+                        if (target_ref.empty()) target_ref = attribute(elem, "metaidRef");
+                        if (ev_parent == nullptr) {
+                            unlowered_dyn_targets.push_back(
+                                target_ref.empty() ? "<dynElement>" : target_ref);
+                        } else {
+                            std::string ev_id = attribute(ev_parent, "id");
+                            bool matched = false;
+                            if (!target_ref.empty()) {
+                                for (const auto& ev : result.events) {
+                                    if (ev.id == ev_id) {
+                                        for (const auto& a : ev.assignments) {
+                                            if (a.variable == target_ref) {
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!matched) {
+                                unlowered_dyn_targets.push_back(
+                                    target_ref.empty() ? "<dynElement>" : target_ref);
+                            }
+                        }
+                    }
+                }
+                for (const TiXmlElement* ch = elem->FirstChildElement(); ch != nullptr;
+                     ch = ch->NextSiblingElement()) {
+                    self(ch, cur_scope, ev_parent, self);
+                }
+            };
+            XmlNsScope root_scope;
+            walk_dyn(root, root_scope, nullptr, walk_dyn);
+            if (!has_spatial_component && unlowered_dyn_targets.empty()) {
+                result.import_warnings.push_back(SBMLImportWarning{
+                    "package:dyn",
+                    "SBML \"dyn\" package elements annotate events already represented by "
+                    "core eventAssignments; core kinetic semantics are preserved.",
+                    count,
+                    "info",
+                });
+                continue;
+            }
+            std::string detail;
+            if (has_spatial_component) {
+                detail = "spatialComponent coordinate mappings";
+            } else {
+                detail = "dynamic cellular/agent elements (";
+                for (std::size_t i = 0; i < unlowered_dyn_targets.size() && i < 3; ++i) {
+                    if (i > 0) detail += ", ";
+                    detail += unlowered_dyn_targets[i];
+                }
+                detail += ")";
+            }
+            result.import_warnings.push_back(SBMLImportWarning{
+                "package:dyn",
+                "SBML \"dyn\" package detected (" + std::to_string(count) +
+                    " element(s)): " + detail +
+                    " cannot be represented in BNGL ODE/SSA semantics.",
+                count > 0 ? count : 1,
+                "dropped",
+            });
+            continue;
+        }
         if (std::string_view(pkg) == "distrib" &&
             (!package_structure_counts.contains("distrib") || package_structure_counts["distrib"] == 0) &&
             count == supported_distrib_csymbol_count) {

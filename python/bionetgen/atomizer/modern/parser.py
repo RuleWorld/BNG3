@@ -10,11 +10,14 @@ SBML Level 3 Version 2 Core references implemented in the C++ parser backend:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable, List, Mapping, Optional, Tuple, Union
+import re
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 import xml.etree.ElementTree as ET
 
 from .helpers import logger
 from .types import SBMLModel, _model_from_dict, _native_cpp
+
+_TIME_CSYMBOL_TOKEN = "__SBML_TIME_CSYMBOL__"
 
 
 def _flatten_comp_package(
@@ -51,6 +54,58 @@ def _evaluate_static_arithmetic(
 
 class SBMLParser:
     """Parse SBML text into the atomizer's stable intermediate model."""
+
+    @staticmethod
+    def _normalize_formula_identifiers(
+        formula: Any, *alias_maps: Optional[Dict[str, str]]
+    ) -> str:
+        """Rewrite reference aliases without touching longer identifiers."""
+        normalized = str(formula or "")
+        if not normalized:
+            return normalized
+        mapping: Dict[str, str] = {}
+        claimed: Set[str] = set()
+        present_runs = {
+            match.group(0)
+            for match in re.finditer(r"[A-Za-z_][A-Za-z0-9_-]*", normalized)
+        }
+        present_tokens = {
+            match.group(0)
+            for match in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", normalized)
+        }
+        present_all = present_runs | present_tokens
+        for aliases in alias_maps:
+            if not aliases:
+                continue
+            if len(aliases) > len(present_all) * 2:
+                for token in present_all:
+                    if token in claimed:
+                        continue
+                    canonical = aliases.get(token)
+                    if canonical is None:
+                        continue
+                    canonical = str(canonical).strip()
+                    if canonical:
+                        claimed.add(token)
+                        if token != canonical:
+                            mapping[token] = canonical
+            else:
+                for alias, canonical in aliases.items():
+                    alias = str(alias or "").strip()
+                    canonical = str(canonical or "").strip()
+                    if alias and canonical and alias not in claimed:
+                        claimed.add(alias)
+                        if alias != canonical:
+                            mapping[alias] = canonical
+        if mapping:
+            alternatives = "|".join(
+                re.escape(alias) for alias in sorted(mapping, key=len, reverse=True)
+            )
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9_])(?:{alternatives})(?![A-Za-z0-9_])(?!\s*\()"
+            )
+            normalized = pattern.sub(lambda match: mapping[match.group(0)], normalized)
+        return normalized.replace(_TIME_CSYMBOL_TOKEN, "time")
 
     def __init__(self, native_dae_runtime: bool = False) -> None:
         self.native_dae_runtime = bool(native_dae_runtime)

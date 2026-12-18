@@ -1501,7 +1501,10 @@ bool _native_piecewise_time_rate_crosses_transversally(
     double threshold,
     const SBMLEvent& event,
     const EventTranslationContext& context) {
-    if (!std::isfinite(threshold)) return false;
+    if (!std::isfinite(threshold) || !context.resolve_initial_value) return false;
+    auto initial = context.resolve_initial_value(std::string(identifier));
+    if (!initial.has_value() || !std::isfinite(*initial)) return false;
+
     std::string explicit_rate;
     if (context.resolve_explicit_rate_rule_expression) {
         auto r = context.resolve_explicit_rate_rule_expression(std::string(identifier));
@@ -1518,20 +1521,176 @@ bool _native_piecewise_time_rate_crosses_transversally(
     expanded = replace_caret_with_pow(expanded);
     auto rate_ast = parse_math_expr(expanded);
     if (!rate_ast) return false;
-    auto branches = extract_time_only_piecewise_branches(rate_ast, context);
-    if (!branches.has_value() || branches->size() < 2) return false;
-    std::vector<double> slopes;
-    slopes.reserve(branches->size());
-    for (const auto& [_cond, bexpr] : *branches) {
-        auto v = _native_fold_term_text(bexpr, context);
-        if (!v.has_value() || !std::isfinite(*v)) return false;
-        slopes.push_back(*v);
+
+    struct TimeInterval {
+        std::optional<double> lo;
+        std::optional<double> hi;
+        double slope = 0.0;
+    };
+    auto intersect_interval = [](std::optional<double> lo1, std::optional<double> hi1,
+                                 std::optional<double> lo2, std::optional<double> hi2)
+        -> std::pair<std::optional<double>, std::optional<double>> {
+        std::optional<double> lo = lo1;
+        if (lo2.has_value() && (!lo.has_value() || *lo2 > *lo)) lo = lo2;
+        std::optional<double> hi = hi1;
+        if (hi2.has_value() && (!hi.has_value() || *hi2 < *hi)) hi = hi2;
+        return {lo, hi};
+    };
+    auto parse_time_cond = [&](const MathExprPtr& cond_node,
+                               std::optional<double>& true_lo, std::optional<double>& true_hi,
+                               std::optional<double>& false_lo, std::optional<double>& false_hi,
+                               double& bp_out) -> bool {
+        if (!cond_node) return false;
+        std::string op_name;
+        std::string lhs_s;
+        std::string rhs_s;
+        if (const auto* cmp = std::get_if<CompareExpr>(&cond_node->node)) {
+            if (cmp->ops.size() != 1 || cmp->operands.size() != 2) return false;
+            lhs_s = unparse_py(cmp->operands[0]);
+            rhs_s = unparse_py(cmp->operands[1]);
+            switch (cmp->ops[0]) {
+                case CmpOpKind::Lt: op_name = "lt"; break;
+                case CmpOpKind::Le: op_name = "leq"; break;
+                case CmpOpKind::Gt: op_name = "gt"; break;
+                case CmpOpKind::Ge: op_name = "geq"; break;
+                default: return false;
+            }
+        } else if (const auto* cc = std::get_if<CallExpr>(&cond_node->node)) {
+            if (cc->args.size() != 2) return false;
+            op_name = to_lower_str(cc->func);
+            if (op_name != "lt" && op_name != "leq" && op_name != "gt" && op_name != "geq") {
+                return false;
+            }
+            lhs_s = unparse_py(cc->args[0]);
+            rhs_s = unparse_py(cc->args[1]);
+        } else {
+            return false;
+        }
+        auto la = _extract_affine_time(lhs_s, context);
+        auto ra = _extract_affine_time(rhs_s, context);
+        double a = 0.0;
+        double b = 0.0;
+        double c = 0.0;
+        if (la.has_value() && !ra.has_value()) {
+            auto rv = _native_fold_term_text(rhs_s, context);
+            if (!rv.has_value() || !std::isfinite(*rv)) return false;
+            a = la->first;
+            b = la->second;
+            c = *rv;
+        } else if (ra.has_value() && !la.has_value()) {
+            auto lv = _native_fold_term_text(lhs_s, context);
+            if (!lv.has_value() || !std::isfinite(*lv)) return false;
+            a = ra->first;
+            b = ra->second;
+            c = *lv;
+            if (op_name == "lt") op_name = "gt";
+            else if (op_name == "leq") op_name = "geq";
+            else if (op_name == "gt") op_name = "lt";
+            else if (op_name == "geq") op_name = "leq";
+        } else {
+            return false;
+        }
+        if (a == 0.0) return false;
+        double bp = (c - b) / a;
+        if (!std::isfinite(bp)) return false;
+        bool is_upper = (op_name == "lt" || op_name == "leq");
+        if (a < 0.0) is_upper = !is_upper;
+        bp_out = bp;
+        if (is_upper) {
+            true_lo = std::nullopt;
+            true_hi = bp;
+            false_lo = bp;
+            false_hi = std::nullopt;
+        } else {
+            true_lo = bp;
+            true_hi = std::nullopt;
+            false_lo = std::nullopt;
+            false_hi = bp;
+        }
+        return true;
+    };
+
+    std::vector<TimeInterval> intervals;
+    std::vector<double> breakpoints;
+    std::function<bool(const MathExprPtr&, std::optional<double>, std::optional<double>)> collect =
+        [&](const MathExprPtr& node, std::optional<double> lo, std::optional<double> hi) -> bool {
+        if (!node) return false;
+        if (const auto* call = std::get_if<CallExpr>(&node->node)) {
+            std::string fn = to_lower_str(call->func);
+            if ((fn == "if" || fn == "_event_if") && call->args.size() == 3) {
+                std::optional<double> tlo, thi, flo, fhi;
+                double bp = 0.0;
+                if (!parse_time_cond(call->args[0], tlo, thi, flo, fhi, bp)) return false;
+                breakpoints.push_back(bp);
+                auto [n_tlo, n_thi] = intersect_interval(lo, hi, tlo, thi);
+                auto [n_flo, n_fhi] = intersect_interval(lo, hi, flo, fhi);
+                return collect(call->args[1], n_tlo, n_thi) &&
+                       collect(call->args[2], n_flo, n_fhi);
+            }
+            if (fn == "piecewise" && call->args.size() >= 3 && (call->args.size() % 2 == 1)) {
+                std::optional<double> rem_lo = lo;
+                std::optional<double> rem_hi = hi;
+                for (std::size_t i = 0; i + 1 < call->args.size(); i += 2) {
+                    std::optional<double> tlo, thi, flo, fhi;
+                    double bp = 0.0;
+                    if (!parse_time_cond(call->args[i + 1], tlo, thi, flo, fhi, bp)) return false;
+                    breakpoints.push_back(bp);
+                    auto [n_tlo, n_thi] = intersect_interval(rem_lo, rem_hi, tlo, thi);
+                    if (!collect(call->args[i], n_tlo, n_thi)) return false;
+                    auto [n_flo, n_fhi] = intersect_interval(rem_lo, rem_hi, flo, fhi);
+                    rem_lo = n_flo;
+                    rem_hi = n_fhi;
+                }
+                return collect(call->args.back(), rem_lo, rem_hi);
+            }
+        }
+        if (const auto* ife = std::get_if<IfExpr>(&node->node)) {
+            std::optional<double> tlo, thi, flo, fhi;
+            double bp = 0.0;
+            if (!parse_time_cond(ife->test, tlo, thi, flo, fhi, bp)) return false;
+            breakpoints.push_back(bp);
+            auto [n_tlo, n_thi] = intersect_interval(lo, hi, tlo, thi);
+            auto [n_flo, n_fhi] = intersect_interval(lo, hi, flo, fhi);
+            return collect(ife->body, n_tlo, n_thi) &&
+                   collect(ife->orelse, n_flo, n_fhi);
+        }
+        auto val = _native_fold_term_text(unparse_py(node), context);
+        if (!val.has_value() || !std::isfinite(*val)) return false;
+        intervals.push_back(TimeInterval{lo, hi, *val});
+        return true;
+    };
+
+    if (!collect(rate_ast, std::nullopt, std::nullopt) || intervals.size() < 2) {
+        return false;
     }
-    if (slopes.front() == 0.0) return false;
-    int first_sign = (slopes.front() > 0.0) ? 1 : -1;
-    for (double s : slopes) {
-        if (s == 0.0) return false;
-        if ((s > 0.0 ? 1 : -1) != first_sign) return false;
+    for (const auto& iv : intervals) {
+        if (iv.lo.has_value() && iv.hi.has_value() && *iv.lo >= *iv.hi) continue;
+        if (std::abs(iv.slope) <= 1e-15) return false;
+    }
+    std::vector<double> sorted_bps;
+    for (double bp : breakpoints) {
+        if (bp > 0.0) sorted_bps.push_back(bp);
+    }
+    std::sort(sorted_bps.begin(), sorted_bps.end());
+    sorted_bps.erase(std::unique(sorted_bps.begin(), sorted_bps.end()), sorted_bps.end());
+    double cur_t = 0.0;
+    double cur_val = *initial;
+    for (double bp : sorted_bps) {
+        double mid = 0.5 * (cur_t + bp);
+        bool found = false;
+        double slope = 0.0;
+        for (const auto& iv : intervals) {
+            if ((!iv.lo.has_value() || mid >= *iv.lo) &&
+                (!iv.hi.has_value() || mid <= *iv.hi)) {
+                slope = iv.slope;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+        cur_val += slope * (bp - cur_t);
+        cur_t = bp;
+        if (std::abs(cur_val - threshold) <= 1e-12) return false;
     }
     return true;
 }
