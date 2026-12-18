@@ -1080,7 +1080,6 @@ NetReader::ParseResult parseSbmlImpl(
             }
         }
 
-        bool sawAnyExplicitUnit = !result.unitDefaults.empty();
         for (const auto& [cid, comp] : ir.compartments) {
             result.compartments.push_back(cid);
             result.compartmentSizes[cid] = comp.size;
@@ -1089,7 +1088,6 @@ NetReader::ParseResult parseSbmlImpl(
                 cid, static_cast<int>(std::round(comp.spatial_dimensions)), comp.size);
             if (!comp.units.empty()) {
                 result.compartmentUnits[cid] = comp.units;
-                sawAnyExplicitUnit = true;
             }
         }
         for (const auto& [pid, param] : ir.parameters) {
@@ -1098,19 +1096,6 @@ NetReader::ParseResult parseSbmlImpl(
             if (!param.units.empty()) {
                 result.parameterUnits[emitted] = param.units;
             }
-        }
-        for (const auto& [sid, sp] : ir.species) {
-            std::string u = sp.substance_units;
-            if (u.empty()) {
-                if (auto it = rawMeta.rawSpeciesUnits.find(sid); it != rawMeta.rawSpeciesUnits.end()) {
-                    u = it->second;
-                }
-            }
-            if (!u.empty()) sawAnyExplicitUnit = true;
-        }
-        if (ir.level == 2 && sawAnyExplicitUnit &&
-            result.unitDefaults.count("volumeUnits") == 0) {
-            result.unitDefaults["volumeUnits"] = "litre";
         }
 
         // Dynamic rateRule / event targets
