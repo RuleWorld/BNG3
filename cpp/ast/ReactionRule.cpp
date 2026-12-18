@@ -211,7 +211,7 @@ struct FlattenedMoleculeRef {
 using BondPair = std::pair<ReactionRule::ComponentRef, ReactionRule::ComponentRef>;
 
 bool isBondNode(const BNGcore::Node& node) {
-    return node.get_type().get_type_name() == BNGcore::BOND_NODE_TYPE.get_type_name();
+    return node.get_type().is_bond_type();
 }
 
 bool isComponentNode(const BNGcore::Node& node) {
@@ -3036,30 +3036,67 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
     std::unordered_set<std::string> seen;
     const bool debug = std::getenv("BNG_DEBUG_EMBEDDINGS") != nullptr;
 
-    // Build set of species already in cache to avoid re-searching them
-    std::unordered_set<std::size_t> alreadySearchedSpecies;
+    // Build flat bitset of species already in cache to avoid re-searching them
+    std::vector<unsigned char> alreadySearched(speciesList.size(), 0);
     if (patternIndex < execution.patternMatches.size()) {
         for (const auto& existing : execution.patternMatches[patternIndex]) {
-            alreadySearchedSpecies.insert(existing.speciesIndex);
+            if (existing.speciesIndex < alreadySearched.size()) {
+                alreadySearched[existing.speciesIndex] = 1;
+            }
         }
     }
 
-    // Pre-compute pattern molecule type requirements for fast pre-filtering
-    std::unordered_map<std::string, std::size_t> patternMoleculeTypes;
+    // Pre-compute lightweight structural requirements of the reactant pattern
+    // for a single-pass O(|target|) pre-filter before constructing UllmannSGIso.
+    struct MolReq {
+        const BNGcore::NodeType* type;
+        std::size_t needed;
+    };
+    std::vector<MolReq> patternMoleculeReqs;
+    std::vector<const BNGcore::Node*> requiredStatefulComps;
+    std::size_t requiredExplicitBoundBonds = 0;
+    bool needsAnyBoundBond = false;
     for (auto nodeIter = pattern.begin(); nodeIter != pattern.end(); ++nodeIter) {
-        if (isMoleculeNode(**nodeIter)) {
-            patternMoleculeTypes[(*nodeIter)->get_type().get_type_name()]++;
+        const BNGcore::Node* pNode = *nodeIter;
+        if (isBondNode(*pNode)) {
+            if (!pNode->get_state().is_wildcard() && pNode->get_state() == BNGcore::BOUND_STATE) {
+                needsAnyBoundBond = true;
+                if (pNode->in_degree() >= 2) {
+                    ++requiredExplicitBoundBonds;
+                }
+            }
+        } else if (isMoleculeNode(*pNode)) {
+            const BNGcore::NodeType* mt = &pNode->get_type();
+            bool found = false;
+            for (auto& req : patternMoleculeReqs) {
+                if (req.type == mt || *req.type == *mt) {
+                    ++req.needed;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                patternMoleculeReqs.push_back({mt, 1});
+            }
+        } else {
+            // Component node with a concrete (non-wildcard) state label
+            if (!pNode->get_state().is_wildcard() && !pNode->get_state().get_BNG2_string().empty()) {
+                requiredStatefulComps.push_back(pNode);
+            }
         }
     }
 
     std::vector<std::size_t> sortedCandidates(candidateSpecies.begin(), candidateSpecies.end());
     std::sort(sortedCandidates.begin(), sortedCandidates.end());
 
+    std::vector<std::size_t> molCounts(patternMoleculeReqs.size(), 0);
+    std::vector<unsigned char> compMatched(requiredStatefulComps.size(), 0);
+
     for (std::size_t speciesIndex : sortedCandidates) {
         if (speciesIndex >= speciesList.size()) continue;
 
         // Skip species that have already been searched in previous iterations
-        if (alreadySearchedSpecies.count(speciesIndex) > 0) {
+        if (alreadySearched[speciesIndex]) {
             continue;
         }
         // Apply include/exclude reactant filters
@@ -3082,25 +3119,54 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
             }
         }
 
-        // Quick molecule composition pre-filter: skip species that don't contain
-        // enough molecules of the required types (avoids expensive Ullmann call)
+        // Single-pass structural pre-filter: check required molecule counts,
+        // bound-bond counts, and concrete component states before constructing UllmannSGIso.
         const auto& targetGraph = speciesList.get(speciesIndex).getSpeciesGraph().getGraph();
-        if (!patternMoleculeTypes.empty() && !targetGraph.empty()) {
-            bool compatible = true;
-            for (const auto& [molType, needed] : patternMoleculeTypes) {
-                std::size_t count = 0;
-                for (auto tIter = targetGraph.begin(); tIter != targetGraph.end(); ++tIter) {
-                    if (isMoleculeNode(**tIter) && (*tIter)->get_type().get_type_name() == molType) {
-                        count++;
-                        if (count >= needed) break;
+        if (!targetGraph.empty() &&
+            (!patternMoleculeReqs.empty() || needsAnyBoundBond || !requiredStatefulComps.empty())) {
+            std::fill(molCounts.begin(), molCounts.end(), 0);
+            std::fill(compMatched.begin(), compMatched.end(), 0);
+            std::size_t targetBoundBonds = 0;
+            std::size_t compsRemaining = requiredStatefulComps.size();
+            for (auto tIter = targetGraph.begin(); tIter != targetGraph.end(); ++tIter) {
+                const BNGcore::Node* tNode = *tIter;
+                if (isBondNode(*tNode)) {
+                    if (needsAnyBoundBond && tNode->get_state() == BNGcore::BOUND_STATE) {
+                        ++targetBoundBonds;
+                    }
+                } else if (tNode->in_degree() == 0) {
+                    const BNGcore::NodeType* tt = &tNode->get_type();
+                    for (std::size_t m = 0; m < patternMoleculeReqs.size(); ++m) {
+                        if (molCounts[m] < patternMoleculeReqs[m].needed &&
+                            (patternMoleculeReqs[m].type == tt || *patternMoleculeReqs[m].type == *tt)) {
+                            ++molCounts[m];
+                            break;
+                        }
+                    }
+                } else if (compsRemaining > 0) {
+                    const BNGcore::NodeType* tt = &tNode->get_type();
+                    for (std::size_t c = 0; c < requiredStatefulComps.size(); ++c) {
+                        if (compMatched[c]) continue;
+                        const BNGcore::Node* pc = requiredStatefulComps[c];
+                        if ((&pc->get_type() == tt || pc->get_type() == *tt) &&
+                            pc->get_state() == tNode->get_state()) {
+                            compMatched[c] = 1;
+                            --compsRemaining;
+                        }
                     }
                 }
-                if (count < needed) {
-                    compatible = false;
+            }
+            if (compsRemaining > 0) continue;
+            if (needsAnyBoundBond && targetBoundBonds == 0) continue;
+            if (targetBoundBonds < requiredExplicitBoundBonds) continue;
+            bool molsOk = true;
+            for (std::size_t m = 0; m < patternMoleculeReqs.size(); ++m) {
+                if (molCounts[m] < patternMoleculeReqs[m].needed) {
+                    molsOk = false;
                     break;
                 }
             }
-            if (!compatible) continue;
+            if (!molsOk) continue;
         }
 
         BNGcore::UllmannSGIso matcher(pattern, targetGraph);

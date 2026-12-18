@@ -447,7 +447,8 @@ std::string buildBNG2String(const node_container_t& nodes,
     }
 
     int ii = 1;
-    std::map<const Node*, int> bond_index;
+    std::vector<std::pair<const Node*, int>> bond_index;
+    bond_index.reserve(8);
     std::string s;
     s.reserve(root_molecules.size() * 24);
     if (moleculeCompartments != nullptr) {
@@ -455,7 +456,7 @@ std::string buildBNG2String(const node_container_t& nodes,
     }
     for (std::size_t idx = 0; idx < root_molecules.size(); ++idx) {
         if (idx > 0) s.push_back('.');
-        s += root_molecules[idx]->get_BNG2_string(bond_index, ii);
+        root_molecules[idx]->append_BNG2_string(s, bond_index, ii);
         if (moleculeCompartments != nullptr) {
             moleculeCompartments->push_back(root_molecules[idx]->get_compartment());
         }

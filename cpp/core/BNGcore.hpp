@@ -353,6 +353,9 @@ namespace BNGcore
             // get basic info
             const std::string &  get_type_name     ( ) const { return type_name;     };
             bool                 has_parent_type   ( ) const { return parent_type != 0; };
+            bool                 is_entity_subtype ( ) const { return is_entity_subtype_; };
+            bool                 is_link_subtype   ( ) const { return is_link_subtype_; };
+            bool                 is_bond_type      ( ) const { return is_bond_type_; };
             const NodeType &     get_parent_type   ( ) const { return *parent_type;  };                     
             const StateType &    get_state_type    ( ) const { return *state_type;   };  
             std::string          get_label         ( ) const;
@@ -381,11 +384,20 @@ namespace BNGcore
             virtual std::string  get_BNG2_string ( bool instance ) const;
             
         protected:
+            // Avoids dereferencing _parent_type during cross-TU static initialization
+            // (e.g. header-scope static BondType constructed before NodeType.cpp's
+            // LINK_NODE_TYPE).
+            NodeType ( const std::string & type_name, const NodeType & parent_type,
+                       const StateType & _state_type,
+                       bool is_entity_subtype, bool is_link_subtype, bool is_bond_type );
+            bool                     is_entity_subtype_ = false;
+            bool                     is_link_subtype_ = false;
+            bool                     is_bond_type_ = false;
         private:
             const std::string        type_name;
             const NodeType * const   parent_type;
             const StateType * const  state_type;
-            bool                     instance_flag;     
+            bool                     instance_flag;
             typemap_t                edges_in;
             typemap_t                edges_out;
             typemap_iter_t           type_iter;
@@ -460,6 +472,7 @@ namespace BNGcore
             
             // check two nodes for local equivalence (checks type and state)
             bool  operator== ( const Node & node2 ) const;
+            bool  matches_without_type_check ( const Node & node2 ) const;
             bool  operator!= ( const Node & node2 ) const { return !(*this == node2); };
             // less-than comparison for canonical sorting (compares type, state, and index)
             bool  operator< ( const Node & node2 ) const;
@@ -475,6 +488,9 @@ namespace BNGcore
             std::string  get_label ( ) const;
             // write node as a BNG2 string
             std::string  get_BNG2_string ( link_index_t & link_index, int & next_bond ) const;
+            void         append_BNG2_string ( std::string & out,
+                                              std::vector<std::pair<const Node*, int>> & link_index,
+                                              int & next_bond ) const;
 
             // get iterators to look at edges
             node_const_iter_t  edges_in_begin  ( ) const { return edges_in.begin();  };
