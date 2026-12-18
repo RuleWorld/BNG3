@@ -311,7 +311,7 @@ def test_sbml_reader_lowers_core_constructs_via_native_atomizer(
 <sbml xmlns="http://www.sbml.org/sbml/level3/version1/core"
       xmlns:fbc="http://www.sbml.org/sbml/level3/version1/fbc/version2"
       level="3" version="1" fbc:required="true">
-  <model id="unsup_fbc" fbc:strict="true">
+  <model id="unsup" fbc:strict="true">
     <listOfCompartments><compartment id="cell" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies><species id="S1" compartment="cell" initialAmount="1" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/></listOfSpecies>
     <fbc:listOfObjectives fbc:activeObjective="obj1">
