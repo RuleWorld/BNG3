@@ -49,19 +49,24 @@ std::string trim_copy(std::string_view s) {
 }
 
 std::string python_repr_str(std::string_view s) {
-    if (s.find('\'') == std::string_view::npos) {
-        return "'" + std::string(s) + "'";
-    }
-    if (s.find('"') == std::string_view::npos) {
-        return "\"" + std::string(s) + "\"";
-    }
-    std::string out = "'";
+    const char quote =
+        (s.find('\'') == std::string_view::npos || s.find('"') != std::string_view::npos)
+            ? '\''
+            : '"';
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back(quote);
     for (char c : s) {
-        if (c == '\'') out += "\\'";
-        else if (c == '\\') out += "\\\\";
+        if (c == '\\') out += "\\\\";
+        else if (c == quote) {
+            out.push_back('\\');
+            out.push_back(quote);
+        } else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
         else out.push_back(c);
     }
-    out.push_back('\'');
+    out.push_back(quote);
     return out;
 }
 
