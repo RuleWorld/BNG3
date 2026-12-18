@@ -213,3 +213,122 @@ end actions
     assert float(obs_out[1, 0]) == pytest.approx(0.0, abs=1e-9)
     assert float(obs_out[2, 0]) == pytest.approx(5.0, abs=1e-4)
     assert float(obs_out[-1, 0]) == pytest.approx(5.0, abs=1e-4)
+
+
+def test_jax_ode_resolves_relative_tfun_file_from_model_directory(tmp_path):
+    """simulate_jax_ode must resolve relative TFUN paths against model.source_path."""
+    jax = pytest.importorskip("jax")
+    _ = jax
+    from bionetgen.jax_ode import simulate_jax_ode
+
+    (tmp_path / "pulse.tfun").write_text(
+        "# time value\n0.0 0.0\n1.0 5.0\n2.0 0.0\n5.0 0.0\n",
+        encoding="utf-8",
+    )
+    bngl = """
+begin model
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0.0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin functions
+  src() = tfun('pulse.tfun', time, method=>"step")
+end functions
+begin reaction rules
+  0 -> A() src()
+end reaction rules
+end model
+"""
+    model, _ = _load_bngl(tmp_path, "rel_tfun.bngl", bngl)
+    res_nat = model.simulate(
+        method="ode", t_end=4.0, n_steps=40, atol=1e-10, rtol=1e-10
+    )
+    res_jax = simulate_jax_ode(model, t_end=4.0, n_steps=40)
+
+    nat_a = np.asarray(res_nat.observables["A_obs"], dtype=float)
+    jax_a = np.asarray(res_jax["concentrations"][:, 0], dtype=float)
+    assert np.max(np.abs(jax_a - nat_a)) < 1e-4
+    assert float(jax_a[-1]) == pytest.approx(5.0, abs=1e-4)
+
+
+def test_jax_ode_respects_step_tfun_discontinuity_knots_and_left_limit(tmp_path):
+    """simulate_jax_ode must split RK4 steps at step-TFUN knots and use left-limits."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from bionetgen.jax_ode import simulate_jax_ode
+
+    # Case 1: narrow pulse [1.0, 1.05] with height 100 over t_end=10, n_steps=10 -> exact 5.0
+    bngl_pulse = """
+begin model
+begin parameters
+  k 1.0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0.0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin functions
+  src() = tfun([0.0, 1.0, 1.05, 10.0], [0.0, 100.0, 0.0, 0.0], time, method=>"step")
+end functions
+begin reaction rules
+  0 -> A() k*src()
+end reaction rules
+end model
+"""
+    model_pulse, _ = _load_bngl(tmp_path, "jax_pulse.bngl", bngl_pulse)
+    res_pulse = simulate_jax_ode(model_pulse, t_end=10.0, n_steps=10)
+    a_pulse = np.asarray(res_pulse["concentrations"][:, 0], dtype=float)
+    assert float(a_pulse[0]) == pytest.approx(0.0, abs=1e-6)
+    assert float(a_pulse[1]) == pytest.approx(0.0, abs=1e-6)
+    assert float(a_pulse[2]) == pytest.approx(5.0, abs=1e-3)
+    assert float(a_pulse[-1]) == pytest.approx(5.0, abs=1e-3)
+
+    # Verify jax.jit + jax.grad compatibility wrt parameter k (dA(10)/dk == 5.0)
+    def final_a(k_val):
+        out = simulate_jax_ode(
+            model_pulse,
+            t_end=10.0,
+            n_steps=10,
+            parameters={"k": k_val},
+            return_jax=True,
+        )
+        return out["concentrations"][-1, 0]
+
+    grad_k = float(jax.jit(jax.grad(final_a))(jnp.asarray(1.0)))
+    assert grad_k == pytest.approx(5.0, abs=1e-3)
+
+    # Case 2: grid-aligned step jump at t=4.0: rate=3 on [0,4), rate=7 on [4,5] -> exact 19.0
+    bngl_jump = """
+begin model
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0.0
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin functions
+  src() = tfun([2.0, 4.0], [3.0, 7.0], time, method=>"step")
+end functions
+begin reaction rules
+  0 -> A() src()
+end reaction rules
+end model
+"""
+    model_jump, _ = _load_bngl(tmp_path, "jax_jump.bngl", bngl_jump)
+    res_jump = simulate_jax_ode(model_jump, t_end=5.0, n_steps=50)
+    a_jump = np.asarray(res_jump["concentrations"][:, 0], dtype=float)
+    assert float(a_jump[40]) == pytest.approx(12.0, abs=1e-4)
+    assert float(a_jump[-1]) == pytest.approx(19.0, abs=1e-4)
