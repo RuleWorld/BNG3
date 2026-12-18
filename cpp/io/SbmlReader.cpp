@@ -1324,6 +1324,7 @@ NetReader::ParseResult parseSbmlImpl(
         std::unordered_set<std::string> assignmentRuleSpecies;
         std::unordered_set<std::string> assignmentRuleVariables;
         std::unordered_map<std::string, std::string> linearRuleSubs;
+        std::unordered_map<std::string, std::string> scaledLinearRuleSubs;
         std::unordered_set<std::string> excludedLinearIds;
         for (const auto& [cid, _] : result.compartmentSizes) excludedLinearIds.insert(cid);
         for (const auto& [pid, _] : result.parameters) excludedLinearIds.insert(pid);
@@ -1418,6 +1419,8 @@ NetReader::ParseResult parseSbmlImpl(
                         std::to_string(nextFnIdx++) + " " + fnName + "() " + scaledExpr);
                     linearRuleSubs[var] = fnName + "()";
                     linearRuleSubs[gname] = fnName + "()";
+                    scaledLinearRuleSubs[var] = fnName + "()";
+                    scaledLinearRuleSubs[gname] = fnName + "()";
                 } else if (linearWeights.size() == 1 && linearWeights.begin()->second == 1) {
                     const int targetIdx = linearWeights.begin()->first;
                     const auto sidIt = idxToSid.find(targetIdx);
@@ -1432,7 +1435,7 @@ NetReader::ParseResult parseSbmlImpl(
 
             // Substitute species/compartments/renames for function body
             std::unordered_map<std::string, std::string> fnSubs = reservedIdRenames;
-            for (const auto& [rName, rSub] : linearRuleSubs) {
+            for (const auto& [rName, rSub] : scaledLinearRuleSubs) {
                 if (fnSubs.count(rName) == 0) fnSubs[rName] = rSub;
             }
             for (const auto& [cid, csz] : result.compartmentSizes) {
