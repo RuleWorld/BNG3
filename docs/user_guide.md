@@ -129,7 +129,7 @@ Stochastic methods (`ssa`, `nf`, `nfcore`, `nfnext`) are reproducible for a give
 
 **`seed=0` is the exception and is not reproducible.** It means "use the system default", i.e. a fresh `std::random_device` draw, so two runs with `seed=0` differ. This is BNG2-compatible and is kept deliberately; it is not an error and it will not become a refusal. If you need reproducibility, pass an explicit non-zero seed. Do not assert reproducibility, or quote reproducibility as evidence, from a run that used `seed=0`.
 
-`seed` applies to stochastic methods (`ssa`, `nf`, `nfcore`, `nfnext`) and random SBML event assignments in `ode`. `simulate_pla` and `simulate_psa` do not take a seed; `Model.simulate` accepts `seed` for API uniformity. The equivalents elsewhere are `--seed` on `bionetgen run` and the `seed` argument of `simulate_ssa`/`simulate_nf` BNGL actions; all of them use the same `0 = system default` rule.
+`seed` applies to all stochastic methods (`ssa`, `pla`, `psa`, `nf`, `nfcore`, `nfnext`) and random SBML event assignments in `ode`. The equivalents elsewhere are `--seed` on `bionetgen run` and the `seed` argument of `simulate_ssa`/`simulate_pla`/`simulate_psa`/`simulate_nf` BNGL actions; all of them use the same `0 = system default` rule.
 
 ## 5. Work With Results
 
@@ -170,6 +170,8 @@ frame = scan.to_dataframe()  # requires plotting extra
 ### Two-Dimensional Scan
 
 ```python
+import numpy as np
+
 scan2d = model.parameter_scan_2d(
     parameter1="k_on",
     values1=np.logspace(-3, -1, 5),
@@ -182,7 +184,9 @@ scan2d = model.parameter_scan_2d(
 scan2d.plot_heatmap("AB")  # requires plotting extra
 ```
 
-## 7. Sensitivity Analysis
+## 7. Sensitivity Analysis & Structural Identifiability
+
+### Local Sensitivity Analysis
 
 ```python
 sens = model.sensitivity_analysis(
@@ -195,6 +199,30 @@ sens = model.sensitivity_analysis(
 
 print(sens.matrix)
 print(sens.rank("AB"))
+```
+
+### Global Sensitivity Analysis (Sobol, Morris, eFAST, DGSM)
+
+```python
+gsa = model.global_sensitivity(
+    parameters={"k_on": (0.005, 0.02), "k_off": (0.05, 0.2)},
+    outputs=["AB"],
+    method="sobol",
+    n_samples=16,
+    t_end=10.0,
+    seed=42,
+)
+
+print(gsa.rank("AB"))
+```
+
+### Structural Identifiability
+
+Requires `sympy` (included in `bionetgen[full]`):
+
+```python
+si = model.structural_identifiability(outputs=["AB"])
+print(si.classifications)
 ```
 
 ## 8. Export Models, CRNs, and BNGIR
