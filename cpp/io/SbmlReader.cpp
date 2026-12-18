@@ -1080,6 +1080,21 @@ NetReader::ParseResult parseSbmlImpl(
             }
         }
 
+        bool sawSubstantiveUnit = false;
+        for (const auto& [defId, expr] : result.unitDefinitions) {
+            if (defId != "substance" || expr != "item") {
+                sawSubstantiveUnit = true;
+                break;
+            }
+        }
+        if (!sawSubstantiveUnit) {
+            for (const auto& [role, unit] : result.unitDefaults) {
+                if (role != "substanceUnits" || (unit != "substance" && unit != "item")) {
+                    sawSubstantiveUnit = true;
+                    break;
+                }
+            }
+        }
         for (const auto& [cid, comp] : ir.compartments) {
             result.compartments.push_back(cid);
             result.compartmentSizes[cid] = comp.size;
@@ -1088,6 +1103,7 @@ NetReader::ParseResult parseSbmlImpl(
                 cid, static_cast<int>(std::round(comp.spatial_dimensions)), comp.size);
             if (!comp.units.empty()) {
                 result.compartmentUnits[cid] = comp.units;
+                sawSubstantiveUnit = true;
             }
         }
         for (const auto& [pid, param] : ir.parameters) {
@@ -1095,7 +1111,21 @@ NetReader::ParseResult parseSbmlImpl(
             result.parameters[emitted] = param.value_set ? param.value : 0.0;
             if (!param.units.empty()) {
                 result.parameterUnits[emitted] = param.units;
+                sawSubstantiveUnit = true;
             }
+        }
+        for (const auto& [sid, sp] : ir.species) {
+            std::string u = sp.substance_units;
+            if (u.empty()) {
+                if (auto it = rawMeta.rawSpeciesUnits.find(sid); it != rawMeta.rawSpeciesUnits.end()) {
+                    u = it->second;
+                }
+            }
+            if (!u.empty()) sawSubstantiveUnit = true;
+        }
+        if (ir.level == 2 && sawSubstantiveUnit &&
+            result.unitDefaults.count("volumeUnits") == 0) {
+            result.unitDefaults["volumeUnits"] = "litre";
         }
 
         // Dynamic rateRule / event targets
