@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "atomizer/math_builtins.hpp"
+#include <functional>
 
 namespace bng::atomizer {
 

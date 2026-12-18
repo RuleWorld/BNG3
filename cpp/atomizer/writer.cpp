@@ -22,6 +22,7 @@
 #include "atomizer/math_expr.hpp"
 #include "atomizer/metadata.hpp"
 #include "atomizer/writer_multi.hpp"
+#include <cstdint>
 
 namespace bng::atomizer {
 

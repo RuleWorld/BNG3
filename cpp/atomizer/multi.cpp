@@ -14,6 +14,8 @@
 #include <unordered_set>
 
 #include "atomizer/structures.hpp"
+#include <functional>
+#include <cstdint>
 
 namespace bng::atomizer {
 

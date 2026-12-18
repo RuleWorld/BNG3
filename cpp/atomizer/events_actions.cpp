@@ -18,6 +18,9 @@
 
 #include "atomizer/math_builtins.hpp"
 #include "atomizer/writer_math.hpp"
+#include <functional>
+#include <optional>
+#include <memory>
 
 namespace bng::atomizer {
 
