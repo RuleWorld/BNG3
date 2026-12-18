@@ -21,7 +21,7 @@
 #include "analysis/ParameterEstimation.hpp"
 #include "compile/SymbolLiveness.hpp"
 #include "engine/NetworkGenerator.hpp"
-#include "engine/RuleBlocker.hpp"
+#include "analysis/RuleBlocker.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "io/BnglWriter.hpp"
 #include "io/ContactMapWriter.hpp"
