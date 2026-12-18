@@ -4803,11 +4803,13 @@ bool lowerDirection(const CompiledModel& model,
             return false;
         }
         if (delayVal > 0.0) {
-            auto hasPopulationPattern = [&](const std::vector<CompiledPattern>& patterns) {
+            auto hasPopulationPattern = [&](const std::vector<bng::compile::Pattern>& patterns) {
                 for (const auto& pat : patterns) {
                     for (const auto& mol : pat.molecules()) {
-                        const auto* mt = model.moleculeType(mol.typeId);
-                        if (mt != nullptr && mt->population) return true;
+                        if (mol.moleculeTypeId.has_value()) {
+                            const auto* mt = model.moleculeType(*mol.moleculeTypeId);
+                            if (mt != nullptr && mt->population) return true;
+                        }
                     }
                 }
                 return false;
