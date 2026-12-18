@@ -70,19 +70,50 @@ from bionetgen.atomizer.modern.structures import read_from_string  # noqa: E402
 BIOMODELS_DIR = Path(
     "/Users/akutuva/Documents/BioNetGen/julesplayground/tests/fixtures/sbml"
 )
-CURATED_BUNDLE_MANIFEST = REPO_ROOT / "provenance" / "curated-biomodels-source-bundle.json"
+CURATED_BUNDLE_MANIFEST = (
+    REPO_ROOT / "provenance" / "curated-biomodels-source-bundle.json"
+)
 CURATED_BUNDLE_TARBALL = (
-    REPO_ROOT / "tests" / "fixtures" / "curated_biomodels" / "source-payloads-2026-09.tar.gz"
+    REPO_ROOT
+    / "tests"
+    / "fixtures"
+    / "curated_biomodels"
+    / "source-payloads-2026-09.tar.gz"
 )
 
 BNG_XML_FIXTURES = (
     REPO_ROOT / "tests" / "python" / "test" / "test.xml",
-    REPO_ROOT / "tests" / "validation" / "Validate" / "DAT_validate" / "simple_system.xml",
+    REPO_ROOT
+    / "tests"
+    / "validation"
+    / "Validate"
+    / "DAT_validate"
+    / "simple_system.xml",
     REPO_ROOT / "tests" / "validation" / "Validate" / "DAT_validate" / "ANx.xml",
-    REPO_ROOT / "tests" / "validation" / "Validate" / "DAT_validate" / "test_compartment_XML.xml",
-    REPO_ROOT / "tests" / "validation" / "Validate" / "DAT_validate" / "hybrid_test_hpp.xml",
-    REPO_ROOT / "tests" / "validation" / "Validate" / "DAT_validate" / "test_setconc.xml",
-    REPO_ROOT / "tests" / "validation" / "fixtures" / "nfsim" / "localfunc_totalrate.xml",
+    REPO_ROOT
+    / "tests"
+    / "validation"
+    / "Validate"
+    / "DAT_validate"
+    / "test_compartment_XML.xml",
+    REPO_ROOT
+    / "tests"
+    / "validation"
+    / "Validate"
+    / "DAT_validate"
+    / "hybrid_test_hpp.xml",
+    REPO_ROOT
+    / "tests"
+    / "validation"
+    / "Validate"
+    / "DAT_validate"
+    / "test_setconc.xml",
+    REPO_ROOT
+    / "tests"
+    / "validation"
+    / "fixtures"
+    / "nfsim"
+    / "localfunc_totalrate.xml",
 )
 
 
@@ -94,21 +125,27 @@ BNG_XML_FIXTURES = (
 def _require_cpp_atomize_species_table():
     fn = getattr(_bionetgen_cpp, "atomize_species_table", None)
     if fn is None:
-        raise AssertionError("_bionetgen_cpp.atomize_species_table is not yet compiled in _bionetgen_cpp")
+        raise AssertionError(
+            "_bionetgen_cpp.atomize_species_table is not yet compiled in _bionetgen_cpp"
+        )
     return fn
 
 
 def _require_cpp_rulify():
     fn = getattr(_bionetgen_cpp, "rulify", None)
     if fn is None:
-        raise AssertionError("_bionetgen_cpp.rulify is not yet compiled in _bionetgen_cpp")
+        raise AssertionError(
+            "_bionetgen_cpp.rulify is not yet compiled in _bionetgen_cpp"
+        )
     return fn
 
 
 def _require_cpp_convert_bng_xml():
     fn = getattr(_bionetgen_cpp, "convert_bng_xml_to_bngl", None)
     if fn is None:
-        raise AssertionError("_bionetgen_cpp.convert_bng_xml_to_bngl is not yet compiled in _bionetgen_cpp")
+        raise AssertionError(
+            "_bionetgen_cpp.convert_bng_xml_to_bngl is not yet compiled in _bionetgen_cpp"
+        )
     return fn
 
 
@@ -136,7 +173,9 @@ def _normalize_alternative(alt: Any) -> dict[str, Any]:
         parsed = json.loads(raw_json)
         if isinstance(parsed, dict):
             return _normalize_plain(parsed)
-    return _normalize_plain(dataclasses.asdict(alt) if dataclasses.is_dataclass(alt) else {})
+    return _normalize_plain(
+        dataclasses.asdict(alt) if dataclasses.is_dataclass(alt) else {}
+    )
 
 
 def _normalize_plain(value: Any) -> Any:
@@ -161,13 +200,9 @@ def _normalize_structural_inference(inf: Any) -> Optional[dict[str, Any]]:
         "name": str(_get_field(inf, "name", "")),
         "molecules": [str(m) for m in (_get_field(inf, "molecules", []) or [])],
         "sites": [str(s) for s in (_get_field(inf, "sites", []) or [])],
-        "bonds": [
-            [str(b[0]), str(b[1])]
-            for b in (_get_field(inf, "bonds", []) or [])
-        ],
+        "bonds": [[str(b[0]), str(b[1])] for b in (_get_field(inf, "bonds", []) or [])],
         "states": {
-            str(k): str(v)
-            for k, v in (_get_field(inf, "states", {}) or {}).items()
+            str(k): str(v) for k, v in (_get_field(inf, "states", {}) or {}).items()
         },
         "confidence": str(_get_field(inf, "confidence", "elemental")),
         "reason": str(_get_field(inf, "reason", "")),
@@ -191,12 +226,10 @@ def _normalize_structural_report(report: Any) -> Optional[dict[str, Any]]:
             "molecules": [str(m) for m in (_get_field(rec, "molecules", []) or [])],
             "sites": [str(s) for s in (_get_field(rec, "sites", []) or [])],
             "bonds": [
-                [str(b[0]), str(b[1])]
-                for b in (_get_field(rec, "bonds", []) or [])
+                [str(b[0]), str(b[1])] for b in (_get_field(rec, "bonds", []) or [])
             ],
             "states": {
-                str(k): str(v)
-                for k, v in (_get_field(rec, "states", {}) or {}).items()
+                str(k): str(v) for k, v in (_get_field(rec, "states", {}) or {}).items()
             },
             "confidence": str(_get_field(rec, "confidence", "elemental")),
             "reason": str(_get_field(rec, "reason", "")),
@@ -228,9 +261,7 @@ def _normalize_sct(sct: Any) -> dict[str, Any]:
         structure = _get_field(entry, "structure", "")
         entries[str(sp_id)] = {
             "structure": str(structure),
-            "components": [
-                str(c) for c in (_get_field(entry, "components", []) or [])
-            ],
+            "components": [str(c) for c in (_get_field(entry, "components", []) or [])],
             "sbml_id": str(_get_field(entry, "sbml_id", sp_id)),
             "is_elemental": bool(_get_field(entry, "is_elemental", True)),
             "modifications": {
@@ -239,8 +270,7 @@ def _normalize_sct(sct: Any) -> dict[str, Any]:
             },
             "weight": int(_get_field(entry, "weight", 0)),
             "bonds": [
-                [str(b[0]), str(b[1])]
-                for b in (_get_field(entry, "bonds", []) or [])
+                [str(b[0]), str(b[1])] for b in (_get_field(entry, "bonds", []) or [])
             ],
             "inference": _normalize_structural_inference(
                 _get_field(entry, "inference", None)
@@ -257,8 +287,7 @@ def _normalize_sct(sct: Any) -> dict[str, Any]:
     }
     sorted_species = [str(s) for s in (_get_field(sct, "sorted_species", []) or [])]
     weights = [
-        [str(item[0]), int(item[1])]
-        for item in (_get_field(sct, "weights", []) or [])
+        [str(item[0]), int(item[1])] for item in (_get_field(sct, "weights", []) or [])
     ]
     raw_inferences = _get_field(sct, "inferences", {}) or {}
     inferences = {
@@ -395,39 +424,37 @@ def _assert_species_table_equal(
         f"[{label}] molecule_types mismatch:\n"
         f"py ={py_dict['molecule_types']}\ncpp={cpp_dict['molecule_types']}"
     )
-    assert cpp_dict["seed_species"] == py_dict["seed_species"], (
-        f"[{label}] seed_species mismatch"
-    )
+    assert (
+        cpp_dict["seed_species"] == py_dict["seed_species"]
+    ), f"[{label}] seed_species mismatch"
 
     py_sct = py_dict["sct"]
     cpp_sct = cpp_dict["sct"]
-    assert cpp_sct["sorted_species"] == py_sct["sorted_species"], (
-        f"[{label}] sct.sorted_species mismatch"
-    )
-    assert cpp_sct["weights"] == py_sct["weights"], (
-        f"[{label}] sct.weights mismatch"
-    )
-    assert cpp_sct["dependencies"] == py_sct["dependencies"], (
-        f"[{label}] sct.dependencies mismatch"
-    )
-    assert cpp_sct["reverse_dependencies"] == py_sct["reverse_dependencies"], (
-        f"[{label}] sct.reverse_dependencies mismatch"
-    )
-    assert list(cpp_sct["entries"].keys()) == list(py_sct["entries"].keys()), (
-        f"[{label}] sct.entries key order mismatch"
-    )
+    assert (
+        cpp_sct["sorted_species"] == py_sct["sorted_species"]
+    ), f"[{label}] sct.sorted_species mismatch"
+    assert cpp_sct["weights"] == py_sct["weights"], f"[{label}] sct.weights mismatch"
+    assert (
+        cpp_sct["dependencies"] == py_sct["dependencies"]
+    ), f"[{label}] sct.dependencies mismatch"
+    assert (
+        cpp_sct["reverse_dependencies"] == py_sct["reverse_dependencies"]
+    ), f"[{label}] sct.reverse_dependencies mismatch"
+    assert list(cpp_sct["entries"].keys()) == list(
+        py_sct["entries"].keys()
+    ), f"[{label}] sct.entries key order mismatch"
     for sp_id in py_sct["entries"]:
-        assert cpp_sct["entries"][sp_id] == py_sct["entries"][sp_id], (
-            f"[{label}] sct.entries[{sp_id!r}] mismatch"
-        )
-    assert cpp_sct["inferences"] == py_sct["inferences"], (
-        f"[{label}] sct.inferences mismatch"
-    )
+        assert (
+            cpp_sct["entries"][sp_id] == py_sct["entries"][sp_id]
+        ), f"[{label}] sct.entries[{sp_id!r}] mismatch"
+    assert (
+        cpp_sct["inferences"] == py_sct["inferences"]
+    ), f"[{label}] sct.inferences mismatch"
 
     if atomize:
-        assert cpp_dict["structural_inference"] == py_dict["structural_inference"], (
-            f"[{label}] structural_inference mismatch"
-        )
+        assert (
+            cpp_dict["structural_inference"] == py_dict["structural_inference"]
+        ), f"[{label}] structural_inference mismatch"
     else:
         # In flat mode, C++ may return None or an empty StructuralInferenceReport.
         if cpp_dict["structural_inference"] is not None:
@@ -553,7 +580,10 @@ def _structural_edge_cases() -> list[tuple[str, str]]:
             "sbo_opaque_species_name",
             build_sbml(
                 "sbo_opaque_model",
-                [("A", "A", 10.0, None), ("AP", "activated kinase", 0.0, "SBO:0000216")],
+                [
+                    ("A", "A", 10.0, None),
+                    ("AP", "activated kinase", 0.0, "SBO:0000216"),
+                ],
                 [_reaction_xml("phos", ["A"], ["AP"], "kcat", ["A"])],
                 [("kcat", 0.1)],
             ),
@@ -588,7 +618,11 @@ def _structural_edge_cases() -> list[tuple[str, str]]:
             "adjacent_surface_compartment_fallback",
             _compartment_topology_model(
                 compartments=[("outside", 3, None), ("membrane", 2, "outside")],
-                species_compartments={"A": "membrane", "B": "outside", "AB": "membrane"},
+                species_compartments={
+                    "A": "membrane",
+                    "B": "outside",
+                    "AB": "membrane",
+                },
             ),
         )
     )
@@ -729,14 +763,17 @@ def _vendored_biomodels() -> list[Path]:
     return sorted(BIOMODELS_DIR.glob("*.xml"))
 
 
-def _curated_biomodels_records(*, max_bytes: Optional[int] = None) -> list[dict[str, Any]]:
+def _curated_biomodels_records(
+    *, max_bytes: Optional[int] = None
+) -> list[dict[str, Any]]:
     if not CURATED_BUNDLE_MANIFEST.is_file() or not CURATED_BUNDLE_TARBALL.is_file():
         return []
     bundle = json.loads(CURATED_BUNDLE_MANIFEST.read_text(encoding="utf-8"))
     records = [
         rec
         for rec in bundle.get("records", [])
-        if rec.get("payload_included") and rec.get("source_classification") == "sbml_xml"
+        if rec.get("payload_included")
+        and rec.get("source_classification") == "sbml_xml"
     ]
     if max_bytes is not None:
         records = [rec for rec in records if int(rec.get("file_size", 0)) <= max_bytes]
@@ -744,7 +781,9 @@ def _curated_biomodels_records(*, max_bytes: Optional[int] = None) -> list[dict[
     return records
 
 
-def _curated_biomodels_sample(count: int = 50, max_bytes: int = 300_000) -> list[dict[str, Any]]:
+def _curated_biomodels_sample(
+    count: int = 50, max_bytes: int = 300_000
+) -> list[dict[str, Any]]:
     records = _curated_biomodels_records(max_bytes=max_bytes)
     if not records:
         return []
@@ -927,7 +966,9 @@ def _state_rule(
     rates: tuple[str, ...] = (),
 ) -> Rule:
     rule = Rule(label)
-    rule.add_reactant(_pattern(molecule_name, component_name, component_idx, from_state))
+    rule.add_reactant(
+        _pattern(molecule_name, component_name, component_idx, from_state)
+    )
     rule.add_product(_pattern(molecule_name, component_name, component_idx, to_state))
     if context_state is not None:
         rule.add_reactant(_pattern("Ctx", "site", "ctx", context_state))
@@ -1017,12 +1058,8 @@ def _py_rulify(
         "collapsed_rules": [str(r) for r in collapsed],
         "input_count": len(rules),
         "output_count": len(collapsed),
-        "reaction_center_groups": {
-            k: [str(r) for r in v] for k, v in grouped.items()
-        },
-        "redundant_rules": {
-            k: [str(r) for r in v] for k, v in redundant.items()
-        },
+        "reaction_center_groups": {k: [str(r) for r in v] for k, v in grouped.items()},
+        "redundant_rules": {k: [str(r) for r in v] for k, v in redundant.items()},
         "state_transition_diagram": (
             {
                 "states": sorted(std.states),
@@ -1410,7 +1447,9 @@ def test_stage2_python_baseline_ground_truth_and_structural_cases() -> None:
 
 def test_stage2_python_baseline_vendored_biomodels_and_curated_sample() -> None:
     biomodels = _vendored_biomodels()
-    assert len(biomodels) == 25, f"Expected 25 vendored BioModels, found {len(biomodels)}"
+    assert (
+        len(biomodels) == 25
+    ), f"Expected 25 vendored BioModels, found {len(biomodels)}"
 
     logger.setQuietMode(True)
     try:

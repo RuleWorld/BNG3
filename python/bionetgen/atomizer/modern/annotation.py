@@ -141,7 +141,9 @@ def get_canonical_species(
 ) -> Dict[str, str]:
     return {
         str(k): str(v)
-        for k, v in _native_cpp().get_canonical_species(dict(equivalence_map), model).items()
+        for k, v in _native_cpp()
+        .get_canonical_species(dict(equivalence_map), model)
+        .items()
     }
 
 
@@ -187,7 +189,7 @@ def extract_uniprot_accessions(model: SBMLModel) -> Dict[str, List[str]]:
 
 
 def _ann_map_to_dicts(
-    annotation_map: Mapping[str, List[ParsedAnnotation]]
+    annotation_map: Mapping[str, List[ParsedAnnotation]],
 ) -> Dict[str, List[Dict[str, object]]]:
     return {
         str(sp_id): [

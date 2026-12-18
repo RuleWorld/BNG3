@@ -25,12 +25,12 @@ def extract_package_metadata(root: Any) -> Dict[str, Any]:
 
 
 def recover_package_metadata_from_payload(payload_text: str) -> Dict[str, Any]:
-    return dict(_native_cpp().recover_package_metadata_from_payload(str(payload_text or "")))
+    return dict(
+        _native_cpp().recover_package_metadata_from_payload(str(payload_text or ""))
+    )
 
 
-def attach_preserved_package_metadata(
-    sbml_xml: str, source_metadata_json: str
-) -> str:
+def attach_preserved_package_metadata(sbml_xml: str, source_metadata_json: str) -> str:
     return str(
         _native_cpp().attach_preserved_package_metadata(
             str(sbml_xml or ""), str(source_metadata_json or "")

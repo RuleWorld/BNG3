@@ -157,7 +157,6 @@ def _is_selector_operator(node: ET.Element) -> bool:
     return False
 
 
-
 def _parse_cn_fraction(node: ET.Element) -> Fraction:
     """Parse a MathML ``<cn>`` into an exact finite ``Fraction``."""
 

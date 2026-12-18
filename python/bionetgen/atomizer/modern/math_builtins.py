@@ -62,7 +62,9 @@ def _make_builtin(
     has_lower: bool,
     has_eval: bool,
 ) -> MathBuiltin:
-    formula_fn: Callable[[Sequence[str]], str] = lambda args, n=mathml[0]: math_builtin_formula(n, args)
+    formula_fn: Callable[[Sequence[str]], str] = lambda args, n=mathml[
+        0
+    ]: math_builtin_formula(n, args)
     lower_fn: Optional[Callable[[Sequence[str]], str]] = (
         (lambda args, n=name: lower_math_builtin(n, args)) if has_lower else None
     )
@@ -137,7 +139,9 @@ MATH_BUILTIN_BY_MATHML: Dict[str, MathBuiltin] = {
 
 
 def math_builtin_formula(name: str, arguments: Sequence[str]) -> str:
-    return str(_native_cpp().math_builtin_formula(str(name), [str(a) for a in arguments]))
+    return str(
+        _native_cpp().math_builtin_formula(str(name), [str(a) for a in arguments])
+    )
 
 
 def lower_math_builtin(name: str, arguments: Sequence[str]) -> str:

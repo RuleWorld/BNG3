@@ -23,7 +23,6 @@ import pytest
 
 from bionetgen import _bionetgen_cpp as cpp
 
-
 MINIMAL_SBML = """<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
   <model id="m1">
@@ -36,7 +35,9 @@ MINIMAL_SBML = """<?xml version="1.0" encoding="UTF-8"?>
 </sbml>"""
 
 
-def _make_zip(entries: list[tuple[str, bytes]], compress: int = zipfile.ZIP_DEFLATED) -> bytes:
+def _make_zip(
+    entries: list[tuple[str, bytes]], compress: int = zipfile.ZIP_DEFLATED
+) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=compress) as zf:
         for name, data in entries:
@@ -124,13 +125,18 @@ def test_archive_rejects_too_many_members():
     ],
 )
 def test_archive_rejects_path_traversal_variants(bad_name: str):
-    zbuf = _make_zip([(bad_name, MINIMAL_SBML.encode("utf-8"))], compress=zipfile.ZIP_STORED)
+    zbuf = _make_zip(
+        [(bad_name, MINIMAL_SBML.encode("utf-8"))], compress=zipfile.ZIP_STORED
+    )
     with pytest.raises(ValueError, match="forbidden"):
         cpp.extract_sbml_from_archive(zbuf)
 
 
 def test_archive_rejects_corrupted_and_truncated_deflate():
-    good = _make_zip([("model.xml", (MINIMAL_SBML * 20).encode("utf-8"))], compress=zipfile.ZIP_DEFLATED)
+    good = _make_zip(
+        [("model.xml", (MINIMAL_SBML * 20).encode("utf-8"))],
+        compress=zipfile.ZIP_DEFLATED,
+    )
     idx = good.find(b"model.xml") + len(b"model.xml")
     corrupt = good[: idx + 5] + b"\xff\xff" + good[idx + 7 :]
     with pytest.raises(ValueError):
@@ -249,7 +255,13 @@ def test_comp_cycle_detection_and_external_confinement(tmp_path: Path):
     # Symlink & path traversal escapes
     sym = proj / "sym_escape.xml"
     os.symlink(outside, sym)
-    for esc in ("../outside.xml", "%2e%2e/outside.xml", "file:///etc/passwd", str(outside), "sym_escape.xml"):
+    for esc in (
+        "../outside.xml",
+        "%2e%2e/outside.xml",
+        "file:///etc/passwd",
+        str(outside),
+        "sym_escape.xml",
+    ):
         esc_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core"
       xmlns:comp="http://www.sbml.org/sbml/level3/version1/comp/version1"
@@ -290,7 +302,9 @@ def test_concurrent_python_threads_with_gil_released():
     def worker(tid: int) -> None:
         for i in range(25):
             ir = cpp.parse_sbml_ir(xml)
-            if ir["id"] != base_ir["id"] or len(ir["species"]) != len(base_ir["species"]):
+            if ir["id"] != base_ir["id"] or len(ir["species"]) != len(
+                base_ir["species"]
+            ):
                 failures.append(f"T{tid}#{i}: IR mismatch")
                 return
             res = cpp.atomize_sbml(xml, {"atomize": True, "quiet_mode": True})
@@ -308,7 +322,8 @@ def test_concurrent_python_threads_with_gil_released():
 
 def test_dae_nonlinear_algebraic_rule_sets_requires_ida_even_without_native_dae_flag():
     """Empirical Gate 2 bug probe: nonlinear DAE algebraicRule must report requires_ida=True
-    even when native_dae_runtime=False so hosted WASM cannot bypass it with allow_lossy=True."""
+    even when native_dae_runtime=False so hosted WASM cannot bypass it with allow_lossy=True.
+    """
     dae_xml = """<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
   <model id="dae_nl">

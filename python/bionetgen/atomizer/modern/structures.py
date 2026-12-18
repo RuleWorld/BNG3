@@ -787,6 +787,7 @@ class States:
 
 def _native_cpp():
     from bionetgen.model import _cpp
+
     return _cpp
 
 
@@ -810,7 +811,7 @@ def _molecule_from_dict(raw: Any) -> Molecule:
         name=str(raw.get("name", "")),
         idx=str(raw.get("idx", "")),
     )
-    for c in (raw.get("components") or []):
+    for c in raw.get("components") or []:
         m.add_component(_component_from_dict(c))
     if raw.get("compartment"):
         m.set_compartment(str(raw.get("compartment", "")))
@@ -825,7 +826,7 @@ def _species_from_dict(raw: Any) -> Species:
     if isinstance(raw, str):
         return read_from_string(raw) if raw.strip() else Species()
     sp = Species()
-    for m in (raw.get("molecules") or []):
+    for m in raw.get("molecules") or []:
         sp.add_molecule(_molecule_from_dict(m))
     sp.idx = str(raw.get("idx", ""))
     sp.bonds = list(raw.get("bonds") or [])
@@ -841,7 +842,7 @@ def _rule_from_dict(raw: Any) -> Rule:
     rule.products = [_species_from_dict(p) for p in (raw.get("products") or [])]
     rule.rates = [str(rt) for rt in (raw.get("rates") or [])]
     actions: List[Action] = []
-    for a in (raw.get("actions") or []):
+    for a in raw.get("actions") or []:
         if isinstance(a, Action):
             actions.append(a)
         else:

@@ -82,7 +82,8 @@ class SBMLParser:
             elif warning.category == "constraint":
                 suffix = (
                     f" (x{warning.count})"
-                    if warning.count > 1 and f"(x{warning.count})" not in warning.message
+                    if warning.count > 1
+                    and f"(x{warning.count})" not in warning.message
                     else ""
                 )
                 logger.warning("SBM020", f"[constraint] {warning.message}{suffix}")

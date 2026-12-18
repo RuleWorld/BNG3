@@ -17,7 +17,18 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import json
 import re
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 from urllib.parse import quote
 
 from .helpers import logger
@@ -177,7 +188,9 @@ def _event_metadata_block(
 ) -> List[str]:
     if not model.events:
         return []
-    species_ids = sorted((str(identifier) for identifier in model.species), key=len, reverse=True)
+    species_ids = sorted(
+        (str(identifier) for identifier in model.species), key=len, reverse=True
+    )
     species_replacement_map = {
         identifier: f"{standardize_name(identifier)}_amt" for identifier in species_ids
     }
@@ -295,7 +308,10 @@ def _lowerable_species_assignment_rules(
             dependency
             for dependency in candidates
             if dependency != variable
-            and (dependency in math_expr or standardized_candidates[dependency] in math_expr)
+            and (
+                dependency in math_expr
+                or standardized_candidates[dependency] in math_expr
+            )
             and (
                 re.search(rf"\b{re.escape(dependency)}\b", math_expr)
                 or re.search(
@@ -421,9 +437,7 @@ def inline_sbml_functions(
     expression: str, function_definitions: Mapping[str, Any]
 ) -> str:
     return str(
-        _native_cpp().inline_sbml_functions(
-            str(expression), dict(function_definitions)
-        )
+        _native_cpp().inline_sbml_functions(str(expression), dict(function_definitions))
     )
 
 
@@ -473,13 +487,27 @@ def bngl_function(
             list(compartments),
             dict(parameter_dict) if parameter_dict is not None else None,
             dict(reaction_dict) if reaction_dict is not None else None,
-            list(assignment_rule_variables) if assignment_rule_variables is not None else None,
+            (
+                list(assignment_rule_variables)
+                if assignment_rule_variables is not None
+                else None
+            ),
             list(observable_ids) if observable_ids is not None else None,
-            dict(species_to_has_only_substance_units)
-            if species_to_has_only_substance_units is not None
-            else None,
-            list(observable_converted_rules) if observable_converted_rules is not None else None,
-            list(species_with_conc_functions) if species_with_conc_functions is not None else None,
+            (
+                dict(species_to_has_only_substance_units)
+                if species_to_has_only_substance_units is not None
+                else None
+            ),
+            (
+                list(observable_converted_rules)
+                if observable_converted_rules is not None
+                else None
+            ),
+            (
+                list(species_with_conc_functions)
+                if species_with_conc_functions is not None
+                else None
+            ),
             dict(sbml_to_bngl_id) if sbml_to_bngl_id is not None else None,
             list(rate_rule_variables) if rate_rule_variables is not None else None,
             list(reserved_amt_names) if reserved_amt_names is not None else None,
@@ -514,7 +542,11 @@ def check_mass_action(
         dict(parameter_dict),
         dict(compartments),
         dict(species_to_compartment),
-        list(assignment_rule_variables) if assignment_rule_variables is not None else None,
+        (
+            list(assignment_rule_variables)
+            if assignment_rule_variables is not None
+            else None
+        ),
         reaction_order,
     )
 
@@ -534,11 +566,19 @@ def process_reaction_rate(
         reaction,
         str(reaction_id),
         model,
-        list(observable_converted_rules) if observable_converted_rules is not None else None,
+        (
+            list(observable_converted_rules)
+            if observable_converted_rules is not None
+            else None
+        ),
         dict(reactant_structures) if reactant_structures is not None else None,
         conversion_factor,
         bool(replace_loc_params),
-        list(synthetic_rate_rule_variables) if synthetic_rate_rule_variables is not None else None,
+        (
+            list(synthetic_rate_rule_variables)
+            if synthetic_rate_rule_variables is not None
+            else None
+        ),
         dict(feature_count_overrides) if feature_count_overrides is not None else None,
     )
     return ProcessedRate(
@@ -571,7 +611,9 @@ def write_compartments(model: SBMLModel) -> List[str]:
 
 
 def write_molecule_types(molecule_types: Sequence[Molecule]) -> List[str]:
-    return [str(line) for line in _native_cpp().write_molecule_types(list(molecule_types))]
+    return [
+        str(line) for line in _native_cpp().write_molecule_types(list(molecule_types))
+    ]
 
 
 def write_seed_species(
@@ -588,8 +630,12 @@ def write_seed_species(
     )
     return (
         [str(line) for line in (raw.get("lines") or [])],
-        OrderedDict((str(k), str(v)) for k, v in (raw.get("sbml_to_pattern") or {}).items()),
-        OrderedDict((str(k), str(v)) for k, v in (raw.get("pattern_to_id") or {}).items()),
+        OrderedDict(
+            (str(k), str(v)) for k, v in (raw.get("sbml_to_pattern") or {}).items()
+        ),
+        OrderedDict(
+            (str(k), str(v)) for k, v in (raw.get("pattern_to_id") or {}).items()
+        ),
     )
 
 
@@ -601,7 +647,9 @@ def write_observables(
     raw = _native_cpp().write_observables(model, sct, dict(species_to_pattern))
     return (
         [str(line) for line in (raw.get("lines") or [])],
-        OrderedDict((str(k), str(v)) for k, v in (raw.get("observable_map") or {}).items()),
+        OrderedDict(
+            (str(k), str(v)) for k, v in (raw.get("observable_map") or {}).items()
+        ),
     )
 
 
@@ -615,7 +663,11 @@ def write_functions(
 ) -> List[str]:
     raw = _native_cpp().write_functions(
         model,
-        list(synthetic_rate_rule_variables) if synthetic_rate_rule_variables is not None else None,
+        (
+            list(synthetic_rate_rule_variables)
+            if synthetic_rate_rule_variables is not None
+            else None
+        ),
         list(skip_assignment_rules) if skip_assignment_rules is not None else None,
         bool(keep_parameterized),
         bool(replace_loc_params),
@@ -640,15 +692,25 @@ def write_reaction_rules(
         model,
         sct,
         bool(atomize),
-        list(observable_converted_rules) if observable_converted_rules is not None else None,
+        (
+            list(observable_converted_rules)
+            if observable_converted_rules is not None
+            else None
+        ),
         bool(replace_loc_params),
         bool(species_compartment_prefix),
-        list(synthetic_rate_rule_variables) if synthetic_rate_rule_variables is not None else None,
+        (
+            list(synthetic_rate_rule_variables)
+            if synthetic_rate_rule_variables is not None
+            else None
+        ),
         list(algebraic_targets) if algebraic_targets is not None else None,
     )
     _sync_model_from_dict(model, raw["model"])
     if time_rate_functions is not None:
-        time_rate_functions.extend(str(f) for f in (raw.get("time_rate_functions") or []))
+        time_rate_functions.extend(
+            str(f) for f in (raw.get("time_rate_functions") or [])
+        )
     return [str(line) for line in (raw.get("lines") or [])]
 
 
@@ -667,15 +729,25 @@ def _write_reaction_rules_mode(
         mode,
         model,
         sct,
-        list(observable_converted_rules) if observable_converted_rules is not None else None,
+        (
+            list(observable_converted_rules)
+            if observable_converted_rules is not None
+            else None
+        ),
         bool(replace_loc_params),
         bool(species_compartment_prefix),
-        list(synthetic_rate_rule_variables) if synthetic_rate_rule_variables is not None else None,
+        (
+            list(synthetic_rate_rule_variables)
+            if synthetic_rate_rule_variables is not None
+            else None
+        ),
         list(algebraic_targets) if algebraic_targets is not None else None,
     )
     _sync_model_from_dict(model, raw["model"])
     if time_rate_functions is not None:
-        time_rate_functions.extend(str(f) for f in (raw.get("time_rate_functions") or []))
+        time_rate_functions.extend(
+            str(f) for f in (raw.get("time_rate_functions") or [])
+        )
     return str(raw.get("text", ""))
 
 
@@ -801,7 +873,9 @@ def generate_bngl(
                     "BNW004",
                     f"Transport reaction {rxn_id}: {p_sp.id} moves from {r_sp.compartment} to {p_sp.compartment}",
                 )
-    rate_state_count = len(re.findall(r"^\s*__rate_rule_[^:]+:", bngl_text, re.MULTILINE))
+    rate_state_count = len(
+        re.findall(r"^\s*__rate_rule_[^:]+:", bngl_text, re.MULTILINE)
+    )
     if rate_state_count > 0:
         logger.info(
             "BNW012",
@@ -824,9 +898,7 @@ def algebraic_residual_name(index: int) -> str:
     return str(_native_cpp().algebraic_residual_name(int(index)))
 
 
-def _lower_bounded_event_state_delays(
-    model: SBMLModel, t_end: float = 100.0
-) -> int:
+def _lower_bounded_event_state_delays(model: SBMLModel, t_end: float = 100.0) -> int:
     raw = _native_cpp()._lower_bounded_event_state_delays(model, float(t_end))
     _sync_model_from_dict(model, raw["model"])
     return int(raw.get("count", 0))
@@ -860,7 +932,11 @@ def _rewrite_mass_action_symbols(
             str(expression),
             dict(species_to_compartment),
             dict(compartments) if compartments is not None else None,
-            list(assignment_rule_variables) if assignment_rule_variables is not None else None,
+            (
+                list(assignment_rule_variables)
+                if assignment_rule_variables is not None
+                else None
+            ),
             list(protected) if protected is not None else None,
         )
     )

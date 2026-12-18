@@ -289,9 +289,7 @@ class Atomizer:
         self._configure_logger()
 
     def _configure_logger(self) -> None:
-        level = self.options.get(
-            "logLevel", self.options.get("log_level", "WARNING")
-        )
+        level = self.options.get("logLevel", self.options.get("log_level", "WARNING"))
         quiet_mode = self.options.get(
             "quietMode", self.options.get("quiet_mode", False)
         )
@@ -410,7 +408,9 @@ class Atomizer:
         logger.info("ATM009", "BNGL generation complete")
         annotation = self._annotation_data() if self.options.get("annotation") else None
         structural = (
-            structural_report(self.sct) if bool(self.options.get("atomize", False)) else None
+            structural_report(self.sct)
+            if bool(self.options.get("atomize", False))
+            else None
         )
         result = AtomizerResult(
             bngl=bngl,
@@ -442,9 +442,7 @@ class Atomizer:
             )
         )
 
-    def _native_options(
-        self, source_path: Optional[Path] = None
-    ) -> Dict[str, Any]:
+    def _native_options(self, source_path: Optional[Path] = None) -> Dict[str, Any]:
         t_end = self._parse_t_end_option(self.options.get("t_end", 10))
         n_steps = self._parse_n_steps_option(self.options.get("n_steps", 100))
         opts = dict(self.options)
@@ -467,12 +465,12 @@ class Atomizer:
             )
         else:
             self.model = None
-        self.sct = (
-            _sct_from_dict(raw["sct"]) if raw.get("sct") is not None else None
-        )
+        self.sct = _sct_from_dict(raw["sct"]) if raw.get("sct") is not None else None
 
         archive_meta = raw.get("archive_metadata")
-        archive_metadata = dict(archive_meta) if archive_meta is not None else OrderedDict()
+        archive_metadata = (
+            dict(archive_meta) if archive_meta is not None else OrderedDict()
+        )
 
         if not raw.get("success", False):
             err = str(raw.get("error", "Atomization failed"))
@@ -516,9 +514,11 @@ class Atomizer:
             if self.sct is not None:
                 mts = get_molecule_types(
                     self.sct,
-                    self.model.multi_molecule_types
-                    if self.model is not None and self.model.multi_executable
-                    else None,
+                    (
+                        self.model.multi_molecule_types
+                        if self.model is not None and self.model.multi_executable
+                        else None
+                    ),
                 )
                 logger.info("ATM006", f"Found {len(mts)} molecule types")
                 seeds = (
@@ -535,8 +535,7 @@ class Atomizer:
             database=self.databases,
             annotation=raw.get("annotation"),
             observable_map=OrderedDict(
-                (str(k), str(v))
-                for k, v in (raw.get("observable_map") or {}).items()
+                (str(k), str(v)) for k, v in (raw.get("observable_map") or {}).items()
             ),
             reaction_rate_functions=dict(raw.get("reaction_rate_functions") or {}),
             log=logger.getMessages(),
@@ -556,7 +555,9 @@ class Atomizer:
         logger.clear()
         try:
             if self._hooks_patched():
-                return self._atomize_via_python_hooks(sbml_string, source_path=source_path)
+                return self._atomize_via_python_hooks(
+                    sbml_string, source_path=source_path
+                )
 
             opts = self._native_options(source_path=source_path)
             logger.info("ATM003", "Parsing SBML model...")
@@ -587,7 +588,9 @@ class Atomizer:
                 "member": extraction.member,
                 "candidates": list(extraction.candidates),
                 "manifestMember": extraction.manifest_member,
-                "manifestEntries": [dict(entry) for entry in extraction.manifest_entries],
+                "manifestEntries": [
+                    dict(entry) for entry in extraction.manifest_entries
+                ],
             }
             if extraction.warnings:
                 result.log.extend(extraction.warnings)
@@ -595,7 +598,9 @@ class Atomizer:
             return result
 
         archive_bytes = (
-            bytes(archive) if isinstance(archive, memoryview) else _archive_bytes(archive)
+            bytes(archive)
+            if isinstance(archive, memoryview)
+            else _archive_bytes(archive)
         )
         logger.clear()
         try:
@@ -655,9 +660,7 @@ class Atomizer:
             return None
         return analyze_naming_conventions(
             [item.name or item_id for item_id, item in self.model.species.items()],
-            self.options.get(
-                "naming_conventions", self.options.get("naming_patterns")
-            ),
+            self.options.get("naming_conventions", self.options.get("naming_patterns")),
         )
 
     def analyze_reaction_patterns(self):

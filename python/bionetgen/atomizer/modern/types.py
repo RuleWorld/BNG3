@@ -1017,7 +1017,11 @@ def _annotation_from_dict(raw: Any) -> AnnotationInfo:
         return raw
     qt = raw.get("qualifier_type", 0)
     return AnnotationInfo(
-        qualifier_type=int(qt) if isinstance(qt, (int, float)) or (isinstance(qt, str) and qt.isdigit()) else qt,
+        qualifier_type=(
+            int(qt)
+            if isinstance(qt, (int, float)) or (isinstance(qt, str) and qt.isdigit())
+            else qt
+        ),
         biological_qualifier=raw.get("biological_qualifier"),
         model_qualifier=raw.get("model_qualifier"),
         resources=list(raw.get("resources") or []),
@@ -1099,14 +1103,16 @@ def _species_ref_from_dict(raw: Any) -> SBMLSpeciesReference:
     if isinstance(raw, SBMLSpeciesReference):
         return raw
     maps = [
-        m
-        if isinstance(m, SBMLMultiComponentMap)
-        else SBMLMultiComponentMap(
-            reactant=str(m.get("reactant", "")),
-            reactant_component=str(m.get("reactant_component", "")),
-            product_component=str(m.get("product_component", "")),
-            id=m.get("id"),
-            name=str(m.get("name", "")),
+        (
+            m
+            if isinstance(m, SBMLMultiComponentMap)
+            else SBMLMultiComponentMap(
+                reactant=str(m.get("reactant", "")),
+                reactant_component=str(m.get("reactant_component", "")),
+                product_component=str(m.get("product_component", "")),
+                id=m.get("id"),
+                name=str(m.get("name", "")),
+            )
         )
         for m in (raw.get("multi_component_maps") or [])
     ]
@@ -1137,13 +1143,24 @@ def _reaction_from_dict(raw: Any) -> SBMLReaction:
                 math_ml=str(kl_raw.get("math_ml", kl_raw.get("mathML", ""))),
                 local_parameters=[
                     _parameter_from_dict(lp)
-                    for lp in (kl_raw.get("local_parameters", kl_raw.get("localParameters")) or [])
+                    for lp in (
+                        kl_raw.get("local_parameters", kl_raw.get("localParameters"))
+                        or []
+                    )
                 ],
             )
     mods = [
-        m
-        if isinstance(m, SBMLModifierSpeciesReference)
-        else SBMLModifierSpeciesReference(species=str(m.get("species", "") if isinstance(m, Mapping) else getattr(m, "species", m)))
+        (
+            m
+            if isinstance(m, SBMLModifierSpeciesReference)
+            else SBMLModifierSpeciesReference(
+                species=str(
+                    m.get("species", "")
+                    if isinstance(m, Mapping)
+                    else getattr(m, "species", m)
+                )
+            )
+        )
         for m in (raw.get("modifiers") or [])
     ]
     return SBMLReaction(
@@ -1203,8 +1220,12 @@ def _event_from_dict(raw: Any) -> SBMLEvent:
         name=str(raw.get("name", "")),
         trigger=str(raw.get("trigger", "")),
         delay=raw.get("delay"),
-        use_values_from_trigger_time=bool(raw.get("use_values_from_trigger_time", True)),
-        assignments=[coerce_event_assignment(a) for a in (raw.get("assignments") or [])],
+        use_values_from_trigger_time=bool(
+            raw.get("use_values_from_trigger_time", True)
+        ),
+        assignments=[
+            coerce_event_assignment(a) for a in (raw.get("assignments") or [])
+        ],
         trigger_initial_value=raw.get("trigger_initial_value"),
         trigger_persistent=raw.get("trigger_persistent"),
         priority=raw.get("priority"),
@@ -1279,13 +1300,21 @@ def _sync_species_ir(existing: Optional[SBMLSpecies], raw: Any) -> SBMLSpecies:
     existing.id = str(raw.get("id", existing.id))
     existing.name = str(raw.get("name", existing.name))
     existing.compartment = str(raw.get("compartment", existing.compartment))
-    existing.initial_concentration = float(raw.get("initial_concentration", existing.initial_concentration))
+    existing.initial_concentration = float(
+        raw.get("initial_concentration", existing.initial_concentration)
+    )
     existing.initial_amount = float(raw.get("initial_amount", existing.initial_amount))
     existing.substance_units = str(raw.get("substance_units", existing.substance_units))
-    existing.has_only_substance_units = bool(raw.get("has_only_substance_units", existing.has_only_substance_units))
-    existing.boundary_condition = bool(raw.get("boundary_condition", existing.boundary_condition))
+    existing.has_only_substance_units = bool(
+        raw.get("has_only_substance_units", existing.has_only_substance_units)
+    )
+    existing.boundary_condition = bool(
+        raw.get("boundary_condition", existing.boundary_condition)
+    )
     existing.constant = bool(raw.get("constant", existing.constant))
-    existing.annotations = [_annotation_from_dict(a) for a in (raw.get("annotations") or [])]
+    existing.annotations = [
+        _annotation_from_dict(a) for a in (raw.get("annotations") or [])
+    ]
     existing.initial_amount_set = raw.get("initial_amount_set")
     existing.initial_concentration_set = raw.get("initial_concentration_set")
     existing.sbo_term = raw.get("sbo_term")
@@ -1307,12 +1336,22 @@ def _sync_reaction(existing: Optional[SBMLReaction], raw: Any) -> SBMLReaction:
     existing.name = str(raw.get("name", existing.name))
     existing.reversible = bool(raw.get("reversible", existing.reversible))
     existing.fast = bool(raw.get("fast", existing.fast))
-    existing.reactants = [_species_ref_from_dict(r) for r in (raw.get("reactants") or [])]
+    existing.reactants = [
+        _species_ref_from_dict(r) for r in (raw.get("reactants") or [])
+    ]
     existing.products = [_species_ref_from_dict(p) for p in (raw.get("products") or [])]
     existing.modifiers = [
-        m
-        if isinstance(m, SBMLModifierSpeciesReference)
-        else SBMLModifierSpeciesReference(species=str(m.get("species", "") if isinstance(m, Mapping) else getattr(m, "species", m)))
+        (
+            m
+            if isinstance(m, SBMLModifierSpeciesReference)
+            else SBMLModifierSpeciesReference(
+                species=str(
+                    m.get("species", "")
+                    if isinstance(m, Mapping)
+                    else getattr(m, "species", m)
+                )
+            )
+        )
         for m in (raw.get("modifiers") or [])
     ]
     kl_raw = raw.get("kinetic_law")
@@ -1322,10 +1361,14 @@ def _sync_reaction(existing: Optional[SBMLReaction], raw: Any) -> SBMLReaction:
         existing_lps = list(getattr(existing.kinetic_law, "local_parameters", []) or [])
         lp_by_id = {lp.id: lp for lp in existing_lps if hasattr(lp, "id")}
         new_lps = [
-            _sync_parameter(lp_by_id.get(str(lp.get("id", ""))), lp)
-            if isinstance(lp, Mapping)
-            else lp
-            for lp in (kl_raw.get("local_parameters", kl_raw.get("localParameters")) or [])
+            (
+                _sync_parameter(lp_by_id.get(str(lp.get("id", ""))), lp)
+                if isinstance(lp, Mapping)
+                else lp
+            )
+            for lp in (
+                kl_raw.get("local_parameters", kl_raw.get("localParameters")) or []
+            )
         ]
         new_math = str(kl_raw.get("math", ""))
         new_math_ml = str(kl_raw.get("math_ml", kl_raw.get("mathML", "")))
@@ -1346,7 +1389,9 @@ def _sync_reaction(existing: Optional[SBMLReaction], raw: Any) -> SBMLReaction:
         existing.kinetic_law = _reaction_from_dict({"kinetic_law": kl_raw}).kinetic_law
     existing.compartment = raw.get("compartment")
     existing.conversion_factor = raw.get("conversion_factor")
-    existing.multi_intra_species = bool(raw.get("multi_intra_species", existing.multi_intra_species))
+    existing.multi_intra_species = bool(
+        raw.get("multi_intra_species", existing.multi_intra_species)
+    )
     existing.metaid = raw.get("metaid")
     existing.sbo_term = raw.get("sbo_term")
     existing.notes_xml = str(raw.get("notes_xml", existing.notes_xml))
@@ -1369,7 +1414,11 @@ def _sync_model_from_dict(model: SBMLModel, raw: Any) -> SBMLModel:
         for field_name in model.__dataclass_fields__:
             setattr(model, field_name, getattr(raw, field_name))
         if hasattr(raw, "event_affine_source_trajectory"):
-            setattr(model, "event_affine_source_trajectory", dict(getattr(raw, "event_affine_source_trajectory")))
+            setattr(
+                model,
+                "event_affine_source_trajectory",
+                dict(getattr(raw, "event_affine_source_trajectory")),
+            )
         return model
     model.id = str(raw.get("id", ""))
     model.name = str(raw.get("name", ""))
@@ -1395,16 +1444,20 @@ def _sync_model_from_dict(model: SBMLModel, raw: Any) -> SBMLModel:
     )
     model.rules = [_sbml_rule_from_dict(r) for r in (raw.get("rules") or [])]
     model.function_definitions = {
-        str(k): _function_def_from_dict(v) for k, v in (raw.get("function_definitions") or {}).items()
+        str(k): _function_def_from_dict(v)
+        for k, v in (raw.get("function_definitions") or {}).items()
     }
     model.events = [_event_from_dict(ev) for ev in (raw.get("events") or [])]
     model.initial_assignments = [
-        _initial_assignment_from_dict(ia) for ia in (raw.get("initial_assignments") or [])
+        _initial_assignment_from_dict(ia)
+        for ia in (raw.get("initial_assignments") or [])
     ]
     model.species_by_compartment = {
         str(k): list(v) for k, v in (raw.get("species_by_compartment") or {}).items()
     }
-    model.unit_definitions = {str(k): list(v) for k, v in (raw.get("unit_definitions") or {}).items()}
+    model.unit_definitions = {
+        str(k): list(v) for k, v in (raw.get("unit_definitions") or {}).items()
+    }
     model.level = raw.get("level")
     model.version = raw.get("version")
     model.substance_units = str(raw.get("substance_units", ""))
@@ -1421,15 +1474,24 @@ def _sync_model_from_dict(model: SBMLModel, raw: Any) -> SBMLModel:
     model.annotation_xml = str(raw.get("annotation_xml", ""))
     model.source_metadata_payload = str(raw.get("source_metadata_payload", ""))
     model.package_metadata = dict(raw.get("package_metadata") or {})
-    model.declared_packages = {str(k): str(v) for k, v in (raw.get("declared_packages") or {}).items()}
-    model.package_required = {str(k): bool(v) for k, v in (raw.get("package_required") or {}).items()}
-    model.package_counts = {str(k): int(v) for k, v in (raw.get("package_counts") or {}).items()}
+    model.declared_packages = {
+        str(k): str(v) for k, v in (raw.get("declared_packages") or {}).items()
+    }
+    model.package_required = {
+        str(k): bool(v) for k, v in (raw.get("package_required") or {}).items()
+    }
+    model.package_counts = {
+        str(k): int(v) for k, v in (raw.get("package_counts") or {}).items()
+    }
     model.multi_molecule_types = list(raw.get("multi_molecule_types") or [])
     model.multi_complex_patterns = list(raw.get("multi_complex_patterns") or [])
     model.multi_seed_patterns = list(raw.get("multi_seed_patterns") or [])
-    model.multi_species_patterns = {str(k): str(v) for k, v in (raw.get("multi_species_patterns") or {}).items()}
+    model.multi_species_patterns = {
+        str(k): str(v) for k, v in (raw.get("multi_species_patterns") or {}).items()
+    }
     model.multi_species_pattern_variants = {
-        str(k): list(v) for k, v in (raw.get("multi_species_pattern_variants") or {}).items()
+        str(k): list(v)
+        for k, v in (raw.get("multi_species_pattern_variants") or {}).items()
     }
     model.multi_species_component_positions = {
         str(k): [tuple(p) for p in v]
@@ -1448,31 +1510,47 @@ def _sync_model_from_dict(model: SBMLModel, raw: Any) -> SBMLModel:
         for k, v in (raw.get("multi_species_allowed_feature_states") or {}).items()
     }
     model.multi_abstract_species_ids = set(raw.get("multi_abstract_species_ids") or [])
-    model.multi_type_patterns = {str(k): str(v) for k, v in (raw.get("multi_type_patterns") or {}).items()}
+    model.multi_type_patterns = {
+        str(k): str(v) for k, v in (raw.get("multi_type_patterns") or {}).items()
+    }
     model.multi_component_aliases = dict(raw.get("multi_component_aliases") or {})
     model.multi_reaction_mappings = dict(raw.get("multi_reaction_mappings") or {})
     model.multi_compartment_references = {
-        str(k): dict(v) for k, v in (raw.get("multi_compartment_references") or {}).items()
+        str(k): dict(v)
+        for k, v in (raw.get("multi_compartment_references") or {}).items()
     }
     model.multi_binding_site_placements = {
-        str(k): dict(v) for k, v in (raw.get("multi_binding_site_placements") or {}).items()
+        str(k): dict(v)
+        for k, v in (raw.get("multi_binding_site_placements") or {}).items()
     }
-    model.multi_numeric_values = {str(k): str(v) for k, v in (raw.get("multi_numeric_values") or {}).items()}
+    model.multi_numeric_values = {
+        str(k): str(v) for k, v in (raw.get("multi_numeric_values") or {}).items()
+    }
     model.multi_species_ref_observables = {
-        tuple(k): tuple(v) for k, v in (raw.get("multi_species_ref_observables") or {}).items()
+        tuple(k): tuple(v)
+        for k, v in (raw.get("multi_species_ref_observables") or {}).items()
     }
     model.multi_feature_count_specs = {
-        tuple(k): dict(v) for k, v in (raw.get("multi_feature_count_specs") or {}).items()
+        tuple(k): dict(v)
+        for k, v in (raw.get("multi_feature_count_specs") or {}).items()
     }
-    model.multi_anchor_links = {str(k): list(v) for k, v in (raw.get("multi_anchor_links") or {}).items()}
+    model.multi_anchor_links = {
+        str(k): list(v) for k, v in (raw.get("multi_anchor_links") or {}).items()
+    }
     model.multi_executable = bool(raw.get("multi_executable", False))
     model.reaction_rate_functions = {
         str(k): str(v) for k, v in (raw.get("reaction_rate_functions") or {}).items()
     }
-    model.import_warnings = [coerce_import_warning(w) for w in (raw.get("import_warnings") or [])]
+    model.import_warnings = [
+        coerce_import_warning(w) for w in (raw.get("import_warnings") or [])
+    ]
     traj = raw.get("event_affine_source_trajectory") or {}
     if traj or hasattr(model, "event_affine_source_trajectory"):
-        setattr(model, "event_affine_source_trajectory", {str(k): tuple(v) for k, v in traj.items()})
+        setattr(
+            model,
+            "event_affine_source_trajectory",
+            {str(k): tuple(v) for k, v in traj.items()},
+        )
     return model
 
 
@@ -1501,7 +1579,9 @@ def _sct_from_dict(raw: Any) -> SpeciesCompositionTable:
     return sct
 
 
-def _sync_sct_from_dict(sct: SpeciesCompositionTable, raw: Any) -> SpeciesCompositionTable:
+def _sync_sct_from_dict(
+    sct: SpeciesCompositionTable, raw: Any
+) -> SpeciesCompositionTable:
     if raw is sct:
         return sct
     if isinstance(raw, SpeciesCompositionTable):
@@ -1513,6 +1593,7 @@ def _sync_sct_from_dict(sct: SpeciesCompositionTable, raw: Any) -> SpeciesCompos
         sct.inferences = raw.inferences
         return sct
     from .structures import _species_from_dict
+
     entries: Dict[str, SCTEntry] = {}
     for k, ed in (raw.get("entries") or {}).items():
         if isinstance(ed, SCTEntry):
@@ -1523,14 +1604,21 @@ def _sync_sct_from_dict(sct: SpeciesCompositionTable, raw: Any) -> SpeciesCompos
                 components=list(ed.get("components") or []),
                 sbml_id=str(ed.get("sbml_id", k)),
                 is_elemental=bool(ed.get("is_elemental", True)),
-                modifications={str(mk): str(mv) for mk, mv in (ed.get("modifications") or {}).items()},
+                modifications={
+                    str(mk): str(mv)
+                    for mk, mv in (ed.get("modifications") or {}).items()
+                },
                 weight=int(ed.get("weight", 0)),
                 bonds=[tuple(b) for b in (ed.get("bonds") or [])],
                 inference=_inference_from_dict(ed.get("inference")),
             )
     sct.entries = entries
-    sct.dependencies = {str(k): set(v) for k, v in (raw.get("dependencies") or {}).items()}
-    sct.reverse_dependencies = {str(k): set(v) for k, v in (raw.get("reverse_dependencies") or {}).items()}
+    sct.dependencies = {
+        str(k): set(v) for k, v in (raw.get("dependencies") or {}).items()
+    }
+    sct.reverse_dependencies = {
+        str(k): set(v) for k, v in (raw.get("reverse_dependencies") or {}).items()
+    }
     sct.sorted_species = list(raw.get("sorted_species") or [])
     sct.weights = [(str(p[0]), int(p[1])) for p in (raw.get("weights") or [])]
     sct.inferences = {

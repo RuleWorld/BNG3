@@ -111,15 +111,21 @@ def _get_field(obj: Any, name: str, default: Any = None) -> Any:
 def _require_cpp_stage4_atomize_sbml():
     fn = getattr(_bionetgen_cpp, "atomize_sbml", None)
     if fn is None:
-        raise AssertionError("_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp")
+        raise AssertionError(
+            "_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp"
+        )
     caps_fn = getattr(_bionetgen_cpp, "atomizer_capabilities", None)
     if caps_fn is not None:
         caps = caps_fn()
         if not bool(_get_field(caps, "events", False)):
-            raise AssertionError("_bionetgen_cpp.atomizer_capabilities()['events'] is False "
-                "(C++ Stage 4 event lowering not yet enabled)")
+            raise AssertionError(
+                "_bionetgen_cpp.atomizer_capabilities()['events'] is False "
+                "(C++ Stage 4 event lowering not yet enabled)"
+            )
     elif not getattr(_bionetgen_cpp, "stage4_events_ready", False):
-        raise AssertionError("_bionetgen_cpp does not yet expose Stage 4 atomizer_capabilities()['events']")
+        raise AssertionError(
+            "_bionetgen_cpp does not yet expose Stage 4 atomizer_capabilities()['events']"
+        )
     return fn
 
 
@@ -205,7 +211,11 @@ def _py_atomize_sbml(
     unsupported_packages = _extract_unsupported_packages(import_warnings)
 
     algebraic_rules: list[tuple[str, str]] = []
-    if native_dae and model is not None and any(r.type == "algebraic" for r in model.rules):
+    if (
+        native_dae
+        and model is not None
+        and any(r.type == "algebraic" for r in model.rules)
+    ):
         try:
             algebraic_rules = _normalize_pair_list(_native_algebraic_rules(model))
         except Exception:
@@ -234,9 +244,7 @@ def _py_atomize_sbml(
 
 
 def _normalize_cpp_atomize_result(raw: Any) -> dict[str, Any]:
-    import_warnings = _normalize_import_warnings(
-        _get_field(raw, "import_warnings", [])
-    )
+    import_warnings = _normalize_import_warnings(_get_field(raw, "import_warnings", []))
     unsupported_raw = _get_field(raw, "unsupported_packages", []) or []
     unsupported_packages = sorted(str(pkg).lower() for pkg in unsupported_raw)
     return {
@@ -251,9 +259,7 @@ def _normalize_cpp_atomize_result(raw: Any) -> dict[str, Any]:
         "has_lossy_warnings": bool(_get_field(raw, "has_lossy_warnings", False)),
         "unsupported_packages": unsupported_packages,
         "requires_ida": bool(_get_field(raw, "requires_ida", False)),
-        "algebraic_rules": _normalize_pair_list(
-            _get_field(raw, "algebraic_rules", [])
-        ),
+        "algebraic_rules": _normalize_pair_list(_get_field(raw, "algebraic_rules", [])),
         "fast_equilibrium_rules": _normalize_pair_list(
             _get_field(raw, "fast_equilibrium_rules", [])
         ),
@@ -284,30 +290,30 @@ def _assert_stage4_results_equal(
         f"cpp={cpp_res['success']} ({cpp_res['error']})"
     )
     assert cpp_res["bngl"] == py_res["bngl"], f"[{label}] bngl mismatch"
-    assert cpp_res["observable_map"] == py_res["observable_map"], (
-        f"[{label}] observable_map mismatch"
-    )
-    assert cpp_res["reaction_rate_functions"] == py_res["reaction_rate_functions"], (
-        f"[{label}] reaction_rate_functions mismatch"
-    )
-    assert cpp_res["algebraic_rules"] == py_res["algebraic_rules"], (
-        f"[{label}] algebraic_rules mismatch"
-    )
-    assert cpp_res["import_warnings"] == py_res["import_warnings"], (
-        f"[{label}] import_warnings mismatch"
-    )
-    assert cpp_res["has_lossy_warnings"] == py_res["has_lossy_warnings"], (
-        f"[{label}] has_lossy_warnings mismatch"
-    )
-    assert cpp_res["unsupported_packages"] == py_res["unsupported_packages"], (
-        f"[{label}] unsupported_packages mismatch"
-    )
-    assert cpp_res["requires_ida"] == py_res["requires_ida"], (
-        f"[{label}] requires_ida mismatch"
-    )
-    assert cpp_res["has_events"] == py_res["has_events"], (
-        f"[{label}] has_events mismatch"
-    )
+    assert (
+        cpp_res["observable_map"] == py_res["observable_map"]
+    ), f"[{label}] observable_map mismatch"
+    assert (
+        cpp_res["reaction_rate_functions"] == py_res["reaction_rate_functions"]
+    ), f"[{label}] reaction_rate_functions mismatch"
+    assert (
+        cpp_res["algebraic_rules"] == py_res["algebraic_rules"]
+    ), f"[{label}] algebraic_rules mismatch"
+    assert (
+        cpp_res["import_warnings"] == py_res["import_warnings"]
+    ), f"[{label}] import_warnings mismatch"
+    assert (
+        cpp_res["has_lossy_warnings"] == py_res["has_lossy_warnings"]
+    ), f"[{label}] has_lossy_warnings mismatch"
+    assert (
+        cpp_res["unsupported_packages"] == py_res["unsupported_packages"]
+    ), f"[{label}] unsupported_packages mismatch"
+    assert (
+        cpp_res["requires_ida"] == py_res["requires_ida"]
+    ), f"[{label}] requires_ida mismatch"
+    assert (
+        cpp_res["has_events"] == py_res["has_events"]
+    ), f"[{label}] has_events mismatch"
 
 
 def _compare_stage4_case(
@@ -592,7 +598,11 @@ def _stage4_inline_cases() -> list[tuple[str, str, dict[str, Any], tuple[str, ..
             "native/coupled_state_trigger",
             _coupled_native_event_model(),
             {"atomize": False, "t_end": 3.0, "n_steps": 10},
-            ("begin bng3_events version 1", "trigger: S1_amt < 0.75", "assignment: S2_amt = 1"),
+            (
+                "begin bng3_events version 1",
+                "trigger: S1_amt < 0.75",
+                "assignment: S2_amt = 1",
+            ),
         )
     )
     cases.append(
@@ -611,7 +621,11 @@ def _stage4_inline_cases() -> list[tuple[str, str, dict[str, Any], tuple[str, ..
                 "<apply><lt/><ci>S2</ci><cn>1.5</cn></apply></apply>",
             ),
             {"atomize": False, "t_end": 3.0, "n_steps": 10},
-            ("begin bng3_events version 1", "trigger: (S1_amt < 0.5) && (S2_amt < 1.5)", "delay: 1"),
+            (
+                "begin bng3_events version 1",
+                "trigger: (S1_amt < 0.5) && (S2_amt < 1.5)",
+                "delay: 1",
+            ),
         )
     )
     cases.append(
@@ -631,7 +645,11 @@ def _stage4_inline_cases() -> list[tuple[str, str, dict[str, Any], tuple[str, ..
                 f"<apply><gt/><ci>S1</ci><apply><plus/><apply><times/><cn>0.1</cn>{TIME_CSYMBOL}</apply><ci>S2</ci></apply></apply>",
             ),
             {"atomize": False, "t_end": 3.0, "n_steps": 6},
-            ("begin bng3_events version 1", "trigger: S1_amt / 2 > 0.1 * time + S2_amt / 2", "if((S2_amt / 2 > 0.5), 1, 0)"),
+            (
+                "begin bng3_events version 1",
+                "trigger: S1_amt / 2 > 0.1 * time + S2_amt / 2",
+                "if((S2_amt / 2 > 0.5), 1, 0)",
+            ),
         )
     )
     cases.append(
@@ -666,7 +684,11 @@ def _stage4_inline_cases() -> list[tuple[str, str, dict[str, Any], tuple[str, ..
                 model_id="negated_native_time",
             ),
             {"atomize": False, "t_end": 3.0, "n_steps": 6},
-            ("begin bng3_events version 1", "trigger: time >= 1.5", "assignment: p_amt = 2 * S2_amt"),
+            (
+                "begin bng3_events version 1",
+                "trigger: time >= 1.5",
+                "assignment: p_amt = 2 * S2_amt",
+            ),
         )
     )
     cases.append(
@@ -739,7 +761,10 @@ def _stage4_inline_cases() -> list[tuple[str, str, dict[str, Any], tuple[str, ..
                 ),
             ),
             {"atomize": False, "t_end": 2.0, "n_steps": 4},
-            ("begin bng3_events version 1", "assignment: S2_amt = distrib_normal(0, 1.5)"),
+            (
+                "begin bng3_events version 1",
+                "assignment: S2_amt = distrib_normal(0, 1.5)",
+            ),
         )
     )
     cases.append(
@@ -1165,7 +1190,10 @@ def _stage4_inline_cases() -> list[tuple[str, str, dict[str, Any], tuple[str, ..
                 model_id="sinusoidal_event",
             ),
             {"atomize": False, "t_end": 5.0, "n_steps": 50},
-            ('setConcentration("@c:M_S2()", "1")', 'setConcentration("@c:M_S2()", "3")'),
+            (
+                'setConcentration("@c:M_S2()", "1")',
+                'setConcentration("@c:M_S2()", "3")',
+            ),
         )
     )
     cases.append(
@@ -1216,12 +1244,24 @@ def _issue157_acceptance_cases() -> list[tuple[str, str, dict[str, Any]]]:
     out: list[tuple[str, str, dict[str, Any]]] = []
     for case in integrated_boundaries.SUPPORTED_EVENT_CASES:
         xml = integrated_boundaries._source(libsbml, case)
-        out.append((f"issue157/{case[0]}", xml, {"atomize": False, "t_end": 10.0, "n_steps": 100}))
+        out.append(
+            (
+                f"issue157/{case[0]}",
+                xml,
+                {"atomize": False, "t_end": 10.0, "n_steps": 100},
+            )
+        )
     for case in integrated_boundaries.CASES:
         if case[0] in {"delay_state_history_a", "delay_state_history_b"}:
             t_end = 1.0 if case[0] == "delay_state_history_a" else 10.0
             xml = integrated_boundaries._source(libsbml, case)
-            out.append((f"issue157/{case[0]}", xml, {"atomize": False, "t_end": t_end, "n_steps": 100}))
+            out.append(
+                (
+                    f"issue157/{case[0]}",
+                    xml,
+                    {"atomize": False, "t_end": t_end, "n_steps": 100},
+                )
+            )
     return out
 
 
@@ -1243,7 +1283,9 @@ def _vendored_event_biomodel_cases() -> list[tuple[str, Path, bool, float]]:
         horizons = (10.0, 1000.0) if name == "BIOMD0000000001.xml" else (10.0,)
         for atomize in (False, True):
             for t_end in horizons:
-                cases.append((f"{name}/atomize={atomize}/t_end={t_end:g}", path, atomize, t_end))
+                cases.append(
+                    (f"{name}/atomize={atomize}/t_end={t_end:g}", path, atomize, t_end)
+                )
     return cases
 
 
@@ -1367,9 +1409,10 @@ def _verify_ssts_stage4_parity(
         work_dir,
         network,
     )
-    assert comparison["status"] in {"passed", "unsupported"}, (
-        f"[{label}] SSTS numerical parity failed: {comparison}"
-    )
+    assert comparison["status"] in {
+        "passed",
+        "unsupported",
+    }, f"[{label}] SSTS numerical parity failed: {comparison}"
     return str(comparison["status"])
 
 
@@ -1410,9 +1453,7 @@ def test_stage4_diff_issue157_acceptance_cases() -> None:
     logger.setQuietMode(True)
     try:
         for case_id, xml, options in issue_cases:
-            py_res, cpp_res = _compare_stage4_case(
-                xml, options=options, label=case_id
-            )
+            py_res, cpp_res = _compare_stage4_case(xml, options=options, label=case_id)
             assert py_res["success"] and cpp_res["success"], case_id
     finally:
         logger.setQuietMode(False)
@@ -1504,9 +1545,9 @@ def test_stage4_python_baseline_inline_cases() -> None:
             assert res["success"], (case_id, res["error"])
             assert res["bngl"], case_id
             for tok in expected_tokens:
-                assert tok in res["bngl"], (
-                    f"[{case_id}] missing expected token {tok!r}\n{res['bngl']}"
-                )
+                assert (
+                    tok in res["bngl"]
+                ), f"[{case_id}] missing expected token {tok!r}\n{res['bngl']}"
             if case_id == "semantics/constant_gated_true_and_false_events":
                 assert 'setParameter("p2", "9")' not in res["bngl"]
             elif case_id == "semantics/initial_value_true_vs_false":

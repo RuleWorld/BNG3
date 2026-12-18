@@ -628,9 +628,7 @@ def _native_trigger_expression(
     context: EventTranslationContext,
     instantaneous: bool = True,
 ) -> Optional[str]:
-    return _native_cpp()._native_trigger_expression(
-        event, context, bool(instantaneous)
-    )
+    return _native_cpp()._native_trigger_expression(event, context, bool(instantaneous))
 
 
 foldNumeric = fold_numeric
