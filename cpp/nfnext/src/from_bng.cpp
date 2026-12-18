@@ -7337,6 +7337,52 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
     };
 
     const auto layout = RngLayout::exactSSA();
+    // Precompute observable environment keys to avoid per-event string formatting.
+    std::unordered_map<ObservableId, std::string> obsEnvNames;
+    obsEnvNames.reserve(observableIdToDefIndex.size());
+    for (const auto& [obsId, _] : observableIdToDefIndex) {
+        obsEnvNames.emplace(obsId, "observable_" + std::to_string(obsId));
+    }
+    // Hoisted per-event scratch containers to eliminate per-event heap allocation churn.
+    const std::size_t nExpandedRules = model.expanded_rules.size();
+    std::vector<std::vector<Embedding>> matches;
+    matches.reserve(nExpandedRules);
+    std::vector<std::vector<double>> matchWeights(nExpandedRules);
+    std::vector<double> rulePropensities(nExpandedRules, 0.0);
+    std::vector<double> currentRates(nExpandedRules, 0.0);
+    std::vector<double> populationFactors(nExpandedRules, 1.0);
+    std::unordered_map<ObservableId, double> currentObservableValues;
+    currentObservableValues.reserve(observables.size());
+    IndependentMatchCount indepScratch;
+    std::vector<NodeCandidatePool> rawPoolsScratch;
+    struct DedupPool {
+        std::vector<std::size_t> repRaw;
+        std::vector<std::uint32_t> keys; // complexId or particle.index
+        // Flat intrusive linked list per collapsed group (avoids per-group std::vector allocs).
+        bool collapsed{false};
+        std::vector<std::size_t> groupHead;
+        std::vector<std::size_t> groupTail;
+        std::vector<std::size_t> groupCount;
+        std::vector<std::size_t> nextInGroup;
+    };
+    std::vector<DedupPool> dedupPoolsScratch;
+    std::vector<std::uint32_t> factStamp;
+    std::vector<std::size_t> factVal;
+    std::vector<std::uint32_t> factTouched;
+    std::uint32_t factEpoch = 0;
+    auto nextFactEpoch = [&]() -> std::uint32_t {
+        const std::size_t cap = state.capacity();
+        if (factStamp.size() < cap) {
+            factStamp.resize(cap, 0);
+            factVal.resize(cap, 0);
+        }
+        if (++factEpoch == 0) {
+            std::fill(factStamp.begin(), factStamp.end(), 0);
+            factEpoch = 1;
+        }
+        return factEpoch;
+    };
+
     // Track reaction waiting times and sample comparisons in elapsed
     // coordinates relative to request.start_time so large clock origins
     // cannot round a future waiting time down onto an earlier sample.
@@ -7352,16 +7398,16 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         for (;;) {
             if (!pending) reconcilePopulationThresholds();
             if (!pending) {
-                std::vector<std::vector<Embedding>> matches;
-                std::vector<std::vector<double>> matchWeights(model.expanded_rules.size());
-                std::vector<double> rulePropensities(model.expanded_rules.size(), 0.0);
-                std::vector<double> currentRates(model.expanded_rules.size(), 0.0);
-                std::vector<double> populationFactors(model.expanded_rules.size(), 1.0);
-                std::unordered_map<ObservableId, double> currentObservableValues;
+                matches.clear();
+                for (auto& w : matchWeights) w.clear();
+                rulePropensities.assign(nExpandedRules, 0.0);
+                currentRates.assign(nExpandedRules, 0.0);
+                populationFactors.assign(nExpandedRules, 1.0);
+                currentObservableValues.clear();
                 stepEpValuesReady = false;
                 std::uint64_t matchOnceAuxSeq = 0;
                 double total = 0.0;
-                for (std::size_t index = 0; index < model.expanded_rules.size(); ++index) {
+                for (std::size_t index = 0; index < nExpandedRules; ++index) {
                     const auto& rule = model.expanded_rules[index];
                     const auto& prep = preparedRates[index];
                     const bool hasLocalFuncs = !rule.local_observable_bindings.empty();
@@ -7387,7 +7433,12 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     obsIt = currentObservableValues.emplace(
                                         depId, evaluateObservable(observables[definition->second])).first;
                                 }
-                                functionEnvironment.set("observable_" + std::to_string(depId), obsIt->second);
+                                const auto nameIt = obsEnvNames.find(depId);
+                                if (nameIt != obsEnvNames.end()) {
+                                    functionEnvironment.set(nameIt->second, obsIt->second);
+                                } else {
+                                    functionEnvironment.set("observable_" + std::to_string(depId), obsIt->second);
+                                }
                             }
                             rate = prep.compiledFunction->evaluate(functionEnvironment);
                             if (!std::isfinite(rate) || rate < 0.0) {
@@ -7862,9 +7913,10 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     if (canUseIndependent) {
                         const auto* relPtr =
                             ruleNeedsUnmodDedup[index] ? &ruleRelevantSites[index] : nullptr;
-                        if (const auto independent = matcher.countIndependent(rule.pattern, state, relPtr)) {
+                        if (matcher.countIndependentInto(rule.pattern, state, relPtr, indepScratch)) {
+                            const auto& independent = indepScratch;
                             std::vector<Embedding> sampled;
-                            if (independent->count > 0) {
+                            if (independent.count > 0) {
                                 std::uint64_t auxWord = output.event_count * 65536ULL +
                                                         static_cast<std::uint64_t>(index) * 128ULL;
                                 auto drawIndex = [&](std::size_t bound) -> std::size_t {
@@ -7876,14 +7928,20 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     return pick;
                                 };
                                 const std::size_t nNodes = rule.pattern.nodes.size();
-                                std::vector<std::size_t> picks(nNodes, 0);
+                                std::array<std::size_t, 4> picksStack{0, 0, 0, 0};
+                                std::vector<std::size_t> picksHeap;
+                                std::size_t* picks = picksStack.data();
+                                if (nNodes > picksStack.size()) {
+                                    picksHeap.assign(nNodes, 0);
+                                    picks = picksHeap.data();
+                                }
                                 if (nNodes == 2 &&
-                                    (independent->different_complex || independent->same_type_pair)) {
-                                    const auto& c0 = independent->candidates[0];
-                                    const auto& c1 = independent->candidates[1];
+                                    (independent.different_complex || independent.same_type_pair)) {
+                                    const auto& c0 = independent.pools[0].particles;
+                                    const auto& c1 = independent.pools[1].particles;
                                     auto pairKey = [&](ParticleId p) -> std::uint32_t {
-                                        return independent->different_complex
-                                            ? state.complexId(p) : p.index;
+                                        return independent.different_complex
+                                            ? state.complexIdAtSlot(p.index) : p.index;
                                     };
                                     bool picked = false;
                                     for (int attempt = 0; attempt < 32; ++attempt) {
@@ -7898,17 +7956,20 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     }
                                     if (!picked) {
                                         // Exact O(N) bucket-weighted fallback (zero bias even near gelation).
-                                        std::unordered_map<std::uint32_t, std::size_t> freq1;
-                                        freq1.reserve(c1.size());
-                                        for (const auto p : c1) ++freq1[pairKey(p)];
-                                        const std::size_t orderedTotal = independent->interchangeable_pair
-                                            ? (independent->count * 2) : independent->count;
+                                        const std::uint32_t ep = nextFactEpoch();
+                                        for (const auto p : c1) {
+                                            const std::uint32_t k = pairKey(p);
+                                            if (factStamp[k] != ep) { factStamp[k] = ep; factVal[k] = 1; }
+                                            else ++factVal[k];
+                                        }
+                                        const std::size_t orderedTotal = independent.interchangeable_pair
+                                            ? (independent.count * 2) : independent.count;
                                         std::size_t target = drawIndex(orderedTotal);
                                         std::size_t chosen0 = 0;
                                         for (std::size_t i = 0; i < c0.size(); ++i) {
-                                            const auto it = freq1.find(pairKey(c0[i]));
-                                            const std::size_t validPartners =
-                                                c1.size() - (it == freq1.end() ? 0 : it->second);
+                                            const std::uint32_t k = pairKey(c0[i]);
+                                            const std::size_t f1 = (factStamp[k] == ep) ? factVal[k] : 0;
+                                            const std::size_t validPartners = c1.size() - f1;
                                             if (target < validPartners) {
                                                 chosen0 = i;
                                                 break;
@@ -7930,7 +7991,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     }
                                 } else {
                                     for (std::size_t node = 0; node < nNodes; ++node) {
-                                        picks[node] = drawIndex(independent->candidates[node].size());
+                                        picks[node] = drawIndex(independent.pools[node].particles.size());
                                     }
                                 }
                                 std::vector<ParticleId> selected;
@@ -7939,27 +8000,30 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                 types.reserve(nNodes);
                                 bool anyMaps = false;
                                 for (std::size_t node = 0; node < nNodes; ++node) {
-                                    const auto particle = independent->candidates[node][picks[node]];
+                                    const auto& pool = independent.pools[node];
+                                    const auto particle = pool.particles[picks[node]];
                                     selected.push_back(particle);
-                                    types.push_back(state.type(particle));
-                                    if (!independent->candidate_site_maps[node].empty() ||
-                                        (node < independent->single_mentioned_site.size() &&
-                                         independent->single_mentioned_site[node] != 0xFFFFu)) {
+                                    types.push_back(state.typeAtSlot(particle.index));
+                                    if (pool.hasFlatSiteMaps() || pool.single_mentioned_site != 0xFFFFu) {
                                         anyMaps = true;
                                     }
                                 }
                                 if (anyMaps) {
                                     std::vector<std::vector<std::uint16_t>> smaps(nNodes);
                                     for (std::size_t node = 0; node < nNodes; ++node) {
-                                        if (!independent->candidate_site_maps[node].empty()) {
-                                            smaps[node] = independent->candidate_site_maps[node][picks[node]];
-                                        } else if (node < independent->single_mentioned_site.size() &&
-                                                   independent->single_mentioned_site[node] != 0xFFFFu) {
+                                        const auto& pool = independent.pools[node];
+                                        if (pool.hasFlatSiteMaps()) {
+                                            const std::size_t stride = pool.site_map_stride;
+                                            const std::size_t off = picks[node] * stride;
+                                            smaps[node].assign(
+                                                pool.flat_site_maps.begin() + static_cast<std::ptrdiff_t>(off),
+                                                pool.flat_site_maps.begin() + static_cast<std::ptrdiff_t>(off + stride));
+                                        } else if (pool.single_mentioned_site != 0xFFFFu) {
                                             const auto& mt = model.molecule_types.at(types[node]);
                                             smaps[node].resize(mt.sites.size());
                                             std::iota(smaps[node].begin(), smaps[node].end(), static_cast<std::uint16_t>(0));
-                                            smaps[node][independent->single_mentioned_site[node]] =
-                                                independent->candidate_concrete_sites[node][picks[node]];
+                                            smaps[node][pool.single_mentioned_site] =
+                                                pool.concrete_sites[picks[node]];
                                         }
                                     }
                                     sampled.emplace_back(std::move(selected), std::move(types), std::move(smaps));
@@ -7967,10 +8031,10 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     sampled.emplace_back(std::move(selected), std::move(types));
                                 }
                             }
-                            const double effRate = (independent->count > 0) ? evalGlobalRate() : 0.0;
+                            const double effRate = (independent.count > 0) ? evalGlobalRate() : 0.0;
                             const double prop = rule.total_rate
-                                ? (independent->count > 0 ? effRate : 0.0)
-                                : (effRate * static_cast<double>(independent->count) / rule.symmetry_divisor);
+                                ? (independent.count > 0 ? effRate : 0.0)
+                                : (effRate * static_cast<double>(independent.count) / rule.symmetry_divisor);
                             currentRates[index] = prop;
                             matches.push_back(std::move(sampled));
                             rulePropensities[index] = prop;
@@ -8108,7 +8172,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                         }
 
                         if (pairwiseOk) {
-                            std::vector<NodeCandidatePool> rawPools(nReactNodes);
+                            if (rawPoolsScratch.size() < nReactNodes) rawPoolsScratch.resize(nReactNodes);
+                            auto& rawPools = rawPoolsScratch;
                             bool collectedOk = true;
                             bool anyPoolEmpty = false;
                             for (std::size_t ni = 0; ni < nReactNodes; ++ni) {
@@ -8130,6 +8195,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                 for (const auto& [scNode, reqSc] : rule.pattern.species_compartments) {
                                     if (scNode != ni) continue;
                                     auto& pool = rawPools[ni];
+                                    const std::size_t smStride = pool.site_map_stride;
+                                    const bool hasFlat = pool.hasFlatSiteMaps();
                                     std::size_t write = 0;
                                     for (std::size_t k = 0; k < pool.particles.size(); ++k) {
                                         if (complexSpeciesCompartmentLocal(pool.particles[k], scratchMembers) != reqSc) {
@@ -8137,29 +8204,34 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                         }
                                         if (write != k) {
                                             pool.particles[write] = pool.particles[k];
-                                            if (!pool.site_maps.empty()) pool.site_maps[write] = std::move(pool.site_maps[k]);
+                                            if (hasFlat) {
+                                                std::copy_n(
+                                                    pool.flat_site_maps.data() + k * smStride,
+                                                    smStride,
+                                                    pool.flat_site_maps.data() + write * smStride);
+                                            }
                                             if (!pool.concrete_sites.empty()) pool.concrete_sites[write] = pool.concrete_sites[k];
                                         }
                                         ++write;
                                     }
                                     pool.particles.resize(write);
-                                    if (!pool.site_maps.empty()) pool.site_maps.resize(write);
+                                    if (hasFlat) pool.flat_site_maps.resize(write * smStride);
                                     if (!pool.concrete_sites.empty()) pool.concrete_sites.resize(write);
                                 }
                                 // Apply reactant-scoped include/exclude filters in O(N_i) with complexId memoization.
                                 for (const auto& filter : rule.filters) {
                                     if (filter.products || filter.reactant_node_offset != ni) continue;
                                     auto& pool = rawPools[ni];
-                                    std::unordered_map<std::uint32_t, bool> fCache;
-                                    fCache.reserve(pool.particles.size());
+                                    const std::size_t smStride = pool.site_map_stride;
+                                    const bool hasFlat = pool.hasFlatSiteMaps();
+                                    const std::uint32_t fEp = nextFactEpoch();
                                     std::size_t write = 0;
                                     for (std::size_t k = 0; k < pool.particles.size(); ++k) {
                                         const auto pid = pool.particles[k];
-                                        const auto cid = state.complexId(pid);
-                                        auto it = fCache.find(cid);
+                                        const auto cid = state.complexIdAtSlot(pid.index);
                                         bool ok = true;
-                                        if (it != fCache.end()) {
-                                            ok = it->second;
+                                        if (factStamp[cid] == fEp) {
+                                            ok = (factVal[cid] != 0);
                                         } else {
                                             state.complexMembers(pid, scratchMembers);
                                             bool anyM = false;
@@ -8170,18 +8242,24 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                                 }
                                             }
                                             ok = filter.include ? anyM : !anyM;
-                                            fCache.emplace(cid, ok);
+                                            factStamp[cid] = fEp;
+                                            factVal[cid] = ok ? 1 : 0;
                                         }
                                         if (!ok) continue;
                                         if (write != k) {
                                             pool.particles[write] = pool.particles[k];
-                                            if (!pool.site_maps.empty()) pool.site_maps[write] = std::move(pool.site_maps[k]);
+                                            if (hasFlat) {
+                                                std::copy_n(
+                                                    pool.flat_site_maps.data() + k * smStride,
+                                                    smStride,
+                                                    pool.flat_site_maps.data() + write * smStride);
+                                            }
                                             if (!pool.concrete_sites.empty()) pool.concrete_sites[write] = pool.concrete_sites[k];
                                         }
                                         ++write;
                                     }
                                     pool.particles.resize(write);
-                                    if (!pool.site_maps.empty()) pool.site_maps.resize(write);
+                                    if (hasFlat) pool.flat_site_maps.resize(write * smStride);
                                     if (!pool.concrete_sites.empty()) pool.concrete_sites.resize(write);
                                 }
                                 if (rawPools[ni].particles.empty()) { anyPoolEmpty = true; break; }
@@ -8194,13 +8272,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             }
 
                             if (collectedOk) {
-                                // Build deduplicated index lists per node.
-                                struct DedupPool {
-                                    std::vector<std::size_t> repRaw;
-                                    std::vector<std::uint32_t> keys; // complexId or particle.index
-                                    std::vector<std::vector<std::size_t>> groupMembers; // non-empty iff collapsed
-                                };
-                                std::vector<DedupPool> pools(nReactNodes);
+                                // Build deduplicated index lists per node (zero per-group heap allocs).
+                                if (dedupPoolsScratch.size() < nReactNodes) dedupPoolsScratch.resize(nReactNodes);
+                                auto& pools = dedupPoolsScratch;
                                 const bool useComplexKey = allPairwiseDiff;
                                 for (std::size_t ni = 0; ni < nReactNodes; ++ni) {
                                     if (copyFromNode[ni] < ni) {
@@ -8209,30 +8283,47 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     }
                                     const auto& rp = rawPools[ni];
                                     auto& dp = pools[ni];
+                                    dp.repRaw.clear();
+                                    dp.keys.clear();
+                                    dp.collapsed = false;
+                                    const std::size_t rpSz = rp.particles.size();
                                     if (collapseByComplex[ni]) {
-                                        std::unordered_map<std::uint32_t, std::size_t> cidToSlot;
-                                        cidToSlot.reserve(rp.particles.size());
-                                        dp.repRaw.reserve(rp.particles.size());
-                                        dp.keys.reserve(rp.particles.size());
-                                        dp.groupMembers.reserve(rp.particles.size());
-                                        for (std::size_t k = 0; k < rp.particles.size(); ++k) {
-                                            const std::uint32_t cid = state.complexId(rp.particles[k]);
-                                            auto [it, ins] = cidToSlot.emplace(cid, dp.repRaw.size());
-                                            if (ins) {
+                                        dp.collapsed = true;
+                                        dp.repRaw.reserve(rpSz);
+                                        dp.keys.reserve(rpSz);
+                                        dp.groupHead.clear();
+                                        dp.groupTail.clear();
+                                        dp.groupCount.clear();
+                                        dp.groupHead.reserve(rpSz);
+                                        dp.groupTail.reserve(rpSz);
+                                        dp.groupCount.reserve(rpSz);
+                                        dp.nextInGroup.assign(rpSz, std::numeric_limits<std::size_t>::max());
+                                        const std::uint32_t ep = nextFactEpoch();
+                                        for (std::size_t k = 0; k < rpSz; ++k) {
+                                            const std::uint32_t cid = state.complexIdAtSlot(rp.particles[k].index);
+                                            if (factStamp[cid] != ep) {
+                                                const std::size_t slot = dp.repRaw.size();
+                                                factStamp[cid] = ep;
+                                                factVal[cid] = slot;
                                                 dp.repRaw.push_back(k);
                                                 dp.keys.push_back(cid);
-                                                dp.groupMembers.push_back({k});
+                                                dp.groupHead.push_back(k);
+                                                dp.groupTail.push_back(k);
+                                                dp.groupCount.push_back(1);
                                             } else {
-                                                dp.groupMembers[it->second].push_back(k);
+                                                const std::size_t slot = factVal[cid];
+                                                dp.nextInGroup[dp.groupTail[slot]] = k;
+                                                dp.groupTail[slot] = k;
+                                                ++dp.groupCount[slot];
                                             }
                                         }
                                     } else {
-                                        dp.repRaw.resize(rp.particles.size());
-                                        dp.keys.resize(rp.particles.size());
-                                        for (std::size_t k = 0; k < rp.particles.size(); ++k) {
+                                        dp.repRaw.resize(rpSz);
+                                        dp.keys.resize(rpSz);
+                                        for (std::size_t k = 0; k < rpSz; ++k) {
                                             dp.repRaw[k] = k;
                                             dp.keys[k] = useComplexKey
-                                                ? state.complexId(rp.particles[k])
+                                                ? state.complexIdAtSlot(rp.particles[k].index)
                                                 : rp.particles[k].index;
                                         }
                                     }
@@ -8257,8 +8348,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     for (std::size_t ni = 0; ni < nReactNodes; ++ni) {
                                         const auto p = rawPools[ni].particles[rawIdx[ni]];
                                         sel.push_back(p);
-                                        types.push_back(state.type(p));
-                                        if (!rawPools[ni].site_maps.empty() ||
+                                        types.push_back(state.typeAtSlot(p.index));
+                                        if (rawPools[ni].hasFlatSiteMaps() ||
                                             rawPools[ni].single_mentioned_site != 0xFFFFu) {
                                             anyMaps = true;
                                         }
@@ -8268,8 +8359,12 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     }
                                     std::vector<std::vector<std::uint16_t>> smaps(nReactNodes);
                                     for (std::size_t ni = 0; ni < nReactNodes; ++ni) {
-                                        if (!rawPools[ni].site_maps.empty()) {
-                                            smaps[ni] = rawPools[ni].site_maps[rawIdx[ni]];
+                                        if (rawPools[ni].hasFlatSiteMaps()) {
+                                            const std::size_t stride = rawPools[ni].site_map_stride;
+                                            const std::size_t off = rawIdx[ni] * stride;
+                                            smaps[ni].assign(
+                                                rawPools[ni].flat_site_maps.begin() + static_cast<std::ptrdiff_t>(off),
+                                                rawPools[ni].flat_site_maps.begin() + static_cast<std::ptrdiff_t>(off + stride));
                                         } else {
                                             const auto& mt = model.molecule_types.at(types[ni]);
                                             smaps[ni].resize(mt.sites.size());
@@ -8284,10 +8379,13 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                 };
                                 auto resolveDedupToRaw = [&](std::size_t ni, std::size_t dedupIdx) -> std::size_t {
                                     const auto& dp = pools[ni];
-                                    if (dp.groupMembers.empty()) return dp.repRaw[dedupIdx];
-                                    const auto& grp = dp.groupMembers[dedupIdx];
-                                    if (grp.size() == 1) return grp[0];
-                                    return grp[drawIndex(grp.size())];
+                                    if (!dp.collapsed) return dp.repRaw[dedupIdx];
+                                    const std::size_t cnt = dp.groupCount[dedupIdx];
+                                    if (cnt <= 1) return dp.repRaw[dedupIdx];
+                                    std::size_t step = drawIndex(cnt);
+                                    std::size_t cur = dp.groupHead[dedupIdx];
+                                    while (step-- > 0) cur = dp.nextInGroup[cur];
+                                    return cur;
                                 };
 
                                 bool binds01 = false;
@@ -8319,28 +8417,46 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     if (!allPairwiseDiff && !anySameType) {
                                         return sameListHalf ? (szA * szB / 2) : (szA * szB);
                                     }
-                                    std::unordered_map<std::uint32_t, std::size_t> fMap;
+                                    const std::uint32_t ep = nextFactEpoch();
                                     std::size_t invalid = 0;
                                     if (sameListHalf) {
-                                        fMap.reserve(szA);
-                                        for (const auto i : idxA) ++fMap[keysA[i]];
-                                        for (const auto& [_, f] : fMap) invalid += f * f;
+                                        factTouched.clear();
+                                        for (const auto i : idxA) {
+                                            const std::uint32_t k = keysA[i];
+                                            if (factStamp[k] != ep) {
+                                                factStamp[k] = ep;
+                                                factVal[k] = 1;
+                                                factTouched.push_back(k);
+                                            } else {
+                                                ++factVal[k];
+                                            }
+                                        }
+                                        for (const auto k : factTouched) {
+                                            const std::size_t f = factVal[k];
+                                            invalid += f * f;
+                                        }
                                         const std::size_t ord = (szA * szA >= invalid) ? (szA * szA - invalid) : 0;
                                         return ord / 2;
                                     }
                                     if (szA <= szB) {
-                                        fMap.reserve(szA);
-                                        for (const auto i : idxA) ++fMap[keysA[i]];
+                                        for (const auto i : idxA) {
+                                            const std::uint32_t k = keysA[i];
+                                            if (factStamp[k] != ep) { factStamp[k] = ep; factVal[k] = 1; }
+                                            else ++factVal[k];
+                                        }
                                         for (const auto j : idxB) {
-                                            const auto it = fMap.find(keysB[j]);
-                                            if (it != fMap.end()) invalid += it->second;
+                                            const std::uint32_t k = keysB[j];
+                                            if (factStamp[k] == ep) invalid += factVal[k];
                                         }
                                     } else {
-                                        fMap.reserve(szB);
-                                        for (const auto j : idxB) ++fMap[keysB[j]];
+                                        for (const auto j : idxB) {
+                                            const std::uint32_t k = keysB[j];
+                                            if (factStamp[k] != ep) { factStamp[k] = ep; factVal[k] = 1; }
+                                            else ++factVal[k];
+                                        }
                                         for (const auto i : idxA) {
-                                            const auto it = fMap.find(keysA[i]);
-                                            if (it != fMap.end()) invalid += it->second;
+                                            const std::uint32_t k = keysA[i];
+                                            if (factStamp[k] == ep) invalid += factVal[k];
                                         }
                                     }
                                     return (szA * szB >= invalid) ? (szA * szB - invalid) : 0;
@@ -8358,14 +8474,18 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                         const std::size_t iB = idxB[drawIndex(idxB.size())];
                                         if (keysA[iA] != keysB[iB]) return {iA, iB};
                                     }
-                                    std::unordered_map<std::uint32_t, std::size_t> fB;
-                                    fB.reserve(idxB.size());
-                                    for (const auto j : idxB) ++fB[keysB[j]];
+                                    const std::uint32_t ep = nextFactEpoch();
+                                    for (const auto j : idxB) {
+                                        const std::uint32_t k = keysB[j];
+                                        if (factStamp[k] != ep) { factStamp[k] = ep; factVal[k] = 1; }
+                                        else ++factVal[k];
+                                    }
                                     std::size_t target = drawIndex(orderedTotal);
                                     std::size_t chosenA = idxA.front();
                                     for (const auto i : idxA) {
-                                        const auto it = fB.find(keysA[i]);
-                                        const std::size_t validB = idxB.size() - (it == fB.end() ? 0 : it->second);
+                                        const std::uint32_t k = keysA[i];
+                                        const std::size_t f = (factStamp[k] == ep) ? factVal[k] : 0;
+                                        const std::size_t validB = idxB.size() - f;
                                         if (target < validB) { chosenA = i; break; }
                                         target -= validB;
                                     }
@@ -8399,14 +8519,18 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                                                 CompartmentId& outMolComp) -> bool {
                                         outSig.clear();
                                         const ParticleId root = rawPools[ni].particles[rawIdx];
-                                        outMolComp = model.compartments.empty() ? 0 : state.compartment(root);
+                                        outMolComp = model.compartments.empty() ? 0 : state.compartmentAtSlot(root.index);
                                         outSpeciesComp = model.compartments.empty()
                                             ? 0 : complexSpeciesCompartmentLocal(root, scratchMembers);
                                         outSig.push_back(outSpeciesComp);
                                         outSig.push_back(outMolComp);
-                                        if (!rawPools[ni].site_maps.empty()) {
-                                            outSig.push_back(static_cast<std::uint32_t>(rawPools[ni].site_maps[rawIdx].size()));
-                                            for (const auto sm : rawPools[ni].site_maps[rawIdx]) outSig.push_back(sm);
+                                        if (rawPools[ni].hasFlatSiteMaps()) {
+                                            const std::size_t stride = rawPools[ni].site_map_stride;
+                                            const std::size_t off = rawIdx * stride;
+                                            outSig.push_back(static_cast<std::uint32_t>(stride));
+                                            for (std::size_t si = 0; si < stride; ++si) {
+                                                outSig.push_back(rawPools[ni].flat_site_maps[off + si]);
+                                            }
                                         } else if (rawPools[ni].single_mentioned_site != 0xFFFFu) {
                                             outSig.push_back(1u);
                                             outSig.push_back(rawPools[ni].concrete_sites[rawIdx]);

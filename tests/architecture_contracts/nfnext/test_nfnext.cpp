@@ -5,6 +5,7 @@
 #include "nfnext/cache.hpp"
 #include "nfnext/compiler.hpp"
 #include "nfnext/compiled_model.hpp"
+#include "nfnext/generic_matcher.hpp"
 #include "nfnext/generic_state.hpp"
 #include "nfnext/counter_rng.hpp"
 #include "nfnext/fenwick.hpp"
@@ -334,6 +335,53 @@ int main() {
         assert(st.boundSiteCountAtSlot(a.index) == 1 && st.boundSiteCountAtSlot(b2.index) == 1);
         st.unbind(a, 1);
         assert(st.boundSiteCountAtSlot(a.index) == 0 && st.boundSiteCountAtSlot(b2.index) == 0);
+    }
+    {
+        // GenericMatcher flat_site_maps and countIndependentInto consistency on duplicate-site molecules.
+        ModelIR m;
+        m.molecule_types.push_back(MoleculeTypeIR{
+            0, "L", {SiteSpec{"l", {}}, SiteSpec{"l", {}}}});
+        m.molecule_types.push_back(MoleculeTypeIR{
+            1, "R", {SiteSpec{"r", {}}}});
+        GenericGraphState st(m);
+        const auto l0 = st.create(0, 0);
+        const auto l1 = st.create(0, 0);
+        const auto r0 = st.create(1, 0);
+        st.bind(l1, 0, r0, 0); // l1 has one bound site, one free site
+
+        // Pattern: L(l,l) + R(r) with both l sites mentioned (triggers flat_site_maps).
+        PatternIR pat;
+        PatternIR::Node nL;
+        nL.molecule_type = 0;
+        nL.constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        nL.constraints.push_back({PatternIR::SiteConstraintKind::Free, 1, 0, {}});
+        PatternIR::Node nR;
+        nR.molecule_type = 1;
+        nR.constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        pat.nodes.push_back(nL);
+        pat.nodes.push_back(nR);
+
+        GenericMatcher matcher(m);
+        IndependentMatchCount out;
+        // Reusable-buffer call when R(r) has 0 free candidates.
+        assert(matcher.countIndependentInto(pat, st, nullptr, out));
+        assert(out.count == 0);
+
+        const auto r1 = st.create(1, 0);
+        assert(matcher.countIndependentInto(pat, st, nullptr, out));
+        // l0 matches in 2 site permutations ([0,1] and [1,0]); r1 matches 1 way => 2 matches.
+        assert(out.count == 2);
+        assert(out.pools[0].particles.size() == 2);
+        assert(out.pools[0].hasFlatSiteMaps() && out.pools[0].site_map_stride == 2);
+        assert(out.pools[0].flat_site_maps.size() == 4);
+        assert(out.pools[0].particles[0] == l0 && out.pools[0].particles[1] == l0);
+        assert(out.pools[1].particles.size() == 1 && out.pools[1].particles[0] == r1);
+        // Verify the two flat site maps are distinct permutations of {0, 1}.
+        const std::uint16_t a0 = out.pools[0].flat_site_maps[0];
+        const std::uint16_t a1 = out.pools[0].flat_site_maps[1];
+        const std::uint16_t b0 = out.pools[0].flat_site_maps[2];
+        const std::uint16_t b1 = out.pools[0].flat_site_maps[3];
+        assert(a0 != a1 && b0 != b1 && a0 != b0);
     }
     std::cout << "nfnext tests: PASS\n";
     return 0;
