@@ -655,6 +655,7 @@ def test_io_8_code_export_writers_factorial_lowering(tmp_path: Path) -> None:
     bngl = """begin model
 begin parameters
   k 0.1
+  n 4
 end parameters
 begin molecule types
   A()
@@ -670,7 +671,7 @@ begin observables
 end observables
 begin functions
   f_const() = k * factorial(3)
-  f_dyn() = 0.01 * factorial(4) * (1.0 + Aobs / 100.0)
+  f_dyn() = 0.01 * factorial(n) * (1.0 + Aobs / 100.0)
 end functions
 begin reaction rules
   A() -> B() f_const()

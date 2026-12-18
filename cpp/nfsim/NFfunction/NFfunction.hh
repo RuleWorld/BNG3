@@ -187,7 +187,7 @@ namespace NFcore {
 			string getParamName(int index) const { return paramNames[index]; }
 			bool isRuntimeInvariant() const {
 				return n_varRefs == 0 && !fileFunc && ctrType.empty() &&
-					!containsTimeExpression(funcExpression);
+					!containsTimeExpression(funcExpression) && !usesExpressionDelay;
 			}
 			string getVarRefName(int varRefIndex) const {
 				return varRefNames[varRefIndex];
@@ -218,6 +218,8 @@ namespace NFcore {
 			const vector<vector<double> >& getTFUNData() const { return data; }
 			void setUsesExpressionTime(bool val) { usesExpressionTime = val; }
 			bool getUsesExpressionTime() const { return usesExpressionTime; }
+			void setUsesExpressionDelay(bool val) { usesExpressionDelay = val; }
+			bool getUsesExpressionDelay() const { return usesExpressionDelay; }
 			bool fileFunc;
 			// AS-2021
 
@@ -252,6 +254,7 @@ namespace NFcore {
 			string counterParamName;
 			string interpolationMethod;
 			bool usesExpressionTime = false;
+			bool usesExpressionDelay = false;
 			// AS-2021
 	};
 
@@ -532,6 +535,8 @@ namespace NFcore {
 			const vector<vector<double> >& getTFUNData() const { return data; }
 			void setUsesExpressionTime(bool val) { usesExpressionTime = val; }
 			bool getUsesExpressionTime() const { return usesExpressionTime; }
+			void setUsesExpressionDelay(bool val) { usesExpressionDelay = val; }
+			bool getUsesExpressionDelay() const { return usesExpressionDelay; }
 			bool fileFunc;
 				// AS-2021
 
@@ -608,6 +613,7 @@ namespace NFcore {
 				int counterRefLfIndex = -1;
 				double counterLocalValue = 0.0;
 				bool usesExpressionTime = false;
+				bool usesExpressionDelay = false;
 				// AS-2021
 		};
 

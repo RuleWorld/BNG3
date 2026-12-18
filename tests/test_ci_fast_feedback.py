@@ -17,6 +17,23 @@ PR_WORKFLOWS = (
     "sbml-conformance.yml",
     "codeql.yml",
     "autofix.yml",
+    "issue-acceptance.yml",
+    "sbml-source-coordinates.yml",
+    "wasm-smoke.yml",
+    "analysis-oracle-parity.yml",
+    "regenerate-bng2-ensembles.yml",
+)
+DRAFT_GATED_WORKFLOWS = (
+    "ci.yml",
+    "parity.yml",
+    "formal.yml",
+    "sbml-conformance.yml",
+    "codeql.yml",
+    "issue-acceptance.yml",
+    "sbml-source-coordinates.yml",
+    "wasm-smoke.yml",
+    "analysis-oracle-parity.yml",
+    "regenerate-bng2-ensembles.yml",
 )
 GROUP = "${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}"
 PR_ONLY = "${{ github.event_name == 'pull_request' }}"
@@ -58,6 +75,30 @@ def test_only_superseded_pr_runs_are_cancelled(name):
     # scheduled and main evidence, even two dispatches of the same exact SHA.
     assert policy["group"] == GROUP
     assert policy["cancel-in-progress"] == PR_ONLY
+
+
+@pytest.mark.parametrize("name", PR_WORKFLOWS)
+def test_pr_workflows_only_target_main_branch(name):
+    doc = parse_workflow(REPO / ".github/workflows" / name)
+    triggers = doc.get("on", doc.get(True))
+    assert triggers["pull_request"]["branches"] == ["main"]
+    if "push" in triggers:
+        assert triggers["push"].get("branches", ["main"]) == ["main"]
+
+
+@pytest.mark.parametrize("name", DRAFT_GATED_WORKFLOWS)
+def test_heavy_pr_workflows_skip_drafts_and_run_on_ready_for_review(name):
+    doc = parse_workflow(REPO / ".github/workflows" / name)
+    triggers = doc.get("on", doc.get(True))
+    assert "ready_for_review" in triggers["pull_request"].get("types", [])
+    draft_guarded = [
+        job_id
+        for job_id, job in doc["jobs"].items()
+        if "!github.event.pull_request.draft" in str(job.get("if", ""))
+    ]
+    assert (
+        draft_guarded
+    ), f"{name} must gate heavy jobs on !github.event.pull_request.draft"
 
 
 @pytest.mark.parametrize("path", workflow_files(), ids=lambda p: p.name)

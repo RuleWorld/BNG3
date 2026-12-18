@@ -4,6 +4,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "CompiledRule.hpp"
@@ -184,6 +185,7 @@ struct CompiledObservable {
     // source strings. `patterns` is retained as a compatibility projection.
     std::vector<CompiledObservablePattern> terms;
     std::vector<Pattern> patterns;
+    std::optional<std::vector<std::pair<std::size_t, double>>> indexedSpeciesWeights;
 };
 
 struct CompiledSeed {

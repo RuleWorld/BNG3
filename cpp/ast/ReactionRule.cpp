@@ -211,7 +211,7 @@ struct FlattenedMoleculeRef {
 using BondPair = std::pair<ReactionRule::ComponentRef, ReactionRule::ComponentRef>;
 
 bool isBondNode(const BNGcore::Node& node) {
-    return node.get_type().get_type_name() == BNGcore::BOND_NODE_TYPE.get_type_name();
+    return node.get_type().is_bond_type();
 }
 
 bool isComponentNode(const BNGcore::Node& node) {
@@ -522,82 +522,148 @@ std::unordered_map<BNGcore::Node*, BNGcore::Node*> cloneProductMolecule(
 std::unordered_map<BNGcore::Node*, BNGcore::Node*> cloneGraphIntoTarget(
     const BNGcore::PatternGraph& source,
     BNGcore::PatternGraph& target) {
+    const std::size_t n = source.size();
     std::unordered_map<BNGcore::Node*, BNGcore::Node*> clones;
+    clones.reserve(n);
+    std::vector<BNGcore::Node*> clonedNodes;
+    clonedNodes.reserve(n);
     for (auto nodeIter = source.begin(); nodeIter != source.end(); ++nodeIter) {
         auto* clone = (*nodeIter)->clone();
         target.add_node(clone);
-        clones[*nodeIter] = clone;
+        clones.emplace(*nodeIter, clone);
+        clonedNodes.push_back(clone);
     }
-    for (auto nodeIter = source.begin(); nodeIter != source.end(); ++nodeIter) {
+    std::size_t idx = 0;
+    for (auto nodeIter = source.begin(); nodeIter != source.end(); ++nodeIter, ++idx) {
+        auto* srcClone = clonedNodes[idx];
         for (auto edge = (*nodeIter)->edges_out_begin(); edge != (*nodeIter)->edges_out_end(); ++edge) {
-            const auto srcFound = clones.find(*nodeIter);
             const auto dstFound = clones.find(*edge);
-            if (srcFound != clones.end() && dstFound != clones.end()) {
-                target.add_edge(srcFound->second, dstFound->second);
+            if (dstFound != clones.end()) {
+                target.add_edge(srcClone, dstFound->second);
             }
         }
     }
     return clones;
 }
 
-std::vector<SpeciesGraph> splitIntoSpeciesGraphsWithNodeMap(
+std::vector<SpeciesGraph> splitIntoSpeciesGraphsImpl(
     const BNGcore::PatternGraph& graph,
-    std::unordered_map<BNGcore::Node*, std::size_t>& nodeToComponentIndex) {
+    std::unordered_map<BNGcore::Node*, std::size_t>* nodeToComponentIndex) {
     std::vector<SpeciesGraph> products;
-    nodeToComponentIndex.clear();
-    std::set<BNGcore::Node*> visited;
+    if (nodeToComponentIndex != nullptr) {
+        nodeToComponentIndex->clear();
+    }
+    const std::size_t n = graph.size();
+    if (n == 0) {
+        return products;
+    }
 
+    std::vector<BNGcore::Node*> nodes;
+    std::vector<int> savedIndices;
+    nodes.reserve(n);
+    savedIndices.reserve(n);
     for (auto nodeIter = graph.begin(); nodeIter != graph.end(); ++nodeIter) {
-        if (visited.find(*nodeIter) != visited.end()) {
+        BNGcore::Node* node = *nodeIter;
+        savedIndices.push_back(node->get_index());
+        node->set_index(static_cast<int>(nodes.size()));
+        nodes.push_back(node);
+    }
+
+    if (nodeToComponentIndex != nullptr) {
+        nodeToComponentIndex->reserve(n);
+    }
+
+    const auto denseIndexOf = [&](const BNGcore::Node* node) -> int {
+        const int idx = node->get_index();
+        if (idx >= 0 && static_cast<std::size_t>(idx) < n && nodes[static_cast<std::size_t>(idx)] == node) {
+            return idx;
+        }
+        return -1;
+    };
+
+    std::vector<unsigned char> visited(n, 0);
+    std::vector<BNGcore::Node*> clones(n, nullptr);
+    std::vector<BNGcore::Node*> stack;
+    std::vector<BNGcore::Node*> component;
+    stack.reserve(n);
+    component.reserve(n);
+
+    for (std::size_t rootIdx = 0; rootIdx < n; ++rootIdx) {
+        if (visited[rootIdx]) {
             continue;
         }
 
         const std::size_t compIndex = products.size();
-        std::vector<BNGcore::Node*> stack {*nodeIter};
-        std::vector<BNGcore::Node*> component;
+        stack.clear();
+        component.clear();
+        stack.push_back(nodes[rootIdx]);
         while (!stack.empty()) {
             BNGcore::Node* node = stack.back();
             stack.pop_back();
-            if (!visited.insert(node).second) {
+            const int idx = denseIndexOf(node);
+            if (idx < 0 || visited[static_cast<std::size_t>(idx)]) {
                 continue;
             }
+            visited[static_cast<std::size_t>(idx)] = 1;
             component.push_back(node);
-            nodeToComponentIndex[node] = compIndex;
+            if (nodeToComponentIndex != nullptr) {
+                nodeToComponentIndex->emplace(node, compIndex);
+            }
             for (auto edge = node->edges_in_begin(); edge != node->edges_in_end(); ++edge) {
-                if (visited.find(*edge) == visited.end()) {
+                const int eIdx = denseIndexOf(*edge);
+                if (eIdx >= 0 && !visited[static_cast<std::size_t>(eIdx)]) {
                     stack.push_back(*edge);
                 }
             }
             for (auto edge = node->edges_out_begin(); edge != node->edges_out_end(); ++edge) {
-                if (visited.find(*edge) == visited.end()) {
+                const int eIdx = denseIndexOf(*edge);
+                if (eIdx >= 0 && !visited[static_cast<std::size_t>(eIdx)]) {
                     stack.push_back(*edge);
                 }
             }
         }
 
         BNGcore::PatternGraph componentGraph;
-        std::unordered_map<BNGcore::Node*, BNGcore::Node*> clones;
         for (auto* node : component) {
+            const auto idx = static_cast<std::size_t>(node->get_index());
             auto* clone = node->clone();
+            clone->set_index(savedIndices[idx]);
             componentGraph.add_node(clone);
-            clones[node] = clone;
+            clones[idx] = clone;
         }
         for (auto* node : component) {
+            auto* srcClone = clones[static_cast<std::size_t>(node->get_index())];
             for (auto edge = node->edges_out_begin(); edge != node->edges_out_end(); ++edge) {
-                if (clones.find(*edge) != clones.end()) {
-                    componentGraph.add_edge(clones[node], clones[*edge]);
+                const int eIdx = denseIndexOf(*edge);
+                if (eIdx >= 0) {
+                    auto* dstClone = clones[static_cast<std::size_t>(eIdx)];
+                    if (dstClone != nullptr) {
+                        componentGraph.add_edge(srcClone, dstClone);
+                    }
                 }
             }
         }
-        products.emplace_back(componentGraph);
+        for (auto* node : component) {
+            clones[static_cast<std::size_t>(node->get_index())] = nullptr;
+        }
+        products.emplace_back(std::move(componentGraph));
+    }
+
+    for (std::size_t i = 0; i < n; ++i) {
+        nodes[i]->set_index(savedIndices[i]);
     }
 
     return products;
 }
 
+std::vector<SpeciesGraph> splitIntoSpeciesGraphsWithNodeMap(
+    const BNGcore::PatternGraph& graph,
+    std::unordered_map<BNGcore::Node*, std::size_t>& nodeToComponentIndex) {
+    return splitIntoSpeciesGraphsImpl(graph, &nodeToComponentIndex);
+}
+
 std::vector<SpeciesGraph> splitIntoSpeciesGraphs(const BNGcore::PatternGraph& graph) {
-    std::unordered_map<BNGcore::Node*, std::size_t> unusedNodeMap;
-    return splitIntoSpeciesGraphsWithNodeMap(graph, unusedNodeMap);
+    return splitIntoSpeciesGraphsImpl(graph, nullptr);
 }
 
 void safeDeleteNode(BNGcore::PatternGraph& graph, BNGcore::Node* node,
@@ -2970,30 +3036,67 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
     std::unordered_set<std::string> seen;
     const bool debug = std::getenv("BNG_DEBUG_EMBEDDINGS") != nullptr;
 
-    // Build set of species already in cache to avoid re-searching them
-    std::unordered_set<std::size_t> alreadySearchedSpecies;
+    // Build flat bitset of species already in cache to avoid re-searching them
+    std::vector<unsigned char> alreadySearched(speciesList.size(), 0);
     if (patternIndex < execution.patternMatches.size()) {
         for (const auto& existing : execution.patternMatches[patternIndex]) {
-            alreadySearchedSpecies.insert(existing.speciesIndex);
+            if (existing.speciesIndex < alreadySearched.size()) {
+                alreadySearched[existing.speciesIndex] = 1;
+            }
         }
     }
 
-    // Pre-compute pattern molecule type requirements for fast pre-filtering
-    std::unordered_map<std::string, std::size_t> patternMoleculeTypes;
+    // Pre-compute lightweight structural requirements of the reactant pattern
+    // for a single-pass O(|target|) pre-filter before constructing UllmannSGIso.
+    struct MolReq {
+        const BNGcore::NodeType* type;
+        std::size_t needed;
+    };
+    std::vector<MolReq> patternMoleculeReqs;
+    std::vector<const BNGcore::Node*> requiredStatefulComps;
+    std::size_t requiredExplicitBoundBonds = 0;
+    bool needsAnyBoundBond = false;
     for (auto nodeIter = pattern.begin(); nodeIter != pattern.end(); ++nodeIter) {
-        if (isMoleculeNode(**nodeIter)) {
-            patternMoleculeTypes[(*nodeIter)->get_type().get_type_name()]++;
+        const BNGcore::Node* pNode = *nodeIter;
+        if (isBondNode(*pNode)) {
+            if (!pNode->get_state().is_wildcard() && pNode->get_state() == BNGcore::BOUND_STATE) {
+                needsAnyBoundBond = true;
+                if (pNode->in_degree() >= 2) {
+                    ++requiredExplicitBoundBonds;
+                }
+            }
+        } else if (isMoleculeNode(*pNode)) {
+            const BNGcore::NodeType* mt = &pNode->get_type();
+            bool found = false;
+            for (auto& req : patternMoleculeReqs) {
+                if (req.type == mt || *req.type == *mt) {
+                    ++req.needed;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                patternMoleculeReqs.push_back({mt, 1});
+            }
+        } else {
+            // Component node with a concrete (non-wildcard) state label
+            if (!pNode->get_state().is_wildcard() && !pNode->get_state().get_BNG2_string().empty()) {
+                requiredStatefulComps.push_back(pNode);
+            }
         }
     }
 
     std::vector<std::size_t> sortedCandidates(candidateSpecies.begin(), candidateSpecies.end());
     std::sort(sortedCandidates.begin(), sortedCandidates.end());
 
+    std::vector<std::size_t> molCounts(patternMoleculeReqs.size(), 0);
+    std::vector<unsigned char> compMatched(requiredStatefulComps.size(), 0);
+
     for (std::size_t speciesIndex : sortedCandidates) {
         if (speciesIndex >= speciesList.size()) continue;
 
         // Skip species that have already been searched in previous iterations
-        if (alreadySearchedSpecies.count(speciesIndex) > 0) {
+        if (alreadySearched[speciesIndex]) {
             continue;
         }
         // Apply include/exclude reactant filters
@@ -3016,25 +3119,54 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
             }
         }
 
-        // Quick molecule composition pre-filter: skip species that don't contain
-        // enough molecules of the required types (avoids expensive Ullmann call)
+        // Single-pass structural pre-filter: check required molecule counts,
+        // bound-bond counts, and concrete component states before constructing UllmannSGIso.
         const auto& targetGraph = speciesList.get(speciesIndex).getSpeciesGraph().getGraph();
-        if (!patternMoleculeTypes.empty() && !targetGraph.empty()) {
-            bool compatible = true;
-            for (const auto& [molType, needed] : patternMoleculeTypes) {
-                std::size_t count = 0;
-                for (auto tIter = targetGraph.begin(); tIter != targetGraph.end(); ++tIter) {
-                    if (isMoleculeNode(**tIter) && (*tIter)->get_type().get_type_name() == molType) {
-                        count++;
-                        if (count >= needed) break;
+        if (!targetGraph.empty() &&
+            (!patternMoleculeReqs.empty() || needsAnyBoundBond || !requiredStatefulComps.empty())) {
+            std::fill(molCounts.begin(), molCounts.end(), 0);
+            std::fill(compMatched.begin(), compMatched.end(), 0);
+            std::size_t targetBoundBonds = 0;
+            std::size_t compsRemaining = requiredStatefulComps.size();
+            for (auto tIter = targetGraph.begin(); tIter != targetGraph.end(); ++tIter) {
+                const BNGcore::Node* tNode = *tIter;
+                if (isBondNode(*tNode)) {
+                    if (needsAnyBoundBond && tNode->get_state() == BNGcore::BOUND_STATE) {
+                        ++targetBoundBonds;
+                    }
+                } else if (tNode->in_degree() == 0) {
+                    const BNGcore::NodeType* tt = &tNode->get_type();
+                    for (std::size_t m = 0; m < patternMoleculeReqs.size(); ++m) {
+                        if (molCounts[m] < patternMoleculeReqs[m].needed &&
+                            (patternMoleculeReqs[m].type == tt || *patternMoleculeReqs[m].type == *tt)) {
+                            ++molCounts[m];
+                            break;
+                        }
+                    }
+                } else if (compsRemaining > 0) {
+                    const BNGcore::NodeType* tt = &tNode->get_type();
+                    for (std::size_t c = 0; c < requiredStatefulComps.size(); ++c) {
+                        if (compMatched[c]) continue;
+                        const BNGcore::Node* pc = requiredStatefulComps[c];
+                        if ((&pc->get_type() == tt || pc->get_type() == *tt) &&
+                            pc->get_state() == tNode->get_state()) {
+                            compMatched[c] = 1;
+                            --compsRemaining;
+                        }
                     }
                 }
-                if (count < needed) {
-                    compatible = false;
+            }
+            if (compsRemaining > 0) continue;
+            if (needsAnyBoundBond && targetBoundBonds == 0) continue;
+            if (targetBoundBonds < requiredExplicitBoundBonds) continue;
+            bool molsOk = true;
+            for (std::size_t m = 0; m < patternMoleculeReqs.size(); ++m) {
+                if (molCounts[m] < patternMoleculeReqs[m].needed) {
+                    molsOk = false;
                     break;
                 }
             }
-            if (!compatible) continue;
+            if (!molsOk) continue;
         }
 
         BNGcore::UllmannSGIso matcher(pattern, targetGraph);

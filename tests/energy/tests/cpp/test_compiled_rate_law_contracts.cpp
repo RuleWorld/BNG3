@@ -46,8 +46,25 @@ TEST_CASE("unknown top-level function remains generic expression") {
 }
 
 TEST_CASE("SBML factorial lowers as a typed builtin") {
-    const auto expression = bng::parser::parseExpression("factorial(5)");
-    const bng::compile::SymbolTable symbols;
+    // Constant argument folds to a literal via partialEvaluate now that
+    // factorial is registered in the shared builtins table.
+    const auto constExpr = bng::parser::parseExpression("factorial(5)");
+    const bng::compile::SymbolTable emptySymbols;
+    const auto constRate = bng::compile::CompiledRateLaw::compile(constExpr, emptySymbols);
+    REQUIRE(constRate.diagnostics().empty());
+    CHECK(constRate.resolvedExpression().kind ==
+          bng::compile::ResolvedExpressionKind::Number);
+    CHECK(constRate.resolvedExpression().numberValue == Catch::Approx(120.0));
+
+    // Symbolic argument lowers as a typed BuiltinCall::Factorial.
+    auto model = bng::parser::parseModel(R"BNG(
+begin parameters
+  n 5
+end parameters
+)BNG");
+    REQUIRE(model != nullptr);
+    const auto symbols = bng::compile::SymbolTable::fromModel(*model);
+    const auto expression = bng::parser::parseExpression("factorial(n)");
     const auto rate = bng::compile::CompiledRateLaw::compile(expression, symbols);
     REQUIRE(rate.diagnostics().empty());
     CHECK(rate.resolvedExpression().kind ==

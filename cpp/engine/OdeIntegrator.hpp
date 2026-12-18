@@ -134,11 +134,17 @@ public:
     // very large converted rate constants numerically well-conditioned.
     void cvodeDerivs(double t, const double* y, double* dydt) const;
     bool canUseAnalyticalMassActionJacobian() const noexcept;
-    bool canUseSparseIluPreconditioner() const noexcept;
+    bool canUseAnalyticalOdeJacobian() const;
+    bool canUseAnalyticalIdaJacobian() const;
+    bool canUseSparseIluPreconditioner() const;
     void cvodeDenseJacobian(double t, const double* yScaled,
                             double* jacColMajor) const;
     void cvodeJacTimesVec(const double* vScaled, double* jvScaled,
                           double t, const double* yScaled) const;
+    void idaDenseJacobian(double t, double cj, const double* yScaled,
+                          double* jacColMajor) const;
+    void idaJacTimesVec(const double* vScaled, double* jvScaled,
+                        double t, double cj, const double* yScaled) const;
     void cvodePrepareIluPreconditioner() const;
     bool cvodeSetupIluPreconditioner(double t, const double* yScaled,
                                      bool jok, double gamma) const;
@@ -333,6 +339,91 @@ private:
     mutable std::vector<double> cvodePhysicalDerivatives_;
     mutable std::vector<double> cvodePhysicalVec_;
     std::uint64_t reactionCompileGeneration_ = 0;
+    std::uint64_t algebraicRuleGeneration_ = 0;
+
+    // Compiled straight-line expression tape for exact forward-mode (JacTimes)
+    // and reverse-mode (dense/sparse Jacobian & IDA Jacobian) differentiation
+    // of smooth functional rate laws and DAE algebraic residuals.
+    struct DiffNode {
+        enum class Op : std::uint8_t {
+            Const,
+            Clock,
+            Parameter,
+            Observable,
+            Species,
+            Neg,
+            Add,
+            Sub,
+            Mul,
+            Div,
+            Pow,
+            Exp,
+            Ln,
+            Log10,
+            Log2,
+            Sqrt,
+            Sin,
+            Cos,
+            Tan,
+            Asin,
+            Acos,
+            Atan,
+            Sinh,
+            Cosh,
+            Tanh,
+            Asinh,
+            Acosh,
+            Atanh,
+            Sat,
+            MM4,
+            Hill,
+        };
+        Op op = Op::Const;
+        bool dependsOnState = false;
+        double constVal = 0.0;
+        std::size_t a = 0;
+        std::size_t b = 0;
+        std::size_t c = 0;
+        std::size_t d = 0;
+    };
+    struct CompiledDiffExpr {
+        std::vector<DiffNode> nodes;
+        std::vector<std::string> paramNames;
+        std::vector<std::size_t> obsDeps;
+        std::vector<std::size_t> speciesDeps;
+        bool dependsOnState = false;
+    };
+    struct AnalyticalDiffCache {
+        std::uint64_t odeGeneration = 0;
+        bool odeAnalyzed = false;
+        bool odeSupported = false;
+        std::vector<CompiledDiffExpr> functionalExprs;
+        std::uint64_t algebraicGeneration = 0;
+        bool idaAnalyzed = false;
+        bool idaSupported = false;
+        std::vector<CompiledDiffExpr> algebraicExprs;
+        mutable std::vector<double> nodeVals;
+        mutable std::vector<double> nodeDots;
+        mutable std::vector<double> nodeAdjs;
+        mutable std::vector<double> obsPartials;
+        mutable std::vector<double> speciesPartials;
+        mutable std::vector<double> groupDots;
+    };
+    mutable AnalyticalDiffCache diffCache_;
+    bool compileDiffExpression(const ast::Expression& expr,
+                               CompiledDiffExpr& out) const;
+    bool ensureAnalyticalOdeDiffCache() const;
+    bool ensureAnalyticalIdaDiffCache() const;
+    std::pair<double, double> evalDiffExprDual(
+        const CompiledDiffExpr& expr, double t,
+        const double* yPhys, const double* vPhys,
+        const std::vector<double>& groupVals,
+        const std::vector<double>& groupDots) const;
+    double evalDiffExprReverse(
+        const CompiledDiffExpr& expr, double t,
+        const double* yPhys, const std::vector<double>& groupVals,
+        std::vector<double>& obsPartials,
+        std::vector<double>& speciesPartials) const;
 
     // CSR sparsity pattern + ILU(0) preconditioner state for CVODE SPGMR.
     struct SparseIluPreconditioner {

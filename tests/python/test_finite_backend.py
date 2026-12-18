@@ -164,11 +164,14 @@ def test_nf_never_routes_through_bngsim():
     path = _tmp_bngl(SIMPLE_BNGL)
     try:
         m = bionetgen.load(path)
-        # NFSim path is independent; backend=bngsim must be rejected
-        with pytest.raises(ValueError, match="not valid for method='nf'"):
-            m.simulate(method="nf", backend="bngsim")
-        # native and auto should remain NFsim
-        # We don't actually run NFsim here (requires full model), just check the route exists
+        # Non-BNGsim network-free methods (e.g. nfnext) must still reject backend=bngsim.
+        with pytest.raises(ValueError, match="not valid for method='nfnext'"):
+            m.simulate(method="nfnext", backend="bngsim")
+        # method='nf' with backend='bngsim' routes to BNGsim's bundled NFsimSession
+        # when the optional bngsim package is installed, and fails closed otherwise.
+        if not bionetgen.bngsim_available():
+            with pytest.raises(RuntimeError, match="bngsim"):
+                m.simulate(method="nf", backend="bngsim")
     finally:
         os.unlink(path)
 

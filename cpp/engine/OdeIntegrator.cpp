@@ -35,6 +35,7 @@
 #include "BNGLexer.h"
 #include "BNGParser.h"
 #include "antlr4-runtime.h"
+#include "ast/ExpressionBuiltins.hpp"
 #include "ast/Function.hpp"
 #include "ast/ReactionRule.hpp"
 #include "DelayedSemanticsGuard.hpp"
@@ -1022,6 +1023,7 @@ void OdeIntegrator::setAlgebraicRules(
     algebraicSpeciesIndices_.clear();
     algebraicResiduals_.clear();
     algebraicRulesDependOnTime_ = false;
+    ++algebraicRuleGeneration_;
     std::unordered_set<std::size_t> assigned;
     for (const auto& [observableName, residualText] : rules) {
         const auto observable = observableIndex_.find(observableName);
@@ -1074,8 +1076,9 @@ int OdeIntegrator::idaResidual(double time, const double* scaledState,
         for (std::size_t i = 0; i < algebraicSpeciesIndices_.size(); ++i) {
             algebraic[algebraicSpeciesIndices_[i]] = true;
         }
+        const bool hasScale = (cvodeStateScale_.size() == nSpecies_);
         for (std::size_t i = 0; i < nSpecies_; ++i) {
-            physicalState[i] = scaledState[i] * cvodeStateScale_[i];
+            physicalState[i] = hasScale ? (scaledState[i] * cvodeStateScale_[i]) : scaledState[i];
             residual[i] = algebraic[i]
                 ? scaledDerivative[i]
                 : scaledDerivative[i] - scaledRhs[i];
@@ -5336,28 +5339,1019 @@ bool OdeIntegrator::canUseAnalyticalMassActionJacobian() const noexcept {
            delayedRxnIndices_.empty() && algebraicResiduals_.empty();
 }
 
-bool OdeIntegrator::canUseSparseIluPreconditioner() const noexcept {
-    // ILU(0) left preconditioning only accelerates GMRES; when functional rates
-    // are present, CVODE retains its exact directional finite-difference Jv
-    // product so the Newton system remains exact while ILU(0) preconditions the
-    // dominant mass-action and instantaneous functional-rate terms.
-    // Skip when any functional reaction is an absolute-flux (e.g., arbitrary
-    // SBML kinetic law or rateRule) channel, because its state dependence lies
-    // inside the nonlinear expression rather than mass-action reactant slots.
+namespace {
+
+std::string toLowerAsciiCopy(const std::string& input) {
+    std::string out = input;
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+void evalSatWithPartials(double vmax, double km, double s,
+                         double& val, double& dVmax, double& dKm, double& dS) {
+    val = ast::builtins::evaluateSaturation(vmax, km, s);
+    dVmax = 0.0;
+    dKm = 0.0;
+    dS = 0.0;
+    if (!std::isfinite(val)) return;
+    if (km >= 0.0 && s <= 0.0) return;
+    const double scale = std::max(std::abs(km), std::abs(s));
+    if (scale == 0.0) return;
+    const double kHat = km / scale;
+    const double sHat = s / scale;
+    const double denomHat = kHat + sHat;
+    if (denomHat == 0.0) return;
+    const double denomSq = denomHat * denomHat;
+    dVmax = sHat / denomHat;
+    dKm = -(vmax / scale) * (sHat / denomSq);
+    dS = (vmax / scale) * (kHat / denomSq);
+}
+
+void evalMM4WithPartials(double kcat, double km, double st, double et,
+                         double& val, double& dKcat, double& dKm,
+                         double& dSt, double& dEt) {
+    val = ast::builtins::evaluateMichaelisMenten4(kcat, km, st, et);
+    dKcat = 0.0;
+    dKm = 0.0;
+    dSt = 0.0;
+    dEt = 0.0;
+    if (!std::isfinite(val)) return;
+    if (st <= 0.0 || et <= 0.0) return;
+    if (km == 0.0) {
+        const double mn = std::min(st, et);
+        dKcat = mn;
+        dSt = (st < et) ? kcat : 0.0;
+        dEt = (et < st) ? kcat : 0.0;
+        return;
+    }
+    if (km > 0.0) {
+        const double c = ast::builtins::evaluateMichaelisMenten4(1.0, km, st, et);
+        const double m = std::max({km, st, et});
+        if (m == 0.0) return;
+        const double kHat = km / m;
+        const double sHat = st / m;
+        const double eHat = et / m;
+        const double bHat = sHat - kHat - eHat;
+        const double disc = bHat * bHat + 4.0 * sHat * kHat;
+        const double d = m * ((disc > 0.0) ? std::sqrt(disc) : 0.0);
+        dKcat = c;
+        if (d > 0.0) {
+            dKm = -kcat * (c / d);
+            dSt = kcat * ((et - c) / d);
+            dEt = kcat * ((st - c) / d);
+        }
+    }
+}
+
+void evalHillWithPartials(double vmax, double kh, double n, double s,
+                          double& val, double& dVmax, double& dKh,
+                          double& dN, double& dS) {
+    val = ast::builtins::evaluateHillRate(vmax, kh, n, s);
+    dVmax = 0.0;
+    dKh = 0.0;
+    dN = 0.0;
+    dS = 0.0;
+    if (!std::isfinite(val) || s <= 0.0) return;
+    if (kh == 0.0) {
+        if (n > 0.0) dVmax = 1.0;
+        else if (n == 0.0) dVmax = 0.5;
+        return;
+    }
+    if (kh > 0.0) {
+        if (n == 0.0) {
+            dVmax = 0.5;
+            dN = 0.25 * vmax * (std::log(s) - std::log(kh));
+            return;
+        }
+        const double logDiff = std::log(s) - std::log(kh);
+        const double logRatio = n * logDiff;
+        double sigma = 0.0;
+        double oneMinusSigma = 0.0;
+        if (logRatio >= 0.0) {
+            const double e = std::exp(-logRatio);
+            sigma = 1.0 / (1.0 + e);
+            oneMinusSigma = e / (1.0 + e);
+        } else {
+            const double e = std::exp(logRatio);
+            sigma = e / (1.0 + e);
+            oneMinusSigma = 1.0 / (1.0 + e);
+        }
+        const double w = vmax * sigma * oneMinusSigma;
+        dVmax = sigma;
+        dS = w * (n / s);
+        dKh = -w * (n / kh);
+        dN = w * logDiff;
+    }
+}
+
+} // namespace
+
+bool OdeIntegrator::compileDiffExpression(const ast::Expression& expr,
+                                          CompiledDiffExpr& out) const {
+    out = CompiledDiffExpr{};
+    ast::Expression expanded;
+    try {
+        expanded = functionEvaluator_.expandFunctions(expr);
+    } catch (...) {
+        return false;
+    }
+
+    std::unordered_map<std::string, std::size_t> paramSlot;
+    std::unordered_map<std::size_t, std::size_t> obsSlot;
+    std::unordered_map<std::size_t, std::size_t> spSlot;
+
+    const auto addNode = [&](DiffNode node) -> std::size_t {
+        const std::size_t idx = out.nodes.size();
+        out.nodes.push_back(std::move(node));
+        return idx;
+    };
+
+    const auto getParamSlot = [&](const std::string& name) -> std::size_t {
+        const auto it = paramSlot.find(name);
+        if (it != paramSlot.end()) return it->second;
+        const std::size_t slot = out.paramNames.size();
+        out.paramNames.push_back(name);
+        paramSlot.emplace(name, slot);
+        return slot;
+    };
+    const auto getObsSlot = [&](std::size_t globalObsIdx) -> std::size_t {
+        const auto it = obsSlot.find(globalObsIdx);
+        if (it != obsSlot.end()) return it->second;
+        const std::size_t slot = out.obsDeps.size();
+        out.obsDeps.push_back(globalObsIdx);
+        obsSlot.emplace(globalObsIdx, slot);
+        return slot;
+    };
+    const auto getSpeciesSlot = [&](std::size_t globalSpIdx) -> std::size_t {
+        const auto it = spSlot.find(globalSpIdx);
+        if (it != spSlot.end()) return it->second;
+        const std::size_t slot = out.speciesDeps.size();
+        out.speciesDeps.push_back(globalSpIdx);
+        spSlot.emplace(globalSpIdx, slot);
+        return slot;
+    };
+
+    std::function<std::optional<std::size_t>(const ast::Expression&, int)> lower;
+    lower = [&](const ast::Expression& e, int depth) -> std::optional<std::size_t> {
+        if (depth > 256) return std::nullopt;
+        switch (e.kind()) {
+            case ast::ExpressionKind::Number: {
+                DiffNode n;
+                n.op = DiffNode::Op::Const;
+                n.constVal = e.numberValue();
+                return addNode(n);
+            }
+            case ast::ExpressionKind::Identifier: {
+                const std::string& name = e.name();
+                if (isClockSymbol(name)) {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Clock;
+                    return addNode(n);
+                }
+                if (name.rfind("__tfun_", 0) == 0 ||
+                    name.rfind("__hill_active_", 0) == 0) {
+                    return std::nullopt;
+                }
+                if (name.rfind("__substrate_", 0) == 0) {
+                    const std::string rest = name.substr(12);
+                    const std::size_t marker = rest.find("_off");
+                    const std::string indexText =
+                        (marker == std::string::npos) ? rest : rest.substr(0, marker);
+                    std::size_t idx = 0;
+                    try {
+                        idx = static_cast<std::size_t>(std::stoul(indexText));
+                    } catch (...) {
+                        return std::nullopt;
+                    }
+                    if (idx >= nSpecies_) return std::nullopt;
+                    DiffNode n;
+                    n.op = DiffNode::Op::Species;
+                    n.dependsOnState = true;
+                    n.a = getSpeciesSlot(idx);
+                    return addNode(n);
+                }
+                const auto obsIt = observableIndex_.find(name);
+                if (obsIt != observableIndex_.end()) {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Observable;
+                    n.dependsOnState = true;
+                    n.a = getObsSlot(obsIt->second);
+                    return addNode(n);
+                }
+                if (name.rfind(kCompartmentVolumePrefix, 0) == 0) {
+                    const std::string compName =
+                        name.substr(std::strlen(kCompartmentVolumePrefix));
+                    for (const auto& comp : model_.getCompartments()) {
+                        if (comp.getName() == compName) {
+                            if (comp.getVolumeExpression().has_value()) {
+                                ast::Expression volExpanded;
+                                try {
+                                    volExpanded = functionEvaluator_.expandFunctions(
+                                        *comp.getVolumeExpression());
+                                } catch (...) {
+                                    return std::nullopt;
+                                }
+                                return lower(volExpanded, depth + 1);
+                            }
+                            DiffNode n;
+                            n.op = DiffNode::Op::Const;
+                            n.constVal = comp.getVolume();
+                            return addNode(n);
+                        }
+                    }
+                    return std::nullopt;
+                }
+                if (model_.getParameters().contains(name) ||
+                    eventDependentParameterNames_.find(name) !=
+                        eventDependentParameterNames_.end()) {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Parameter;
+                    n.a = getParamSlot(name);
+                    return addNode(n);
+                }
+                if (name == "pi" || name == "PI") {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Const;
+                    n.constVal = 3.14159265358979323846;
+                    return addNode(n);
+                }
+                if (name == "e" || name == "E") {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Const;
+                    n.constVal = 2.71828182845904523536;
+                    return addNode(n);
+                }
+                return std::nullopt;
+            }
+            case ast::ExpressionKind::ObservableRef: {
+                if (!e.args().empty()) return std::nullopt;
+                const auto obsIt = observableIndex_.find(e.name());
+                if (obsIt == observableIndex_.end()) return std::nullopt;
+                DiffNode n;
+                n.op = DiffNode::Op::Observable;
+                n.dependsOnState = true;
+                n.a = getObsSlot(obsIt->second);
+                return addNode(n);
+            }
+            case ast::ExpressionKind::Unary: {
+                if (e.args().size() != 1) return std::nullopt;
+                const auto child = lower(e.args()[0], depth + 1);
+                if (!child.has_value()) return std::nullopt;
+                if (e.name() == "+") return *child;
+                if (e.name() == "-") {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Neg;
+                    n.a = *child;
+                    n.dependsOnState = out.nodes[*child].dependsOnState;
+                    return addNode(n);
+                }
+                return std::nullopt;
+            }
+            case ast::ExpressionKind::Binary: {
+                if (e.args().size() != 2) return std::nullopt;
+                const auto lhs = lower(e.args()[0], depth + 1);
+                const auto rhs = lower(e.args()[1], depth + 1);
+                if (!lhs.has_value() || !rhs.has_value()) return std::nullopt;
+                DiffNode n;
+                n.a = *lhs;
+                n.b = *rhs;
+                n.dependsOnState =
+                    out.nodes[*lhs].dependsOnState || out.nodes[*rhs].dependsOnState;
+                if (e.name() == "+") n.op = DiffNode::Op::Add;
+                else if (e.name() == "-") n.op = DiffNode::Op::Sub;
+                else if (e.name() == "*") n.op = DiffNode::Op::Mul;
+                else if (e.name() == "/") n.op = DiffNode::Op::Div;
+                else if (e.name() == "^" || e.name() == "**") n.op = DiffNode::Op::Pow;
+                else return std::nullopt;
+                return addNode(n);
+            }
+            case ast::ExpressionKind::Function: {
+                const std::string fn = toLowerAsciiCopy(e.name());
+                const auto& args = e.args();
+                if ((fn == "time" || (fn == "t" && isClockSymbol("t"))) &&
+                    args.empty()) {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Clock;
+                    return addNode(n);
+                }
+                if (fn == "pi" && args.empty()) {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Const;
+                    n.constVal = 3.14159265358979323846;
+                    return addNode(n);
+                }
+                if (fn == "e" && args.empty()) {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Const;
+                    n.constVal = 2.71828182845904523536;
+                    return addNode(n);
+                }
+                if (args.size() == 1) {
+                    const auto a0 = lower(args[0], depth + 1);
+                    if (!a0.has_value()) return std::nullopt;
+                    DiffNode n;
+                    n.a = *a0;
+                    n.dependsOnState = out.nodes[*a0].dependsOnState;
+                    if (fn == "exp") n.op = DiffNode::Op::Exp;
+                    else if (fn == "ln") n.op = DiffNode::Op::Ln;
+                    else if (fn == "log10") n.op = DiffNode::Op::Log10;
+                    else if (fn == "log2") n.op = DiffNode::Op::Log2;
+                    else if (fn == "sqrt") n.op = DiffNode::Op::Sqrt;
+                    else if (fn == "sin") n.op = DiffNode::Op::Sin;
+                    else if (fn == "cos") n.op = DiffNode::Op::Cos;
+                    else if (fn == "tan") n.op = DiffNode::Op::Tan;
+                    else if (fn == "asin") n.op = DiffNode::Op::Asin;
+                    else if (fn == "acos") n.op = DiffNode::Op::Acos;
+                    else if (fn == "atan") n.op = DiffNode::Op::Atan;
+                    else if (fn == "sinh") n.op = DiffNode::Op::Sinh;
+                    else if (fn == "cosh") n.op = DiffNode::Op::Cosh;
+                    else if (fn == "tanh") n.op = DiffNode::Op::Tanh;
+                    else if (fn == "asinh") n.op = DiffNode::Op::Asinh;
+                    else if (fn == "acosh") n.op = DiffNode::Op::Acosh;
+                    else if (fn == "atanh") n.op = DiffNode::Op::Atanh;
+                    else if (fn == "sum" || fn == "avg") return *a0;
+                    else return std::nullopt;
+                    return addNode(n);
+                }
+                if ((fn == "sum" || fn == "avg") && !args.empty()) {
+                    auto acc = lower(args[0], depth + 1);
+                    if (!acc.has_value()) return std::nullopt;
+                    for (std::size_t i = 1; i < args.size(); ++i) {
+                        const auto rhs = lower(args[i], depth + 1);
+                        if (!rhs.has_value()) return std::nullopt;
+                        DiffNode add;
+                        add.op = DiffNode::Op::Add;
+                        add.a = *acc;
+                        add.b = *rhs;
+                        add.dependsOnState =
+                            out.nodes[*acc].dependsOnState || out.nodes[*rhs].dependsOnState;
+                        acc = addNode(add);
+                    }
+                    if (fn == "avg") {
+                        DiffNode denom;
+                        denom.op = DiffNode::Op::Const;
+                        denom.constVal = static_cast<double>(args.size());
+                        const std::size_t dIdx = addNode(denom);
+                        DiffNode div;
+                        div.op = DiffNode::Op::Div;
+                        div.a = *acc;
+                        div.b = dIdx;
+                        div.dependsOnState = out.nodes[*acc].dependsOnState;
+                        acc = addNode(div);
+                    }
+                    return *acc;
+                }
+                if (fn == "functionproduct" && args.size() == 2) {
+                    const auto a0 = lower(args[0], depth + 1);
+                    const auto a1 = lower(args[1], depth + 1);
+                    if (!a0.has_value() || !a1.has_value()) return std::nullopt;
+                    DiffNode n;
+                    n.op = DiffNode::Op::Mul;
+                    n.a = *a0;
+                    n.b = *a1;
+                    n.dependsOnState =
+                        out.nodes[*a0].dependsOnState || out.nodes[*a1].dependsOnState;
+                    return addNode(n);
+                }
+                if (fn == "arrhenius" && args.size() == 2) {
+                    const auto phi = lower(args[0], depth + 1);
+                    const auto ea = lower(args[1], depth + 1);
+                    if (!phi.has_value() || !ea.has_value()) return std::nullopt;
+                    DiffNode neg;
+                    neg.op = DiffNode::Op::Neg;
+                    neg.a = *ea;
+                    neg.dependsOnState = out.nodes[*ea].dependsOnState;
+                    const std::size_t negIdx = addNode(neg);
+                    DiffNode ex;
+                    ex.op = DiffNode::Op::Exp;
+                    ex.a = negIdx;
+                    ex.dependsOnState = out.nodes[negIdx].dependsOnState;
+                    return addNode(ex);
+                }
+                if ((fn == "sat" || fn == "mm") && args.size() == 3) {
+                    const auto a0 = lower(args[0], depth + 1);
+                    const auto a1 = lower(args[1], depth + 1);
+                    const auto a2 = lower(args[2], depth + 1);
+                    if (!a0.has_value() || !a1.has_value() || !a2.has_value()) {
+                        return std::nullopt;
+                    }
+                    DiffNode n;
+                    n.op = DiffNode::Op::Sat;
+                    n.a = *a0;
+                    n.b = *a1;
+                    n.c = *a2;
+                    n.dependsOnState = out.nodes[*a0].dependsOnState ||
+                                       out.nodes[*a1].dependsOnState ||
+                                       out.nodes[*a2].dependsOnState;
+                    return addNode(n);
+                }
+                if (fn == "mm" && args.size() == 4) {
+                    const auto a0 = lower(args[0], depth + 1);
+                    const auto a1 = lower(args[1], depth + 1);
+                    const auto a2 = lower(args[2], depth + 1);
+                    const auto a3 = lower(args[3], depth + 1);
+                    if (!a0.has_value() || !a1.has_value() ||
+                        !a2.has_value() || !a3.has_value()) {
+                        return std::nullopt;
+                    }
+                    DiffNode n;
+                    n.op = DiffNode::Op::MM4;
+                    n.a = *a0;
+                    n.b = *a1;
+                    n.c = *a2;
+                    n.d = *a3;
+                    n.dependsOnState = out.nodes[*a0].dependsOnState ||
+                                       out.nodes[*a1].dependsOnState ||
+                                       out.nodes[*a2].dependsOnState ||
+                                       out.nodes[*a3].dependsOnState;
+                    return addNode(n);
+                }
+                if (fn == "hill" && args.size() == 4) {
+                    const auto a0 = lower(args[0], depth + 1);
+                    const auto a1 = lower(args[1], depth + 1);
+                    const auto a2 = lower(args[2], depth + 1);
+                    const auto a3 = lower(args[3], depth + 1);
+                    if (!a0.has_value() || !a1.has_value() ||
+                        !a2.has_value() || !a3.has_value()) {
+                        return std::nullopt;
+                    }
+                    DiffNode n;
+                    n.op = DiffNode::Op::Hill;
+                    n.a = *a0;
+                    n.b = *a1;
+                    n.c = *a2;
+                    n.d = *a3;
+                    n.dependsOnState = out.nodes[*a0].dependsOnState ||
+                                       out.nodes[*a1].dependsOnState ||
+                                       out.nodes[*a2].dependsOnState ||
+                                       out.nodes[*a3].dependsOnState;
+                    return addNode(n);
+                }
+                return std::nullopt;
+            }
+            case ast::ExpressionKind::TableFunction:
+                return std::nullopt;
+        }
+        return std::nullopt;
+    };
+
+    const auto root = lower(expanded, 0);
+    if (!root.has_value() || out.nodes.empty()) {
+        out = CompiledDiffExpr{};
+        return false;
+    }
+    out.dependsOnState = out.nodes.back().dependsOnState;
+    return true;
+}
+
+bool OdeIntegrator::ensureAnalyticalOdeDiffCache() const {
+    if (nSpecies_ == 0 || !delayedRxnIndices_.empty() ||
+        hasPositiveExpressionDelay_ || !hillSubstrateSpeciesRoots_.empty()) {
+        return false;
+    }
+    if (diffCache_.odeAnalyzed &&
+        diffCache_.odeGeneration == reactionCompileGeneration_) {
+        return diffCache_.odeSupported;
+    }
+    diffCache_.odeGeneration = reactionCompileGeneration_;
+    diffCache_.odeAnalyzed = true;
+    diffCache_.functionalExprs.clear();
+
+    if (!hasFunctionalRates_) {
+        diffCache_.odeSupported = true;
+        return true;
+    }
+
+    diffCache_.functionalExprs.resize(functionalRxnIndices_.size());
+    for (std::size_t k = 0; k < functionalRxnIndices_.size(); ++k) {
+        const auto& rxn = compiledRxns_[functionalRxnIndices_[k]];
+        if (rxn.delay > 0.0) {
+            diffCache_.functionalExprs.clear();
+            diffCache_.odeSupported = false;
+            return false;
+        }
+        const ast::Expression* exprPtr = nullptr;
+        if (rxn.functionalRateExpr.has_value()) {
+            exprPtr = &*rxn.functionalRateExpr;
+        } else if (rxn.sourceRateExpr.has_value()) {
+            exprPtr = &*rxn.sourceRateExpr;
+        } else {
+            diffCache_.functionalExprs.clear();
+            diffCache_.odeSupported = false;
+            return false;
+        }
+        if (!compileDiffExpression(*exprPtr, diffCache_.functionalExprs[k])) {
+            diffCache_.functionalExprs.clear();
+            diffCache_.odeSupported = false;
+            return false;
+        }
+    }
+    diffCache_.odeSupported = true;
+    return true;
+}
+
+bool OdeIntegrator::ensureAnalyticalIdaDiffCache() const {
+    if (algebraicResiduals_.empty() || !ensureAnalyticalOdeDiffCache()) {
+        return false;
+    }
+    if (diffCache_.idaAnalyzed &&
+        diffCache_.algebraicGeneration == algebraicRuleGeneration_ &&
+        diffCache_.odeGeneration == reactionCompileGeneration_) {
+        return diffCache_.idaSupported;
+    }
+    diffCache_.algebraicGeneration = algebraicRuleGeneration_;
+    diffCache_.idaAnalyzed = true;
+    diffCache_.algebraicExprs.clear();
+    diffCache_.algebraicExprs.resize(algebraicResiduals_.size());
+    for (std::size_t k = 0; k < algebraicResiduals_.size(); ++k) {
+        if (!compileDiffExpression(algebraicResiduals_[k],
+                                   diffCache_.algebraicExprs[k])) {
+            diffCache_.algebraicExprs.clear();
+            diffCache_.idaSupported = false;
+            return false;
+        }
+    }
+    diffCache_.idaSupported = true;
+    return true;
+}
+
+bool OdeIntegrator::canUseAnalyticalOdeJacobian() const {
+    return algebraicResiduals_.empty() && ensureAnalyticalOdeDiffCache();
+}
+
+bool OdeIntegrator::canUseAnalyticalIdaJacobian() const {
+    return !algebraicResiduals_.empty() && ensureAnalyticalIdaDiffCache();
+}
+
+std::pair<double, double> OdeIntegrator::evalDiffExprDual(
+    const CompiledDiffExpr& expr, double t,
+    const double* yPhys, const double* vPhys,
+    const std::vector<double>& groupVals,
+    const std::vector<double>& groupDots) const {
+    const std::size_t count = expr.nodes.size();
+    auto& vals = diffCache_.nodeVals;
+    auto& dots = diffCache_.nodeDots;
+    if (vals.size() < count) vals.resize(count);
+    if (dots.size() < count) dots.resize(count);
+
+    static const std::unordered_map<std::string, double> noEventValues;
+    const auto& eventValues = activeSimulationSession_
+        ? activeSimulationSession_->eventParameterValues
+        : noEventValues;
+    const double modelTime = expressionClock(t);
+    static const double kInvLn10 = 1.0 / std::log(10.0);
+    static const double kInvLn2 = 1.0 / std::log(2.0);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& node = expr.nodes[i];
+        double v = 0.0;
+        double d = 0.0;
+        switch (node.op) {
+            case DiffNode::Op::Const:
+                v = node.constVal;
+                break;
+            case DiffNode::Op::Clock:
+                v = modelTime;
+                break;
+            case DiffNode::Op::Parameter:
+                v = evaluateParameterWithEventState(
+                    expr.paramNames[node.a], t, eventValues);
+                break;
+            case DiffNode::Op::Observable: {
+                const std::size_t gIdx = expr.obsDeps[node.a];
+                v = groupVals[gIdx];
+                d = groupDots[gIdx];
+                break;
+            }
+            case DiffNode::Op::Species: {
+                const std::size_t sIdx = expr.speciesDeps[node.a];
+                v = yPhys[sIdx];
+                d = vPhys[sIdx];
+                break;
+            }
+            case DiffNode::Op::Neg:
+                v = -vals[node.a];
+                d = -dots[node.a];
+                break;
+            case DiffNode::Op::Add:
+                v = vals[node.a] + vals[node.b];
+                d = dots[node.a] + dots[node.b];
+                break;
+            case DiffNode::Op::Sub:
+                v = vals[node.a] - vals[node.b];
+                d = dots[node.a] - dots[node.b];
+                break;
+            case DiffNode::Op::Mul:
+                v = vals[node.a] * vals[node.b];
+                d = dots[node.a] * vals[node.b] + vals[node.a] * dots[node.b];
+                break;
+            case DiffNode::Op::Div: {
+                const double av = vals[node.a];
+                const double bv = vals[node.b];
+                v = av / bv;
+                if (dots[node.a] != 0.0 || dots[node.b] != 0.0) {
+                    d = (dots[node.a] * bv - av * dots[node.b]) / (bv * bv);
+                }
+                break;
+            }
+            case DiffNode::Op::Pow: {
+                const double av = vals[node.a];
+                const double bv = vals[node.b];
+                const double ad = dots[node.a];
+                const double bd = dots[node.b];
+                v = std::pow(av, bv);
+                if (ad != 0.0) {
+                    double da = 0.0;
+                    if (bv == 0.0) da = 0.0;
+                    else if (bv == 1.0) da = 1.0;
+                    else if (bv == 2.0) da = 2.0 * av;
+                    else if (av == 0.0 && bv > 1.0) da = 0.0;
+                    else da = bv * std::pow(av, bv - 1.0);
+                    d += da * ad;
+                }
+                if (bd != 0.0 && av > 0.0) {
+                    d += v * std::log(av) * bd;
+                }
+                break;
+            }
+            case DiffNode::Op::Exp:
+                v = std::exp(vals[node.a]);
+                d = v * dots[node.a];
+                break;
+            case DiffNode::Op::Ln:
+                v = std::log(vals[node.a]);
+                d = (dots[node.a] != 0.0) ? (dots[node.a] / vals[node.a]) : 0.0;
+                break;
+            case DiffNode::Op::Log10:
+                v = std::log10(vals[node.a]);
+                d = (dots[node.a] != 0.0)
+                    ? (dots[node.a] * kInvLn10 / vals[node.a]) : 0.0;
+                break;
+            case DiffNode::Op::Log2:
+                v = std::log2(vals[node.a]);
+                d = (dots[node.a] != 0.0)
+                    ? (dots[node.a] * kInvLn2 / vals[node.a]) : 0.0;
+                break;
+            case DiffNode::Op::Sqrt:
+                v = std::sqrt(vals[node.a]);
+                d = (dots[node.a] != 0.0 && v > 0.0) ? (0.5 * dots[node.a] / v) : 0.0;
+                break;
+            case DiffNode::Op::Sin:
+                v = std::sin(vals[node.a]);
+                d = (dots[node.a] != 0.0) ? (std::cos(vals[node.a]) * dots[node.a]) : 0.0;
+                break;
+            case DiffNode::Op::Cos:
+                v = std::cos(vals[node.a]);
+                d = (dots[node.a] != 0.0) ? (-std::sin(vals[node.a]) * dots[node.a]) : 0.0;
+                break;
+            case DiffNode::Op::Tan: {
+                v = std::tan(vals[node.a]);
+                if (dots[node.a] != 0.0) {
+                    const double c = std::cos(vals[node.a]);
+                    d = dots[node.a] / (c * c);
+                }
+                break;
+            }
+            case DiffNode::Op::Asin:
+                v = std::asin(vals[node.a]);
+                if (dots[node.a] != 0.0) {
+                    d = dots[node.a] / std::sqrt(1.0 - vals[node.a] * vals[node.a]);
+                }
+                break;
+            case DiffNode::Op::Acos:
+                v = std::acos(vals[node.a]);
+                if (dots[node.a] != 0.0) {
+                    d = -dots[node.a] / std::sqrt(1.0 - vals[node.a] * vals[node.a]);
+                }
+                break;
+            case DiffNode::Op::Atan:
+                v = std::atan(vals[node.a]);
+                if (dots[node.a] != 0.0) {
+                    d = dots[node.a] / (1.0 + vals[node.a] * vals[node.a]);
+                }
+                break;
+            case DiffNode::Op::Sinh:
+                v = std::sinh(vals[node.a]);
+                d = (dots[node.a] != 0.0) ? (std::cosh(vals[node.a]) * dots[node.a]) : 0.0;
+                break;
+            case DiffNode::Op::Cosh:
+                v = std::cosh(vals[node.a]);
+                d = (dots[node.a] != 0.0) ? (std::sinh(vals[node.a]) * dots[node.a]) : 0.0;
+                break;
+            case DiffNode::Op::Tanh:
+                v = std::tanh(vals[node.a]);
+                d = (dots[node.a] != 0.0) ? ((1.0 - v * v) * dots[node.a]) : 0.0;
+                break;
+            case DiffNode::Op::Asinh:
+                v = std::asinh(vals[node.a]);
+                if (dots[node.a] != 0.0) {
+                    d = dots[node.a] / std::sqrt(vals[node.a] * vals[node.a] + 1.0);
+                }
+                break;
+            case DiffNode::Op::Acosh:
+                v = std::acosh(vals[node.a]);
+                if (dots[node.a] != 0.0) {
+                    d = dots[node.a] / std::sqrt(vals[node.a] * vals[node.a] - 1.0);
+                }
+                break;
+            case DiffNode::Op::Atanh:
+                v = std::atanh(vals[node.a]);
+                if (dots[node.a] != 0.0) {
+                    d = dots[node.a] / (1.0 - vals[node.a] * vals[node.a]);
+                }
+                break;
+            case DiffNode::Op::Sat: {
+                double dV = 0.0, dK = 0.0, dS = 0.0;
+                evalSatWithPartials(vals[node.a], vals[node.b], vals[node.c],
+                                    v, dV, dK, dS);
+                d = dV * dots[node.a] + dK * dots[node.b] + dS * dots[node.c];
+                break;
+            }
+            case DiffNode::Op::MM4: {
+                double dKcat = 0.0, dKm = 0.0, dSt = 0.0, dEt = 0.0;
+                evalMM4WithPartials(vals[node.a], vals[node.b],
+                                    vals[node.c], vals[node.d],
+                                    v, dKcat, dKm, dSt, dEt);
+                d = dKcat * dots[node.a] + dKm * dots[node.b] +
+                    dSt * dots[node.c] + dEt * dots[node.d];
+                break;
+            }
+            case DiffNode::Op::Hill: {
+                double dV = 0.0, dK = 0.0, dN = 0.0, dS = 0.0;
+                evalHillWithPartials(vals[node.a], vals[node.b],
+                                     vals[node.c], vals[node.d],
+                                     v, dV, dK, dN, dS);
+                d = dV * dots[node.a] + dK * dots[node.b] +
+                    dN * dots[node.c] + dS * dots[node.d];
+                break;
+            }
+        }
+        vals[i] = v;
+        dots[i] = d;
+    }
+    return {vals[count - 1], dots[count - 1]};
+}
+
+double OdeIntegrator::evalDiffExprReverse(
+    const CompiledDiffExpr& expr, double t,
+    const double* yPhys, const std::vector<double>& groupVals,
+    std::vector<double>& obsPartials,
+    std::vector<double>& speciesPartials) const {
+    const std::size_t count = expr.nodes.size();
+    auto& vals = diffCache_.nodeVals;
+    auto& adjs = diffCache_.nodeAdjs;
+    if (vals.size() < count) vals.resize(count);
+
+    static const std::unordered_map<std::string, double> noEventValues;
+    const auto& eventValues = activeSimulationSession_
+        ? activeSimulationSession_->eventParameterValues
+        : noEventValues;
+    const double modelTime = expressionClock(t);
+    static const double kInvLn10 = 1.0 / std::log(10.0);
+    static const double kInvLn2 = 1.0 / std::log(2.0);
+
+    // Forward pass
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& node = expr.nodes[i];
+        double v = 0.0;
+        switch (node.op) {
+            case DiffNode::Op::Const: v = node.constVal; break;
+            case DiffNode::Op::Clock: v = modelTime; break;
+            case DiffNode::Op::Parameter:
+                v = evaluateParameterWithEventState(
+                    expr.paramNames[node.a], t, eventValues);
+                break;
+            case DiffNode::Op::Observable: v = groupVals[expr.obsDeps[node.a]]; break;
+            case DiffNode::Op::Species: v = yPhys[expr.speciesDeps[node.a]]; break;
+            case DiffNode::Op::Neg: v = -vals[node.a]; break;
+            case DiffNode::Op::Add: v = vals[node.a] + vals[node.b]; break;
+            case DiffNode::Op::Sub: v = vals[node.a] - vals[node.b]; break;
+            case DiffNode::Op::Mul: v = vals[node.a] * vals[node.b]; break;
+            case DiffNode::Op::Div: v = vals[node.a] / vals[node.b]; break;
+            case DiffNode::Op::Pow: v = std::pow(vals[node.a], vals[node.b]); break;
+            case DiffNode::Op::Exp: v = std::exp(vals[node.a]); break;
+            case DiffNode::Op::Ln: v = std::log(vals[node.a]); break;
+            case DiffNode::Op::Log10: v = std::log10(vals[node.a]); break;
+            case DiffNode::Op::Log2: v = std::log2(vals[node.a]); break;
+            case DiffNode::Op::Sqrt: v = std::sqrt(vals[node.a]); break;
+            case DiffNode::Op::Sin: v = std::sin(vals[node.a]); break;
+            case DiffNode::Op::Cos: v = std::cos(vals[node.a]); break;
+            case DiffNode::Op::Tan: v = std::tan(vals[node.a]); break;
+            case DiffNode::Op::Asin: v = std::asin(vals[node.a]); break;
+            case DiffNode::Op::Acos: v = std::acos(vals[node.a]); break;
+            case DiffNode::Op::Atan: v = std::atan(vals[node.a]); break;
+            case DiffNode::Op::Sinh: v = std::sinh(vals[node.a]); break;
+            case DiffNode::Op::Cosh: v = std::cosh(vals[node.a]); break;
+            case DiffNode::Op::Tanh: v = std::tanh(vals[node.a]); break;
+            case DiffNode::Op::Asinh: v = std::asinh(vals[node.a]); break;
+            case DiffNode::Op::Acosh: v = std::acosh(vals[node.a]); break;
+            case DiffNode::Op::Atanh: v = std::atanh(vals[node.a]); break;
+            case DiffNode::Op::Sat:
+                v = ast::builtins::evaluateSaturation(
+                    vals[node.a], vals[node.b], vals[node.c]);
+                break;
+            case DiffNode::Op::MM4:
+                v = ast::builtins::evaluateMichaelisMenten4(
+                    vals[node.a], vals[node.b], vals[node.c], vals[node.d]);
+                break;
+            case DiffNode::Op::Hill:
+                v = ast::builtins::evaluateHillRate(
+                    vals[node.a], vals[node.b], vals[node.c], vals[node.d]);
+                break;
+        }
+        vals[i] = v;
+    }
+
+    obsPartials.assign(expr.obsDeps.size(), 0.0);
+    speciesPartials.assign(expr.speciesDeps.size(), 0.0);
+    if (!expr.dependsOnState) {
+        return vals[count - 1];
+    }
+
+    if (adjs.size() < count) adjs.resize(count);
+    std::fill(adjs.begin(), adjs.begin() + static_cast<std::ptrdiff_t>(count), 0.0);
+    adjs[count - 1] = 1.0;
+
+    // Reverse pass
+    for (std::size_t i = count; i-- > 0;) {
+        const double adj = adjs[i];
+        if (adj == 0.0) continue;
+        const auto& node = expr.nodes[i];
+        if (!node.dependsOnState) continue;
+        switch (node.op) {
+            case DiffNode::Op::Const:
+            case DiffNode::Op::Clock:
+            case DiffNode::Op::Parameter:
+                break;
+            case DiffNode::Op::Observable:
+                obsPartials[node.a] += adj;
+                break;
+            case DiffNode::Op::Species:
+                speciesPartials[node.a] += adj;
+                break;
+            case DiffNode::Op::Neg:
+                adjs[node.a] -= adj;
+                break;
+            case DiffNode::Op::Add:
+                if (expr.nodes[node.a].dependsOnState) adjs[node.a] += adj;
+                if (expr.nodes[node.b].dependsOnState) adjs[node.b] += adj;
+                break;
+            case DiffNode::Op::Sub:
+                if (expr.nodes[node.a].dependsOnState) adjs[node.a] += adj;
+                if (expr.nodes[node.b].dependsOnState) adjs[node.b] -= adj;
+                break;
+            case DiffNode::Op::Mul:
+                if (expr.nodes[node.a].dependsOnState) adjs[node.a] += adj * vals[node.b];
+                if (expr.nodes[node.b].dependsOnState) adjs[node.b] += adj * vals[node.a];
+                break;
+            case DiffNode::Op::Div: {
+                const double bv = vals[node.b];
+                if (expr.nodes[node.a].dependsOnState) adjs[node.a] += adj / bv;
+                if (expr.nodes[node.b].dependsOnState) {
+                    adjs[node.b] -= adj * vals[node.a] / (bv * bv);
+                }
+                break;
+            }
+            case DiffNode::Op::Pow: {
+                const double av = vals[node.a];
+                const double bv = vals[node.b];
+                if (expr.nodes[node.a].dependsOnState) {
+                    double da = 0.0;
+                    if (bv == 0.0) da = 0.0;
+                    else if (bv == 1.0) da = 1.0;
+                    else if (bv == 2.0) da = 2.0 * av;
+                    else if (av == 0.0 && bv > 1.0) da = 0.0;
+                    else da = bv * std::pow(av, bv - 1.0);
+                    adjs[node.a] += adj * da;
+                }
+                if (expr.nodes[node.b].dependsOnState && av > 0.0) {
+                    adjs[node.b] += adj * vals[i] * std::log(av);
+                }
+                break;
+            }
+            case DiffNode::Op::Exp:
+                adjs[node.a] += adj * vals[i];
+                break;
+            case DiffNode::Op::Ln:
+                adjs[node.a] += adj / vals[node.a];
+                break;
+            case DiffNode::Op::Log10:
+                adjs[node.a] += adj * kInvLn10 / vals[node.a];
+                break;
+            case DiffNode::Op::Log2:
+                adjs[node.a] += adj * kInvLn2 / vals[node.a];
+                break;
+            case DiffNode::Op::Sqrt:
+                if (vals[i] > 0.0) adjs[node.a] += adj * (0.5 / vals[i]);
+                break;
+            case DiffNode::Op::Sin:
+                adjs[node.a] += adj * std::cos(vals[node.a]);
+                break;
+            case DiffNode::Op::Cos:
+                adjs[node.a] -= adj * std::sin(vals[node.a]);
+                break;
+            case DiffNode::Op::Tan: {
+                const double c = std::cos(vals[node.a]);
+                adjs[node.a] += adj / (c * c);
+                break;
+            }
+            case DiffNode::Op::Asin:
+                adjs[node.a] += adj / std::sqrt(1.0 - vals[node.a] * vals[node.a]);
+                break;
+            case DiffNode::Op::Acos:
+                adjs[node.a] -= adj / std::sqrt(1.0 - vals[node.a] * vals[node.a]);
+                break;
+            case DiffNode::Op::Atan:
+                adjs[node.a] += adj / (1.0 + vals[node.a] * vals[node.a]);
+                break;
+            case DiffNode::Op::Sinh:
+                adjs[node.a] += adj * std::cosh(vals[node.a]);
+                break;
+            case DiffNode::Op::Cosh:
+                adjs[node.a] += adj * std::sinh(vals[node.a]);
+                break;
+            case DiffNode::Op::Tanh:
+                adjs[node.a] += adj * (1.0 - vals[i] * vals[i]);
+                break;
+            case DiffNode::Op::Asinh:
+                adjs[node.a] += adj / std::sqrt(vals[node.a] * vals[node.a] + 1.0);
+                break;
+            case DiffNode::Op::Acosh:
+                adjs[node.a] += adj / std::sqrt(vals[node.a] * vals[node.a] - 1.0);
+                break;
+            case DiffNode::Op::Atanh:
+                adjs[node.a] += adj / (1.0 - vals[node.a] * vals[node.a]);
+                break;
+            case DiffNode::Op::Sat: {
+                double dummy = 0.0, dV = 0.0, dK = 0.0, dS = 0.0;
+                evalSatWithPartials(vals[node.a], vals[node.b], vals[node.c],
+                                    dummy, dV, dK, dS);
+                if (expr.nodes[node.a].dependsOnState) adjs[node.a] += adj * dV;
+                if (expr.nodes[node.b].dependsOnState) adjs[node.b] += adj * dK;
+                if (expr.nodes[node.c].dependsOnState) adjs[node.c] += adj * dS;
+                break;
+            }
+            case DiffNode::Op::MM4: {
+                double dummy = 0.0, dKcat = 0.0, dKm = 0.0, dSt = 0.0, dEt = 0.0;
+                evalMM4WithPartials(vals[node.a], vals[node.b],
+                                    vals[node.c], vals[node.d],
+                                    dummy, dKcat, dKm, dSt, dEt);
+                if (expr.nodes[node.a].dependsOnState) adjs[node.a] += adj * dKcat;
+                if (expr.nodes[node.b].dependsOnState) adjs[node.b] += adj * dKm;
+                if (expr.nodes[node.c].dependsOnState) adjs[node.c] += adj * dSt;
+                if (expr.nodes[node.d].dependsOnState) adjs[node.d] += adj * dEt;
+                break;
+            }
+            case DiffNode::Op::Hill: {
+                double dummy = 0.0, dV = 0.0, dK = 0.0, dN = 0.0, dS = 0.0;
+                evalHillWithPartials(vals[node.a], vals[node.b],
+                                     vals[node.c], vals[node.d],
+                                     dummy, dV, dK, dN, dS);
+                if (expr.nodes[node.a].dependsOnState) adjs[node.a] += adj * dV;
+                if (expr.nodes[node.b].dependsOnState) adjs[node.b] += adj * dK;
+                if (expr.nodes[node.c].dependsOnState) adjs[node.c] += adj * dN;
+                if (expr.nodes[node.d].dependsOnState) adjs[node.d] += adj * dS;
+                break;
+            }
+        }
+    }
+    return vals[count - 1];
+}
+
+bool OdeIntegrator::canUseSparseIluPreconditioner() const {
+    // ILU(0) left preconditioning accelerates GMRES. When functional rates are
+    // analytically differentiable, both the CSR sparsity pattern and the
+    // Jacobian values include exact functional-rate derivatives (including
+    // smooth isAbsoluteFlux channels such as Sat/MM/Hill and SBML kinetic laws).
+    // When functional rates are non-smooth/unsupported by AD, CVODE retains its
+    // exact directional finite-difference Jv product while ILU(0) preconditions
+    // the dominant mass-action and multiplicative functional-rate terms (and
+    // skips isAbsoluteFlux channels).
     if (nSpecies_ == 0 || !delayedRxnIndices_.empty() ||
         !algebraicResiduals_.empty() || !hillSubstrateSpeciesRoots_.empty()) {
         return false;
     }
+    const bool exactFunctional = canUseAnalyticalOdeJacobian();
     bool hasPreconditionedRxn = false;
     if (hasFunctionalRates_) {
-        for (const auto idx : functionalRxnIndices_) {
-            const auto& rxn = compiledRxns_[idx];
+        for (std::size_t k = 0; k < functionalRxnIndices_.size(); ++k) {
+            const auto& rxn = compiledRxns_[functionalRxnIndices_[k]];
             if (rxn.delay > 0.0) continue;
-            if (rxn.isAbsoluteFlux) {
-                return false;
-            }
-            if (!rxn.reactantIndices.empty()) {
-                hasPreconditionedRxn = true;
+            if (exactFunctional) {
+                if (!rxn.reactantIndices.empty() ||
+                    (k < diffCache_.functionalExprs.size() &&
+                     diffCache_.functionalExprs[k].dependsOnState)) {
+                    hasPreconditionedRxn = true;
+                }
+            } else {
+                if (rxn.isAbsoluteFlux) {
+                    return false;
+                }
+                if (!rxn.reactantIndices.empty()) {
+                    hasPreconditionedRxn = true;
+                }
             }
         }
     }
@@ -5375,7 +6369,7 @@ bool OdeIntegrator::canUseSparseIluPreconditioner() const noexcept {
     return false;
 }
 
-void OdeIntegrator::cvodeDenseJacobian(double /*t*/, const double* yScaled,
+void OdeIntegrator::cvodeDenseJacobian(double t, const double* yScaled,
                                        double* jacColMajor) const {
     const std::size_t n = nSpecies_;
     std::fill(jacColMajor, jacColMajor + n * n, 0.0);
@@ -5389,6 +6383,28 @@ void OdeIntegrator::cvodeDenseJacobian(double /*t*/, const double* yScaled,
         }
         yPhys = cvodePhysicalState_.data();
     }
+
+    const auto accumulateFluxPartial = [&](std::size_t j, double dFlux,
+                                           const std::size_t* reactants,
+                                           std::size_t reactantCount,
+                                           const std::size_t* products,
+                                           std::size_t productCount) {
+        if (dFlux == 0.0) return;
+        const double scaledDFlux = hasScale ? (dFlux * cvodeStateScale_[j]) : dFlux;
+        double* col = jacColMajor + j * n;
+        for (std::size_t r = 0; r < reactantCount; ++r) {
+            const std::size_t p = reactants[r];
+            if (!fixedSpecies_[p]) {
+                col[p] -= hasScale ? (scaledDFlux * cvodeInvStateScale_[p]) : scaledDFlux;
+            }
+        }
+        for (std::size_t q = 0; q < productCount; ++q) {
+            const std::size_t p = products[q];
+            if (!fixedSpecies_[p]) {
+                col[p] += hasScale ? (scaledDFlux * cvodeInvStateScale_[p]) : scaledDFlux;
+            }
+        }
+    };
 
     const auto accumulateReaction = [&](double k,
                                         const std::size_t* reactants,
@@ -5406,21 +6422,7 @@ void OdeIntegrator::cvodeDenseJacobian(double /*t*/, const double* yScaled,
                     if (b != a) dFlux *= yPhys[reactants[b]];
                 }
             }
-            if (dFlux == 0.0) continue;
-            const double scaledDFlux = hasScale ? (dFlux * cvodeStateScale_[j]) : dFlux;
-            double* col = jacColMajor + j * n;
-            for (std::size_t r = 0; r < reactantCount; ++r) {
-                const std::size_t p = reactants[r];
-                if (!fixedSpecies_[p]) {
-                    col[p] -= hasScale ? (scaledDFlux * cvodeInvStateScale_[p]) : scaledDFlux;
-                }
-            }
-            for (std::size_t q = 0; q < productCount; ++q) {
-                const std::size_t p = products[q];
-                if (!fixedSpecies_[p]) {
-                    col[p] += hasScale ? (scaledDFlux * cvodeInvStateScale_[p]) : scaledDFlux;
-                }
-            }
+            accumulateFluxPartial(j, dFlux, reactants, reactantCount, products, productCount);
         }
     };
 
@@ -5446,10 +6448,56 @@ void OdeIntegrator::cvodeDenseJacobian(double /*t*/, const double* yScaled,
                 rxn.productIndices.size());
         }
     }
+
+    if (hasFunctionalRates_ && ensureAnalyticalOdeDiffCache()) {
+        updateGroups(yPhys, groupValues_);
+        for (std::size_t kIdx = 0; kIdx < functionalRxnIndices_.size(); ++kIdx) {
+            const auto& rxn = compiledRxns_[functionalRxnIndices_[kIdx]];
+            if (rxn.delay > 0.0) continue;
+            const auto& diffExpr = diffCache_.functionalExprs[kIdx];
+            const double kVal = evalDiffExprReverse(
+                diffExpr, t, yPhys, groupValues_,
+                diffCache_.obsPartials, diffCache_.speciesPartials);
+            const std::size_t* reactants = rxn.reactantIndices.data();
+            const std::size_t rCount = rxn.reactantIndices.size();
+            const std::size_t* products = rxn.productIndices.data();
+            const std::size_t pCount = rxn.productIndices.size();
+
+            double reactantProd = 1.0;
+            if (!rxn.isAbsoluteFlux) {
+                for (std::size_t r = 0; r < rCount; ++r) {
+                    reactantProd *= yPhys[reactants[r]];
+                }
+                if (rCount > 0) {
+                    accumulateReaction(kVal, reactants, rCount, products, pCount);
+                }
+            }
+            if (diffExpr.dependsOnState && reactantProd != 0.0) {
+                for (std::size_t s = 0; s < diffExpr.speciesDeps.size(); ++s) {
+                    const double dp = diffCache_.speciesPartials[s];
+                    if (dp != 0.0) {
+                        accumulateFluxPartial(
+                            diffExpr.speciesDeps[s], reactantProd * dp,
+                            reactants, rCount, products, pCount);
+                    }
+                }
+                for (std::size_t o = 0; o < diffExpr.obsDeps.size(); ++o) {
+                    const double dObs = diffCache_.obsPartials[o];
+                    if (dObs == 0.0) continue;
+                    const double factor = reactantProd * dObs;
+                    for (const auto& [spIdx, weight] : compiledGroups_[diffExpr.obsDeps[o]].entries) {
+                        accumulateFluxPartial(
+                            spIdx, factor * weight,
+                            reactants, rCount, products, pCount);
+                    }
+                }
+            }
+        }
+    }
 }
 
 void OdeIntegrator::cvodeJacTimesVec(const double* vScaled, double* jvScaled,
-                                     double /*t*/, const double* yScaled) const {
+                                     double t, const double* yScaled) const {
     const std::size_t n = nSpecies_;
     std::fill(jvScaled, jvScaled + n, 0.0);
 
@@ -5520,12 +6568,163 @@ void OdeIntegrator::cvodeJacTimesVec(const double* vScaled, double* jvScaled,
         }
     }
 
+    if (hasFunctionalRates_ && ensureAnalyticalOdeDiffCache()) {
+        updateGroups(yPhys, groupValues_);
+        updateGroups(vPhys, diffCache_.groupDots);
+        for (std::size_t kIdx = 0; kIdx < functionalRxnIndices_.size(); ++kIdx) {
+            const auto& rxn = compiledRxns_[functionalRxnIndices_[kIdx]];
+            if (rxn.delay > 0.0) continue;
+            const auto& diffExpr = diffCache_.functionalExprs[kIdx];
+            const auto [kVal, kDot] = evalDiffExprDual(
+                diffExpr, t, yPhys, vPhys, groupValues_, diffCache_.groupDots);
+            const std::size_t* reactants = rxn.reactantIndices.data();
+            const std::size_t rCount = rxn.reactantIndices.size();
+            const std::size_t* products = rxn.productIndices.data();
+            const std::size_t pCount = rxn.productIndices.size();
+
+            double dFlux = 0.0;
+            if (rxn.isAbsoluteFlux) {
+                dFlux = kDot;
+            } else {
+                double prod = 1.0;
+                double dProd = 0.0;
+                if (rCount == 1) {
+                    prod = yPhys[reactants[0]];
+                    dProd = vPhys[reactants[0]];
+                } else if (rCount == 2) {
+                    prod = yPhys[reactants[0]] * yPhys[reactants[1]];
+                    dProd = yPhys[reactants[1]] * vPhys[reactants[0]] +
+                            yPhys[reactants[0]] * vPhys[reactants[1]];
+                } else if (rCount > 2) {
+                    for (std::size_t a = 0; a < rCount; ++a) {
+                        prod *= yPhys[reactants[a]];
+                        double term = vPhys[reactants[a]];
+                        for (std::size_t b = 0; b < rCount; ++b) {
+                            if (b != a) term *= yPhys[reactants[b]];
+                        }
+                        dProd += term;
+                    }
+                }
+                dFlux = kDot * prod + kVal * dProd;
+            }
+            if (dFlux != 0.0) {
+                for (std::size_t r = 0; r < rCount; ++r) {
+                    jvScaled[reactants[r]] -= dFlux;
+                }
+                for (std::size_t q = 0; q < pCount; ++q) {
+                    jvScaled[products[q]] += dFlux;
+                }
+            }
+        }
+    }
+
     for (std::size_t i = 0; i < n; ++i) {
         if (fixedSpecies_[i]) {
             jvScaled[i] = 0.0;
         } else if (hasScale) {
             jvScaled[i] *= cvodeInvStateScale_[i];
         }
+    }
+}
+
+void OdeIntegrator::idaDenseJacobian(double t, double cj, const double* yScaled,
+                                     double* jacColMajor) const {
+    const std::size_t n = nSpecies_;
+    // Compute scaled ODE Jacobian J_ode = df/dz first.
+    cvodeDenseJacobian(t, yScaled, jacColMajor);
+
+    // For differential rows i: F_i = zdot_i - f_i(t, z), so
+    // dF_i/dz_j + cj * dF_i/dzdot_j = cj * delta_{ij} - J_ode[i, j].
+    for (std::size_t col = 0; col < n; ++col) {
+        double* colPtr = jacColMajor + col * n;
+        for (std::size_t row = 0; row < n; ++row) {
+            colPtr[row] = -colPtr[row];
+        }
+        colPtr[col] += cj;
+    }
+
+    if (algebraicSpeciesIndices_.empty() || !ensureAnalyticalIdaDiffCache()) {
+        return;
+    }
+
+    const bool hasScale = (cvodeStateScale_.size() == n);
+    const double* yPhys = yScaled;
+    if (hasScale) {
+        cvodePhysicalState_.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            cvodePhysicalState_[i] = yScaled[i] * cvodeStateScale_[i];
+        }
+        yPhys = cvodePhysicalState_.data();
+    }
+    updateGroups(yPhys, groupValues_);
+
+    // For algebraic rows a = algebraicSpeciesIndices_[k]:
+    // F_a = g_k(t, y(z)), independent of zdot, so
+    // dF_a/dz_j = (dg_k/dy_j) * scale_j.
+    for (std::size_t k = 0; k < algebraicSpeciesIndices_.size(); ++k) {
+        const std::size_t row = algebraicSpeciesIndices_[k];
+        for (std::size_t col = 0; col < n; ++col) {
+            jacColMajor[col * n + row] = 0.0;
+        }
+        const auto& diffExpr = diffCache_.algebraicExprs[k];
+        evalDiffExprReverse(
+            diffExpr, t, yPhys, groupValues_,
+            diffCache_.obsPartials, diffCache_.speciesPartials);
+        if (!diffExpr.dependsOnState) continue;
+        for (std::size_t s = 0; s < diffExpr.speciesDeps.size(); ++s) {
+            const double dp = diffCache_.speciesPartials[s];
+            if (dp == 0.0) continue;
+            const std::size_t j = diffExpr.speciesDeps[s];
+            const double scaleJ = hasScale ? cvodeStateScale_[j] : 1.0;
+            jacColMajor[j * n + row] += dp * scaleJ;
+        }
+        for (std::size_t o = 0; o < diffExpr.obsDeps.size(); ++o) {
+            const double dObs = diffCache_.obsPartials[o];
+            if (dObs == 0.0) continue;
+            for (const auto& [spIdx, weight] : compiledGroups_[diffExpr.obsDeps[o]].entries) {
+                const double scaleJ = hasScale ? cvodeStateScale_[spIdx] : 1.0;
+                jacColMajor[spIdx * n + row] += dObs * weight * scaleJ;
+            }
+        }
+    }
+}
+
+void OdeIntegrator::idaJacTimesVec(const double* vScaled, double* jvScaled,
+                                   double t, double cj,
+                                   const double* yScaled) const {
+    const std::size_t n = nSpecies_;
+    cvodeJacTimesVec(vScaled, jvScaled, t, yScaled);
+    for (std::size_t i = 0; i < n; ++i) {
+        jvScaled[i] = cj * vScaled[i] - jvScaled[i];
+    }
+
+    if (algebraicSpeciesIndices_.empty() || !ensureAnalyticalIdaDiffCache()) {
+        return;
+    }
+
+    const bool hasScale = (cvodeStateScale_.size() == n);
+    const double* yPhys = yScaled;
+    const double* vPhys = vScaled;
+    if (hasScale) {
+        cvodePhysicalState_.resize(n);
+        cvodePhysicalVec_.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            cvodePhysicalState_[i] = yScaled[i] * cvodeStateScale_[i];
+            cvodePhysicalVec_[i] = vScaled[i] * cvodeStateScale_[i];
+        }
+        yPhys = cvodePhysicalState_.data();
+        vPhys = cvodePhysicalVec_.data();
+    }
+    updateGroups(yPhys, groupValues_);
+    updateGroups(vPhys, diffCache_.groupDots);
+
+    for (std::size_t k = 0; k < algebraicSpeciesIndices_.size(); ++k) {
+        const std::size_t row = algebraicSpeciesIndices_[k];
+        const auto [val, dot] = evalDiffExprDual(
+            diffCache_.algebraicExprs[k], t, yPhys, vPhys,
+            groupValues_, diffCache_.groupDots);
+        (void)val;
+        jvScaled[row] = dot;
     }
 }
 
@@ -5585,14 +6784,38 @@ void OdeIntegrator::cvodePrepareIluPreconditioner() const {
     }
 
     if (hasFunctionalRates_) {
-        for (const auto idx : functionalRxnIndices_) {
-            const auto& rxn = compiledRxns_[idx];
-            if (rxn.delay > 0.0 || rxn.isAbsoluteFlux || rxn.reactantIndices.empty()) continue;
-            registerReaction(
-                rxn.reactantIndices.data(),
-                rxn.reactantIndices.size(),
-                rxn.productIndices.data(),
-                rxn.productIndices.size());
+        const bool exactFunctional = ensureAnalyticalOdeDiffCache();
+        for (std::size_t kIdx = 0; kIdx < functionalRxnIndices_.size(); ++kIdx) {
+            const auto& rxn = compiledRxns_[functionalRxnIndices_[kIdx]];
+            if (rxn.delay > 0.0) continue;
+            if (!rxn.isAbsoluteFlux && !rxn.reactantIndices.empty()) {
+                registerReaction(
+                    rxn.reactantIndices.data(),
+                    rxn.reactantIndices.size(),
+                    rxn.productIndices.data(),
+                    rxn.productIndices.size());
+            }
+            if (exactFunctional && kIdx < diffCache_.functionalExprs.size()) {
+                const auto& diffExpr = diffCache_.functionalExprs[kIdx];
+                if (!diffExpr.dependsOnState) continue;
+                const auto registerDepCol = [&](std::size_t j) {
+                    for (const std::size_t p : rxn.reactantIndices) {
+                        if (!fixedSpecies_[p]) rowCols[p].push_back(j);
+                    }
+                    for (const std::size_t p : rxn.productIndices) {
+                        if (!fixedSpecies_[p]) rowCols[p].push_back(j);
+                    }
+                };
+                for (const std::size_t spIdx : diffExpr.speciesDeps) {
+                    registerDepCol(spIdx);
+                }
+                for (const std::size_t obsIdx : diffExpr.obsDeps) {
+                    for (const auto& [spIdx, weight] : compiledGroups_[obsIdx].entries) {
+                        (void)weight;
+                        registerDepCol(spIdx);
+                    }
+                }
+            }
         }
     }
 
@@ -5644,9 +6867,12 @@ void OdeIntegrator::assembleSparseJacobian(double t, const double* yScaled) cons
         yPhys = cvodePhysicalState_.data();
     }
 
-    if (hasFunctionalRates_) {
+    const bool exactFunctional = hasFunctionalRates_ && ensureAnalyticalOdeDiffCache();
+    if (hasFunctionalRates_ && !exactFunctional) {
         evaluateFunctionalRateCoefficients(
             t, yPhys, functionalRateCoefficients_.data(), groupValues_);
+    } else if (exactFunctional) {
+        updateGroups(yPhys, groupValues_);
     }
 
     const auto addEntry = [&](std::size_t row, std::size_t col, double delta) {
@@ -5659,6 +6885,27 @@ void OdeIntegrator::assembleSparseJacobian(double t, const double* yScaled) cons
         if (it != prec.colIdx.begin() + static_cast<std::ptrdiff_t>(end) && *it == col) {
             const std::size_t pos = static_cast<std::size_t>(it - prec.colIdx.begin());
             prec.jacValues[pos] += delta;
+        }
+    };
+
+    const auto accumulateFluxPartial = [&](std::size_t j, double dFlux,
+                                           const std::size_t* reactants,
+                                           std::size_t reactantCount,
+                                           const std::size_t* products,
+                                           std::size_t productCount) {
+        if (dFlux == 0.0) return;
+        const double scaledDFlux = hasScale ? (dFlux * cvodeStateScale_[j]) : dFlux;
+        for (std::size_t r = 0; r < reactantCount; ++r) {
+            const std::size_t p = reactants[r];
+            if (!fixedSpecies_[p]) {
+                addEntry(p, j, hasScale ? (-scaledDFlux * cvodeInvStateScale_[p]) : -scaledDFlux);
+            }
+        }
+        for (std::size_t q = 0; q < productCount; ++q) {
+            const std::size_t p = products[q];
+            if (!fixedSpecies_[p]) {
+                addEntry(p, j, hasScale ? (scaledDFlux * cvodeInvStateScale_[p]) : scaledDFlux);
+            }
         }
     };
 
@@ -5678,20 +6925,7 @@ void OdeIntegrator::assembleSparseJacobian(double t, const double* yScaled) cons
                     if (b != a) dFlux *= yPhys[reactants[b]];
                 }
             }
-            if (dFlux == 0.0) continue;
-            const double scaledDFlux = hasScale ? (dFlux * cvodeStateScale_[j]) : dFlux;
-            for (std::size_t r = 0; r < reactantCount; ++r) {
-                const std::size_t p = reactants[r];
-                if (!fixedSpecies_[p]) {
-                    addEntry(p, j, hasScale ? (-scaledDFlux * cvodeInvStateScale_[p]) : -scaledDFlux);
-                }
-            }
-            for (std::size_t q = 0; q < productCount; ++q) {
-                const std::size_t p = products[q];
-                if (!fixedSpecies_[p]) {
-                    addEntry(p, j, hasScale ? (scaledDFlux * cvodeInvStateScale_[p]) : scaledDFlux);
-                }
-            }
+            accumulateFluxPartial(j, dFlux, reactants, reactantCount, products, productCount);
         }
     };
 
@@ -5718,15 +6952,60 @@ void OdeIntegrator::assembleSparseJacobian(double t, const double* yScaled) cons
         }
     }
     if (hasFunctionalRates_) {
-        for (const auto idx : functionalRxnIndices_) {
-            const auto& rxn = compiledRxns_[idx];
-            if (rxn.delay > 0.0 || rxn.isAbsoluteFlux || rxn.reactantIndices.empty()) continue;
-            accumulateReaction(
-                functionalRateCoefficients_[idx],
-                rxn.reactantIndices.data(),
-                rxn.reactantIndices.size(),
-                rxn.productIndices.data(),
-                rxn.productIndices.size());
+        if (exactFunctional) {
+            for (std::size_t kIdx = 0; kIdx < functionalRxnIndices_.size(); ++kIdx) {
+                const auto& rxn = compiledRxns_[functionalRxnIndices_[kIdx]];
+                if (rxn.delay > 0.0) continue;
+                const auto& diffExpr = diffCache_.functionalExprs[kIdx];
+                const double kVal = evalDiffExprReverse(
+                    diffExpr, t, yPhys, groupValues_,
+                    diffCache_.obsPartials, diffCache_.speciesPartials);
+                const std::size_t* reactants = rxn.reactantIndices.data();
+                const std::size_t rCount = rxn.reactantIndices.size();
+                const std::size_t* products = rxn.productIndices.data();
+                const std::size_t pCount = rxn.productIndices.size();
+
+                double reactantProd = 1.0;
+                if (!rxn.isAbsoluteFlux) {
+                    for (std::size_t r = 0; r < rCount; ++r) {
+                        reactantProd *= yPhys[reactants[r]];
+                    }
+                    if (rCount > 0) {
+                        accumulateReaction(kVal, reactants, rCount, products, pCount);
+                    }
+                }
+                if (diffExpr.dependsOnState && reactantProd != 0.0) {
+                    for (std::size_t s = 0; s < diffExpr.speciesDeps.size(); ++s) {
+                        const double dp = diffCache_.speciesPartials[s];
+                        if (dp != 0.0) {
+                            accumulateFluxPartial(
+                                diffExpr.speciesDeps[s], reactantProd * dp,
+                                reactants, rCount, products, pCount);
+                        }
+                    }
+                    for (std::size_t o = 0; o < diffExpr.obsDeps.size(); ++o) {
+                        const double dObs = diffCache_.obsPartials[o];
+                        if (dObs == 0.0) continue;
+                        const double factor = reactantProd * dObs;
+                        for (const auto& [spIdx, weight] : compiledGroups_[diffExpr.obsDeps[o]].entries) {
+                            accumulateFluxPartial(
+                                spIdx, factor * weight,
+                                reactants, rCount, products, pCount);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (const auto idx : functionalRxnIndices_) {
+                const auto& rxn = compiledRxns_[idx];
+                if (rxn.delay > 0.0 || rxn.isAbsoluteFlux || rxn.reactantIndices.empty()) continue;
+                accumulateReaction(
+                    functionalRateCoefficients_[idx],
+                    rxn.reactantIndices.data(),
+                    rxn.reactantIndices.size(),
+                    rxn.productIndices.data(),
+                    rxn.productIndices.size());
+            }
         }
     }
 }
@@ -8257,9 +9536,10 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
             "Unsupported in hosted profile: IDA DAE algebraic rules are not enabled");
     }
 #endif
-    if (!algebraicResiduals_.empty() && options.method != "cvode") {
+    if (!algebraicResiduals_.empty() && options.method != "cvode" &&
+        options.method != "euler" && options.method != "rk4") {
         throw std::runtime_error(
-            "DAE algebraic rules require the CVODE/IDA ODE method");
+            "DAE algebraic rules require an ODE method (cvode, rk4, or euler)");
     }
     if (!nativeEvents_.empty() && options.method != "cvode" &&
         options.method != "ssa") {
@@ -8631,6 +9911,13 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
             ? activeSimulationSession_->state[i]
             : network_.species.get(i).getAmount();
     }
+    const bool hasAlgebraic = !algebraicSpeciesIndices_.empty();
+    std::vector<bool> isAlgebraic(nSpecies_, false);
+    for (const auto idx : algebraicSpeciesIndices_) isAlgebraic[idx] = true;
+    const double algTol = std::min(1e-10, std::max(1e-13, opts.atol * 0.1));
+    if (hasAlgebraic) {
+        correctAlgebraicState(y, opts.tStart, algTol);
+    }
     if (stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, opts.tStart, y) &&
         times.front() != opts.tStart) {
         times.insert(times.begin(), opts.tStart);
@@ -8712,12 +9999,18 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
                 }
                 derivs(tEval, y.data(), dydt.data());
                 for (std::size_t i = 0; i < nSpecies_; ++i) {
+                    if (isAlgebraic[i]) continue;
                     y[i] += dt * dydt[i];
                     if (!std::isfinite(y[i])) {
                         throw std::runtime_error(
                             "Euler integration produced a non-finite state value");
                     }
                     if (opts.enforceNonnegative && y[i] < 0.0) y[i] = 0.0;
+                }
+                if (hasAlgebraic) {
+                    const double tAfterStep =
+                        (k + 1 == subSteps) ? segEnd : (currentTime + static_cast<double>(k + 1) * dt);
+                    correctAlgebraicState(y, tAfterStep, algTol);
                 }
             }
             currentTime = segEnd;
@@ -8769,6 +10062,13 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
                 activeSimulationSession_->state.size() == nSpecies_
             ? activeSimulationSession_->state[i]
             : network_.species.get(i).getAmount();
+    }
+    const bool hasAlgebraic = !algebraicSpeciesIndices_.empty();
+    std::vector<bool> isAlgebraic(nSpecies_, false);
+    for (const auto idx : algebraicSpeciesIndices_) isAlgebraic[idx] = true;
+    const double algTol = std::min(1e-10, std::max(1e-13, opts.atol * 0.1));
+    if (hasAlgebraic) {
+        correctAlgebraicState(y, opts.tStart, algTol);
     }
     if (stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, opts.tStart, y) &&
         times.front() != opts.tStart) {
@@ -8870,33 +10170,48 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
 
                     // k2 = f(t + dt/2, y + dt*k1/2)
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
-                        yTemp[i] = y[i] + 0.5 * dt * k1[i];
-                        if (opts.enforceNonnegative && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                        yTemp[i] = isAlgebraic[i] ? y[i] : (y[i] + 0.5 * dt * k1[i]);
+                        if (opts.enforceNonnegative && !isAlgebraic[i] && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                    }
+                    if (hasAlgebraic) {
+                        correctAlgebraicState(yTemp, tHalf, algTol);
                     }
                     derivs(tHalf, yTemp.data(), k2.data());
 
                     // k3 = f(t + dt/2, y + dt*k2/2)
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
-                        yTemp[i] = y[i] + 0.5 * dt * k2[i];
-                        if (opts.enforceNonnegative && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                        yTemp[i] = isAlgebraic[i] ? y[i] : (y[i] + 0.5 * dt * k2[i]);
+                        if (opts.enforceNonnegative && !isAlgebraic[i] && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                    }
+                    if (hasAlgebraic) {
+                        correctAlgebraicState(yTemp, tHalf, algTol);
                     }
                     derivs(tHalf, yTemp.data(), k3.data());
 
                     // k4 = f(t + dt, y + dt*k3)
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
-                        yTemp[i] = y[i] + dt * k3[i];
-                        if (opts.enforceNonnegative && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                        yTemp[i] = isAlgebraic[i] ? y[i] : (y[i] + dt * k3[i]);
+                        if (opts.enforceNonnegative && !isAlgebraic[i] && yTemp[i] < 0.0) yTemp[i] = 0.0;
+                    }
+                    if (hasAlgebraic) {
+                        correctAlgebraicState(yTemp, tNext, algTol);
                     }
                     derivs(tNext, yTemp.data(), k4.data());
 
                     // y_next = y + dt/6 * (k1 + 2*k2 + 2*k3 + k4)
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
+                        if (isAlgebraic[i]) continue;
                         y[i] += (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
                         if (!std::isfinite(y[i])) {
                             throw std::runtime_error(
                                 "RK4 integration produced a non-finite state value");
                         }
                         if (opts.enforceNonnegative && y[i] < 0.0) y[i] = 0.0;
+                    }
+                    if (hasAlgebraic) {
+                        const double tAfterStep =
+                            (internalStep + 1 == subSteps) ? segEnd : (tStep + dt);
+                        correctAlgebraicState(y, tAfterStep, algTol);
                     }
                 }
                 t = segEnd;
@@ -9726,6 +11041,39 @@ static int idaResidualWrapper(sunrealtype t, N_Vector y, N_Vector ydot,
     }
 }
 
+static int idaDenseJacWrapper(sunrealtype t, sunrealtype cj, N_Vector y,
+                              N_Vector /*yp*/, N_Vector /*r*/, SUNMatrix Jac,
+                              void* user_data, N_Vector /*tmp1*/,
+                              N_Vector /*tmp2*/, N_Vector /*tmp3*/) {
+    auto* data = static_cast<IdaUserData*>(user_data);
+    try {
+        data->self->idaDenseJacobian(
+            data->residualTime(data->timeOffset + static_cast<double>(t)),
+            static_cast<double>(cj), NV_DATA_S(y), SM_DATA_D(Jac));
+        return 0;
+    } catch (...) {
+        data->self->captureSolverCallbackException(std::current_exception());
+        return -1;
+    }
+}
+
+static int idaJacTimesWrapper(sunrealtype t, N_Vector y, N_Vector /*yp*/,
+                              N_Vector /*r*/, N_Vector v, N_Vector Jv,
+                              sunrealtype cj, void* user_data,
+                              N_Vector /*tmp1*/, N_Vector /*tmp2*/) {
+    auto* data = static_cast<IdaUserData*>(user_data);
+    try {
+        data->self->idaJacTimesVec(
+            NV_DATA_S(v), NV_DATA_S(Jv),
+            data->residualTime(data->timeOffset + static_cast<double>(t)),
+            static_cast<double>(cj), NV_DATA_S(y));
+        return 0;
+    } catch (...) {
+        data->self->captureSolverCallbackException(std::current_exception());
+        return -1;
+    }
+}
+
 static int idaEventRootWrapper(sunrealtype time, N_Vector state, N_Vector,
                                sunrealtype* roots, void* userData) {
     auto* data = static_cast<IdaUserData*>(userData);
@@ -10353,7 +11701,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     // Match BNG2 sparse semantics: dense direct solver by default (sparse=>0) at
     // any network size; iterative GMRES (SPGMR) only when sparse=>1 is requested.
     if (!useAdamsFallback) {
-        const bool useAnalyticalJac = canUseAnalyticalMassActionJacobian();
+        const bool useAnalyticalJac = canUseAnalyticalOdeJacobian();
         const bool useIluPrec = canUseSparseIluPreconditioner();
         if (forceDense || !opts.sparse) {
             // Dense direct solver
@@ -11542,6 +12890,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         }
     }
     cvodeStateScale_.resize(nSpecies_);
+    cvodeInvStateScale_.resize(nSpecies_);
 
     IdaSession session;
     if (SUNContext_Create(SUN_COMM_NULL, &session.sunctx) != 0) {
@@ -11582,6 +12931,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
             scale = std::ldexp(1.0, std::ilogb(scale));
         }
         cvodeStateScale_[i] = scale;
+        cvodeInvStateScale_[i] = 1.0 / scale;
         NV_Ith_S(session.y, i) = initialState[i] / scale;
         NV_Ith_S(session.ydot, i) = initialRhs[i] / scale;
         NV_Ith_S(session.id, i) = isAlgebraic[i] ? 0.0 : 1.0;
@@ -11609,7 +12959,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         IDASetMaxStep(session.ida_mem, opts.maxStep) != IDA_SUCCESS) {
         throw std::runtime_error("IDA DAE solver maximum step setup failed");
     }
-    if (forceDense || !opts.sparse) {
+    const bool useIdaDense = (forceDense || !opts.sparse);
+    if (useIdaDense) {
         session.A = SUNDenseMatrix(count, count, session.sunctx);
         session.LS = session.A
             ? SUNLinSol_Dense(session.y, session.A, session.sunctx)
@@ -11620,6 +12971,17 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
     if (!session.LS ||
         IDASetLinearSolver(session.ida_mem, session.LS, session.A) != IDA_SUCCESS) {
         throw std::runtime_error("IDA DAE solver linear system setup failed");
+    }
+    if (canUseAnalyticalIdaJacobian()) {
+        if (useIdaDense) {
+            if (IDASetJacFn(session.ida_mem, idaDenseJacWrapper) != IDA_SUCCESS) {
+                throw std::runtime_error("IDA DAE analytical dense Jacobian setup failed");
+            }
+        } else {
+            if (IDASetJacTimes(session.ida_mem, nullptr, idaJacTimesWrapper) != IDA_SUCCESS) {
+                throw std::runtime_error("IDA DAE analytical JacTimes setup failed");
+            }
+        }
     }
     buildStateTfunKnotRoots();
     buildUnresolvedClockComparisonRoots(opts.tStart, opts.tEnd);

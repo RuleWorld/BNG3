@@ -406,6 +406,18 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
     engine::requireNoDelayedSemantics(model, network, "MEX export");
     requireNoEnergySemantics(model, "MEX");
     compile::requireNoNativeEvents(model, "MEX export");
+    const compile::CompiledModel compiledModel(model);
+    return write(model, compiledModel, network, opts);
+}
+
+std::string MexWriter::write(
+    const ast::Model& model,
+    const compile::CompiledModel& compiledModel,
+    const engine::GeneratedNetwork& network,
+    const Options& opts) {
+    engine::requireNoDelayedSemantics(model, network, "MEX export");
+    requireNoEnergySemantics(model, "MEX");
+    compile::requireNoNativeEvents(model, "MEX export");
     std::ostringstream out;
 
     const std::string modelName = model.getModelName();
@@ -413,8 +425,9 @@ std::string MexWriter::write(const ast::Model& model, const engine::GeneratedNet
     const std::size_t nRxns = network.reactions.size();
 
     // Compute observable groups and stoichiometry
-    auto groups = computeObservableGroups(model, network);
-    auto stoich = computeStoichiometry(network, nSpecies);
+    const engine::ObservableProjection projection(compiledModel);
+    const auto groups = projection.project(network);
+    const auto stoich = network.computeStoichiometry();
 
     // Collect parameter info
     std::vector<std::string> paramNames;
@@ -1353,89 +1366,6 @@ std::string MexWriter::convertRateToC(const std::string& rate, const std::vector
         }
     }
     result = rewritePowOperatorToC(std::move(result));
-
-    return result;
-}
-
-std::vector<MexWriter::ObservableGroup> MexWriter::computeObservableGroups(
-    const ast::Model& model, const engine::GeneratedNetwork& network) {
-    std::vector<ObservableGroup> groups;
-    std::unique_ptr<compile::CompiledModel> compiledModel;
-    std::unique_ptr<engine::ObservableProjection> projection;
-    const auto ensureProjection = [&]() {
-        if (!projection) {
-            compiledModel = std::make_unique<compile::CompiledModel>(model);
-            projection = std::make_unique<engine::ObservableProjection>(*compiledModel);
-        }
-    };
-
-    const auto& observables = model.getObservables();
-    groups.reserve(observables.size());
-
-    for (std::size_t observableIndex = 0; observableIndex < observables.size(); ++observableIndex) {
-        const auto& observable = observables[observableIndex];
-        ObservableGroup group;
-        group.name = observable.getName();
-        group.type = observable.getType();
-
-        if (const auto& indexed = observable.getIndexedSpeciesWeights(); indexed.has_value()) {
-            for (const auto& [speciesIndex, rawWeight] : *indexed) {
-                if (speciesIndex < network.species.size() && rawWeight > 0.0) {
-                    const auto w = static_cast<std::size_t>(std::llround(rawWeight));
-                    if (w > 0) {
-                        group.entries.push_back({speciesIndex, w});
-                    }
-                }
-            }
-            groups.push_back(std::move(group));
-            continue;
-        }
-
-        ensureProjection();
-        for (std::size_t speciesIndex = 0; speciesIndex < network.species.size(); ++speciesIndex) {
-            const auto& species = network.species.get(speciesIndex);
-            const auto weight = projection->weight(
-                observableIndex,
-                species.getSpeciesGraph().getGraph(),
-                species.getCompartment());
-            if (weight > 0) {
-                group.entries.push_back({speciesIndex, static_cast<std::size_t>(weight)});
-            }
-        }
-
-        groups.push_back(std::move(group));
-    }
-
-    return groups;
-}
-
-std::vector<MexWriter::StoichEntry> MexWriter::computeStoichiometry(
-    const engine::GeneratedNetwork& network, std::size_t nSpecies) {
-    std::map<std::size_t, std::map<std::size_t, int>> stoichMap;
-
-    for (std::size_t r = 0; r < network.reactions.size(); ++r) {
-        const auto& rxn = network.reactions.all()[r];
-        for (const auto idx : rxn.getReactants()) {
-            stoichMap[idx][r] -= 1;
-        }
-        for (const auto idx : rxn.getProducts()) {
-            stoichMap[idx][r] += 1;
-        }
-    }
-
-    std::vector<StoichEntry> result;
-    for (auto& [specIdx, rxnMap] : stoichMap) {
-        StoichEntry entry;
-        entry.speciesIndex = specIdx;
-        for (auto& [rxnIdx, coeff] : rxnMap) {
-            if (coeff != 0) {
-                entry.rxnCoeffs.push_back({rxnIdx, coeff});
-            }
-        }
-        if (!entry.rxnCoeffs.empty()) {
-            result.push_back(std::move(entry));
-        }
-    }
 
     return result;
 }

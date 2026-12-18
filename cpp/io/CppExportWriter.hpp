@@ -6,6 +6,8 @@
 #include "ast/Model.hpp"
 #include "engine/NetworkGenerator.hpp"
 
+namespace bng::compile { class CompiledModel; }
+
 namespace bng::io {
 
 /**
@@ -51,25 +53,15 @@ public:
         const Options& options
     );
 
+    static std::string write(
+        const ast::Model& model,
+        const compile::CompiledModel& compiledModel,
+        const engine::GeneratedNetwork& network,
+        const Options& options
+    );
+
 private:
-    // Reuse structures from MatlabWriter pattern
-    struct ObservableGroup {
-        std::string name;
-        std::string type;
-        std::vector<std::pair<std::size_t, std::size_t>> entries; // (speciesIndex, weight)
-    };
-
-    struct StoichEntry {
-        std::size_t speciesIndex;
-        std::vector<std::pair<std::size_t, int>> rxnCoeffs; // (rxnIndex, coefficient)
-    };
-
     static std::string convertRateToCVode(const std::string& rate, const std::vector<std::string>& paramNames);
-
-    static std::vector<ObservableGroup> computeObservableGroups(
-        const ast::Model& model, const engine::GeneratedNetwork& network);
-    static std::vector<StoichEntry> computeStoichiometry(
-        const engine::GeneratedNetwork& network, std::size_t nSpecies);
 };
 
 } // namespace bng::io

@@ -1,6 +1,7 @@
 #include "BngsimAdapter.hpp"
 #include "DelayedSemanticsGuard.hpp"
 #include "FiniteBackend.hpp"
+#include "OdeIntegrator.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -322,14 +323,15 @@ void collectInlineRateExpressionBlockers(
             return;
         }
         static const std::unordered_set<std::string> kUnaryBuiltins = {
-            "abs", "acos", "asin", "atan", "ceil", "cos", "cosh", "exp",
-            "floor", "ln", "log", "log10", "log2", "rint", "sign", "sin",
-            "sinh", "sqrt", "tan", "tanh"
+            "abs", "acos", "acosh", "asin", "asinh", "atan", "atanh",
+            "ceil", "cos", "cosh", "erf", "erfc", "exp", "floor",
+            "ln", "log", "log10", "log2", "rint", "round", "sgn",
+            "sign", "sin", "sinh", "sqrt", "tan", "tanh", "tgamma", "trunc"
         };
         const bool supportedBuiltin =
             (arity == 1 && kUnaryBuiltins.count(lower) > 0) ||
-            (arity == 2 && (lower == "min" || lower == "max")) ||
-            (arity == 3 && lower == "mratio");
+            (arity >= 1 && (lower == "min" || lower == "max" || lower == "avg" || lower == "sum")) ||
+            (arity == 3 && (lower == "mratio" || lower == "clamp"));
         if (!supportedBuiltin) {
             blockers.push_back(
                 "BNGsim adapter rejected " + context + ": unsupported function '" + name + "' in rate expression");
@@ -865,14 +867,15 @@ void collectEventExpressionBlockers(
             return;
         }
         static const std::unordered_set<std::string> kUnaryBuiltins = {
-            "abs", "acos", "asin", "atan", "ceil", "cos", "cosh", "exp",
-            "floor", "ln", "log", "log10", "log2", "rint", "sign", "sin",
-            "sinh", "sqrt", "tan", "tanh"
+            "abs", "acos", "acosh", "asin", "asinh", "atan", "atanh",
+            "ceil", "cos", "cosh", "erf", "erfc", "exp", "floor",
+            "ln", "log", "log10", "log2", "rint", "round", "sgn",
+            "sign", "sin", "sinh", "sqrt", "tan", "tanh", "tgamma", "trunc"
         };
         const bool supportedBuiltin =
             (arity == 1 && kUnaryBuiltins.count(lower) > 0) ||
-            (arity == 2 && (lower == "min" || lower == "max")) ||
-            (arity == 3 && lower == "mratio");
+            (arity >= 1 && (lower == "min" || lower == "max" || lower == "avg" || lower == "sum")) ||
+            (arity == 3 && (lower == "mratio" || lower == "clamp"));
         if (!supportedBuiltin) {
             blockers.push_back(
                 "BNGsim adapter rejected " + context +
@@ -2134,6 +2137,7 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
     }
 
     bngsim::ModelBuilder builder;
+    builder.set_compute_conservation_laws(options.computeConservationLaws);
 
     std::unordered_set<std::string> usedSyntheticNames;
     for (const auto& parameter : model.getParameters().all()) {
@@ -2433,6 +2437,9 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
             /*ssa_volume_factor=*/1.0,
             /*per_species_volume_scaling=*/false,
             /*is_rate_rule_ode=*/isContinuousOdeChannel);
+        if (isContinuousOdeChannel && reactants.empty() && products.size() == 1) {
+            builder.set_species_continuous(products.front());
+        }
     }
 
     for (std::size_t evIdx = 0; evIdx < eventPlan.events.size(); ++evIdx) {
@@ -2523,5 +2530,59 @@ std::unique_ptr<bngsim::NetworkModel> buildBngsimNetwork(
 
 
 #endif // BNG3_HAS_BNGSIM_ADAPTER
+
+void validateBngsimStopIf(const ast::Model& model, const std::string& stopIf) {
+    if (stopIf.empty()) {
+        return;
+    }
+    try {
+        ast::ModelFunctionEvaluator fnEval(model);
+        (void)fnEval.expandFunctions(parser::parseExpression(stopIf));
+    } catch (const std::exception& ex) {
+        throw std::runtime_error(
+            "BNGsim adapter rejected stop_if: failed to parse stop expression: " +
+            std::string(ex.what()));
+    }
+}
+
+void applyBngsimStopIfTruncation(
+    const ast::Model& model,
+    const std::string& stopIf,
+    OdeResult& out) {
+    if (stopIf.empty() || out.timePoints.empty()) {
+        return;
+    }
+    ast::ModelFunctionEvaluator fnEval(model);
+    const auto stopIfExpr = fnEval.expandFunctions(parser::parseExpression(stopIf));
+    std::unordered_map<std::string, std::size_t> obsIdx;
+    const auto& modelObs = model.getObservables();
+    for (std::size_t j = 0; j < modelObs.size(); ++j) {
+        obsIdx.emplace(modelObs[j].getName(), j);
+    }
+    std::size_t stopRow = out.timePoints.size();
+    for (std::size_t row = 0; row < out.timePoints.size(); ++row) {
+        const double tVal = out.timePoints[row];
+        auto resolver = [&](const std::string& name) -> double {
+            if (name == "time" || name == "t") return tVal;
+            const auto it = obsIdx.find(name);
+            if (it != obsIdx.end() && row < out.observables.size() &&
+                it->second < out.observables[row].size()) {
+                return out.observables[row][it->second];
+            }
+            return model.getParameters().evaluate(name, tVal);
+        };
+        const double cond = fnEval.evaluate(stopIfExpr, resolver, tVal);
+        if (cond != 0.0 && !std::isnan(cond)) {
+            stopRow = row + 1;
+            break;
+        }
+    }
+    if (stopRow < out.timePoints.size()) {
+        out.timePoints.resize(stopRow);
+        if (out.concentrations.size() > stopRow) out.concentrations.resize(stopRow);
+        if (out.observables.size() > stopRow) out.observables.resize(stopRow);
+        if (out.functions.size() > stopRow) out.functions.resize(stopRow);
+    }
+}
 
 } // namespace bng::engine

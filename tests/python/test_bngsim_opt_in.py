@@ -674,7 +674,7 @@ def test_native_is_strict_default_across_python_surfaces(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("method", ["nf", "nfcore", "nfnext"])
+@pytest.mark.parametrize("method", ["nfcore", "nfnext"])
 @pytest.mark.parametrize("bad_backend", ["bngsim", "bng-sim", "bng_sim"])
 def test_network_free_rejects_all_bngsim_aliases(tmp_path, method, bad_backend):
     model = bionetgen.load(_write(tmp_path, "decay.bngl", DECAY_BNGL))
@@ -939,16 +939,20 @@ def test_python_bngsim_bridge_end_to_end_and_fail_closed(tmp_path, monkeypatch):
         absflux_model.simulate(method="ode", t_end=1.0, n_steps=2, backend="bngsim")
     assert calls == []
 
-    # Unsupported runtime options fail closed identically to C++ BngsimBackend
-    with pytest.raises(RuntimeError, match="stop_if"):
-        model.simulate(
-            method="ode", t_end=1.0, n_steps=2, stop_if="Xtot < 50", backend="bngsim"
-        )
-    with pytest.raises(RuntimeError, match="sparse"):
-        model.simulate(
-            method="ode", t_end=1.0, n_steps=2, sparse=True, backend="bngsim"
-        )
-    with pytest.raises(RuntimeError, match="check_product_scale"):
+    # Supported ODE options forward cleanly through the Python BNGsim bridge
+    sparse_res = model.simulate(
+        method="ode",
+        t_end=1.0,
+        n_steps=2,
+        sparse=True,
+        max_num_steps=50000,
+        backend="bngsim",
+    )
+    assert sparse_res is not None
+    assert calls[-1][1].get("force_sparse_linear_solver") is True
+    assert calls[-1][1].get("max_steps") == 50000
+
+    with pytest.warns(RuntimeWarning, match="check_product_scale"):
         model.simulate(
             method="ode",
             t_end=1.0,
@@ -956,6 +960,59 @@ def test_python_bngsim_bridge_end_to_end_and_fail_closed(tmp_path, monkeypatch):
             check_product_scale=10.0,
             backend="bngsim",
         )
+
+    # stop_if truncates ODE output at the first output point where condition holds
+    stop_res = model.simulate(
+        method="ode", t_end=10.0, n_steps=10, stop_if="Xtot < 50", backend="bngsim"
+    )
+    assert len(stop_res.time) < 11
+    assert stop_res.observables["Xtot"][-1] < 50.0
+
+    # Unsupported runtime options fail closed identically to C++ BngsimBackend
+    with pytest.raises(RuntimeError, match="stop_if"):
+        model.simulate(
+            method="ssa", t_end=1.0, n_steps=2, stop_if="Xtot < 50", backend="bngsim"
+        )
+
+    # Network-free methods (nf, rm) route to BNGsim NfsimSession / RuleMonkeySession
+    class _FakeNfSession:
+        def __init__(self, xml_path: str):
+            calls.append(("NfsimSession", xml_path))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def initialize(self, **kwargs):
+            calls.append(("NfsimSession.initialize", kwargs))
+
+        def simulate(self, **kwargs):
+            calls.append(("NfsimSession.simulate", kwargs))
+            t = np.linspace(kwargs["t_start"], kwargs["t_end"], kwargs["n_points"])
+            return types.SimpleNamespace(
+                time=t,
+                observables={"Xtot": 100.0 * np.exp(-0.2 * t)},
+                concentrations=None,
+            )
+
+    class _FakeRmSession(_FakeNfSession):
+        def __init__(self, xml_path: str):
+            calls.append(("RuleMonkeySession", xml_path))
+
+    fake_mod.NfsimSession = _FakeNfSession
+    fake_mod.RuleMonkeySession = _FakeRmSession
+
+    nf_res = model.simulate(method="nf", t_end=2.0, n_steps=4, seed=7, backend="bngsim")
+    assert nf_res.backend == "bngsim"
+    assert nf_res.construction_path == "python-bngsim"
+    assert any(c[0] == "NfsimSession" for c in calls)
+
+    rm_res = model.simulate(method="rm", t_end=2.0, n_steps=4, seed=7, backend="bngsim")
+    assert rm_res.backend == "bngsim"
+    assert rm_res.construction_path == "python-bngsim"
+    assert any(c[0] == "RuleMonkeySession" for c in calls)
     with pytest.raises(RuntimeError, match="max_sim_steps"):
         model.simulate(
             method="ssa", t_end=1.0, n_steps=2, max_sim_steps=5, backend="bngsim"

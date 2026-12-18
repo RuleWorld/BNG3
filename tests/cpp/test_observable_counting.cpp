@@ -462,3 +462,163 @@ TEST_CASE("Regulatory graph observables use the candidate species compartment",
     CHECK(graph.edges.front().observableIndex == 1);
     CHECK(graph.edges.front().effect == -1);
 }
+
+TEST_CASE("CompiledModel and ObservableProjection::project handle pattern and indexed observables",
+          "[observables][projection]") {
+    // 1) CompiledModel preserves indexedSpeciesWeights (including engaged empty {})
+    {
+        auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10
+  B() 5
+end seed species
+begin observables
+  Molecules PatObs A()
+end observables
+end model
+)BNGL");
+        REQUIRE(model != nullptr);
+
+        bng::ast::Observable weighted("WeightedGroup", "Species", {});
+        weighted.setIndexedSpeciesWeights({{0, 1.0}, {1, 2.0}});
+        model->addObservable(std::move(weighted));
+
+        bng::ast::Observable empty("EmptyGroup", "Species", {});
+        empty.setIndexedSpeciesWeights({});
+        model->addObservable(std::move(empty));
+
+        const bng::compile::CompiledModel compiled(*model);
+        REQUIRE(compiled.observables().size() == 3);
+        CHECK_FALSE(compiled.observables()[0].indexedSpeciesWeights.has_value());
+        REQUIRE(compiled.observables()[1].indexedSpeciesWeights.has_value());
+        CHECK(*compiled.observables()[1].indexedSpeciesWeights ==
+              std::vector<std::pair<std::size_t, double>>{{0, 1.0}, {1, 2.0}});
+        REQUIRE(compiled.observables()[2].indexedSpeciesWeights.has_value());
+        CHECK(compiled.observables()[2].indexedSpeciesWeights->empty());
+    }
+
+    // 2) ObservableProjection::project(network) matches pattern weights across modes & compartments
+    {
+        auto compiled = compileModel(R"BNGL(
+begin model
+setOption("SpeciesObservables","CountUnique")
+begin molecule types
+  A(b)
+  B()
+end molecule types
+begin compartments
+  PM 2 1
+  CP 3 1 PM
+end compartments
+begin seed species
+  @PM:A(b) 10
+  @PM:A(b!1).A(b!1) 5
+  @CP:A(b) 3
+  @CP:B() 7
+end seed species
+begin observables
+  Molecules A_mol A()
+  Molecules Dimer_raw A(b!1).A(b!1)
+  Species A_uniq A() A(b!1).A(b!1)
+  Molecules A_pm @PM:A()
+end observables
+end model
+)BNGL");
+        bng::engine::NetworkGenerator generator(*compiled.document);
+        const auto network = generator.generateNative();
+        REQUIRE(network.species.size() == 4);
+
+        const bng::engine::ObservableProjection projection(compiled.compiled());
+        const auto groups = projection.project(network);
+        REQUIRE(groups.size() == 4);
+
+        // Species 0: @PM:A(b), 1: @PM:A(b!1).A(b!1), 2: @CP:A(b), 3: @CP:B()
+        // Zero-weight species are omitted in every group.
+        CHECK(groups[0].name == "A_mol");
+        CHECK(groups[0].type == "Molecules");
+        CHECK(groups[0].entries ==
+              std::vector<std::pair<std::size_t, std::size_t>>{{0, 1}, {1, 2}, {2, 1}});
+
+        CHECK(groups[1].name == "Dimer_raw");
+        CHECK(groups[1].entries ==
+              std::vector<std::pair<std::size_t, std::size_t>>{{1, 2}});
+
+        CHECK(groups[2].name == "A_uniq");
+        CHECK(groups[2].type == "Species");
+        CHECK(groups[2].entries ==
+              std::vector<std::pair<std::size_t, std::size_t>>{{0, 1}, {1, 1}, {2, 1}});
+
+        CHECK(groups[3].name == "A_pm");
+        CHECK(groups[3].entries ==
+              std::vector<std::pair<std::size_t, std::size_t>>{{0, 1}, {1, 2}});
+    }
+
+    // 3) ObservableProjection::project(network) handles .net-style indexedSpeciesWeights
+    {
+        auto model = bng::parser::parseModel(R"BNGL(
+begin model
+begin molecule types
+  A()
+  B()
+  C()
+  D()
+end molecule types
+begin seed species
+  A() 10
+  B() 5
+  C() 2
+  D() 1
+end seed species
+end model
+)BNGL");
+        REQUIRE(model != nullptr);
+
+        bng::ast::Observable indexed("NetWeighted", "Species", {});
+        indexed.setIndexedSpeciesWeights({
+            {0, 1.0},
+            {1, 2.0},
+            {2, 2.6},   // rounds via llround to 3
+            {3, 0.4},   // rounds via llround to 0 -> filtered out
+            {0, 0.0},   // non-positive -> filtered out
+            {1, -2.0},  // non-positive -> filtered out
+            {99, 5.0},  // out-of-range -> filtered out
+        });
+        model->addObservable(std::move(indexed));
+
+        bng::ast::Observable emptyIndexed("NetEmpty", "Species", {});
+        emptyIndexed.setIndexedSpeciesWeights({});
+        model->addObservable(std::move(emptyIndexed));
+
+        const bng::compile::Document document(*model);
+        REQUIRE(document.valid());
+        bng::engine::NetworkGenerator generator(document);
+        const auto network = generator.generateNative();
+        REQUIRE(network.species.size() == 4);
+
+        const bng::engine::ObservableProjection projection(document.model());
+        const auto groups = projection.project(network);
+        REQUIRE(groups.size() == 2);
+
+        CHECK(groups[0].name == "NetWeighted");
+        CHECK(groups[0].type == "Species");
+        CHECK(groups[0].entries ==
+              std::vector<std::pair<std::size_t, std::size_t>>{{0, 1}, {1, 2}, {2, 3}});
+
+        CHECK(groups[1].name == "NetEmpty");
+        CHECK(groups[1].type == "Species");
+        CHECK(groups[1].entries.empty());
+
+        const auto& sp0 = network.species.get(0);
+        CHECK_THROWS_AS(
+            projection.weight(0, sp0.getSpeciesGraph().getGraph(), sp0.getCompartment()),
+            std::runtime_error);
+        CHECK_THROWS_AS(
+            projection.weight(1, sp0.getSpeciesGraph().getGraph(), sp0.getCompartment()),
+            std::runtime_error);
+    }
+}

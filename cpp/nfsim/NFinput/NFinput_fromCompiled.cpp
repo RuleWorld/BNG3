@@ -278,14 +278,17 @@ const char* builtinText(bng::compile::BuiltinFunction op) {
 
 std::string expressionText(const bng::compile::CompiledModel& model,
                            const bng::compile::ResolvedExpression& expression,
-                           bool& ok) {
+                           bool& ok,
+                           NFcore::System* system = nullptr,
+                           bool* usesDelay = nullptr,
+                           std::string* delayDiagnostic = nullptr) {
     using Kind = bng::compile::ResolvedExpressionKind;
     if (!ok) return {};
     const auto renderArgs = [&](const auto& args, const std::string& name) {
         std::string result = name + "(";
         for (std::size_t i = 0; i < args.size(); ++i) {
             if (i != 0) result += ',';
-            result += expressionText(model, args[i], ok);
+            result += expressionText(model, args[i], ok, system, usesDelay, delayDiagnostic);
         }
         result += ')';
         return result;
@@ -329,7 +332,7 @@ std::string expressionText(const bng::compile::CompiledModel& model,
         if (!expression.unaryOp.has_value() || expression.arguments.size() != 1) {
             ok = false; return {};
         }
-        const std::string inner = expressionText(model, expression.arguments.front(), ok);
+        const std::string inner = expressionText(model, expression.arguments.front(), ok, system, usesDelay, delayDiagnostic);
         if (*expression.unaryOp == bng::compile::UnaryOp::LogicalNot) {
             return "((" + inner + ") == 0)";
         }
@@ -342,13 +345,35 @@ std::string expressionText(const bng::compile::CompiledModel& model,
         if (!expression.binaryOp.has_value() || expression.arguments.size() != 2) {
             ok = false; return {};
         }
-        return "(" + expressionText(model, expression.arguments[0], ok) + " " +
+        return "(" + expressionText(model, expression.arguments[0], ok, system, usesDelay, delayDiagnostic) + " " +
                binaryText(*expression.binaryOp) + " " +
-               expressionText(model, expression.arguments[1], ok) + ")";
+               expressionText(model, expression.arguments[1], ok, system, usesDelay, delayDiagnostic) + ")";
     case Kind::BuiltinCall:
         if (!expression.builtin.has_value() ||
             *expression.builtin == bng::compile::BuiltinFunction::TableFunction) {
             ok = false; return {};
+        }
+        if (*expression.builtin == bng::compile::BuiltinFunction::Delay) {
+            if (system == nullptr) {
+                if (delayDiagnostic != nullptr) {
+                    *delayDiagnostic = "delay(expr, tau) is not supported in this context";
+                }
+                ok = false;
+                return {};
+            }
+            std::string slotName;
+            bool isZeroLag = false;
+            std::string diag;
+            if (!NFinput::registerCompiledDelayCall(model, expression, system, slotName, isZeroLag, diag)) {
+                if (delayDiagnostic != nullptr) *delayDiagnostic = diag;
+                ok = false;
+                return {};
+            }
+            if (isZeroLag) {
+                return "(" + expressionText(model, expression.arguments[0], ok, system, usesDelay, delayDiagnostic) + ")";
+            }
+            if (usesDelay != nullptr) *usesDelay = true;
+            return slotName;
         }
         if (*expression.builtin == bng::compile::BuiltinFunction::E &&
             expression.arguments.empty()) {
@@ -375,6 +400,7 @@ struct ExpressionDependencies {
     std::set<std::string> functions;
     bool usesTime = false;
     bool usesExpressionTime = false;
+    bool usesDelay = false;
     bool hasLocal = false;
     bool hasTable = false;
 };
@@ -384,6 +410,23 @@ void collectDependencies(const bng::compile::CompiledModel& model,
                          ExpressionDependencies& deps,
                          bool inTableCounter = false) {
     using Kind = bng::compile::ResolvedExpressionKind;
+    if (expression.kind == Kind::BuiltinCall && expression.builtin.has_value() &&
+        *expression.builtin == bng::compile::BuiltinFunction::Delay) {
+        deps.usesDelay = true;
+        // For zero-lag delay(expr, 0), the inner expression is lowered inline so
+        // its live dependencies still apply; for positive lag, a delay slot is
+        // used and live observable updates must not trigger immediate re-eval.
+        if (expression.arguments.size() == 2) {
+            double lagVal = 0.0;
+            std::string ignored;
+            if (NFinput::evaluateConstantNonNegativeDelay(
+                    model, expression.arguments[1], lagVal, ignored) &&
+                lagVal == 0.0) {
+                collectDependencies(model, expression.arguments[0], deps, inTableCounter);
+            }
+        }
+        return;
+    }
     if (expression.kind == Kind::ParameterRef && expression.symbol.has_value()) {
         if (const auto* p = model.parameter(bng::compile::ParameterId::fromDenseIndex(
                 expression.symbol->index))) deps.parameters.insert(p->name);
@@ -727,7 +770,12 @@ struct LiveCompiledExprNode {
             case Fn::Cos: return args.size() == 1 ? std::cos(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Cosh: return args.size() == 1 ? std::cosh(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Exp: return args.size() == 1 ? std::exp(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::Factorial: return args.size() == 1 ? bng::compile::evaluateFactorial(args[0]) : std::numeric_limits<double>::quiet_NaN();
             case Fn::Floor: return args.size() == 1 ? std::floor(args[0]) : std::numeric_limits<double>::quiet_NaN();
+            case Fn::MRatio:
+                return args.size() == 3
+                    ? bng::compile::evaluateMratio(args[0], args[1], args[2])
+                    : std::numeric_limits<double>::quiet_NaN();
             case Fn::PiecewiseUndefined:
                 throw std::runtime_error(bng::compile::piecewiseUndefinedMessage());
             case Fn::Quotient:
@@ -852,6 +900,246 @@ std::shared_ptr<LiveCompiledExprNode> buildLiveCompiledNode(
 }
 
 } // namespace
+
+bool evaluateConstantNonNegativeDelay(
+    const bng::compile::CompiledModel& model,
+    const bng::compile::ResolvedExpression& tauExpression,
+    double& outValue,
+    std::string& diagnostic,
+    std::unordered_map<std::string, bng::compile::ResolvedExpression>* outHelperFuncs) {
+    using Kind = bng::compile::ResolvedExpressionKind;
+    using Fn = bng::compile::BuiltinFunction;
+    std::unordered_set<std::size_t> activeFunctions;
+    std::unordered_map<std::string, bng::compile::ResolvedExpression> helperFuncs;
+
+    const auto checkConst = [&](const auto& self,
+                                const bng::compile::ResolvedExpression& expr) -> bool {
+        switch (expr.kind) {
+        case Kind::Number:
+            if (!std::isfinite(expr.numberValue)) {
+                diagnostic = "delay duration must be finite and nonnegative";
+                return false;
+            }
+            return true;
+        case Kind::ParameterRef:
+            if (!expr.symbol.has_value()) {
+                diagnostic = "delay duration has unresolved parameter reference";
+                return false;
+            }
+            return true;
+        case Kind::ObservableRef:
+        case Kind::TimeRef:
+        case Kind::LocalRef:
+        case Kind::ReactantCountRef:
+        case Kind::TableFunction:
+            diagnostic = "state- or time-dependent delay duration is not supported by NFsim";
+            return false;
+        case Kind::FunctionRef: {
+            if (!expr.symbol.has_value() || !expr.arguments.empty()) {
+                diagnostic = "state- or local-dependent delay duration is not supported by NFsim";
+                return false;
+            }
+            const auto* fn = model.function(
+                bng::compile::FunctionId::fromDenseIndex(expr.symbol->index));
+            if (fn == nullptr || !activeFunctions.insert(expr.symbol->index).second) {
+                diagnostic = "invalid or cyclic function in delay duration";
+                return false;
+            }
+            const bool ok = self(self, fn->expression);
+            activeFunctions.erase(expr.symbol->index);
+            if (ok) helperFuncs.emplace(fn->name, fn->expression);
+            return ok;
+        }
+        case Kind::Unary:
+        case Kind::Binary:
+            for (const auto& arg : expr.arguments) {
+                if (!self(self, arg)) return false;
+            }
+            return true;
+        case Kind::BuiltinCall:
+            if (!expr.builtin.has_value()) {
+                diagnostic = "unknown builtin in delay duration";
+                return false;
+            }
+            if (*expr.builtin == Fn::Time || *expr.builtin == Fn::Delay ||
+                *expr.builtin == Fn::TableFunction) {
+                diagnostic = "state- or time-dependent delay duration is not supported by NFsim";
+                return false;
+            }
+            for (const auto& arg : expr.arguments) {
+                if (!self(self, arg)) return false;
+            }
+            return true;
+        case Kind::Unresolved:
+            diagnostic = "unresolved symbol in delay duration";
+            return false;
+        }
+        return false;
+    };
+
+    if (!checkConst(checkConst, tauExpression)) {
+        return false;
+    }
+
+    bng::compile::RateEvaluationContext ctx;
+    ctx.resolveParameter = [&](std::size_t idx, const std::string& pName) -> double {
+        if (const auto* p = model.parameter(bng::compile::ParameterId::fromDenseIndex(idx))) {
+            if (p->constantValue.has_value()) return *p->constantValue;
+        }
+        for (const auto& p : model.parameters()) {
+            if (p.name == pName && p.constantValue.has_value()) return *p.constantValue;
+        }
+        throw std::runtime_error("Unresolved parameter '" + pName + "' in delay duration");
+    };
+    ctx.resolveFunction = [&](const std::string& fnName, const std::vector<double>&) -> double {
+        return helperFuncs.at(fnName).evaluate(ctx);
+    };
+    ctx.resolveIdentifier = [&](const std::string& id) -> double {
+        return ctx.resolveParameter(static_cast<std::size_t>(-1), id);
+    };
+    double val = 0.0;
+    try {
+        val = tauExpression.evaluate(ctx);
+    } catch (const std::exception& e) {
+        diagnostic = e.what();
+        return false;
+    }
+    if (!std::isfinite(val) || val < 0.0) {
+        diagnostic = "delay duration must be finite and nonnegative";
+        return false;
+    }
+    if (outHelperFuncs != nullptr) {
+        for (const auto& entry : helperFuncs) {
+            outHelperFuncs->emplace(entry.first, entry.second);
+        }
+    }
+    outValue = val;
+    return true;
+}
+
+bool registerCompiledDelayCall(
+    const bng::compile::CompiledModel& model,
+    const bng::compile::ResolvedExpression& delayCall,
+    NFcore::System* system,
+    std::string& outSlotName,
+    bool& outIsZeroLag,
+    std::string& diagnostic) {
+    using Kind = bng::compile::ResolvedExpressionKind;
+    using Fn = bng::compile::BuiltinFunction;
+    outIsZeroLag = false;
+    if (delayCall.arguments.size() != 2) {
+        diagnostic = "delay(expr, tau) expects exactly 2 arguments";
+        return false;
+    }
+    std::unordered_map<std::string, bng::compile::ResolvedExpression> helperFuncs;
+    double lag = 0.0;
+    if (!evaluateConstantNonNegativeDelay(
+            model, delayCall.arguments[1], lag, diagnostic, &helperFuncs)) {
+        return false;
+    }
+
+    // Validate inner expression has no local refs, reactant counts, tables, time, or nested delays,
+    // and collect tracked observables + helper functions.
+    std::unordered_map<std::size_t, std::size_t> obsIndexToTracked;
+    std::unordered_set<std::size_t> activeFunctions;
+
+    const auto inspectInner = [&](const auto& self,
+                                  const bng::compile::ResolvedExpression& expr) -> bool {
+        switch (expr.kind) {
+        case Kind::Number:
+        case Kind::ParameterRef:
+            return true;
+        case Kind::TimeRef:
+            diagnostic = "time inside delay(expr, tau) is not supported by NFsim";
+            return false;
+        case Kind::LocalRef:
+            diagnostic = "local function argument delay(expr, tau) is not supported by NFsim";
+            return false;
+        case Kind::ReactantCountRef:
+        case Kind::TableFunction:
+            diagnostic = "unsupported construct inside delay(expr, tau) in NFsim";
+            return false;
+        case Kind::ObservableRef: {
+            if (!expr.symbol.has_value()) {
+                diagnostic = "unresolved observable in delay(expr, tau)";
+                return false;
+            }
+            if (!expr.arguments.empty()) {
+                diagnostic = "local function argument delay(expr, tau) is not supported by NFsim";
+                return false;
+            }
+            const auto* obs = model.observable(
+                bng::compile::ObservableId::fromDenseIndex(expr.symbol->index));
+            if (obs == nullptr) {
+                diagnostic = "unknown observable in delay(expr, tau)";
+                return false;
+            }
+            if (lag > 0.0 && system != nullptr) {
+                const std::size_t trackedIdx = system->trackObservableForDelay(obs->name);
+                obsIndexToTracked.emplace(expr.symbol->index, trackedIdx);
+            }
+            return true;
+        }
+        case Kind::FunctionRef: {
+            if (!expr.symbol.has_value() || !expr.arguments.empty()) {
+                diagnostic = "local function argument delay(expr, tau) is not supported by NFsim";
+                return false;
+            }
+            const auto* fn = model.function(
+                bng::compile::FunctionId::fromDenseIndex(expr.symbol->index));
+            if (fn == nullptr || !activeFunctions.insert(expr.symbol->index).second) {
+                diagnostic = "invalid or cyclic function in delay(expr, tau)";
+                return false;
+            }
+            const bool ok = self(self, fn->expression);
+            activeFunctions.erase(expr.symbol->index);
+            if (ok) helperFuncs.emplace(fn->name, fn->expression);
+            return ok;
+        }
+        case Kind::Unary:
+        case Kind::Binary:
+            for (const auto& arg : expr.arguments) {
+                if (!self(self, arg)) return false;
+            }
+            return true;
+        case Kind::BuiltinCall:
+            if (!expr.builtin.has_value()) {
+                diagnostic = "unknown builtin in delay(expr, tau)";
+                return false;
+            }
+            if (*expr.builtin == Fn::Time || *expr.builtin == Fn::Delay ||
+                *expr.builtin == Fn::TableFunction) {
+                diagnostic = "time, nested delay(), or tfun() inside delay(expr, tau) is not supported by NFsim";
+                return false;
+            }
+            for (const auto& arg : expr.arguments) {
+                if (!self(self, arg)) return false;
+            }
+            return true;
+        case Kind::Unresolved:
+            diagnostic = "unresolved symbol in delay(expr, tau)";
+            return false;
+        }
+        return false;
+    };
+
+    if (!inspectInner(inspectInner, delayCall.arguments[0])) {
+        return false;
+    }
+
+    if (lag == 0.0) {
+        outIsZeroLag = true;
+        return true;
+    }
+    if (system == nullptr) {
+        diagnostic = "delay(expr, tau) requires an active NFsim System";
+        return false;
+    }
+    outSlotName = system->registerDelaySlot(
+        lag, delayCall.arguments[0], std::move(obsIndexToTracked),
+        std::move(helperFuncs), delayCall.arguments[1]);
+    return true;
+}
 
 std::function<double(const std::map<std::string, double>&)>
 makeLiveCompiledParamEvaluator(
@@ -2053,7 +2341,8 @@ std::string replaceScopedObservableCalls(
 
 bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
                               NFcore::System* system, bool verbose,
-                              const std::filesystem::path& sourcePath) {
+                              const std::filesystem::path& sourcePath,
+                              std::string* unsupportedReason) {
     if (system == nullptr) return false;
     std::unordered_set<std::string> declared;
     for (const auto& function : model.functions()) {
@@ -2111,8 +2400,14 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
         }
 
         bool renderOk = true;
-        const auto expression = expressionText(model, function.expression, renderOk);
-        if (!renderOk) return false;
+        bool localUsesDelay = false;
+        std::string delayDiag;
+        const auto expression = expressionText(model, function.expression, renderOk,
+                                               nullptr, &localUsesDelay, &delayDiag);
+        if (!renderOk) {
+            if (unsupportedReason != nullptr && !delayDiag.empty()) *unsupportedReason = delayDiag;
+            return false;
+        }
         std::vector<std::pair<std::string, std::string>> references;
         references.emplace_back(function.arguments.front(), "Local");
         for (const auto& parameter : deps.parameters)
@@ -2173,8 +2468,13 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
         item.function = &function;
         collectDependencies(model, function.expression, item.deps);
         bool ok = true;
-        item.expression = expressionText(model, function.expression, ok);
-        if (!ok) return false;
+        std::string delayDiag;
+        item.expression = expressionText(model, function.expression, ok, system,
+                                         &item.deps.usesDelay, &delayDiag);
+        if (!ok) {
+            if (unsupportedReason != nullptr && !delayDiag.empty()) *unsupportedReason = delayDiag;
+            return false;
+        }
         collectTableFunctions(function.expression, item.tables);
         if (item.tables.size() > 1 || item.deps.hasLocal) return false;
         pending.push_back(std::move(item));
@@ -2217,6 +2517,9 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
                     }
                 }
                 if (!system->addGlobalFunction(global)) { delete global; return false; }
+                if (it->deps.usesDelay) {
+                    global->setUsesExpressionDelay(true);
+                }
                 if (it->deps.usesTime && it->tables.empty()) {
                     global->setCounterFromTime(system);
                     system->setHasTimeDependentFunctions(true);
@@ -2257,6 +2560,9 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
                     }
                 }
                 if (!system->addCompositeFunction(composite)) { delete composite; return false; }
+                if (it->deps.usesDelay) {
+                    composite->setUsesExpressionDelay(true);
+                }
                 for (const auto& callee : functionsCalled) {
                     system->addFunctionReference(it->function->name, callee);
                 }
@@ -2327,8 +2633,15 @@ bool addFunctionsFromCompiled(const bng::compile::CompiledModel& model,
             }
 
             bool ok = true;
-            std::string expression = expressionText(model, function->expression, ok);
-            if (!ok) return false;
+            std::string delayDiag;
+            std::string expression = expressionText(model, function->expression, ok,
+                                                    nullptr, nullptr, &delayDiag);
+            if (!ok) {
+                if (unsupportedReason != nullptr && !delayDiag.empty()) {
+                    *unsupportedReason = delayDiag;
+                }
+                return false;
+            }
 
             std::vector<std::string> functionsCalled;
             for (const auto& dependency : deps.functions) {
