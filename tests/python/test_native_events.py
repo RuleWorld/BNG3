@@ -1132,7 +1132,9 @@ def test_sbml_event_trigger_multiplying_event_assigned_parameter_and_continuous_
         encoding="utf-8",
     )
     loaded = bionetgen.from_sbml(str(sbml_path))
-    result = loaded.simulate(method="ode", t_end=8.0, n_steps=40, rtol=1e-10, atol=1e-12)
+    result = loaded.simulate(
+        method="ode", t_end=8.0, n_steps=40, rtol=1e-10, atol=1e-12
+    )
     assert result.observables["A"][-1] == pytest.approx(5.0, abs=1e-6)
     assert result.observables["B"][-1] == pytest.approx(expected_b_at_8, abs=1e-6)
 
