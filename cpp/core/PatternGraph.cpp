@@ -267,6 +267,16 @@ PatternGraph::add_node ( Node * node )
     nodes.push_back( node );
 }
 
+node_container_t
+PatternGraph::release_nodes ( ) noexcept
+{
+    canonical_flag = false;
+    label.clear();
+    node_container_t released;
+    released.swap( nodes );
+    return released;
+}
+
 
 // query canonical status of graph
 bool

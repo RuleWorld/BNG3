@@ -556,6 +556,11 @@ namespace BNGcore
             // add node by pointer (use carefully! once the pointer is passed to the graph,
             //   memory deallocation is handled by graph)
 		    void    add_node ( Node * node );
+            // Reserve node storage capacity before bulk node insertions.
+            void    reserve_nodes ( size_t n ) { nodes.reserve( n ); };
+            // Transfer ownership of all Node* pointers out of this graph without
+            // deleting them (leaves this graph empty and non-canonical).
+            node_container_t release_nodes ( ) noexcept;
 		    
             // query canonical status, or reset canonical indexing
             bool  is_canonical ( ) const;

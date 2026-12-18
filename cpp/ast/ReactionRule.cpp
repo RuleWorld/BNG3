@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -405,29 +406,47 @@ BNGcore::Node* getMoleculeNode(const std::vector<PatternInfo>& infos, std::size_
     return infos.at(patternIndex).molecules.at(moleculeIndex).node;
 }
 
+inline void appendSizeT(std::string& out, std::size_t value) {
+    char buf[24];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+    if (ec == std::errc()) {
+        out.append(buf, ptr);
+    } else {
+        out += std::to_string(value);
+    }
+}
+
 std::string reactionLabel(
     const ReactionRule& rule,
     const std::vector<std::size_t>& reactants,
     const std::vector<std::string>& products) {
     // Sort reactants for label/dedup (actual Rxn preserves BNGL pattern order)
     auto sortedReactants = reactants;
-    std::sort(sortedReactants.begin(), sortedReactants.end());
-    std::ostringstream out;
-    out << rule.getLabel() << "|";
+    if (sortedReactants.size() > 1) {
+        std::sort(sortedReactants.begin(), sortedReactants.end());
+    }
+    std::size_t reserveLen = rule.getLabel().size() + 16 + sortedReactants.size() * 8;
+    for (const auto& p : products) {
+        reserveLen += p.size() + 1;
+    }
+    std::string out;
+    out.reserve(reserveLen);
+    out += rule.getLabel();
+    out.push_back('|');
     for (std::size_t i = 0; i < sortedReactants.size(); ++i) {
         if (i != 0) {
-            out << ",";
+            out.push_back(',');
         }
-        out << sortedReactants[i];
+        appendSizeT(out, sortedReactants[i]);
     }
-    out << "->";
+    out += "->";
     for (std::size_t i = 0; i < products.size(); ++i) {
         if (i != 0) {
-            out << ",";
+            out.push_back(',');
         }
-        out << products[i];
+        out += products[i];
     }
-    return out.str();
+    return out;
 }
 
 // Find an unbound ("!-") marker bond node attached to a component.
@@ -519,58 +538,145 @@ std::unordered_map<BNGcore::Node*, BNGcore::Node*> cloneProductMolecule(
     return clones;
 }
 
-std::unordered_map<BNGcore::Node*, BNGcore::Node*> cloneGraphIntoTarget(
+struct FlatNodeMap {
+    std::vector<std::pair<BNGcore::Node*, BNGcore::Node*>> entries;
+    bool sorted = false;
+
+    void finalize() {
+        if (entries.size() > 24) {
+            std::sort(entries.begin(), entries.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            sorted = true;
+        }
+    }
+
+    BNGcore::Node* findNode(const BNGcore::Node* key) const {
+        if (sorted) {
+            auto it = std::lower_bound(
+                entries.begin(), entries.end(), key,
+                [](const auto& entry, const BNGcore::Node* k) { return entry.first < k; });
+            return (it != entries.end() && it->first == key) ? it->second : nullptr;
+        }
+        for (const auto& [src, dst] : entries) {
+            if (src == key) return dst;
+        }
+        return nullptr;
+    }
+};
+
+struct FlatNodeIndexMap {
+    std::vector<std::pair<BNGcore::Node*, std::size_t>> entries;
+    bool sorted = false;
+
+    void finalize() {
+        if (entries.size() > 24) {
+            std::sort(entries.begin(), entries.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            sorted = true;
+        }
+    }
+
+    std::optional<std::size_t> findIndex(const BNGcore::Node* key) const {
+        if (sorted) {
+            auto it = std::lower_bound(
+                entries.begin(), entries.end(), key,
+                [](const auto& entry, const BNGcore::Node* k) { return entry.first < k; });
+            if (it != entries.end() && it->first == key) return it->second;
+            return std::nullopt;
+        }
+        for (const auto& [node, idx] : entries) {
+            if (node == key) return idx;
+        }
+        return std::nullopt;
+    }
+};
+
+FlatNodeMap cloneGraphIntoTarget(
     const BNGcore::PatternGraph& source,
     BNGcore::PatternGraph& target) {
     const std::size_t n = source.size();
-    std::unordered_map<BNGcore::Node*, BNGcore::Node*> clones;
-    clones.reserve(n);
-    std::vector<BNGcore::Node*> clonedNodes;
-    clonedNodes.reserve(n);
-    for (auto nodeIter = source.begin(); nodeIter != source.end(); ++nodeIter) {
-        auto* clone = (*nodeIter)->clone();
-        target.add_node(clone);
-        clones.emplace(*nodeIter, clone);
-        clonedNodes.push_back(clone);
+    FlatNodeMap clones;
+    clones.entries.reserve(n);
+    if (n == 0) {
+        return clones;
     }
-    std::size_t idx = 0;
-    for (auto nodeIter = source.begin(); nodeIter != source.end(); ++nodeIter, ++idx) {
-        auto* srcClone = clonedNodes[idx];
-        for (auto edge = (*nodeIter)->edges_out_begin(); edge != (*nodeIter)->edges_out_end(); ++edge) {
-            const auto dstFound = clones.find(*edge);
-            if (dstFound != clones.end()) {
-                target.add_edge(srcClone, dstFound->second);
+
+    target.reserve_nodes(target.size() + n);
+    std::vector<BNGcore::Node*> srcNodes;
+    std::vector<int> savedIndices;
+    srcNodes.reserve(n);
+    savedIndices.reserve(n);
+    for (auto nodeIter = source.begin(); nodeIter != source.end(); ++nodeIter) {
+        BNGcore::Node* src = *nodeIter;
+        savedIndices.push_back(src->get_index());
+        src->set_index(static_cast<int>(srcNodes.size()));
+        srcNodes.push_back(src);
+        auto* clone = src->clone();
+        clone->set_index(savedIndices.back());
+        target.add_node(clone);
+        clones.entries.emplace_back(src, clone);
+    }
+
+    struct RestoreIndices {
+        const std::vector<BNGcore::Node*>& nodes;
+        const std::vector<int>& saved;
+        ~RestoreIndices() {
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                nodes[i]->set_index(saved[i]);
+            }
+        }
+    } restore{srcNodes, savedIndices};
+
+    for (std::size_t idx = 0; idx < n; ++idx) {
+        auto* srcNode = srcNodes[idx];
+        auto* srcClone = clones.entries[idx].second;
+        for (auto edge = srcNode->edges_out_begin(); edge != srcNode->edges_out_end(); ++edge) {
+            const int dstIdx = (*edge)->get_index();
+            if (dstIdx >= 0 && static_cast<std::size_t>(dstIdx) < n &&
+                srcNodes[static_cast<std::size_t>(dstIdx)] == *edge) {
+                target.add_edge(srcClone, clones.entries[static_cast<std::size_t>(dstIdx)].second);
             }
         }
     }
+
+    clones.finalize();
     return clones;
 }
 
-std::vector<SpeciesGraph> splitIntoSpeciesGraphsImpl(
-    const BNGcore::PatternGraph& graph,
-    std::unordered_map<BNGcore::Node*, std::size_t>* nodeToComponentIndex) {
+std::vector<SpeciesGraph> splitIntoSpeciesGraphsByMove(
+    BNGcore::PatternGraph&& graph,
+    FlatNodeIndexMap* nodeToComponentIndex) {
     std::vector<SpeciesGraph> products;
     if (nodeToComponentIndex != nullptr) {
-        nodeToComponentIndex->clear();
+        nodeToComponentIndex->entries.clear();
+        nodeToComponentIndex->sorted = false;
     }
-    const std::size_t n = graph.size();
+    BNGcore::node_container_t nodes = graph.release_nodes();
+    const std::size_t n = nodes.size();
     if (n == 0) {
         return products;
     }
 
-    std::vector<BNGcore::Node*> nodes;
+    // Ensure exception safety: any Node* not yet transferred to a product graph
+    // is deleted on stack unwind.
+    struct NodeCleanup {
+        BNGcore::node_container_t& owned;
+        ~NodeCleanup() {
+            for (BNGcore::Node* ptr : owned) {
+                delete ptr;
+            }
+        }
+    } cleanup{nodes};
+
     std::vector<int> savedIndices;
-    nodes.reserve(n);
     savedIndices.reserve(n);
-    for (auto nodeIter = graph.begin(); nodeIter != graph.end(); ++nodeIter) {
-        BNGcore::Node* node = *nodeIter;
-        savedIndices.push_back(node->get_index());
-        node->set_index(static_cast<int>(nodes.size()));
-        nodes.push_back(node);
+    for (std::size_t i = 0; i < n; ++i) {
+        savedIndices.push_back(nodes[i]->get_index());
+        nodes[i]->set_index(static_cast<int>(i));
     }
 
     if (nodeToComponentIndex != nullptr) {
-        nodeToComponentIndex->reserve(n);
+        nodeToComponentIndex->entries.reserve(n);
     }
 
     const auto denseIndexOf = [&](const BNGcore::Node* node) -> int {
@@ -582,9 +688,8 @@ std::vector<SpeciesGraph> splitIntoSpeciesGraphsImpl(
     };
 
     std::vector<unsigned char> visited(n, 0);
-    std::vector<BNGcore::Node*> clones(n, nullptr);
-    std::vector<BNGcore::Node*> stack;
-    std::vector<BNGcore::Node*> component;
+    std::vector<std::size_t> stack;
+    std::vector<std::size_t> component;
     stack.reserve(n);
     component.reserve(n);
 
@@ -596,74 +701,48 @@ std::vector<SpeciesGraph> splitIntoSpeciesGraphsImpl(
         const std::size_t compIndex = products.size();
         stack.clear();
         component.clear();
-        stack.push_back(nodes[rootIdx]);
+        stack.push_back(rootIdx);
         while (!stack.empty()) {
-            BNGcore::Node* node = stack.back();
+            const std::size_t idx = stack.back();
             stack.pop_back();
-            const int idx = denseIndexOf(node);
-            if (idx < 0 || visited[static_cast<std::size_t>(idx)]) {
+            if (visited[idx]) {
                 continue;
             }
-            visited[static_cast<std::size_t>(idx)] = 1;
-            component.push_back(node);
-            if (nodeToComponentIndex != nullptr) {
-                nodeToComponentIndex->emplace(node, compIndex);
-            }
+            visited[idx] = 1;
+            BNGcore::Node* node = nodes[idx];
+            component.push_back(idx);
             for (auto edge = node->edges_in_begin(); edge != node->edges_in_end(); ++edge) {
                 const int eIdx = denseIndexOf(*edge);
                 if (eIdx >= 0 && !visited[static_cast<std::size_t>(eIdx)]) {
-                    stack.push_back(*edge);
+                    stack.push_back(static_cast<std::size_t>(eIdx));
                 }
             }
             for (auto edge = node->edges_out_begin(); edge != node->edges_out_end(); ++edge) {
                 const int eIdx = denseIndexOf(*edge);
                 if (eIdx >= 0 && !visited[static_cast<std::size_t>(eIdx)]) {
-                    stack.push_back(*edge);
+                    stack.push_back(static_cast<std::size_t>(eIdx));
                 }
             }
         }
 
         BNGcore::PatternGraph componentGraph;
-        for (auto* node : component) {
-            const auto idx = static_cast<std::size_t>(node->get_index());
-            auto* clone = node->clone();
-            clone->set_index(savedIndices[idx]);
-            componentGraph.add_node(clone);
-            clones[idx] = clone;
-        }
-        for (auto* node : component) {
-            auto* srcClone = clones[static_cast<std::size_t>(node->get_index())];
-            for (auto edge = node->edges_out_begin(); edge != node->edges_out_end(); ++edge) {
-                const int eIdx = denseIndexOf(*edge);
-                if (eIdx >= 0) {
-                    auto* dstClone = clones[static_cast<std::size_t>(eIdx)];
-                    if (dstClone != nullptr) {
-                        componentGraph.add_edge(srcClone, dstClone);
-                    }
-                }
+        componentGraph.reserve_nodes(component.size());
+        for (const std::size_t idx : component) {
+            BNGcore::Node* node = nodes[idx];
+            node->set_index(savedIndices[idx]);
+            componentGraph.add_node(node);
+            nodes[idx] = nullptr;
+            if (nodeToComponentIndex != nullptr) {
+                nodeToComponentIndex->entries.emplace_back(node, compIndex);
             }
-        }
-        for (auto* node : component) {
-            clones[static_cast<std::size_t>(node->get_index())] = nullptr;
         }
         products.emplace_back(std::move(componentGraph));
     }
 
-    for (std::size_t i = 0; i < n; ++i) {
-        nodes[i]->set_index(savedIndices[i]);
+    if (nodeToComponentIndex != nullptr) {
+        nodeToComponentIndex->finalize();
     }
-
     return products;
-}
-
-std::vector<SpeciesGraph> splitIntoSpeciesGraphsWithNodeMap(
-    const BNGcore::PatternGraph& graph,
-    std::unordered_map<BNGcore::Node*, std::size_t>& nodeToComponentIndex) {
-    return splitIntoSpeciesGraphsImpl(graph, &nodeToComponentIndex);
-}
-
-std::vector<SpeciesGraph> splitIntoSpeciesGraphs(const BNGcore::PatternGraph& graph) {
-    return splitIntoSpeciesGraphsImpl(graph, nullptr);
 }
 
 void safeDeleteNode(BNGcore::PatternGraph& graph, BNGcore::Node* node,
@@ -1863,6 +1942,16 @@ struct ReactionRule::PatternCache {
     std::vector<std::optional<std::size_t>> speciesTransportTarget;
     double ruleSymmetryFactor = 1.0;
     std::string wildcardBondBreakError;
+    // Rule-constant metadata precomputed in initialize() to avoid per-reaction recomputation.
+    std::string baseRateLawStr;
+    bool hasTotalRateModifier = false;
+    bool hasDeleteMoleculesModifier = false;
+    bool hasMoveConnectedModifier = false;
+    bool hasAddMoleculeOp = false;
+    bool hasDeleteMoleculeOp = false;
+    bool isPureBondRule = true;
+    std::vector<bool> deletesWholePattern;
+    std::vector<std::vector<std::optional<ComponentRef>>> prodMolToReactRef;
 };
 
 struct ReactionRule::ExecutionState::Impl {
@@ -2154,6 +2243,40 @@ void ReactionRule::initialize() {
     patternCache_ = std::make_unique<PatternCache>();
     patternCache_->reactantInfo = describePatterns(reactantPatterns_);
     patternCache_->productInfo = describePatterns(productPatterns_);
+    patternCache_->baseRateLawStr = rates_.empty() ? "0" : rates_.front().toString();
+    patternCache_->hasTotalRateModifier = hasModifier(modifiers_, "totalrate");
+    patternCache_->hasDeleteMoleculesModifier = hasModifier(modifiers_, "deletemolecules");
+    patternCache_->hasMoveConnectedModifier = hasModifier(modifiers_, "moveconnected");
+
+    const auto finalizeRuleMetadataCache = [&]() {
+        patternCache_->hasAddMoleculeOp = false;
+        patternCache_->hasDeleteMoleculeOp = false;
+        patternCache_->isPureBondRule = true;
+        for (const auto& op : operations_) {
+            if (op.type == TransformOp::Type::AddMolecule) {
+                patternCache_->hasAddMoleculeOp = true;
+                patternCache_->isPureBondRule = false;
+            } else if (op.type == TransformOp::Type::DeleteMolecule) {
+                patternCache_->hasDeleteMoleculeOp = true;
+                patternCache_->isPureBondRule = false;
+            }
+        }
+        patternCache_->deletesWholePattern.assign(reactantPatterns_.size(), false);
+        for (std::size_t pi = 0; pi < reactantPatterns_.size(); ++pi) {
+            patternCache_->deletesWholePattern[pi] = deletesWholeReactantPattern(pi);
+        }
+        patternCache_->prodMolToReactRef.assign(patternCache_->productInfo.size(), {});
+        for (std::size_t pi = 0; pi < patternCache_->productInfo.size(); ++pi) {
+            patternCache_->prodMolToReactRef[pi].assign(
+                patternCache_->productInfo[pi].molecules.size(), std::nullopt);
+        }
+        for (const auto& [pRef, rRef] : moleculeMappings_) {
+            if (pRef.patternIndex < patternCache_->prodMolToReactRef.size() &&
+                pRef.moleculeIndex < patternCache_->prodMolToReactRef[pRef.patternIndex].size()) {
+                patternCache_->prodMolToReactRef[pRef.patternIndex][pRef.moleculeIndex] = rRef;
+            }
+        }
+    };
 
     operations_.clear();
     moleculeMappings_.clear();
@@ -2181,6 +2304,7 @@ void ReactionRule::initialize() {
                 });
             }
         }
+        finalizeRuleMetadataCache();
         return;
     }
     if (productPatterns_.empty()) {
@@ -2195,6 +2319,7 @@ void ReactionRule::initialize() {
             moleculeMappings_, componentMappings_,
             reactionCenter_, patternCache_->speciesTransportTarget,
             {}, reactantMatchOnce);
+        finalizeRuleMetadataCache();
         return;
     }
 
@@ -2814,6 +2939,7 @@ void ReactionRule::initialize() {
         moleculeMappings_, componentMappings_,
         reactionCenter_, patternCache_->speciesTransportTarget,
         wholeSpeciesDeleted, reactantMatchOnce);
+    finalizeRuleMetadataCache();
 }
 
 void ReactionRule::validateSynthesizedProducts(
@@ -3807,7 +3933,7 @@ bool ReactionRule::buildReaction(
     const std::function<bool(const SpeciesGraph&)>& productFilter,
     const Model* model,
     const ExecutionHooks* hooks) const {
-    const bool debug = std::getenv("BNG_DEBUG_BUILD_RXN") != nullptr;
+    static const bool debug = (std::getenv("BNG_DEBUG_BUILD_RXN") != nullptr);
     const auto& reactantInfo = patternCache_->reactantInfo;
     const auto& productInfo = patternCache_->productInfo;
     RateCandidateContext candidate;
@@ -3841,7 +3967,7 @@ bool ReactionRule::buildReaction(
     bool sameCompartment = true;
 
     BNGcore::PatternGraph aggregateGraph;
-    std::vector<std::unordered_map<BNGcore::Node*, BNGcore::Node*>> cloneMaps;
+    std::vector<FlatNodeMap> cloneMaps;
     cloneMaps.reserve(matchSet.size());
     std::unordered_map<const BNGcore::Node*, std::string> aggMolSpeciesComp;
 
@@ -3850,7 +3976,7 @@ bool ReactionRule::buildReaction(
         auto cloneMap = cloneGraphIntoTarget(matchedGraph, aggregateGraph);
         const auto& compartment = speciesList.get(match.speciesIndex).getCompartment();
         if (!compartment.empty()) {
-            for (const auto& [srcNode, dstNode] : cloneMap) {
+            for (const auto& [srcNode, dstNode] : cloneMap.entries) {
                 (void)srcNode;
                 if (dstNode != nullptr && isMoleculeNode(*dstNode) &&
                     dstNode->get_compartment().empty()) {
@@ -3972,7 +4098,7 @@ bool ReactionRule::buildReaction(
                 }
             }
             const bool hasAbsoluteOrTotalRate =
-                absoluteFlux_ || hasModifier(modifiers_, "totalrate");
+                absoluteFlux_ || patternCache_->hasTotalRateModifier;
             const bool allowedPopulationCrossVolume =
                 allExplicit3DVolumes && !hasCrossCompartmentBond &&
                 (!hasCrossVolumeTransport || hasAbsoluteOrTotalRate) &&
@@ -3993,8 +4119,7 @@ bool ReactionRule::buildReaction(
         if (matchedNode == nullptr) {
             return nullptr;
         }
-        const auto cloneFound = cloneMaps[ref.patternIndex].find(matchedNode);
-        return cloneFound == cloneMaps[ref.patternIndex].end() ? nullptr : cloneFound->second;
+        return cloneMaps[ref.patternIndex].findNode(matchedNode);
     };
 
     // Capture reactant component states BEFORE operations modify/delete them
@@ -4033,11 +4158,14 @@ bool ReactionRule::buildReaction(
         safeDeleteNode(*graph, molecule);
     };
 
-    const bool deleteMoleculesModifier = deleteMoleculesEnabled(modifiers_, hooks);
+    const bool deleteMoleculesModifier = (hooks != nullptr && hooks->deleteMolecules.has_value())
+        ? *hooks->deleteMolecules
+        : patternCache_->hasDeleteMoleculesModifier;
     std::vector<BNGcore::Node*> wholePatternContextMolecules;
     if (!deleteMoleculesModifier) {
         for (std::size_t pi = 0; pi < reactantPatterns_.size() && pi < matchSet.size(); ++pi) {
-            if (!deletesWholeReactantPattern(pi)) {
+            if (pi >= patternCache_->deletesWholePattern.size() ||
+                !patternCache_->deletesWholePattern[pi]) {
                 continue;
             }
 
@@ -4057,9 +4185,8 @@ bool ReactionRule::buildReaction(
                     matchedPatternMolecules.find(speciesMolecule) != matchedPatternMolecules.end()) {
                     continue;
                 }
-                const auto cloneIt = cloneMaps[pi].find(speciesMolecule);
-                if (cloneIt != cloneMaps[pi].end()) {
-                    wholePatternContextMolecules.push_back(cloneIt->second);
+                if (auto* clonedMol = cloneMaps[pi].findNode(speciesMolecule)) {
+                    wholePatternContextMolecules.push_back(clonedMol);
                 }
             }
         }
@@ -4348,13 +4475,7 @@ bool ReactionRule::buildReaction(
     }
 
     // Check if rule has AddMolecule operations (synthesis-like: Source() -> NewComplex())
-    bool hasAddMolecule = false;
-    for (const auto& op : operations_) {
-        if (op.type == TransformOp::Type::AddMolecule) {
-            hasAddMolecule = true;
-            break;
-        }
-    }
+    const bool hasAddMolecule = patternCache_->hasAddMoleculeOp;
 
     // --- Compartment transport: update per-molecule compartments ---
     // When reactant and product patterns have different species-level compartments
@@ -4430,9 +4551,8 @@ bool ReactionRule::buildReaction(
                 const auto& speciesGraph = speciesList.get(matchSet[rpi].speciesIndex).getSpeciesGraph().getGraph();
                 for (auto nodeIter = speciesGraph.begin(); nodeIter != speciesGraph.end(); ++nodeIter) {
                     if (!isMoleculeNode(**nodeIter)) continue;
-                    auto cloneIt = cloneMaps[rpi].find(*nodeIter);
-                    if (cloneIt == cloneMaps[rpi].end()) continue;
-                    auto* clonedMol = cloneIt->second;
+                    auto* clonedMol = cloneMaps[rpi].findNode(*nodeIter);
+                    if (clonedMol == nullptr) continue;
                     // A replacement rule may delete the matched reactant
                     // molecule before this transport pass (for example,
                     // `@outer:A() -> @inner:B()`).  cloneMaps intentionally
@@ -4478,9 +4598,9 @@ bool ReactionRule::buildReaction(
             auto* patternMolNode = reactantInfo[rpi].molecules[rmi].node;
             auto* targetMolNode = matchSet[rpi].map.mapf(patternMolNode);
             if (!targetMolNode) continue;
-            auto cloneIt = cloneMaps[rpi].find(targetMolNode);
-            if (cloneIt == cloneMaps[rpi].end()) continue;
-            const std::string originalComp = effectiveAggComp(cloneIt->second);
+            auto* clonedMolNode = cloneMaps[rpi].findNode(targetMolNode);
+            if (clonedMolNode == nullptr) continue;
+            const std::string originalComp = effectiveAggComp(clonedMolNode);
             if (mct.fromSpeciesPrefix && !originalComp.empty()) {
                 const auto origDimIt = g_compartmentDimensions.find(originalComp);
                 const auto prodDimIt = g_compartmentDimensions.find(mct.productCompartment);
@@ -4490,8 +4610,8 @@ bool ReactionRule::buildReaction(
                     continue;
                 }
             }
-            cloneIt->second->set_compartment(mct.productCompartment);
-            moleculeTransported[cloneIt->second] =
+            clonedMolNode->set_compartment(mct.productCompartment);
+            moleculeTransported[clonedMolNode] =
                 TransportedMolecule{originalComp, mct.productCompartment};
         }
 
@@ -4499,7 +4619,7 @@ bool ReactionRule::buildReaction(
         // Perl's MoveConnected: when a molecule changes compartment, all molecules
         // connected to it through bonds in the SAME original compartment also move,
         // UNLESS they are explicitly named in the reactant pattern.
-        if (hasModifier(modifiers_, "MoveConnected")) {
+        if (patternCache_->hasMoveConnectedModifier) {
             // Build set of PATTERN molecule clones (to exclude from BFS).
             // Only include molecules explicitly in the reactant PATTERN, not all
             // molecules in the matched species.
@@ -4509,9 +4629,8 @@ bool ReactionRule::buildReaction(
                     // Map pattern molecule → target molecule → aggregate clone
                     auto* targetMol = matchSet[pi].map.mapf(molInfo.node);
                     if (targetMol) {
-                        auto cloneIt = cloneMaps[pi].find(targetMol);
-                        if (cloneIt != cloneMaps[pi].end()) {
-                            patternMols.insert(cloneIt->second);
+                        if (auto* clonedMol = cloneMaps[pi].findNode(targetMol)) {
+                            patternMols.insert(clonedMol);
                         }
                     }
                 }
@@ -4579,9 +4698,8 @@ bool ReactionRule::buildReaction(
                     auto* targetMol = matchSet[pi].map.mapf(molInfo.node);
                     if (!targetMol) continue;
                     // Find cloned node in aggregate graph
-                    auto cloneIt = cloneMaps[pi].find(targetMol);
-                    if (cloneIt == cloneMaps[pi].end()) continue;
-                    auto* clonedMol = cloneIt->second;
+                    auto* clonedMol = cloneMaps[pi].findNode(targetMol);
+                    if (clonedMol == nullptr) continue;
                     // Delete molecule and all its components/bonds
                     std::vector<BNGcore::Node*> components;
                     for (auto edge = clonedMol->edges_out_begin(); edge != clonedMol->edges_out_end(); ++edge) {
@@ -4601,7 +4719,7 @@ bool ReactionRule::buildReaction(
                 }
             }
 
-            auto remainingGraphs = splitIntoSpeciesGraphs(aggregateGraph);
+            auto remainingGraphs = splitIntoSpeciesGraphsByMove(std::move(aggregateGraph), nullptr);
             for (auto& productGraph : remainingGraphs) {
                 if (productFilter && !productFilter(productGraph)) {
                     return false;
@@ -4656,8 +4774,8 @@ bool ReactionRule::buildReaction(
         // else: Pure degradation rule (e.g., A() -> 0): no products
         // productIndices and productLabels remain empty
     } else {
-        std::unordered_map<BNGcore::Node*, std::size_t> aggNodeToComp;
-        auto productGraphs = splitIntoSpeciesGraphsWithNodeMap(aggregateGraph, aggNodeToComp);
+        FlatNodeIndexMap aggNodeToComp;
+        auto productGraphs = splitIntoSpeciesGraphsByMove(std::move(aggregateGraph), &aggNodeToComp);
         bool rebuiltFromPatterns = false;
 
         // If the operation-based product construction produced the wrong number of
@@ -4714,14 +4832,7 @@ bool ReactionRule::buildReaction(
         // reaction is invalid (bridge bond in non-cyclic complex — not a ring opening).
         // Rules with DeleteMolecule operations (degradation) may legitimately produce orphan
         // fragments that should be discarded.
-        bool isPureBondRule = true;
-        for (const auto& op : operations_) {
-            if (op.type == TransformOp::Type::DeleteMolecule ||
-                op.type == TransformOp::Type::AddMolecule) {
-                isPureBondRule = false;
-                break;
-            }
-        }
+        const bool isPureBondRule = patternCache_->isPureBondRule;
 
         if (rebuiltFromPatterns) {
             productPatternIndices.reserve(productGraphs.size());
@@ -4748,14 +4859,8 @@ bool ReactionRule::buildReaction(
                 if (isPureBondRule) {
                     return false;
                 }
-                bool hasDeleteMoleculeOps = false;
-                for (const auto& op : operations_) {
-                    if (op.type == TransformOp::Type::DeleteMolecule) {
-                        hasDeleteMoleculeOps = true;
-                        break;
-                    }
-                }
-                if (hasModifier(modifiers_, "MoveConnected") && !deleteMoleculesModifier) {
+                const bool hasDeleteMoleculeOps = patternCache_->hasDeleteMoleculeOp;
+                if (patternCache_->hasMoveConnectedModifier && !deleteMoleculesModifier) {
                     return false;
                 }
                 if ((hasDeleteMoleculeOps || hasMoleculeTypeMismatch_) &&
@@ -4765,18 +4870,15 @@ bool ReactionRule::buildReaction(
             }
 
             // Map each product pattern directly to the connected component containing
-            // its molecules using exact rule provenance (moleculeMappings_ +
-            // productCloneMaps). This enforces product molecularity (`+`) strictly
+            // its molecules using exact rule provenance (precomputed prodMolToReactRef
+            // + productCloneMaps). This enforces product molecularity (`+`) strictly
             // (even when DeleteMolecules releases an orphan) and eliminates greedy
             // pattern-ordering mismatches for include_products/exclude_products.
-            std::map<std::pair<std::size_t, std::size_t>, ComponentRef> prodMolToReactRef;
-            for (const auto& [pRef, rRef] : moleculeMappings_) {
-                prodMolToReactRef[{pRef.patternIndex, pRef.moleculeIndex}] = rRef;
-            }
+            const auto& prodMolToReactRef = patternCache_->prodMolToReactRef;
 
             std::vector<std::size_t> matchedGraphIndices(productPatterns_.size(), productGraphs.size());
             bool provenanceComplete = true;
-            std::unordered_set<std::size_t> usedProvenanceComps;
+            std::vector<unsigned char> usedProvenanceComps(productGraphs.size(), 0);
 
             for (std::size_t pi = 0; pi < productPatterns_.size(); ++pi) {
                 std::optional<std::size_t> compForPattern;
@@ -4786,9 +4888,9 @@ bool ReactionRule::buildReaction(
                 }
                 for (std::size_t mi = 0; mi < productInfo[pi].molecules.size(); ++mi) {
                     BNGcore::Node* aggMolNode = nullptr;
-                    const auto mapIt = prodMolToReactRef.find({pi, mi});
-                    if (mapIt != prodMolToReactRef.end()) {
-                        const auto& rRef = mapIt->second;
+                    if (pi < prodMolToReactRef.size() && mi < prodMolToReactRef[pi].size() &&
+                        prodMolToReactRef[pi][mi].has_value()) {
+                        const auto& rRef = *prodMolToReactRef[pi][mi];
                         aggMolNode = mapMatchedNodeToAggregate(
                             rRef, getMoleculeNode(reactantInfo, rRef.patternIndex, rRef.moleculeIndex));
                     } else {
@@ -4801,14 +4903,14 @@ bool ReactionRule::buildReaction(
                         provenanceComplete = false;
                         break;
                     }
-                    const auto compIt = aggNodeToComp.find(aggMolNode);
-                    if (compIt == aggNodeToComp.end()) {
+                    const auto compIdx = aggNodeToComp.findIndex(aggMolNode);
+                    if (!compIdx.has_value()) {
                         provenanceComplete = false;
                         break;
                     }
                     if (!compForPattern.has_value()) {
-                        compForPattern = compIt->second;
-                    } else if (*compForPattern != compIt->second) {
+                        compForPattern = *compIdx;
+                    } else if (*compForPattern != *compIdx) {
                         // Molecules belonging to the same connected product pattern
                         // ended up in different connected components.
                         return false;
@@ -4816,12 +4918,14 @@ bool ReactionRule::buildReaction(
                 }
                 if (!provenanceComplete) break;
                 if (!compForPattern.has_value() ||
-                    !usedProvenanceComps.insert(*compForPattern).second) {
+                    *compForPattern >= usedProvenanceComps.size() ||
+                    usedProvenanceComps[*compForPattern]) {
                     // Distinct product patterns (`+`) landed in the same connected
                     // component (e.g., ring-keeping bond break masked by a
                     // DeleteMolecules orphan) — violates product molecularity.
                     return false;
                 }
+                usedProvenanceComps[*compForPattern] = 1;
                 matchedGraphIndices[pi] = *compForPattern;
             }
 
@@ -5037,7 +5141,7 @@ bool ReactionRule::buildReaction(
     // For scope-prefix rules, compute observable-count fingerprint for the scoped molecule
     // and include it in the rate law string. This prevents RxnList from merging
     // reactions with different local function contexts.
-    std::string rateLawStr = rates_.empty() ? "0" : rates_.front().toString();
+    std::string rateLawStr = patternCache_->baseRateLawStr;
     const bool hasCompiledFingerprint = hooks != nullptr &&
         static_cast<bool>(hooks->localRateFingerprint);
     if (hasCompiledFingerprint && !matchSet.empty()) {
@@ -5064,13 +5168,7 @@ bool ReactionRule::buildReaction(
     rateLawStr += "|local:" + productLocalRateContext;
   }
 
-  const bool hasTotalRate = std::any_of(
-      modifiers_.begin(), modifiers_.end(), [](const std::string& mod) {
-          std::string lower = mod;
-          std::transform(lower.begin(), lower.end(), lower.begin(),
-                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-          return lower == "totalrate";
-      });
+  const bool hasTotalRate = patternCache_->hasTotalRateModifier;
   const std::string label = reactionLabel(*this, reactantIndices, productLabels);
     const bool added = rxnList.add(Rxn(
         label,

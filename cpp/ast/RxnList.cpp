@@ -2,14 +2,38 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <iostream>
-#include <sstream>
+#include <string_view>
 #include <utility>
 
 namespace bng::ast {
 
 namespace {
+
+inline bool asciiEqualsIgnoreCase(std::string_view lhs, std::string_view rhs) {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
+            std::tolower(static_cast<unsigned char>(rhs[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline void appendSizeT(std::string& out, std::size_t value) {
+    char buf[24];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+    if (ec == std::errc()) {
+        out.append(buf, ptr);
+    } else {
+        out += std::to_string(value);
+    }
+}
 
 bool keepOriginRuleInSignature(const Rxn& reaction) {
     if (reaction.getRateLaw().find("|local:") != std::string::npos) {
@@ -17,52 +41,54 @@ bool keepOriginRuleInSignature(const Rxn& reaction) {
     }
     if (const auto& rateExpr = reaction.getRateExpression();
         rateExpr.has_value() && rateExpr->kind() == ExpressionKind::Function) {
-        std::string lower = rateExpr->name();
-        std::transform(lower.begin(), lower.end(), lower.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (lower == "arrhenius" || lower == "functionproduct") {
+        const auto& fnName = rateExpr->name();
+        if (asciiEqualsIgnoreCase(fnName, "arrhenius") ||
+            asciiEqualsIgnoreCase(fnName, "functionproduct")) {
             return true;
         }
     }
     return false;
 }
 
-std::string reactionSignature(const Rxn& reaction) {
-    std::ostringstream out;
-    // Sort reactants for deduplication (order in Rxn is preserved for output)
-    auto sortedReactants = reaction.getReactants();
-    std::sort(sortedReactants.begin(), sortedReactants.end());
+std::string reactionSignature(
+    const Rxn& reaction,
+    const std::vector<std::size_t>& sortedReactants,
+    const std::vector<std::size_t>& sortedProducts) {
+    std::string out;
+    out.reserve(64 + reaction.getRateLaw().size());
     for (std::size_t i = 0; i < sortedReactants.size(); ++i) {
         if (i != 0) {
-            out << ",";
+            out.push_back(',');
         }
-        out << sortedReactants[i];
+        appendSizeT(out, sortedReactants[i]);
     }
-    out << "->";
-    // Sort products for deduplication (same as reactants)
-    auto sortedProducts = reaction.getProducts();
-    std::sort(sortedProducts.begin(), sortedProducts.end());
+    out += "->";
     for (std::size_t i = 0; i < sortedProducts.size(); ++i) {
         if (i != 0) {
-            out << ",";
+            out.push_back(',');
         }
-        out << sortedProducts[i];
+        appendSizeT(out, sortedProducts[i]);
     }
-    out << "@" << reaction.getRateLaw();
-    out << "@totalRate=" << reaction.isTotalRate();
-    out << "@absoluteFlux=" << reaction.isAbsoluteFlux();
+    out.push_back('@');
+    out += reaction.getRateLaw();
+    out += "@totalRate=";
+    out.push_back(reaction.isTotalRate() ? '1' : '0');
+    out += "@absoluteFlux=";
+    out.push_back(reaction.isAbsoluteFlux() ? '1' : '0');
     if (reaction.getDelayExpression()) {
-        out << "@delay=" << reaction.getDelayExpression()->toString()
-            << (reaction.isNonConsuming() ? ":nonconsuming" : ":consuming");
+        out += "@delay=";
+        out += reaction.getDelayExpression()->toString();
+        out += (reaction.isNonConsuming() ? ":nonconsuming" : ":consuming");
     }
     // Fold byte-identical reactions across rules when their rate laws are
     // structurally equivalent (matching BNG2 RxnList::add / RateLaw::equivalent,
     // RuleWorld/bionetgen 3513bca766). Conservatively preserve rule boundaries
     // for per-rule local contexts, Arrhenius, and FunctionProduct rates.
     if (keepOriginRuleInSignature(reaction) && !reaction.getOriginRuleName().empty()) {
-        out << "#" << reaction.getOriginRuleName();
+        out.push_back('#');
+        out += reaction.getOriginRuleName();
     }
-    return out.str();
+    return out;
 }
 
 } // namespace
@@ -76,17 +102,22 @@ bool RxnList::add(Rxn reaction) {
     // exempt: BNG3 deliberately preserves them as rate-carrying no-ops.
     auto sortedReactants = reaction.getReactants();
     auto sortedProducts = reaction.getProducts();
-    std::sort(sortedReactants.begin(), sortedReactants.end());
-    std::sort(sortedProducts.begin(), sortedProducts.end());
+    if (sortedReactants.size() > 1) {
+        std::sort(sortedReactants.begin(), sortedReactants.end());
+    }
+    if (sortedProducts.size() > 1) {
+        std::sort(sortedProducts.begin(), sortedProducts.end());
+    }
     const bool isConsumingDelayed =
         reaction.getDelayExpression().has_value() && !reaction.isNonConsuming();
     if (!sortedReactants.empty() && sortedReactants == sortedProducts && !isConsumingDelayed) {
         return false;
     }
-    const auto signature = reactionSignature(reaction);
+    const auto signature = reactionSignature(reaction, sortedReactants, sortedProducts);
     const auto existing = indexBySignature_.find(signature);
     if (existing != indexBySignature_.end()) {
-        if (std::getenv("BNG_DEBUG_FACTORS")) {
+        static const bool debugFactors = (std::getenv("BNG_DEBUG_FACTORS") != nullptr);
+        if (debugFactors) {
             std::cerr << "[FACTOR] Merging dup: sig=" << signature
                       << " existing_factor=" << reactions_[existing->second].getFactor()
                       << " + incoming=" << reaction.getFactor()
