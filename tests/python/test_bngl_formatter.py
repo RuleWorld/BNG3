@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 
-import _bionetgen_cpp as cpp
+from bionetgen import _bionetgen_cpp as cpp
 
 MESSY_BNGL = """\r
 # Top-level header comment\r

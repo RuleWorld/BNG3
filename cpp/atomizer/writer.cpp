@@ -9,11 +9,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -22,6 +25,7 @@
 #include "atomizer/math_expr.hpp"
 #include "atomizer/metadata.hpp"
 #include "atomizer/writer_multi.hpp"
+#include <cstdint>
 
 namespace bng::atomizer {
 
@@ -4662,8 +4666,9 @@ BNGLGenerationResult generate_bngl(
     };
 
     if (!options.promoted_event_parameters.has_value() && !model_ptr->initial_assignments.empty()) {
-        auto [distrib_ia_symbols, distrib_dep_symbols] =
-            distrib_initial_assignment_closure(*model_ptr);
+        auto distrib_closure = distrib_initial_assignment_closure(*model_ptr);
+        const auto& distrib_ia_symbols = std::get<0>(distrib_closure);
+        const auto& distrib_dep_symbols = std::get<1>(distrib_closure);
         if (!distrib_ia_symbols.empty()) {
             SBMLModel& working = ensure_owned();
             std::unordered_map<std::string, const SBMLInitialAssignment*> ia_by_sym;
@@ -5710,30 +5715,37 @@ BNGLGenerationResult generate_bngl(
 namespace {
 
 struct ExactRat {
-    __int128 num = 0;
-    __int128 den = 1;
+#if defined(__SIZEOF_INT128__)
+    using Int = __int128;
+    static constexpr Int kLim = (static_cast<Int>(1) << 110);
+#else
+    using Int = int64_t;
+    static constexpr Int kLim = (static_cast<Int>(1) << 52);
+#endif
+    Int num = 0;
+    Int den = 1;
     bool valid = true;
 
-    static __int128 abs128(__int128 x) noexcept { return x < 0 ? -x : x; }
-    static __int128 gcd128(__int128 a, __int128 b) noexcept {
-        a = abs128(a);
-        b = abs128(b);
+    static Int abs_int(Int x) noexcept { return x < 0 ? -x : x; }
+    static Int gcd_int(Int a, Int b) noexcept {
+        a = abs_int(a);
+        b = abs_int(b);
         while (b != 0) {
-            __int128 t = a % b;
+            Int t = a % b;
             a = b;
             b = t;
         }
         return a == 0 ? 1 : a;
     }
 
-    static ExactRat make(__int128 n, __int128 d) noexcept {
+    static ExactRat make(Int n, Int d) noexcept {
         if (d == 0) return {0, 1, false};
         if (n == 0) return {0, 1, true};
         if (d < 0) {
             n = -n;
             d = -d;
         }
-        __int128 g = gcd128(n, d);
+        Int g = gcd_int(n, d);
         return {n / g, d / g, true};
     }
 
@@ -5779,19 +5791,18 @@ struct ExactRat {
             frac_digits = static_cast<long long>(mant.size() - dot - 1);
         }
         if (digits.empty()) return {0, 1, false};
-        __int128 num = 0;
+        Int num = 0;
         for (char c : digits) {
             if (c < '0' || c > '9') return {0, 1, false};
-            if (num > (static_cast<__int128>(1) << 110)) return {0, 1, false};
+            if (num > kLim) return {0, 1, false};
             num = num * 10 + (c - '0');
         }
         if (neg) num = -num;
         long long pow10 = exp10 - frac_digits;
-        __int128 den = 1;
-        static constexpr __int128 kLim = (static_cast<__int128>(1) << 110);
+        Int den = 1;
         if (pow10 > 0) {
             for (long long i = 0; i < pow10; ++i) {
-                if (abs128(num) > kLim / 10) return {0, 1, false};
+                if (abs_int(num) > kLim / 10) return {0, 1, false};
                 num *= 10;
             }
         } else if (pow10 < 0) {
@@ -5808,19 +5819,43 @@ struct ExactRat {
         return from_decimal_str(unparse_math_expr(make_number(v)));
     }
 
-    static bool mul_overflow(__int128 a, __int128 b, __int128& out) noexcept {
+    static bool mul_overflow(Int a, Int b, Int& out) noexcept {
+#if defined(__SIZEOF_INT128__)
         return __builtin_mul_overflow(a, b, &out);
+#else
+        if (a == 0 || b == 0) {
+            out = 0;
+            return false;
+        }
+        constexpr Int kMax = std::numeric_limits<Int>::max();
+        constexpr Int kMin = std::numeric_limits<Int>::min();
+        if (a > 0) {
+            if (b > 0 ? (a > kMax / b) : (b < kMin / a)) return true;
+        } else {
+            if (b > 0 ? (a < kMin / b) : (a != 0 && b < kMax / a)) return true;
+        }
+        out = a * b;
+        return false;
+#endif
     }
-    static bool add_overflow(__int128 a, __int128 b, __int128& out) noexcept {
+    static bool add_overflow(Int a, Int b, Int& out) noexcept {
+#if defined(__SIZEOF_INT128__)
         return __builtin_add_overflow(a, b, &out);
+#else
+        constexpr Int kMax = std::numeric_limits<Int>::max();
+        constexpr Int kMin = std::numeric_limits<Int>::min();
+        if ((b > 0 && a > kMax - b) || (b < 0 && a < kMin - b)) return true;
+        out = a + b;
+        return false;
+#endif
     }
 
     ExactRat operator+(const ExactRat& o) const noexcept {
         if (!valid || !o.valid) return {0, 1, false};
-        __int128 g = gcd128(den, o.den);
-        __int128 d1 = den / g;
-        __int128 d2 = o.den / g;
-        __int128 t1, t2, n, d;
+        Int g = gcd_int(den, o.den);
+        Int d1 = den / g;
+        Int d2 = o.den / g;
+        Int t1, t2, n, d;
         if (mul_overflow(num, d2, t1) || mul_overflow(o.num, d1, t2) ||
             add_overflow(t1, t2, n) || mul_overflow(den, d2, d)) {
             return {0, 1, false};
@@ -5833,9 +5868,9 @@ struct ExactRat {
     }
     ExactRat operator*(const ExactRat& o) const noexcept {
         if (!valid || !o.valid) return {0, 1, false};
-        __int128 g1 = gcd128(num, o.den);
-        __int128 g2 = gcd128(o.num, den);
-        __int128 n, d;
+        Int g1 = gcd_int(num, o.den);
+        Int g2 = gcd_int(o.num, den);
+        Int n, d;
         if (mul_overflow(num / g1, o.num / g2, n) ||
             mul_overflow(den / g2, o.den / g1, d)) {
             return {0, 1, false};
@@ -5848,9 +5883,13 @@ struct ExactRat {
     }
     ExactRat operator-() const noexcept { return {-num, den, valid}; }
     int cmp(const ExactRat& o) const noexcept {
-        __int128 g = gcd128(den, o.den);
-        __int128 l = num * (o.den / g);
-        __int128 r = o.num * (den / g);
+        Int g = gcd_int(den, o.den);
+        Int l, r;
+        if (mul_overflow(num, o.den / g, l) || mul_overflow(o.num, den / g, r)) {
+            long double dl = static_cast<long double>(num) * static_cast<long double>(o.den / g);
+            long double dr = static_cast<long double>(o.num) * static_cast<long double>(den / g);
+            return (dl < dr) ? -1 : (dl > dr ? 1 : 0);
+        }
         return (l < r) ? -1 : (l > r ? 1 : 0);
     }
     bool operator<(const ExactRat& o) const noexcept { return cmp(o) < 0; }

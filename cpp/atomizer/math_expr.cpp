@@ -595,14 +595,16 @@ void unparse_impl(const MathExprPtr& expr, int min_prec, const UnparseOptions& o
         } else if constexpr (std::is_same_v<T, SymbolExpr>) {
             out += n.name;
         } else if constexpr (std::is_same_v<T, UnaryOpExpr>) {
+            const int unary_child_prec =
+                opts.caret_power ? (PREC_POWER + 1) : (PREC_FACTOR + 1);
             switch (n.op) {
                 case UnaryOpKind::Plus:
                     out.push_back('+');
-                    unparse_impl(n.operand, PREC_FACTOR + 1, opts, out);
+                    unparse_impl(n.operand, unary_child_prec, opts, out);
                     break;
                 case UnaryOpKind::Minus:
                     out.push_back('-');
-                    unparse_impl(n.operand, PREC_FACTOR + 1, opts, out);
+                    unparse_impl(n.operand, unary_child_prec, opts, out);
                     break;
                 case UnaryOpKind::Not:
                     out += opts.c_logical_ops ? "!" : "not ";

@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <utility>
 #include <variant>
+#include <functional>
 
 namespace bng::atomizer {
 
@@ -48,19 +49,24 @@ std::string trim_copy(std::string_view s) {
 }
 
 std::string python_repr_str(std::string_view s) {
-    if (s.find('\'') == std::string_view::npos) {
-        return "'" + std::string(s) + "'";
-    }
-    if (s.find('"') == std::string_view::npos) {
-        return "\"" + std::string(s) + "\"";
-    }
-    std::string out = "'";
+    const char quote =
+        (s.find('\'') == std::string_view::npos || s.find('"') != std::string_view::npos)
+            ? '\''
+            : '"';
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back(quote);
     for (char c : s) {
-        if (c == '\'') out += "\\'";
-        else if (c == '\\') out += "\\\\";
+        if (c == '\\') out += "\\\\";
+        else if (c == quote) {
+            out.push_back('\\');
+            out.push_back(quote);
+        } else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
         else out.push_back(c);
     }
-    out.push_back('\'');
+    out.push_back(quote);
     return out;
 }
 
@@ -165,12 +171,13 @@ public:
     std::optional<uint64_t> to_uint64() const noexcept {
         if (limbs_.empty()) return 0ULL;
         if (limbs_.size() > 3) return std::nullopt;
-        unsigned __int128 acc = 0;
+        constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+        uint64_t acc = 0;
         for (std::size_t i = limbs_.size(); i-- > 0;) {
+            if (acc > (kMax - limbs_[i]) / kBase) return std::nullopt;
             acc = acc * kBase + limbs_[i];
-            if (acc > std::numeric_limits<uint64_t>::max()) return std::nullopt;
         }
-        return static_cast<uint64_t>(acc);
+        return acc;
     }
 
     double to_double() const noexcept {
@@ -2161,8 +2168,8 @@ DomNode flatten_sum_or_product(
     int64_t low = eval_static_int(*low_node, dim_env, const_scalars, const_arrays, func_defs);
     int64_t high = eval_static_int(*up_node, dim_env, const_scalars, const_arrays, func_defs);
     if (high >= low) {
-        unsigned __int128 span = static_cast<unsigned __int128>(high) - static_cast<unsigned __int128>(low) + 1;
-        if (span > MAX_FLATTENED_ELEMENTS) {
+        uint64_t diff = static_cast<uint64_t>(high) - static_cast<uint64_t>(low);
+        if (diff >= static_cast<uint64_t>(MAX_FLATTENED_ELEMENTS)) {
             throw ArraysFlatteningError(
                 "<" + kind + "> range [" + std::to_string(low) + ", " + std::to_string(high) +
                 "] exceeds static flattening limit.");
@@ -3016,9 +3023,12 @@ std::vector<DomNode> flatten_assignment_like(
 
     std::vector<DomNode> emitted;
     iter_coords(dims, outer_env, budget, [&](const Coords& coords, const auto& dim_env) {
-        auto [base_or_flat, idx_vals, remaining_shape] = resolve_indexed_attribute(
+        auto resolved_attr = resolve_indexed_attribute(
             element, attr_name, indices, dim_env, symbol_shapes,
             const_scalars, const_arrays, func_defs, /*allow_partial=*/true);
+        const auto& base_or_flat = std::get<0>(resolved_attr);
+        const auto& idx_vals = std::get<1>(resolved_attr);
+        const auto& remaining_shape = std::get<2>(resolved_attr);
 
         std::vector<const DomNode*> math_children;
         if (math_el != nullptr) math_children = math_el->elem_children();
@@ -3223,7 +3233,9 @@ void flatten_arrays_dom_in_place(DomNode& root) {
     }
 
     auto func_defs = collect_function_definitions(*model, arrays_ns);
-    auto [const_scalars, size_values] = resolve_constant_scalar_parameters(*model, arrays_ns, func_defs);
+    auto resolved_scalars = resolve_constant_scalar_parameters(*model, arrays_ns, func_defs);
+    const auto& const_scalars = resolved_scalars.first;
+    const auto& size_values = resolved_scalars.second;
     auto const_arrays = resolve_constant_array_parameters(*model, arrays_ns, size_values, const_scalars, func_defs);
 
     // Pass 1: Collect array shapes for all model-level SIds and check collisions.
@@ -3292,7 +3304,9 @@ void flatten_arrays_dom_in_place(DomNode& root) {
     }
 
     std::unordered_set<std::string> seen_sids;
-    for (const auto& [base_id, shape] : all_named_shapes) {
+    for (const auto& named_entry : all_named_shapes) {
+        const auto& base_id = named_entry.first;
+        const auto& shape = named_entry.second;
         if (shape.empty()) {
             if (!seen_sids.insert(base_id).second) {
                 throw ArraysFlatteningError(
@@ -3301,7 +3315,9 @@ void flatten_arrays_dom_in_place(DomNode& root) {
             }
         }
     }
-    for (const auto& [base_id, shape] : all_named_shapes) {
+    for (const auto& named_entry : all_named_shapes) {
+        const auto& base_id = named_entry.first;
+        const auto& shape = named_entry.second;
         if (!shape.empty()) {
             if (shape_product_capped(shape) > MAX_FLATTENED_ELEMENTS) {
                 throw ArraysFlatteningError(

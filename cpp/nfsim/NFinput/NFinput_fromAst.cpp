@@ -6300,19 +6300,9 @@ System* buildSystemFromAstWithSeedOverrides(
     if (unavailableReason != nullptr) unavailableReason->clear();
     if (semanticsUnsupported != nullptr) *semanticsUnsupported = false;
 
-    // Constant delay(expr, tau) expressions are validated and lowered in
-    // addFunctionsFromCompiled / addReactionRulesFromCompiled; rule-modifier
-    // delays (delay=tau) remain guarded until PR 2.
-    try {
-        for (const auto& rule : model.getReactionRules()) {
-            if (rule.getDelayExpression()) {
-                bng::engine::requireValidDelay(*rule.getDelayExpression(), model, "NFsim");
-            }
-        }
-    } catch (const std::exception& error) {
-        if (semanticsUnsupported != nullptr) *semanticsUnsupported = true;
-        return fail(error.what());
-    }
+    // Note: constant delay(expr, tau) and constant delay=tau are validated and
+    // lowered in addFunctionsFromCompiled / addReactionRulesFromCompiled.
+    // State-dependent or unsupported delay forms fail closed there.
 
     bng::compile::Document compiledDocument(model);
     const auto& compiledModel = compiledDocument.model();

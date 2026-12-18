@@ -16,9 +16,28 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
-import yaml
 
-import _bionetgen_cpp as _cpp
+
+def _load_yaml_mapping(text: str, error_context: str) -> dict[str, Any]:
+    try:
+        import yaml
+    except ImportError as exc:
+        raise PEtabError(
+            "PyYAML is required to load PEtab YAML files; install 'pyyaml'."
+        ) from exc
+    parsed = yaml.safe_load(text)
+    if not isinstance(parsed, dict):
+        raise PEtabError(error_context)
+    return parsed
+
+
+try:
+    from bionetgen import _bionetgen_cpp as _cpp
+except ImportError:
+    try:
+        import _bionetgen_cpp as _cpp
+    except ImportError:
+        _cpp = None
 
 
 class PEtabError(ValueError):
@@ -526,9 +545,10 @@ def load_petab_from_strings(
             raise PEtabError("No PEtab YAML problem file found in provided files")
         yaml_filename = yaml_candidates[0]
 
-    yaml_spec = yaml.safe_load(_lookup_file(files, yaml_filename))
-    if not isinstance(yaml_spec, dict):
-        raise PEtabError("PEtab YAML problem specification must be a mapping")
+    yaml_spec = _load_yaml_mapping(
+        _lookup_file(files, yaml_filename),
+        "PEtab YAML problem specification must be a mapping",
+    )
 
     major_ver, version_str = _parse_format_version(yaml_spec.get("format_version", 1))
 
@@ -674,9 +694,9 @@ def load_petab(yaml_path: str | Path) -> PEtabProblem:
     path = Path(yaml_path)
     base_dir = path.parent
     yaml_text = path.read_text(encoding="utf-8")
-    yaml_spec = yaml.safe_load(yaml_text)
-    if not isinstance(yaml_spec, dict):
-        raise PEtabError(f"Invalid PEtab YAML specification: {path}")
+    yaml_spec = _load_yaml_mapping(
+        yaml_text, f"Invalid PEtab YAML specification: {path}"
+    )
 
     files: dict[str, str] = {path.name: yaml_text}
     refs: list[str] = []

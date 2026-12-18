@@ -119,9 +119,7 @@ def group_by_reaction_center(rules: List[Rule]) -> Dict[str, List[Rule]]:
     raw = _native_cpp().group_by_reaction_center(list(rules))
     used: Set[int] = set()
     return {
-        str(k): [
-            _match_original_rule(_rule_from_dict(r), rules, used) for r in grp
-        ]
+        str(k): [_match_original_rule(_rule_from_dict(r), rules, used) for r in grp]
         for k, grp in raw.items()
     }
 
@@ -130,9 +128,7 @@ def find_redundant_rules(rules: List[Rule]) -> Dict[str, List[Rule]]:
     raw = _native_cpp().find_redundant_rules(list(rules))
     used: Set[int] = set()
     return {
-        str(k): [
-            _match_original_rule(_rule_from_dict(r), rules, used) for r in grp
-        ]
+        str(k): [_match_original_rule(_rule_from_dict(r), rules, used) for r in grp]
         for k, grp in raw.items()
     }
 
@@ -147,7 +143,9 @@ def extract_parameters(rules: List[Rule]) -> Set[str]:
 
 
 def analyze_rate_law(rate: str, reactant_species: List[str]) -> Dict[str, object]:
-    return dict(_native_cpp().analyze_rate_law(str(rate), [str(s) for s in reactant_species]))
+    return dict(
+        _native_cpp().analyze_rate_law(str(rate), [str(s) for s in reactant_species])
+    )
 
 
 buildStateTransitionDiagram = build_state_transition_diagram

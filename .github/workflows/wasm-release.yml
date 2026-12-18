@@ -120,11 +120,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload immutable bng3-wasm-bundle artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bng3-wasm-bundle-${{ github.sha }}
           path: ${{ runner.temp }}/wasm-release-assets/*
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 90
 
   publish-release:

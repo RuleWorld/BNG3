@@ -18,6 +18,9 @@
 
 #include "atomizer/math_builtins.hpp"
 #include "atomizer/writer_math.hpp"
+#include <functional>
+#include <optional>
+#include <memory>
 
 namespace bng::atomizer {
 
@@ -1841,7 +1844,9 @@ std::vector<SBMLEvent> expand_sinusoidal_assignment_rule_events(
             output.push_back(event);
             continue;
         }
-        const auto& [identifier, op, threshold_expr] = *parsed_trigger;
+        const auto& identifier = std::get<0>(*parsed_trigger);
+        const auto& op = std::get<1>(*parsed_trigger);
+        const auto& threshold_expr = std::get<2>(*parsed_trigger);
         auto rule_it = rule_by_variable.find(standardize_name(identifier));
         if (rule_it == rule_by_variable.end() ||
             (op != "gt" && op != "geq" && op != "lt" && op != "leq")) {
@@ -2139,6 +2144,400 @@ std::vector<SBMLEvent> expand_cosh_assignment_rule_events(
     return output;
 }
 
+namespace {
+
+struct StaticEventTimeEdge {
+    std::optional<std::string> offset;
+    double threshold = 0.0;
+};
+
+struct StaticEventStateEdge {
+    std::string identifier;
+    std::string op;
+    double threshold = 0.0;
+};
+
+struct StaticEventPendingRecord {
+    std::size_t index = 0;
+    double due = 0.0;
+    std::unordered_map<std::string, double> snapshot;
+    double trigger_time = 0.0;
+    bool active = true;
+    int sequence = 0;
+};
+
+struct StaticEventEvalContext {
+    const std::unordered_map<std::string, double>& initial_values;
+    const std::unordered_map<std::string, double>& affine_rates;
+    const std::function<std::string(const std::string&)>& expand_functions;
+};
+
+std::optional<double> static_event_resolve_state(
+    const StaticEventEvalContext& ctx,
+    const std::string& identifier,
+    const std::unordered_map<std::string, double>& state,
+    double time_value) {
+    if (iequals(identifier, "pi")) {
+        return std::numbers::pi;
+    }
+    if (iequals(identifier, "exponentiale")) {
+        return std::numbers::e;
+    }
+    std::string normalized = standardize_name(identifier);
+    auto ar_it = ctx.affine_rates.find(normalized);
+    if (ar_it != ctx.affine_rates.end()) {
+        double val = ctx.initial_values.at(normalized) + ar_it->second * time_value;
+        return std::isfinite(val) ? std::optional<double>(val) : std::nullopt;
+    }
+    auto st_it = state.find(normalized);
+    if (st_it != state.end()) {
+        return st_it->second;
+    }
+    return std::nullopt;
+}
+
+MathExprPtr static_event_rewrite_node(
+    const StaticEventEvalContext& ctx,
+    const MathExprPtr& node,
+    const std::unordered_map<std::string, double>& state,
+    double current_time);
+
+std::optional<bool> static_event_condition_value(
+    const StaticEventEvalContext& ctx,
+    const MathExprPtr& node,
+    const std::unordered_map<std::string, double>& state,
+    double current_time) {
+    if (!node) return std::nullopt;
+    const auto* cmp = std::get_if<CompareExpr>(&node->node);
+    if (!cmp || cmp->ops.size() != 1 || cmp->operands.size() != 2) {
+        return std::nullopt;
+    }
+    auto state_resolver = [&](const std::string& name) {
+        return static_event_resolve_state(ctx, name, state, current_time);
+    };
+    auto l_node = static_event_rewrite_node(ctx, cmp->operands[0], state, current_time);
+    auto r_node = static_event_rewrite_node(ctx, cmp->operands[1], state, current_time);
+    auto left = fold_numeric(unparse_math_expr(l_node), state_resolver);
+    auto right = fold_numeric(unparse_math_expr(r_node), state_resolver);
+    if (!left.has_value() || !right.has_value()) {
+        return std::nullopt;
+    }
+    switch (cmp->ops[0]) {
+        case CmpOpKind::Eq: return *left == *right;
+        case CmpOpKind::Ne: return *left != *right;
+        case CmpOpKind::Lt: return *left < *right;
+        case CmpOpKind::Le: return *left <= *right;
+        case CmpOpKind::Gt: return *left > *right;
+        case CmpOpKind::Ge: return *left >= *right;
+    }
+    return std::nullopt;
+}
+
+MathExprPtr static_event_rewrite_node(
+    const StaticEventEvalContext& ctx,
+    const MathExprPtr& node,
+    const std::unordered_map<std::string, double>& state,
+    double current_time) {
+    if (!node) return nullptr;
+    if (const auto* call = std::get_if<CallExpr>(&node->node)) {
+        if ((iequals(call->func, "if") || iequals(call->func, "_event_if")) &&
+            call->args.size() == 3) {
+            auto cond = static_event_condition_value(ctx, call->args[0], state, current_time);
+            if (cond.has_value()) {
+                return static_event_rewrite_node(
+                    ctx, *cond ? call->args[1] : call->args[2], state, current_time);
+            }
+        }
+        if (iequals(call->func, "rateof") && call->args.size() == 1) {
+            if (const auto* sym = std::get_if<SymbolExpr>(&call->args[0]->node)) {
+                auto ar_it = ctx.affine_rates.find(standardize_name(sym->name));
+                if (ar_it != ctx.affine_rates.end()) {
+                    return make_number(ar_it->second);
+                }
+            }
+        }
+        if (iequals(call->func, "delay") && call->args.size() == 2) {
+            if (const auto* sym = std::get_if<SymbolExpr>(&call->args[0]->node)) {
+                std::string ident = standardize_name(sym->name);
+                auto ar_it = ctx.affine_rates.find(ident);
+                if (ar_it != ctx.affine_rates.end()) {
+                    auto dur_node =
+                        static_event_rewrite_node(ctx, call->args[1], state, current_time);
+                    std::string dur_expr = unparse_math_expr(dur_node);
+                    auto state_resolver = [&](const std::string& name) {
+                        return static_event_resolve_state(ctx, name, state, current_time);
+                    };
+                    auto dur = fold_numeric(dur_expr, state_resolver);
+                    if (dur.has_value() && std::isfinite(*dur) && *dur >= 0.0) {
+                        double query_time = current_time - *dur;
+                        double val = ctx.initial_values.at(ident) +
+                                     ar_it->second * std::max(0.0, query_time);
+                        if (std::isfinite(val)) {
+                            return make_number(val);
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<MathExprPtr> args;
+        args.reserve(call->args.size());
+        for (const auto& a : call->args) {
+            args.push_back(static_event_rewrite_node(ctx, a, state, current_time));
+        }
+        return make_call(call->func, std::move(args));
+    }
+    if (std::holds_alternative<NumberExpr>(node->node) ||
+        std::holds_alternative<SymbolExpr>(node->node)) {
+        return node;
+    }
+    if (const auto* u = std::get_if<UnaryOpExpr>(&node->node)) {
+        return make_unary(u->op, static_event_rewrite_node(ctx, u->operand, state, current_time));
+    }
+    if (const auto* b = std::get_if<BinOpExpr>(&node->node)) {
+        return make_binop(
+            b->op,
+            static_event_rewrite_node(ctx, b->left, state, current_time),
+            static_event_rewrite_node(ctx, b->right, state, current_time));
+    }
+    if (const auto* cmp = std::get_if<CompareExpr>(&node->node)) {
+        std::vector<MathExprPtr> ops;
+        ops.reserve(cmp->operands.size());
+        for (const auto& o : cmp->operands) {
+            ops.push_back(static_event_rewrite_node(ctx, o, state, current_time));
+        }
+        return make_compare(cmp->ops, std::move(ops));
+    }
+    if (const auto* bl = std::get_if<BoolOpExpr>(&node->node)) {
+        std::vector<MathExprPtr> vals;
+        vals.reserve(bl->values.size());
+        for (const auto& v : bl->values) {
+            vals.push_back(static_event_rewrite_node(ctx, v, state, current_time));
+        }
+        return make_boolop(bl->op, std::move(vals));
+    }
+    const auto& ie = std::get<IfExpr>(node->node);
+    return make_if_expr(
+        static_event_rewrite_node(ctx, ie.test, state, current_time),
+        static_event_rewrite_node(ctx, ie.body, state, current_time),
+        static_event_rewrite_node(ctx, ie.orelse, state, current_time));
+}
+
+std::optional<double> static_event_evaluate(
+    const StaticEventEvalContext& ctx,
+    std::string_view expression,
+    const std::unordered_map<std::string, double>& state,
+    double current_time) {
+    std::string expanded = ctx.expand_functions(std::string(expression));
+    expanded = replace_word_ci(expanded, "time", _format_number(current_time));
+    std::string source = expanded;
+    auto tree = parse_math_expr(expanded);
+    if (!tree) {
+        return std::nullopt;
+    }
+    auto rewritten_tree = static_event_rewrite_node(ctx, tree, state, current_time);
+    std::string rewritten = unparse_math_expr(rewritten_tree);
+    if (!_preserves_hyphenated_ids(source, rewritten)) {
+        return std::nullopt;
+    }
+    auto state_resolver = [&](const std::string& name) {
+        return static_event_resolve_state(ctx, name, state, current_time);
+    };
+    auto val = fold_numeric(rewritten, state_resolver);
+    return (val.has_value() && std::isfinite(*val)) ? val : std::nullopt;
+}
+
+std::optional<StaticEventTimeEdge> static_event_parse_time_edge(
+    const StaticEventEvalContext& ctx,
+    const std::unordered_map<std::string, std::string>& parameter_names,
+    const std::unordered_map<std::string, double>& values,
+    std::string_view trigger) {
+    auto comparison = _match_comparison_call(trigger);
+    if (!comparison.has_value()) {
+        return std::nullopt;
+    }
+    auto arguments = _split_arguments(comparison->second);
+    if (!arguments.has_value() || arguments->size() != 2) {
+        return std::nullopt;
+    }
+    std::string left = _strip_outer_parens((*arguments)[0]);
+    std::string right = _strip_outer_parens((*arguments)[1]);
+    std::string time_expr;
+    std::string threshold_expr;
+    if (comparison->first == "gt" || comparison->first == "geq") {
+        time_expr = std::move(left);
+        threshold_expr = std::move(right);
+    } else {
+        threshold_expr = std::move(left);
+        time_expr = std::move(right);
+    }
+    std::optional<std::string> offset;
+    if (!iequals(time_expr, "time")) {
+        if (time_expr.size() < 6 || !iequals(std::string_view(time_expr).substr(0, 4), "time")) {
+            return std::nullopt;
+        }
+        std::size_t pos = 4;
+        while (pos < time_expr.size() && is_space_char(time_expr[pos])) ++pos;
+        if (pos >= time_expr.size() || time_expr[pos] != '-') {
+            return std::nullopt;
+        }
+        ++pos;
+        while (pos < time_expr.size() && is_space_char(time_expr[pos])) ++pos;
+        std::string_view ident_sv = std::string_view(time_expr).substr(pos);
+        if (!is_sbml_sid_token(ident_sv)) {
+            return std::nullopt;
+        }
+        std::string off = standardize_name(ident_sv);
+        if (parameter_names.count(off) == 0) {
+            return std::nullopt;
+        }
+        offset = std::move(off);
+    }
+    for (const auto& m : find_sid_tokens(threshold_expr)) {
+        if (!iequals(m.text, "pi") && !iequals(m.text, "exponentiale")) {
+            return std::nullopt;
+        }
+    }
+    auto threshold = static_event_evaluate(ctx, threshold_expr, values, 0.0);
+    if (!threshold.has_value() || *threshold < 0.0) {
+        return std::nullopt;
+    }
+    return StaticEventTimeEdge{std::move(offset), *threshold};
+}
+
+std::optional<StaticEventStateEdge> static_event_parse_affine_state_edge(
+    const StaticEventEvalContext& ctx,
+    const std::unordered_map<std::string, double>& values,
+    std::string_view trigger) {
+    auto comparison = _match_comparison_call(trigger);
+    if (!comparison.has_value()) {
+        return std::nullopt;
+    }
+    auto arguments = _split_arguments(comparison->second);
+    if (!arguments.has_value() || arguments->size() != 2) {
+        return std::nullopt;
+    }
+    std::string op = comparison->first;
+    std::string left = _strip_outer_parens((*arguments)[0]);
+    std::string right = _strip_outer_parens((*arguments)[1]);
+    std::string identifier;
+    std::string threshold_expr;
+    if (is_sbml_sid_token(left)) {
+        std::string cand = standardize_name(left);
+        if (ctx.affine_rates.count(cand) > 0) {
+            identifier = std::move(cand);
+            threshold_expr = right;
+        }
+    }
+    if (identifier.empty() && is_sbml_sid_token(right)) {
+        std::string cand = standardize_name(right);
+        if (ctx.affine_rates.count(cand) > 0) {
+            identifier = std::move(cand);
+            threshold_expr = left;
+            auto rev = _reversed_comparison_operator(op);
+            if (!rev.has_value()) return std::nullopt;
+            op = std::string(*rev);
+        }
+    }
+    if (identifier.empty()) {
+        return std::nullopt;
+    }
+    for (const auto& m : find_sid_tokens(threshold_expr)) {
+        if (!iequals(m.text, "pi") && !iequals(m.text, "exponentiale")) {
+            return std::nullopt;
+        }
+    }
+    auto threshold = static_event_evaluate(ctx, threshold_expr, values, 0.0);
+    double slope = ctx.affine_rates.at(identifier);
+    bool rising = ((op == "gt" || op == "geq") && slope > 0.0) ||
+                  ((op == "lt" || op == "leq") && slope < 0.0);
+    if (!threshold.has_value() || !rising) {
+        return std::nullopt;
+    }
+    return StaticEventStateEdge{std::move(identifier), std::move(op), *threshold};
+}
+
+bool static_event_records_independent(
+    const StaticEventEvalContext& ctx,
+    const std::vector<SBMLEvent>& active_events,
+    const std::vector<std::string>& triggers,
+    const std::vector<std::vector<std::pair<std::string, std::string>>>& targets,
+    const std::unordered_map<std::string, double>& values,
+    double next_time,
+    const std::vector<StaticEventPendingRecord>& records) {
+    for (const auto& left_record : records) {
+        std::size_t left_index = left_record.index;
+        const auto& left_event = active_events[left_index];
+        std::set<std::string> left_targets;
+        std::unordered_map<std::string, std::string> left_expr_map;
+        std::set<std::string> left_assignment_reads;
+        for (const auto& item : targets[left_index]) {
+            left_targets.insert(item.first);
+            left_expr_map[item.first] = item.second;
+            for (const auto& m : find_sid_tokens(item.second)) {
+                left_assignment_reads.insert(standardize_name(m.text));
+            }
+        }
+        for (const auto& right_record : records) {
+            if (right_record.sequence == left_record.sequence ||
+                right_record.index == left_index) {
+                continue;
+            }
+            std::size_t right_index = right_record.index;
+            const auto& right_event = active_events[right_index];
+            std::set<std::string> right_targets;
+            std::unordered_map<std::string, std::string> right_expr_map;
+            for (const auto& item : targets[right_index]) {
+                right_targets.insert(item.first);
+                right_expr_map[item.first] = item.second;
+            }
+            for (const auto& shared : left_targets) {
+                if (right_targets.count(shared) == 0) {
+                    continue;
+                }
+                bool l_trig = left_event.use_values_from_trigger_time;
+                bool r_trig = right_event.use_values_from_trigger_time;
+                auto l_val = static_event_evaluate(
+                    ctx,
+                    left_expr_map.at(shared),
+                    l_trig ? left_record.snapshot : values,
+                    l_trig ? left_record.trigger_time : next_time);
+                auto r_val = static_event_evaluate(
+                    ctx,
+                    right_expr_map.at(shared),
+                    r_trig ? right_record.snapshot : values,
+                    r_trig ? right_record.trigger_time : next_time);
+                if (!l_val.has_value() || !r_val.has_value() || *l_val != *r_val) {
+                    return false;
+                }
+            }
+            if (right_event.trigger_persistent == false) {
+                for (const auto& m : find_sid_tokens(triggers[right_index])) {
+                    if (left_targets.count(standardize_name(m.text)) > 0) {
+                        return false;
+                    }
+                }
+            }
+            if (right_event.priority.has_value() && !right_event.priority->empty()) {
+                for (const auto& m : find_sid_tokens(*right_event.priority)) {
+                    if (left_targets.count(standardize_name(m.text)) > 0) {
+                        return false;
+                    }
+                }
+            }
+            if (!left_event.use_values_from_trigger_time) {
+                for (const auto& rd : left_assignment_reads) {
+                    if (right_targets.count(rd) > 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
     const std::vector<SBMLEvent>& events,
     double t_end,
@@ -2168,297 +2567,50 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
     }
 
     std::unordered_map<std::string, double> affine_rates;
-    for (const auto& [ident, slope] : affine_rate_parameters) {
-        std::string norm = standardize_name(ident);
-        if (parameter_names.count(norm) == 0 || !std::isfinite(slope)) {
+    for (const auto& entry : affine_rate_parameters) {
+        std::string norm = standardize_name(entry.first);
+        if (parameter_names.count(norm) == 0 || !std::isfinite(entry.second)) {
             return std::nullopt;
         }
-        affine_rates[norm] = slope;
+        affine_rates[norm] = entry.second;
     }
 
     std::unordered_map<std::string, double> values;
-    for (const auto& [normalized, identifier] : parameter_names) {
-        auto initial = resolve_initial(identifier);
+    for (const auto& entry : parameter_names) {
+        auto initial = resolve_initial(entry.second);
         if (!initial.has_value() || !std::isfinite(*initial)) {
             return std::nullopt;
         }
-        values[normalized] = *initial;
+        values[entry.first] = *initial;
     }
     const std::unordered_map<std::string, double> initial_values = values;
-
-    auto resolve_state = [&](const std::string& identifier,
-                             const std::unordered_map<std::string, double>& state,
-                             double time_value) -> std::optional<double> {
-        if (iequals(identifier, "pi")) {
-            return std::numbers::pi;
-        }
-        if (iequals(identifier, "exponentiale")) {
-            return std::numbers::e;
-        }
-        std::string normalized = standardize_name(identifier);
-        auto ar_it = affine_rates.find(normalized);
-        if (ar_it != affine_rates.end()) {
-            double val = initial_values.at(normalized) + ar_it->second * time_value;
-            return std::isfinite(val) ? std::optional<double>(val) : std::nullopt;
-        }
-        auto st_it = state.find(normalized);
-        if (st_it != state.end()) {
-            return st_it->second;
-        }
-        return std::nullopt;
-    };
-
-    auto evaluate = [&](std::string_view expression,
-                        const std::unordered_map<std::string, double>& state,
-                        double current_time) -> std::optional<double> {
-        std::string expanded = expand_functions(std::string(expression));
-        expanded = replace_word_ci(expanded, "time", _format_number(current_time));
-        std::string source = expanded;
-        auto tree = parse_math_expr(expanded);
-        if (!tree) {
-            return std::nullopt;
-        }
-
-        auto state_resolver = [&](const std::string& name) {
-            return resolve_state(name, state, current_time);
-        };
-
-        std::function<MathExprPtr(const MathExprPtr&)> rewrite;
-        auto condition_value = [&](const MathExprPtr& node) -> std::optional<bool> {
-            if (!node) return std::nullopt;
-            if (const auto* cmp = std::get_if<CompareExpr>(&node->node)) {
-                if (cmp->ops.size() == 1 && cmp->operands.size() == 2) {
-                    auto l_node = rewrite(cmp->operands[0]);
-                    auto r_node = rewrite(cmp->operands[1]);
-                    auto left = fold_numeric(unparse_math_expr(l_node), state_resolver);
-                    auto right = fold_numeric(unparse_math_expr(r_node), state_resolver);
-                    if (!left.has_value() || !right.has_value()) {
-                        return std::nullopt;
-                    }
-                    switch (cmp->ops[0]) {
-                        case CmpOpKind::Eq: return *left == *right;
-                        case CmpOpKind::Ne: return *left != *right;
-                        case CmpOpKind::Lt: return *left < *right;
-                        case CmpOpKind::Le: return *left <= *right;
-                        case CmpOpKind::Gt: return *left > *right;
-                        case CmpOpKind::Ge: return *left >= *right;
-                    }
-                }
-            }
-            return std::nullopt;
-        };
-
-        rewrite = [&](const MathExprPtr& node) -> MathExprPtr {
-            if (!node) return nullptr;
-            if (const auto* call = std::get_if<CallExpr>(&node->node)) {
-                if ((iequals(call->func, "if") || iequals(call->func, "_event_if")) &&
-                    call->args.size() == 3) {
-                    auto cond = condition_value(call->args[0]);
-                    if (cond.has_value()) {
-                        return rewrite(*cond ? call->args[1] : call->args[2]);
-                    }
-                }
-                if (iequals(call->func, "rateof") && call->args.size() == 1) {
-                    if (const auto* sym = std::get_if<SymbolExpr>(&call->args[0]->node)) {
-                        auto ar_it = affine_rates.find(standardize_name(sym->name));
-                        if (ar_it != affine_rates.end()) {
-                            return make_number(ar_it->second);
-                        }
-                    }
-                }
-                if (iequals(call->func, "delay") && call->args.size() == 2) {
-                    if (const auto* sym = std::get_if<SymbolExpr>(&call->args[0]->node)) {
-                        std::string ident = standardize_name(sym->name);
-                        auto ar_it = affine_rates.find(ident);
-                        if (ar_it != affine_rates.end()) {
-                            auto dur_node = rewrite(call->args[1]);
-                            std::string dur_expr = unparse_math_expr(dur_node);
-                            auto dur = fold_numeric(dur_expr, state_resolver);
-                            if (dur.has_value() && std::isfinite(*dur) && *dur >= 0.0) {
-                                double query_time = current_time - *dur;
-                                double val = initial_values.at(ident) +
-                                             ar_it->second * std::max(0.0, query_time);
-                                if (std::isfinite(val)) {
-                                    return make_number(val);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            return std::visit([&](const auto& n) -> MathExprPtr {
-                using T = std::decay_t<decltype(n)>;
-                if constexpr (std::is_same_v<T, NumberExpr> || std::is_same_v<T, SymbolExpr>) {
-                    return node;
-                } else if constexpr (std::is_same_v<T, UnaryOpExpr>) {
-                    return make_unary(n.op, rewrite(n.operand));
-                } else if constexpr (std::is_same_v<T, BinOpExpr>) {
-                    return make_binop(n.op, rewrite(n.left), rewrite(n.right));
-                } else if constexpr (std::is_same_v<T, CompareExpr>) {
-                    std::vector<MathExprPtr> ops;
-                    ops.reserve(n.operands.size());
-                    for (const auto& o : n.operands) ops.push_back(rewrite(o));
-                    return make_compare(n.ops, std::move(ops));
-                } else if constexpr (std::is_same_v<T, BoolOpExpr>) {
-                    std::vector<MathExprPtr> vals;
-                    vals.reserve(n.values.size());
-                    for (const auto& v : n.values) vals.push_back(rewrite(v));
-                    return make_boolop(n.op, std::move(vals));
-                } else if constexpr (std::is_same_v<T, CallExpr>) {
-                    std::vector<MathExprPtr> args;
-                    args.reserve(n.args.size());
-                    for (const auto& a : n.args) args.push_back(rewrite(a));
-                    return make_call(n.func, std::move(args));
-                } else {
-                    return make_if_expr(rewrite(n.test), rewrite(n.body), rewrite(n.orelse));
-                }
-            }, node->node);
-        };
-
-        auto rewritten_tree = rewrite(tree);
-        std::string rewritten = unparse_math_expr(rewritten_tree);
-        if (!_preserves_hyphenated_ids(source, rewritten)) {
-            return std::nullopt;
-        }
-        auto val = fold_numeric(rewritten, state_resolver);
-        return (val.has_value() && std::isfinite(*val)) ? val : std::nullopt;
-    };
-
-    struct TimeEdge {
-        std::optional<std::string> offset;
-        double threshold = 0.0;
-    };
-    struct StateEdge {
-        std::string identifier;
-        std::string op;
-        double threshold = 0.0;
-    };
-
-    auto parse_time_edge = [&](std::string_view trigger) -> std::optional<TimeEdge> {
-        auto comparison = _match_comparison_call(trigger);
-        if (!comparison.has_value()) {
-            return std::nullopt;
-        }
-        auto arguments = _split_arguments(comparison->second);
-        if (!arguments.has_value() || arguments->size() != 2) {
-            return std::nullopt;
-        }
-        std::string left = _strip_outer_parens((*arguments)[0]);
-        std::string right = _strip_outer_parens((*arguments)[1]);
-        std::string time_expr;
-        std::string threshold_expr;
-        if (comparison->first == "gt" || comparison->first == "geq") {
-            time_expr = std::move(left);
-            threshold_expr = std::move(right);
-        } else {
-            threshold_expr = std::move(left);
-            time_expr = std::move(right);
-        }
-        std::optional<std::string> offset;
-        if (!iequals(time_expr, "time")) {
-            if (time_expr.size() < 6 || !iequals(std::string_view(time_expr).substr(0, 4), "time")) {
-                return std::nullopt;
-            }
-            std::size_t pos = 4;
-            while (pos < time_expr.size() && is_space_char(time_expr[pos])) ++pos;
-            if (pos >= time_expr.size() || time_expr[pos] != '-') {
-                return std::nullopt;
-            }
-            ++pos;
-            while (pos < time_expr.size() && is_space_char(time_expr[pos])) ++pos;
-            std::string_view ident_sv = std::string_view(time_expr).substr(pos);
-            if (!is_sbml_sid_token(ident_sv)) {
-                return std::nullopt;
-            }
-            std::string off = standardize_name(ident_sv);
-            if (parameter_names.count(off) == 0) {
-                return std::nullopt;
-            }
-            offset = std::move(off);
-        }
-        for (const auto& m : find_sid_tokens(threshold_expr)) {
-            if (!iequals(m.text, "pi") && !iequals(m.text, "exponentiale")) {
-                return std::nullopt;
-            }
-        }
-        auto threshold = evaluate(threshold_expr, values, 0.0);
-        if (!threshold.has_value() || *threshold < 0.0) {
-            return std::nullopt;
-        }
-        return TimeEdge{std::move(offset), *threshold};
-    };
-
-    auto parse_affine_state_edge = [&](std::string_view trigger) -> std::optional<StateEdge> {
-        auto comparison = _match_comparison_call(trigger);
-        if (!comparison.has_value()) {
-            return std::nullopt;
-        }
-        auto arguments = _split_arguments(comparison->second);
-        if (!arguments.has_value() || arguments->size() != 2) {
-            return std::nullopt;
-        }
-        std::string op = comparison->first;
-        std::string left = _strip_outer_parens((*arguments)[0]);
-        std::string right = _strip_outer_parens((*arguments)[1]);
-        std::string identifier;
-        std::string threshold_expr;
-        if (is_sbml_sid_token(left)) {
-            std::string cand = standardize_name(left);
-            if (affine_rates.count(cand) > 0) {
-                identifier = std::move(cand);
-                threshold_expr = right;
-            }
-        }
-        if (identifier.empty() && is_sbml_sid_token(right)) {
-            std::string cand = standardize_name(right);
-            if (affine_rates.count(cand) > 0) {
-                identifier = std::move(cand);
-                threshold_expr = left;
-                auto rev = _reversed_comparison_operator(op);
-                if (!rev.has_value()) return std::nullopt;
-                op = std::string(*rev);
-            }
-        }
-        if (identifier.empty()) {
-            return std::nullopt;
-        }
-        for (const auto& m : find_sid_tokens(threshold_expr)) {
-            if (!iequals(m.text, "pi") && !iequals(m.text, "exponentiale")) {
-                return std::nullopt;
-            }
-        }
-        auto threshold = evaluate(threshold_expr, values, 0.0);
-        double slope = affine_rates.at(identifier);
-        bool rising = ((op == "gt" || op == "geq") && slope > 0.0) ||
-                      ((op == "lt" || op == "leq") && slope < 0.0);
-        if (!threshold.has_value() || !rising) {
-            return std::nullopt;
-        }
-        return StateEdge{std::move(identifier), std::move(op), *threshold};
-    };
+    const StaticEventEvalContext eval_ctx{initial_values, affine_rates, expand_functions};
 
     std::vector<std::string> triggers;
-    std::vector<std::optional<TimeEdge>> time_edges;
-    std::vector<std::optional<StateEdge>> state_edges;
+    std::vector<std::optional<StaticEventTimeEdge>> time_edges;
+    std::vector<std::optional<StaticEventStateEdge>> state_edges;
     std::vector<std::optional<std::string>> delay_expressions;
     std::vector<std::vector<std::pair<std::string, std::string>>> targets;
 
     for (const auto& event : active_events) {
         std::string trigger = expand_functions(event.trigger);
         bool has_time = contains_word_ci(trigger, "time");
-        std::optional<TimeEdge> time_edge = has_time ? parse_time_edge(trigger) : std::nullopt;
+        std::optional<StaticEventTimeEdge> time_edge =
+            has_time ? static_event_parse_time_edge(eval_ctx, parameter_names, values, trigger)
+                     : std::nullopt;
         if (has_time && !time_edge.has_value()) {
             return std::nullopt;
         }
         bool has_rate_sym = false;
-        for (const auto& [ident, _] : affine_rates) {
-            if (contains_word_ci(trigger, ident)) {
+        for (const auto& entry : affine_rates) {
+            if (contains_word_ci(trigger, entry.first)) {
                 has_rate_sym = true;
                 break;
             }
         }
-        std::optional<StateEdge> state_edge =
-            has_rate_sym ? parse_affine_state_edge(trigger) : std::nullopt;
+        std::optional<StaticEventStateEdge> state_edge =
+            has_rate_sym ? static_event_parse_affine_state_edge(eval_ctx, values, trigger)
+                         : std::nullopt;
         if (has_rate_sym && !state_edge.has_value()) {
             return std::nullopt;
         }
@@ -2477,7 +2629,7 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
                 return std::nullopt;
             }
         }
-        if (!evaluate(trigger, values, 0.0).has_value()) {
+        if (!static_event_evaluate(eval_ctx, trigger, values, 0.0).has_value()) {
             return std::nullopt;
         }
         std::optional<std::string> delay_expr;
@@ -2486,12 +2638,13 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
         }
         std::vector<std::pair<std::string, std::string>> event_targets;
         for (const auto& assignment : event.assignments) {
-            auto [variable, expression] = _event_assignment(assignment);
-            std::string normalized = standardize_name(variable);
+            auto parsed_assignment = _event_assignment(assignment);
+            std::string normalized = standardize_name(parsed_assignment.first);
             if (parameter_names.count(normalized) == 0 || affine_rates.count(normalized) > 0) {
                 return std::nullopt;
             }
-            event_targets.emplace_back(std::move(normalized), expand_functions(expression));
+            event_targets.emplace_back(
+                std::move(normalized), expand_functions(parsed_assignment.second));
         }
         if (event_targets.empty()) {
             return std::nullopt;
@@ -2503,16 +2656,7 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
         targets.push_back(std::move(event_targets));
     }
 
-    struct PendingRecord {
-        std::size_t index = 0;
-        double due = 0.0;
-        std::unordered_map<std::string, double> snapshot;
-        double trigger_time = 0.0;
-        bool active = true;
-        int sequence = 0;
-    };
-
-    std::vector<PendingRecord> pending;
+    std::vector<StaticEventPendingRecord> pending;
     std::vector<bool> trigger_truth(active_events.size(), true);
     for (std::size_t i = 0; i < active_events.size(); ++i) {
         trigger_truth[i] = active_events[i].trigger_initial_value.value_or(true);
@@ -2541,7 +2685,7 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
             std::abs(state_edge_time(index) - time_value) <= 1e-12) {
             return 1.0;
         }
-        return evaluate(triggers[index], values, time_value);
+        return static_event_evaluate(eval_ctx, triggers[index], values, time_value);
     };
 
     auto schedule_edges = [&](double time_value, const std::vector<bool>& previous) -> bool {
@@ -2554,13 +2698,14 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
             if (!previous[index] && current) {
                 double delay = 0.0;
                 if (delay_expressions[index].has_value()) {
-                    auto d = evaluate(*delay_expressions[index], values, time_value);
+                    auto d =
+                        static_event_evaluate(eval_ctx, *delay_expressions[index], values, time_value);
                     if (!d.has_value() || *d < 0.0) {
                         return false;
                     }
                     delay = *d;
                 }
-                pending.push_back(PendingRecord{
+                pending.push_back(StaticEventPendingRecord{
                     index,
                     time_value + delay,
                     values,
@@ -2593,7 +2738,7 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
     while (true) {
         pending.erase(
             std::remove_if(pending.begin(), pending.end(),
-                           [](const PendingRecord& r) { return !r.active; }),
+                           [](const StaticEventPendingRecord& r) { return !r.active; }),
             pending.end());
 
         double next_due = std::numeric_limits<double>::infinity();
@@ -2630,8 +2775,8 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
             }
         }
 
-        std::vector<PendingRecord> batch;
-        std::vector<PendingRecord> remaining_pending;
+        std::vector<StaticEventPendingRecord> batch;
+        std::vector<StaticEventPendingRecord> remaining_pending;
         for (auto& r : pending) {
             if (std::abs(r.due - next_time) <= 1e-12) {
                 batch.push_back(std::move(r));
@@ -2641,7 +2786,7 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
         }
         pending = std::move(remaining_pending);
 
-        std::vector<PendingRecord> candidates;
+        std::vector<StaticEventPendingRecord> candidates;
         for (auto& r : batch) {
             if (active_events[r.index].trigger_persistent != false) {
                 candidates.push_back(std::move(r));
@@ -2662,7 +2807,7 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
                 if (!prio.has_value() || prio->empty()) {
                     priority_values.push_back(std::nullopt);
                 } else {
-                    auto pval = evaluate(*prio, values, next_time);
+                    auto pval = static_event_evaluate(eval_ctx, *prio, values, next_time);
                     if (!pval.has_value()) {
                         return std::nullopt;
                     }
@@ -2670,84 +2815,15 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
                 }
             }
 
-            auto independent = [&](const std::vector<PendingRecord>& records) -> bool {
-                for (const auto& left_record : records) {
-                    std::size_t left_index = left_record.index;
-                    const auto& left_event = active_events[left_index];
-                    std::set<std::string> left_targets;
-                    std::unordered_map<std::string, std::string> left_expr_map;
-                    std::set<std::string> left_assignment_reads;
-                    for (const auto& [tgt, expr] : targets[left_index]) {
-                        left_targets.insert(tgt);
-                        left_expr_map[tgt] = expr;
-                        for (const auto& m : find_sid_tokens(expr)) {
-                            left_assignment_reads.insert(standardize_name(m.text));
-                        }
-                    }
-                    for (const auto& right_record : records) {
-                        if (right_record.sequence == left_record.sequence ||
-                            right_record.index == left_index) {
-                            continue;
-                        }
-                        std::size_t right_index = right_record.index;
-                        const auto& right_event = active_events[right_index];
-                        std::set<std::string> right_targets;
-                        std::unordered_map<std::string, std::string> right_expr_map;
-                        for (const auto& [tgt, expr] : targets[right_index]) {
-                            right_targets.insert(tgt);
-                            right_expr_map[tgt] = expr;
-                        }
-                        for (const auto& shared : left_targets) {
-                            if (right_targets.count(shared) == 0) {
-                                continue;
-                            }
-                            bool l_trig = left_event.use_values_from_trigger_time;
-                            bool r_trig = right_event.use_values_from_trigger_time;
-                            auto l_val = evaluate(
-                                left_expr_map.at(shared),
-                                l_trig ? left_record.snapshot : values,
-                                l_trig ? left_record.trigger_time : next_time);
-                            auto r_val = evaluate(
-                                right_expr_map.at(shared),
-                                r_trig ? right_record.snapshot : values,
-                                r_trig ? right_record.trigger_time : next_time);
-                            if (!l_val.has_value() || !r_val.has_value() || *l_val != *r_val) {
-                                return false;
-                            }
-                        }
-                        if (right_event.trigger_persistent == false) {
-                            for (const auto& m : find_sid_tokens(triggers[right_index])) {
-                                if (left_targets.count(standardize_name(m.text)) > 0) {
-                                    return false;
-                                }
-                            }
-                        }
-                        if (right_event.priority.has_value() && !right_event.priority->empty()) {
-                            for (const auto& m : find_sid_tokens(*right_event.priority)) {
-                                if (left_targets.count(standardize_name(m.text)) > 0) {
-                                    return false;
-                                }
-                            }
-                        }
-                        if (!left_event.use_values_from_trigger_time) {
-                            for (const auto& rd : left_assignment_reads) {
-                                if (right_targets.count(rd) > 0) {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                }
-                return true;
-            };
-
             bool has_priority = false;
             bool has_unprioritized = false;
             for (const auto& pv : priority_values) {
                 if (pv.has_value()) has_priority = true;
                 else has_unprioritized = true;
             }
-            if (has_priority && has_unprioritized && !independent(candidates)) {
+            if (has_priority && has_unprioritized &&
+                !static_event_records_independent(
+                    eval_ctx, active_events, triggers, targets, values, next_time, candidates)) {
                 return std::nullopt;
             }
 
@@ -2758,7 +2834,7 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
                     const auto& pa = priority_values[a];
                     const auto& pb = priority_values[b];
                     if (pa.has_value() != pb.has_value()) {
-                        return pa.has_value(); // present > absent when sorting descending
+                        return pa.has_value();
                     }
                     return pa.value_or(0.0) > pb.value_or(0.0);
                 });
@@ -2766,17 +2842,19 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
 
             std::size_t selected = order[0];
             const auto& selected_priority = priority_values[selected];
-            std::vector<PendingRecord> tied;
+            std::vector<StaticEventPendingRecord> tied;
             for (std::size_t i = 0; i < candidates.size(); ++i) {
                 if (priority_values[i] == selected_priority) {
                     tied.push_back(candidates[i]);
                 }
             }
-            if (tied.size() > 1 && !independent(tied)) {
+            if (tied.size() > 1 &&
+                !static_event_records_independent(
+                    eval_ctx, active_events, triggers, targets, values, next_time, tied)) {
                 return std::nullopt;
             }
 
-            PendingRecord record = std::move(candidates[selected]);
+            StaticEventPendingRecord record = std::move(candidates[selected]);
             candidates.erase(candidates.begin() + static_cast<std::ptrdiff_t>(selected));
             std::size_t event_index = record.index;
             const SBMLEvent& ev = active_events[event_index];
@@ -2792,18 +2870,19 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
                 ev.use_values_from_trigger_time ? record.trigger_time : next_time;
 
             std::unordered_map<std::string, double> updates;
-            for (const auto& [target, expr] : targets[event_index]) {
-                if (updates.count(target) > 0) {
+            for (const auto& item : targets[event_index]) {
+                if (updates.count(item.first) > 0) {
                     return std::nullopt;
                 }
-                auto val = evaluate(expr, assignment_state, assignment_time);
+                auto val =
+                    static_event_evaluate(eval_ctx, item.second, assignment_state, assignment_time);
                 if (!val.has_value()) {
                     return std::nullopt;
                 }
-                updates[target] = *val;
+                updates[item.first] = *val;
             }
-            for (const auto& [target, val] : updates) {
-                values[target] = val;
+            for (const auto& item : updates) {
+                values[item.first] = item.second;
             }
 
             SBMLEvent materialized = ev;
@@ -2815,10 +2894,10 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
             materialized.trigger_persistent = true;
             materialized.priority = std::nullopt;
             materialized.assignments.clear();
-            for (const auto& [target, _] : targets[event_index]) {
+            for (const auto& item : targets[event_index]) {
                 materialized.assignments.push_back(SBMLEventAssignment{
-                    parameter_names.at(target),
-                    _format_number(updates.at(target)),
+                    parameter_names.at(item.first),
+                    _format_number(updates.at(item.first)),
                 });
             }
             executions.push_back(std::move(materialized));
@@ -2828,7 +2907,7 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
                 return std::nullopt;
             }
 
-            std::vector<PendingRecord> kept_candidates;
+            std::vector<StaticEventPendingRecord> kept_candidates;
             for (auto& cand : candidates) {
                 if (active_events[cand.index].trigger_persistent != false) {
                     kept_candidates.push_back(std::move(cand));
@@ -2842,7 +2921,7 @@ std::optional<std::vector<SBMLEvent>> expand_static_parameter_event_system(
             }
             candidates = std::move(kept_candidates);
 
-            std::vector<PendingRecord> still_pending;
+            std::vector<StaticEventPendingRecord> still_pending;
             for (auto& pr : pending) {
                 if (pr.active && std::abs(pr.due - next_time) <= 1e-12) {
                     if (active_events[pr.index].trigger_persistent != false) {

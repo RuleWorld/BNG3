@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -755,12 +757,13 @@ std::string Decimal60::to_string() const {
 double Decimal60::to_double() const {
     if (is_zero()) return negative ? -0.0 : 0.0;
     std::string s = to_string();
-    double out = 0.0;
-    auto res = std::from_chars(s.data(), s.data() + s.size(), out);
-    if (res.ec == std::errc::result_out_of_range) {
-        return out; // 0.0 on underflow or +/-HUGE_VAL on overflow
+    char* end = nullptr;
+    errno = 0;
+    double out = std::strtod(s.c_str(), &end);
+    if (end == s.c_str()) {
+        return 0.0;
     }
-    return out;
+    return out; // 0.0 on underflow or +/-HUGE_VAL on overflow
 }
 
 Decimal60 Decimal60::operator*(const Decimal60& rhs) const {
@@ -1351,7 +1354,10 @@ std::vector<SBMLImportWarning> apply_unit_scaling(SBMLModel& model) {
         auto parse_sid = [&](std::size_t pos, std::string& out_sid) -> std::size_t {
             if (pos >= expression.size() || !is_sid_start(expression[pos])) return std::string::npos;
             std::size_t end = pos + 1;
-            while (end < expression.size() && is_sid_char(expression[end])) ++end;
+            while (end < expression.size() && is_sid_char(expression[end]) &&
+                   expression.compare(end, 2, "__") != 0) {
+                ++end;
+            }
             out_sid.assign(expression.substr(pos, end - pos));
             return end;
         };

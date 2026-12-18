@@ -3,6 +3,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <stdexcept>
 
 namespace bng::atomizer {
 

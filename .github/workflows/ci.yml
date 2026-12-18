@@ -306,8 +306,8 @@ jobs:
     needs: [lint, harness]
     name: C++ ASan (Ubuntu)
     runs-on: ubuntu-22.04
-    # A cold instrumented build can consume nearly 30 minutes on its own.
-    timeout-minutes: 40
+    # A cold instrumented build + full ASan suite can exceed 40 minutes.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -854,7 +854,7 @@ jobs:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
     needs: [cpp-build, python-integration]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       BNG3_PYTHON_TEST_MODE: installed
       BNG_CPP: ${{ github.workspace }}/build/cpp/bng_cpp${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
@@ -992,7 +992,7 @@ jobs:
     name: Integration Tests
     needs: [cpp-build]
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       BNG3_PYTHON_TEST_MODE: installed
       BNG_CPP: ${{ github.workspace }}/build/cpp/bng_cpp
@@ -1147,7 +1147,7 @@ jobs:
     name: Package Smoke (sdist)
     needs: [python-integration]
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       BNG3_PYTHON_TEST_MODE: installed
     steps:

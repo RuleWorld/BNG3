@@ -48,6 +48,7 @@ Stage 5 enables them while the Python baseline tests always run.
 from __future__ import annotations
 
 import json
+import os
 import tarfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -70,9 +71,14 @@ from scripts.ci.validate_sbml_test_suite import (
 TESTS_PYTHON_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_PYTHON_DIR.parents[1]
 BIOMODELS_DIR = Path(
-    "/Users/akutuva/Documents/BioNetGen/julesplayground/tests/fixtures/sbml"
+    os.environ.get(
+        "BNG3_BIOMODELS_DIR",
+        "/Users/akutuva/Documents/BioNetGen/julesplayground/tests/fixtures/sbml",
+    )
 )
-CURATED_BUNDLE_MANIFEST = REPO_ROOT / "provenance" / "curated-biomodels-source-bundle.json"
+CURATED_BUNDLE_MANIFEST = (
+    REPO_ROOT / "provenance" / "curated-biomodels-source-bundle.json"
+)
 CURATED_BUNDLE_TARBALL = (
     REPO_ROOT
     / "tests"
@@ -87,7 +93,7 @@ MULTI_VALIDATION_FIXTURE = (
     / "Validate"
     / "test_write_sbml_multi_sbml_sbmlmulti.xml"
 )
-SSTS_DIR = Path("/tmp/sbml-test-suite")
+SSTS_DIR = Path(os.environ.get("BNG3_SSTS_DIR", "/tmp/sbml-test-suite"))
 
 CORE_L3V1_NS = "http://www.sbml.org/sbml/level3/version1/core"
 CORE_L3V2_NS = "http://www.sbml.org/sbml/level3/version2/core"
@@ -116,11 +122,15 @@ def _require_cpp_stage5(feature: str):
     """Gate C++ Stage 5 differential tests via ``atomizer_capabilities()``."""
     fn = getattr(_bionetgen_cpp, "atomize_sbml", None)
     if fn is None:
-        raise AssertionError("_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp")
+        raise AssertionError(
+            "_bionetgen_cpp.atomize_sbml is not yet compiled in _bionetgen_cpp"
+        )
     caps_fn = getattr(_bionetgen_cpp, "atomizer_capabilities", None)
     if caps_fn is None:
-        raise AssertionError(f"_bionetgen_cpp.atomizer_capabilities is not yet exposed "
-            f"(needed for Stage 5 {feature!r})")
+        raise AssertionError(
+            f"_bionetgen_cpp.atomizer_capabilities is not yet exposed "
+            f"(needed for Stage 5 {feature!r})"
+        )
     caps = caps_fn()
     if feature == "fbc":
         ready = bool(
@@ -130,11 +140,15 @@ def _require_cpp_stage5(feature: str):
             or _get_field(caps, "arrays", False)
         )
         if not ready:
-            raise AssertionError("_bionetgen_cpp.atomizer_capabilities() has no Stage 5 feature enabled "
-                "(skipping FBC guard diff until Stage 5 lands)")
+            raise AssertionError(
+                "_bionetgen_cpp.atomizer_capabilities() has no Stage 5 feature enabled "
+                "(skipping FBC guard diff until Stage 5 lands)"
+            )
     elif not bool(_get_field(caps, feature, False)):
-        raise AssertionError(f"_bionetgen_cpp.atomizer_capabilities()[{feature!r}] is False "
-            f"(C++ Stage 5 {feature} not yet enabled)")
+        raise AssertionError(
+            f"_bionetgen_cpp.atomizer_capabilities()[{feature!r}] is False "
+            f"(C++ Stage 5 {feature} not yet enabled)"
+        )
     return fn
 
 
@@ -185,8 +199,7 @@ def _extract_multi_model_summary(model: Any) -> Optional[dict[str, Any]]:
         return None
     sref_obs_raw = _get_field(model, "multi_species_ref_observables", {}) or {}
     sref_obs = {
-        (str(k[0]), str(k[1])): (str(v[0]), str(v[1]))
-        for k, v in sref_obs_raw.items()
+        (str(k[0]), str(k[1])): (str(v[0]), str(v[1])) for k, v in sref_obs_raw.items()
     }
     comp_refs_raw = _get_field(model, "multi_compartment_references", {}) or {}
     comp_refs = {
@@ -202,9 +215,7 @@ def _extract_multi_model_summary(model: Any) -> Optional[dict[str, Any]]:
         for k, v in placements_raw.items()
     }
     variants_raw = _get_field(model, "multi_species_pattern_variants", {}) or {}
-    variants = {
-        str(k): [str(x) for x in (v or [])] for k, v in variants_raw.items()
-    }
+    variants = {str(k): [str(x) for x in (v or [])] for k, v in variants_raw.items()}
     return {
         "multi_molecule_types": [
             str(x) for x in (_get_field(model, "multi_molecule_types", []) or [])
@@ -220,8 +231,7 @@ def _extract_multi_model_summary(model: Any) -> Optional[dict[str, Any]]:
         ),
         "multi_species_pattern_variants": variants,
         "multi_abstract_species_ids": sorted(
-            str(x)
-            for x in (_get_field(model, "multi_abstract_species_ids", ()) or ())
+            str(x) for x in (_get_field(model, "multi_abstract_species_ids", ()) or ())
         ),
         "multi_type_patterns": _normalize_pair_map(
             _get_field(model, "multi_type_patterns", {})
@@ -305,9 +315,7 @@ def _py_atomize_sbml(
 
 
 def _normalize_cpp_atomize_result(raw: Any) -> dict[str, Any]:
-    import_warnings = _normalize_import_warnings(
-        _get_field(raw, "import_warnings", [])
-    )
+    import_warnings = _normalize_import_warnings(_get_field(raw, "import_warnings", []))
     unsupported_raw = _get_field(raw, "unsupported_packages", []) or []
     unsupported_packages = sorted(str(pkg).lower() for pkg in unsupported_raw)
     return {
@@ -322,9 +330,7 @@ def _normalize_cpp_atomize_result(raw: Any) -> dict[str, Any]:
         "has_lossy_warnings": bool(_get_field(raw, "has_lossy_warnings", False)),
         "unsupported_packages": unsupported_packages,
         "requires_ida": bool(_get_field(raw, "requires_ida", False)),
-        "algebraic_rules": _normalize_pair_list(
-            _get_field(raw, "algebraic_rules", [])
-        ),
+        "algebraic_rules": _normalize_pair_list(_get_field(raw, "algebraic_rules", [])),
         "fast_equilibrium_rules": _normalize_pair_list(
             _get_field(raw, "fast_equilibrium_rules", [])
         ),
@@ -361,40 +367,40 @@ def _assert_stage5_results_equal(
     )
     if py_res["success"]:
         assert cpp_res["bngl"] == py_res["bngl"], f"[{label}] bngl mismatch"
-        assert cpp_res["observable_map"] == py_res["observable_map"], (
-            f"[{label}] observable_map mismatch"
-        )
-        assert cpp_res["reaction_rate_functions"] == py_res["reaction_rate_functions"], (
-            f"[{label}] reaction_rate_functions mismatch"
-        )
-        assert cpp_res["algebraic_rules"] == py_res["algebraic_rules"], (
-            f"[{label}] algebraic_rules mismatch"
-        )
-        assert cpp_res["fast_equilibrium_rules"] == py_res["fast_equilibrium_rules"], (
-            f"[{label}] fast_equilibrium_rules mismatch"
-        )
-        assert cpp_res["import_warnings"] == py_res["import_warnings"], (
-            f"[{label}] import_warnings mismatch"
-        )
-        assert cpp_res["has_lossy_warnings"] == py_res["has_lossy_warnings"], (
-            f"[{label}] has_lossy_warnings mismatch"
-        )
-        assert cpp_res["unsupported_packages"] == py_res["unsupported_packages"], (
-            f"[{label}] unsupported_packages mismatch"
-        )
-        assert cpp_res["requires_ida"] == py_res["requires_ida"], (
-            f"[{label}] requires_ida mismatch"
-        )
-        assert cpp_res["has_events"] == py_res["has_events"], (
-            f"[{label}] has_events mismatch"
-        )
+        assert (
+            cpp_res["observable_map"] == py_res["observable_map"]
+        ), f"[{label}] observable_map mismatch"
+        assert (
+            cpp_res["reaction_rate_functions"] == py_res["reaction_rate_functions"]
+        ), f"[{label}] reaction_rate_functions mismatch"
+        assert (
+            cpp_res["algebraic_rules"] == py_res["algebraic_rules"]
+        ), f"[{label}] algebraic_rules mismatch"
+        assert (
+            cpp_res["fast_equilibrium_rules"] == py_res["fast_equilibrium_rules"]
+        ), f"[{label}] fast_equilibrium_rules mismatch"
+        assert (
+            cpp_res["import_warnings"] == py_res["import_warnings"]
+        ), f"[{label}] import_warnings mismatch"
+        assert (
+            cpp_res["has_lossy_warnings"] == py_res["has_lossy_warnings"]
+        ), f"[{label}] has_lossy_warnings mismatch"
+        assert (
+            cpp_res["unsupported_packages"] == py_res["unsupported_packages"]
+        ), f"[{label}] unsupported_packages mismatch"
+        assert (
+            cpp_res["requires_ida"] == py_res["requires_ida"]
+        ), f"[{label}] requires_ida mismatch"
+        assert (
+            cpp_res["has_events"] == py_res["has_events"]
+        ), f"[{label}] has_events mismatch"
     else:
         assert cpp_res["error"], f"[{label}] failed C++ call produced empty error"
 
     if check_multi_model and py_res["multi_model"] is not None:
-        assert cpp_res["multi_model"] is not None, (
-            f"[{label}] C++ result missing model dict for Multi verification"
-        )
+        assert (
+            cpp_res["multi_model"] is not None
+        ), f"[{label}] C++ result missing model dict for Multi verification"
         for key in (
             "multi_molecule_types",
             "multi_complex_patterns",
@@ -408,9 +414,9 @@ def _assert_stage5_results_equal(
             "multi_species_ref_observables",
             "multi_executable",
         ):
-            assert cpp_res["multi_model"][key] == py_res["multi_model"][key], (
-                f"[{label}] model.{key} mismatch"
-            )
+            assert (
+                cpp_res["multi_model"][key] == py_res["multi_model"][key]
+            ), f"[{label}] model.{key} mismatch"
 
 
 def _compare_stage5_case(
@@ -679,7 +685,10 @@ def _multi_cases() -> list[tuple[str, str, dict[str, Any]]]:
     </multi:listOfSpeciesTypes>""",
                 model_id="three_level_hierarchy",
             ),
-            {"expect_executable": True, "expect_substrings": ("L(l)" if False else "M_A(", "M_D(")},
+            {
+                "expect_executable": True,
+                "expect_substrings": ("L(l)" if False else "M_A(", "M_D("),
+            },
         )
     )
 
@@ -840,7 +849,10 @@ def _multi_cases() -> list[tuple[str, str, dict[str, Any]]]:
     </multi:listOfSpeciesTypes>""",
                 model_id="bs_occur2",
             ),
-            {"expect_executable": True, "expect_substrings": ("M_A(site,site__p~u~0~p,site__p~u~0~p)",)},
+            {
+                "expect_executable": True,
+                "expect_substrings": ("M_A(site,site__p~u~0~p,site__p~u~0~p)",),
+            },
         )
     )
 
@@ -971,7 +983,13 @@ def _multi_cases() -> list[tuple[str, str, dict[str, Any]]]:
     </multi:listOfSpeciesTypes>""",
                     model_id=f"sublist_{rel}",
                 ),
-                {"expect_executable": True, "expect_substrings": ("M_A(a~off~0~on,b~off~0~on)", "consume_dnf1:")},
+                {
+                    "expect_executable": True,
+                    "expect_substrings": (
+                        "M_A(a~off~0~on,b~off~0~on)",
+                        "consume_dnf1:",
+                    ),
+                },
             )
         )
 
@@ -1079,7 +1097,10 @@ def _multi_cases() -> list[tuple[str, str, dict[str, Any]]]:
         (
             "three_level_compartment_ref_unique",
             _three_level_comp_xml(),
-            {"expect_executable": True, "expect_substrings": ("@ec1", "@pm1", "@cyto1")},
+            {
+                "expect_executable": True,
+                "expect_substrings": ("@ec1", "@pm1", "@cyto1"),
+            },
         )
     )
     cases.append(
@@ -1258,7 +1279,9 @@ def _multi_cases() -> list[tuple[str, str, dict[str, Any]]]:
         '<speciesReference species="A1" stoichiometry="1" constant="true"/><speciesReference species="A2" stoichiometry="1" constant="true"/>',
         '<speciesReference species="A1" stoichiometry="1" constant="true"/>',
     )
-    cases.append(("intra_species_reaction_valid", intra_valid, {"expect_executable": True}))
+    cases.append(
+        ("intra_species_reaction_valid", intra_valid, {"expect_executable": True})
+    )
     cases.append(
         (
             "intra_species_reaction_invalid_fail_closed",
@@ -1461,8 +1484,7 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "1d_transport_chain",
-            _arrays_doc(
-                f"""
+            _arrays_doc(f"""
     <listOfCompartments>
       <compartment id="c" size="1" constant="true">
         <arrays:listOfDimensions><arrays:dimension arrays:id="d_c" arrays:size="N" arrays:arrayDimension="0"/></arrays:listOfDimensions>
@@ -1506,9 +1528,11 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
         </listOfProducts>
         <kineticLaw>{_math("<apply><times/><apply><selector/><ci>k</ci><ci>i</ci></apply><apply><selector/><ci>S</ci><ci>i</ci></apply></apply>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
-            {"expect_success": True, "expect_substrings": ("M_S_0()", "M_S_1()", "M_S_2()")},
+    </listOfReactions>"""),
+            {
+                "expect_success": True,
+                "expect_substrings": ("M_S_0()", "M_S_1()", "M_S_2()"),
+            },
         )
     )
 
@@ -1516,8 +1540,7 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "2d_grid_nested_vectors_and_rules",
-            _arrays_doc(
-                f"""
+            _arrays_doc(f"""
     <listOfCompartments><compartment id="cell" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="G" compartment="cell" initialAmount="0" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false">
@@ -1564,8 +1587,7 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
         </listOfReactants>
         <kineticLaw>{_math("<apply><times/><apply><plus/><cn>0.1</cn><apply><times/><cn>0.05</cn><ci>i</ci></apply></apply><apply><selector/><ci>G</ci><ci>i</ci><ci>j</ci></apply></apply>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
+    </listOfReactions>"""),
             {"expect_success": True, "expect_substrings": ("M_G_0_0()", "M_G_1_1()")},
         )
     )
@@ -1574,8 +1596,7 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "arrayed_events_and_vector_assignment",
-            _arrays_doc(
-                f"""
+            _arrays_doc(f"""
     <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="X" compartment="c" initialAmount="10" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false">
@@ -1605,9 +1626,14 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
           <eventAssignment variable="boost">{_math("<vector><cn>3</cn><cn>7</cn></vector>")}</eventAssignment>
         </listOfEventAssignments>
       </event>
-    </listOfEvents>"""
-            ),
-            {"expect_success": True, "expect_substrings": ('setParameter("boost_0", "3")', 'setParameter("boost_1", "7")')},
+    </listOfEvents>"""),
+            {
+                "expect_success": True,
+                "expect_substrings": (
+                    'setParameter("boost_0", "3")',
+                    'setParameter("boost_1", "7")',
+                ),
+            },
         )
     )
 
@@ -1615,8 +1641,7 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "species_ref_dims_sum_product_local_params",
-            _arrays_doc(
-                f"""
+            _arrays_doc(f"""
     <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A" compartment="c" initialAmount="2" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false">
@@ -1657,9 +1682,14 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
           </listOfLocalParameters>
         </kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
-            {"expect_success": True, "expect_substrings": ("Molecules totA @c:M_A_0() @c:M_A_1() @c:M_A_2()", "prodA() = A_0 * A_1 * A_2")},
+    </listOfReactions>"""),
+            {
+                "expect_success": True,
+                "expect_substrings": (
+                    "Molecules totA @c:M_A_0() @c:M_A_1() @c:M_A_2()",
+                    "prodA() = A_0 * A_1 * A_2",
+                ),
+            },
         )
     )
 
@@ -1667,8 +1697,7 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "piecewise_csymbol_selector_and_const_lookup",
-            _arrays_doc(
-                f"""
+            _arrays_doc(f"""
     <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="S" compartment="c" initialAmount="1" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false">
@@ -1696,9 +1725,15 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
         </arrays:listOfIndices>
         {_math('<apply><csymbol definitionURL="http://www.sbml.org/sbml/symbols/arrays/selector">selector</csymbol><ci>S</ci><piecewise><piece><cn type="integer">0</cn><apply><eq/><ci>i</ci><cn type="integer">2</cn></apply></piece><otherwise><apply><plus/><ci>i</ci><cn type="integer">1</cn></apply></otherwise></piecewise></apply>')}
       </assignmentRule>
-    </listOfRules>"""
-            ),
-            {"expect_success": True, "expect_substrings": ("Molecules out_0 @c:M_S_2()", "Molecules out_1 @c:M_S_0()", "Molecules out_2 @c:M_S_1()")},
+    </listOfRules>"""),
+            {
+                "expect_success": True,
+                "expect_substrings": (
+                    "Molecules out_0 @c:M_S_2()",
+                    "Molecules out_1 @c:M_S_0()",
+                    "Molecules out_2 @c:M_S_1()",
+                ),
+            },
         )
     )
 
@@ -1706,8 +1741,7 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "zero_size_dimension",
-            _arrays_doc(
-                f"""
+            _arrays_doc(f"""
     <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="Empty" compartment="c" initialAmount="1" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false">
@@ -1723,21 +1757,21 @@ def _arrays_cases() -> list[tuple[str, str, dict[str, Any]]]:
     <listOfRules>
       <assignmentRule variable="s0">{_math("<apply><sum/><ci>Empty</ci></apply>")}</assignmentRule>
       <assignmentRule variable="p0">{_math("<apply><product/><ci>Empty</ci></apply>")}</assignmentRule>
-    </listOfRules>"""
-            ),
-            {"expect_success": True, "expect_substrings": ("M_Keep()", "s0() = 0", "p0() = 1")},
+    </listOfRules>"""),
+            {
+                "expect_success": True,
+                "expect_substrings": ("M_Keep()", "s0() = 0", "p0() = 1"),
+            },
         )
     )
     cases.append(
         (
             "empty_declared_arrays_package",
-            _arrays_doc(
-                """
+            _arrays_doc("""
     <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A" compartment="c" initialAmount="1" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
-    </listOfSpecies>"""
-            ),
+    </listOfSpecies>"""),
             {"expect_success": True, "expect_substrings": ("M_A()",)},
         )
     )
@@ -1882,8 +1916,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "irreversible_depletion",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="C" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A1" compartment="C" initialAmount="2" constant="false"/>
@@ -1903,9 +1936,12 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfProducts><speciesReference species="A3" stoichiometry="1" constant="true"/></listOfProducts>
         <kineticLaw>{_math("<apply><times/><ci>A1</ci><ci>A2</ci><ci>C</ci><ci>Kf</ci></apply>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
-            {"expect_reduced": True, "absent_tokens": ("reaction1:",), "present_tokens": ("@C:M_A4() 0", "@C:M_A2() 4")},
+    </listOfReactions>"""),
+            {
+                "expect_reduced": True,
+                "absent_tokens": ("reaction1:",),
+                "present_tokens": ("@C:M_A4() 0", "@C:M_A2() 4"),
+            },
         )
     )
 
@@ -1913,8 +1949,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "reversible_linear_balance",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="C" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A1" compartment="C" initialAmount="2" constant="false"/>
@@ -1937,8 +1972,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfProducts><speciesReference species="A3" stoichiometry="1" constant="true"/></listOfProducts>
         <kineticLaw>{_math("<apply><times/><apply><minus/><apply><times/><ci>Kf</ci><ci>A1</ci><ci>A2</ci></apply><apply><times/><ci>Kr</ci><ci>A3</ci></apply></apply><ci>C</ci></apply>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
+    </listOfReactions>"""),
             {"expect_reduced": True, "absent_tokens": ("fasterReaction:",)},
         )
     )
@@ -1947,8 +1981,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "bimolecular_association_equilibrium",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="cell" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A" compartment="cell" initialAmount="1" hasOnlySubstanceUnits="false" boundaryCondition="false" constant="false"/>
@@ -1965,9 +1998,12 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfProducts><speciesReference species="A" stoichiometry="1" constant="true"/></listOfProducts>
         <kineticLaw>{_math("<cn>1</cn>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
-            {"expect_reduced": True, "absent_tokens": ("  fast:",), "present_tokens": ("__fast_pool_a_fast", "__fast_pool_b_fast")},
+    </listOfReactions>"""),
+            {
+                "expect_reduced": True,
+                "absent_tokens": ("  fast:",),
+                "present_tokens": ("__fast_pool_a_fast", "__fast_pool_b_fast"),
+            },
         )
     )
 
@@ -1975,8 +2011,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "bimolecular_dissociation_equilibrium",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="V" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="C" compartment="V" initialAmount="4" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
@@ -1993,9 +2028,11 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfProducts><speciesReference species="A" stoichiometry="1" constant="true"/></listOfProducts>
         <kineticLaw>{_math("<cn>1</cn>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
-            {"expect_reduced": True, "present_tokens": ("__fast_pool_a_J_fast", "__fast_pool_b_J_fast")},
+    </listOfReactions>"""),
+            {
+                "expect_reduced": True,
+                "present_tokens": ("__fast_pool_a_J_fast", "__fast_pool_b_J_fast"),
+            },
         )
     )
 
@@ -2003,8 +2040,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "homodimer_equilibrium",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="V" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A" compartment="V" initialAmount="2" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
@@ -2020,8 +2056,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfProducts><speciesReference species="A" stoichiometry="1" constant="true"/></listOfProducts>
         <kineticLaw>{_math("<cn>1</cn>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
+    </listOfReactions>"""),
             {"expect_reduced": True, "present_tokens": ("__fast_pool_J_fast",)},
         )
     )
@@ -2030,8 +2065,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "bimolecular_exchange_equilibrium",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="V" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A" compartment="V" initialAmount="3" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
@@ -2049,9 +2083,15 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfProducts><speciesReference species="A" stoichiometry="1" constant="true"/></listOfProducts>
         <kineticLaw>{_math("<cn>0.5</cn>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
-            {"expect_reduced": True, "present_tokens": ("__fast_pool_p_J_ex", "__fast_pool_q_J_ex", "__fast_pool_r_J_ex")},
+    </listOfReactions>"""),
+            {
+                "expect_reduced": True,
+                "present_tokens": (
+                    "__fast_pool_p_J_ex",
+                    "__fast_pool_q_J_ex",
+                    "__fast_pool_r_J_ex",
+                ),
+            },
         )
     )
 
@@ -2059,8 +2099,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "coupled_reversible_linear_chain",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="V" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A" compartment="V" initialAmount="6" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
@@ -2082,8 +2121,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfReactants><speciesReference species="C" stoichiometry="1" constant="true"/></listOfReactants>
         <kineticLaw>{_math("<apply><times/><cn>0.5</cn><ci>C</ci></apply>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
+    </listOfReactions>"""),
             {"expect_reduced": True, "present_tokens": ("__fast_pool_J1",)},
         )
     )
@@ -2092,8 +2130,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "time_varying_sign_switching_rule",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="C" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="S1" compartment="C" initialAmount="1" hasOnlySubstanceUnits="false" boundaryCondition="false" constant="false"/>
@@ -2118,16 +2155,14 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfProducts><speciesReference species="S1" stoichiometry="1" constant="true"/></listOfProducts>
         <kineticLaw>{_math("<apply><times/><ci>k3</ci><ci>S3</ci><ci>C</ci></apply>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
+    </listOfReactions>"""),
             {"expect_reduced": True, "absent_tokens": ("  fast:",)},
         )
     )
     cases.append(
         (
             "time_varying_event_sets_balance_constant",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="C" size="2" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="S1" compartment="C" initialAmount="1" hasOnlySubstanceUnits="false" boundaryCondition="false" constant="false"/>
@@ -2152,16 +2187,17 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <trigger initialValue="true" persistent="true">{_math(f"<apply><geq/>{TIME_CSYMBOL}<cn>1.75</cn></apply>")}</trigger>
         <listOfEventAssignments><eventAssignment variable="kf">{_math("<cn>4</cn>")}</eventAssignment></listOfEventAssignments>
       </event>
-    </listOfEvents>"""
-            ),
-            {"expect_reduced": True, "present_tokens": ('setParameter("kf", "4")', "__fast_pool_fast_amt")},
+    </listOfEvents>"""),
+            {
+                "expect_reduced": True,
+                "present_tokens": ('setParameter("kf", "4")', "__fast_pool_fast_amt"),
+            },
         )
     )
     cases.append(
         (
             "time_varying_event_changes_stoichiometry",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="C" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="S1" compartment="C" initialAmount="1" hasOnlySubstanceUnits="false" boundaryCondition="false" constant="false"/>
@@ -2191,8 +2227,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <trigger initialValue="true" persistent="true">{_math(f"<apply><geq/>{TIME_CSYMBOL}<cn>1.25</cn></apply>")}</trigger>
         <listOfEventAssignments><eventAssignment variable="sr">{_math("<cn>1</cn>")}</eventAssignment></listOfEventAssignments>
       </event>
-    </listOfEvents>"""
-            ),
+    </listOfEvents>"""),
             {"expect_reduced": True, "absent_tokens": ("  fast:",)},
         )
     )
@@ -2201,8 +2236,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "delay_history_fast_species",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="C" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="S1" compartment="C" initialAmount="2" constant="false"/>
@@ -2218,9 +2252,11 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     </listOfReactions>
     <listOfRules>
       <assignmentRule variable="P1">{_math("<apply><delay/><ci>S1</ci><cn>1.5</cn></apply>")}</assignmentRule>
-    </listOfRules>"""
-            ),
-            {"expect_reduced": True, "present_tokens": ("P1() = if(time() <= 1.5, 2, (0))", "@C:M_S2() 5")},
+    </listOfRules>"""),
+            {
+                "expect_reduced": True,
+                "present_tokens": ("P1() = if(time() <= 1.5, 2, (0))", "@C:M_S2() 5"),
+            },
         )
     )
 
@@ -2228,8 +2264,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
     cases.append(
         (
             "refused_unconverted_species_in_rate",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="C" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A4" compartment="C" initialAmount="1" constant="false"/>
@@ -2243,16 +2278,18 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfProducts><speciesReference species="A2" stoichiometry="1" constant="true"/></listOfProducts>
         <kineticLaw>{_math("<apply><times/><ci>Kf1</ci><ci>A4</ci><ci>A5</ci></apply>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
-            {"expect_reduced": False, "expect_lossy": True, "present_tokens": ("fasterReaction:",)},
+    </listOfReactions>"""),
+            {
+                "expect_reduced": False,
+                "expect_lossy": True,
+                "present_tokens": ("fasterReaction:",),
+            },
         )
     )
     cases.append(
         (
             "refused_coupled_nonlinear_fast",
-            _fast_doc(
-                f"""
+            _fast_doc(f"""
     <listOfCompartments><compartment id="V" size="1" constant="true"/></listOfCompartments>
     <listOfSpecies>
       <species id="A" compartment="V" initialAmount="2" hasOnlySubstanceUnits="true" constant="false"/>
@@ -2272,8 +2309,7 @@ def _fast_inline_cases() -> list[tuple[str, str, dict[str, Any]]]:
         <listOfProducts><speciesReference species="E" stoichiometry="1" constant="true"/></listOfProducts>
         <kineticLaw>{_math("<apply><minus/><apply><times/><ci>C</ci><ci>D</ci></apply><ci>E</ci></apply>")}</kineticLaw>
       </reaction>
-    </listOfReactions>"""
-            ),
+    </listOfReactions>"""),
             {"expect_reduced": False, "expect_lossy": True},
         )
     )
@@ -2418,7 +2454,11 @@ def _verify_ssts_fast_ode_parity(
 
     limitations = [
         *(
-            [w["message"] for w in atomized_res["import_warnings"] if w["severity"] in {"dropped", "approximated"}]
+            [
+                w["message"]
+                for w in atomized_res["import_warnings"]
+                if w["severity"] in {"dropped", "approximated"}
+            ]
             if atomized_res.get("has_lossy_warnings")
             else []
         ),
@@ -2446,9 +2486,9 @@ def _verify_ssts_fast_ode_parity(
         work_dir,
         network,
     )
-    assert comparison["status"] == "passed", (
-        f"[{label}] SSTS fast reaction ODE parity failed: {comparison}"
-    )
+    assert (
+        comparison["status"] == "passed"
+    ), f"[{label}] SSTS fast reaction ODE parity failed: {comparison}"
     return "passed"
 
 
@@ -2488,7 +2528,9 @@ def test_stage5_diff_multi_inline_cases(
 
 def test_stage5_diff_multi_validation_fixture() -> None:
     if not MULTI_VALIDATION_FIXTURE.is_file():
-        raise AssertionError(f"Multi validation fixture missing: {MULTI_VALIDATION_FIXTURE}")
+        raise AssertionError(
+            f"Multi validation fixture missing: {MULTI_VALIDATION_FIXTURE}"
+        )
     xml = MULTI_VALIDATION_FIXTURE.read_text(encoding="utf-8")
     logger.setQuietMode(True)
     try:
@@ -2699,7 +2741,9 @@ def test_stage5_python_baseline_multi_cases() -> None:
 
 def test_stage5_python_baseline_multi_validation_fixture() -> None:
     if not MULTI_VALIDATION_FIXTURE.is_file():
-        raise AssertionError(f"Multi validation fixture missing: {MULTI_VALIDATION_FIXTURE}")
+        raise AssertionError(
+            f"Multi validation fixture missing: {MULTI_VALIDATION_FIXTURE}"
+        )
     xml = MULTI_VALIDATION_FIXTURE.read_text(encoding="utf-8")
     logger.setQuietMode(True)
     try:
@@ -2755,9 +2799,10 @@ def test_stage5_python_baseline_fast_inline_cases() -> None:
                     fast_ws,
                 )
             if "expect_citation" in meta:
-                assert any(
-                    meta["expect_citation"] in w["message"] for w in fast_ws
-                ), (case_id, fast_ws)
+                assert any(meta["expect_citation"] in w["message"] for w in fast_ws), (
+                    case_id,
+                    fast_ws,
+                )
             for tok in meta.get("present_tokens", ()):
                 assert tok in res["bngl"], (case_id, tok)
             for tok in meta.get("absent_tokens", ()):
@@ -2825,9 +2870,7 @@ def test_stage5_python_baseline_fast_biomodels() -> None:
 def test_stage5_python_baseline_fbc_guard_and_ssts() -> None:
     logger.setQuietMode(True)
     try:
-        inline_res = _py_atomize_sbml(
-            _FBC_FRACTIONAL_MODEL, options={"atomize": False}
-        )
+        inline_res = _py_atomize_sbml(_FBC_FRACTIONAL_MODEL, options={"atomize": False})
         assert inline_res["success"], inline_res["error"]
         assert inline_res["unsupported_packages"] == ["fbc"]
         assert inline_res["has_lossy_warnings"] is True

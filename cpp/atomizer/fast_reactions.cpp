@@ -14,6 +14,7 @@
 
 #include "atomizer/math_builtins.hpp"
 #include "atomizer/math_expr.hpp"
+#include <functional>
 
 namespace bng::atomizer {
 

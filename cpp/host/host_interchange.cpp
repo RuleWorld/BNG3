@@ -37,7 +37,7 @@
 #include "ast/Model.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
-#include "engine/RuleBlocker.hpp"
+#include "analysis/RuleBlocker.hpp"
 #include "io/JsonUtils.hpp"
 #include "io/BnglWriter.hpp"
 #include "io/NetWriter.hpp"

@@ -7,6 +7,7 @@
 #include <unordered_set>
 
 #include "atomizer/xml_dom.hpp"
+#include <optional>
 
 namespace bng::atomizer {
 

@@ -6,7 +6,18 @@ import math
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 from .structures import (
     Component,
@@ -269,8 +280,7 @@ def analyze_structural_topology(model: SBMLModel) -> Dict[str, Any]:
     raw = _native_cpp().analyze_structural_topology(model)
     return {
         "complexes": {
-            str(k): [str(x) for x in v]
-            for k, v in (raw.get("complexes") or {}).items()
+            str(k): [str(x) for x in v] for k, v in (raw.get("complexes") or {}).items()
         },
         "modifications": {
             str(k): dict(v) for k, v in (raw.get("modifications") or {}).items()
@@ -423,7 +433,9 @@ def _strip_synthetic_links(structure: Species) -> None:
         molecule.components = kept
     if removed_idxs:
         structure.bonds = [
-            b for b in structure.bonds if b[0] not in removed_idxs and b[1] not in removed_idxs
+            b
+            for b in structure.bonds
+            if b[0] not in removed_idxs and b[1] not in removed_idxs
         ]
         structure.renumber_bonds()
 

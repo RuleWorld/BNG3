@@ -3363,11 +3363,12 @@ void NetWriter::write(const std::filesystem::path& outputPath, ast::Model& model
     (void)writerOpts;
     throw std::runtime_error("HOST_FS_UNSUPPORTED: NetWriter::write(path) is disabled in hosted profile; use writeToString()");
 #else
+    const std::string content = writeToString(model, network, writerOpts);
     std::ofstream out(outputPath);
     if (!out) {
         throw std::runtime_error("Could not open output file: " + outputPath.string());
     }
-    write(out, model, network, writerOpts);
+    out << content;
 #endif
 }
 

@@ -3,11 +3,13 @@
 #include "atomizer/events.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -1499,7 +1501,10 @@ bool _native_piecewise_time_rate_crosses_transversally(
     double threshold,
     const SBMLEvent& event,
     const EventTranslationContext& context) {
-    if (!std::isfinite(threshold)) return false;
+    if (!std::isfinite(threshold) || !context.resolve_initial_value) return false;
+    auto initial = context.resolve_initial_value(std::string(identifier));
+    if (!initial.has_value() || !std::isfinite(*initial)) return false;
+
     std::string explicit_rate;
     if (context.resolve_explicit_rate_rule_expression) {
         auto r = context.resolve_explicit_rate_rule_expression(std::string(identifier));
@@ -1516,20 +1521,176 @@ bool _native_piecewise_time_rate_crosses_transversally(
     expanded = replace_caret_with_pow(expanded);
     auto rate_ast = parse_math_expr(expanded);
     if (!rate_ast) return false;
-    auto branches = extract_time_only_piecewise_branches(rate_ast, context);
-    if (!branches.has_value() || branches->size() < 2) return false;
-    std::vector<double> slopes;
-    slopes.reserve(branches->size());
-    for (const auto& [_cond, bexpr] : *branches) {
-        auto v = _native_fold_term_text(bexpr, context);
-        if (!v.has_value() || !std::isfinite(*v)) return false;
-        slopes.push_back(*v);
+
+    struct TimeInterval {
+        std::optional<double> lo;
+        std::optional<double> hi;
+        double slope = 0.0;
+    };
+    auto intersect_interval = [](std::optional<double> lo1, std::optional<double> hi1,
+                                 std::optional<double> lo2, std::optional<double> hi2)
+        -> std::pair<std::optional<double>, std::optional<double>> {
+        std::optional<double> lo = lo1;
+        if (lo2.has_value() && (!lo.has_value() || *lo2 > *lo)) lo = lo2;
+        std::optional<double> hi = hi1;
+        if (hi2.has_value() && (!hi.has_value() || *hi2 < *hi)) hi = hi2;
+        return {lo, hi};
+    };
+    auto parse_time_cond = [&](const MathExprPtr& cond_node,
+                               std::optional<double>& true_lo, std::optional<double>& true_hi,
+                               std::optional<double>& false_lo, std::optional<double>& false_hi,
+                               double& bp_out) -> bool {
+        if (!cond_node) return false;
+        std::string op_name;
+        std::string lhs_s;
+        std::string rhs_s;
+        if (const auto* cmp = std::get_if<CompareExpr>(&cond_node->node)) {
+            if (cmp->ops.size() != 1 || cmp->operands.size() != 2) return false;
+            lhs_s = unparse_py(cmp->operands[0]);
+            rhs_s = unparse_py(cmp->operands[1]);
+            switch (cmp->ops[0]) {
+                case CmpOpKind::Lt: op_name = "lt"; break;
+                case CmpOpKind::Le: op_name = "leq"; break;
+                case CmpOpKind::Gt: op_name = "gt"; break;
+                case CmpOpKind::Ge: op_name = "geq"; break;
+                default: return false;
+            }
+        } else if (const auto* cc = std::get_if<CallExpr>(&cond_node->node)) {
+            if (cc->args.size() != 2) return false;
+            op_name = to_lower_str(cc->func);
+            if (op_name != "lt" && op_name != "leq" && op_name != "gt" && op_name != "geq") {
+                return false;
+            }
+            lhs_s = unparse_py(cc->args[0]);
+            rhs_s = unparse_py(cc->args[1]);
+        } else {
+            return false;
+        }
+        auto la = _extract_affine_time(lhs_s, context);
+        auto ra = _extract_affine_time(rhs_s, context);
+        double a = 0.0;
+        double b = 0.0;
+        double c = 0.0;
+        if (la.has_value() && !ra.has_value()) {
+            auto rv = _native_fold_term_text(rhs_s, context);
+            if (!rv.has_value() || !std::isfinite(*rv)) return false;
+            a = la->first;
+            b = la->second;
+            c = *rv;
+        } else if (ra.has_value() && !la.has_value()) {
+            auto lv = _native_fold_term_text(lhs_s, context);
+            if (!lv.has_value() || !std::isfinite(*lv)) return false;
+            a = ra->first;
+            b = ra->second;
+            c = *lv;
+            if (op_name == "lt") op_name = "gt";
+            else if (op_name == "leq") op_name = "geq";
+            else if (op_name == "gt") op_name = "lt";
+            else if (op_name == "geq") op_name = "leq";
+        } else {
+            return false;
+        }
+        if (a == 0.0) return false;
+        double bp = (c - b) / a;
+        if (!std::isfinite(bp)) return false;
+        bool is_upper = (op_name == "lt" || op_name == "leq");
+        if (a < 0.0) is_upper = !is_upper;
+        bp_out = bp;
+        if (is_upper) {
+            true_lo = std::nullopt;
+            true_hi = bp;
+            false_lo = bp;
+            false_hi = std::nullopt;
+        } else {
+            true_lo = bp;
+            true_hi = std::nullopt;
+            false_lo = std::nullopt;
+            false_hi = bp;
+        }
+        return true;
+    };
+
+    std::vector<TimeInterval> intervals;
+    std::vector<double> breakpoints;
+    std::function<bool(const MathExprPtr&, std::optional<double>, std::optional<double>)> collect =
+        [&](const MathExprPtr& node, std::optional<double> lo, std::optional<double> hi) -> bool {
+        if (!node) return false;
+        if (const auto* call = std::get_if<CallExpr>(&node->node)) {
+            std::string fn = to_lower_str(call->func);
+            if ((fn == "if" || fn == "_event_if") && call->args.size() == 3) {
+                std::optional<double> tlo, thi, flo, fhi;
+                double bp = 0.0;
+                if (!parse_time_cond(call->args[0], tlo, thi, flo, fhi, bp)) return false;
+                breakpoints.push_back(bp);
+                auto [n_tlo, n_thi] = intersect_interval(lo, hi, tlo, thi);
+                auto [n_flo, n_fhi] = intersect_interval(lo, hi, flo, fhi);
+                return collect(call->args[1], n_tlo, n_thi) &&
+                       collect(call->args[2], n_flo, n_fhi);
+            }
+            if (fn == "piecewise" && call->args.size() >= 3 && (call->args.size() % 2 == 1)) {
+                std::optional<double> rem_lo = lo;
+                std::optional<double> rem_hi = hi;
+                for (std::size_t i = 0; i + 1 < call->args.size(); i += 2) {
+                    std::optional<double> tlo, thi, flo, fhi;
+                    double bp = 0.0;
+                    if (!parse_time_cond(call->args[i + 1], tlo, thi, flo, fhi, bp)) return false;
+                    breakpoints.push_back(bp);
+                    auto [n_tlo, n_thi] = intersect_interval(rem_lo, rem_hi, tlo, thi);
+                    if (!collect(call->args[i], n_tlo, n_thi)) return false;
+                    auto [n_flo, n_fhi] = intersect_interval(rem_lo, rem_hi, flo, fhi);
+                    rem_lo = n_flo;
+                    rem_hi = n_fhi;
+                }
+                return collect(call->args.back(), rem_lo, rem_hi);
+            }
+        }
+        if (const auto* ife = std::get_if<IfExpr>(&node->node)) {
+            std::optional<double> tlo, thi, flo, fhi;
+            double bp = 0.0;
+            if (!parse_time_cond(ife->test, tlo, thi, flo, fhi, bp)) return false;
+            breakpoints.push_back(bp);
+            auto [n_tlo, n_thi] = intersect_interval(lo, hi, tlo, thi);
+            auto [n_flo, n_fhi] = intersect_interval(lo, hi, flo, fhi);
+            return collect(ife->body, n_tlo, n_thi) &&
+                   collect(ife->orelse, n_flo, n_fhi);
+        }
+        auto val = _native_fold_term_text(unparse_py(node), context);
+        if (!val.has_value() || !std::isfinite(*val)) return false;
+        intervals.push_back(TimeInterval{lo, hi, *val});
+        return true;
+    };
+
+    if (!collect(rate_ast, std::nullopt, std::nullopt) || intervals.size() < 2) {
+        return false;
     }
-    if (slopes.front() == 0.0) return false;
-    int first_sign = (slopes.front() > 0.0) ? 1 : -1;
-    for (double s : slopes) {
-        if (s == 0.0) return false;
-        if ((s > 0.0 ? 1 : -1) != first_sign) return false;
+    for (const auto& iv : intervals) {
+        if (iv.lo.has_value() && iv.hi.has_value() && *iv.lo >= *iv.hi) continue;
+        if (std::abs(iv.slope) <= 1e-15) return false;
+    }
+    std::vector<double> sorted_bps;
+    for (double bp : breakpoints) {
+        if (bp > 0.0) sorted_bps.push_back(bp);
+    }
+    std::sort(sorted_bps.begin(), sorted_bps.end());
+    sorted_bps.erase(std::unique(sorted_bps.begin(), sorted_bps.end()), sorted_bps.end());
+    double cur_t = 0.0;
+    double cur_val = *initial;
+    for (double bp : sorted_bps) {
+        double mid = 0.5 * (cur_t + bp);
+        bool found = false;
+        double slope = 0.0;
+        for (const auto& iv : intervals) {
+            if ((!iv.lo.has_value() || mid >= *iv.lo) &&
+                (!iv.hi.has_value() || mid <= *iv.hi)) {
+                slope = iv.slope;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+        cur_val += slope * (bp - cur_t);
+        cur_t = bp;
+        if (std::abs(cur_val - threshold) <= 1e-12) return false;
     }
     return true;
 }
@@ -3661,7 +3822,9 @@ EventTranslationResult synthesize_event_actions(
         if (periodic_handled.count(ev) > 0 || events.size() != 1) continue;
         auto parsed = _parse_affine_state_threshold(ev->trigger);
         if (!parsed.has_value()) continue;
-        const auto& [identifier, op, thresh_expr] = *parsed;
+        const auto& identifier = std::get<0>(*parsed);
+        const auto& op = std::get<1>(*parsed);
+        const auto& thresh_expr = std::get<2>(*parsed);
         auto thresh_opt = fold(thresh_expr);
         auto traj = context.resolve_exponential_rate_for_event
             ? context.resolve_exponential_rate_for_event(identifier, *ev)
@@ -3777,7 +3940,9 @@ EventTranslationResult synthesize_event_actions(
         if (periodic_handled.count(ev) > 0 || events.size() != 1) continue;
         auto parsed = _parse_affine_state_threshold(ev->trigger);
         if (!parsed.has_value()) continue;
-        const auto& [identifier, op, thresh_expr] = *parsed;
+        const auto& identifier = std::get<0>(*parsed);
+        const auto& op = std::get<1>(*parsed);
+        const auto& thresh_expr = std::get<2>(*parsed);
         auto thresh_opt = fold(thresh_expr);
         auto traj = context.resolve_affine_rate_for_event
             ? context.resolve_affine_rate_for_event(identifier, *ev) : std::nullopt;
@@ -4441,7 +4606,9 @@ EventTranslationResult synthesize_event_actions(
         for (const auto& s : gate_syms) gate_syms_std.insert(standardize_name(s));
         for (const auto& s : periodic_target_ids) periodic_t_std.insert(standardize_name(s));
         for (const auto& a : ev->assignments) {
-            auto [var, expr] = _event_assignment(a);
+            auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
             std::string svar = standardize_name(var);
             bool other_assigns = false;
             for (const SBMLEvent* other : events) {
@@ -4577,7 +4744,9 @@ EventTranslationResult synthesize_event_actions(
             std::set<std::string> seen_targets;
             if (supported) {
                 for (const auto& a : ev->assignments) {
-                    auto [var, expr] = _event_assignment(a);
+                    auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
                     std::string nvar = standardize_name(var);
                     auto pat = context.resolve_species_pattern ? context.resolve_species_pattern(var) : std::nullopt;
                     bool in_cycle = std::find(norm_cycle_ids.begin(), norm_cycle_ids.end(), nvar) != norm_cycle_ids.end();
@@ -4803,7 +4972,9 @@ EventTranslationResult synthesize_event_actions(
                     std::vector<std::tuple<std::string, std::string, std::string>> atargs;
                     std::set<std::string> seen;
                     for (const auto& a : ev->assignments) {
-                        auto [var, expr] = _event_assignment(a);
+                        auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
                         std::string tk = standardize_name(var);
                         auto pat = context.resolve_species_pattern ? context.resolve_species_pattern(var) : std::nullopt;
                         if ((tk != source_key && tk != sink_key) || !pat.has_value() ||
@@ -5048,8 +5219,14 @@ EventTranslationResult synthesize_event_actions(
             ? context.resolve_first_order_chain_event_system() : std::nullopt;
         auto parsed = _parse_affine_state_threshold(ev->trigger);
         if (chain.has_value() && parsed.has_value()) {
-            const auto& [src_id, int_id, prod_id, r1, r2] = *chain;
-            const auto& [identifier, op, thresh_expr] = *parsed;
+            const auto& src_id = std::get<0>(*chain);
+            const auto& int_id = std::get<1>(*chain);
+            const auto& prod_id = std::get<2>(*chain);
+            const auto& r1 = std::get<3>(*chain);
+            const auto& r2 = std::get<4>(*chain);
+            const auto& identifier = std::get<0>(*parsed);
+            const auto& op = std::get<1>(*parsed);
+            const auto& thresh_expr = std::get<2>(*parsed);
             auto threshold = fold(thresh_expr, std::nullopt, nullptr, ev);
             std::optional<double> delay = (!ev->delay.has_value() || ev->delay->empty())
                 ? std::optional<double>(0.0) : fold(*ev->delay, std::nullopt, nullptr, ev);
@@ -5270,7 +5447,9 @@ EventTranslationResult synthesize_event_actions(
                 std::vector<std::tuple<std::string, std::string, std::string>> assigns;
                 std::set<std::string> seen_t;
                 for (const auto& a : ev->assignments) {
-                    auto [var, expr] = _event_assignment(a);
+                    auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
                     auto pat = context.resolve_species_pattern ? context.resolve_species_pattern(var) : std::nullopt;
                     std::string nvar = standardize_name(var);
                     if (!pat.has_value() || seen_t.count(nvar) > 0 || trim_str(expr).empty()) {
@@ -5455,8 +5634,14 @@ EventTranslationResult synthesize_event_actions(
                     for (const auto& pl : qplans) {
                         auto crossing = q_plan_crossing(pl, group_state);
                         if (!crossing.has_value()) { q_ok = false; break; }
-                        auto [cdelta, coord_t, deriv, tr] = *crossing;
-                        auto [init_c, q, l, c] = tr;
+                        const auto& cdelta = crossing->delta;
+                        const auto& coord_t = crossing->coord_thresh;
+                        const auto& deriv = crossing->deriv;
+                        const auto& tr = crossing->traj;
+                        const auto& init_c = tr[0];
+                        const auto& q = tr[1];
+                        const auto& l = tr[2];
+                        const auto& c = tr[3];
                         bool cur_act = active_by_ev.at(pl.event);
                         auto endpoint_is_active = [&]() -> std::optional<bool> {
                             auto ep = _quadratic_state_at_time(init_c, q, l, c, remaining);
@@ -5679,14 +5864,18 @@ EventTranslationResult synthesize_event_actions(
             context.base_t_end > 0.0 && std::isfinite(context.base_t_end) &&
             context.resolve_quadratic_rate_from_state &&
             context.resolve_quadratic_state_values_from_state) {
-            const auto& [identifier, op, thresh_expr] = *pthresh;
+            const auto& identifier = std::get<0>(*pthresh);
+            const auto& op = std::get<1>(*pthresh);
+            const auto& thresh_expr = std::get<2>(*pthresh);
             auto threshold = fold(thresh_expr, std::nullopt, nullptr, ev);
             auto init_truth = fold_initial(ev->trigger);
             std::vector<std::tuple<std::string, std::string, std::string>> atargs;
             bool assign_species = true;
             std::set<std::string> seen;
             for (const auto& a : ev->assignments) {
-                auto [var, expr] = _event_assignment(a);
+                auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
                 auto pat = context.resolve_species_pattern ? context.resolve_species_pattern(var) : std::nullopt;
                 std::string nvar = standardize_name(var);
                 if (!pat.has_value() || seen.count(nvar) > 0 || trim_str(expr).empty()) {
@@ -5848,7 +6037,9 @@ EventTranslationResult synthesize_event_actions(
         for (const auto& term : *terms) {
             auto parsed = _parse_affine_state_threshold(term);
             if (!parsed.has_value()) continue;
-            const auto& [identifier, op, thresh_expr] = *parsed;
+            const auto& identifier = std::get<0>(*parsed);
+            const auto& op = std::get<1>(*parsed);
+            const auto& thresh_expr = std::get<2>(*parsed);
             auto threshold = fold(thresh_expr, std::nullopt, nullptr, ev);
             auto initial = context.resolve_initial_value
                 ? context.resolve_initial_value(identifier) : std::nullopt;
@@ -5879,7 +6070,8 @@ EventTranslationResult synthesize_event_actions(
     };
 
     // 13. Ordered single-firing event loop
-    for (const auto& [_src_idx, ev] : ordered_events) {
+    for (const auto& ev_entry : ordered_events) {
+        const auto& ev = ev_entry.second;
         if (periodic_handled.count(ev) > 0 || event_proven_inactive.count(ev) > 0 ||
             recurrent_handled.count(ev) > 0) {
             continue;
@@ -6368,7 +6560,9 @@ EventTranslationResult synthesize_event_actions(
         std::set<std::string> assigned_species_ids;
         std::optional<std::string> failure;
         for (const auto& a : ev->assignments) {
-            auto [var, expr] = _event_assignment(a);
+            auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
             double eval_t = ev->use_values_from_trigger_time ? *trig_time : exec_time;
             auto assign_sv = trig_state_vals;
             if (!ev->use_values_from_trigger_time && trig_state_traj.has_value()) {
@@ -9771,7 +9965,9 @@ EventLoweringResult lower_events_impl(
     auto event_is_proven_noop = [&](const SBMLEvent& ev) -> bool {
         if (ev.assignments.empty()) return false;
         for (const auto& a : ev.assignments) {
-            auto [var, expr] = _event_assignment(a);
+            auto ea_pair = _event_assignment(a);
+            const auto& var = ea_pair.first;
+            const auto& expr = ea_pair.second;
             auto fixed = fixed_target_value(var, &ev);
             if (!fixed.has_value()) return false;
             auto val = fold_numeric(trim_str(expr), [&](std::string_view id_s) -> std::optional<double> {

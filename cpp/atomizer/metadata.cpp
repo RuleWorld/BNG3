@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -315,9 +316,11 @@ private:
                 return JsonVal(iv);
             }
         }
-        double dv = 0.0;
-        auto res = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), dv);
-        if (res.ec != std::errc{} || res.ptr != num_sv.data() + num_sv.size()) {
+        std::string num_str(num_sv);
+        char* end = nullptr;
+        errno = 0;
+        double dv = std::strtod(num_str.c_str(), &end);
+        if (errno == ERANGE || end != num_str.c_str() + num_str.size()) {
             return std::nullopt;
         }
         return JsonVal(dv);
@@ -411,9 +414,10 @@ std::string trim_copy(std::string_view s) {
 std::optional<double> parse_float_opt(std::string_view s) {
     std::string trimmed = trim_copy(s);
     if (trimmed.empty()) return std::nullopt;
-    double val = 0.0;
-    auto res = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), val);
-    if (res.ec != std::errc{} || res.ptr != trimmed.data() + trimmed.size()) {
+    char* end = nullptr;
+    errno = 0;
+    double val = std::strtod(trimmed.c_str(), &end);
+    if (errno == ERANGE || end != trimmed.c_str() + trimmed.size()) {
         return std::nullopt;
     }
     return std::isfinite(val) ? std::optional<double>(val) : std::nullopt;

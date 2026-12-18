@@ -12,6 +12,7 @@
 #include "atomizer/metadata.hpp"
 #include "atomizer/parser.hpp"
 #include "atomizer/writer_multi.hpp"
+#include <limits>
 
 namespace bng::atomizer {
 

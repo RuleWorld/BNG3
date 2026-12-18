@@ -117,7 +117,6 @@ add_subdirectory(atomizer)
 if(BNG3_BUILD_HOSTED)
     add_library(bng_hosted_core STATIC
         engine/NetworkGenerator.cpp
-    engine/RuleBlocker.cpp
         engine/NetworkRulePlan.cpp
         engine/LegacyNetworkRuleKernel.cpp
         engine/ObservableProjection.cpp
@@ -260,6 +259,7 @@ if(BNG3_BUILD_HOSTED)
         analysis/ParameterEstimation.cpp
         analysis/QssaReducer.cpp
         analysis/FirstPassageTime.cpp
+        analysis/RuleBlocker.cpp
     )
     target_include_directories(bng_interchange_hosted_core PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -314,7 +314,6 @@ if(NOT BNG3_HOSTED_ONLY)
 # =============================================================================
 add_library(bng_engine STATIC
     engine/NetworkGenerator.cpp
-    engine/RuleBlocker.cpp
     engine/NetworkRulePlan.cpp
     engine/LegacyNetworkRuleKernel.cpp
     engine/ObservableProjection.cpp
@@ -623,7 +622,7 @@ add_library(bng_nfnext STATIC
 target_include_directories(bng_nfnext PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/nfnext/include)
 target_link_libraries(bng_nfnext PUBLIC Threads::Threads bng_compile)
 target_include_directories(bng_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/nfnext/include)
-target_link_libraries(bng_engine PUBLIC bng_nfnext)
+target_link_libraries(bng_engine PUBLIC bng_nfnext nfsim_core)
 
 # =============================================================================
 # bng_analysis (CRNT, FIM, Flux, Bifurcation, Network Metrics, LNA, NCA, PE/UQ)
@@ -641,6 +640,7 @@ add_library(bng_analysis STATIC
     analysis/ParameterEstimation.cpp
     analysis/QssaReducer.cpp
     analysis/FirstPassageTime.cpp
+    analysis/RuleBlocker.cpp
 )
 target_include_directories(bng_analysis PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}

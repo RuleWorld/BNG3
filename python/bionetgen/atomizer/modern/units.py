@@ -61,7 +61,9 @@ def scaled_value(
     value: float, factor: Optional[Decimal], fallback: float = 1.0
 ) -> float:
     factor_str = str(factor) if factor is not None else None
-    return float(_native_cpp().scaled_value_str(float(value), factor_str, float(fallback)))
+    return float(
+        _native_cpp().scaled_value_str(float(value), factor_str, float(fallback))
+    )
 
 
 def apply_unit_scaling(model: SBMLModel) -> list[Dict[str, Any]]:

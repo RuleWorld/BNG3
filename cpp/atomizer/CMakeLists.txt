@@ -41,6 +41,10 @@ target_link_libraries(bng_atomizer PUBLIC
     bng_tinyxml
 )
 
+if(MSVC)
+    target_compile_options(bng_atomizer PRIVATE /bigobj)
+endif()
+
 if(COMMAND bng3_apply_hosted_compile_flags AND BNG3_BUILD_HOSTED)
     bng3_apply_hosted_compile_flags(bng_atomizer)
     if(COMMAND bng3_apply_hosted_wasm_size_flags)
