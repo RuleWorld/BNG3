@@ -380,9 +380,12 @@ __all__ = [
     "BNGSIM_VERSION",
 ]
 
+from . import petab  # noqa: E402
+
 if not _USE_LEGACY:
     __all__.extend(
         [
+            "petab",
             "CRNSpecies",
             "CRNComplex",
             "CRNRateLaw",

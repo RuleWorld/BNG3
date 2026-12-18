@@ -12,6 +12,7 @@
 #include "actions/ActionDispatch.hpp"
 #include "cli/BatchRunner.hpp"
 #include "console/Console.hpp"
+#include "io/BnglWriter.hpp"
 #include "parser/ParseBngl.hpp"
 
 #ifndef BNG3_VERSION_STRING
@@ -80,6 +81,7 @@ bool parsePositiveSize(const std::string& value, std::size_t& result) {
 
 int main(int argc, char** argv) {
     bool checkOnly = false;
+    bool formatOnly = false;
     bool verbose = false;
     bool consoleMode = false;
     bool allowExternalReads = false;
@@ -92,6 +94,10 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--check") {
             checkOnly = true;
+            continue;
+        }
+        if (arg == "--format") {
+            formatOnly = true;
             continue;
         }
         if (arg == "--verbose") {
@@ -209,6 +215,22 @@ int main(int argc, char** argv) {
     if (inputs.empty()) {
         printUsage();
         return 1;
+    }
+
+    if (formatOnly) {
+        int failures = 0;
+        for (const auto& input : inputs) {
+            std::ifstream in(input);
+            if (!in) {
+                std::cerr << "error: could not open " << input << '\n';
+                ++failures;
+                continue;
+            }
+            const std::string src((std::istreambuf_iterator<char>(in)),
+                                  std::istreambuf_iterator<char>());
+            std::cout << bng::io::BnglWriter::formatSource(src);
+        }
+        return failures == 0 ? 0 : 1;
     }
 
     if (parallelJobs != 0) {

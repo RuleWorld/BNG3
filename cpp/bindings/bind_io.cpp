@@ -74,18 +74,38 @@ void bind_io(py::module_& m) {
     }, py::arg("model"),
        "Serialize model to BNGL string");
 
+    io.def("format_bngl", [](const std::string& source,
+                             std::size_t indent_size,
+                             bool align_columns,
+                             bool preserve_comments,
+                             bool collapse_blank_lines) -> std::string {
+        BnglWriter::FormatOptions opts;
+        opts.indentSize = indent_size;
+        opts.alignColumns = align_columns;
+        opts.preserveComments = preserve_comments;
+        opts.collapseBlankLines = collapse_blank_lines;
+        return BnglWriter::formatSource(source, opts);
+    }, py::arg("source"),
+       py::arg("indent_size") = 2,
+       py::arg("align_columns") = true,
+       py::arg("preserve_comments") = true,
+       py::arg("collapse_blank_lines") = true,
+       "Pretty-format raw BNGL source code with comment preservation and column alignment");
+
     io.def("write_sbml", [](const Model& model, const GeneratedNetwork& network,
                             const std::string& path,
                             const std::string& source_metadata,
                             double start_time,
                             int level,
-                            const std::vector<std::pair<std::string, std::string>>& algebraic_rules) {
+                            const std::vector<std::pair<std::string, std::string>>& algebraic_rules,
+                            bool export_action_phase_events) {
         validateExportTfunPaths(model);
         SbmlWriter::Options options;
         options.sourceMetadata = source_metadata;
         options.startTime = start_time;
         options.level = level;
         options.algebraicRules = algebraic_rules;
+        options.exportActionPhaseEvents = export_action_phase_events;
         std::string content = SbmlWriter::write(model, &network, options);
         std::ofstream out(path);
         if (!out) throw std::runtime_error("Cannot open file: " + path);
@@ -95,6 +115,7 @@ void bind_io(py::module_& m) {
        py::arg("start_time") = 0.0,
        py::arg("level") = 3,
        py::arg("algebraic_rules") = std::vector<std::pair<std::string, std::string>>{},
+       py::arg("export_action_phase_events") = true,
        "Write model to SBML format");
 
     io.def("read_sbml", [](const std::string& path, bool atomize) {

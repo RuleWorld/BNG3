@@ -785,71 +785,86 @@ class States:
         self.idx = idx
 
 
-def _split_top_level(value: str, separator: str) -> List[str]:
-    parts: List[str] = []
-    start = 0
-    depth = 0
-    for index, char in enumerate(value):
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth = max(depth - 1, 0)
-        elif char == separator and depth == 0:
-            parts.append(value[start:index])
-            start = index + 1
-    parts.append(value[start:])
-    return parts
+def _native_cpp():
+    from bionetgen.model import _cpp
+
+    return _cpp
+
+
+def _component_from_dict(raw: Any) -> Component:
+    if isinstance(raw, Component):
+        return raw
+    c = Component(
+        name=str(raw.get("name", "")),
+        idx=str(raw.get("idx", "")),
+        states=list(raw.get("states") or []),
+        bonds=list(raw.get("bonds") or []),
+    )
+    c.active_state = raw.get("active_state")
+    return c
+
+
+def _molecule_from_dict(raw: Any) -> Molecule:
+    if isinstance(raw, Molecule):
+        return raw
+    m = Molecule(
+        name=str(raw.get("name", "")),
+        idx=str(raw.get("idx", "")),
+    )
+    for c in raw.get("components") or []:
+        m.add_component(_component_from_dict(c))
+    if raw.get("compartment"):
+        m.set_compartment(str(raw.get("compartment", "")))
+    return m
+
+
+def _species_from_dict(raw: Any) -> Species:
+    if isinstance(raw, Species):
+        return raw
+    if raw is None:
+        return Species()
+    if isinstance(raw, str):
+        return read_from_string(raw) if raw.strip() else Species()
+    sp = Species()
+    for m in raw.get("molecules") or []:
+        sp.add_molecule(_molecule_from_dict(m))
+    sp.idx = str(raw.get("idx", ""))
+    sp.bonds = list(raw.get("bonds") or [])
+    sp.identifier = float(raw.get("identifier", 0.0))
+    return sp
+
+
+def _rule_from_dict(raw: Any) -> Rule:
+    if isinstance(raw, Rule):
+        return raw
+    rule = Rule(label=str(raw.get("label", "")))
+    rule.reactants = [_species_from_dict(r) for r in (raw.get("reactants") or [])]
+    rule.products = [_species_from_dict(p) for p in (raw.get("products") or [])]
+    rule.rates = [str(rt) for rt in (raw.get("rates") or [])]
+    actions: List[Action] = []
+    for a in raw.get("actions") or []:
+        if isinstance(a, Action):
+            actions.append(a)
+        else:
+            act = Action()
+            act.set_action(
+                str(a.get("action", "")),
+                str(a.get("site1", "")),
+                str(a.get("site2", "")),
+            )
+            actions.append(act)
+    rule.actions = actions
+    rule.bidirectional = bool(raw.get("bidirectional", False))
+    return rule
 
 
 def read_from_string_with_diagnostics(
     pattern_str: str,
 ) -> Tuple[Species, List[str]]:
-    """Parse a BNGL pattern and report the fragments that could not be parsed.
+    """Parse a BNGL pattern and report the fragments that could not be parsed."""
 
-    ``read_from_string`` historically dropped molecule text that did not match
-    the BNGL molecule grammar without reporting it, which silently lost
-    structure.  This variant returns the unparsed fragments alongside the
-    parsed species so callers can emit an explicit diagnostic.
-    """
-
-    species = Species()
-    unparsed: List[str] = []
-    working = pattern_str.strip()
-    species_compartment = ""
-    prefix = re.match(r"^@([^:]+)::", working)
-    if prefix:
-        species_compartment = prefix.group(1)
-        working = working[prefix.end() :]
-
-    for molecule_text in _split_top_level(working, "."):
-        molecule_text = molecule_text.strip()
-        if not molecule_text:
-            continue
-        match = re.match(
-            r"^([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\))?(?:@([A-Za-z_][A-Za-z0-9_]*))?$",
-            molecule_text,
-        )
-        if not match:
-            unparsed.append(molecule_text)
-            continue
-        molecule = Molecule(match.group(1))
-        molecule.set_compartment(match.group(3) or species_compartment)
-        component_text = match.group(2) or ""
-        if component_text.strip():
-            for component_def in _split_top_level(component_text, ","):
-                tokens = re.split(r"([~!])", component_def.strip())
-                if not tokens or not tokens[0]:
-                    continue
-                component = Component(tokens[0])
-                for index in range(1, len(tokens) - 1, 2):
-                    separator, value = tokens[index], tokens[index + 1]
-                    if separator == "~":
-                        component.add_state(value)
-                    elif separator == "!":
-                        component.add_bond(value)
-                molecule.add_component(component)
-        species.add_molecule(molecule)
-    return species, unparsed
+    res = _native_cpp().read_from_string_with_diagnostics(str(pattern_str or ""))
+    return _species_from_dict(res["species"]), list(res.get("unparsed") or [])
 
 
 def read_from_string(pattern_str: str) -> Species:

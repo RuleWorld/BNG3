@@ -228,109 +228,12 @@ def comb(n: float, k: float) -> float:
     return factorial(n) // (factorial(k) * factorial(n - k))
 
 
-def _split_arguments(value: str) -> List[str]:
-    arguments: List[str] = []
-    start = 0
-    depth = 0
-    for index, character in enumerate(value):
-        if character == "(":
-            depth += 1
-        elif character == ")":
-            depth -= 1
-        elif character == "," and depth == 0:
-            arguments.append(value[start:index].strip())
-            start = index + 1
-    arguments.append(value[start:].strip())
-    return arguments
-
-
-_REPLACE_CALLS_CACHE: Dict[str, re.Pattern] = {}
-
-
-def _replace_calls(
-    expression: str, name: str, render: Callable[[List[str]], str]
-) -> str:
-    if name not in _REPLACE_CALLS_CACHE:
-        _REPLACE_CALLS_CACHE[name] = re.compile(rf"\b{re.escape(name)}\s*\(")
-    pattern = _REPLACE_CALLS_CACHE[name]
-    result = expression
-    cursor = 0
-    while True:
-        match = pattern.search(result, cursor)
-        if match is None:
-            return result
-        opening = result.find("(", match.start(), match.end())
-        depth = 0
-        closing = -1
-        for index in range(opening, len(result)):
-            character = result[index]
-            if character == "(":
-                depth += 1
-            elif character == ")":
-                depth -= 1
-                if depth == 0:
-                    closing = index
-                    break
-        if closing < 0:
-            return result
-        arguments = _split_arguments(result[opening + 1 : closing])
-        original = result[match.start() : closing + 1]
-        replacement = render(arguments)
-        if replacement == "":
-            replacement = original
-        result = result[: match.start()] + replacement + result[closing + 1 :]
-        cursor = match.start() + len(replacement)
-
-
 def convertMathFunction(math_string: str) -> str:
-    """Convert common MathML/libSBML function spellings from the reference.
+    """Convert common MathML/libSBML function spellings via C++."""
 
-    The MathML built-ins are lowered from the one shared table, so this helper
-    cannot drift from the lowering the writer emits or from the evaluation the
-    parser's static evaluator performs.
-    """
+    from .types import _native_cpp
 
-    result = str(math_string)
-    for builtin in MATH_BUILTINS:
-        if builtin.lower is None:
-            continue
-        for name in builtin.lowering_names:
-            result = _replace_calls(result, name, builtin.lower)
-
-    for name, operator in {
-        "gt": ">",
-        "lt": "<",
-        "geq": ">=",
-        "leq": "<=",
-        "eq": "==",
-        "neq": "!=",
-        "and": "&&",
-        "or": "||",
-    }.items():
-        result = _replace_calls(
-            result,
-            name,
-            lambda args, operator=operator, name=name: (
-                f"({args[0]} {operator} {args[1]})"
-                if len(args) >= 2
-                else f"{name}(" + ", ".join(args) + ")"
-            ),
-        )
-    result = _replace_calls(
-        result,
-        "not",
-        lambda args: (
-            f"(!{args[0]})" if len(args) == 1 else "not(" + ", ".join(args) + ")"
-        ),
-    )
-
-    result = _RE_INF_SHORT.sub("exp(1000)", result)
-    result = _RE_NAN.sub("sqrt(-1)", result)
-    result = _RE_PI.sub("3.14159265358979", result)
-    result = _RE_E.sub("2.71828182845905", result)
-    result = _RE_TRUE.sub("1", result)
-    result = _RE_FALSE.sub("0", result)
-    return result
+    return str(_native_cpp().convert_math_function(str(math_string)))
 
 
 _RE_INF_LONG = re.compile(r"\b(?:infinity|inf)\b", flags=re.IGNORECASE)

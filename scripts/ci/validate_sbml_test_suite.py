@@ -3892,6 +3892,7 @@ def _validate_case(
                 network,
                 str(output_path),
                 source_metadata=source_metadata,
+                export_action_phase_events=False,
             )
             output_text = output_path.read_text(encoding="utf-8")
             record["written_xml"] = _validate_xml(output_text, "written SBML")

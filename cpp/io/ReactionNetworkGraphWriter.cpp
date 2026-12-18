@@ -1,4 +1,5 @@
 #include "ReactionNetworkGraphWriter.hpp"
+#include "io/JsonUtils.hpp"
 
 #include <map>
 #include <set>
@@ -89,6 +90,36 @@ std::string ReactionNetworkGraphWriter::toGML(const ReactionNetworkGraph& graph)
 
     gml << "]\n";
     return gml.str();
+}
+
+std::string ReactionNetworkGraphWriter::toJSON(const ReactionNetworkGraph& graph) {
+    using detail::escapeJsonString;
+    std::ostringstream json;
+    json << "{\n";
+    json << "  \"directed\": true,\n";
+
+    json << "  \"nodes\": [\n";
+    for (std::size_t i = 0; i < graph.species.size(); ++i) {
+        const auto& sp = graph.species[i];
+        if (i > 0) json << ",\n";
+        json << "    {\"id\": " << sp.index << ", \"index\": " << sp.index
+             << ", \"label\": \"" << escapeJsonString(sp.label) << "\", \"type\": \"species\"}";
+    }
+    json << "\n  ],\n";
+
+    json << "  \"edges\": [\n";
+    for (std::size_t i = 0; i < graph.edges.size(); ++i) {
+        const auto& edge = graph.edges[i];
+        if (i > 0) json << ",\n";
+        json << "    {\"source\": " << edge.sourceSpecies
+             << ", \"target\": " << edge.targetSpecies
+             << ", \"sourceSpecies\": " << edge.sourceSpecies
+             << ", \"targetSpecies\": " << edge.targetSpecies
+             << ", \"label\": \"" << escapeJsonString(edge.reactionLabel) << "\"}";
+    }
+    json << "\n  ]\n";
+    json << "}\n";
+    return json.str();
 }
 
 } // namespace bng::io

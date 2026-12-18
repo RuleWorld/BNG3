@@ -52,6 +52,11 @@ public:
      * Export regulatory graph to GML format
      */
     static std::string toGML(const RegulatoryGraph& graph);
+
+    /**
+     * Export regulatory graph to JSON format
+     */
+    static std::string toJSON(const RegulatoryGraph& graph);
 };
 
 } // namespace bng::io

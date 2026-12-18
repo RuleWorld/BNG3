@@ -1,0 +1,164 @@
+name: Hosted WASM Release Bundle
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'wasm-v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag or label for summary reporting'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, verify, and package immutable bng3-wasm-bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Read pinned Emscripten version
+        id: pins
+        run: |
+          EMSDK_VER=$(node -e "console.log(JSON.parse(require('fs').readFileSync('scripts/wasm/versions.json','utf8')).emscripten.ciPin)")
+          echo "emsdk=${EMSDK_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: ${{ steps.pins.outputs.emsdk }}
+
+      - name: Build all hosted WASM modules and manifest
+        env:
+          OUT_DIR: ${{ runner.temp }}/bng3-hosted-wasm
+        run: bash scripts/wasm/build_hosted_modules.sh
+
+      - name: Package immutable bundle and SHA-256 checksums
+        id: bundle
+        run: |
+          set -euo pipefail
+          DIST="${{ runner.temp }}/bng3-hosted-wasm/dist"
+          ASSETS="${{ runner.temp }}/wasm-release-assets"
+          mkdir -p "${ASSETS}"
+
+          for f in \
+            bng3_finite.mjs bng3_finite.wasm \
+            bng3_nf.mjs bng3_nf.wasm \
+            bng3_interchange.mjs bng3_interchange.wasm \
+            bng3-wasm-manifest.json; do
+            test -f "${DIST}/${f}"
+            cp "${DIST}/${f}" "${ASSETS}/${f}"
+          done
+
+          TARBALL="bng3-wasm-bundle-${GITHUB_SHA}.tar.gz"
+          tar -C "${DIST}" -czf "${ASSETS}/${TARBALL}" \
+            bng3_finite.mjs bng3_finite.wasm \
+            bng3_nf.mjs bng3_nf.wasm \
+            bng3_interchange.mjs bng3_interchange.wasm \
+            bng3-wasm-manifest.json
+
+          (
+            cd "${ASSETS}"
+            sha256sum \
+              bng3_finite.mjs bng3_finite.wasm \
+              bng3_nf.mjs bng3_nf.wasm \
+              bng3_interchange.mjs bng3_interchange.wasm \
+              bng3-wasm-manifest.json \
+              "${TARBALL}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Verify packaged archive via Node ABI v1 smoke
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="${{ runner.temp }}/wasm-bundle-verify"
+          rm -rf "${VERIFY_DIR}"
+          mkdir -p "${VERIFY_DIR}"
+          tar -C "${VERIFY_DIR}" -xzf "${{ runner.temp }}/wasm-release-assets/bng3-wasm-bundle-${GITHUB_SHA}.tar.gz"
+
+          node -e '
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (m.abi_version !== 0x00010000) throw new Error("Unexpected abi_version: " + m.abi_version);
+            if (m.bng3_commit !== process.argv[2]) throw new Error("Commit mismatch: " + m.bng3_commit + " !== " + process.argv[2]);
+            for (const k of ["bng3_finite", "bng3_nf", "bng3_interchange"]) {
+              if (!m.modules[k]) throw new Error("Missing module in manifest: " + k);
+            }
+            console.log("Verified manifest commit=" + m.bng3_commit + " abi_version=0x" + m.abi_version.toString(16));
+          ' "${VERIFY_DIR}/bng3-wasm-manifest.json" "${GITHUB_SHA}"
+
+          node scripts/wasm/smoke_node_v1.mjs \
+            --finite "${VERIFY_DIR}/bng3_finite.mjs" \
+            --nf "${VERIFY_DIR}/bng3_nf.mjs" \
+            --interchange "${VERIFY_DIR}/bng3_interchange.mjs" \
+            --manifest "${VERIFY_DIR}/bng3-wasm-manifest.json"
+
+          {
+            echo "## BNG3 WASM Release Bundle (\`${GITHUB_SHA}\`)"
+            echo ""
+            echo "- Tag/Input: \`${{ github.ref_name }}\` ${{ inputs.release_tag }}"
+            echo "- ABI Version: \`0x00010000\` (65536)"
+            echo ""
+            echo '```'
+            cat "${{ runner.temp }}/wasm-release-assets/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload immutable bng3-wasm-bundle artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bng3-wasm-bundle-${{ github.sha }}
+          path: ${{ runner.temp }}/wasm-release-assets/*
+          if-no-files-found: ignore
+          retention-days: 90
+
+  publish-release:
+    name: Attach WASM bundle to GitHub Release
+    needs: [build-and-verify]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified bng3-wasm-bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bng3-wasm-bundle-${{ github.sha }}
+          path: wasm-release-assets/
+
+      - name: Verify bundle checksums and manifest metadata before publishing
+        run: |
+          set -euo pipefail
+          (
+            cd wasm-release-assets
+            sha256sum -c SHA256SUMS.txt
+          )
+          node -e '
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync("wasm-release-assets/bng3-wasm-manifest.json", "utf8"));
+            if (m.abi_version !== 0x00010000) process.exit(1);
+            if (m.bng3_commit !== process.env.GITHUB_SHA) process.exit(1);
+          '
+
+      - name: Attach assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: wasm-release-assets/*
+          generate_release_notes: true
+          draft: false
