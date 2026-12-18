@@ -14646,12 +14646,15 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                 reactionCompletionApplied = true;
                 if (reaction.nonConsuming) {
                     for (const auto idx : reaction.reactantIndices) {
-                        if (!fixedSpecies_[idx]) y[idx] -= 1.0;
+                        if (!fixedSpecies_[idx]) {
+                            y[idx] -= pending.count;
+                            if (y[idx] < 0.0) y[idx] = 0.0;
+                        }
                     }
                 }
                 for (const auto idx : reaction.productIndices) {
                     if (!fixedSpecies_[idx]) {
-                        y[idx] += 1.0;
+                        y[idx] += pending.count;
                         everPopulated[idx] = true;
                     }
                 }
