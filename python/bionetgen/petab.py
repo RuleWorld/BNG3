@@ -18,7 +18,13 @@ from typing import Any, Mapping
 import numpy as np
 import yaml
 
-import _bionetgen_cpp as _cpp
+try:
+    from bionetgen import _bionetgen_cpp as _cpp
+except ImportError:
+    try:
+        import _bionetgen_cpp as _cpp
+    except ImportError:
+        _cpp = None
 
 
 class PEtabError(ValueError):
