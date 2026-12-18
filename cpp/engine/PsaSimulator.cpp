@@ -1934,8 +1934,10 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
     };
     std::priority_queue<PendingDelay, std::vector<PendingDelay>, std::greater<PendingDelay>> pendingCompletions;
 
+    std::vector<std::size_t> completedRxns;
     auto flushDueCompletions = [&](double curElapsed) -> bool {
         bool applied = false;
+        completedRxns.clear();
         const double tol = 1e-14 * std::max(1.0, std::abs(curElapsed));
         while (!pendingCompletions.empty() &&
                pendingCompletions.top().completionElapsed <= curElapsed + tol) {
@@ -1955,11 +1957,22 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
                     c[idx] += item.scale;
                 }
             }
+            completedRxns.push_back(item.rxnIdx);
             applied = true;
         }
         if (applied) {
+            evalTime = (tOrigin + curElapsed) / modelTimeScale_;
             if (hasFunctional || stopIfExpr.has_value()) {
                 updateObservables(c, currentObs);
+            }
+            std::sort(completedRxns.begin(), completedRxns.end());
+            completedRxns.erase(
+                std::unique(completedRxns.begin(), completedRxns.end()),
+                completedRxns.end());
+            for (const auto completedRxn : completedRxns) {
+                for (const auto jrxn : rxnUpdateRxn_[completedRxn]) {
+                    a[jrxn] = evalPropensity(jrxn, s[jrxn]);
+                }
             }
             rebuildPropensityTotals();
         }
