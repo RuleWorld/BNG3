@@ -151,6 +151,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_interchange.cpp")
     if(COMMAND bng3_apply_hosted_wasm_size_flags)
         bng3_apply_hosted_wasm_size_flags(bng3_interchange_lib)
     endif()
+    if(COMMAND bng3_apply_hosted_wasm_no_rtti)
+        bng3_apply_hosted_wasm_no_rtti(bng3_interchange_lib)
+    endif()
 
     if(EMSCRIPTEN)
         add_executable(bng3_interchange

@@ -25,7 +25,7 @@
 #include "ast/Model.hpp"
 #include "compile/Capabilities.hpp"
 #include "compile/Document.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 #include "NFcore/NFcore.hh"
 #include "NFinput/NFinput_fromAst.hh"

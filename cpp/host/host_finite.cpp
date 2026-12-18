@@ -33,7 +33,7 @@
 #include "io/ReactionNetworkGraphWriter.hpp"
 #include "io/RegulatoryGraphWriter.hpp"
 #include "io/RuleInfluenceGraphWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 #ifndef BNG3_VERSION_STRING
 #define BNG3_VERSION_STRING "3.0.0a1"

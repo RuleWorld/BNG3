@@ -159,6 +159,26 @@ if(BNG3_BUILD_HOSTED)
     )
     bng3_apply_hosted_compile_flags(bng_hosted_core)
     bng3_apply_hosted_wasm_size_flags(bng_hosted_core)
+    if(EMSCRIPTEN)
+        # All bng_hosted_core TUs except NetworkRulePlan.cpp have zero RTTI usage
+        # and define no classes targeted by dynamic_cast across translation units.
+        set(_bng_hosted_core_no_rtti_sources
+            engine/NetworkGenerator.cpp
+            engine/LegacyNetworkRuleKernel.cpp
+            engine/ObservableProjection.cpp
+            engine/EventClock.cpp
+            io/NetReader.cpp
+            io/BnglWriter.cpp
+            io/ContactMapWriter.cpp
+            io/RegulatoryGraphWriter.cpp
+            io/RuleInfluenceGraphWriter.cpp
+            io/ReactionNetworkGraphWriter.cpp
+            io/ProcessGraphWriter.cpp
+        )
+        set_source_files_properties(${_bng_hosted_core_no_rtti_sources}
+            PROPERTIES COMPILE_OPTIONS "-fno-rtti"
+        )
+    endif()
 
     set(NFSIM_HOSTED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/nfsim)
     file(GLOB NFSIM_HOSTED_CORE_SRC "${NFSIM_HOSTED_DIR}/NFcore/*.cpp")
@@ -271,6 +291,36 @@ if(BNG3_BUILD_HOSTED)
     )
     bng3_apply_hosted_compile_flags(bng_interchange_hosted_core)
     bng3_apply_hosted_wasm_size_flags(bng_interchange_hosted_core)
+    if(EMSCRIPTEN)
+        # All bng_interchange_hosted_core TUs except io/SbmlWriter.cpp (which includes
+        # antlr4-runtime headers) have zero RTTI usage.
+        set(_bng_interchange_no_rtti_sources
+            io/SbmlReader.cpp
+            io/SbmlUnitWriter.cpp
+            io/ResolvedExpressionMathML.cpp
+            io/EnergyExportGuard.cpp
+            io/SbmlMultiWriter.cpp
+            io/SedmlWriter.cpp
+            io/OmexManifestWriter.cpp
+            io/XppOdeWriter.cpp
+            analysis/DenseLinAlg.cpp
+            analysis/CrntAnalyzer.cpp
+            analysis/FimAnalyzer.cpp
+            analysis/FluxAnalyzer.cpp
+            analysis/BifurcationAnalyzer.cpp
+            analysis/BpslEvaluator.cpp
+            analysis/NetworkMetrics.cpp
+            analysis/LnaAnalyzer.cpp
+            analysis/NcaAnalyzer.cpp
+            analysis/ParameterEstimation.cpp
+            analysis/QssaReducer.cpp
+            analysis/FirstPassageTime.cpp
+            analysis/RuleBlocker.cpp
+        )
+        set_source_files_properties(${_bng_interchange_no_rtti_sources}
+            PROPERTIES COMPILE_OPTIONS "-fno-rtti"
+        )
+    endif()
 
     if(EMSCRIPTEN)
         foreach(_hosted_dep IN ITEMS
@@ -282,15 +332,28 @@ if(BNG3_BUILD_HOSTED)
             bng_compile
             bng_tinyxml
             antlr4_static
+            sundials_core_static
+            sundials_core_obj_static
             sundials_cvode_static
+            sundials_cvode_obj_static
             sundials_nvecserial_static
+            sundials_nvecserial_obj_static
             sundials_sunnonlinsolfixedpoint_static
+            sundials_sunnonlinsolfixedpoint_obj_static
             sundials_sunlinsoldense_static
+            sundials_sunlinsoldense_obj_static
             sundials_sunlinsolspgmr_static
+            sundials_sunlinsolspgmr_obj_static
             sundials_sunmatrixdense_static
+            sundials_sunmatrixdense_obj_static
         )
             if(TARGET ${_hosted_dep})
                 bng3_apply_hosted_wasm_size_flags(${_hosted_dep})
+            endif()
+        endforeach()
+        foreach(_no_rtti_dep IN ITEMS bng_units bng_tinyxml)
+            if(TARGET ${_no_rtti_dep})
+                bng3_apply_hosted_wasm_no_rtti(${_no_rtti_dep})
             endif()
         endforeach()
     endif()
@@ -303,6 +366,7 @@ if(BNG3_BUILD_HOSTED OR BUILD_TESTS)
         foreach(_host_lib IN ITEMS bng3_host_smoke_lib bng3_finite_lib bng3_nf_lib)
             if(TARGET ${_host_lib})
                 bng3_apply_hosted_wasm_size_flags(${_host_lib})
+                bng3_apply_hosted_wasm_no_rtti(${_host_lib})
             endif()
         endforeach()
     endif()
