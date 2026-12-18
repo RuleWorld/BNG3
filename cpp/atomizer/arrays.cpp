@@ -166,12 +166,13 @@ public:
     std::optional<uint64_t> to_uint64() const noexcept {
         if (limbs_.empty()) return 0ULL;
         if (limbs_.size() > 3) return std::nullopt;
-        unsigned __int128 acc = 0;
+        constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+        uint64_t acc = 0;
         for (std::size_t i = limbs_.size(); i-- > 0;) {
+            if (acc > (kMax - limbs_[i]) / kBase) return std::nullopt;
             acc = acc * kBase + limbs_[i];
-            if (acc > std::numeric_limits<uint64_t>::max()) return std::nullopt;
         }
-        return static_cast<uint64_t>(acc);
+        return acc;
     }
 
     double to_double() const noexcept {
@@ -2162,8 +2163,8 @@ DomNode flatten_sum_or_product(
     int64_t low = eval_static_int(*low_node, dim_env, const_scalars, const_arrays, func_defs);
     int64_t high = eval_static_int(*up_node, dim_env, const_scalars, const_arrays, func_defs);
     if (high >= low) {
-        unsigned __int128 span = static_cast<unsigned __int128>(high) - static_cast<unsigned __int128>(low) + 1;
-        if (span > MAX_FLATTENED_ELEMENTS) {
+        uint64_t diff = static_cast<uint64_t>(high) - static_cast<uint64_t>(low);
+        if (diff >= static_cast<uint64_t>(MAX_FLATTENED_ELEMENTS)) {
             throw ArraysFlatteningError(
                 "<" + kind + "> range [" + std::to_string(low) + ", " + std::to_string(high) +
                 "] exceeds static flattening limit.");
