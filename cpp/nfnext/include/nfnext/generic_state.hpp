@@ -26,7 +26,9 @@ public:
 
     ParticleId create(TypeId type, CompartmentId comp = 0);
     void destroy(ParticleId id);
-    bool alive(ParticleId id) const noexcept;
+    bool alive(ParticleId id) const noexcept {
+        return id.index < alive_.size() && alive_[id.index] != 0 && generations_[id.index] == id.generation;
+    }
 
     TypeId type(ParticleId id) const;
     CompartmentId compartment(ParticleId id) const;
@@ -43,8 +45,49 @@ public:
     ParticleId particleAtSlot(std::uint32_t slot) const noexcept {
         return ParticleId{slot, generations_[slot]};
     }
-    bool anySiteBound(ParticleId id) const noexcept;
-    std::uint16_t boundSiteCount(ParticleId id) const noexcept;
+    // Fast unchecked slot-indexed accessors for callers holding validated live slots.
+    TypeId typeAtSlot(std::uint32_t slot) const noexcept { return types_[slot]; }
+    CompartmentId compartmentAtSlot(std::uint32_t slot) const noexcept {
+        return slot < compartments_.size() ? compartments_[slot] : 0;
+    }
+    std::size_t slotBase(std::uint32_t slot) const noexcept {
+        return static_cast<std::size_t>(slot) * stride_;
+    }
+    std::int32_t siteStateAtOffset(std::size_t off) const noexcept { return site_states_[off]; }
+    bool boundAtOffset(std::size_t off) const noexcept { return bond_particles_[off].valid(); }
+    SiteBond bondAtOffset(std::size_t off) const noexcept {
+        return SiteBond{bond_particles_[off], bond_sites_[off]};
+    }
+    std::int32_t siteStateAtSlot(std::uint32_t slot, std::uint16_t site) const noexcept {
+        return site_states_[static_cast<std::size_t>(slot) * stride_ + site];
+    }
+    bool boundAtSlot(std::uint32_t slot, std::uint16_t site) const noexcept {
+        return bond_particles_[static_cast<std::size_t>(slot) * stride_ + site].valid();
+    }
+    SiteBond bondAtSlot(std::uint32_t slot, std::uint16_t site) const noexcept {
+        const auto o = static_cast<std::size_t>(slot) * stride_ + site;
+        return SiteBond{bond_particles_[o], bond_sites_[o]};
+    }
+    bool anySiteBoundAtSlot(std::uint32_t slot) const noexcept {
+        return bound_site_counts_[slot] != 0;
+    }
+    std::uint16_t boundSiteCountAtSlot(std::uint32_t slot) const noexcept {
+        return bound_site_counts_[slot];
+    }
+    std::uint32_t complexIdAtSlot(std::uint32_t slot) const {
+        if (bound_site_counts_[slot] == 0) return slot;
+        if (slot < complex_id_version_.size() &&
+            complex_id_version_[slot] == topology_version_) {
+            return complex_id_cache_[slot];
+        }
+        return complexId(particleAtSlot(slot));
+    }
+    bool anySiteBound(ParticleId id) const noexcept {
+        return alive(id) && bound_site_counts_[id.index] != 0;
+    }
+    std::uint16_t boundSiteCount(ParticleId id) const noexcept {
+        return alive(id) ? bound_site_counts_[id.index] : 0;
+    }
     bool sameComplex(ParticleId a, ParticleId b) const;
     bool stillConnectedWithoutBond(ParticleId a, std::uint16_t sa,
                                    ParticleId b, std::uint16_t sb) const;
@@ -76,6 +119,7 @@ private:
     std::vector<TypeId> types_;
     std::vector<std::uint32_t> generations_;
     std::vector<std::uint8_t> alive_;
+    std::vector<std::uint16_t> bound_site_counts_;
     std::vector<std::uint32_t> free_;
     std::vector<std::int32_t> site_states_;
     std::vector<ParticleId> bond_particles_;

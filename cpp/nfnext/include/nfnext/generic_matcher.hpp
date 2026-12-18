@@ -111,7 +111,7 @@ struct NodeCandidatePool {
 
 class GenericMatcher {
 public:
-    explicit GenericMatcher(const ModelIR& model) : model_(&model) {}
+    explicit GenericMatcher(const ModelIR& model);
 
     std::vector<Embedding> enumerate(const PatternIR& pattern,
                                      const GenericGraphState& state,
@@ -157,10 +157,27 @@ public:
                                       const GenericGraphState& state) const;
 
 private:
+    struct BondHit {
+        ParticleId pA;
+        ParticleId pB;
+        std::uint16_t sA;
+        std::uint16_t sB;
+    };
+
+    const MoleculeTypeIR* lookupType(TypeId id) const noexcept {
+        return id < types_by_id_.size() ? types_by_id_[id] : nullptr;
+    }
+    bool hasDuplicateSiteNames(TypeId id) const noexcept {
+        return id < type_has_dup_sites_.size() && type_has_dup_sites_[id] != 0;
+    }
+
     const ModelIR* model_;
+    std::vector<const MoleculeTypeIR*> types_by_id_;
+    std::vector<std::uint8_t> type_has_dup_sites_;
     mutable std::vector<std::uint32_t> freq_stamp_;
     mutable std::vector<std::size_t> freq_count_;
     mutable std::uint32_t freq_epoch_{0};
+    mutable std::vector<BondHit> bond_hits_scratch_;
 };
 
 } // namespace nfnext

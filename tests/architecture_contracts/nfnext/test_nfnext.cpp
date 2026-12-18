@@ -295,6 +295,46 @@ int main() {
         }
         assert(threw);
     }
+    {
+        // GenericGraphState fast slot accessors and bound_site_counts_ consistency
+        // across bind, unbind, destroy-while-bound, and slot reuse.
+        ModelIR m;
+        m.molecule_types.push_back(MoleculeTypeIR{
+            0, "A", {SiteSpec{"x", {"u", "p"}}, SiteSpec{"y", {}}}});
+        m.molecule_types.push_back(MoleculeTypeIR{
+            1, "B", {SiteSpec{"b", {}}}});
+        GenericGraphState st(m);
+        const auto a = st.create(0, 0);
+        const auto b = st.create(1, 0);
+        assert(!st.anySiteBound(a) && st.boundSiteCount(a) == 0);
+        assert(!st.anySiteBoundAtSlot(a.index) && st.boundSiteCountAtSlot(a.index) == 0);
+        assert(st.complexIdAtSlot(a.index) == a.index);
+        st.setSiteState(a, 0, 1);
+        assert(st.siteStateAtSlot(a.index, 0) == 1);
+        assert(st.siteStateAtOffset(st.slotBase(a.index) + 0) == 1);
+
+        st.bind(a, 1, b, 0);
+        assert(st.anySiteBound(a) && st.boundSiteCount(a) == 1);
+        assert(st.anySiteBoundAtSlot(b.index) && st.boundSiteCountAtSlot(b.index) == 1);
+        assert(st.boundAtSlot(a.index, 1) && !st.boundAtSlot(a.index, 0));
+        assert(st.bondAtSlot(a.index, 1).particle == b && st.bondAtSlot(a.index, 1).site == 0);
+        assert(st.complexIdAtSlot(a.index) == st.complexIdAtSlot(b.index));
+
+        // Destroying b while bound must cleanly decrement a's bound site count.
+        st.destroy(b);
+        assert(!st.anySiteBound(a) && st.boundSiteCount(a) == 0);
+        assert(!st.anySiteBoundAtSlot(a.index));
+        assert(st.complexIdAtSlot(a.index) == a.index);
+
+        // Slot reuse must reset bound_site_counts_ to 0.
+        const auto b2 = st.create(1, 0);
+        assert(b2.index == b.index && b2.generation != b.generation);
+        assert(!st.anySiteBoundAtSlot(b2.index) && st.boundSiteCountAtSlot(b2.index) == 0);
+        st.bind(a, 1, b2, 0);
+        assert(st.boundSiteCountAtSlot(a.index) == 1 && st.boundSiteCountAtSlot(b2.index) == 1);
+        st.unbind(a, 1);
+        assert(st.boundSiteCountAtSlot(a.index) == 0 && st.boundSiteCountAtSlot(b2.index) == 0);
+    }
     std::cout << "nfnext tests: PASS\n";
     return 0;
 }
