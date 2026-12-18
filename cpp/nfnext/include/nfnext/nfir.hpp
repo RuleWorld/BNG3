@@ -271,6 +271,8 @@ struct RuleFamilyIR {
     bool move_connected{false};
     double volume_factor{1.0};
     std::vector<FilterIR> filters;
+    double delay_duration{0.0};
+    bool non_consuming_delay{false};
 };
 
 struct DependencyIndexIR {
@@ -313,7 +315,7 @@ struct DelaySlotIR {
 };
 
 struct ModelIR {
-    static constexpr std::uint32_t kFormatVersion = 6;
+    static constexpr std::uint32_t kFormatVersion = 7;
 
     std::string model_name;
     std::vector<MoleculeTypeIR> molecule_types;

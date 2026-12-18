@@ -2472,6 +2472,69 @@ end reaction rules
 
     std::error_code ec;
     std::filesystem::remove(cachePath, ec);
+
+    // Delayed reactions and expression delay slots round-trip through ModelCache (v7+)
+    const auto delayedAst = bng::parser::parseModel(R"BNGL(
+begin parameters
+  k 0.5
+  tau_expr 2.0
+  tau_rxn 1.5
+  tau_nc 0.5
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules ObsA A()
+end observables
+begin functions
+  f_delay() = k * delay(ObsA, tau_expr)
+end functions
+begin reaction rules
+  R_expr: 0 -> B() f_delay()
+  R_rxn: A() -> B() k delay=tau_rxn
+  R_nc: A() -> A() + B() k NonConsuming delay=tau_nc
+end reaction rules
+)BNGL");
+    assert(delayedAst);
+    const bng::compile::CompiledModel delayedSemantic(*delayedAst);
+    assert(delayedSemantic.valid());
+    const auto delayedLowered = nfnext::lowerFromBioNetGen(delayedSemantic);
+    assert(delayedLowered.ok());
+    assert(delayedLowered.model.delay_slots.size() == 1);
+    assert(delayedLowered.model.rule_families.size() == 3);
+    assert(delayedLowered.model.rule_families[0].delay_duration == 0.0);
+    assert(delayedLowered.model.rule_families[1].delay_duration == 1.5);
+    assert(!delayedLowered.model.rule_families[1].non_consuming_delay);
+    assert(delayedLowered.model.rule_families[2].delay_duration == 0.5);
+    assert(delayedLowered.model.rule_families[2].non_consuming_delay);
+
+    const std::string delayedCachePath =
+        (std::filesystem::temp_directory_path() / "test_nfir_v7_delay_cache.bin").string();
+    nfnext::ModelCache::save(delayedLowered.model, delayedCachePath);
+    const auto delayedLoaded = nfnext::ModelCache::load(delayedCachePath);
+    assert(delayedLoaded.fingerprint() == delayedLowered.model.fingerprint());
+    assert(delayedLoaded.delay_slots.size() == 1);
+    assert(delayedLoaded.delay_slots[0].lag == 2.0);
+    assert(delayedLoaded.delay_slots[0].observable_ids == delayedLowered.model.delay_slots[0].observable_ids);
+    assert(delayedLoaded.rule_families.size() == 3);
+    assert(delayedLoaded.rule_families[1].delay_duration == 1.5);
+    assert(!delayedLoaded.rule_families[1].non_consuming_delay);
+    assert(delayedLoaded.rule_families[2].delay_duration == 0.5);
+    assert(delayedLoaded.rule_families[2].non_consuming_delay);
+
+    auto mutatedDelay = delayedLoaded;
+    mutatedDelay.rule_families[1].delay_duration = 3.0;
+    assert(mutatedDelay.fingerprint() != delayedLoaded.fingerprint());
+    auto mutatedSlot = delayedLoaded;
+    mutatedSlot.delay_slots[0].lag = 4.0;
+    assert(mutatedSlot.fingerprint() != delayedLoaded.fingerprint());
+
+    std::filesystem::remove(delayedCachePath, ec);
 }
 
 void lowersStateChangeWithContextualSiteAndObservable() {

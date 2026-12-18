@@ -132,6 +132,9 @@ std::string shapeKey(const ExpandedRuleIR& rule, std::uint32_t index) {
             << filt.pattern_index << ':';
         for (const auto& pat : filt.patterns) appendPatternKey(key, pat);
     }
+    std::uint64_t delay_bits = 0;
+    std::memcpy(&delay_bits, &rule.delay_duration, sizeof(delay_bits));
+    key << "|d:" << delay_bits << ':' << (rule.non_consuming_delay ? '1' : '0');
     return key.str();
 }
 
@@ -155,7 +158,8 @@ bool sameRuleShape(const ExpandedRuleIR& a, std::uint32_t ai,
     if (!sameRateLaw(a.rate_law, b.rate_law) || a.predicates.size() != b.predicates.size() ||
         a.actions.size() != b.actions.size() || !samePattern(a.pattern, b.pattern) ||
         a.match_once != b.match_once || a.total_rate != b.total_rate ||
-        a.move_connected != b.move_connected || a.filters.size() != b.filters.size())
+        a.move_connected != b.move_connected || a.filters.size() != b.filters.size() ||
+        a.delay_duration != b.delay_duration || a.non_consuming_delay != b.non_consuming_delay)
         return false;
     for (std::size_t i = 0; i < a.filters.size(); ++i) {
         if (a.filters[i].include != b.filters[i].include ||
@@ -187,6 +191,8 @@ std::string rejectionReason(const ExpandedRuleIR& a, std::uint32_t ai,
     if (a.match_once != b.match_once) return "match_once mismatch";
     if (a.total_rate != b.total_rate) return "total_rate mismatch";
     if (a.move_connected != b.move_connected) return "move_connected mismatch";
+    if (a.delay_duration != b.delay_duration) return "delay_duration mismatch";
+    if (a.non_consuming_delay != b.non_consuming_delay) return "non_consuming_delay mismatch";
     if (a.filters.size() != b.filters.size()) return "filter count mismatch";
     for (std::size_t i = 0; i < a.filters.size(); ++i) {
         if (a.filters[i].include != b.filters[i].include ||
@@ -229,6 +235,8 @@ RuleFamilyIR singleton(const ExpandedRuleIR& rule) {
     family.total_rate = rule.total_rate;
     family.move_connected = rule.move_connected;
     family.filters = rule.filters;
+    family.delay_duration = rule.delay_duration;
+    family.non_consuming_delay = rule.non_consuming_delay;
     return family;
 }
 
@@ -249,6 +257,8 @@ RuleFamilyIR merged(const std::vector<const ExpandedRuleIR*>& rules,
     family.total_rate = first.total_rate;
     family.move_connected = first.move_connected;
     family.filters = first.filters;
+    family.delay_duration = first.delay_duration;
+    family.non_consuming_delay = first.non_consuming_delay;
     family.indexed_rates.reserve(rules.size());
     family.source_rules.reserve(rules.size());
     for (const auto* rule : rules) {
@@ -303,6 +313,8 @@ void mixFamily(std::uint64_t& hash, const RuleFamilyIR& family) noexcept {
     std::ostringstream pattern;
     appendPatternKey(pattern, family.pattern);
     mixString(hash, pattern.str());
+    mixDouble(hash, family.delay_duration);
+    mix(hash, family.non_consuming_delay ? 1ULL : 0ULL);
 }
 
 } // namespace
@@ -415,6 +427,8 @@ std::vector<ExpandedRuleIR> expandFamilies(const std::vector<RuleFamilyIR>& fami
             rule.predicates = family.predicates;
             rule.actions = family.actions;
             rule.pattern = family.pattern;
+            rule.delay_duration = family.delay_duration;
+            rule.non_consuming_delay = family.non_consuming_delay;
             expanded.push_back(std::move(rule));
             continue;
         }
@@ -430,6 +444,8 @@ std::vector<ExpandedRuleIR> expandFamilies(const std::vector<RuleFamilyIR>& fami
             rule.predicates = family.predicates;
             rule.actions = family.actions;
             rule.pattern = family.pattern;
+            rule.delay_duration = family.delay_duration;
+            rule.non_consuming_delay = family.non_consuming_delay;
             for (auto& predicate : rule.predicates) {
                 if (predicate.kind == PredicateKind::PositionEq ||
                     predicate.kind == PredicateKind::PositionRange)
@@ -449,7 +465,8 @@ std::vector<ExpandedRuleIR> expandFamilies(const std::vector<RuleFamilyIR>& fami
 bool semanticRuleEqual(const ExpandedRuleIR& a, const ExpandedRuleIR& b) noexcept {
     if (a.rate != b.rate || !sameRateLaw(a.rate_law, b.rate_law) ||
         a.predicates.size() != b.predicates.size() || a.actions.size() != b.actions.size() ||
-        !samePattern(a.pattern, b.pattern)) return false;
+        !samePattern(a.pattern, b.pattern) ||
+        a.delay_duration != b.delay_duration || a.non_consuming_delay != b.non_consuming_delay) return false;
     for (std::size_t i = 0; i < a.predicates.size(); ++i) {
         const auto& x = a.predicates[i];
         const auto& y = b.predicates[i];
