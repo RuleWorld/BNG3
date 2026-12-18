@@ -167,3 +167,66 @@ Daily profile-guided optimization ledger strictly scoped to BNG3's unique perfor
 ### Rejected / Deferred Experiments
 - None rejected on this pass.
 - **Next alternating focus**: Either **Network Generation** (`cpp/engine/`, `cpp/ast/`, `cpp/core/`) or further `NFnext` multi-molecule complex incremental matching / GPU Metal graph kernel optimization (alternating back to Network Generation next keeps both surfaces balanced).
+
+---
+
+## 2026-12-18 — Network Generation & Pattern Matching Pass (4 Optimizations, Stacked on #1188)
+
+- **Branch**: `perf/daily-netgen-nfnext-2026-12-18`
+- **Base**: `perf/daily-netgen-nfnext-2026-12-17` (#1188 @ `e58690f1`)
+- **Hardware**: Apple M5 Pro, 15 CPU cores, 24 GiB RAM (macOS)
+- **Build configuration**: Identical Release builds (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release`) in isolated baseline (`#1188`) and candidate worktrees
+- **Methodology**: CPU call-stack sampling (`sample` at 1 ms across `e7_gen`, `egfr_net_gen`, `fceri_ji_gen`, `isingspin_localfcn`, `isingspin_energy`), followed by per-model warmup (1 run each) and interleaved A/B/B/A timing (5 reps per model, 3 reps on `e7_gen`, alternating order per rep), measuring `NetworkGenerator::generateNative` total time (`BNG_NG_TIMING=1`) and verifying section-by-section `.net` parity (`parameters`, `reactions`, `groups`) plus independent `BNG2.pl` oracle counts.
+
+### Accepted Optimizations
+
+1. **`2ec434fe` — `perf(core,ast): preserve Gb canonical indices in Ullmann, early-exit sameMoleculeGraph, and cache exact dedup aliases`** (`cpp/core/Ullmann.hpp`, `cpp/core/Ullmann.cpp`, `cpp/core/IdentityContract.cpp`, `cpp/ast/SpeciesList.cpp`, `tests/cpp/test_ullmann.cpp`)
+   - Saved and restored `Gb`'s `Node::index` values on exit from `UllmannSGIso::find_maps` / `find_first_map` so matching a species no longer clobbers its Nauty canonical vertex indices; this restores O(N) `indexCorrespondenceIsWitness` hits inside `sameMoleculeGraph` (previously 24%–60% of total runtime across signaling and lattice models).
+   - Added `UllmannSGIso::find_first_map(predicate)` and wired `max_maps_` early exit, so `sameMoleculeGraph` stops on the first valid labeled isomorphism instead of enumerating all automorphisms; removed per-node string and `std::unordered_map` allocations in `indexCorrespondenceIsWitness` and `mapIsExactLabeledIsomorphism`.
+   - Cached pre-canonical `toStringForDedup()` aliases on confirmed duplicate hits in `SpeciesList::addChecked` and skipped redundant `indicesByExactString_` lookups when `exact` did not change.
+   - Added focused regression tests in `tests/cpp/test_ullmann.cpp` for `Gb` canonical index preservation, `find_first_map` early exit + predicate rejection, and `set_max_maps(1)`.
+   - Individual interleaved gain vs baseline: **+23.6% to +52.1%** on `isingspin_localfcn`, `fceri_ji_gen`, `egfr_net_gen`, `blbr_gen`, `isingspin_energy`; **+7.2% to +11.0%** on `Motivating_cBNGL`, `tlbr_gen`.
+
+2. **`0faf1df9` — `perf(core): bit-parallel Ullmann refinement and flat backtracking stack`** (`cpp/core/Ullmann.hpp`, `cpp/core/Ullmann.cpp`, `tests/cpp/test_ullmann.cpp`)
+   - Replaced `std::vector<node_container_t>` rows, `pa * pa` heap-allocated `M_vec` snapshot matrices, and cross-TU `Node::find_out_edge`/`find_in_edge` loops in `UllmannSGIso` with flat `uint64_t` bitsets (`SingleWord` fast path for `pb <= 64`, general multi-word path for `pb > 64`) and precomputed `gb_out_bits` / `gb_in_bits` adjacency masks.
+   - Replaced per-branch `BNGcore::Map` (`std::map`) insertions/erasures during backtracking with a flat `cur_map` vector and precomputed mandatory sibling bond row indices, materializing `Map` only at complete leaf matches, and replaced `get_BNG2_string()` wildcard-bond checks with O(1) `is_bond_type()` / `is_wildcard()`.
+   - Added focused regression test in `tests/cpp/test_ullmann.cpp` exercising the `pb > 64` multi-word bitset path on an 81-node 16-molecule chain.
+   - Cumulative interleaved gain (Opt 1 + Opt 2) vs baseline: `isingspin_localfcn` **+51.1% (2.05x)**, `tlbr_gen` **+28.0% (1.39x)**, `fceri_ji_gen` **+35.8% (1.56x)**, `e6_gen` **+9.5%**.
+
+3. **`1413dbf2` — `perf(core): eliminate stringstream/map overhead in State formatting and PatternGraph canonicalization`** (`cpp/core/BNGcore.hpp`, `cpp/core/State.cpp`, `cpp/core/Node.cpp`, `cpp/core/PatternGraph.cpp`)
+   - Eliminated `std::stringstream` and `std::string("?")` temporaries in `State`, `LabelState`, `BondState`, and `CounterState` (`operator==`, `is_wildcard`, `get_label`, `get_BNG2_string`), adding direct `append_label` / `append_BNG2_string` streaming helpers used by `Node` and `PatternGraph` with C++17 `std::to_chars`.
+   - Replaced `std::map<Node*, int> node_index` and per-call `new int[nv]` / `new setword[10*m]` heap allocations in `PatternGraph::find_canonical_order` with in-place temporary vertex indices (after `Node::less` sorting) and stack buffers (`<= 128` vertices) with vector fallback, plus O(N) direct placement by canonical index in `PatternGraph::get_label`.
+   - Cumulative interleaved gain (Opt 1–3) vs baseline: `e5_gen` **+21.1%**, `e7_gen` **+18.2%**, `egfr_net_gen` **+42.4%**, `fceri_ji_gen` **+43.4%**, `isingspin_energy` **+63.3%**.
+
+4. **`e7874aa1` — `perf(netgen): move-split aggregate graphs, cache rule metadata, and remove ostringstream in RxnList`** (`cpp/core/BNGcore.hpp`, `cpp/core/PatternGraph.cpp`, `cpp/ast/ReactionRule.cpp`, `cpp/ast/RxnList.cpp`, `tests/cpp/test_network_generator.cpp`)
+   - Added `PatternGraph::release_nodes()` and `splitIntoSpeciesGraphsByMove()` so `ReactionRule::buildReaction` transfers `Node*` ownership directly from the consumed `aggregateGraph` into product graphs in exact DFS node order — eliminating the second full deep clone, edge relinking, and teardown of every product graph.
+   - Replaced `std::unordered_map<Node*, Node*>` in `cloneGraphIntoTarget` and `aggNodeToComp` with dense-indexed `FlatNodeMap` / `FlatNodeIndexMap` (eliminating per-node hash-table allocations).
+   - Cached rule-constant metadata on `ReactionRule::PatternCache` (`baseRateLawStr`, modifier flags, `isPureBondRule`, `deletesWholePattern`, flat 2D `prodMolToReactRef`) and replaced `std::ostringstream` and double reactant/product sorting in `RxnList::add` / `reactionLabel` with direct `std::string` + `std::to_chars` assembly.
+   - Added focused regression test in `tests/cpp/test_network_generator.cpp` covering `PatternGraph::release_nodes` ownership transfer and `RxnList::add` deduplication semantics (null-reaction drop, order-independent merging, local/Arrhenius rule-boundary preservation).
+
+### Interleaved A/B/A/B Results (Cumulative vs Stacked Base #1188 `e58690f1`)
+
+| Model | Class | Species / Rxns | Base #1188 (ms) | Candidate (ms) | Speedup | `.net` Parity vs Base* | `BNG2.pl` Oracle |
+|---|---|---:|---:|---:|---:|---|---|
+| `tlbr_gen` | Small / polyvalent | 19 / 29 | 5.19 | 2.47 | **+52.4%** (2.10x) | Byte-EXACT params/rxns/groups | MATCH (19/29) |
+| `blbr_gen` | Medium / polyvalent | 20 / 92 | 20.40 | 6.83 | **+66.5%** (2.99x) | Byte-EXACT params/rxns/groups | MATCH (20/92) |
+| `Motivating_cBNGL` | Compartmental | 78 / 354 | 22.15 | 14.90 | **+32.8%** (1.49x) | Byte-EXACT params/rxns/groups | MATCH (78/354) |
+| `egfr_net_gen` | Large signaling | 356 / 3,749 | 293.31 | 121.26 | **+58.7%** (2.42x) | Byte-EXACT params/rxns/groups | MATCH (356/3,749) |
+| `fceri_ji_gen` | Large signaling | 354 / 3,680 | 220.29 | 89.13 | **+59.5%** (2.47x) | Byte-EXACT params/rxns/groups | N/A (Perl error) |
+| `e5_gen` | Combinatorial multisite | 1,026 / 7,680 | 427.19 | 288.49 | **+32.5%** (1.48x) | Byte-EXACT params/rxns/groups | MATCH (1,026/7,680) |
+| `e6_gen` | Large combinatorial | 4,098 / 36,864 | 1,441.71 | 998.35 | **+30.8%** (1.44x) | Byte-EXACT params/rxns/groups | — |
+| `e7_gen` | Very large combinatorial | 16,386 / 172,032 | 7,767.76 | 5,262.43 | **+32.3%** (1.48x) | Byte-EXACT params/rxns/groups | — |
+| `isingspin_localfcn` | Local functions | 64 / 496 | 279.84 | 127.40 | **+54.5%** (2.20x) | Byte-EXACT params/rxns/groups | MATCH (64/496) |
+| `isingspin_energy` | Energy / Arrhenius | 64 / 480 | 119.75 | 35.29 | **+70.5%** (3.39x) | Byte-EXACT params/rxns/groups | MATCH (64/480) |
+
+\* Across all 10 models, `parameters`, `reactions`, and `groups` sections are byte-identical to baseline and every species index maps to the identical species; only equivalent bond numbering on symmetric multi-copy species reflects true Nauty canonical vertex indices instead of indices clobbered by `UllmannSGIso`.
+
+### Verification Summary
+- **C++ CTest**: `949/949` passed (100%, 0 failures, 19.59s, including new `UllmannSGIso` canonical index preservation, `find_first_map`, `pb > 64` multi-word bitset, `PatternGraph::release_nodes`, and `RxnList::add` tests).
+- **Python full `tests/python`**: `5,482` passed, `28` skipped, `2` xfailed, `0` regressions (the 3 environment-specific failures—`test_b18_jax_ssa_never_fires_zero_propensity_or_goes_negative`, `test_generated_notebooks_execute_in_qualified_kernel`, and `test_formal_lean_crnt_export_bridge`—reproduced identically on unmodified baseline `#1188`).
+- **Oracle & `.net` parity**: `10/10` models have byte-identical `parameters`, `reactions`, and `groups` sections vs baseline; `7/7` compatible models match `BNG2.pl` species and reaction counts exactly.
+- **Diff hygiene**: `git diff --check` clean (no Python files modified).
+
+### Rejected / Deferred Experiments
+- **Single-component node-order bypass in `splitIntoSpeciesGraphsByMove`**: Bypassing DFS ordering on single-component products avoided a tiny pointer-vector copy, but changed `Gb` node iteration order on symmetric lattice models (`isingspin_localfcn`, `isingspin_energy`), permuting species discovery order and local-rate parameter numbering. Rejected in favor of preserving exact DFS node order while still transferring `Node*` ownership with zero node/state clones or edge relinking.
+- **Next alternating focus**: `NFnext` (`cpp/nfnext/` — multi-molecule complex incremental matching, dependency graph propagation, and Metal GPU kernels) so both surfaces remain balanced.
