@@ -656,7 +656,7 @@ void OdeIntegrator::scanExpressionDelaysAndTfun(const ast::Expression& root,
                 const auto pushSurface = [&](const ast::Expression& lhs, const ast::Expression& rhs) {
                     const auto diff = ast::Expression::binary("-", lhs, rhs);
                     if (exprDependsOnRuntime(diff)) {
-                        clockComparisonSurfaces_.push_back(diff);
+                        addClockComparisonSurface(diff);
                     }
                 };
                 const auto& lhs = expression.args()[0];
@@ -677,12 +677,17 @@ void OdeIntegrator::scanExpressionDelaysAndTfun(const ast::Expression& root,
         if (expression.kind() == ast::ExpressionKind::TableFunction) {
             if (!expression.tableFilePath().empty() &&
                 !tfunRegistry_.has(expression.tableFileKey())) {
+#ifdef BNG3_HOSTED_PROFILE
+                throw std::runtime_error(
+                    "HOST_FS_UNSUPPORTED: file-backed tfun() is disabled in hosted profile");
+#else
                 std::error_code ec;
                 if (std::filesystem::exists(expression.tableFilePath(), ec)) {
                     loadTfun(expression.tableFileKey(),
                              expression.tableFilePath(),
                              expression.tableMethod());
                 }
+#endif
             }
             bool indexedByTime = expression.args().empty();
             if (!indexedByTime) {
@@ -709,7 +714,7 @@ void OdeIntegrator::scanExpressionDelaysAndTfun(const ast::Expression& root,
                     if (!expression.tableXValues().empty()) {
                         for (double k : expression.tableXValues()) {
                             if (std::isfinite(k)) {
-                                clockComparisonSurfaces_.push_back(ast::Expression::binary(
+                                addClockComparisonSurface(ast::Expression::binary(
                                     "-", counter, ast::Expression::number(k)));
                             }
                         }
@@ -718,7 +723,7 @@ void OdeIntegrator::scanExpressionDelaysAndTfun(const ast::Expression& root,
                         if (found != tfunFileStepKnotsByName_.end()) {
                             for (double k : found->second) {
                                 if (std::isfinite(k)) {
-                                    clockComparisonSurfaces_.push_back(ast::Expression::binary(
+                                    addClockComparisonSurface(ast::Expression::binary(
                                         "-", counter, ast::Expression::number(k)));
                                 }
                             }
@@ -9133,6 +9138,10 @@ void OdeIntegrator::cvodeEventRoots(double time, const double* scaledState,
     }
     const std::size_t clockOffset = offset + stateTfunKnotRoots_.size();
     for (std::size_t k = 0; k < unresolvedClockComparisonRoots_.size(); ++k) {
+        if (k < clockSurfaceMuted_.size() && clockSurfaceMuted_[k]) {
+            roots[clockOffset + k] = 1.0;
+            continue;
+        }
         double value = 0.0;
         try {
             value = evaluateExpressionWithHistory(
@@ -9601,6 +9610,7 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
             times.insert(times.begin(), options.tStart);
         }
         OdeResult result;
+        result.lastValidTime = options.tStart;
         result.timePoints.reserve(times.size());
         result.concentrations.reserve(times.size());
         result.observables.reserve(times.size());
@@ -9616,9 +9626,18 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                             result.functions.back(), &emptyState);
             if (stopIfExpr.has_value() &&
                 stopConditionMet(*stopIfExpr, options.tStart, emptyState)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "stop_if";
+                result.lastValidTime = options.tStart;
                 return result;
             }
             startStep = 1;
+        }
+        if (options.method == "ssa" && options.maxSimStepsSpecified && options.maxSimSteps == 0) {
+            result.truncated = true;
+            result.truncationReason = options.maxEventsSpecified ? "maxEvents" : "maxSimSteps";
+            result.lastValidTime = options.tStart;
+            return result;
         }
         std::vector<bool> triggerHeld(nativeEvents_.size(), false);
         if (!nativeEvents_.empty()) {
@@ -9722,13 +9741,18 @@ OdeResult OdeIntegrator::integrateCore(const OdeOptions& options) {
                             result.functions.back(), &emptyState);
             if (targetTime > options.tStart && options.steadyState &&
                 steadyStateReached(options, targetTime, emptyState)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "steady_state";
                 break;
             }
             if (stopIfExpr.has_value() &&
                 stopConditionMet(*stopIfExpr, targetTime, emptyState)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "stop_if";
                 break;
             }
         }
+        result.lastValidTime = result.timePoints.empty() ? options.tStart : result.timePoints.back();
         return result;
     }
     if (options.method == "euler") {
@@ -9984,10 +10008,14 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
         result.concentrations.push_back(y);
 
         if (targetTime > opts.tStart && steadyStateReached(opts, targetTime, y)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "steady_state";
             break;
         }
         if (stopIfExpr.has_value() &&
             stopConditionMet(*stopIfExpr, targetTime, y)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "stop_if";
             break;
         }
     }
@@ -10000,6 +10028,7 @@ OdeResult OdeIntegrator::integrateEuler(const OdeOptions& opts) {
         updateFunctions(result.observables[step], result.timePoints[step], result.functions[step],
                         &result.concentrations[step]);
     }
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
 
     return result;
 }
@@ -10159,10 +10188,14 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
         result.concentrations.push_back(y);
 
         if (targetT > opts.tStart && steadyStateReached(opts, targetT, y)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "steady_state";
             break;
         }
         if (stopIfExpr.has_value() &&
             stopConditionMet(*stopIfExpr, targetT, y)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "stop_if";
             break;
         }
     }
@@ -10175,6 +10208,7 @@ OdeResult OdeIntegrator::integrateRK4(const OdeOptions& opts) {
         updateFunctions(result.observables[step], result.timePoints[step], result.functions[step],
                         &result.concentrations[step]);
     }
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
 
     return result;
 }
@@ -11404,6 +11438,9 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     const double maxDerivCap = (maxInitialState >= 1e-30)
         ? maxInitialState * 100.0
         : 1e6;
+    const bool hasRootSurfaces =
+        !clockComparisonSurfaces_.empty() || !stateTfunStepSpecs_.empty() ||
+        !hillSubstrateSpeciesRoots_.empty() || !nativeEventRoots_.empty();
     cvodeStateScale_.resize(nSpecies_);
     cvodeInvStateScale_.resize(nSpecies_);
     for (std::size_t i = 0; i < nSpecies_; ++i) {
@@ -11422,7 +11459,15 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         if (!std::isfinite(scale) || scale < 1e-30) scale = 1.0;
         // Event-only propagation is exact; scaling would unnecessarily round
         // discrete counters and captured reset times on every assignment.
-        if (!periodicEventClocks_.empty()) scale = 1.0;
+        if (!periodicEventClocks_.empty()) {
+            scale = 1.0;
+        } else if (hasRootSurfaces) {
+            // Use an exact power-of-two scale when rootfinding surfaces are
+            // active so dividing and multiplying the state vector only adjusts
+            // IEEE-754 exponents with zero mantissa rounding error (preventing
+            // 1-ULP perturbations of initial states sitting on a root surface).
+            scale = std::ldexp(1.0, std::ilogb(scale));
+        }
         cvodeStateScale_[i] = scale;
         cvodeInvStateScale_[i] = 1.0 / scale;
         NV_Ith_S(y, i) = initialState[i] / scale;
@@ -11510,6 +11555,11 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     CVodeSetUserData(cvode_mem, this);
     buildStateTfunKnotRoots();
     buildUnresolvedClockComparisonRoots(opts.tStart, opts.tEnd);
+    clockSurfaceMuted_.assign(unresolvedClockComparisonRoots_.size(), false);
+    struct ClockSurfaceMuteGuard {
+        std::vector<bool>& muted;
+        ~ClockSurfaceMuteGuard() { muted.clear(); }
+    } clockMuteGuard{clockSurfaceMuted_};
     hillSubstrateExhausted_.assign(nSpecies_, false);
     struct HillExhaustionModeGuard {
         bool& active;
@@ -11739,9 +11789,13 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     double lastStateTfunReinitTime = -std::numeric_limits<double>::infinity();
     double lastClockSurfaceReinitTime = -std::numeric_limits<double>::infinity();
     double lastHillExhaustionReinitTime = -std::numeric_limits<double>::infinity();
+    bool hasMutedClockSurface = false;
+    double clockSurfaceMuteReleaseTime = -std::numeric_limits<double>::infinity();
     constexpr double kZeroRootProbeTime = 1e-30;
     for (std::size_t step = 0; step < times.size(); ++step) {
         const double tOut = times[step];
+        bool hasPreStrictEventOutputState = false;
+        std::vector<double> preStrictEventOutputState;
 
         if (tOut > t) {
             long int maxSteps = initialMaxSteps;
@@ -11750,6 +11804,11 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                 // A queued event executes at its own instant, so the solver
                 // stops there before the output grid continues.
                 double target = tOut;
+                if (hasMutedClockSurface &&
+                    clockSurfaceMuteReleaseTime > t &&
+                    clockSurfaceMuteReleaseTime < target) {
+                    target = clockSurfaceMuteReleaseTime;
+                }
                 while (nextStepKnotIdx < stepKnots.size() &&
                        stepKnots[nextStepKnotIdx] <= t + stepKnotTol) {
                     ++nextStepKnotIdx;
@@ -11835,12 +11894,30 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                 const double closeTol =
                     256.0 * std::numeric_limits<double>::epsilon() *
                     std::max(std::abs(t), std::abs(target));
+                auto unmuteClockSurfacesIfDue = [&](double atTime, bool allowReinit) -> bool {
+                    if (!hasMutedClockSurface ||
+                        atTime < clockSurfaceMuteReleaseTime - closeTol) {
+                        return false;
+                    }
+                    std::fill(clockSurfaceMuted_.begin(), clockSurfaceMuted_.end(), false);
+                    hasMutedClockSurface = false;
+                    clockSurfaceMuteReleaseTime = -std::numeric_limits<double>::infinity();
+                    if (allowReinit && atTime < opts.tEnd) {
+                        if (CVodeReInit(cvode_mem, atTime, y) != CV_SUCCESS) {
+                            throw std::runtime_error("clock surface unmute CVodeReInit failed");
+                        }
+                        lastClockSurfaceReinitTime = atTime;
+                        return true;
+                    }
+                    return false;
+                };
                 if (target <= t + closeTol) {
                     // Target is at or within machine-epsilon CV_TOO_CLOSE gap of t:
                     // execute any due events and consume step knots without invoking CVode.
                     const double previousT = t;
                     const std::size_t pendingBefore = pendingEvents_.size();
                     t = std::max(t, target);
+                    const bool unmutedCloseClock = unmuteClockSurfacesIfDue(t, true);
                     std::vector<double> dueState(nSpecies_);
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
                         dueState[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];
@@ -11886,7 +11963,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                     if (t >= tOut - closeTol) {
                         break;
                     }
-                    if (t > previousT || reachedStepKnot ||
+                    if (t > previousT || reachedStepKnot || unmutedCloseClock ||
                         pendingEvents_.size() != pendingBefore) {
                         bypassTightClamp = false;
                         continue;
@@ -11907,6 +11984,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         throw std::runtime_error("CVodeGetCurrentTime failed");
                     }
                     if (target < tOut - stepKnotTol || recordsHistory() ||
+                        hasMutedClockSurface ||
                         nextStepKnotIdx < stepKnots.size() ||
                         hasPiecewiseUndefined_ ||
                         (!nativeEvents_.empty() && target >= opts.tEnd - stepKnotTol)) {
@@ -11916,7 +11994,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         // the closed horizon [tStart, tEnd] when events or
                         // partial piecewise expressions exist.
                         double stopAt = hasPiecewiseUndefined_ ? opts.tEnd : target;
-                        if (target < tOut - stepKnotTol || recordsHistory()) {
+                        if (target < tOut - stepKnotTol || recordsHistory() ||
+                            hasMutedClockSurface) {
                             stopAt = target;
                         } else if (nextStepKnotIdx < stepKnots.size()) {
                             stopAt = stepKnots[nextStepKnotIdx];
@@ -12040,6 +12119,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         }
                     }
                     bool didReinit = false;
+                    const bool unmutedAtRoot = unmuteClockSurfacesIfDue(t, false);
                     if (anyRisingRoot || anyFallingRoot) {
                         std::vector<double> state(nSpecies_);
                         for (std::size_t i = 0; i < nSpecies_; ++i) state[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];
@@ -12235,8 +12315,54 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         // The trigger just became true, so the events that
                         // execute at this instant run now.  A delayed event
                         // waits in the queue until its delay has elapsed.
+                        // If a strict inequality (< or >) crosses its zero
+                        // surface right at the requested output time tOut, the
+                        // strict trigger is still false at t = tOut and fires
+                        // at t = tOut+ (SBML L3V2 Core §4.12.2), so preserve
+                        // the pre-event state for the tOut output sample while
+                        // advancing the solver from the post-event state.
+                        bool capturePreStrictOutput = false;
+                        if (t >= tOut - closeTol && !pendingEvents_.empty()) {
+                            const double dueTol =
+                                1e-12 * std::max(1.0, std::abs(t));
+                            bool sawDue = false;
+                            bool allDueStrictAtRoot = true;
+                            for (const auto& pending : pendingEvents_) {
+                                if (pending.executionTime > t + dueTol) continue;
+                                sawDue = true;
+                                if (std::abs(triggerRoseAt_[pending.event] - t) > closeTol) {
+                                    allDueStrictAtRoot = false;
+                                    break;
+                                }
+                                bool hasStrictAtRoot = false;
+                                for (const auto* conjunct :
+                                     triggerConjuncts(nativeEvents_[pending.event].trigger)) {
+                                    if (conjunct->name() == "<" || conjunct->name() == ">") {
+                                        const double val = eventRootValue(
+                                            *conjunct, t, state.data());
+                                        const double tol = conjunctRootTol(
+                                            *conjunct, t, state.data(), derivatives);
+                                        if (std::abs(val) <= tol) {
+                                            hasStrictAtRoot = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!hasStrictAtRoot) {
+                                    allDueStrictAtRoot = false;
+                                    break;
+                                }
+                            }
+                            capturePreStrictOutput = sawDue && allDueStrictAtRoot;
+                        }
+                        const std::vector<double> preEventState =
+                            capturePreStrictOutput ? state : std::vector<double>{};
                         if (applyDueEvents(t, state, &derivatives,
                                            &continuousSpecies_)) {
+                            if (capturePreStrictOutput && !hasPreStrictEventOutputState) {
+                                preStrictEventOutputState = preEventState;
+                                hasPreStrictEventOutputState = true;
+                            }
                             if (!pendingEvents_.empty() && t < opts.tEnd) {
                                 std::vector<double> rightLimitRates(nSpecies_);
                                 derivs(t, state.data(), rightLimitRates.data());
@@ -12275,14 +12401,37 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         const double reinitTol =
                             256.0 * std::numeric_limits<double>::epsilon() *
                             std::max(1.0, std::abs(t));
-                        if (!didReinit && t < opts.tEnd &&
-                            t > lastClockSurfaceReinitTime + reinitTol) {
-                            if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
-                                throw std::runtime_error("clock surface CVodeReInit failed");
+                        if (!didReinit && t < opts.tEnd) {
+                            if (t > lastClockSurfaceReinitTime + reinitTol) {
+                                if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
+                                    throw std::runtime_error("clock surface CVodeReInit failed");
+                                }
+                                didReinit = true;
+                                lastClockSurfaceReinitTime = t;
+                                recordCvodeDiscontinuity(t);
+                            } else {
+                                // A clock-comparison surface fired again within
+                                // reinitTol (e.g., sitting on a zero/ULP plateau).
+                                // Skipping CVodeReInit would leave cv_irfnd=1 so
+                                // cvRcheck2 aborts with CLOSERT (CV_ILL_INPUT -22).
+                                // Temporarily mute only the firing surface(s) across
+                                // a tiny release window and reinitialize so CVODE
+                                // advances cleanly, then re-arm immediately after.
+                                for (std::size_t r = stateTfunRootEnd; r < clockSurfaceRootEnd; ++r) {
+                                    if (rootsFound[r] != 0) {
+                                        clockSurfaceMuted_[r - stateTfunRootEnd] = true;
+                                        hasMutedClockSurface = true;
+                                    }
+                                }
+                                clockSurfaceMuteReleaseTime = std::min(
+                                    opts.tEnd,
+                                    std::max(clockSurfaceMuteReleaseTime, t + 4.0 * reinitTol));
+                                if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
+                                    throw std::runtime_error(
+                                        "clock surface close-root CVodeReInit failed");
+                                }
+                                didReinit = true;
                             }
-                            didReinit = true;
-                            lastClockSurfaceReinitTime = t;
-                            recordCvodeDiscontinuity(t);
                         }
                     }
                     if (anyHillExhaustionRoot) {
@@ -12299,10 +12448,33 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                             recordCvodeDiscontinuity(t);
                         }
                     }
+                    if (!didReinit && t < opts.tEnd) {
+                        bool needZeroPlateauReinit = unmutedAtRoot;
+                        if (!needZeroPlateauReinit) {
+                            std::vector<double> rootsAtT(totalRootCount, 1.0);
+                            cvodeEventRoots(t, NV_DATA_S(y), rootsAtT.data());
+                            for (std::size_t r = 0; r < totalRootCount; ++r) {
+                                if (rootsAtT[r] == 0.0) {
+                                    needZeroPlateauReinit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (needZeroPlateauReinit) {
+                            if (CVodeReInit(cvode_mem, t, y) != CV_SUCCESS) {
+                                throw std::runtime_error("zero-root plateau CVodeReInit failed");
+                            }
+                            didReinit = true;
+                        }
+                    }
                     if (t >= tOut) break;
                     continue;
                 }
                 if (flag == CV_SUCCESS || flag == CV_TSTOP_RETURN) {
+                    const bool unmutedAtStep = unmuteClockSurfacesIfDue(t, true);
+                    if (unmutedAtStep && t < tOut - closeTol) {
+                        continue;
+                    }
                     // Execute the queued events whose delay has elapsed before
                     // the trajectory continues.
                     std::vector<double> dueState(nSpecies_);
@@ -12428,6 +12600,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         std::vector<double> conc(nSpecies_);
         if (step == 0 && tOut == opts.tStart) {
             conc = tStartOutputState;
+        } else if (hasPreStrictEventOutputState) {
+            conc = preStrictEventOutputState;
         } else {
             for (std::size_t i = 0; i < nSpecies_; ++i) {
                 conc[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];
@@ -12449,14 +12623,20 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         }
 
         if (tOut > opts.tStart && steadyStateReached(opts, tOut, conc)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "steady_state";
             break;
         }
         if (stopIfExpr.has_value()) {
             if (tOut == opts.tStart) {
                 if (stopAtInitial) {
+                    result.stoppedByCondition = true;
+                    result.truncationReason = "stop_if";
                     break;
                 }
             } else if (stopConditionMet(*stopIfExpr, tOut, conc)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "stop_if";
                 break;
             }
         }
@@ -12475,6 +12655,7 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         updateFunctions(result.observables[step], result.timePoints[step], result.functions[step],
                         &result.concentrations[step], paramsOverride);
     }
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
 
     // Optional solver profile for bench/ode_large_bench.py: one stderr line
     // with CVODE's own counters (steps, RHS evals, Jacobian evals, linear
@@ -12759,6 +12940,10 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
             }
         }
         if (!std::isfinite(scale) || scale < 1e-30) scale = 1.0;
+        if (!clockComparisonSurfaces_.empty() || !stateTfunStepSpecs_.empty() ||
+            !hillSubstrateSpeciesRoots_.empty() || !nativeEventRoots_.empty()) {
+            scale = std::ldexp(1.0, std::ilogb(scale));
+        }
         cvodeStateScale_[i] = scale;
         cvodeInvStateScale_[i] = 1.0 / scale;
         NV_Ith_S(session.y, i) = initialState[i] / scale;
@@ -12814,6 +12999,11 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
     }
     buildStateTfunKnotRoots();
     buildUnresolvedClockComparisonRoots(opts.tStart, opts.tEnd);
+    clockSurfaceMuted_.assign(unresolvedClockComparisonRoots_.size(), false);
+    struct IdaClockSurfaceMuteGuard {
+        std::vector<bool>& muted;
+        ~IdaClockSurfaceMuteGuard() { muted.clear(); }
+    } idaClockMuteGuard{clockSurfaceMuted_};
     hillSubstrateExhausted_.assign(nSpecies_, false);
     struct IdaHillExhaustionModeGuard {
         bool& active;
@@ -12972,6 +13162,8 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
     double lastStateTfunReinitTime = -std::numeric_limits<double>::infinity();
     double lastClockSurfaceReinitTime = -std::numeric_limits<double>::infinity();
     double lastHillExhaustionReinitTime = -std::numeric_limits<double>::infinity();
+    bool hasMutedClockSurface = false;
+    double clockSurfaceMuteReleaseTime = -std::numeric_limits<double>::infinity();
     constexpr double kZeroRootProbeTime = 1e-30;
 
     OdeResult result;
@@ -12983,6 +13175,11 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         if (outputTime > time) {
             while (true) {
                 double target = outputTime;
+                if (hasMutedClockSurface &&
+                    clockSurfaceMuteReleaseTime > time &&
+                    clockSurfaceMuteReleaseTime < target) {
+                    target = clockSurfaceMuteReleaseTime;
+                }
                 while (nextStepKnotIdx < stepKnots.size() &&
                        stepKnots[nextStepKnotIdx] <= time + stepTol) {
                     ++nextStepKnotIdx;
@@ -13042,10 +13239,40 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                     256.0 * std::numeric_limits<double>::epsilon() *
                     std::max(std::abs(time - idaTimeOffset),
                              std::abs(target - idaTimeOffset));
+                auto reinitIdaAt = [&](double atTime, const char* context) {
+                    if (reinitialize(atTime) != IDA_SUCCESS ||
+                        IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
+                        throw std::runtime_error(std::string(context) + " reinitialization failed");
+                    }
+                    const double icTargetLocal = (atTime - idaTimeOffset) + icDelta;
+                    if (IDACalcIC(session.ida_mem, IDA_YA_YDP_INIT, icTargetLocal) !=
+                            IDA_SUCCESS ||
+                        IDAGetConsistentIC(session.ida_mem, session.y,
+                                           session.ydot) != IDA_SUCCESS) {
+                        throw std::runtime_error(
+                            std::string(context) + " left inconsistent algebraic state");
+                    }
+                };
+                auto unmuteIdaClockSurfacesIfDue = [&](double atTime, bool allowReinit) -> bool {
+                    if (!hasMutedClockSurface ||
+                        atTime < clockSurfaceMuteReleaseTime - closeTol) {
+                        return false;
+                    }
+                    std::fill(clockSurfaceMuted_.begin(), clockSurfaceMuted_.end(), false);
+                    hasMutedClockSurface = false;
+                    clockSurfaceMuteReleaseTime = -std::numeric_limits<double>::infinity();
+                    if (allowReinit && atTime < opts.tEnd) {
+                        reinitIdaAt(atTime, "DAE clock surface unmute");
+                        lastClockSurfaceReinitTime = atTime;
+                        return true;
+                    }
+                    return false;
+                };
                 if (target <= time + closeTol) {
                     const double previousTime = time;
                     const std::size_t pendingBefore = pendingEvents_.size();
                     time = std::max(time, target);
+                    const bool unmutedCloseClock = unmuteIdaClockSurfacesIfDue(time, true);
                     std::vector<double> dueState(nSpecies_);
                     for (std::size_t i = 0; i < nSpecies_; ++i) {
                         dueState[i] = NV_Ith_S(session.y, i) * cvodeStateScale_[i];
@@ -13100,7 +13327,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         }
                     }
                     if (time >= outputTime - closeTol) break;
-                    if (time > previousTime || reachedStepKnot ||
+                    if (time > previousTime || reachedStepKnot || unmutedCloseClock ||
                         pendingEvents_.size() != pendingBefore) {
                         continue;
                     }
@@ -13115,11 +13342,12 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         throw std::runtime_error("IDAClearStopTime failed");
                     }
                     if (target < outputTime - stepTol ||
+                        hasMutedClockSurface ||
                         nextStepKnotIdx < stepKnots.size() ||
                         ((!nativeEvents_.empty() || idaUserData.clockRight <= opts.tEnd) &&
                          target >= opts.tEnd - stepTol)) {
                         double stopAt = target;
-                        if (!(target < outputTime - stepTol) &&
+                        if (!(target < outputTime - stepTol || hasMutedClockSurface) &&
                             nextStepKnotIdx < stepKnots.size()) {
                             stopAt = stepKnots[nextStepKnotIdx];
                         }
@@ -13217,6 +13445,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         }
                     }
                     bool didReinit = false;
+                    const bool unmutedAtRoot = unmuteIdaClockSurfacesIfDue(time, false);
                     if (anyRisingRoot || anyFallingRoot) {
                         std::vector<double> state(nSpecies_);
                         for (std::size_t i = 0; i < nSpecies_; ++i) {
@@ -13453,24 +13682,28 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                         const double reinitTol =
                             256.0 * std::numeric_limits<double>::epsilon() *
                             std::max(1.0, std::abs(time));
-                        if (!didReinit && time < opts.tEnd &&
-                            time > lastClockSurfaceReinitTime + reinitTol) {
-                            clockKnots.push_back(time);
-                            std::sort(clockKnots.begin(), clockKnots.end());
-                            if (reinitialize(time) != IDA_SUCCESS ||
-                                IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
-                                throw std::runtime_error("DAE clock surface reinitialization failed");
+                        if (!didReinit && time < opts.tEnd) {
+                            if (time > lastClockSurfaceReinitTime + reinitTol) {
+                                clockKnots.push_back(time);
+                                std::sort(clockKnots.begin(), clockKnots.end());
+                                reinitIdaAt(time, "DAE clock surface");
+                                lastClockSurfaceReinitTime = time;
+                                didReinit = true;
+                            } else {
+                                for (std::size_t r = idaStateTfunRootEnd;
+                                     r < idaClockSurfaceRootEnd; ++r) {
+                                    if (rootsFound[r] != 0) {
+                                        clockSurfaceMuted_[r - idaStateTfunRootEnd] = true;
+                                        hasMutedClockSurface = true;
+                                    }
+                                }
+                                clockSurfaceMuteReleaseTime = std::min(
+                                    opts.tEnd,
+                                    std::max(clockSurfaceMuteReleaseTime,
+                                             time + 4.0 * reinitTol));
+                                reinitIdaAt(time, "DAE clock surface close-root");
+                                didReinit = true;
                             }
-                            const double icTargetLocal = (time - idaTimeOffset) + icDelta;
-                            if (IDACalcIC(session.ida_mem, IDA_YA_YDP_INIT, icTargetLocal) !=
-                                    IDA_SUCCESS ||
-                                IDAGetConsistentIC(session.ida_mem, session.y,
-                                                   session.ydot) != IDA_SUCCESS) {
-                                throw std::runtime_error(
-                                    "DAE clock surface left inconsistent algebraic state");
-                            }
-                            lastClockSurfaceReinitTime = time;
-                            didReinit = true;
                         }
                     }
                     if (anyHillExhaustionRoot) {
@@ -13479,20 +13712,25 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                             std::max(1.0, std::abs(time));
                         if (!didReinit && time < opts.tEnd &&
                             time > lastHillExhaustionReinitTime + reinitTol) {
-                            if (reinitialize(time) != IDA_SUCCESS ||
-                                IDASetId(session.ida_mem, session.id) != IDA_SUCCESS) {
-                                throw std::runtime_error(
-                                    "DAE Hill exhaustion root reinitialization failed");
-                            }
-                            const double icTargetLocal = (time - idaTimeOffset) + icDelta;
-                            if (IDACalcIC(session.ida_mem, IDA_YA_YDP_INIT, icTargetLocal) !=
-                                    IDA_SUCCESS ||
-                                IDAGetConsistentIC(session.ida_mem, session.y,
-                                                   session.ydot) != IDA_SUCCESS) {
-                                throw std::runtime_error(
-                                    "DAE Hill exhaustion root left inconsistent algebraic state");
-                            }
+                            reinitIdaAt(time, "DAE Hill exhaustion root");
                             lastHillExhaustionReinitTime = time;
+                            didReinit = true;
+                        }
+                    }
+                    if (!didReinit && time < opts.tEnd) {
+                        bool needZeroPlateauReinit = unmutedAtRoot;
+                        if (!needZeroPlateauReinit) {
+                            std::vector<double> rootsAtT(idaTotalRootCount, 1.0);
+                            cvodeEventRoots(time, NV_DATA_S(session.y), rootsAtT.data());
+                            for (std::size_t r = 0; r < idaTotalRootCount; ++r) {
+                                if (rootsAtT[r] == 0.0) {
+                                    needZeroPlateauReinit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (needZeroPlateauReinit) {
+                            reinitIdaAt(time, "DAE zero-root plateau");
                             didReinit = true;
                         }
                     }
@@ -13502,6 +13740,9 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
                 if (flag != IDA_SUCCESS && flag != IDA_TSTOP_RETURN) {
                     throw std::runtime_error("IDA DAE integration failed with flag " +
                                              std::to_string(flag));
+                }
+                if (unmuteIdaClockSurfacesIfDue(time, true) && time < outputTime - closeTol) {
+                    continue;
                 }
                 std::vector<double> dueState(nSpecies_);
                 for (std::size_t i = 0; i < nSpecies_; ++i) {
@@ -13626,13 +13867,21 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         }
         result.concentrations.push_back(state);
         recordHistoryPoint(outputTime, state);
-        if (stopIfExpr && stopConditionMet(*stopIfExpr, outputTime, state)) break;
+        if (stopIfExpr && stopConditionMet(*stopIfExpr, outputTime, state)) {
+            result.stoppedByCondition = true;
+            result.truncationReason = "stop_if";
+            break;
+        }
         if (outputTime > opts.tStart && opts.steadyState) {
             std::vector<double> physicalYdot(nSpecies_);
             for (std::size_t i = 0; i < nSpecies_; ++i) {
                 physicalYdot[i] = NV_Ith_S(session.ydot, i) * cvodeStateScale_[i];
             }
-            if (steadyStateReached(opts, outputTime, state, &physicalYdot)) break;
+            if (steadyStateReached(opts, outputTime, state, &physicalYdot)) {
+                result.stoppedByCondition = true;
+                result.truncationReason = "steady_state";
+                break;
+            }
         }
     }
     result.observables.resize(result.timePoints.size());
@@ -13642,6 +13891,7 @@ OdeResult OdeIntegrator::integrateIda(const OdeOptions& opts, bool forceDense) {
         updateFunctions(result.observables[step], result.timePoints[step], result.functions[step],
                         &result.concentrations[step]);
     }
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
     return result;
 #endif
 }
@@ -14140,6 +14390,9 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     std::size_t stagnantProgressWindows = 0;
     double lastProgressCheckTau = tau;
     bool stoppedEarly = false;
+    bool hitMaxSteps = false;
+    bool hitMaxFiringEvents = false;
+    bool hitStopIf = stopAtInitial;
 
     // Express output samples in the local [0, horizon] coordinate so neither
     // sample ordering nor deadline comparison is inflated by a large clock origin.
@@ -14428,19 +14681,27 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     // Initial-state checks use the rounded molecule-count state and run before
     // any RNG draws. The initial row was scheduled above when explicit times
     // omitted t_start.
-    stoppedEarly = stopAtInitial ||
-        (opts.maxSimStepsSpecified && opts.maxSimSteps == 0);
+    if (stopAtInitial) {
+        stoppedEarly = true;
+    } else if (opts.maxSimStepsSpecified && opts.maxSimSteps == 0) {
+        stoppedEarly = true;
+        hitMaxSteps = true;
+    }
 
     // Main SSA loop in local elapsed time tau in [0, horizon]
     while (tau <= horizon && !stoppedEarly) {
         // Record scheduled output points as events advance the trajectory.
         if (tau > 0.0 && (opts.outputStepInterval == 0 || explicitTimes)) {
-            appendScheduledThrough(tau);
+            if (appendScheduledThrough(tau)) {
+                hitStopIf = true;
+                break;
+            }
         }
 
-        // Check if we've passed the end time
+        // Check if we've passed the end time or reached the event/step cap
         if (opts.maxSimSteps > 0 && ssaStepCount >= opts.maxSimSteps) {
             stoppedEarly = true;
+            hitMaxSteps = true;
             break;
         }
         double nextPendingCompletionLocal = std::numeric_limits<double>::infinity();
@@ -14524,6 +14785,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             const double prevTau = tau;
             if (opts.outputStepInterval == 0 || explicitTimes) {
                 if (appendScheduledBefore(clampedWakeupLocal)) {
+                    hitStopIf = true;
                     if (session && totalPropensity > 0.0) {
                         session->ssaRemainingHazard = std::max(
                             0.0, session->ssaRemainingHazard -
@@ -14615,10 +14877,14 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             }
             syncTriggerHeldForAdvance(tNow);
             if (opts.outputStepInterval == 0 || explicitTimes) {
-                if (appendScheduledThrough(tau)) break;
+                if (appendScheduledThrough(tau)) {
+                    hitStopIf = true;
+                    break;
+                }
             }
             if (stopIfExpr.has_value() && stopConditionMet(*stopIfExpr, tNow, y)) {
                 stoppedEarly = true;
+                hitStopIf = true;
             }
             continue;
         }
@@ -14627,6 +14893,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             const double prevTau = tau;
             if (opts.outputStepInterval == 0 || explicitTimes) {
                 if (appendScheduledBefore(horizon)) {
+                    hitStopIf = true;
                     if (session && totalPropensity > 0.0) {
                         session->ssaRemainingHazard = std::max(
                             0.0, session->ssaRemainingHazard -
@@ -14659,6 +14926,7 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             // Scheduled samples before the event see the pre-event state.
             const double prevTau = tau;
             if (appendScheduledBefore(eventLocal)) {
+                hitStopIf = true;
                 if (session && totalPropensity > 0.0) {
                     session->ssaRemainingHazard = std::max(
                         0.0, session->ssaRemainingHazard -
@@ -14792,6 +15060,14 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
             }
         }
 
+        if (opts.recordFirings) {
+            const std::string rxnLabel = selectedRxn < network_.reactions.size()
+                ? network_.reactions.all()[selectedRxn].getLabel()
+                : std::string();
+            result.firingLog.push_back(OdeResult::FiringLogEntry{
+                tNow, selectedRxn, rxnLabel});
+        }
+
         if (!nativeEvents_.empty()) {
             pruneNonPersistentEvents(tNow, y, false, continuousRatesPtr,
                                      continuousSpeciesPtr);
@@ -14820,7 +15096,10 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         if (opts.outputStepInterval == 0 || explicitTimes) {
             // Include an explicit sample that coincides with the event using
             // the post-event state.
-            if (appendScheduledThrough(tau)) break;
+            if (appendScheduledThrough(tau)) {
+                hitStopIf = true;
+                break;
+            }
         }
 
         // output_step_interval: record output every N internal SSA steps
@@ -14850,6 +15129,13 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         if (stopIfExpr.has_value() &&
             stopConditionMet(*stopIfExpr, tNow, y)) {
             stoppedEarly = true;
+            hitStopIf = true;
+            break;
+        }
+        if (opts.recordFirings && opts.maxFiringEvents > 0 &&
+            result.firingLog.size() >= opts.maxFiringEvents) {
+            stoppedEarly = true;
+            hitMaxFiringEvents = true;
             break;
         }
     }
@@ -14860,7 +15146,9 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
     } else {
         if (!stoppedEarly) {
             tau = horizon;
-            appendScheduledThrough(tau);
+            if (appendScheduledThrough(tau)) {
+                hitStopIf = true;
+            }
         } else {
             appendEventState();
         }
@@ -14883,6 +15171,17 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
         }
     }
     result.eventCount = ssaStepCount;
+    result.lastValidTime = result.timePoints.empty() ? opts.tStart : result.timePoints.back();
+    if (hitMaxFiringEvents) {
+        result.truncated = true;
+        result.truncationReason = "maxFiringEvents";
+    } else if (hitMaxSteps) {
+        result.truncated = true;
+        result.truncationReason = opts.maxEventsSpecified ? "maxEvents" : "maxSimSteps";
+    } else if (hitStopIf) {
+        result.stoppedByCondition = true;
+        result.truncationReason = "stop_if";
+    }
 
     return result;
 }

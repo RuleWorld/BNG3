@@ -1,5 +1,8 @@
 cpp/actions/ActionDispatch.cpp
 cpp/actions/ActionDispatch.hpp
+# Extracted from ActionDispatch.cpp for shared in-memory action execution.
+cpp/actions/InMemoryActionExecutor.cpp
+cpp/actions/InMemoryActionExecutor.hpp
 cpp/engine/BngsimAdapter.cpp
 # Shared semantic refusal boundary reads source AST metadata for native backends.
 cpp/engine/DelayedSemanticsGuard.hpp
@@ -27,6 +30,7 @@ cpp/io/MexWriter.hpp
 cpp/io/NetReader.hpp
 cpp/io/NetWriter.cpp
 cpp/io/NetWriter.hpp
+cpp/io/OmexManifestWriter.hpp
 cpp/io/PythonExportWriter.cpp
 cpp/io/PythonExportWriter.hpp
 cpp/io/RulevizOperationWriter.hpp
@@ -34,8 +38,11 @@ cpp/io/RulevizPatternWriter.hpp
 cpp/io/SbmlMultiWriter.hpp
 cpp/io/SbmlWriter.cpp
 cpp/io/SbmlWriter.hpp
+cpp/io/SedmlWriter.hpp
 cpp/io/SscWriter.hpp
 cpp/io/XmlWriter.hpp
+cpp/io/XppOdeWriter.cpp
+cpp/io/XppOdeWriter.hpp
 cpp/nfsim/NFinput/compartment_size_expression.hh
 cpp/nfsim/NFinput/NFinput.cpp
 cpp/nfsim/NFinput/NFinput_fromAst.cpp

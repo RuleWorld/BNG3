@@ -34,7 +34,7 @@ COMMON_FLAGS=(
 
 if [[ "${SKIP_NATIVE:-0}" != "1" ]]; then
   echo "=== [B0] Native hosted smoke ==="
-  cmake -S "${ROOT_DIR}" -B "${OUT_DIR}/native" "${COMMON_FLAGS[@]}" "${EXTRA_ARGS[@]}"
+  cmake -S "${ROOT_DIR}" -B "${OUT_DIR}/native" "${COMMON_FLAGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   cmake --build "${OUT_DIR}/native" --target bng3_host_smoke_native
   "${OUT_DIR}/native/cpp/host/bng3_host_smoke_native"
 fi
@@ -42,7 +42,7 @@ fi
 if [[ "${SKIP_WASM:-0}" != "1" ]]; then
   echo "=== [B0] Emscripten WASM hosted smoke ==="
   emcc --version | head -n 2
-  emcmake cmake -S "${ROOT_DIR}" -B "${OUT_DIR}/wasm" "${COMMON_FLAGS[@]}" "${EXTRA_ARGS[@]}"
+  emcmake cmake -S "${ROOT_DIR}" -B "${OUT_DIR}/wasm" "${COMMON_FLAGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   cmake --build "${OUT_DIR}/wasm" --target bng3_host_wasm
   node "${ROOT_DIR}/scripts/wasm/smoke_node.mjs" \
     "${OUT_DIR}/wasm/cpp/host/bng3_host_wasm.mjs" \

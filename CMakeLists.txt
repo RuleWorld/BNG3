@@ -2,6 +2,21 @@ cmake_minimum_required(VERSION 3.14)
 project(BioNetGen VERSION 3.0.0 LANGUAGES C CXX)
 set(BNG3_VERSION_STRING "3.0.0a1")
 
+find_package(Git QUIET)
+set(BNG3_GIT_COMMIT "unknown")
+if(GIT_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE _bng3_git_commit
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(_bng3_git_commit)
+        set(BNG3_GIT_COMMIT "${_bng3_git_commit}")
+    endif()
+endif()
+
 option(BNG3_BUILD_HOSTED "Build hosted finite profile (native and Emscripten/WASM)" OFF)
 
 if(EMSCRIPTEN)
@@ -226,4 +241,7 @@ if(BUILD_TESTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/CMakeLists.txt)
     add_subdirectory(tests/cpp)
     add_subdirectory(tests/energy)
     add_subdirectory(tests/architecture_contracts)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/host/CMakeLists.txt)
+        add_subdirectory(tests/host)
+    endif()
 endif()

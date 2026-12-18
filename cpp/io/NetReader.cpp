@@ -524,13 +524,29 @@ ast::Expression parseNetParameterExpression(const std::string& exprText) {
 } // anonymous namespace
 
 NetReader::ParseResult NetReader::parse(const std::filesystem::path& filepath) {
+#ifdef BNG3_HOSTED_PROFILE
+    (void)filepath;
     ParseResult result;
-
+    result.error = "HOST_FS_UNSUPPORTED: NetReader::parse(path) is disabled in hosted profile; use parseString()";
+    return result;
+#else
     std::ifstream infile(filepath);
     if (!infile) {
+        ParseResult result;
         result.error = "Failed to open file: " + filepath.string();
         return result;
     }
+    return parse(infile);
+#endif
+}
+
+NetReader::ParseResult NetReader::parseString(const std::string& text) {
+    std::istringstream iss(text);
+    return parse(iss);
+}
+
+NetReader::ParseResult NetReader::parse(std::istream& infile) {
+    ParseResult result;
 
     std::string line;
     std::string currentSection;

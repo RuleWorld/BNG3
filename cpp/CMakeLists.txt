@@ -92,11 +92,27 @@ add_library(bng_compile STATIC
 target_link_libraries(bng_compile PUBLIC bng_ast PRIVATE bng_parser)
 
 # =============================================================================
+# bng_tinyxml (standalone TinyXML library with STL support, zero NFsim deps)
+# =============================================================================
+file(GLOB BNG_TINYXML_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/nfsim/NFinput/TinyXML/*.cpp"
+)
+add_library(bng_tinyxml STATIC ${BNG_TINYXML_SOURCES})
+target_include_directories(bng_tinyxml PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/nfsim/NFinput/TinyXML
+)
+target_compile_definitions(bng_tinyxml PUBLIC TIXML_USE_STL)
+
+if(BNG3_BUILD_HOSTED OR BUILD_TESTS)
+    include(${CMAKE_SOURCE_DIR}/cmake/HostedProfile.cmake)
+endif()
+
+add_subdirectory(atomizer)
+
+# =============================================================================
 # bng_hosted_core (bounded, single-threaded finite profile: CVODE/SSA only)
 # =============================================================================
 if(BNG3_BUILD_HOSTED)
-    include(${CMAKE_SOURCE_DIR}/cmake/HostedProfile.cmake)
-
     add_library(bng_hosted_core STATIC
         engine/NetworkGenerator.cpp
         engine/NetworkRulePlan.cpp
@@ -104,7 +120,17 @@ if(BNG3_BUILD_HOSTED)
         engine/ObservableProjection.cpp
         engine/EventClock.cpp
         engine/OdeIntegrator.cpp
+        engine/PlaSimulator.cpp
+        engine/PsaSimulator.cpp
         io/NetWriter.cpp
+        io/NetReader.cpp
+        io/BnglWriter.cpp
+        io/ContactMapWriter.cpp
+        io/RegulatoryGraphWriter.cpp
+        io/RuleInfluenceGraphWriter.cpp
+        io/ReactionNetworkGraphWriter.cpp
+        io/ProcessGraphWriter.cpp
+        actions/InMemoryActionExecutor.cpp
     )
     target_include_directories(bng_hosted_core PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -130,8 +156,150 @@ if(BNG3_BUILD_HOSTED)
         sundials_sunmatrixdense_static
     )
     bng3_apply_hosted_compile_flags(bng_hosted_core)
+    bng3_apply_hosted_wasm_size_flags(bng_hosted_core)
 
+    set(NFSIM_HOSTED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/nfsim)
+    file(GLOB NFSIM_HOSTED_CORE_SRC "${NFSIM_HOSTED_DIR}/NFcore/*.cpp")
+    list(FILTER NFSIM_HOSTED_CORE_SRC EXCLUDE REGEX ".*/profile\\.cpp$")
+    file(GLOB NFSIM_HOSTED_CORE_MOLLISTS "${NFSIM_HOSTED_DIR}/NFcore/moleculeLists/*.cpp")
+    file(GLOB NFSIM_HOSTED_CORE_RXNSEL "${NFSIM_HOSTED_DIR}/NFcore/reactionSelector/*.cpp")
+    file(GLOB NFSIM_HOSTED_INPUT_SRC "${NFSIM_HOSTED_DIR}/NFinput/*.cpp")
+    list(FILTER NFSIM_HOSTED_INPUT_SRC EXCLUDE REGEX ".*/NFinput_fromModel\\.cpp$")
+    file(GLOB NFSIM_HOSTED_INPUT_XML "${NFSIM_HOSTED_DIR}/NFinput/TinyXML/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_SRC "${NFSIM_HOSTED_DIR}/NFreactions/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_TRANS "${NFSIM_HOSTED_DIR}/NFreactions/transformations/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_RXN "${NFSIM_HOSTED_DIR}/NFreactions/reactions/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_RLISTS "${NFSIM_HOSTED_DIR}/NFreactions/reactantLists/*.cpp")
+    file(GLOB NFSIM_HOSTED_RXN_MAPS "${NFSIM_HOSTED_DIR}/NFreactions/mappings/*.cpp")
+    file(GLOB NFSIM_HOSTED_FUNC_SRC "${NFSIM_HOSTED_DIR}/NFfunction/*.cpp")
+    file(GLOB NFSIM_HOSTED_OUTPUT_SRC "${NFSIM_HOSTED_DIR}/NFoutput/*.cpp")
+    file(GLOB NFSIM_HOSTED_SCHED_SRC "${NFSIM_HOSTED_DIR}/NFscheduler/*.cpp")
+    file(GLOB NFSIM_HOSTED_UTIL_SRC "${NFSIM_HOSTED_DIR}/NFutil/*.cpp")
+    file(GLOB NFSIM_HOSTED_UTIL_MTRAND "${NFSIM_HOSTED_DIR}/NFutil/MTrand/*.cpp")
+
+    set(NFSIM_HOSTED_LIB_SOURCES
+        ${NFSIM_HOSTED_CORE_SRC}
+        ${NFSIM_HOSTED_DIR}/NFcore/profile.cpp
+        ${NFSIM_HOSTED_CORE_MOLLISTS}
+        ${NFSIM_HOSTED_CORE_RXNSEL}
+        ${NFSIM_HOSTED_INPUT_SRC}
+        ${NFSIM_HOSTED_INPUT_XML}
+        ${NFSIM_HOSTED_RXN_SRC}
+        ${NFSIM_HOSTED_RXN_TRANS}
+        ${NFSIM_HOSTED_RXN_RXN}
+        ${NFSIM_HOSTED_RXN_RLISTS}
+        ${NFSIM_HOSTED_RXN_MAPS}
+        ${NFSIM_HOSTED_FUNC_SRC}
+        ${NFSIM_HOSTED_OUTPUT_SRC}
+        ${NFSIM_HOSTED_SCHED_SRC}
+        ${NFSIM_HOSTED_UTIL_SRC}
+        ${NFSIM_HOSTED_UTIL_MTRAND}
+    )
+    list(FILTER NFSIM_HOSTED_LIB_SOURCES EXCLUDE REGEX ".*/NFsim\\.cpp$")
+
+    add_library(nfsim_hosted_core STATIC ${NFSIM_HOSTED_LIB_SOURCES})
+    target_include_directories(nfsim_hosted_core PUBLIC
+        ${NFSIM_HOSTED_DIR}
+        ${NFSIM_HOSTED_DIR}/NFcore
+        ${NFSIM_HOSTED_DIR}/NFcore/moleculeLists
+        ${NFSIM_HOSTED_DIR}/NFcore/reactionSelector
+        ${NFSIM_HOSTED_DIR}/NFinput
+        ${NFSIM_HOSTED_DIR}/NFinput/TinyXML
+        ${NFSIM_HOSTED_DIR}/NFreactions
+        ${NFSIM_HOSTED_DIR}/NFreactions/transformations
+        ${NFSIM_HOSTED_DIR}/NFreactions/reactions
+        ${NFSIM_HOSTED_DIR}/NFreactions/reactantLists
+        ${NFSIM_HOSTED_DIR}/NFreactions/mappings
+        ${NFSIM_HOSTED_DIR}/NFfunction
+        ${NFSIM_HOSTED_DIR}/NFoutput
+        ${NFSIM_HOSTED_DIR}/NFscheduler
+        ${NFSIM_HOSTED_DIR}/NFutil
+        ${NFSIM_HOSTED_DIR}/NFutil/MTrand
+        $<TARGET_PROPERTY:nauty,INTERFACE_INCLUDE_DIRECTORIES>
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/ast
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/parser
+        ${CMAKE_CURRENT_SOURCE_DIR}/parser/generated
+    )
+    target_compile_definitions(nfsim_hosted_core PUBLIC TIXML_USE_STL)
+    target_link_libraries(nfsim_hosted_core PUBLIC bng_parser bng_compile nauty)
+    if(MSVC)
+        target_compile_options(nfsim_hosted_core PRIVATE /bigobj)
+    else()
+        target_compile_options(nfsim_hosted_core PRIVATE -Wno-deprecated-declarations)
+    endif()
+    bng3_apply_hosted_compile_flags(nfsim_hosted_core)
+    bng3_apply_hosted_wasm_size_flags(nfsim_hosted_core)
+
+    # =========================================================================
+    # bng_interchange_hosted_core (SBML/SED-ML/OMEX/XPP interchange + analyzers)
+    # =========================================================================
+    add_library(bng_interchange_hosted_core STATIC
+        io/SbmlReader.cpp
+        io/SbmlUnitWriter.cpp
+        io/ResolvedExpressionMathML.cpp
+        io/EnergyExportGuard.cpp
+        io/SbmlWriter.cpp
+        io/SbmlMultiWriter.cpp
+        io/SedmlWriter.cpp
+        io/OmexManifestWriter.cpp
+        io/XppOdeWriter.cpp
+        analysis/DenseLinAlg.cpp
+        analysis/CrntAnalyzer.cpp
+        analysis/FimAnalyzer.cpp
+        analysis/FluxAnalyzer.cpp
+        analysis/BifurcationAnalyzer.cpp
+        analysis/NetworkMetrics.cpp
+        analysis/LnaAnalyzer.cpp
+        analysis/NcaAnalyzer.cpp
+        analysis/ParameterEstimation.cpp
+    )
+    target_include_directories(bng_interchange_hosted_core PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(bng_interchange_hosted_core PUBLIC
+        bng_hosted_core
+        bng_tinyxml
+        bng_atomizer
+    )
+    bng3_apply_hosted_compile_flags(bng_interchange_hosted_core)
+    bng3_apply_hosted_wasm_size_flags(bng_interchange_hosted_core)
+
+    if(EMSCRIPTEN)
+        foreach(_hosted_dep IN ITEMS
+            nauty
+            bng_units
+            bng_core
+            bng_ast
+            bng_parser
+            bng_compile
+            bng_tinyxml
+            antlr4_static
+            sundials_cvode_static
+            sundials_nvecserial_static
+            sundials_sunnonlinsolfixedpoint_static
+            sundials_sunlinsoldense_static
+            sundials_sunlinsolspgmr_static
+            sundials_sunmatrixdense_static
+        )
+            if(TARGET ${_hosted_dep})
+                bng3_apply_hosted_wasm_size_flags(${_hosted_dep})
+            endif()
+        endforeach()
+    endif()
+endif()
+
+if(BNG3_BUILD_HOSTED OR BUILD_TESTS)
+    include(${CMAKE_SOURCE_DIR}/cmake/HostedProfile.cmake)
     add_subdirectory(host)
+    if(BNG3_BUILD_HOSTED AND EMSCRIPTEN)
+        foreach(_host_lib IN ITEMS bng3_host_smoke_lib bng3_finite_lib bng3_nf_lib)
+            if(TARGET ${_host_lib})
+                bng3_apply_hosted_wasm_size_flags(${_host_lib})
+            endif()
+        endforeach()
+    endif()
 endif()
 
 if(NOT BNG3_HOSTED_ONLY)
@@ -175,7 +343,11 @@ add_library(bng_engine STATIC
     io/LatexWriter.cpp
     io/MdlWriter.cpp
     io/SscWriter.cpp
+    io/SedmlWriter.cpp
+    io/OmexManifestWriter.cpp
+    io/XppOdeWriter.cpp
     actions/ActionDispatch.cpp
+    actions/InMemoryActionExecutor.cpp
     console/Console.cpp
     cli/BatchRunner.cpp
 )
@@ -213,6 +385,8 @@ target_link_libraries(bng_engine PUBLIC
     bng_ast
     bng_compile
     bng_core
+    bng_tinyxml
+    bng_atomizer
     antlr4_static
     sundials_cvode_static
     sundials_ida_static
@@ -329,7 +503,6 @@ set(NFSIM_LIB_SOURCES
     ${NFSIM_CORE_MOLLISTS}
     ${NFSIM_CORE_RXNSEL}
     ${NFSIM_INPUT_SRC}
-    ${NFSIM_INPUT_XML}
     ${NFSIM_RXN_SRC}
     ${NFSIM_RXN_TRANS}
     ${NFSIM_RXN_RXN}
@@ -374,7 +547,7 @@ target_include_directories(nfsim_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/parser/generated
 )
 target_compile_definitions(nfsim_core PUBLIC TIXML_USE_STL)
-target_link_libraries(nfsim_core PUBLIC bng_parser bng_compile nauty)
+target_link_libraries(nfsim_core PUBLIC bng_parser bng_compile nauty bng_tinyxml)
 if(MSVC)
     target_compile_options(nfsim_core PRIVATE /bigobj)
 else()
@@ -445,8 +618,35 @@ target_link_libraries(bng_nfnext PUBLIC Threads::Threads bng_compile)
 target_include_directories(bng_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/nfnext/include)
 target_link_libraries(bng_engine PUBLIC bng_nfnext)
 
+# =============================================================================
+# bng_analysis (CRNT, FIM, Flux, Bifurcation, Network Metrics, LNA, NCA, PE/UQ)
+# =============================================================================
+add_library(bng_analysis STATIC
+    analysis/DenseLinAlg.cpp
+    analysis/CrntAnalyzer.cpp
+    analysis/FimAnalyzer.cpp
+    analysis/FluxAnalyzer.cpp
+    analysis/BifurcationAnalyzer.cpp
+    analysis/NetworkMetrics.cpp
+    analysis/LnaAnalyzer.cpp
+    analysis/NcaAnalyzer.cpp
+    analysis/ParameterEstimation.cpp
+)
+target_include_directories(bng_analysis PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(bng_analysis PUBLIC
+    bng_engine
+    bng_compile
+    bng_ast
+    bng_core
+    bng_parser
+    bng_tinyxml
+)
+
 add_library(bionetgen_core INTERFACE)
 target_link_libraries(bionetgen_core INTERFACE
+    bng_analysis
     bng_engine
     bng_parser
     bng_ast
@@ -514,8 +714,9 @@ if(BUILD_PYTHON_BINDINGS)
         bindings/bind_viz.cpp
         bindings/bind_jax_ssa.cpp
         bindings/bind_graph_identity.cpp
+        bindings/bind_atomizer.cpp
     )
-    target_link_libraries(_bionetgen_cpp PRIVATE bionetgen_core)
+    target_link_libraries(_bionetgen_cpp PRIVATE bionetgen_core bng_atomizer)
     # The extension links the C++ runtime dynamically, unlike the CLI
     # executables (see CMAKE_EXE_LINKER_FLAGS in the top-level CMakeLists).
     # Embedding a second copy of libstdc++ inside the module corrupts the

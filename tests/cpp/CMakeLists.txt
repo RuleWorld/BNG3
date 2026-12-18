@@ -612,3 +612,34 @@ target_include_directories(test_math_audit_round5 PRIVATE
 target_link_libraries(test_math_audit_round5 PRIVATE
     Catch2::Catch2WithMain Catch2::Catch2 bionetgen_core)
 catch_discover_tests(test_math_audit_round5)
+
+add_executable(test_in_memory_action_executor test_in_memory_action_executor.cpp)
+target_include_directories(test_in_memory_action_executor PRIVATE
+    ${CMAKE_SOURCE_DIR}/cpp
+    ${CMAKE_SOURCE_DIR}/cpp/parser
+    ${CMAKE_SOURCE_DIR}/cpp/parser/generated
+    ${antlr4_runtime_SOURCE_DIR}/runtime/Cpp/runtime/src
+)
+target_link_libraries(test_in_memory_action_executor PRIVATE
+    Catch2::Catch2WithMain Catch2::Catch2 bionetgen_core antlr4_static)
+catch_discover_tests(test_in_memory_action_executor)
+
+# test_analysis_interchange — PR-B4 interchange writers/readers & scientific analyzers
+add_executable(test_analysis_interchange test_analysis_interchange.cpp)
+target_include_directories(test_analysis_interchange PRIVATE
+    ${CMAKE_SOURCE_DIR}/cpp
+    ${CMAKE_SOURCE_DIR}/cpp/nfsim/NFinput/TinyXML
+)
+target_link_libraries(test_analysis_interchange PRIVATE
+    Catch2::Catch2WithMain Catch2::Catch2 bng_analysis bng_engine bng_ast bng_parser bng_compile bng_tinyxml)
+catch_discover_tests(test_analysis_interchange)
+
+# test_atomizer_stage1 — Pure-C++20 SBML Stage 1 IR / comp flattener / archive tests
+add_executable(test_atomizer_stage1 test_atomizer_stage1.cpp)
+target_include_directories(test_atomizer_stage1 PRIVATE
+    ${CMAKE_SOURCE_DIR}/cpp
+)
+target_link_libraries(test_atomizer_stage1 PRIVATE
+    Catch2::Catch2WithMain Catch2::Catch2 bng_atomizer)
+add_test(NAME atomizer_stage1 COMMAND test_atomizer_stage1)
+catch_discover_tests(test_atomizer_stage1)
