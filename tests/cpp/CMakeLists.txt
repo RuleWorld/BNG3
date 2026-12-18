@@ -612,3 +612,11 @@ target_include_directories(test_math_audit_round5 PRIVATE
 target_link_libraries(test_math_audit_round5 PRIVATE
     Catch2::Catch2WithMain Catch2::Catch2 bionetgen_core)
 catch_discover_tests(test_math_audit_round5)
+
+add_executable(test_delay_support test_delay_support.cpp)
+target_include_directories(test_delay_support PRIVATE
+    ${CMAKE_SOURCE_DIR}/cpp
+)
+target_link_libraries(test_delay_support PRIVATE
+    Catch2::Catch2WithMain Catch2::Catch2)
+catch_discover_tests(test_delay_support)

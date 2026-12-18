@@ -235,6 +235,11 @@ void GlobalFunction::prepareForSimulation(System *s)
 		if (this->fileFunc && !this->ctrName.empty()) {
 			p->DefineConst(this->ctrName, 0.0);
 		}
+		if (s->hasExpressionDelays()) {
+			for (std::size_t di = 0; di < s->getNumDelaySlots(); ++di) {
+				p->DefineVar(s->getDelaySlotName(di), s->getDelaySlotValuePtr(di));
+			}
+		}
 		p->SetExpr(normalizeZeroArgumentCalls(this->funcExpression, zeroArgumentCalls));
 
 	}
