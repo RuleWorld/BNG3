@@ -105,12 +105,16 @@ target_include_directories(bng_tinyxml PUBLIC
 )
 target_compile_definitions(bng_tinyxml PUBLIC TIXML_USE_STL)
 
+if(BNG3_BUILD_HOSTED OR BUILD_TESTS)
+    include(${CMAKE_SOURCE_DIR}/cmake/HostedProfile.cmake)
+endif()
+
+add_subdirectory(atomizer)
+
 # =============================================================================
 # bng_hosted_core (bounded, single-threaded finite profile: CVODE/SSA only)
 # =============================================================================
 if(BNG3_BUILD_HOSTED)
-    include(${CMAKE_SOURCE_DIR}/cmake/HostedProfile.cmake)
-
     add_library(bng_hosted_core STATIC
         engine/NetworkGenerator.cpp
     engine/RuleBlocker.cpp
@@ -155,6 +159,7 @@ if(BNG3_BUILD_HOSTED)
         sundials_sunmatrixdense_static
     )
     bng3_apply_hosted_compile_flags(bng_hosted_core)
+    bng3_apply_hosted_wasm_size_flags(bng_hosted_core)
 
     set(NFSIM_HOSTED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/nfsim)
     file(GLOB NFSIM_HOSTED_CORE_SRC "${NFSIM_HOSTED_DIR}/NFcore/*.cpp")
@@ -228,6 +233,7 @@ if(BNG3_BUILD_HOSTED)
         target_compile_options(nfsim_hosted_core PRIVATE -Wno-deprecated-declarations)
     endif()
     bng3_apply_hosted_compile_flags(nfsim_hosted_core)
+    bng3_apply_hosted_wasm_size_flags(nfsim_hosted_core)
 
     # =========================================================================
     # bng_interchange_hosted_core (SBML/SED-ML/OMEX/XPP interchange + analyzers)
@@ -261,13 +267,45 @@ if(BNG3_BUILD_HOSTED)
     target_link_libraries(bng_interchange_hosted_core PUBLIC
         bng_hosted_core
         bng_tinyxml
+        bng_atomizer
     )
     bng3_apply_hosted_compile_flags(bng_interchange_hosted_core)
+    bng3_apply_hosted_wasm_size_flags(bng_interchange_hosted_core)
+
+    if(EMSCRIPTEN)
+        foreach(_hosted_dep IN ITEMS
+            nauty
+            bng_units
+            bng_core
+            bng_ast
+            bng_parser
+            bng_compile
+            bng_tinyxml
+            antlr4_static
+            sundials_cvode_static
+            sundials_nvecserial_static
+            sundials_sunnonlinsolfixedpoint_static
+            sundials_sunlinsoldense_static
+            sundials_sunlinsolspgmr_static
+            sundials_sunmatrixdense_static
+        )
+            if(TARGET ${_hosted_dep})
+                bng3_apply_hosted_wasm_size_flags(${_hosted_dep})
+            endif()
+        endforeach()
+    endif()
 endif()
 
 if(BNG3_BUILD_HOSTED OR BUILD_TESTS)
     include(${CMAKE_SOURCE_DIR}/cmake/HostedProfile.cmake)
     add_subdirectory(host)
+    if(BNG3_BUILD_HOSTED AND EMSCRIPTEN)
+        foreach(_host_lib IN ITEMS bng3_host_smoke_lib bng3_finite_lib bng3_nf_lib)
+            if(TARGET ${_host_lib})
+                bng3_apply_hosted_wasm_size_flags(${_host_lib})
+            endif()
+        endforeach()
+    endif()
 endif()
 
 if(NOT BNG3_HOSTED_ONLY)
@@ -355,6 +393,7 @@ target_link_libraries(bng_engine PUBLIC
     bng_compile
     bng_core
     bng_tinyxml
+    bng_atomizer
     antlr4_static
     sundials_cvode_static
     sundials_ida_static
@@ -686,8 +725,9 @@ if(BUILD_PYTHON_BINDINGS)
         bindings/bind_jax_ssa.cpp
         bindings/bind_graph_identity.cpp
         bindings/bind_analysis.cpp
+        bindings/bind_atomizer.cpp
     )
-    target_link_libraries(_bionetgen_cpp PRIVATE bionetgen_core)
+    target_link_libraries(_bionetgen_cpp PRIVATE bionetgen_core bng_atomizer)
     # The extension links the C++ runtime dynamically, unlike the CLI
     # executables (see CMAKE_EXE_LINKER_FLAGS in the top-level CMakeLists).
     # Embedding a second copy of libstdc++ inside the module corrupts the

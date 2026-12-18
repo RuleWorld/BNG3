@@ -11830,6 +11830,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
     constexpr double kZeroRootProbeTime = 1e-30;
     for (std::size_t step = 0; step < times.size(); ++step) {
         const double tOut = times[step];
+        bool hasPreStrictEventOutputState = false;
+        std::vector<double> preStrictEventOutputState;
 
         if (tOut > t) {
             long int maxSteps = initialMaxSteps;
@@ -12349,8 +12351,54 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
                         // The trigger just became true, so the events that
                         // execute at this instant run now.  A delayed event
                         // waits in the queue until its delay has elapsed.
+                        // If a strict inequality (< or >) crosses its zero
+                        // surface right at the requested output time tOut, the
+                        // strict trigger is still false at t = tOut and fires
+                        // at t = tOut+ (SBML L3V2 Core §4.12.2), so preserve
+                        // the pre-event state for the tOut output sample while
+                        // advancing the solver from the post-event state.
+                        bool capturePreStrictOutput = false;
+                        if (t >= tOut - closeTol && !pendingEvents_.empty()) {
+                            const double dueTol =
+                                1e-12 * std::max(1.0, std::abs(t));
+                            bool sawDue = false;
+                            bool allDueStrictAtRoot = true;
+                            for (const auto& pending : pendingEvents_) {
+                                if (pending.executionTime > t + dueTol) continue;
+                                sawDue = true;
+                                if (std::abs(triggerRoseAt_[pending.event] - t) > closeTol) {
+                                    allDueStrictAtRoot = false;
+                                    break;
+                                }
+                                bool hasStrictAtRoot = false;
+                                for (const auto* conjunct :
+                                     triggerConjuncts(nativeEvents_[pending.event].trigger)) {
+                                    if (conjunct->name() == "<" || conjunct->name() == ">") {
+                                        const double val = eventRootValue(
+                                            *conjunct, t, state.data());
+                                        const double tol = conjunctRootTol(
+                                            *conjunct, t, state.data(), derivatives);
+                                        if (std::abs(val) <= tol) {
+                                            hasStrictAtRoot = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!hasStrictAtRoot) {
+                                    allDueStrictAtRoot = false;
+                                    break;
+                                }
+                            }
+                            capturePreStrictOutput = sawDue && allDueStrictAtRoot;
+                        }
+                        const std::vector<double> preEventState =
+                            capturePreStrictOutput ? state : std::vector<double>{};
                         if (applyDueEvents(t, state, &derivatives,
                                            &continuousSpecies_)) {
+                            if (capturePreStrictOutput && !hasPreStrictEventOutputState) {
+                                preStrictEventOutputState = preEventState;
+                                hasPreStrictEventOutputState = true;
+                            }
                             if (!pendingEvents_.empty() && t < opts.tEnd) {
                                 std::vector<double> rightLimitRates(nSpecies_);
                                 derivs(t, state.data(), rightLimitRates.data());
@@ -12588,6 +12636,8 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
         std::vector<double> conc(nSpecies_);
         if (step == 0 && tOut == opts.tStart) {
             conc = tStartOutputState;
+        } else if (hasPreStrictEventOutputState) {
+            conc = preStrictEventOutputState;
         } else {
             for (std::size_t i = 0; i < nSpecies_; ++i) {
                 conc[i] = NV_Ith_S(y, i) * cvodeStateScale_[i];

@@ -144,21 +144,118 @@ TEST_CASE("bng3_interchange bngl_to_export covers all 7 formats and round-trips 
     }
 }
 
-TEST_CASE("bng3_interchange sbml_to_bngl explicitly rejects unsupported SBML packages", "[host][interchange]") {
+TEST_CASE("bng3_interchange sbml_to_bngl supports comp, linear algebraicRule, and events while failing closed on fbc", "[host][interchange]") {
     InterchangeHostClient client;
     const std::string compXml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version1/core"
       xmlns:comp="http://www.sbml.org/sbml/level3/version1/comp/version1"
       level="3" version="1" comp:required="true">
-  <model id="comp_test"/>
+  <model id="comp_test">
+    <comp:listOfSubmodels>
+      <comp:submodel comp:id="sub1" comp:modelRef="sub_def"/>
+    </comp:listOfSubmodels>
+  </model>
+  <comp:listOfModelDefinitions>
+    <comp:modelDefinition id="sub_def">
+      <listOfCompartments>
+        <compartment id="c" spatialDimensions="3" size="1" constant="true"/>
+      </listOfCompartments>
+      <listOfSpecies>
+        <species id="X" compartment="c" initialAmount="10" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+      </listOfSpecies>
+    </comp:modelDefinition>
+  </comp:listOfModelDefinitions>
 </sbml>)xml";
 
-    auto res = client.call(
+    auto compRes = client.call(
         std::string(R"({"op":"sbml_to_bngl","sbml_xml":)") + jsonEscapeRaw(compXml) + "}");
-    REQUIRE(res.json.find("\"ok\":false") != std::string::npos);
-    REQUIRE(res.json.find("\"status\":\"unsupported\"") != std::string::npos);
-    REQUIRE(res.json.find("\"unsupported_packages\":[\"comp\"]") != std::string::npos);
-    REQUIRE(res.json.find("\"native_route_hint\":\"bionetgen.from_sbml()\"") != std::string::npos);
+    INFO("compRes=" << compRes.json);
+    REQUIRE(compRes.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(compRes.json.find("\"status\":\"complete\"") != std::string::npos);
+    REQUIRE(compRes.json.find("begin model") != std::string::npos);
+
+    const std::string algXml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="alg_linear">
+    <listOfParameters><parameter id="a" value="1" constant="false"/></listOfParameters>
+    <listOfRules>
+      <algebraicRule><math xmlns="http://www.w3.org/1998/Math/MathML"><ci>a</ci></math></algebraicRule>
+    </listOfRules>
+  </model>
+</sbml>)xml";
+    auto algRes = client.call(
+        std::string(R"({"op":"sbml_to_bngl","sbml_xml":)") + jsonEscapeRaw(algXml) + "}");
+    INFO("algRes=" << algRes.json);
+    REQUIRE(algRes.json.find("\"ok\":true") != std::string::npos);
+
+    const std::string fbcXml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version1/core"
+      xmlns:fbc="http://www.sbml.org/sbml/level3/version1/fbc/version2"
+      level="3" version="1" fbc:required="false">
+  <model id="fbc_test">
+    <fbc:listOfObjectives fbc:activeObjective="obj">
+      <fbc:objective fbc:id="obj" fbc:type="maximize"/>
+    </fbc:listOfObjectives>
+  </model>
+</sbml>)xml";
+
+    auto fbcRes = client.call(
+        std::string(R"({"op":"sbml_to_bngl","sbml_xml":)") + jsonEscapeRaw(fbcXml) + "}");
+    INFO("fbcRes=" << fbcRes.json);
+    REQUIRE(fbcRes.json.find("\"ok\":false") != std::string::npos);
+    REQUIRE(fbcRes.json.find("\"status\":\"unsupported\"") != std::string::npos);
+    REQUIRE(fbcRes.json.find("\"code\":\"UNSUPPORTED_SBML_PACKAGE\"") != std::string::npos);
+    REQUIRE(fbcRes.json.find("\"unsupported_packages\":[\"fbc\"]") != std::string::npos);
+    REQUIRE(fbcRes.json.find("\"native_route_hint\":\"bionetgen.from_sbml()\"") != std::string::npos);
+
+    const std::string nlAlgXml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="nl_alg">
+    <listOfParameters><parameter id="a" value="1" constant="false"/></listOfParameters>
+    <listOfRules>
+      <algebraicRule><math xmlns="http://www.w3.org/1998/Math/MathML">
+        <apply><minus/><apply><power/><ci>a</ci><cn>2</cn></apply><cn>4</cn></apply>
+      </math></algebraicRule>
+    </listOfRules>
+  </model>
+</sbml>)xml";
+    auto nlAlgRes = client.call(
+        std::string(R"({"op":"sbml_to_bngl","sbml_xml":)") + jsonEscapeRaw(nlAlgXml) + "}");
+    INFO("nlAlgRes=" << nlAlgRes.json);
+    REQUIRE(nlAlgRes.json.find("\"ok\":false") != std::string::npos);
+    REQUIRE(nlAlgRes.json.find("\"status\":\"unsupported\"") != std::string::npos);
+    REQUIRE(nlAlgRes.json.find("\"code\":\"UNSUPPORTED_SBML_FEATURE\"") != std::string::npos);
+    REQUIRE(nlAlgRes.json.find("\"native_route_hint\":\"bionetgen.from_sbml()\"") != std::string::npos);
+}
+
+TEST_CASE("bng3_interchange sbml_to_bngl fails closed on nonlinear DAE even when allow_lossy is true", "[host][interchange][dae]") {
+    InterchangeHostClient client;
+    const std::string daeXml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="dae_nl">
+    <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
+    <listOfSpecies>
+      <species id="A" compartment="c" initialConcentration="2" hasOnlySubstanceUnits="false" boundaryCondition="false" constant="false"/>
+      <species id="B" compartment="c" initialConcentration="3" hasOnlySubstanceUnits="false" boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfRules>
+      <algebraicRule>
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+          <apply><minus/><apply><times/><ci>A</ci><ci>B</ci></apply><cn>6</cn></apply>
+        </math>
+      </algebraicRule>
+    </listOfRules>
+  </model>
+</sbml>)xml";
+
+    auto daeLossyRes = client.call(
+        std::string(R"({"op":"sbml_to_bngl","sbml_xml":)") + jsonEscapeRaw(daeXml) +
+        R"(,"options":{"allow_lossy":true}})");
+    INFO("daeLossyRes=" << daeLossyRes.json);
+    REQUIRE(daeLossyRes.json.find("\"ok\":false") != std::string::npos);
+    REQUIRE(daeLossyRes.json.find("\"status\":\"unsupported\"") != std::string::npos);
+    REQUIRE(daeLossyRes.json.find("\"code\":\"UNSUPPORTED_SBML_FEATURE\"") != std::string::npos);
+    REQUIRE(daeLossyRes.json.find("\"native_route_hint\":\"bionetgen.from_sbml()\"") != std::string::npos);
 }
 
 TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][interchange]") {

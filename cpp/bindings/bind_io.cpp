@@ -97,13 +97,15 @@ void bind_io(py::module_& m) {
                             const std::string& source_metadata,
                             double start_time,
                             int level,
-                            const std::vector<std::pair<std::string, std::string>>& algebraic_rules) {
+                            const std::vector<std::pair<std::string, std::string>>& algebraic_rules,
+                            bool export_action_phase_events) {
         validateExportTfunPaths(model);
         SbmlWriter::Options options;
         options.sourceMetadata = source_metadata;
         options.startTime = start_time;
         options.level = level;
         options.algebraicRules = algebraic_rules;
+        options.exportActionPhaseEvents = export_action_phase_events;
         std::string content = SbmlWriter::write(model, &network, options);
         std::ofstream out(path);
         if (!out) throw std::runtime_error("Cannot open file: " + path);
@@ -113,6 +115,7 @@ void bind_io(py::module_& m) {
        py::arg("start_time") = 0.0,
        py::arg("level") = 3,
        py::arg("algebraic_rules") = std::vector<std::pair<std::string, std::string>>{},
+       py::arg("export_action_phase_events") = true,
        "Write model to SBML format");
 
     io.def("read_sbml", [](const std::string& path, bool atomize) {

@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "atomizer/atomizer.hpp"
 #include "ast/Parameter.hpp"
 #include "compile/Capabilities.hpp"
 #include "compile/Document.hpp"
@@ -5755,58 +5756,112 @@ void executeActionsWithState(ast::Model& model,
                     }
                     generator = engine::NetworkGenerator(model);
                 }
-            } else if (extension == ".xml") {
+            } else if (extension == ".xml" || extension == ".sbml" || extension == ".omex") {
                 const auto atomizeText = lowercase(
                     trim(stripQuotes(readArgument(action, "atomize", "0"))));
                 const bool atomize = atomizeText == "1" || atomizeText == "true" ||
                     atomizeText == "yes" || atomizeText == "on";
-                auto parseResult = io::SbmlReader::parse(path, atomize);
-                if (!parseResult.success) {
-                    throw std::runtime_error(
-                        "Failed to read SBML file: " + parseResult.error);
-                }
-                if (parseResult.hasRateRules) {
-                    throw std::runtime_error(
-                        "SBML rateRule is not supported by native SbmlReader; "
-                        "use bionetgen.from_sbml() for full SBML import");
-                }
-                if (parseResult.hasInitialAssignments) {
-                    throw std::runtime_error(
-                        "SBML initialAssignment is not supported by native SbmlReader; "
-                        "use bionetgen.from_sbml() for full SBML import");
-                }
-                if (parseResult.hasEvents) {
-                    throw std::runtime_error(
-                        "SBML events are not supported by native SbmlReader; "
-                        "use bionetgen.from_sbml() for full SBML import");
-                }
-                if (parseResult.hasFunctionDefinitions) {
-                    throw std::runtime_error(
-                        "SBML functionDefinition is not supported by native SbmlReader; "
-                        "use bionetgen.from_sbml() for full SBML import");
-                }
-                for (const auto& [name, value] : parseResult.parameters) {
-                    replaceParameter(
-                        ast::Parameter(name, ast::Expression::number(value)));
-                }
-                applySbmlUnitMetadata(parseResult, model, parameterCandidate());
-                for (const auto& [name, expression] : parseResult.functions) {
-                    model.addFunction(ast::Function(
-                        name, {}, bng::parser::parseExpression(expression)));
-                }
-                evaluateParametersAndRefresh();
-                network = networkFromParsedData(parseResult, model, atomize);
-                loadedNetData = std::move(parseResult);
-                loadedNetFromSbml = true;
-                resetActiveConcentrationTracking(network->species.size());
-                lastSimulationState.clear();
-                lastSimulationEndTime.reset();
-                if (verbose) {
-                    std::cerr << "[bng_cpp] Read flat SBML file: " << path << "\n";
-                    std::cerr << "[bng_cpp]   Parameters: "
-                              << loadedNetData->parameters.size() << "\n";
-                    std::cerr << "[bng_cpp]   Species: " << network->species.size() << "\n";
-                    std::cerr << "[bng_cpp]   Reactions: " << network->reactions.size() << "\n";
+
+                const auto loadAtomizedResult = [&](const bng::atomizer::AtomizerResult& atomRes,
+                                                    const std::string& label) {
+                    if (!atomRes.unsupported_packages.empty()) {
+                        throw std::runtime_error(
+                            "Failed to read " + label + " file: unsupported SBML package '" +
+                            atomRes.unsupported_packages.front() + "'");
+                    }
+                    if (!atomRes.success) {
+                        throw std::runtime_error(
+                            "Failed to read " + label + " file: " + atomRes.error);
+                    }
+                    auto importedModel = bng::parser::parseModelSource(
+                        atomRes.bngl, path.string());
+                    if (!importedModel) {
+                        throw std::runtime_error(
+                            "Failed to parse generated BNGL from " + label + " file");
+                    }
+                    mergeModelAndRefresh(*importedModel);
+                    if (!hasUpcomingNetworkFreeAction(actionsToExecute, loopIdx + 1)) {
+                        ensureNetwork();
+                    }
+                    if (verbose) {
+                        std::cerr << "[bng_cpp] Read " << label << " file via atomizer: " << path << "\n";
+                        std::cerr << "[bng_cpp]   Parameters: " << model.getParameters().size() << "\n";
+                        if (network.has_value()) {
+                            std::cerr << "[bng_cpp]   Species: " << network->species.size() << "\n";
+                            std::cerr << "[bng_cpp]   Reactions: " << network->reactions.size() << "\n";
+                        }
+                    }
+                };
+
+                if (extension == ".omex") {
+                    std::ifstream binIn(path, std::ios::binary);
+                    if (!binIn) {
+                        throw std::runtime_error("Failed to open OMEX archive: " + path.string());
+                    }
+                    std::vector<uint8_t> archiveBytes(
+                        (std::istreambuf_iterator<char>(binIn)),
+                        std::istreambuf_iterator<char>());
+                    bng::atomizer::AtomizerOptions atomOpts = bng::atomizer::default_atomizer_options();
+                    atomOpts.atomize = atomize;
+                    atomOpts.quiet_mode = true;
+                    atomOpts.source_path = path.string();
+                    const auto atomRes = bng::atomizer::atomize_archive(archiveBytes, atomOpts);
+                    loadAtomizedResult(atomRes, "OMEX");
+                } else {
+                    auto parseResult = io::SbmlReader::parse(path, atomize);
+                    const bool hasUnlowered =
+                        parseResult.hasRateRules || parseResult.hasInitialAssignments ||
+                        parseResult.hasEvents || !parseResult.events.empty() ||
+                        parseResult.hasUnsupportedEvents ||
+                        parseResult.hasFunctionDefinitions || parseResult.hasDelays;
+                    const bool atomizerRecoverableFailure =
+                        !parseResult.success &&
+                        (parseResult.error.find("not supported by native SbmlReader") != std::string::npos ||
+                         parseResult.error.find("positive integer") != std::string::npos ||
+                         parseResult.error.find("bionetgen.from_sbml()") != std::string::npos);
+
+                    if (parseResult.success && !hasUnlowered) {
+                        for (const auto& [name, value] : parseResult.parameters) {
+                            replaceParameter(
+                                ast::Parameter(name, ast::Expression::number(value)));
+                        }
+                        applySbmlUnitMetadata(parseResult, model, parameterCandidate());
+                        for (const auto& [name, expression] : parseResult.functions) {
+                            model.addFunction(ast::Function(
+                                name, {}, bng::parser::parseExpression(expression)));
+                        }
+                        evaluateParametersAndRefresh();
+                        network = networkFromParsedData(parseResult, model, atomize);
+                        loadedNetData = std::move(parseResult);
+                        loadedNetFromSbml = true;
+                        resetActiveConcentrationTracking(network->species.size());
+                        lastSimulationState.clear();
+                        lastSimulationEndTime.reset();
+                        if (verbose) {
+                            std::cerr << "[bng_cpp] Read SBML file: " << path << "\n";
+                            std::cerr << "[bng_cpp]   Parameters: "
+                                      << loadedNetData->parameters.size() << "\n";
+                            std::cerr << "[bng_cpp]   Species: " << network->species.size() << "\n";
+                            std::cerr << "[bng_cpp]   Reactions: " << network->reactions.size() << "\n";
+                        }
+                    } else if (parseResult.success || atomizerRecoverableFailure) {
+                        std::ifstream xmlIn(path, std::ios::binary);
+                        if (!xmlIn) {
+                            throw std::runtime_error("Failed to open SBML file: " + path.string());
+                        }
+                        std::string xmlContent(
+                            (std::istreambuf_iterator<char>(xmlIn)),
+                            std::istreambuf_iterator<char>());
+                        bng::atomizer::AtomizerOptions atomOpts = bng::atomizer::default_atomizer_options();
+                        atomOpts.atomize = atomize;
+                        atomOpts.quiet_mode = true;
+                        atomOpts.source_path = path.string();
+                        const auto atomRes = bng::atomizer::atomize_sbml(xmlContent, atomOpts);
+                        loadAtomizedResult(atomRes, "SBML");
+                    } else {
+                        throw std::runtime_error(
+                            "Failed to read SBML file: " + parseResult.error);
+                    }
                 }
             } else {
                 throw std::runtime_error("readFile: unsupported file type: " + path.extension().string());

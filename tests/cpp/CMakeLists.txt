@@ -641,3 +641,13 @@ target_include_directories(test_delay_support PRIVATE
 target_link_libraries(test_delay_support PRIVATE
     Catch2::Catch2WithMain Catch2::Catch2)
 catch_discover_tests(test_delay_support)
+
+# test_atomizer_stage1 — Pure-C++20 SBML Stage 1 IR / comp flattener / archive tests
+add_executable(test_atomizer_stage1 test_atomizer_stage1.cpp)
+target_include_directories(test_atomizer_stage1 PRIVATE
+    ${CMAKE_SOURCE_DIR}/cpp
+)
+target_link_libraries(test_atomizer_stage1 PRIVATE
+    Catch2::Catch2WithMain Catch2::Catch2 bng_atomizer)
+add_test(NAME atomizer_stage1 COMMAND test_atomizer_stage1)
+catch_discover_tests(test_atomizer_stage1)

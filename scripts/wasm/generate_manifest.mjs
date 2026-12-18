@@ -150,7 +150,7 @@ const manifest = {
   bng3_commit: args.commit || detectGitCommit(),
   abi_version: 0x00010000,
   emsdk_version: args.emccVersion || detectEmccVersion(),
-  ci_emsdk_pin: versionsJson?.emscripten?.ciPin || "4.0.4",
+  ci_emsdk_pin: versionsJson?.emscripten?.ciPin || "6.0.10",
   sundials_tag: versionsJson?.dependencies?.sundials?.tag || "v7.6.0",
   antlr4_version: versionsJson?.dependencies?.antlr4?.tag || "4.13.2",
   built_at: new Date().toISOString(),

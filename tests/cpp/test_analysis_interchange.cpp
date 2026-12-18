@@ -307,7 +307,7 @@ TEST_CASE("SbmlReader::parseString handles L2/L3 units, functionDefinitions, ini
     CHECK(reparsedModel->getEvents().size() == 1);
 }
 
-TEST_CASE("SbmlReader::parseString visibly rejects unsupported packages, algebraicRule, nonzero delays, and rateOf triggers", "[interchange][sbml][diagnostics]") {
+TEST_CASE("SbmlReader::parseString supports comp, linear algebraicRule, and bounded delays while failing closed on fbc and nonlinear algebraicRule", "[interchange][sbml][diagnostics]") {
     const std::string compXml = R"xml(<?xml version="1.0"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core"
       xmlns:comp="http://www.sbml.org/sbml/level3/version1/comp/version1"
@@ -315,8 +315,8 @@ TEST_CASE("SbmlReader::parseString visibly rejects unsupported packages, algebra
   <model id="m"/>
 </sbml>)xml";
     const auto compRes = bng::io::SbmlReader::parseString(compXml, false, true);
-    CHECK_FALSE(compRes.success);
-    CHECK(compRes.error.find("bionetgen.from_sbml()") != std::string::npos);
+    INFO("comp error: " << compRes.error);
+    REQUIRE(compRes.success);
 
     const std::string algXml = R"xml(<?xml version="1.0"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
@@ -328,8 +328,8 @@ TEST_CASE("SbmlReader::parseString visibly rejects unsupported packages, algebra
   </model>
 </sbml>)xml";
     const auto algRes = bng::io::SbmlReader::parseString(algXml, false, true);
-    CHECK_FALSE(algRes.success);
-    CHECK(algRes.error.find("bionetgen.from_sbml()") != std::string::npos);
+    INFO("linear algebraicRule error: " << algRes.error);
+    REQUIRE(algRes.success);
 
     const std::string delayEvXml = R"xml(<?xml version="1.0"?>
 <sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
@@ -351,8 +351,38 @@ TEST_CASE("SbmlReader::parseString visibly rejects unsupported packages, algebra
   </model>
 </sbml>)xml";
     const auto delayRes = bng::io::SbmlReader::parseString(delayEvXml, false, true);
-    CHECK_FALSE(delayRes.success);
-    CHECK(delayRes.error.find("bionetgen.from_sbml()") != std::string::npos);
+    INFO("delay event error: " << delayRes.error);
+    REQUIRE(delayRes.success);
+    CHECK_FALSE(delayRes.hasDelays);
+
+    const std::string fbcXml = R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version1/core"
+      xmlns:fbc="http://www.sbml.org/sbml/level3/version1/fbc/version2"
+      level="3" version="1" fbc:required="false">
+  <model id="fbc_m">
+    <fbc:listOfObjectives fbc:activeObjective="obj">
+      <fbc:objective fbc:id="obj" fbc:type="maximize"/>
+    </fbc:listOfObjectives>
+  </model>
+</sbml>)xml";
+    const auto fbcRes = bng::io::SbmlReader::parseString(fbcXml, false, true);
+    CHECK_FALSE(fbcRes.success);
+    CHECK(fbcRes.error.find("fbc") != std::string::npos);
+
+    const std::string nlAlgXml = R"xml(<?xml version="1.0"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="nl_alg">
+    <listOfParameters><parameter id="a" value="1" constant="false"/></listOfParameters>
+    <listOfRules>
+      <algebraicRule><math xmlns="http://www.w3.org/1998/Math/MathML">
+        <apply><minus/><apply><power/><ci>a</ci><cn>2</cn></apply><cn>4</cn></apply>
+      </math></algebraicRule>
+    </listOfRules>
+  </model>
+</sbml>)xml";
+    const auto nlAlgRes = bng::io::SbmlReader::parseString(nlAlgXml, false, true);
+    CHECK_FALSE(nlAlgRes.success);
+    CHECK(nlAlgRes.error.find("algebraicRule") != std::string::npos);
 
     // Parameter initialAssignment referencing species initial value must fold to numeric
     // in begin parameters (so BNGParser does not reject a species identifier as parameter).

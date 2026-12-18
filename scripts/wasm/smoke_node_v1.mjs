@@ -540,13 +540,35 @@ end model
   assert.equal(imported.meta.ok, true, JSON.stringify(imported.meta));
   assert.ok(imported.meta.bngl_source.includes("begin model"));
 
-  const rejComp = runOp(ctx, {
+  const compRes = runOp(ctx, {
     op: "sbml_to_bngl",
-    sbml_xml: `<?xml version="1.0" encoding="UTF-8"?><sbml xmlns="http://www.sbml.org/sbml/level3/version1/core" xmlns:comp="http://www.sbml.org/sbml/level3/version1/comp/version1" level="3" version="1" comp:required="true"><model id="c"/></sbml>`,
+    sbml_xml: `<?xml version="1.0" encoding="UTF-8"?><sbml xmlns="http://www.sbml.org/sbml/level3/version1/core" xmlns:comp="http://www.sbml.org/sbml/level3/version1/comp/version1" level="3" version="1" comp:required="true"><model id="c"><comp:listOfSubmodels><comp:submodel comp:id="s1" comp:modelRef="sub"/></comp:listOfSubmodels></model><comp:listOfModelDefinitions><comp:modelDefinition id="sub"><listOfCompartments><compartment id="cell" spatialDimensions="3" size="1" constant="true"/></listOfCompartments><listOfSpecies><species id="X" compartment="cell" initialAmount="5" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/></listOfSpecies></comp:modelDefinition></comp:listOfModelDefinitions></sbml>`,
   });
-  assert.equal(rejComp.meta.ok, false);
-  assert.equal(rejComp.meta.status, "unsupported");
-  assert.deepEqual(rejComp.meta.unsupported_packages, ["comp"]);
+  assert.equal(compRes.meta.ok, true, JSON.stringify(compRes.meta));
+  assert.ok(compRes.meta.bngl_source.includes("begin model"));
+
+  const multiRes = runOp(ctx, {
+    op: "sbml_to_bngl",
+    sbml_xml: `<?xml version="1.0" encoding="UTF-8"?><sbml xmlns="http://www.sbml.org/sbml/level3/version1/core" xmlns:multi="http://www.sbml.org/sbml/level3/version1/multi/version1" level="3" version="1" multi:required="true"><model id="m_multi"><multi:listOfSpeciesTypes><multi:speciesType multi:id="st_A" multi:name="A"/></multi:listOfSpeciesTypes><listOfCompartments><compartment id="c" spatialDimensions="3" size="1" constant="true" multi:isType="false"/></listOfCompartments><listOfSpecies><species id="S1" compartment="c" initialAmount="10" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false" multi:speciesType="st_A"/></listOfSpecies></model></sbml>`,
+  });
+  assert.equal(multiRes.meta.ok, true, JSON.stringify(multiRes.meta));
+  assert.ok(multiRes.meta.bngl_source.includes("begin molecule types"));
+
+  const eventsRes = runOp(ctx, {
+    op: "sbml_to_bngl",
+    sbml_xml: `<?xml version="1.0" encoding="UTF-8"?><sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2"><model id="m_ev"><listOfParameters><parameter id="k" value="1" constant="false"/></listOfParameters><listOfEvents><event id="e1" useValuesFromTriggerTime="true"><trigger initialValue="true" persistent="true"><math xmlns="http://www.w3.org/1998/Math/MathML"><apply><geq/><csymbol definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol><cn>2</cn></apply></math></trigger><listOfEventAssignments><eventAssignment variable="k"><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>5</cn></math></eventAssignment></listOfEventAssignments></event></listOfEvents></model></sbml>`,
+  });
+  assert.equal(eventsRes.meta.ok, true, JSON.stringify(eventsRes.meta));
+  assert.ok(eventsRes.meta.bngl_source.includes("setParameter"));
+
+  const rejFbc = runOp(ctx, {
+    op: "sbml_to_bngl",
+    sbml_xml: `<?xml version="1.0" encoding="UTF-8"?><sbml xmlns="http://www.sbml.org/sbml/level3/version1/core" xmlns:fbc="http://www.sbml.org/sbml/level3/version1/fbc/version2" level="3" version="1" fbc:required="false"><model id="f"><fbc:listOfObjectives fbc:activeObjective="obj"><fbc:objective fbc:id="obj" fbc:type="maximize"/></fbc:listOfObjectives></model></sbml>`,
+  });
+  assert.equal(rejFbc.meta.ok, false);
+  assert.equal(rejFbc.meta.status, "unsupported");
+  assert.equal(rejFbc.meta.error.code, "UNSUPPORTED_SBML_PACKAGE");
+  assert.deepEqual(rejFbc.meta.unsupported_packages, ["fbc"]);
 
   const checks = [
     { analysis: "crnt", bngl_source: decayModel },

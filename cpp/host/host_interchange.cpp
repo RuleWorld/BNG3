@@ -20,6 +20,7 @@
 
 #include "host_abi.h"
 
+#include "atomizer/atomizer.hpp"
 #include "actions/InMemoryActionExecutor.hpp"
 #include "analysis/BifurcationAnalyzer.hpp"
 #include "analysis/BpslEvaluator.hpp"
@@ -42,7 +43,6 @@
 #include "io/NetWriter.hpp"
 #include "io/OmexManifestWriter.hpp"
 #include "io/SbmlMultiWriter.hpp"
-#include "io/SbmlReader.hpp"
 #include "io/SbmlWriter.hpp"
 #include "io/SedmlWriter.hpp"
 #include "io/XppOdeWriter.hpp"
@@ -631,31 +631,52 @@ bng::analysis::DenseMatrix parseObservedValuesMatrix(const JsonValue& optsObj,
     throw std::runtime_error("observed_values shape must match [time_points.length][observable_names.length]");
 }
 
-std::vector<std::string> extractUnsupportedPackages(const std::string& errorMsg) {
-    std::vector<std::string> pkgs;
-    const std::string needle = "SBML package '";
-    std::size_t pos = errorMsg.find(needle);
-    if (pos == std::string::npos) {
-        const std::string reqNeedle = "SBML required package '";
-        pos = errorMsg.find(reqNeedle);
-        if (pos != std::string::npos) pos += reqNeedle.size();
-    } else {
-        pos += needle.size();
+std::string mapImportSeverity(std::string_view sev) {
+    if (sev == "dropped" || sev == "approximated" || sev == "warning") {
+        return "warning";
     }
-    if (pos != std::string::npos) {
-        const auto endPos = errorMsg.find('\'', pos);
-        if (endPos != std::string::npos && endPos > pos) {
-            pkgs.push_back(errorMsg.substr(pos, endPos - pos));
-        }
+    if (sev == "error") {
+        return "error";
     }
-    return pkgs;
+    return "info";
 }
 
-bool isUnsupportedSbmlError(const std::string& msg) {
-    return msg.find("is not supported by native SbmlReader") != std::string::npos ||
-           msg.find("not supported by native SbmlReader") != std::string::npos ||
-           msg.find("use the Python Atomizer") != std::string::npos ||
-           msg.find("HOST_FS_UNSUPPORTED") != std::string::npos;
+void appendImportWarningsArray(std::ostringstream& oss,
+                               const std::vector<bng::atomizer::SBMLImportWarning>& warnings) {
+    oss << "[";
+    for (std::size_t i = 0; i < warnings.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << jsonString("[" + warnings[i].category + "] " + warnings[i].message);
+    }
+    oss << "]";
+}
+
+void appendImportDiagnosticsArray(std::ostringstream& oss,
+                                  const std::vector<bng::atomizer::SBMLImportWarning>& warnings) {
+    oss << "[";
+    for (std::size_t i = 0; i < warnings.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "{\"severity\":" << jsonString(mapImportSeverity(warnings[i].severity))
+            << ",\"code\":" << jsonString(warnings[i].category)
+            << ",\"stage\":\"interchange\""
+            << ",\"message\":" << jsonString(warnings[i].message) << "}";
+    }
+    oss << "]";
+}
+
+std::string findFirstWarningMessage(const std::vector<bng::atomizer::SBMLImportWarning>& warnings,
+                                    bool packageDroppedOnly,
+                                    const std::string& fallback) {
+    for (const auto& w : warnings) {
+        if (packageDroppedOnly) {
+            if (w.category.rfind("package:", 0) == 0 && w.severity == "dropped") {
+                return w.message;
+            }
+        } else if (w.severity == "dropped" || w.severity == "approximated") {
+            return w.message;
+        }
+    }
+    return fallback;
 }
 
 // ---------------------------------------------------------------------------
@@ -705,36 +726,85 @@ std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
             "sbml_to_bngl requires non-empty string 'sbml_xml'", prov));
     }
 
-    bool atomize = false;
+    bng::atomizer::AtomizerOptions atomOpts = bng::atomizer::default_atomizer_options();
+    atomOpts.quiet_mode = true;
+    atomOpts.source_path = std::nullopt;
     std::string sourceName = "model.sbml";
     if (const JsonValue* opts = getField(req, "options"); opts && opts->isObject()) {
-        getOptionalBool(*opts, "atomize", atomize);
+        getOptionalBool(*opts, "atomize", atomOpts.atomize);
         getOptionalString(*opts, "source_name", sourceName);
+        getOptionalBool(*opts, "bng2_dialect", atomOpts.bng2_dialect);
+        getOptionalBool(*opts, "allow_lossy", atomOpts.allow_lossy);
+        getOptionalBool(*opts, "use_id", atomOpts.use_id);
+        getOptionalBool(*opts, "annotation", atomOpts.annotation);
+        double tEnd = atomOpts.t_end;
+        if (getOptionalNumber(*opts, "t_end", tEnd)) {
+            atomOpts.t_end = tEnd;
+        }
+        double nStepsD = 0.0;
+        if (getOptionalNumber(*opts, "n_steps", nStepsD) && nStepsD >= 1.0) {
+            atomOpts.n_steps = static_cast<std::size_t>(nStepsD);
+        }
+        getOptionalString(*opts, "actions", atomOpts.actions);
+        getOptionalBool(*opts, "replace_loc_params", atomOpts.replace_loc_params);
     }
 
-    const auto parsed = bng::io::SbmlReader::parseString(
-        sbmlXml, atomize, /*rejectUnsupportedFeatures=*/true);
-    if (!parsed.success) {
-        if (isUnsupportedSbmlError(parsed.error)) {
-            const auto pkgs = extractUnsupportedPackages(parsed.error);
-            const std::string code =
-                parsed.error.find("HOST_FS_UNSUPPORTED") != std::string::npos
-                    ? "HOST_FS_UNSUPPORTED"
-                    : (!pkgs.empty() ? "UNSUPPORTED_SBML_PACKAGE" : "UNSUPPORTED_SBML_FEATURE");
-            return makeJsonResponse(buildErrorJson(
-                "sbml_to_bngl", "unsupported", "interchange", code, parsed.error, prov,
-                pkgs, "bionetgen.from_sbml()"));
+    const auto res = bng::atomizer::atomize_sbml(sbmlXml, atomOpts);
+
+    if (!res.unsupported_packages.empty()) {
+        const std::string msg = findFirstWarningMessage(
+            res.import_warnings, true,
+            "SBML package '" + res.unsupported_packages.front() +
+                "' is not supported in hosted interchange; use bionetgen.from_sbml()");
+        return makeJsonResponse(buildErrorJson(
+            "sbml_to_bngl", "unsupported", "interchange", "UNSUPPORTED_SBML_PACKAGE",
+            msg, prov, res.unsupported_packages, "bionetgen.from_sbml()"));
+    }
+
+    bool hasUnloweredAlgebraicRule = false;
+    for (const auto& w : res.import_warnings) {
+        if (w.category == "algebraicRule" && w.severity == "dropped") {
+            hasUnloweredAlgebraicRule = true;
+            break;
         }
+    }
+    if (!hasUnloweredAlgebraicRule && res.model.has_value()) {
+        for (const auto& r : res.model->rules) {
+            if (r.type == "algebraic") {
+                hasUnloweredAlgebraicRule = true;
+                break;
+            }
+        }
+    }
+
+    // DAE models require SUNDIALS IDA and must fail closed regardless of allow_lossy.
+    if (res.requires_ida || hasUnloweredAlgebraicRule) {
+        return makeJsonResponse(buildErrorJson(
+            "sbml_to_bngl", "unsupported", "interchange", "UNSUPPORTED_SBML_FEATURE",
+            "SBML model requires SUNDIALS IDA DAE solver (not enabled in hosted profile); use bionetgen.from_sbml()",
+            prov, {}, "bionetgen.from_sbml()"));
+    }
+
+    if (!atomOpts.allow_lossy && res.has_lossy_warnings) {
+        const std::string msg = findFirstWarningMessage(
+            res.import_warnings, false,
+            "SBML model contains constructs that cannot be losslessly lowered; use bionetgen.from_sbml()");
+        return makeJsonResponse(buildErrorJson(
+            "sbml_to_bngl", "unsupported", "interchange", "UNSUPPORTED_SBML_FEATURE",
+            msg, prov, {}, "bionetgen.from_sbml()"));
+    }
+
+    if (!res.success) {
         return makeJsonResponse(buildErrorJson(
             "sbml_to_bngl", "failed", "parse", "SBML_PARSE_ERROR",
-            parsed.error.empty() ? "Failed to parse SBML XML" : parsed.error, prov));
+            res.error.empty() ? "Failed to parse SBML XML" : res.error, prov));
     }
 
-    const std::string bnglOut = bng::io::SbmlReader::toBnglString(parsed);
+    const std::string& bnglOut = res.bngl;
     if (bnglOut.empty()) {
         return makeJsonResponse(buildErrorJson(
             "sbml_to_bngl", "failed", "interchange", "EXPORT_ERROR",
-            "SbmlReader produced empty BNGL output", prov));
+            "Atomizer produced empty BNGL output", prov));
     }
 
     auto resp = std::make_unique<ResponseObject>();
@@ -752,9 +822,11 @@ std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
         << "\"index\":1,\"name\":\"bngl\",\"role\":\"bngl\",\"dtype\":\"utf8\","
         << "\"layout\":\"contiguous\",\"rows\":1,\"cols\":1,\"headers\":["
         << jsonString(sourceName) << "]}],"
-        << "\"warnings\":[],"
-        << "\"diagnostics\":[],"
-        << "\"provenance\":";
+        << "\"warnings\":";
+    appendImportWarningsArray(oss, res.import_warnings);
+    oss << ",\"diagnostics\":";
+    appendImportDiagnosticsArray(oss, res.import_warnings);
+    oss << ",\"provenance\":";
     appendProvenanceJson(oss, prov);
     oss << "}";
 

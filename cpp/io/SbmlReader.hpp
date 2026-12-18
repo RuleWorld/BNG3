@@ -8,10 +8,9 @@
 namespace bng::io {
 
 /**
- * Read the flattened SBML dialect emitted by BioNetGen.
- *
- * This reader intentionally handles network SBML, not SBML Multi atomization.
- * Multi/atomized conversion remains owned by the Python atomizer path.
+ * Thin facade over `bng::atomizer` (`cpp/atomizer/`) converting SBML XML into
+ * `NetReader::ParseResult` for `ActionDispatch`, Python `io.read_sbml`, and
+ * BNGL emission.
  */
 class SbmlReader {
 public:

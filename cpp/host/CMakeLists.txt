@@ -148,6 +148,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_interchange.cpp")
         BNG3_VERSION_STRING="${BNG3_VERSION_STRING}"
         BNG3_GIT_COMMIT="${BNG3_GIT_COMMIT}"
     )
+    if(COMMAND bng3_apply_hosted_wasm_size_flags)
+        bng3_apply_hosted_wasm_size_flags(bng3_interchange_lib)
+    endif()
 
     if(EMSCRIPTEN)
         add_executable(bng3_interchange
@@ -160,5 +163,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_interchange.cpp")
             INITIAL_MEMORY 33554432
             MAXIMUM_MEMORY 268435456
         )
+        if(COMMAND bng3_apply_hosted_wasm_size_flags)
+            bng3_apply_hosted_wasm_size_flags(bng3_interchange)
+        endif()
     endif()
 endif()
