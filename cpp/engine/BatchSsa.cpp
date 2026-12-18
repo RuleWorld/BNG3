@@ -1370,7 +1370,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     metrics.finalSpeciesDouble.resize(options.batchSize * numSpecies, 0.0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
-    constexpr std::size_t kMomentTileSize = 64;
+    static constexpr std::size_t kMomentTileSize = 64;
     const std::size_t batchSize = options.batchSize;
     const std::size_t numTiles = (batchSize + kMomentTileSize - 1) / kMomentTileSize;
     const std::size_t flatObsCount = numPoints * numObs;
@@ -1548,7 +1548,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
 
     // Fixed trajectory tile size independent of worker count so Chan's merge
     // runs in identical order for threads=1 and threads=N (0-ULP invariance).
-    constexpr std::size_t kMomentTileSize = 64;
+    static constexpr std::size_t kMomentTileSize = 64;
     const std::size_t batchSize = options.batchSize;
     const std::size_t numTiles = (batchSize + kMomentTileSize - 1) / kMomentTileSize;
     const std::size_t flatObsCount = numPoints * numObs;
