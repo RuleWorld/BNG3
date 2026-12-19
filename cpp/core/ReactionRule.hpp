@@ -2,6 +2,8 @@
 #define BNGCORE_REACTIONRULE_HPP_
 
 #include "BNGcore.hpp"
+#include <iostream>
+#include <sstream>
 
 namespace BNGcore
 {

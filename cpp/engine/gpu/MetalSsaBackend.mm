@@ -807,7 +807,7 @@ struct MetalSimulatorImpl {
 class MetalSsaBackend final : public GpuSsaBackend {
 public:
     explicit MetalSsaBackend(const FlattenedReactionNetwork& net)
-        : net_(net), impl_(std::make_unique<MetalSimulatorImpl>(net)) {}
+        : impl_(std::make_unique<MetalSimulatorImpl>(net)), net_(net) {}
 
     const char* name() const noexcept override { return "metal"; }
 

@@ -1792,14 +1792,6 @@ std::string xmlRateLawType(const ast::Model& model, const ast::Expression& rate)
     return "Ele";
 }
 
-bool ruleHasModifier(const ast::ReactionRule& rule, const std::string& wanted) {
-    const auto needle = lowercaseName(wanted);
-    return std::any_of(rule.getModifiers().begin(), rule.getModifiers().end(),
-                       [&](const auto& modifier) {
-                           return lowercaseName(modifier) == needle;
-                       });
-}
-
 // The TotalRate modifier's spelling belongs to the shared capability owner,
 // so this writer cannot disagree with the engine about which rules state a
 // complete macroscopic rate.

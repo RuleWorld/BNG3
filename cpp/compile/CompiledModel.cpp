@@ -58,13 +58,6 @@ ObservableKind observableKind(const std::string& type) {
     return ObservableKind::Unknown;
 }
 
-PopulationMapKind populationMapKind(const std::string& name) {
-    const auto value = lower(name);
-    if (value == "lumped") return PopulationMapKind::Lumped;
-    if (!name.empty()) return PopulationMapKind::Function;
-    return PopulationMapKind::Unknown;
-}
-
 std::vector<units::UnitDefinition> authoredUnitDefinitions(const ast::Model& model) {
     std::vector<units::UnitDefinition> result;
     for (const auto& definition : model.getUnitSystem().definitions()) {
@@ -561,11 +554,11 @@ const CompiledComponentType* CompiledMoleculeType::findComponent(const std::stri
 
 CompiledModel::CompiledModel(const ast::Model& model)
     : metadata_{model.getModelName(), model.getVersion(), model.getSubstanceUnits(),
-                model.getOptions(), model.getUnitDefaults(), authoredUnitDefinitions(model)},
+                model.getOptions(), model.getUnitDefaults(), authoredUnitDefinitions(model),
+                {}, model.getEventFormatVersion().has_value()},
       features_(featuresUsed(model)),
       symbols_(SymbolTable::fromModel(model)),
       diagnostics_(symbols_.diagnostics()) {
-    metadata_.hasNativeEvents = model.getEventFormatVersion().has_value();
 
     for (const auto& definition : model.getUnitSystem().definitions()) {
         metadata_.resolvedUnitReferences.try_emplace(

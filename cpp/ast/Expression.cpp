@@ -182,17 +182,6 @@ const char* canonicalBnglFunctionName(const std::string& name) {
     return nullptr;
 }
 
-std::string joinArgs(const std::vector<Expression>& args) {
-    std::ostringstream out;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        if (i > 0) {
-            out << ", ";
-        }
-        out << args[i].toString();
-    }
-    return out.str();
-}
-
 std::string encodeHex(const std::string& value) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string encoded;

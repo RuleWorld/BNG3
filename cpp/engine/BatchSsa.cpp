@@ -1246,7 +1246,7 @@ FlattenedReactionNetwork FlattenedReactionNetwork::fromModelAndNetwork(
             const uint32_t vmOffset = static_cast<uint32_t>(flat.vmCode.size());
             BatchVmCompiler compiler{
                 *compiledModelOpt, obsNameToIndex, rxn.reactantIndices,
-                flat.numSpecies, r, flat.vmCode, vmOffset, 0, 0};
+                flat.numSpecies, r, flat.vmCode, vmOffset, 0, 0, {}};
             compiler.compileExpr(expanded);
             if (compiler.curStack != 1) {
                 throw std::runtime_error(
@@ -1370,7 +1370,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateSingleWorker(const BatchSsaOptions
     metrics.finalSpeciesDouble.resize(options.batchSize * numSpecies, 0.0);
     metrics.finalObservables.resize(options.batchSize * numObs, 0.0f);
 
-    constexpr std::size_t kMomentTileSize = 64;
+    static constexpr std::size_t kMomentTileSize = 64;
     const std::size_t batchSize = options.batchSize;
     const std::size_t numTiles = (batchSize + kMomentTileSize - 1) / kMomentTileSize;
     const std::size_t flatObsCount = numPoints * numObs;
@@ -1548,7 +1548,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
 
     // Fixed trajectory tile size independent of worker count so Chan's merge
     // runs in identical order for threads=1 and threads=N (0-ULP invariance).
-    constexpr std::size_t kMomentTileSize = 64;
+    static constexpr std::size_t kMomentTileSize = 64;
     const std::size_t batchSize = options.batchSize;
     const std::size_t numTiles = (batchSize + kMomentTileSize - 1) / kMomentTileSize;
     const std::size_t flatObsCount = numPoints * numObs;
@@ -1565,7 +1565,7 @@ BatchSsaMetrics CpuBatchSsaSimulator::simulateMultiCore(const BatchSsaOptions& o
         const std::size_t tileEnd = std::min(tileStart + tilesPerWorker, numTiles);
         if (tileStart >= tileEnd) continue;
 
-        futures.push_back(std::async(std::launch::async, [this, &options, effectiveBaseSeed, timeTol, hasNativeEvents, tileStart, tileEnd, batchSize, numPoints, numObs, numSpecies, flatObsCount, kMomentTileSize, &metrics, &tileMoments]() -> uint64_t {
+        futures.push_back(std::async(std::launch::async, [this, &options, effectiveBaseSeed, timeTol, hasNativeEvents, tileStart, tileEnd, batchSize, numPoints, numObs, numSpecies, flatObsCount, &metrics, &tileMoments]() -> uint64_t {
             uint64_t workerEvents = 0;
             OdeIntegrator workerIntegrator(model_, network_);
 

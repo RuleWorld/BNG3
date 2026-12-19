@@ -7,15 +7,8 @@
 //   4. Transforming species and observables
 //   5. Correcting the network file
 
-#include <algorithm>
-#include <cstdio>
 #include <fstream>
-#include <functional>
-#include <iostream>
 #include <map>
-#include <regex>
-#include <set>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>

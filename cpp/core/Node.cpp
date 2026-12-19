@@ -6,6 +6,7 @@
  */
 
 #include "BNGcore.hpp"
+#include <algorithm>
 #include <climits>
 #include <iterator>
 using namespace BNGcore;
