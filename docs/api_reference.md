@@ -21,7 +21,7 @@ Parse a `.bngl` file with the C++ parser and return a `BioNetGenModel`.
 
 Supports two explicit contracts:
 
-1. **Modern in-memory simulation (default when no output directory is passed):** returns `SimResult`. Defaults to `method="ode"`, `t_end=100.0`, `n_steps=100`. Supported methods in top-level `run()` are `"ode"`, `"ssa"`, `"nf"`, `"pla"`, and `"psa"` (use `model.simulate(method="nfcore")` or `"nfnext"` for explicit NF backend selection). Positional shorthand is supported: `bionetgen.run("model.bngl", "ssa", 20, 200)`.
+1. **Modern in-memory simulation (default when no output directory is passed):** returns `SimResult`. Defaults to `method="ode"`, `t_end=100.0`, `n_steps=100`. Supported methods in top-level `run()` are `"ode"`, `"ssa"`, `"nf"`, `"nfcore"`, `"nfnext"`, `"pla"`, and `"psa"`. Positional shorthand is supported: `bionetgen.run("model.bngl", "ssa", 20, 200)`.
 2. **PyBioNetGen file-runner contract:** pass `out=directory`, an explicit `None`, or a non-method path-like second positional argument. Executes declared BNGL actions and returns `BNGResult`. Positionals after the output path follow PyBioNetGen order: `suppress`, `timeout`, `simulator`, `format`, `method`, `t_span`, `n_points`. Non-`None` `timeout` or `simulator="subprocess"` uses the bounded native subprocess worker (`subprocess.TimeoutExpired` on expiry). Invalid keyword methods raise `ValueError`; duplicate positional/keyword arguments raise `TypeError`.
 
 #### `bionetgen.parameter_scan(model_or_path, parameter, *, values=None, min=None, max=None, n_points=None, log_scale=False, **kwargs) -> ScanResult`
@@ -35,6 +35,18 @@ Run a 2D parameter grid scan.
 #### `bionetgen.sensitivity_analysis(model_or_path, parameters=None, observables=None, *, **kwargs) -> SensitivityResult`
 
 Compute local normalized sensitivities via central finite differences (`delta=0.01` default).
+
+#### `bionetgen.global_sensitivity(model_or_path, parameters, outputs=None, *, method="sobol", n_samples=256, scale="linear", summary="final", backend="auto", parallel=0, **kwargs) -> GlobalSensitivityResult`
+
+Compute global sensitivity indices (`"sobol"`, `"morris"`, `"fast"`/`"efast"`, or `"dgsm"`) over parameter bounds `{name: (low, high)}`. Uses `SALib` when installed (`backend="auto"` / `"salib"`) or the built-in NumPy/SciPy implementation (`backend="native"`). For arbitrary Python callables, use `bionetgen.global_sensitivity_callable(...)`.
+
+#### `bionetgen.structural_identifiability(model_or_path, outputs=None, parameters=None, *, known_initial_conditions=True, backend="auto", max_iter=None) -> StructuralIdentifiabilityResult`
+
+Assess local and global structural identifiability of model parameters from observed outputs (requires `sympy`; optionally supports `backend="structural_identifiability_jl"`). Also exposes `bionetgen.extract_symbolic_ode_system(...)` and `bionetgen.structural_identifiability_ode(...)`, plus classification constants `GLOBALLY_IDENTIFIABLE`, `LOCALLY_IDENTIFIABLE`, and `NON_IDENTIFIABLE`.
+
+#### `bionetgen.analyze_crnt_batch(models, *, **kwargs)`
+
+Run `marpaia/crnt-lean` chemical reaction network theory analysis with strict BNGL–CRN provenance across a sequence of models.
 
 #### `bionetgen.from_sbml(path, atomize=False, **options) -> BioNetGenModel`
 
@@ -93,6 +105,7 @@ High-level wrapper around the parsed C++ `Model`.
 | `complexes` | `tuple[CRNComplex, ...]` — Unique reactant/product multisets of species indices |
 | `reactions` | `tuple[CRNReaction, ...]` — Generated reactions with `reactant_complex`, `product_complex`, and `CRNRateLaw` |
 | `stoichiometric_matrix` | `np.ndarray` (`int64`, shape `(len(species), len(reactions))`) — Dense stoichiometry matrix `N[s, r]` |
+| `crn_provenance` | `CRNProvenance` — Strict bidirectional BNGL ↔ CRN provenance graph |
 
 ### Parameter & Topology Editing Methods
 
@@ -134,7 +147,7 @@ model.simulate(
     sample_times=None,          # Strictly increasing times in [t_start, t_end]
     max_sim_steps=0,            # SSA/NF event limit (0 = unlimited for SSA; 1_000_000 default for NFnext)
     output_step_interval=0,     # SSA only
-    sparse=False,               # ODE sparse CVODE linear solver
+    sparse=False,               # ODE linear solver: False = dense (default, BNG2); True = iterative GMRES
     check_product_scale=0.0,    # ODE warning threshold
     equilibrate=0.0,            # NFcore only (method="nfcore")
     traversal_limit=-1,         # NFcore only (-1 = auto, >=0 = NFsim -utl)
@@ -144,6 +157,7 @@ model.simulate(
     batch_size=0,               # SSA batched ensemble size (>0 for method="ssa" only)
     batch_gpu_preferred=True,
     batch_gpu_backend="auto",
+    max_num_steps=0,            # ODE only: max internal CVODE/IDA steps per interval (0 = adaptive default)
 )
 ```
 
@@ -163,13 +177,14 @@ Run an explicit, fail-closed network-free GPU batch with no CPU fallback. `mode=
 
 Execute all actions in the BNGL model's action block.
 
-#### `parameter_scan(...) -> ScanResult` / `parameter_scan_2d(...) -> ScanResult2D` / `sensitivity_analysis(...) -> SensitivityResult`
+#### `parameter_scan(...) -> ScanResult` / `parameter_scan_2d(...) -> ScanResult2D` / `sensitivity_analysis(...) -> SensitivityResult` / `global_sensitivity(...) -> GlobalSensitivityResult` / `structural_identifiability(...) -> StructuralIdentifiabilityResult`
 
 Bound convenience wrappers around the top-level analysis functions.
 
-### Export & Visualization Methods
+### Export, CRNT & Visualization Methods
 
 - **In-memory serialization:** `to_bngl() -> str`, `to_xml() -> str`, `to_bngir(*, provenance=None, version="0.2") -> str`, `to_crn() -> dict`
+- **CRNT-Lean integration:** `to_crnt_lean_data(*, include_constant_species=False) -> CRNTLeanNetworkPayload`, `analyze_crnt(...) -> CRNTAnalysisResult`, `to_crnt_lean_certificate(...) -> CRNTLeanCertificate`, `write_crnt_lean_certificate(path, *, write_sidecar=True, ...) -> tuple[Path, Optional[Path]]`
 - **File writers:** `write_bngl(path)` (aliases: `save(path)`, `write_model(path)`), `write_xml(path)`, `write_net(path)`, `write_sbml(path)`, `write_matlab(path)`, `write_latex(path)`, `write_crn(path)`
 - **Graph & Multi exports** (return serialized text, and also write to disk if `path` is given): `contact_map(path=None)`, `regulatory_graph(path=None)`, `rule_influence_graph(path=None)`, `reaction_network_graph(path=None)`, `ruleviz_pattern(path=None)`, `ruleviz_operation(path=None)`, `process_graph(path=None)`, `sbml_multi(path=None)`
 - **Notebook display:** `_repr_html_()`
@@ -201,17 +216,19 @@ Returned by `model.simulate_nfnext_gpu()`. Exposes `time`, `observables` (arrays
 - `ScanResult`: `parameter_name`, `parameter_values`, `results` (`list[SimResult]`), `observable_names`; methods `final(observable)`, `at_time(t, observable)`, `to_dataframe()`, `plot(observable, show=True, **kwargs)`, `_repr_html_()`.
 - `ScanResult2D`: 2D grid (`values1 x values2`); methods `final(observable)`, `at_time(t, observable)`, `to_dataframe()`, `plot_heatmap(observable, show=True, **kwargs)`, `_repr_html_()`.
 
-### `SensitivityResult`
+### `SensitivityResult`, `GlobalSensitivityResult` & `StructuralIdentifiabilityResult`
 
-Properties: `parameter_names`, `observable_names`, `matrix` (normalized sensitivity matrix), `baseline` (`SimResult`). Methods: `rank(observable)`, `to_dataframe()`, `plot(show=True, **kwargs)`.
+- `SensitivityResult`: `parameter_names`, `observable_names`, `matrix` (normalized sensitivity matrix), `baseline` (`SimResult`); methods `rank(observable)`, `to_dataframe()`, `plot(show=True, **kwargs)`.
+- `GlobalSensitivityResult`: `method`, `backend`, `parameter_names`, `output_names`, `indices` (plus method-specific arrays such as `S1`, `ST`, `S2`, `mu`, `mu_star`, `sigma`, `dgsm` and confidence intervals); methods `rank(output)`, `get(metric, output=...)`, `to_dataframe()`, `plot(...)`.
+- `StructuralIdentifiabilityResult`: `classifications` (`dict[str, str]`), `globally_identifiable`, `locally_identifiable`, `non_identifiable`, `identifiable_combinations`, `symbolic_odes` (`SymbolicODESystem`), `backend`; methods `summary()`, `to_dataframe()`, `to_structural_identifiability_jl()`.
 
 ### `ModelBuilder`
 
 Programmatic BNGL construction (`from bionetgen import ModelBuilder` or `from bionetgen.builder import ModelBuilder`): `add_parameter(name, value)`, `add_molecule_type(pattern)`, `add_seed_species(pattern, amount, compartment=None)`, `add_observable(observable_type, name, pattern)`, `add_rule(reaction, rate, label=None)`, `add_function(name, expression, args=None)`, `add_compartment(line)`, `add_action(action)`, `to_bngl() -> str`, `build() -> BioNetGenModel`.
 
-### CRN Record Types
+### CRN & CRNT Record Types
 
-Immutable dataclasses exported at top level: `CRNSpecies(index, name)`, `CRNComplex(index, species)`, `CRNRateLaw(type, expression, factor, rule_name, parameters, functions, observables, parameter_units)`, `CRNReaction(index, label, reactants, products, reactant_complex, product_complex, rate_law)`.
+Immutable dataclasses exported at top level: `CRNSpecies(index, name)`, `CRNComplex(index, species)`, `CRNRateLaw(type, expression, factor, rule_name, parameters, functions, observables, parameter_units)`, `CRNReaction(index, label, reactants, products, reactant_complex, product_complex, rate_law)`, plus strict provenance and `crnt-lean` types (`CRNProvenance`, `CRNTEligibility`, `CRNTLeanNetworkPayload`, `CRNTAnalysisResult`, `CRNTLeanCertificate`, `CRNTSimulationAdvisory`).
 
 ---
 

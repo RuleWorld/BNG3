@@ -1,5 +1,6 @@
 #include "SpeciesGraph.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>

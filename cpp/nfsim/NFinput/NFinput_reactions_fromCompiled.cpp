@@ -1736,6 +1736,113 @@ bool prepareScopedCompositeRate(const CompiledModel& model,
     return true;
 }
 
+bool expressionHasLocalRef(const ResolvedExpression& expression) {
+    if (expression.kind == ResolvedExpressionKind::LocalRef) return true;
+    return std::any_of(expression.arguments.begin(), expression.arguments.end(),
+                       expressionHasLocalRef);
+}
+
+bool expressionHasBareLocalRef(const ResolvedExpression& expression,
+                               bool allowDirectLocalRef = false) {
+    if (expression.kind == ResolvedExpressionKind::LocalRef) {
+        return !allowDirectLocalRef;
+    }
+    const bool directArgAllowed =
+        expression.kind == ResolvedExpressionKind::FunctionRef ||
+        expression.kind == ResolvedExpressionKind::ObservableRef;
+    for (const auto& child : expression.arguments) {
+        if (expressionHasBareLocalRef(child, directArgAllowed)) return true;
+    }
+    return false;
+}
+
+bool collectOperandReactantPatterns(const CompiledRuleDirection& direction,
+                                    const ResolvedExpression& expression,
+                                    std::set<std::size_t>& reactantPatterns,
+                                    bool& hasNonReactantScope) {
+    if (expression.kind == ResolvedExpressionKind::LocalRef) {
+        const auto* scope = direction.findLocalScope(expression.localName);
+        if (scope == nullptr || scope->side != PatternSide::Reactant) {
+            hasNonReactantScope = true;
+            return false;
+        }
+        reactantPatterns.insert(scope->patternIndex);
+        return true;
+    }
+    bool ok = true;
+    for (const auto& child : expression.arguments) {
+        if (!collectOperandReactantPatterns(direction, child, reactantPatterns,
+                                            hasNonReactantScope)) {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+struct FunctionProductFactor {
+    NFcore::CompositeFunction* composite = nullptr;
+    std::vector<std::string> arguments;
+    std::size_t patternIndex = 0;
+};
+
+bool prepareFunctionProductFactor(
+    const CompiledModel& model,
+    const CompiledRuleDirection& direction,
+    const ResolvedExpression& operandExpr,
+    const std::vector<NFcore::TemplateMolecule*>& roots,
+    const std::vector<std::vector<NFcore::TemplateMolecule*>>& templates,
+    NFcore::TransformationSet& transformations,
+    NFcore::System& system,
+    const std::filesystem::path& sourcePath,
+    std::size_t ordinal,
+    FunctionProductFactor& factorOut,
+    std::string& diagnostic) {
+    factorOut = FunctionProductFactor{};
+    if (expressionHasBareLocalRef(operandExpr)) {
+        diagnostic = "bare local-scope names are not valid rate values";
+        return false;
+    }
+
+    LocalRateOperand simpleOperand;
+    if (localRateOperand(model, direction, operandExpr, simpleOperand)) {
+        auto* composite = system.getCompositeFunctionByName(simpleOperand.function->name);
+        if (composite == nullptr) {
+            diagnostic = "FunctionProduct refers to an unregistered compiled local function";
+            return false;
+        }
+        if (!addLocalRateReference(simpleOperand, roots, templates, transformations, diagnostic)) {
+            return false;
+        }
+        factorOut.composite = composite;
+        factorOut.arguments = {simpleOperand.argument};
+        factorOut.patternIndex = simpleOperand.scope->patternIndex;
+        return true;
+    }
+
+    NFcore::GlobalFunction* dynamicGlobal = nullptr;
+    NFcore::CompositeFunction* dynamicComposite = nullptr;
+    std::vector<std::string> dynamicLocalArguments;
+    if (!addDynamicCompiledRateFunction(
+            model, direction, operandExpr, system, sourcePath, ordinal,
+            transformations, roots, templates, dynamicGlobal, dynamicComposite,
+            dynamicLocalArguments, diagnostic)) {
+        return false;
+    }
+    if (dynamicComposite == nullptr || dynamicLocalArguments.empty()) {
+        diagnostic = "FunctionProduct operand must depend on a scoped reactant";
+        return false;
+    }
+    const auto* scope = direction.findLocalScope(dynamicLocalArguments.front());
+    if (scope == nullptr || scope->side != PatternSide::Reactant) {
+        diagnostic = "FunctionProduct operand scope is outside the reactant list";
+        return false;
+    }
+    factorOut.composite = dynamicComposite;
+    factorOut.arguments = std::move(dynamicLocalArguments);
+    factorOut.patternIndex = scope->patternIndex;
+    return true;
+}
+
 bool functionProductOperands(const CompiledModel& model,
                              const CompiledRuleDirection& direction,
                              const ResolvedExpression& expression,
@@ -3137,35 +3244,179 @@ NFcore::ReactionClass* makeReactionForRate(
     }
 
 
-    LocalRateOperand productFirst, productSecond;
-    if (functionProductOperands(model, direction, expression, productFirst, productSecond)) {
+    const bool isExplicitFunctionProduct =
+        expression.kind == ResolvedExpressionKind::BuiltinCall &&
+        expression.builtin.has_value() &&
+        *expression.builtin == bng::compile::BuiltinFunction::FunctionProduct &&
+        expression.arguments.size() == 2;
+    const bool isRawMultiplyProduct =
+        expression.kind == ResolvedExpressionKind::Binary &&
+        expression.binaryOp.has_value() &&
+        *expression.binaryOp == BinaryOp::Multiply &&
+        expression.arguments.size() == 2;
+
+    if (isExplicitFunctionProduct) {
         if (rejectIncompatibleTotalRate(rule, "local functions", diagnostic, semanticRejection)) {
             return nullptr;
         }
-        if (productFirst.scope->patternIndex == productSecond.scope->patternIndex) {
-            diagnostic = "FunctionProduct requires two different scoped reactants";
+        const auto& arg0 = expression.arguments[0];
+        const auto& arg1 = expression.arguments[1];
+        const bool arg0Local = expressionHasLocalRef(arg0);
+        const bool arg1Local = expressionHasLocalRef(arg1);
+        if (arg0Local && arg1Local) {
+            FunctionProductFactor firstFactor, secondFactor;
+            if (!prepareFunctionProductFactor(
+                    model, direction, arg0, roots, templates, *transformations,
+                    system, sourcePath, ordinal, firstFactor, diagnostic) ||
+                !prepareFunctionProductFactor(
+                    model, direction, arg1, roots, templates, *transformations,
+                    system, sourcePath, ordinal, secondFactor, diagnostic)) {
+                return nullptr;
+            }
+            if (firstFactor.patternIndex == secondFactor.patternIndex) {
+                diagnostic = "FunctionProduct requires two different scoped reactants";
+                return nullptr;
+            }
+            if (firstFactor.patternIndex > secondFactor.patternIndex) {
+                std::swap(firstFactor, secondFactor);
+            }
+            system.useTimeTablesReadBy(firstFactor.composite->getName());
+            system.useTimeTablesReadBy(secondFactor.composite->getName());
+            transformations->finalize();
+            return new NFcore::DOR2RxnClass(
+                reactionName, 1.0, "", transformations,
+                firstFactor.composite, secondFactor.composite,
+                firstFactor.arguments, secondFactor.arguments, &system);
+        }
+        // Explicit FunctionProduct where at most one operand references local scopes
+        // is semantically equivalent to the standard product arg0 * arg1.
+        ResolvedExpression productExpr;
+        productExpr.kind = ResolvedExpressionKind::Binary;
+        productExpr.binaryOp = BinaryOp::Multiply;
+        productExpr.arguments = {arg0, arg1};
+        if (arg0Local || arg1Local) {
+            ScopedCompositeRate scopedRate;
+            if (prepareScopedCompositeRate(model, direction, productExpr, system,
+                                           scopedRate, diagnostic)) {
+                for (const auto& operand : scopedRate.localOperands) {
+                    if (!addLocalRateReference(operand, roots, templates,
+                                               *transformations, diagnostic))
+                        return nullptr;
+                }
+                std::string compositeName =
+                    "__bng3_reaction_rate_" + std::to_string(ordinal + 1);
+                std::size_t compositeSuffix = 1;
+                while (system.getGlobalFunctionByName(compositeName) != nullptr ||
+                       system.getCompositeFunctionByName(compositeName) != nullptr ||
+                       system.getLocalFunctionByName(compositeName) != nullptr) {
+                    compositeName = "__bng3_reaction_rate_" + std::to_string(ordinal + 1) +
+                                    "_" + std::to_string(compositeSuffix++);
+                }
+                auto* composite = new NFcore::CompositeFunction(
+                    &system, compositeName, scopedRate.expression, scopedRate.functionNames,
+                    scopedRate.argumentNames, scopedRate.parameterNames);
+                if (scopedRate.usesTime) {
+                    composite->setCounterFromTime(&system);
+                    system.setHasTimeDependentFunctions(true);
+                }
+                if (!system.addCompositeFunction(composite)) {
+                    delete composite;
+                    diagnostic = "could not register compiled FunctionProduct rate function";
+                    return nullptr;
+                }
+                for (const auto& callee : scopedRate.functionNames) {
+                    system.addFunctionReference(compositeName, callee);
+                }
+                composite->finalizeInitialization(&system);
+                system.useTimeTablesReadBy(compositeName);
+                transformations->finalize();
+                return new NFcore::DORRxnClass(
+                    reactionName, 1.0, "", transformations, composite,
+                    scopedRate.argumentNames, &system);
+            }
+            diagnostic.clear();
+        }
+        NFcore::GlobalFunction* dynamicGlobal = nullptr;
+        NFcore::CompositeFunction* dynamicComposite = nullptr;
+        std::vector<std::string> dynamicLocalArguments;
+        if (!addDynamicCompiledRateFunction(
+                model, direction, productExpr, system, sourcePath, ordinal,
+                *transformations, roots, templates, dynamicGlobal, dynamicComposite,
+                dynamicLocalArguments, diagnostic)) {
+            if (const auto value = evaluateStatic(model, productExpr, diagnostic)) {
+                if (*value < 0.0) { diagnostic = "reaction rate must be nonnegative"; return nullptr; }
+                transformations->finalize();
+                auto* reaction = new NFcore::BasicRxnClass(reactionName, 0.0, "", transformations, &system);
+                reaction->setBaseRate(*value, "");
+                if (auto liveExpr = makeLiveCompiledSystemEvaluator(model, productExpr, &system)) {
+                    reaction->setBaseRateExpression(std::move(liveExpr));
+                }
+                return reaction;
+            }
             return nullptr;
         }
-        auto* first = system.getCompositeFunctionByName(productFirst.function->name);
-        auto* second = system.getCompositeFunctionByName(productSecond.function->name);
-        if (first == nullptr || second == nullptr) {
-            diagnostic = "FunctionProduct refers to an unregistered compiled local function";
-            return nullptr;
-        }
-        if (!addLocalRateReference(productFirst, roots, templates,
-                                   *transformations, diagnostic) ||
-            !addLocalRateReference(productSecond, roots, templates,
-                                   *transformations, diagnostic)) {
-            return nullptr;
-        }
-        std::vector<std::string> firstArguments{productFirst.argument};
-        std::vector<std::string> secondArguments{productSecond.argument};
-        system.useTimeTablesReadBy(productFirst.function->name);
-        system.useTimeTablesReadBy(productSecond.function->name);
         transformations->finalize();
-        return new NFcore::DOR2RxnClass(
-            reactionName, 1.0, "", transformations, first, second,
-            firstArguments, secondArguments, &system);
+        if (dynamicGlobal != nullptr) {
+            system.useTimeTablesReadBy(dynamicGlobal->getName());
+            return new NFcore::FunctionalRxnClass(
+                reactionName, dynamicGlobal, transformations, &system);
+        }
+        if (dynamicComposite != nullptr) {
+            system.useTimeTablesReadBy(dynamicComposite->getName());
+            if (dynamicLocalArguments.empty()) {
+                return new NFcore::FunctionalRxnClass(
+                    reactionName, dynamicComposite, transformations, &system);
+            }
+            auto* reaction = new NFcore::DORRxnClass(
+                reactionName, 1.0, "", transformations, dynamicComposite,
+                dynamicLocalArguments, &system);
+            dynamicComposite->setGlobalObservableDependency(reaction, &system);
+            return reaction;
+        }
+        return nullptr;
+    }
+
+    if (isRawMultiplyProduct &&
+        expressionHasLocalRef(expression.arguments[0]) &&
+        expressionHasLocalRef(expression.arguments[1])) {
+        std::set<std::size_t> lhsPatterns, rhsPatterns;
+        bool lhsNonReactant = false, rhsNonReactant = false;
+        collectOperandReactantPatterns(direction, expression.arguments[0], lhsPatterns, lhsNonReactant);
+        collectOperandReactantPatterns(direction, expression.arguments[1], rhsPatterns, rhsNonReactant);
+        const bool disjointReactants =
+            !lhsNonReactant && !rhsNonReactant &&
+            lhsPatterns.size() == 1 && rhsPatterns.size() == 1 &&
+            *lhsPatterns.begin() != *rhsPatterns.begin();
+        LocalRateOperand productFirst, productSecond;
+        if (disjointReactants ||
+            functionProductOperands(model, direction, expression, productFirst, productSecond)) {
+            if (rejectIncompatibleTotalRate(rule, "local functions", diagnostic, semanticRejection)) {
+                return nullptr;
+            }
+            FunctionProductFactor firstFactor, secondFactor;
+            if (!prepareFunctionProductFactor(
+                    model, direction, expression.arguments[0], roots, templates, *transformations,
+                    system, sourcePath, ordinal, firstFactor, diagnostic) ||
+                !prepareFunctionProductFactor(
+                    model, direction, expression.arguments[1], roots, templates, *transformations,
+                    system, sourcePath, ordinal, secondFactor, diagnostic)) {
+                return nullptr;
+            }
+            if (firstFactor.patternIndex == secondFactor.patternIndex) {
+                diagnostic = "FunctionProduct requires two different scoped reactants";
+                return nullptr;
+            }
+            if (firstFactor.patternIndex > secondFactor.patternIndex) {
+                std::swap(firstFactor, secondFactor);
+            }
+            system.useTimeTablesReadBy(firstFactor.composite->getName());
+            system.useTimeTablesReadBy(secondFactor.composite->getName());
+            transformations->finalize();
+            return new NFcore::DOR2RxnClass(
+                reactionName, 1.0, "", transformations,
+                firstFactor.composite, secondFactor.composite,
+                firstFactor.arguments, secondFactor.arguments, &system);
+        }
     }
 
     MultiArgLocalRateCall localCall;
@@ -3771,7 +4022,9 @@ bool buildExpandedCompiledReactants(
         if (!NFcore2::lowerPatternToNFsimPermutations(
                 direction.reactantPatterns[patternIndex], system,
                 localReactionCenter, expanded.builds, expanded.assignments,
-                disjoint, suggestedTraversalLimit, diagnostic) ||
+                disjoint, suggestedTraversalLimit, diagnostic,
+                /*applyPrefixCompartmentToMolecules=*/true,
+                /*expandConcreteOnly=*/true) ||
             expanded.builds.empty() ||
             expanded.builds.size() != expanded.assignments.size()) {
             if (diagnostic.empty()) diagnostic = "invalid symmetric reactant pattern";
@@ -3824,7 +4077,10 @@ bool buildExpandedCompiledReactants(
                 key.push_back(
                     expanded.assignments[buildIndex][ref.moleculeIndex][ref.siteIndex]);
             }
-            if (!seen.insert(key).second) continue;
+            if (!seen.insert(key).second) {
+                // TemplateMolecules are owned by MoleculeType::allTemplates and freed in ~MoleculeType().
+                continue;
+            }
             uniqueBuilds.push_back(std::move(expanded.builds[buildIndex]));
             uniqueAssignments.push_back(std::move(expanded.assignments[buildIndex]));
         }
@@ -3857,7 +4113,8 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
     if (rateKind != bng::compile::RateLawKind::Expression &&
         rateKind != bng::compile::RateLawKind::Saturation &&
         rateKind != bng::compile::RateLawKind::MichaelisMenten &&
-        rateKind != bng::compile::RateLawKind::Hill) {
+        rateKind != bng::compile::RateLawKind::Hill &&
+        rateKind != bng::compile::RateLawKind::FunctionProduct) {
         return SymmetricCompiledExpansionResult::NotApplicable;
     }
 
@@ -3979,7 +4236,10 @@ SymmetricCompiledExpansionResult addSymmetricCompiledDirection(
             blockSameComplexBinding || localDisjointSets);
         transformations->setNumProductPatterns(
             static_cast<unsigned int>(direction.productPatterns.size()));
-        if (orbitSymmetryFactor != 1.0) {
+        if (!hasModifier(rule, ModifierKind::TotalRate)) {
+            // Always set explicit symmetry_factor (including 1.0) so NFsim's legacy
+            // hasSymBindingTransform()/hasSymUnbindingTransform() heuristic cannot
+            // override the compiler's exact symmetry calculation.
             transformations->setSymmetryFactor(orbitSymmetryFactor);
         }
 

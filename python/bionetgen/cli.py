@@ -1138,5 +1138,20 @@ def visualize(model, input_path, viz_type, output):
         click.echo(f"Wrote {canonical} to {destination}")
 
 
+@main.command()
+@click.option(
+    "--profile",
+    default="full",
+    type=click.Choice(["stable", "full"]),
+    show_default=True,
+    help="Tool profile to expose over MCP stdio.",
+)
+def mcp(profile):
+    """Run the BioNetGen 3 Scientific MCP Server on stdio."""
+    from bionetgen.mcp.server import serve_stdio
+
+    serve_stdio(profile=profile)
+
+
 if __name__ == "__main__":
     main()

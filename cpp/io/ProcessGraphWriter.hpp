@@ -52,6 +52,11 @@ public:
      * Export to GML format
      */
     static std::string toGML(const ProcessGraph& graph);
+
+    /**
+     * Export to JSON format
+     */
+    static std::string toJSON(const ProcessGraph& graph);
 };
 
 } // namespace bng::io

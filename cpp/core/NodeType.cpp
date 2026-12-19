@@ -204,7 +204,7 @@ NodeType::add_edges_out ( NodeType & node_type, NodeFunction & nodefcn )
      
 // write NodeType to a string
 std::string
-NodeType::get_BNG2_string ( bool instance ) const
+NodeType::get_BNG2_string ( bool /*instance*/ ) const
 {
     // For both instance and non-instance (pattern) modes, the BNG2 string
     // representation of a base NodeType is simply the type name label.
@@ -235,7 +235,7 @@ EntityType::EntityType ( const std::string & type_name,
 
 // write EntityType to a BNG2 string
 std::string
-EntityType::get_BNG2_string ( bool instance ) const
+EntityType::get_BNG2_string ( bool /*instance*/ ) const
 {
     // For both instance and non-instance (pattern) modes, the BNG2 string
     // representation of an EntityType is the type name label. In BNG2 syntax,
@@ -263,7 +263,7 @@ BondType::BondType ( BondNodeFunction & typing_fcn )
 
 // write NodeType to a string            
 std::string
-BondType::get_BNG2_string ( bool instance ) const
+BondType::get_BNG2_string ( bool /*instance*/ ) const
 {
     // A bond node contributes no type text of its own; the bond decoration is
     // emitted by Node::get_BNG2_string.

@@ -54,6 +54,10 @@ public:
         std::vector<std::pair<std::string, std::string>> algebraicRules;
         // Optional base directory for resolving relative tfun() file paths.
         std::filesystem::path tfunBaseDir;
+        // Synthesize SBML <event> elements from multi-phase BNGL actions
+        // (simulate -> setParameter/setConcentration/addConcentration -> simulate)
+        // when no explicit model events or SBML sourceMetadata are present.
+        bool exportActionPhaseEvents = true;
     };
 
     static std::string write(
@@ -131,7 +135,8 @@ private:
         const std::vector<ObservableGroup>& groups,
         const SymbolIds& symbolIds,
         const compile::CompiledModel& compiled,
-        const std::unordered_set<std::string>& algebraicResidualFunctions = {});
+        const std::unordered_set<std::string>& algebraicResidualFunctions = {},
+        bool exportActionPhaseEvents = true);
     static std::string writeSpecies(
         const ast::Model& model, const engine::GeneratedNetwork* network,
         const SymbolIds& symbolIds, const compile::CompiledModel& compiled, int level);
@@ -157,7 +162,8 @@ private:
         const SymbolIds& symbolIds,
         const engine::GeneratedNetwork* network,
         int level,
-        double startTime);
+        double startTime,
+        bool exportActionPhaseEvents = true);
 
     static std::vector<ObservableGroup> computeObservableGroups(
         const ast::Model& model, const engine::GeneratedNetwork& network);

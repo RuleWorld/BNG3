@@ -122,10 +122,6 @@ BuiltinFunction builtinFunction(const std::string& rawName) {
     return BuiltinFunction::Unknown;
 }
 
-bool isBuiltinFunction(const std::string& rawName) {
-    return builtinFunction(rawName) != BuiltinFunction::Unknown;
-}
-
 UnaryOp unaryOperator(const std::string& op) {
     if (op == "+") return UnaryOp::Plus;
     if (op == "-") return UnaryOp::Negate;
@@ -167,20 +163,6 @@ void unresolved(std::vector<Diagnostic>& diagnostics, const std::string& name) {
     diagnostic.category = ValidationCategory::Expressions;
     diagnostic.entity = name;
     diagnostic.message = "unresolved expression symbol: " + name;
-    diagnostics.push_back(std::move(diagnostic));
-}
-
-void ambiguousReference(std::vector<Diagnostic>& diagnostics,
-                        const std::string& name,
-                        const char* kindA,
-                        const char* kindB) {
-    Diagnostic diagnostic;
-    diagnostic.code = DiagnosticCode::InvalidModel;
-    diagnostic.severity = Severity::Error;
-    diagnostic.category = ValidationCategory::Symbols;
-    diagnostic.entity = name;
-    diagnostic.message = "ambiguous reference to '" + name + "': " +
-                         kindA + " collides with " + kindB + " of the same name";
     diagnostics.push_back(std::move(diagnostic));
 }
 

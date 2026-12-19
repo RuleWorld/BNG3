@@ -353,7 +353,8 @@ bool lowerPatternToNFsimPermutations(
     bool& hasDisjointSets,
     int& suggestedTraversalLimit,
     std::string& diagnostic,
-    bool applyPrefixCompartmentToMolecules) {
+    bool applyPrefixCompartmentToMolecules,
+    bool expandConcreteOnly) {
     builds.clear();
     assignments.clear();
     hasDisjointSets = false;
@@ -376,33 +377,46 @@ bool lowerPatternToNFsimPermutations(
     assignments.push_back(std::move(initial));
 
     // NFsim represents repeated BNGL component declarations as an equivalency
-    // class with concrete runtime names (x1, x2, ...).  Enumerate injective
-    // assignments for each generic name.  The reaction adapter later
-    // deduplicates permutations that differ only at context-only sites.
+    // class with concrete runtime names (x1, x2, ...).  Validate total counts
+    // for every symmetric component name, and enumerate injective concrete
+    // assignments only for sites in `concreteSymmetricSites` (reaction-center
+    // sites for rules, or all symmetric sites for Molecules observables).
+    // Context-only symmetric sites use generic addSymCompConstraint matching
+    // and never read `runtimeNames`, so skipping them avoids combinatorial
+    // blowup on large multivalent complexes (e.g. BSA_v9 E222).
     for (std::size_t moleculeIndex = 0;
          moleculeIndex < pattern.molecules().size(); ++moleculeIndex) {
         const auto& molecule = pattern.molecules()[moleculeIndex];
         auto* moleculeType = resolveMoleculeType(system, molecule.moleculeType, diagnostic);
         if (moleculeType == nullptr) return false;
-        std::map<std::string, std::vector<std::size_t>> occurrences;
+        std::map<std::string, std::size_t> totalOccurrences;
+        std::map<std::string, std::vector<std::size_t>> enumeratedOccurrences;
         for (std::size_t siteIndex = 0; siteIndex < molecule.sites.size(); ++siteIndex) {
-            if (moleculeType->isEquivalentComponent(molecule.sites[siteIndex].componentName)) {
-                occurrences[molecule.sites[siteIndex].componentName].push_back(siteIndex);
+            const auto& compName = molecule.sites[siteIndex].componentName;
+            if (moleculeType->isEquivalentComponent(compName)) {
+                ++totalOccurrences[compName];
+                if (!expandConcreteOnly ||
+                    concreteSymmetricSites.count({moleculeIndex, siteIndex}) != 0) {
+                    enumeratedOccurrences[compName].push_back(siteIndex);
+                }
             }
         }
-        for (const auto& occurrence : occurrences) {
-            const auto& genericName = occurrence.first;
-            const auto& genericSiteIndices = occurrence.second;
+        for (const auto& [genericName, totalCount] : totalOccurrences) {
             int* equivalentIndices = nullptr;
             int equivalentCount = 0;
             moleculeType->getEquivalencyClass(
                 equivalentIndices, equivalentCount, genericName);
             if (equivalentIndices == nullptr || equivalentCount <= 0 ||
-                genericSiteIndices.size() > static_cast<std::size_t>(equivalentCount)) {
+                totalCount > static_cast<std::size_t>(equivalentCount)) {
                 diagnostic = "too many symmetric components named '" + genericName +
                              "' in molecule type '" + molecule.moleculeType + "'";
                 return false;
             }
+            const auto enumIt = enumeratedOccurrences.find(genericName);
+            if (enumIt == enumeratedOccurrences.end() || enumIt->second.empty()) {
+                continue;
+            }
+            const auto& genericSiteIndices = enumIt->second;
             std::vector<std::string> equivalentNames;
             equivalentNames.reserve(static_cast<std::size_t>(equivalentCount));
             for (int index = 0; index < equivalentCount; ++index) {

@@ -84,34 +84,35 @@ private:
 MatchPlan compileMatchPlan(const PatternIR& pattern, const ModelIR& model);
 std::size_t bruteForceAutomorphismCount(const PatternIR& pattern, const ModelIR& model);
 
+// Single-node candidate pool for disconnected multi-reactant factoring.
+struct NodeCandidatePool {
+    std::vector<ParticleId> particles;
+    // Flat contiguous site maps (stride = site_map_stride when site_map_stride > 0),
+    // avoiding per-candidate std::vector heap allocations on duplicate-site molecules.
+    std::vector<std::uint16_t> flat_site_maps;
+    std::uint16_t site_map_stride{0};
+    std::uint16_t single_mentioned_site{0xFFFFu};
+    std::vector<std::uint16_t> concrete_sites;
+
+    bool hasFlatSiteMaps() const noexcept { return site_map_stride != 0 && !flat_site_maps.empty(); }
+};
+
 // Exact embedding count for patterns that factor into disconnected,
 // unconstrained single-molecule components (including same-type pairs,
 // interchangeable identical pairs, duplicate-site molecules, and
 // DifferentComplex molecularity).
 struct IndependentMatchCount {
     std::size_t count{0};
-    std::vector<std::vector<ParticleId>> candidates;
-    std::vector<std::vector<std::vector<std::uint16_t>>> candidate_site_maps;
-    // Compact representation for duplicate-site nodes with a single mentioned site.
-    std::vector<std::uint16_t> single_mentioned_site;
-    std::vector<std::vector<std::uint16_t>> candidate_concrete_sites;
+    std::vector<NodeCandidatePool> pools;
     bool interchangeable_pair{false};
     bool different_complex{false};
     bool same_type_pair{false};
     std::size_t interchangeable_divisor{1};
 };
 
-// Single-node candidate pool for disconnected multi-reactant factoring.
-struct NodeCandidatePool {
-    std::vector<ParticleId> particles;
-    std::vector<std::vector<std::uint16_t>> site_maps;
-    std::uint16_t single_mentioned_site{0xFFFFu};
-    std::vector<std::uint16_t> concrete_sites;
-};
-
 class GenericMatcher {
 public:
-    explicit GenericMatcher(const ModelIR& model) : model_(&model) {}
+    explicit GenericMatcher(const ModelIR& model);
 
     std::vector<Embedding> enumerate(const PatternIR& pattern,
                                      const GenericGraphState& state,
@@ -150,6 +151,11 @@ public:
     std::optional<IndependentMatchCount> countIndependent(
         const PatternIR& pattern, const GenericGraphState& state,
         const std::vector<std::vector<std::uint16_t>>* relevant_sites = nullptr) const;
+    // Reusable-buffer overload avoiding per-call candidate vector reallocations.
+    bool countIndependentInto(
+        const PatternIR& pattern, const GenericGraphState& state,
+        const std::vector<std::vector<std::uint16_t>>* relevant_sites,
+        IndependentMatchCount& out) const;
     std::vector<Embedding> canonicalEmbeddings(const PatternIR& pattern,
                                                const GenericGraphState& state) const;
     std::vector<Embedding> canonicalize(const std::vector<Embedding>& embeddings) const;
@@ -157,10 +163,29 @@ public:
                                       const GenericGraphState& state) const;
 
 private:
+    struct BondHit {
+        ParticleId pA;
+        ParticleId pB;
+        std::uint16_t sA;
+        std::uint16_t sB;
+    };
+
+    const MoleculeTypeIR* lookupType(TypeId id) const noexcept {
+        return id < types_by_id_.size() ? types_by_id_[id] : nullptr;
+    }
+    bool hasDuplicateSiteNames(TypeId id) const noexcept {
+        return id < type_has_dup_sites_.size() && type_has_dup_sites_[id] != 0;
+    }
+
     const ModelIR* model_;
+    std::vector<const MoleculeTypeIR*> types_by_id_;
+    std::vector<std::uint8_t> type_has_dup_sites_;
     mutable std::vector<std::uint32_t> freq_stamp_;
     mutable std::vector<std::size_t> freq_count_;
+    mutable std::vector<std::uint32_t> freq_touched_scratch_;
     mutable std::uint32_t freq_epoch_{0};
+    mutable std::vector<std::uint16_t> seen_rel_flat_scratch_;
+    mutable std::vector<BondHit> bond_hits_scratch_;
 };
 
 } // namespace nfnext

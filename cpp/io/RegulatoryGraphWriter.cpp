@@ -7,6 +7,7 @@
 
 #include "compile/Document.hpp"
 #include "engine/ObservableProjection.hpp"
+#include "io/JsonUtils.hpp"
 
 
 namespace bng::io {
@@ -184,6 +185,61 @@ std::string RegulatoryGraphWriter::toGML(const RegulatoryGraph& graph) {
 
     gml << "]\n";
     return gml.str();
+}
+
+std::string RegulatoryGraphWriter::toJSON(const RegulatoryGraph& graph) {
+    using detail::escapeJsonString;
+    std::ostringstream json;
+    json << "{\n";
+    json << "  \"directed\": true,\n";
+
+    json << "  \"ruleNames\": [";
+    for (std::size_t i = 0; i < graph.ruleNames.size(); ++i) {
+        if (i > 0) json << ", ";
+        json << "\"" << escapeJsonString(graph.ruleNames[i]) << "\"";
+    }
+    json << "],\n";
+
+    json << "  \"observableNames\": [";
+    for (std::size_t i = 0; i < graph.observableNames.size(); ++i) {
+        if (i > 0) json << ", ";
+        json << "\"" << escapeJsonString(graph.observableNames[i]) << "\"";
+    }
+    json << "],\n";
+
+    json << "  \"nodes\": [\n";
+    bool first = true;
+    for (std::size_t i = 0; i < graph.ruleNames.size(); ++i) {
+        if (!first) json << ",\n";
+        first = false;
+        json << "    {\"id\": \"rule_" << i << "\", \"index\": " << i
+             << ", \"label\": \"" << escapeJsonString(graph.ruleNames[i])
+             << "\", \"type\": \"rule\"}";
+    }
+    for (std::size_t i = 0; i < graph.observableNames.size(); ++i) {
+        if (!first) json << ",\n";
+        first = false;
+        json << "    {\"id\": \"obs_" << i << "\", \"index\": " << i
+             << ", \"label\": \"" << escapeJsonString(graph.observableNames[i])
+             << "\", \"type\": \"observable\"}";
+    }
+    json << "\n  ],\n";
+
+    json << "  \"edges\": [\n";
+    for (std::size_t i = 0; i < graph.edges.size(); ++i) {
+        const auto& edge = graph.edges[i];
+        const std::string effectLabel = edge.effect > 0 ? "activating" : (edge.effect < 0 ? "inhibiting" : "ambiguous");
+        if (i > 0) json << ",\n";
+        json << "    {\"source\": \"rule_" << edge.ruleIndex
+             << "\", \"target\": \"obs_" << edge.observableIndex
+             << "\", \"ruleIndex\": " << edge.ruleIndex
+             << ", \"observableIndex\": " << edge.observableIndex
+             << ", \"effect\": " << edge.effect
+             << ", \"label\": \"" << effectLabel << "\"}";
+    }
+    json << "\n  ]\n";
+    json << "}\n";
+    return json.str();
 }
 
 } // namespace bng::io

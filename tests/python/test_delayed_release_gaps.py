@@ -114,12 +114,10 @@ end model
     native = model.simulate(method="ode", t_end=0.5, n_steps=5)
     assert float(native.observables["B"][-1]) == pytest.approx(0.0, abs=1e-9)
 
-    for method in ("nf", "nfnext"):
-        with pytest.raises(RuntimeError, match="delay|Delay"):
-            model.simulate(method=method, t_end=0.5, n_steps=5, seed=1)
-
-    # PLA and PSA now support delayed reactions and must respect the delay horizon.
-    for method in ("pla", "psa"):
+    # Network-free, PLA, and PSA backends now implement pending-completion
+    # queues and must preserve the exact delay horizon (zero completions before
+    # tau=1.0).
+    for method in ("nf", "nfcore", "nfnext", "pla", "psa"):
         stoch = model.simulate(method=method, t_end=0.5, n_steps=5, seed=1)
         assert float(stoch.observables["B"][-1]) == pytest.approx(0.0, abs=1e-9)
 
@@ -132,10 +130,12 @@ end model
         "delayed reactions require the native DDE" in b for b in check["blockers"]
     )
 
-    # delay(x, tau) rate-expression models fail closed in the network-free
-    # executor too, not only rule-modifier delays.
-    with pytest.raises(RuntimeError, match="delay|Delay"):
-        _delay_call_model().simulate(method="nfnext", t_end=1.0, n_steps=2, seed=1)
+    # Constant delay(x, tau) rate-expression models now execute in NFnext/NFcore;
+    # state-dependent delay durations still fail closed.
+    nf_expr = _delay_call_model().simulate(
+        method="nfnext", t_end=1.0, n_steps=2, seed=1
+    )
+    assert len(nf_expr.time) == 3
 
 
 def test_delayed_guard_rejects_changed_delay_on_continuation():

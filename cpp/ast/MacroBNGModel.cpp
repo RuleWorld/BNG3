@@ -1049,7 +1049,7 @@ void MacroBNGModel::del_set(const std::vector<std::string>& rem,
 // 15. activ_sit()   (Perl lines 563-580)
 // ---------------------------------------------------------------------------
 
-void MacroBNGModel::activ_sit(int /*typrul*/, std::string& reac, std::string& prod,
+void MacroBNGModel::activ_sit(int /*typrul*/, std::string& reac, std::string& /*prod*/,
                                std::vector<std::string>& mreac) {
     while (!reac.empty()) {
         // Match first (...) group
@@ -1135,7 +1135,7 @@ void MacroBNGModel::min_set(
     std::map<std::string, std::vector<std::string>>& dpp_site,
     std::map<std::string, std::vector<int>>& lis1h,
     const std::map<std::string, int>& nm_site,
-    const std::map<std::string, int>& nm2_site,
+    const std::map<std::string, int>& /*nm2_site*/,
     std::map<std::string, int>& site_lig) {
     std::vector<std::string> key_del;
     std::set<std::string> f_obr;
@@ -1888,7 +1888,7 @@ void MacroBNGModel::trans_specie(
 // ---------------------------------------------------------------------------
 
 void MacroBNGModel::pre_obs1(
-    std::map<std::string, int>& nm_site,
+    std::map<std::string, int>& /*nm_site*/,
     std::map<std::string, int>& nm2_site,
     const std::string& param_prefix,
     std::map<std::string, std::vector<std::string>>& skf,
@@ -1918,10 +1918,9 @@ void MacroBNGModel::pre_obs1(
     WFILEobser_ << "end observables\n";
 
     // Extract generate/simulate commands
-    int ii = 1;
     for (auto& g : gene1rate_) {
         if (g.find("generate_network") == 0) gener1_ = g;
-        if (g.find("simulate_ode") == 0)     { simul1_ = g; ii--; }
+        if (g.find("simulate_ode") == 0)     { simul1_ = g; }
     }
     WFILEobser_ << gener1_;
 
@@ -1961,8 +1960,6 @@ void MacroBNGModel::trans_obs(
     std::map<std::string, std::vector<int>>& lis1h,
     const std::vector<std::string>& lis1,
     std::map<std::string, std::vector<std::string>>& skf) {
-
-    int nobj_form = 1;
 
     for (auto& line : lis1) {
         std::string lin_mac;
@@ -2011,13 +2008,10 @@ void MacroBNGModel::trans_obs(
 
             auto formulas = split(mol_form, '#');
             for (auto& f : formulas) {
-                int n_form = 1;
                 auto formula = split(f, '&');
                 for (auto& ff : formula) {
                     lin_mac += ff + "&";
-                    ++n_form;
                 }
-                ++nobj_form;
                 lin_mac = "#" + lin_mac;
                 // chop last two chars (trailing "&" from last formula element)
                 if (lin_mac.size() >= 2) {
@@ -2045,7 +2039,7 @@ void MacroBNGModel::trans_obs(
 std::string MacroBNGModel::obs_mac0(
     const std::string& comp,
     std::map<std::string, std::vector<std::string>>& dpp_site,
-    std::map<std::string, std::vector<int>>& lis1h,
+    std::map<std::string, std::vector<int>>& /*lis1h*/,
     std::map<std::string, std::vector<std::string>>& skf) {
 
     std::string lin_mac;

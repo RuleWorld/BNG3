@@ -2,8 +2,8 @@
   "schemaVersion": "0.1.0",
   "profile": "hosted-finite-b0",
   "emscripten": {
-    "ciPin": "4.0.4",
-    "note": "CI pins official emsdk 4.0.4; local developers may use another recent Emscripten release and the receipt records the exact emcc version used."
+    "ciPin": "6.0.10",
+    "note": "CI pins official emsdk 6.0.10; local developers may use another recent Emscripten release and the receipt records the exact emcc version used."
   },
   "dependencies": {
     "antlr4": {

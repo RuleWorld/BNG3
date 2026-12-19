@@ -1,11 +1,4 @@
-"""Playground-derived SBML atomizer for BNG3.
-
-The implementation follows the public ``RuleWorld/bngplayground`` pipeline:
-string-based SBML parsing, structured BNGL patterns, reaction classification,
-species-composition inference, collision disambiguation, and canonical BNGL
-writing.  It is intentionally independent of the legacy atomizer modules so
-the two paths can be compared during the migration.
-"""
+"""Playground-derived SBML atomizer facade backed by C++."""
 
 from __future__ import annotations
 
@@ -13,19 +6,54 @@ import math
 import os
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional
 
+from . import core as _core_mod
+from .annotation import (
+    AnnotationStats,
+    ParsedAnnotation,
+    annotations_to_json,
+    annotations_to_yaml,
+    build_rdf_database,
+    compute_annotation_stats,
+    extract_uniprot_accessions,
+    find_equivalent_species,
+    getAnnotationsByQualifier,
+    get_all_annotations,
+    get_annotations_by_database,
+    get_annotations_by_qualifier,
+    get_canonical_species,
+    get_equivalence,
+    parse_resource_uri,
+    parse_species_annotations,
+)
+from .archive import (
+    ArchiveSource,
+    CombineArchiveExtraction,
+    _archive_bytes,
+    extract_sbml_from_archive,
+    extract_sbml_from_combine_archive,
+    extract_sbml_from_omex,
+)
+from .arrays import (
+    ARRAYS_NAMESPACE_V1,
+    ArraysFlatteningError,
+    flatten_arrays_package,
+    flatten_arrays_sbml,
+    has_arrays_constructs,
+)
+from .bng_xml import convertBNGXmlToBNGL, convert_bng_xml_to_bngl
 from .core import (
-    EditDistanceMatrixResult,
-    ModificationInference,
     MODIFICATION_SITES,
     SBO_ADDITIVE_MODIFICATIONS,
     SBO_REMOVAL_MODIFICATIONS,
+    EditDistanceMatrixResult,
+    ModificationInference,
     addToDependencyGraph,
     add_to_dependency_graph,
     analyzeNamingConventions,
-    analyze_naming_conventions,
     analyzeReactions,
+    analyze_naming_conventions,
     analyze_reactions,
     analyze_structural_topology,
     buildSpeciesCompositionTable,
@@ -40,51 +68,20 @@ from .core import (
     findLongestSubstring,
     find_longest_substring,
     getMoleculeTypes,
+    getSeedSpecies,
     get_differences,
     get_molecule_types,
     get_seed_species,
-    getSeedSpecies,
     infer_modification,
     levenshtein,
     normalize_sbo_term,
-    reconcile_sct,
     reconcileSCT,
+    reconcile_sct,
     sbo_modification,
     similarity,
     structural_report,
-    topological_sort,
     topologicalSort,
-)
-from .parser import (
-    SBMLParser,
-    extractGOTerms,
-    extractUniProtIds,
-    extract_go_terms,
-    extract_uniprot_ids,
-)
-from .archive import (
-    ArchiveSource,
-    CombineArchiveExtraction,
-    extract_sbml_from_archive,
-    extract_sbml_from_combine_archive,
-    extract_sbml_from_omex,
-)
-from .arrays import (
-    ARRAYS_NAMESPACE_V1,
-    ArraysFlatteningError,
-    flatten_arrays_package,
-    flatten_arrays_sbml,
-    has_arrays_constructs,
-)
-from .multi import MultiParseResult, parse_multi_package
-from .metadata import (
-    METADATA_PACKAGE_NAMES,
-    attach_preserved_package_metadata,
-    extract_package_metadata,
-    metadata_payload,
-    recover_package_metadata_from_payload,
-    source_metadata_payload,
-    source_metadata_summary,
+    topological_sort,
 )
 from .events import (
     EventActionsResult,
@@ -98,64 +95,6 @@ from .events import (
     synthesizeEventActions,
     synthesize_event_actions,
 )
-from .structures import (
-    Action,
-    AtomicPatternResult,
-    Component,
-    Databases,
-    Molecule,
-    Rule,
-    Species,
-    States,
-    readFromString,
-    read_from_string,
-)
-from .types import *  # noqa: F401,F403
-from .writer import (
-    BNGLGenerationResult,
-    ProcessedRate,
-    ReversibleRateSplit,
-    bnglFunction,
-    bnglReaction,
-    bngl_function,
-    bngl_reaction,
-    checkMassAction,
-    check_mass_action,
-    convert_math_expression,
-    curateParameters,
-    curate_parameters,
-    extendFunction,
-    extend_function,
-    generateBNGL,
-    generate_bngl,
-    inlineSBMLFunctions,
-    inline_sbml_functions,
-    processReactionRate,
-    process_reaction_rate,
-    splitReversibleRate,
-    split_reversible_rate,
-    writeCompartments,
-    write_compartments,
-    writeFunctions,
-    write_functions,
-    writeMoleculeTypes,
-    write_molecule_types,
-    writeObservables,
-    write_observables,
-    writeParameters,
-    write_parameters,
-    writeReactionRules,
-    writeReactionRulesAtomized,
-    writeReactionRulesFlat,
-    writeReactionRulesFlat_V2,
-    write_reaction_rules,
-    write_reaction_rules_atomized,
-    write_reaction_rules_flat,
-    write_reaction_rules_flat_v2,
-    writeSeedSpecies,
-    write_seed_species,
-)
-from .units import apply_unit_scaling, resolve_unit_factor, unit_conversion_factor
 from .helpers import (
     BindingException,
     Counter,
@@ -197,25 +136,23 @@ from .helpers import (
     set_union,
     standardizeName,
 )
-from .annotation import (
-    AnnotationStats,
-    ParsedAnnotation,
-    annotations_to_json,
-    annotations_to_yaml,
-    build_rdf_database,
-    compute_annotation_stats,
-    extract_uniprot_accessions,
-    find_equivalent_species,
-    get_all_annotations,
-    getAnnotationsByQualifier,
-    get_annotations_by_database,
-    get_annotations_by_qualifier,
-    get_canonical_species,
-    get_equivalence,
-    parse_resource_uri,
-    parse_species_annotations,
+from .metadata import (
+    METADATA_PACKAGE_NAMES,
+    attach_preserved_package_metadata,
+    extract_package_metadata,
+    metadata_payload,
+    recover_package_metadata_from_payload,
+    source_metadata_payload,
+    source_metadata_summary,
 )
-from .bng_xml import convertBNGXmlToBNGL, convert_bng_xml_to_bngl
+from .multi import MultiParseResult, parse_multi_package
+from .parser import (
+    SBMLParser,
+    extractGOTerms,
+    extractUniProtIds,
+    extract_go_terms,
+    extract_uniprot_ids,
+)
 from .rulifier import (
     StateTransition,
     StateTransitionDiagram,
@@ -230,10 +167,69 @@ from .rulifier import (
     group_by_reaction_center,
     species_equal,
 )
+from .structures import (
+    Action,
+    AtomicPatternResult,
+    Component,
+    Databases,
+    Molecule,
+    Rule,
+    Species,
+    States,
+    readFromString,
+    read_from_string,
+)
+from .types import *  # noqa: F401,F403
+from .types import AtomizerResult, _model_from_dict, _native_cpp, _sct_from_dict
 from .uniprot import (
     UniProtEntry,
     clear_uniprot_cache,
     fetch_uniprot_entry,
+)
+from .units import apply_unit_scaling, resolve_unit_factor, unit_conversion_factor
+from .writer import (
+    BNGLGenerationResult,
+    ProcessedRate,
+    ReversibleRateSplit,
+    bnglFunction,
+    bnglReaction,
+    bngl_function,
+    bngl_reaction,
+    checkMassAction,
+    check_mass_action,
+    convert_math_expression,
+    curateParameters,
+    curate_parameters,
+    extendFunction,
+    extend_function,
+    generateBNGL,
+    generate_bngl,
+    inlineSBMLFunctions,
+    inline_sbml_functions,
+    processReactionRate,
+    process_reaction_rate,
+    splitReversibleRate,
+    split_reversible_rate,
+    writeCompartments,
+    writeFunctions,
+    writeMoleculeTypes,
+    writeObservables,
+    writeParameters,
+    writeReactionRules,
+    writeReactionRulesAtomized,
+    writeReactionRulesFlat,
+    writeReactionRulesFlat_V2,
+    writeSeedSpecies,
+    write_compartments,
+    write_functions,
+    write_molecule_types,
+    write_observables,
+    write_parameters,
+    write_reaction_rules,
+    write_reaction_rules_atomized,
+    write_reaction_rules_flat,
+    write_reaction_rules_flat_v2,
+    write_seed_species,
 )
 
 DEFAULT_ATOMIZER_OPTIONS: Dict[str, Any] = {
@@ -259,9 +255,14 @@ _SOURCE_OPTION_ALIASES = {
     "replaceLocParams": "replace_loc_params",
 }
 
+_ORIG_DISAMBIGUATE = disambiguate_colliding_species
+_ORIG_GENERATE_BNGL = generate_bngl
+_ORIG_CONNECT_UNBOUND = _core_mod._connect_unbound_molecules
+_ORIG_PARSER_PARSE = SBMLParser.parse
+_ORIG_EXTRACT_ARCHIVE = extract_sbml_from_combine_archive
+
 
 def _normalize_options(options: Mapping[str, Any]) -> Dict[str, Any]:
-    """Normalize supported Playground option names at the Python boundary."""
     normalized = dict(options)
     for source_name, python_name in _SOURCE_OPTION_ALIASES.items():
         if source_name in options:
@@ -272,7 +273,7 @@ def _normalize_options(options: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 class Atomizer:
-    """Convert SBML text to BNGL using the modern atomization pipeline."""
+    """BioNetGen-style SBML-to-BNGL atomizer backed by C++."""
 
     def __init__(
         self, options: Optional[Mapping[str, Any]] = None, **kwargs: Any
@@ -303,128 +304,17 @@ class Atomizer:
         return dict(self.options)
 
     @staticmethod
-    def _threshold(name: str, default: float) -> float:
-        try:
-            return float(os.environ.get(name, str(default)))
-        except (TypeError, ValueError):
-            return float("nan")
-
-    def _should_use_large_flat_fast_path(self, sbml_string: str) -> bool:
-        if self.options.get("atomize"):
-            return False
-        if self.model is not None and (
-            getattr(self.model, "multi_executable", False)
-            or getattr(self.model, "multi_molecule_types", None)
-            or getattr(self.model, "multi_species_patterns", None)
-            or getattr(self.model, "multi_complex_patterns", None)
-            or getattr(self.model, "multi_seed_patterns", None)
-            or getattr(self.model, "multi_reaction_mappings", None)
-        ):
-            return False
-        if os.environ.get("ATOMIZER_LARGE_FASTPATH", "1") == "0":
-            return False
-        min_species = self._threshold("ATOMIZER_FASTPATH_MIN_SPECIES", 1500)
-        min_reactions = self._threshold("ATOMIZER_FASTPATH_MIN_REACTIONS", 800)
-        min_sbml_chars = self._threshold("ATOMIZER_FASTPATH_MIN_SBML_CHARS", 5000000)
-        return (
-            len(self.model.species) >= min_species
-            or len(self.model.reactions) >= min_reactions
-            or len(sbml_string) >= min_sbml_chars
-        )
-
-    @staticmethod
     def _initial_amount_expression(species: SBMLSpecies) -> str:
-        try:
-            amount = float(species.initial_amount)
-        except (TypeError, ValueError):
-            amount = float("nan")
-        amount_set = (
-            species.initial_amount_set
-            if species.initial_amount_set is not None
-            else (math.isfinite(amount) and amount != 0)
-        )
-        if amount_set and math.isfinite(amount) and amount != 0:
-            return str(int(amount)) if amount.is_integer() else format(amount, ".15g")
+        from .math_builtins import format_number
 
-        try:
-            concentration = float(species.initial_concentration)
-        except (TypeError, ValueError):
-            concentration = float("nan")
-        concentration_set = (
-            species.initial_concentration_set
-            if species.initial_concentration_set is not None
-            else (math.isfinite(concentration) and concentration != 0)
-        )
-        if concentration_set and math.isfinite(concentration) and concentration != 0:
-            compartment = standardizeName(species.compartment or "Compartment")
-            value = (
-                str(int(concentration))
-                if concentration.is_integer()
-                else format(concentration, ".15g")
-            )
-            return f"({value} * __Avogadro__ * __compartment_{compartment}__)"
-        return "0"
-
-    @staticmethod
-    def _build_large_flat_artifacts(
-        model: SBMLModel,
-    ) -> tuple[SpeciesCompositionTable, list[Molecule], list[SeedSpeciesEntry]]:
-        entries: Dict[str, SCTEntry] = OrderedDict()
-        dependencies: Dict[str, set] = OrderedDict()
-        reverse_dependencies: Dict[str, set] = OrderedDict()
-        sorted_species = []
-        weights = []
-        molecule_types: Dict[str, Molecule] = OrderedDict()
-        used_molecule_names = set()
-
-        def unique_molecule_name(base: str, index: int) -> str:
-            if base not in used_molecule_names:
-                used_molecule_names.add(base)
-                return base
-            candidate = index
-            while f"{base}_{candidate}" in used_molecule_names:
-                candidate += 1
-            name = f"{base}_{candidate}"
-            used_molecule_names.add(name)
-            return name
-
-        for row, (species_id, source_species) in enumerate(model.species.items(), 1):
-            base_name = standardizeName(
-                species_id or source_species.name or f"sp_{row}"
-            )
-            molecule_name = unique_molecule_name(base_name, row)
-            structure = Species()
-            structure.add_molecule(Molecule(molecule_name))
-            structure.renumber_bonds()
-
-            entries[species_id] = SCTEntry(
-                structure=structure,
-                components=[],
-                sbml_id=species_id,
-                is_elemental=True,
-                modifications={},
-                weight=0,
-                bonds=[],
-            )
-            dependencies[species_id] = set()
-            reverse_dependencies[species_id] = set()
-            sorted_species.append(species_id)
-            weights.append((species_id, 0))
-            molecule_types.setdefault(molecule_name, Molecule(molecule_name))
-
-        sct = SpeciesCompositionTable(
-            entries=entries,
-            dependencies=dependencies,
-            reverse_dependencies=reverse_dependencies,
-            sorted_species=sorted_species,
-            weights=weights,
-        )
-        seed_species = get_seed_species(sct, model)
-        return (
-            sct,
-            list(molecule_types.values()),
-            seed_species,
-        )
+        if species.initial_amount_set or species.has_only_substance_units:
+            return format_number(species.initial_amount)
+        if species.initial_concentration_set:
+            comp = standardize_name(species.compartment) if species.compartment else ""
+            if comp:
+                return f"({format_number(species.initial_concentration)} * __compartment_{comp}__)"
+            return format_number(species.initial_concentration)
+        return format_number(species.initial_amount)
 
     @staticmethod
     def _parse_t_end_option(raw: Any) -> float:
@@ -458,128 +348,223 @@ class Atomizer:
             raise ValueError("n_steps must be a non-negative integer")
         return int(numeric)
 
-    def atomize(
+    def _atomize_via_python_hooks(
         self, sbml_string: str, source_path: Optional[Path] = None
     ) -> AtomizerResult:
-        logger.clear()
-        try:
-            logger.info("ATM003", "Parsing SBML model...")
-            self.model = self.parser.parse(
-                sbml_string,
-                source_path=source_path,
-                native_dae_runtime=bool(self.options.get("native_dae_runtime", False)),
+        t_end = self._parse_t_end_option(self.options.get("t_end", 10))
+        n_steps = self._parse_n_steps_option(self.options.get("n_steps", 100))
+        logger.info("ATM003", "Parsing SBML model...")
+        self.model = self.parser.parse(
+            sbml_string,
+            source_path=source_path,
+            native_dae_runtime=bool(self.options.get("native_dae_runtime", False)),
+        )
+        logger.info(
+            "ATM004",
+            f'Model "{self.model.name}": {len(self.model.species)} species, '
+            f"{len(self.model.reactions)} reactions",
+        )
+        logger.info("ATM005", "Building species composition table...")
+        self.sct = build_species_composition_table(
+            self.model,
+            use_id=bool(self.options.get("use_id", False)),
+            use_annotations=bool(self.options.get("annotation", False)),
+            atomize=bool(self.options.get("atomize", False)),
+            naming_conventions=self.options.get(
+                "naming_conventions", self.options.get("naming_patterns")
+            ),
+        )
+        disambiguated = disambiguate_colliding_species(
+            self.sct, self.model, atomize=bool(self.options.get("atomize", False))
+        )
+        if disambiguated > 0:
+            logger.info(
+                "ATM008",
+                f"Disambiguated {disambiguated} colliding species (isoform collapse)",
             )
+        molecule_types = get_molecule_types(
+            self.sct,
+            self.model.multi_molecule_types if self.model.multi_executable else None,
+        )
+        logger.info("ATM006", f"Found {len(molecule_types)} molecule types")
+        reconcile_sct(
+            self.sct, molecule_types, preserve_partial=self.model.multi_executable
+        )
+        seed_species = get_seed_species(self.sct, self.model)
+        logger.info("ATM007", f"Found {len(seed_species)} seed species")
+        logger.info("ATM008", "Generating BNGL model...")
+        bngl, observable_map = generate_bngl(
+            self.model,
+            self.sct,
+            molecule_types,
+            seed_species,
+            atomize=bool(self.options.get("atomize", False)),
+            actions=str(self.options.get("actions", "") or ""),
+            t_end=t_end,
+            n_steps=n_steps,
+            replace_loc_params=bool(self.options.get("replace_loc_params", True)),
+            native_dae_runtime=bool(self.options.get("native_dae_runtime", False)),
+        )
+        logger.info("ATM009", "BNGL generation complete")
+        annotation = self._annotation_data() if self.options.get("annotation") else None
+        structural = (
+            structural_report(self.sct)
+            if bool(self.options.get("atomize", False))
+            else None
+        )
+        result = AtomizerResult(
+            bngl=bngl,
+            database=self.databases,
+            annotation=annotation,
+            observable_map=observable_map,
+            reaction_rate_functions=dict(self.model.reaction_rate_functions),
+            log=logger.getMessages(),
+            success=True,
+            package_metadata=dict(self.model.package_metadata),
+            structural_inference=structural,
+        )
+        result.requires_ida = bool(
+            any(r.type == "algebraic" for r in self.model.rules)
+            or getattr(result, "fast_equilibrium_rules", None)
+            or getattr(self.model, "fast_equilibrium_rules", None)
+        )
+        return result
+
+    def _hooks_patched(self, include_archive: bool = False) -> bool:
+        return (
+            disambiguate_colliding_species is not _ORIG_DISAMBIGUATE
+            or generate_bngl is not _ORIG_GENERATE_BNGL
+            or _core_mod._connect_unbound_molecules is not _ORIG_CONNECT_UNBOUND
+            or type(self.parser).parse is not _ORIG_PARSER_PARSE
+            or (
+                include_archive
+                and extract_sbml_from_combine_archive is not _ORIG_EXTRACT_ARCHIVE
+            )
+        )
+
+    def _native_options(self, source_path: Optional[Path] = None) -> Dict[str, Any]:
+        t_end = self._parse_t_end_option(self.options.get("t_end", 10))
+        n_steps = self._parse_n_steps_option(self.options.get("n_steps", 100))
+        opts = dict(self.options)
+        raw_actions = self.options.get("actions", "")
+        opts["actions"] = str(raw_actions) if isinstance(raw_actions, str) else ""
+        opts["t_end"] = t_end
+        opts["n_steps"] = n_steps
+        if source_path is not None:
+            opts["source_path"] = str(source_path)
+        return opts
+
+    def _build_result_from_native(self, raw: Mapping[str, Any]) -> AtomizerResult:
+        if raw.get("model") is not None:
+            self.model = _model_from_dict(raw["model"])
+            setattr(
+                self.model,
+                "fast_equilibrium_rules",
+                [
+                    (str(a), str(b))
+                    for a, b in (raw.get("fast_equilibrium_rules") or [])
+                ],
+            )
+        else:
+            self.model = None
+        self.sct = _sct_from_dict(raw["sct"]) if raw.get("sct") is not None else None
+
+        archive_meta = raw.get("archive_metadata")
+        archive_metadata = (
+            dict(archive_meta) if archive_meta is not None else OrderedDict()
+        )
+
+        if not raw.get("success", False):
+            err = str(raw.get("error", "Atomization failed"))
+            logger.error("ATM010", f"Atomization failed: {err}")
+            result = AtomizerResult(
+                bngl="",
+                database=self.databases,
+                annotation=None,
+                observable_map={},
+                log=logger.getMessages(),
+                success=False,
+                error=err,
+                archive_metadata=archive_metadata,
+            )
+            result.requires_ida = bool(raw.get("requires_ida", False))
+            if archive_meta and archive_meta.get("warnings"):
+                result.log.extend(str(w) for w in archive_meta["warnings"])
+            return result
+
+        if self.model is not None:
             logger.info(
                 "ATM004",
                 f'Model "{self.model.name}": {len(self.model.species)} species, '
                 f"{len(self.model.reactions)} reactions",
             )
-            if self._should_use_large_flat_fast_path(sbml_string):
-                logger.warning(
-                    "ATM011",
-                    f"Large-model flat fast path enabled "
-                    f"(species={len(self.model.species)}, "
-                    f"reactions={len(self.model.reactions)}, "
-                    f"sbmlChars={len(sbml_string)})",
-                )
-                self.sct, molecule_types, seed_species = (
-                    self._build_large_flat_artifacts(self.model)
-                )
-                bngl, observable_map = generate_bngl(
-                    self.model,
-                    self.sct,
-                    molecule_types,
-                    seed_species,
-                    atomize=False,
-                    actions=str(self.options.get("actions", "") or ""),
-                    t_end=self._parse_t_end_option(self.options.get("t_end", 10)),
-                    n_steps=self._parse_n_steps_option(
-                        self.options.get("n_steps", 100)
-                    ),
-                    replace_loc_params=bool(
-                        self.options.get("replace_loc_params", True)
-                    ),
-                    native_dae_runtime=bool(
-                        self.options.get("native_dae_runtime", False)
-                    ),
-                )
-                return AtomizerResult(
-                    bngl=bngl,
-                    database=self.databases,
-                    annotation=None,
-                    observable_map=observable_map,
-                    reaction_rate_functions=dict(self.model.reaction_rate_functions),
-                    log=logger.getMessages(),
-                    success=True,
-                    package_metadata=dict(self.model.package_metadata),
-                )
+            for w in self.model.import_warnings:
+                if w.category in ("compChecksum", "fastReaction"):
+                    logger.warning("ATM004", f"[{w.category}] {w.message}")
+        fast_path_msg = next(
+            (
+                str(entry)
+                for entry in (raw.get("log") or [])
+                if "Large-model flat fast path enabled" in str(entry)
+            ),
+            None,
+        )
+        if fast_path_msg is not None:
+            logger.warning("ATM011", fast_path_msg)
+        else:
             logger.info("ATM005", "Building species composition table...")
-            self.sct = build_species_composition_table(
-                self.model,
-                use_id=bool(self.options.get("use_id", False)),
-                use_annotations=bool(self.options.get("annotation", False)),
-                atomize=bool(self.options.get("atomize", False)),
-                naming_conventions=self.options.get(
-                    "naming_conventions", self.options.get("naming_patterns")
-                ),
-            )
-            disambiguated = disambiguate_colliding_species(
-                self.sct, self.model, atomize=bool(self.options.get("atomize", False))
-            )
-            if disambiguated > 0:
-                logger.info(
-                    "ATM008",
-                    f"Disambiguated {disambiguated} colliding species (isoform collapse)",
+            if self.sct is not None:
+                mts = get_molecule_types(
+                    self.sct,
+                    (
+                        self.model.multi_molecule_types
+                        if self.model is not None and self.model.multi_executable
+                        else None
+                    ),
                 )
-            molecule_types = get_molecule_types(
-                self.sct,
-                (
-                    self.model.multi_molecule_types
-                    if self.model.multi_executable
-                    else None
-                ),
-            )
-            logger.info("ATM006", f"Found {len(molecule_types)} molecule types")
-            reconcile_sct(
-                self.sct,
-                molecule_types,
-                preserve_partial=self.model.multi_executable,
-            )
-            seed_species = get_seed_species(self.sct, self.model)
-            logger.info("ATM007", f"Found {len(seed_species)} seed species")
+                logger.info("ATM006", f"Found {len(mts)} molecule types")
+                seeds = (
+                    get_seed_species(self.sct, self.model)
+                    if self.model is not None
+                    else []
+                )
+                logger.info("ATM007", f"Found {len(seeds)} seed species")
             logger.info("ATM008", "Generating BNGL model...")
-            bngl, observable_map = generate_bngl(
-                self.model,
-                self.sct,
-                molecule_types,
-                seed_species,
-                atomize=bool(self.options.get("atomize", False)),
-                actions=str(self.options.get("actions", "") or ""),
-                t_end=self._parse_t_end_option(self.options.get("t_end", 10)),
-                n_steps=self._parse_n_steps_option(self.options.get("n_steps", 100)),
-                replace_loc_params=bool(self.options.get("replace_loc_params", True)),
-                native_dae_runtime=bool(self.options.get("native_dae_runtime", False)),
-            )
             logger.info("ATM009", "BNGL generation complete")
-            annotation = (
-                self._annotation_data() if self.options.get("annotation") else None
-            )
-            structural = (
-                structural_report(self.sct)
-                if bool(self.options.get("atomize", False))
-                else None
-            )
-            return AtomizerResult(
-                bngl=bngl,
-                database=self.databases,
-                annotation=annotation,
-                observable_map=observable_map,
-                reaction_rate_functions=dict(self.model.reaction_rate_functions),
-                log=logger.getMessages(),
-                success=True,
-                package_metadata=dict(self.model.package_metadata),
-                structural_inference=structural,
-            )
+
+        result = AtomizerResult(
+            bngl=str(raw.get("bngl", "")),
+            database=self.databases,
+            annotation=raw.get("annotation"),
+            observable_map=OrderedDict(
+                (str(k), str(v)) for k, v in (raw.get("observable_map") or {}).items()
+            ),
+            reaction_rate_functions=dict(raw.get("reaction_rate_functions") or {}),
+            log=logger.getMessages(),
+            success=True,
+            archive_metadata=archive_metadata,
+            package_metadata=dict(raw.get("package_metadata") or {}),
+            structural_inference=raw.get("structural_inference"),
+        )
+        result.requires_ida = bool(raw.get("requires_ida", False))
+        if archive_meta and archive_meta.get("warnings"):
+            result.log.extend(str(w) for w in archive_meta["warnings"])
+        return result
+
+    def atomize(
+        self, sbml_string: str, source_path: Optional[Path] = None
+    ) -> AtomizerResult:
+        logger.clear()
+        try:
+            if self._hooks_patched():
+                return self._atomize_via_python_hooks(
+                    sbml_string, source_path=source_path
+                )
+
+            opts = self._native_options(source_path=source_path)
+            logger.info("ATM003", "Parsing SBML model...")
+            raw = _native_cpp().atomize_sbml(sbml_string, opts)
+            return self._build_result_from_native(raw)
         except Exception as exc:
             logger.error("ATM010", f"Atomization failed: {exc}")
             return AtomizerResult(
@@ -597,19 +582,45 @@ class Atomizer:
     ) -> AtomizerResult:
         """Extract the selected SBML document from a COMBINE/OMEX archive."""
 
-        extraction = extract_sbml_from_combine_archive(archive, member=member)
-        result = self.atomize(extraction.sbml)
-        result.archive_metadata = {
-            "format": "COMBINE/OMEX",
-            "member": extraction.member,
-            "candidates": list(extraction.candidates),
-            "manifestMember": extraction.manifest_member,
-            "manifestEntries": [dict(entry) for entry in extraction.manifest_entries],
-        }
-        if extraction.warnings:
-            result.log.extend(extraction.warnings)
-            result.archive_metadata["warnings"] = list(extraction.warnings)
-        return result
+        if self._hooks_patched(include_archive=True):
+            extraction = extract_sbml_from_combine_archive(archive, member=member)
+            result = self.atomize(extraction.sbml)
+            result.archive_metadata = {
+                "format": "COMBINE/OMEX",
+                "member": extraction.member,
+                "candidates": list(extraction.candidates),
+                "manifestMember": extraction.manifest_member,
+                "manifestEntries": [
+                    dict(entry) for entry in extraction.manifest_entries
+                ],
+            }
+            if extraction.warnings:
+                result.log.extend(extraction.warnings)
+                result.archive_metadata["warnings"] = list(extraction.warnings)
+            return result
+
+        archive_bytes = (
+            bytes(archive)
+            if isinstance(archive, memoryview)
+            else _archive_bytes(archive)
+        )
+        logger.clear()
+        try:
+            opts = self._native_options()
+        except ValueError as exc:
+            logger.error("ATM010", f"Atomization failed: {exc}")
+            return AtomizerResult(
+                bngl="",
+                database=self.databases,
+                annotation=None,
+                observable_map={},
+                log=logger.getMessages(),
+                success=False,
+                error=str(exc),
+            )
+        logger.info("ATM003", "Parsing SBML model...")
+        raw = _native_cpp().atomize_archive(archive_bytes, opts, member=member)
+        return self._build_result_from_native(raw)
 
     def flat_translation(self, sbml_string: str) -> AtomizerResult:
         previous = self.options.get("atomize", False)
@@ -658,14 +669,6 @@ class Atomizer:
         return analyze_reactions(self.model) if self.model is not None else None
 
     def structural_report(self) -> Optional[Dict[str, Any]]:
-        """Return the machine-readable structural atomization record.
-
-        The report names the inferred molecules, sites, bonds and states for
-        every species, the confidence of each inference, and the alternative
-        readings that remain consistent with the SBML source.  It is
-        ``None`` when the flat (non-atomized) translation was used.
-        """
-
         if self.sct is None:
             return None
         return structural_report(self.sct)
@@ -707,21 +710,18 @@ class Atomizer:
             },
         }
 
-
-# Preserve the public method spellings from the TypeScript Atomizer facade
-# alongside BNG3's snake_case Python API.
-Atomizer.setOptions = Atomizer.set_options
-Atomizer.getOptions = Atomizer.get_options
-Atomizer.flatTranslation = Atomizer.flat_translation
-Atomizer.fullAtomization = Atomizer.full_atomization
-Atomizer.atomizeArchive = Atomizer.atomize_archive
-Atomizer.getModel = Atomizer.get_model
-Atomizer.getSCT = Atomizer.get_sct
-Atomizer.getUniProtIds = Atomizer.get_uniprot_ids
-Atomizer.getDatabases = Atomizer.get_databases
-Atomizer.analyzeNaming = Atomizer.analyze_naming
-Atomizer.analyzeReactionPatterns = Atomizer.analyze_reaction_patterns
-Atomizer.structuralReport = Atomizer.structural_report
+    setOptions = set_options
+    getOptions = get_options
+    atomizeArchive = atomize_archive
+    flatTranslation = flat_translation
+    fullAtomization = full_atomization
+    getModel = get_model
+    getSCT = get_sct
+    getDatabases = get_databases
+    getUniProtIds = get_uniprot_ids
+    analyzeNaming = analyze_naming
+    analyzeReactionPatterns = analyze_reaction_patterns
+    structuralReport = structural_report
 
 
 def sbml_to_bngl(
@@ -742,7 +742,6 @@ def sbml_to_bngl_atomized(
     return Atomizer(options, atomize=True, **kwargs).full_atomization(sbml_string)
 
 
-# Preserve the TypeScript convenience-function spellings for direct callers.
 sbmlToBngl = sbml_to_bngl
 sbmlToBnglFlat = sbml_to_bngl_flat
 sbmlToBnglAtomized = sbml_to_bngl_atomized

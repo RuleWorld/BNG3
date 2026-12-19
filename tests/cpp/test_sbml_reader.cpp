@@ -1,6 +1,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -473,4 +474,86 @@ TEST_CASE("SBML reader lowers ceiling to ceil and handles extreme unit multiplie
     std::filesystem::remove(badScalePath);
     CHECK_FALSE(badScaleRes.success);
     CHECK(badScaleRes.error.find("multiplier/scale is invalid") != std::string::npos);
+}
+
+TEST_CASE("SBML reader preserves hasEvents on parse(filepath) and ActionDispatch routes events through atomizer",
+          "[SbmlReader][Actions][Events]") {
+    const auto emptyRes = bng::io::SbmlReader::parseString("");
+    CHECK_FALSE(emptyRes.success);
+    CHECK_FALSE(emptyRes.error.empty());
+
+    const auto directory = std::filesystem::temp_directory_path() /
+        "bng3_sbml_readfile_events_routing";
+    std::filesystem::create_directories(directory);
+    const auto xmlPath = directory / "event_model.xml";
+    {
+        std::ofstream out(xmlPath);
+        out << R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="event_routing">
+    <listOfCompartments>
+      <compartment id="cell" spatialDimensions="3" size="1" constant="true"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="S1" compartment="cell" initialAmount="0" hasOnlySubstanceUnits="true"
+               boundaryCondition="false" constant="false" name="A()"/>
+    </listOfSpecies>
+    <listOfReactions>
+      <reaction id="r1" reversible="false">
+        <listOfProducts>
+          <speciesReference species="S1" stoichiometry="1" constant="true"/>
+        </listOfProducts>
+        <kineticLaw>
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><divide/><cn>40</cn><apply><plus/><cn>1</cn><apply><times/><cn>0.1</cn><ci>S1</ci></apply></apply></apply>
+          </math>
+        </kineticLaw>
+      </reaction>
+    </listOfReactions>
+    <listOfEvents>
+      <event id="jump" useValuesFromTriggerTime="true">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply><gt/><ci>S1</ci><cn>10</cn></apply>
+          </math>
+        </trigger>
+        <listOfEventAssignments>
+          <eventAssignment variable="S1">
+            <math xmlns="http://www.w3.org/1998/Math/MathML"><cn>100</cn></math>
+          </eventAssignment>
+        </listOfEventAssignments>
+      </event>
+    </listOfEvents>
+  </model>
+</sbml>)xml";
+    }
+
+    const auto parsed = bng::io::SbmlReader::parse(xmlPath);
+    INFO("SbmlReader error: " << parsed.error);
+    REQUIRE(parsed.success);
+    REQUIRE(parsed.events.size() == 1);
+    CHECK(parsed.hasEvents);
+
+    const auto source = directory / "runner.bngl";
+    const std::string bngl = "readFile({file=>\"" + xmlPath.generic_string() + "\"})\n"
+        "simulate({method=>\"ode\",t_end=>1,n_steps=>2})\n";
+    auto model = bng::parser::parseModel(bngl);
+    REQUIRE(model != nullptr);
+    bng::actions::ActionDispatch::execute(*model, source);
+    CHECK(model->getEvents().size() == 1);
+
+    std::ifstream output(directory / "runner.gdat");
+    REQUIRE(output.good());
+    std::string header, row0, row1, row2;
+    REQUIRE(static_cast<bool>(std::getline(output, header)));
+    REQUIRE(static_cast<bool>(std::getline(output, row0)));
+    REQUIRE(static_cast<bool>(std::getline(output, row1)));
+    REQUIRE(static_cast<bool>(std::getline(output, row2)));
+    double tFinal = 0.0, s1Final = 0.0;
+    std::istringstream iss(row2);
+    REQUIRE(static_cast<bool>(iss >> tFinal >> s1Final));
+    CHECK(tFinal == Catch::Approx(1.0));
+    CHECK(s1Final == Catch::Approx(-10.0 + std::sqrt(12600.0)).margin(1e-3));
+    output.close();
+    std::filesystem::remove_all(directory);
 }

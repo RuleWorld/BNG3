@@ -1,4 +1,5 @@
 #include "ProcessGraphWriter.hpp"
+#include "io/JsonUtils.hpp"
 
 #include <sstream>
 
@@ -120,6 +121,41 @@ std::string ProcessGraphWriter::toGML(const ProcessGraph& graph) {
 
     gml << "]\n";
     return gml.str();
+}
+
+std::string ProcessGraphWriter::toJSON(const ProcessGraph& graph) {
+    using detail::escapeJsonString;
+    std::ostringstream json;
+    json << "{\n";
+    json << "  \"directed\": true,\n";
+
+    json << "  \"nodes\": [\n";
+    bool first = true;
+    for (const auto& sn : graph.speciesNodes) {
+        if (!first) json << ",\n";
+        first = false;
+        json << "    {\"id\": " << sn.id << ", \"label\": \""
+             << escapeJsonString(sn.label) << "\", \"type\": \"species\"}";
+    }
+    for (const auto& rn : graph.reactionNodes) {
+        if (!first) json << ",\n";
+        first = false;
+        json << "    {\"id\": " << rn.id << ", \"label\": \""
+             << escapeJsonString(rn.label) << "\", \"type\": \"reaction\"}";
+    }
+    json << "\n  ],\n";
+
+    json << "  \"edges\": [\n";
+    for (std::size_t i = 0; i < graph.edges.size(); ++i) {
+        const auto& edge = graph.edges[i];
+        if (i > 0) json << ",\n";
+        json << "    {\"source\": " << edge.sourceId
+             << ", \"target\": " << edge.targetId
+             << ", \"role\": \"" << escapeJsonString(edge.role) << "\"}";
+    }
+    json << "\n  ]\n";
+    json << "}\n";
+    return json.str();
 }
 
 } // namespace bng::io

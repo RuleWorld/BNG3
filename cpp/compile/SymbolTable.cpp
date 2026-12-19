@@ -24,22 +24,6 @@ const char* kindName(SymbolKind kind) {
     return "symbol";
 }
 
-void addCollisionDiagnostic(std::vector<Diagnostic>& diagnostics,
-                            const std::string& name,
-                            SymbolKind kind,
-                            SymbolKind existingKind,
-                            Severity severity = Severity::Error) {
-    Diagnostic diagnostic;
-    diagnostic.code = DiagnosticCode::InvalidModel;
-    diagnostic.severity = severity;
-    diagnostic.category = ValidationCategory::Symbols;
-    diagnostic.entity = name;
-    diagnostic.message = std::string(kindName(kind)) + " '" + name +
-                         "' collides with " + std::string(kindName(existingKind)) +
-                         " of the same name";
-    diagnostics.push_back(std::move(diagnostic));
-}
-
 } // namespace
 
 SymbolTable SymbolTable::fromModel(const ast::Model& model) {

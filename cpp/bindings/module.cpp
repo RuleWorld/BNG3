@@ -12,6 +12,8 @@ void bind_nfnext(py::module_& m);
 void bind_io(py::module_& m);
 void bind_jax_ssa(py::module_& m);
 void bind_graph_identity(py::module_& m);
+void bind_analysis(py::module_& m);
+void bind_atomizer(py::module_& m);
 
  void bind_viz(py::module_& m);
 
@@ -29,4 +31,6 @@ PYBIND11_MODULE(_bionetgen_cpp, m) {
     bind_jax_ssa(m);  // opt-in JAX backend (jax_ssa_flatten)
     bind_viz(m);
     bind_graph_identity(m);
+    bind_analysis(m);
+    bind_atomizer(m);
 }

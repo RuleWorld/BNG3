@@ -839,6 +839,12 @@ bool configureDirectTableFunction(
 
     const auto configureTarget = [&]() {
         try {
+            if (fileBacked) {
+#ifdef BNG3_HOSTED_PROFILE
+                diagnostic = "HOST_FS_UNSUPPORTED: file-backed tfun() is disabled in hosted profile";
+                return false;
+#endif
+            }
             if (global != nullptr) {
                 if (fileBacked) {
                     global->enableFileDependency(

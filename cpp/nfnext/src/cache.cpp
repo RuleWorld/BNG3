@@ -262,6 +262,8 @@ void ModelCache::save(const ModelIR& model, const std::string& path) {
             writePod(out, static_cast<std::uint64_t>(filter.patterns.size()));
             for (const auto& p : filter.patterns) writePattern(out, p);
         }
+        writePod(out, f.delay_duration);
+        writePod(out, static_cast<std::uint8_t>(f.non_consuming_delay ? 1 : 0));
     }
 
     writePod(out, static_cast<std::uint64_t>(model.dependencies.feature_to_families.size()));
@@ -291,6 +293,15 @@ void ModelCache::save(const ModelIR& model, const std::string& path) {
     for (const auto& p : model.population_maps) {
         writePattern(out, p.pattern); writeString(out, p.population_name);
         writePod(out, p.rate); writeString(out, p.rate_expression);
+    }
+
+    // Expression delay slots (v7+)
+    writePod(out, static_cast<std::uint64_t>(model.delay_slots.size()));
+    for (const auto& slot : model.delay_slots) {
+        writePod(out, slot.slot);
+        writePod(out, slot.lag);
+        writeString(out, slot.expression);
+        writeVector<ObservableId>(out, slot.observable_ids, [](std::ostream& o, ObservableId x){ writePod(o, x); });
     }
 
     writePod(out, model.fingerprint());
@@ -349,6 +360,8 @@ ModelIR ModelCache::load(const std::string& path) {
             }
             f.filters.push_back(std::move(filter));
         }
+        f.delay_duration = readPod<double>(in);
+        f.non_consuming_delay = readPod<std::uint8_t>(in) != 0;
         model.rule_families.push_back(std::move(f));
     }
 
@@ -391,6 +404,19 @@ ModelIR ModelCache::load(const std::string& path) {
         p.pattern = readPattern(in); p.population_name = readString(in);
         p.rate = readPod<double>(in); p.rate_expression = readString(in);
         model.population_maps.push_back(std::move(p));
+    }
+
+    // Expression delay slots (v7+)
+    const auto ndelays = readPod<std::uint64_t>(in);
+    if (ndelays > (1ULL << 30)) throw std::runtime_error("NFIR cache invalid delay-slot length");
+    model.delay_slots.reserve(static_cast<std::size_t>(ndelays));
+    for (std::uint64_t i = 0; i < ndelays; ++i) {
+        DelaySlotIR slot;
+        slot.slot = readPod<std::uint32_t>(in);
+        slot.lag = readPod<double>(in);
+        slot.expression = readString(in);
+        slot.observable_ids = readVector<ObservableId>(in, [](std::istream& x){ return readPod<ObservableId>(x); });
+        model.delay_slots.push_back(std::move(slot));
     }
 
     const auto expected = readPod<std::uint64_t>(in);

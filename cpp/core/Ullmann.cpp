@@ -12,6 +12,8 @@
 
 #include "BNGcore.hpp"
 #include "Ullmann.hpp"
+#include <algorithm>
+#include <iostream>
 using namespace BNGcore;
 
 namespace {
