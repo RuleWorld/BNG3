@@ -19,7 +19,7 @@
 #include "io/ReactionNetworkGraphWriter.hpp"
 #include "io/RegulatoryGraphWriter.hpp"
 #include "io/RuleInfluenceGraphWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "parser/PatternGraphBuilder.hpp"
 #include "parser/antlr_compat.hpp"
 #include <antlr4-runtime.h>

@@ -22,7 +22,7 @@
 #include "io/NetReader.hpp"
 #include "io/PythonExportWriter.hpp"
 #include "io/SbmlWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 using namespace bng;
 

@@ -43,7 +43,7 @@
 #include "io/SbmlReader.hpp"
 #include "io/SbmlWriter.hpp"
 #include "io/SbmlMultiWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "io/MatlabWriter.hpp"
 #include "io/CppExportWriter.hpp"
 #include "io/PythonExportWriter.hpp"
@@ -58,7 +58,6 @@
 #include "io/RulevizOperationWriter.hpp"
 #include "io/ProcessGraphWriter.hpp"
 #include "io/RuleInfluenceGraphWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
 #include "parser/PatternGraphBuilder.hpp"
 #include "parser/antlr_compat.hpp"
 #include <antlr4-runtime.h>
