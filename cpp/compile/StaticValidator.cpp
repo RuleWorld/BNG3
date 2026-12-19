@@ -114,6 +114,68 @@ std::vector<std::string> extractCompartmentRefs(const std::string& pattern) {
     return refs;
 }
 
+void accumulateStoichiometry(
+    const ast::SpeciesGraph& graph,
+    std::map<std::string, int>& counts) {
+    const auto stoich = graph.stoichiometry();
+    if (!stoich.empty()) {
+        for (const auto& [name, count] : stoich) {
+            if (!name.empty() && name != "0") {
+                counts[name] += static_cast<int>(count);
+            }
+        }
+        return;
+    }
+    const std::string text = graph.toString();
+    if (!text.empty() && text != "0") {
+        countMoleculesInPattern(text, counts);
+    }
+}
+
+bool compareMoleculeCounts(
+    const std::map<std::string, int>& reactantCounts,
+    const std::map<std::string, int>& productCounts,
+    std::string& outDescription,
+    std::map<std::string, int>& outDeltas) {
+    outDescription.clear();
+    outDeltas.clear();
+
+    std::set<std::string> allMols;
+    for (const auto& [m, _] : reactantCounts) allMols.insert(m);
+    for (const auto& [m, _] : productCounts) allMols.insert(m);
+
+    std::vector<std::string> diffs;
+    for (const auto& m : allMols) {
+        const auto rIt = reactantCounts.find(m);
+        const auto pIt = productCounts.find(m);
+        const int rc = (rIt != reactantCounts.end()) ? rIt->second : 0;
+        const int pc = (pIt != productCounts.end()) ? pIt->second : 0;
+        if (rc != pc) {
+            const int delta = pc - rc;
+            outDeltas[m] = delta;
+            std::ostringstream ds;
+            ds << m << ": " << rc << " -> " << pc << " (" << (delta > 0 ? "+" : "") << delta << ")";
+            diffs.push_back(ds.str());
+        }
+    }
+    for (std::size_t i = 0; i < diffs.size(); ++i) {
+        if (i > 0) outDescription += ", ";
+        outDescription += diffs[i];
+    }
+    return !diffs.empty();
+}
+
+std::string cleanRuleDisplayName(const ast::ReactionRule& rule, std::size_t idx) {
+    std::string name = !rule.getLabel().empty() ? rule.getLabel() : rule.getRuleName();
+    while (!name.empty() && (name.back() == ':' || name.back() == ' ' || name.back() == '\t')) {
+        name.pop_back();
+    }
+    if (name.empty()) {
+        name = !rule.getRuleName().empty() ? rule.getRuleName() : ("Rule_" + std::to_string(idx + 1));
+    }
+    return name;
+}
+
 void pushDiag(StaticValidationReport& report, StaticDiagnostic d) {
     if (d.severity == "error") ++report.errorCount;
     else if (d.severity == "warning") ++report.warningCount;
@@ -301,9 +363,7 @@ StaticValidationReport StaticValidator::validate(
     // 6. Reaction rules: pattern checks + AST-backed mass-balance check
     for (std::size_t idx = 0; idx < model.getReactionRules().size(); ++idx) {
         const auto& rule = model.getReactionRules()[idx];
-        const std::string rname = !rule.getRuleName().empty()
-            ? rule.getRuleName()
-            : ("Rule_" + std::to_string(idx + 1));
+        const std::string rname = cleanRuleDisplayName(rule, idx);
 
         std::map<std::string, int> reactantCounts;
         std::map<std::string, int> productCounts;
@@ -311,43 +371,24 @@ StaticValidationReport StaticValidator::validate(
             const std::string rpStr = rp.toString();
             checkPattern(rpStr, rname);
             checkCompartmentName(rp.getCompartment(), rname);
-            countMoleculesInPattern(rpStr, reactantCounts);
+            accumulateStoichiometry(rp, reactantCounts);
         }
         for (const auto& pp : rule.getProductPatterns()) {
             const std::string ppStr = pp.toString();
             checkPattern(ppStr, rname);
             checkCompartmentName(pp.getCompartment(), rname);
-            countMoleculesInPattern(ppStr, productCounts);
+            accumulateStoichiometry(pp, productCounts);
         }
 
         if (options.checkMassBalance) {
-            std::set<std::string> allMols;
-            for (const auto& [m, _] : reactantCounts) allMols.insert(m);
-            for (const auto& [m, _] : productCounts) allMols.insert(m);
-
-            std::vector<std::string> diffs;
-            for (const auto& m : allMols) {
-                const int rc = reactantCounts.count(m) ? reactantCounts[m] : 0;
-                const int pc = productCounts.count(m) ? productCounts[m] : 0;
-                if (rc != pc) {
-                    const int delta = pc - rc;
-                    std::ostringstream ds;
-                    ds << m << ": " << rc << " -> " << pc << " (" << (delta > 0 ? "+" : "") << delta << ")";
-                    diffs.push_back(ds.str());
-                }
-            }
-            if (!diffs.empty()) {
-                std::ostringstream msg;
-                msg << "Rule '" << rname << "' has molecule imbalance (open-system synthesis/degradation): ";
-                for (std::size_t i = 0; i < diffs.size(); ++i) {
-                    if (i > 0) msg << ", ";
-                    msg << diffs[i];
-                }
+            std::string desc;
+            std::map<std::string, int> deltas;
+            if (compareMoleculeCounts(reactantCounts, productCounts, desc, deltas)) {
                 pushDiag(report, {
                     "warning",
                     "MASS_BALANCE_IMBALANCE",
                     "mass_balance",
-                    msg.str(),
+                    "Rule '" + rname + "' has molecule imbalance (open-system synthesis/degradation): " + desc,
                     "Verify whether molecule creation/destruction is intentional.",
                     rname
                 });
@@ -356,6 +397,76 @@ StaticValidationReport StaticValidator::validate(
     }
 
     return report;
+}
+
+std::vector<MassBalanceIssue> StaticValidator::checkMassBalance(
+    const ast::Model& model,
+    const ast::SpeciesList* species,
+    const ast::RxnList* reactions) {
+    std::vector<MassBalanceIssue> issues;
+
+    const auto& rules = model.getReactionRules();
+    for (std::size_t idx = 0; idx < rules.size(); ++idx) {
+        const auto& rule = rules[idx];
+        const std::string rname = cleanRuleDisplayName(rule, idx);
+
+        std::map<std::string, int> reactantCounts;
+        std::map<std::string, int> productCounts;
+        for (const auto& rp : rule.getReactantPatterns()) {
+            accumulateStoichiometry(rp, reactantCounts);
+        }
+        for (const auto& pp : rule.getProductPatterns()) {
+            accumulateStoichiometry(pp, productCounts);
+        }
+
+        std::string desc;
+        std::map<std::string, int> deltas;
+        if (compareMoleculeCounts(reactantCounts, productCounts, desc, deltas)) {
+            MassBalanceIssue item;
+            item.ruleName = rname;
+            item.issue = "Molecule imbalance detected: " + desc;
+            item.severity = "warning";
+            item.source = "rule";
+            item.deltas = std::move(deltas);
+            issues.push_back(std::move(item));
+        }
+    }
+
+    if (species != nullptr && reactions != nullptr) {
+        const auto& allRxns = reactions->all();
+        for (std::size_t idx = 0; idx < allRxns.size(); ++idx) {
+            const auto& rxn = allRxns[idx];
+            std::map<std::string, int> reactantCounts;
+            std::map<std::string, int> productCounts;
+            for (const std::size_t sIdx : rxn.getReactants()) {
+                if (sIdx < species->size()) {
+                    accumulateStoichiometry(species->get(sIdx).getSpeciesGraph(), reactantCounts);
+                }
+            }
+            for (const std::size_t sIdx : rxn.getProducts()) {
+                if (sIdx < species->size()) {
+                    accumulateStoichiometry(species->get(sIdx).getSpeciesGraph(), productCounts);
+                }
+            }
+
+            std::string desc;
+            std::map<std::string, int> deltas;
+            if (compareMoleculeCounts(reactantCounts, productCounts, desc, deltas)) {
+                std::string name = !rxn.getOriginRuleName().empty()
+                    ? rxn.getOriginRuleName()
+                    : (!rxn.getLabel().empty() ? rxn.getLabel() : ("Rxn_" + std::to_string(idx + 1)));
+                MassBalanceIssue item;
+                item.ruleName = std::move(name);
+                item.issue = "Molecule imbalance in expanded reaction: " + desc;
+                item.severity = "warning";
+                item.source = "reaction";
+                item.deltas = std::move(deltas);
+                issues.push_back(std::move(item));
+            }
+        }
+    }
+
+    return issues;
 }
 
 } // namespace bng::compile

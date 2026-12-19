@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -16,6 +17,7 @@ from bionetgen.mcp.validation import (
     extract_observable_names,
     normalize_method,
     param_value,
+    run_model_simulation,
     solver_simulate_kwargs,
 )
 
@@ -947,6 +949,15 @@ def bayesian_inference_impl(
     n_particles: int = 80,
     n_populations: int = 4,
     seed: int = 42,
+    include_posterior_predictive: bool = False,
+    ppc_samples: int = 200,
+    ppc_t_end: Optional[float] = None,
+    ppc_n_steps: int = 100,
+    credible_levels: Sequence[float] = (0.5, 0.9, 0.95),
+    ppc_method: str = "ode",
+    ssa_replicates: int = 1,
+    observables: Optional[Sequence[str]] = None,
+    keep_trajectories: bool = False,
 ) -> Dict[str, Any]:
     """ABC-SMC parameter inference against time-course experimental observations."""
     rng = np.random.default_rng(int(seed))
@@ -1031,11 +1042,228 @@ def bayesian_inference_impl(
             "q025": float(np.quantile(vals, 0.025)),
             "q975": float(np.quantile(vals, 0.975)),
         }
-    return {
+    particle_records = [
+        {
+            "params": {
+                name: float(particles[idx, j]) for j, name in enumerate(param_names)
+            },
+            "weight": float(weights[idx]),
+        }
+        for idx in range(len(particles))
+    ]
+    result: Dict[str, Any] = {
         "n_particles": int(len(particles)),
         "epsilon_schedule": eps_schedule,
         "posterior": summary,
+        "particles": particle_records,
     }
+    if include_posterior_predictive:
+        inferred_t_end = (
+            float(ppc_t_end)
+            if ppc_t_end is not None
+            else (max(float(pt["time"]) for pt in data) if data else 100.0)
+        )
+        if inferred_t_end <= 0.0:
+            inferred_t_end = 100.0
+        result["posterior_predictive"] = posterior_predictive_impl(
+            model,
+            particles=particle_records,
+            n_samples=int(ppc_samples),
+            t_end=inferred_t_end,
+            n_steps=int(ppc_n_steps),
+            credible_levels=credible_levels,
+            method=ppc_method,
+            ssa_replicates=int(ssa_replicates),
+            observables=observables,
+            seed=int(seed),
+            keep_trajectories=bool(keep_trajectories),
+        )
+    return result
+
+
+def _extract_sim_trajectory(
+    sim_result: Any,
+) -> Tuple[List[float], Dict[str, List[float]]]:
+    """Normalize a BNG3 SimResult or dict payload into (times, observables)."""
+    if hasattr(sim_result, "time") and hasattr(sim_result, "observables"):
+        times = [float(t) for t in sim_result.time]
+        observables = {
+            str(k): [float(v) for v in vals]
+            for k, vals in sim_result.observables.items()
+        }
+        return times, observables
+
+    if isinstance(sim_result, Mapping):
+        raw_times = sim_result.get("times")
+        if raw_times is None:
+            raw_times = sim_result.get("time")
+        raw_obs = sim_result.get("observables")
+        if raw_times is not None and isinstance(raw_obs, Mapping):
+            times = [float(t) for t in raw_times]
+            observables = {
+                str(k): [float(v) for v in vals] for k, vals in raw_obs.items()
+            }
+            return times, observables
+
+        rows = sim_result.get("data")
+        if isinstance(rows, Sequence) and rows:
+            times = []
+            observables = {}
+            obs_keys: List[str] = []
+            for row in rows:
+                t_val = row.get("time", row.get("Time", row.get("t")))
+                if t_val is None:
+                    raise ValueError(
+                        "Simulation trajectory row is missing 'time' column."
+                    )
+                times.append(float(t_val))
+                for k in row.keys():
+                    if k not in ("time", "Time", "t") and k not in observables:
+                        observables[str(k)] = []
+                        obs_keys.append(str(k))
+            for row in rows:
+                for k in obs_keys:
+                    observables[k].append(float(row.get(k, 0.0)))
+            return times, observables
+
+    raise ValueError(
+        "Provide either a simulation trajectory ('times'/'observables' or 'data') or a BNGL model."
+    )
+
+
+def analyze_residuals_impl(
+    experimental_data: Sequence[Mapping[str, Any]],
+    *,
+    sim_result: Any = None,
+    model: Optional[BioNetGenModel] = None,
+    method: str = "ode",
+    solver: Optional[str] = None,
+    t_end: Optional[float] = None,
+    n_steps: int = 100,
+) -> Dict[str, Any]:
+    """Compute per-observable and overall residual statistics via native C++ ResidualAnalyzer."""
+    exp_points = [
+        {
+            "time": float(pt["time"]),
+            "observables": {
+                str(k): float(v) for k, v in (pt.get("observables") or {}).items()
+            },
+        }
+        for pt in experimental_data
+    ]
+    if not exp_points:
+        raise ValueError("experimental_data must be a non-empty list of time points.")
+
+    if sim_result is None:
+        if model is None:
+            raise ValueError(
+                "Provide either 'simulation' trajectory or BNGL 'code'/'file'."
+            )
+        sim_t_end = (
+            float(t_end)
+            if t_end is not None
+            else max(float(pt["time"]) for pt in exp_points)
+        )
+        if sim_t_end <= 0.0:
+            sim_t_end = 10.0
+        sim_result = run_model_simulation(
+            model,
+            method=method,
+            solver=solver,
+            t_end=sim_t_end,
+            n_steps=int(n_steps),
+        )
+
+    sim_times, sim_observables = _extract_sim_trajectory(sim_result)
+    raw_json = _cpp.analysis.analyze_residuals(sim_times, sim_observables, exp_points)
+    return json.loads(raw_json)
+
+
+def posterior_predictive_impl(
+    model: BioNetGenModel,
+    particles: Sequence[Any],
+    weights: Optional[Sequence[float]] = None,
+    parameter_names: Optional[Sequence[str]] = None,
+    n_samples: int = 200,
+    t_end: float = 100.0,
+    n_steps: int = 100,
+    credible_levels: Sequence[float] = (0.5, 0.9, 0.95),
+    method: str = "ode",
+    ssa_replicates: int = 1,
+    observables: Optional[Sequence[str]] = None,
+    seed: int = 12345,
+    keep_trajectories: bool = False,
+) -> Dict[str, Any]:
+    """Run forward posterior predictive simulations via native C++ ParameterEstimation."""
+    if not particles:
+        raise ValueError("Posterior contains no particles.")
+
+    first = particles[0]
+    extracted_weights: List[float] = []
+    if isinstance(first, Mapping) and "params" in first:
+        param_names = (
+            list(parameter_names)
+            if parameter_names
+            else list((first.get("params") or {}).keys())
+        )
+        matrix: List[List[float]] = []
+        for p in particles:
+            pmap = p.get("params") or {}
+            matrix.append([float(pmap[name]) for name in param_names])
+            if weights is None and "weight" in p:
+                extracted_weights.append(float(p["weight"]))
+    elif isinstance(first, Mapping):
+        param_names = list(parameter_names) if parameter_names else list(first.keys())
+        matrix = [[float(p[name]) for name in param_names] for p in particles]
+    else:
+        if not parameter_names:
+            raise ValueError(
+                "parameter_names is required when particles are provided as numeric rows."
+            )
+        param_names = list(parameter_names)
+        matrix = [[float(v) for v in row] for row in particles]
+
+    if weights is not None:
+        weight_list = [float(w) for w in weights]
+    elif extracted_weights and len(extracted_weights) == len(matrix):
+        weight_list = extracted_weights
+    else:
+        weight_list = []
+
+    if model._network is None:
+        model.generate_network()
+    obs_filter = extract_observable_names(model, observables) if observables else []
+    raw_json = _cpp.analysis.posterior_predictive(
+        model._model,
+        model._network,
+        param_names,
+        matrix,
+        weight_list,
+        n_samples=int(n_samples),
+        t_end=float(t_end),
+        n_steps=int(n_steps),
+        credible_levels=[float(lvl) for lvl in credible_levels],
+        method=str(method),
+        ssa_replicates=int(ssa_replicates),
+        observables=obs_filter,
+        seed=int(seed),
+        keep_trajectories=bool(keep_trajectories),
+    )
+    return json.loads(raw_json)
+
+
+def check_mass_balance_impl(
+    model: BioNetGenModel,
+    *,
+    check_expanded_reactions: bool = False,
+) -> List[Dict[str, Any]]:
+    """Run native C++ molecule-level mass balance check on rules and optional expanded reactions."""
+    network = None
+    if check_expanded_reactions:
+        network = (
+            model._network if model._network is not None else model.generate_network()
+        )
+    return list(_cpp.analysis.check_mass_balance(model._model, network))
 
 
 def sobol_sensitivity_impl(

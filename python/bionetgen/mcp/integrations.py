@@ -10,6 +10,17 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from bionetgen.mcp.analysis_helpers import fit_parameters_impl
+from bionetgen.mcp.miriam import (
+    PROCESS_GO,
+    REACTOME_PATHWAYS,
+    UNIPROT_DB,
+    annotate_sbml_xml,
+    create_uniprot_resolver,
+    generate_miriam_block,
+    infer_go_annotations,
+    resolve_annotations,
+    suggest_miriam_annotations,
+)
 from bionetgen.mcp.validation import parse_bngl_model, resolve_local_path
 
 _PC2_BASE_URL = "https://www.pathwaycommons.org/pc2"
@@ -234,3 +245,53 @@ def query_pathway_commons_impl(args: Dict[str, Any]) -> Dict[str, Any]:
         "shared_pathways": shared_pathways,
         "unknown_molecules": unknown_molecules,
     }
+
+
+def annotate_model_impl(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Generate MIRIAM biological annotations and SBML RDF blocks for a BNGL model."""
+    model, _ = parse_bngl_model(code=args.get("code"), file_path=args.get("file"))
+    mol_names = [mt.name for mt in model.molecule_types if mt.name]
+    mol_components = {
+        mt.name: list(mt.components) for mt in model.molecule_types if mt.name
+    }
+
+    resolve_online = bool(args.get("resolve_online", False))
+    organism = args.get("organism")
+    resolver = create_uniprot_resolver() if resolve_online else None
+
+    annotations = resolve_annotations(
+        mol_names,
+        resolver=resolver,
+        organism=str(organism) if organism else None,
+        molecule_components=mol_components,
+    )
+    rdf_blocks = {
+        name: generate_miriam_block(f"mol_{name}", anns)
+        for name, anns in annotations.items()
+        if anns
+    }
+    return {
+        "format": "annotations",
+        "molecules": mol_names,
+        "observables": [o.name for o in model.observables],
+        "annotations": annotations,
+        "rdf_blocks": rdf_blocks,
+        "annotated_count": sum(1 for anns in annotations.values() if anns),
+        "resolved_online": resolve_online,
+    }
+
+
+__all__ = [
+    "PROCESS_GO",
+    "REACTOME_PATHWAYS",
+    "UNIPROT_DB",
+    "annotate_model_impl",
+    "annotate_sbml_xml",
+    "create_uniprot_resolver",
+    "generate_miriam_block",
+    "import_petab_impl",
+    "infer_go_annotations",
+    "query_pathway_commons_impl",
+    "resolve_annotations",
+    "suggest_miriam_annotations",
+]
