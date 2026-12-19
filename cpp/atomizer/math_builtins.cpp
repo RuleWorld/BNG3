@@ -1,6 +1,7 @@
 #include "atomizer/math_builtins.hpp"
 
 #include <cctype>
+#include "atomizer/to_chars_compat.hpp"
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -471,7 +472,7 @@ std::string format_number(double value) {
     }
 
     char buf[64];
-    auto r = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
+    auto r = bng::atomizer::double_to_chars_scientific(buf, buf + sizeof(buf), value);
     std::string_view sci(buf, static_cast<std::size_t>(r.ptr - buf));
 
     bool negative = false;
