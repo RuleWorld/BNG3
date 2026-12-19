@@ -3027,7 +3027,7 @@ bool runSimulation(
         loadTfunFiles(integrator, targetModel, inputRootDir, inputSourcePath, inputReadPolicy);
     };
 
-    execOpts.onSimulateBackend = [&](const ast::Action& action,
+    execOpts.onSimulateBackend = [&](const ast::Action& /*action*/,
                                      const engine::OdeOptions& opts,
                                      const std::string& backendArgRaw,
                                      engine::OdeResult& outResult,
