@@ -230,3 +230,67 @@ Daily profile-guided optimization ledger strictly scoped to BNG3's unique perfor
 ### Rejected / Deferred Experiments
 - **Single-component node-order bypass in `splitIntoSpeciesGraphsByMove`**: Bypassing DFS ordering on single-component products avoided a tiny pointer-vector copy, but changed `Gb` node iteration order on symmetric lattice models (`isingspin_localfcn`, `isingspin_energy`), permuting species discovery order and local-rate parameter numbering. Rejected in favor of preserving exact DFS node order while still transferring `Node*` ownership with zero node/state clones or edge relinking.
 - **Next alternating focus**: `NFnext` (`cpp/nfnext/` — multi-molecule complex incremental matching, dependency graph propagation, and Metal GPU kernels) so both surfaces remain balanced.
+
+---
+
+## 2026-12-18 (Pass 2) — Network-Free `NFnext` Pass (4 Optimizations, Stacked on #1193)
+
+- **Branch**: `perf/daily-netgen-nfnext-2026-12-18-2`
+- **Stacked Base**: `perf/daily-netgen-nfnext-2026-12-18` (`#1193`, `8e1b5a1e`)
+- **Hardware**: Apple M5 Pro, 15 CPU cores, 24 GiB RAM (macOS)
+- **Build configuration**: Identical Release builds (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release`) in isolated baseline and candidate worktrees
+- **Methodology**: Per-model warmup (plus short in-process warmup to exclude one-time static initialization) followed by 5-rep interleaved A/B/A/B timing (alternating order per rep, isolated subprocess per run), measuring pure `cpp.simulate_nfnext` wall time across 12 diverse model classes, plus deterministic self-reproducibility checks and 32-seed ensemble Welch z-score parity against unmodified baseline `#1193` and independent native `NFsim` (`/Users/akutuva/Documents/BioNetGen/nfsim/build/NFsim` fed BNG-XML from `BNG2.pl`).
+
+### Accepted Optimizations
+
+1. **`7bf167d8` — `perf(nfnext): incremental complex IDs, O(1) cycle tracking, and expanded incremental rule eligibility`** (`cpp/nfnext/include/nfnext/generic_state.hpp`, `cpp/nfnext/src/generic_state.cpp`, `cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Maintained exact per-component minimum-slot `complex_id_` incrementally across `create`, `destroy`, `bind`, and `unbind` (O(1) for monomers, dimers, and leaf unbinds; local-component-only BFS on merges/splits), making `complexId()`, `complexIdAtSlot()`, and `sameComplex()` O(1) without global `topology_version_` cache invalidation.
+   - Maintained exact graph `cyclomatic_number_` (`E - V + C`) incrementally with zero extra BFS, making `hasNoCycles()`, `hasCycleInCurrentState()`, and acyclic `stillConnectedWithoutBond()` O(1).
+   - Expanded `RuleIncPlan` eligibility to handle static creation `product_molecularity` (newly created unbound molecules guaranteed `DifferentComplex`), single-compartment models (`test_comp_XML` `TwoNodeIndep` and single-reactant `SimpleBond` with precomputed constant `extraVolumeFactor`), and dynamic acyclic `SimpleBond` unbinding even when `modelCanFormCycle` is true.
+   - Added a 400-step randomized C++ equivalence test in `test_nfnext.cpp` verifying `complexId`, `sameComplex`, `cyclomaticNumber`, `hasNoCycles`, and `stillConnectedWithoutBond` against brute-force BFS (including cycles, self-bonds, and multi-bonds).
+   - Individual interleaved gain vs `#1193`: `test_comp_XML` **+74.1% (3.86x)** (including cold init), **bit-exact**.
+
+2. **`408eb47b` — `perf(nfnext): add incremental ConnectedPatternList and TwoCompIndep fast paths`** (`cpp/nfnext/include/nfnext/incremental_index.hpp`, `cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Added `ConnectedPatternList` to `IncrementalRuleIndex` for arbitrary connected patterns (`k >= 2` nodes), using per-slot intrusive occurrence linked lists for O(k) swap-remove invalidation on dirty slots and bounded-radius (`diameter`) local BFS + molecule-type-count prefiltering for local rediscovery, with full support for duplicate-site relevant-site deduplication and context-node `RelKey` deduplication.
+   - Added `RuleIncPlan::Kind::ConnectedPattern` (including acyclic single-bond cut-edge `product_molecularity` rules like `tlbr` unbinding and `egfr_net` multi-node dissociation) and `RuleIncPlan::Kind::TwoCompIndep` (eliminating O(N1 * N2) Cartesian product enumeration on 2-component multi-node rules such as `egfr.Shc + Grb2.Sos` and `egfr + Shc.Grb2.Sos`), plus zero-cost sharing with connected `Molecules` observables.
+   - Added a 300-step randomized C++ equivalence fuzz test in `test_nfnext.cpp` verifying `ConnectedPatternList` against brute-force `GenericMatcher::enumerate` across a 3-node chain, a TLBR-style dup-site multi-mentioned bond, and a 3-node context-node deduplicated pattern.
+
+3. **`110043c9` — `perf(nfnext): add zero-alloc compiled spanning-tree matcher to ConnectedPatternList`** (`cpp/nfnext/include/nfnext/incremental_index.hpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Precompiled a spanning-tree DFS plan (`order`, `parent_depth`, `parent_site`, `child_site`, `back_edges`, and `same_name_masks`) inside `ConnectedPatternList::registerConnectedPattern`, eliminating per-event `validatePatternOnly`, `buildNodeSiteSpec`, `unordered_map`/`unordered_set` allocations, and rejected `Embedding` allocations inside `syncConnectedList`.
+   - Extended the 300-step randomized fuzz test in `test_nfnext.cpp` with a cyclic 3-node triangle pattern to exercise `back_edges`.
+   - Additional speedup over Commit 2 on `fceri_ji`: **180.22 ms -> 56.67 ms (3.18x)** (including cold init).
+
+4. **`8f38b0e4` — `perf(nfnext): add O(1) local-observable matching, SingleNodePerMatch, and inline Arrhenius accessors`** (`cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_bng_lowering_bridge.cpp`)
+   - Added O(1) direct molecule-scoped and zero-alloc complex-scoped fast paths in `evaluateObservableLocally` for non-dup 1-node and 2-node 1-bond observable terms (skipping `state.complexMembers` BFS altogether when all bindings are fast molecule-scoped, and caching `complexMembers` per anchor otherwise).
+   - Added `RuleIncPlan::Kind::SingleNodePerMatch` for 1-node non-dup local-function and runtime-Arrhenius rules, precomputed `localObsEnvNames` and `typesById` outside the event loop, and replaced checked out-of-line `state.*` calls in `evaluateRuntimeArrheniusRate` with inline unchecked slot accessors.
+   - Added focused regression test `executesFastLocalFunctionAndArrheniusSingleNodePaths()` in `test_bng_lowering_bridge.cpp`.
+
+### Interleaved A/B/A/B Results (Cumulative vs Stacked Base #1193 `8e1b5a1e`)
+
+| Model | Class | Events (B/C) | Base #1193 (ms) | Candidate (ms) | Speedup | Parity vs Base* | Native `NFsim` Oracle (N=32) |
+|---|---|---:|---:|---:|---:|---|---|
+| `egfr_net` | Large signaling (18.5k mols) | 558 / 558 | 2,242.20 | 4.29 | **+99.8%** (522.12x) | BIT-EXACT (`max\|z\|=0.00`) | MATCH (`max\|z\|=2.07`, t=5.0) |
+| `tlbr_gen` | Polyvalent / dup-sites (gen) | 1,190 / 1,190 | 314.59 | 3.36 | **+98.9%** (93.53x) | Dist. eq. (`max\|z\|=0.67`) | MATCH (`max\|z\|=1.71`) |
+| `tlbr` | Polyvalent / dup-sites | 810 / 810 | 182.89 | 2.46 | **+98.7%** (74.26x) | BIT-EXACT | MATCH (`max\|z\|=1.44`) |
+| `test_comp_XML` | Compartmental | 4,579 / 4,579 | 69.61 | 1.11 | **+98.4%** (62.51x) | BIT-EXACT | MATCH (no obs) |
+| `fceri_ji` | Large signaling complexes | 49,956 / 41,121* | 1,295.91 | 33.15 | **+97.4%** (39.10x) | Dist. eq. (`max\|z\|=2.01`) | MATCH (`max\|z\|=1.45`) |
+| `isingspin_localfcn` | Local functions (3x3 torus) | 2,093 / 2,093 | 124.48 | 4.16 | **+96.7%** (29.89x) | BIT-EXACT | N/A (local fcn) |
+| `isingspin_energy` | Energy / Arrhenius (3x3 torus) | 20,617 / 20,619* | 102.23 | 78.56 | **+23.2%** (1.30x) | Dist. eq. (`max\|z\|=1.07`) | N/A (energy) |
+| `e4` | Combinatorial multisite | 46,891 / 46,891 | 25.59 | 25.23 | +1.4% (1.01x) | BIT-EXACT | MATCH (`max\|z\|=0.21`) |
+| `CaOscillate_Func` | Global functional rates | 27,722 / 27,722 | 11.41 | 11.61 | -1.7% (0.98x) | BIT-EXACT | N/A (NFsim XML) |
+| `simple_system` | Small binding/signaling | 59,923 / 59,923 | 16.66 | 16.94 | -1.7% (0.98x) | BIT-EXACT | MATCH (`max\|z\|=1.03`) |
+| `PushPull` | Enzymatic signaling | 43,016 / 43,016 | 12.12 | 12.54† | -3.4%† (0.97x) | BIT-EXACT | MATCH (`max\|z\|=0.67`) |
+| `clonal_expansion` | Immune synthesis/decay | 800 / 800 | 0.28 | 0.29 | -4.2% (0.01 ms noise) | BIT-EXACT | — |
+
+\* On `fceri_ji`, `tlbr_gen`, and `isingspin_energy`, swap-remove maintenance in `ConnectedPatternList` / `SingleNodePerMatch` stores matching candidates in a permutation of the baseline enumeration order while preserving exact propensities, exact waiting-time/rule-choice distributions, uniform/weight-proportional match sampling, and deterministic self-reproducibility (`12/12` models identical across repeated runs with the same seed). All three match unmodified baseline (`max|z| <= 2.01`, N=32) and compatible models match independent native `NFsim` (`max|z| <= 2.07`, N=32 across all 13 observables of `egfr_net` at `t=5.0`, and `max|z| <= 1.71` across `fceri_ji`, `tlbr_gen`, `tlbr`, `PushPull`, `simple_system`, `e4`).
+† Dedicated 7-rep interleaved re-check on `PushPull` measured `11.95 ms` vs `12.02 ms` (`-0.5%`, within sub-millisecond noise).
+
+### Verification Summary
+- **C++ CTest**: `1,013/1,013` passed (100%, 0 failures, 2.29s, including new 400-step incremental `complexId`/`cyclomaticNumber` fuzz test, 300-step `ConnectedPatternList` + cyclic triangle fuzz test, and `executesFastLocalFunctionAndArrheniusSingleNodePaths`).
+- **Python NFnext suites** (`tests/python/nfnext`, `test_action_nfnext_and_units.py`, `test_audit_loop2_nfnext_gpu.py`, `test_audit_loop3_nfnext_gpu.py`, `test_audit_wave2_nfnext.py`, `test_audit_r3_nf.py`, `test_h_r{1,2,3}_stoch_nfnext.py`, `test_nfsim_nfnext_delays.py`, `tests/validation/test_nfnext_boundary.py`): `239/239` passed (100%, 0 failures).
+- **Oracle & stochastic parity**: `12/12` deterministic self-reproducibility; `9/12` bit-exact single-seed parity vs baseline; `4/4` 32-seed baseline parity (`max|z| <= 2.01`); `7/7` compatible models match independent native `NFsim` (`max|z| <= 2.07`, N=32).
+- **Diff hygiene**: `git diff --check` clean (no Python files modified).
+
+### Rejected / Deferred Experiments
+- None rejected on this pass.
+- **Next alternating focus**: **Network Generation** (`cpp/engine/`, `cpp/ast/`, `cpp/core/` — e.g. `NetworkGenerator` symmetry/dedup and large combinatorial networks `e6`/`e7`) or **Metal GPU `NFnext`** (`cpp/engine/gpu/NfnextMetalBackend.mm` graph-kernel throughput), alternating to keep both surfaces balanced.

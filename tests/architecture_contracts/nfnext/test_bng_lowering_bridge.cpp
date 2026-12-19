@@ -2898,6 +2898,124 @@ end model
     assert(std::abs(static_cast<double>(survived) / n - p) <= 4.5 * se);
 }
 
+void executesFastLocalFunctionAndArrheniusSingleNodePaths() {
+    // 1. Molecule-scoped 2-node 1-bond local observable: only M(sp~dn) whose north neighbor is up can flip.
+    {
+        const auto ast = bng::parser::parseModel(R"BNGL(
+begin molecule types
+  M(n,s,sp~dn~up)
+end molecule types
+begin seed species
+  M(n!1,s,sp~dn).M(n,s!1,sp~up) 1
+  M(n!2,s,sp~dn).M(n,s!2,sp~dn) 1
+  M(n,s,sp~dn) 2
+end seed species
+begin observables
+  Molecules M_up M(sp~up)
+  Molecules northUp M(n!0).M(s!0,sp~up)
+end observables
+begin functions
+  flipRate(z) = 10.0 * northUp(z)
+end functions
+begin reaction rules
+  M%x(sp~dn) -> M%x(sp~up) flipRate(x)
+end reaction rules
+)BNGL");
+        assert(ast);
+        const bng::compile::CompiledModel semantic(*ast);
+        assert(semantic.valid());
+        nfnext::BngExecutionRequest req;
+        req.sample_times = {0.0, 5.0};
+        req.seed = 42;
+        const auto r1 = nfnext::executeFromBioNetGen(semantic, req);
+        const auto r2 = nfnext::executeFromBioNetGen(semantic, req);
+        assert(r1.rows == r2.rows);
+        assert(r1.event_count == r2.event_count);
+        // Only the 1 M(sp~dn) with northUp==1 can flip; the other 3 M(sp~dn) must stay dn forever.
+        assert(r1.rows[0][1] == 1.0);
+        assert(r1.rows[1][1] == 2.0);
+        assert(r1.event_count == 1);
+    }
+
+    // 2. Complex-scoped 1-node & 2-node 1-bond local observables.
+    {
+        const auto ast = bng::parser::parseModel(R"BNGL(
+begin molecule types
+  M(n,s,sp~dn~up)
+end molecule types
+begin seed species
+  M(n!1,s,sp~dn).M(n!2,s!1,sp~dn).M(n,s!2,sp~up) 1
+  M(n!3,s,sp~dn).M(n,s!3,sp~dn) 1
+end seed species
+begin observables
+  Molecules M_up M(sp~up)
+  Molecules hasUp M(sp~up)
+  Molecules upBond M(n!0).M(s!0,sp~up)
+end observables
+begin functions
+  compFlip(z) = 20.0 * (hasUp(z) + upBond(z))
+end functions
+begin reaction rules
+  %x:M(sp~dn) -> %x:M(sp~up) compFlip(x)
+end reaction rules
+)BNGL");
+        assert(ast);
+        const bng::compile::CompiledModel semantic(*ast);
+        assert(semantic.valid());
+        nfnext::BngExecutionRequest req;
+        req.sample_times = {0.0, 2.0};
+        req.seed = 101;
+        const auto res = nfnext::executeFromBioNetGen(semantic, req);
+        // Trimer starts with 1 up -> its 2 dn members flip to up (total 3 up);
+        // isolated dn-dn dimer has hasUp==0 and upBond==0 -> never flips!
+        assert(res.rows[0][1] == 1.0);
+        assert(res.rows[1][1] == 3.0);
+        assert(res.event_count == 2);
+    }
+
+    // 3. 1-node runtime Arrhenius path with local energy pattern & deterministic replay.
+    {
+        const auto ast = bng::parser::parseModel(R"BNGL(
+begin parameters
+  Gf_up 0.0
+  Gf_misalign 0.7
+  Eact0 1.0
+  phi 0.5
+end parameters
+begin molecule types
+  M(n,s,sp~dn~up)
+end molecule types
+begin seed species
+  M(n!1,s!2,sp~dn).M(n!2,s!1,sp~dn) 1
+end seed species
+begin energy patterns
+  M(sp~up) Gf_up
+  M(n!0,sp~dn).M(s!0,sp~up) Gf_misalign
+  M(n!0,sp~up).M(s!0,sp~dn) Gf_misalign
+end energy patterns
+begin observables
+  Molecules M_up M(sp~up)
+  Molecules M_dn M(sp~dn)
+end observables
+begin reaction rules
+  M%x(sp~dn) <-> M%x(sp~up) Arrhenius(phi, Eact0)
+end reaction rules
+)BNGL");
+        assert(ast);
+        const bng::compile::CompiledModel semantic(*ast);
+        assert(semantic.valid());
+        nfnext::BngExecutionRequest req;
+        req.sample_times = {0.0, 100.0};
+        req.seed = 777;
+        const auto r1 = nfnext::executeFromBioNetGen(semantic, req);
+        const auto r2 = nfnext::executeFromBioNetGen(semantic, req);
+        assert(r1.rows == r2.rows);
+        assert(r1.event_count == r2.event_count);
+        assert(r1.event_count > 10);
+        assert(r1.rows[1][1] + r1.rows[1][2] == 2.0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3039,6 +3157,7 @@ end reaction rules
     executesEnergyModulatedArrheniusBindingAndDynamicFunctionEnergy();
     moleculeCompartmentPopulationMapAndTotalRate();
     executesPhysicalUnitsTimeBasisHigherOrderAndConcentrationSeeds();
+    executesFastLocalFunctionAndArrheniusSingleNodePaths();
 
     std::cout << "BNG -> NFnext lowering bridge: PASS\n";
     return 0;
