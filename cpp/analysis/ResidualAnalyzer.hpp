@@ -62,7 +62,7 @@ public:
         const std::vector<ExperimentalTimePoint>& experimentalData);
 
     // Piecewise-linear interpolation over non-decreasing time grid with
-    // boundary clamping.
+    // endpoint clamping.
     static double interpolateLinear(
         const std::vector<double>& times,
         const std::vector<double>& values,
