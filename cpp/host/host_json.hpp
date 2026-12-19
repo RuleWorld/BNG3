@@ -218,12 +218,20 @@ private:
 
 struct JsonValue {
     enum class Kind : uint8_t { Null, Bool, Number, String, Array, Object };
+    struct Member;
     Kind kind = Kind::Null;
     bool boolVal = false;
     double numVal = 0.0;
     std::string strVal;
     std::vector<JsonValue> arrVal;
-    std::vector<std::pair<std::string, JsonValue>> objVal;
+    std::vector<Member> objVal;
+
+    JsonValue() noexcept;
+    ~JsonValue();
+    JsonValue(const JsonValue&);
+    JsonValue& operator=(const JsonValue&);
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(JsonValue&&) noexcept;
 
     bool isNull() const noexcept { return kind == Kind::Null; }
     bool isBool() const noexcept { return kind == Kind::Bool; }
@@ -232,6 +240,18 @@ struct JsonValue {
     bool isArray() const noexcept { return kind == Kind::Array; }
     bool isObject() const noexcept { return kind == Kind::Object; }
 };
+
+struct JsonValue::Member {
+    std::string first;
+    JsonValue second;
+};
+
+inline JsonValue::JsonValue() noexcept = default;
+inline JsonValue::~JsonValue() = default;
+inline JsonValue::JsonValue(const JsonValue&) = default;
+inline JsonValue& JsonValue::operator=(const JsonValue&) = default;
+inline JsonValue::JsonValue(JsonValue&&) noexcept = default;
+inline JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
 
 class JsonParser {
 public:
@@ -381,7 +401,7 @@ private:
                 }
             }
             if (!replaced) {
-                out.objVal.emplace_back(std::move(key), std::move(val));
+                out.objVal.push_back(JsonValue::Member{std::move(key), std::move(val)});
             }
             skipWs();
             if (consume(',')) continue;
