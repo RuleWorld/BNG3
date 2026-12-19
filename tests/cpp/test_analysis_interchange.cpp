@@ -2,10 +2,15 @@
 #include <catch2/catch_approx.hpp>
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <map>
 #include <numbers>
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "analysis/BifurcationAnalyzer.hpp"
@@ -2309,4 +2314,857 @@ end model
     auto [pModel, pNet] = buildNetwork(pruned);
     CHECK(pModel->getReactionRules().size() == 1);
     CHECK(pNet.reactions.size() == net.reactions.size());
+}
+
+namespace {
+
+// Strict XPPAUT expression & .ode RHS evaluator for independent oracle verification.
+// Only allows genuine XPPAUT built-ins (e.g. flr, NOT floor/ceil/pow) and requires
+// user functions to be defined BEFORE they are called.
+struct XppProgram {
+    struct UserFn {
+        std::vector<std::string> params;
+        std::string body;
+    };
+    std::unordered_map<std::string, double> params;
+    std::vector<std::pair<std::string, std::string>> observables;
+    std::vector<std::string> funcOrder;
+    std::unordered_map<std::string, UserFn> functions;
+    std::map<std::string, double> inits;
+    std::map<std::string, std::string> odes;
+
+    struct ExprEval {
+        const std::string& s;
+        std::size_t p = 0;
+        const std::unordered_map<std::string, double>& env;
+        const std::unordered_map<std::string, UserFn>& fns;
+        const std::unordered_map<std::string, std::size_t>& fnRank;
+        std::size_t callerRank;
+
+        void skip() {
+            while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+        }
+        bool match(const char* tok) {
+            skip();
+            const std::size_t n = std::char_traits<char>::length(tok);
+            if (p + n <= s.size() && s.compare(p, n, tok) == 0) {
+                p += n;
+                return true;
+            }
+            return false;
+        }
+        bool matchWord(const char* word) {
+            skip();
+            const std::size_t n = std::char_traits<char>::length(word);
+            if (p + n <= s.size() && s.compare(p, n, word) == 0 &&
+                (p + n == s.size() || (!std::isalnum(static_cast<unsigned char>(s[p + n])) && s[p + n] != '_'))) {
+                p += n;
+                return true;
+            }
+            return false;
+        }
+        double parseOr() {
+            double v = parseAnd();
+            while (match("|")) {
+                const double r = parseAnd();
+                v = ((v != 0.0) || (r != 0.0)) ? 1.0 : 0.0;
+            }
+            return v;
+        }
+        double parseAnd() {
+            double v = parseCmp();
+            while (match("&")) {
+                const double r = parseCmp();
+                v = ((v != 0.0) && (r != 0.0)) ? 1.0 : 0.0;
+            }
+            return v;
+        }
+        double parseCmp() {
+            double v = parseAdd();
+            for (;;) {
+                if (match("==")) v = (v == parseAdd()) ? 1.0 : 0.0;
+                else if (match("~=")) v = (v != parseAdd()) ? 1.0 : 0.0;
+                else if (match("<=")) v = (v <= parseAdd()) ? 1.0 : 0.0;
+                else if (match(">=")) v = (v >= parseAdd()) ? 1.0 : 0.0;
+                else if (match("<")) v = (v < parseAdd()) ? 1.0 : 0.0;
+                else if (match(">")) v = (v > parseAdd()) ? 1.0 : 0.0;
+                else break;
+            }
+            return v;
+        }
+        double parseAdd() {
+            double v = parseMul();
+            for (;;) {
+                if (match("+")) v += parseMul();
+                else if (match("-")) v -= parseMul();
+                else break;
+            }
+            return v;
+        }
+        double parseMul() {
+            double v = parsePow();
+            for (;;) {
+                if (match("*")) v *= parsePow();
+                else if (match("/")) v /= parsePow();
+                else break;
+            }
+            return v;
+        }
+        double parsePow() {
+            double v = parseUnary();
+            while (match("^")) {
+                v = std::pow(v, parseUnary());
+            }
+            return v;
+        }
+        double parseUnary() {
+            if (match("+")) return parseUnary();
+            if (match("-")) return -parseUnary();
+            return parsePrimary();
+        }
+        double parsePrimary() {
+            skip();
+            if (matchWord("if")) {
+                REQUIRE(match("("));
+                const double cond = parseOr();
+                REQUIRE(match(")"));
+                REQUIRE(matchWord("then"));
+                REQUIRE(match("("));
+                const double tVal = parseOr();
+                REQUIRE(match(")"));
+                REQUIRE(matchWord("else"));
+                REQUIRE(match("("));
+                const double fVal = parseOr();
+                REQUIRE(match(")"));
+                return (cond != 0.0) ? tVal : fVal;
+            }
+            if (match("(")) {
+                const double v = parseOr();
+                REQUIRE(match(")"));
+                return v;
+            }
+            if (p < s.size() && (std::isdigit(static_cast<unsigned char>(s[p])) || s[p] == '.')) {
+                char* end = nullptr;
+                const double v = std::strtod(s.c_str() + p, &end);
+                REQUIRE(end != s.c_str() + p);
+                p = static_cast<std::size_t>(end - s.c_str());
+                return v;
+            }
+            const std::size_t st = p;
+            while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_')) ++p;
+            REQUIRE(p > st);
+            const std::string id = s.substr(st, p - st);
+            if (match("(")) {
+                std::vector<double> args;
+                if (!match(")")) {
+                    do {
+                        args.push_back(parseOr());
+                    } while (match(","));
+                    REQUIRE(match(")"));
+                }
+                if (id == "log") return std::log(args.at(0));
+                if (id == "log10") return std::log10(args.at(0));
+                if (id == "exp") return std::exp(args.at(0));
+                if (id == "sqrt") return std::sqrt(args.at(0));
+                if (id == "abs") return std::abs(args.at(0));
+                if (id == "flr") return std::floor(args.at(0));
+                if (id == "sin") return std::sin(args.at(0));
+                if (id == "cos") return std::cos(args.at(0));
+                if (id == "tan") return std::tan(args.at(0));
+                if (id == "asin") return std::asin(args.at(0));
+                if (id == "acos") return std::acos(args.at(0));
+                if (id == "atan") return std::atan(args.at(0));
+                if (id == "atan2") return std::atan2(args.at(0), args.at(1));
+                if (id == "sinh") return std::sinh(args.at(0));
+                if (id == "cosh") return std::cosh(args.at(0));
+                if (id == "tanh") return std::tanh(args.at(0));
+                if (id == "erf") return std::erf(args.at(0));
+                if (id == "erfc") return std::erfc(args.at(0));
+                if (id == "mod") return std::fmod(args.at(0), args.at(1));
+                if (id == "min") return std::min(args.at(0), args.at(1));
+                if (id == "max") return std::max(args.at(0), args.at(1));
+                if (id == "heav") return args.at(0) > 0.0 ? 1.0 : 0.0;
+                if (id == "sign") return args.at(0) > 0.0 ? 1.0 : (args.at(0) < 0.0 ? -1.0 : 0.0);
+                // Must be a defined user function appearing BEFORE caller!
+                auto fit = fns.find(id);
+                REQUIRE(fit != fns.end());
+                REQUIRE(fnRank.at(id) < callerRank);
+                REQUIRE(fit->second.params.size() == args.size());
+                auto localEnv = env;
+                for (std::size_t i = 0; i < args.size(); ++i) {
+                    localEnv[fit->second.params[i]] = args[i];
+                }
+                ExprEval sub{fit->second.body, 0, localEnv, fns, fnRank, fnRank.at(id)};
+                const double res = sub.parseOr();
+                sub.skip();
+                REQUIRE(sub.p == fit->second.body.size());
+                return res;
+            }
+            if (id == "pi") return std::numbers::pi;
+            auto it = env.find(id);
+            REQUIRE(it != env.end());
+            return it->second;
+        }
+    };
+
+    static XppProgram parse(const std::string& text) {
+        XppProgram prog;
+        std::istringstream iss(text);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (line.empty() || line[0] == '#' || line == "done") continue;
+            if (line.rfind("par ", 0) == 0) {
+                const auto eq = line.find('=');
+                prog.params[line.substr(4, eq - 4)] = std::stod(line.substr(eq + 1));
+            } else if (line.rfind("init ", 0) == 0) {
+                const auto eq = line.find('=');
+                prog.inits[line.substr(5, eq - 5)] = std::stod(line.substr(eq + 1));
+            } else if (line.size() > 5 && line[0] == 'd' && line.find("/dt=") != std::string::npos) {
+                const auto pos = line.find("/dt=");
+                prog.odes[line.substr(1, pos - 1)] = line.substr(pos + 4);
+            } else {
+                const auto eq = line.find('=');
+                REQUIRE(eq != std::string::npos);
+                const std::string lhs = line.substr(0, eq);
+                const std::string rhs = line.substr(eq + 1);
+                const auto lp = lhs.find('(');
+                if (lp != std::string::npos) {
+                    const std::string fname = lhs.substr(0, lp);
+                    const auto rp = lhs.find(')', lp);
+                    std::vector<std::string> argList;
+                    std::istringstream aiss(lhs.substr(lp + 1, rp - lp - 1));
+                    std::string tok;
+                    while (std::getline(aiss, tok, ',')) argList.push_back(tok);
+                    prog.funcOrder.push_back(fname);
+                    prog.functions[fname] = UserFn{argList, rhs};
+                } else {
+                    prog.observables.emplace_back(lhs, rhs);
+                }
+            }
+        }
+        return prog;
+    }
+
+    std::vector<double> evalRhs(const std::vector<double>& y, double t) const {
+        std::unordered_map<std::string, double> env = params;
+        env["t"] = t;
+        for (std::size_t i = 0; i < y.size(); ++i) {
+            env["S" + std::to_string(i + 1)] = y[i];
+        }
+        std::unordered_map<std::string, std::size_t> fnRank;
+        for (std::size_t i = 0; i < funcOrder.size(); ++i) fnRank[funcOrder[i]] = i;
+        const std::size_t topRank = funcOrder.size() + 1;
+        for (const auto& [obsName, obsExpr] : observables) {
+            ExprEval ev{obsExpr, 0, env, functions, fnRank, topRank};
+            env[obsName] = ev.parseOr();
+            ev.skip();
+            REQUIRE(ev.p == obsExpr.size());
+        }
+        std::vector<double> dydt(y.size(), 0.0);
+        for (std::size_t i = 0; i < y.size(); ++i) {
+            const std::string sp = "S" + std::to_string(i + 1);
+            const auto& rhs = odes.at(sp);
+            ExprEval ev{rhs, 0, env, functions, fnRank, topRank};
+            dydt[i] = ev.parseOr();
+            ev.skip();
+            REQUIRE(ev.p == rhs.size());
+        }
+        return dydt;
+    }
+};
+
+} // namespace
+
+TEST_CASE("XppOdeWriter preserves TotalRate, compartments, expressions, tfun, and function ordering", "[interchange][xpp]") {
+    // 1) TotalRate homodimer: 2 A -> B with TotalRate omits stat factor 0.5 (BNG2/OdeIntegrator
+    //    convention: dA/dt = -2*v_tot*A^2 + k_rev*B, dB/dt = +v_tot*A^2 - k_rev*B) while
+    //    Atomizer absoluteFlux omits both stat factor and reactant multiplication.
+    {
+        const std::string src = R"bngl(
+begin model
+begin parameters
+  v_tot 3.0
+  k_rev 0.1
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 10.0
+  B() 2.0
+end seed species
+begin observables
+  Molecules Atot A()
+  Molecules Btot B()
+end observables
+begin reaction rules
+  R1: A() + A() -> B() v_tot TotalRate
+  R2: B() -> A() k_rev
+end reaction rules
+end model
+)bngl";
+        auto [model, net] = buildNetwork(src);
+        const std::string xpp = bng::io::XppOdeWriter::write(*model, net);
+        const auto prog = XppProgram::parse(xpp);
+        const auto dydt = prog.evalRhs({10.0, 2.0}, 0.0);
+        // Exact BNG2/OdeIntegrator RHS: dA/dt = -2*3.0*100 + 0.1*2 = -599.8; dB/dt = +3.0*100 - 0.1*2 = +299.8
+        CHECK(dydt[0] == Approx(-599.8).epsilon(1e-12));
+        CHECK(dydt[1] == Approx(299.8).epsilon(1e-12));
+
+        // Cross-check against BNG3 CVODE OdeIntegrator trajectory (matches BNG2.pl & SciPy to 1e-6)
+        bng::engine::OdeOptions odeOpts;
+        odeOpts.method = "cvode";
+        odeOpts.tEnd = 1.0;
+        odeOpts.nSteps = 10;
+        bng::engine::OdeIntegrator ode(*model, net);
+        const auto odeRes = ode.integrate(odeOpts);
+        // Integrate XPP RHS with RK4 (h = 1e-4) and verify exact trajectory match
+        std::vector<double> y = {10.0, 2.0};
+        const double h = 1e-4;
+        for (int step = 0; step < 10000; ++step) {
+            const double t = step * h;
+            auto k1 = prog.evalRhs(y, t);
+            std::vector<double> y2 = {y[0] + 0.5 * h * k1[0], y[1] + 0.5 * h * k1[1]};
+            auto k2 = prog.evalRhs(y2, t + 0.5 * h);
+            std::vector<double> y3 = {y[0] + 0.5 * h * k2[0], y[1] + 0.5 * h * k2[1]};
+            auto k3 = prog.evalRhs(y3, t + 0.5 * h);
+            std::vector<double> y4 = {y[0] + h * k3[0], y[1] + h * k3[1]};
+            auto k4 = prog.evalRhs(y4, t + h);
+            for (std::size_t j = 0; j < 2; ++j) {
+                y[j] += (h / 6.0) * (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]);
+            }
+        }
+        CHECK(y[0] == Approx(odeRes.concentrations.back()[0]).epsilon(1e-5));
+        CHECK(y[1] == Approx(odeRes.concentrations.back()[1]).epsilon(1e-5));
+        CHECK(y[0] == Approx(0.34249276).epsilon(1e-5));
+        CHECK(y[1] == Approx(6.50630828).epsilon(1e-5));
+
+        // AbsoluteFlux reaction: omits BOTH stat factor and reactant multiplication
+        bng::engine::GeneratedNetwork absNet = net;
+        absNet.reactions = bng::ast::RxnList();
+        bng::ast::Rxn absRxn(
+            "R_abs", {0, 0}, {1}, "v_tot", 0.5, "R_abs",
+            bng::ast::Expression::identifier("v_tot"), std::nullopt,
+            /*nonConsuming=*/false, /*absoluteFlux=*/true, /*totalRate=*/true);
+        absNet.reactions.add(absRxn);
+        const auto absProg = XppProgram::parse(bng::io::XppOdeWriter::write(*model, absNet));
+        const auto absDydt = absProg.evalRhs({10.0, 2.0}, 0.0);
+        CHECK(absDydt[0] == Approx(-6.0).epsilon(1e-12));
+        CHECK(absDydt[1] == Approx(3.0).epsilon(1e-12));
+    }
+
+    // 2) Compartments with non-unit volume: bimolecular reaction A + B -> C in vol V=4.0
+    {
+        const std::string src = R"bngl(
+begin model
+begin parameters
+  kf 0.8
+  V_cell 4.0
+end parameters
+begin compartments
+  Cell 3 V_cell
+end compartments
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  @Cell:A() 6.0
+  @Cell:B() 5.0
+end seed species
+begin observables
+  Molecules Ctot C()
+end observables
+begin reaction rules
+  @Cell:A() + @Cell:B() -> @Cell:C() kf
+end reaction rules
+end model
+)bngl";
+        auto [model, net] = buildNetwork(src);
+        const std::string xpp = bng::io::XppOdeWriter::write(*model, net);
+        const auto prog = XppProgram::parse(xpp);
+        const auto dydt = prog.evalRhs({6.0, 5.0, 0.0}, 0.0);
+        // Unit conversion factor = 1/V_cell = 0.25 -> flux = (0.8 / 4.0) * 6 * 5 = 6.0
+        CHECK(dydt[0] == Approx(-6.0).epsilon(1e-12));
+        CHECK(dydt[1] == Approx(-6.0).epsilon(1e-12));
+        CHECK(dydt[2] == Approx(6.0).epsilon(1e-12));
+    }
+
+    // 3) Rich expressions: negative-truthy if(-1,...), ^^, &&, ||, !, ~=, <=, >=, %, ^,
+    //    flr/ceil/rint/log2/log10/ln/min(3)/max(3)/sum/avg/sin/cos/exp/sqrt/abs/sign/_pi/_e/time
+    {
+        const std::string src = R"bngl(
+begin model
+begin parameters
+  k 1.0
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 5.0
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin functions
+  neg_if_rate() = if(-1, 2.0, 99.0) + if(0, 99.0, 1.0)
+  logic_rate() = (1 && -2) + (0 || -3) + (1 ^^ 0) + (1 ^^ 2) + (!0) + (~1) + (3 ~= 4) + (2 <= 2) + (3 >= 4)
+  math_rate() = floor(2.7) + ceil(2.1) + rint(2.5) + log2(8) + log10(100) + ln(_e) + min(5, 2, 4) + max(1, 7, 3) + sum(1, 2, 3) + avg(2, 4, 6) + (7 % 4) + (2^3) + abs(-1.5) + sign(-4) + cos(0) + sin(0) + sqrt(9) + exp(0) + 0*_pi + 0*time + 0*Atot
+end functions
+begin reaction rules
+  0 -> A() neg_if_rate() + logic_rate() + math_rate()
+end reaction rules
+end model
+)bngl";
+        auto [model, net] = buildNetwork(src);
+        const std::string xpp = bng::io::XppOdeWriter::write(*model, net);
+        // Must emit authentic XPPAUT flr(), never floor() or ceil() or ^^
+        CHECK(xpp.find("floor(") == std::string::npos);
+        CHECK(xpp.find("ceil(") == std::string::npos);
+        CHECK(xpp.find("^^") == std::string::npos);
+        CHECK(xpp.find("time-dependent expressions reference XPP independent variable t") != std::string::npos);
+
+        const auto prog = XppProgram::parse(xpp);
+        const auto dydt = prog.evalRhs({5.0}, 1.25);
+        // neg_if = 2 + 1 = 3
+        // logic = 1 + 1 + 1 + 0 + 1 + 0 + 1 + 1 + 0 = 6
+        // math = 2 + 3 + 3 + 3 + 2 + 1 + 2 + 7 + 6 + 4 + 3 + 8 + 1.5 - 1 + 1 + 0 + 3 + 1 = 49.5
+        CHECK(dydt[0] == Approx(3.0 + 6.0 + 49.5).epsilon(1e-11));
+
+        // Verify against BNG3 CVODE OdeIntegrator over t in [0, 0.5]
+        bng::engine::OdeOptions odeOpts;
+        odeOpts.method = "cvode";
+        odeOpts.tEnd = 0.5;
+        odeOpts.nSteps = 5;
+        bng::engine::OdeIntegrator ode(*model, net);
+        const auto odeRes = ode.integrate(odeOpts);
+        CHECK(odeRes.concentrations.back()[0] == Approx(5.0 + 0.5 * 58.5).epsilon(1e-6));
+    }
+
+    // 4) Inline linear & step tfun (with duplicate-knot right-continuity) + file-backed tfun
+    {
+        const auto tmpDir = std::filesystem::temp_directory_path() / "bng3_xpp_tfun_test";
+        std::filesystem::create_directories(tmpDir);
+        const auto tfunPath = tmpDir / "stim.tfun";
+        {
+            std::ofstream tf(tfunPath);
+            tf << "# x y\n0 2.0\n2 6.0\n4 4.0\n";
+        }
+        const std::string src = R"bngl(
+begin model
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 0
+  B() 0
+  C() 0
+end seed species
+begin functions
+  lin_f() = tfun([0, 2, 2, 4], [1, 5, 10, 14], time, method=>'linear')
+  stp_f() = tfun([0, 2, 4], [1, 5, 3], time, method=>'step')
+  file_f() = tfun('stim.tfun', time)
+end functions
+begin reaction rules
+  0 -> A() lin_f()
+  0 -> B() stp_f()
+  0 -> C() file_f()
+end reaction rules
+end model
+)bngl";
+        auto model = bng::parser::parseModel(src);
+        REQUIRE(model != nullptr);
+        model->setSourcePath((tmpDir / "model.bngl").string());
+        bng::engine::NetworkGenerator gen(*model);
+        auto net = gen.generateNative();
+        const std::string xpp = bng::io::XppOdeWriter::write(*model, net);
+        const auto prog = XppProgram::parse(xpp);
+
+        // Before first knot (clamped)
+        auto rNeg = prog.evalRhs({0.0, 0.0, 0.0}, -1.0);
+        CHECK(rNeg[0] == Approx(1.0));
+        CHECK(rNeg[1] == Approx(1.0));
+        CHECK(rNeg[2] == Approx(2.0));
+
+        // Midpoint t=1.0: lin_f = 3.0, stp_f = 1.0, file_f = 4.0
+        auto r1 = prog.evalRhs({0.0, 0.0, 0.0}, 1.0);
+        CHECK(r1[0] == Approx(3.0));
+        CHECK(r1[1] == Approx(1.0));
+        CHECK(r1[2] == Approx(4.0));
+
+        // Exact duplicate knot t=2.0 (right-continuous): lin_f = 10.0, stp_f = 5.0, file_f = 6.0
+        auto r2 = prog.evalRhs({0.0, 0.0, 0.0}, 2.0);
+        CHECK(r2[0] == Approx(10.0));
+        CHECK(r2[1] == Approx(5.0));
+        CHECK(r2[2] == Approx(6.0));
+
+        // Midpoint t=3.0: lin_f = 12.0, stp_f = 5.0, file_f = 5.0
+        auto r3 = prog.evalRhs({0.0, 0.0, 0.0}, 3.0);
+        CHECK(r3[0] == Approx(12.0));
+        CHECK(r3[1] == Approx(5.0));
+        CHECK(r3[2] == Approx(5.0));
+
+        // At and past final knot t=5.0: clamped to last value
+        auto r5 = prog.evalRhs({0.0, 0.0, 0.0}, 5.0);
+        CHECK(r5[0] == Approx(14.0));
+        CHECK(r5[1] == Approx(3.0));
+        CHECK(r5[2] == Approx(4.0));
+
+        std::filesystem::remove_all(tmpDir);
+    }
+
+    // 5) Dynamic compartment volume (time-dependent V_dyn) + multi-arg user function
+    //    topological ordering (alpha calls beta -> beta emitted before alpha)
+    //    + fallback rateLaw + delayed rejection
+    {
+        // 5a) Real BNGL model with dynamic time-dependent compartment volume V_dyn = 2 + time
+        const std::string dynSrc = R"bngl(
+begin model
+begin parameters
+  k 2.0
+  V_dyn 2.0 + time
+end parameters
+begin compartments
+  Cell 3 V_dyn
+end compartments
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  @Cell:A() 3.0
+  @Cell:B() 4.0
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin reaction rules
+  @Cell:A() + @Cell:B() -> @Cell:C() k
+end reaction rules
+end model
+)bngl";
+        auto [dynModel, dynNet] = buildNetwork(dynSrc);
+        const std::string dynXpp = bng::io::XppOdeWriter::write(*dynModel, dynNet);
+        const auto dynProg = XppProgram::parse(dynXpp);
+        // At t=0: V_dyn=2 -> flux = (2/2)*3*4 = 12; at t=3: V_dyn=5 -> flux = (2/5)*3*4 = 4.8
+        CHECK(dynProg.evalRhs({3.0, 4.0, 0.0}, 0.0)[0] == Approx(-12.0).epsilon(1e-11));
+        CHECK(dynProg.evalRhs({3.0, 4.0, 0.0}, 3.0)[0] == Approx(-4.8).epsilon(1e-11));
+        CHECK(dynProg.evalRhs({3.0, 4.0, 0.0}, 3.0)[2] == Approx(4.8).epsilon(1e-11));
+
+        // 5b) Topological ordering of multi-arg user functions (alpha calls beta -> beta emitted first)
+        const std::string topoSrc = R"bngl(
+begin model
+begin parameters
+  k 2.0
+end parameters
+begin molecule types
+  A()
+  B()
+  C()
+end molecule types
+begin seed species
+  A() 3.0
+  B() 4.0
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin functions
+  alpha(x) = beta(x) + 1.0
+  beta(y) = k * y
+end functions
+begin reaction rules
+  A() + B() -> C() k
+end reaction rules
+end model
+)bngl";
+        auto [topoModel, topoNet] = buildNetwork(topoSrc);
+        // Add a dynamic compartment whose volume expression directly calls alpha(Atot)
+        bng::ast::Compartment dynComp("Cell", 1.0, 3, "");
+        dynComp.setVolumeExpression(bng::ast::Expression::observableRef(
+            "alpha", {bng::ast::Expression::observableRef("Atot", {})}));
+        dynComp.setVolumeTimeDependent(true);
+        topoModel->addCompartment(dynComp);
+        // Tag species with @Cell so dynamicUnitConversionExpression emits 1/alpha(Atot)
+        bng::engine::GeneratedNetwork compNet = topoNet;
+        for (std::size_t i = 0; i < compNet.species.size(); ++i) {
+            compNet.species.get(i).setCompartment("Cell");
+        }
+        const std::string topoXpp = bng::io::XppOdeWriter::write(*topoModel, compNet);
+        const auto posBeta = topoXpp.find("beta(y)=");
+        const auto posAlpha = topoXpp.find("alpha(x)=");
+        REQUIRE(posBeta != std::string::npos);
+        REQUIRE(posAlpha != std::string::npos);
+        CHECK(posBeta < posAlpha);
+        const auto topoProg = XppProgram::parse(topoXpp);
+        // At A=3, B=4: beta(3)=6, alpha(3)=7 -> vol=7 -> flux = (2 / 7) * 3 * 4 = 24/7
+        const auto topoDydt = topoProg.evalRhs({3.0, 4.0, 0.0}, 0.0);
+        CHECK(topoDydt[0] == Approx(-24.0 / 7.0).epsilon(1e-11));
+        CHECK(topoDydt[2] == Approx(24.0 / 7.0).epsilon(1e-11));
+
+        // 5c) Delayed reaction rejection & fallback string rateLaw with |local: tag stripped
+        bng::engine::GeneratedNetwork customNet = topoNet;
+        customNet.reactions = bng::ast::RxnList();
+        bng::ast::Rxn delayedRxn(
+            "R_delay", {0}, {}, "k", 1.0, "R_delay",
+            bng::ast::Expression::identifier("k"),
+            bng::ast::Expression::number(1.0));
+        customNet.reactions.add(delayedRxn);
+        CHECK_THROWS_AS(bng::io::XppOdeWriter::write(*topoModel, customNet), std::runtime_error);
+
+        customNet.reactions = bng::ast::RxnList();
+        bng::ast::Rxn rawStrRxn("R_raw", {0}, {}, "k|local:A=1", 1.0, "R_raw");
+        customNet.reactions.add(rawStrRxn);
+        const std::string rawXpp = bng::io::XppOdeWriter::write(*topoModel, customNet);
+        const auto rawProg = XppProgram::parse(rawXpp);
+        CHECK(rawProg.evalRhs({3.0, 4.0, 0.0}, 0.0)[0] == Approx(-6.0).epsilon(1e-12));
+    }
+}
+
+TEST_CASE("NetReader covers expression operators, tfun forms, compartments, groups, and error guards", "[interchange][net]") {
+    // 1) Rich valid .net covering power (^, **), unary (+, -, !, ~), logical (||, ^^, &&),
+    //    relational (<=, >=, <, >, !=, ~=), modulo (%), _pi/_e in compartment volumes,
+    //    inline tfun (method=>step, method=>linear), file-backed tfun with escaped quote + '#',
+    //    Format A groups, and molecule/reaction passthrough sections.
+    const std::string richNet = R"net(
+begin parameters
+  1 base 2
+  2 p_pow base^3 + 2**2
+  3 p_unary -(-3) + (+2) + (!0) + (~1)
+  4 p_logic (0 || 1) + (1 ^^ 0) + (1 ^^ 1) + (2 != 3) + (2 ~= 2) + (2 <= 2) + (3 >= 2) + (1 < 2) + (7 % 4)
+  5 p_tfun_step tfun([0, 2, 4], [1, 5, 3], 2, method=>'step')
+  6 p_tfun_lin tfun([0, 2, 4], [1, 5, 3], 1, method=>linear)
+  7 p_tfun_file tfun("dir/with\"quote#1.tfun", time, method=>"step") # trailing comment
+end parameters
+begin compartments
+  1 EC 3 2*_pi
+  2 PM 2 _e EC
+end compartments
+begin molecule types
+  A(b)
+end molecule types
+begin species
+  1 @EC:A(b) 10
+end species
+begin reaction rules
+  A(b) -> 0 base
+end reaction rules
+begin reactions
+  1 1 0 base
+end reactions
+begin groups
+  1 Atot Molecules A(b)
+end groups
+begin functions
+  1 f_no_paren base
+  2 f_two(x, y) x + y
+end functions
+)net";
+
+    const auto parsed = bng::io::NetReader::parseString(richNet);
+    INFO("NetReader error: " << parsed.error);
+    REQUIRE(parsed.success);
+    CHECK(parsed.parameters.at("p_pow") == Approx(12.0));
+    CHECK(parsed.parameters.at("p_unary") == Approx(6.0));
+    CHECK(parsed.parameters.at("p_logic") == Approx(1.0 + 1.0 + 0.0 + 1.0 + 0.0 + 1.0 + 1.0 + 1.0 + 3.0));
+    CHECK(parsed.parameters.at("p_tfun_step") == Approx(5.0));
+    CHECK(parsed.parameters.at("p_tfun_lin") == Approx(3.0));
+    // Verify file-backed tfun AST retained the escaped quote and '#' inside the string literal
+    bool foundFileTfun = false;
+    for (const auto& p : parsed.parameterAsts) {
+        if (p.getName() == "p_tfun_file") {
+            foundFileTfun = true;
+            CHECK(p.getExpression().kind() == bng::ast::ExpressionKind::TableFunction);
+            CHECK(p.getExpression().tableFilePath() == "dir/with\"quote#1.tfun");
+            CHECK(p.getExpression().tableMethod() == "step");
+        }
+    }
+    CHECK(foundFileTfun);
+    CHECK(parsed.compartmentSizes.at("EC") == Approx(2.0 * std::numbers::pi).epsilon(1e-12));
+    CHECK(parsed.compartmentSizes.at("PM") == Approx(std::numbers::e).epsilon(1e-12));
+    REQUIRE(parsed.parsedCompartments.size() == 2);
+    CHECK(parsed.parsedCompartments[1].getParent() == "EC");
+    CHECK(parsed.rawMoleculeTypeLines.size() == 1);
+    CHECK(parsed.rawReactionRuleLines.size() == 1);
+    REQUIRE(parsed.observables.size() == 1);
+    CHECK(parsed.observables[0].first == "Atot");
+    REQUIRE(parsed.observables[0].second.size() == 1);
+    CHECK(parsed.observables[0].second[0] == "A(b)");
+    CHECK(parsed.functions.size() == 2);
+
+    // 2) Error guards across parameters, tfun, compartments, groups, functions, and absolute-flux indices
+    const std::vector<std::string> badNets = {
+        // Invalid function identifier (no parens)
+        "begin functions\n 1 123bad 1.0\nend functions\n",
+        // Invalid function signature (missing closing paren)
+        "begin functions\n 1 fn(x 1.0\nend functions\n",
+        // Invalid function arg identifier
+        "begin functions\n 1 fn(123) 1.0\nend functions\n",
+        // Invalid parameter identifier
+        "begin parameters\n 1 9bad 1.0\nend parameters\n",
+        // Invalid tfun method
+        "begin parameters\n 1 k tfun([0,1],[1,2],0.5,method=>'cubic')\nend parameters\n",
+        // Non-monotonic tfun x-values
+        "begin parameters\n 1 k tfun([2,1],[1,2],1.5)\nend parameters\n",
+        // Mismatched tfun array lengths
+        "begin parameters\n 1 k tfun([0,1],[1],0.5)\nend parameters\n",
+        // Empty tfun file path
+        "begin parameters\n 1 k tfun('', time)\nend parameters\n",
+        // Unterminated tfun string
+        "begin parameters\n 1 k tfun('unterminated, time)\nend parameters\n",
+        // Unknown parameter in compartment volume
+        "begin compartments\n 1 EC 3 unknown_vol\nend compartments\n",
+        // Non-positive compartment volume
+        "begin compartments\n 1 EC 3 0.0\nend compartments\n",
+        // Invalid compartment dimension
+        "begin compartments\n 1 EC 4 1.0\nend compartments\n",
+        // Invalid compartment parent identifier
+        "begin compartments\n 1 EC 3 1.0 9bad\nend compartments\n",
+        // Malformed BNG3AbsoluteFluxReactionIndices
+        "setOption(\"BNG3AbsoluteFluxReactionIndices\",\"1\" trailing)\n",
+        // Duplicate BNG3AbsoluteFluxReactionIndices
+        "setOption(\"BNG3AbsoluteFluxReactionIndices\",\"1,1\")\nbegin reactions\n 1 1 0 1\nend reactions\n",
+        // Zero BNG3AbsoluteFluxReactionIndices
+        "setOption(\"BNG3AbsoluteFluxReactionIndices\",\"0\")\nbegin reactions\n 1 1 0 1\nend reactions\n",
+        // Mismatched reaction row index
+        "setOption(\"BNG3AbsoluteFluxReactionIndices\",\"1\")\nbegin reactions\n 2 1 0 1\nend reactions\n",
+        // Invalid group identifier
+        "begin groups\n 1 9bad 1\nend groups\n",
+    };
+    for (const auto& bad : badNets) {
+        const auto res = bng::io::NetReader::parseString(bad);
+        INFO("Expected failure for:\n" << bad);
+        CHECK_FALSE(res.success);
+        CHECK_FALSE(res.error.empty());
+    }
+}
+
+TEST_CASE("BpslEvaluator covers all constraints, boundary windows, zero-denominator, and unknown-constraint guards", "[analysis][bpsl]") {
+    const std::vector<double> t = {0.0, 1.0, 2.0, 3.0, 4.0, 5.0};
+    // Drops on [0,1] (by 1.0), strictly increases on [1,4] (peak 4.0 at t=4), drops on [4,5] (by 0.5)
+    const std::vector<double> windowed = {2.0, 1.0, 2.0, 3.0, 4.0, 3.5};
+    // Peak at t=2
+    const std::vector<double> earlyPeak = {0.0, 2.0, 5.0, 3.0, 1.0, 0.5};
+    // Constant zero & negative series for division-by-zero / NaN ratio tests
+    const std::vector<double> zeros = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> negs = {-5.0, -5.0, -5.0, -5.0, -5.0, -5.0};
+    const std::vector<double> withNan = {1.0, 2.0, std::numeric_limits<double>::quiet_NaN(), 4.0, 5.0, 6.0};
+    const std::unordered_map<std::string, std::vector<double>> obs = {
+        {"Win", windowed},
+        {"Early", earlyPeak},
+        {"Zero", zeros},
+        {"Neg", negs},
+        {"NanObs", withNan},
+    };
+
+    // 1) Windowed monotonicity off-by-one regression: drops outside [1,4] MUST NOT violate [1,4]
+    {
+        const auto res = bng::analysis::BpslEvaluator::evaluateText(
+            "monotone_increasing Win 1.0 4.0\n", t, obs);
+        REQUIRE(res.details.size() == 1);
+        CHECK(res.allSatisfied);
+        CHECK(res.totalPenalty == Approx(0.0));
+
+        // Extending window to [0,5] includes both drops -> must fail with exact penalty (1^2 + 0.5^2 = 1.25)
+        const auto fullRes = bng::analysis::BpslEvaluator::evaluateText(
+            "monotone_increasing Win 0.0 5.0\n", t, obs);
+        CHECK_FALSE(fullRes.allSatisfied);
+        CHECK(fullRes.totalPenalty == Approx(1.0 + 0.25).epsilon(1e-12));
+    }
+
+    // 2) peak_before, peak_after, peak_between (out-of-window on both sides), peak_order
+    {
+        const auto passRes = bng::analysis::BpslEvaluator::evaluateText(
+            "peak_before Early 2.5\n"
+            "peak_after Early 1.5\n"
+            "peak_order Early Win\n",
+            t, obs);
+        REQUIRE(passRes.details.size() == 3);
+        CHECK(passRes.allSatisfied);
+        CHECK(passRes.totalPenalty == Approx(0.0));
+
+        const auto failRes = bng::analysis::BpslEvaluator::evaluateText(
+            "peak_before Early 1.0\n"       // peak at 2 > 1 -> penalty 1
+            "peak_after Early 3.0\n"        // peak at 2 < 3 -> penalty 1
+            "peak_between Early 3.0 4.0\n"  // peak at 2 < 3 -> penalty 1
+            "peak_between Win 1.0 3.0\n"    // peak at 4 > 3 -> penalty 1
+            "peak_order Win Early\n"        // 4 > 2 -> penalty 4
+            "peak_order Early Missing\n",   // missing obs2 -> penalty 100
+            t, obs);
+        REQUIRE(failRes.details.size() == 6);
+        CHECK_FALSE(failRes.allSatisfied);
+        CHECK(failRes.details[0].penalty == Approx(1.0));
+        CHECK(failRes.details[1].penalty == Approx(1.0));
+        CHECK(failRes.details[2].penalty == Approx(1.0));
+        CHECK(failRes.details[3].penalty == Approx(1.0));
+        CHECK(failRes.details[4].penalty == Approx(4.0));
+        CHECK(failRes.details[5].penalty == Approx(100.0));
+    }
+
+    // 3) ratio: valid at closestTimeIndex, violated, missing obs2, 0/0 & -5/0 & NaN fail closed!
+    {
+        // At t~2.1 (closest idx=2): Early=5.0, Win=2.0 -> ratio=2.5
+        const auto okRes = bng::analysis::BpslEvaluator::evaluateText(
+            "ratio Early Win 2.0 3.0 2.1\n", t, obs);
+        CHECK(okRes.allSatisfied);
+        CHECK(okRes.totalPenalty == Approx(0.0));
+
+        const auto badRes = bng::analysis::BpslEvaluator::evaluateText(
+            "ratio Early Win 3.0 4.0 2.1\n"   // 2.5 < 3.0 -> penalty 0.25
+            "ratio Early Win 0.0 1.5 2.1\n"   // 2.5 > 1.5 -> penalty 1.0
+            "ratio Zero Zero 0.5\n"           // 0/0 with default maxR=+inf MUST fail closed!
+            "ratio Neg Zero 0.5\n"            // -5/0 MUST fail closed!
+            "ratio NanObs Win 0.0 10.0 2.0\n" // NaN MUST fail closed!
+            "ratio Early Missing 0.0 10.0\n", // missing obs2
+            t, obs);
+        REQUIRE(badRes.details.size() == 6);
+        CHECK_FALSE(badRes.allSatisfied);
+        CHECK(badRes.details[0].penalty == Approx(0.25));
+        CHECK(badRes.details[1].penalty == Approx(1.0));
+        CHECK_FALSE(badRes.details[2].satisfied);
+        CHECK(badRes.details[2].penalty > 0.0);
+        CHECK_FALSE(badRes.details[3].satisfied);
+        CHECK(badRes.details[3].penalty > 0.0);
+        CHECK_FALSE(badRes.details[4].satisfied);
+        CHECK(badRes.details[4].penalty > 0.0);
+        CHECK_FALSE(badRes.details[5].satisfied);
+    }
+
+    // 4) Unknown constraint fails closed (catches typos!), missing obs, short-trace initial_increase,
+    //    and parse edge cases (trailing comment token, short 1-token lines)
+    {
+        const auto res = bng::analysis::BpslEvaluator::evaluateText(
+            "peak_befor Early 3.0 # typo in constraint name\n"
+            "bounds MissingObs 0 10\n"
+            "steady_state Win 0.01 0.0\n"
+            "bounds Early 1.0 4.0\n"
+            "final_value Early 1.0 2.0\n"
+            "initial_increase Win\n"
+            "overshoot Win 10.0\n"
+            "adaptation Early 10.0 0.01\n"
+            "lone_token\n"
+            "peak_order only_one_obs\n",
+            t, obs);
+        REQUIRE(res.details.size() == 8);
+        CHECK_FALSE(res.allSatisfied);
+        for (const auto& d : res.details) {
+            INFO("Constraint: " << d.constraint.source << " -> " << d.message);
+            CHECK_FALSE(d.satisfied);
+            CHECK(d.penalty > 0.0);
+        }
+
+        // Single-point trace for initial_increase (n < 2)
+        const std::vector<double> t1 = {0.0};
+        const std::unordered_map<std::string, std::vector<double>> obs1 = {{"X", {1.0}}};
+        const auto r1 = bng::analysis::BpslEvaluator::evaluateText("initial_increase X\n", t1, obs1);
+        REQUIRE(r1.details.size() == 1);
+        CHECK_FALSE(r1.allSatisfied);
+        CHECK(r1.totalPenalty == Approx(10.0));
+    }
 }

@@ -18,6 +18,9 @@
 #include "engine/ObservableProjection.hpp"
 #include "io/EnergyExportGuard.hpp"
 #include "io/NetWriter.hpp"
+#ifndef BNG3_HOSTED_PROFILE
+#include "io/TfunReader.hpp"
+#endif
 
 namespace bng::io {
 
@@ -34,16 +37,59 @@ std::string speciesVar(std::size_t idx) {
     return "S" + std::to_string(idx + 1);
 }
 
+std::string renderTfunToXpp(
+    const std::string& argStr,
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::string& method) {
+    if (x.size() == 1) {
+        return fmtNum(y.front());
+    }
+    const bool isStep = (method == "step");
+    std::string acc = fmtNum(y.back());
+    for (std::size_t idx = x.size() - 1; idx > 0; --idx) {
+        const std::size_t left = idx - 1;
+        const std::size_t right = idx;
+        if (x[right] <= x[left]) {
+            // Duplicate x-knot: skip zero-width interval to preserve right-continuity
+            // matching Expression::interpolateTable (std::upper_bound).
+            continue;
+        }
+        std::string segment;
+        if (isStep || y[left] == y[right]) {
+            segment = fmtNum(y[left]);
+        } else {
+            const double dy = y[right] - y[left];
+            const double dx = x[right] - x[left];
+            segment = "(" + fmtNum(y[left]) + "+(" + fmtNum(dy) + ")*((" + argStr +
+                      "-(" + fmtNum(x[left]) + "))/" + fmtNum(dx) + "))";
+        }
+        acc = "(if(" + argStr + "<" + fmtNum(x[right]) + ")then(" + segment +
+              ")else(" + acc + "))";
+    }
+    return "(if(" + argStr + "<" + fmtNum(x.front()) + ")then(" + fmtNum(y.front()) +
+           ")else(" + acc + "))";
+}
+
 std::string renderExprToXpp(
     const ast::Expression& expr,
     const std::unordered_map<std::string, std::size_t>& paramIndex,
     const std::unordered_map<std::string, std::size_t>& obsIndex,
     const std::unordered_map<std::string, const ast::Function*>& funcMap,
     const std::unordered_set<std::string>& localArgs,
+    const std::string& modelSourcePath,
     std::set<std::string>& usedObservables,
     std::set<std::string>& usedFunctions,
-    bool& timeDependent) {
+    bool& timeDependent,
+    int depth = 0) {
     using Kind = ast::ExpressionKind;
+    auto recurse = [&](const ast::Expression& sub,
+                       const std::unordered_set<std::string>& args,
+                       int nextDepth) {
+        return renderExprToXpp(
+            sub, paramIndex, obsIndex, funcMap, args, modelSourcePath,
+            usedObservables, usedFunctions, timeDependent, nextDepth);
+    };
     switch (expr.kind()) {
         case Kind::Number:
             return fmtNum(expr.numberValue());
@@ -63,6 +109,10 @@ std::string renderExprToXpp(
             if (paramIndex.count(name) != 0) {
                 return name;
             }
+            if (auto it = funcMap.find(name); it != funcMap.end() &&
+                it->second->getArgs().empty() && depth < 32) {
+                return "(" + recurse(it->second->getExpression(), {}, depth + 1) + ")";
+            }
             if (name == "time" || name == "t") {
                 timeDependent = true;
                 return "t";
@@ -72,9 +122,7 @@ std::string renderExprToXpp(
             return name;
         }
         case Kind::Unary: {
-            const auto arg = renderExprToXpp(
-                expr.args().front(), paramIndex, obsIndex, funcMap, localArgs,
-                usedObservables, usedFunctions, timeDependent);
+            const auto arg = recurse(expr.args().front(), localArgs, depth);
             if (expr.name() == "-" || expr.name() == "+") {
                 return "(" + expr.name() + arg + ")";
             }
@@ -84,12 +132,8 @@ std::string renderExprToXpp(
             return arg;
         }
         case Kind::Binary: {
-            const auto lhs = renderExprToXpp(
-                expr.args()[0], paramIndex, obsIndex, funcMap, localArgs,
-                usedObservables, usedFunctions, timeDependent);
-            const auto rhs = renderExprToXpp(
-                expr.args()[1], paramIndex, obsIndex, funcMap, localArgs,
-                usedObservables, usedFunctions, timeDependent);
+            const auto lhs = recurse(expr.args()[0], localArgs, depth);
+            const auto rhs = recurse(expr.args()[1], localArgs, depth);
             const auto& op = expr.name();
             if (op == "^" || op == "**") {
                 return "(" + lhs + "^" + rhs + ")";
@@ -100,12 +144,18 @@ std::string renderExprToXpp(
             if (op == "!=" || op == "~=") {
                 return "(if(" + lhs + "~=" + rhs + ")then(1)else(0))";
             }
-            if (op == "==" || op == "&&" || op == "||" ||
-                op == "<" || op == "<=" || op == ">" || op == ">=") {
-                std::string xppOp = op;
-                if (op == "&&") xppOp = "&";
-                else if (op == "||") xppOp = "|";
-                return "(if(" + lhs + xppOp + rhs + ")then(1)else(0))";
+            if (op == "&&") {
+                return "(if((" + lhs + "~=0)&(" + rhs + "~=0))then(1)else(0))";
+            }
+            if (op == "||") {
+                return "(if((" + lhs + "~=0)|(" + rhs + "~=0))then(1)else(0))";
+            }
+            if (op == "^^") {
+                return "(if(((" + lhs + "~=0)&(" + rhs + "==0))|((" + lhs +
+                       "==0)&(" + rhs + "~=0)))then(1)else(0))";
+            }
+            if (op == "==" || op == "<" || op == "<=" || op == ">" || op == ">=") {
+                return "(if(" + lhs + op + rhs + ")then(1)else(0))";
             }
             return "(" + lhs + op + rhs + ")";
         }
@@ -115,9 +165,7 @@ std::string renderExprToXpp(
             std::vector<std::string> renderedArgs;
             renderedArgs.reserve(expr.args().size());
             for (const auto& a : expr.args()) {
-                renderedArgs.push_back(renderExprToXpp(
-                    a, paramIndex, obsIndex, funcMap, localArgs,
-                    usedObservables, usedFunctions, timeDependent));
+                renderedArgs.push_back(recurse(a, localArgs, depth));
             }
             auto joinArgs = [&]() {
                 std::string s;
@@ -134,31 +182,68 @@ std::string renderExprToXpp(
             if (lower == "log10" && renderedArgs.size() == 1) {
                 return "log10(" + renderedArgs[0] + ")";
             }
+            if (lower == "floor" && renderedArgs.size() == 1) {
+                return "flr(" + renderedArgs[0] + ")";
+            }
+            if ((lower == "ceil" || lower == "ceiling") && renderedArgs.size() == 1) {
+                return "(-flr(-(" + renderedArgs[0] + ")))";
+            }
+            if (lower == "fabs" && renderedArgs.size() == 1) {
+                return "abs(" + renderedArgs[0] + ")";
+            }
             if (lower == "rint" && renderedArgs.size() == 1) {
-                return "flr(" + renderedArgs[0] + "+0.5)";
+                return "flr((" + renderedArgs[0] + ")+0.5)";
+            }
+            if (lower == "pow" && renderedArgs.size() == 2) {
+                return "((" + renderedArgs[0] + ")^(" + renderedArgs[1] + "))";
             }
             if (lower == "if" && renderedArgs.size() == 3) {
-                return "(if(" + renderedArgs[0] + ">0)then(" + renderedArgs[1] + ")else(" + renderedArgs[2] + "))";
+                return "(if(" + renderedArgs[0] + "~=0)then(" + renderedArgs[1] +
+                       ")else(" + renderedArgs[2] + "))";
             }
-            if ((lower == "min" || lower == "max") && renderedArgs.size() == 2) {
-                return lower + "(" + renderedArgs[0] + "," + renderedArgs[1] + ")";
+            if ((lower == "min" || lower == "max") && !renderedArgs.empty()) {
+                std::string acc = renderedArgs[0];
+                for (std::size_t i = 1; i < renderedArgs.size(); ++i) {
+                    acc = lower + "(" + acc + "," + renderedArgs[i] + ")";
+                }
+                return acc;
+            }
+            if (lower == "sum") {
+                if (renderedArgs.empty()) return "0";
+                std::string acc = "(" + renderedArgs[0];
+                for (std::size_t i = 1; i < renderedArgs.size(); ++i) {
+                    acc += "+" + renderedArgs[i];
+                }
+                return acc + ")";
+            }
+            if (lower == "avg" && !renderedArgs.empty()) {
+                if (renderedArgs.size() == 1) return renderedArgs[0];
+                std::string acc = "((" + renderedArgs[0];
+                for (std::size_t i = 1; i < renderedArgs.size(); ++i) {
+                    acc += "+" + renderedArgs[i];
+                }
+                return acc + ")/" + std::to_string(renderedArgs.size()) + ")";
+            }
+            if (lower == "functionproduct" && renderedArgs.size() == 2) {
+                return "((" + renderedArgs[0] + ")*(" + renderedArgs[1] + "))";
+            }
+            if (lower == "arrhenius" && renderedArgs.size() == 2) {
+                return "exp(-(" + renderedArgs[1] + "))";
             }
             if (lower == "sin" || lower == "cos" || lower == "tan" ||
                 lower == "asin" || lower == "acos" || lower == "atan" ||
                 lower == "atan2" || lower == "sinh" || lower == "cosh" ||
                 lower == "tanh" || lower == "exp" || lower == "log" ||
-                lower == "sqrt" || lower == "abs" || lower == "floor" ||
-                lower == "ceil" || lower == "heav" || lower == "sign" ||
-                lower == "erf" || lower == "erfc" || lower == "pow") {
+                lower == "sqrt" || lower == "abs" ||
+                lower == "heav" || lower == "sign" ||
+                lower == "erf" || lower == "erfc") {
                 return lower + "(" + joinArgs() + ")";
             }
             if (auto it = funcMap.find(fname); it != funcMap.end()) {
                 const auto* fn = it->second;
-                if (fn->getArgs().empty()) {
+                if (fn->getArgs().empty() && depth < 32) {
                     // Inline nullary functions directly since XPP has no 0-arg user functions
-                    return "(" + renderExprToXpp(
-                        fn->getExpression(), paramIndex, obsIndex, funcMap, {},
-                        usedObservables, usedFunctions, timeDependent) + ")";
+                    return "(" + recurse(fn->getExpression(), {}, depth + 1) + ")";
                 }
                 usedFunctions.insert(fname);
                 return fname + "(" + joinArgs() + ")";
@@ -170,8 +255,27 @@ std::string renderExprToXpp(
             return fname + "(" + joinArgs() + ")";
         }
         case Kind::ObservableRef: {
-            usedObservables.insert(expr.name());
-            return expr.name();
+            const auto& name = expr.name();
+            const bool shadowedByObs = expr.args().empty() && obsIndex.count(name) != 0;
+            if (!shadowedByObs) {
+                if (auto it = funcMap.find(name); it != funcMap.end()) {
+                    const auto* fn = it->second;
+                    if (fn->getArgs().empty() && expr.args().empty() && depth < 32) {
+                        return "(" + recurse(fn->getExpression(), {}, depth + 1) + ")";
+                    }
+                    if (!fn->getArgs().empty()) {
+                        std::string joined;
+                        for (std::size_t i = 0; i < expr.args().size(); ++i) {
+                            if (i > 0) joined += ",";
+                            joined += recurse(expr.args()[i], localArgs, depth);
+                        }
+                        usedFunctions.insert(name);
+                        return name + "(" + joined + ")";
+                    }
+                }
+            }
+            usedObservables.insert(name);
+            return name;
         }
         case Kind::TableFunction: {
 #ifdef BNG3_HOSTED_PROFILE
@@ -180,22 +284,23 @@ std::string renderExprToXpp(
                     "HOST_FS_UNSUPPORTED: XppOdeWriter cannot load file-backed tfun('" +
                     expr.tableFilePath() + "') in hosted profile");
             }
-#endif
             const auto& x = expr.tableXValues();
             const auto& y = expr.tableYValues();
+#else
+            std::vector<double> x = expr.tableXValues();
+            std::vector<double> y = expr.tableYValues();
+            if (x.empty() && !expr.tableFilePath().empty()) {
+                const auto table = TfunReader::readForModel(
+                    expr.tableFilePath(), modelSourcePath);
+                x = table.times;
+                y = table.values;
+            }
+#endif
             if (x.empty() || x.size() != y.size() || expr.args().empty()) {
                 return "0";
             }
-            const std::string argStr = renderExprToXpp(
-                expr.args().front(), paramIndex, obsIndex, funcMap, localArgs,
-                usedObservables, usedFunctions, timeDependent);
-            if (x.size() == 1) return fmtNum(y.front());
-            std::ostringstream oss;
-            oss << fmtNum(y.front());
-            for (std::size_t i = 1; i < x.size(); ++i) {
-                oss << "+(" << fmtNum(y[i] - y[i - 1]) << ")*heav(" << argStr << "-" << fmtNum(x[i]) << ")";
-            }
-            return "(" + oss.str() + ")";
+            const std::string argStr = recurse(expr.args().front(), localArgs, depth);
+            return renderTfunToXpp(argStr, x, y, expr.tableMethod());
         }
     }
     return "0";
@@ -236,6 +341,7 @@ std::string XppOdeWriter::write(
     std::set<std::string> usedObservables;
     std::set<std::string> usedFunctions;
     bool timeDependent = false;
+    const std::string& modelSourcePath = model.getSourcePath();
 
     struct RhsTerm {
         double coeff = 0.0;
@@ -247,12 +353,20 @@ std::string XppOdeWriter::write(
         if (rxn.getDelayExpression().has_value()) {
             throw std::runtime_error("XPP ODE export does not support delayed reactions");
         }
-        const bool isAbsFlux = compile::isAbsoluteFluxReaction(model, rxn);
-        double factor = rxn.getFactor();
-        if (!network.ratesIncludeUnitConversion) {
-            if (auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
-                unitFactor.has_value()) {
-                factor *= *unitFactor;
+        const bool absoluteFlux = compile::isAbsoluteFluxReaction(model, rxn);
+        const bool totalRate =
+            rxn.isTotalRate() ||
+            compile::isTotalRateReaction(model, rxn.getOriginRuleName()) ||
+            absoluteFlux;
+        double factor = totalRate ? 1.0 : rxn.getFactor();
+        std::optional<ast::Expression> dynUnitExpr;
+        if (!totalRate && !network.ratesIncludeUnitConversion) {
+            dynUnitExpr = NetWriter::dynamicUnitConversionExpression(rxn, model, network);
+            if (!dynUnitExpr.has_value()) {
+                if (auto unitFactor = NetWriter::computeUnitConversionFactor(rxn, model, network);
+                    unitFactor.has_value()) {
+                    factor *= *unitFactor;
+                }
             }
         }
 
@@ -272,9 +386,9 @@ std::string XppOdeWriter::write(
                 *rxn.getRateExpression(), rxn, model.getFunctions(),
                 paramIndex, obsIndex, consumedReactants);
             rateStr = renderExprToXpp(
-                expanded, paramIndex, obsIndex, funcMap, {},
+                expanded, paramIndex, obsIndex, funcMap, {}, modelSourcePath,
                 usedObservables, usedFunctions, timeDependent);
-            if (!consumedReactants && !isAbsFlux && !rxn.getReactants().empty()) {
+            if (!consumedReactants && !absoluteFlux && !rxn.getReactants().empty()) {
                 std::ostringstream vel;
                 vel << "(" << rateStr << ")";
                 for (const auto rIdx : rxn.getReactants()) {
@@ -283,18 +397,22 @@ std::string XppOdeWriter::write(
                 rateStr = vel.str();
             }
         } else {
+            std::string cleanRate = rxn.getRateLaw();
+            if (const auto localPos = cleanRate.find("|local:"); localPos != std::string::npos) {
+                cleanRate = cleanRate.substr(0, localPos);
+            }
             double leading = 1.0;
-            if (auto parsed = detail::parseRateLawExpression(rxn.getRateLaw(), leading);
+            if (auto parsed = detail::parseRateLawExpression(cleanRate, leading);
                 parsed.has_value()) {
                 bool consumedReactants = false;
                 const ast::Expression expanded = detail::expandTopLevelRateExpression(
                     *parsed, rxn, model.getFunctions(),
                     paramIndex, obsIndex, consumedReactants);
                 rateStr = renderExprToXpp(
-                    expanded, paramIndex, obsIndex, funcMap, {},
+                    expanded, paramIndex, obsIndex, funcMap, {}, modelSourcePath,
                     usedObservables, usedFunctions, timeDependent);
                 factor *= leading;
-                if (!consumedReactants && !isAbsFlux && !rxn.getReactants().empty()) {
+                if (!consumedReactants && !absoluteFlux && !rxn.getReactants().empty()) {
                     std::ostringstream vel;
                     vel << "(" << rateStr << ")";
                     for (const auto rIdx : rxn.getReactants()) {
@@ -303,8 +421,8 @@ std::string XppOdeWriter::write(
                     rateStr = vel.str();
                 }
             } else {
-                rateStr = rxn.getRateLaw();
-                if (!isAbsFlux && !rxn.getReactants().empty()) {
+                rateStr = cleanRate;
+                if (!absoluteFlux && !rxn.getReactants().empty()) {
                     std::ostringstream vel;
                     vel << "(" << rateStr << ")";
                     for (const auto rIdx : rxn.getReactants()) {
@@ -313,6 +431,13 @@ std::string XppOdeWriter::write(
                     rateStr = vel.str();
                 }
             }
+        }
+
+        if (dynUnitExpr.has_value()) {
+            const std::string dynUnitStr = renderExprToXpp(
+                *dynUnitExpr, paramIndex, obsIndex, funcMap, {}, modelSourcePath,
+                usedObservables, usedFunctions, timeDependent);
+            rateStr = "(" + rateStr + ")*(" + dynUnitStr + ")";
         }
 
         for (const auto& [spIdx, stoich] : netStoich) {
@@ -325,11 +450,28 @@ std::string XppOdeWriter::write(
         }
     }
 
+    // Separate constant parameters from time-dependent parameters before collecting
+    // functions/observables so dynamic parameter expressions are preserved rather than
+    // frozen at t = 0.
+    std::vector<const ast::Parameter*> staticParams;
+    std::vector<std::pair<std::string, std::string>> dynamicParamDefs;
+    for (const auto& param : params) {
+        if (model.getParameters().isTimeDependent(param.getName())) {
+            const std::string rhs = renderExprToXpp(
+                param.getExpression(), paramIndex, obsIndex, funcMap, {},
+                modelSourcePath, usedObservables, usedFunctions, timeDependent);
+            dynamicParamDefs.emplace_back(param.getName(), rhs);
+        } else {
+            staticParams.push_back(&param);
+        }
+    }
+
     // Transitively collect functions/observables referenced inside multi-arg functions
-    std::vector<std::string> emittedFunctions;
+    // and emit definitions in topological order (callees before callers).
     std::set<std::string> visitedFns;
     std::vector<std::string> fnQueue(usedFunctions.begin(), usedFunctions.end());
     std::map<std::string, std::string> renderedFunctionBodies;
+    std::map<std::string, std::set<std::string>> fnDeps;
     while (!fnQueue.empty()) {
         const std::string fname = fnQueue.back();
         fnQueue.pop_back();
@@ -340,14 +482,33 @@ std::string XppOdeWriter::write(
         std::set<std::string> nestedFns;
         const std::string body = renderExprToXpp(
             it->second->getExpression(), paramIndex, obsIndex, funcMap, localArgs,
-            usedObservables, nestedFns, timeDependent);
+            modelSourcePath, usedObservables, nestedFns, timeDependent);
         renderedFunctionBodies[fname] = body;
-        emittedFunctions.push_back(fname);
+        fnDeps[fname] = nestedFns;
         for (const auto& nf : nestedFns) {
             if (visitedFns.count(nf) == 0) fnQueue.push_back(nf);
         }
     }
-    std::sort(emittedFunctions.begin(), emittedFunctions.end());
+    std::vector<std::string> emittedFunctions;
+    std::set<std::string> topoDone;
+    std::set<std::string> topoVisiting;
+    auto visitTopo = [&](auto& self, const std::string& fname) -> void {
+        if (topoDone.count(fname) != 0 || topoVisiting.count(fname) != 0) return;
+        topoVisiting.insert(fname);
+        if (auto depIt = fnDeps.find(fname); depIt != fnDeps.end()) {
+            for (const auto& dep : depIt->second) {
+                if (renderedFunctionBodies.count(dep) != 0) {
+                    self(self, dep);
+                }
+            }
+        }
+        topoVisiting.erase(fname);
+        topoDone.insert(fname);
+        emittedFunctions.push_back(fname);
+    };
+    for (const auto& [fname, _] : renderedFunctionBodies) {
+        visitTopo(visitTopo, fname);
+    }
 
     // Build observable definitions for any referenced observable
     std::vector<std::string> obsDefs;
@@ -397,17 +558,17 @@ std::string XppOdeWriter::write(
     ode << "\n";
 
     ode << "# ---- Parameters ----\n";
-    if (params.empty()) {
+    if (staticParams.empty()) {
         ode << "# (no named parameters)\n";
     } else {
-        for (const auto& param : params) {
+        for (const auto* param : staticParams) {
             double val = 0.0;
             try {
-                val = model.getParameters().evaluate(param.getName(), 0.0);
+                val = model.getParameters().evaluate(param->getName(), 0.0);
             } catch (...) {
-                val = param.getValue();
+                val = param->getValue();
             }
-            ode << "par " << param.getName() << "=" << fmtNum(val) << "\n";
+            ode << "par " << param->getName() << "=" << fmtNum(val) << "\n";
         }
     }
     ode << "\n";
@@ -430,6 +591,14 @@ std::string XppOdeWriter::write(
                 ode << fn->getArgs()[i];
             }
             ode << ")=" << renderedFunctionBodies.at(fname) << "\n";
+        }
+        ode << "\n";
+    }
+
+    if (!dynamicParamDefs.empty()) {
+        ode << "# ---- Dynamic parameters ----\n";
+        for (const auto& [name, rhs] : dynamicParamDefs) {
+            ode << name << "=" << rhs << "\n";
         }
         ode << "\n";
     }
