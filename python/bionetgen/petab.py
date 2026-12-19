@@ -995,7 +995,7 @@ def _evaluate_nll_v2(
                 model, current_params, pre_override_keys, problem.mappings
             )
             net = _cpp.generate_network(model)
-            pre_res = _cpp.simulate_ode(
+            _cpp.simulate_ode(
                 model,
                 net,
                 t_end=float(preequilibration_t_end),
@@ -1006,8 +1006,11 @@ def _evaluate_nll_v2(
                 steady_state=True,
                 steady_state_tol=1e-9,
             )
-            t_offset = float(pre_res["time"][-1])
-            continue_sim = True
+            # Carry preequilibrated species amounts into initial state and reset
+            # the ODE time clock to t=0 so time-dependent rates evaluate at
+            # simulation time rather than preequilibration elapsed time.
+            _cpp.continue_simulation_from(net, net)
+            _cpp.reset_simulation(net)
 
         # Build finite periods covering [0.0, t_max]
         active_periods: list[PEtabExperimentPeriod] = []
@@ -1198,7 +1201,7 @@ def evaluate_nll(
             )
             _apply_param_overrides(model, pre_params, pre_override_keys)
             net = _cpp.generate_network(model)
-            pre_res = _cpp.simulate_ode(
+            _cpp.simulate_ode(
                 model,
                 net,
                 t_end=float(preequilibration_t_end),
@@ -1209,8 +1212,11 @@ def evaluate_nll(
                 steady_state=True,
                 steady_state_tol=1e-9,
             )
-            t_offset = float(pre_res["time"][-1])
-            continue_sim = True
+            # Carry preequilibrated species amounts into initial state and reset
+            # the ODE time clock to t=0 so time-dependent rates evaluate at
+            # simulation time rather than preequilibration elapsed time.
+            _cpp.continue_simulation_from(net, net)
+            _cpp.reset_simulation(net)
 
             # Restore model baseline parameters (including derived formulas) so
             # preequilibration overrides never leak into un-overridden simulation

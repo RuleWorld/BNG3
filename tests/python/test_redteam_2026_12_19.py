@@ -273,3 +273,106 @@ end model
     by_cond = {r.simulation_condition_id: r.simulated for r in res.residuals}
     assert by_cond["sim_restore"] == pytest.approx(exact_restore, rel=1e-5, abs=1e-5)
     assert by_cond["sim_keep"] == pytest.approx(exact_keep, rel=1e-5, abs=1e-5)
+
+
+def test_petab_v1_and_v2_preequilibration_resets_simulation_time_clock_to_zero():
+    """RT-2026-12-19-03: Simulation phase after preequilibration must start at time=0."""
+    # During preequilibration: k_prod=0 -> steady state A_ss = 0.
+    # During simulation (t >= 0, k_prod=1):
+    #   for t in [0, 1): inp = 1.0 -> A(t) = 2 * (1 - exp(-0.5 * t))
+    #   for t >= 1:      inp = 2.0 -> A(t) = 4 + (A(1) - 4) * exp(-0.5 * (t - 1))
+    # If preequilibration leaves time shifted by t_offset >= 1, A(0.5) doubles to 0.8848!
+    bngl = """
+begin model
+begin parameters
+  k_prod 1.0
+  k_deg 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin functions
+  inp() = k_prod * (1 + if(time >= 1.0, 1.0, 0.0))
+end functions
+begin reaction rules
+  0 -> A() inp()
+  A() -> 0 k_deg
+end reaction rules
+end model
+"""
+    exact_t05 = 2.0 * (1.0 - math.exp(-0.25))
+    a1 = 2.0 * (1.0 - math.exp(-0.5))
+    exact_t15 = 4.0 + (a1 - 4.0) * math.exp(-0.25)
+
+    # PEtab v1
+    files_v1 = {
+        "problem.yaml": (
+            "format_version: 1\n"
+            "parameter_file: parameters.tsv\n"
+            "problems:\n"
+            "  - condition_files: [conditions.tsv]\n"
+            "    measurement_files: [measurements.tsv]\n"
+            "    observable_files: [observables.tsv]\n"
+        ),
+        "parameters.tsv": (
+            "parameterId\tparameterScale\tlowerBound\tupperBound\tnominalValue\testimate\n"
+            "k_deg\tlin\t0.01\t10.0\t0.5\t1\n"
+        ),
+        "conditions.tsv": "conditionId\tk_prod\npre_c\t0.0\nsim_c\t1.0\n",
+        "observables.tsv": (
+            "observableId\tobservableFormula\tobservableTransformation\tnoiseFormula\tnoiseDistribution\n"
+            "obs_A\tAtot\tlin\t1.0\tnormal\n"
+        ),
+        "measurements.tsv": (
+            "observableId\tpreequilibrationConditionId\tsimulationConditionId\ttime\tmeasurement\n"
+            f"obs_A\tpre_c\tsim_c\t0.5\t{exact_t05:.12g}\n"
+            f"obs_A\tpre_c\tsim_c\t1.5\t{exact_t15:.12g}\n"
+        ),
+    }
+    res_v1 = petab.evaluate_nll(petab.load_petab_from_strings(files_v1), bngl)
+    by_t_v1 = {r.time: r.simulated for r in res_v1.residuals}
+    assert by_t_v1[0.5] == pytest.approx(exact_t05, rel=1e-4, abs=1e-4)
+    assert by_t_v1[1.5] == pytest.approx(exact_t15, rel=1e-4, abs=1e-4)
+
+    # PEtab v2
+    files_v2 = {
+        "problem.yaml": (
+            'format_version: "2.0.0"\n'
+            "parameter_files: [parameters.tsv]\n"
+            "condition_files: [conditions.tsv]\n"
+            "experiment_files: [experiments.tsv]\n"
+            "observable_files: [observables.tsv]\n"
+            "measurement_files: [measurements.tsv]\n"
+        ),
+        "parameters.tsv": (
+            "parameterId\tlowerBound\tupperBound\tnominalValue\testimate\n"
+            "k_deg\t0.01\t10.0\t0.5\t1\n"
+        ),
+        "conditions.tsv": (
+            "conditionId\ttargetId\ttargetValue\n"
+            "pre_c\tk_prod\t0.0\n"
+            "sim_c\tk_prod\t1.0\n"
+        ),
+        "experiments.tsv": (
+            "experimentId\ttime\tconditionId\n" "e1\t-inf\tpre_c\n" "e1\t0.0\tsim_c\n"
+        ),
+        "observables.tsv": (
+            "observableId\tobservableFormula\tnoiseFormula\tnoiseDistribution\n"
+            "obs_A\tAtot\t1.0\tnormal\n"
+        ),
+        "measurements.tsv": (
+            "observableId\texperimentId\ttime\tmeasurement\n"
+            f"obs_A\te1\t0.5\t{exact_t05:.12g}\n"
+            f"obs_A\te1\t1.5\t{exact_t15:.12g}\n"
+        ),
+    }
+    res_v2 = petab.evaluate_nll(petab.load_petab_from_strings(files_v2), bngl)
+    by_t_v2 = {r.time: r.simulated for r in res_v2.residuals}
+    assert by_t_v2[0.5] == pytest.approx(exact_t05, rel=1e-4, abs=1e-4)
+    assert by_t_v2[1.5] == pytest.approx(exact_t15, rel=1e-4, abs=1e-4)
