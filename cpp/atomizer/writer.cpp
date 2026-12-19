@@ -727,20 +727,23 @@ std::optional<std::string> reaction_rate_expression(
             return missing_kinetic_rate_fallback();
         }
     }
+    std::set<std::string> local_param_amt;
+    const auto& param_amt = cached_parameter_amt_names(model, local_param_amt);
+    std::set<std::string> local_reserved_amt;
+    const auto& reserved_amt = cached_reserved_model_amt_names(model, local_reserved_amt);
+
     BnglFunctionContext ctx;
     ctx.function_title = std::string(reaction_id);
     for (const auto& [cid, _] : model.compartments) {
         ctx.compartments.push_back(cid);
     }
-    for (const auto& [pid, _] : model.parameters) {
-        ctx.parameter_names.push_back(pid);
-    }
+    ctx.parameter_names.assign(param_amt.begin(), param_amt.end());
     ctx.assignment_rule_variables = assignment_rule_variables;
     ctx.observable_converted_rules = observable_converted_rules;
     ctx.species_with_conc_functions = species_with_conc_functions;
     ctx.sbml_to_bngl_id = sbml_to_bngl_id;
     ctx.rate_rule_variables = rate_rule_variables;
-    ctx.reserved_amt_names = _reserved_model_names(model);
+    ctx.reserved_amt_names = reserved_amt;
     ctx.protected_names = _protected_math_names(model);
     return bngl_function(prepared_math, ctx);
 }
@@ -3482,11 +3485,15 @@ std::vector<std::string> write_functions(
             }
         }
     }
-    std::set<std::string> reserved_names = _reserved_model_names(model);
+    std::set<std::string> local_reserved_names;
+    const auto& reserved_names = cached_reserved_model_names(model, local_reserved_names);
+    std::set<std::string> local_reserved_amt;
+    const auto& reserved_amt = cached_reserved_model_amt_names(model, local_reserved_amt);
+    std::set<std::string> local_param_amt;
+    const auto& param_amt = cached_parameter_amt_names(model, local_param_amt);
     std::vector<std::string> all_compartment_ids;
     for (const auto& [cid, _] : model.compartments) all_compartment_ids.push_back(cid);
-    std::vector<std::string> all_parameter_names;
-    for (const auto& [pid, _] : model.parameters) all_parameter_names.push_back(pid);
+    std::vector<std::string> all_parameter_amt_names(param_amt.begin(), param_amt.end());
 
     std::set<std::string> species_map_keys;
     for (const auto& [k, _] : species_map) species_map_keys.insert(k);
@@ -3559,13 +3566,13 @@ std::vector<std::string> write_functions(
         BnglFunctionContext ctx;
         ctx.function_title = std::string(title);
         ctx.compartments = all_compartment_ids;
-        ctx.parameter_names = all_parameter_names;
+        ctx.parameter_names = all_parameter_amt_names;
         ctx.assignment_rule_variables = assignment_rule_variables;
         ctx.observable_converted_rules = obs_converted;
         ctx.species_with_conc_functions = concentration_names;
         ctx.sbml_to_bngl_id = species_map;
         ctx.rate_rule_variables = rate_rule_variables;
-        ctx.reserved_amt_names = reserved_names;
+        ctx.reserved_amt_names = reserved_amt;
         ctx.protected_names = protected_names;
         return ctx;
     };
