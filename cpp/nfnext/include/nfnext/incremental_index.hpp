@@ -10,6 +10,8 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace nfnext {
@@ -218,6 +220,48 @@ public:
         }
     };
 
+    struct RelKeyHash {
+        std::size_t operator()(const std::vector<std::uint32_t>& v) const noexcept {
+            std::size_t h = v.size();
+            for (const auto x : v) {
+                h ^= static_cast<std::size_t>(x) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return h;
+        }
+    };
+
+    // Incremental match index for arbitrary connected patterns (k >= 2 nodes).
+    // Uses per-slot intrusive occurrence lists for O(k) invalidation on dirty slots
+    // and radius-D local BFS + type-count prefiltering for O(local complex) rediscovery.
+    struct ConnectedPatternList {
+        PatternIR pattern;
+        std::size_t k{0};
+        std::size_t diameter{1};
+        std::vector<std::pair<TypeId, std::uint16_t>> required_type_counts;
+        std::vector<std::uint8_t> has_type_mask;
+
+        bool has_rel_dedup{false};
+        bool has_context_node{false};
+        std::vector<bool> rel_nodes;
+        std::vector<std::vector<std::uint16_t>> rel_sites;
+
+        std::vector<Embedding> embeddings;
+        std::vector<std::uint32_t> anchor_slots;
+
+        // Per-slot intrusive linked list of occurrences: occ = entryIdx * k + nodeIdx.
+        std::vector<std::uint32_t> slot_head;
+        std::vector<std::uint32_t> occ_slot;
+        std::vector<std::uint32_t> occ_prev;
+        std::vector<std::uint32_t> occ_next;
+
+        // Only populated when has_context_node == true.
+        std::unordered_map<std::vector<std::uint32_t>, std::uint32_t, RelKeyHash> rel_key_to_entry;
+        std::vector<std::vector<std::uint32_t>> entry_rel_keys;
+
+        std::size_t size() const noexcept { return embeddings.size(); }
+        bool empty() const noexcept { return embeddings.empty(); }
+    };
+
     explicit IncrementalRuleIndex(const ModelIR& model) : model_(&model) {
         TypeId max_id = 0;
         for (const auto& mt : model.molecule_types) max_id = std::max(max_id, mt.id);
@@ -227,6 +271,8 @@ public:
         single_by_type_.resize(nTypes);
         bond_a_by_type_.resize(nTypes);
         bond_b_by_type_.resize(nTypes);
+        connected_by_type_.resize(nTypes);
+        conn_type_counts_.assign(nTypes, 0);
         for (const auto& mt : model.molecule_types) {
             types_by_id_[mt.id] = &mt;
             bool dup = false;
@@ -356,8 +402,133 @@ public:
         return id;
     }
 
+    // Register (or deduplicate) an incremental connected pattern list (k >= 2 nodes).
+    // Returns connected list ID or kNone if pattern is disconnected or unsupported.
+    std::uint32_t registerConnectedPattern(
+        const PatternIR& pattern,
+        const std::vector<bool>* relNodes = nullptr,
+        const std::vector<std::vector<std::uint16_t>>* relSites = nullptr) {
+        const std::size_t k = pattern.nodes.size();
+        if (k < 2 || pattern.bonds.empty() || !pattern.aliases.empty() ||
+            !pattern.connected_to.empty() || !pattern.species_compartments.empty() ||
+            !pattern.interchangeable.empty()) {
+            return kNone;
+        }
+        for (const auto& mc : pattern.molecularity) {
+            if (mc.kind != MolecularityKind::SameComplex) return kNone;
+        }
+        bool anyDupType = false;
+        for (const auto& n : pattern.nodes) {
+            if (n.molecule_type >= types_by_id_.size() || !types_by_id_[n.molecule_type]) {
+                return kNone;
+            }
+            if (type_has_dup_[n.molecule_type] != 0) anyDupType = true;
+        }
+        // Build adjacency list and verify pattern is a single connected component; compute diameter.
+        std::vector<std::vector<std::size_t>> adj(k);
+        for (const auto& b : pattern.bonds) {
+            if (b.first >= k || b.second >= k) return kNone;
+            if (b.first != b.second) {
+                adj[b.first].push_back(b.second);
+                adj[b.second].push_back(b.first);
+            }
+        }
+        std::size_t diameter = 1;
+        std::vector<std::size_t> dist(k);
+        std::vector<std::size_t> q;
+        q.reserve(k);
+        for (std::size_t src = 0; src < k; ++src) {
+            std::fill(dist.begin(), dist.end(), std::numeric_limits<std::size_t>::max());
+            q.clear();
+            dist[src] = 0;
+            q.push_back(src);
+            for (std::size_t h = 0; h < q.size(); ++h) {
+                const std::size_t u = q[h];
+                if (dist[u] > diameter) diameter = dist[u];
+                for (const std::size_t v : adj[u]) {
+                    if (dist[v] == std::numeric_limits<std::size_t>::max()) {
+                        dist[v] = dist[u] + 1;
+                        q.push_back(v);
+                    }
+                }
+            }
+            if (q.size() != k) return kNone; // disconnected
+        }
+
+        bool hasRelDedup = false;
+        bool hasContextNode = false;
+        std::vector<bool> rn;
+        std::vector<std::vector<std::uint16_t>> rs;
+        if (relNodes != nullptr && relSites != nullptr) {
+            for (std::size_t u = 0; u < k; ++u) {
+                if (u < relNodes->size() && !(*relNodes)[u]) {
+                    hasContextNode = true;
+                    break;
+                }
+            }
+            if (hasContextNode) {
+                bool anyRel = false;
+                for (std::size_t u = 0; u < k; ++u) {
+                    if (u >= relNodes->size() || (*relNodes)[u]) { anyRel = true; break; }
+                }
+                if (!anyRel) return kNone;
+                hasRelDedup = true;
+                rn = *relNodes;
+                rs = *relSites;
+            } else if (anyDupType) {
+                hasRelDedup = true;
+                rn = *relNodes;
+                rs = *relSites;
+            }
+        }
+
+        // Deduplicate against already registered ConnectedPatternLists.
+        for (std::uint32_t existingId = 0; existingId < static_cast<std::uint32_t>(connected_lists_.size()); ++existingId) {
+            const auto& ex = connected_lists_[existingId];
+            if (sameConnectedKey(ex, pattern, hasRelDedup, hasContextNode, rn, rs)) {
+                return existingId;
+            }
+        }
+
+        const std::uint32_t id = static_cast<std::uint32_t>(connected_lists_.size());
+        connected_lists_.emplace_back();
+        auto& cl = connected_lists_.back();
+        cl.pattern = pattern;
+        cl.k = k;
+        cl.diameter = diameter;
+        cl.has_rel_dedup = hasRelDedup;
+        cl.has_context_node = hasContextNode;
+        cl.rel_nodes = std::move(rn);
+        cl.rel_sites = std::move(rs);
+        cl.has_type_mask.assign(types_by_id_.size(), 0);
+        for (const auto& n : pattern.nodes) {
+            cl.has_type_mask[n.molecule_type] = 1;
+            bool foundT = false;
+            for (auto& [tid, cnt] : cl.required_type_counts) {
+                if (tid == n.molecule_type) { ++cnt; foundT = true; break; }
+            }
+            if (!foundT) cl.required_type_counts.emplace_back(n.molecule_type, std::uint16_t{1});
+        }
+        for (const auto& [tid, _] : cl.required_type_counts) {
+            connected_by_type_[tid].push_back(id);
+        }
+        return id;
+    }
+
+    // Lookup an already-registered connected pattern without registering a new one.
+    std::uint32_t findConnectedPattern(const PatternIR& pattern) const {
+        const std::vector<bool> emptyRn;
+        const std::vector<std::vector<std::uint16_t>> emptyRs;
+        for (std::uint32_t id = 0; id < static_cast<std::uint32_t>(connected_lists_.size()); ++id) {
+            if (sameConnectedKey(connected_lists_[id], pattern, false, false, emptyRn, emptyRs)) {
+                return id;
+            }
+        }
+        return kNone;
+    }
+
     // Build initial index from full state and activate dirty-slot tracking on state.
-    void initialize(GenericGraphState& state) {
+    void initialize(GenericGraphState& state, const GenericMatcher* matcher = nullptr) {
         stride_ = state.stride();
         const std::size_t cap = state.capacity();
         slot_type_.assign(cap, kNoType);
@@ -379,12 +550,40 @@ public:
                 }
             }
         }
+        if (!connected_lists_.empty() && matcher != nullptr) {
+            for (auto& cl : connected_lists_) {
+                auto initMatches = matcher->enumerate(cl.pattern, state);
+                if (initMatches.empty()) continue;
+                if (cl.has_context_node) {
+                    std::vector<std::uint32_t> rKey;
+                    for (auto& emb : initMatches) {
+                        buildRelKey(cl, emb, rKey);
+                        if (cl.rel_key_to_entry.find(rKey) == cl.rel_key_to_entry.end()) {
+                            insertConnectedEntry(cl, std::move(emb), &rKey);
+                        }
+                    }
+                } else if (cl.has_rel_dedup) {
+                    seen_local_rel_keys_.clear();
+                    std::vector<std::uint32_t> rKey;
+                    for (auto& emb : initMatches) {
+                        buildRelKey(cl, emb, rKey);
+                        if (seen_local_rel_keys_.insert(rKey).second) {
+                            insertConnectedEntry(cl, std::move(emb), nullptr);
+                        }
+                    }
+                } else {
+                    for (auto& emb : initMatches) {
+                        insertConnectedEntry(cl, std::move(emb), nullptr);
+                    }
+                }
+            }
+        }
         state.enableDirtyTracking(true);
         initialized_ = true;
     }
 
     // Incrementally update all affected lists for dirty slots recorded since last sync.
-    void sync(GenericGraphState& state) {
+    void sync(GenericGraphState& state, const GenericMatcher* matcher = nullptr) {
         if (!initialized_) return;
         const auto& dirty = state.dirtySlots();
         if (dirty.empty()) return;
@@ -392,10 +591,49 @@ public:
         const std::size_t cap = state.capacity();
         if (slot_type_.size() < cap) slot_type_.resize(cap, kNoType);
 
+        const bool hasConn = !connected_lists_.empty() && matcher != nullptr;
+        std::uint32_t dirtyEpoch = 0;
+        if (hasConn) {
+            if (dirty_slot_stamp_.size() < cap) dirty_slot_stamp_.resize(cap, 0);
+            if (++dirty_slot_epoch_ == 0) {
+                std::fill(dirty_slot_stamp_.begin(), dirty_slot_stamp_.end(), 0);
+                dirty_slot_epoch_ = 1;
+            }
+            dirtyEpoch = dirty_slot_epoch_;
+            if (conn_list_stamp_.size() < connected_lists_.size()) {
+                conn_list_stamp_.resize(connected_lists_.size(), 0);
+            }
+            if (++conn_list_epoch_ == 0) {
+                std::fill(conn_list_stamp_.begin(), conn_list_stamp_.end(), 0);
+                conn_list_epoch_ = 1;
+            }
+            touched_conn_lists_.clear();
+        }
+
         for (const std::uint32_t slot : dirty) {
             const TypeId oldType = slot_type_[slot];
             const bool alive = state.slotAlive(slot);
             const TypeId newType = alive ? state.typeAtSlot(slot) : kNoType;
+
+            if (hasConn) {
+                dirty_slot_stamp_[slot] = dirtyEpoch;
+                if (oldType != kNoType && oldType < connected_by_type_.size()) {
+                    for (const auto clId : connected_by_type_[oldType]) {
+                        if (conn_list_stamp_[clId] != conn_list_epoch_) {
+                            conn_list_stamp_[clId] = conn_list_epoch_;
+                            touched_conn_lists_.push_back(clId);
+                        }
+                    }
+                }
+                if (newType != kNoType && newType != oldType && newType < connected_by_type_.size()) {
+                    for (const auto clId : connected_by_type_[newType]) {
+                        if (conn_list_stamp_[clId] != conn_list_epoch_) {
+                            conn_list_stamp_[clId] = conn_list_epoch_;
+                            touched_conn_lists_.push_back(clId);
+                        }
+                    }
+                }
+            }
 
             // 1. Update SingleNodeLists.
             if (oldType != kNoType && oldType != newType && oldType < single_by_type_.size()) {
@@ -446,13 +684,22 @@ public:
             }
             slot_type_[slot] = newType;
         }
+
+        // 3. Update touched ConnectedPatternLists.
+        if (hasConn && !touched_conn_lists_.empty()) {
+            for (const auto clId : touched_conn_lists_) {
+                syncConnectedList(connected_lists_[clId], dirty, dirtyEpoch, state, *matcher);
+            }
+        }
         state.clearDirtySlots();
     }
 
     const SingleNodeList& singleList(std::uint32_t id) const noexcept { return single_lists_[id]; }
     const SimpleBondList& bondList(std::uint32_t id) const noexcept { return bond_lists_[id]; }
+    const ConnectedPatternList& connectedList(std::uint32_t id) const noexcept { return connected_lists_[id]; }
     std::size_t singleListCount() const noexcept { return single_lists_.size(); }
     std::size_t bondListCount() const noexcept { return bond_lists_.size(); }
+    std::size_t connectedListCount() const noexcept { return connected_lists_.size(); }
 
 private:
     static bool containsState(const std::vector<std::int32_t>& states, std::int32_t val) noexcept {
@@ -814,6 +1061,258 @@ private:
         }
     }
 
+    static bool sameConnectedKey(const ConnectedPatternList& ex,
+                                 const PatternIR& pat,
+                                 bool hasRelDedup,
+                                 bool hasContextNode,
+                                 const std::vector<bool>& rn,
+                                 const std::vector<std::vector<std::uint16_t>>& rs) {
+        if (ex.has_rel_dedup != hasRelDedup || ex.has_context_node != hasContextNode) return false;
+        if (ex.pattern.nodes.size() != pat.nodes.size() || ex.pattern.bonds.size() != pat.bonds.size()) {
+            return false;
+        }
+        if (hasRelDedup && (ex.rel_nodes != rn || ex.rel_sites != rs)) return false;
+        for (std::size_t i = 0; i < pat.nodes.size(); ++i) {
+            if (!sameNodeDef(ex.pattern.nodes[i], pat.nodes[i])) return false;
+        }
+        for (std::size_t i = 0; i < pat.bonds.size(); ++i) {
+            const auto& a = ex.pattern.bonds[i];
+            const auto& b = pat.bonds[i];
+            if (a.first != b.first || a.first_site != b.first_site ||
+                a.second != b.second || a.second_site != b.second_site) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void buildRelKey(const ConnectedPatternList& cl,
+                            const Embedding& m,
+                            std::vector<std::uint32_t>& out) {
+        out.clear();
+        const auto& parts = m.particles();
+        for (std::size_t u = 0; u < parts.size(); ++u) {
+            if (u < cl.rel_nodes.size() && !cl.rel_nodes[u]) continue;
+            out.push_back(parts[u].index);
+        }
+        out.push_back(0xFFFFFFFFu);
+        if (m.hasSiteMaps()) {
+            const auto& smaps = m.siteMaps();
+            for (std::size_t u = 0; u < cl.rel_sites.size() && u < smaps.size(); ++u) {
+                if (u < cl.rel_nodes.size() && !cl.rel_nodes[u]) continue;
+                for (const auto rs : cl.rel_sites[u]) {
+                    if (rs < smaps[u].size()) out.push_back(static_cast<std::uint32_t>(smaps[u][rs]));
+                }
+            }
+        }
+    }
+
+    static void insertConnectedEntry(ConnectedPatternList& cl,
+                                     Embedding&& emb,
+                                     const std::vector<std::uint32_t>* relKey) {
+        const std::uint32_t eIdx = static_cast<std::uint32_t>(cl.embeddings.size());
+        const std::size_t k = cl.k;
+        const std::uint32_t anchor = emb.particle(0).index;
+        const std::size_t occBase = static_cast<std::size_t>(eIdx) * k;
+        cl.occ_slot.resize(occBase + k);
+        cl.occ_prev.resize(occBase + k);
+        cl.occ_next.resize(occBase + k);
+        for (std::size_t u = 0; u < k; ++u) {
+            const std::uint32_t s = emb.particle(u).index;
+            if (s >= cl.slot_head.size()) cl.slot_head.resize(static_cast<std::size_t>(s) + 1, kNone);
+            const std::uint32_t occ = static_cast<std::uint32_t>(occBase + u);
+            const std::uint32_t oldHead = cl.slot_head[s];
+            cl.occ_slot[occ] = s;
+            cl.occ_prev[occ] = kNone;
+            cl.occ_next[occ] = oldHead;
+            if (oldHead != kNone) cl.occ_prev[oldHead] = occ;
+            cl.slot_head[s] = occ;
+        }
+        cl.embeddings.push_back(std::move(emb));
+        cl.anchor_slots.push_back(anchor);
+        if (cl.has_context_node && relKey != nullptr) {
+            cl.entry_rel_keys.push_back(*relKey);
+            cl.rel_key_to_entry.emplace(cl.entry_rel_keys.back(), eIdx);
+        }
+    }
+
+    static void removeConnectedEntry(ConnectedPatternList& cl, std::uint32_t eIdx) {
+        const std::size_t k = cl.k;
+        const std::size_t occBase = static_cast<std::size_t>(eIdx) * k;
+        // 1. Unlink all k occurrences of eIdx before touching `last`.
+        for (std::size_t u = 0; u < k; ++u) {
+            const std::uint32_t occ = static_cast<std::uint32_t>(occBase + u);
+            const std::uint32_t s = cl.occ_slot[occ];
+            const std::uint32_t p = cl.occ_prev[occ];
+            const std::uint32_t n = cl.occ_next[occ];
+            if (p != kNone) cl.occ_next[p] = n;
+            else cl.slot_head[s] = n;
+            if (n != kNone) cl.occ_prev[n] = p;
+        }
+        if (cl.has_context_node) {
+            cl.rel_key_to_entry.erase(cl.entry_rel_keys[eIdx]);
+        }
+        // 2. Swap-remove `last` into `eIdx`.
+        const std::uint32_t last = static_cast<std::uint32_t>(cl.embeddings.size() - 1);
+        if (eIdx != last) {
+            cl.embeddings[eIdx] = std::move(cl.embeddings[last]);
+            cl.anchor_slots[eIdx] = cl.anchor_slots[last];
+            if (cl.has_context_node) {
+                cl.entry_rel_keys[eIdx] = std::move(cl.entry_rel_keys[last]);
+                cl.rel_key_to_entry[cl.entry_rel_keys[eIdx]] = eIdx;
+            }
+            const std::size_t lastOccBase = static_cast<std::size_t>(last) * k;
+            for (std::size_t u = 0; u < k; ++u) {
+                const std::uint32_t oldOcc = static_cast<std::uint32_t>(lastOccBase + u);
+                const std::uint32_t newOcc = static_cast<std::uint32_t>(occBase + u);
+                const std::uint32_t s = cl.occ_slot[oldOcc];
+                const std::uint32_t p = cl.occ_prev[oldOcc];
+                const std::uint32_t n = cl.occ_next[oldOcc];
+                cl.occ_slot[newOcc] = s;
+                cl.occ_prev[newOcc] = p;
+                cl.occ_next[newOcc] = n;
+                if (p != kNone) cl.occ_next[p] = newOcc;
+                else cl.slot_head[s] = newOcc;
+                if (n != kNone) cl.occ_prev[n] = newOcc;
+            }
+        }
+        cl.embeddings.pop_back();
+        cl.anchor_slots.pop_back();
+        if (cl.has_context_node) cl.entry_rel_keys.pop_back();
+        cl.occ_slot.resize(cl.embeddings.size() * k);
+        cl.occ_prev.resize(cl.embeddings.size() * k);
+        cl.occ_next.resize(cl.embeddings.size() * k);
+    }
+
+    void syncConnectedList(ConnectedPatternList& cl,
+                           const std::vector<std::uint32_t>& dirty,
+                           std::uint32_t dirtyEpoch,
+                           const GenericGraphState& state,
+                           const GenericMatcher& matcher) {
+        conn_seeds_.clear();
+        // 1. Invalidate all embeddings touching any dirty slot.
+        for (const std::uint32_t slot : dirty) {
+            if (slot < cl.slot_head.size()) {
+                while (cl.slot_head[slot] != kNone) {
+                    const std::uint32_t occ = cl.slot_head[slot];
+                    const std::uint32_t eIdx = occ / static_cast<std::uint32_t>(cl.k);
+                    if (cl.has_context_node) {
+                        const auto& emb = cl.embeddings[eIdx];
+                        for (std::size_t u = 0; u < cl.k; ++u) {
+                            if (u >= cl.rel_nodes.size() || cl.rel_nodes[u]) {
+                                const std::uint32_t rSlot = emb.particle(u).index;
+                                if (state.slotAlive(rSlot) && state.anySiteBoundAtSlot(rSlot)) {
+                                    conn_seeds_.push_back(rSlot);
+                                }
+                            }
+                        }
+                    }
+                    removeConnectedEntry(cl, eIdx);
+                }
+            }
+            if (state.slotAlive(slot) && state.anySiteBoundAtSlot(slot)) {
+                const TypeId t = state.typeAtSlot(slot);
+                if (t < cl.has_type_mask.size() && cl.has_type_mask[t]) {
+                    conn_seeds_.push_back(slot);
+                }
+            }
+        }
+        if (conn_seeds_.empty()) return;
+
+        // 2. Bounded-radius BFS (radius = cl.diameter) + type-count prefilter.
+        const std::size_t cap = state.capacity();
+        if (conn_visit_stamp_.size() < cap) conn_visit_stamp_.resize(cap, 0);
+        if (++conn_visit_epoch_ == 0) {
+            std::fill(conn_visit_stamp_.begin(), conn_visit_stamp_.end(), 0);
+            conn_visit_epoch_ = 1;
+        }
+        const std::uint32_t vEp = conn_visit_epoch_;
+        conn_bfs_particles_.clear();
+        conn_bfs_depths_.clear();
+        for (const std::uint32_t s : conn_seeds_) {
+            if (conn_visit_stamp_[s] == vEp) continue;
+            conn_visit_stamp_[s] = vEp;
+            conn_bfs_particles_.push_back(state.particleAtSlot(s));
+            conn_bfs_depths_.push_back(0);
+            const TypeId t = state.typeAtSlot(s);
+            if (t < conn_type_counts_.size()) ++conn_type_counts_[t];
+        }
+        for (std::size_t head = 0; head < conn_bfs_particles_.size(); ++head) {
+            const std::size_t d = conn_bfs_depths_[head];
+            if (d >= cl.diameter) continue;
+            const std::uint32_t curSlot = conn_bfs_particles_[head].index;
+            const TypeId curType = state.typeAtSlot(curSlot);
+            const std::size_t nSites = types_by_id_[curType]->sites.size();
+            const std::size_t base = state.slotBase(curSlot);
+            for (std::size_t s = 0; s < nSites; ++s) {
+                const auto bi = state.bondAtOffset(base + s);
+                if (!bi.particle.valid()) continue;
+                const std::uint32_t nbSlot = bi.particle.index;
+                if (conn_visit_stamp_[nbSlot] == vEp || !state.alive(bi.particle)) continue;
+                conn_visit_stamp_[nbSlot] = vEp;
+                conn_bfs_particles_.push_back(bi.particle);
+                conn_bfs_depths_.push_back(d + 1);
+                const TypeId nbType = state.typeAtSlot(nbSlot);
+                if (nbType < conn_type_counts_.size()) ++conn_type_counts_[nbType];
+            }
+        }
+        bool hasEnoughTypes = (conn_bfs_particles_.size() >= cl.k);
+        if (hasEnoughTypes) {
+            for (const auto& [reqT, reqCnt] : cl.required_type_counts) {
+                if (conn_type_counts_[reqT] < reqCnt) {
+                    hasEnoughTypes = false;
+                    break;
+                }
+            }
+        }
+        for (const auto p : conn_bfs_particles_) {
+            const TypeId t = state.typeAtSlot(p.index);
+            if (t < conn_type_counts_.size()) conn_type_counts_[t] = 0;
+        }
+        if (!hasEnoughTypes) return;
+
+        // 3. Local subgraph enumeration + exact insertion.
+        auto found = matcher.enumerateInParticles(cl.pattern, state, conn_bfs_particles_);
+        if (found.empty()) return;
+
+        if (cl.has_context_node) {
+            for (auto& emb : found) {
+                buildRelKey(cl, emb, rel_key_scratch_);
+                if (cl.rel_key_to_entry.find(rel_key_scratch_) == cl.rel_key_to_entry.end()) {
+                    insertConnectedEntry(cl, std::move(emb), &rel_key_scratch_);
+                }
+            }
+        } else if (cl.has_rel_dedup) {
+            seen_local_rel_keys_.clear();
+            for (auto& emb : found) {
+                bool touchesDirty = false;
+                for (const auto p : emb.particles()) {
+                    if (p.index < dirty_slot_stamp_.size() && dirty_slot_stamp_[p.index] == dirtyEpoch) {
+                        touchesDirty = true;
+                        break;
+                    }
+                }
+                if (!touchesDirty) continue;
+                buildRelKey(cl, emb, rel_key_scratch_);
+                if (seen_local_rel_keys_.insert(rel_key_scratch_).second) {
+                    insertConnectedEntry(cl, std::move(emb), nullptr);
+                }
+            }
+        } else {
+            for (auto& emb : found) {
+                bool touchesDirty = false;
+                for (const auto p : emb.particles()) {
+                    if (p.index < dirty_slot_stamp_.size() && dirty_slot_stamp_[p.index] == dirtyEpoch) {
+                        touchesDirty = true;
+                        break;
+                    }
+                }
+                if (!touchesDirty) continue;
+                insertConnectedEntry(cl, std::move(emb), nullptr);
+            }
+        }
+    }
+
     const ModelIR* model_;
     std::uint16_t stride_{1};
     bool initialized_{false};
@@ -823,10 +1322,27 @@ private:
 
     std::vector<SingleNodeList> single_lists_;
     std::vector<SimpleBondList> bond_lists_;
+    std::vector<ConnectedPatternList> connected_lists_;
     std::vector<std::vector<std::uint32_t>> single_by_type_;
     std::vector<std::vector<std::uint32_t>> bond_a_by_type_;
     std::vector<std::vector<std::uint32_t>> bond_b_by_type_;
+    std::vector<std::vector<std::uint32_t>> connected_by_type_;
     mutable std::vector<std::uint16_t> seen_rel_scratch_;
+
+    // Hoisted scratch for ConnectedPatternList sync.
+    std::vector<std::uint32_t> dirty_slot_stamp_;
+    std::uint32_t dirty_slot_epoch_{0};
+    std::vector<std::uint32_t> conn_list_stamp_;
+    std::uint32_t conn_list_epoch_{0};
+    std::vector<std::uint32_t> touched_conn_lists_;
+    std::vector<std::uint32_t> conn_seeds_;
+    std::vector<std::uint32_t> conn_visit_stamp_;
+    std::uint32_t conn_visit_epoch_{0};
+    std::vector<ParticleId> conn_bfs_particles_;
+    std::vector<std::size_t> conn_bfs_depths_;
+    std::vector<std::uint32_t> conn_type_counts_;
+    std::vector<std::uint32_t> rel_key_scratch_;
+    std::unordered_set<std::vector<std::uint32_t>, RelKeyHash> seen_local_rel_keys_;
 };
 
 } // namespace nfnext

@@ -558,6 +558,167 @@ int main() {
             verifyBond(bid2, b2);
         }
     }
+    // Randomized equivalence test for ConnectedPatternList (3-node chain, dup-site multi-mentioned bond,
+    // and context-node relevant-site deduplication).
+    {
+        ModelIR m;
+        // Type 0: A(s~u~p, b1, b2)
+        m.molecule_types.push_back(MoleculeTypeIR{0, "A", {
+            {"s", {"u", "p"}}, {"b1", {}}, {"b2", {}}
+        }});
+        // Type 1: L(r, r, r) (trivalent duplicate-site ligand like TLBR)
+        m.molecule_types.push_back(MoleculeTypeIR{1, "L", {
+            {"r", {}}, {"r", {}}, {"r", {}}
+        }});
+        // Type 2: R(l, l) (bivalent duplicate-site receptor like TLBR)
+        m.molecule_types.push_back(MoleculeTypeIR{2, "R", {
+            {"l", {}}, {"l", {}}
+        }});
+
+        // C0: 3-node chain A(s~u,b1!1).A(b2!1,b1!2).A(b2!2) (no dedup)
+        PatternIR c0;
+        c0.nodes.push_back({0, {{PatternIR::SiteConstraintKind::State, 0, 0, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        c0.nodes.push_back({0, {{PatternIR::SiteConstraintKind::Bound, 2, 0, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        c0.nodes.push_back({0, {{PatternIR::SiteConstraintKind::Bound, 2, 0, {}}}, std::nullopt, {}});
+        c0.bonds.push_back({0, 1, 1, 2});
+        c0.bonds.push_back({1, 1, 2, 2});
+
+        // C1: TLBR-style R(l!1).L(r!1,r,r) with dup-site relSites dedup (both nodes relevant, only bound sites relevant)
+        PatternIR c1;
+        c1.nodes.push_back({2, {{PatternIR::SiteConstraintKind::Bound, 0, 0, {}}}, std::nullopt, {}});
+        c1.nodes.push_back({1, {{PatternIR::SiteConstraintKind::Bound, 0, 0, {}},
+                                {PatternIR::SiteConstraintKind::Free, 1, 0, {}},
+                                {PatternIR::SiteConstraintKind::Free, 2, 0, {}}}, std::nullopt, {}});
+        c1.bonds.push_back({0, 0, 1, 0});
+        const std::vector<bool> rnC1{true, true};
+        const std::vector<std::vector<std::uint16_t>> rsC1{{0}, {0}};
+
+        // C2: 3-node chain A(s~p,b1!1).L(r!1,r!2).R(l!2) with hasContextNode=true (only node 2 R is relevant)
+        PatternIR c2;
+        c2.nodes.push_back({0, {{PatternIR::SiteConstraintKind::State, 0, 1, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        c2.nodes.push_back({1, {{PatternIR::SiteConstraintKind::Bound, 0, 0, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        c2.nodes.push_back({2, {{PatternIR::SiteConstraintKind::Bound, 0, 0, {}}}, std::nullopt, {}});
+        c2.bonds.push_back({0, 1, 1, 0});
+        c2.bonds.push_back({1, 1, 2, 0});
+        const std::vector<bool> rnC2{false, false, true};
+        const std::vector<std::vector<std::uint16_t>> rsC2{{}, {}, {0}};
+
+        GenericGraphState st(m);
+        for (int i = 0; i < 6; ++i) st.create(0);
+        for (int i = 0; i < 5; ++i) st.create(1);
+        for (int i = 0; i < 5; ++i) st.create(2);
+
+        GenericMatcher matcher(m);
+        IncrementalRuleIndex idx(m);
+        const auto cid0 = idx.registerConnectedPattern(c0, nullptr, nullptr);
+        const auto cid1 = idx.registerConnectedPattern(c1, &rnC1, &rsC1);
+        const auto cid2 = idx.registerConnectedPattern(c2, &rnC2, &rsC2);
+        assert(cid0 != IncrementalRuleIndex::kNone);
+        assert(cid1 != IncrementalRuleIndex::kNone);
+        assert(cid2 != IncrementalRuleIndex::kNone);
+        idx.initialize(st, &matcher);
+
+        auto buildKey = [](const Embedding& emb,
+                           const std::vector<bool>* rn,
+                           const std::vector<std::vector<std::uint16_t>>* rs) {
+            std::vector<std::uint32_t> k;
+            for (std::size_t u = 0; u < emb.particles().size(); ++u) {
+                if (rn && u < rn->size() && !(*rn)[u]) continue;
+                k.push_back(emb.particle(u).index);
+            }
+            k.push_back(0xFFFFFFFFu);
+            if (emb.hasSiteMaps()) {
+                for (std::size_t u = 0; u < emb.siteMaps().size(); ++u) {
+                    if (rn && u < rn->size() && !(*rn)[u]) continue;
+                    if (rs && u < rs->size()) {
+                        for (const auto s : (*rs)[u]) {
+                            if (s < emb.siteMaps()[u].size()) k.push_back(emb.siteMaps()[u][s]);
+                        }
+                    } else {
+                        for (const auto s : emb.siteMaps()[u]) k.push_back(s);
+                    }
+                }
+            }
+            return k;
+        };
+
+        auto verifyConn = [&](std::uint32_t clId, const PatternIR& pat,
+                              const std::vector<bool>* rn,
+                              const std::vector<std::vector<std::uint16_t>>* rs) {
+            auto ref = matcher.enumerate(pat, st);
+            std::set<std::vector<std::uint32_t>> refKeys;
+            std::vector<std::vector<std::uint32_t>> refMultiset;
+            for (const auto& e : ref) {
+                auto k = buildKey(e, rn, rs);
+                if (rn != nullptr) refKeys.insert(std::move(k));
+                else refMultiset.push_back(std::move(k));
+            }
+            const auto& cl = idx.connectedList(clId);
+            if (rn != nullptr) {
+                std::set<std::vector<std::uint32_t>> incKeys;
+                for (const auto& e : cl.embeddings) incKeys.insert(buildKey(e, rn, rs));
+                assert(cl.size() == incKeys.size());
+                assert(incKeys == refKeys);
+            } else {
+                std::vector<std::vector<std::uint32_t>> incMultiset;
+                for (const auto& e : cl.embeddings) incMultiset.push_back(buildKey(e, nullptr, nullptr));
+                std::sort(refMultiset.begin(), refMultiset.end());
+                std::sort(incMultiset.begin(), incMultiset.end());
+                assert(incMultiset == refMultiset);
+            }
+        };
+
+        std::uint64_t rngState = 0x1234ABCD5678EF90ULL;
+        auto nextRand = [&]() -> std::uint64_t {
+            rngState ^= rngState << 13;
+            rngState ^= rngState >> 7;
+            rngState ^= rngState << 17;
+            return rngState;
+        };
+
+        for (int step = 0; step < 300; ++step) {
+            const auto live = st.liveParticles();
+            const int op = static_cast<int>(nextRand() % 8);
+            if (op == 0 || live.size() < 6) {
+                st.create(static_cast<TypeId>(nextRand() % 3));
+            } else if (op == 1 && live.size() > 10) {
+                const auto p = live[nextRand() % live.size()];
+                st.destroy(p);
+                if (nextRand() % 2 == 0) st.create(static_cast<TypeId>(nextRand() % 3));
+            } else if (op == 2) {
+                const auto p = live[nextRand() % live.size()];
+                if (st.type(p) == 0) st.setSiteState(p, 0, static_cast<std::int32_t>(nextRand() % 2));
+            } else if (op <= 5) {
+                const auto p1 = live[nextRand() % live.size()];
+                const auto p2 = live[nextRand() % live.size()];
+                if (p1 != p2) {
+                    const auto sc1 = m.molecule_types[st.type(p1)].sites.size();
+                    const auto sc2 = m.molecule_types[st.type(p2)].sites.size();
+                    const std::uint16_t s1 = (st.type(p1) == 0)
+                        ? static_cast<std::uint16_t>(1 + (nextRand() % 2))
+                        : static_cast<std::uint16_t>(nextRand() % sc1);
+                    const std::uint16_t s2 = (st.type(p2) == 0)
+                        ? static_cast<std::uint16_t>(1 + (nextRand() % 2))
+                        : static_cast<std::uint16_t>(nextRand() % sc2);
+                    if (!st.bound(p1, s1) && !st.bound(p2, s2)) st.bind(p1, s1, p2, s2);
+                }
+            } else {
+                const auto p = live[nextRand() % live.size()];
+                const auto sc = m.molecule_types[st.type(p)].sites.size();
+                for (std::uint16_t s = 0; s < sc; ++s) {
+                    if (st.bound(p, s)) { st.unbind(p, s); break; }
+                }
+            }
+            idx.sync(st, &matcher);
+            verifyConn(cid0, c0, nullptr, nullptr);
+            verifyConn(cid1, c1, &rnC1, &rsC1);
+            verifyConn(cid2, c2, &rnC2, &rsC2);
+        }
+    }
     // Randomized equivalence test for incremental complexId, sameComplex, cyclomaticNumber, and stillConnectedWithoutBond.
     {
         ModelIR m;
