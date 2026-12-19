@@ -1227,7 +1227,7 @@ jobs:
     name: Wheels (${{ matrix.os }})
     needs: [cpp-build, validation]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
