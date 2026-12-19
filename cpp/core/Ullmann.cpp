@@ -13,7 +13,9 @@
 #include "BNGcore.hpp"
 #include "Ullmann.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <utility>
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
@@ -46,13 +48,42 @@ inline bool isSingleSiteWildcardBond(const Node* node) {
            (node->get_state().is_wildcard() || node->get_state() == BOUND_STATE);
 }
 
-struct RestoreNodeIndices {
-    const std::vector<Node*>& nodes;
-    const std::vector<int>& saved;
-    ~RestoreNodeIndices() {
-        for (size_t i = 0; i < nodes.size(); ++i) {
-            nodes[i]->set_index(saved[i]);
+// Thread-safe, zero-mutation Node* -> dense index lookup.
+// Never mutates Node::index on const PatternGraph& Ga/Gb, preserving Nauty
+// canonical vertex indices and preventing data races when multiple threads
+// (e.g. BatchSsa worker OdeIntegrators) match against shared species graphs.
+struct NodeIndexLookup {
+    std::vector<std::pair<const Node*, size_t>> sorted;
+    const std::vector<Node*>* linear = nullptr;
+
+    explicit NodeIndexLookup(const std::vector<Node*>& nodes) {
+        if (nodes.size() <= 16) {
+            linear = &nodes;
+            return;
         }
+        sorted.reserve(nodes.size());
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            sorted.emplace_back(nodes[i], i);
+        }
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+
+    int find(const Node* node) const {
+        if (linear != nullptr) {
+            const auto& v = *linear;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (v[i] == node) return static_cast<int>(i);
+            }
+            return -1;
+        }
+        auto it = std::lower_bound(
+            sorted.begin(), sorted.end(), node,
+            [](const auto& entry, const Node* key) { return entry.first < key; });
+        if (it != sorted.end() && it->first == node) {
+            return static_cast<int>(it->second);
+        }
+        return -1;
     }
 };
 
@@ -91,35 +122,20 @@ UllmannBase::build_ga_adjacency ( )
     row_wildcard_bond.assign( pa, 0 );
     row_sibling_bonds.assign( pa, {} );
 
-    // Temporarily index Ga nodes [0..pa-1], then restore (crucial when &Ga == &Gb
-    // since Gb relies on its own original indices).
-    std::vector<int> saved_indices( pa );
-    for ( size_t i = 0; i < pa; ++i )
-    {
-        saved_indices[i] = rowOrder[i]->get_index();
-        rowOrder[i]->set_index( static_cast<int>(i) );
-    }
-    RestoreNodeIndices restore_ga{ rowOrder, saved_indices };
-
-    auto ga_index_of = [&]( const Node * node ) -> int {
-        const int idx = node->get_index();
-        if ( idx >= 0 && static_cast<size_t>(idx) < pa && rowOrder[static_cast<size_t>(idx)] == node )
-            return idx;
-        return -1;
-    };
+    const NodeIndexLookup ga_lookup( rowOrder );
 
     for ( size_t i = 0; i < pa; ++i )
     {
         Node * node_a = rowOrder[i];
         for ( auto it = node_a->edges_out_begin(); it != node_a->edges_out_end(); ++it )
         {
-            const int idx = ga_index_of( *it );
+            const int idx = ga_lookup.find( *it );
             if ( idx >= 0 )
                 ga_out_adj[i].push_back( static_cast<size_t>(idx) );
         }
         for ( auto it = node_a->edges_in_begin(); it != node_a->edges_in_end(); ++it )
         {
-            const int idx = ga_index_of( *it );
+            const int idx = ga_lookup.find( *it );
             if ( idx >= 0 )
                 ga_in_adj[i].push_back( static_cast<size_t>(idx) );
         }
@@ -143,7 +159,7 @@ UllmannBase::build_ga_adjacency ( )
                     if ( sibling == node_a ) continue;
                     if ( !sibling->get_type().is_bond_type() ) continue;
                     if ( isOptionalWildcardBond( sibling ) ) continue;
-                    const int sidx = ga_index_of( sibling );
+                    const int sidx = ga_lookup.find( sibling );
                     if ( sidx >= 0 && static_cast<size_t>(sidx) < i )
                     {
                         // Only earlier rows can already be assigned in cur_map at depth i.
@@ -191,20 +207,7 @@ UllmannSGIso::build_gb_adjacency ( )
     gb_out_bits.assign( pb * nWords, 0ULL );
     gb_in_bits.assign( pb * nWords, 0ULL );
 
-    std::vector<int> saved_gb_indices( pb );
-    for ( size_t b = 0; b < pb; ++b )
-    {
-        saved_gb_indices[b] = gb_nodes[b]->get_index();
-        gb_nodes[b]->set_index( static_cast<int>(b) );
-    }
-    RestoreNodeIndices restore_gb{ gb_nodes, saved_gb_indices };
-
-    auto gb_index_of = [&]( const Node * node ) -> int {
-        const int idx = node->get_index();
-        if ( idx >= 0 && static_cast<size_t>(idx) < pb && gb_nodes[static_cast<size_t>(idx)] == node )
-            return idx;
-        return -1;
-    };
+    const NodeIndexLookup gb_lookup( gb_nodes );
 
     for ( size_t b = 0; b < pb; ++b )
     {
@@ -212,14 +215,14 @@ UllmannSGIso::build_gb_adjacency ( )
         uint64_t * out_row = gb_out_bits.data() + b * nWords;
         for ( auto it = node_b->edges_out_begin(); it != node_b->edges_out_end(); ++it )
         {
-            const int idx = gb_index_of( *it );
+            const int idx = gb_lookup.find( *it );
             if ( idx >= 0 )
                 out_row[static_cast<size_t>(idx) >> 6] |= (1ULL << (static_cast<size_t>(idx) & 63));
         }
         uint64_t * in_row = gb_in_bits.data() + b * nWords;
         for ( auto it = node_b->edges_in_begin(); it != node_b->edges_in_end(); ++it )
         {
-            const int idx = gb_index_of( *it );
+            const int idx = gb_lookup.find( *it );
             if ( idx >= 0 )
                 in_row[static_cast<size_t>(idx) >> 6] |= (1ULL << (static_cast<size_t>(idx) & 63));
         }

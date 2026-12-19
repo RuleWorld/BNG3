@@ -1,5 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
+#include <thread>
+#include <vector>
+
 #include "parser/BNGAstVisitor.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "core/Ullmann.hpp"
@@ -272,4 +276,55 @@ TEST_CASE("Ullmann: multi-word bitset path for graphs with >64 nodes", "[Ullmann
     }
     // 15 internal l-r bonds in the 16-mer chain -> 15 distinct single-step chain matches -> 15 new chain species + 1 dimer product + 2 seeds = 18 species.
     REQUIRE(network.species.size() == 18);
+}
+
+TEST_CASE("Ullmann: concurrent find_maps on shared const PatternGraphs is thread-safe", "[Ullmann]") {
+    auto model = parseModel(R"(
+begin parameters
+    k 1.0
+end parameters
+begin molecule types
+    A(b,x~0~1)
+    B(a)
+end molecule types
+begin seed species
+    A(b!1,x~0).B(a!1) 1
+end seed species
+begin reaction rules
+    A(b!1,x~0).B(a!1) -> A(b!1,x~1).B(a!1) k
+end reaction rules
+begin actions
+    generate_network({overwrite=>1})
+end actions
+)");
+    engine::NetworkGenerator gen(*model);
+    auto network = gen.generate(std::filesystem::path("test_ullmann_mt.bngl"));
+    const auto& speciesGraph = network.species.get(0).getSpeciesGraph().getGraph();
+    speciesGraph.get_label();
+    std::vector<int> expectedIndices;
+    for (auto it = speciesGraph.begin(); it != speciesGraph.end(); ++it) {
+        expectedIndices.push_back((*it)->get_index());
+    }
+
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&]() {
+            for (int iter = 0; iter < 500; ++iter) {
+                BNGcore::UllmannSGIso matcher(speciesGraph, speciesGraph);
+                BNGcore::List<BNGcore::Map> maps;
+                if (matcher.find_maps(maps) != 1) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    REQUIRE(failures.load() == 0);
+
+    std::vector<int> afterIndices;
+    for (auto it = speciesGraph.begin(); it != speciesGraph.end(); ++it) {
+        afterIndices.push_back((*it)->get_index());
+    }
+    REQUIRE(afterIndices == expectedIndices);
 }
