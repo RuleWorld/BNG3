@@ -402,3 +402,167 @@ def test_sbml_parameter_named_time_is_not_the_time_csymbol():
 
     rules = {rule.variable: rule.math for rule in model.rules if rule.variable}
     assert "delay(" in rules["z"].lower()
+
+
+def _delay_conc_species_in_rate_rule_compartment_xml(
+    boundary_condition: bool = False,
+) -> str:
+    bc = "true" if boundary_condition else "false"
+    return f"""<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core"
+    level="3" version="2">
+  <model id="delay_conc_varying_comp">
+    <listOfCompartments>
+      <compartment id="C" spatialDimensions="3" size="2.0" constant="false"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="X" compartment="C" initialConcentration="3.0"
+               hasOnlySubstanceUnits="false" boundaryCondition="{bc}"
+               constant="false"/>
+      <species id="Y" compartment="C" initialAmount="0.0"
+               hasOnlySubstanceUnits="true" boundaryCondition="false"
+               constant="false"/>
+    </listOfSpecies>
+    <listOfRules>
+      <rateRule variable="C">
+        <math xmlns="http://www.w3.org/1998/Math/MathML"><cn>0.5</cn></math>
+      </rateRule>
+    </listOfRules>
+    <listOfReactions>
+      <reaction id="r1" reversible="false">
+        <listOfProducts>
+          <speciesReference species="Y" stoichiometry="1" constant="true"/>
+        </listOfProducts>
+        <kineticLaw>
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply>
+              <csymbol encoding="text"
+                       definitionURL="http://www.sbml.org/sbml/symbols/delay">delay</csymbol>
+              <ci>X</ci><cn>1.0</cn>
+            </apply>
+          </math>
+        </kineticLaw>
+      </reaction>
+    </listOfReactions>
+  </model>
+</sbml>"""
+
+
+_DELAY_CONC_SPECIES_EVENT_COMPARTMENT = """<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core"
+    level="3" version="2">
+  <model id="delay_conc_event_comp">
+    <listOfCompartments>
+      <compartment id="C" spatialDimensions="3" size="2.0" constant="false"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="X" compartment="C" initialConcentration="3.0"
+               hasOnlySubstanceUnits="false" boundaryCondition="false"
+               constant="false"/>
+      <species id="Y" compartment="C" initialAmount="0.0"
+               hasOnlySubstanceUnits="true" boundaryCondition="false"
+               constant="false"/>
+    </listOfSpecies>
+    <listOfReactions>
+      <reaction id="r1" reversible="false">
+        <listOfProducts>
+          <speciesReference species="Y" stoichiometry="1" constant="true"/>
+        </listOfProducts>
+        <kineticLaw>
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply>
+              <csymbol encoding="text"
+                       definitionURL="http://www.sbml.org/sbml/symbols/delay">delay</csymbol>
+              <ci>X</ci><cn>1.0</cn>
+            </apply>
+          </math>
+        </kineticLaw>
+      </reaction>
+    </listOfReactions>
+    <listOfEvents>
+      <event id="ev1" useValuesFromTriggerTime="true">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <apply>
+              <geq/>
+              <csymbol encoding="text"
+                       definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol>
+              <cn>1.5</cn>
+            </apply>
+          </math>
+        </trigger>
+        <listOfEventAssignments>
+          <eventAssignment variable="C">
+            <math xmlns="http://www.w3.org/1998/Math/MathML"><cn>1.0</cn></math>
+          </eventAssignment>
+        </listOfEventAssignments>
+      </event>
+    </listOfEvents>
+  </model>
+</sbml>"""
+
+
+@pytest.mark.parametrize("boundary_condition", [False, True])
+def test_delay_concentration_species_in_rate_rule_compartment_not_folded(
+    boundary_condition: bool,
+):
+    """Concentration species X(t) = 6 / (2 + 0.5*t) varies even with no reactions.
+
+    Analytical solution for dY/dt = delay(X, 1), Y(0) = 0:
+      t <= 1: Y(t) = 3 * t
+      t >  1: Y(t) = 3 + 12 * ln((2 + 0.5 * (t - 1)) / 2)
+    """
+    xml = _delay_conc_species_in_rate_rule_compartment_xml(
+        boundary_condition=boundary_condition
+    )
+    parsed = SBMLParser().parse(xml)
+    assert _lower_bounded_event_state_delays(parsed, 4.0) == 0
+    assert "delay(" in parsed.reactions["r1"].kinetic_law.math.lower()
+
+    bngl = _atomize(xml)
+    from bionetgen import BioNetGenModel, _bionetgen_cpp as cpp
+
+    model = cpp.parse_string(bngl)
+    times = [0.0, 1.0, 2.0, 3.0, 4.0]
+    result = BioNetGenModel(model).simulate(
+        method="ode",
+        t_start=0,
+        t_end=4.0,
+        n_steps=0,
+        sample_times=times,
+        rtol=1e-9,
+        atol=1e-12,
+    )
+    expected = [
+        3.0 * t if t <= 1.0 else 3.0 + 12.0 * np.log((2.0 + 0.5 * (t - 1.0)) / 2.0)
+        for t in times
+    ]
+    np.testing.assert_allclose(result.observables["Y"], expected, rtol=1e-6, atol=1e-8)
+
+
+def test_delay_concentration_species_in_event_compartment_not_folded(tmp_path):
+    """Compartment jump C: 2 -> 1 at t=1.5 doubles [X]: 3 -> 6, so delay(X, 1) jumps at t=2.5.
+
+    Analytical solution:
+      t <= 2.5: Y(t) = 3 * t
+      t >  2.5: Y(t) = 7.5 + 6 * (t - 2.5)   (so Y(4) = 16.5)
+    """
+    parsed = SBMLParser().parse(_DELAY_CONC_SPECIES_EVENT_COMPARTMENT)
+    assert _lower_bounded_event_state_delays(parsed, 4.0) == 0
+    assert "delay(" in parsed.reactions["r1"].kinetic_law.math.lower()
+
+    import bionetgen
+
+    sbml_path = tmp_path / "delay_conc_event_comp.xml"
+    sbml_path.write_text(_DELAY_CONC_SPECIES_EVENT_COMPARTMENT, encoding="utf-8")
+    model = bionetgen.from_sbml(str(sbml_path), atomize=False)
+    times = [0.0, 1.0, 2.0, 2.5, 3.0, 4.0]
+    result = model.simulate(
+        method="ode",
+        t_start=0,
+        t_end=4.0,
+        n_steps=0,
+        sample_times=times,
+        rtol=1e-9,
+        atol=1e-12,
+    )
+    expected = [3.0 * t if t <= 2.5 else 7.5 + 6.0 * (t - 2.5) for t in times]
+    np.testing.assert_allclose(result.observables["Y"], expected, rtol=1e-6, atol=1e-8)
