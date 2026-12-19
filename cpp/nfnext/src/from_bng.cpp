@@ -8018,7 +8018,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         }
 
         // General connected multi-node pattern (k >= 2, including dup-site multi-mentioned
-        // bonds like TLBR unbinding and 3..5+ node signaling complexes like fceri_ji / egfr_net).
+        // bonds and 3..5+ node connected signaling complexes).
         if (!populationMap && !rule.match_once && rule.filters.empty() &&
             unqualCompOk && rule.destroy_complex_patterns.empty() &&
             !hasLocalFuncs && !rule.runtime_arrhenius.enabled &&
@@ -8095,7 +8095,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         }
 
         // Two-component disconnected rule where at least one component is a connected
-        // multi-node pattern (e.g., egfr_net: egfr.Shc + Grb2.Sos, egfr + Shc.Grb2.Sos).
+        // multi-node pattern (e.g., dimer + monomer or dimer + dimer binding rules).
         if (!populationMap && !rule.match_once && rule.filters.empty() &&
             prodMolTrivial && unqualCompOk && rule.destroy_complex_patterns.empty() &&
             !hasLocalFuncs && !rule.runtime_arrhenius.enabled &&
