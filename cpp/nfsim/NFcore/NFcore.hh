@@ -2812,6 +2812,7 @@ namespace NFcore
 				return false;
 			}
 			virtual bool usesIncrementalMembership() const { return false; }
+			virtual bool usesSimpleEnergyMembership() const { return false; }
 			/* True when selector-side propensity/active-bit mirrors may be built lazily.
 			 * Basic-family reactions always report propensity changes through the
 			 * selector, so tracking can start only if dense scans prove expensive. */

@@ -117,7 +117,7 @@ if (args.finite) {
       "session_eval_observable",
       "session_export_text",
     ],
-    initial_memory: 8388608,
+    initial_memory: 4194304,
     maximum_memory: 268435456,
   };
 }
@@ -128,7 +128,7 @@ if (args.nf) {
     js: d.js,
     wasm: d.wasm,
     capabilities: ["hello", "nf_run"],
-    initial_memory: 8388608,
+    initial_memory: 4194304,
     maximum_memory: 536870912,
   };
 }
@@ -139,7 +139,7 @@ if (args.interchange) {
     js: d.js,
     wasm: d.wasm,
     capabilities: ["hello", "sbml_to_bngl", "bngl_to_export", "analyze"],
-    initial_memory: 8388608,
+    initial_memory: 4194304,
     maximum_memory: 268435456,
   };
 }

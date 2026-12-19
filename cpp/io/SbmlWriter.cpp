@@ -15,12 +15,7 @@
 #include <string_view>
 #include <unordered_set>
 
-#include "parser/antlr_compat.hpp"
-#include <antlr4-runtime.h>
-#include "generated/BNGLexer.h"
-#include "generated/BNGParser.h"
-#include "parser/BNGAstVisitor.hpp"
-#include "parser/PatternGraphBuilder.hpp"
+#include "parser/ParseBngl.hpp"
 #include "core/Ullmann.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/ObservableProjection.hpp"

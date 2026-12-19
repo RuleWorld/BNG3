@@ -199,7 +199,7 @@ BNGcore::PatternGraph buildPatternGraph(
                 graph.add_edge(moleculeNode, componentNode);
 
                 const auto& runtimeStateType = componentNode->get_type().get_state_type();
-                if (const auto* labelStateType = dynamic_cast<const BNGcore::LabelStateType*>(&runtimeStateType)) {
+                if (const auto* labelStateType = runtimeStateType.asLabelStateType()) {
                     if (!componentPattern->state_value().empty()) {
                         const std::string stateText =
                             unmangleKeywordIdent(componentPattern->state_value().front()->getText());
