@@ -401,3 +401,44 @@ TEST_CASE("nfnext GenericMatcher countAndSampleSimpleBond clamps non-unit and Na
         REQUIRE(sampled->second.particles().size() == 2u);
     }
 }
+
+TEST_CASE("PatternGraph::release_nodes and RxnList::add fast-path dedup semantics", "[PatternGraph][RxnList]") {
+    BNGcore::EntityType typeA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::PatternGraph src;
+    auto* n1 = new BNGcore::Node(typeA);
+    auto* n2 = new BNGcore::Node(typeA);
+    src.add_node(n1);
+    src.add_node(n2);
+    REQUIRE(src.size() == 2);
+    auto released = src.release_nodes();
+    REQUIRE(src.empty());
+    REQUIRE(released.size() == 2);
+    BNGcore::PatternGraph dst;
+    dst.reserve_nodes(released.size());
+    for (auto* ptr : released) {
+        dst.add_node(ptr);
+    }
+    REQUIRE(dst.size() == 2);
+
+    bng::ast::RxnList rxns;
+    // Null reaction (same reactant/product multiset) is dropped.
+    REQUIRE_FALSE(rxns.add(bng::ast::Rxn("null", {1, 0}, {0, 1}, "k", 1.0, "R0")));
+    REQUIRE(rxns.size() == 0);
+    // Order-independent reactant/product deduplication merges factors.
+    REQUIRE(rxns.add(bng::ast::Rxn("r1", {0, 1}, {2}, "k", 1.0, "R1")));
+    REQUIRE_FALSE(rxns.add(bng::ast::Rxn("r1_dup", {1, 0}, {2}, "k", 2.0, "R2")));
+    REQUIRE(rxns.size() == 1);
+    REQUIRE(rxns.all()[0].getFactor() == 3.0);
+    // Local rate contexts preserve distinct origin rules.
+    REQUIRE(rxns.add(bng::ast::Rxn("loc1", {0}, {1}, "f|local:1", 1.0, "R_a")));
+    REQUIRE(rxns.add(bng::ast::Rxn("loc2", {0}, {1}, "f|local:1", 1.0, "R_b")));
+    REQUIRE(rxns.size() == 3);
+    // Arrhenius function rates preserve distinct origin rules (case-insensitive).
+    auto arrExpr = bng::ast::Expression::function("Arrhenius", {
+        bng::ast::Expression::identifier("phi"),
+        bng::ast::Expression::identifier("Ea")
+    });
+    REQUIRE(rxns.add(bng::ast::Rxn("arr1", {0}, {2}, "Arrhenius(phi,Ea)", 1.0, "R_arr1", arrExpr)));
+    REQUIRE(rxns.add(bng::ast::Rxn("arr2", {0}, {2}, "Arrhenius(phi,Ea)", 1.0, "R_arr2", arrExpr)));
+    REQUIRE(rxns.size() == 5);
+}

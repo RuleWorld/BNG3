@@ -2,6 +2,7 @@
 #define BNGCORE_ULLMANN_HPP_
 
 #include <cstdint>
+#include <functional>
 
 #include "BNGcore.hpp"
 
@@ -21,33 +22,35 @@ namespace BNGcore
           
             virtual size_t  find_mappings ( List <Map> & ) { return 0; };
 
-        protected:       
-            void  initialize_M_vec ( );
+        protected:
             void  build_ga_adjacency ( );
-            void  copy_M ( const std::vector<node_container_t> & orig,
-                           std::vector<node_container_t> & copy );
-
-            void  print_M ( const std::vector<node_container_t> & M );
 
             // Ga is the subgraph, Gb is the graph
             const PatternGraph &  Ga;
-            const PatternGraph &  Gb;            
+            const PatternGraph &  Gb;
             // number of nodes in each graph
             const size_t   pa;
             const size_t   pb;
-            // permutation matrix M: flat vector of pa rows indexed by Ga order
-            std::vector< node_container_t >                  M;
-            // stack of intermediate permutation matrices (allocated lazily)
-            std::vector< std::vector< node_container_t > >   M_vec;
+            const size_t   nWords;
+            // flat bitset permutation matrix M: pa * nWords uint64_t words
+            std::vector< uint64_t >              M_bits;
+            // flat backtracking snapshot stack: pa * pa * nWords words (lazy)
+            std::vector< uint64_t >              M_stack;
+            // precomputed Gb node table and adjacency bitsets (built once M0 succeeds)
+            std::vector< Node * >                gb_nodes;
+            std::vector< uint64_t >              gb_out_bits;
+            std::vector< uint64_t >              gb_in_bits;
             // precomputed Ga adjacency in dense row indices [0..pa-1]
-            std::vector< std::vector< size_t > >             ga_out_adj;
-            std::vector< std::vector< size_t > >             ga_in_adj;
-            bool                                             ga_adj_built = false;
-            bool                                             m_vec_initialized = false;
-            // tracking structures (F=targets, H=maps are defined in Ullmann 1976)
-            node_container_t      targets;
-            std::vector<uint8_t>  targets_mask;
-            Map                   map;
+            std::vector< std::vector< size_t > > ga_out_adj;
+            std::vector< std::vector< size_t > > ga_in_adj;
+            // precomputed per-row bond predicates and mandatory sibling bond rows
+            std::vector< uint8_t >               row_wildcard_bond;
+            std::vector< std::vector< size_t > > row_sibling_bonds;
+            bool                                 ga_adj_built = false;
+            // current partial assignment (row i -> Node* in Gb, nullptr if unassigned)
+            std::vector< Node * >                cur_map;
+            // bitset of occupied target nodes in Gb (size nWords)
+            std::vector< uint64_t >              used_bits;
 
             // Deterministic row order for the M matrix.
             //
@@ -56,16 +59,13 @@ namespace BNGcore
             // which pattern nodes are assigned and subgraph isomorphisms are
             // emitted is stable across processes and runs.
             std::vector <Node*>  rowOrder;
-    };         
-
-
-
+    };
 
     //////////////////
     // UllmannSGIso //
     //////////////////
-    
-    // Subgraph Isomorphism using Ullmann's 1976 method (basically)
+
+    // Subgraph Isomorphism using Ullmann's 1976 method (bit-parallel refinement)
     class UllmannSGIso : public UllmannBase
     {
         public:
@@ -75,17 +75,25 @@ namespace BNGcore
 
             // find subgraph isomorphisms
             virtual size_t  find_maps ( List <Map> & maps );
+            // Find the first subgraph isomorphism accepted by `accept`.
+            // Stops immediately once `accept` returns true.
+            bool find_first_map ( const std::function<bool(const Map&)> & accept );
             // Set maximum number of maps to find (0 = unlimited). Stops early once limit reached.
             void set_max_maps ( size_t max ) { max_maps_ = max; };
 
         protected:
-            // Depth is an index into UllmannBase::rowOrder / M.
-            size_t   next_node ( size_t d, List <Map> & sg_iso_maps );
-            bool     find_next_match ( col_iter_t & col_iter, const col_iter_t & col_end );
             bool     build_M0  ( );
-            bool     refine_M  ( );
-            bool     refine_M ( size_t row_idx, Node * node_b );
+            void     build_gb_adjacency ( );
+            bool     refine_M_1w ( );
+            bool     refine_M_mw ( );
+            bool     sibling_bond_uses_target ( size_t row_idx, const Node * target ) const;
+            Map      materialize_map ( ) const;
+            template <bool SingleWord>
+            size_t   next_node_impl ( size_t d, List <Map> & sg_iso_maps );
+            template <bool SingleWord>
+            bool     next_node_first_impl ( size_t d, const std::function<bool(const Map&)> & accept );
             size_t   max_maps_ = 0;  // 0 = unlimited
+            size_t   found_maps_ = 0;
     };   
    
 
