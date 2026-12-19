@@ -862,55 +862,73 @@ std::string substitute_id_map(
     return out;
 }
 
-std::unordered_map<std::string, std::pair<std::vector<std::string>, std::string>>
+FunctionDefinitionLookup
 build_function_definition_lookup(
     const OrderedMap<std::string, SBMLFunctionDefinition>& function_definitions,
     bool include_names) {
-    std::unordered_map<std::string, std::pair<std::vector<std::string>, std::string>> lookup;
+    FunctionDefinitionLookup lookup;
+    lookup.entries.reserve(function_definitions.size() * (include_names ? 2 : 1));
     for (const auto& [fid, def] : function_definitions) {
         if (include_names) {
             std::string name = def.name.empty() ? fid : def.name;
             auto entry = std::make_pair(def.arguments, def.math);
-            lookup.try_emplace(name, entry);
+            lookup.entries.try_emplace(name, entry);
             if (fid != name) {
-                lookup.try_emplace(fid, std::move(entry));
+                lookup.entries.try_emplace(fid, std::move(entry));
             }
         } else {
-            lookup.insert_or_assign(fid, std::make_pair(def.arguments, def.math));
+            lookup.entries.insert_or_assign(fid, std::make_pair(def.arguments, def.math));
         }
     }
-    return lookup;
-}
-
-std::string expand_calls_with_lookup(
-    std::string_view expression,
-    const std::unordered_map<std::string, std::pair<std::vector<std::string>, std::string>>& lookup,
-    bool strict_arity,
-    int max_passes = 20) {
-    std::string result(expression);
-    if (lookup.empty() || result.find('(') == std::string::npos) {
-        return result;
-    }
-
-    bool all_plain = true;
-    for (const auto& [k, _] : lookup) {
+    for (const auto& [k, _] : lookup.entries) {
         if (!is_plain_ascii_ident(k)) {
-            all_plain = false;
+            lookup.all_plain = false;
             break;
         }
     }
-    std::vector<std::string> ordered_keys;
-    if (!all_plain) {
-        ordered_keys.reserve(lookup.size());
-        for (const auto& [k, _] : lookup) {
-            ordered_keys.push_back(k);
+    if (!lookup.all_plain) {
+        lookup.ordered_keys.reserve(lookup.entries.size());
+        for (const auto& [k, _] : lookup.entries) {
+            lookup.ordered_keys.push_back(k);
         }
-        std::sort(ordered_keys.begin(), ordered_keys.end(),
+        std::sort(lookup.ordered_keys.begin(), lookup.ordered_keys.end(),
                   [](const std::string& a, const std::string& b) {
                       if (a.size() != b.size()) return a.size() > b.size();
                       return a < b;
                   });
     }
+    return lookup;
+}
+
+const FunctionDefinitionLookup& cached_function_definition_lookup(
+    const OrderedMap<std::string, SBMLFunctionDefinition>& function_definitions,
+    bool include_names,
+    FunctionDefinitionLookup& local_storage) {
+    if (g_active_model_cache != nullptr && g_active_model_cache->model != nullptr &&
+        &g_active_model_cache->model->function_definitions == &function_definitions) {
+        auto& slot = include_names ? g_active_model_cache->fn_lookup_with_names
+                                   : g_active_model_cache->fn_lookup_ids_only;
+        if (!slot.has_value()) {
+            slot = build_function_definition_lookup(function_definitions, include_names);
+        }
+        return *slot;
+    }
+    local_storage = build_function_definition_lookup(function_definitions, include_names);
+    return local_storage;
+}
+
+std::string expand_calls_with_lookup(
+    std::string_view expression,
+    const FunctionDefinitionLookup& lookup,
+    bool strict_arity,
+    int max_passes = 20) {
+    std::string result(expression);
+    if (lookup.entries.empty() || result.find('(') == std::string::npos) {
+        return result;
+    }
+
+    const bool all_plain = lookup.all_plain;
+    const auto& ordered_keys = lookup.ordered_keys;
 
     for (int pass = 0; pass < max_passes; ++pass) {
         std::string next_result;
@@ -981,8 +999,8 @@ std::string expand_calls_with_lookup(
             if (match_start == std::string::npos) {
                 break;
             }
-            auto entry_it = lookup.find(call_name);
-            if (entry_it == lookup.end()) {
+            auto entry_it = lookup.entries.find(call_name);
+            if (entry_it == lookup.entries.end()) {
                 search_pos = lparen + 1;
                 continue;
             }
@@ -2248,19 +2266,21 @@ std::optional<std::string> reaction_rate_expression(
             return resolve_missing_kinetic_rate_fallback();
         }
     }
+    std::set<std::string> local_param_amt;
+    const auto& param_amt = cached_parameter_amt_names(model, local_param_amt);
+    std::set<std::string> local_reserved_amt;
+    const auto& reserved_amt = cached_reserved_model_amt_names(model, local_reserved_amt);
+
     BnglFunctionContext ctx;
     ctx.function_title = std::string(reaction_id);
     ctx.compartments = get_compartment_ids(model);
-    ctx.parameter_names.reserve(model.parameters.size());
-    for (const auto& [pid, _] : model.parameters) {
-        ctx.parameter_names.push_back(pid);
-    }
+    ctx.parameter_names.assign(param_amt.begin(), param_amt.end());
     ctx.assignment_rule_variables = assignment_rule_variables;
     ctx.observable_converted_rules = observable_converted_rules;
     ctx.species_with_conc_functions = species_with_conc_functions;
     ctx.sbml_to_bngl_id = sbml_to_bngl_id;
     ctx.rate_rule_variables = rate_rule_variables;
-    ctx.reserved_amt_names = _reserved_model_names(model);
+    ctx.reserved_amt_names = reserved_amt;
     ctx.protected_names = _protected_math_names(model);
     return bngl_function(prepared_math, ctx);
 }
@@ -2976,7 +2996,9 @@ std::string extend_function(
     const OrderedMap<std::string, SBMLFunctionDefinition>& function_definitions) {
     std::string result(function_string);
     if (!function_definitions.empty() && result.find('(') != std::string::npos) {
-        auto lookup = build_function_definition_lookup(function_definitions, true);
+        FunctionDefinitionLookup local_lookup;
+        const auto& lookup =
+            cached_function_definition_lookup(function_definitions, true, local_lookup);
         result = expand_calls_with_lookup(result, lookup, true, 20);
     }
     if (!parameter_dict.empty()) {
@@ -3013,7 +3035,8 @@ std::string extend_function(
 // Reserved names, synthetic amount observables, parameter curation
 // ---------------------------------------------------------------------------
 
-std::set<std::string> _reserved_model_names(const SBMLModel& model) {
+const std::set<std::string>& cached_reserved_model_names(
+    const SBMLModel& model, std::set<std::string>& local_storage) {
     if (auto* cache = active_model_cache(model)) {
         if (cache->reserved_model_names.has_value()) {
             return *cache->reserved_model_names;
@@ -3065,13 +3088,22 @@ std::set<std::string> _reserved_model_names(const SBMLModel& model) {
     }
 
     if (auto* cache = active_model_cache(model)) {
-        cache->reserved_model_names = names;
+        cache->reserved_model_names = std::move(names);
+        return *cache->reserved_model_names;
     }
-    return names;
+    local_storage = std::move(names);
+    return local_storage;
 }
 
-std::set<std::string> _reserved_model_names_lower(
-    const SBMLModel& model, const std::set<std::string>* reserved_names) {
+std::set<std::string> _reserved_model_names(const SBMLModel& model) {
+    std::set<std::string> local;
+    return cached_reserved_model_names(model, local);
+}
+
+const std::set<std::string>& cached_reserved_model_names_lower(
+    const SBMLModel& model,
+    std::set<std::string>& local_storage,
+    const std::set<std::string>* reserved_names) {
     if (auto* cache = active_model_cache(model)) {
         if (cache->reserved_model_names_lower.has_value()) {
             return *cache->reserved_model_names_lower;
@@ -3080,15 +3112,68 @@ std::set<std::string> _reserved_model_names_lower(
     std::set<std::string> local_base;
     const std::set<std::string>& base = reserved_names
         ? *reserved_names
-        : (local_base = _reserved_model_names(model));
+        : cached_reserved_model_names(model, local_base);
     std::set<std::string> lowered;
     for (const auto& token : base) {
         lowered.insert(ascii_lower(token));
     }
     if (auto* cache = active_model_cache(model)) {
-        cache->reserved_model_names_lower = lowered;
+        cache->reserved_model_names_lower = std::move(lowered);
+        return *cache->reserved_model_names_lower;
     }
-    return lowered;
+    local_storage = std::move(lowered);
+    return local_storage;
+}
+
+std::set<std::string> _reserved_model_names_lower(
+    const SBMLModel& model, const std::set<std::string>* reserved_names) {
+    std::set<std::string> local;
+    return cached_reserved_model_names_lower(model, local, reserved_names);
+}
+
+const std::set<std::string>& cached_reserved_model_amt_names(
+    const SBMLModel& model, std::set<std::string>& local_storage) {
+    if (auto* cache = active_model_cache(model)) {
+        if (cache->reserved_model_amt_names.has_value()) {
+            return *cache->reserved_model_amt_names;
+        }
+    }
+    std::set<std::string> local_reserved;
+    const auto& reserved = cached_reserved_model_names(model, local_reserved);
+    std::set<std::string> amt_names;
+    for (const auto& item : reserved) {
+        if (item.size() >= 4 && item.compare(item.size() - 4, 4, "_amt") == 0) {
+            amt_names.insert(item);
+        }
+    }
+    if (auto* cache = active_model_cache(model)) {
+        cache->reserved_model_amt_names = std::move(amt_names);
+        return *cache->reserved_model_amt_names;
+    }
+    local_storage = std::move(amt_names);
+    return local_storage;
+}
+
+const std::set<std::string>& cached_parameter_amt_names(
+    const SBMLModel& model, std::set<std::string>& local_storage) {
+    if (auto* cache = active_model_cache(model)) {
+        if (cache->parameter_amt_names.has_value()) {
+            return *cache->parameter_amt_names;
+        }
+    }
+    std::set<std::string> amt_names;
+    for (const auto& [pid, _] : model.parameters) {
+        std::string std = standardize_name(pid);
+        if (std.size() >= 4 && std.compare(std.size() - 4, 4, "_amt") == 0) {
+            amt_names.insert(std::move(std));
+        }
+    }
+    if (auto* cache = active_model_cache(model)) {
+        cache->parameter_amt_names = std::move(amt_names);
+        return *cache->parameter_amt_names;
+    }
+    local_storage = std::move(amt_names);
+    return local_storage;
 }
 
 std::string _synthetic_amount_observable_name(
@@ -4564,9 +4649,9 @@ std::pair<std::optional<std::string>, bool> _extract_symbolic_mass_action_rate(
         ? std::string{}
         : ("__compartment_" + standardize_name(rxn_comp_id) + "__");
 
-    std::vector<std::string> param_names;
-    param_names.reserve(model.parameters.size());
-    for (const auto& [k, _] : model.parameters) param_names.push_back(k);
+    std::set<std::string> local_param_amt;
+    const auto& param_amt = cached_parameter_amt_names(model, local_param_amt);
+    std::vector<std::string> param_names(param_amt.begin(), param_amt.end());
     std::vector<std::string> comp_ids = get_compartment_ids(model);
 
     auto amt_collisions = amt_collision_names(
@@ -5408,8 +5493,11 @@ std::string _rate_for_reaction(
     const std::string& classification_math = compartment_stripped_math;
     std::vector<std::string> class_toks_vec = find_plain_identifiers(classification_math);
     std::set<std::string> classification_tokens(class_toks_vec.begin(), class_toks_vec.end());
-    std::set<std::string> reserved_names = _reserved_model_names(model);
-    std::set<std::string> reserved_lower = _reserved_model_names_lower(model, &reserved_names);
+    std::set<std::string> local_reserved_names;
+    const auto& reserved_names = cached_reserved_model_names(model, local_reserved_names);
+    std::set<std::string> local_reserved_lower;
+    const auto& reserved_lower =
+        cached_reserved_model_names_lower(model, local_reserved_lower, &reserved_names);
     std::set<std::string> classification_tokens_lower;
     for (const auto& t : classification_tokens) {
         classification_tokens_lower.insert(ascii_lower(t));
@@ -5539,9 +5627,11 @@ std::string _rate_for_reaction(
         math = compartment_stripped_math;
     }
 
-    std::vector<std::string> param_names;
-    param_names.reserve(model.parameters.size());
-    for (const auto& [k, _] : model.parameters) param_names.push_back(k);
+    std::set<std::string> local_param_amt;
+    const auto& param_amt = cached_parameter_amt_names(model, local_param_amt);
+    std::vector<std::string> param_names(param_amt.begin(), param_amt.end());
+    std::set<std::string> local_reserved_amt;
+    const auto& reserved_amt = cached_reserved_model_amt_names(model, local_reserved_amt);
 
     auto make_ctx = [&]() -> BnglFunctionContext {
         BnglFunctionContext ctx;
@@ -5554,7 +5644,7 @@ std::string _rate_for_reaction(
         ctx.species_with_conc_functions = concentration_names;
         ctx.sbml_to_bngl_id = species_map;
         ctx.rate_rule_variables = rate_rule_variables;
-        ctx.reserved_amt_names = reserved_names;
+        ctx.reserved_amt_names = reserved_amt;
         ctx.protected_names = protected_names;
         return ctx;
     };
@@ -5586,7 +5676,7 @@ std::string _rate_for_reaction(
             prod_structs_ptr,
             assignment_variables,
             rate_rule_variables,
-            reserved_names);
+            reserved_amt);
         if (is_negative_ma) {
             return apply_conversion(converted_full);
         }
