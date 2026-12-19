@@ -123,6 +123,8 @@ public:
         bool dup_sites{false};
         bool has_rel_filter{false};
         bool single_site_relevant{true};
+        bool track_bound{true};
+        std::uint64_t watched_mask{GenericGraphState::kDirtyLifeMask};
         std::vector<std::uint16_t> relevant_sites;
         NodeSpec spec;
 
@@ -194,6 +196,9 @@ public:
         std::uint16_t typeASitesCount{0};
         std::uint16_t typeBSitesCount{0};
 
+        std::uint64_t watched_a_mask{GenericGraphState::kDirtyLifeMask};
+        std::uint64_t watched_b_mask{GenericGraphState::kDirtyLifeMask};
+
         std::vector<SimpleBondHit> hits;
         std::vector<std::uint32_t> pos_by_hb; // indexed by slotA * stride + sA
 
@@ -218,6 +223,133 @@ public:
         }
     };
 
+    // Anchor-keyed flat intrusive match pool for arbitrary k-node connected bond patterns
+    // (including duplicate-site bonds and unmodified reaction-context deduplication).
+    struct ConnectedPatternList {
+        struct PlanStep {
+            std::uint16_t node{0};
+            std::uint16_t parent{0};
+            std::uint16_t parent_site{0};
+            std::uint16_t my_site{0};
+        };
+        struct ExtraBond {
+            std::uint16_t first{0};
+            std::uint16_t first_site{0};
+            std::uint16_t second{0};
+            std::uint16_t second_site{0};
+        };
+
+        PatternIR pattern;
+        std::uint16_t n_nodes{0};
+        std::uint16_t anchor_node{0};
+        TypeId anchor_type{0};
+        std::uint16_t radius{0};
+        bool use_site_maps{false};
+        std::uint16_t total_smap_len{0};
+        bool has_dedup{false};
+        std::vector<std::uint64_t> watched_mask_by_type; // indexed by TypeId (0 = type not involved)
+        std::vector<TypeId> node_types;
+        std::vector<std::uint8_t> node_dup;
+        std::vector<std::uint16_t> site_counts;
+        std::vector<std::uint16_t> smap_offsets;
+        std::vector<NodeSpec> node_specs;
+        std::vector<PlanStep> plan;
+        std::vector<std::vector<ExtraBond>> extra_bonds_at_depth;
+        std::vector<std::uint16_t> dedup_nodes;
+        std::vector<std::pair<std::uint16_t, std::uint16_t>> dedup_sites; // (node, pattern_site)
+        std::uint16_t dedup_key_len{0};
+
+        // Flat intrusive storage keyed by anchor slot (O(1) swap-remove).
+        std::vector<ParticleId> flat_particles; // size = count * n_nodes
+        std::vector<std::uint16_t> flat_site_maps; // size = count * total_smap_len (if use_site_maps)
+        std::vector<std::uint32_t> slot_head;
+        std::vector<std::uint32_t> entry_slot;
+        std::vector<std::uint32_t> entry_prev;
+        std::vector<std::uint32_t> entry_next;
+
+        std::size_t size() const noexcept { return entry_slot.size(); }
+        bool empty() const noexcept { return entry_slot.empty(); }
+
+        void ensureSlotCapacity(std::size_t cap) {
+            if (slot_head.size() < cap) slot_head.resize(cap, kNone);
+        }
+
+        void removeEntryAt(std::uint32_t idx) {
+            const std::uint32_t s_idx = entry_slot[idx];
+            const std::uint32_t p_idx = entry_prev[idx];
+            const std::uint32_t n_idx = entry_next[idx];
+            if (p_idx != kNone) entry_next[p_idx] = n_idx;
+            else slot_head[s_idx] = n_idx;
+            if (n_idx != kNone) entry_prev[n_idx] = p_idx;
+
+            const std::uint32_t last = static_cast<std::uint32_t>(entry_slot.size() - 1);
+            if (idx != last) {
+                std::copy_n(
+                    flat_particles.data() + static_cast<std::size_t>(last) * n_nodes,
+                    n_nodes,
+                    flat_particles.data() + static_cast<std::size_t>(idx) * n_nodes);
+                if (use_site_maps) {
+                    std::copy_n(
+                        flat_site_maps.data() + static_cast<std::size_t>(last) * total_smap_len,
+                        total_smap_len,
+                        flat_site_maps.data() + static_cast<std::size_t>(idx) * total_smap_len);
+                }
+                const std::uint32_t s_last = entry_slot[last];
+                const std::uint32_t p_last = entry_prev[last];
+                const std::uint32_t n_last = entry_next[last];
+                entry_slot[idx] = s_last;
+                entry_prev[idx] = p_last;
+                entry_next[idx] = n_last;
+                if (p_last != kNone) entry_next[p_last] = idx;
+                else slot_head[s_last] = idx;
+                if (n_last != kNone) entry_prev[n_last] = idx;
+            }
+            entry_slot.pop_back();
+            entry_prev.pop_back();
+            entry_next.pop_back();
+            flat_particles.resize(entry_slot.size() * n_nodes);
+            if (use_site_maps) flat_site_maps.resize(entry_slot.size() * total_smap_len);
+        }
+
+        void removeAllForSlot(std::uint32_t slot) {
+            if (slot >= slot_head.size()) return;
+            while (slot_head[slot] != kNone) {
+                removeEntryAt(slot_head[slot]);
+            }
+        }
+
+        void addMatch(std::uint32_t anchorSlot, const ParticleId* parts, const std::uint16_t* smaps) {
+            ensureSlotCapacity(static_cast<std::size_t>(anchorSlot) + 1);
+            const std::uint32_t idx = static_cast<std::uint32_t>(entry_slot.size());
+            const std::uint32_t oldHead = slot_head[anchorSlot];
+            entry_slot.push_back(anchorSlot);
+            entry_prev.push_back(kNone);
+            entry_next.push_back(oldHead);
+            if (oldHead != kNone) entry_prev[oldHead] = idx;
+            slot_head[anchorSlot] = idx;
+            flat_particles.insert(flat_particles.end(), parts, parts + n_nodes);
+            if (use_site_maps) {
+                flat_site_maps.insert(flat_site_maps.end(), smaps, smaps + total_smap_len);
+            }
+        }
+
+        Embedding buildEmbeddingAt(std::size_t pick) const {
+            const ParticleId* pPtr = flat_particles.data() + pick * n_nodes;
+            std::vector<ParticleId> parts(pPtr, pPtr + n_nodes);
+            std::vector<TypeId> types = node_types;
+            if (use_site_maps) {
+                const std::uint16_t* sPtr = flat_site_maps.data() + pick * total_smap_len;
+                std::vector<std::vector<std::uint16_t>> smaps(n_nodes);
+                for (std::uint16_t u = 0; u < n_nodes; ++u) {
+                    const std::uint16_t* uPtr = sPtr + smap_offsets[u];
+                    smaps[u].assign(uPtr, uPtr + site_counts[u]);
+                }
+                return Embedding(std::move(parts), std::move(types), std::move(smaps));
+            }
+            return Embedding(std::move(parts), std::move(types));
+        }
+    };
+
     explicit IncrementalRuleIndex(const ModelIR& model) : model_(&model) {
         TypeId max_id = 0;
         for (const auto& mt : model.molecule_types) max_id = std::max(max_id, mt.id);
@@ -225,10 +357,18 @@ public:
         types_by_id_.assign(nTypes, nullptr);
         type_has_dup_.assign(nTypes, 0);
         single_by_type_.resize(nTypes);
+        single_by_type_site_.resize(nTypes);
         bond_a_by_type_.resize(nTypes);
+        bond_a_by_type_site_.resize(nTypes);
         bond_b_by_type_.resize(nTypes);
+        bond_b_by_type_site_.resize(nTypes);
+        conn_by_anchor_type_.resize(nTypes);
+        conn_by_involved_type_.resize(nTypes);
         for (const auto& mt : model.molecule_types) {
             types_by_id_[mt.id] = &mt;
+            single_by_type_site_[mt.id].resize(mt.sites.size());
+            bond_a_by_type_site_[mt.id].resize(mt.sites.size());
+            bond_b_by_type_site_[mt.id].resize(mt.sites.size());
             bool dup = false;
             for (std::size_t i = 0; i < mt.sites.size() && !dup; ++i) {
                 for (std::size_t j = i + 1; j < mt.sites.size(); ++j) {
@@ -280,7 +420,29 @@ public:
                 lst.dup_pool.site_map_stride = lst.spec.total_sites;
             }
         }
+        std::uint64_t wmask = GenericGraphState::kDirtyLifeMask | GenericGraphState::kDirtyBoundMask;
+        if (node.compartment.has_value()) wmask |= GenericGraphState::kDirtyCompMask;
+        if (!dup) {
+            for (const auto& c : node.constraints) {
+                wmask |= GenericGraphState::siteDirtyBit(static_cast<std::uint16_t>(c.site));
+            }
+        } else {
+            for (const auto ps : lst.spec.mentioned) {
+                for (const auto cs : lst.spec.same_name_sites[ps]) {
+                    wmask |= GenericGraphState::siteDirtyBit(cs);
+                }
+            }
+        }
+        lst.watched_mask = wmask;
         single_by_type_[node.molecule_type].push_back(id);
+        {
+            auto& bySite = single_by_type_site_[node.molecule_type];
+            for (std::size_t s = 0; s < bySite.size() && s < 59; ++s) {
+                if ((wmask & GenericGraphState::siteDirtyBit(static_cast<std::uint16_t>(s))) != 0) {
+                    bySite[s].push_back(id);
+                }
+            }
+        }
         return id;
     }
 
@@ -351,9 +513,264 @@ public:
         }
         for (const auto s : bl.bSites) bl.bSiteMask[s] = 1;
 
+        std::uint64_t wA = GenericGraphState::kDirtyLifeMask;
+        if (bl.hasCompA) wA |= GenericGraphState::kDirtyCompMask;
+        for (const auto s : bl.aSites) wA |= GenericGraphState::siteDirtyBit(s);
+        if (!dup0) {
+            for (const auto& c : bl.nodeA.constraints) {
+                wA |= GenericGraphState::siteDirtyBit(static_cast<std::uint16_t>(c.site));
+            }
+        }
+        bl.watched_a_mask = wA;
+
+        std::uint64_t wB = GenericGraphState::kDirtyLifeMask;
+        if (bl.hasCompB) wB |= GenericGraphState::kDirtyCompMask;
+        for (const auto s : bl.bSites) wB |= GenericGraphState::siteDirtyBit(s);
+        if (!dup1) {
+            for (const auto& c : bl.nodeB.constraints) {
+                wB |= GenericGraphState::siteDirtyBit(static_cast<std::uint16_t>(c.site));
+            }
+        }
+        bl.watched_b_mask = wB;
+
         bond_a_by_type_[t0].push_back(id);
         bond_b_by_type_[t1].push_back(id);
+        {
+            auto& bySiteA = bond_a_by_type_site_[t0];
+            for (std::size_t s = 0; s < bySiteA.size() && s < 59; ++s) {
+                if ((wA & GenericGraphState::siteDirtyBit(static_cast<std::uint16_t>(s))) != 0) {
+                    bySiteA[s].push_back(id);
+                }
+            }
+            auto& bySiteB = bond_b_by_type_site_[t1];
+            for (std::size_t s = 0; s < bySiteB.size() && s < 59; ++s) {
+                if ((wB & GenericGraphState::siteDirtyBit(static_cast<std::uint16_t>(s))) != 0) {
+                    bySiteB[s].push_back(id);
+                }
+            }
+        }
         return id;
+    }
+
+    // Register a general k-node connected bond pattern (k >= 2) with optional
+    // relevant-node / relevant-site deduplication. Returns list ID or kNone.
+    std::uint32_t registerConnectedPattern(
+        const PatternIR& pattern,
+        const std::vector<bool>* relNodes,
+        const std::vector<std::vector<std::uint16_t>>* relSites) {
+        const std::size_t n = pattern.nodes.size();
+        if (n < 2 || n > 16 || pattern.bonds.empty() ||
+            !pattern.aliases.empty() || !pattern.connected_to.empty() ||
+            !pattern.species_compartments.empty() || !pattern.interchangeable.empty()) {
+            return kNone;
+        }
+        for (const auto& mc : pattern.molecularity) {
+            if (mc.kind != MolecularityKind::SameComplex) return kNone;
+        }
+        for (std::size_t u = 0; u < n; ++u) {
+            const TypeId tid = pattern.nodes[u].molecule_type;
+            if (tid >= types_by_id_.size() || !types_by_id_[tid]) return kNone;
+        }
+
+        // Build adjacency list and verify single connected component.
+        struct AdjEdge { std::uint16_t nb; std::uint16_t my_site; std::uint16_t nb_site; };
+        std::vector<std::vector<AdjEdge>> adj(n);
+        for (const auto& b : pattern.bonds) {
+            if (b.first >= n || b.second >= n) return kNone;
+            if (b.first != b.second) {
+                adj[b.first].push_back({static_cast<std::uint16_t>(b.second),
+                                        static_cast<std::uint16_t>(b.first_site),
+                                        static_cast<std::uint16_t>(b.second_site)});
+                adj[b.second].push_back({static_cast<std::uint16_t>(b.first),
+                                         static_cast<std::uint16_t>(b.second_site),
+                                         static_cast<std::uint16_t>(b.first_site)});
+            }
+        }
+        // Check connectivity from node 0 and compute eccentricities for eligible anchors.
+        auto computeEccentricity = [&](std::size_t root) -> int {
+            std::array<int, 16> dist{};
+            dist.fill(-1);
+            std::array<std::size_t, 16> q{};
+            std::size_t qh = 0, qt = 0;
+            dist[root] = 0;
+            q[qt++] = root;
+            int maxD = 0;
+            while (qh < qt) {
+                const std::size_t cur = q[qh++];
+                for (const auto& e : adj[cur]) {
+                    if (dist[e.nb] < 0) {
+                        dist[e.nb] = dist[cur] + 1;
+                        if (dist[e.nb] > maxD) maxD = dist[e.nb];
+                        q[qt++] = e.nb;
+                    }
+                }
+            }
+            return (qt == n) ? maxD : -1;
+        };
+        if (computeEccentricity(0) < 0) return kNone; // Disconnected
+
+        // Choose anchor among relevant nodes (when deduplicating) to guarantee
+        // deduplication keys never collide across different anchor slots.
+        std::size_t bestAnchor = n;
+        int bestEcc = 999;
+        std::size_t bestConstraints = 0;
+        for (std::size_t u = 0; u < n; ++u) {
+            if (relNodes != nullptr && u < relNodes->size() && !(*relNodes)[u]) continue;
+            const int ecc = computeEccentricity(u);
+            if (ecc < 0) continue;
+            const std::size_t csz = pattern.nodes[u].constraints.size();
+            if (bestAnchor == n || ecc < bestEcc || (ecc == bestEcc && csz > bestConstraints)) {
+                bestAnchor = u;
+                bestEcc = ecc;
+                bestConstraints = csz;
+            }
+        }
+        if (bestAnchor == n) return kNone;
+
+        const std::uint32_t id = static_cast<std::uint32_t>(connected_lists_.size());
+        connected_lists_.emplace_back();
+        auto& cl = connected_lists_.back();
+        cl.pattern = pattern;
+        cl.n_nodes = static_cast<std::uint16_t>(n);
+        cl.anchor_node = static_cast<std::uint16_t>(bestAnchor);
+        cl.anchor_type = pattern.nodes[bestAnchor].molecule_type;
+        cl.radius = static_cast<std::uint16_t>(bestEcc);
+        cl.node_types.resize(n);
+        cl.node_dup.resize(n, 0);
+        cl.site_counts.resize(n, 0);
+        cl.smap_offsets.resize(n, 0);
+        cl.node_specs.resize(n);
+        std::uint16_t totalSmap = 0;
+        for (std::size_t u = 0; u < n; ++u) {
+            const TypeId tid = pattern.nodes[u].molecule_type;
+            const auto& mt = *types_by_id_[tid];
+            cl.node_types[u] = tid;
+            cl.site_counts[u] = static_cast<std::uint16_t>(mt.sites.size());
+            cl.smap_offsets[u] = totalSmap;
+            totalSmap += cl.site_counts[u];
+            if (type_has_dup_[tid]) {
+                cl.node_dup[u] = 1;
+                cl.use_site_maps = true;
+                cl.node_specs[u] = buildNodeSpec(pattern, u, mt);
+            }
+        }
+        cl.total_smap_len = totalSmap;
+
+        // Build BFS spanning tree from bestAnchor.
+        std::array<std::uint8_t, 16> inPlan{};
+        std::array<std::uint16_t, 16> depthOf{};
+        std::array<std::size_t, 16> q{};
+        std::size_t qh = 0, qt = 0;
+        inPlan[bestAnchor] = 1;
+        depthOf[bestAnchor] = 0;
+        q[qt++] = bestAnchor;
+        cl.plan.push_back({static_cast<std::uint16_t>(bestAnchor), 0, 0, 0});
+        while (qh < qt) {
+            const std::size_t cur = q[qh++];
+            for (const auto& e : adj[cur]) {
+                if (inPlan[e.nb]) continue;
+                inPlan[e.nb] = 1;
+                depthOf[e.nb] = static_cast<std::uint16_t>(cl.plan.size());
+                cl.plan.push_back({e.nb, static_cast<std::uint16_t>(cur), e.my_site, e.nb_site});
+                q[qt++] = e.nb;
+            }
+        }
+
+        // Record non-tree / cycle-closing / self bonds to verify at the deeper endpoint.
+        cl.extra_bonds_at_depth.resize(n);
+        for (const auto& b : pattern.bonds) {
+            const std::uint16_t d1 = depthOf[b.first];
+            const std::uint16_t d2 = depthOf[b.second];
+            const std::uint16_t deeper = std::max(d1, d2);
+            bool isTreeEdge = false;
+            if (deeper > 0 && b.first != b.second) {
+                const auto& st = cl.plan[deeper];
+                if ((st.node == b.first && st.parent == b.second &&
+                     st.my_site == b.first_site && st.parent_site == b.second_site) ||
+                    (st.node == b.second && st.parent == b.first &&
+                     st.my_site == b.second_site && st.parent_site == b.first_site)) {
+                    isTreeEdge = true;
+                }
+            }
+            if (!isTreeEdge) {
+                cl.extra_bonds_at_depth[deeper].push_back({
+                    static_cast<std::uint16_t>(b.first),
+                    static_cast<std::uint16_t>(b.first_site),
+                    static_cast<std::uint16_t>(b.second),
+                    static_cast<std::uint16_t>(b.second_site)});
+            }
+        }
+
+        // Configure local per-anchor relevant-node / relevant-site deduplication.
+        if (relNodes != nullptr) {
+            bool hasContextNode = false;
+            for (std::size_t u = 0; u < n; ++u) {
+                if (u < relNodes->size() && !(*relNodes)[u]) {
+                    hasContextNode = true;
+                } else {
+                    cl.dedup_nodes.push_back(static_cast<std::uint16_t>(u));
+                }
+            }
+            if (hasContextNode || cl.use_site_maps) {
+                cl.has_dedup = true;
+                if (cl.use_site_maps && relSites != nullptr) {
+                    for (const std::uint16_t u : cl.dedup_nodes) {
+                        if (u < relSites->size()) {
+                            for (const std::uint16_t rs : (*relSites)[u]) {
+                                if (rs < cl.site_counts[u]) {
+                                    cl.dedup_sites.emplace_back(u, rs);
+                                }
+                            }
+                        }
+                    }
+                }
+                cl.dedup_key_len = static_cast<std::uint16_t>(
+                    cl.dedup_nodes.size() + cl.dedup_sites.size());
+            }
+        }
+
+        conn_by_anchor_type_[cl.anchor_type].push_back(id);
+        if (cl.radius > max_connected_radius_) max_connected_radius_ = cl.radius;
+
+        // Precompute exact per-type dirty bitmasks watched by this connected pattern so
+        // sync() skips BFS expansion and anchor re-sync for unrelated site mutations.
+        cl.watched_mask_by_type.assign(types_by_id_.size(), 0ULL);
+        for (std::size_t u = 0; u < n; ++u) {
+            const TypeId tid = cl.node_types[u];
+            std::uint64_t m = GenericGraphState::kDirtyLifeMask;
+            const auto& nd = pattern.nodes[u];
+            if (nd.compartment.has_value()) m |= GenericGraphState::kDirtyCompMask;
+            if (cl.node_dup[u]) {
+                for (const auto ps : cl.node_specs[u].mentioned) {
+                    for (const auto cs : cl.node_specs[u].same_name_sites[ps]) {
+                        m |= GenericGraphState::siteDirtyBit(cs);
+                    }
+                }
+            } else {
+                for (const auto& c : nd.constraints) {
+                    m |= GenericGraphState::siteDirtyBit(static_cast<std::uint16_t>(c.site));
+                }
+                for (const auto& b : pattern.bonds) {
+                    if (b.first == u) m |= GenericGraphState::siteDirtyBit(static_cast<std::uint16_t>(b.first_site));
+                    if (b.second == u) m |= GenericGraphState::siteDirtyBit(static_cast<std::uint16_t>(b.second_site));
+                }
+            }
+            cl.watched_mask_by_type[tid] |= m;
+        }
+        for (TypeId tid = 0; tid < cl.watched_mask_by_type.size(); ++tid) {
+            if (cl.watched_mask_by_type[tid] != 0ULL) {
+                conn_by_involved_type_[tid].push_back(id);
+            }
+        }
+        return id;
+    }
+
+    void setTrackBound(std::uint32_t listId, bool enable) {
+        if (listId >= single_lists_.size()) return;
+        auto& lst = single_lists_[listId];
+        lst.track_bound = enable;
+        if (enable) lst.watched_mask |= GenericGraphState::kDirtyBoundMask;
+        else lst.watched_mask &= ~GenericGraphState::kDirtyBoundMask;
     }
 
     // Build initial index from full state and activate dirty-slot tracking on state.
@@ -361,20 +778,42 @@ public:
         stride_ = state.stride();
         const std::size_t cap = state.capacity();
         slot_type_.assign(cap, kNoType);
-        for (std::uint32_t slot = 0; slot < static_cast<std::uint32_t>(cap); ++slot) {
-            if (!state.slotAlive(slot)) continue;
-            const TypeId t = state.typeAtSlot(slot);
-            slot_type_[slot] = t;
-            if (t < single_by_type_.size()) {
-                for (const auto listId : single_by_type_[t]) {
-                    syncSingleSlot(single_lists_[listId], slot, state, true);
-                }
+        single_dirty_stamp_.assign(single_lists_.size(), 0);
+        bond_dirty_stamp_.assign(bond_lists_.size(), 0);
+        conn_dirty_stamp_.assign(connected_lists_.size(), 0);
+        single_bound_by_type_.assign(types_by_id_.size(), {});
+        for (std::uint32_t lid = 0; lid < single_lists_.size(); ++lid) {
+            if (single_lists_[lid].track_bound) {
+                single_bound_by_type_[single_lists_[lid].node.molecule_type].push_back(lid);
             }
-            if (t < bond_a_by_type_.size() && state.anySiteBoundAtSlot(slot)) {
-                for (const auto blId : bond_a_by_type_[t]) {
-                    auto& bl = bond_lists_[blId];
-                    for (const auto sA : bl.aSites) {
-                        syncHalfBond(bl, slot, sA, state);
+        }
+        for (TypeId t = 0; t < static_cast<TypeId>(types_by_id_.size()); ++t) {
+            if (!types_by_id_[t]) continue;
+            const auto& slots = state.liveSlotsOfType(t);
+            if (slots.empty()) continue;
+            const bool hasSingle = (t < single_by_type_.size() && !single_by_type_[t].empty());
+            const bool hasBondA = (t < bond_a_by_type_.size() && !bond_a_by_type_[t].empty());
+            const bool hasConn = (t < conn_by_anchor_type_.size() && !conn_by_anchor_type_[t].empty());
+            for (const std::uint32_t slot : slots) {
+                slot_type_[slot] = t;
+                if (hasSingle) {
+                    for (const auto listId : single_by_type_[t]) {
+                        syncSingleSlot(single_lists_[listId], slot, state, true);
+                    }
+                }
+                if ((hasBondA || hasConn) && state.anySiteBoundAtSlot(slot)) {
+                    if (hasBondA) {
+                        for (const auto blId : bond_a_by_type_[t]) {
+                            auto& bl = bond_lists_[blId];
+                            for (const auto sA : bl.aSites) {
+                                syncHalfBond(bl, slot, sA, state);
+                            }
+                        }
+                    }
+                    if (hasConn) {
+                        for (const auto clId : conn_by_anchor_type_[t]) {
+                            syncConnectedAnchor(connected_lists_[clId], slot, state);
+                        }
                     }
                 }
             }
@@ -389,23 +828,98 @@ public:
         const auto& dirty = state.dirtySlots();
         if (dirty.empty()) return;
 
+        if (++sync_epoch_ == 0) {
+            std::fill(single_dirty_stamp_.begin(), single_dirty_stamp_.end(), 0);
+            std::fill(bond_dirty_stamp_.begin(), bond_dirty_stamp_.end(), 0);
+            std::fill(conn_dirty_stamp_.begin(), conn_dirty_stamp_.end(), 0);
+            sync_epoch_ = 1;
+        }
+        dirty_single_lists_.clear();
+        dirty_bond_lists_.clear();
+        dirty_conn_lists_.clear();
+
         const std::size_t cap = state.capacity();
         if (slot_type_.size() < cap) slot_type_.resize(cap, kNoType);
+
+        const bool hasConnected = !connected_lists_.empty();
+        std::uint64_t affectedConnMask = 0ULL;
+        bool affectedConnOverflow = false;
+        std::uint16_t neededConnRadius = 0;
+        if (hasConnected) {
+            if (conn_bfs_stamp_.size() < cap) conn_bfs_stamp_.resize(cap, 0);
+            if (++conn_bfs_epoch_ == 0) {
+                std::fill(conn_bfs_stamp_.begin(), conn_bfs_stamp_.end(), 0);
+                conn_bfs_epoch_ = 1;
+            }
+            conn_bfs_queue_.clear();
+        }
 
         for (const std::uint32_t slot : dirty) {
             const TypeId oldType = slot_type_[slot];
             const bool alive = state.slotAlive(slot);
             const TypeId newType = alive ? state.typeAtSlot(slot) : kNoType;
+            const std::uint64_t dmask = state.dirtyMaskAtSlot(slot);
 
             // 1. Update SingleNodeLists.
             if (oldType != kNoType && oldType != newType && oldType < single_by_type_.size()) {
                 for (const auto listId : single_by_type_[oldType]) {
-                    removeSingleSlot(single_lists_[listId], slot);
+                    auto& lst = single_lists_[listId];
+                    const std::size_t prevSz = lst.size();
+                    const std::size_t prevB = lst.boundParticles().size();
+                    removeSingleSlot(lst, slot);
+                    if (lst.size() != prevSz || lst.boundParticles().size() != prevB) {
+                        markSingleListDirty(listId);
+                    }
                 }
             }
+            const bool typeChanged = (oldType != newType);
+            const bool siteOnlyMask = !typeChanged &&
+                ((dmask & (GenericGraphState::kDirtyLifeMask | GenericGraphState::kDirtyCompMask |
+                           (1ULL << 59))) == 0);
             if (newType != kNoType && newType < single_by_type_.size()) {
-                for (const auto listId : single_by_type_[newType]) {
-                    syncSingleSlot(single_lists_[listId], slot, state, true);
+                if (siteOnlyMask) {
+                    const auto& bySite = single_by_type_site_[newType];
+                    const std::uint64_t siteBits = dmask & ((1ULL << 59) - 1ULL);
+                    std::uint64_t bits = siteBits;
+                    while (bits != 0) {
+                        const unsigned s = static_cast<unsigned>(__builtin_ctzll(bits));
+                        bits &= bits - 1;
+                        if (s >= bySite.size()) continue;
+                        for (const auto listId : bySite[s]) {
+                            auto& lst = single_lists_[listId];
+                            const std::size_t prevSz = lst.size();
+                            const std::size_t prevB = lst.boundParticles().size();
+                            syncSingleSlot(lst, slot, state, true);
+                            if (lst.size() != prevSz || lst.boundParticles().size() != prevB) {
+                                markSingleListDirty(listId);
+                            }
+                        }
+                    }
+                    if ((dmask & GenericGraphState::kDirtyBoundMask) != 0 &&
+                        newType < single_bound_by_type_.size()) {
+                        for (const auto listId : single_bound_by_type_[newType]) {
+                            auto& lst = single_lists_[listId];
+                            if ((siteBits & lst.watched_mask) != 0) continue;
+                            const std::size_t prevSz = lst.size();
+                            const std::size_t prevB = lst.boundParticles().size();
+                            syncSingleSlot(lst, slot, state, true);
+                            if (lst.size() != prevSz || lst.boundParticles().size() != prevB) {
+                                markSingleListDirty(listId);
+                            }
+                        }
+                    }
+                } else {
+                    for (const auto listId : single_by_type_[newType]) {
+                        auto& lst = single_lists_[listId];
+                        if (typeChanged || (dmask & lst.watched_mask) != 0) {
+                            const std::size_t prevSz = lst.size();
+                            const std::size_t prevB = lst.boundParticles().size();
+                            syncSingleSlot(lst, slot, state, true);
+                            if (lst.size() != prevSz || lst.boundParticles().size() != prevB) {
+                                markSingleListDirty(listId);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -413,24 +927,48 @@ public:
             if (oldType != kNoType && oldType != newType && oldType < bond_a_by_type_.size()) {
                 for (const auto blId : bond_a_by_type_[oldType]) {
                     auto& bl = bond_lists_[blId];
+                    const std::size_t prevSz = bl.size();
                     for (const auto sA : bl.aSites) {
                         removeHalfBond(bl, slot, sA);
                     }
+                    if (bl.size() != prevSz) markBondListDirty(blId);
                 }
             }
             if (newType != kNoType) {
+                const bool bondSiteOnly = !typeChanged &&
+                    ((dmask & (GenericGraphState::kDirtyLifeMask | GenericGraphState::kDirtyCompMask |
+                               (1ULL << 59))) == 0);
                 if (newType < bond_a_by_type_.size()) {
-                    for (const auto blId : bond_a_by_type_[newType]) {
-                        auto& bl = bond_lists_[blId];
-                        for (const auto sA : bl.aSites) {
-                            syncHalfBond(bl, slot, sA, state);
+                    if (bondSiteOnly) {
+                        const auto& bySiteA = bond_a_by_type_site_[newType];
+                        std::uint64_t bits = dmask & ((1ULL << 59) - 1ULL);
+                        while (bits != 0) {
+                            const unsigned s = static_cast<unsigned>(__builtin_ctzll(bits));
+                            bits &= bits - 1;
+                            if (s >= bySiteA.size()) continue;
+                            for (const auto blId : bySiteA[s]) {
+                                auto& bl = bond_lists_[blId];
+                                const std::size_t prevSz = bl.size();
+                                for (const auto sA : bl.aSites) syncHalfBond(bl, slot, sA, state);
+                                if (bl.size() != prevSz) markBondListDirty(blId);
+                            }
+                        }
+                    } else {
+                        for (const auto blId : bond_a_by_type_[newType]) {
+                            auto& bl = bond_lists_[blId];
+                            if (typeChanged || (dmask & bl.watched_a_mask) != 0) {
+                                const std::size_t prevSz = bl.size();
+                                for (const auto sA : bl.aSites) syncHalfBond(bl, slot, sA, state);
+                                if (bl.size() != prevSz) markBondListDirty(blId);
+                            }
                         }
                     }
                 }
                 if (state.anySiteBoundAtSlot(slot) && newType < bond_b_by_type_.size()) {
                     const std::size_t baseB = state.slotBase(slot);
-                    for (const auto blId : bond_b_by_type_[newType]) {
+                    auto syncBondB = [&](std::uint32_t blId) {
                         auto& bl = bond_lists_[blId];
+                        const std::size_t prevSz = bl.size();
                         for (const auto sB : bl.bSites) {
                             const auto bi = state.bondAtOffset(baseB + sB);
                             if (!bi.particle.valid() || bi.particle.index == slot) continue;
@@ -441,18 +979,115 @@ public:
                                 syncHalfBond(bl, slotA, bi.site, state);
                             }
                         }
+                        if (bl.size() != prevSz) markBondListDirty(blId);
+                    };
+                    if (bondSiteOnly) {
+                        const auto& bySiteB = bond_b_by_type_site_[newType];
+                        std::uint64_t bits = dmask & ((1ULL << 59) - 1ULL);
+                        while (bits != 0) {
+                            const unsigned s = static_cast<unsigned>(__builtin_ctzll(bits));
+                            bits &= bits - 1;
+                            if (s >= bySiteB.size()) continue;
+                            for (const auto blId : bySiteB[s]) syncBondB(blId);
+                        }
+                    } else {
+                        for (const auto blId : bond_b_by_type_[newType]) {
+                            auto& bl = bond_lists_[blId];
+                            if (typeChanged || (dmask & bl.watched_b_mask) != 0) syncBondB(blId);
+                        }
                     }
                 }
             }
+
+            // 3. Seed bounded BFS for ConnectedPatternLists only if dirty slot matches an involved type/site.
+            if (hasConnected) {
+                bool slotAffectsAnyConn = false;
+                auto markConnAffected = [&](std::uint32_t clId) {
+                    slotAffectsAnyConn = true;
+                    const auto r = connected_lists_[clId].radius;
+                    if (r > neededConnRadius) neededConnRadius = r;
+                    if (clId < 64) affectedConnMask |= (1ULL << clId);
+                    else affectedConnOverflow = true;
+                };
+                if (oldType != kNoType && oldType != newType) {
+                    if (oldType < conn_by_anchor_type_.size()) {
+                        for (const auto clId : conn_by_anchor_type_[oldType]) {
+                            auto& cl = connected_lists_[clId];
+                            const std::size_t prevSz = cl.size();
+                            cl.removeAllForSlot(slot);
+                            if (cl.size() != prevSz) markConnListDirty(clId);
+                        }
+                    }
+                    if (oldType < conn_by_involved_type_.size()) {
+                        for (const auto clId : conn_by_involved_type_[oldType]) markConnAffected(clId);
+                    }
+                }
+                if (newType != kNoType && newType < conn_by_involved_type_.size()) {
+                    for (const auto clId : conn_by_involved_type_[newType]) {
+                        const auto& cl = connected_lists_[clId];
+                        if (typeChanged || (dmask & cl.watched_mask_by_type[newType]) != 0ULL) {
+                            markConnAffected(clId);
+                        }
+                    }
+                }
+                if (alive && slotAffectsAnyConn && conn_bfs_stamp_[slot] != conn_bfs_epoch_) {
+                    conn_bfs_stamp_[slot] = conn_bfs_epoch_;
+                    conn_bfs_queue_.push_back({slot, 0});
+                }
+            }
             slot_type_[slot] = newType;
+        }
+
+        // Expand shared radius-bounded neighborhood around affected dirty slots and sync affected anchors.
+        if (hasConnected && !conn_bfs_queue_.empty()) {
+            const std::uint32_t ep = conn_bfs_epoch_;
+            for (std::size_t head = 0; head < conn_bfs_queue_.size(); ++head) {
+                const auto [cur, dist] = conn_bfs_queue_[head];
+                if (dist >= neededConnRadius) continue;
+                if (!state.anySiteBoundAtSlot(cur)) continue;
+                const TypeId ct = state.typeAtSlot(cur);
+                const auto* mt = (ct < types_by_id_.size()) ? types_by_id_[ct] : nullptr;
+                if (!mt) continue;
+                const std::uint16_t nSites = static_cast<std::uint16_t>(mt->sites.size());
+                const std::size_t base = state.slotBase(cur);
+                for (std::uint16_t s = 0; s < nSites; ++s) {
+                    const auto bi = state.bondAtOffset(base + s);
+                    if (!bi.particle.valid() || !state.alive(bi.particle)) continue;
+                    const std::uint32_t nb = bi.particle.index;
+                    if (conn_bfs_stamp_[nb] != ep) {
+                        conn_bfs_stamp_[nb] = ep;
+                        conn_bfs_queue_.push_back({nb, static_cast<std::uint16_t>(dist + 1)});
+                    }
+                }
+            }
+            for (const auto& [slot, dist] : conn_bfs_queue_) {
+                const TypeId t = state.typeAtSlot(slot);
+                if (t >= conn_by_anchor_type_.size()) continue;
+                for (const auto clId : conn_by_anchor_type_[t]) {
+                    if (!affectedConnOverflow && (clId >= 64 || ((affectedConnMask & (1ULL << clId)) == 0ULL))) {
+                        continue;
+                    }
+                    auto& cl = connected_lists_[clId];
+                    if (dist <= cl.radius) {
+                        const std::size_t prevSz = cl.size();
+                        syncConnectedAnchor(cl, slot, state);
+                        if (cl.size() != prevSz) markConnListDirty(clId);
+                    }
+                }
+            }
         }
         state.clearDirtySlots();
     }
 
     const SingleNodeList& singleList(std::uint32_t id) const noexcept { return single_lists_[id]; }
     const SimpleBondList& bondList(std::uint32_t id) const noexcept { return bond_lists_[id]; }
+    const ConnectedPatternList& connectedList(std::uint32_t id) const noexcept { return connected_lists_[id]; }
     std::size_t singleListCount() const noexcept { return single_lists_.size(); }
     std::size_t bondListCount() const noexcept { return bond_lists_.size(); }
+    std::size_t connectedListCount() const noexcept { return connected_lists_.size(); }
+    const std::vector<std::uint32_t>& lastDirtySingleLists() const noexcept { return dirty_single_lists_; }
+    const std::vector<std::uint32_t>& lastDirtyBondLists() const noexcept { return dirty_bond_lists_; }
+    const std::vector<std::uint32_t>& lastDirtyConnectedLists() const noexcept { return dirty_conn_lists_; }
 
 private:
     static bool containsState(const std::vector<std::int32_t>& states, std::int32_t val) noexcept {
@@ -638,6 +1273,23 @@ private:
             onMap(smap, totalSites);
             return;
         }
+        if (spec.mentioned.size() == 2) {
+            const std::uint16_t p0 = spec.mentioned[0];
+            const std::uint16_t p1 = spec.mentioned[1];
+            for (const std::uint16_t c0 : spec.same_name_sites[p0]) {
+                if (!concreteSiteSatisfiesAtOffset(node, spec, p0, c0, base, state)) continue;
+                smap[p0] = c0;
+                used[c0] = 1;
+                for (const std::uint16_t c1 : spec.same_name_sites[p1]) {
+                    if (used[c1]) continue;
+                    if (!concreteSiteSatisfiesAtOffset(node, spec, p1, c1, base, state)) continue;
+                    smap[p1] = c1;
+                    onMap(smap, totalSites);
+                }
+                used[c0] = 0;
+            }
+            return;
+        }
         struct Rec {
             const PatternIR::Node& node;
             const NodeSpec& spec;
@@ -675,15 +1327,17 @@ private:
             return;
         }
         const ParticleId p = state.particleAtSlot(slot);
-        const bool isBound = state.anySiteBoundAtSlot(slot);
+        const bool isBound = lst.track_bound && state.anySiteBoundAtSlot(slot);
         if (!lst.dup_sites) {
             if (nodeMatchesSlotKnownType(lst.node, slot, state)) {
                 upsertFastVec(lst.fast_particles, lst.fast_pos, slot, p);
-                if (isBound) upsertFastVec(lst.fast_bound, lst.fast_bound_pos, slot, p);
-                else removeFastVec(lst.fast_bound, lst.fast_bound_pos, slot);
+                if (lst.track_bound) {
+                    if (isBound) upsertFastVec(lst.fast_bound, lst.fast_bound_pos, slot, p);
+                    else removeFastVec(lst.fast_bound, lst.fast_bound_pos, slot);
+                }
             } else {
                 removeFastVec(lst.fast_particles, lst.fast_pos, slot);
-                removeFastVec(lst.fast_bound, lst.fast_bound_pos, slot);
+                if (lst.track_bound) removeFastVec(lst.fast_bound, lst.fast_bound_pos, slot);
             }
             return;
         }
@@ -814,6 +1468,279 @@ private:
         }
     }
 
+    template <class Callback>
+    void enumerateDupSiteMapsPinned(const PatternIR::Node& node,
+                                    const NodeSpec& spec,
+                                    std::uint32_t slot,
+                                    const GenericGraphState& state,
+                                    bool hasPinned,
+                                    std::uint16_t pinnedPatSite,
+                                    std::uint16_t pinnedConcSite,
+                                    Callback&& onMap) const {
+        if (node.compartment.has_value() && state.compartmentAtSlot(slot) != *node.compartment) {
+            return;
+        }
+        const std::size_t base = state.slotBase(slot);
+        const std::size_t totalSites = spec.total_sites;
+        std::array<std::uint16_t, 16> smapStack{};
+        std::array<std::uint8_t, 16> usedStack{};
+        std::vector<std::uint16_t> smapHeap;
+        std::vector<std::uint8_t> usedHeap;
+        std::uint16_t* smap = smapStack.data();
+        std::uint8_t* used = usedStack.data();
+        if (totalSites > smapStack.size()) {
+            smapHeap.resize(totalSites, 0);
+            usedHeap.resize(totalSites, 0);
+            smap = smapHeap.data();
+            used = usedHeap.data();
+        }
+        for (std::size_t s = 0; s < totalSites; ++s) smap[s] = static_cast<std::uint16_t>(s);
+        if (hasPinned) {
+            if (pinnedPatSite >= totalSites || pinnedConcSite >= totalSites) return;
+            const auto& allowed = spec.same_name_sites[pinnedPatSite];
+            if (std::find(allowed.begin(), allowed.end(), pinnedConcSite) == allowed.end()) return;
+            if (!concreteSiteSatisfiesAtOffset(node, spec, pinnedPatSite, pinnedConcSite, base, state)) return;
+            smap[pinnedPatSite] = pinnedConcSite;
+            used[pinnedConcSite] = 1;
+        }
+        if (spec.mentioned.empty()) {
+            onMap(smap, totalSites);
+            return;
+        }
+        if (spec.mentioned.size() == 1) {
+            const std::uint16_t ps = spec.mentioned[0];
+            if (hasPinned && ps == pinnedPatSite) {
+                onMap(smap, totalSites);
+                return;
+            }
+            for (const std::uint16_t cs : spec.same_name_sites[ps]) {
+                if (used[cs]) continue;
+                if (!concreteSiteSatisfiesAtOffset(node, spec, ps, cs, base, state)) continue;
+                smap[ps] = cs;
+                onMap(smap, totalSites);
+            }
+            return;
+        }
+        if (spec.mentioned.size() == 2) {
+            const std::uint16_t p0 = spec.mentioned[0];
+            const std::uint16_t p1 = spec.mentioned[1];
+            const bool pin0 = hasPinned && pinnedPatSite == p0;
+            const bool pin1 = hasPinned && pinnedPatSite == p1;
+            if (pin0 && pin1) {
+                onMap(smap, totalSites);
+                return;
+            }
+            if (pin0) {
+                for (const std::uint16_t c1 : spec.same_name_sites[p1]) {
+                    if (used[c1]) continue;
+                    if (!concreteSiteSatisfiesAtOffset(node, spec, p1, c1, base, state)) continue;
+                    smap[p1] = c1;
+                    onMap(smap, totalSites);
+                }
+                return;
+            }
+            if (pin1) {
+                for (const std::uint16_t c0 : spec.same_name_sites[p0]) {
+                    if (used[c0]) continue;
+                    if (!concreteSiteSatisfiesAtOffset(node, spec, p0, c0, base, state)) continue;
+                    smap[p0] = c0;
+                    onMap(smap, totalSites);
+                }
+                return;
+            }
+            for (const std::uint16_t c0 : spec.same_name_sites[p0]) {
+                if (used[c0]) continue;
+                if (!concreteSiteSatisfiesAtOffset(node, spec, p0, c0, base, state)) continue;
+                smap[p0] = c0;
+                used[c0] = 1;
+                for (const std::uint16_t c1 : spec.same_name_sites[p1]) {
+                    if (used[c1]) continue;
+                    if (!concreteSiteSatisfiesAtOffset(node, spec, p1, c1, base, state)) continue;
+                    smap[p1] = c1;
+                    onMap(smap, totalSites);
+                }
+                used[c0] = 0;
+            }
+            return;
+        }
+        struct Rec {
+            const PatternIR::Node& node;
+            const NodeSpec& spec;
+            std::size_t base;
+            const GenericGraphState& state;
+            bool hasPinned;
+            std::uint16_t pinnedPat;
+            std::uint16_t* smap;
+            std::uint8_t* used;
+            std::size_t totalSites;
+            Callback& onMap;
+            void run(std::size_t idx) const {
+                if (idx == spec.mentioned.size()) {
+                    onMap(smap, totalSites);
+                    return;
+                }
+                const std::uint16_t ps = spec.mentioned[idx];
+                if (hasPinned && ps == pinnedPat) {
+                    run(idx + 1);
+                    return;
+                }
+                for (const std::uint16_t cs : spec.same_name_sites[ps]) {
+                    if (used[cs]) continue;
+                    if (!concreteSiteSatisfiesAtOffset(node, spec, ps, cs, base, state)) continue;
+                    smap[ps] = cs;
+                    used[cs] = 1;
+                    run(idx + 1);
+                    used[cs] = 0;
+                }
+            }
+        };
+        Rec{node, spec, base, state, hasPinned, pinnedPatSite, smap, used, totalSites, onMap}.run(0);
+    }
+
+    void syncConnectedAnchor(ConnectedPatternList& cl, std::uint32_t anchorSlot,
+                             const GenericGraphState& state) {
+        cl.removeAllForSlot(anchorSlot);
+        if (!state.slotAlive(anchorSlot) ||
+            state.typeAtSlot(anchorSlot) != cl.anchor_type ||
+            !state.anySiteBoundAtSlot(anchorSlot)) {
+            return;
+        }
+        // Early anchor reject before initializing site-map scratch or recursing.
+        const std::uint16_t aNodeIdx = cl.anchor_node;
+        if (!cl.node_dup[aNodeIdx] &&
+            !nodeMatchesSlotKnownType(cl.pattern.nodes[aNodeIdx], anchorSlot, state)) {
+            return;
+        }
+
+        const std::uint16_t n = cl.n_nodes;
+        std::array<ParticleId, 16> assignment{};
+        std::array<std::uint16_t, 64> smapStack{};
+        std::vector<std::uint16_t> smapHeap;
+        std::uint16_t* flatSmap = smapStack.data();
+        if (cl.use_site_maps) {
+            if (cl.total_smap_len > smapStack.size()) {
+                smapHeap.resize(cl.total_smap_len);
+                flatSmap = smapHeap.data();
+            }
+            for (std::uint16_t u = 0; u < n; ++u) {
+                std::uint16_t* dst = flatSmap + cl.smap_offsets[u];
+                for (std::uint16_t s = 0; s < cl.site_counts[u]; ++s) dst[s] = s;
+            }
+        }
+        if (cl.has_dedup) conn_seen_dedup_keys_.clear();
+        std::array<std::uint32_t, 32> keyStack{};
+        std::vector<std::uint32_t> keyHeap;
+        std::uint32_t* keyBuf = keyStack.data();
+        if (cl.has_dedup && cl.dedup_key_len > keyStack.size()) {
+            keyHeap.resize(cl.dedup_key_len);
+            keyBuf = keyHeap.data();
+        }
+
+        auto checkExtraBonds = [&](std::size_t depth) -> bool {
+            for (const auto& eb : cl.extra_bonds_at_depth[depth]) {
+                const std::uint16_t s1 = cl.use_site_maps
+                    ? flatSmap[cl.smap_offsets[eb.first] + eb.first_site]
+                    : eb.first_site;
+                const std::uint16_t s2 = cl.use_site_maps
+                    ? flatSmap[cl.smap_offsets[eb.second] + eb.second_site]
+                    : eb.second_site;
+                const auto bi = state.bondAtSlot(assignment[eb.first].index, s1);
+                if (bi.particle != assignment[eb.second] || bi.site != s2) return false;
+            }
+            return true;
+        };
+
+        auto dfs = [&](auto& self, std::size_t depth) -> void {
+            if (depth == n) {
+                if (cl.has_dedup) {
+                    std::size_t kw = 0;
+                    for (const std::uint16_t u : cl.dedup_nodes) {
+                        keyBuf[kw++] = assignment[u].index;
+                    }
+                    for (const auto& [u, rs] : cl.dedup_sites) {
+                        keyBuf[kw++] = flatSmap[cl.smap_offsets[u] + rs];
+                    }
+                    const std::size_t klen = kw;
+                    for (std::size_t off = 0; off < conn_seen_dedup_keys_.size(); off += klen) {
+                        bool eq = true;
+                        for (std::size_t i = 0; i < klen; ++i) {
+                            if (conn_seen_dedup_keys_[off + i] != keyBuf[i]) { eq = false; break; }
+                        }
+                        if (eq) return;
+                    }
+                    conn_seen_dedup_keys_.insert(conn_seen_dedup_keys_.end(), keyBuf, keyBuf + klen);
+                }
+                cl.addMatch(anchorSlot, assignment.data(), flatSmap);
+                return;
+            }
+
+            const auto& step = cl.plan[depth];
+            const std::uint16_t nodeIdx = step.node;
+            const auto& node = cl.pattern.nodes[nodeIdx];
+
+            ParticleId particle{};
+            bool hasPinned = false;
+            std::uint16_t pinPat = 0;
+            std::uint16_t pinConc = 0;
+            if (depth == 0) {
+                particle = state.particleAtSlot(anchorSlot);
+            } else {
+                const std::uint16_t pSite = cl.use_site_maps
+                    ? flatSmap[cl.smap_offsets[step.parent] + step.parent_site]
+                    : step.parent_site;
+                const auto bi = state.bondAtSlot(assignment[step.parent].index, pSite);
+                if (!bi.particle.valid() || !state.alive(bi.particle)) return;
+                if (state.typeAtSlot(bi.particle.index) != node.molecule_type) return;
+                for (std::size_t prev = 0; prev < depth; ++prev) {
+                    if (assignment[cl.plan[prev].node] == bi.particle) return;
+                }
+                particle = bi.particle;
+                hasPinned = true;
+                pinPat = step.my_site;
+                pinConc = bi.site;
+            }
+
+            if (!cl.node_dup[nodeIdx]) {
+                if (hasPinned && pinPat != pinConc) return;
+                if (!nodeMatchesSlotKnownType(node, particle.index, state)) return;
+                assignment[nodeIdx] = particle;
+                if (checkExtraBonds(depth)) self(self, depth + 1);
+                return;
+            }
+
+            std::uint16_t* dst = flatSmap + cl.smap_offsets[nodeIdx];
+            enumerateDupSiteMapsPinned(
+                node, cl.node_specs[nodeIdx], particle.index, state,
+                hasPinned, pinPat, pinConc,
+                [&](const std::uint16_t* smap, std::size_t smapLen) {
+                    assignment[nodeIdx] = particle;
+                    for (std::size_t si = 0; si < smapLen; ++si) dst[si] = smap[si];
+                    if (checkExtraBonds(depth)) self(self, depth + 1);
+                });
+        };
+
+        dfs(dfs, 0);
+    }
+
+    void markSingleListDirty(std::uint32_t listId) {
+        if (single_dirty_stamp_[listId] != sync_epoch_) {
+            single_dirty_stamp_[listId] = sync_epoch_;
+            dirty_single_lists_.push_back(listId);
+        }
+    }
+    void markBondListDirty(std::uint32_t blId) {
+        if (bond_dirty_stamp_[blId] != sync_epoch_) {
+            bond_dirty_stamp_[blId] = sync_epoch_;
+            dirty_bond_lists_.push_back(blId);
+        }
+    }
+    void markConnListDirty(std::uint32_t clId) {
+        if (conn_dirty_stamp_[clId] != sync_epoch_) {
+            conn_dirty_stamp_[clId] = sync_epoch_;
+            dirty_conn_lists_.push_back(clId);
+        }
+    }
+
     const ModelIR* model_;
     std::uint16_t stride_{1};
     bool initialized_{false};
@@ -823,9 +1750,28 @@ private:
 
     std::vector<SingleNodeList> single_lists_;
     std::vector<SimpleBondList> bond_lists_;
+    std::vector<ConnectedPatternList> connected_lists_;
     std::vector<std::vector<std::uint32_t>> single_by_type_;
+    std::vector<std::vector<std::uint32_t>> single_bound_by_type_;
+    std::vector<std::vector<std::vector<std::uint32_t>>> single_by_type_site_;
     std::vector<std::vector<std::uint32_t>> bond_a_by_type_;
+    std::vector<std::vector<std::vector<std::uint32_t>>> bond_a_by_type_site_;
     std::vector<std::vector<std::uint32_t>> bond_b_by_type_;
+    std::vector<std::vector<std::vector<std::uint32_t>>> bond_b_by_type_site_;
+    std::vector<std::vector<std::uint32_t>> conn_by_anchor_type_;
+    std::vector<std::vector<std::uint32_t>> conn_by_involved_type_;
+    std::vector<std::uint32_t> single_dirty_stamp_;
+    std::vector<std::uint32_t> bond_dirty_stamp_;
+    std::vector<std::uint32_t> conn_dirty_stamp_;
+    std::uint32_t sync_epoch_{0};
+    std::vector<std::uint32_t> dirty_single_lists_;
+    std::vector<std::uint32_t> dirty_bond_lists_;
+    std::vector<std::uint32_t> dirty_conn_lists_;
+    std::uint16_t max_connected_radius_{0};
+    std::vector<std::uint32_t> conn_bfs_stamp_;
+    std::uint32_t conn_bfs_epoch_{0};
+    std::vector<std::pair<std::uint32_t, std::uint16_t>> conn_bfs_queue_;
+    std::vector<std::uint32_t> conn_seen_dedup_keys_;
     mutable std::vector<std::uint16_t> seen_rel_scratch_;
 };
 

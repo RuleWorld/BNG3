@@ -35,6 +35,13 @@ public:
     void setCompartment(ParticleId id, CompartmentId comp);
     std::int32_t siteState(ParticleId id, std::uint16_t site) const;
     void setSiteState(ParticleId id, std::uint16_t site, std::int32_t state);
+    // Fast unchecked mutation helpers for callers holding validated live particles & sites.
+    void setSiteStateUnchecked(ParticleId id, std::uint16_t site, std::int32_t state) {
+        site_states_[static_cast<std::size_t>(id.index) * stride_ + site] = state;
+        markSlotDirty(id.index, siteDirtyBit(site));
+    }
+    void bindUnchecked(ParticleId a, std::uint16_t sa, ParticleId b, std::uint16_t sb);
+    void unbindUnchecked(ParticleId a, std::uint16_t sa);
     bool bound(ParticleId id, std::uint16_t site) const;
     SiteBond bond(ParticleId id, std::uint16_t site) const;
     void bind(ParticleId a, std::uint16_t sa, ParticleId b, std::uint16_t sb);
@@ -77,13 +84,12 @@ public:
     std::uint16_t boundSiteCountAtSlot(std::uint32_t slot) const noexcept {
         return bound_site_counts_[slot];
     }
+    void ensureComplexTrackingReady() const {
+        if (!complex_tracking_) ensureComplexTracking();
+    }
     std::uint32_t complexIdAtSlot(std::uint32_t slot) const {
-        if (bound_site_counts_[slot] == 0) return slot;
-        if (slot < complex_id_version_.size() &&
-            complex_id_version_[slot] == topology_version_) {
-            return complex_id_cache_[slot];
-        }
-        return complexId(particleAtSlot(slot));
+        if (__builtin_expect(!complex_tracking_, 0)) ensureComplexTracking();
+        return complex_id_[slot];
     }
     bool anySiteBound(ParticleId id) const noexcept {
         return alive(id) && bound_site_counts_[id.index] != 0;
@@ -109,13 +115,26 @@ public:
     std::uint16_t stride() const noexcept { return stride_; }
     const ModelIR& model() const noexcept { return *model_; }
 
-    // Opt-in dirty-slot tracking for O(1) incremental rule/observable index updates.
+    // Opt-in dirty-slot tracking with per-slot 64-bit mutation bitmasks for O(1)
+    // fine-grained incremental rule/observable index updates.
+    static constexpr std::uint64_t kDirtyBoundMask = 1ULL << 60;
+    static constexpr std::uint64_t kDirtyCompMask = 1ULL << 61;
+    static constexpr std::uint64_t kDirtyLifeMask = 1ULL << 62;
+    static constexpr std::uint64_t kDirtyAllMask = ~0ULL;
+
+    static constexpr std::uint64_t siteDirtyBit(std::uint16_t site) noexcept {
+        return (site < 60) ? (1ULL << site) : (1ULL << 59);
+    }
+
     void enableDirtyTracking(bool enable = true) {
         dirty_tracking_ = enable;
         clearDirtySlots();
     }
     bool dirtyTrackingEnabled() const noexcept { return dirty_tracking_; }
     const std::vector<std::uint32_t>& dirtySlots() const noexcept { return dirty_slots_; }
+    std::uint64_t dirtyMaskAtSlot(std::uint32_t slot) const noexcept {
+        return (slot < dirty_mask_.size()) ? dirty_mask_[slot] : kDirtyAllMask;
+    }
     void clearDirtySlots() noexcept {
         dirty_slots_.clear();
         if (++dirty_epoch_ == 0) {
@@ -125,12 +144,18 @@ public:
     }
 
 private:
-    void markSlotDirty(std::uint32_t slot) {
+    void markSlotDirty(std::uint32_t slot, std::uint64_t mask = kDirtyAllMask) {
         if (!dirty_tracking_) return;
-        if (slot >= dirty_stamp_.size()) dirty_stamp_.resize(static_cast<std::size_t>(slot) + 1, 0);
+        if (slot >= dirty_stamp_.size()) {
+            dirty_stamp_.resize(static_cast<std::size_t>(slot) + 1, 0);
+            dirty_mask_.resize(static_cast<std::size_t>(slot) + 1, 0);
+        }
         if (dirty_stamp_[slot] != dirty_epoch_) {
             dirty_stamp_[slot] = dirty_epoch_;
+            dirty_mask_[slot] = mask;
             dirty_slots_.push_back(slot);
+        } else {
+            dirty_mask_[slot] |= mask;
         }
     }
     std::size_t offset(ParticleId id, std::uint16_t site) const;
@@ -138,6 +163,13 @@ private:
     void requireSite(ParticleId id, std::uint16_t site) const;
     std::uint16_t typeSiteCount(TypeId type) const;
     std::uint32_t nextBfsEpoch() const;
+
+    static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
+    void ensureComplexTracking() const;
+    std::uint32_t allocComplexId() const;
+    void freeComplexId(std::uint32_t cid) const;
+    void unlinkSlotFromComplex(std::uint32_t slot) const;
+    void assignSubcomponentNewComplex(const std::vector<std::uint32_t>& slots) const;
 
     const ModelIR* model_;
     std::uint16_t stride_{0};
@@ -156,12 +188,22 @@ private:
     mutable std::vector<std::uint32_t> bfs_stamp_;
     mutable std::uint32_t bfs_epoch_{0};
     mutable std::vector<ParticleId> bfs_queue_;
-    std::uint64_t topology_version_{1};
-    mutable std::vector<std::uint32_t> complex_id_cache_;
-    mutable std::vector<std::uint64_t> complex_id_version_;
+    mutable std::vector<std::uint32_t> split_qa_;
+    mutable std::vector<std::uint32_t> split_qb_;
+    // Lazily activated incremental exact complex connectivity: zero overhead on
+    // models that never query complex identity, O(1) queries + small-to-large
+    // merge / O(1) leaf detach / bidirectional-BFS split once activated.
+    mutable bool complex_tracking_{false};
+    mutable std::vector<std::uint32_t> complex_id_;
+    mutable std::vector<std::uint32_t> complex_next_;
+    mutable std::vector<std::uint32_t> complex_prev_;
+    mutable std::vector<std::uint32_t> complex_head_;
+    mutable std::vector<std::uint32_t> complex_size_;
+    mutable std::vector<std::uint32_t> free_cids_;
     bool dirty_tracking_{false};
     std::vector<std::uint32_t> dirty_slots_;
     std::vector<std::uint32_t> dirty_stamp_;
+    std::vector<std::uint64_t> dirty_mask_;
     std::uint32_t dirty_epoch_{1};
     std::size_t live_count_{0};
 };
