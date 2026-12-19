@@ -34,7 +34,9 @@
 #include "analysis/NetworkMetrics.hpp"
 #include "analysis/QssaReducer.hpp"
 #include "analysis/ParameterEstimation.hpp"
+#include "analysis/ResidualAnalyzer.hpp"
 #include "ast/Model.hpp"
+#include "compile/StaticValidator.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "analysis/RuleBlocker.hpp"
@@ -1816,6 +1818,152 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 throw std::runtime_error(
                     "MISSING_INPUT: temporal_it requires 'options.events', 'options.series', or 'bngl_source'");
             }
+        } else if (analysis == "residuals") {
+            if (!optsObj || !optsObj->isObject()) {
+                throw std::runtime_error("MISSING_OPTION: residuals requires 'options'");
+            }
+            const auto simTimes = getOptionalNumberArray(*optsObj, "sim_times");
+            const JsonValue* simObsVal = getField(*optsObj, "sim_observables");
+            const JsonValue* expVal = getField(*optsObj, "experimental_data");
+            if (simTimes.empty() || !simObsVal || !simObsVal->isObject() || !expVal || !expVal->isArray()) {
+                throw std::runtime_error(
+                    "INVALID_OPTION: residuals requires options.sim_times, options.sim_observables, and options.experimental_data");
+            }
+            std::map<std::string, std::vector<double>> simObservables;
+            for (const auto& [obsName, arrVal] : simObsVal->objVal) {
+                if (!arrVal.isArray()) {
+                    throw std::runtime_error(
+                        "INVALID_OPTION: sim_observables['" + obsName + "'] must be a number array");
+                }
+                std::vector<double> series;
+                series.reserve(arrVal.arrVal.size());
+                for (const auto& num : arrVal.arrVal) {
+                    if (!num.isNumber() || !std::isfinite(num.numVal)) {
+                        throw std::runtime_error(
+                            "INVALID_OPTION: sim_observables entries must be finite numbers");
+                    }
+                    series.push_back(num.numVal);
+                }
+                simObservables.emplace(obsName, std::move(series));
+            }
+            std::vector<bng::analysis::ExperimentalTimePoint> expPoints;
+            expPoints.reserve(expVal->arrVal.size());
+            for (const auto& ptVal : expVal->arrVal) {
+                if (!ptVal.isObject()) {
+                    throw std::runtime_error("INVALID_OPTION: experimental_data entries must be objects");
+                }
+                bng::analysis::ExperimentalTimePoint pt;
+                if (!getOptionalNumber(ptVal, "time", pt.time)) {
+                    throw std::runtime_error("INVALID_OPTION: experimental_data entry missing numeric 'time'");
+                }
+                const JsonValue* ptObs = getField(ptVal, "observables");
+                if (!ptObs || !ptObs->isObject()) {
+                    throw std::runtime_error(
+                        "INVALID_OPTION: experimental_data entry missing object 'observables'");
+                }
+                for (const auto& [k, v] : ptObs->objVal) {
+                    if (!v.isNumber() || !std::isfinite(v.numVal)) {
+                        throw std::runtime_error(
+                            "INVALID_OPTION: experimental_data observable values must be finite numbers");
+                    }
+                    pt.observables[k] = v.numVal;
+                }
+                expPoints.push_back(std::move(pt));
+            }
+            resultJson = bng::analysis::ResidualAnalyzer::analyze(
+                             simTimes, simObservables, expPoints)
+                             .toJSON();
+        } else if (analysis == "posterior_predictive") {
+            auto pm = requireBngl(true);
+            if (!optsObj || !optsObj->isObject()) {
+                throw std::runtime_error("MISSING_OPTION: posterior_predictive requires 'options'");
+            }
+            const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
+            const JsonValue* partVal = getField(*optsObj, "particles");
+            if (paramNames.empty() || !partVal || !partVal->isArray() || partVal->arrVal.empty()) {
+                throw std::runtime_error(
+                    "INVALID_OPTION: posterior_predictive requires non-empty parameter_names and particles");
+            }
+            std::vector<std::vector<double>> particles;
+            particles.reserve(partVal->arrVal.size());
+            for (const auto& row : partVal->arrVal) {
+                if (!row.isArray() || row.arrVal.size() != paramNames.size()) {
+                    throw std::runtime_error(
+                        "INVALID_OPTION: each particle row must match parameter_names length");
+                }
+                std::vector<double> vec;
+                vec.reserve(paramNames.size());
+                for (const auto& num : row.arrVal) {
+                    if (!num.isNumber() || !std::isfinite(num.numVal)) {
+                        throw std::runtime_error(
+                            "INVALID_OPTION: particle entries must be finite numbers");
+                    }
+                    vec.push_back(num.numVal);
+                }
+                particles.push_back(std::move(vec));
+            }
+            const auto weights = getOptionalNumberArray(*optsObj, "weights");
+            bng::analysis::PosteriorPredictiveOptions ppcOpts;
+            double d = 0.0;
+            if (getOptionalNumber(*optsObj, "n_samples", d) && d >= 1.0) {
+                ppcOpts.nSamples = static_cast<std::size_t>(d);
+            }
+            if (getOptionalNumber(*optsObj, "t_end", d) && d > 0.0) {
+                ppcOpts.tEnd = d;
+            }
+            if (getOptionalNumber(*optsObj, "n_steps", d) && d >= 1.0) {
+                ppcOpts.nSteps = static_cast<std::size_t>(d);
+            }
+            const auto levels = getOptionalNumberArray(*optsObj, "credible_levels");
+            if (!levels.empty()) {
+                ppcOpts.credibleLevels = levels;
+            }
+            getOptionalString(*optsObj, "method", ppcOpts.method);
+            if (getOptionalNumber(*optsObj, "ssa_replicates", d) && d >= 1.0) {
+                ppcOpts.ssaReplicates = static_cast<std::size_t>(d);
+            }
+            ppcOpts.observables = getOptionalStringArray(*optsObj, "observables");
+            if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                ppcOpts.seed = static_cast<std::uint64_t>(d);
+            }
+            getOptionalBool(*optsObj, "keep_trajectories", ppcOpts.keepTrajectories);
+            resultJson = bng::analysis::ParameterEstimation::posteriorPredictive(
+                             *pm.model, *pm.exec->state().network, paramNames, particles, weights, ppcOpts)
+                             .toJSON();
+        } else if (analysis == "mass_balance") {
+            bool checkExpanded = false;
+            if (optsObj && optsObj->isObject()) {
+                getOptionalBool(*optsObj, "check_expanded_reactions", checkExpanded);
+            }
+            auto pm = requireBngl(checkExpanded);
+            const auto* net = (checkExpanded && pm.exec && pm.exec->state().network.has_value())
+                ? &(*pm.exec->state().network)
+                : nullptr;
+            const auto issues = bng::compile::StaticValidator::checkMassBalance(
+                *pm.model,
+                net ? &net->species : nullptr,
+                net ? &net->reactions : nullptr);
+            std::ostringstream mbOss;
+            mbOss << "{\"balanced\":" << (issues.empty() ? "true" : "false")
+                  << ",\"issue_count\":" << issues.size()
+                  << ",\"issues\":[";
+            for (std::size_t i = 0; i < issues.size(); ++i) {
+                if (i > 0) mbOss << ",";
+                mbOss << "{\"ruleName\":" << jsonString(issues[i].ruleName)
+                      << ",\"issue\":" << jsonString(issues[i].issue)
+                      << ",\"severity\":" << jsonString(issues[i].severity)
+                      << ",\"source\":" << jsonString(issues[i].source)
+                      << ",\"deltas\":{";
+                bool firstDelta = true;
+                for (const auto& [mol, delta] : issues[i].deltas) {
+                    if (!firstDelta) mbOss << ",";
+                    firstDelta = false;
+                    mbOss << jsonString(mol) << ":" << delta;
+                }
+                mbOss << "}}";
+            }
+            mbOss << "]}";
+            resultJson = mbOss.str();
         } else {
             return makeJsonResponse(buildErrorJson(
                 "analyze", "unsupported", "capability", "UNSUPPORTED_ANALYSIS",
