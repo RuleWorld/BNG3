@@ -1630,7 +1630,7 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 *pm.model,
                 net ? &net->species : nullptr,
                 net ? &net->reactions : nullptr);
-            std::ostringstream mbOss;
+            JsonWriter mbOss;
             mbOss << "{\"balanced\":" << (issues.empty() ? "true" : "false")
                   << ",\"issue_count\":" << issues.size()
                   << ",\"issues\":[";
