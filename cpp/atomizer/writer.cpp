@@ -6178,6 +6178,21 @@ int lower_bounded_event_state_delays(SBMLModel& model, double t_end) {
         return std::nullopt;
     };
 
+    auto has_constant_compartment = [&](const SBMLSpecies& sp) -> bool {
+        if (sp.has_only_substance_units) return true;
+        auto cit = model.compartments.find(sp.compartment);
+        if (cit == model.compartments.end() || !cit->second.constant ||
+            cit->second.size == 0.0 ||
+            initial_assignment_targets.count(sp.compartment) > 0 ||
+            event_targets.count(sp.compartment) > 0) {
+            return false;
+        }
+        for (const auto& r : model.rules) {
+            if (r.variable.has_value() && *r.variable == sp.compartment) return false;
+        }
+        return true;
+    };
+
     initial_expression = [&](std::string_view expression,
                              bool require_immutable_symbols) -> std::optional<double> {
         std::string expanded = inline_sbml_functions(expression, model.function_definitions);
@@ -6200,7 +6215,8 @@ int lower_bounded_event_state_delays(SBMLModel& model, double t_end) {
                     return cit->second.constant ? std::optional<double>(cit->second.size) : std::nullopt;
                 }
                 if (auto sit = model.species.find(id); sit != model.species.end()) {
-                    return sit->second.constant ? initial_value(id) : std::nullopt;
+                    return (sit->second.constant && has_constant_compartment(sit->second))
+                        ? initial_value(id) : std::nullopt;
                 }
                 return std::nullopt;
             }
@@ -6410,6 +6426,10 @@ int lower_bounded_event_state_delays(SBMLModel& model, double t_end) {
         auto sit = model.species.find(target);
         if (sit == model.species.end()) return std::nullopt;
         const auto& sp = sit->second;
+        // A concentration species (hasOnlySubstanceUnits=false) in a non-constant
+        // compartment changes concentration as amount / C(t) even when no reactions
+        // modify its amount or boundaryCondition=true.
+        if (!has_constant_compartment(sp)) return std::nullopt;
         if (sp.constant || sp.boundary_condition) return std::make_pair(*initial, 0.0);
         if ((sp.conversion_factor.has_value() && !sp.conversion_factor->empty()) ||
             (model.conversion_factor.has_value() && !model.conversion_factor->empty())) {
@@ -6453,15 +6473,6 @@ int lower_bounded_event_state_delays(SBMLModel& model, double t_end) {
         if (!found) return std::make_pair(*initial, 0.0);
         if (!sp.has_only_substance_units) {
             auto cit = model.compartments.find(sp.compartment);
-            if (cit == model.compartments.end() || !cit->second.constant ||
-                cit->second.size == 0.0 ||
-                initial_assignment_targets.count(sp.compartment) > 0 ||
-                event_targets.count(sp.compartment) > 0) {
-                return std::nullopt;
-            }
-            for (const auto& r : model.rules) {
-                if (r.variable.has_value() && *r.variable == sp.compartment) return std::nullopt;
-            }
             net_amount_rate /= cit->second.size;
         }
         if (!std::isfinite(net_amount_rate)) return std::nullopt;
